@@ -1,4 +1,4 @@
-//! Why an E1 stops (`docs/plans/tensor-parallelism.md`, "E1 hangs"): stress
+//! Why an E1 stops (`docs/guide/multi-card.md`): stress
 //! runs that each change one factor, and a dump that says where it stopped.
 //!
 //! `cargo xtask silicon --release --device all --include-ignored --filter silicon_probe_eth_hang::<test>`

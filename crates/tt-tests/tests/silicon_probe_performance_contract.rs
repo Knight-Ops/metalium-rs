@@ -1,4 +1,4 @@
-//! Roadmap W1, "Bound it first" (`docs/plans/tt-metal-parity.md` §5 W1; ADR 0006): what the
+//! A bound measured before the performance contract was built (ADR 0006): what the
 //! performance contract's products would cost on this stack before any Burn plumbing. SmolLM2-1.7B's
 //! products at its decode and prefill shapes, on every tile, release, traced, through
 //! `Session::matmul_dram` (the path a model's products take), over:
@@ -20,7 +20,7 @@
 //!   op's units and GDDR reads (`A`, `B`) are printed from a trace of one; with
 //!   `TT_CONTRACT_DECODE_SKIP_A=1` each op is timed again with `A`'s gathers skipped
 //!   (`tensor::probe_skip_a_reads`, the results wrong) and summed as a step: what sharing `A`
-//!   could save at best (W3 P1, `docs/plans/batched-decode.md`).
+//!   could save at best (`docs/guide/matmul.md`).
 //!   With `TT_CONTRACT_PIPELINE=1` (a `--profile` build) each decode op is also metered as
 //!   [`pipeline`] meters a prefill product.
 //! - **`prefill_products`:** tt-metal's `prefill_mm.py` shapes and H13's 512-row chunk of the 1.7B,
@@ -658,7 +658,7 @@ fn prefill(skip_reload: bool) {
                 let multicast = std::env::var("TT_OPERAND_REUSE")
                     .is_ok_and(|v| v.starts_with("mcast"));
                 // The reload skipped with every gather skipped too: what T0's reload costs the kernel
-                // at its own ceiling (`docs/plans/kernel-ceiling-and-l2-graph.md` K2's census put two
+                // at its own ceiling (a census of the kernels' words put two
                 // thirds of T0's words a pair in it).
                 let variants: &[(Skip, Elem, &str)] = if skip_reload {
                     &[
@@ -755,6 +755,45 @@ fn prefill_products() {
     prefill(false);
 }
 
+/// Every block a measured choice can reach for `q`: its candidates, then their neighbours until none
+/// is new. With `TT_CONTRACT_MAP_GRID=mbs;kqs;nbs`, the candidates and that grid's blocks instead, for a
+/// corner no climb reaches.
+fn blocks_to_time(
+    q: &tt_kernels::tensor::BlockQuestion,
+    pull: Option<tt_kernels::tensor::Reuse>,
+) -> Vec<tt_kernels::tensor::BlockChoice> {
+    use tt_kernels::tensor::{self, BlockChoice, Reuse};
+    let mut reach = tensor::block_stream_candidates(q, pull);
+    if let Ok(v) = std::env::var("TT_CONTRACT_MAP_GRID") {
+        let side = |l: &str| l.split(',').map(|x| x.trim().parse().unwrap()).collect();
+        let sides: Vec<Vec<usize>> = v.split(';').map(side).collect();
+        for &mb in &sides[0] {
+            for &kq in &sides[1] {
+                for &nb in &sides[2] {
+                    let block = [mb, kq, nb];
+                    for reuse in std::iter::once(Reuse::Off).chain(pull) {
+                        let c = BlockChoice { block, reuse };
+                        if tensor::block_stream_fits(q, block) && !reach.contains(&c) {
+                            reach.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        return reach;
+    }
+    let mut i = 0;
+    while i < reach.len() {
+        for c in tensor::block_stream_neighbours(q, reach[i], pull) {
+            if !reach.contains(&c) {
+                reach.push(c);
+            }
+        }
+        i += 1;
+    }
+    reach
+}
+
 /// Every block a measured choice can reach for each prefill shape and configuration (its
 /// candidates, then their neighbours until none is new: every climb's path), each timed as the
 /// measurement times a candidate (`Session::time_product`, at the copies it would take). A block
@@ -793,16 +832,7 @@ fn prefill_blocks_capture() {
                     println!("MEASURE capture {what}: not a blocked product");
                     continue;
                 };
-                let mut reach = tensor::block_stream_candidates(&q, pull);
-                let mut i = 0;
-                while i < reach.len() {
-                    for c in tensor::block_stream_neighbours(&q, reach[i], pull) {
-                        if !reach.contains(&c) {
-                            reach.push(c);
-                        }
-                    }
-                    i += 1;
-                }
+                let reach = blocks_to_time(&q, pull);
                 let time = |s: &mut Card, c: tensor::BlockChoice, copies: usize| {
                     s.time_product(
                         (&a, false),
@@ -982,16 +1012,7 @@ fn prefill_map() {
                         copies,
                     )
                 };
-                let mut reach = tensor::block_stream_candidates(&q, pull);
-                let mut i = 0;
-                while i < reach.len() {
-                    for c in tensor::block_stream_neighbours(&q, reach[i], pull) {
-                        if !reach.contains(&c) {
-                            reach.push(c);
-                        }
-                    }
-                    i += 1;
-                }
+                let reach = blocks_to_time(&q, pull);
                 let copies = time(&mut s, reach[0], 1).map_or(1, |us| {
                     ((MEASURE_SPAN_US / us).ceil() as usize).clamp(1, MEASURE_COPIES_MOST)
                 });
@@ -1013,7 +1034,7 @@ fn prefill_map() {
                     reach.len(),
                     timed.len()
                 );
-                for &t in timed.iter().take(5) {
+                for &t in timed.iter().take(12) {
                     line("best", t);
                 }
                 let widest: Vec<(BlockChoice, f64)> = timed
@@ -1040,6 +1061,12 @@ fn prefill_map() {
                     );
                 }
 
+                // A grid is a screen: its best is checked where it is adopted.
+                if std::env::var("TT_CONTRACT_MAP_GRID").is_ok() {
+                    s.free(a).unwrap();
+                    s.free(b).unwrap();
+                    continue;
+                }
                 let mut short: Vec<(String, BlockChoice)> = vec![];
                 let mut add = |tag: &str, c: BlockChoice| {
                     if !short.iter().any(|(_, d)| *d == c) {

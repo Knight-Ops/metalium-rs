@@ -1,4 +1,4 @@
-//! Where attention's device jobs go, and how few there are (`docs/completed-plans/attention-jobs.md`).
+//! Where attention's device jobs go, and how few there are (`docs/guide/attention.md`).
 //!
 //! `module::attention` charges each stage's jobs to a part of its own (`report::part`):
 //! `attention/qk`, `/scale`, `/mask`, `/softmax`, `/pv`, `/widen` and `/narrow`. This gate runs

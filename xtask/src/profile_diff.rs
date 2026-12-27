@@ -9,6 +9,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::profile::tsv::{holding, median, summary_ops, Names, Tsv};
+
 pub const USAGE: &str = "\
 usage: cargo xtask profile-diff <A dir> <B dir>
 
@@ -18,41 +20,6 @@ usage: cargo xtask profile-diff <A dir> <B dir>
 
 /// The rate a card's GDDR is held against (`tt_kernels::profile_mode::CARD_READ_GBPS`), bytes a us.
 const CARD_BYTES_A_US: f64 = 512e3;
-
-/// A tab-separated file by column name.
-struct Tsv {
-    cols: BTreeMap<String, usize>,
-    rows: Vec<Vec<String>>,
-}
-
-impl Tsv {
-    fn parse(text: &str) -> Tsv {
-        let mut lines = text.lines();
-        let cols = lines
-            .next()
-            .unwrap_or("")
-            .split('\t')
-            .enumerate()
-            .map(|(i, c)| (c.to_string(), i))
-            .collect();
-        let rows = lines
-            .map(|l| l.split('\t').map(str::to_string).collect())
-            .collect();
-        Tsv { cols, rows }
-    }
-
-    fn text<'a>(&self, row: &'a [String], col: &str) -> &'a str {
-        self.cols
-            .get(col)
-            .and_then(|&i| row.get(i))
-            .map_or("", String::as_str)
-    }
-
-    /// The column's value, `None` where this profile's version does not record it.
-    fn num(&self, row: &[String], col: &str) -> Option<f64> {
-        self.text(row, col).parse().ok()
-    }
-}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Op {
@@ -97,42 +64,25 @@ impl Trace {
     }
 
     fn median(&self, f: impl Fn(&Replay) -> f64) -> f64 {
-        let mut v: Vec<f64> = self.replays.iter().map(f).collect();
-        v.sort_by(f64::total_cmp);
-        v.get(v.len() / 2).copied().unwrap_or(0.0)
+        median(self.replays.iter().map(f).collect())
     }
 }
 
 /// The directories under `dir` that hold an `ops.tsv`, by their path below it.
 fn chips(dir: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
-    let mut out = BTreeMap::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        if d.join("ops.tsv").is_file() {
-            let name = d.strip_prefix(dir).unwrap_or(&d).display().to_string();
-            out.insert(name, d.clone());
-        }
-        let rd = std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
-        stack.extend(
-            rd.filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| p.is_dir()),
-        );
-    }
-    if out.is_empty() {
+    let found = holding(dir, "ops.tsv", u32::MAX);
+    if found.is_empty() {
         return Err(format!("no ops.tsv under {}", dir.display()));
     }
-    Ok(out)
+    let name = |d: &Path| d.strip_prefix(dir).unwrap_or(d).display().to_string();
+    Ok(found.into_iter().map(|d| (name(&d), d)).collect())
 }
 
 fn read(dir: &Path) -> Result<BTreeMap<String, Trace>, String> {
-    let file = |n: &str| {
-        let p = dir.join(n);
-        std::fs::read_to_string(&p)
-            .map(|t| Tsv::parse(&t))
-            .map_err(|e| format!("{}: {e}", p.display()))
-    };
-    let mut out = profile(&file("ops.tsv")?, &file("replays.tsv")?);
+    let mut out = profile(
+        &Tsv::read(&dir.join("ops.tsv"))?,
+        &Tsv::read(&dir.join("replays.tsv"))?,
+    );
     // A profile without `trace_ops` says it in its summary only.
     let summary = std::fs::read_to_string(dir.join("summary.md")).unwrap_or_default();
     for (trace, ops) in summary_ops(&summary) {
@@ -141,50 +91,6 @@ fn read(dir: &Path) -> Result<BTreeMap<String, Trace>, String> {
         }
     }
     Ok(out)
-}
-
-/// Each trace's op count from a profile's summary: the line under `## Trace <name>`.
-fn summary_ops(text: &str) -> Vec<(String, usize)> {
-    let mut out = Vec::new();
-    let mut trace: Option<&str> = None;
-    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
-    for line in text.lines() {
-        if let Some(name) = line.strip_prefix("## ") {
-            trace = name.strip_prefix("Trace ");
-        } else if let (Some(name), Some((n, _))) = (trace, line.split_once(" ops, ")) {
-            if let Ok(n) = n.parse() {
-                let nth = seen.entry(name).or_insert(0);
-                *nth += 1;
-                out.push((numbered(name, *nth), n));
-                trace = None;
-            }
-        }
-    }
-    out
-}
-
-/// Names for the rows of several traces, some of one name (a model of one to four layers, each
-/// with its chunk): the rows are written trace by trace, so a count that starts again is the next
-/// one's, named `<name> #2` and on.
-#[derive(Default)]
-struct Names(BTreeMap<String, (usize, usize)>);
-
-impl Names {
-    fn of(&mut self, source: &str, count: usize) -> String {
-        let (nth, last) = self.0.entry(source.to_string()).or_insert((1, 0));
-        if count < *last {
-            *nth += 1;
-        }
-        *last = count;
-        numbered(source, *nth)
-    }
-}
-
-fn numbered(source: &str, nth: usize) -> String {
-    match nth {
-        1 => source.to_string(),
-        n => format!("{source} #{n}"),
-    }
 }
 
 /// The traces of a profile from its two files. An eager op is no trace's.
@@ -219,11 +125,12 @@ fn profile(ops: &Tsv, replays: &Tsv) -> BTreeMap<String, Trace> {
             distinct: distinct.map(|(r, w)| [r, w]),
         });
     }
-    let phases: Vec<&String> = replays
-        .cols
-        .keys()
+    let mut phases: Vec<&String> = replays
+        .header
+        .iter()
         .filter(|c| c.starts_with("host_") && c.ends_with("_us") && *c != "host_us")
         .collect();
+    phases.sort();
     let mut names = Names::default();
     for r in &replays.rows {
         let n = |c: &str| replays.num(r, c).unwrap_or(0.0);
@@ -787,7 +694,7 @@ mod tests {
     }
 
     fn tsv(rows: &[String], head: &str) -> Tsv {
-        Tsv::parse(&format!("{head}\n{}", rows.join("\n")))
+        Tsv::parse("t.tsv", &format!("{head}\n{}", rows.join("\n")))
     }
 
     const OPS: &str = "source\tindex\tlabel\twhat\tunits\tspan_us\tread_bytes\twrite_bytes\treads";
@@ -879,15 +786,6 @@ mod tests {
             out.contains("They are the same 8.4 MB, 33.0 times over."),
             "{out}"
         );
-    }
-
-    /// A profile that samples only a trace's first ops knows how many more there are.
-    #[test]
-    fn the_summary_says_how_many_ops_a_trace_has() {
-        let text =
-            "# p\n## Eager ops\n5 ops, 1\n## Trace Chunk { c: 256 }\n\n233 ops, 17 replays\n\
-                    9 ops, x\n## Replays\n4 ops, y\n";
-        assert_eq!(summary_ops(text), [("Chunk { c: 256 }".to_string(), 233)]);
     }
 
     /// Four models' chunk traces go by one name: they stay four.

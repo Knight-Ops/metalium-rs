@@ -351,7 +351,7 @@ pub struct NiuState {
 
 /// Base firmware's view of an Ethernet tile's link, and its TX queue 2 (the
 /// one E1 sends on), read from outside ([`Mover::link_health`]):
-/// tt-metal-ethernet-review H2 (retrains, flaps) and H3 (a TX command that
+/// retrains, flaps, and a TX command that
 /// never ends). Field offsets from tt-metal's Blackhole `eth_fw_api.h`
 /// (`eth_live_status_t` at `BOOT_RESULTS + 512` = `0x7CE00`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -393,6 +393,8 @@ pub struct Mover {
     deadline: Duration,
     /// Ring mode's geometry, the same at both ends ([`Mover::start_ring`]).
     ring: Option<RingGeometry>,
+    /// The one direction a queue may send in and its window ([`Mover::start_one_way`]).
+    one_way: Option<(Dir, u32)>,
 }
 
 /// A ring's slots ([`mover::ring`]): `depth` slots of `slot_bytes` each way.
@@ -598,9 +600,17 @@ fn session_starts() -> [u32; 2] {
     })
 }
 
+/// [`session_starts`] for a window, whose numbers do not skip 0: in the lower half, since a session
+/// that passed 0 in its first lap would take a place still empty for that record.
+fn window_starts() -> [u32; 2] {
+    let probe = *PROBE_SEQ_START.lock().unwrap_or_else(|e| e.into_inner());
+    probe.unwrap_or_else(|| session_starts().map(|s| (s >> 1).max(1)))
+}
+
 /// Start `image` on E1 at `t`: its mailbox zeroed but for its identity and
 /// configuration, and, in queue mode, `seqs`: its sends' start (`SENT` and
 /// `ACKED`) and its partner's (`RECEIVED`).
+#[allow(clippy::too_many_arguments)]
 fn start_end<T: Transport>(
     d: &mut Device<T>,
     w: &Window,
@@ -609,6 +619,7 @@ fn start_end<T: Transport>(
     niu: Niu,
     ring: Option<RingGeometry>,
     seqs: [u32; 2],
+    window: u32,
 ) -> Result<()> {
     park_quiesced(d, w, t)?;
     let mut mb = vec![0u8; MAILBOX_SPAN];
@@ -628,6 +639,13 @@ fn start_end<T: Transport>(
     put(&mut mb, mover::SENT, seqs[0]);
     put(&mut mb, mover::ACKED, seqs[0]);
     put(&mut mb, mover::RECEIVED, seqs[1]);
+    put(&mut mb, mover::queue::WINDOW, window);
+    if window != 0 {
+        // A window's two counts acknowledged are numbers of transfers too.
+        for at in [mover::ring::TX_ACKED, mover::ring::TX_ACKED + 4] {
+            put(&mut mb, at, seqs[0]);
+        }
+    }
     if let Some(g) = ring {
         put(&mut mb, mover::ring::MODE, 1);
         put(&mut mb, mover::ring::DEPTH, g.depth);
@@ -641,6 +659,17 @@ fn start_end<T: Transport>(
         Ok(_) => Ok(()),
         Err(_) => Err(LinkError::NotStarted),
     }
+}
+
+/// [`Mover::start_on`]'s refusal of NoC #0 off the simulator.
+fn refuse_noc0(niu: Niu, simulated: bool) -> Result<()> {
+    if niu == Niu::Noc0 && !simulated {
+        return Err(LinkError::Invalid(
+            "E1 on NoC #0 collides with base firmware on E0 (docs/guide/multi-card.md): \
+             silicon E1s issue on NoC #1 only",
+        ));
+    }
+    Ok(())
 }
 
 /// Hold E1 at `t` in reset with no NoC request in flight: ask its loop to
@@ -714,12 +743,10 @@ impl Mover {
         image: &[u8],
         niu: Niu,
     ) -> Result<Self> {
-        if niu == Niu::Noc0 && !(a.transport().is_simulated() && b.transport().is_simulated()) {
-            return Err(LinkError::Invalid(
-                "E1 on NoC #0 collides with base firmware on E0 (tensor-parallelism.md, H1): \
-                 silicon E1s issue on NoC #1 only",
-            ));
-        }
+        refuse_noc0(
+            niu,
+            a.transport().is_simulated() && b.transport().is_simulated(),
+        )?;
         Self::start_unchecked(a, wa, b, wb, link, image, niu)
     }
 
@@ -751,8 +778,8 @@ impl Mover {
         niu: Niu,
     ) -> Result<Self> {
         let start = session_starts();
-        start_end(a, wa, link.a, image, niu, None, start)?;
-        start_end(b, wb, link.b, image, niu, None, [start[1], start[0]])?;
+        start_end(a, wa, link.a, image, niu, None, start, 0)?;
+        start_end(b, wb, link.b, image, niu, None, [start[1], start[0]], 0)?;
         Ok(Mover {
             link,
             seq: start,
@@ -762,7 +789,61 @@ impl Mover {
             niu,
             deadline: Duration::from_secs(2),
             ring: None,
+            one_way: None,
         })
+    }
+
+    /// [`Mover::start_on`] for a link whose queue sends in `dir` only, `window` transfers under
+    /// way at once ([`mover::queue::WINDOW`]; 0, one at a time as [`Mover::start_on`]). A
+    /// transfer is then a vectored entry of at most [`Mover::max_transfer`] bytes. Host-posted
+    /// sends go either way until the queue is loaded, and none after.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_one_way<T: Transport, U: Transport>(
+        a: &mut Device<T>,
+        wa: &Window,
+        b: &mut Device<U>,
+        wb: &Window,
+        link: Link,
+        image: &[u8],
+        niu: Niu,
+        dir: Dir,
+        window: u32,
+    ) -> Result<Self> {
+        if !mover::queue::is_window(window) {
+            return Err(LinkError::Invalid(
+                "a window is 0 or a power of two up to WINDOW_MAX",
+            ));
+        }
+        if window == 0 {
+            return Self::start_on(a, wa, b, wb, link, image, niu);
+        }
+        refuse_noc0(
+            niu,
+            a.transport().is_simulated() && b.transport().is_simulated(),
+        )?;
+        let start = window_starts();
+        start_end(a, wa, link.a, image, niu, None, start, window)?;
+        let back = [start[1], start[0]];
+        start_end(b, wb, link.b, image, niu, None, back, window)?;
+        Ok(Mover {
+            link,
+            seq: start,
+            start,
+            posted: [false, false],
+            queued: [false, false],
+            niu,
+            deadline: Duration::from_secs(2),
+            ring: None,
+            one_way: Some((dir, window)),
+        })
+    }
+
+    /// The most bytes a queue's transfer takes, its data and its pieces ([`vectored_bytes`]).
+    pub fn max_transfer(&self) -> u32 {
+        match self.one_way {
+            Some((_, window)) => mover::queue::window_slot_bytes(window),
+            None => mover::MAX_LEN,
+        }
     }
 
     pub fn link(&self) -> Link {
@@ -770,7 +851,8 @@ impl Mover {
     }
 
     /// `dir`'s start: its first send is numbered `mover::next_seq` of it, and
-    /// each later one the next (`mover::seq_count` counts them). Random for
+    /// each later one the next (`mover::seq_count` counts them); a window's
+    /// `k`th transfer (`queue::ISSUED`) is numbered this plus `k`. Random for
     /// each mover ([`probe_seq_start`] fixes it), never 0; 0 in ring mode.
     pub fn start_seq(&self, dir: Dir) -> u32 {
         self.start[self.end(dir).1]
@@ -823,8 +905,9 @@ impl Mover {
         geometry: RingGeometry,
     ) -> Result<Self> {
         geometry.check()?;
-        start_end(a, wa, link.a, image, Niu::Noc1, Some(geometry), [0, 0])?;
-        start_end(b, wb, link.b, image, Niu::Noc1, Some(geometry), [0, 0])?;
+        let zero = [0, 0];
+        start_end(a, wa, link.a, image, Niu::Noc1, Some(geometry), zero, 0)?;
+        start_end(b, wb, link.b, image, Niu::Noc1, Some(geometry), zero, 0)?;
         Ok(Mover {
             link,
             seq: [0, 0],
@@ -834,6 +917,7 @@ impl Mover {
             niu: Niu::Noc1,
             deadline: Duration::from_secs(2),
             ring: Some(geometry),
+            one_way: None,
         })
     }
 
@@ -1274,7 +1358,9 @@ impl Mover {
         len: u32,
     ) -> Result<u32> {
         let (tile, i) = self.end(dir);
-        if self.queued[i] {
+        // A window's slots are both ends' every buffer: once it runs, none is left for a post.
+        let window_runs = self.one_way.is_some() && self.queued != [false, false];
+        if self.queued[i] || window_runs {
             return Err(LinkError::Invalid(
                 "this end runs a queue: host-posted sends do not mix with it",
             ));
@@ -1391,6 +1477,11 @@ impl Mover {
         w: &Window,
         dir: Dir,
     ) -> Result<()> {
+        if self.one_way.is_some_and(|(way, _)| way != dir) {
+            return Err(LinkError::Invalid(
+                "this link's queue sends the other way (Mover::start_one_way)",
+            ));
+        }
         let (tile, i) = self.end(dir);
         if self.posted[i] && !self.queued[i] {
             let acked = d.read32(w, tile.coord(), mover::ACKED)?;
@@ -1415,6 +1506,11 @@ impl Mover {
 
     fn encode_one(&self, e: &Entry) -> Result<Encoded> {
         Ok(match e {
+            Entry::One(_) if self.one_way.is_some() => {
+                return Err(LinkError::Invalid(
+                    "a window's transfers are vectored entries (Entry::Pieces)",
+                ));
+            }
             Entry::One(t) => {
                 let (sx, sy, sa) = source_words(t.src, t.len, self.niu)?;
                 let (dx, dy, da) = dest_words(t.dst, t.len, self.niu)?;
@@ -1438,7 +1534,7 @@ impl Mover {
                 if ps.is_empty() {
                     return Err(LinkError::Invalid("a vectored entry with no pieces"));
                 }
-                if vectored_bytes(ps) > u64::from(mover::MAX_LEN) {
+                if vectored_bytes(ps) > u64::from(self.max_transfer()) {
                     return Err(LinkError::Invalid(
                         "a vectored entry's data and pieces exceed one transfer",
                     ));

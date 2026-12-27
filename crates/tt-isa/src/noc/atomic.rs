@@ -1,4 +1,4 @@
-//! NoC atomic requests beyond the increment (`BlackholeA0/NoC/Atomics.md`).
+//! NoC atomic requests beyond the increment (`WormholeB0/NoC/Atomics.md`).
 //!
 //! Every form is one `NOC_CMD_AT` request against the L1 of a Tensix or Ethernet
 //! tile (never MMIO, never DRAM), always response-marked, so that the old word
@@ -8,7 +8,7 @@
 //! counter meaningless (`Interrupts.md:19`).
 //!
 //! The `NOC_AT_LEN_BE` layouts are the page's bit diagrams
-//! (`Diagrams/Src/Bits32.lua`, `NOC_AT_LEN_BE_*`), field by field:
+//! (`Diagrams/Src/Bits32.py`, `NOC_AT_LEN_BE_*`), field by field:
 //!
 //! | form | layout (bit ranges are `[low, low + width)`) |
 //! |---|---|

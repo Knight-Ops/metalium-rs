@@ -108,6 +108,8 @@ pub fn download_within(url: &str, dest: &Path, max_seconds: u32) -> Result<(), S
             "--location",
             "--silent",
             "--show-error",
+            "--retry",
+            "4",
             "--max-time",
         ])
         .arg(max_seconds.to_string())

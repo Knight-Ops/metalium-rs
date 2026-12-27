@@ -171,7 +171,7 @@ fn every_tensix_tile_is_addressable() {
 
 #[test]
 fn l1_ends_where_the_specification_says() {
-    // 1536 KiB per Tensix tile (`BabyRISCV/README.md:102`). The last dword is
+    // 1536 KiB per Tensix tile (`BabyRISCV/README.md`). The last dword is
     // writable; anything past it is not this tile's memory.
     in_device(|dev| {
         let grid = tensix_grid(dev);

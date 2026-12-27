@@ -1,4 +1,4 @@
-//! Z1 of `docs/proposals/zero-copy.md`, dual-chip simulator: E1's ring mode
+//! The Ethernet ring (`docs/guide/multi-card.md`), dual-chip simulator: E1's ring mode
 //! (`tt_isa::eth::mover::ring`), `depth` slots each way, several pages in
 //! flight, persistent descriptors, no host in the loop per page.
 //!

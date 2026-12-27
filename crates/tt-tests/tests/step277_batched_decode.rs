@@ -1,4 +1,4 @@
-//! Batched decode (`tt_models::batched`, `docs/plans/batched-decode.md` P1, roadmap W3): `n`
+//! Batched decode (`tt_models::batched`, `crates/tt-models/README.md`): `n`
 //! sequences decoded together, a token of each a step, every one at one shared position. The
 //! sequences are the rows of the step's activations (every product at `m = n`), and their caches
 //! are the blocks of one batched cache.
@@ -297,7 +297,7 @@ fn a_batched_step_attending_to_too_few_positions_diverges() {
     });
 }
 
-/// Review D1 (`docs/plans/kernel-ceiling-and-l2-graph.md`): a Llama wide enough (`K` 1,024 and
+/// Streamed blocks (`docs/guide/matmul.md`): a Llama wide enough (`K` 1,024 and
 /// 2,816) for a one-tile-row product's `K` to stream in blocks, under the performance contract.
 fn wide_config() -> LlamaConfig {
     LlamaConfig {

@@ -8,7 +8,7 @@
 //! state ([`advance`]). On the card, inside a traced step that owns the state, the advance is one
 //! op writing those rows over the state's own buffer (`burn_tt::conv_state_shift`), so a replay
 //! needs no write-back of it; everywhere else it is the window's rows as a view, as before. The
-//! bits are the same either way (`docs/plans/inkling-loop.md`, the short convolution as one op
+//! bits are the same either way (`crates/tt-models/src/inkling/README.md`, the short convolution as one op
 //! with its state in place).
 
 use burn::tensor::{backend::Backend, DType, Int, Tensor};
@@ -28,16 +28,32 @@ pub fn advance<B: Backend>(state: &mut Tensor<B, 3>, window: &Tensor<B, 3>, t: u
         .unwrap_or_else(|| window.clone().narrow(1, t, past));
 }
 
+/// The window rows a padded chunk's next state takes (`[past]`, window positions), and their
+/// reads, made once a chunk and shared by its convolutions ([`burn_tt::WindowRows`]).
+pub type Carry<B> = burn_tt::WindowRows<B>;
+
+/// [`Carry`] of the `past` window rows after a chunk's last real row `last` (`[1]`): `last + 1 ..
+/// last + 1 + past`, the inputs that end at the prompt's last token.
+pub fn carry<B: Backend>(
+    positions: &Tensor<B, 1, Int>,
+    last: &Tensor<B, 1, Int>,
+    past: usize,
+) -> Carry<B> {
+    burn_tt::WindowRows::new(
+        positions.clone().narrow(0, 0, past) + last.clone().add_scalar(1).expand([past]),
+    )
+}
+
 /// `state` advanced past a step's `x` (`[n, t, c]`) without its window: the window's last `past`
-/// rows, or the rows `carry` selects of it (`[past]`, window positions), taken from `x` and the
-/// state where they lie -- the same rows, moved, so the bits [`advance`] or a `select` of the
-/// window would give. For a step whose window is never built ([`burn_tt::causal_conv`]). A step
-/// shorter than its state, without `carry`, builds the window (`past + t` rows) and advances
-/// that.
+/// rows, or the rows `carry` selects of it (window positions), taken from `x` and the state where
+/// they lie -- the same rows, moved, so the bits [`advance`] or a `select` of the window would
+/// give: one op on the card ([`burn_tt::window_rows`]), else two `select`s and a `mask_where`. For
+/// a step whose window is never built ([`burn_tt::causal_conv`]). A step shorter than its state,
+/// without `carry`, builds the window (`past + t` rows) and advances that.
 pub fn advance_past<B: Backend>(
     state: &mut Tensor<B, 3>,
     x: Tensor<B, 3>,
-    carry: Option<&Tensor<B, 1, Int>>,
+    carry: Option<&Carry<B>>,
 ) {
     let [n, past, c] = state.dims();
     let t = x.dims()[1];
@@ -51,6 +67,11 @@ pub fn advance_past<B: Backend>(
             advance(state, &padded, t)
         }
         Some(rows) => {
+            if let Some(next) = burn_tt::window_rows(state, &x, rows) {
+                *state = next;
+                return;
+            }
+            let rows = &rows.rows;
             // Window row `p` is `x`'s row `p - past`, or the state's row `p` below `past`.
             let from_x = x.select(1, rows.clone().sub_scalar(past as i64).clamp_min(0));
             let from_state = state
@@ -77,7 +98,7 @@ pub fn residual<B: Backend>(
     taps: Tensor<B, 3>,
     extra: Option<&dyn Fn(usize) -> Tensor<B, 3>>,
     scale: f64,
-    carry: Option<&Tensor<B, 1, Int>>,
+    carry: Option<&Carry<B>>,
 ) -> Tensor<B, 3> {
     let [n, t, c] = x.dims();
     let [_, kernel, _] = taps.dims();
@@ -119,23 +140,53 @@ pub fn residual<B: Backend>(
         Some(rows) => {
             *state = padded
                 .reshape([past + t, c])
-                .select(0, rows.clone())
+                .select(0, rows.rows.clone())
                 .reshape([n, past, c])
         }
     }
     y
 }
 
+/// What a convolution leaves in its `state` ([`silu`], Qwen4's n-gram layer).
+#[derive(Clone, Debug)]
+pub enum After<B: Backend> {
+    /// The window's last inputs.
+    Advanced,
+    /// A padded chunk's: the inputs that end at its prompt's last token.
+    Ending(Carry<B>),
+    /// The pass's own inputs `[n, t, c]`, the state it started from being left as it is, never
+    /// written over: a pass of tokens that may yet be refused.
+    Inputs,
+}
+
+impl<B: Backend> After<B> {
+    /// The window's rows `carry`, or its last.
+    pub fn carry(carry: Option<&Carry<B>>) -> Self
+    where
+        Carry<B>: Clone,
+    {
+        carry.map_or(After::Advanced, |rows| After::Ending(rows.clone()))
+    }
+
+    /// `state` after a pass of `x` whose window was never built ([`advance_past`]).
+    pub(crate) fn advance(&self, state: &mut Tensor<B, 3>, x: Tensor<B, 3>) {
+        match self {
+            After::Advanced => advance_past(state, x, None),
+            After::Ending(rows) => advance_past(state, x, Some(rows)),
+            After::Inputs => *state = x,
+        }
+    }
+}
+
 /// Gated DeltaNet's short convolution (Qwen3.5, Qwen4): the depthwise causal convolution of `x`
 /// (`[n, t, c]`) after the `kernel - 1` inputs in `state`, whose taps are `taps` (`[1, kernel,
-/// c]`, the window's oldest input's first), then SiLU, in `taps`' dtype; `state` becomes the last
-/// `kernel - 1` inputs, or, for a padded chunk, the rows of `[state, x]` that `carry` selects (the
-/// last `kernel - 1` before its padding rows).
+/// c]`, the window's oldest input's first), then SiLU, in `taps`' dtype; `state` becomes what
+/// `after` says.
 pub fn silu<B: Backend>(
     x: Tensor<B, 3>,
     state: &mut Tensor<B, 3>,
     taps: Tensor<B, 3>,
-    carry: Option<&Tensor<B, 1, Int>>,
+    after: &After<B>,
 ) -> Tensor<B, 3> {
     use burn::tensor::activation::silu;
     let [n, t, c] = x.dims();
@@ -146,11 +197,11 @@ pub fn silu<B: Backend>(
     if t > 1 {
         let epilogue = burn_tt::ConvEpilogue::Silu;
         if let Some(y) = burn_tt::causal_conv(&x, state, &taps, 1, epilogue) {
-            advance_past(state, x, carry);
+            after.advance(state, x);
             return y;
         }
     }
-    let padded = window(state, x);
+    let padded = window(state, x.clone());
     let past = kernel - 1;
     // `out[i] = sum_j taps[j] padded[i + j]` (a cross-correlation, as `conv1d`): for one token,
     // its window times the taps summed over the window, two ops; for more, in tap order.
@@ -165,12 +216,13 @@ pub fn silu<B: Backend>(
         silu(out)
     };
     // The next state after the window's last reader: in place on the card where it can be.
-    match carry {
-        None => advance(state, &padded, t),
-        Some(rows) => {
+    match after {
+        After::Advanced => advance(state, &padded, t),
+        After::Inputs => *state = x,
+        After::Ending(rows) => {
             *state = padded
                 .reshape([past + t, c])
-                .select(0, rows.clone())
+                .select(0, rows.rows.clone())
                 .reshape([n, past, c])
         }
     }

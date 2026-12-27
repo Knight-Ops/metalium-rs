@@ -1,0 +1,142 @@
+# The Qwen4-35B-A3B workload for `.agents/skills/optimization/scripts/perfloop.py` (protocol:
+# `../../references/perfloop.md`). `@/` is the repository root of the checkout the tool runs in.
+
+[workload]
+name = "Qwen4-35B-A3B"
+filter = "silicon_bench_models::qwen4_traced_generation"
+step_key = "decode step, traced"   # substring of the step's result key in the bench JSONL
+trace = "Step(64)"                 # the profiled trace the dossier classes
+barrier_traces = [0, 1]            # TT_PROBE_BARRIERS trace ids of the decode step (2-3 are prefill chunks)
+timeout_secs = 5400                # a two-card run is ~8 min (load 135 s, build 330 s)
+# Two cards is the target and decides (as Inkling's, owner 2026-12-15); `l4` is a correctness and
+# first-look proxy, not timed for decisions.
+default_configs = ["two"]
+
+[workload.env]
+# The measured block choices pinned (2026-12-09, target/qwen4-loop/blocks.tsv): an A/B compares
+# schedules on the same blocks. Committed so every worktree has it.
+TT_BLOCK_CHOICES = "@/.agents/skills/optimization/workloads/qwen4/blocks.tsv"
+TT_PROBE_TRACE_DIGEST = "1"
+# Prefill in the same runs (the protocol): three 56-token prefills a run, read from the run's table.
+TT_GEN_PREFILLS = "3"
+
+[configs.two]
+contract = "performance contract, BFP8 experts dealt by id, tp:0,1"
+floor_ms = 7.99          # roofline.py, 470 GB/s, as read (6.85 needed)
+args = ["--device", "0"]
+env = { TT_TOPOLOGY = "tp:0,1" }
+
+[configs.l4]
+contract = "performance contract, the first four layers, card 0 (proxy)"
+floor_ms = 2.6           # four layers' weights and the head at 470 GB/s (the head ~2.2 ms)
+args = ["--device", "0"]
+env = { TT_QWEN4_LAYERS = "4", TT_GEN_SAMPLES = "6" }
+
+[cards]
+lock = "/mnt/nvme/tt-cards.lock"   # shared with the Inkling session on this host
+reset = ["~/.tenstorrent-venv/bin/tt-smi", "-r", "0000:01:00.0", "0000:02:00.0"]
+
+[gates]
+kill_pct = 1.0           # owner 2026-12-09: keep at >= 1% end to end
+regress_pct = 0.5        # nothing else may regress by more
+ab_margin_ms = 0.3       # B A settles a delta this far from both lines (A/A pairs 0.09-0.10 ms apart on 73-76 ms)
+fw_room_profile = 128
+fw_room_release = 512
+converged_gap = 1.8
+converged_bucket_c = 20
+
+[probes]
+free_ops = "float_add,float_mul,float_sub,float_cast,float_mul_scalar,float_add_scalar,float_div_scalar,sigmoid,float_sqrt,float_recip,float_exp"
+profile_env = { TT_GEN_SAMPLES = "12", TT_PROFILE_DETAIL = "pipeline" }
+
+# Op classes of the dossier's profile table, first match wins (perfloop.py `classify`).
+[[classes]]
+name = "exchange"
+label_any = ["tp gather"]
+what_any = ["exchange"]
+[[classes]]
+name = "routed"
+label_all = ["matmul_routed"]
+label_none = ["topk"]
+[[classes]]
+name = "router"
+label_any = ["topk", "sum_products", "pick_normalize"]
+[[classes]]
+name = "delta rule"
+label_any = ["delta rule"]
+[[classes]]
+name = "attention"
+label_any = ["attention"]
+[[classes]]
+name = "kv write"
+label_any = ["scatter_nd"]
+[[classes]]
+name = "conv state"
+label_any = ["conv/state shift"]
+[[classes]]
+name = "norms"
+label_any = ["rms_norm"]
+[[classes]]
+name = "softmax"
+label_any = ["tt_softmax", "float_max_dim"]
+[[classes]]
+name = "gathers"
+label_any = ["float_repeat_dim", "float_expand", "select", "gather"]
+[[classes]]
+name = "lone products"
+label_eq = "float_matmul"
+[[classes]]
+name = "products+small"
+label_any = ["float_matmul"]
+[[classes]]
+name = "other eltwise/layout"
+
+# Gate sets (perfloop.py gates <set>). `light`: a kept change's own gates; `slice`: every landed
+# slice (add conformance when burn-tt ops or routing change and step12_mnist for arithmetic or
+# execution order, with `full --only`); `full`: daily and before any merge. Model gates run alone on
+# the host (62 GB).
+[[gatesets.light]]
+name = "step325_delta_rule"
+filter = "step325_delta_rule"
+timeout_secs = 1500
+[[gatesets.light]]
+name = "step305_qwen4"
+filter = "step305_qwen4"
+timeout_secs = 1500
+
+[[gatesets.slice]]
+name = "step305_qwen4"
+filter = "step305_qwen4"
+timeout_secs = 1500
+[[gatesets.slice]]
+name = "qwen4_four_layers"
+filter = "silicon_tp_qwen4::four_layers_on_two_cards_are_the_one_card_oracles_bit_for_bit"
+[[gatesets.slice]]
+name = "step263_qwen35_traced"
+filter = "step263_qwen35_traced"
+[[gatesets.slice]]
+name = "step260_qwen35"
+filter = "step260_qwen35"
+
+[[gatesets.full]]
+name = "step305_qwen4"
+filter = "step305_qwen4"
+timeout_secs = 1500
+[[gatesets.full]]
+name = "silicon_tp_qwen4"
+filter = "silicon_tp_qwen4"
+[[gatesets.full]]
+name = "step263_qwen35_traced"
+filter = "step263_qwen35_traced"
+[[gatesets.full]]
+name = "step260_qwen35"
+filter = "step260_qwen35"
+[[gatesets.full]]
+name = "step12_mnist"
+filter = "step12_mnist"
+[[gatesets.full]]
+name = "inkling_step278"
+filter = "step278_inkling"
+[[gatesets.full]]
+name = "conformance"
+kind = "conformance"

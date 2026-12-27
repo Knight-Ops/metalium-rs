@@ -1,5 +1,5 @@
 //! A device-side profile: what every unit's data mover and role runners did,
-//! stamped by the tile's own cycle counter (`hardware-coverage.md` X3).
+//! stamped by the tile's own cycle counter (`isa-coverage.md` X3).
 //!
 //! The debug timestamper (`TensixTile/DebugTimestamper.md`) appends one
 //! `{token, counter}` event per store, and every core of a tile stamps with

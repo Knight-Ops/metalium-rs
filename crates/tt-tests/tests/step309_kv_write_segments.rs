@@ -1,4 +1,4 @@
-//! The KV write as one op (`docs/plans/inkling-loop.md` C6): a decode step's keys or values that
+//! The KV write as one op (`docs/guide/attention.md`): a decode step's keys or values that
 //! lie a head a row (`[1, kv_heads, 1, head_dim]` stored as `[kv_heads, head_dim]`, as a per-head
 //! norm or RoPE leaves them) are written into a position-major cache's row by one segment scatter
 //! (`Session::scatter_row_segments_into`), with no repack of them into the row first.

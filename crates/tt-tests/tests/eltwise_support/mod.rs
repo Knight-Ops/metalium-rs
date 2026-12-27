@@ -23,7 +23,7 @@ pub const GROUP_DATUMS: usize = 64;
 ///
 /// The unpacker places datum `i` at `OutAddr = dst_base + i` and the row/column
 /// split is `Row = OutAddr/16 - 4`, `Col = OutAddr & 15`
-/// (`UNPACR_Regular.md:394-396`), so the flat position is just `i`, for every
+/// (`UNPACR_Regular.md:643-645`), so the flat position is just `i`, for every
 /// position the operands cover. (It was once `4 + i` with four positions no datum
 /// reached: `REG3_Base_address` pointed one unit early and the unpacker read the
 /// tile header as datums. See `datapath::tile_base_units`.)

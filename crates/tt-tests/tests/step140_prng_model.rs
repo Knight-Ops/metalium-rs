@@ -5,10 +5,9 @@
 //!   the PRNG with the RISC-V store procedure (`prng_seed` firmware, step91's)
 //!   for eight seeds and compares **all 32 lanes** with
 //!   `tt_kernels::prng::initial_state`. On ttsim it holds for `Target::Ttsim`
-//!   (`advance^(96 - 2 lane)(seed)`). On silicon it is the PENDING MEASUREMENT
-//!   of the model's `98 - 2 lane` (established for seed 0, lanes 0 and 1 only):
-//!   it prints `T6-MEASURE` lines first, so a mismatch is a measurement, not a
-//!   mystery.
+//!   (`advance^(96 - 2 lane)(seed)`). On silicon it holds for
+//!   `Target::Silicon` (`98 - 2 lane`). It prints `T6-MEASURE` lines first, so a
+//!   mismatch is a measurement, not a mystery.
 //! * everything else is host-only: the distribution gates run on the model's
 //!   stream, for both targets (a ttsim device draw equals the `Ttsim` model bit
 //!   for bit -- `step141`).

@@ -1,5 +1,5 @@
-//! Qwen4-35B-A3B (`tt_models::qwen4`) on burn-tt against burn-flex: the one-card bring-up of
-//! `docs/plans/qwen4-35b-a3b.md` (phase 4).
+//! Qwen4-35B-A3B (`tt_models::qwen4`) on burn-tt against burn-flex: the one-card gates of
+//! `crates/tt-models/src/qwen4/README.md`.
 //!
 //! burn-flex is the oracle: `tt-models`' `qwen4_host` holds the pretrained model there to
 //! HuggingFace `transformers` (the first four layers' streams within 6.2e-7, the whole model's
@@ -13,6 +13,9 @@
 //!   eagerly on the card, teacher-forced top-1 equal to burn-flex's at every position, under
 //!   `assert_native_model`.
 //! - **The pretrained first four layers**, reference contract (F32 experts): the same claim.
+//! - **Traced under the performance contract**, the four layers and the QSA selection past the dense
+//!   range, against burn-flex's model holding the stored values: on `TtBackend` and on `burn_tt::Tt`
+//!   (burn-fusion with its fusers), Qwen4's default backend.
 //!
 //! Model workload: silicon only (`docs/learnings/test-tiers.md`).
 
@@ -151,6 +154,22 @@ fn the_first_four_layers_run_eagerly_on_the_card_as_on_flex() {
     ignore = "model workload, silicon tier: cargo xtask fetch-weights --model qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter step305_qwen4"
 )]
 fn the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them() {
+    four_layers_traced::<TtBackend>("on TtBackend");
+}
+
+/// [`the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them`] on
+/// `burn_tt::Tt` (burn-fusion over `TtBackend`, with its fusers): Qwen4's default backend, whose
+/// joined element-wise ops are bit for bit the ops they stand for (ADR 0005).
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask fetch-weights --model qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter step305_qwen4"
+)]
+fn the_first_four_layers_trace_on_tt_as_flex_emulates_them() {
+    four_layers_traced::<burn_tt::Tt>("on Tt");
+}
+
+fn four_layers_traced<B: tt_models::generate::TracedBackend>(backend: &str) {
     use tt_models::generate::{EagerDecoder, Generation, Shapes, TracedGenerator};
     const LAYERS: usize = 4;
     const STEPS: usize = 8;
@@ -169,11 +188,11 @@ fn the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_t
         burn_tt::startup::reset();
         let t0 = std::time::Instant::now();
         let (model, _) =
-            Qwen4::<TtBackend>::qwen4_35b_a3b_for_inference(LAYERS, numerics, false, &d).unwrap();
+            Qwen4::<B>::qwen4_35b_a3b_for_inference(LAYERS, numerics, false, &d).unwrap();
         eprintln!("loaded in {:.1} s", t0.elapsed().as_secs_f64());
         let t0 = std::time::Instant::now();
         let shapes = Shapes::new(64, &[8, 16]).with_prefixes(&[]);
-        let g = TracedGenerator::<_, TtBackend>::new(&model, &shapes, &d).unwrap();
+        let g = TracedGenerator::<_, B>::new(&model, &shapes, &d).unwrap();
         eprintln!("traces built in {:.1} s", t0.elapsed().as_secs_f64());
         eprintln!("{}", burn_tt::startup::report());
         let mut got = Generation {
@@ -197,11 +216,123 @@ fn the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_t
                 .map(|t| t.as_secs_f64() * 1e3)
                 .collect::<Vec<_>>()
         );
-        ladder_support::compare("performance contract, traced", &want, &got);
+        ladder_support::compare(
+            &format!("performance contract, traced, {backend}"),
+            &want,
+            &got,
+        );
     });
 }
 
-/// QSA past the dense range on the card (`docs/plans/qwen4-35b-a3b.md` phase 6): the checkpoint's
+/// Rounds of three tokens of which some are refused, traced on `Tt` over the first four layers under
+/// the performance contract.
+///
+/// - **What a refused token was changes nothing**, bit for bit: the same rounds with other guesses in
+///   the refused places give the same logits after every kept token and after the plain step that
+///   follows (which settles the last round). The control: another *kept* token changes them.
+/// - The logits after the kept tokens are the one-token steps' of the same sequence, as two
+///   computations of one model are held to each other (`ladder_support::compare`: a round's sums are
+///   grouped otherwise than a step's).
+/// - The choices made on the card are the logits' largest, and a round that does not follow the last
+///   one or does not fit the cache is refused by name.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask fetch-weights --model qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter step305_qwen4"
+)]
+fn what_a_round_refuses_leaves_no_trace() {
+    use tt_models::generate::{Generation, Shapes, TracedGenerator};
+    const T: usize = 3;
+    const PRIMED: usize = 9;
+    let config = Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Config::default()
+    };
+    tt_tests::burn_device::with_device(config, |d| {
+        let numerics = burn_tt::Numerics::Performance;
+        let (mut model, _) =
+            Qwen4::<burn_tt::Tt>::qwen4_35b_a3b_for_inference(4, numerics, false, &d).unwrap();
+        model.set_held_rows(T);
+        let shapes = Shapes::new(64, &[8, 16]).with_prefixes(&[]);
+        let g = TracedGenerator::<_, burn_tt::Tt>::new(&model, &shapes, &d).unwrap();
+        let fed = long_prompt(40);
+        let of = |fed: &[i32], logits: Vec<Vec<f32>>| Generation {
+            times: Vec::new(),
+            tokens: fed[PRIMED + 1..PRIMED + 1 + logits.len()].to_vec(),
+            logits,
+        };
+        g.prefill(&fed[..PRIMED]).unwrap();
+        let steps: Vec<Vec<f32>> = (PRIMED..fed.len() - 1)
+            .map(|p| g.decode(fed[p], p).unwrap())
+            .collect();
+        // Every kept token's logits, and those of a plain step after the rounds, the refused places
+        // holding the sequence's own tokens moved by `other`.
+        let run = |fed: &[i32], rounds: &[usize], other: i32| -> Vec<Vec<f32>> {
+            g.prefill(&fed[..PRIMED]).unwrap();
+            let (mut p, mut got) = (PRIMED, Vec::new());
+            for &kept in rounds {
+                let mut tokens = fed[p..p + T].to_vec();
+                let vocab = QWEN4_35B_A3B.mixer.vocab as i32;
+                tokens[kept..]
+                    .iter_mut()
+                    .for_each(|t| *t = (*t + other) % vocab);
+                let mut rows = g.round_logits(&tokens, p).unwrap();
+                assert_eq!(rows.len(), T);
+                rows.truncate(kept);
+                got.extend(rows);
+                p += kept;
+            }
+            got.push(g.decode(fed[p], p).unwrap());
+            got
+        };
+        let all_bits = |g: &[Vec<f32>]| -> Vec<Vec<u32>> {
+            g.iter().map(|v| ladder_support::bits(v)).collect()
+        };
+        for rounds in [
+            vec![1, 1, 1, 1, 1],
+            vec![3, 3, 3, 3],
+            vec![2, 1, 3, 2, 3, 1],
+        ] {
+            let got = run(&fed, &rounds, 1);
+            let again = run(&fed, &rounds, 1234);
+            for (i, (a, b)) in all_bits(&got).iter().zip(all_bits(&again)).enumerate() {
+                assert!(*a == b, "{rounds:?}: kept token {i} by what was refused");
+            }
+            let n = got.len();
+            ladder_support::compare(
+                &format!("rounds {rounds:?} against steps"),
+                &of(&fed, steps[..n].to_vec()),
+                &of(&fed, got),
+            );
+        }
+        // Control: the second token of the first round, kept, is another.
+        let mut moved = fed.clone();
+        moved[PRIMED + 1] += 1;
+        let (a, b) = (run(&fed, &[2, 1], 1), run(&moved, &[2, 1], 1));
+        let same: Vec<bool> = (all_bits(&a).iter().zip(all_bits(&b)))
+            .map(|(a, b)| *a == b)
+            .collect();
+        assert_eq!(same, [true, false, false, false], "a kept token changed");
+
+        let largest = run(&fed, &[3], 1);
+        let largest: Vec<i32> = largest[..T]
+            .iter()
+            .map(|r| ladder_support::argmax(r) as i32)
+            .collect();
+        let chosen = {
+            g.prefill(&fed[..PRIMED]).unwrap();
+            g.round(&fed[PRIMED..PRIMED + T], PRIMED).unwrap()
+        };
+        assert_eq!(chosen, largest, "the card's choices");
+        // With that round pending: past its tokens, past the cache, too few tokens.
+        let refused = |tokens: &[i32], at: usize| g.round(tokens, at).unwrap_err().to_string();
+        println!("{}", refused(&fed[..T], PRIMED + T + 1));
+        println!("{}", refused(&fed[..T], 62));
+        println!("{}", refused(&fed[..2], PRIMED));
+    });
+}
+
+/// QSA past the dense range on the card (`docs/guide/attention.md`): the checkpoint's
 /// first four layers with the indexer's budget cut to 64 tokens (dense up to 67), so a prompt of
 /// 100 makes the attention layer (3) choose each query's 16 best groups of 4. The prompt is the
 /// prompt set's tokens end to end. Its tokens at once, then 8 steps (each selecting): the reference
@@ -249,12 +380,28 @@ fn past_the_dense_range_the_first_four_layers_select_on_the_card_as_on_flex() {
 /// chunks of 16 (chunks attending to 64 positions compute no selection, to 128 they do; decode
 /// steps attend to 128), the 100-token prompt teacher-forced through 8 steps with burn-flex's
 /// greedy tokens, top-1 equal at every position to burn-flex's model holding the stored values.
+/// Both ways a chunk reads its chosen keys: their blocks alone, and the cache under a mask.
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
     ignore = "model workload, silicon tier: cargo xtask fetch-weights --model qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter step305_qwen4"
 )]
 fn past_the_dense_range_the_first_four_layers_trace_their_selection_as_flex_emulates_it() {
+    selection_traced::<TtBackend>("on TtBackend");
+}
+
+/// [`past_the_dense_range_the_first_four_layers_trace_their_selection_as_flex_emulates_it`] on
+/// `burn_tt::Tt`, Qwen4's default backend.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask fetch-weights --model qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter step305_qwen4"
+)]
+fn past_the_dense_range_the_first_four_layers_trace_their_selection_on_tt_as_flex_emulates_it() {
+    selection_traced::<burn_tt::Tt>("on Tt");
+}
+
+fn selection_traced<B: tt_models::generate::TracedBackend>(backend: &str) {
     use tt_models::generate::{EagerDecoder, Generation, Shapes, TracedGenerator};
     const STEPS: usize = 8;
     let config = sparse_four_layers();
@@ -280,7 +427,7 @@ fn past_the_dense_range_the_first_four_layers_trace_their_selection_as_flex_emul
         ..Config::default()
     };
     tt_tests::burn_device::with_device(config_tiles, |d| {
-        let (model, _) = Qwen4::<TtBackend>::pretrained_for_inference(
+        let (mut model, _) = Qwen4::<B>::pretrained_for_inference(
             &config,
             tt_models::qwen4::QWEN4_35B_A3B_MODEL,
             &tt_models::qwen4::QWEN4_35B_A3B_FILES,
@@ -289,31 +436,38 @@ fn past_the_dense_range_the_first_four_layers_trace_their_selection_as_flex_emul
             &d,
         )
         .unwrap();
-        let t0 = std::time::Instant::now();
-        let g = TracedGenerator::<_, TtBackend>::new(&model, &Shapes::new(128, &[16]), &d).unwrap();
-        eprintln!("traces built in {:.1} s", t0.elapsed().as_secs_f64());
-        let mut got = Generation {
-            times: Vec::new(),
-            tokens: want.tokens.clone(),
-            logits: Vec::new(),
-        };
-        let t0 = std::time::Instant::now();
-        got.logits.push(g.prefill(&prompt).unwrap());
-        got.times.push(t0.elapsed());
-        for (i, &token) in want.tokens[..STEPS - 1].iter().enumerate() {
+        for (way, from) in [("by block", 0), ("under a mask", usize::MAX)] {
+            model.set_blocks_from(from);
             let t0 = std::time::Instant::now();
-            got.logits.push(g.decode(token, prompt.len() + i).unwrap());
+            let g = TracedGenerator::<_, B>::new(&model, &Shapes::new(128, &[16]), &d).unwrap();
+            eprintln!("traces built in {:.1} s", t0.elapsed().as_secs_f64());
+            let mut got = Generation {
+                times: Vec::new(),
+                tokens: want.tokens.clone(),
+                logits: Vec::new(),
+            };
+            let t0 = std::time::Instant::now();
+            got.logits.push(g.prefill(&prompt).unwrap());
             got.times.push(t0.elapsed());
+            for (i, &token) in want.tokens[..STEPS - 1].iter().enumerate() {
+                let t0 = std::time::Instant::now();
+                got.logits.push(g.decode(token, prompt.len() + i).unwrap());
+                got.times.push(t0.elapsed());
+            }
+            eprintln!(
+                "traced, teacher-forced: prompt {:.1} ms, then {:.1?} ms",
+                got.times[0].as_secs_f64() * 1e3,
+                got.times[1..]
+                    .iter()
+                    .map(|t| t.as_secs_f64() * 1e3)
+                    .collect::<Vec<_>>()
+            );
+            ladder_support::compare(
+                &format!("performance contract, traced, selecting {way}, {backend}"),
+                &want,
+                &got,
+            );
         }
-        eprintln!(
-            "traced, teacher-forced: prompt {:.1} ms, then {:.1?} ms",
-            got.times[0].as_secs_f64() * 1e3,
-            got.times[1..]
-                .iter()
-                .map(|t| t.as_secs_f64() * 1e3)
-                .collect::<Vec<_>>()
-        );
-        ladder_support::compare("performance contract, traced, selecting", &want, &got);
     });
 }
 
@@ -425,6 +579,45 @@ fn probe_streams_by_layer_against_the_emulation() {
                  {:.3e}, at its last position by stream {at_last:?}",
                 rel(g, w)
             );
+        }
+    });
+}
+
+/// The performance contract's router (one matmul) against the SFPU's products, the reference
+/// contract's: the first four layers on card 0 under the performance contract, eagerly, a 512-token prompt in
+/// one pass and an 8,192-token prompt in 1,024-token chunks, with `TT_ROUTER_COMPARE=1` printing
+/// for each router call the rows whose top-8 expert set the matmul changes and the near ties. A
+/// probe, not a gate: on 2026-12-22 (card 1) 101 of 34,816 rows changed (0.29%), the largest
+/// logit difference ~6-7e-3.
+#[test]
+#[ignore = "probe, silicon: TT_ROUTER_COMPARE=1 cargo xtask silicon --release --device 0 \
+            --include-ignored --filter step305_qwen4::probe_router"]
+fn probe_router_matmul_expert_sets() {
+    let config = Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Config::default()
+    };
+    tt_tests::burn_device::with_device(config, |d| {
+        let (model, _) = Qwen4::<TtBackend>::qwen4_35b_a3b_for_inference(
+            4,
+            burn_tt::Numerics::Performance,
+            false,
+            &d,
+        )
+        .unwrap();
+        for (tokens, chunk) in [(512, 512), (8192, 1024)] {
+            eprintln!("MEASURE router sets: a {tokens}-token prompt in {chunk}-token chunks");
+            let ids: Vec<u32> = long_prompt(tokens).iter().map(|&t| t as u32).collect();
+            let mut state = model.state(tokens, burn::tensor::DType::F32, &d);
+            for part in ids.chunks(chunk) {
+                let logits = model.forward(part, &mut state);
+                assert!(logits
+                    .into_data()
+                    .to_vec::<f32>()
+                    .unwrap()
+                    .iter()
+                    .all(|v| v.is_finite()));
+            }
         }
     });
 }

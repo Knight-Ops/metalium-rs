@@ -1,7 +1,7 @@
 //! The roles' batch tables (`tt_isa::mailbox::BATCH_TIMES`), the half of the profile mode's
 //! pipeline detail (`tt_kernels::profile_mode::Detail::Pipeline`) that runs on ttsim: the stamp
 //! stream that carries them to the host does not (divergence row 54), but the clock the roles read
-//! is modelled. Plan: `docs/completed-plans/decode-product-meter.md`.
+//! is modelled. See `docs/learnings/profiling.md`.
 //!
 //! The claims, for a one-row product with `K` streamed in chunks (`down`'s schedule and `K`, a ring
 //! of two batches) and one with `K` whole in several column blocks (`gate|up`'s, a ring of one):
@@ -17,7 +17,7 @@
 //!
 //! The roles' run totals (`tt_isa::mailbox::ROLE_TOTAL_WORDS`: push, drain, words, wait, retire),
 //! which B appends to a table's log record: the kernel's per-role meter
-//! (`docs/plans/kernel-ceiling-and-l2-graph.md` K0). The claims:
+//! (`docs/learnings/profiling.md`). The claims:
 //! - **Kept beside the tables.** Every role pushed words, retired each batch but the last, and
 //!   (T0, T2) waited on its stream; the math role never waits on a stream.
 //! - **The same time two ways.** A role's stream wait is its table's wait intervals summed (each

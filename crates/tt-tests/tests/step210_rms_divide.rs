@@ -1,5 +1,5 @@
 //! RMSNorm up to its scale as one op for a decode row (`Session::rms_norm`, `tensor::rms_divide`;
-//! decode-to-bandwidth Phase 7): every unit computes the statistic itself from the row's packed
+//! `docs/guide/kernel-fusion.md`): every unit computes the statistic itself from the row's packed
 //! twin and divides its own tiles by it, where the statistic ran on one unit as an op of its own
 //! and the 63 units of the `DIV` after it waited on that op's barrier.
 //!
@@ -245,7 +245,7 @@ fn scaled<T: tt_device::Transport>(
     (out, twin, regions)
 }
 
-/// The norm times its scale (`gamma`, decode-to-bandwidth Phase 7): bit for bit the norm and then
+/// The norm times its scale (`gamma`, `docs/guide/kernel-fusion.md`): bit for bit the norm and then
 /// `kind::MUL` by `gamma` as an op of its own, fused or not, over gammas holding signed zeros,
 /// subnormals, infinities and NaN; one op where the fused norm is one; the twin the packed
 /// result. Negative control: the unscaled norm differs.

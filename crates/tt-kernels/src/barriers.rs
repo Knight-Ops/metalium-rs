@@ -1,4 +1,4 @@
-//! Which of a capture's barriers its data needs (`docs/completed-plans/decode-small-ops.md` S5): a host-only
+//! Which of a capture's barriers its data needs (`docs/guide/traced-execution.md`): a host-only
 //! analysis of the captured streams, made as a capture ends.
 //!
 //! Every captured op ends in a barrier its units arrive at, and every unit that runs the next op
@@ -12,6 +12,9 @@
 //!   (`SELECT_ROWS`, `SCATTER_ROWS`) touches every row its index could name.
 //! - **Another tile's L1**: `WRITE_L1`, `WRITE_L1_MCAST` (each of the session's units in its
 //!   rectangle) and `READ_L1`, the planned residency's moves.
+//! - **NoC #1's routers**, those a `WRITE_L1_MCAST` passes: two units' multicasts that share one
+//!   are ordered whatever they carry, since both in flight can jam the card's NoC
+//!   (`tt_isa::noc::multicast`, `PATH_RESERVE`). Within one op nothing orders them.
 //! - **Anything else** that is not one of the mover's tile-local entries (a host transfer, an op
 //!   this analysis does not know) is a dependency on every unit, both ways.
 //!
@@ -52,6 +55,12 @@ enum Space {
     Gddr(u8),
     /// A unit's L1.
     L1(u16),
+    /// NoC #1's routers, a byte each ([`tt_isa::noc::multicast::Tree::routers`]): a multicast
+    /// writes those its tree passes, so two units' that share one are ordered, whatever they
+    /// carry. In flight at once they can jam the NoC (`noc::multicast`, `PATH_RESERVE`). As a move
+    /// is read, before its unit is known, the rectangle ([`tt_isa::dm::mcast_corners`]) in place
+    /// of the routers ([`route_multicasts`]).
+    Routers,
 }
 
 /// One move's footprint.
@@ -79,6 +88,7 @@ fn local(head: u32) -> bool {
             | op::COPY_HALFWORDS
             | op::FILL_HALFWORDS
             | op::CHECK_FLAGS
+            | op::COMPACT
             | op::INDEX_PICK
             | op::FILL
             | op::KERNEL
@@ -217,6 +227,12 @@ fn access(w: [u32; 8], units: &[(u8, u8)], out: &mut Vec<Access>) {
             let c = w[1];
             let (x0, y0, x1, y1) = (c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff, c >> 24);
             let (lo, len) = (u64::from(w[3]), u64::from(w[5]));
+            out.push(Access::Range {
+                space: Space::Routers,
+                lo: u64::from(c),
+                hi: u64::from(c) + 1,
+                write: true,
+            });
             for (u, &(x, y)) in units.iter().enumerate() {
                 let (x, y) = (x as u32, y as u32);
                 if (x0..=x1).contains(&x) && (y0..=y1).contains(&y) {
@@ -234,11 +250,66 @@ fn access(w: [u32; 8], units: &[(u8, u8)], out: &mut Vec<Access>) {
     }
 }
 
+/// Unit tile `from`'s multicasts in `accs`, each a rectangle until now, as the routers it passes.
+fn route_multicasts(accs: &mut Vec<Access>, from: (u8, u8)) {
+    use tt_isa::noc::{multicast::Tree, niu::Niu};
+    let mut rects = BTreeSet::new();
+    accs.retain(|a| match *a {
+        Access::Range {
+            space: Space::Routers,
+            lo,
+            ..
+        } => {
+            rects.insert(lo as u32);
+            false
+        }
+        _ => true,
+    });
+    for c in rects {
+        let [x0, y0, x1, y1] = c.to_le_bytes();
+        let tree = Tree::new(from, (x0, y0), (x1, y1), Niu::Noc1);
+        accs.extend(tree.routers().map(|r| Access::Range {
+            space: Space::Routers,
+            lo: u64::from(r),
+            hi: u64::from(r) + 1,
+            write: true,
+        }));
+    }
+}
+
 /// The footprint of the entries `entries` (a list, a stream range or a section).
 fn accesses(entries: &[[u32; 8]], units: &[(u8, u8)], out: &mut Vec<Access>) {
     let mut i = 0;
     while i < entries.len() {
         let head = entries[i];
+        if head[0] == op::LOOP {
+            let Ok((reps, delta_entries, body_len, _)) = tt_isa::dm::validate_loop(&entries[i..])
+            else {
+                out.push(Access::Unknown);
+                return;
+            };
+            let total = 1 + delta_entries + body_len;
+            let mut body = [[0u32; 8]; tt_isa::dm::TRACE_CHUNK_ENTRIES as usize];
+            body[..body_len].copy_from_slice(&entries[i + 1 + delta_entries..i + total]);
+            let deltas = &entries[i + 1..i + 1 + delta_entries];
+            for iter in 0..reps {
+                if iter > 0 {
+                    for d in deltas {
+                        for pair in d.chunks_exact(2) {
+                            let (pos, step) = (pair[0], pair[1]);
+                            if pos == 0 && step == 0 {
+                                continue;
+                            }
+                            let (ei, wi) = tt_isa::dm::loop_delta_unpack(pos);
+                            body[ei][wi] = body[ei][wi].wrapping_add(step);
+                        }
+                    }
+                }
+                accesses(&body[..body_len], units, out);
+            }
+            i += total;
+            continue;
+        }
         let n = record::len(head[0]).max(1);
         if record::is_record(head[0]) {
             let Some(rec) = entries.get(i..i + n) else {
@@ -295,9 +366,8 @@ fn indexed(rec: &[[u32; 8]], out: &mut Vec<Access>) {
     };
     let mut extent: BTreeMap<u8, (u64, u64, bool)> = BTreeMap::new();
     let mut ok = true;
-    // A dense table's row is a tile row of its own: each sampled one is an index.
-    let dense = rec[0][0] == record::SELECT_ROWS && record::select_rows_dense(rec[0][7]);
-    let a_row = if dense { 1 } else { 32 };
+    // A dense table's tile row holds fewer indices than 32: as many as its slots do rows.
+    let a_row = record::indices_a_tile_row(rec[0][0], rec[0][7]);
     let tile_rows = bound.div_ceil(a_row);
     let edge = EDGE_TILE_ROWS;
     let sampled = match rec[0][0] {
@@ -377,7 +447,7 @@ pub struct Analysis {
     floor_of: Vec<Option<u32>>,
     /// Each unplaced move's floor: the latest op of every unit then ([`NONE`] for a unit that had
     /// run none), the unit that moved it at its own op. Kept once and named by the ops after it,
-    /// not merged into each of their units' dependencies (trace-build.md (b): merged, it was most
+    /// not merged into each of their units' dependencies (merged, it was most
     /// of a two-card Qwen4 build's 78 s of `Dependencies`).
     floors: Vec<Vec<u32>>,
     /// Per op `k > 0`, the class of the barrier between op `k - 1` and op `k` (index `k - 1`).
@@ -390,7 +460,7 @@ pub struct Analysis {
     /// Per op `k`, per unit `u` it ran on: whether op `k + 1`, on any unit (`u` too), touches
     /// nothing that op `k` wrote on `u` ([`unread`]). Where it does not, `u`'s writer need not
     /// drain before the next op starts: what F3 (the writer's drain off the critical path,
-    /// `docs/plans/kernel-ceiling-and-l2-graph.md` D3) could save. The last op's is `false`.
+    /// `docs/learnings/failed-approaches.md`) could save. The last op's is `false`.
     pub unread: Vec<BTreeMap<u16, bool>>,
 }
 
@@ -473,11 +543,13 @@ impl Analysis {
     }
 }
 
-/// Where `space` lives in a flat per-space array: GDDR channels `0..256`, unit L1s `256..512`.
+/// Where `space` lives in a flat per-space array: GDDR channels from 0, the routers at 255, unit L1s
+/// `256..512`.
 #[inline]
 fn space_index(space: Space) -> usize {
     match space {
         Space::Gddr(c) => usize::from(c),
+        Space::Routers => 255,
         Space::L1(u) => 256 + usize::from(u),
     }
 }
@@ -977,7 +1049,7 @@ fn range_accesses_indexed(
             i += 1;
             continue;
         }
-        let n = record::len(stream[i][0]).max(1);
+        let n = tt_isa::dm::entry_span(stream[i]);
         accesses(&stream[i..(i + n).min(stream.len())], coords, out);
         i += n;
     }
@@ -987,29 +1059,58 @@ fn range_accesses_indexed(
 /// the lowest byte to the highest, or `None` for an entry that does anything else or cannot be
 /// expanded.
 pub(crate) fn landing(entries: &[[u32; 8]]) -> Option<std::ops::Range<u64>> {
+    fn see(w: [u32; 8], lo: &mut u64, hi: &mut u64, ok: &mut bool) {
+        match w[0] {
+            op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL | op::READ_L1 => {
+                *lo = (*lo).min(u64::from(w[4]));
+                *hi = (*hi).max(u64::from(w[4]) + u64::from(w[5]));
+            }
+            h if local(h) => {}
+            _ => *ok = false,
+        }
+    }
     let (mut lo, mut hi) = (u64::MAX, 0u64);
     let mut ok = true;
-    let mut see = |w: [u32; 8]| match w[0] {
-        op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL | op::READ_L1 => {
-            lo = lo.min(u64::from(w[4]));
-            hi = hi.max(u64::from(w[4]) + u64::from(w[5]));
-        }
-        h if local(h) => {}
-        _ => ok = false,
-    };
     let mut i = 0;
     while i < entries.len() {
         let head = entries[i];
+        if head[0] == op::LOOP {
+            let (reps, delta_entries, body_len, _) =
+                tt_isa::dm::validate_loop(&entries[i..]).ok()?;
+            let total = 1 + delta_entries + body_len;
+            let mut body = [[0u32; 8]; tt_isa::dm::TRACE_CHUNK_ENTRIES as usize];
+            body[..body_len].copy_from_slice(&entries[i + 1 + delta_entries..i + total]);
+            let deltas = &entries[i + 1..i + 1 + delta_entries];
+            for iter in 0..reps {
+                if iter > 0 {
+                    for d in deltas {
+                        for pair in d.chunks_exact(2) {
+                            let (pos, step) = (pair[0], pair[1]);
+                            if pos == 0 && step == 0 {
+                                continue;
+                            }
+                            let (ei, wi) = tt_isa::dm::loop_delta_unpack(pos);
+                            body[ei][wi] = body[ei][wi].wrapping_add(step);
+                        }
+                    }
+                }
+                let r = landing(&body[..body_len])?;
+                lo = lo.min(r.start);
+                hi = hi.max(r.end);
+            }
+            i += total;
+            continue;
+        }
         let n = record::len(head[0]).max(1);
         if record::is_record(head[0]) {
             let rec = entries.get(i..i + n)?;
             record::expand(rec, |w| {
-                see(w);
+                see(w, &mut lo, &mut hi, &mut ok);
                 Ok(())
             })
             .ok()?;
         } else {
-            see(head);
+            see(head, &mut lo, &mut hi, &mut ok);
         }
         i += n;
     }
@@ -1220,7 +1321,8 @@ fn footprint(
         .flatten()
         .filter(|a| !matches!(a, Access::Range { .. }))
         .count() as u64;
-    for accs in per.values_mut() {
+    for (&u, accs) in per.iter_mut() {
+        route_multicasts(accs, coords[usize::from(u)]);
         coalesce(accs);
     }
     // A tensor it declares that none of its moves reaches: something the streams do not show
@@ -1243,7 +1345,7 @@ fn footprint(
 /// nothing, nor does the seam between two that meet, and their order within the op does not
 /// matter (a write's `(unit, op)` already orders whatever a read of it by the same would). A
 /// gather whose rows are chosen on the card (`matmul_grouped`'s pages) reads its whole source a
-/// page: unmerged, each of those reads walked every segment of it again (slice 9's 87x build).
+/// page: unmerged, each of those reads walked every segment of it again (an 87x slower build).
 fn coalesce(accs: &mut Vec<Access>) {
     if accs.len() < 2 {
         return;
@@ -1841,8 +1943,8 @@ fn unread(feet: &[BTreeMap<u16, Vec<Access>>]) -> Vec<BTreeMap<u16, bool>> {
     })
 }
 
-/// A joined op's parts held to its moves (`docs/plans/inkling-vertical-slice.md`, the L2 half of
-/// G0b's "ordering inside one op"): one message per op of capture `c` made of ordered parts
+/// A joined op's parts held to its moves (`docs/guide/mixture-of-experts.md`,
+/// the ordering inside one op): one message per op of capture `c` made of ordered parts
 /// ([`crate::graph::OpDesc::parts`]) in which one unit reads or writes GDDR bytes that another
 /// unit of the same op writes. Nothing inside an op orders its units (a barrier ends it; its units
 /// run together), so such parts race: they need a barrier between them, as separate ops. Within
@@ -2014,7 +2116,7 @@ pub fn probe_mesh_words_local(on: bool) {
 
 static UNORDERED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 
-/// A timing bound (`docs/completed-plans/dataflow-compiler.md` F6.4, H5): the barriers on either side of
+/// A timing bound (`docs/learnings/dataflow-compiler.md`, H5): the barriers on either side of
 /// every captured op labelled in `labels` are dropped, needed or not, so each unit runs into the
 /// op, and on into the next, as soon as its own earlier work is done: how much a pipeline of those
 /// ops could overlap with today's placement. **Timing only: the results are wrong.**
@@ -2067,8 +2169,8 @@ pub struct Pruned {
     pub entries: usize,
 }
 
-/// Drop the barriers `keep` does not keep from capture `c`'s streams (`docs/completed-plans/decode-small-ops.md`
-/// S5, A1). The ops between two kept barriers become one op (a run): every unit that ran any of
+/// Drop the barriers `keep` does not keep from capture `c`'s streams (`docs/guide/traced-execution.md`).
+/// The ops between two kept barriers become one op (a run): every unit that ran any of
 /// them arrives once, after its last, at the run's barrier; its earlier arrivals in the run go. A
 /// wait-only entry waits for the last kept barrier at or before the one it waited for (none: it
 /// goes), and stands for the runs since the unit's last count; one that stands for none goes. The
@@ -2194,7 +2296,7 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
         let mut i = 0;
         while i < uc.stream.len() {
             let e = uc.stream[i];
-            let len = record::len(e[0]).max(1);
+            let len = tt_isa::dm::entry_span(e);
             map.push(out.len());
             if is_barrier(&e) {
                 if e[4] == 0 {
@@ -2387,13 +2489,13 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
     Ok(out)
 }
 
-/// Today's analysis as it stood before trace-build.md (b) (2026-12-08), kept for the tests to hold
+/// The analysis as it stood before it was made cheaper, kept for the tests to hold
 /// [`analyse`] to field by field: every dependency, class, unseen tensor and unread flag.
 #[cfg(test)]
 pub(crate) mod reference {
     use super::{accesses, Access, Capture, Class, Space};
     use std::collections::{BTreeMap, BTreeSet, HashMap};
-    use tt_isa::dm::{op, record};
+    use tt_isa::dm::op;
 
     /// What the reference found: [`super::Analysis`]'s fields, every op's dependencies whole.
     #[derive(Debug)]
@@ -2506,7 +2608,7 @@ pub(crate) mod reference {
                 i += 1;
                 continue;
             }
-            let n = record::len(stream[i][0]).max(1);
+            let n = tt_isa::dm::entry_span(stream[i]);
             accesses(&stream[i..(i + n).min(stream.len())], coords, out);
             i += n;
         }
@@ -2856,7 +2958,8 @@ mod tests {
             index: Default::default(),
             reuse: false,
             pooled: Vec::new(),
-            pool: Vec::new(),
+            pool: Default::default(),
+            within: false,
         }
     }
 
@@ -3414,6 +3517,29 @@ mod tests {
             classes(3, &[vec![Some(vec![mcast]), None, None], w2]),
             [Unneeded]
         );
+        // Two units' multicasts into different tiles: ordered where their trees share a router
+        // (NoC #1 goes to lower columns, so 3 to 1 and 4 to 2 meet at 2 and 3), not where they
+        // share none.
+        let cast = |to: u8| {
+            let corners = tt_isa::dm::mcast_corners((to, 2), (to, 2));
+            Some(vec![[
+                op::WRITE_L1_MCAST,
+                corners,
+                0,
+                0x8000,
+                0x1000,
+                64,
+                0,
+                0,
+            ]])
+        };
+        let none = || vec![None; 6];
+        let [mut first, mut meets, mut apart] = [none(), none(), none()];
+        first[2] = cast(1);
+        meets[3] = cast(2);
+        apart[5] = cast(5);
+        assert_eq!(classes(6, &[first.clone(), meets]), [Full]);
+        assert_eq!(classes(6, &[first, apart]), [Unneeded]);
         // Whatever the analysis cannot place depends on everything.
         let host = [op::HOST_READ, 0, 0, 0, 0x1000, 64, 0, 0];
         assert_eq!(
@@ -3501,6 +3627,8 @@ mod tests {
                             (record::SELECT_ROWS, 0),
                             (record::SELECT_ROWS, record::SELECT_ROWS_DENSE),
                             (record::SCATTER_ROWS, 0),
+                            (record::SCATTER_ROWS, record::scatter_rows_dense(1)),
+                            (record::SCATTER_ROWS, record::scatter_rows_dense(4)),
                         ] {
                             let rec = [
                                 [head, 0x2_0000, 3, rows, 1, 3, 0x3_0000, flags],
@@ -3729,7 +3857,7 @@ mod tests {
         c
     }
 
-    /// [`analyse`] against [`reference::analyse`], today's analysis before trace-build.md (b), on
+    /// [`analyse`] against [`reference::analyse`], the analysis before it was made cheaper, on
     /// `c`: every field the same, each op's dependencies whole.
     fn same_as_reference(c: &Capture, n: usize, what: &str) {
         let at = coords(n);
@@ -3745,7 +3873,7 @@ mod tests {
         assert_eq!(a.unread, r.unread, "{what}: unread writes");
     }
 
-    /// The analysis made cheaper (trace-build.md (b)) is today's, field by field, over random
+    /// The cheaper analysis is the reference one, field by field, over random
     /// captures of every size and the sweep's shapes. Watched failing (2026-12-08) by each of: an
     /// unplaced move's floor naming the wrong unit, a class that ignores the floor, and an extent
     /// search that counts a move starting at an extent's end as reaching it.
@@ -4072,8 +4200,8 @@ mod tests {
         }
     }
 
-    /// How barrier analysis and pruning grow with a capture's ops, by stage (startup-cache
-    /// Phase 4, `docs/plans/trace-build.md`): host-only, so the growth of each loop is read without
+    /// How barrier analysis and pruning grow with a capture's ops, by stage
+    /// (`docs/guide/traced-execution.md`): host-only, so the growth of each loop is read without
     /// a card. A chain of ops on 120 units, each unit reading a weight of its own and the
     /// activation its own unit wrote, and every eighth op the next unit's (a barrier kept), or
     /// never (one run pruned whole); each also with one move that cannot be placed early on. `TT_SWEEP_OPS=500,1000,2000` sets the

@@ -1,0 +1,22 @@
+usage: cargo xtask profile ls [-n <count>] [--all] [--tsv]
+
+  This worktree's profiles, newest first: each run's number and date, each test and chip in
+  it, and how much of every trace was timed. The numbers are what the other commands take as
+  <run>.
+
+options:
+  -n <count>   how many runs (20)
+  --all        every run
+  --tsv        a row for each trace: run, profile, trace, timed, ops, spans_us, wall_us
+
+example:
+  $ cargo xtask profile ls
+  1797969114  2026-12-22 19:51 UTC
+    silicon_bench_models__qwen4_traced_generation/chip0
+      eager: 3 ops outside any trace, each timed alone, 15.00 ms in all
+      Step(9216): 12 of 12 ops timed, 2.35 of 2.40 ms a replay on the card
+      Chunk { c: 1024, len: 9216 }: 7 of 18 ops timed, 11.70 of 24.95 ms a replay on the card  (partial)
+  1797747470  2026-12-20 06:17 UTC
+    silicon_bench_models__qwen4_traced_generation/chip0
+      eager: 3 ops outside any trace, each timed alone, 0.69 ms in all
+      Step(2048): 6 of 8 ops timed, 1.63 of 1.75 ms a replay on the card  (partial)

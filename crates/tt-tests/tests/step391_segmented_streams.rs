@@ -1,4 +1,4 @@
-//! A trace's stream in pieces (`docs/plans/trace-records.md` T-S, `Session::place_pieces`): where a
+//! A trace's stream in pieces (`docs/guide/traced-execution.md`, `Session::place_pieces`): where a
 //! unit's stream and sections do not fit one region on its own channel (Qwen4's 1,024-row chunk was
 //! refused with 2.8x its size free on channel 0), they are stored in pieces on whichever channels
 //! have room, the stream cut between 64-entry chunks and no section cut, and a replay queues a

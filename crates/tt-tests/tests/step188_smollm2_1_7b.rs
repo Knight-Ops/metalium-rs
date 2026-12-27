@@ -98,7 +98,7 @@ fn traced_generation_equals_the_eager_one() {
     });
 }
 
-/// The 1.7B at its native context (`docs/plans/long-context.md`): an 8,192-position cache, a
+/// The 1.7B at its native context (`docs/guide/attention.md`): an 8,192-position cache, a
 /// prompt of 7,992 tokens (the chat prompt repeated, so the next tokens are confident copies),
 /// traced on the card against burn-flex running the same fixed-shape schedule on the host: the
 /// top-1 prediction equal at the prompt and at every decode step, and the traced generation equal
@@ -153,7 +153,7 @@ fn the_native_context_agrees_with_flex() {
         );
         ladder_support::compare("SmolLM2-1.7B at 8,192 positions", &host, &traced);
         // The traces hold every intermediate of each chunk length's capture (a chunk trace a
-        // length, `Shapes::prefixes`; `docs/plans/long-context.md` 1.G), which the eager schedule's
+        // length, `Shapes::prefixes`; `docs/guide/l1-residency.md`), which the eager schedule's
         // own cache and intermediates need: released first.
         drop(g);
         eprintln!(

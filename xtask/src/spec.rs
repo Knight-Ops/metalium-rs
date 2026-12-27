@@ -62,36 +62,43 @@ pub fn root() -> Result<PathBuf, String> {
     Ok(root)
 }
 
-/// Directories whose `.md` files the generator reads, relative to the tree root.
+/// Directories whose `.md` files the generators and the specification's oracles read,
+/// relative to the tree root.
 ///
-/// Every instruction page lives in a `TensixCoprocessor` directory — Wormhole's has
-/// `Packers/` and `Unpackers/` subdirectories, Blackhole's is flat — and the two
-/// `Atomics.md` pages carry the `NOC_AT_LEN_BE_*` encodings.
+/// The first is where every instruction page lives, for all three chips. The two chips' own
+/// trees hold redirects to it; they stay in the set so that a page which comes back there is
+/// read (and attributed to its chip) and not missed.
 const MARKDOWN_ROOTS: &[&str] = &[
+    "TensixTile/TensixCoprocessor",
     "BlackholeA0/TensixTile/TensixCoprocessor",
     "WormholeB0/TensixTile/TensixCoprocessor",
 ];
 
+/// Says what a shared page that names no chip means: see `gen_isa::syntax`.
+pub const CONVENTION_PAGE: &str = "TensixTile/README.md";
+
 /// Individual files outside [`MARKDOWN_ROOTS`] that the workspace reads.
 ///
-/// The two `Atomics.md` pages carry the `NOC_AT_LEN_BE_*` encodings.
+/// Wormhole's `Atomics.md` carries the `NOC_AT_LEN_BE_*` encodings of both chips, and
+/// Blackhole's says that it does. `step117_niu_completion` holds the NIU's register offsets
+/// and counter indices to `MemoryMap.md` and `Counters.md`.
 ///
-/// `Miscellaneous/FMA/fma.c` is not markdown and is not read by a generator: it is
-/// the numerics *oracle*. `tt_isa::numerics::fma_bh` is a hand port of its
-/// `fma_model_bh`, and `crates/tt-tests/build.rs` compiles the file itself so the
-/// port can be differential-tested against it. An oracle that can change underneath
-/// the tests without the pin noticing is not an oracle, so it is hashed with
-/// everything else.
+/// The numerics oracles are among the pages of [`MARKDOWN_ROOTS`]: `crates/tt-tests/build.rs`
+/// compiles the C of `VectorUnitMAD.md` and four `SFP*.md`, and `tt_isa::numerics` is
+/// differential-tested against it. An oracle that can change underneath the tests without
+/// the pin noticing is not an oracle.
 const EXTRA_FILES: &[&str] = &[
+    CONVENTION_PAGE,
     "BlackholeA0/NoC/Atomics.md",
+    "BlackholeA0/NoC/MemoryMap.md",
     "WormholeB0/NoC/Atomics.md",
-    "Miscellaneous/FMA/fma.c",
+    "WormholeB0/NoC/Counters.md",
 ];
 
 /// The machine-readable bit-layout source every encoding diagram is rendered from.
-pub const BITS32: &str = "Diagrams/Src/Bits32.lua";
+pub const BITS32: &str = "Diagrams/Src/Bits32.py";
 
-/// Every file the generator reads, sorted, as paths relative to `root`.
+/// Every file the workspace reads, sorted, as paths relative to `root`.
 ///
 /// Sorted because the digest is order-sensitive and directory iteration order is
 /// not. A missing directory is an error rather than an empty result: silently

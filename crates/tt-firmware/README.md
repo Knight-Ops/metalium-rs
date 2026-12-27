@@ -1,52 +1,48 @@
 # tt-firmware
 
-Bare-metal Rust for the Blackhole baby RISC-V cores (`riscv32im-unknown-none-elf`).
-A **separate workspace**, excluded from the host workspace so `cargo build` at the
-root does not try to build it for the host. Normally built by
-`crates/tt-firmware-images/build.rs`, which embeds the images; you rarely build it
-by hand.
+Bare-metal Rust for Blackhole's baby RISC-V cores (`riscv32im-unknown-none-elf`): the programs that run on every compute
+tile and on the Ethernet tiles. It is a **separate workspace**, excluded from the host's, so that `cargo build` at the root
+does not try to build it for the host. You rarely build it by hand: `crates/tt-firmware-images/build.rs` builds, checks and
+embeds the images.
 
-## Images (`src/bin/`)
+What the cores do together is described in [architecture.md](../../docs/guide/architecture.md) and
+[streaming-dataflow-architecture.md](../../docs/learnings/streaming-dataflow-architecture.md).
+
+## The images a session runs
 
 | Binary | Core | Link script | Purpose |
 |---|---|---|---|
-| `role_t0`, `role_t1`, `role_t2` | T0, T1, T2 | `link_role_t0.x`, `link_role_t1.x`, `link_role_t2.x` | The unpack / math / pack role runners. Each in its 10 KiB slot (`tt_isa::l1::roles`), reached through its reset-PC override, so all three and B's mover sit in one tile's L1. Resident in a `Session`. |
-| `dm_b` | B | `link_b.x` | The reader (`tt_isa::dm`): GDDR to L1, list entries, reading op records expanded on the tile, padding fills, tilizes, PCIe moves, barriers, `KERNEL` entries that point the resident roles at their programs and run them, and the shared packets that start NC. It never writes GDDR. No arithmetic: the image gate refuses every F-extension instruction, in every image. |
-| `dm_nc` | NC | `link_nc.x` | The writer, loaded above the data arena via NC's reset stub: L1 to GDDR on NoC1, writing op records expanded on the tile, and the credits that order them. It runs no read, kernel launch, barrier or PCIe move. |
+| `dm_b` | B | `link_b.x` | The reader. Runs lists and traces: GDDR to L1, op records expanded on the tile, padding fills, tilizes, moves to and from host memory, barriers, and the launches of the roles and of NC. It never writes GDDR |
+| `dm_nc` | NC | `link_nc.x` | The writer. L1 to GDDR on NoC #1, writes and multicasts to other tiles' L1, and the credits that order them |
+| `role_t0`, `role_t1`, `role_t2` | T0, T1, T2 | `link_role_t<n>.x` | Unpack, math and pack: push the Tensix words they are pointed at, with block repeats and run-time arguments |
+| `eth_e1` | E1 of an Ethernet tile | `link_e1.x` | Moves data between cards (`tt_isa::eth::mover`) |
 
-`dm_b` and `dm_nc` are one source (`src/mover.rs`) compiled twice with a const `M`;
-`tt_isa::dm::Mover::permits` is the table of which entries each runs, refused with
-`error::DIRECTION` by the host before a list is sent and by the tile if one gets
-there anyway. Each image's other direction is compiled out. |
-| `eth_e1` | E1 (Ethernet) | `link_e1.x` | The chip-to-chip data mover (`tt_isa::eth::mover`). |
-| `corpus` / `corpus_t0` | T1 / T0 | `link.x` | Generic single-thread program runner (T1 for ttsim, T0 for silicon). |
+`dm_b` and `dm_nc` are one source, `src/mover.rs`, compiled twice. `tt_isa::dm::Mover::permits` says which entries each
+may run; the other direction is compiled out, and an entry of it is refused by the host and again by the tile.
 
-The program runners push from their fixed program slot, or, when
-`mailbox::PROGRAM_ADDR` is non-zero, from that address, which must lie in the
-program cache region. The host writes a runner's whole descriptor
-(`tt_isa::mailbox::Descriptor`) before every run: L1 survives between processes on
-silicon, so a field left unwritten is the previous process's.
-| `heartbeat`, `sfpu_mul` | T0, or the corpus core | `link.x` | The step 3 and step 4 bring-up gates. |
-| `prng_seed` | T1 | `link.x` | Step91 diagnostic: direct configuration seed stores, settling interval and four lane snapshots. |
+The role images sit in slots of `tt_isa::l1::roles::SLOT` bytes and are reached through reset-PC overrides, which leaves
+the rest of the image area to B, whose entry point is hardwired to L1 address 0. `build.rs` generates `link_b.x` and
+`link_role_t<n>.x` from the constants in `tt-isa`, so an image that outgrows its room does not link.
+`cargo xtask fw-size` prints each image's size and the room left.
 
-`src/lib.rs` is the runtime (entry, `.bss`, status/heartbeat/panic words in the L1
-mailbox); `src/corpus.rs` is the shared body of the program runners. `build.rs`
-picks each binary's link script and passes the mailbox base from `tt-isa` as a
-`--defsym`.
+## Test and probe images
 
-`Session::enable_dram(b, nc)` enables GDDR and resident streaming ownership. B receives
-one shared reader/writer packet, starts NC locally, and launches the three roles
-once per compatible region (a standalone transfer is a packet with no roles: B
-reads, NC writes). Tagged role scripts reuse the existing arithmetic
-bodies and loops. Input/output credits are released after backend retirement and
-DRAM acknowledgment, respectively; B completion joins the entire region. Traces
-retain both mover streams and all referenced programs. See
-[ownership and rollout](../../docs/learnings/streaming-dataflow-architecture.md).
-This is the only GDDR compute scheduler. `set_pipeline(false)` serializes buffer
-reuse without changing ownership. Downloads and control lists run on B alone;
-low-level diagnostic movers remain available, each limited to its direction.
+`corpus` and `corpus_t0` run one instruction stream on T1 (for ttsim) or T0 (for silicon). `guarded_t0..2` are role
+runners whose blocking instructions have a deadline. `heartbeat`, `sfpu_mul`, `prng_seed`, `nc_probe`, `noc_probe_b`,
+`read_loop_b`, `tag_search_b` and `icache_*` each answer one question about the hardware; the top of each file says which
+gate loads it. No session loads any of these.
 
-## Build by hand
+## Library
+
+| Module | Contents |
+|---|---|
+| `lib.rs` | Entry, stack, `.bss`; status, heartbeat and panic words; NIU access (`noc`), configuration (`cfg`), pushes (`tensix`) |
+| `corpus` | The body shared by every program runner |
+| `dataflow` | Streamed role programs: waiting for credits, granting them |
+| `fused` | Calls the `.ttinsn` code the host wrote, after invalidating the core's instruction cache once a run |
+| `ttinsn` | `.ttinsn` emission at run time, for the experiment image |
+
+## Build and lint by hand
 
 ```bash
 cargo build --release --manifest-path crates/tt-firmware/Cargo.toml
@@ -54,25 +50,23 @@ cargo clippy --manifest-path crates/tt-firmware/Cargo.toml \
   --target riscv32im-unknown-none-elf --bins --lib -- -D warnings
 ```
 
-`.cargo/config.toml` sets the target and `-C target-feature=-c`.
+Lint a change with `--features profile` as well. A change to `mover.rs` also runs
+`cargo test -p tt-tests --test step172_encoded_reads --test step173_mover_differential`.
 
-## Gotchas
-
-- **No compressed instructions.** Their encoding space is reused by `.ttinsn`: a
-  compressed instruction is a Tensix push, not a smaller instruction.
-- **No `ebreak` on panic.** A panic publishes `status::PANICKED` and a code, then
-  spins, so the host can say why.
-- **No `fence.i`** (Zifencei is unimplemented). Code is written before reset is
-  released; leaving reset invalidates the I-cache.
-- **No core identity at run time** (`mhartid` reads 0): it comes from the link script.
-- `tt-firmware-images/build.rs` disassembles every image and refuses instructions
-  Blackhole cannot execute (compressed, `lr`/`sc`, `fdiv`, `fsqrt`, the `fmadd`
-  family, `fence.i`, `pause`, unlisted `fence` orderings, undecodable words).
-  Executing an unimplemented instruction is undefined behaviour, not a trap.
-
-## Features
-
-| Feature | What it does |
+| Feature | What it adds |
 |---|---|
-| (none) | The shipped images: the B mover decodes and checks every read itself. The retired host-encoded read (`op::RETIRED_READ_ENCODED`) is an unknown op; `fast-reads` and `encoded-guard`, which ran it, were deleted on 2026-11-28 (`docs/learnings/failed-approaches.md`). |
-| `ttinsn-experiment` | The `.ttinsn` push-fusion experiment image (`docs/completed-plans/ttinsn-push-experiment.md`). |
+| `profile` | Code that stamps lists, entries and kernels with the tile's clock when the host asks, and the probes `counter_probe_b` and `dm_b_probe`. Without it that code is absent and a run pays nothing |
+| `ttinsn-experiment` | The image `ttinsn_t1`. Never in a shipped build |
+
+## Rules
+
+- **No compressed instructions.** Their encoding space means `.ttinsn` here: a compressed instruction is a Tensix push.
+- **A panic does not `ebreak`.** It publishes `status::PANICKED` and a code, then spins, so that the host can say why.
+- **No `fence.i`.** It does nothing on these cores. Leaving reset invalidates the instruction cache.
+- **Fence every poll of L1.** The data cache does not see writes by the NoC, the coprocessor or another core.
+- **No arithmetic on tensors.** The image check refuses every floating-point instruction.
+- **A core cannot ask which core it is** (`mhartid` reads 0). Its link script decides.
+- The host writes a runner's whole descriptor before each run: L1 survives between processes, so a field left out is the
+  last process's.
+- `opt-level` stays 3: smaller settings make the movers and the push loop slower
+  ([failed-approaches.md](../../docs/learnings/failed-approaches.md)).

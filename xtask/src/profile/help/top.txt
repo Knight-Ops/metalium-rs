@@ -1,0 +1,35 @@
+usage: cargo xtask profile top <run> --trace <trace> [options]
+
+  A trace's ops ranked. Ops of one label are added up unless --by says otherwise.
+  `mostly` names the two largest parts of their time; `longest_op` is an op to look at with
+  `profile op`.
+
+options:
+  --trace <trace>   which trace (`eager` for the ops outside any); needed if there are several
+  --by <what>       label (the default), op, or section (a run with TT_SECTIONS=1)
+  --sort <column>   rank by this column of ops.tsv (span_us). Also lost_us: the time above
+                    the best possible one. A column that does not add up, such as idle_pct,
+                    needs --by op
+  -n <count>        how many (20)
+  --all             all of them
+  --chip <text>     which profile, where the run has several
+  --tsv             plain rows
+
+examples:
+  $ cargo xtask profile top latest --trace Step -n 4
+  Step(9216): 12 of 12 ops timed, 2.35 of 2.40 ms a replay on the card
+  ops      us  share  us_each  longest_op                      mostly  label
+    3  1643.5  70.1%    547.8          11         issue 43%, land 25%  float_matmul
+    2   475.3  20.3%    237.6           7  issue 82%, unexplained 11%  delta rule
+    1   126.9   5.4%    126.9           9  issue 79%, unexplained 13%  attention/pv
+    3    36.3   1.5%     12.1          10    imbalance 20%, issue 20%  float_mul
+  ... 3 more groups not shown (-n <count> or --all)
+
+  $ cargo xtask profile top latest --trace Chunk --by op --sort lost_us -n 3
+  Chunk { c: 1024, len: 9216 }: 7 of 18 ops timed, 11.70 of 24.95 ms a replay on the card
+  WARNING: partial, 47% of its time. Shares are of the timed ops; do not compare totals with another profile.
+  op      us  share  units   lost_us                       mostly  label
+  11  1660.8  14.2%    120  1337.186  unexplained 90%, credits 6%  float_reshape + float_add_scalar
+   9  2006.5  17.1%    120  1257.548    unexplained 89%, trace 8%  broadcast/expand
+   5  5088.9  43.5%    120  1020.895   unexplained 52%, issue 28%  moe_grouped_fused
+  ... 4 more ops not shown (-n <count> or --all)

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use crate::gen_burn::{self, Method};
 use crate::util::workspace_root;
 
-const DEST: &str = "docs/plans/burn-op-coverage.md";
+const DEST: &str = "docs/guide/burn-op-coverage.md";
 
 /// `(method, disposition)` for every method that fails explicitly. `[-]` means
 /// deliberately not supported, with the reason.
@@ -22,43 +22,43 @@ const DISPOSITIONS: &[(&str, &str)] = &[
     ("irfft", "[-] out of scope: no model needs it"),
     (
         "q_from_data",
-        "[-] D2 is backend storage, not portable quantization",
+        "[-] BFP is backend tensor storage, not portable quantization",
     ),
     (
         "quantize",
-        "[-] D2 is backend storage, not portable quantization",
+        "[-] BFP is backend tensor storage, not portable quantization",
     ),
     (
         "dequantize",
-        "[-] D2 is backend storage, not portable quantization",
+        "[-] BFP is backend tensor storage, not portable quantization",
     ),
     (
         "q_reshape",
-        "[-] D2 is backend storage, not portable quantization",
+        "[-] BFP is backend tensor storage, not portable quantization",
     ),
     (
         "q_expand",
-        "[-] D2 is backend storage, not portable quantization",
+        "[-] BFP is backend tensor storage, not portable quantization",
     ),
     (
         "q_swap_dims",
-        "[-] D2 is backend storage, not portable quantization",
+        "[-] BFP is backend tensor storage, not portable quantization",
     ),
     (
         "q_permute",
-        "[-] D2 is backend storage, not portable quantization",
+        "[-] BFP is backend tensor storage, not portable quantization",
     ),
     (
         "q_flip",
-        "[-] D2 is backend storage, not portable quantization",
+        "[-] BFP is backend tensor storage, not portable quantization",
     ),
     (
         "q_select",
-        "[-] D2 is backend storage, not portable quantization",
+        "[-] BFP is backend tensor storage, not portable quantization",
     ),
     (
         "q_slice",
-        "[-] D2 is backend storage, not portable quantization",
+        "[-] BFP is backend tensor storage, not portable quantization",
     ),
 ];
 
@@ -128,7 +128,7 @@ fn render(
          and may still refuse an unsupported dtype or shape. **Composed** methods are Burn's own default bodies over native primitives.\n\
          **Unsupported** methods fail explicitly with `burn-tt: unsupported operation`; each\n\
          carries a `[-]` disposition with its reason.\n\
-         The per-method Device and Item notes remain in\n\
+         Per-method notes (numeric contract, limits, gates) are in\n\
          [burn-op-notes.md](burn-op-notes.md).\n\n",
     );
     for (tr, methods) in traits {

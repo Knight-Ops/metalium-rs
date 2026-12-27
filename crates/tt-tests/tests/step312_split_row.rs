@@ -1,10 +1,10 @@
-//! E3a of `docs/plans/inkling-loop.md`: attention's head split of a one-row projection
+//! The one-row split (`docs/learnings/performance-log.md`): attention's head split of a one-row projection
 //! (`[1, h hd]` as `[h, hd]`, q, k and v before their norms and clips) as a **spread row move**
 //! (`tt_kernels::tensor::split_row`, `Session::split_row`), and a padded vocabulary's logits
 //! narrowed to the real one (`[1, 201024]` to `[1, 200058]`) as a **read view** of the same slots
 //! (`DramTensor::read_view`), both taken where `burn_tt` materialises a view (`TtTensor::to_dram`),
-//! not in `float_reshape` or a fuser: the ops the fusers see do not change. On by default (kept
-//! 2026-12-11, `docs/plans/inkling-codesign-loop.md` card B2); `burn_tt::set_split_row(false)`
+//! not in `float_reshape` or a fuser: the ops the fusers see do not change. On by default
+//! (`docs/learnings/performance-log.md`); `burn_tt::set_split_row(false)`
 //! restores the per-element repack (and the prefix's copy) for this gate's comparison.
 //!
 //! The claims, on ttsim:
@@ -602,7 +602,7 @@ fn mix_rows((nq, h): (usize, usize), d: &burn_tt::TtDevice) -> (Vec<Vec<u32>>, V
     )
 }
 
-/// Slice 2 (`docs/plans/inkling-codesign-loop/slice-2-norm-rows.md`): each row of a multi-row
+/// Norm rows moved, not repacked (`docs/learnings/performance-log.md`): each row of a multi-row
 /// result read by a norm is a moved row (`split row`, rows 1..) or a read view (row 0), not a
 /// per-element `native repack`; the norms' bits are the repack's (`set_split_row(false)`, the old
 /// path, in a process of its own), word for word.

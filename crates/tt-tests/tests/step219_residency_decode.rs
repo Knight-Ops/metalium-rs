@@ -1,4 +1,4 @@
-//! Phase 2 of `docs/completed-plans/planned-l1-residency.md`: a planned capture keeps its graph's tensors
+//! `docs/guide/l1-residency.md`: a planned capture keeps its graph's tensors
 //! in the units' L1 between the ops that make and read them (`Session::set_residency`,
 //! `Session::begin_trace_planned`, `tt_kernels::residency::Applied`).
 //!
@@ -12,21 +12,27 @@
 //!   on: a planned capture of another graph.
 //! - **The negative control:** the plan with one resident tensor moved onto another still to be
 //!   read is refused by `Plan::check`, and, applied anyway, gives other bits than the ops run fresh.
-//! - **Never-read writes dropped** (2g): the tensors the step makes and never reads are written
+//! - **Never-read writes dropped**: the tensors the step makes and never reads are written
 //!   nowhere, bit for bit, fewer GDDR bytes written; a plan dropping a read tensor is refused.
 //! - **A product half never read:** a resident product's output tiles that no op reads are written
 //!   nowhere; a unit that made only those writes nothing, and the planned trace is bit for bit.
-//! - **A row read whole, held by two of its readers** (2f, `Rows::Held(2)`): a multiply's packed
+//! - **A row read whole, held by two of its readers** (`Rows::Held(2)`): a multiply's packed
 //!   twin, read by the one-row product on each of its units, is held by two of them; the planned
 //!   trace equals the ops run fresh bit for bit and moves fewer GDDR bytes. A reader sent to a unit
 //!   that holds nothing is refused by `Plan::check` and, applied anyway, by the rewrite.
-//! - **The region sized by its plan** (2h): the plan pass keeps no region, the planned capture
+//! - **The region sized by its plan**: the plan pass keeps no region, the planned capture
 //!   what its plan uses, under `residency::cap` (what leaves every op laid out as in the plan
 //!   pass). Bit for bit at the plan's region and at exactly the cap; 64 bytes past the cap, a
 //!   product's blocks narrow and the capture is refused by name.
-//! - **Plans cached by key** (2h): a plan kept under its graph's key is applied in one capture,
+//! - **Two cards' captures on one thread:** another session's capture opened and ended while a
+//!   planned one is open leaves it as it was where each claims the thread
+//!   (`Session::claim_thread`); unclaimed, an op planning into the region is refused before it runs.
+//! - **Plans cached by key**: a plan kept under its graph's key is applied in one capture,
 //!   bit for bit; another graph under the key is refused by name and the key forgotten. Through
 //!   Burn, a second build captures each trace once.
+//! - **Plans kept by name** (`tt_kernels::plan_store`): a later process's session applies the plan an
+//!   earlier one's kept, in one capture and at other GDDR addresses, bit for bit; another graph under
+//!   the name is refused and the file forgotten.
 //!
 //! And through Burn: a traced generation of a synthetic four-layer Llama on `Tt` (step197's), its
 //! decode steps and prefill chunk captured twice with residency on (`burn_tt::set_residency`,
@@ -196,7 +202,7 @@ fn a_planned_capture_keeps_the_residual_stream_in_l1_bit_for_bit() {
     });
 }
 
-/// A plan pass only to plan (`Session::begin_trace_planning`, trace-build.md (p)), as burn-tt's
+/// A plan pass only to plan (`Session::begin_trace_planning`), as burn-tt's
 /// planned capture takes it: its plan made, its capture is not stored (no unit has a stream) and
 /// refuses a replay by name, and the planned capture after its release is the planned capture
 /// after a stored pass's release: its regions where that one's were, byte for byte, and its
@@ -384,7 +390,7 @@ fn a_planned_capture_of_another_graph_is_refused() {
 }
 
 /// `y = x + a`, `z = y * gamma`, `z @ w`: the multiply writes `z` and its packed twin, which the
-/// one-row product reads whole on each of its units (2f's row).
+/// one-row product reads whole on each of its units.
 fn into_product<T: tt_device::Transport>(
     s: &mut Session<T>,
     x: &DramTensor,
@@ -413,7 +419,7 @@ fn into_product<T: tt_device::Transport>(
     out
 }
 
-/// 2f: the packed twin the product reads whole on its units is held by two of them
+/// The packed twin the product reads whole on its units is held by two of them
 /// (`Rows::Held(2)`): bit for bit, fewer GDDR bytes than the plain trace, and the negative control
 /// -- a reader sent to a unit that holds nothing -- refused by the check and, applied anyway, by
 /// the rewrite, which finds no copy there to read: the planned capture is refused by name.
@@ -715,7 +721,7 @@ fn products_under_busy_prefetch_are_bit_for_bit() {
     });
 }
 
-/// 2h: the region is sized by the plan pass, never more than leaves every op laid out as in it
+/// The region is sized by the plan pass, never more than leaves every op laid out as in it
 /// (`residency::cap`), nor than the 96 KiB ceiling. Here a product whose `K` = 2048 and whose
 /// columns outnumber its units twice over, so a narrower block is a different deal: its widest
 /// block's probe leaves 110,464 bytes of `DATA`, which is the graph's cap. The planned capture of
@@ -813,7 +819,158 @@ fn the_region_is_sized_by_its_plan_and_never_past_its_cap() {
     });
 }
 
-/// 2h: a plan kept under a key (`Session::begin_trace_planned_as`) is applied with no plan pass
+/// Two cards' sessions served by one thread, each with a capture open (`burn_tt::mesh_pair`, a
+/// pipeline building its two stages at once): with the thread claimed before each session's work
+/// (`Session::claim_thread`), the other's captures opened and ended in between leave a planned
+/// capture its arena and its place in its plan, and its trace is the ops run fresh, bit for bit.
+/// The negative control: not claimed, the product plans in the whole arena, into the region its
+/// plan keeps, and is refused by name before it is queued (it ran over what was resident there,
+/// and a later op read that: run `1798119300`).
+#[cfg(not(feature = "silicon"))]
+#[test]
+fn a_capture_on_another_card_of_the_thread_leaves_a_planned_one_as_it_was() {
+    if let Err(e) = fork_scope(|| {
+        const N: usize = 1024;
+        let mut sim = tt_ttsim::Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
+        let sessions: Vec<_> = sim
+            .transports()
+            .into_iter()
+            .take(2)
+            .map(|t| {
+                let mut s = Session::open(
+                    tt_device::Device::open(t).unwrap(),
+                    tt_firmware_images::ROLES,
+                    TileChoice::Count(8),
+                    |_, _| Ok(None),
+                )
+                .unwrap();
+                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+                    .unwrap();
+                s
+            })
+            .collect();
+        let [mut s, mut other]: [_; 2] = sessions.try_into().ok().expect("two chips");
+        let seeds = [50u64, 51];
+        s.claim_thread();
+        let a = s.upload(&values(2, K), 1, K).unwrap();
+        let gamma = s.upload(&values(3, K), 1, K).unwrap();
+        let w = s.upload(&values(4, K * N), K, N).unwrap();
+        let x = s.upload(&values(seeds[0], K), 1, K).unwrap();
+        let mut fresh = Vec::new();
+        for &seed in &seeds {
+            s.write(&x, &values(seed, K)).unwrap();
+            let out = into_product(&mut s, &x, &a, &gamma, &w);
+            fresh.push(bits(&s.download(&out).unwrap()));
+            s.free(out).unwrap();
+        }
+        other.claim_thread();
+        let y = other.upload(&values(7, K), 1, K).unwrap();
+        // The region inside `DATA`, where it takes the product's room.
+        s.set_residency(tt_kernels::session::RESIDENCY_REGION);
+        s.set_trace_arena(false);
+        for claimed in [true, false] {
+            s.claim_thread();
+            s.write(&x, &values(seeds[0], K)).unwrap();
+            s.begin_trace_planning().unwrap();
+            let out = into_product(&mut s, &x, &a, &gamma, &w);
+            let pass = s.end_trace().unwrap();
+            s.release_trace(pass).unwrap();
+            s.free(out).unwrap();
+            s.write(&x, &values(seeds[0], K)).unwrap();
+            assert!(s.begin_trace_planned().unwrap());
+            // The other card's capture, whole, while this one is open.
+            other.claim_thread();
+            other.begin_trace().unwrap();
+            let sum = (other.eltwise(op(tt_kernels::kind::ADD), &y, Some(&y))).unwrap();
+            let theirs = other.end_trace().unwrap();
+            if claimed {
+                s.claim_thread();
+            }
+            let out = into_product(&mut s, &x, &a, &gamma, &w);
+            match (claimed, s.end_trace()) {
+                (true, planned) => {
+                    let planned = planned.expect("a planned capture left as it was");
+                    let (got, _) = run_trace(&mut s, planned, &x, &out, &seeds);
+                    assert_eq!(got, fresh, "the planned trace");
+                    s.release_trace(planned).unwrap();
+                }
+                (false, planned) => {
+                    let why = planned.expect_err("another card's arena").to_string();
+                    eprintln!("refused: {why}");
+                    assert!(why.contains("into the persistent region"), "{why}");
+                }
+            }
+            s.free(out).unwrap();
+            other.claim_thread();
+            other.release_trace(theirs).unwrap();
+            other.free(sum).unwrap();
+        }
+    }) {
+        panic!("{e}");
+    }
+}
+
+/// One card's session worked on by two threads in turn, as card 1's of a mesh pair is
+/// (`burn_tt::mesh_pair`): by its own, and by card 0's for what both cards do. A capture the other
+/// thread opens has its arena on this one too, once this one claims the session again
+/// (`Session::claim_thread`): the planned trace is the ops run fresh, bit for bit. Taking its earlier
+/// claim to hold still, this thread would plan the product in the whole arena, into the region the
+/// plan keeps, which is refused by name.
+#[test]
+fn a_planned_capture_another_thread_opened_goes_on_here() {
+    const N: usize = 1024;
+    with_session(|s| {
+        let seeds = [70u64, 71];
+        let a = s.upload(&values(2, K), 1, K).unwrap();
+        let gamma = s.upload(&values(3, K), 1, K).unwrap();
+        let w = s.upload(&values(4, K * N), K, N).unwrap();
+        let x = s.upload(&values(seeds[0], K), 1, K).unwrap();
+        s.set_residency(tt_kernels::session::RESIDENCY_REGION);
+        s.set_trace_arena(false);
+        let mut fresh = Vec::new();
+        for &seed in &seeds {
+            s.claim_thread();
+            s.write(&x, &values(seed, K)).unwrap();
+            let out = into_product(s, &x, &a, &gamma, &w);
+            fresh.push(bits(&s.download(&out).unwrap()));
+            s.free(out).unwrap();
+        }
+        // The pass, then the capture its plan is applied in, each opened and ended there, run here.
+        for planned in [false, true] {
+            s.write(&x, &values(seeds[0], K)).unwrap();
+            s.claim_thread();
+            there(s, |s| match planned {
+                true => assert!(s.begin_trace_planned().unwrap(), "a plan to apply"),
+                false => s.begin_trace_planning().unwrap(),
+            });
+            s.claim_thread();
+            let out = into_product(s, &x, &a, &gamma, &w);
+            let trace = there(s, |s| s.end_trace().map_err(|e| e.to_string())).unwrap();
+            if planned {
+                let (got, _) = run_trace(s, trace, &x, &out, &seeds);
+                assert_eq!(got, fresh);
+            }
+            s.release_trace(trace).unwrap();
+            s.free(out).unwrap();
+        }
+    });
+}
+
+/// `f` on another thread, which claims `s` first.
+fn there<T: tt_device::Transport + Send, R: Send>(
+    s: &mut Session<T>,
+    f: impl FnOnce(&mut Session<T>) -> R + Send,
+) -> R {
+    std::thread::scope(|scope| {
+        let other = scope.spawn(move || {
+            s.claim_thread();
+            f(s)
+        });
+        other.join().unwrap()
+    })
+}
+
+/// A plan kept under a key (`Session::begin_trace_planned_as`) is applied with no plan pass
 /// (`Session::begin_trace_cached`), bit for bit. **The negative controls:** another graph captured
 /// under the same key is refused by name, and the key forgotten; a graph rewired at its fourth op
 /// is refused before that op is queued, and the session runs on bit for bit.
@@ -914,6 +1071,206 @@ fn a_cached_plan_is_applied_once_and_forgotten_for_another_graph() {
     });
 }
 
+/// A plan kept by name (`Session::keep_plan_as`, `tt_kernels::plan_store`) is a later process's:
+/// it captures the graph once, with no plan pass, its tensors at other GDDR addresses, bit for bit
+/// what the ops run fresh give. **The negative controls:** without the store, under another name
+/// and under another residency setting there is no plan; another graph under the name is refused by
+/// name, its file forgotten, and the session goes on to plan the graph itself.
+#[test]
+fn a_plan_kept_by_name_is_applied_by_a_later_process() {
+    use tt_kernels::plan_store::PlanStore;
+    use tt_kernels::session::RESIDENCY_REGION;
+    const KEY: u64 = 0x2c;
+    let dir = std::env::temp_dir().join(format!("tt-step219-plans-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = PlanStore::new(&dir);
+    let files = || std::fs::read_dir(&dir).map_or(0, |d| d.count());
+    let seeds = [70u64, 71];
+    // The first process: a plan pass, then the capture that applies its plan and keeps it.
+    let kept = store.clone();
+    with_session(move |s| {
+        s.set_plan_store(Some(kept.clone()));
+        s.set_residency(RESIDENCY_REGION);
+        s.keep_plan_as(KEY, "a step");
+        let a = s.upload(&values(2, K), 1, K).unwrap();
+        let gamma = s.upload(&values(3, K), 1, K).unwrap();
+        let x = s.upload(&values(seeds[0], K), 1, K).unwrap();
+        assert!(!s.begin_trace_cached(KEY).unwrap(), "nothing kept yet");
+        s.begin_trace_planning().unwrap();
+        let out = step(s, &x, &a, &gamma);
+        let pass = s.end_trace().unwrap();
+        s.release_trace(pass).unwrap();
+        s.free(out).unwrap();
+        assert!(s.begin_trace_planned_as(KEY).unwrap());
+        let out = step(s, &x, &a, &gamma);
+        let planned = s.end_trace().unwrap();
+        s.release_trace(planned).unwrap();
+        for t in [out, x, a, gamma] {
+            s.free(t).unwrap();
+        }
+    });
+    assert_eq!(files(), 1, "the plan's file");
+    // A later one.
+    let kept = store.clone();
+    with_session(move |s| {
+        s.set_plan_store(None);
+        s.set_residency(RESIDENCY_REGION);
+        // The graph's tensors at other addresses than the first process's.
+        let moved = s.upload(&values(1, 3 * K), 3, K).unwrap();
+        let a = s.upload(&values(2, K), 1, K).unwrap();
+        let gamma = s.upload(&values(3, K), 1, K).unwrap();
+        let x = s.upload(&values(seeds[0], K), 1, K).unwrap();
+        let mut fresh = Vec::new();
+        for &seed in &seeds {
+            s.write(&x, &values(seed, K)).unwrap();
+            let out = step(s, &x, &a, &gamma);
+            fresh.push(bits(&s.download(&out).unwrap()));
+            s.free(out).unwrap();
+        }
+        s.write(&x, &values(seeds[0], K)).unwrap();
+        s.keep_plan_as(KEY, "a step");
+        assert!(!s.begin_trace_cached(KEY).unwrap(), "no store");
+        s.set_plan_store(Some(kept.clone()));
+        s.keep_plan_as(KEY, "another step");
+        assert!(!s.begin_trace_cached(KEY).unwrap(), "another name");
+        s.keep_plan_as(KEY, "a step");
+        s.set_residency(RESIDENCY_REGION / 2);
+        assert!(!s.begin_trace_cached(KEY).unwrap(), "another setting");
+        s.set_residency(RESIDENCY_REGION);
+        let before = s.probe_captures();
+        assert!(
+            s.begin_trace_cached(KEY).unwrap(),
+            "the first process's plan"
+        );
+        let out = step(s, &x, &a, &gamma);
+        let cached = s.end_trace().unwrap();
+        assert_eq!(s.probe_captures() - before, 1, "no plan pass");
+        let (got, _) = run_trace(s, cached, &x, &out, &seeds);
+        assert_eq!(got, fresh, "the trace captured under the kept plan");
+        s.release_trace(cached).unwrap();
+        for t in [out, moved, x, a, gamma] {
+            s.free(t).unwrap();
+        }
+    });
+    assert_eq!(files(), 1, "read, not written again");
+    // A process whose graph is another's.
+    let kept = store.clone();
+    with_session(move |s| {
+        s.set_plan_store(Some(kept.clone()));
+        s.set_residency(RESIDENCY_REGION);
+        s.keep_plan_as(KEY, "a step");
+        let a = s.upload(&values(2, K), 1, K).unwrap();
+        let x = s.upload(&values(seeds[0], K), 1, K).unwrap();
+        assert!(s.begin_trace_cached(KEY).unwrap());
+        let other = s.eltwise(op(tt_kernels::kind::MUL), &x, Some(&a)).unwrap();
+        let why = s.end_trace().expect_err("another graph").to_string();
+        eprintln!("refused: {why}");
+        assert!(why.contains("not its plan's"), "{why}");
+        assert!(
+            !s.begin_trace_cached(KEY).unwrap(),
+            "forgotten, on disk too"
+        );
+        for t in [other, x, a] {
+            s.free(t).unwrap();
+        }
+    });
+    assert_eq!(files(), 0, "the refused plan's file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A constant first needed in a capture that applies a kept plan, whose plan pass, in the process
+/// that kept it, made it outside its capture: a short softmax's mask and a constant one-row `A`'s
+/// packed twin. The capture pauses to make each, as a plan pass does, with the residual sum resident
+/// in L1 across both: the plan's ops, no more, and bit for bit the ops run fresh, replays too.
+#[test]
+fn a_kept_plan_s_capture_makes_the_constants_its_plan_pass_made() {
+    use tt_kernels::matmul::{Fidelity, SrcRoute};
+    use tt_kernels::plan_store::PlanStore;
+    use tt_kernels::session::RESIDENCY_REGION;
+    const KEY: u64 = 0x2d;
+    let dir = std::env::temp_dir().join(format!("tt-step219-constants-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = PlanStore::new(&dir);
+    let seeds = [80u64, 81];
+    /// The step with the softmax and the product between the sum and its last reader:
+    /// `[the step's, the softmax, the product]`.
+    fn graph<T: tt_device::Transport>(s: &mut Session<T>, t: &[DramTensor; 6]) -> [DramTensor; 3] {
+        use tt_kernels::kind;
+        let [x, a, gamma, scores, c, w] = t;
+        let h = s.eltwise(op(kind::ADD), x, Some(a)).unwrap();
+        let p = s.softmax_short(scores, None).unwrap();
+        let (route, fidelity) = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
+        let budget = tt_tests::harness::BUDGET;
+        let y = s
+            .matmul_dram(c, false, w, false, route, fidelity, budget)
+            .unwrap();
+        let g = s.eltwise(op(kind::MUL), &h, Some(gamma)).unwrap();
+        let out = s.eltwise(op(kind::ADD), &g, Some(&h)).unwrap();
+        for t in [h, g] {
+            s.free(t).unwrap();
+        }
+        [out, p, y]
+    }
+    fn inputs<T: tt_device::Transport>(s: &mut Session<T>, seed: u64) -> [DramTensor; 6] {
+        [
+            s.upload(&values(seed, K), 1, K).unwrap(),
+            s.upload(&values(2, K), 1, K).unwrap(),
+            s.upload(&values(3, K), 1, K).unwrap(),
+            s.upload(&values(4, 5 * 20), 5, 20).unwrap(),
+            s.upload(&values(5, K), 1, K).unwrap(),
+            s.upload(&values(6, K * 256), K, 256).unwrap(),
+        ]
+    }
+    let kept = store.clone();
+    with_session(move |s| {
+        s.set_plan_store(Some(kept.clone()));
+        s.set_residency(RESIDENCY_REGION);
+        s.keep_plan_as(KEY, "constants");
+        let t = inputs(s, seeds[0]);
+        s.begin_trace_planning().unwrap();
+        let out = graph(s, &t);
+        let pass = s.end_trace().unwrap();
+        s.release_trace(pass).unwrap();
+        for o in out {
+            s.free(o).unwrap();
+        }
+        assert!(s.begin_trace_planned_as(KEY).unwrap());
+        let _ = graph(s, &t);
+        s.end_trace().unwrap();
+    });
+    with_session(move |s| {
+        s.set_plan_store(Some(store.clone()));
+        s.set_residency(RESIDENCY_REGION);
+        s.keep_plan_as(KEY, "constants");
+        let t = inputs(s, seeds[0]);
+        // First of all, before any run makes the constants.
+        assert!(s.begin_trace_cached(KEY).unwrap(), "the kept plan");
+        let out = graph(s, &t);
+        let id = s.end_trace().expect("the plan pass's graph");
+        let mut got = Vec::new();
+        for (i, &seed) in seeds.iter().enumerate() {
+            if i > 0 {
+                s.write(&t[0], &values(seed, K)).unwrap();
+                s.replay(id).unwrap();
+                s.sync().unwrap();
+            }
+            got.push(out.each_ref().map(|o| bits(&s.download(o).unwrap())));
+        }
+        for (i, &seed) in seeds.iter().enumerate() {
+            s.write(&t[0], &values(seed, K)).unwrap();
+            let fresh = graph(s, &t);
+            let want = fresh.each_ref().map(|o| bits(&s.download(o).unwrap()));
+            for (k, what) in ["the step", "the softmax", "the product"]
+                .iter()
+                .enumerate()
+            {
+                assert!(got[i][k] == want[k], "{what}, seed {seed}");
+            }
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `into_product`'s product, then only its right half read (`p[:, K/2..] + p[:, K/2..]`): what a
 /// fused projection leaves when one of its parts is never read.
 fn half_read<T: tt_device::Transport>(
@@ -940,8 +1297,8 @@ fn half_read<T: tt_device::Transport>(
 
 /// A resident product's output tile that no op reads is written nowhere, so a unit whose output
 /// tiles are all in the unread half writes nothing: its streamed pair's writer section keeps only
-/// its credits, and the planned trace equals the ops run fresh, bit for bit. Found by F6.0's
-/// probe (`docs/completed-plans/dataflow-compiler.md`), where such a unit's scatter left `apply_plan`'s
+/// its credits, and the planned trace equals the ops run fresh, bit for bit. Found by a
+/// timing probe, where such a unit's scatter left `apply_plan`'s
 /// `WAIT` in NC's writer section and the capture was refused ("breaks the ownership rules").
 #[test]
 fn a_product_half_never_read_is_bit_for_bit() {
@@ -986,7 +1343,7 @@ fn written<T: tt_device::Transport>(s: &mut Session<T>, id: tt_kernels::trace::T
     s.trace_ops(id).unwrap().iter().map(|o| o.bytes.write).sum()
 }
 
-/// 2g: the step's never-read tensors (a row's packed twin no op reads, beside its tiles) are
+/// The step's never-read tensors (a row's packed twin no op reads, beside its tiles) are
 /// written nowhere in the planned trace: bit for bit, fewer GDDR bytes written than the same plan
 /// with the drops off. The negative control: a plan dropping a tensor that is read is refused by
 /// its check and, applied anyway, by the rewrite, which finds the read; the planned capture is
@@ -1076,7 +1433,7 @@ mod ladder_support;
 
 /// Each planned trace moves fewer GDDR bytes than its plain capture, by trace key: a chunk's
 /// capture, which reuses its own GDDR on more than one unit (`TracedGenerator`,
-/// `docs/plans/long-context.md` 1.G), is planned over the reused slots (G2).
+/// `docs/guide/l1-residency.md`), is planned over the reused slots.
 fn planned_moves_less(plain: &[(String, u64)], planned: &[(String, u64)]) {
     for ((key, p), (k2, q)) in plain.iter().zip(planned) {
         assert_eq!(key, k2);
@@ -1161,7 +1518,7 @@ fn a_traced_decoder_keeps_its_planned_traces_bit_for_bit() {
         let planned_bytes = bytes(&planned);
         planned_moves_less(&plain_bytes, &planned_bytes);
         drop(planned);
-        // 2h: the plans are kept by their steps' keys, so a second build captures each trace
+        // The plans are kept by their steps' keys, so a second build captures each trace
         // once, under its plan, and generates the same, bit for bit, moving the same bytes.
         let traces = planned_bytes.len() as u64;
         assert_eq!(

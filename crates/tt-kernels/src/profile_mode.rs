@@ -88,8 +88,13 @@ pub enum Detail {
     Release = 3,
 }
 
-/// The profile details, in [`Detail`]'s order: what a trace op's stamp counts are indexed by.
-pub const DETAILS: usize = 4;
+/// The profile details, in [`Detail`]'s order, then [`Detail::Ops`] with NC's entry log (tile
+/// counters at the default detail, [`ProfileOptions::stamp_column`]): what a trace op's stamp counts
+/// are indexed by.
+pub const DETAILS: usize = 5;
+
+/// [`ProfileOptions::stamp_column`] of [`Detail::Ops`] with tile counters: its stamps, and NC's log.
+pub const OPS_WITH_COUNTERS: usize = 4;
 
 /// The profile mode's settings ([`crate::session::Session::profile_mode`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +106,10 @@ pub struct ProfileOptions {
     /// Stamp a replay a window at a time. Off, a replay is stamped whole, which overflows the stamp
     /// buffer for any trace of more than ~100 ops (the negative control of the window).
     pub window: bool,
+    /// The op each trace's windows start at, and wrap back to ([`WindowFrom`]): a replay stamps the
+    /// ops from it on, so a long trace's ops of interest are reached in a few replays, not after
+    /// every window before them. None: from its first op.
+    pub from: Option<WindowFrom>,
     /// Have the math role total each kernel's pushing and its waits for the coprocessor
     /// (`tt_isa::mailbox::trace_word::PUSH`), which the mover stamps after the kernel's
     /// `ROLES_DONE`: [`UnitTime::push`]. Three mover stamps a kernel, no role stamps.
@@ -108,9 +117,38 @@ pub struct ProfileOptions {
     /// Have B add up what it did between its barriers (`tt_isa::dm::b_totals`, [`waits`]), in
     /// [`Detail::Ops`] and [`Detail::Release`]. No stamps.
     pub totals: bool,
-    /// [`Detail::Pipeline`]: the tile counters RISCV NC samples at each pair it is logged for
-    /// ([`CounterTable`], [`NcCounts`]). None by default.
+    /// With [`ProfileOptions::totals`]: B also times every list entry by what it is, not only its
+    /// records (`tt_isa::dm::trace_mode::ENTRIES`): what one request costs it, by kind. It costs
+    /// ~94 cycles an entry, so ops bound by their entries run slower: off by default.
+    pub entries: bool,
+    /// The tile counters RISCV NC samples at each pair it is logged for ([`CounterTable`],
+    /// [`NcCounts`]), in [`Detail::Ops`] or [`Detail::Pipeline`]. None by default. At the default
+    /// detail they add NC's entry log and nothing to B's stamps, so an op too big for a window in
+    /// the pipeline detail (its batches' stamps) can still be counted.
     pub counters: Option<CounterTable>,
+}
+
+/// Where a trace's windows start ([`ProfileOptions::from`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowFrom {
+    /// The op at this index of the trace (`ops.tsv`'s `op`); past its end, the first.
+    Op(usize),
+    /// The first op with this label or model section (`TT_SECTIONS`); none, the first.
+    Named(&'static str),
+}
+
+impl WindowFrom {
+    /// The index its windows start at in a trace of `ops`.
+    pub fn index(self, ops: &[OpInfo]) -> usize {
+        match self {
+            Self::Op(k) if k < ops.len() => k,
+            Self::Op(_) => 0,
+            Self::Named(name) => ops
+                .iter()
+                .position(|o| o.label == name || o.section == name)
+                .unwrap_or(0),
+        }
+    }
 }
 
 /// What RISCV NC samples at each pair ([`tt_isa::dm::nc_counters`]): up to
@@ -273,8 +311,10 @@ impl Default for ProfileOptions {
             detail: Detail::Ops,
             roles: false,
             window: true,
+            from: None,
             push: true,
             totals: true,
+            entries: false,
             counters: None,
         }
     }
@@ -282,16 +322,41 @@ impl Default for ProfileOptions {
 
 impl ProfileOptions {
     /// The mover's `tt_isa::dm::TRACE` word for this detail. [`Detail::Pipeline`] adds B's credit
-    /// stamps (`trace_mode::CREDITS`) and NC's entry log (`trace_mode::NC_LOG`).
+    /// stamps (`trace_mode::CREDITS`) and NC's entry log (`trace_mode::NC_LOG`); tile counters at
+    /// [`Detail::Ops`] add the log alone.
     pub fn trace_mode(&self) -> u32 {
         use tt_isa::dm::trace_mode as m;
         let detail = match self.detail {
+            Detail::Ops if self.counters.is_some() => m::OPS | m::NC_LOG,
             Detail::Ops => m::OPS,
             Detail::Pipeline => m::OPS | m::CREDITS | m::NC_LOG,
             Detail::Full => m::FULL,
             Detail::Release => m::OPS | m::RELEASE,
         };
-        detail | if self.counts_totals() { m::TOTALS } else { 0 }
+        let totals = match (self.counts_totals(), self.entries) {
+            (false, _) => 0,
+            (true, false) => m::TOTALS,
+            (true, true) => m::TOTALS | m::ENTRIES,
+        };
+        detail | totals
+    }
+
+    /// Whether RISCV NC keeps its entry log (`tt_isa::dm::nc_log`), and the tile counters with it:
+    /// the pipeline detail, or counters at the default detail.
+    pub fn logs_nc(&self) -> bool {
+        match self.detail {
+            Detail::Pipeline => true,
+            Detail::Ops => self.counters.is_some(),
+            Detail::Full | Detail::Release => false,
+        }
+    }
+
+    /// The column of a trace op's stamp counts ([`DETAILS`]) a replay's window is sized by.
+    pub fn stamp_column(&self) -> usize {
+        match self.detail {
+            Detail::Ops if self.counters.is_some() => OPS_WITH_COUNTERS,
+            d => d as usize,
+        }
     }
 
     /// Whether B keeps its sums: the other details stamp what the sums count, or use the log the
@@ -451,7 +516,7 @@ pub struct OpBytes {
     pub ahead: u64,
     /// Of `read`, the bytes by GDDR channel and the NoC #0 endpoint (port) the read goes to, as
     /// the mover maps its rotation (`DramChannel::port_for`): where an op's reads land
-    /// (`decode-to-bandwidth.md` Phase 10, A0). A host-encoded read is not placed.
+    /// (`docs/guide/matmul.md`). A host-encoded read is not placed.
     pub endpoint: [[u64; PORTS]; CHANNELS],
     /// Of `endpoint`, what lists read ahead of the op (as `ahead` is of `read`).
     pub ahead_endpoint: [[u64; PORTS]; CHANNELS],
@@ -498,9 +563,21 @@ pub struct OpBytes {
     pub products: u64,
     /// The moves core B makes, by what each costs it ([`mover::Move`]).
     pub moves: mover::Moves,
+    /// What core B works through value by value in its own code ([`mover::Soft`]): tiles
+    /// rearranged, words copied, datums picked, tiles laid out or filled.
+    pub soft: mover::Softs,
     /// Of `sizes`, the reads that are entries of their own, not a record's.
     pub plain_sizes: [u64; READ_SIZES.len()],
+    /// Core B's entries by the sum it adds their own time to (`tt_isa::dm::b_totals::of_entry`,
+    /// from `ENTRIES`), a record once ([`OpBytes::timed`]), and what they expand to: an entry of
+    /// its own one, a record its moves.
+    pub timed: [u32; TIMED],
+    pub timed_steps: [u32; TIMED],
 }
+
+/// The sums of core B's rows that hold its entries' own time (`tt_isa::dm::b_totals::ENTRIES` to
+/// `CYCLES`).
+pub const TIMED: usize = tt_isa::dm::b_totals::CYCLES - tt_isa::dm::b_totals::ENTRIES;
 
 /// What [`OpBytes`] knows the size of and not the place ([`OpBytes::hidden`]). An upper bound: an
 /// index that repeats writes its row once, and a page marked empty is not read.
@@ -665,6 +742,9 @@ impl OpBytes {
         for (s, o) in self.moves.iter_mut().zip(o.moves) {
             *s += o;
         }
+        for (s, o) in self.soft.iter_mut().zip(o.soft) {
+            *s += o;
+        }
         self.program_bytes += o.program_bytes;
         for (s, o) in self
             .slots
@@ -675,6 +755,12 @@ impl OpBytes {
             *s += o;
         }
         for (s, o) in self.steps.iter_mut().zip(o.steps) {
+            *s += o;
+        }
+        for (s, o) in self.timed.iter_mut().zip(o.timed) {
+            *s += o;
+        }
+        for (s, o) in self.timed_steps.iter_mut().zip(o.timed_steps) {
             *s += o;
         }
         self.peer_reads += o.peer_reads;
@@ -774,9 +860,16 @@ impl OpBytes {
                 }
                 _ => {}
             }
-            let n = record::len(head[0]).max(1);
+            let n = tt_isa::dm::entry_span(head);
             let slots = n.min(entries.len() - i) as u32;
             self.slots[core as usize][entries::Kind::of(&head) as usize] += slots;
+            let timed = tt_isa::dm::b_totals::of_entry(head[0])
+                .filter(|_| core == entries::Core::B)
+                .map(|w| w as usize - tt_isa::dm::b_totals::ENTRIES);
+            let steps_before = self.steps[core as usize];
+            if let Some(k) = timed {
+                self.timed[k] += 1;
+            }
             if record::is_record(head[0]) {
                 let Some(rec) = entries.get(i..i + n) else {
                     return;
@@ -852,13 +945,20 @@ impl OpBytes {
                     t.see(&head, false);
                 }
             }
+            if let Some(k) = timed {
+                self.timed_steps[k] += self.steps[core as usize] - steps_before;
+            }
             i += n;
         }
     }
 
     /// Count `e` among core B's moves; a read is a `read`, unless its tile is rearranged on the way.
+    /// And what it gives core B to work through value by value ([`mover::Soft`]).
     fn moved(&mut self, e: &[u32; 8], core: entries::Core, read: mover::Move) {
         use mover::Move;
+        if let (entries::Core::B, Some((soft, n))) = (core, mover::Soft::of(e)) {
+            self.soft[soft as usize] += n;
+        }
         let what = match e[0] {
             op::READ => read,
             op::READ_TRANSPOSED | op::READ_BROADCAST_COL => Move::Rearrange,
@@ -3039,6 +3139,9 @@ pub struct TraceSamples {
     stamps: Vec<u32>,
     /// The first op of the next replay's window.
     cursor: usize,
+    /// The op its windows start at and wrap back to ([`ProfileOptions::from`]); those before it
+    /// are not stamped.
+    pub from: usize,
     /// Its ops end in barriers on unit 0, so a replay can be split into ops.
     segmented: bool,
     /// Every replay, overflowed or not, in order ([`ReplayRecord`]).
@@ -3208,8 +3311,13 @@ struct Window {
     bare: bool,
 }
 
+/// The most ops a window times: B writes a row at each of their barriers and at the one before
+/// them (`tt_isa::dm::b_totals`), and more rows than its table holds are lost.
+const WINDOW_OPS: usize = tt_isa::dm::b_totals::ROWS as usize - 1;
+
 /// The window that starts timing at op `first` of a trace whose ops stamp `stamps` events on their
-/// busiest units: the most ops whose stamps, with the op before the first, fit the buffer. The op
+/// busiest units: the most ops whose stamps, with the op before the first, fit the buffer, and
+/// whose rows fit B's table ([`WINDOW_OPS`]). The op
 /// before is stamped bare where it and the first would not fit together, and an op that does not
 /// fit even so is timed whole in a window of its own.
 fn window_at(stamps: &[u32], first: usize) -> Window {
@@ -3225,7 +3333,7 @@ fn window_at(stamps: &[u32], first: usize) -> Window {
         };
     }
     let mut end = first;
-    while end < stamps.len() && events + stamps[end] <= room {
+    while end < stamps.len() && end - first < WINDOW_OPS && events + stamps[end] <= room {
         events += stamps[end];
         end += 1;
     }
@@ -3236,9 +3344,9 @@ fn window_at(stamps: &[u32], first: usize) -> Window {
     }
 }
 
-/// The replays that stamp every op of such a trace once: its windows.
-fn windows(stamps: &[u32]) -> usize {
-    let (mut first, mut n) = (0, 0);
+/// The replays that stamp every op of such a trace once from op `from` on: its windows.
+fn windows(stamps: &[u32], from: usize) -> usize {
+    let (mut first, mut n) = (from, 0);
     while first < stamps.len() {
         first = window_at(stamps, first).end;
         n += 1;
@@ -3328,9 +3436,13 @@ impl Profiler {
         trace: u64,
         ops: impl FnOnce() -> (Vec<OpInfo>, Vec<u32>, bool, Vec<Vec<UnitBarrier>>),
     ) {
+        let from = self.options.from;
         self.traces.entry(trace).or_insert_with(|| {
             let (ops, stamps, segmented, unit_barriers) = ops();
+            let from = from.map_or(0, |f| f.index(&ops));
             TraceSamples {
+                cursor: from,
+                from,
                 samples: vec![Vec::new(); ops.len()],
                 whole: vec![Vec::new(); ops.len()],
                 units: vec![Vec::new(); ops.len()],
@@ -3385,7 +3497,7 @@ impl Profiler {
             };
         }
         let end = w.end;
-        t.cursor = if end >= n { 0 } else { end };
+        t.cursor = if end >= n { t.from } else { end };
         self.pending = Some(Pending::Replay {
             trace,
             lo: lo as u32,
@@ -3624,7 +3736,7 @@ impl Profiler {
                             }
                         }
                     }
-                    if detail == Detail::Pipeline {
+                    if self.options.logs_nc() {
                         t.pipelines(units, lo, hi);
                     }
                     // This replay's units by op, for what its barriers cost with nobody late.
@@ -3947,11 +4059,12 @@ impl TraceSamples {
     }
 
     /// The replays in which the window passes over every op once, if it moves (a segmented trace
-    /// profiled with windows): the window starts where the last ended and wraps to the first op,
+    /// profiled with windows): the window starts where the last ended and wraps to the first op
+    /// (or [`TraceSamples::from`]),
     /// so these replays stamp each op exactly once. 1 for a trace stamped whole.
     pub fn windows(&self) -> usize {
         if self.segmented {
-            windows(&self.stamps)
+            windows(&self.stamps, self.from)
         } else {
             1
         }
@@ -4231,8 +4344,8 @@ impl ProfileReport {
     /// The products (ops that read a `B`, or whose description names a matmul: under
     /// `TT_PROBE_STREAM=skip` they read none), each class (label, what, units and `B` bytes) a row of
     /// means over its ops: what a unit reads of `B` in the op's span against what it read ahead,
-    /// and the span's parts beside its slowest unit's work and math (`docs/plans/tensor-parallelism.md`
-    /// T4 item 13d). A unit whose `B` was read ahead reads nothing of it in the span, so `B`'s
+    /// and the span's parts beside its slowest unit's work and math.
+    /// A unit whose `B` was read ahead reads nothing of it in the span, so `B`'s
     /// bytes over the span is not a read rate; the slowest unit's own reads over its own work are.
     fn products_table(&self, out: &mut String, t: &TraceSamples, medians: &[Option<OpTime>]) {
         #[derive(Default)]
@@ -4297,7 +4410,7 @@ impl ProfileReport {
              over the span is what a reader of bytes and spans would call the rate; a unit whose `B` \
              was read ahead reads none of it in the span, which is then its `K` chain (the math \
              role's push, which waits behind the unpacker and so behind data) and the op's fixed \
-             costs (T4 item 13d):\n\n\
+             costs:\n\n\
              | label | what | ops | units | `B` a unit, KB | read ahead | span us | barrier / kernels / \
              control / data us | `B` a unit over the span, GB/s | slowest unit's work us | its push us | \
              its drain us | its `B` in the span, KB | its reads in the span over its work, GB/s | \
@@ -4738,7 +4851,7 @@ impl ProfileReport {
         self.f3_lines(out, t, medians);
     }
 
-    /// F3's ceiling (`docs/plans/kernel-ceiling-and-l2-graph.md` D3): the writer waits that the
+    /// The bound of F3 (`docs/learnings/failed-approaches.md`): the writer waits that the
     /// next op need not wait for, since it touches none of what they drain
     /// ([`OpInfo::writes_unread`]). Told on unit 0 and on each op's last unit to arrive at its
     /// barrier (the least wait there: the barrier's tail), each as an upper bound (the whole wait
@@ -5568,6 +5681,51 @@ impl ProfileReport {
         out
     }
 
+    /// The ops timed whole by their barriers ([`TraceSamples::whole_medians`]): their stamps outran a
+    /// window by themselves, so no table built from an op's stamps holds them. Said beside such a
+    /// table (`what`), so a short table or a blank column is not read as an op that took nothing.
+    fn left_out_line(&self, out: &mut String, t: &TraceSamples, what: &str) {
+        if t.from > 0 {
+            let _ = writeln!(
+                out,
+                "\n**Not in {what}: ops 0 to {} (from `{}`), before the op the windows start at** \
+                 (op {} `{}`, `TT_PROFILE_FROM`): never stamped.\n",
+                t.from - 1,
+                t.ops[0].label,
+                t.from,
+                t.ops[t.from].label
+            );
+        }
+        let whole = t.whole_medians();
+        let ops: Vec<String> = whole
+            .iter()
+            .enumerate()
+            .filter_map(|(k, w)| {
+                let w = (*w)?;
+                Some(format!(
+                    "op {k} `{}`, {:.1} us ({} stamps on its busiest unit, {} a window)",
+                    t.ops[k].label,
+                    self.us(w),
+                    t.stamps.get(k).copied().unwrap_or(0),
+                    window_events()
+                ))
+            })
+            .collect();
+        if ops.is_empty() {
+            return;
+        }
+        let us: u64 = whole.iter().flatten().sum();
+        let _ = writeln!(
+            out,
+            "\n**Not in {what}: the ops whose stamps outran a window by themselves ({}, {:.1} us \
+             a replay), whose kernels, pushing and drains were not seen** (only their whole time, \
+             and the mover's own sums in `waits.tsv`): {}.\n",
+            ops.len(),
+            self.us(us),
+            ops.join("; ")
+        );
+    }
+
     /// What of a trace the profile covers, first: its ops and its time on the card, against a
     /// replay's (`covered`, cycles, the covered ops' spans), and the ops too big for any window,
     /// timed whole by their barriers, on how many units.
@@ -5821,7 +5979,7 @@ impl ProfileReport {
                 covered: t.covered() + t.whole_medians().iter().flatten().count(),
                 ops: t.ops.len(),
                 replays: t.replays as usize,
-                needed: windows(&t.stamps),
+                needed: windows(&t.stamps, t.from),
             })
         };
         self.traces.iter().filter_map(of).collect()
@@ -5908,6 +6066,11 @@ impl ProfileReport {
                     .zip(&t.samples)
                     .filter_map(|((o, b), s)| Some((o.label, (*b)?, s.len()))),
             );
+            self.left_out_line(
+                &mut out,
+                t,
+                "the table above and the parts and kernel tables below",
+            );
             self.pieces_table(&mut out, t);
             self.plans_table(&mut out, t);
             self.units_table(&mut out, t, self.replay_wall_us(id));
@@ -5934,6 +6097,11 @@ impl ProfileReport {
             self.skew_table(&mut out, t);
             self.products_table(&mut out, t, &medians);
             self.push_table(&mut out, t);
+            self.left_out_line(
+                &mut out,
+                t,
+                "the math role's table above (push, push-bound, drain)",
+            );
             self.pipeline_table(&mut out, t);
             self.counter_table(&mut out, t);
             let mut top: Vec<(usize, &OpTime)> = medians
@@ -7291,6 +7459,38 @@ mod tests {
     }
 
     /// The two batches' role times: T0's wait, ready and pop, then T2's wait, reserved and push.
+    /// Tile counters at the default detail arm NC's log and nothing else of the pipeline detail's,
+    /// and size a replay's window by their own column; without counters the detail is as it was.
+    #[test]
+    fn counters_at_the_default_detail_add_nc_log_alone() {
+        use tt_isa::dm::trace_mode as m;
+        let counted = |detail, counters| ProfileOptions {
+            detail,
+            counters,
+            ..ProfileOptions::default()
+        };
+        let table = CounterTable::named("compute").ok();
+        let ops = counted(Detail::Ops, table);
+        assert_eq!(ops.trace_mode() & !m::TOTALS, m::OPS | m::NC_LOG);
+        assert!(ops.logs_nc());
+        assert_eq!(ops.stamp_column(), OPS_WITH_COUNTERS);
+        let plain = counted(Detail::Ops, None);
+        assert_eq!(plain.trace_mode() & !m::TOTALS, m::OPS);
+        assert!(!plain.logs_nc());
+        assert_eq!(plain.stamp_column(), Detail::Ops as usize);
+        let pipe = counted(Detail::Pipeline, table);
+        assert_eq!(
+            pipe.trace_mode() & !m::TOTALS,
+            m::OPS | m::CREDITS | m::NC_LOG
+        );
+        assert!(pipe.logs_nc() && counted(Detail::Pipeline, None).logs_nc());
+        assert_eq!(pipe.stamp_column(), Detail::Pipeline as usize);
+        for d in [Detail::Full, Detail::Release] {
+            assert!(!counted(d, None).logs_nc());
+            assert_eq!(counted(d, None).stamp_column(), d as usize);
+        }
+    }
+
     const ROLE_TIMES: [u64; 12] = [128, 192, 224, 128, 160, 256, 256, 320, 352, 256, 288, 384];
 
     /// A pair's credits (reserve, then push, per batch) join the roles' tables in order, each
@@ -8015,6 +8215,11 @@ mod tests {
                 9 * (hi - lo) as u32 <= WINDOW_EVENTS,
                 "window {lo}..{hi} overflows"
             );
+            // Each op's barrier and the one before the first each write B a row.
+            assert!(
+                hi - lo <= tt_isa::dm::b_totals::ROWS as usize,
+                "window {lo}..{hi} outruns B's rows"
+            );
             for s in &mut seen[first..hi] {
                 *s = true;
             }
@@ -8103,7 +8308,7 @@ mod tests {
         assert!(none.is_empty());
     }
 
-    /// T4 item 13d: a product whose `B` was read ahead shows none of it in its slowest unit's span,
+    /// A product whose `B` was read ahead shows none of it in its slowest unit's span,
     /// one that reads in its span shows its unit's rate over its own work, and an op that reads no
     /// `B` is no product.
     #[test]
@@ -8401,7 +8606,7 @@ mod tests {
                 bare: false
             }
         );
-        assert_eq!(windows(&stamps), 3);
+        assert_eq!(windows(&stamps, 0), 3);
         // Two ops that fit alone but not together: the second's lead is bare, not lost.
         assert_eq!(
             window_at(&[w - 20, w - 20], 1),
@@ -8501,6 +8706,14 @@ mod tests {
             s.contains("op 1 `x` (2 units, 928 stamps on the busiest): 85.0 us"),
             "{s}"
         );
+        // Named beside the tables its stamps would have filled, not left as a blank there.
+        assert!(
+            s.contains(
+                "**Not in the table above and the parts and kernel tables below: the ops whose \
+                 stamps outran a window by themselves (1, 85.0 us a replay)"
+            ) && s.contains("op 1 `x`, 85.0 us (928 stamps on its busiest unit,"),
+            "{s}"
+        );
         let tsv = report.tsv(&|_| "T".into());
         let rows: Vec<&str> = tsv.lines().skip(1).collect();
         assert_eq!(rows.len(), 1, "{tsv}");
@@ -8536,13 +8749,70 @@ mod tests {
         );
     }
 
+    /// A window start (`TT_PROFILE_FROM`): the windows start at that op and wrap back to it, never
+    /// to those before it, which the summary names as never stamped. By label or section, the
+    /// first op that has it; a name no op has, or an index past the end, starts at the first.
+    /// **Control:** without it, the windows wrap to op 0.
+    #[test]
+    fn windows_start_at_the_op_asked_for() {
+        let ops: Vec<OpInfo> = ["embed", "attn", "mlp", "attn"]
+            .iter()
+            .map(|&label| OpInfo {
+                label,
+                section: if label == "mlp" { "layer.1" } else { "" },
+                ..OpInfo::default()
+            })
+            .collect();
+        assert_eq!(WindowFrom::Op(2).index(&ops), 2);
+        assert_eq!(WindowFrom::Op(9).index(&ops), 0);
+        assert_eq!(WindowFrom::Named("attn").index(&ops), 1);
+        assert_eq!(WindowFrom::Named("layer.1").index(&ops), 2);
+        assert_eq!(WindowFrom::Named("none").index(&ops), 0);
+        let firsts = |from| {
+            let options = ProfileOptions {
+                from,
+                ..ProfileOptions::default()
+            };
+            let mut p = Profiler::new(options, 0);
+            let ops = ops.clone();
+            // One op a window: each op's stamps fill one.
+            p.know_trace(7, || (ops, vec![WINDOW_EVENTS - 4; 4], true, Vec::new()));
+            let firsts: Vec<u32> = (0..4)
+                .map(|_| {
+                    let w = p.next_window(7);
+                    p.pending = None;
+                    tt_isa::dm::trace_window(w).1
+                })
+                .collect();
+            (firsts, p.traces[&7].windows())
+        };
+        assert_eq!(
+            firsts(Some(WindowFrom::Named("attn"))),
+            (vec![2, 3, 4, 2], 3)
+        );
+        assert_eq!(firsts(None), (vec![1, 2, 3, 4], 4), "the control");
+        let mut out = String::new();
+        let mut p = three_ops();
+        p.traces.get_mut(&7).unwrap().from = 1;
+        let r = p.report(0);
+        r.left_out_line(&mut out, &r.traces[&7], "this table");
+        assert!(
+            out.contains("ops 0 to 0") && out.contains("op 1 `x`"),
+            "{out}"
+        );
+        out.clear();
+        let r = three_ops().report(0);
+        r.left_out_line(&mut out, &r.traces[&7], "this table");
+        assert!(out.is_empty(), "the control: {out}");
+    }
+
     /// A profile that stopped after one window of three says so, with the replays it would take.
     /// **Control:** once every op is stamped, it says nothing.
     #[test]
     fn a_partial_profile_says_what_it_covers() {
         let mut p = three_ops();
         p.traces.get_mut(&7).unwrap().stamps = vec![WINDOW_EVENTS - 4, WINDOW_EVENTS, 9];
-        assert_eq!(windows(&p.traces[&7].stamps), 3);
+        assert_eq!(windows(&p.traces[&7].stamps, 0), 3);
         let seen: Vec<u32> = (0..3)
             .map(|_| {
                 let w = p.next_window(7);

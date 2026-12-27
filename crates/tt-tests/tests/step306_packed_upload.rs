@@ -2,6 +2,9 @@
 //! packs from an F32 upload (`Session::store_bfp`): the same bytes in every slot, laid interleaved
 //! or by column, in BFP8, BFP4 and BFP2, over the card's DMA and through the BAR.
 //!
+//! A weight given by the block (`Session::upload_bfp_source`, `burn_tt::storage::from_source`), decoded as it is
+//! packed, is the same again.
+//!
 //! The oracle is the card's own conversion (`bfp::compress`, measured against an independent f64
 //! model in `step92_bfp_formats` and `step94_bfp_storage`). The negative control packs with a
 //! truncating rounding and must differ.
@@ -198,6 +201,63 @@ fn burn_storage_of_a_host_tensor_is_packed_on_the_host() {
                 h.iter().zip(&c).all(|(a, b)| a.to_bits() == b.to_bits()),
                 "{f:?}: the host-packed weight decodes as the card-packed one"
             );
+        }
+    });
+}
+
+/// A matrix given by the block is the matrix uploaded whole, slot for slot, over the card's DMA and through the
+/// BAR; through Burn it is the tensor `with_storage` makes, in F32 too (which, as BF16, takes the whole matrix).
+/// The control: a source with one value changed differs.
+#[test]
+fn a_matrix_given_by_the_block_is_the_matrix() {
+    use burn_tt::storage::{from_source, Rows, TensorStorageExt};
+    use std::sync::Arc;
+    let (rows, cols) = (70, 1100);
+    let v = values(rows, cols, 31);
+    let mut other = v.clone();
+    other[37 * cols + 1033] = -7.25;
+    with_session(|s| {
+        for dma in [true, false] {
+            s.set_host_dma(dma);
+            for format in FORMATS {
+                let mut of = |v: &[f32], whole: bool| {
+                    let t = match whole {
+                        true => s.upload_bfp(v, rows, cols, format),
+                        false => s.upload_bfp_source(&Rows::new(v, [rows, cols]), format),
+                    };
+                    let t = t.unwrap().as_bfp().unwrap();
+                    let slots = slots(s, &t);
+                    s.free_bfp(t).unwrap();
+                    slots
+                };
+                let whole = of(&v, true);
+                assert!(of(&v, false) == whole, "{format:?}, DMA {dma}");
+                assert!(of(&other, false) != whole, "the control, {format:?}");
+            }
+        }
+    });
+    use burn::tensor::{Tensor, TensorData};
+    use burn_tt::storage::StorageFormat as F;
+    use tt_tests::burn_device::{with_device, Config};
+    with_device(Config::default(), |d| {
+        fn both<B: burn_tt::storage::StorageBackend>(
+            (v, dims): (&[f32], [usize; 2]),
+            f: F,
+            d: &B::Device,
+        ) {
+            let bits = |t: Tensor<B, 2>| -> Vec<u32> {
+                assert_eq!((t.dims(), t.storage_format()), (dims, f));
+                let v = t.into_data().to_vec::<f32>().unwrap();
+                v.into_iter().map(f32::to_bits).collect()
+            };
+            let source = Arc::new(Rows::new(v.to_vec(), dims));
+            let whole = Tensor::<B, 2>::from_data(TensorData::new(v.to_vec(), dims), d);
+            let (got, want) = (from_source::<B>(source, f, d), whole.with_storage(f));
+            assert!(bits(got) == bits(want), "{f:?}");
+        }
+        for f in [F::Bfp8, F::Bfp4, F::Bfp2, F::F32] {
+            both::<burn_tt::TtBackend>((&v, [rows, cols]), f, &d);
+            both::<burn_tt::Tt>((&v, [rows, cols]), f, &d);
         }
     });
 }

@@ -1,9 +1,9 @@
-//! `Diagrams/Src/Bits32.lua` -> `tt_isa::isa`.
+//! `Diagrams/Src/Bits32.py` -> `tt_isa::isa`.
 //!
 //! The Tensix instruction set is described twice in the specification, in two
 //! notations written for two different readers:
 //!
-//! * `Diagrams/Src/Bits32.lua` — a drawing script. Each entry places labelled
+//! * `Diagrams/Src/Bits32.py` — a drawing script. Each entry places labelled
 //!   rectangles over a word, and the rectangles are the bit fields.
 //! * Each instruction page's `## Syntax` block — a hand-written C macro call
 //!   template, `TT_PACR(/* u2 */ CfgContext, …)`, for a human to copy.
@@ -19,8 +19,8 @@
 //! settles that. What this catches is transcription error, which is the failure mode
 //! that actually bites when a human copies 818 bit positions.
 
+pub mod bits32;
 pub mod check;
-pub mod lua;
 pub mod measured;
 pub mod model;
 pub mod provenance;
@@ -45,6 +45,8 @@ pub struct Sources {
     /// Almost always one. `RMWCIB` has four, `TT_RMWCIB0` through `TT_RMWCIB3`,
     /// because the digit is part of its opcode.
     pub variants: BTreeMap<String, Vec<String>>,
+    /// Documented key -> the gates that measured it on Blackhole first.
+    pub corroborated: BTreeMap<String, String>,
     pub report: Report,
 }
 
@@ -58,6 +60,9 @@ pub struct Report {
     pub pairs: usize,
     pub unchecked: Vec<String>,
     pub provenance_counts: BTreeMap<&'static str, usize>,
+    pub corroborated: usize,
+    /// Diagrams of a chip this workspace does not run on.
+    pub elsewhere: Vec<String>,
 }
 
 /// Read the pinned specification, parse both descriptions of the instruction set,
@@ -67,10 +72,10 @@ pub struct Report {
 /// against sources the checks would have rejected.
 pub fn load() -> Result<Sources, String> {
     let root = spec::root()?;
-    let bits32 = std::fs::read_to_string(root.join(spec::BITS32))
+    let source = std::fs::read_to_string(root.join(spec::BITS32))
         .map_err(|e| format!("reading {}: {e}", root.join(spec::BITS32).display()))?;
 
-    let unused = lua::unused(&bits32);
+    let unused = bits32::unused(&source);
     if !unused.is_empty() {
         return Err(format!(
             "SPECIAL_LABELS has entries nothing uses: {}.\n\
@@ -80,41 +85,35 @@ pub fn load() -> Result<Sources, String> {
         ));
     }
 
-    let diagrams = lua::parse(&bits32)?;
-    let mut diagrams = check::dedupe(diagrams)?;
+    let diagrams = bits32::parse(&source)?;
+    let diagrams = check::dedupe(diagrams)?;
     check::structure(&diagrams)?;
 
+    // What a page that names no chip means is the specification's to say.
+    let convention = std::fs::read_to_string(root.join(spec::CONVENTION_PAGE))
+        .map_err(|e| format!("reading {}: {e}", spec::CONVENTION_PAGE))?;
+    if !convention
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .contains(syntax::CONVENTION)
+    {
+        return Err(format!(
+            "{} no longer says \"{}\", which is what attributes an encoding to a chip",
+            spec::CONVENTION_PAGE,
+            syntax::CONVENTION
+        ));
+    }
+
     let mut pages = Vec::new();
-    let mut bare_paths = Vec::new();
     for rel in spec::consumed_files(&root)? {
         if !rel.ends_with(".md") {
             continue;
         }
         let text =
             std::fs::read_to_string(root.join(&rel)).map_err(|e| format!("reading {rel}: {e}"))?;
-        match syntax::parse_page(&rel, &text)? {
-            Some(page) => pages.push(page),
-            // A Blackhole page with no encoding of its own. Whether it delegates to
-            // the Wormhole tree is read from the phrase it uses, not inferred from
-            // its silence.
-            None if rel.starts_with("BlackholeA0/") => {
-                let delegates = text.contains("This document is shared with the Wormhole tree");
-                bare_paths.push((rel, delegates));
-            }
-            None => {}
-        }
+        pages.extend(syntax::parse_page(&rel, &text, describes(&root, &rel)?)?);
     }
-    let bare: Vec<provenance::BlackholePage<'_>> = bare_paths
-        .iter()
-        .map(|(rel, delegates)| provenance::BlackholePage {
-            stem: rel
-                .rsplit('/')
-                .next()
-                .and_then(|f| f.strip_suffix(".md"))
-                .unwrap_or(rel),
-            delegates: *delegates,
-        })
-        .collect();
 
     let crossed = check::cross_check(&diagrams, &pages)?;
 
@@ -130,12 +129,20 @@ pub fn load() -> Result<Sources, String> {
 
     if !crossed.unembedded.is_empty() {
         return Err(format!(
-            "Bits32.lua defines diagrams no page embeds: {}.\n\
+            "Bits32.py defines diagrams no page embeds: {}.\n\
              The page is what says which chip the encoding applies to, so a diagram \
              without one has no provenance.",
             crossed.unembedded.join(", ")
         ));
     }
+
+    // Quasar's own encodings stop here. They share opcodes with this chip's (`0x99` is
+    // `SFPARECIP` on one and `SFPNONLINEAR` on the other), so they must not reach a table
+    // that says what a word means.
+    let mut provenance = provenance::classify(&pages)?;
+    let (mut diagrams, elsewhere): (Vec<_>, Vec<_>) = diagrams
+        .into_iter()
+        .partition(|d| provenance.contains_key(&d.key));
 
     // Two independent ways of asking "is this an instruction?" -- does the diagram
     // carry an opcode at bits 24..31, and does its page document a macro call --
@@ -157,22 +164,14 @@ pub fn load() -> Result<Sources, String> {
         ));
     }
 
-    let mut provenance = provenance::classify(&pages, &bare)?;
     let mut mnemonics = BTreeMap::new();
     let mut variants: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for page in &pages {
-        for (key, call) in page.keys.iter().zip(&page.calls) {
-            mnemonics
-                .entry(key.clone())
-                .or_insert_with(|| call.name.clone());
-        }
-        // A page with one diagram and several macros is documenting several
-        // encodings of it. Only `RMWCIB` does this, and the check in `render`
-        // insists on that.
-        if page.keys.len() == 1 && page.calls.len() > 1 {
-            variants
-                .entry(page.keys[0].clone())
-                .or_insert_with(|| page.calls.iter().map(|c| c.name.clone()).collect());
+    for (key, names) in &crossed.names {
+        mnemonics.insert(key.clone(), names[0].clone());
+        // One diagram and several macros document several encodings of it. Only `RMWCIB`
+        // does this, and the check in `render` insists on that.
+        if names.len() > 1 {
+            variants.insert(key.clone(), names.clone());
         }
     }
 
@@ -184,15 +183,16 @@ pub fn load() -> Result<Sources, String> {
         measured::SOURCE,
         measured::MEASURED,
         &measured::gate_exists(&root),
+        &pages,
         &mut diagrams,
         &mut provenance,
         &mut mnemonics,
     )?;
-    measured::confirm(
-        measured::CONFIRMED,
+    let corroborated = measured::corroborate(
+        measured::CORROBORATED,
         &measured::gate_exists(&root),
         &diagrams,
-        &mut provenance,
+        &provenance,
     )?;
     check::structure(&diagrams)?;
 
@@ -217,6 +217,8 @@ pub fn load() -> Result<Sources, String> {
         pairs: crossed.pairs,
         unchecked: crossed.unchecked.clone(),
         provenance_counts,
+        corroborated: corroborated.len(),
+        elsewhere: elsewhere.into_iter().map(|d| d.key).collect(),
     };
 
     Ok(Sources {
@@ -224,8 +226,35 @@ pub fn load() -> Result<Sources, String> {
         provenance,
         mnemonics,
         variants,
+        corroborated,
         report,
     })
+}
+
+/// The chips a page is about when it says nothing, from where it is in the tree.
+///
+/// A page of the shared tree is about all three ([`syntax::CONVENTION`]). One of a chip's own
+/// tree is about that chip, and about the other if the page of the same name there says it is
+/// shared: `BlackholeA0/NoC/Atomics.md` is three lines that point at Wormhole's.
+fn describes(root: &std::path::Path, rel: &str) -> Result<syntax::Chips, String> {
+    use syntax::Chips;
+    let (rest, own, other, other_tree) = if let Some(r) = rel.strip_prefix("WormholeB0/") {
+        (r, Chips::WORMHOLE, Chips::BLACKHOLE, "BlackholeA0")
+    } else if let Some(r) = rel.strip_prefix("BlackholeA0/") {
+        (r, Chips::BLACKHOLE, Chips::WORMHOLE, "WormholeB0")
+    } else {
+        return Ok(Chips::ALL);
+    };
+    let name = if own == Chips::WORMHOLE {
+        "Wormhole"
+    } else {
+        "Blackhole"
+    };
+    let twin = root.join(other_tree).join(rest);
+    let shared = std::fs::read_to_string(&twin)
+        .map(|t| t.contains(&format!("This document is shared with the {name} tree")))
+        .unwrap_or(false);
+    Ok(if shared { own.with(other) } else { own })
 }
 
 /// Parse and cross-check the specification sources without generating anything.
@@ -244,14 +273,22 @@ pub fn check_sources() -> Result<(), String> {
         r.complete,
     );
     println!(
-        "ok: {} pages, {} (diagram, macro) pairs agree on names, widths, signedness and slot positions; \
+        "ok: {} pages, {} (diagram, macro, chip) comparisons agree on names, widths, signedness and slot positions; \
          {} diagram(s) have no syntax block to check against: {}",
         r.pages,
         r.pairs,
         r.unchecked.len(),
         r.unchecked.join(", "),
     );
-    println!("ok: provenance {:?}", r.provenance_counts);
+    println!(
+        "ok: provenance {:?}; {} documented layouts agree with what gates measured first",
+        r.provenance_counts, r.corroborated
+    );
+    println!(
+        "ok: {} diagrams are of another chip alone and left out: {}",
+        r.elsewhere.len(),
+        r.elsewhere.join(", ")
+    );
     Ok(())
 }
 
@@ -268,6 +305,7 @@ pub fn generate(check_only: bool) -> Result<(), String> {
         provenance: &sources.provenance,
         mnemonics: &sources.mnemonics,
         variants: &sources.variants,
+        corroborated: &sources.corroborated,
         spec_rev: crate::pin::SPEC_REV,
     })?;
     let root = crate::util::workspace_root();
@@ -285,7 +323,7 @@ pub fn generate(check_only: bool) -> Result<(), String> {
             Ok(())
         } else {
             Err(format!(
-                "{} is out of date with the pinned Bits32.lua.\n\
+                "{} is out of date with the pinned Bits32.py.\n\
                  Run `cargo xtask gen-isa` and commit the result.",
                 dest.display()
             ))

@@ -1,4 +1,4 @@
-//! A grouped product's pages that hold no tokens read nothing (`docs/plans/operand-reuse.md` R1;
+//! A grouped product's pages that hold no tokens read nothing (`docs/guide/mixture-of-experts.md`;
 //! `Session::matmul_grouped_skipping`, `record::GATHER_INDEXED`'s skip word): the mover drops both
 //! operands of a page whose id is the zero block, and only the table's last page, whose last row is
 //! the slot of every pick not on the card, is still read.

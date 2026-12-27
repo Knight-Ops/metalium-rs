@@ -1,7 +1,7 @@
 //! Blackhole layouts measured on ttsim or silicon, where the specification has only
 //! Wormhole's.
 //!
-//! The specification's `Bits32.lua` is the only encoding source this generator
+//! The specification's `Bits32.py` is the only encoding source this generator
 //! trusts, and for most of the Matrix Unit it draws only Wormhole. Phase 6 found
 //! that one of those drawings is wrong for Blackhole: `MVMUL`'s `AddrMod` sits at
 //! bits 14..15, not 15..16 (`docs/learnings/ttsim-divergence.md` row 42), so an encoder
@@ -31,13 +31,14 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use super::bits32;
 use super::check;
-use super::lua;
 use super::model::{Diagram, Label};
 use super::provenance::Provenance;
+use super::syntax::{Chips, Page, Worded};
 
-/// The measured layouts, in `Bits32.lua`'s dialect.
-pub const SOURCE: &str = include_str!("Bits32_BH.lua");
+/// The measured layouts, in `Bits32.py`'s dialect.
+pub const SOURCE: &str = include_str!("Bits32_BH.py");
 
 /// One measured layout's credentials.
 type FixedBits = (u8, u8, u32);
@@ -62,6 +63,9 @@ pub struct Measured {
     /// Fields whose width differs from the Wormhole diagram's. Each must really
     /// have changed width, and the evidence must exercise the bits it gained.
     pub widened: &'static [&'static str],
+    /// `(our name, the page's)` of every named field, where the page gives Blackhole's
+    /// layout in words: each must sit where the words put it.
+    pub words: &'static [(&'static str, &'static str)],
     /// `(file, test function)` pairs that measured the moved fields.
     pub evidence: &'static [(&'static str, &'static str)],
 }
@@ -77,6 +81,7 @@ pub const MEASURED: &[Measured] = &[
         added_fixed: &[],
         dropped: &[],
         widened: &[],
+        words: &[("WhichUnpacker", "WhichUnpacker")],
         evidence: &[
             (
                 "crates/tt-tests/tests/step104_unpacker_handover.rs",
@@ -98,6 +103,12 @@ pub const MEASURED: &[Measured] = &[
         // The inherited name is historical: BH uses a two-bit clear-value
         // code, not a negative-infinity flag. Checked APIs expose only zero.
         widened: &["NegativeInfSrcA"],
+        words: &[
+            ("NegativeInfSrcA", "ClearValue"),
+            ("BothBanks", "BothBanks"),
+            ("WaitLikeUnpacr", "WaitLikeUnpacr"),
+            ("WhichUnpacker", "WhichUnpacker"),
+        ],
         evidence: &[
             (
                 "crates/tt-tests/tests/step103_source_banks.rs",
@@ -109,70 +120,62 @@ pub const MEASURED: &[Measured] = &[
             ),
         ],
     },
-    Measured {
+];
+
+/// A layout the gates measured on Blackhole before the specification drew it, and that it
+/// now does. `gen-isa` holds the drawing to the measurement.
+pub struct Corroborated {
+    /// The diagram that Blackhole uses.
+    pub key: &'static str,
+    /// `(name, first bit, width)` of what the evidence measured: for a relocated layout the
+    /// fields that moved, for one shared with Wormhole every field. A fixed field has no name.
+    pub fields: &'static [(&'static str, u8, u8)],
+    /// Fields the specification draws wider than was measured, each with what is unmeasured.
+    pub narrower: &'static [(&'static str, &'static str)],
+    pub evidence: &'static [(&'static str, &'static str)],
+}
+
+pub const CORROBORATED: &[Corroborated] = &[
+    Corroborated {
         key: "GMPOOL_BH",
-        supersedes: "GMPOOL",
-        moved: &[],
-        replaced_fixed: &[],
-        added_fixed: &[(19, 1, 1)],
-        dropped: &[],
-        widened: &[],
+        fields: &[("AddrMod", 15, 2), ("ArgMax", 14, 1), ("", 19, 1)],
+        narrower: &[("AddrMod", "its third bit, 17: no gate sets it")],
         evidence: &[(
             "crates/tt-tests/tests/step75_fpu_pooling.rs",
             "matrix_pooling_uses_explicit_weights_and_releases_banks",
         )],
     },
-    Measured {
+    Corroborated {
         key: "GAPOOL_BH",
-        supersedes: "GAPOOL",
-        moved: &[],
-        replaced_fixed: &[],
-        added_fixed: &[(19, 1, 1)],
-        dropped: &[],
-        widened: &[],
+        fields: &[("AddrMod", 15, 2), ("", 19, 1)],
+        narrower: &[("AddrMod", "as `GMPOOL_BH`")],
         evidence: &[(
             "crates/tt-tests/tests/step75_fpu_pooling.rs",
             "matrix_pooling_uses_explicit_weights_and_releases_banks",
         )],
     },
-    Measured {
+    Corroborated {
         key: "MVMUL_BH",
-        supersedes: "MVMUL",
-        replaced_fixed: &[],
-        added_fixed: &[],
-        moved: &["AddrMod"],
-        dropped: &[],
-        widened: &["AddrMod"],
+        fields: &[("AddrMod", 14, 3)],
+        narrower: &[],
         evidence: &[(
             "crates/tt-tests/tests/step9_matmul.rs",
             "mvmul_addr_mod_sits_one_bit_lower_on_blackhole",
         )],
     },
-    Measured {
+    Corroborated {
         key: "MOVA2D_BH",
-        supersedes: "MOVA2D",
-        replaced_fixed: &[],
-        added_fixed: &[],
-        moved: &["AddrMod"],
-        dropped: &[],
-        widened: &["AddrMod"],
+        fields: &[("AddrMod", 14, 3)],
+        narrower: &[],
         evidence: &[(
             "crates/tt-tests/tests/probe_src.rs",
             "mov_to_dst_addr_mod_sits_one_bit_lower_on_blackhole",
         )],
     },
-    // `BroadcastCol0` and `Broadcast1RowTo8` move with `Move4Rows`: the three are
-    // LLK's three-bit `instr_mod` at bit 11. Only `Move4Rows` is measured; the
-    // broadcasts' positions rest on LLK (`MOV_1_ROW_D0_BRCST` = 1,
-    // `MOV_8_ROW_BRCST` = 2) until a gate exercises them.
-    Measured {
+    Corroborated {
         key: "MOVB2D_BH",
-        supersedes: "MOVB2D",
-        replaced_fixed: &[],
-        added_fixed: &[],
-        moved: &["BroadcastCol0", "Broadcast1RowTo8", "Move4Rows", "AddrMod"],
-        dropped: &[],
-        widened: &["AddrMod"],
+        fields: &[("Move4Rows", 13, 1), ("AddrMod", 14, 3)],
+        narrower: &[],
         evidence: &[
             (
                 "crates/tt-tests/tests/probe_src.rs",
@@ -184,53 +187,37 @@ pub const MEASURED: &[Measured] = &[
             ),
         ],
     },
-    Measured {
+    Corroborated {
         key: "MOVD2A_BH",
-        supersedes: "MOVD2A",
-        replaced_fixed: &[],
-        added_fixed: &[],
-        moved: &["AddrMod"],
-        dropped: &[],
-        widened: &["AddrMod"],
+        fields: &[("AddrMod", 14, 3)],
+        narrower: &[],
         evidence: &[(
             "crates/tt-tests/tests/step9_matmul.rs",
             "mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole",
         )],
     },
-    Measured {
+    Corroborated {
         key: "MOVD2B_BH",
-        supersedes: "MOVD2B",
-        replaced_fixed: &[],
-        added_fixed: &[],
-        moved: &["AddrMod"],
-        dropped: &[],
-        widened: &["AddrMod"],
+        fields: &[("AddrMod", 14, 3)],
+        narrower: &[],
         evidence: &[(
             "crates/tt-tests/tests/step9_matmul.rs",
             "mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole",
         )],
     },
-    Measured {
+    Corroborated {
         key: "MOVB2A_BH",
-        supersedes: "MOVB2A",
-        replaced_fixed: &[],
-        added_fixed: &[],
-        moved: &["AddrMod"],
-        dropped: &[],
-        widened: &["AddrMod"],
+        fields: &[("AddrMod", 14, 3)],
+        narrower: &[],
         evidence: &[(
             "crates/tt-tests/tests/step9_matmul.rs",
             "mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole",
         )],
     },
-    Measured {
+    Corroborated {
         key: "ELWADD_BH",
-        supersedes: "ELWADD",
-        replaced_fixed: &[],
-        added_fixed: &[],
-        moved: &["AddrMod"],
-        dropped: &[],
-        widened: &["AddrMod"],
+        fields: &[("AddrMod", 14, 3)],
+        narrower: &[],
         evidence: &[
             (
                 "crates/tt-tests/tests/step9_matmul.rs",
@@ -246,14 +233,10 @@ pub const MEASURED: &[Measured] = &[
             ),
         ],
     },
-    Measured {
+    Corroborated {
         key: "ELWSUB_BH",
-        supersedes: "ELWSUB",
-        replaced_fixed: &[],
-        added_fixed: &[],
-        moved: &["AddrMod"],
-        dropped: &[],
-        widened: &["AddrMod"],
+        fields: &[("AddrMod", 14, 3)],
+        narrower: &[],
         evidence: &[
             (
                 "crates/tt-tests/tests/step9_matmul.rs",
@@ -269,14 +252,10 @@ pub const MEASURED: &[Measured] = &[
             ),
         ],
     },
-    Measured {
+    Corroborated {
         key: "ELWMUL_BH",
-        supersedes: "ELWMUL",
-        replaced_fixed: &[],
-        added_fixed: &[],
-        moved: &["AddrMod"],
-        dropped: &[],
-        widened: &["AddrMod"],
+        fields: &[("AddrMod", 14, 3)],
+        narrower: &[],
         evidence: &[
             (
                 "crates/tt-tests/tests/step9_matmul.rs",
@@ -292,114 +271,73 @@ pub const MEASURED: &[Measured] = &[
             ),
         ],
     },
-    Measured {
+    Corroborated {
         key: "DOTPV_BH",
-        supersedes: "DOTPV",
-        replaced_fixed: &[],
-        added_fixed: &[],
-        moved: &["AddrMod"],
-        dropped: &[],
-        widened: &["AddrMod"],
+        fields: &[("AddrMod", 14, 3)],
+        narrower: &[],
         evidence: &[(
             "crates/tt-tests/tests/step9_matmul.rs",
             "matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole",
         )],
     },
-    Measured {
+    Corroborated {
         key: "MOVDBGA2D_BH",
-        supersedes: "MOVDBGA2D",
-        replaced_fixed: &[],
-        added_fixed: &[],
-        moved: &["AddrMod"],
-        dropped: &[],
-        widened: &["AddrMod"],
+        fields: &[("AddrMod", 14, 3)],
+        narrower: &[],
         evidence: &[(
             "crates/tt-tests/tests/step9_matmul.rs",
             "matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole",
         )],
     },
-    Measured {
+    Corroborated {
         key: "SHIFTXB_BH",
-        supersedes: "SHIFTXB",
-        replaced_fixed: &[],
-        added_fixed: &[],
-        moved: &["AddrMod"],
-        dropped: &[],
-        widened: &["AddrMod"],
+        fields: &[("AddrMod", 14, 3)],
+        narrower: &[],
         evidence: &[(
             "crates/tt-tests/tests/step9_matmul.rs",
             "shiftxb_addr_mod_sits_one_bit_lower_on_blackhole",
         )],
     },
-    // LLK's Blackhole `ZEROACC` is `clear_mode << 19`, `use_32_bit_mode << 18`,
-    // `clear_zero_flags << 17`, `addr_mode << 14`. `clear_zero_flags` is not drawn:
-    // nothing has measured it, so the encoder cannot set it.
-    Measured {
+    Corroborated {
         key: "ZEROACC_BH",
-        supersedes: "ZEROACC",
-        replaced_fixed: &[],
-        added_fixed: &[],
-        moved: &["AddrMod", "UseDst32b"],
-        dropped: &[(
-            "Revert",
-            "its Wormhole bit 18 is `UseDst32b` on Blackhole (measured, and LLK's \
-             `use_32_bit_mode << 18`); LLK has no such field, and Wormhole's \
-             `ZEROACC.md` makes any use of it `UndefinedBehavior`",
-        )],
-        widened: &["AddrMod"],
+        fields: &[("AddrMod", 14, 3), ("UseDst32b", 18, 1), ("Mode", 19, 2)],
+        narrower: &[("Mode", "its third bit, 21: no documented mode reaches it")],
         evidence: &[(
             "crates/tt-tests/tests/step9_matmul.rs",
             "zeroacc_addr_mod_and_use_dst32b_on_blackhole",
         )],
     },
-];
-
-/// Does `file` (relative to the workspace root) define `fn name(`?
-/// A `WormholeOnly` layout a gate ran on Blackhole and found unchanged.
-pub struct Confirmed {
-    /// The diagram key, as the specification draws it.
-    pub key: &'static str,
-    /// Every field of the diagram, each set to more than one value by the
-    /// evidence: a field the gate never moved is not confirmed, so the list
-    /// must name them all.
-    pub exercised: &'static [&'static str],
-    /// `(file, test function)` pairs: ttsim and silicon, both.
-    pub evidence: &'static [(&'static str, &'static str)],
-}
-
-pub const CONFIRMED: &[Confirmed] = &[
-    Confirmed {
-        // Immediate multiplication and the other new scalar families refuse
-        // ttsim; they retain WormholeOnly provenance despite silicon coverage.
+    Corroborated {
         key: "MULDMAREG",
-        exercised: &["ResultReg", "RightReg", "LeftReg"],
+        fields: &[("ResultReg", 12, 6), ("RightReg", 6, 6), ("LeftReg", 0, 6)],
+        narrower: &[],
         evidence: &[(
             "crates/tt-tests/tests/step100_scalar_config.rs",
             "scalar_register_and_immediate_semantics",
         )],
     },
-    Confirmed {
-        // The register form; the six-bit immediate form (`ADDDMAREGi`) runs
-        // on silicon (`adddmareg_adds_an_immediate`) but not on ttsim
-        // (divergence row 67), so it is not confirmed here.
+    Corroborated {
         key: "ADDDMAREG",
-        exercised: &["ResultReg", "RightReg", "LeftReg"],
+        fields: &[("ResultReg", 12, 6), ("RightReg", 6, 6), ("LeftReg", 0, 6)],
+        narrower: &[],
         evidence: &[(
             "crates/tt-tests/tests/step38_gpr_add.rs",
             "adddmareg_adds_two_registers",
         )],
     },
-    Confirmed {
+    Corroborated {
         key: "MOP",
-        exercised: &["Template", "Count1", "MaskLo"],
+        fields: &[("Template", 23, 1), ("Count1", 16, 7), ("MaskLo", 0, 16)],
+        narrower: &[],
         evidence: &[(
             "crates/tt-tests/tests/step36_mop.rs",
             "a_mop_expands_as_the_page_models_it",
         )],
     },
-    Confirmed {
+    Corroborated {
         key: "MOP_CFG",
-        exercised: &["MaskHi"],
+        fields: &[("MaskHi", 0, 16)],
+        narrower: &[],
         evidence: &[(
             "crates/tt-tests/tests/step36_mop.rs",
             "a_mop_expands_as_the_page_models_it",
@@ -407,75 +345,94 @@ pub const CONFIRMED: &[Confirmed] = &[
     },
 ];
 
-/// Mark each [`CONFIRMED`] layout so. Refused unless it is `WormholeOnly` --
-/// a confirmation never overrides documentation or a measurement, so the day
-/// upstream documents it is a build failure that says to drop the row -- and
-/// unless its gate exists and it names every field of the diagram.
-pub fn confirm(
-    table: &[Confirmed],
+/// Hold the specification's drawings to what was measured, and name the gates of each.
+///
+/// A refusal here means documentation and silicon disagree: one of them is wrong, and which
+/// has to be found out before anything is generated.
+pub fn corroborate(
+    table: &[Corroborated],
     gate_exists: &dyn Fn(&str, &str) -> bool,
     diagrams: &[Diagram],
-    provenance: &mut BTreeMap<String, (Provenance, String)>,
-) -> Result<(), String> {
+    provenance: &BTreeMap<String, (Provenance, String)>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
     for c in table {
-        let Some((p, page)) = provenance.get(c.key).cloned() else {
-            return Err(format!("confirmed layout `{}` is not in the table", c.key));
-        };
-        if p != Provenance::WormholeOnly {
-            return Err(format!(
-                "`{}` is {}, not WormholeOnly: a confirmation only stands in for missing \
-                 documentation; drop its row from `CONFIRMED`",
-                c.key,
-                p.variant_name()
-            ));
-        }
-        if c.evidence.is_empty() {
-            return Err(format!("confirmed layout `{}` names no gate", c.key));
-        }
-        for (file, name) in c.evidence {
-            if !gate_exists(file, name) {
+        match provenance.get(c.key) {
+            Some((Provenance::Blackhole | Provenance::SharedWithWormhole, _)) => {}
+            Some((other, page)) => {
                 return Err(format!(
-                    "confirmed layout `{}` cites `{file}::{name}`, which does not exist",
+                    "`{}` was measured on Blackhole, and `{page}` now makes it {}: the \
+                     specification no longer documents what the gates found",
+                    c.key,
+                    other.variant_name()
+                ))
+            }
+            None => {
+                return Err(format!(
+                    "corroborated layout `{}` is not in the table",
                     c.key
-                ));
+                ))
             }
         }
         let d = diagrams
             .iter()
             .find(|d| d.key == c.key)
-            .ok_or_else(|| format!("confirmed layout `{}` has no diagram", c.key))?;
-        let mut fields: Vec<&str> = d
-            .fields
-            .iter()
-            .filter_map(|f| match &f.label {
-                Label::Named { name, .. } => Some(name.as_str()),
-                _ => None,
-            })
-            .collect();
-        let mut named: Vec<&str> = c.exercised.to_vec();
-        fields.sort_unstable();
-        named.sort_unstable();
-        if fields != named {
-            return Err(format!(
-                "confirmed layout `{}` exercises {named:?}, but its fields are {fields:?}: \
-                 every field must be exercised",
-                c.key
-            ));
+            .ok_or_else(|| format!("corroborated layout `{}` has no diagram", c.key))?;
+        for &(name, first, width) in c.fields {
+            let drawn = d
+                .fields
+                .iter()
+                .find(|f| match &f.label {
+                    Label::Named { name: n, .. } => n == name,
+                    Label::Fixed { .. } => name.is_empty() && f.first_bit == first,
+                    Label::Computed { .. } => false,
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "`{}` does not draw `{name}`, measured at bit {first}",
+                        c.key
+                    )
+                })?;
+            let narrower = c.narrower.iter().any(|(n, _)| *n == name);
+            if drawn.first_bit != first || drawn.width < width || (drawn.width != width) != narrower
+            {
+                return Err(format!(
+                    "`{}` draws `{name}` at bit {}, {} wide; it was measured at bit {first}, \
+                     {width} wide",
+                    c.key, drawn.first_bit, drawn.width
+                ));
+            }
         }
-        let evidence = c
-            .evidence
-            .iter()
-            .map(|(f, n)| format!("{f}::{n}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        provenance.insert(
-            c.key.to_string(),
-            (Provenance::Confirmed { evidence }, page),
-        );
+        out.insert(c.key.to_string(), gates(c.key, c.evidence, gate_exists)?);
     }
-    Ok(())
+    Ok(out)
 }
 
+/// The gates of a layout, joined for its documentation. Each must exist.
+fn gates(
+    key: &str,
+    evidence: &[(&str, &str)],
+    gate_exists: &dyn Fn(&str, &str) -> bool,
+) -> Result<String, String> {
+    if evidence.is_empty() {
+        return Err(format!("`{key}` names no gate that measured it"));
+    }
+    for (file, name) in evidence {
+        if !gate_exists(file, name) {
+            return Err(format!(
+                "`{key}` cites `{file}::{name}` as its evidence, and there is no such \
+                 test. The layout is only as good as the gate that measured it."
+            ));
+        }
+    }
+    Ok(evidence
+        .iter()
+        .map(|(f, n)| format!("{f}::{n}"))
+        .collect::<Vec<_>>()
+        .join(", "))
+}
+
+/// Does `file` (relative to the workspace root) define `fn name(`?
 pub fn gate_exists(root: &Path) -> impl Fn(&str, &str) -> bool + '_ {
     move |file, name| {
         std::fs::read_to_string(root.join(file))
@@ -492,11 +449,12 @@ pub fn apply(
     source: &str,
     table: &[Measured],
     gate_exists: &dyn Fn(&str, &str) -> bool,
+    pages: &[Page],
     diagrams: &mut Vec<Diagram>,
     provenance: &mut BTreeMap<String, (Provenance, String)>,
     mnemonics: &mut BTreeMap<String, String>,
 ) -> Result<(), String> {
-    let measured = check::dedupe(lua::parse(source)?)?;
+    let measured = check::dedupe(bits32::parse(source)?)?;
 
     for d in &measured {
         if !table.iter().any(|m| m.key == d.key) {
@@ -510,7 +468,7 @@ pub fn apply(
     for m in table {
         let Some(d) = measured.iter().find(|d| d.key == m.key) else {
             return Err(format!(
-                "`MEASURED` lists `{}`, which `Bits32_BH.lua` does not define",
+                "`MEASURED` lists `{}`, which `Bits32_BH.py` does not define",
                 m.key
             ));
         };
@@ -548,18 +506,8 @@ pub fn apply(
             None => return Err(format!("`{}` has no provenance", m.supersedes)),
         }
         compare(d, wh, m)?;
-        if m.evidence.is_empty() {
-            return Err(format!("`{}` names no gate that measured it", m.key));
-        }
-        for (file, name) in m.evidence {
-            if !gate_exists(file, name) {
-                return Err(format!(
-                    "`{}` cites `{file}::{name}` as its evidence, and there is no such \
-                     test. The layout is only as good as the gate that measured it.",
-                    m.key
-                ));
-            }
-        }
+        agrees_in_words(d, m, words(pages, &provenance[m.supersedes].1))?;
+        gates(m.key, m.evidence, gate_exists)?;
     }
 
     for m in table {
@@ -574,12 +522,8 @@ pub fn apply(
                 page.clone(),
             ),
         );
-        let evidence = m
-            .evidence
-            .iter()
-            .map(|(f, n)| format!("{f}::{n}"))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let evidence = gates(m.key, m.evidence, gate_exists)?;
+        let worded = words(pages, &page).is_some();
         provenance.insert(
             m.key.to_string(),
             (
@@ -588,6 +532,7 @@ pub fn apply(
                     moved: m.moved.iter().map(|s| s.to_string()).collect(),
                     dropped: m.dropped.iter().map(|(s, _)| s.to_string()).collect(),
                     widened: m.widened.iter().map(|s| s.to_string()).collect(),
+                    worded,
                 },
                 page,
             ),
@@ -596,6 +541,56 @@ pub fn apply(
             mnemonics.insert(m.key.to_string(), mnemonic);
         }
         diagrams.push(d);
+    }
+    Ok(())
+}
+
+/// The layout `page` gives for Blackhole in words, if it does.
+fn words<'a>(pages: &'a [Page], page: &str) -> Option<&'a Worded> {
+    pages
+        .iter()
+        .find(|p| p.path == page)?
+        .worded
+        .iter()
+        .find(|w| w.chips.has(Chips::BLACKHOLE))
+}
+
+/// Every field of a measured layout sits where the page's words put it, and a fixed one
+/// covers only bits the words name.
+fn agrees_in_words(d: &Diagram, m: &Measured, words: Option<&Worded>) -> Result<(), String> {
+    let Some(words) = words else {
+        return match m.words {
+            [] => Ok(()),
+            _ => Err(format!("`{}`: its page no longer gives it in words", m.key)),
+        };
+    };
+    let mask = |first: u8, width: u8| (((1u64 << width) - 1) << first) as u32;
+    let all = words
+        .fields
+        .iter()
+        .fold(0, |a, (_, first, width)| a | mask(*first, *width));
+    for f in &d.fields {
+        let ok = match &f.label {
+            Label::Named { name, .. } => {
+                let theirs = m.words.iter().find(|(ours, _)| ours == name);
+                theirs.is_some_and(|(_, theirs)| {
+                    words
+                        .fields
+                        .iter()
+                        .any(|w| w.0 == *theirs && (w.1, w.2) == (f.first_bit, f.width))
+                })
+            }
+            _ => f.first_bit == 24 || f.mask() & !all == 0,
+        };
+        if !ok {
+            return Err(format!(
+                "`{}`: bits {}..={} disagree with the page's words {:?}",
+                m.key,
+                f.first_bit,
+                f.last_bit(),
+                words.fields
+            ));
+        }
     }
     Ok(())
 }
@@ -769,28 +764,24 @@ mod tests {
     use super::*;
 
     const SPEC: &str = r#"
-local diagrams = {
-  FOO = function()
-    return Bits32{
-      {0, 10, "Imm"},
-      {15, 2, "AddrMod"},
-      {20, 1, "0"},
-      {24, 8, "0x26"},
-    }
-  end,
+DIAGRAMS = {
+    "FOO": diagram(
+        (0, 10, "Imm"),
+        (15, 2, "AddrMod"),
+        (20, 1, "0"),
+        (24, 8, "0x26"),
+    ),
 }
 "#;
 
     const GOOD: &str = r#"
-local diagrams = {
-  FOO_BH = function()
-    return Bits32{
-      {0, 10, "Imm"},
-      {14, 2, "AddrMod"},
-      {20, 1, "0"},
-      {24, 8, "0x26"},
-    }
-  end,
+DIAGRAMS = {
+    "FOO_BH": diagram(
+        (0, 10, "Imm"),
+        (14, 2, "AddrMod"),
+        (20, 1, "0"),
+        (24, 8, "0x26"),
+    ),
 }
 "#;
 
@@ -802,11 +793,12 @@ local diagrams = {
         moved: &["AddrMod"],
         dropped: &[],
         widened: &[],
+        words: &[],
         evidence: &[("some/test.rs", "measured_it")],
     };
 
     fn run(source: &str, table: &[Measured], prov: Provenance) -> Result<Vec<Diagram>, String> {
-        let mut diagrams = lua::parse(SPEC).unwrap();
+        let mut diagrams = bits32::parse(SPEC).unwrap();
         let mut provenance = BTreeMap::from([("FOO".to_string(), (prov, "WH/FOO.md".to_string()))]);
         let mut mnemonics = BTreeMap::from([("FOO".to_string(), "TT_FOO".to_string())]);
         let exists = |f: &str, n: &str| f == "some/test.rs" && n == "measured_it";
@@ -814,6 +806,7 @@ local diagrams = {
             source,
             table,
             &exists,
+            &[],
             &mut diagrams,
             &mut provenance,
             &mut mnemonics,
@@ -847,7 +840,7 @@ local diagrams = {
 
     #[test]
     fn required_fixed_bits_need_credentials_and_undrawn_positions() {
-        let source = GOOD.replace("{20, 1, \"0\"}", "{19, 1, \"1\"},\n      {20, 1, \"0\"}");
+        let source = GOOD.replace("(20, 1, \"0\")", "(19, 1, \"1\"),\n        (20, 1, \"0\")");
         rejects(
             &source,
             &[ROW],
@@ -883,7 +876,7 @@ local diagrams = {
 
     #[test]
     fn fixed_mode_replacements_require_exact_credentials_and_protected_bits() {
-        let source = GOOD.replace("{20, 1, \"0\"}", "{20, 2, \"3\"}");
+        let source = GOOD.replace("(20, 1, \"0\")", "(20, 2, \"3\")");
         rejects(
             &source,
             &[ROW],
@@ -939,7 +932,8 @@ local diagrams = {
 
     #[test]
     fn credentials_without_an_override_are_refused() {
-        let empty = "\nlocal diagrams = {\n  BAR_BH = function()\n    return Bits32{\n      {24, 8, \"0x01\"},\n    }\n  end,\n}\n";
+        let empty =
+            "\nDIAGRAMS = {\n    \"BAR_BH\": diagram(\n        (24, 8, \"0x01\"),\n    ),\n}\n";
         let row = Measured {
             key: "BAR_BH",
             supersedes: "BAR",
@@ -948,13 +942,14 @@ local diagrams = {
             moved: &[],
             dropped: &[],
             widened: &[],
+            words: &[],
             evidence: &[],
         };
         rejects(
             empty,
             &[ROW, row],
             Provenance::WormholeOnly,
-            "which `Bits32_BH.lua` does not define",
+            "which `Bits32_BH.py` does not define",
         );
     }
 
@@ -1006,7 +1001,7 @@ local diagrams = {
 
     #[test]
     fn a_stale_listing_is_refused() {
-        let same = GOOD.replace("{14, 2, \"AddrMod\"}", "{15, 2, \"AddrMod\"}");
+        let same = GOOD.replace("(14, 2, \"AddrMod\")", "(15, 2, \"AddrMod\")");
         rejects(&same, &[ROW], Provenance::WormholeOnly, "A stale listing");
     }
 
@@ -1019,13 +1014,13 @@ local diagrams = {
             "different opcode",
         );
         rejects(
-            &GOOD.replace("{14, 2, \"AddrMod\"}", "{14, 1, \"AddrMod\"}"),
+            &GOOD.replace("(14, 2, \"AddrMod\")", "(14, 1, \"AddrMod\")"),
             &[ROW],
             Provenance::WormholeOnly,
             "changes the width",
         );
         rejects(
-            &GOOD.replace("{20, 1, \"0\"}", "{21, 1, \"0\"}"),
+            &GOOD.replace("(20, 1, \"0\")", "(21, 1, \"0\")"),
             &[ROW],
             Provenance::WormholeOnly,
             "fixed field",
@@ -1044,21 +1039,19 @@ local diagrams = {
 
     /// `FOO` with a `Revert` bit at 18, which the Blackhole layout below drops.
     const SPEC_WITH_REVERT: &str = r#"
-local diagrams = {
-  FOO = function()
-    return Bits32{
-      {0, 10, "Imm"},
-      {15, 2, "AddrMod"},
-      {18, 1, "Revert"},
-      {20, 1, "0"},
-      {24, 8, "0x26"},
-    }
-  end,
+DIAGRAMS = {
+    "FOO": diagram(
+        (0, 10, "Imm"),
+        (15, 2, "AddrMod"),
+        (18, 1, "Revert"),
+        (20, 1, "0"),
+        (24, 8, "0x26"),
+    ),
 }
 "#;
 
     fn run_with_revert(source: &str, table: &[Measured]) -> Result<(), String> {
-        let mut diagrams = lua::parse(SPEC_WITH_REVERT).unwrap();
+        let mut diagrams = bits32::parse(SPEC_WITH_REVERT).unwrap();
         let mut provenance = BTreeMap::from([(
             "FOO".to_string(),
             (Provenance::WormholeOnly, "WH/FOO.md".to_string()),
@@ -1069,6 +1062,7 @@ local diagrams = {
             source,
             table,
             &exists,
+            &[],
             &mut diagrams,
             &mut provenance,
             &mut mnemonics,
@@ -1105,15 +1099,13 @@ local diagrams = {
     #[test]
     fn a_width_change_must_be_listed_and_real() {
         const WIDE: &str = r#"
-local diagrams = {
-  FOO_BH = function()
-    return Bits32{
-      {0, 10, "Imm"},
-      {14, 3, "AddrMod"},
-      {20, 1, "0"},
-      {24, 8, "0x26"},
-    }
-  end,
+DIAGRAMS = {
+    "FOO_BH": diagram(
+        (0, 10, "Imm"),
+        (14, 3, "AddrMod"),
+        (20, 1, "0"),
+        (24, 8, "0x26"),
+    ),
 }
 "#;
         let widened = Measured {
@@ -1146,7 +1138,7 @@ local diagrams = {
             key: "FOO_MEASURED",
             ..ROW
         };
-        let mut diagrams = lua::parse(SPEC).unwrap();
+        let mut diagrams = bits32::parse(SPEC).unwrap();
         let mut provenance = BTreeMap::from([(
             "FOO".to_string(),
             (Provenance::WormholeOnly, "p".to_string()),
@@ -1155,6 +1147,7 @@ local diagrams = {
             &src,
             &[row],
             &|_, _| true,
+            &[],
             &mut diagrams,
             &mut provenance,
             &mut BTreeMap::new(),
@@ -1174,66 +1167,99 @@ local diagrams = {
                 assert!(exists(file, name), "{}: {file}::{name} is missing", m.key);
             }
         }
-        let parsed = lua::parse(SOURCE).unwrap();
+        for c in CORROBORATED {
+            for (file, name) in c.evidence {
+                assert!(exists(file, name), "{}: {file}::{name} is missing", c.key);
+            }
+        }
+        let parsed = bits32::parse(SOURCE).unwrap();
         assert_eq!(parsed.len(), MEASURED.len());
     }
 
-    const CONFIRM: Confirmed = Confirmed {
+    /// The page's words are a second source: a fixed or named field that they put elsewhere
+    /// is refused.
+    #[test]
+    fn a_layout_in_words_must_agree() {
+        let d = &bits32::parse(GOOD).unwrap()[0];
+        let row = Measured {
+            words: &[("Imm", "Number"), ("AddrMod", "AddrMod")],
+            ..ROW
+        };
+        let words = |addr_mod: u8| Worded {
+            chips: Chips::BLACKHOLE,
+            fields: vec![
+                ("Number".into(), 0, 10),
+                ("AddrMod".into(), addr_mod, 2),
+                ("Zero".into(), 20, 1),
+            ],
+        };
+        agrees_in_words(d, &row, Some(&words(14))).unwrap();
+        let err = agrees_in_words(d, &row, Some(&words(15))).unwrap_err();
+        assert!(err.contains("disagree with the page's words"), "{err}");
+        // A fixed bit the words do not name.
+        let mut unnamed = words(14);
+        unnamed.fields.pop();
+        assert!(agrees_in_words(d, &row, Some(&unnamed)).is_err());
+        // A field of ours the row does not pair.
+        assert!(agrees_in_words(d, &ROW, Some(&words(14))).is_err());
+        // And words that have gone.
+        let err = agrees_in_words(d, &row, None).unwrap_err();
+        assert!(err.contains("no longer gives it in words"), "{err}");
+    }
+
+    const CORROBORATE: Corroborated = Corroborated {
         key: "FOO",
-        exercised: &["Imm", "AddrMod"],
+        fields: &[("AddrMod", 15, 2), ("", 20, 1)],
+        narrower: &[],
         evidence: &[("some/test.rs", "measured_it")],
     };
 
-    fn confirming(row: Confirmed, prov: Provenance) -> Result<Provenance, String> {
-        let diagrams = lua::parse(SPEC).unwrap();
-        let mut provenance = BTreeMap::from([("FOO".to_string(), (prov, "WH/FOO.md".to_string()))]);
+    fn corroborating(row: Corroborated, prov: Provenance) -> Result<String, String> {
+        let diagrams = bits32::parse(SPEC).unwrap();
+        let provenance = BTreeMap::from([("FOO".to_string(), (prov, "FOO.md".to_string()))]);
         let exists = |f: &str, n: &str| f == "some/test.rs" && n == "measured_it";
-        confirm(&[row], &exists, &diagrams, &mut provenance)?;
-        Ok(provenance["FOO"].0.clone())
+        corroborate(&[row], &exists, &diagrams, &provenance).map(|mut m| m.remove("FOO").unwrap())
     }
 
     #[test]
-    fn a_confirmation_marks_a_wormhole_only_layout_and_nothing_else() {
+    fn a_documented_layout_is_held_to_its_measurement() {
         assert_eq!(
-            confirming(CONFIRM, Provenance::WormholeOnly),
-            Ok(Provenance::Confirmed {
-                evidence: "some/test.rs::measured_it".into()
-            })
+            corroborating(CORROBORATE, Provenance::Blackhole).unwrap(),
+            "some/test.rs::measured_it"
         );
-        for documented in [Provenance::Blackhole, Provenance::SharedWithWormhole] {
-            let err = confirming(CONFIRM, documented).unwrap_err();
-            assert!(err.contains("not WormholeOnly"), "{err}");
-        }
-    }
-
-    #[test]
-    fn a_confirmation_needs_its_gate_and_every_field() {
-        let err = confirming(
-            Confirmed {
-                evidence: &[("some/test.rs", "deleted")],
-                ..CONFIRM
-            },
-            Provenance::WormholeOnly,
-        )
-        .unwrap_err();
-        assert!(err.contains("does not exist"), "{err}");
-        let err = confirming(
-            Confirmed {
-                exercised: &["Imm"],
-                ..CONFIRM
-            },
-            Provenance::WormholeOnly,
-        )
-        .unwrap_err();
-        assert!(err.contains("every field must be exercised"), "{err}");
-        let err = confirming(
-            Confirmed {
-                evidence: &[],
-                ..CONFIRM
-            },
-            Provenance::WormholeOnly,
-        )
-        .unwrap_err();
-        assert!(err.contains("names no gate"), "{err}");
+        let refuse = |row: Corroborated, prov: Provenance, expected: &str| {
+            let err = corroborating(row, prov).unwrap_err();
+            assert!(err.contains(expected), "{err}");
+        };
+        // Drawn one bit from where it was measured, or wider without saying so.
+        let moved = Corroborated {
+            fields: &[("AddrMod", 14, 2)],
+            ..CORROBORATE
+        };
+        refuse(moved, Provenance::Blackhole, "measured at bit 14");
+        let wider = Corroborated {
+            fields: &[("AddrMod", 15, 1)],
+            ..CORROBORATE
+        };
+        refuse(wider, Provenance::Blackhole, "2 wide");
+        let said = Corroborated {
+            fields: &[("AddrMod", 15, 1)],
+            narrower: &[("AddrMod", "its second bit")],
+            ..CORROBORATE
+        };
+        corroborating(said, Provenance::Blackhole).unwrap();
+        // A claim that it is narrower, when it is not.
+        let stale = Corroborated {
+            narrower: &[("AddrMod", "x")],
+            ..CORROBORATE
+        };
+        refuse(stale, Provenance::Blackhole, "2 wide");
+        // The specification stops documenting it, or the gate goes.
+        refuse(CORROBORATE, Provenance::WormholeOnly, "no longer documents");
+        let gone = Corroborated {
+            evidence: &[("some/test.rs", "deleted")],
+            ..CORROBORATE
+        };
+        refuse(gone, Provenance::Blackhole, "there is no such test");
     }
 }

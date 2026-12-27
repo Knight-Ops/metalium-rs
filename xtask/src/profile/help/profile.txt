@@ -1,0 +1,36 @@
+usage: cargo xtask profile <command> ...
+
+  Asks a profile a question and gets a short answer. A profile is what
+  `cargo xtask bench|silicon --profile` leaves under target/silicon/profile/. Nothing
+  here needs a card or changes a file. Start with `ls`, then `show`, `top` and `op`.
+
+commands:
+  ls                    this worktree's profiles, newest first, and what each covers
+  show <run>            each trace: how long, where the time went, the costliest labels
+  top <run>             a trace's ops ranked, by label, op or section, on any column
+  op <run> <op>         everything about one op, by its index or label
+  rows <run> <file>     the lines of any of the profile's TSV files: filter, sort, pick
+  <command> --help      its options, with an example
+
+  <run> is `latest`, a run's number from `ls`, or a path to a folder with a profile.
+  <trace> (--trace) is a trace's name, or a part that only one of them has. Quote it.
+  --chip <text> picks one profile where a run has several: chip1, or a test's name.
+  --tsv prints plain rows on stdout, for a script, and the coverage on stderr.
+
+reading an answer:
+  - It starts with how much of the trace was timed. After WARNING: partial, shares are of
+    the timed ops, and totals must not be compared with another profile's.
+  - A column the profile does not have is an error, and a blank cell is never a 0.
+  - A cut list says how many lines are missing.
+
+  Two profiles against each other: cargo xtask profile-diff. What the parts and columns
+  mean: docs/learnings/profiling.md.
+
+example:
+  $ cargo xtask profile top latest --trace Step -n 3
+  Step(9216): 12 of 12 ops timed, 2.35 of 2.40 ms a replay on the card
+  ops      us  share  us_each  longest_op                      mostly  label
+    3  1643.5  70.1%    547.8          11         issue 43%, land 25%  float_matmul
+    2   475.3  20.3%    237.6           7  issue 82%, unexplained 11%  delta rule
+    1   126.9   5.4%    126.9           9  issue 79%, unexplained 13%  attention/pv
+  ... 4 more groups not shown (-n <count> or --all)

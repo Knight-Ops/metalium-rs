@@ -89,7 +89,7 @@ fn b_patterns_round_trip_in_every_channel() {
 }
 
 /// Step 3: the endpoints of a channel are one memory
-/// (`BlackholeA0/README.md:5`), and those of different channels are not --
+/// (`BlackholeA0/README.md`), and those of different channels are not --
 /// through the endpoints the host's NoC #0 owns (`DramChannel::owns`; port 1
 /// is NoC #1's, and a host on NoC #0 there is half of the SYS-1419 hang).
 #[test]

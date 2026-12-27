@@ -50,7 +50,7 @@ const STRIDED_END: u64 = STRIDED_BASE + 32 * 4;
 /// PCIe NIU #0 configuration/status, read-only (`PCIExpressTile/README.md:80`).
 const NIU0_BASE: u64 = 0x1FD0_4000;
 const NIU0_END: u64 = 0x1FD0_6000;
-/// PCIe NIU #1 configuration/status, read-only (`README.md:82`).
+/// PCIe NIU #1 configuration/status, read-only (`README.md`).
 const NIU1_BASE: u64 = 0x1FD1_4000;
 const NIU1_END: u64 = 0x1FD1_6000;
 

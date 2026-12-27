@@ -1,5 +1,5 @@
-//! A grouped mixture-of-experts layer's route table (slice 9, S9.1, `Session::route_pages`,
-//! `tt_kernels::route`; `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`): a chunk's
+//! A grouped mixture-of-experts layer's route table (`Session::route_pages`,
+//! `tt_kernels::route`; `docs/guide/mixture-of-experts.md`): a chunk's
 //! picks counting-sorted by expert into pages of up to 32, on the card.
 //!
 //! The claims, against a plain-Rust counting sort written here (exact integers, compared equal):

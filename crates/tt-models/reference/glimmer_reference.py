@@ -54,6 +54,11 @@ fixed `current_date` (it otherwise stamps today's). Prints, as Rust:
   `--hidden` the first four values of the last position's state after every layer;
 - with `--generate N`, the last prompt's greedy continuation (recomputed in full at every step, no
   cache: the layers are streamed again for each token).
+
+With `--prompt-set OUT.rs` it writes instead the teacher-forced reference of the performance
+contract's model gate as a Rust module (`tt_models::prompt_sets::Case`s), as `inkling_reference.py
+--prompt-set` does for Inkling 2 Mini: the same four messages, `--generate` greedy tokens at most
+each, every pass streaming the layers once for all four.
 """
 
 import argparse
@@ -77,10 +82,35 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import (
 
 PREFIX = "model.language_model."
 CURRENT_DATE = "2026-12-19"
+PROMPT_SET = [
+    "What is the capital of France?",
+    "Write a Python function that returns the n-th Fibonacci number.",
+    "What is 17 multiplied by 24? Show your steps.",
+    "Explain what a hash table is to a beginner.",
+]
 
 
 def rust_list(values, fmt="{}"):
     return "[" + ", ".join(fmt.format(v) for v in values) + "]"
+
+
+def rust_f32(value):
+    """`value` to five decimals, without the trailing zeros clippy calls excess precision."""
+    text = f"{value:.5f}".rstrip("0")
+    return text + "0" if text.endswith(".") else text
+
+
+def rust_str(text):
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def chat_ids(tokenizer, text):
+    """`text` as a user's message, the assistant's turn opened: the ids, and the rendered text."""
+    messages = [{"role": "user", "content": text}]
+    kw = dict(add_generation_prompt=True, reasoning_effort="low", current_date=CURRENT_DATE)
+    ids = tokenizer.apply_chat_template(messages, tokenize=True, **kw)
+    return (list(ids["input_ids"] if hasattr(ids, "keys") else ids),
+            tokenizer.apply_chat_template(messages, tokenize=False, **kw))
 
 
 class Shards:
@@ -137,6 +167,23 @@ class Streamed:
 
     def hidden(self, ids, depth, trace=None):
         """`MuseGlimmerTextModel.forward`'s loop (no cache), over the first `depth` layers."""
+        return self.hidden_each([ids], depth, trace)[0]
+
+    def hidden_each(self, sequences, depth, trace=None):
+        """`hidden` of each of `sequences`, each run alone, a layer read once for them all;
+        `trace` is the last one's."""
+        runs = [self.begin(ids) for ids in sequences]
+        for i in range(depth):
+            layer = self.layer(i)
+            for run in runs:
+                self.apply(layer, i, run)
+            del layer
+            gc.collect()
+            if trace is not None:
+                trace.append(runs[-1]["hidden_states"][0, -1, :4].tolist())
+        return [self.norm(run["hidden_states"]) for run in runs]
+
+    def begin(self, ids):
         text = self.text
         inputs_embeds = self.embed(torch.tensor([ids]))
         position_ids = torch.arange(inputs_embeds.shape[1]).unsqueeze(0)
@@ -144,21 +191,17 @@ class Streamed:
                        "cache": None, "position_ids": position_ids}
         masks = {"full_attention": create_causal_mask(**mask_kwargs),
                  "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs)}
-        hidden_states = inputs_embeds
-        position_embeddings = self.rotary(hidden_states, position_ids)
-        for i in range(depth):
-            layer = self.layer(i)
-            hidden_states = layer(
-                hidden_states,
-                attention_mask=masks[text.layer_types[i]],
-                position_embeddings=position_embeddings if text.layer_rope_theta[i] else None,
-                position_ids=position_ids,
-            )
-            del layer
-            gc.collect()
-            if trace is not None:
-                trace.append(hidden_states[0, -1, :4].tolist())
-        return self.norm(hidden_states)
+        return {"hidden_states": inputs_embeds, "masks": masks, "position_ids": position_ids,
+                "position_embeddings": self.rotary(inputs_embeds, position_ids)}
+
+    def apply(self, layer, i, run):
+        text = self.text
+        run["hidden_states"] = layer(
+            run["hidden_states"],
+            attention_mask=run["masks"][text.layer_types[i]],
+            position_embeddings=run["position_embeddings"] if text.layer_rope_theta[i] else None,
+            position_ids=run["position_ids"],
+        )
 
     def logits(self, hidden_states):
         """The head, then `MuseGlimmerForConditionalGeneration.forward`'s scale and soft cap."""
@@ -200,6 +243,63 @@ def check_loop(streamed, shards, text, depth, ids):
     print(f"// the streamed loop equals MuseGlimmerTextModel.forward at depth {depth}, bit for bit")
 
 
+def write_prompt_set(path, streamed, tokenizer, stops, a):
+    """The teacher-forced reference over `PROMPT_SET` as a Rust module (see the module doc)."""
+    import transformers
+
+    prompts = [chat_ids(tokenizer, t)[0] for t in PROMPT_SET]
+    news = [[] for _ in prompts]
+    # Greedy, no cache: each pass recomputes every sequence still going, so the rows a token was
+    # chosen from are a teacher-forced pass's over the tokens before it.
+    going = list(range(len(prompts)))
+    while going:
+        states = streamed.hidden_each([prompts[c] + news[c] for c in going], a.depth)
+        for c, state in zip(list(going), states):
+            token = int(torch.argmax(streamed.logits(state[:, -1:])[0, -1]))
+            news[c].append(token)
+            if token in stops or len(news[c]) == a.generate:
+                going.remove(c)
+        print(f"// {[len(n) for n in news]} tokens", flush=True)
+
+    # Position p predicts token p + 1: the prompt's last position predicts the first token.
+    states = streamed.hidden_each([ids + new[:-1] for ids, new in zip(prompts, news)], a.depth)
+    lines = [
+        "//! The performance contract's model gate's reference for Muse Glimmer 1.5 (ADR 0006): what",
+        "//! HuggingFace `transformers` computes, teacher-forced over a fixed prompt set.",
+        "//! **Generated; do not edit.** Written by `crates/tt-models/reference/glimmer_reference.py",
+        "//! --prompt-set` (see its doc for the command):",
+        f"//! transformers {transformers.__version__}, torch {torch.__version__}, CPU float32,",
+        f"//! {a.repo} at {a.revision}, the first {a.depth} layers, chat-templated with",
+        f"//! `reasoning_effort=\"low\"`, greedy continuations of at most {a.generate} tokens.",
+        "",
+        "use super::Case;",
+        "",
+        f"pub const CASES: [Case; {len(prompts)}] = [",
+    ]
+    for text, ids, new, state in zip(PROMPT_SET, prompts, news, states):
+        rows = streamed.logits(state[:, len(ids) - 1:])[0]
+        top = torch.topk(rows, 5, dim=-1)
+        assert rows.shape[0] == len(new) and top.indices[:, 0].tolist() == new, text
+        print(f"// {text!r}: {len(ids)} prompt tokens, {len(new)} continuation: "
+              f"{tokenizer.decode(new)!r}", flush=True)
+        lines.append("    Case {")
+        lines.append(f"        chat: {rust_str(text)},")
+        lines.append(f"        prompt: &{rust_list(ids)},")
+        lines.append(f"        continuation: &{rust_list(new)},")
+        lines.append("        top5: &[")
+        lines += [f"            {rust_list(row)}," for row in top.indices.tolist()]
+        lines.append("        ],")
+        lines.append("        logits: &[")
+        lines += ["            [" + ", ".join(rust_f32(v) for v in row) + "],"
+                  for row in top.values.tolist()]
+        lines.append("        ],")
+        lines.append("    },")
+    lines.append("];")
+    with open(path, "w") as out:
+        out.write("\n".join(lines) + "\n")
+    print(f"// wrote {path}")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--repo", required=True)
@@ -211,6 +311,7 @@ def main():
     p.add_argument("--chat", action="append", default=[], help="a user message, chat-templated")
     p.add_argument("--generate", type=int, default=0, help="greedy tokens after the last prompt")
     p.add_argument("--hidden", action="store_true", help="trace each layer's last position")
+    p.add_argument("--prompt-set", help="write the model gate's reference to this Rust file")
     p.add_argument("--threads", type=int, default=8)
     a = p.parse_args()
 
@@ -272,15 +373,19 @@ def main():
         print(f"\n// repeated: {t!r}: begin {rust_list(bos)}, then {rust_list(once)} x {n}")
         prompts.append(("repeated", f"{t!r} x {n}", list(bos) + list(once) * int(n)))
     for t in a.chat:
-        messages = [{"role": "user", "content": t}]
-        kw = dict(add_generation_prompt=True, reasoning_effort="low", current_date=CURRENT_DATE)
-        rendered = tokenizer.apply_chat_template(messages, tokenize=False, **kw)
-        ids = tokenizer.apply_chat_template(messages, tokenize=True, **kw)
-        ids = list(ids["input_ids"] if hasattr(ids, "keys") else ids)
+        ids, rendered = chat_ids(tokenizer, t)
         print(f"\n// chat template, rendered: {rendered!r}")
         prompts.append(("chat", t, ids))
 
     streamed = Streamed(shards, text)
+    if a.prompt_set:
+        assert a.generate > 0, "--prompt-set needs --generate"
+        # The end-of-turn token beside `config.json`'s end of text, as `generate` stops at both.
+        with open(os.path.join(a.weights, "generation_config.json")) as f:
+            stops = set(json.load(f)["eos_token_id"])
+        write_prompt_set(a.prompt_set, streamed, tokenizer, stops, a)
+        return
+
     if a.depth <= 8 and prompts:
         check_loop(streamed, shards, text, a.depth, prompts[0][2])
 

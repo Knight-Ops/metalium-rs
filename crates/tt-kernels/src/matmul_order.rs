@@ -1,5 +1,5 @@
 //! The accumulation order of a matmul kernel, read off the instruction streams its unpack and
-//! math roles hand the coprocessor (`docs/plans/prefill-operand-reuse.md` P4, step B1).
+//! math roles hand the coprocessor (`docs/guide/matmul.md`).
 //!
 //! A reordered pair is bit for bit the old one if and only if every `Dst` 8x16 block takes the
 //! same terms in the same order: each `MVMUL` adds one rounded FP32 term to its block, so the

@@ -1,21 +1,22 @@
-//! The Tensix instruction set, generated from `Diagrams/Src/Bits32.lua`.
+//! The Tensix instruction set, generated from `Diagrams/Src/Bits32.py`.
 //!
 //! **Do not edit.** Regenerate with `cargo xtask gen-isa`; CI checks that this
 //! file matches the specification revision pinned in `PINS.toml`.
 //!
-//! Source: tt-isa-documentation `f848eb668c2aeae742a88a49a86157e24a0a20c6`,
-//! 165 instruction encodings and 19 datum layouts, each
+//! Source: tt-isa-documentation `9471ccb11ff2f86965ea88cc9ea4aa0da29690bd`,
+//! 166 instruction encodings and 19 datum layouts, each
 //! cross-checked against the `TT_*(…)` syntax block on the page that embeds
 //! its diagram — an independently written description of the same bits.
 //!
-//! Provenance: 50 documented for Blackhole, 24 shared with Wormhole and stated
-//! to be identical, 28 superseded on Blackhole, 58 Wormhole-only and therefore
-//! **`UNVERIFIED`**, 17 **`MEASURED`** on ttsim or silicon where the specification
-//! draws only Wormhole's layout (`xtask/src/gen_isa/Bits32_BH.lua`), and 4
-//! Wormhole-only layouts **`CONFIRMED`** unchanged on Blackhole by a gate
-//! (`xtask/src/gen_isa/measured.rs`, `CONFIRMED`).
+//! Provenance: 35 documented for Blackhole and not Wormhole, 113 documented for
+//! both, 28 superseded on Blackhole, 4 drawn for Wormhole alone and therefore
+//! **`UNVERIFIED`**, and 2 **`MEASURED`** on ttsim or silicon where the
+//! specification draws only Wormhole's layout (`xtask/src/gen_isa/Bits32_BH.py`).
+//! 19 of the documented ones were measured on Blackhole first, and the drawing is
+//! held to it (`xtask/src/gen_isa/measured.rs`, `CORROBORATED`). Encodings of
+//! Quasar alone are left out.
 //!
-//! Names are the `Bits32.lua` diagram keys, so a name in the specification can
+//! Names are the `Bits32.py` diagram keys, so a name in the specification can
 //! be found here without translation — except that a Blackhole-specific form
 //! drops its `_BH` suffix and the Wormhole form it replaces moves into the
 //! `wormhole` submodule, so the plain name is always the one to use here.
@@ -32,7 +33,7 @@ use super::{DatumLayout, EncodeError, Field, Instruction, InstructionDef, Proven
 pub mod defs {
     use super::*;
 
-    /// `ATCAS`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/ATCAS.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `ATCAS`. `TensixTile/TensixCoprocessor/ATCAS.md`, documented for Wormhole and Blackhole alike.
     pub static ATCAS: InstructionDef = InstructionDef::new(
         "ATCAS",
         "ATCAS",
@@ -45,11 +46,11 @@ pub mod defs {
         ],
         &[],
         0x00c00fc0,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/ATCAS.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/ATCAS.md",
     );
 
-    /// `ATSWAP`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/ATSWAP.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `ATSWAP`. `TensixTile/TensixCoprocessor/ATSWAP.md`, documented for Wormhole and Blackhole alike.
     pub static ATSWAP: InstructionDef = InstructionDef::new(
         "ATSWAP",
         "ATSWAP",
@@ -62,11 +63,11 @@ pub mod defs {
         ],
         &[],
         0x00803000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/ATSWAP.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/ATSWAP.md",
     );
 
-    /// `RMWCIB0`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/RMWCIB.md`.
+    /// `RMWCIB0`. `TensixTile/TensixCoprocessor/RMWCIB.md`, documented for Wormhole and Blackhole alike.
     pub static RMWCIB0: InstructionDef = InstructionDef::new(
         "RMWCIB0",
         "RMWCIB0",
@@ -78,11 +79,11 @@ pub mod defs {
         ],
         &[],
         0x00000000,
-        Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/RMWCIB.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/RMWCIB.md",
     );
 
-    /// `RMWCIB1`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/RMWCIB.md`.
+    /// `RMWCIB1`. `TensixTile/TensixCoprocessor/RMWCIB.md`, documented for Wormhole and Blackhole alike.
     pub static RMWCIB1: InstructionDef = InstructionDef::new(
         "RMWCIB1",
         "RMWCIB1",
@@ -94,11 +95,11 @@ pub mod defs {
         ],
         &[],
         0x00000000,
-        Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/RMWCIB.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/RMWCIB.md",
     );
 
-    /// `RMWCIB2`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/RMWCIB.md`.
+    /// `RMWCIB2`. `TensixTile/TensixCoprocessor/RMWCIB.md`, documented for Wormhole and Blackhole alike.
     pub static RMWCIB2: InstructionDef = InstructionDef::new(
         "RMWCIB2",
         "RMWCIB2",
@@ -110,11 +111,11 @@ pub mod defs {
         ],
         &[],
         0x00000000,
-        Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/RMWCIB.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/RMWCIB.md",
     );
 
-    /// `RMWCIB3`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/RMWCIB.md`.
+    /// `RMWCIB3`. `TensixTile/TensixCoprocessor/RMWCIB.md`, documented for Wormhole and Blackhole alike.
     pub static RMWCIB3: InstructionDef = InstructionDef::new(
         "RMWCIB3",
         "RMWCIB3",
@@ -126,11 +127,11 @@ pub mod defs {
         ],
         &[],
         0x00000000,
-        Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/RMWCIB.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/RMWCIB.md",
     );
 
-    /// `SETDMAREG_Immediate`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/SETDMAREG_Immediate.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `SETDMAREG_Immediate`. `TensixTile/TensixCoprocessor/SETDMAREG.md`, documented for Wormhole and Blackhole alike.
     pub static SETDMAREG_Immediate: InstructionDef = InstructionDef::new(
         "SETDMAREG_Immediate",
         "SETDMAREG",
@@ -141,11 +142,11 @@ pub mod defs {
         ],
         &[(Field::new("", 7, 1, false, None), 0)],
         0x00000000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/SETDMAREG_Immediate.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SETDMAREG.md",
     );
 
-    /// `SETDMAREG_Special`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/SETDMAREG_Special.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `SETDMAREG_Special`. `TensixTile/TensixCoprocessor/SETDMAREG.md`, documented for Wormhole and Blackhole alike.
     pub static SETDMAREG_Special: InstructionDef = InstructionDef::new(
         "SETDMAREG_Special",
         "SETDMAREG",
@@ -159,11 +160,11 @@ pub mod defs {
         ],
         &[(Field::new("", 7, 1, false, None), 1)],
         0x00380000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/SETDMAREG_Special.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SETDMAREG.md",
     );
 
-    /// `STALLWAIT_BH`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/STALLWAIT.md`.
+    /// `STALLWAIT_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/STALLWAIT.md`.
     pub static STALLWAIT: InstructionDef = InstructionDef::new(
         "STALLWAIT_BH",
         "STALLWAIT",
@@ -175,10 +176,10 @@ pub mod defs {
         &[],
         0x00006000,
         Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/STALLWAIT.md",
+        "TensixTile/TensixCoprocessor/STALLWAIT.md",
     );
 
-    /// `SEMWAIT`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SEMWAIT.md`.
+    /// `SEMWAIT`. `TensixTile/TensixCoprocessor/SEMWAIT.md`, documented for Wormhole and Blackhole alike.
     pub static SEMWAIT: InstructionDef = InstructionDef::new(
         "SEMWAIT",
         "SEMWAIT",
@@ -190,11 +191,11 @@ pub mod defs {
         ],
         &[],
         0x00007c00,
-        Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SEMWAIT.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SEMWAIT.md",
     );
 
-    /// `STREAMWAIT`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/STREAMWAIT.md`.
+    /// `STREAMWAIT`. Documented for Blackhole in `TensixTile/TensixCoprocessor/STREAMWAIT.md`.
     pub static STREAMWAIT: InstructionDef = InstructionDef::new(
         "STREAMWAIT",
         "STREAMWAIT",
@@ -208,26 +209,10 @@ pub mod defs {
         &[],
         0x00004004,
         Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/STREAMWAIT.md",
+        "TensixTile/TensixCoprocessor/STREAMWAIT.md",
     );
 
-    /// `SEMINIT`. `WormholeB0/TensixTile/TensixCoprocessor/SEMINIT.md`, which the Blackhole tree states is shared and identical.
-    pub static SEMINIT: InstructionDef = InstructionDef::new(
-        "SEMINIT",
-        "SEMINIT",
-        0xa3,
-        &[
-            Field::new("NewMax", 20, 4, false, None),
-            Field::new("NewValue", 16, 4, false, None),
-            Field::new("SemaphoreMask", 2, 8, false, None),
-        ],
-        &[],
-        0x0000fc03,
-        Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SEMINIT.md",
-    );
-
-    /// `REPLAY`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/REPLAY.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `REPLAY`. `TensixTile/TensixCoprocessor/REPLAY.md`, documented for Wormhole and Blackhole alike.
     pub static REPLAY: InstructionDef = InstructionDef::new(
         "REPLAY",
         "REPLAY",
@@ -240,11 +225,11 @@ pub mod defs {
         ],
         &[],
         0x00f83c0c,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/REPLAY.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/REPLAY.md",
     );
 
-    /// `PACR_BH`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/PACR.md`.
+    /// `PACR_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/PACR.md`.
     pub static PACR: InstructionDef = InstructionDef::new(
         "PACR_BH",
         "PACR",
@@ -269,10 +254,10 @@ pub mod defs {
         ],
         0x00000000,
         Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/PACR.md",
+        "TensixTile/TensixCoprocessor/PACR.md",
     );
 
-    /// `PACR_SETREG`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/PACR_SETREG.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `PACR_SETREG`. `TensixTile/TensixCoprocessor/PACR_SETREG.md`, documented for Wormhole and Blackhole alike.
     pub static PACR_SETREG: InstructionDef = InstructionDef::new(
         "PACR_SETREG",
         "PACR_SETREG",
@@ -288,11 +273,11 @@ pub mod defs {
             (Field::new("", 23, 1, false, None), 1),
         ],
         0x00000001,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/PACR_SETREG.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/PACR_SETREG.md",
     );
 
-    /// `SFPSHFT2`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPSHFT2.md`.
+    /// `SFPSHFT2`. `TensixTile/TensixCoprocessor/SFPSHFT2.md`, documented for Wormhole and Blackhole alike.
     pub static SFPSHFT2: InstructionDef = InstructionDef::new(
         "SFPSHFT2",
         "SFPSHFT2",
@@ -305,11 +290,11 @@ pub mod defs {
         ],
         &[],
         0x00ff0000,
-        Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPSHFT2.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SFPSHFT2.md",
     );
 
-    /// `SFPSHFT2b`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPSHFT2.md`.
+    /// `SFPSHFT2b`. `TensixTile/TensixCoprocessor/SFPSHFT2.md`, documented for Wormhole and Blackhole alike.
     pub static SFPSHFT2b: InstructionDef = InstructionDef::new(
         "SFPSHFT2b",
         "SFPSHFT2",
@@ -321,11 +306,11 @@ pub mod defs {
         ],
         &[],
         0x00000f00,
-        Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPSHFT2.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SFPSHFT2.md",
     );
 
-    /// `SFPLUTFP32_BH`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPLUTFP32.md`.
+    /// `SFPLUTFP32_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/SFPLUTFP32.md`.
     pub static SFPLUTFP32: InstructionDef = InstructionDef::new(
         "SFPLUTFP32_BH",
         "SFPLUTFP32",
@@ -338,10 +323,10 @@ pub mod defs {
         &[],
         0x00f0ff00,
         Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPLUTFP32.md",
+        "TensixTile/TensixCoprocessor/SFPLUTFP32.md",
     );
 
-    /// `REG2FLOP_Configuration`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/REG2FLOP_Configuration.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `REG2FLOP_Configuration`. `TensixTile/TensixCoprocessor/REG2FLOP.md`, documented for Wormhole and Blackhole alike.
     pub static REG2FLOP_Configuration: InstructionDef = InstructionDef::new(
         "REG2FLOP_Configuration",
         "REG2FLOP",
@@ -353,11 +338,11 @@ pub mod defs {
         ],
         &[(Field::new("", 20, 2, false, None), 0)],
         0x000fe000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/REG2FLOP_Configuration.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/REG2FLOP.md",
     );
 
-    /// `REG2FLOP_ADC`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/REG2FLOP_ADC.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `REG2FLOP_ADC`. `TensixTile/TensixCoprocessor/REG2FLOP.md`, documented for Wormhole and Blackhole alike.
     pub static REG2FLOP_ADC: InstructionDef = InstructionDef::new(
         "REG2FLOP_ADC",
         "REG2FLOP",
@@ -375,11 +360,11 @@ pub mod defs {
         ],
         &[(Field::new("", 21, 1, false, None), 1)],
         0x0000f000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/REG2FLOP_ADC.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/REG2FLOP.md",
     );
 
-    /// `XMOV`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/XMOV.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `XMOV`. `TensixTile/TensixCoprocessor/XMOV.md`, documented for Wormhole and Blackhole alike.
     pub static XMOV: InstructionDef = InstructionDef::new(
         "XMOV",
         "XMOV",
@@ -387,11 +372,11 @@ pub mod defs {
         &[],
         &[(Field::new("", 23, 1, false, None), 0)],
         0x007fffff,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/XMOV.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/XMOV.md",
     );
 
-    /// `WRCFG`. `WormholeB0/TensixTile/TensixCoprocessor/WRCFG.md`, which the Blackhole tree states is shared and identical.
+    /// `WRCFG`. `TensixTile/TensixCoprocessor/WRCFG.md`, documented for Wormhole and Blackhole alike.
     pub static WRCFG: InstructionDef = InstructionDef::new(
         "WRCFG",
         "WRCFG",
@@ -404,10 +389,10 @@ pub mod defs {
         &[],
         0x00c07800,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/WRCFG.md",
+        "TensixTile/TensixCoprocessor/WRCFG.md",
     );
 
-    /// `RDCFG`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/RDCFG.md`.
+    /// `RDCFG`. `TensixTile/TensixCoprocessor/RDCFG.md`, documented for Wormhole and Blackhole alike.
     pub static RDCFG: InstructionDef = InstructionDef::new(
         "RDCFG",
         "RDCFG",
@@ -418,11 +403,11 @@ pub mod defs {
         ],
         &[],
         0x00c0f800,
-        Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/RDCFG.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/RDCFG.md",
     );
 
-    /// `SETC16`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SETC16.md`.
+    /// `SETC16`. `TensixTile/TensixCoprocessor/SETC16.md`, documented for Wormhole and Blackhole alike.
     pub static SETC16: InstructionDef = InstructionDef::new(
         "SETC16",
         "SETC16",
@@ -433,11 +418,11 @@ pub mod defs {
         ],
         &[],
         0x00000000,
-        Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SETC16.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SETC16.md",
     );
 
-    /// `STREAMWRCFG`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/STREAMWRCFG.md`.
+    /// `STREAMWRCFG`. Documented for Blackhole in `TensixTile/TensixCoprocessor/STREAMWRCFG.md`.
     pub static STREAMWRCFG: InstructionDef = InstructionDef::new(
         "STREAMWRCFG",
         "STREAMWRCFG",
@@ -450,10 +435,10 @@ pub mod defs {
         &[],
         0x00800000,
         Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/STREAMWRCFG.md",
+        "TensixTile/TensixCoprocessor/STREAMWRCFG.md",
     );
 
-    /// `CFGSHIFTMASK`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/CFGSHIFTMASK.md`.
+    /// `CFGSHIFTMASK`. Documented for Blackhole in `TensixTile/TensixCoprocessor/CFGSHIFTMASK.md`.
     pub static CFGSHIFTMASK: InstructionDef = InstructionDef::new(
         "CFGSHIFTMASK",
         "CFGSHIFTMASK",
@@ -469,10 +454,10 @@ pub mod defs {
         &[],
         0x00000000,
         Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/CFGSHIFTMASK.md",
+        "TensixTile/TensixCoprocessor/CFGSHIFTMASK.md",
     );
 
-    /// `SETADC`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/SETADC.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `SETADC`. `TensixTile/TensixCoprocessor/SETADC.md`, documented for Wormhole and Blackhole alike.
     pub static SETADC: InstructionDef = InstructionDef::new(
         "SETADC",
         "SETADC",
@@ -487,11 +472,11 @@ pub mod defs {
         ],
         &[],
         0x00000000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/SETADC.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SETADC.md",
     );
 
-    /// `SETADCXY`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/SETADCXY.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `SETADCXY`. `TensixTile/TensixCoprocessor/SETADCXY.md`, documented for Wormhole and Blackhole alike.
     pub static SETADCXY: InstructionDef = InstructionDef::new(
         "SETADCXY",
         "SETADCXY",
@@ -512,11 +497,11 @@ pub mod defs {
         ],
         &[],
         0x00100030,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/SETADCXY.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SETADCXY.md",
     );
 
-    /// `INCADCXY`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/INCADCXY.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `INCADCXY`. `TensixTile/TensixCoprocessor/INCADCXY.md`, documented for Wormhole and Blackhole alike.
     pub static INCADCXY: InstructionDef = InstructionDef::new(
         "INCADCXY",
         "INCADCXY",
@@ -533,11 +518,11 @@ pub mod defs {
         ],
         &[],
         0x0010003f,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/INCADCXY.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/INCADCXY.md",
     );
 
-    /// `ADDRCRXY`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/ADDRCRXY.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `ADDRCRXY`. `TensixTile/TensixCoprocessor/ADDRCRXY.md`, documented for Wormhole and Blackhole alike.
     pub static ADDRCRXY: InstructionDef = InstructionDef::new(
         "ADDRCRXY",
         "ADDRCRXY",
@@ -558,11 +543,11 @@ pub mod defs {
         ],
         &[],
         0x00100030,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/ADDRCRXY.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/ADDRCRXY.md",
     );
 
-    /// `SETADCZW`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/SETADCZW.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `SETADCZW`. `TensixTile/TensixCoprocessor/SETADCZW.md`, documented for Wormhole and Blackhole alike.
     pub static SETADCZW: InstructionDef = InstructionDef::new(
         "SETADCZW",
         "SETADCZW",
@@ -583,11 +568,27 @@ pub mod defs {
         ],
         &[],
         0x00100030,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/SETADCZW.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SETADCZW.md",
     );
 
-    /// `INCADCZW`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/INCADCZW.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `RESOURCEDECL`. `TensixTile/TensixCoprocessor/RESOURCEDECL.md`, documented for Wormhole and Blackhole alike.
+    pub static RESOURCEDECL: InstructionDef = InstructionDef::new(
+        "RESOURCEDECL",
+        "RESOURCEDECL",
+        0x05,
+        &[
+            Field::new("LingerTime", 15, 4, false, None),
+            Field::new("Resources", 5, 10, false, None),
+            Field::new("OpClass", 0, 5, false, None),
+        ],
+        &[],
+        0x00f80000,
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/RESOURCEDECL.md",
+    );
+
+    /// `INCADCZW`. `TensixTile/TensixCoprocessor/INCADCZW.md`, documented for Wormhole and Blackhole alike.
     pub static INCADCZW: InstructionDef = InstructionDef::new(
         "INCADCZW",
         "INCADCZW",
@@ -604,11 +605,11 @@ pub mod defs {
         ],
         &[],
         0x0010003f,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/INCADCZW.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/INCADCZW.md",
     );
 
-    /// `ADDRCRZW`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/ADDRCRZW.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `ADDRCRZW`. `TensixTile/TensixCoprocessor/ADDRCRZW.md`, documented for Wormhole and Blackhole alike.
     pub static ADDRCRZW: InstructionDef = InstructionDef::new(
         "ADDRCRZW",
         "ADDRCRZW",
@@ -629,11 +630,11 @@ pub mod defs {
         ],
         &[],
         0x00100030,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/ADDRCRZW.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/ADDRCRZW.md",
     );
 
-    /// `SETADCXX`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/SETADCXX.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `SETADCXX`. `TensixTile/TensixCoprocessor/SETADCXX.md`, documented for Wormhole and Blackhole alike.
     pub static SETADCXX: InstructionDef = InstructionDef::new(
         "SETADCXX",
         "SETADCXX",
@@ -647,11 +648,11 @@ pub mod defs {
         ],
         &[],
         0x00100000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/SETADCXX.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SETADCXX.md",
     );
 
-    /// `NOP`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/NOP.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `NOP`. `TensixTile/TensixCoprocessor/NOP.md`, documented for Wormhole and Blackhole alike.
     pub static NOP: InstructionDef = InstructionDef::new(
         "NOP",
         "NOP",
@@ -659,11 +660,27 @@ pub mod defs {
         &[],
         &[],
         0x00ffffff,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/NOP.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/NOP.md",
     );
 
-    /// `SEMPOST`. `WormholeB0/TensixTile/TensixCoprocessor/SEMPOST.md`, which the Blackhole tree states is shared and identical.
+    /// `SEMINIT`. `TensixTile/TensixCoprocessor/SEMINIT.md`, documented for Wormhole and Blackhole alike.
+    pub static SEMINIT: InstructionDef = InstructionDef::new(
+        "SEMINIT",
+        "SEMINIT",
+        0xa3,
+        &[
+            Field::new("NewMax", 20, 4, false, None),
+            Field::new("NewValue", 16, 4, false, None),
+            Field::new("SemaphoreMask", 2, 8, false, None),
+        ],
+        &[],
+        0x0000fc03,
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SEMINIT.md",
+    );
+
+    /// `SEMPOST`. `TensixTile/TensixCoprocessor/SEMPOST.md`, documented for Wormhole and Blackhole alike.
     pub static SEMPOST: InstructionDef = InstructionDef::new(
         "SEMPOST",
         "SEMPOST",
@@ -672,10 +689,10 @@ pub mod defs {
         &[],
         0x00fffc03,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SEMPOST.md",
+        "TensixTile/TensixCoprocessor/SEMPOST.md",
     );
 
-    /// `SEMGET`. `WormholeB0/TensixTile/TensixCoprocessor/SEMGET.md`, which the Blackhole tree states is shared and identical.
+    /// `SEMGET`. `TensixTile/TensixCoprocessor/SEMGET.md`, documented for Wormhole and Blackhole alike.
     pub static SEMGET: InstructionDef = InstructionDef::new(
         "SEMGET",
         "SEMGET",
@@ -684,10 +701,10 @@ pub mod defs {
         &[],
         0x00fffc03,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SEMGET.md",
+        "TensixTile/TensixCoprocessor/SEMGET.md",
     );
 
-    /// `SETDVALID`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/SETDVALID.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `SETDVALID`. `TensixTile/TensixCoprocessor/SETDVALID.md`, documented for Wormhole and Blackhole alike.
     pub static SETDVALID: InstructionDef = InstructionDef::new(
         "SETDVALID",
         "SETDVALID",
@@ -698,11 +715,11 @@ pub mod defs {
         ],
         &[],
         0x00fffffc,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/SETDVALID.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SETDVALID.md",
     );
 
-    /// `GATESRCRST`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/GATESRCRST.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `GATESRCRST`. `TensixTile/TensixCoprocessor/GATESRCRST.md`, documented for Wormhole and Blackhole alike.
     pub static GATESRCRST: InstructionDef = InstructionDef::new(
         "GATESRCRST",
         "GATESRCRST",
@@ -710,11 +727,82 @@ pub mod defs {
         &[Field::new("InvalidateSrcBCache", 1, 1, false, None)],
         &[],
         0x00fffffd,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/GATESRCRST.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/GATESRCRST.md",
     );
 
-    /// `ZEROSRC`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/ZEROSRC.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `MOVD2A_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/MOVD2A.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole`.
+    pub static MOVD2A: InstructionDef = InstructionDef::new(
+        "MOVD2A_BH",
+        "MOVD2A",
+        0x08,
+        &[
+            Field::new("UseDst32bLo", 23, 1, false, None),
+            Field::new("SrcRow", 17, 6, false, None),
+            Field::new("AddrMod", 14, 3, false, None),
+            Field::new("Move4Rows", 13, 1, false, None),
+            Field::new("DstRow", 0, 10, false, None),
+        ],
+        &[],
+        0x00001c00,
+        Provenance::Blackhole,
+        "TensixTile/TensixCoprocessor/MOVD2A.md",
+    );
+
+    /// `MOVD2B_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/MOVD2B.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole`.
+    pub static MOVD2B: InstructionDef = InstructionDef::new(
+        "MOVD2B_BH",
+        "MOVD2B",
+        0x0a,
+        &[
+            Field::new("UseDst32bLo", 23, 1, false, None),
+            Field::new("SrcRow", 17, 6, false, None),
+            Field::new("AddrMod", 14, 3, false, None),
+            Field::new("Move4Rows", 13, 1, false, None),
+            Field::new("DstRow", 0, 10, false, None),
+        ],
+        &[],
+        0x00001c00,
+        Provenance::Blackhole,
+        "TensixTile/TensixCoprocessor/MOVD2B.md",
+    );
+
+    /// `MOVB2A_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/MOVB2A.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole`.
+    pub static MOVB2A: InstructionDef = InstructionDef::new(
+        "MOVB2A_BH",
+        "MOVB2A",
+        0x0b,
+        &[
+            Field::new("SrcARow", 17, 6, false, None),
+            Field::new("AddrMod", 14, 3, false, None),
+            Field::new("Move4Rows", 13, 1, false, None),
+            Field::new("SrcBRow", 0, 6, false, None),
+        ],
+        &[],
+        0x00801fc0,
+        Provenance::Blackhole,
+        "TensixTile/TensixCoprocessor/MOVB2A.md",
+    );
+
+    /// `MOVDBGA2D_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/MOVDBGA2D.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole`.
+    pub static MOVDBGA2D: InstructionDef = InstructionDef::new(
+        "MOVDBGA2D_BH",
+        "MOVDBGA2D",
+        0x09,
+        &[
+            Field::new("UseDst32bLo", 23, 1, false, None),
+            Field::new("SrcRow", 17, 6, false, None),
+            Field::new("AddrMod", 14, 3, false, None),
+            Field::new("Move8Rows", 13, 1, false, None),
+            Field::new("DstRow", 0, 10, false, None),
+        ],
+        &[],
+        0x00001c00,
+        Provenance::Blackhole,
+        "TensixTile/TensixCoprocessor/MOVDBGA2D.md",
+    );
+
+    /// `ZEROSRC`. `TensixTile/TensixCoprocessor/ZEROSRC.md`, documented for Wormhole and Blackhole alike.
     pub static ZEROSRC: InstructionDef = InstructionDef::new(
         "ZEROSRC",
         "ZEROSRC",
@@ -728,11 +816,144 @@ pub mod defs {
         ],
         &[],
         0x00ffffe0,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/ZEROSRC.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/ZEROSRC.md",
     );
 
-    /// `TRNSPSRCB`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/TRNSPSRCB.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `MOVA2D_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/MOVA2D.md`. Measured the same on Blackhole by `crates/tt-tests/tests/probe_src.rs::mov_to_dst_addr_mod_sits_one_bit_lower_on_blackhole`.
+    pub static MOVA2D: InstructionDef = InstructionDef::new(
+        "MOVA2D_BH",
+        "MOVA2D",
+        0x12,
+        &[
+            Field::new("UseDst32bLo", 23, 1, false, None),
+            Field::new("SrcRow", 17, 6, false, None),
+            Field::new("AddrMod", 14, 3, false, None),
+            Field::new("Move8Rows", 13, 1, false, None),
+            Field::new("DstRow", 0, 10, false, None),
+        ],
+        &[],
+        0x00001c00,
+        Provenance::Blackhole,
+        "TensixTile/TensixCoprocessor/MOVA2D.md",
+    );
+
+    /// `MOVB2D_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/MOVB2D.md`. Measured the same on Blackhole by `crates/tt-tests/tests/probe_src.rs::movb2d_move4_rows_is_bit_13_on_blackhole, crates/tt-tests/tests/probe_src.rs::mov_to_dst_addr_mod_sits_one_bit_lower_on_blackhole`.
+    pub static MOVB2D: InstructionDef = InstructionDef::new(
+        "MOVB2D_BH",
+        "MOVB2D",
+        0x13,
+        &[
+            Field::new("UseDst32bLo", 23, 1, false, None),
+            Field::new("SrcRow", 17, 6, false, None),
+            Field::new("AddrMod", 14, 3, false, None),
+            Field::new("Move4Rows", 13, 1, false, None),
+            Field::new("Broadcast1RowTo8", 12, 1, false, None),
+            Field::new("BroadcastCol0", 11, 1, false, None),
+            Field::new("DstRow", 0, 10, false, None),
+        ],
+        &[],
+        0x00000400,
+        Provenance::Blackhole,
+        "TensixTile/TensixCoprocessor/MOVB2D.md",
+    );
+
+    /// `ELWMUL_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/ELWMUL.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole, crates/tt-tests/tests/step9_matmul.rs::elw_broadcast_assignment_and_destination_fields, crates/tt-tests/tests/step90_matrix_eltwise.rs::resident_matrix_arithmetic_and_rhs_broadcasts`.
+    pub static ELWMUL: InstructionDef = InstructionDef::new(
+        "ELWMUL_BH",
+        "ELWMUL",
+        0x27,
+        &[
+            Field::new("FlipSrcB", 23, 1, false, None),
+            Field::new("FlipSrcA", 22, 1, false, None),
+            Field::new("BroadcastSrcBRow", 20, 1, false, None),
+            Field::new("BroadcastSrcBCol0", 19, 1, false, None),
+            Field::new("AddrMod", 14, 3, false, None),
+            Field::new("DstRow", 0, 10, false, None),
+        ],
+        &[],
+        0x00263c00,
+        Provenance::Blackhole,
+        "TensixTile/TensixCoprocessor/ELWMUL.md",
+    );
+
+    /// `ELWADD_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/ELWADD.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole, crates/tt-tests/tests/step9_matmul.rs::elw_broadcast_assignment_and_destination_fields, crates/tt-tests/tests/step90_matrix_eltwise.rs::resident_matrix_arithmetic_and_rhs_broadcasts`.
+    pub static ELWADD: InstructionDef = InstructionDef::new(
+        "ELWADD_BH",
+        "ELWADD",
+        0x28,
+        &[
+            Field::new("FlipSrcB", 23, 1, false, None),
+            Field::new("FlipSrcA", 22, 1, false, None),
+            Field::new("AddDst", 21, 1, false, None),
+            Field::new("BroadcastSrcBRow", 20, 1, false, None),
+            Field::new("BroadcastSrcBCol0", 19, 1, false, None),
+            Field::new("AddrMod", 14, 3, false, None),
+            Field::new("DstRow", 0, 10, false, None),
+        ],
+        &[],
+        0x00063c00,
+        Provenance::Blackhole,
+        "TensixTile/TensixCoprocessor/ELWADD.md",
+    );
+
+    /// `ELWSUB_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/ELWSUB.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole, crates/tt-tests/tests/step9_matmul.rs::elw_broadcast_assignment_and_destination_fields, crates/tt-tests/tests/step90_matrix_eltwise.rs::resident_matrix_arithmetic_and_rhs_broadcasts`.
+    pub static ELWSUB: InstructionDef = InstructionDef::new(
+        "ELWSUB_BH",
+        "ELWSUB",
+        0x30,
+        &[
+            Field::new("FlipSrcB", 23, 1, false, None),
+            Field::new("FlipSrcA", 22, 1, false, None),
+            Field::new("AddDst", 21, 1, false, None),
+            Field::new("BroadcastSrcBRow", 20, 1, false, None),
+            Field::new("BroadcastSrcBCol0", 19, 1, false, None),
+            Field::new("AddrMod", 14, 3, false, None),
+            Field::new("DstRow", 0, 10, false, None),
+        ],
+        &[],
+        0x00063c00,
+        Provenance::Blackhole,
+        "TensixTile/TensixCoprocessor/ELWSUB.md",
+    );
+
+    /// `GMPOOL_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/GMPOOL.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step75_fpu_pooling.rs::matrix_pooling_uses_explicit_weights_and_releases_banks`.
+    pub static GMPOOL: InstructionDef = InstructionDef::new(
+        "GMPOOL_BH",
+        "GMPOOL",
+        0x33,
+        &[
+            Field::new("FlipSrcB", 23, 1, false, None),
+            Field::new("FlipSrcA", 22, 1, false, None),
+            Field::new("AddrMod", 15, 3, false, None),
+            Field::new("ArgMax", 14, 1, false, None),
+            Field::new("DstRow", 0, 10, false, None),
+        ],
+        &[(Field::new("", 19, 1, false, None), 1)],
+        0x00343c00,
+        Provenance::Blackhole,
+        "TensixTile/TensixCoprocessor/GMPOOL.md",
+    );
+
+    /// `ZEROACC_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/ZEROACC.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::zeroacc_addr_mod_and_use_dst32b_on_blackhole`. The encoder does not offer `Revert`: it marks rows as defined in one mode, which nothing here uses, and every other use is `NonContractualBehavior`.
+    pub static ZEROACC: InstructionDef = InstructionDef::new(
+        "ZEROACC_BH",
+        "ZEROACC",
+        0x10,
+        &[
+            Field::new("Mode", 19, 3, false, None),
+            Field::new("UseDst32b", 18, 1, false, None),
+            Field::new("Revert", 17, 1, false, None),
+            Field::new("AddrMod", 14, 3, false, None),
+            Field::new("Imm10", 0, 10, false, None),
+        ],
+        &[],
+        0x00c03c00,
+        Provenance::Blackhole,
+        "TensixTile/TensixCoprocessor/ZEROACC.md",
+    );
+
+    /// `TRNSPSRCB`. `TensixTile/TensixCoprocessor/TRNSPSRCB.md`, documented for Wormhole and Blackhole alike.
     pub static TRNSPSRCB: InstructionDef = InstructionDef::new(
         "TRNSPSRCB",
         "TRNSPSRCB",
@@ -740,11 +961,11 @@ pub mod defs {
         &[],
         &[],
         0x00ffffff,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/TRNSPSRCB.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/TRNSPSRCB.md",
     );
 
-    /// `SHIFTXA`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/SHIFTXA.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `SHIFTXA`. `TensixTile/TensixCoprocessor/SHIFTXA.md`, documented for Wormhole and Blackhole alike.
     pub static SHIFTXA: InstructionDef = InstructionDef::new(
         "SHIFTXA",
         "SHIFTXA",
@@ -752,11 +973,27 @@ pub mod defs {
         &[Field::new("Direction", 0, 2, false, None)],
         &[],
         0x00fffffc,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/SHIFTXA.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SHIFTXA.md",
     );
 
-    /// `CLREXPHIST`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/CLREXPHIST.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `SHIFTXB_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/SHIFTXB.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::shiftxb_addr_mod_sits_one_bit_lower_on_blackhole`.
+    pub static SHIFTXB: InstructionDef = InstructionDef::new(
+        "SHIFTXB_BH",
+        "SHIFTXB",
+        0x18,
+        &[
+            Field::new("AddrMod", 14, 3, false, None),
+            Field::new("ShiftInZero", 10, 1, false, None),
+            Field::new("SrcRow", 0, 6, false, None),
+        ],
+        &[],
+        0x00fe3bc0,
+        Provenance::Blackhole,
+        "TensixTile/TensixCoprocessor/SHIFTXB.md",
+    );
+
+    /// `CLREXPHIST`. `TensixTile/TensixCoprocessor/CLREXPHIST.md`, documented for Wormhole and Blackhole alike.
     pub static CLREXPHIST: InstructionDef = InstructionDef::new(
         "CLREXPHIST",
         "CLREXPHIST",
@@ -764,11 +1001,63 @@ pub mod defs {
         &[],
         &[],
         0x00ffffff,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/CLREXPHIST.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/CLREXPHIST.md",
     );
 
-    /// `CLEARDVALID`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/CLEARDVALID.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `MVMUL_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/MVMUL.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::mvmul_addr_mod_sits_one_bit_lower_on_blackhole`.
+    pub static MVMUL: InstructionDef = InstructionDef::new(
+        "MVMUL_BH",
+        "MVMUL",
+        0x26,
+        &[
+            Field::new("FlipSrcB", 23, 1, false, None),
+            Field::new("FlipSrcA", 22, 1, false, None),
+            Field::new("BroadcastSrcBRow", 19, 1, false, None),
+            Field::new("AddrMod", 14, 3, false, None),
+            Field::new("DstRow", 0, 10, false, None),
+        ],
+        &[],
+        0x00363c00,
+        Provenance::Blackhole,
+        "TensixTile/TensixCoprocessor/MVMUL.md",
+    );
+
+    /// `DOTPV_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/DOTPV.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole`.
+    pub static DOTPV: InstructionDef = InstructionDef::new(
+        "DOTPV_BH",
+        "DOTPV",
+        0x29,
+        &[
+            Field::new("FlipSrcB", 23, 1, false, None),
+            Field::new("FlipSrcA", 22, 1, false, None),
+            Field::new("AddrMod", 14, 3, false, None),
+            Field::new("DstRow", 0, 10, false, None),
+        ],
+        &[],
+        0x003e3c00,
+        Provenance::Blackhole,
+        "TensixTile/TensixCoprocessor/DOTPV.md",
+    );
+
+    /// `GAPOOL_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/GAPOOL.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step75_fpu_pooling.rs::matrix_pooling_uses_explicit_weights_and_releases_banks`.
+    pub static GAPOOL: InstructionDef = InstructionDef::new(
+        "GAPOOL_BH",
+        "GAPOOL",
+        0x34,
+        &[
+            Field::new("FlipSrcB", 23, 1, false, None),
+            Field::new("FlipSrcA", 22, 1, false, None),
+            Field::new("AddrMod", 15, 3, false, None),
+            Field::new("DstRow", 0, 10, false, None),
+        ],
+        &[(Field::new("", 19, 1, false, None), 1)],
+        0x00347c00,
+        Provenance::Blackhole,
+        "TensixTile/TensixCoprocessor/GAPOOL.md",
+    );
+
+    /// `CLEARDVALID`. `TensixTile/TensixCoprocessor/CLEARDVALID.md`, documented for Wormhole and Blackhole alike.
     pub static CLEARDVALID: InstructionDef = InstructionDef::new(
         "CLEARDVALID",
         "CLEARDVALID",
@@ -781,11 +1070,11 @@ pub mod defs {
         ],
         &[],
         0x003ffffc,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/CLEARDVALID.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/CLEARDVALID.md",
     );
 
-    /// `SETRWC`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/SETRWC.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `SETRWC`. `TensixTile/TensixCoprocessor/SETRWC.md`, documented for Wormhole and Blackhole alike.
     pub static SETRWC: InstructionDef = InstructionDef::new(
         "SETRWC",
         "SETRWC",
@@ -807,11 +1096,11 @@ pub mod defs {
         ],
         &[],
         0x00000030,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/SETRWC.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SETRWC.md",
     );
 
-    /// `INCRWC`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/INCRWC.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `INCRWC`. `TensixTile/TensixCoprocessor/INCRWC.md`, documented for Wormhole and Blackhole alike.
     pub static INCRWC: InstructionDef = InstructionDef::new(
         "INCRWC",
         "INCRWC",
@@ -826,11 +1115,11 @@ pub mod defs {
         ],
         &[],
         0x00e0003f,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/INCRWC.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/INCRWC.md",
     );
 
-    /// `LOADIND`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/LOADIND.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `LOADIND`. `TensixTile/TensixCoprocessor/LOADIND.md`, documented for Wormhole and Blackhole alike.
     pub static LOADIND: InstructionDef = InstructionDef::new(
         "LOADIND",
         "LOADIND",
@@ -844,11 +1133,11 @@ pub mod defs {
         ],
         &[],
         0x00200000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/LOADIND.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/LOADIND.md",
     );
 
-    /// `STOREIND_L1`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/STOREIND_L1.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `STOREIND_L1`. `TensixTile/TensixCoprocessor/STOREIND.md`, documented for Wormhole and Blackhole alike.
     pub static STOREIND_L1: InstructionDef = InstructionDef::new(
         "STOREIND_L1",
         "STOREIND",
@@ -862,11 +1151,11 @@ pub mod defs {
         ],
         &[(Field::new("", 23, 1, false, None), 1)],
         0x00000000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/STOREIND_L1.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/STOREIND.md",
     );
 
-    /// `STOREIND_MMIO`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/STOREIND_MMIO.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `STOREIND_MMIO`. `TensixTile/TensixCoprocessor/STOREIND.md`, documented for Wormhole and Blackhole alike.
     pub static STOREIND_MMIO: InstructionDef = InstructionDef::new(
         "STOREIND_MMIO",
         "STOREIND",
@@ -882,11 +1171,11 @@ pub mod defs {
             (Field::new("", 23, 1, false, None), 0),
         ],
         0x00200000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/STOREIND_MMIO.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/STOREIND.md",
     );
 
-    /// `STOREIND_Src`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/STOREIND_Src.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `STOREIND_Src`. `TensixTile/TensixCoprocessor/STOREIND.md`, documented for Wormhole and Blackhole alike.
     pub static STOREIND_Src: InstructionDef = InstructionDef::new(
         "STOREIND_Src",
         "STOREIND",
@@ -903,11 +1192,11 @@ pub mod defs {
             (Field::new("", 23, 1, false, None), 0),
         ],
         0x00000000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/STOREIND_Src.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/STOREIND.md",
     );
 
-    /// `LOADREG`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/LOADREG.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `LOADREG`. `TensixTile/TensixCoprocessor/LOADREG.md`, documented for Wormhole and Blackhole alike.
     pub static LOADREG: InstructionDef = InstructionDef::new(
         "LOADREG",
         "LOADREG",
@@ -918,11 +1207,11 @@ pub mod defs {
         ],
         &[],
         0x00000000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/LOADREG.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/LOADREG.md",
     );
 
-    /// `STOREREG`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/STOREREG.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `STOREREG`. `TensixTile/TensixCoprocessor/STOREREG.md`, documented for Wormhole and Blackhole alike.
     pub static STOREREG: InstructionDef = InstructionDef::new(
         "STOREREG",
         "STOREREG",
@@ -933,11 +1222,11 @@ pub mod defs {
         ],
         &[],
         0x00000000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/STOREREG.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/STOREREG.md",
     );
 
-    /// `FLUSHDMA`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/FLUSHDMA.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `FLUSHDMA`. `TensixTile/TensixCoprocessor/FLUSHDMA.md`, documented for Wormhole and Blackhole alike.
     pub static FLUSHDMA: InstructionDef = InstructionDef::new(
         "FLUSHDMA",
         "FLUSHDMA",
@@ -945,11 +1234,11 @@ pub mod defs {
         &[Field::new("ConditionMask", 0, 4, false, None)],
         &[],
         0x00fffff0,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/FLUSHDMA.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/FLUSHDMA.md",
     );
 
-    /// `DMANOP`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/DMANOP.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `DMANOP`. `TensixTile/TensixCoprocessor/DMANOP.md`, documented for Wormhole and Blackhole alike.
     pub static DMANOP: InstructionDef = InstructionDef::new(
         "DMANOP",
         "DMANOP",
@@ -957,11 +1246,11 @@ pub mod defs {
         &[],
         &[],
         0x00ffffff,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/DMANOP.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/DMANOP.md",
     );
 
-    /// `ADDDMAREG`. **`CONFIRMED`** on Blackhole, ttsim and silicon, by `crates/tt-tests/tests/step38_gpr_add.rs::adddmareg_adds_two_registers`: the layout of `WormholeB0/TensixTile/TensixCoprocessor/ADDDMAREG.md` (a Wormhole page; Blackhole has none), every field exercised.
+    /// `ADDDMAREG`. `TensixTile/TensixCoprocessor/ADDDMAREG.md`, documented for Wormhole and Blackhole alike. Measured the same on Blackhole by `crates/tt-tests/tests/step38_gpr_add.rs::adddmareg_adds_two_registers`.
     pub static ADDDMAREG: InstructionDef = InstructionDef::new(
         "ADDDMAREG",
         "ADDDMAREG",
@@ -973,13 +1262,11 @@ pub mod defs {
         ],
         &[(Field::new("", 23, 1, false, None), 0)],
         0x007c0000,
-        Provenance::Confirmed {
-            evidence: "crates/tt-tests/tests/step38_gpr_add.rs::adddmareg_adds_two_registers",
-        },
-        "WormholeB0/TensixTile/TensixCoprocessor/ADDDMAREG.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/ADDDMAREG.md",
     );
 
-    /// `ADDDMAREGi`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/ADDDMAREG.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `ADDDMAREGi`. `TensixTile/TensixCoprocessor/ADDDMAREG.md`, documented for Wormhole and Blackhole alike.
     pub static ADDDMAREGi: InstructionDef = InstructionDef::new(
         "ADDDMAREGi",
         "ADDDMAREG",
@@ -991,11 +1278,11 @@ pub mod defs {
         ],
         &[(Field::new("", 23, 1, false, None), 1)],
         0x007c0000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/ADDDMAREG.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/ADDDMAREG.md",
     );
 
-    /// `SUBDMAREG`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/SUBDMAREG.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `SUBDMAREG`. `TensixTile/TensixCoprocessor/SUBDMAREG.md`, documented for Wormhole and Blackhole alike.
     pub static SUBDMAREG: InstructionDef = InstructionDef::new(
         "SUBDMAREG",
         "SUBDMAREG",
@@ -1007,11 +1294,11 @@ pub mod defs {
         ],
         &[(Field::new("", 23, 1, false, None), 0)],
         0x007c0000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/SUBDMAREG.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SUBDMAREG.md",
     );
 
-    /// `SUBDMAREGi`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/SUBDMAREG.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `SUBDMAREGi`. `TensixTile/TensixCoprocessor/SUBDMAREG.md`, documented for Wormhole and Blackhole alike.
     pub static SUBDMAREGi: InstructionDef = InstructionDef::new(
         "SUBDMAREGi",
         "SUBDMAREG",
@@ -1023,23 +1310,27 @@ pub mod defs {
         ],
         &[(Field::new("", 23, 1, false, None), 1)],
         0x007c0000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/SUBDMAREG.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SUBDMAREG.md",
     );
 
-    /// `MULDMAREG`. **`CONFIRMED`** on Blackhole, ttsim and silicon, by `crates/tt-tests/tests/step100_scalar_config.rs::scalar_register_and_immediate_semantics`: the layout of `WormholeB0/TensixTile/TensixCoprocessor/MULDMAREG.md` (a Wormhole page; Blackhole has none), every field exercised.
+    /// `MULDMAREG`. `TensixTile/TensixCoprocessor/MULDMAREG.md`, documented for Wormhole and Blackhole alike. Measured the same on Blackhole by `crates/tt-tests/tests/step100_scalar_config.rs::scalar_register_and_immediate_semantics`.
     pub static MULDMAREG: InstructionDef = InstructionDef::new(
         "MULDMAREG",
         "MULDMAREG",
         0x5a,
-        &[Field::new("ResultReg", 12, 6, false, None), Field::new("RightReg", 6, 6, false, None), Field::new("LeftReg", 0, 6, false, None)],
+        &[
+            Field::new("ResultReg", 12, 6, false, None),
+            Field::new("RightReg", 6, 6, false, None),
+            Field::new("LeftReg", 0, 6, false, None),
+        ],
         &[(Field::new("", 23, 1, false, None), 0)],
         0x007c0000,
-        Provenance::Confirmed { evidence: "crates/tt-tests/tests/step100_scalar_config.rs::scalar_register_and_immediate_semantics" },
-        "WormholeB0/TensixTile/TensixCoprocessor/MULDMAREG.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/MULDMAREG.md",
     );
 
-    /// `MULDMAREGi`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/MULDMAREG.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `MULDMAREGi`. `TensixTile/TensixCoprocessor/MULDMAREG.md`, documented for Wormhole and Blackhole alike.
     pub static MULDMAREGi: InstructionDef = InstructionDef::new(
         "MULDMAREGi",
         "MULDMAREG",
@@ -1051,11 +1342,11 @@ pub mod defs {
         ],
         &[(Field::new("", 23, 1, false, None), 1)],
         0x007c0000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/MULDMAREG.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/MULDMAREG.md",
     );
 
-    /// `BITWOPDMAREG`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/BITWOPDMAREG.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `BITWOPDMAREG`. `TensixTile/TensixCoprocessor/BITWOPDMAREG.md`, documented for Wormhole and Blackhole alike.
     pub static BITWOPDMAREG: InstructionDef = InstructionDef::new(
         "BITWOPDMAREG",
         "BITWOPDMAREG",
@@ -1068,11 +1359,11 @@ pub mod defs {
         ],
         &[(Field::new("", 23, 1, false, None), 0)],
         0x00600000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/BITWOPDMAREG.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/BITWOPDMAREG.md",
     );
 
-    /// `BITWOPDMAREGi`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/BITWOPDMAREG.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `BITWOPDMAREGi`. `TensixTile/TensixCoprocessor/BITWOPDMAREG.md`, documented for Wormhole and Blackhole alike.
     pub static BITWOPDMAREGi: InstructionDef = InstructionDef::new(
         "BITWOPDMAREGi",
         "BITWOPDMAREG",
@@ -1085,11 +1376,11 @@ pub mod defs {
         ],
         &[(Field::new("", 23, 1, false, None), 1)],
         0x00600000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/BITWOPDMAREG.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/BITWOPDMAREG.md",
     );
 
-    /// `SHIFTDMAREG`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/SHIFTDMAREG.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `SHIFTDMAREG`. `TensixTile/TensixCoprocessor/SHIFTDMAREG.md`, documented for Wormhole and Blackhole alike.
     pub static SHIFTDMAREG: InstructionDef = InstructionDef::new(
         "SHIFTDMAREG",
         "SHIFTDMAREG",
@@ -1102,11 +1393,11 @@ pub mod defs {
         ],
         &[(Field::new("", 23, 1, false, None), 0)],
         0x00600000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/SHIFTDMAREG.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SHIFTDMAREG.md",
     );
 
-    /// `SHIFTDMAREGi`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/SHIFTDMAREG.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `SHIFTDMAREGi`. `TensixTile/TensixCoprocessor/SHIFTDMAREG.md`, documented for Wormhole and Blackhole alike.
     pub static SHIFTDMAREGi: InstructionDef = InstructionDef::new(
         "SHIFTDMAREGi",
         "SHIFTDMAREG",
@@ -1119,11 +1410,11 @@ pub mod defs {
         ],
         &[(Field::new("", 23, 1, false, None), 1)],
         0x00600800,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/SHIFTDMAREG.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SHIFTDMAREG.md",
     );
 
-    /// `CMPDMAREG`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/CMPDMAREG.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `CMPDMAREG`. `TensixTile/TensixCoprocessor/CMPDMAREG.md`, documented for Wormhole and Blackhole alike.
     pub static CMPDMAREG: InstructionDef = InstructionDef::new(
         "CMPDMAREG",
         "CMPDMAREG",
@@ -1136,11 +1427,11 @@ pub mod defs {
         ],
         &[(Field::new("", 23, 1, false, None), 0)],
         0x00600000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/CMPDMAREG.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/CMPDMAREG.md",
     );
 
-    /// `CMPDMAREGi`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/CMPDMAREG.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `CMPDMAREGi`. `TensixTile/TensixCoprocessor/CMPDMAREG.md`, documented for Wormhole and Blackhole alike.
     pub static CMPDMAREGi: InstructionDef = InstructionDef::new(
         "CMPDMAREGi",
         "CMPDMAREG",
@@ -1153,11 +1444,11 @@ pub mod defs {
         ],
         &[(Field::new("", 23, 1, false, None), 1)],
         0x00600000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/CMPDMAREG.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/CMPDMAREG.md",
     );
 
-    /// `ATGETM`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/ATGETM.md`.
+    /// `ATGETM`. `TensixTile/TensixCoprocessor/ATGETM.md`, documented for Wormhole and Blackhole alike.
     pub static ATGETM: InstructionDef = InstructionDef::new(
         "ATGETM",
         "ATGETM",
@@ -1165,11 +1456,11 @@ pub mod defs {
         &[Field::new("Index", 0, 16, false, None)],
         &[],
         0x00ff0000,
-        Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/ATGETM.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/ATGETM.md",
     );
 
-    /// `ATRELM`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/ATRELM.md`.
+    /// `ATRELM`. `TensixTile/TensixCoprocessor/ATRELM.md`, documented for Wormhole and Blackhole alike.
     pub static ATRELM: InstructionDef = InstructionDef::new(
         "ATRELM",
         "ATRELM",
@@ -1177,11 +1468,11 @@ pub mod defs {
         &[Field::new("Index", 0, 16, false, None)],
         &[],
         0x00ff0000,
-        Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/ATRELM.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/ATRELM.md",
     );
 
-    /// `ATINCGET`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/ATINCGET.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `ATINCGET`. `TensixTile/TensixCoprocessor/ATINCGET.md`, documented for Wormhole and Blackhole alike.
     pub static ATINCGET: InstructionDef = InstructionDef::new(
         "ATINCGET",
         "ATINCGET",
@@ -1194,11 +1485,11 @@ pub mod defs {
         ],
         &[],
         0x00f80000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/ATINCGET.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/ATINCGET.md",
     );
 
-    /// `ATINCGETPTR`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/ATINCGETPTR.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `ATINCGETPTR`. `TensixTile/TensixCoprocessor/ATINCGETPTR.md`, documented for Wormhole and Blackhole alike.
     pub static ATINCGETPTR: InstructionDef = InstructionDef::new(
         "ATINCGETPTR",
         "ATINCGETPTR",
@@ -1213,11 +1504,11 @@ pub mod defs {
         ],
         &[],
         0x00800000,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/ATINCGETPTR.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/ATINCGETPTR.md",
     );
 
-    /// `SFPLOAD_BH`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPLOAD.md`.
+    /// `SFPLOAD_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/SFPLOAD.md`.
     pub static SFPLOAD: InstructionDef = InstructionDef::new(
         "SFPLOAD_BH",
         "SFPLOAD",
@@ -1231,10 +1522,10 @@ pub mod defs {
         &[],
         0x00001c00,
         Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPLOAD.md",
+        "TensixTile/TensixCoprocessor/SFPLOAD.md",
     );
 
-    /// `SFPLOADMACRO_BH`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPLOADMACRO.md`.
+    /// `SFPLOADMACRO_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/SFPLOADMACRO.md`.
     pub static SFPLOADMACRO: InstructionDef = InstructionDef::new(
         "SFPLOADMACRO_BH",
         "SFPLOADMACRO",
@@ -1250,10 +1541,10 @@ pub mod defs {
         &[],
         0x00001c00,
         Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPLOADMACRO.md",
+        "TensixTile/TensixCoprocessor/SFPLOADMACRO.md",
     );
 
-    /// `SFPSTORE_BH`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPSTORE.md`.
+    /// `SFPSTORE_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/SFPSTORE.md`.
     pub static SFPSTORE: InstructionDef = InstructionDef::new(
         "SFPSTORE_BH",
         "SFPSTORE",
@@ -1267,10 +1558,10 @@ pub mod defs {
         &[],
         0x00001c00,
         Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPSTORE.md",
+        "TensixTile/TensixCoprocessor/SFPSTORE.md",
     );
 
-    /// `MOP`. **`CONFIRMED`** on Blackhole, ttsim and silicon, by `crates/tt-tests/tests/step36_mop.rs::a_mop_expands_as_the_page_models_it`: the layout of `WormholeB0/TensixTile/TensixCoprocessor/MOP.md` (a Wormhole page; Blackhole has none), every field exercised.
+    /// `MOP`. `TensixTile/TensixCoprocessor/MOP.md`, documented for Wormhole and Blackhole alike. Measured the same on Blackhole by `crates/tt-tests/tests/step36_mop.rs::a_mop_expands_as_the_page_models_it`.
     pub static MOP: InstructionDef = InstructionDef::new(
         "MOP",
         "MOP",
@@ -1282,13 +1573,11 @@ pub mod defs {
         ],
         &[],
         0x00000000,
-        Provenance::Confirmed {
-            evidence: "crates/tt-tests/tests/step36_mop.rs::a_mop_expands_as_the_page_models_it",
-        },
-        "WormholeB0/TensixTile/TensixCoprocessor/MOP.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/MOP.md",
     );
 
-    /// `MOP_CFG`. **`CONFIRMED`** on Blackhole, ttsim and silicon, by `crates/tt-tests/tests/step36_mop.rs::a_mop_expands_as_the_page_models_it`: the layout of `WormholeB0/TensixTile/TensixCoprocessor/MOP_CFG.md` (a Wormhole page; Blackhole has none), every field exercised.
+    /// `MOP_CFG`. `TensixTile/TensixCoprocessor/MOP_CFG.md`, documented for Wormhole and Blackhole alike. Measured the same on Blackhole by `crates/tt-tests/tests/step36_mop.rs::a_mop_expands_as_the_page_models_it`.
     pub static MOP_CFG: InstructionDef = InstructionDef::new(
         "MOP_CFG",
         "MOP_CFG",
@@ -1296,13 +1585,11 @@ pub mod defs {
         &[Field::new("MaskHi", 0, 16, false, None)],
         &[],
         0x00ff0000,
-        Provenance::Confirmed {
-            evidence: "crates/tt-tests/tests/step36_mop.rs::a_mop_expands_as_the_page_models_it",
-        },
-        "WormholeB0/TensixTile/TensixCoprocessor/MOP_CFG.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/MOP_CFG.md",
     );
 
-    /// `SFPLOADI`. `WormholeB0/TensixTile/TensixCoprocessor/SFPLOADI.md`, which the Blackhole tree states is shared and identical.
+    /// `SFPLOADI`. `TensixTile/TensixCoprocessor/SFPLOADI.md`, documented for Wormhole and Blackhole alike.
     pub static SFPLOADI: InstructionDef = InstructionDef::new(
         "SFPLOADI",
         "SFPLOADI",
@@ -1315,10 +1602,10 @@ pub mod defs {
         &[],
         0x00000000,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SFPLOADI.md",
+        "TensixTile/TensixCoprocessor/SFPLOADI.md",
     );
 
-    /// `SFPIADD`. `WormholeB0/TensixTile/TensixCoprocessor/SFPIADD.md`, which the Blackhole tree states is shared and identical.
+    /// `SFPIADD`. `TensixTile/TensixCoprocessor/SFPIADD.md`, documented for Wormhole and Blackhole alike.
     pub static SFPIADD: InstructionDef = InstructionDef::new(
         "SFPIADD",
         "SFPIADD",
@@ -1332,10 +1619,10 @@ pub mod defs {
         &[],
         0x00000000,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SFPIADD.md",
+        "TensixTile/TensixCoprocessor/SFPIADD.md",
     );
 
-    /// `SFPSWAP`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPSWAP.md`.
+    /// `SFPSWAP`. `TensixTile/TensixCoprocessor/SFPSWAP.md`, documented for Wormhole and Blackhole alike.
     pub static SFPSWAP: InstructionDef = InstructionDef::new(
         "SFPSWAP",
         "SFPSWAP",
@@ -1347,11 +1634,11 @@ pub mod defs {
         ],
         &[],
         0x00fff000,
-        Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPSWAP.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SFPSWAP.md",
     );
 
-    /// `SFPCONFIG`. `WormholeB0/TensixTile/TensixCoprocessor/SFPCONFIG.md`, which the Blackhole tree states is shared and identical.
+    /// `SFPCONFIG`. `TensixTile/TensixCoprocessor/SFPCONFIG.md`, documented for Wormhole and Blackhole alike.
     pub static SFPCONFIG: InstructionDef = InstructionDef::new(
         "SFPCONFIG",
         "SFPCONFIG",
@@ -1364,10 +1651,10 @@ pub mod defs {
         &[],
         0x00000000,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SFPCONFIG.md",
+        "TensixTile/TensixCoprocessor/SFPCONFIG.md",
     );
 
-    /// `SFPMAD`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPMAD.md`.
+    /// `SFPMAD`. `TensixTile/TensixCoprocessor/SFPMAD.md`, documented for Wormhole and Blackhole alike.
     pub static SFPMAD: InstructionDef = InstructionDef::new(
         "SFPMAD",
         "SFPMAD",
@@ -1381,11 +1668,11 @@ pub mod defs {
         ],
         &[],
         0x00f00000,
-        Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPMAD.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SFPMAD.md",
     );
 
-    /// `SFPADD`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPADD.md`.
+    /// `SFPADD`. `TensixTile/TensixCoprocessor/SFPADD.md`, documented for Wormhole and Blackhole alike.
     pub static SFPADD: InstructionDef = InstructionDef::new(
         "SFPADD",
         "SFPADD",
@@ -1399,11 +1686,11 @@ pub mod defs {
         ],
         &[],
         0x00f00000,
-        Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPADD.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SFPADD.md",
     );
 
-    /// `SFPMUL`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPMUL.md`.
+    /// `SFPMUL`. `TensixTile/TensixCoprocessor/SFPMUL.md`, documented for Wormhole and Blackhole alike.
     pub static SFPMUL: InstructionDef = InstructionDef::new(
         "SFPMUL",
         "SFPMUL",
@@ -1417,11 +1704,11 @@ pub mod defs {
         ],
         &[],
         0x00f00000,
-        Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPMUL.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SFPMUL.md",
     );
 
-    /// `SFPLUT`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPLUT.md`.
+    /// `SFPLUT`. `TensixTile/TensixCoprocessor/SFPLUT.md`, documented for Wormhole and Blackhole alike.
     pub static SFPLUT: InstructionDef = InstructionDef::new(
         "SFPLUT",
         "SFPLUT",
@@ -1432,11 +1719,11 @@ pub mod defs {
         ],
         &[],
         0x0000ffff,
-        Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPLUT.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SFPLUT.md",
     );
 
-    /// `SFPMULI`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPMULI.md`.
+    /// `SFPMULI`. `TensixTile/TensixCoprocessor/SFPMULI.md`, documented for Wormhole and Blackhole alike.
     pub static SFPMULI: InstructionDef = InstructionDef::new(
         "SFPMULI",
         "SFPMULI",
@@ -1448,11 +1735,11 @@ pub mod defs {
         ],
         &[],
         0x00000000,
-        Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPMULI.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SFPMULI.md",
     );
 
-    /// `SFPADDI`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPADDI.md`.
+    /// `SFPADDI`. `TensixTile/TensixCoprocessor/SFPADDI.md`, documented for Wormhole and Blackhole alike.
     pub static SFPADDI: InstructionDef = InstructionDef::new(
         "SFPADDI",
         "SFPADDI",
@@ -1464,11 +1751,11 @@ pub mod defs {
         ],
         &[],
         0x00000000,
-        Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPADDI.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SFPADDI.md",
     );
 
-    /// `SFPDIVP2`. `WormholeB0/TensixTile/TensixCoprocessor/SFPDIVP2.md`, which the Blackhole tree states is shared and identical.
+    /// `SFPDIVP2`. `TensixTile/TensixCoprocessor/SFPDIVP2.md`, documented for Wormhole and Blackhole alike.
     pub static SFPDIVP2: InstructionDef = InstructionDef::new(
         "SFPDIVP2",
         "SFPDIVP2",
@@ -1482,10 +1769,10 @@ pub mod defs {
         &[],
         0x00f00000,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SFPDIVP2.md",
+        "TensixTile/TensixCoprocessor/SFPDIVP2.md",
     );
 
-    /// `SFPEXEXP`. `WormholeB0/TensixTile/TensixCoprocessor/SFPEXEXP.md`, which the Blackhole tree states is shared and identical.
+    /// `SFPEXEXP`. `TensixTile/TensixCoprocessor/SFPEXEXP.md`, documented for Wormhole and Blackhole alike.
     pub static SFPEXEXP: InstructionDef = InstructionDef::new(
         "SFPEXEXP",
         "SFPEXEXP",
@@ -1498,10 +1785,10 @@ pub mod defs {
         &[],
         0x00fff000,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SFPEXEXP.md",
+        "TensixTile/TensixCoprocessor/SFPEXEXP.md",
     );
 
-    /// `SFPEXMAN`. `WormholeB0/TensixTile/TensixCoprocessor/SFPEXMAN.md`, which the Blackhole tree states is shared and identical.
+    /// `SFPEXMAN`. `TensixTile/TensixCoprocessor/SFPEXMAN.md`, documented for Wormhole and Blackhole alike.
     pub static SFPEXMAN: InstructionDef = InstructionDef::new(
         "SFPEXMAN",
         "SFPEXMAN",
@@ -1514,10 +1801,10 @@ pub mod defs {
         &[],
         0x00fff000,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SFPEXMAN.md",
+        "TensixTile/TensixCoprocessor/SFPEXMAN.md",
     );
 
-    /// `SFPSHFT`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPSHFT.md`.
+    /// `SFPSHFT`. `TensixTile/TensixCoprocessor/SFPSHFT.md`, documented for Wormhole and Blackhole alike.
     pub static SFPSHFT: InstructionDef = InstructionDef::new(
         "SFPSHFT",
         "SFPSHFT",
@@ -1530,11 +1817,11 @@ pub mod defs {
         ],
         &[],
         0x00000000,
-        Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPSHFT.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SFPSHFT.md",
     );
 
-    /// `SFPSETCC`. `WormholeB0/TensixTile/TensixCoprocessor/SFPSETCC.md`, which the Blackhole tree states is shared and identical.
+    /// `SFPSETCC`. `TensixTile/TensixCoprocessor/SFPSETCC.md`, documented for Wormhole and Blackhole alike.
     pub static SFPSETCC: InstructionDef = InstructionDef::new(
         "SFPSETCC",
         "SFPSETCC",
@@ -1548,10 +1835,10 @@ pub mod defs {
         &[],
         0x00ffe000,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SFPSETCC.md",
+        "TensixTile/TensixCoprocessor/SFPSETCC.md",
     );
 
-    /// `SFPMOV`. `WormholeB0/TensixTile/TensixCoprocessor/SFPMOV.md`, which the Blackhole tree states is shared and identical.
+    /// `SFPMOV`. `TensixTile/TensixCoprocessor/SFPMOV.md`, documented for Wormhole and Blackhole alike.
     pub static SFPMOV: InstructionDef = InstructionDef::new(
         "SFPMOV",
         "SFPMOV",
@@ -1564,10 +1851,10 @@ pub mod defs {
         &[],
         0x00fff000,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SFPMOV.md",
+        "TensixTile/TensixCoprocessor/SFPMOV.md",
     );
 
-    /// `SFPABS`. `WormholeB0/TensixTile/TensixCoprocessor/SFPABS.md`, which the Blackhole tree states is shared and identical.
+    /// `SFPABS`. `TensixTile/TensixCoprocessor/SFPABS.md`, documented for Wormhole and Blackhole alike.
     pub static SFPABS: InstructionDef = InstructionDef::new(
         "SFPABS",
         "SFPABS",
@@ -1580,10 +1867,10 @@ pub mod defs {
         &[],
         0x00fff000,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SFPABS.md",
+        "TensixTile/TensixCoprocessor/SFPABS.md",
     );
 
-    /// `SFPAND_BH`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPAND.md`.
+    /// `SFPAND_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/SFPAND.md`.
     pub static SFPAND: InstructionDef = InstructionDef::new(
         "SFPAND_BH",
         "SFPAND",
@@ -1597,10 +1884,10 @@ pub mod defs {
         &[],
         0x00ff0000,
         Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPAND.md",
+        "TensixTile/TensixCoprocessor/SFPAND.md",
     );
 
-    /// `SFPOR_BH`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPOR.md`.
+    /// `SFPOR_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/SFPOR.md`.
     pub static SFPOR: InstructionDef = InstructionDef::new(
         "SFPOR_BH",
         "SFPOR",
@@ -1614,10 +1901,10 @@ pub mod defs {
         &[],
         0x00ff0000,
         Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPOR.md",
+        "TensixTile/TensixCoprocessor/SFPOR.md",
     );
 
-    /// `SFPNOT`. `WormholeB0/TensixTile/TensixCoprocessor/SFPNOT.md`, which the Blackhole tree states is shared and identical.
+    /// `SFPNOT`. `TensixTile/TensixCoprocessor/SFPNOT.md`, documented for Wormhole and Blackhole alike.
     pub static SFPNOT: InstructionDef = InstructionDef::new(
         "SFPNOT",
         "SFPNOT",
@@ -1629,10 +1916,10 @@ pub mod defs {
         &[],
         0x00fff00f,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SFPNOT.md",
+        "TensixTile/TensixCoprocessor/SFPNOT.md",
     );
 
-    /// `SFPLZ`. `WormholeB0/TensixTile/TensixCoprocessor/SFPLZ.md`, which the Blackhole tree states is shared and identical.
+    /// `SFPLZ`. `TensixTile/TensixCoprocessor/SFPLZ.md`, documented for Wormhole and Blackhole alike.
     pub static SFPLZ: InstructionDef = InstructionDef::new(
         "SFPLZ",
         "SFPLZ",
@@ -1645,10 +1932,10 @@ pub mod defs {
         &[],
         0x00fff000,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SFPLZ.md",
+        "TensixTile/TensixCoprocessor/SFPLZ.md",
     );
 
-    /// `SFPSETEXP`. `WormholeB0/TensixTile/TensixCoprocessor/SFPSETEXP.md`, which the Blackhole tree states is shared and identical.
+    /// `SFPSETEXP`. `TensixTile/TensixCoprocessor/SFPSETEXP.md`, documented for Wormhole and Blackhole alike.
     pub static SFPSETEXP: InstructionDef = InstructionDef::new(
         "SFPSETEXP",
         "SFPSETEXP",
@@ -1662,10 +1949,10 @@ pub mod defs {
         &[],
         0x00f00000,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SFPSETEXP.md",
+        "TensixTile/TensixCoprocessor/SFPSETEXP.md",
     );
 
-    /// `SFPSETMAN`. `WormholeB0/TensixTile/TensixCoprocessor/SFPSETMAN.md`, which the Blackhole tree states is shared and identical.
+    /// `SFPSETMAN`. `TensixTile/TensixCoprocessor/SFPSETMAN.md`, documented for Wormhole and Blackhole alike.
     pub static SFPSETMAN: InstructionDef = InstructionDef::new(
         "SFPSETMAN",
         "SFPSETMAN",
@@ -1679,10 +1966,10 @@ pub mod defs {
         &[],
         0x00000000,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SFPSETMAN.md",
+        "TensixTile/TensixCoprocessor/SFPSETMAN.md",
     );
 
-    /// `SFPPUSHC_BH`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPPUSHC.md`.
+    /// `SFPPUSHC_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/SFPPUSHC.md`.
     pub static SFPPUSHC: InstructionDef = InstructionDef::new(
         "SFPPUSHC_BH",
         "SFPPUSHC",
@@ -1694,10 +1981,10 @@ pub mod defs {
         &[],
         0x00ffff00,
         Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPPUSHC.md",
+        "TensixTile/TensixCoprocessor/SFPPUSHC.md",
     );
 
-    /// `SFPPOPC`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPPOPC.md`.
+    /// `SFPPOPC`. `TensixTile/TensixCoprocessor/SFPPOPC.md`, documented for Wormhole and Blackhole alike.
     pub static SFPPOPC: InstructionDef = InstructionDef::new(
         "SFPPOPC",
         "SFPPOPC",
@@ -1708,11 +1995,11 @@ pub mod defs {
         ],
         &[],
         0x00ffff00,
-        Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPPOPC.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SFPPOPC.md",
     );
 
-    /// `SFPSETSGN`. `WormholeB0/TensixTile/TensixCoprocessor/SFPSETSGN.md`, which the Blackhole tree states is shared and identical.
+    /// `SFPSETSGN`. `TensixTile/TensixCoprocessor/SFPSETSGN.md`, documented for Wormhole and Blackhole alike.
     pub static SFPSETSGN: InstructionDef = InstructionDef::new(
         "SFPSETSGN",
         "SFPSETSGN",
@@ -1726,10 +2013,10 @@ pub mod defs {
         &[],
         0x00ffe000,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SFPSETSGN.md",
+        "TensixTile/TensixCoprocessor/SFPSETSGN.md",
     );
 
-    /// `SFPENCC`. `WormholeB0/TensixTile/TensixCoprocessor/SFPENCC.md`, which the Blackhole tree states is shared and identical.
+    /// `SFPENCC`. `TensixTile/TensixCoprocessor/SFPENCC.md`, documented for Wormhole and Blackhole alike.
     pub static SFPENCC: InstructionDef = InstructionDef::new(
         "SFPENCC",
         "SFPENCC",
@@ -1742,10 +2029,10 @@ pub mod defs {
         &[],
         0x00ffcf00,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SFPENCC.md",
+        "TensixTile/TensixCoprocessor/SFPENCC.md",
     );
 
-    /// `SFPCOMPC`. `WormholeB0/TensixTile/TensixCoprocessor/SFPCOMPC.md`, which the Blackhole tree states is shared and identical.
+    /// `SFPCOMPC`. `TensixTile/TensixCoprocessor/SFPCOMPC.md`, documented for Wormhole and Blackhole alike.
     pub static SFPCOMPC: InstructionDef = InstructionDef::new(
         "SFPCOMPC",
         "SFPCOMPC",
@@ -1754,10 +2041,10 @@ pub mod defs {
         &[],
         0x00ffff0f,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SFPCOMPC.md",
+        "TensixTile/TensixCoprocessor/SFPCOMPC.md",
     );
 
-    /// `SFPTRANSP`. `WormholeB0/TensixTile/TensixCoprocessor/SFPTRANSP.md`, which the Blackhole tree states is shared and identical.
+    /// `SFPTRANSP`. `TensixTile/TensixCoprocessor/SFPTRANSP.md`, documented for Wormhole and Blackhole alike.
     pub static SFPTRANSP: InstructionDef = InstructionDef::new(
         "SFPTRANSP",
         "SFPTRANSP",
@@ -1766,10 +2053,10 @@ pub mod defs {
         &[],
         0x00ffff0f,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SFPTRANSP.md",
+        "TensixTile/TensixCoprocessor/SFPTRANSP.md",
     );
 
-    /// `SFPXOR`. `WormholeB0/TensixTile/TensixCoprocessor/SFPXOR.md`, which the Blackhole tree states is shared and identical.
+    /// `SFPXOR`. `TensixTile/TensixCoprocessor/SFPXOR.md`, documented for Wormhole and Blackhole alike.
     pub static SFPXOR: InstructionDef = InstructionDef::new(
         "SFPXOR",
         "SFPXOR",
@@ -1781,10 +2068,10 @@ pub mod defs {
         &[],
         0x00fff00f,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SFPXOR.md",
+        "TensixTile/TensixCoprocessor/SFPXOR.md",
     );
 
-    /// `SFPSTOCHRND_BH`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPSTOCHRND_FloatFloat.md`.
+    /// `SFPSTOCHRND_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/SFPSTOCHRND.md`.
     pub static SFPSTOCHRND: InstructionDef = InstructionDef::new(
         "SFPSTOCHRND_BH",
         "SFP_STOCH_RND",
@@ -1799,10 +2086,10 @@ pub mod defs {
         &[],
         0x009f0008,
         Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPSTOCHRND_FloatFloat.md",
+        "TensixTile/TensixCoprocessor/SFPSTOCHRND.md",
     );
 
-    /// `SFPSTOCHRNDi_BH`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPSTOCHRND_IntInt.md`.
+    /// `SFPSTOCHRNDi_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/SFPSTOCHRND.md`.
     pub static SFPSTOCHRNDi: InstructionDef = InstructionDef::new(
         "SFPSTOCHRNDi_BH",
         "SFP_STOCH_RND",
@@ -1819,10 +2106,10 @@ pub mod defs {
         &[],
         0x00800000,
         Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPSTOCHRND_IntInt.md",
+        "TensixTile/TensixCoprocessor/SFPSTOCHRND.md",
     );
 
-    /// `SFPNOP`. `WormholeB0/TensixTile/TensixCoprocessor/SFPNOP.md`, which the Blackhole tree states is shared and identical.
+    /// `SFPNOP`. `TensixTile/TensixCoprocessor/SFPNOP.md`, documented for Wormhole and Blackhole alike.
     pub static SFPNOP: InstructionDef = InstructionDef::new(
         "SFPNOP",
         "SFPNOP",
@@ -1831,10 +2118,10 @@ pub mod defs {
         &[(Field::new("", 7, 1, false, None), 0)],
         0x00ffff7f,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/SFPNOP.md",
+        "TensixTile/TensixCoprocessor/SFPNOP.md",
     );
 
-    /// `SFPCAST`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPCAST_IntAbs.md`.
+    /// `SFPCAST`. `TensixTile/TensixCoprocessor/SFPCAST.md`, documented for Wormhole and Blackhole alike.
     pub static SFPCAST: InstructionDef = InstructionDef::new(
         "SFPCAST",
         "SFPCAST",
@@ -1846,11 +2133,11 @@ pub mod defs {
         ],
         &[],
         0x00fff000,
-        Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPCAST_IntAbs.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/SFPCAST.md",
     );
 
-    /// `SFPLE`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPLE.md`.
+    /// `SFPLE`. Documented for Blackhole in `TensixTile/TensixCoprocessor/SFPLE.md`.
     pub static SFPLE: InstructionDef = InstructionDef::new(
         "SFPLE",
         "SFPLE",
@@ -1863,10 +2150,10 @@ pub mod defs {
         &[],
         0x00fff000,
         Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPLE.md",
+        "TensixTile/TensixCoprocessor/SFPLE.md",
     );
 
-    /// `SFPGT`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPGT.md`.
+    /// `SFPGT`. Documented for Blackhole in `TensixTile/TensixCoprocessor/SFPGT.md`.
     pub static SFPGT: InstructionDef = InstructionDef::new(
         "SFPGT",
         "SFPGT",
@@ -1879,10 +2166,10 @@ pub mod defs {
         &[],
         0x00fff000,
         Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPGT.md",
+        "TensixTile/TensixCoprocessor/SFPGT.md",
     );
 
-    /// `SFPMUL24`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPMUL24.md`.
+    /// `SFPMUL24`. Documented for Blackhole in `TensixTile/TensixCoprocessor/SFPMUL24.md`.
     pub static SFPMUL24: InstructionDef = InstructionDef::new(
         "SFPMUL24",
         "SFPMUL24",
@@ -1897,10 +2184,10 @@ pub mod defs {
         &[],
         0x00f00000,
         Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPMUL24.md",
+        "TensixTile/TensixCoprocessor/SFPMUL24.md",
     );
 
-    /// `SFPARECIP`. Documented for Blackhole in `BlackholeA0/TensixTile/TensixCoprocessor/SFPARECIP.md`.
+    /// `SFPARECIP`. Documented for Blackhole in `TensixTile/TensixCoprocessor/SFPARECIP.md`.
     pub static SFPARECIP: InstructionDef = InstructionDef::new(
         "SFPARECIP",
         "SFPARECIP",
@@ -1914,10 +2201,10 @@ pub mod defs {
         &[],
         0x00ff0000,
         Provenance::Blackhole,
-        "BlackholeA0/TensixTile/TensixCoprocessor/SFPARECIP.md",
+        "TensixTile/TensixCoprocessor/SFPARECIP.md",
     );
 
-    /// `UNPACR_Regular`. `WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md`, which the Blackhole tree states is shared and identical.
+    /// `UNPACR_Regular`. `TensixTile/TensixCoprocessor/UNPACR_Regular.md`, documented for Wormhole and Blackhole alike.
     pub static UNPACR_Regular: InstructionDef = InstructionDef::new(
         "UNPACR_Regular",
         "UNPACR",
@@ -1937,15 +2224,16 @@ pub mod defs {
             Field::new("RowSearch", 2, 1, false, None),
         ],
         &[
+            (Field::new("", 0, 1, false, None), 1),
             (Field::new("", 1, 1, false, None), 0),
             (Field::new("", 13, 1, false, None), 0),
         ],
-        0x00004021,
+        0x00004020,
         Provenance::SharedWithWormhole,
-        "WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md",
+        "TensixTile/TensixCoprocessor/UNPACR_Regular.md",
     );
 
-    /// `UNPACR_IncrementContextCounter`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/UNPACR_IncrementContextCounter.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `UNPACR_IncrementContextCounter`. `TensixTile/TensixCoprocessor/UNPACR.md`, documented for Wormhole and Blackhole alike.
     pub static UNPACR_IncrementContextCounter: InstructionDef = InstructionDef::new(
         "UNPACR_IncrementContextCounter",
         "UNPACR",
@@ -1956,11 +2244,11 @@ pub mod defs {
             (Field::new("", 13, 1, false, None), 1),
         ],
         0x007fdffd,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/UNPACR_IncrementContextCounter.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/UNPACR.md",
     );
 
-    /// `UNPACR_FlushCache`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/UNPACR_FlushCache.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `UNPACR_FlushCache`. `TensixTile/TensixCoprocessor/UNPACR.md`, documented for Wormhole and Blackhole alike.
     pub static UNPACR_FlushCache: InstructionDef = InstructionDef::new(
         "UNPACR_FlushCache",
         "UNPACR",
@@ -1971,11 +2259,11 @@ pub mod defs {
         ],
         &[(Field::new("", 1, 1, false, None), 1)],
         0x007fff7d,
-        Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/UNPACR_FlushCache.md",
+        Provenance::SharedWithWormhole,
+        "TensixTile/TensixCoprocessor/UNPACR.md",
     );
 
-    /// `UNPACR_NOP_OverlayClear0`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/UNPACR_NOP_OverlayClear.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `UNPACR_NOP_OverlayClear0`. **`UNVERIFIED`.** `TensixTile/TensixCoprocessor/UNPACR_NOP.md` gives this layout for Wormhole alone, so on Blackhole it is a hypothesis at best until silicon or the simulator confirms it.
     pub static UNPACR_NOP_OverlayClear0: InstructionDef = InstructionDef::new(
         "UNPACR_NOP_OverlayClear0",
         "UNPACR_NOP",
@@ -1984,10 +2272,10 @@ pub mod defs {
         &[(Field::new("", 0, 3, false, None), 0)],
         0x007ffff8,
         Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/UNPACR_NOP_OverlayClear.md",
+        "TensixTile/TensixCoprocessor/UNPACR_NOP.md",
     );
 
-    /// `UNPACR_NOP_OverlayClear3`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/UNPACR_NOP_OverlayClear.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `UNPACR_NOP_OverlayClear3`. **`UNVERIFIED`.** `TensixTile/TensixCoprocessor/UNPACR_NOP.md` gives this layout for Wormhole alone, so on Blackhole it is a hypothesis at best until silicon or the simulator confirms it.
     pub static UNPACR_NOP_OverlayClear3: InstructionDef = InstructionDef::new(
         "UNPACR_NOP_OverlayClear3",
         "UNPACR_NOP",
@@ -2000,10 +2288,10 @@ pub mod defs {
         &[(Field::new("", 0, 3, false, None), 3)],
         0x00408008,
         Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/UNPACR_NOP_OverlayClear.md",
+        "TensixTile/TensixCoprocessor/UNPACR_NOP.md",
     );
 
-    /// `UNPACR_NOP_Nop`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/UNPACR_NOP_Nop.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `UNPACR_NOP_Nop`. **`UNVERIFIED`.** `TensixTile/TensixCoprocessor/UNPACR_NOP.md` gives this layout for Wormhole alone, so on Blackhole it is a hypothesis at best until silicon or the simulator confirms it.
     pub static UNPACR_NOP_Nop: InstructionDef = InstructionDef::new(
         "UNPACR_NOP_Nop",
         "UNPACR_NOP",
@@ -2012,10 +2300,10 @@ pub mod defs {
         &[(Field::new("", 0, 3, false, None), 2)],
         0x007ffff8,
         Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/UNPACR_NOP_Nop.md",
+        "TensixTile/TensixCoprocessor/UNPACR_NOP.md",
     );
 
-    /// `UNPACR_NOP_SETREG`. **`UNVERIFIED`.** `WormholeB0/TensixTile/TensixCoprocessor/UNPACR_NOP_SETREG.md` is a Wormhole page and Blackhole has none, so this layout is a hypothesis until silicon or the simulator confirms it.
+    /// `UNPACR_NOP_SETREG`. **`UNVERIFIED`.** `TensixTile/TensixCoprocessor/UNPACR_NOP.md` gives this layout for Wormhole alone, so on Blackhole it is a hypothesis at best until silicon or the simulator confirms it.
     pub static UNPACR_NOP_SETREG: InstructionDef = InstructionDef::new(
         "UNPACR_NOP_SETREG",
         "UNPACR_NOP",
@@ -2030,10 +2318,10 @@ pub mod defs {
         &[(Field::new("", 0, 3, false, None), 4)],
         0x00008000,
         Provenance::WormholeOnly,
-        "WormholeB0/TensixTile/TensixCoprocessor/UNPACR_NOP_SETREG.md",
+        "TensixTile/TensixCoprocessor/UNPACR_NOP.md",
     );
 
-    /// `UNPACR_NOP_SETDVALID_BH`. **`MEASURED`** on Blackhole silicon by `crates/tt-tests/tests/step104_unpacker_handover.rs::llk_nonclearing_dvalid_a, crates/tt-tests/tests/step104_unpacker_handover.rs::llk_nonclearing_dvalid_b`. Replaces Wormhole fixed mode 7 with the bounded non-clearing publication profile 0x1e9; only WhichUnpacker varies. C1/C2 retirement and C5/C6 ownership waits remain required. ttsim refuses this format-selector flavor.
+    /// `UNPACR_NOP_SETDVALID_BH`. **`MEASURED`** on Blackhole silicon by `crates/tt-tests/tests/step104_unpacker_handover.rs::llk_nonclearing_dvalid_a, crates/tt-tests/tests/step104_unpacker_handover.rs::llk_nonclearing_dvalid_b`. Replaces Wormhole fixed mode 7 with the bounded non-clearing publication profile 0x1e9; only WhichUnpacker varies. C1/C2 retirement and C5/C6 ownership waits remain required. ttsim refuses this format-selector flavor. `TensixTile/TensixCoprocessor/UNPACR_NOP.md` describes it as measured (no datum written, the bank given to the Matrix Unit) and calls it `UnsupportedFunctionality`.
     pub static UNPACR_NOP_SETDVALID: InstructionDef = InstructionDef::new(
         "UNPACR_NOP_SETDVALID_BH",
         "UNPACR_NOP",
@@ -2042,10 +2330,10 @@ pub mod defs {
         &[(Field::new("", 0, 9, false, None), 489)],
         0x007ffe00,
         Provenance::Measured { evidence: "crates/tt-tests/tests/step104_unpacker_handover.rs::llk_nonclearing_dvalid_a, crates/tt-tests/tests/step104_unpacker_handover.rs::llk_nonclearing_dvalid_b", moved: &[], dropped: &[], widened: &[] },
-        "WormholeB0/TensixTile/TensixCoprocessor/UNPACR_NOP_SETDVALID.md",
+        "TensixTile/TensixCoprocessor/UNPACR_NOP.md",
     );
 
-    /// `UNPACR_NOP_ZEROSRC_BH`. **`MEASURED`** on ttsim or silicon by `crates/tt-tests/tests/step103_source_banks.rs::unpacr_zero_blackhole_bank_and_clear_value_fields, crates/tt-tests/tests/step103_source_banks.rs::unpacr_zero_waits_on_current_unpacker_bank_with_matrix_bank_held`, not documented: the only diagram is Wormhole's (`WormholeB0/TensixTile/TensixCoprocessor/UNPACR_NOP_ZEROSRC.md`), and on Blackhole `BothBanks`, `WaitLikeUnpacr` sit elsewhere. `NegativeInfSrcA` has a different width on Blackhole. Every other field is carried from that diagram and is as unverified as it was. Re-derive on silicon.
+    /// `UNPACR_NOP_ZEROSRC_BH`. **`MEASURED`** on ttsim or silicon by `crates/tt-tests/tests/step103_source_banks.rs::unpacr_zero_blackhole_bank_and_clear_value_fields, crates/tt-tests/tests/step103_source_banks.rs::unpacr_zero_waits_on_current_unpacker_bank_with_matrix_bank_held`: the only diagram is Wormhole's (`TensixTile/TensixCoprocessor/UNPACR_NOP.md`), and on Blackhole `BothBanks`, `WaitLikeUnpacr` sit elsewhere. `NegativeInfSrcA` has a different width on Blackhole. The page gives Blackhole's layout in words, and they agree.
     pub static UNPACR_NOP_ZEROSRC: InstructionDef = InstructionDef::new(
         "UNPACR_NOP_ZEROSRC_BH",
         "UNPACR_NOP",
@@ -2054,187 +2342,7 @@ pub mod defs {
         &[(Field::new("", 0, 2, false, None), 1), (Field::new("", 6, 1, false, None), 0)],
         0x007fff80,
         Provenance::Measured { evidence: "crates/tt-tests/tests/step103_source_banks.rs::unpacr_zero_blackhole_bank_and_clear_value_fields, crates/tt-tests/tests/step103_source_banks.rs::unpacr_zero_waits_on_current_unpacker_bank_with_matrix_bank_held", moved: &["BothBanks", "WaitLikeUnpacr"], dropped: &[], widened: &["NegativeInfSrcA"] },
-        "WormholeB0/TensixTile/TensixCoprocessor/UNPACR_NOP_ZEROSRC.md",
-    );
-
-    /// `GMPOOL_BH`. **`MEASURED`** on ttsim or silicon by `crates/tt-tests/tests/step75_fpu_pooling.rs::matrix_pooling_uses_explicit_weights_and_releases_banks`, not documented: the only diagram is Wormhole's (`WormholeB0/TensixTile/TensixCoprocessor/GMPOOL.md`), and on Blackhole  sit elsewhere. Every other field is carried from that diagram and is as unverified as it was. Re-derive on silicon.
-    pub static GMPOOL: InstructionDef = InstructionDef::new(
-        "GMPOOL_BH",
-        "GMPOOL",
-        0x33,
-        &[Field::new("FlipSrcB", 23, 1, false, None), Field::new("FlipSrcA", 22, 1, false, None), Field::new("AddrMod", 15, 2, false, None), Field::new("ArgMax", 14, 1, false, None), Field::new("DstRow", 0, 10, false, None)],
-        &[(Field::new("", 19, 1, false, None), 1)],
-        0x00363c00,
-        Provenance::Measured { evidence: "crates/tt-tests/tests/step75_fpu_pooling.rs::matrix_pooling_uses_explicit_weights_and_releases_banks", moved: &[], dropped: &[], widened: &[] },
-        "WormholeB0/TensixTile/TensixCoprocessor/GMPOOL.md",
-    );
-
-    /// `GAPOOL_BH`. **`MEASURED`** on ttsim or silicon by `crates/tt-tests/tests/step75_fpu_pooling.rs::matrix_pooling_uses_explicit_weights_and_releases_banks`, not documented: the only diagram is Wormhole's (`WormholeB0/TensixTile/TensixCoprocessor/GAPOOL.md`), and on Blackhole  sit elsewhere. Every other field is carried from that diagram and is as unverified as it was. Re-derive on silicon.
-    pub static GAPOOL: InstructionDef = InstructionDef::new(
-        "GAPOOL_BH",
-        "GAPOOL",
-        0x34,
-        &[Field::new("FlipSrcB", 23, 1, false, None), Field::new("FlipSrcA", 22, 1, false, None), Field::new("AddrMod", 15, 2, false, None), Field::new("DstRow", 0, 10, false, None)],
-        &[(Field::new("", 19, 1, false, None), 1)],
-        0x00367c00,
-        Provenance::Measured { evidence: "crates/tt-tests/tests/step75_fpu_pooling.rs::matrix_pooling_uses_explicit_weights_and_releases_banks", moved: &[], dropped: &[], widened: &[] },
-        "WormholeB0/TensixTile/TensixCoprocessor/GAPOOL.md",
-    );
-
-    /// `MVMUL_BH`. **`MEASURED`** on ttsim or silicon by `crates/tt-tests/tests/step9_matmul.rs::mvmul_addr_mod_sits_one_bit_lower_on_blackhole`, not documented: the only diagram is Wormhole's (`WormholeB0/TensixTile/TensixCoprocessor/MVMUL.md`), and on Blackhole `AddrMod` sits elsewhere. `AddrMod` has a different width on Blackhole. Every other field is carried from that diagram and is as unverified as it was. Re-derive on silicon.
-    pub static MVMUL: InstructionDef = InstructionDef::new(
-        "MVMUL_BH",
-        "MVMUL",
-        0x26,
-        &[Field::new("FlipSrcB", 23, 1, false, None), Field::new("FlipSrcA", 22, 1, false, None), Field::new("BroadcastSrcBRow", 19, 1, false, None), Field::new("AddrMod", 14, 3, false, None), Field::new("DstRow", 0, 10, false, None)],
-        &[],
-        0x00363c00,
-        Provenance::Measured { evidence: "crates/tt-tests/tests/step9_matmul.rs::mvmul_addr_mod_sits_one_bit_lower_on_blackhole", moved: &["AddrMod"], dropped: &[], widened: &["AddrMod"] },
-        "WormholeB0/TensixTile/TensixCoprocessor/MVMUL.md",
-    );
-
-    /// `MOVA2D_BH`. **`MEASURED`** on ttsim or silicon by `crates/tt-tests/tests/probe_src.rs::mov_to_dst_addr_mod_sits_one_bit_lower_on_blackhole`, not documented: the only diagram is Wormhole's (`WormholeB0/TensixTile/TensixCoprocessor/MOVA2D.md`), and on Blackhole `AddrMod` sits elsewhere. `AddrMod` has a different width on Blackhole. Every other field is carried from that diagram and is as unverified as it was. Re-derive on silicon.
-    pub static MOVA2D: InstructionDef = InstructionDef::new(
-        "MOVA2D_BH",
-        "MOVA2D",
-        0x12,
-        &[Field::new("UseDst32bLo", 23, 1, false, None), Field::new("SrcRow", 17, 6, false, None), Field::new("AddrMod", 14, 3, false, None), Field::new("Move8Rows", 13, 1, false, None), Field::new("DstRow", 0, 10, false, None)],
-        &[],
-        0x00001c00,
-        Provenance::Measured { evidence: "crates/tt-tests/tests/probe_src.rs::mov_to_dst_addr_mod_sits_one_bit_lower_on_blackhole", moved: &["AddrMod"], dropped: &[], widened: &["AddrMod"] },
-        "WormholeB0/TensixTile/TensixCoprocessor/MOVA2D.md",
-    );
-
-    /// `MOVB2D_BH`. **`MEASURED`** on ttsim or silicon by `crates/tt-tests/tests/probe_src.rs::movb2d_move4_rows_is_bit_13_on_blackhole, crates/tt-tests/tests/probe_src.rs::mov_to_dst_addr_mod_sits_one_bit_lower_on_blackhole`, not documented: the only diagram is Wormhole's (`WormholeB0/TensixTile/TensixCoprocessor/MOVB2D.md`), and on Blackhole `BroadcastCol0`, `Broadcast1RowTo8`, `Move4Rows`, `AddrMod` sit elsewhere. `AddrMod` has a different width on Blackhole. Every other field is carried from that diagram and is as unverified as it was. Re-derive on silicon.
-    pub static MOVB2D: InstructionDef = InstructionDef::new(
-        "MOVB2D_BH",
-        "MOVB2D",
-        0x13,
-        &[Field::new("UseDst32bLo", 23, 1, false, None), Field::new("SrcRow", 17, 6, false, None), Field::new("AddrMod", 14, 3, false, None), Field::new("Move4Rows", 13, 1, false, None), Field::new("Broadcast1RowTo8", 12, 1, false, None), Field::new("BroadcastCol0", 11, 1, false, None), Field::new("DstRow", 0, 10, false, None)],
-        &[],
-        0x00000400,
-        Provenance::Measured { evidence: "crates/tt-tests/tests/probe_src.rs::movb2d_move4_rows_is_bit_13_on_blackhole, crates/tt-tests/tests/probe_src.rs::mov_to_dst_addr_mod_sits_one_bit_lower_on_blackhole", moved: &["BroadcastCol0", "Broadcast1RowTo8", "Move4Rows", "AddrMod"], dropped: &[], widened: &["AddrMod"] },
-        "WormholeB0/TensixTile/TensixCoprocessor/MOVB2D.md",
-    );
-
-    /// `MOVD2A_BH`. **`MEASURED`** on ttsim or silicon by `crates/tt-tests/tests/step9_matmul.rs::mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole`, not documented: the only diagram is Wormhole's (`WormholeB0/TensixTile/TensixCoprocessor/MOVD2A.md`), and on Blackhole `AddrMod` sits elsewhere. `AddrMod` has a different width on Blackhole. Every other field is carried from that diagram and is as unverified as it was. Re-derive on silicon.
-    pub static MOVD2A: InstructionDef = InstructionDef::new(
-        "MOVD2A_BH",
-        "MOVD2A",
-        0x08,
-        &[Field::new("UseDst32bLo", 23, 1, false, None), Field::new("SrcRow", 17, 6, false, None), Field::new("AddrMod", 14, 3, false, None), Field::new("Move4Rows", 13, 1, false, None), Field::new("DstRow", 0, 10, false, None)],
-        &[],
-        0x00001c00,
-        Provenance::Measured { evidence: "crates/tt-tests/tests/step9_matmul.rs::mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole", moved: &["AddrMod"], dropped: &[], widened: &["AddrMod"] },
-        "WormholeB0/TensixTile/TensixCoprocessor/MOVD2A.md",
-    );
-
-    /// `MOVD2B_BH`. **`MEASURED`** on ttsim or silicon by `crates/tt-tests/tests/step9_matmul.rs::mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole`, not documented: the only diagram is Wormhole's (`WormholeB0/TensixTile/TensixCoprocessor/MOVD2B.md`), and on Blackhole `AddrMod` sits elsewhere. `AddrMod` has a different width on Blackhole. Every other field is carried from that diagram and is as unverified as it was. Re-derive on silicon.
-    pub static MOVD2B: InstructionDef = InstructionDef::new(
-        "MOVD2B_BH",
-        "MOVD2B",
-        0x0a,
-        &[Field::new("UseDst32bLo", 23, 1, false, None), Field::new("SrcRow", 17, 6, false, None), Field::new("AddrMod", 14, 3, false, None), Field::new("Move4Rows", 13, 1, false, None), Field::new("DstRow", 0, 10, false, None)],
-        &[],
-        0x00001c00,
-        Provenance::Measured { evidence: "crates/tt-tests/tests/step9_matmul.rs::mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole", moved: &["AddrMod"], dropped: &[], widened: &["AddrMod"] },
-        "WormholeB0/TensixTile/TensixCoprocessor/MOVD2B.md",
-    );
-
-    /// `MOVB2A_BH`. **`MEASURED`** on ttsim or silicon by `crates/tt-tests/tests/step9_matmul.rs::mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole`, not documented: the only diagram is Wormhole's (`WormholeB0/TensixTile/TensixCoprocessor/MOVB2A.md`), and on Blackhole `AddrMod` sits elsewhere. `AddrMod` has a different width on Blackhole. Every other field is carried from that diagram and is as unverified as it was. Re-derive on silicon.
-    pub static MOVB2A: InstructionDef = InstructionDef::new(
-        "MOVB2A_BH",
-        "MOVB2A",
-        0x0b,
-        &[Field::new("SrcARow", 17, 6, false, None), Field::new("AddrMod", 14, 3, false, None), Field::new("Move4Rows", 13, 1, false, None), Field::new("SrcBRow", 0, 6, false, None)],
-        &[],
-        0x00801fc0,
-        Provenance::Measured { evidence: "crates/tt-tests/tests/step9_matmul.rs::mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole", moved: &["AddrMod"], dropped: &[], widened: &["AddrMod"] },
-        "WormholeB0/TensixTile/TensixCoprocessor/MOVB2A.md",
-    );
-
-    /// `ELWADD_BH`. **`MEASURED`** on ttsim or silicon by `crates/tt-tests/tests/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole, crates/tt-tests/tests/step9_matmul.rs::elw_broadcast_assignment_and_destination_fields, crates/tt-tests/tests/step90_matrix_eltwise.rs::resident_matrix_arithmetic_and_rhs_broadcasts`, not documented: the only diagram is Wormhole's (`WormholeB0/TensixTile/TensixCoprocessor/ELWADD.md`), and on Blackhole `AddrMod` sits elsewhere. `AddrMod` has a different width on Blackhole. Other fields are carried from that diagram. Step9 and step90 validate broadcast, assignment, Dst addressing and repeated bank release on ttsim and both Blackhole cards; see silicon run 1791254100 and silicon-operating-notes.md. Floating arithmetic is not IEEE754.
-    pub static ELWADD: InstructionDef = InstructionDef::new(
-        "ELWADD_BH",
-        "ELWADD",
-        0x28,
-        &[Field::new("FlipSrcB", 23, 1, false, None), Field::new("FlipSrcA", 22, 1, false, None), Field::new("AddDst", 21, 1, false, None), Field::new("BroadcastSrcBRow", 20, 1, false, None), Field::new("BroadcastSrcBCol0", 19, 1, false, None), Field::new("AddrMod", 14, 3, false, None), Field::new("DstRow", 0, 10, false, None)],
-        &[],
-        0x00063c00,
-        Provenance::Measured { evidence: "crates/tt-tests/tests/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole, crates/tt-tests/tests/step9_matmul.rs::elw_broadcast_assignment_and_destination_fields, crates/tt-tests/tests/step90_matrix_eltwise.rs::resident_matrix_arithmetic_and_rhs_broadcasts", moved: &["AddrMod"], dropped: &[], widened: &["AddrMod"] },
-        "WormholeB0/TensixTile/TensixCoprocessor/ELWADD.md",
-    );
-
-    /// `ELWSUB_BH`. **`MEASURED`** on ttsim or silicon by `crates/tt-tests/tests/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole, crates/tt-tests/tests/step9_matmul.rs::elw_broadcast_assignment_and_destination_fields, crates/tt-tests/tests/step90_matrix_eltwise.rs::resident_matrix_arithmetic_and_rhs_broadcasts`, not documented: the only diagram is Wormhole's (`WormholeB0/TensixTile/TensixCoprocessor/ELWSUB.md`), and on Blackhole `AddrMod` sits elsewhere. `AddrMod` has a different width on Blackhole. Other fields are carried from that diagram. Step9 and step90 validate broadcast, assignment, Dst addressing and repeated bank release on ttsim and both Blackhole cards; see silicon run 1791254100 and silicon-operating-notes.md. Floating arithmetic is not IEEE754.
-    pub static ELWSUB: InstructionDef = InstructionDef::new(
-        "ELWSUB_BH",
-        "ELWSUB",
-        0x30,
-        &[Field::new("FlipSrcB", 23, 1, false, None), Field::new("FlipSrcA", 22, 1, false, None), Field::new("AddDst", 21, 1, false, None), Field::new("BroadcastSrcBRow", 20, 1, false, None), Field::new("BroadcastSrcBCol0", 19, 1, false, None), Field::new("AddrMod", 14, 3, false, None), Field::new("DstRow", 0, 10, false, None)],
-        &[],
-        0x00063c00,
-        Provenance::Measured { evidence: "crates/tt-tests/tests/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole, crates/tt-tests/tests/step9_matmul.rs::elw_broadcast_assignment_and_destination_fields, crates/tt-tests/tests/step90_matrix_eltwise.rs::resident_matrix_arithmetic_and_rhs_broadcasts", moved: &["AddrMod"], dropped: &[], widened: &["AddrMod"] },
-        "WormholeB0/TensixTile/TensixCoprocessor/ELWSUB.md",
-    );
-
-    /// `ELWMUL_BH`. **`MEASURED`** on ttsim or silicon by `crates/tt-tests/tests/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole, crates/tt-tests/tests/step9_matmul.rs::elw_broadcast_assignment_and_destination_fields, crates/tt-tests/tests/step90_matrix_eltwise.rs::resident_matrix_arithmetic_and_rhs_broadcasts`, not documented: the only diagram is Wormhole's (`WormholeB0/TensixTile/TensixCoprocessor/ELWMUL.md`), and on Blackhole `AddrMod` sits elsewhere. `AddrMod` has a different width on Blackhole. Other fields are carried from that diagram. Step9 and step90 validate broadcast, assignment, Dst addressing and repeated bank release on ttsim and both Blackhole cards; see silicon run 1791254100 and silicon-operating-notes.md. Floating arithmetic is not IEEE754.
-    pub static ELWMUL: InstructionDef = InstructionDef::new(
-        "ELWMUL_BH",
-        "ELWMUL",
-        0x27,
-        &[Field::new("FlipSrcB", 23, 1, false, None), Field::new("FlipSrcA", 22, 1, false, None), Field::new("BroadcastSrcBRow", 20, 1, false, None), Field::new("BroadcastSrcBCol0", 19, 1, false, None), Field::new("AddrMod", 14, 3, false, None), Field::new("DstRow", 0, 10, false, None)],
-        &[],
-        0x00263c00,
-        Provenance::Measured { evidence: "crates/tt-tests/tests/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole, crates/tt-tests/tests/step9_matmul.rs::elw_broadcast_assignment_and_destination_fields, crates/tt-tests/tests/step90_matrix_eltwise.rs::resident_matrix_arithmetic_and_rhs_broadcasts", moved: &["AddrMod"], dropped: &[], widened: &["AddrMod"] },
-        "WormholeB0/TensixTile/TensixCoprocessor/ELWMUL.md",
-    );
-
-    /// `DOTPV_BH`. **`MEASURED`** on ttsim or silicon by `crates/tt-tests/tests/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole`, not documented: the only diagram is Wormhole's (`WormholeB0/TensixTile/TensixCoprocessor/DOTPV.md`), and on Blackhole `AddrMod` sits elsewhere. `AddrMod` has a different width on Blackhole. Every other field is carried from that diagram and is as unverified as it was. Re-derive on silicon.
-    pub static DOTPV: InstructionDef = InstructionDef::new(
-        "DOTPV_BH",
-        "DOTPV",
-        0x29,
-        &[Field::new("FlipSrcB", 23, 1, false, None), Field::new("FlipSrcA", 22, 1, false, None), Field::new("AddrMod", 14, 3, false, None), Field::new("DstRow", 0, 10, false, None)],
-        &[],
-        0x003e3c00,
-        Provenance::Measured { evidence: "crates/tt-tests/tests/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole", moved: &["AddrMod"], dropped: &[], widened: &["AddrMod"] },
-        "WormholeB0/TensixTile/TensixCoprocessor/DOTPV.md",
-    );
-
-    /// `MOVDBGA2D_BH`. **`MEASURED`** on ttsim or silicon by `crates/tt-tests/tests/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole`, not documented: the only diagram is Wormhole's (`WormholeB0/TensixTile/TensixCoprocessor/MOVDBGA2D.md`), and on Blackhole `AddrMod` sits elsewhere. `AddrMod` has a different width on Blackhole. Every other field is carried from that diagram and is as unverified as it was. Re-derive on silicon.
-    pub static MOVDBGA2D: InstructionDef = InstructionDef::new(
-        "MOVDBGA2D_BH",
-        "MOVDBGA2D",
-        0x09,
-        &[Field::new("UseDst32bLo", 23, 1, false, None), Field::new("SrcRow", 17, 6, false, None), Field::new("AddrMod", 14, 3, false, None), Field::new("Move8Rows", 13, 1, false, None), Field::new("DstRow", 0, 10, false, None)],
-        &[],
-        0x00001c00,
-        Provenance::Measured { evidence: "crates/tt-tests/tests/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole", moved: &["AddrMod"], dropped: &[], widened: &["AddrMod"] },
-        "WormholeB0/TensixTile/TensixCoprocessor/MOVDBGA2D.md",
-    );
-
-    /// `SHIFTXB_BH`. **`MEASURED`** on ttsim or silicon by `crates/tt-tests/tests/step9_matmul.rs::shiftxb_addr_mod_sits_one_bit_lower_on_blackhole`, not documented: the only diagram is Wormhole's (`WormholeB0/TensixTile/TensixCoprocessor/SHIFTXB.md`), and on Blackhole `AddrMod` sits elsewhere. `AddrMod` has a different width on Blackhole. Every other field is carried from that diagram and is as unverified as it was. Re-derive on silicon.
-    pub static SHIFTXB: InstructionDef = InstructionDef::new(
-        "SHIFTXB_BH",
-        "SHIFTXB",
-        0x18,
-        &[Field::new("AddrMod", 14, 3, false, None), Field::new("ShiftInZero", 10, 1, false, None), Field::new("SrcRow", 0, 6, false, None)],
-        &[],
-        0x00fe3bc0,
-        Provenance::Measured { evidence: "crates/tt-tests/tests/step9_matmul.rs::shiftxb_addr_mod_sits_one_bit_lower_on_blackhole", moved: &["AddrMod"], dropped: &[], widened: &["AddrMod"] },
-        "WormholeB0/TensixTile/TensixCoprocessor/SHIFTXB.md",
-    );
-
-    /// `ZEROACC_BH`. **`MEASURED`** on ttsim or silicon by `crates/tt-tests/tests/step9_matmul.rs::zeroacc_addr_mod_and_use_dst32b_on_blackhole`, not documented: the only diagram is Wormhole's (`WormholeB0/TensixTile/TensixCoprocessor/ZEROACC.md`), and on Blackhole `AddrMod`, `UseDst32b` sit elsewhere. `AddrMod` has a different width on Blackhole. `Revert` is not carried: its bits hold something else on Blackhole and its own position is unknown. Every other field is carried from that diagram and is as unverified as it was. Re-derive on silicon.
-    pub static ZEROACC: InstructionDef = InstructionDef::new(
-        "ZEROACC_BH",
-        "ZEROACC",
-        0x10,
-        &[Field::new("Mode", 19, 2, false, None), Field::new("UseDst32b", 18, 1, false, None), Field::new("AddrMod", 14, 3, false, None), Field::new("Imm10", 0, 10, false, None)],
-        &[],
-        0x00e23c00,
-        Provenance::Measured { evidence: "crates/tt-tests/tests/step9_matmul.rs::zeroacc_addr_mod_and_use_dst32b_on_blackhole", moved: &["AddrMod", "UseDst32b"], dropped: &["Revert"], widened: &["AddrMod"] },
-        "WormholeB0/TensixTile/TensixCoprocessor/ZEROACC.md",
+        "TensixTile/TensixCoprocessor/UNPACR_NOP.md",
     );
 
     /// Encodings Blackhole replaces. Present so that the difference is
@@ -2242,7 +2350,7 @@ pub mod defs {
     pub mod wormhole {
         use super::super::*;
 
-        /// `STALLWAIT`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/STALLWAIT.md`. Blackhole replaces it with `STALLWAIT_BH`; use that instead.
+        /// `STALLWAIT`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/STALLWAIT.md`. Blackhole replaces it with `STALLWAIT_BH`; use that instead.
         pub static STALLWAIT: InstructionDef = InstructionDef::new(
             "STALLWAIT",
             "STALLWAIT",
@@ -2254,10 +2362,10 @@ pub mod defs {
             &[],
             0x00000000,
             Provenance::SupersededOnBlackhole { by: "STALLWAIT_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/STALLWAIT.md",
+            "TensixTile/TensixCoprocessor/STALLWAIT.md",
         );
 
-        /// `PACR`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/PACR.md`. Blackhole replaces it with `PACR_BH`; use that instead.
+        /// `PACR`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/PACR.md`. Blackhole replaces it with `PACR_BH`; use that instead.
         pub static PACR: InstructionDef = InstructionDef::new(
             "PACR",
             "PACR",
@@ -2274,10 +2382,10 @@ pub mod defs {
             &[(Field::new("", 23, 1, false, None), 0)],
             0x007e606c,
             Provenance::SupersededOnBlackhole { by: "PACR_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/PACR.md",
+            "TensixTile/TensixCoprocessor/PACR.md",
         );
 
-        /// `SFPLUTFP32`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/SFPLUTFP32.md`. Blackhole replaces it with `SFPLUTFP32_BH`; use that instead.
+        /// `SFPLUTFP32`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/SFPLUTFP32.md`. Blackhole replaces it with `SFPLUTFP32_BH`; use that instead.
         pub static SFPLUTFP32: InstructionDef = InstructionDef::new(
             "SFPLUTFP32",
             "SFPLUTFP32",
@@ -2291,10 +2399,10 @@ pub mod defs {
             Provenance::SupersededOnBlackhole {
                 by: "SFPLUTFP32_BH",
             },
-            "WormholeB0/TensixTile/TensixCoprocessor/SFPLUTFP32.md",
+            "TensixTile/TensixCoprocessor/SFPLUTFP32.md",
         );
 
-        /// `MOVD2A`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/MOVD2A.md`. Blackhole replaces it with `MOVD2A_BH`; use that instead.
+        /// `MOVD2A`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/MOVD2A.md`. Blackhole replaces it with `MOVD2A_BH`; use that instead.
         pub static MOVD2A: InstructionDef = InstructionDef::new(
             "MOVD2A",
             "MOVD2A",
@@ -2309,10 +2417,10 @@ pub mod defs {
             &[],
             0x00005c00,
             Provenance::SupersededOnBlackhole { by: "MOVD2A_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/MOVD2A.md",
+            "TensixTile/TensixCoprocessor/MOVD2A.md",
         );
 
-        /// `MOVD2B`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/MOVD2B.md`. Blackhole replaces it with `MOVD2B_BH`; use that instead.
+        /// `MOVD2B`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/MOVD2B.md`. Blackhole replaces it with `MOVD2B_BH`; use that instead.
         pub static MOVD2B: InstructionDef = InstructionDef::new(
             "MOVD2B",
             "MOVD2B",
@@ -2327,10 +2435,10 @@ pub mod defs {
             &[],
             0x00005c00,
             Provenance::SupersededOnBlackhole { by: "MOVD2B_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/MOVD2B.md",
+            "TensixTile/TensixCoprocessor/MOVD2B.md",
         );
 
-        /// `MOVB2A`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/MOVB2A.md`. Blackhole replaces it with `MOVB2A_BH`; use that instead.
+        /// `MOVB2A`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/MOVB2A.md`. Blackhole replaces it with `MOVB2A_BH`; use that instead.
         pub static MOVB2A: InstructionDef = InstructionDef::new(
             "MOVB2A",
             "MOVB2A",
@@ -2344,10 +2452,10 @@ pub mod defs {
             &[],
             0x00805fc0,
             Provenance::SupersededOnBlackhole { by: "MOVB2A_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/MOVB2A.md",
+            "TensixTile/TensixCoprocessor/MOVB2A.md",
         );
 
-        /// `MOVDBGA2D`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/MOVDBGA2D.md`. Blackhole replaces it with `MOVDBGA2D_BH`; use that instead.
+        /// `MOVDBGA2D`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/MOVDBGA2D.md`. Blackhole replaces it with `MOVDBGA2D_BH`; use that instead.
         pub static MOVDBGA2D: InstructionDef = InstructionDef::new(
             "MOVDBGA2D",
             "MOVDBGA2D",
@@ -2362,10 +2470,10 @@ pub mod defs {
             &[],
             0x00005c00,
             Provenance::SupersededOnBlackhole { by: "MOVDBGA2D_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/MOVDBGA2D.md",
+            "TensixTile/TensixCoprocessor/MOVDBGA2D.md",
         );
 
-        /// `MOVA2D`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/MOVA2D.md`. Blackhole replaces it with `MOVA2D_BH`; use that instead.
+        /// `MOVA2D`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/MOVA2D.md`. Blackhole replaces it with `MOVA2D_BH`; use that instead.
         pub static MOVA2D: InstructionDef = InstructionDef::new(
             "MOVA2D",
             "MOVA2D",
@@ -2380,10 +2488,10 @@ pub mod defs {
             &[],
             0x00005c00,
             Provenance::SupersededOnBlackhole { by: "MOVA2D_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/MOVA2D.md",
+            "TensixTile/TensixCoprocessor/MOVA2D.md",
         );
 
-        /// `MOVB2D`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/MOVB2D.md`. Blackhole replaces it with `MOVB2D_BH`; use that instead.
+        /// `MOVB2D`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/MOVB2D.md`. Blackhole replaces it with `MOVB2D_BH`; use that instead.
         pub static MOVB2D: InstructionDef = InstructionDef::new(
             "MOVB2D",
             "MOVB2D",
@@ -2400,10 +2508,10 @@ pub mod defs {
             &[],
             0x00000c00,
             Provenance::SupersededOnBlackhole { by: "MOVB2D_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/MOVB2D.md",
+            "TensixTile/TensixCoprocessor/MOVB2D.md",
         );
 
-        /// `ELWMUL`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/ELWMUL.md`. Blackhole replaces it with `ELWMUL_BH`; use that instead.
+        /// `ELWMUL`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/ELWMUL.md`. Blackhole replaces it with `ELWMUL_BH`; use that instead.
         pub static ELWMUL: InstructionDef = InstructionDef::new(
             "ELWMUL",
             "ELWMUL",
@@ -2419,10 +2527,10 @@ pub mod defs {
             &[],
             0x00267c00,
             Provenance::SupersededOnBlackhole { by: "ELWMUL_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/ELWMUL.md",
+            "TensixTile/TensixCoprocessor/ELWMUL.md",
         );
 
-        /// `ELWADD`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/ELWADD.md`. Blackhole replaces it with `ELWADD_BH`; use that instead.
+        /// `ELWADD`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/ELWADD.md`. Blackhole replaces it with `ELWADD_BH`; use that instead.
         pub static ELWADD: InstructionDef = InstructionDef::new(
             "ELWADD",
             "ELWADD",
@@ -2439,10 +2547,10 @@ pub mod defs {
             &[],
             0x00067c00,
             Provenance::SupersededOnBlackhole { by: "ELWADD_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/ELWADD.md",
+            "TensixTile/TensixCoprocessor/ELWADD.md",
         );
 
-        /// `ELWSUB`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/ELWSUB.md`. Blackhole replaces it with `ELWSUB_BH`; use that instead.
+        /// `ELWSUB`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/ELWSUB.md`. Blackhole replaces it with `ELWSUB_BH`; use that instead.
         pub static ELWSUB: InstructionDef = InstructionDef::new(
             "ELWSUB",
             "ELWSUB",
@@ -2459,10 +2567,10 @@ pub mod defs {
             &[],
             0x00067c00,
             Provenance::SupersededOnBlackhole { by: "ELWSUB_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/ELWSUB.md",
+            "TensixTile/TensixCoprocessor/ELWSUB.md",
         );
 
-        /// `GMPOOL`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/GMPOOL.md`. Blackhole replaces it with `GMPOOL_BH`; use that instead.
+        /// `GMPOOL`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/GMPOOL.md`. Blackhole replaces it with `GMPOOL_BH`; use that instead.
         pub static GMPOOL: InstructionDef = InstructionDef::new(
             "GMPOOL",
             "GMPOOL",
@@ -2474,13 +2582,13 @@ pub mod defs {
                 Field::new("ArgMax", 14, 1, false, None),
                 Field::new("DstRow", 0, 10, false, None),
             ],
-            &[],
-            0x003e3c00,
+            &[(Field::new("", 19, 1, false, None), 1)],
+            0x00363c00,
             Provenance::SupersededOnBlackhole { by: "GMPOOL_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/GMPOOL.md",
+            "TensixTile/TensixCoprocessor/GMPOOL.md",
         );
 
-        /// `ZEROACC`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/ZEROACC.md`. Blackhole replaces it with `ZEROACC_BH`; use that instead.
+        /// `ZEROACC`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/ZEROACC.md`. Blackhole replaces it with `ZEROACC_BH`; use that instead.
         pub static ZEROACC: InstructionDef = InstructionDef::new(
             "ZEROACC",
             "ZEROACC",
@@ -2495,10 +2603,10 @@ pub mod defs {
             &[],
             0x00c27c00,
             Provenance::SupersededOnBlackhole { by: "ZEROACC_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/ZEROACC.md",
+            "TensixTile/TensixCoprocessor/ZEROACC.md",
         );
 
-        /// `SHIFTXB`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/SHIFTXB.md`. Blackhole replaces it with `SHIFTXB_BH`; use that instead.
+        /// `SHIFTXB`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/SHIFTXB.md`. Blackhole replaces it with `SHIFTXB_BH`; use that instead.
         pub static SHIFTXB: InstructionDef = InstructionDef::new(
             "SHIFTXB",
             "SHIFTXB",
@@ -2511,10 +2619,10 @@ pub mod defs {
             &[],
             0x00fe7bc0,
             Provenance::SupersededOnBlackhole { by: "SHIFTXB_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/SHIFTXB.md",
+            "TensixTile/TensixCoprocessor/SHIFTXB.md",
         );
 
-        /// `MVMUL`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/MVMUL.md`. Blackhole replaces it with `MVMUL_BH`; use that instead.
+        /// `MVMUL`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/MVMUL.md`. Blackhole replaces it with `MVMUL_BH`; use that instead.
         pub static MVMUL: InstructionDef = InstructionDef::new(
             "MVMUL",
             "MVMUL",
@@ -2529,10 +2637,10 @@ pub mod defs {
             &[],
             0x00367c00,
             Provenance::SupersededOnBlackhole { by: "MVMUL_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/MVMUL.md",
+            "TensixTile/TensixCoprocessor/MVMUL.md",
         );
 
-        /// `DOTPV`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/DOTPV.md`. Blackhole replaces it with `DOTPV_BH`; use that instead.
+        /// `DOTPV`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/DOTPV.md`. Blackhole replaces it with `DOTPV_BH`; use that instead.
         pub static DOTPV: InstructionDef = InstructionDef::new(
             "DOTPV",
             "DOTPV",
@@ -2546,10 +2654,10 @@ pub mod defs {
             &[],
             0x003e7c00,
             Provenance::SupersededOnBlackhole { by: "DOTPV_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/DOTPV.md",
+            "TensixTile/TensixCoprocessor/DOTPV.md",
         );
 
-        /// `GAPOOL`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/GAPOOL.md`. Blackhole replaces it with `GAPOOL_BH`; use that instead.
+        /// `GAPOOL`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/GAPOOL.md`. Blackhole replaces it with `GAPOOL_BH`; use that instead.
         pub static GAPOOL: InstructionDef = InstructionDef::new(
             "GAPOOL",
             "GAPOOL",
@@ -2560,13 +2668,13 @@ pub mod defs {
                 Field::new("AddrMod", 15, 2, false, None),
                 Field::new("DstRow", 0, 10, false, None),
             ],
-            &[],
-            0x003e7c00,
+            &[(Field::new("", 19, 1, false, None), 1)],
+            0x00367c00,
             Provenance::SupersededOnBlackhole { by: "GAPOOL_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/GAPOOL.md",
+            "TensixTile/TensixCoprocessor/GAPOOL.md",
         );
 
-        /// `SFPLOAD`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/SFPLOAD.md`. Blackhole replaces it with `SFPLOAD_BH`; use that instead.
+        /// `SFPLOAD`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/SFPLOAD.md`. Blackhole replaces it with `SFPLOAD_BH`; use that instead.
         pub static SFPLOAD: InstructionDef = InstructionDef::new(
             "SFPLOAD",
             "SFPLOAD",
@@ -2580,10 +2688,10 @@ pub mod defs {
             &[],
             0x00003c00,
             Provenance::SupersededOnBlackhole { by: "SFPLOAD_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/SFPLOAD.md",
+            "TensixTile/TensixCoprocessor/SFPLOAD.md",
         );
 
-        /// `SFPLOADMACRO`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/SFPLOADMACRO.md`. Blackhole replaces it with `SFPLOADMACRO_BH`; use that instead.
+        /// `SFPLOADMACRO`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/SFPLOADMACRO.md`. Blackhole replaces it with `SFPLOADMACRO_BH`; use that instead.
         pub static SFPLOADMACRO: InstructionDef = InstructionDef::new(
             "SFPLOADMACRO",
             "SFPLOADMACRO",
@@ -2601,10 +2709,10 @@ pub mod defs {
             Provenance::SupersededOnBlackhole {
                 by: "SFPLOADMACRO_BH",
             },
-            "WormholeB0/TensixTile/TensixCoprocessor/SFPLOADMACRO.md",
+            "TensixTile/TensixCoprocessor/SFPLOADMACRO.md",
         );
 
-        /// `SFPSTORE`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/SFPSTORE.md`. Blackhole replaces it with `SFPSTORE_BH`; use that instead.
+        /// `SFPSTORE`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/SFPSTORE.md`. Blackhole replaces it with `SFPSTORE_BH`; use that instead.
         pub static SFPSTORE: InstructionDef = InstructionDef::new(
             "SFPSTORE",
             "SFPSTORE",
@@ -2618,10 +2726,10 @@ pub mod defs {
             &[],
             0x00003c00,
             Provenance::SupersededOnBlackhole { by: "SFPSTORE_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/SFPSTORE.md",
+            "TensixTile/TensixCoprocessor/SFPSTORE.md",
         );
 
-        /// `SFPAND`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/SFPAND.md`. Blackhole replaces it with `SFPAND_BH`; use that instead.
+        /// `SFPAND`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/SFPAND.md`. Blackhole replaces it with `SFPAND_BH`; use that instead.
         pub static SFPAND: InstructionDef = InstructionDef::new(
             "SFPAND",
             "SFPAND",
@@ -2633,10 +2741,10 @@ pub mod defs {
             &[],
             0x00fff00f,
             Provenance::SupersededOnBlackhole { by: "SFPAND_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/SFPAND.md",
+            "TensixTile/TensixCoprocessor/SFPAND.md",
         );
 
-        /// `SFPOR`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/SFPOR.md`. Blackhole replaces it with `SFPOR_BH`; use that instead.
+        /// `SFPOR`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/SFPOR.md`. Blackhole replaces it with `SFPOR_BH`; use that instead.
         pub static SFPOR: InstructionDef = InstructionDef::new(
             "SFPOR",
             "SFPOR",
@@ -2648,10 +2756,10 @@ pub mod defs {
             &[],
             0x00fff00f,
             Provenance::SupersededOnBlackhole { by: "SFPOR_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/SFPOR.md",
+            "TensixTile/TensixCoprocessor/SFPOR.md",
         );
 
-        /// `SFPPUSHC`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/SFPPUSHC.md`. Blackhole replaces it with `SFPPUSHC_BH`; use that instead.
+        /// `SFPPUSHC`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/SFPPUSHC.md`. Blackhole replaces it with `SFPPUSHC_BH`; use that instead.
         pub static SFPPUSHC: InstructionDef = InstructionDef::new(
             "SFPPUSHC",
             "SFPPUSHC",
@@ -2660,16 +2768,16 @@ pub mod defs {
             &[(Field::new("", 0, 4, false, None), 0)],
             0x00ffff00,
             Provenance::SupersededOnBlackhole { by: "SFPPUSHC_BH" },
-            "WormholeB0/TensixTile/TensixCoprocessor/SFPPUSHC.md",
+            "TensixTile/TensixCoprocessor/SFPPUSHC.md",
         );
 
-        /// `SFPSTOCHRND`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/SFPSTOCHRND_FloatFloat.md`. Blackhole replaces it with `SFPSTOCHRND_BH`; use that instead.
+        /// `SFPSTOCHRND`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/SFPSTOCHRND.md`. Blackhole replaces it with `SFPSTOCHRND_BH`; use that instead.
         pub static SFPSTOCHRND: InstructionDef = InstructionDef::new(
             "SFPSTOCHRND",
             "SFP_STOCH_RND",
             0x8e,
             &[
-                Field::new("StochasticRounding", 21, 1, false, None),
+                Field::new("RoundingMode", 21, 1, false, None),
                 Field::new("VC", 8, 4, false, None),
                 Field::new("VD", 4, 4, false, None),
                 Field::new("Mod1", 0, 3, false, None),
@@ -2679,16 +2787,16 @@ pub mod defs {
             Provenance::SupersededOnBlackhole {
                 by: "SFPSTOCHRND_BH",
             },
-            "WormholeB0/TensixTile/TensixCoprocessor/SFPSTOCHRND_FloatFloat.md",
+            "TensixTile/TensixCoprocessor/SFPSTOCHRND.md",
         );
 
-        /// `SFPSTOCHRNDi`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/SFPSTOCHRND_IntInt.md`. Blackhole replaces it with `SFPSTOCHRNDi_BH`; use that instead.
+        /// `SFPSTOCHRNDi`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/SFPSTOCHRND.md`. Blackhole replaces it with `SFPSTOCHRNDi_BH`; use that instead.
         pub static SFPSTOCHRNDi: InstructionDef = InstructionDef::new(
             "SFPSTOCHRNDi",
             "SFP_STOCH_RND",
             0x8e,
             &[
-                Field::new("StochasticRounding", 21, 1, false, None),
+                Field::new("RoundingMode", 21, 1, false, None),
                 Field::new("Imm5", 16, 5, false, None),
                 Field::new("VB", 12, 4, false, None),
                 Field::new("VC", 8, 4, false, None),
@@ -2701,10 +2809,10 @@ pub mod defs {
             Provenance::SupersededOnBlackhole {
                 by: "SFPSTOCHRNDi_BH",
             },
-            "WormholeB0/TensixTile/TensixCoprocessor/SFPSTOCHRND_IntInt.md",
+            "TensixTile/TensixCoprocessor/SFPSTOCHRND.md",
         );
 
-        /// `UNPACR_NOP_ZEROSRC`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/UNPACR_NOP_ZEROSRC.md`. Blackhole replaces it with `UNPACR_NOP_ZEROSRC_BH`; use that instead.
+        /// `UNPACR_NOP_ZEROSRC`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/UNPACR_NOP.md`. Blackhole replaces it with `UNPACR_NOP_ZEROSRC_BH`; use that instead.
         pub static UNPACR_NOP_ZEROSRC: InstructionDef = InstructionDef::new(
             "UNPACR_NOP_ZEROSRC",
             "UNPACR_NOP",
@@ -2723,10 +2831,10 @@ pub mod defs {
             Provenance::SupersededOnBlackhole {
                 by: "UNPACR_NOP_ZEROSRC_BH",
             },
-            "WormholeB0/TensixTile/TensixCoprocessor/UNPACR_NOP_ZEROSRC.md",
+            "TensixTile/TensixCoprocessor/UNPACR_NOP.md",
         );
 
-        /// `UNPACR_NOP_SETDVALID`. **Wormhole's encoding**, from `WormholeB0/TensixTile/TensixCoprocessor/UNPACR_NOP_SETDVALID.md`. Blackhole replaces it with `UNPACR_NOP_SETDVALID_BH`; use that instead.
+        /// `UNPACR_NOP_SETDVALID`. **Wormhole's encoding**, from `TensixTile/TensixCoprocessor/UNPACR_NOP.md`. Blackhole replaces it with `UNPACR_NOP_SETDVALID_BH`; use that instead.
         pub static UNPACR_NOP_SETDVALID: InstructionDef = InstructionDef::new(
             "UNPACR_NOP_SETDVALID",
             "UNPACR_NOP",
@@ -2737,7 +2845,7 @@ pub mod defs {
             Provenance::SupersededOnBlackhole {
                 by: "UNPACR_NOP_SETDVALID_BH",
             },
-            "WormholeB0/TensixTile/TensixCoprocessor/UNPACR_NOP_SETDVALID.md",
+            "TensixTile/TensixCoprocessor/UNPACR_NOP.md",
         );
     }
 }
@@ -2756,7 +2864,6 @@ pub static ALL: &[&InstructionDef] = &[
     &defs::STALLWAIT,
     &defs::SEMWAIT,
     &defs::STREAMWAIT,
-    &defs::SEMINIT,
     &defs::REPLAY,
     &defs::wormhole::PACR,
     &defs::PACR,
@@ -2778,33 +2885,50 @@ pub static ALL: &[&InstructionDef] = &[
     &defs::INCADCXY,
     &defs::ADDRCRXY,
     &defs::SETADCZW,
+    &defs::RESOURCEDECL,
     &defs::INCADCZW,
     &defs::ADDRCRZW,
     &defs::SETADCXX,
     &defs::NOP,
+    &defs::SEMINIT,
     &defs::SEMPOST,
     &defs::SEMGET,
     &defs::SETDVALID,
     &defs::GATESRCRST,
     &defs::wormhole::MOVD2A,
+    &defs::MOVD2A,
     &defs::wormhole::MOVD2B,
+    &defs::MOVD2B,
     &defs::wormhole::MOVB2A,
+    &defs::MOVB2A,
     &defs::wormhole::MOVDBGA2D,
+    &defs::MOVDBGA2D,
     &defs::ZEROSRC,
     &defs::wormhole::MOVA2D,
+    &defs::MOVA2D,
     &defs::wormhole::MOVB2D,
+    &defs::MOVB2D,
     &defs::wormhole::ELWMUL,
+    &defs::ELWMUL,
     &defs::wormhole::ELWADD,
+    &defs::ELWADD,
     &defs::wormhole::ELWSUB,
+    &defs::ELWSUB,
     &defs::wormhole::GMPOOL,
+    &defs::GMPOOL,
     &defs::wormhole::ZEROACC,
+    &defs::ZEROACC,
     &defs::TRNSPSRCB,
     &defs::SHIFTXA,
     &defs::wormhole::SHIFTXB,
+    &defs::SHIFTXB,
     &defs::CLREXPHIST,
     &defs::wormhole::MVMUL,
+    &defs::MVMUL,
     &defs::wormhole::DOTPV,
+    &defs::DOTPV,
     &defs::wormhole::GAPOOL,
+    &defs::GAPOOL,
     &defs::CLEARDVALID,
     &defs::SETRWC,
     &defs::INCRWC,
@@ -2894,21 +3018,6 @@ pub static ALL: &[&InstructionDef] = &[
     &defs::wormhole::UNPACR_NOP_SETDVALID,
     &defs::UNPACR_NOP_SETDVALID,
     &defs::UNPACR_NOP_ZEROSRC,
-    &defs::GMPOOL,
-    &defs::GAPOOL,
-    &defs::MVMUL,
-    &defs::MOVA2D,
-    &defs::MOVB2D,
-    &defs::MOVD2A,
-    &defs::MOVD2B,
-    &defs::MOVB2A,
-    &defs::ELWADD,
-    &defs::ELWSUB,
-    &defs::ELWMUL,
-    &defs::DOTPV,
-    &defs::MOVDBGA2D,
-    &defs::SHIFTXB,
-    &defs::ZEROACC,
 ];
 
 /// The documented bit layout of each datum type in `Src` and `Dst`.
@@ -2918,7 +3027,7 @@ pub static ALL: &[&InstructionDef] = &[
 pub mod datum {
     use super::*;
 
-    /// `Src_TF32`, from `WormholeB0/TensixTile/TensixCoprocessor/SrcASrcB.md`.
+    /// `Src_TF32`, from `TensixTile/TensixCoprocessor/SrcASrcB.md`.
     pub static SRC_TF32: DatumLayout = DatumLayout::new(
         "Src_TF32",
         19,
@@ -2928,10 +3037,10 @@ pub mod datum {
             Field::new("Exponent", 0, 8, false, None),
         ],
         &[],
-        "WormholeB0/TensixTile/TensixCoprocessor/SrcASrcB.md",
+        "TensixTile/TensixCoprocessor/SrcASrcB.md",
     );
 
-    /// `Src_BF16`, from `WormholeB0/TensixTile/TensixCoprocessor/SrcASrcB.md`.
+    /// `Src_BF16`, from `TensixTile/TensixCoprocessor/SrcASrcB.md`.
     pub static SRC_BF16: DatumLayout = DatumLayout::new(
         "Src_BF16",
         19,
@@ -2941,10 +3050,10 @@ pub mod datum {
             Field::new("Exponent", 0, 8, false, None),
         ],
         &[(Field::new("", 8, 3, false, None), 0)],
-        "WormholeB0/TensixTile/TensixCoprocessor/SrcASrcB.md",
+        "TensixTile/TensixCoprocessor/SrcASrcB.md",
     );
 
-    /// `Src_FP16`, from `WormholeB0/TensixTile/TensixCoprocessor/SrcASrcB.md`.
+    /// `Src_FP16`, from `TensixTile/TensixCoprocessor/SrcASrcB.md`.
     pub static SRC_FP16: DatumLayout = DatumLayout::new(
         "Src_FP16",
         19,
@@ -2954,10 +3063,10 @@ pub mod datum {
             Field::new("Exponent", 0, 5, false, None),
         ],
         &[(Field::new("", 5, 3, false, None), 0)],
-        "WormholeB0/TensixTile/TensixCoprocessor/SrcASrcB.md",
+        "TensixTile/TensixCoprocessor/SrcASrcB.md",
     );
 
-    /// `Src_INT8`, from `WormholeB0/TensixTile/TensixCoprocessor/SrcASrcB.md`.
+    /// `Src_INT8`, from `TensixTile/TensixCoprocessor/SrcASrcB.md`.
     pub static SRC_INT8: DatumLayout = DatumLayout::new(
         "Src_INT8",
         19,
@@ -2967,10 +3076,10 @@ pub mod datum {
             Field::new("Exponent", 0, 5, false, Some("16 or 0")),
         ],
         &[(Field::new("", 5, 3, false, None), 0)],
-        "WormholeB0/TensixTile/TensixCoprocessor/SrcASrcB.md",
+        "TensixTile/TensixCoprocessor/SrcASrcB.md",
     );
 
-    /// `Src_INT16`, from `WormholeB0/TensixTile/TensixCoprocessor/SrcASrcB.md`.
+    /// `Src_INT16`, from `TensixTile/TensixCoprocessor/SrcASrcB.md`.
     pub static SRC_INT16: DatumLayout = DatumLayout::new(
         "Src_INT16",
         19,
@@ -2980,10 +3089,10 @@ pub mod datum {
             Field::new("Magnitude", 0, 8, false, Some("low")),
         ],
         &[(Field::new("", 8, 3, false, None), 0)],
-        "WormholeB0/TensixTile/TensixCoprocessor/SrcASrcB.md",
+        "TensixTile/TensixCoprocessor/SrcASrcB.md",
     );
 
-    /// `Dst16_BF16`, from `BlackholeA0/TensixTile/TensixCoprocessor/Dst.md`.
+    /// `Dst16_BF16`, from `TensixTile/TensixCoprocessor/Dst.md`.
     pub static DST16_BF16: DatumLayout = DatumLayout::new(
         "Dst16_BF16",
         16,
@@ -2993,10 +3102,10 @@ pub mod datum {
             Field::new("Exponent", 0, 8, false, None),
         ],
         &[],
-        "BlackholeA0/TensixTile/TensixCoprocessor/Dst.md",
+        "TensixTile/TensixCoprocessor/Dst.md",
     );
 
-    /// `Dst16_FP16`, from `BlackholeA0/TensixTile/TensixCoprocessor/Dst.md`.
+    /// `Dst16_FP16`, from `TensixTile/TensixCoprocessor/Dst.md`.
     pub static DST16_FP16: DatumLayout = DatumLayout::new(
         "Dst16_FP16",
         16,
@@ -3006,10 +3115,10 @@ pub mod datum {
             Field::new("Exponent", 0, 5, false, None),
         ],
         &[],
-        "BlackholeA0/TensixTile/TensixCoprocessor/Dst.md",
+        "TensixTile/TensixCoprocessor/Dst.md",
     );
 
-    /// `Dst16_INT8`, from `BlackholeA0/TensixTile/TensixCoprocessor/Dst.md`.
+    /// `Dst16_INT8`, from `TensixTile/TensixCoprocessor/Dst.md`.
     pub static DST16_INT8: DatumLayout = DatumLayout::new(
         "Dst16_INT8",
         16,
@@ -3019,10 +3128,10 @@ pub mod datum {
             Field::new("Exponent", 0, 5, false, Some("16 or 0")),
         ],
         &[],
-        "BlackholeA0/TensixTile/TensixCoprocessor/Dst.md",
+        "TensixTile/TensixCoprocessor/Dst.md",
     );
 
-    /// `Dst16_INT16`, from `BlackholeA0/TensixTile/TensixCoprocessor/Dst.md`.
+    /// `Dst16_INT16`, from `TensixTile/TensixCoprocessor/Dst.md`.
     pub static DST16_INT16: DatumLayout = DatumLayout::new(
         "Dst16_INT16",
         16,
@@ -3031,10 +3140,10 @@ pub mod datum {
             Field::new("Magnitude", 0, 15, false, None),
         ],
         &[],
-        "BlackholeA0/TensixTile/TensixCoprocessor/Dst.md",
+        "TensixTile/TensixCoprocessor/Dst.md",
     );
 
-    /// `Dst32_FP32`, from `BlackholeA0/TensixTile/TensixCoprocessor/Dst.md`.
+    /// `Dst32_FP32`, from `TensixTile/TensixCoprocessor/Dst.md`.
     pub static DST32_FP32: DatumLayout = DatumLayout::new(
         "Dst32_FP32",
         32,
@@ -3045,10 +3154,10 @@ pub mod datum {
             Field::new("Mantissa", 0, 16, false, Some("low")),
         ],
         &[],
-        "BlackholeA0/TensixTile/TensixCoprocessor/Dst.md",
+        "TensixTile/TensixCoprocessor/Dst.md",
     );
 
-    /// `Dst32_INT32`, from `BlackholeA0/TensixTile/TensixCoprocessor/Dst.md`.
+    /// `Dst32_INT32`, from `TensixTile/TensixCoprocessor/Dst.md`.
     pub static DST32_INT32: DatumLayout = DatumLayout::new(
         "Dst32_INT32",
         32,
@@ -3059,10 +3168,10 @@ pub mod datum {
             Field::new("Magnitude", 0, 16, false, Some("low")),
         ],
         &[],
-        "BlackholeA0/TensixTile/TensixCoprocessor/Dst.md",
+        "TensixTile/TensixCoprocessor/Dst.md",
     );
 
-    /// `NOC_AT_LEN_BE_Increment`, from `BlackholeA0/NoC/Atomics.md`.
+    /// `NOC_AT_LEN_BE_Increment`, from `WormholeB0/NoC/Atomics.md`.
     pub static NOC_AT_LEN_BE_INCREMENT: DatumLayout = DatumLayout::new(
         "NOC_AT_LEN_BE_Increment",
         32,
@@ -3071,10 +3180,10 @@ pub mod datum {
             Field::new("Ofs", 0, 2, false, None),
         ],
         &[(Field::new("", 12, 4, false, None), 1)],
-        "BlackholeA0/NoC/Atomics.md",
+        "WormholeB0/NoC/Atomics.md",
     );
 
-    /// `NOC_AT_LEN_BE_CAS`, from `BlackholeA0/NoC/Atomics.md`.
+    /// `NOC_AT_LEN_BE_CAS`, from `WormholeB0/NoC/Atomics.md`.
     pub static NOC_AT_LEN_BE_CAS: DatumLayout = DatumLayout::new(
         "NOC_AT_LEN_BE_CAS",
         32,
@@ -3084,19 +3193,19 @@ pub mod datum {
             Field::new("Ofs", 0, 2, false, None),
         ],
         &[(Field::new("", 12, 4, false, None), 4)],
-        "BlackholeA0/NoC/Atomics.md",
+        "WormholeB0/NoC/Atomics.md",
     );
 
-    /// `NOC_AT_LEN_BE_SwapMask`, from `BlackholeA0/NoC/Atomics.md`.
+    /// `NOC_AT_LEN_BE_SwapMask`, from `WormholeB0/NoC/Atomics.md`.
     pub static NOC_AT_LEN_BE_SWAPMASK: DatumLayout = DatumLayout::new(
         "NOC_AT_LEN_BE_SwapMask",
         32,
         &[Field::new("Mask", 2, 8, false, None)],
         &[(Field::new("", 12, 4, false, None), 3)],
-        "BlackholeA0/NoC/Atomics.md",
+        "WormholeB0/NoC/Atomics.md",
     );
 
-    /// `NOC_AT_LEN_BE_SwapIndex6`, from `BlackholeA0/NoC/Atomics.md`.
+    /// `NOC_AT_LEN_BE_SwapIndex6`, from `WormholeB0/NoC/Atomics.md`.
     pub static NOC_AT_LEN_BE_SWAPINDEX6: DatumLayout = DatumLayout::new(
         "NOC_AT_LEN_BE_SwapIndex6",
         32,
@@ -3105,19 +3214,19 @@ pub mod datum {
             (Field::new("", 2, 1, false, None), 1),
             (Field::new("", 12, 4, false, None), 6),
         ],
-        "BlackholeA0/NoC/Atomics.md",
+        "WormholeB0/NoC/Atomics.md",
     );
 
-    /// `NOC_AT_LEN_BE_SwapIndex7`, from `BlackholeA0/NoC/Atomics.md`.
+    /// `NOC_AT_LEN_BE_SwapIndex7`, from `WormholeB0/NoC/Atomics.md`.
     pub static NOC_AT_LEN_BE_SWAPINDEX7: DatumLayout = DatumLayout::new(
         "NOC_AT_LEN_BE_SwapIndex7",
         32,
         &[Field::new("Ofs", 2, 2, false, None)],
         &[(Field::new("", 12, 4, false, None), 7)],
-        "BlackholeA0/NoC/Atomics.md",
+        "WormholeB0/NoC/Atomics.md",
     );
 
-    /// `NOC_AT_LEN_BE_SwapIndex10`, from `BlackholeA0/NoC/Atomics.md`.
+    /// `NOC_AT_LEN_BE_SwapIndex10`, from `WormholeB0/NoC/Atomics.md`.
     pub static NOC_AT_LEN_BE_SWAPINDEX10: DatumLayout = DatumLayout::new(
         "NOC_AT_LEN_BE_SwapIndex10",
         32,
@@ -3126,10 +3235,10 @@ pub mod datum {
             (Field::new("", 8, 4, false, None), 3),
             (Field::new("", 12, 4, false, None), 10),
         ],
-        "BlackholeA0/NoC/Atomics.md",
+        "WormholeB0/NoC/Atomics.md",
     );
 
-    /// `NOC_AT_LEN_BE_Zaamo`, from `BlackholeA0/NoC/Atomics.md`.
+    /// `NOC_AT_LEN_BE_Zaamo`, from `WormholeB0/NoC/Atomics.md`.
     pub static NOC_AT_LEN_BE_ZAAMO: DatumLayout = DatumLayout::new(
         "NOC_AT_LEN_BE_Zaamo",
         32,
@@ -3141,16 +3250,16 @@ pub mod datum {
             (Field::new("", 11, 1, false, None), 1),
             (Field::new("", 12, 4, false, None), 10),
         ],
-        "BlackholeA0/NoC/Atomics.md",
+        "WormholeB0/NoC/Atomics.md",
     );
 
-    /// `NOC_AT_LEN_BE_Acc`, from `BlackholeA0/NoC/Atomics.md`.
+    /// `NOC_AT_LEN_BE_Acc`, from `WormholeB0/NoC/Atomics.md`.
     pub static NOC_AT_LEN_BE_ACC: DatumLayout = DatumLayout::new(
         "NOC_AT_LEN_BE_Acc",
         32,
         &[Field::new("Fmt", 0, 4, false, None)],
         &[(Field::new("", 12, 4, false, None), 9)],
-        "BlackholeA0/NoC/Atomics.md",
+        "WormholeB0/NoC/Atomics.md",
     );
 }
 
@@ -3705,47 +3814,6 @@ pub mod encode {
             });
         }
         word |= f.place(stream_select);
-        Ok(Instruction::new(word, def))
-    }
-
-    /// `SEMINIT`.
-    pub const fn seminit(
-        new_max: u32,
-        new_value: u32,
-        semaphore_mask: u32,
-    ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SEMINIT;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(new_max) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: new_max,
-                width: f.width(),
-            });
-        }
-        word |= f.place(new_max);
-        let f = def.fields()[1];
-        if !f.fits(new_value) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: new_value,
-                width: f.width(),
-            });
-        }
-        word |= f.place(new_value);
-        let f = def.fields()[2];
-        if !f.fits(semaphore_mask) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: semaphore_mask,
-                width: f.width(),
-            });
-        }
-        word |= f.place(semaphore_mask);
         Ok(Instruction::new(word, def))
     }
 
@@ -5625,6 +5693,47 @@ pub mod encode {
         }
     }
 
+    /// `RESOURCEDECL`.
+    pub const fn resourcedecl(
+        linger_time: u32,
+        resources: u32,
+        op_class: u32,
+    ) -> Result<Instruction, EncodeError> {
+        let def = &defs::RESOURCEDECL;
+        let mut word = def.skeleton();
+        let f = def.fields()[0];
+        if !f.fits(linger_time) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: linger_time,
+                width: f.width(),
+            });
+        }
+        word |= f.place(linger_time);
+        let f = def.fields()[1];
+        if !f.fits(resources) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: resources,
+                width: f.width(),
+            });
+        }
+        word |= f.place(resources);
+        let f = def.fields()[2];
+        if !f.fits(op_class) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: op_class,
+                width: f.width(),
+            });
+        }
+        word |= f.place(op_class);
+        Ok(Instruction::new(word, def))
+    }
+
     /// `INCADCZW`, built field by field.
     ///
     /// 8 operands is too many to pass positionally without inviting a
@@ -6117,6 +6226,47 @@ pub mod encode {
         Ok(Instruction::new(word, def))
     }
 
+    /// `SEMINIT`.
+    pub const fn seminit(
+        new_max: u32,
+        new_value: u32,
+        semaphore_mask: u32,
+    ) -> Result<Instruction, EncodeError> {
+        let def = &defs::SEMINIT;
+        let mut word = def.skeleton();
+        let f = def.fields()[0];
+        if !f.fits(new_max) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: new_max,
+                width: f.width(),
+            });
+        }
+        word |= f.place(new_max);
+        let f = def.fields()[1];
+        if !f.fits(new_value) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: new_value,
+                width: f.width(),
+            });
+        }
+        word |= f.place(new_value);
+        let f = def.fields()[2];
+        if !f.fits(semaphore_mask) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: semaphore_mask,
+                width: f.width(),
+            });
+        }
+        word |= f.place(semaphore_mask);
+        Ok(Instruction::new(word, def))
+    }
+
     /// `SEMPOST`.
     pub const fn sempost(semaphore_mask: u32) -> Result<Instruction, EncodeError> {
         let def = &defs::SEMPOST;
@@ -6193,6 +6343,373 @@ pub mod encode {
         }
         word |= f.place(invalidate_src_b_cache);
         Ok(Instruction::new(word, def))
+    }
+
+    /// `MOVD2A_BH`, built field by field.
+    ///
+    /// 5 operands is too many to pass positionally without inviting a
+    /// transposition, so each is named: `Movd2A::ZERO.use_dst32b_lo(1).encode()`.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Movd2A {
+        use_dst32b_lo: u32,
+        src_row: u32,
+        addr_mod: u32,
+        move4_rows: u32,
+        dst_row: u32,
+    }
+
+    impl Movd2A {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Movd2A {
+            use_dst32b_lo: 0,
+            src_row: 0,
+            addr_mod: 0,
+            move4_rows: 0,
+            dst_row: 0,
+        };
+
+        pub const fn use_dst32b_lo(mut self, value: u32) -> Self {
+            self.use_dst32b_lo = value;
+            self
+        }
+
+        pub const fn src_row(mut self, value: u32) -> Self {
+            self.src_row = value;
+            self
+        }
+
+        pub const fn addr_mod(mut self, value: u32) -> Self {
+            self.addr_mod = value;
+            self
+        }
+
+        pub const fn move4_rows(mut self, value: u32) -> Self {
+            self.move4_rows = value;
+            self
+        }
+
+        pub const fn dst_row(mut self, value: u32) -> Self {
+            self.dst_row = value;
+            self
+        }
+
+        pub const fn encode(self) -> Result<Instruction, EncodeError> {
+            let def = &defs::MOVD2A;
+            let mut word = def.skeleton();
+            let f = def.fields()[0];
+            if !f.fits(self.use_dst32b_lo) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.use_dst32b_lo,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.use_dst32b_lo);
+            let f = def.fields()[1];
+            if !f.fits(self.src_row) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.src_row,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.src_row);
+            let f = def.fields()[2];
+            if !f.fits(self.addr_mod) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.addr_mod,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.addr_mod);
+            let f = def.fields()[3];
+            if !f.fits(self.move4_rows) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.move4_rows,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.move4_rows);
+            let f = def.fields()[4];
+            if !f.fits(self.dst_row) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.dst_row,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.dst_row);
+            Ok(Instruction::new(word, def))
+        }
+    }
+
+    /// `MOVD2B_BH`, built field by field.
+    ///
+    /// 5 operands is too many to pass positionally without inviting a
+    /// transposition, so each is named: `Movd2B::ZERO.use_dst32b_lo(1).encode()`.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Movd2B {
+        use_dst32b_lo: u32,
+        src_row: u32,
+        addr_mod: u32,
+        move4_rows: u32,
+        dst_row: u32,
+    }
+
+    impl Movd2B {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Movd2B {
+            use_dst32b_lo: 0,
+            src_row: 0,
+            addr_mod: 0,
+            move4_rows: 0,
+            dst_row: 0,
+        };
+
+        pub const fn use_dst32b_lo(mut self, value: u32) -> Self {
+            self.use_dst32b_lo = value;
+            self
+        }
+
+        pub const fn src_row(mut self, value: u32) -> Self {
+            self.src_row = value;
+            self
+        }
+
+        pub const fn addr_mod(mut self, value: u32) -> Self {
+            self.addr_mod = value;
+            self
+        }
+
+        pub const fn move4_rows(mut self, value: u32) -> Self {
+            self.move4_rows = value;
+            self
+        }
+
+        pub const fn dst_row(mut self, value: u32) -> Self {
+            self.dst_row = value;
+            self
+        }
+
+        pub const fn encode(self) -> Result<Instruction, EncodeError> {
+            let def = &defs::MOVD2B;
+            let mut word = def.skeleton();
+            let f = def.fields()[0];
+            if !f.fits(self.use_dst32b_lo) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.use_dst32b_lo,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.use_dst32b_lo);
+            let f = def.fields()[1];
+            if !f.fits(self.src_row) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.src_row,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.src_row);
+            let f = def.fields()[2];
+            if !f.fits(self.addr_mod) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.addr_mod,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.addr_mod);
+            let f = def.fields()[3];
+            if !f.fits(self.move4_rows) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.move4_rows,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.move4_rows);
+            let f = def.fields()[4];
+            if !f.fits(self.dst_row) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.dst_row,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.dst_row);
+            Ok(Instruction::new(word, def))
+        }
+    }
+
+    /// `MOVB2A_BH`.
+    pub const fn movb2_a(
+        src_a_row: u32,
+        addr_mod: u32,
+        move4_rows: u32,
+        src_b_row: u32,
+    ) -> Result<Instruction, EncodeError> {
+        let def = &defs::MOVB2A;
+        let mut word = def.skeleton();
+        let f = def.fields()[0];
+        if !f.fits(src_a_row) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: src_a_row,
+                width: f.width(),
+            });
+        }
+        word |= f.place(src_a_row);
+        let f = def.fields()[1];
+        if !f.fits(addr_mod) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: addr_mod,
+                width: f.width(),
+            });
+        }
+        word |= f.place(addr_mod);
+        let f = def.fields()[2];
+        if !f.fits(move4_rows) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: move4_rows,
+                width: f.width(),
+            });
+        }
+        word |= f.place(move4_rows);
+        let f = def.fields()[3];
+        if !f.fits(src_b_row) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: src_b_row,
+                width: f.width(),
+            });
+        }
+        word |= f.place(src_b_row);
+        Ok(Instruction::new(word, def))
+    }
+
+    /// `MOVDBGA2D_BH`, built field by field.
+    ///
+    /// 5 operands is too many to pass positionally without inviting a
+    /// transposition, so each is named: `Movdbga2D::ZERO.use_dst32b_lo(1).encode()`.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Movdbga2D {
+        use_dst32b_lo: u32,
+        src_row: u32,
+        addr_mod: u32,
+        move8_rows: u32,
+        dst_row: u32,
+    }
+
+    impl Movdbga2D {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Movdbga2D {
+            use_dst32b_lo: 0,
+            src_row: 0,
+            addr_mod: 0,
+            move8_rows: 0,
+            dst_row: 0,
+        };
+
+        pub const fn use_dst32b_lo(mut self, value: u32) -> Self {
+            self.use_dst32b_lo = value;
+            self
+        }
+
+        pub const fn src_row(mut self, value: u32) -> Self {
+            self.src_row = value;
+            self
+        }
+
+        pub const fn addr_mod(mut self, value: u32) -> Self {
+            self.addr_mod = value;
+            self
+        }
+
+        pub const fn move8_rows(mut self, value: u32) -> Self {
+            self.move8_rows = value;
+            self
+        }
+
+        pub const fn dst_row(mut self, value: u32) -> Self {
+            self.dst_row = value;
+            self
+        }
+
+        pub const fn encode(self) -> Result<Instruction, EncodeError> {
+            let def = &defs::MOVDBGA2D;
+            let mut word = def.skeleton();
+            let f = def.fields()[0];
+            if !f.fits(self.use_dst32b_lo) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.use_dst32b_lo,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.use_dst32b_lo);
+            let f = def.fields()[1];
+            if !f.fits(self.src_row) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.src_row,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.src_row);
+            let f = def.fields()[2];
+            if !f.fits(self.addr_mod) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.addr_mod,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.addr_mod);
+            let f = def.fields()[3];
+            if !f.fits(self.move8_rows) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.move8_rows,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.move8_rows);
+            let f = def.fields()[4];
+            if !f.fits(self.dst_row) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.dst_row,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.dst_row);
+            Ok(Instruction::new(word, def))
+        }
     }
 
     /// `ZEROSRC`, built field by field.
@@ -6300,6 +6817,807 @@ pub mod encode {
         }
     }
 
+    /// `MOVA2D_BH`, built field by field.
+    ///
+    /// 5 operands is too many to pass positionally without inviting a
+    /// transposition, so each is named: `Mova2D::ZERO.use_dst32b_lo(1).encode()`.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Mova2D {
+        use_dst32b_lo: u32,
+        src_row: u32,
+        addr_mod: u32,
+        move8_rows: u32,
+        dst_row: u32,
+    }
+
+    impl Mova2D {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Mova2D {
+            use_dst32b_lo: 0,
+            src_row: 0,
+            addr_mod: 0,
+            move8_rows: 0,
+            dst_row: 0,
+        };
+
+        pub const fn use_dst32b_lo(mut self, value: u32) -> Self {
+            self.use_dst32b_lo = value;
+            self
+        }
+
+        pub const fn src_row(mut self, value: u32) -> Self {
+            self.src_row = value;
+            self
+        }
+
+        pub const fn addr_mod(mut self, value: u32) -> Self {
+            self.addr_mod = value;
+            self
+        }
+
+        pub const fn move8_rows(mut self, value: u32) -> Self {
+            self.move8_rows = value;
+            self
+        }
+
+        pub const fn dst_row(mut self, value: u32) -> Self {
+            self.dst_row = value;
+            self
+        }
+
+        pub const fn encode(self) -> Result<Instruction, EncodeError> {
+            let def = &defs::MOVA2D;
+            let mut word = def.skeleton();
+            let f = def.fields()[0];
+            if !f.fits(self.use_dst32b_lo) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.use_dst32b_lo,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.use_dst32b_lo);
+            let f = def.fields()[1];
+            if !f.fits(self.src_row) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.src_row,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.src_row);
+            let f = def.fields()[2];
+            if !f.fits(self.addr_mod) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.addr_mod,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.addr_mod);
+            let f = def.fields()[3];
+            if !f.fits(self.move8_rows) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.move8_rows,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.move8_rows);
+            let f = def.fields()[4];
+            if !f.fits(self.dst_row) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.dst_row,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.dst_row);
+            Ok(Instruction::new(word, def))
+        }
+    }
+
+    /// `MOVB2D_BH`, built field by field.
+    ///
+    /// 7 operands is too many to pass positionally without inviting a
+    /// transposition, so each is named: `Movb2D::ZERO.use_dst32b_lo(1).encode()`.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Movb2D {
+        use_dst32b_lo: u32,
+        src_row: u32,
+        addr_mod: u32,
+        move4_rows: u32,
+        broadcast1_row_to8: u32,
+        broadcast_col0: u32,
+        dst_row: u32,
+    }
+
+    impl Movb2D {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Movb2D {
+            use_dst32b_lo: 0,
+            src_row: 0,
+            addr_mod: 0,
+            move4_rows: 0,
+            broadcast1_row_to8: 0,
+            broadcast_col0: 0,
+            dst_row: 0,
+        };
+
+        pub const fn use_dst32b_lo(mut self, value: u32) -> Self {
+            self.use_dst32b_lo = value;
+            self
+        }
+
+        pub const fn src_row(mut self, value: u32) -> Self {
+            self.src_row = value;
+            self
+        }
+
+        pub const fn addr_mod(mut self, value: u32) -> Self {
+            self.addr_mod = value;
+            self
+        }
+
+        pub const fn move4_rows(mut self, value: u32) -> Self {
+            self.move4_rows = value;
+            self
+        }
+
+        pub const fn broadcast1_row_to8(mut self, value: u32) -> Self {
+            self.broadcast1_row_to8 = value;
+            self
+        }
+
+        pub const fn broadcast_col0(mut self, value: u32) -> Self {
+            self.broadcast_col0 = value;
+            self
+        }
+
+        pub const fn dst_row(mut self, value: u32) -> Self {
+            self.dst_row = value;
+            self
+        }
+
+        pub const fn encode(self) -> Result<Instruction, EncodeError> {
+            let def = &defs::MOVB2D;
+            let mut word = def.skeleton();
+            let f = def.fields()[0];
+            if !f.fits(self.use_dst32b_lo) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.use_dst32b_lo,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.use_dst32b_lo);
+            let f = def.fields()[1];
+            if !f.fits(self.src_row) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.src_row,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.src_row);
+            let f = def.fields()[2];
+            if !f.fits(self.addr_mod) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.addr_mod,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.addr_mod);
+            let f = def.fields()[3];
+            if !f.fits(self.move4_rows) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.move4_rows,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.move4_rows);
+            let f = def.fields()[4];
+            if !f.fits(self.broadcast1_row_to8) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.broadcast1_row_to8,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.broadcast1_row_to8);
+            let f = def.fields()[5];
+            if !f.fits(self.broadcast_col0) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.broadcast_col0,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.broadcast_col0);
+            let f = def.fields()[6];
+            if !f.fits(self.dst_row) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.dst_row,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.dst_row);
+            Ok(Instruction::new(word, def))
+        }
+    }
+
+    /// `ELWMUL_BH`, built field by field.
+    ///
+    /// 6 operands is too many to pass positionally without inviting a
+    /// transposition, so each is named: `Elwmul::ZERO.flip_src_b(1).encode()`.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Elwmul {
+        flip_src_b: u32,
+        flip_src_a: u32,
+        broadcast_src_b_row: u32,
+        broadcast_src_b_col0: u32,
+        addr_mod: u32,
+        dst_row: u32,
+    }
+
+    impl Elwmul {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Elwmul {
+            flip_src_b: 0,
+            flip_src_a: 0,
+            broadcast_src_b_row: 0,
+            broadcast_src_b_col0: 0,
+            addr_mod: 0,
+            dst_row: 0,
+        };
+
+        pub const fn flip_src_b(mut self, value: u32) -> Self {
+            self.flip_src_b = value;
+            self
+        }
+
+        pub const fn flip_src_a(mut self, value: u32) -> Self {
+            self.flip_src_a = value;
+            self
+        }
+
+        pub const fn broadcast_src_b_row(mut self, value: u32) -> Self {
+            self.broadcast_src_b_row = value;
+            self
+        }
+
+        pub const fn broadcast_src_b_col0(mut self, value: u32) -> Self {
+            self.broadcast_src_b_col0 = value;
+            self
+        }
+
+        pub const fn addr_mod(mut self, value: u32) -> Self {
+            self.addr_mod = value;
+            self
+        }
+
+        pub const fn dst_row(mut self, value: u32) -> Self {
+            self.dst_row = value;
+            self
+        }
+
+        pub const fn encode(self) -> Result<Instruction, EncodeError> {
+            let def = &defs::ELWMUL;
+            let mut word = def.skeleton();
+            let f = def.fields()[0];
+            if !f.fits(self.flip_src_b) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.flip_src_b,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.flip_src_b);
+            let f = def.fields()[1];
+            if !f.fits(self.flip_src_a) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.flip_src_a,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.flip_src_a);
+            let f = def.fields()[2];
+            if !f.fits(self.broadcast_src_b_row) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.broadcast_src_b_row,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.broadcast_src_b_row);
+            let f = def.fields()[3];
+            if !f.fits(self.broadcast_src_b_col0) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.broadcast_src_b_col0,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.broadcast_src_b_col0);
+            let f = def.fields()[4];
+            if !f.fits(self.addr_mod) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.addr_mod,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.addr_mod);
+            let f = def.fields()[5];
+            if !f.fits(self.dst_row) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.dst_row,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.dst_row);
+            Ok(Instruction::new(word, def))
+        }
+    }
+
+    /// `ELWADD_BH`, built field by field.
+    ///
+    /// 7 operands is too many to pass positionally without inviting a
+    /// transposition, so each is named: `Elwadd::ZERO.flip_src_b(1).encode()`.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Elwadd {
+        flip_src_b: u32,
+        flip_src_a: u32,
+        add_dst: u32,
+        broadcast_src_b_row: u32,
+        broadcast_src_b_col0: u32,
+        addr_mod: u32,
+        dst_row: u32,
+    }
+
+    impl Elwadd {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Elwadd {
+            flip_src_b: 0,
+            flip_src_a: 0,
+            add_dst: 0,
+            broadcast_src_b_row: 0,
+            broadcast_src_b_col0: 0,
+            addr_mod: 0,
+            dst_row: 0,
+        };
+
+        pub const fn flip_src_b(mut self, value: u32) -> Self {
+            self.flip_src_b = value;
+            self
+        }
+
+        pub const fn flip_src_a(mut self, value: u32) -> Self {
+            self.flip_src_a = value;
+            self
+        }
+
+        pub const fn add_dst(mut self, value: u32) -> Self {
+            self.add_dst = value;
+            self
+        }
+
+        pub const fn broadcast_src_b_row(mut self, value: u32) -> Self {
+            self.broadcast_src_b_row = value;
+            self
+        }
+
+        pub const fn broadcast_src_b_col0(mut self, value: u32) -> Self {
+            self.broadcast_src_b_col0 = value;
+            self
+        }
+
+        pub const fn addr_mod(mut self, value: u32) -> Self {
+            self.addr_mod = value;
+            self
+        }
+
+        pub const fn dst_row(mut self, value: u32) -> Self {
+            self.dst_row = value;
+            self
+        }
+
+        pub const fn encode(self) -> Result<Instruction, EncodeError> {
+            let def = &defs::ELWADD;
+            let mut word = def.skeleton();
+            let f = def.fields()[0];
+            if !f.fits(self.flip_src_b) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.flip_src_b,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.flip_src_b);
+            let f = def.fields()[1];
+            if !f.fits(self.flip_src_a) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.flip_src_a,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.flip_src_a);
+            let f = def.fields()[2];
+            if !f.fits(self.add_dst) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.add_dst,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.add_dst);
+            let f = def.fields()[3];
+            if !f.fits(self.broadcast_src_b_row) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.broadcast_src_b_row,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.broadcast_src_b_row);
+            let f = def.fields()[4];
+            if !f.fits(self.broadcast_src_b_col0) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.broadcast_src_b_col0,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.broadcast_src_b_col0);
+            let f = def.fields()[5];
+            if !f.fits(self.addr_mod) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.addr_mod,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.addr_mod);
+            let f = def.fields()[6];
+            if !f.fits(self.dst_row) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.dst_row,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.dst_row);
+            Ok(Instruction::new(word, def))
+        }
+    }
+
+    /// `ELWSUB_BH`, built field by field.
+    ///
+    /// 7 operands is too many to pass positionally without inviting a
+    /// transposition, so each is named: `Elwsub::ZERO.flip_src_b(1).encode()`.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Elwsub {
+        flip_src_b: u32,
+        flip_src_a: u32,
+        add_dst: u32,
+        broadcast_src_b_row: u32,
+        broadcast_src_b_col0: u32,
+        addr_mod: u32,
+        dst_row: u32,
+    }
+
+    impl Elwsub {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Elwsub {
+            flip_src_b: 0,
+            flip_src_a: 0,
+            add_dst: 0,
+            broadcast_src_b_row: 0,
+            broadcast_src_b_col0: 0,
+            addr_mod: 0,
+            dst_row: 0,
+        };
+
+        pub const fn flip_src_b(mut self, value: u32) -> Self {
+            self.flip_src_b = value;
+            self
+        }
+
+        pub const fn flip_src_a(mut self, value: u32) -> Self {
+            self.flip_src_a = value;
+            self
+        }
+
+        pub const fn add_dst(mut self, value: u32) -> Self {
+            self.add_dst = value;
+            self
+        }
+
+        pub const fn broadcast_src_b_row(mut self, value: u32) -> Self {
+            self.broadcast_src_b_row = value;
+            self
+        }
+
+        pub const fn broadcast_src_b_col0(mut self, value: u32) -> Self {
+            self.broadcast_src_b_col0 = value;
+            self
+        }
+
+        pub const fn addr_mod(mut self, value: u32) -> Self {
+            self.addr_mod = value;
+            self
+        }
+
+        pub const fn dst_row(mut self, value: u32) -> Self {
+            self.dst_row = value;
+            self
+        }
+
+        pub const fn encode(self) -> Result<Instruction, EncodeError> {
+            let def = &defs::ELWSUB;
+            let mut word = def.skeleton();
+            let f = def.fields()[0];
+            if !f.fits(self.flip_src_b) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.flip_src_b,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.flip_src_b);
+            let f = def.fields()[1];
+            if !f.fits(self.flip_src_a) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.flip_src_a,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.flip_src_a);
+            let f = def.fields()[2];
+            if !f.fits(self.add_dst) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.add_dst,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.add_dst);
+            let f = def.fields()[3];
+            if !f.fits(self.broadcast_src_b_row) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.broadcast_src_b_row,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.broadcast_src_b_row);
+            let f = def.fields()[4];
+            if !f.fits(self.broadcast_src_b_col0) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.broadcast_src_b_col0,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.broadcast_src_b_col0);
+            let f = def.fields()[5];
+            if !f.fits(self.addr_mod) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.addr_mod,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.addr_mod);
+            let f = def.fields()[6];
+            if !f.fits(self.dst_row) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.dst_row,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.dst_row);
+            Ok(Instruction::new(word, def))
+        }
+    }
+
+    /// `GMPOOL_BH`, built field by field.
+    ///
+    /// 5 operands is too many to pass positionally without inviting a
+    /// transposition, so each is named: `Gmpool::ZERO.flip_src_b(1).encode()`.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Gmpool {
+        flip_src_b: u32,
+        flip_src_a: u32,
+        addr_mod: u32,
+        arg_max: u32,
+        dst_row: u32,
+    }
+
+    impl Gmpool {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Gmpool {
+            flip_src_b: 0,
+            flip_src_a: 0,
+            addr_mod: 0,
+            arg_max: 0,
+            dst_row: 0,
+        };
+
+        pub const fn flip_src_b(mut self, value: u32) -> Self {
+            self.flip_src_b = value;
+            self
+        }
+
+        pub const fn flip_src_a(mut self, value: u32) -> Self {
+            self.flip_src_a = value;
+            self
+        }
+
+        pub const fn addr_mod(mut self, value: u32) -> Self {
+            self.addr_mod = value;
+            self
+        }
+
+        pub const fn arg_max(mut self, value: u32) -> Self {
+            self.arg_max = value;
+            self
+        }
+
+        pub const fn dst_row(mut self, value: u32) -> Self {
+            self.dst_row = value;
+            self
+        }
+
+        pub const fn encode(self) -> Result<Instruction, EncodeError> {
+            let def = &defs::GMPOOL;
+            let mut word = def.skeleton();
+            let f = def.fields()[0];
+            if !f.fits(self.flip_src_b) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.flip_src_b,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.flip_src_b);
+            let f = def.fields()[1];
+            if !f.fits(self.flip_src_a) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.flip_src_a,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.flip_src_a);
+            let f = def.fields()[2];
+            if !f.fits(self.addr_mod) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.addr_mod,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.addr_mod);
+            let f = def.fields()[3];
+            if !f.fits(self.arg_max) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.arg_max,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.arg_max);
+            let f = def.fields()[4];
+            if !f.fits(self.dst_row) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.dst_row,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.dst_row);
+            Ok(Instruction::new(word, def))
+        }
+    }
+
+    /// `ZEROACC_BH`.
+    pub const fn zeroacc(
+        mode: u32,
+        use_dst32b: u32,
+        addr_mod: u32,
+        imm10: u32,
+    ) -> Result<Instruction, EncodeError> {
+        let def = &defs::ZEROACC;
+        let mut word = def.skeleton();
+        let f = def.fields()[0];
+        if !f.fits(mode) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: mode,
+                width: f.width(),
+            });
+        }
+        word |= f.place(mode);
+        let f = def.fields()[1];
+        if !f.fits(use_dst32b) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: use_dst32b,
+                width: f.width(),
+            });
+        }
+        word |= f.place(use_dst32b);
+        let f = def.fields()[3];
+        if !f.fits(addr_mod) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: addr_mod,
+                width: f.width(),
+            });
+        }
+        word |= f.place(addr_mod);
+        let f = def.fields()[4];
+        if !f.fits(imm10) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: imm10,
+                width: f.width(),
+            });
+        }
+        word |= f.place(imm10);
+        Ok(Instruction::new(word, def))
+    }
+
     /// `TRNSPSRCB`.
     pub const fn trnspsrcb() -> Result<Instruction, EncodeError> {
         let def = &defs::TRNSPSRCB;
@@ -6324,10 +7642,260 @@ pub mod encode {
         Ok(Instruction::new(word, def))
     }
 
+    /// `SHIFTXB_BH`.
+    pub const fn shiftxb(
+        addr_mod: u32,
+        shift_in_zero: u32,
+        src_row: u32,
+    ) -> Result<Instruction, EncodeError> {
+        let def = &defs::SHIFTXB;
+        let mut word = def.skeleton();
+        let f = def.fields()[0];
+        if !f.fits(addr_mod) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: addr_mod,
+                width: f.width(),
+            });
+        }
+        word |= f.place(addr_mod);
+        let f = def.fields()[1];
+        if !f.fits(shift_in_zero) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: shift_in_zero,
+                width: f.width(),
+            });
+        }
+        word |= f.place(shift_in_zero);
+        let f = def.fields()[2];
+        if !f.fits(src_row) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: src_row,
+                width: f.width(),
+            });
+        }
+        word |= f.place(src_row);
+        Ok(Instruction::new(word, def))
+    }
+
     /// `CLREXPHIST`.
     pub const fn clrexphist() -> Result<Instruction, EncodeError> {
         let def = &defs::CLREXPHIST;
         let word = def.skeleton();
+        Ok(Instruction::new(word, def))
+    }
+
+    /// `MVMUL_BH`, built field by field.
+    ///
+    /// 5 operands is too many to pass positionally without inviting a
+    /// transposition, so each is named: `Mvmul::ZERO.flip_src_b(1).encode()`.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Mvmul {
+        flip_src_b: u32,
+        flip_src_a: u32,
+        broadcast_src_b_row: u32,
+        addr_mod: u32,
+        dst_row: u32,
+    }
+
+    impl Mvmul {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Mvmul {
+            flip_src_b: 0,
+            flip_src_a: 0,
+            broadcast_src_b_row: 0,
+            addr_mod: 0,
+            dst_row: 0,
+        };
+
+        pub const fn flip_src_b(mut self, value: u32) -> Self {
+            self.flip_src_b = value;
+            self
+        }
+
+        pub const fn flip_src_a(mut self, value: u32) -> Self {
+            self.flip_src_a = value;
+            self
+        }
+
+        pub const fn broadcast_src_b_row(mut self, value: u32) -> Self {
+            self.broadcast_src_b_row = value;
+            self
+        }
+
+        pub const fn addr_mod(mut self, value: u32) -> Self {
+            self.addr_mod = value;
+            self
+        }
+
+        pub const fn dst_row(mut self, value: u32) -> Self {
+            self.dst_row = value;
+            self
+        }
+
+        pub const fn encode(self) -> Result<Instruction, EncodeError> {
+            let def = &defs::MVMUL;
+            let mut word = def.skeleton();
+            let f = def.fields()[0];
+            if !f.fits(self.flip_src_b) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.flip_src_b,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.flip_src_b);
+            let f = def.fields()[1];
+            if !f.fits(self.flip_src_a) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.flip_src_a,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.flip_src_a);
+            let f = def.fields()[2];
+            if !f.fits(self.broadcast_src_b_row) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.broadcast_src_b_row,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.broadcast_src_b_row);
+            let f = def.fields()[3];
+            if !f.fits(self.addr_mod) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.addr_mod,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.addr_mod);
+            let f = def.fields()[4];
+            if !f.fits(self.dst_row) {
+                return Err(EncodeError::FieldTooLarge {
+                    instruction: def.key(),
+                    field: f.name(),
+                    value: self.dst_row,
+                    width: f.width(),
+                });
+            }
+            word |= f.place(self.dst_row);
+            Ok(Instruction::new(word, def))
+        }
+    }
+
+    /// `DOTPV_BH`.
+    pub const fn dotpv(
+        flip_src_b: u32,
+        flip_src_a: u32,
+        addr_mod: u32,
+        dst_row: u32,
+    ) -> Result<Instruction, EncodeError> {
+        let def = &defs::DOTPV;
+        let mut word = def.skeleton();
+        let f = def.fields()[0];
+        if !f.fits(flip_src_b) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: flip_src_b,
+                width: f.width(),
+            });
+        }
+        word |= f.place(flip_src_b);
+        let f = def.fields()[1];
+        if !f.fits(flip_src_a) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: flip_src_a,
+                width: f.width(),
+            });
+        }
+        word |= f.place(flip_src_a);
+        let f = def.fields()[2];
+        if !f.fits(addr_mod) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: addr_mod,
+                width: f.width(),
+            });
+        }
+        word |= f.place(addr_mod);
+        let f = def.fields()[3];
+        if !f.fits(dst_row) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: dst_row,
+                width: f.width(),
+            });
+        }
+        word |= f.place(dst_row);
+        Ok(Instruction::new(word, def))
+    }
+
+    /// `GAPOOL_BH`.
+    pub const fn gapool(
+        flip_src_b: u32,
+        flip_src_a: u32,
+        addr_mod: u32,
+        dst_row: u32,
+    ) -> Result<Instruction, EncodeError> {
+        let def = &defs::GAPOOL;
+        let mut word = def.skeleton();
+        let f = def.fields()[0];
+        if !f.fits(flip_src_b) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: flip_src_b,
+                width: f.width(),
+            });
+        }
+        word |= f.place(flip_src_b);
+        let f = def.fields()[1];
+        if !f.fits(flip_src_a) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: flip_src_a,
+                width: f.width(),
+            });
+        }
+        word |= f.place(flip_src_a);
+        let f = def.fields()[2];
+        if !f.fits(addr_mod) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: addr_mod,
+                width: f.width(),
+            });
+        }
+        word |= f.place(addr_mod);
+        let f = def.fields()[3];
+        if !f.fits(dst_row) {
+            return Err(EncodeError::FieldTooLarge {
+                instruction: def.key(),
+                field: f.name(),
+                value: dst_row,
+                width: f.width(),
+            });
+        }
+        word |= f.place(dst_row);
         Ok(Instruction::new(word, def))
     }
 
@@ -10629,1424 +12197,6 @@ pub mod encode {
         Ok(Instruction::new(word, def))
     }
 
-    /// `GMPOOL_BH`, built field by field.
-    ///
-    /// 5 operands is too many to pass positionally without inviting a
-    /// transposition, so each is named: `Gmpool::ZERO.flip_src_b(1).encode()`.
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-    pub struct Gmpool {
-        flip_src_b: u32,
-        flip_src_a: u32,
-        addr_mod: u32,
-        arg_max: u32,
-        dst_row: u32,
-    }
-
-    impl Gmpool {
-        /// Every operand zero. Fixed bits are added by [`Self::encode`].
-        pub const ZERO: Self = Gmpool {
-            flip_src_b: 0,
-            flip_src_a: 0,
-            addr_mod: 0,
-            arg_max: 0,
-            dst_row: 0,
-        };
-
-        pub const fn flip_src_b(mut self, value: u32) -> Self {
-            self.flip_src_b = value;
-            self
-        }
-
-        pub const fn flip_src_a(mut self, value: u32) -> Self {
-            self.flip_src_a = value;
-            self
-        }
-
-        pub const fn addr_mod(mut self, value: u32) -> Self {
-            self.addr_mod = value;
-            self
-        }
-
-        pub const fn arg_max(mut self, value: u32) -> Self {
-            self.arg_max = value;
-            self
-        }
-
-        pub const fn dst_row(mut self, value: u32) -> Self {
-            self.dst_row = value;
-            self
-        }
-
-        pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::GMPOOL;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.flip_src_b) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_b,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.flip_src_b);
-            let f = def.fields()[1];
-            if !f.fits(self.flip_src_a) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_a,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.flip_src_a);
-            let f = def.fields()[2];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[3];
-            if !f.fits(self.arg_max) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.arg_max,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.arg_max);
-            let f = def.fields()[4];
-            if !f.fits(self.dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_row);
-            Ok(Instruction::new(word, def))
-        }
-    }
-
-    /// `GAPOOL_BH`.
-    pub const fn gapool(
-        flip_src_b: u32,
-        flip_src_a: u32,
-        addr_mod: u32,
-        dst_row: u32,
-    ) -> Result<Instruction, EncodeError> {
-        let def = &defs::GAPOOL;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(flip_src_b) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: flip_src_b,
-                width: f.width(),
-            });
-        }
-        word |= f.place(flip_src_b);
-        let f = def.fields()[1];
-        if !f.fits(flip_src_a) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: flip_src_a,
-                width: f.width(),
-            });
-        }
-        word |= f.place(flip_src_a);
-        let f = def.fields()[2];
-        if !f.fits(addr_mod) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: addr_mod,
-                width: f.width(),
-            });
-        }
-        word |= f.place(addr_mod);
-        let f = def.fields()[3];
-        if !f.fits(dst_row) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: dst_row,
-                width: f.width(),
-            });
-        }
-        word |= f.place(dst_row);
-        Ok(Instruction::new(word, def))
-    }
-
-    /// `MVMUL_BH`, built field by field.
-    ///
-    /// 5 operands is too many to pass positionally without inviting a
-    /// transposition, so each is named: `Mvmul::ZERO.flip_src_b(1).encode()`.
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-    pub struct Mvmul {
-        flip_src_b: u32,
-        flip_src_a: u32,
-        broadcast_src_b_row: u32,
-        addr_mod: u32,
-        dst_row: u32,
-    }
-
-    impl Mvmul {
-        /// Every operand zero. Fixed bits are added by [`Self::encode`].
-        pub const ZERO: Self = Mvmul {
-            flip_src_b: 0,
-            flip_src_a: 0,
-            broadcast_src_b_row: 0,
-            addr_mod: 0,
-            dst_row: 0,
-        };
-
-        pub const fn flip_src_b(mut self, value: u32) -> Self {
-            self.flip_src_b = value;
-            self
-        }
-
-        pub const fn flip_src_a(mut self, value: u32) -> Self {
-            self.flip_src_a = value;
-            self
-        }
-
-        pub const fn broadcast_src_b_row(mut self, value: u32) -> Self {
-            self.broadcast_src_b_row = value;
-            self
-        }
-
-        pub const fn addr_mod(mut self, value: u32) -> Self {
-            self.addr_mod = value;
-            self
-        }
-
-        pub const fn dst_row(mut self, value: u32) -> Self {
-            self.dst_row = value;
-            self
-        }
-
-        pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::MVMUL;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.flip_src_b) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_b,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.flip_src_b);
-            let f = def.fields()[1];
-            if !f.fits(self.flip_src_a) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_a,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.flip_src_a);
-            let f = def.fields()[2];
-            if !f.fits(self.broadcast_src_b_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.broadcast_src_b_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.broadcast_src_b_row);
-            let f = def.fields()[3];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[4];
-            if !f.fits(self.dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_row);
-            Ok(Instruction::new(word, def))
-        }
-    }
-
-    /// `MOVA2D_BH`, built field by field.
-    ///
-    /// 5 operands is too many to pass positionally without inviting a
-    /// transposition, so each is named: `Mova2D::ZERO.use_dst32b_lo(1).encode()`.
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-    pub struct Mova2D {
-        use_dst32b_lo: u32,
-        src_row: u32,
-        addr_mod: u32,
-        move8_rows: u32,
-        dst_row: u32,
-    }
-
-    impl Mova2D {
-        /// Every operand zero. Fixed bits are added by [`Self::encode`].
-        pub const ZERO: Self = Mova2D {
-            use_dst32b_lo: 0,
-            src_row: 0,
-            addr_mod: 0,
-            move8_rows: 0,
-            dst_row: 0,
-        };
-
-        pub const fn use_dst32b_lo(mut self, value: u32) -> Self {
-            self.use_dst32b_lo = value;
-            self
-        }
-
-        pub const fn src_row(mut self, value: u32) -> Self {
-            self.src_row = value;
-            self
-        }
-
-        pub const fn addr_mod(mut self, value: u32) -> Self {
-            self.addr_mod = value;
-            self
-        }
-
-        pub const fn move8_rows(mut self, value: u32) -> Self {
-            self.move8_rows = value;
-            self
-        }
-
-        pub const fn dst_row(mut self, value: u32) -> Self {
-            self.dst_row = value;
-            self
-        }
-
-        pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::MOVA2D;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.use_dst32b_lo) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.use_dst32b_lo,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.use_dst32b_lo);
-            let f = def.fields()[1];
-            if !f.fits(self.src_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.src_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.src_row);
-            let f = def.fields()[2];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[3];
-            if !f.fits(self.move8_rows) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.move8_rows,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.move8_rows);
-            let f = def.fields()[4];
-            if !f.fits(self.dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_row);
-            Ok(Instruction::new(word, def))
-        }
-    }
-
-    /// `MOVB2D_BH`, built field by field.
-    ///
-    /// 7 operands is too many to pass positionally without inviting a
-    /// transposition, so each is named: `Movb2D::ZERO.use_dst32b_lo(1).encode()`.
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-    pub struct Movb2D {
-        use_dst32b_lo: u32,
-        src_row: u32,
-        addr_mod: u32,
-        move4_rows: u32,
-        broadcast1_row_to8: u32,
-        broadcast_col0: u32,
-        dst_row: u32,
-    }
-
-    impl Movb2D {
-        /// Every operand zero. Fixed bits are added by [`Self::encode`].
-        pub const ZERO: Self = Movb2D {
-            use_dst32b_lo: 0,
-            src_row: 0,
-            addr_mod: 0,
-            move4_rows: 0,
-            broadcast1_row_to8: 0,
-            broadcast_col0: 0,
-            dst_row: 0,
-        };
-
-        pub const fn use_dst32b_lo(mut self, value: u32) -> Self {
-            self.use_dst32b_lo = value;
-            self
-        }
-
-        pub const fn src_row(mut self, value: u32) -> Self {
-            self.src_row = value;
-            self
-        }
-
-        pub const fn addr_mod(mut self, value: u32) -> Self {
-            self.addr_mod = value;
-            self
-        }
-
-        pub const fn move4_rows(mut self, value: u32) -> Self {
-            self.move4_rows = value;
-            self
-        }
-
-        pub const fn broadcast1_row_to8(mut self, value: u32) -> Self {
-            self.broadcast1_row_to8 = value;
-            self
-        }
-
-        pub const fn broadcast_col0(mut self, value: u32) -> Self {
-            self.broadcast_col0 = value;
-            self
-        }
-
-        pub const fn dst_row(mut self, value: u32) -> Self {
-            self.dst_row = value;
-            self
-        }
-
-        pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::MOVB2D;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.use_dst32b_lo) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.use_dst32b_lo,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.use_dst32b_lo);
-            let f = def.fields()[1];
-            if !f.fits(self.src_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.src_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.src_row);
-            let f = def.fields()[2];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[3];
-            if !f.fits(self.move4_rows) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.move4_rows,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.move4_rows);
-            let f = def.fields()[4];
-            if !f.fits(self.broadcast1_row_to8) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.broadcast1_row_to8,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.broadcast1_row_to8);
-            let f = def.fields()[5];
-            if !f.fits(self.broadcast_col0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.broadcast_col0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.broadcast_col0);
-            let f = def.fields()[6];
-            if !f.fits(self.dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_row);
-            Ok(Instruction::new(word, def))
-        }
-    }
-
-    /// `MOVD2A_BH`, built field by field.
-    ///
-    /// 5 operands is too many to pass positionally without inviting a
-    /// transposition, so each is named: `Movd2A::ZERO.use_dst32b_lo(1).encode()`.
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-    pub struct Movd2A {
-        use_dst32b_lo: u32,
-        src_row: u32,
-        addr_mod: u32,
-        move4_rows: u32,
-        dst_row: u32,
-    }
-
-    impl Movd2A {
-        /// Every operand zero. Fixed bits are added by [`Self::encode`].
-        pub const ZERO: Self = Movd2A {
-            use_dst32b_lo: 0,
-            src_row: 0,
-            addr_mod: 0,
-            move4_rows: 0,
-            dst_row: 0,
-        };
-
-        pub const fn use_dst32b_lo(mut self, value: u32) -> Self {
-            self.use_dst32b_lo = value;
-            self
-        }
-
-        pub const fn src_row(mut self, value: u32) -> Self {
-            self.src_row = value;
-            self
-        }
-
-        pub const fn addr_mod(mut self, value: u32) -> Self {
-            self.addr_mod = value;
-            self
-        }
-
-        pub const fn move4_rows(mut self, value: u32) -> Self {
-            self.move4_rows = value;
-            self
-        }
-
-        pub const fn dst_row(mut self, value: u32) -> Self {
-            self.dst_row = value;
-            self
-        }
-
-        pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::MOVD2A;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.use_dst32b_lo) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.use_dst32b_lo,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.use_dst32b_lo);
-            let f = def.fields()[1];
-            if !f.fits(self.src_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.src_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.src_row);
-            let f = def.fields()[2];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[3];
-            if !f.fits(self.move4_rows) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.move4_rows,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.move4_rows);
-            let f = def.fields()[4];
-            if !f.fits(self.dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_row);
-            Ok(Instruction::new(word, def))
-        }
-    }
-
-    /// `MOVD2B_BH`, built field by field.
-    ///
-    /// 5 operands is too many to pass positionally without inviting a
-    /// transposition, so each is named: `Movd2B::ZERO.use_dst32b_lo(1).encode()`.
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-    pub struct Movd2B {
-        use_dst32b_lo: u32,
-        src_row: u32,
-        addr_mod: u32,
-        move4_rows: u32,
-        dst_row: u32,
-    }
-
-    impl Movd2B {
-        /// Every operand zero. Fixed bits are added by [`Self::encode`].
-        pub const ZERO: Self = Movd2B {
-            use_dst32b_lo: 0,
-            src_row: 0,
-            addr_mod: 0,
-            move4_rows: 0,
-            dst_row: 0,
-        };
-
-        pub const fn use_dst32b_lo(mut self, value: u32) -> Self {
-            self.use_dst32b_lo = value;
-            self
-        }
-
-        pub const fn src_row(mut self, value: u32) -> Self {
-            self.src_row = value;
-            self
-        }
-
-        pub const fn addr_mod(mut self, value: u32) -> Self {
-            self.addr_mod = value;
-            self
-        }
-
-        pub const fn move4_rows(mut self, value: u32) -> Self {
-            self.move4_rows = value;
-            self
-        }
-
-        pub const fn dst_row(mut self, value: u32) -> Self {
-            self.dst_row = value;
-            self
-        }
-
-        pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::MOVD2B;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.use_dst32b_lo) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.use_dst32b_lo,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.use_dst32b_lo);
-            let f = def.fields()[1];
-            if !f.fits(self.src_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.src_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.src_row);
-            let f = def.fields()[2];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[3];
-            if !f.fits(self.move4_rows) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.move4_rows,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.move4_rows);
-            let f = def.fields()[4];
-            if !f.fits(self.dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_row);
-            Ok(Instruction::new(word, def))
-        }
-    }
-
-    /// `MOVB2A_BH`.
-    pub const fn movb2_a(
-        src_a_row: u32,
-        addr_mod: u32,
-        move4_rows: u32,
-        src_b_row: u32,
-    ) -> Result<Instruction, EncodeError> {
-        let def = &defs::MOVB2A;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(src_a_row) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: src_a_row,
-                width: f.width(),
-            });
-        }
-        word |= f.place(src_a_row);
-        let f = def.fields()[1];
-        if !f.fits(addr_mod) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: addr_mod,
-                width: f.width(),
-            });
-        }
-        word |= f.place(addr_mod);
-        let f = def.fields()[2];
-        if !f.fits(move4_rows) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: move4_rows,
-                width: f.width(),
-            });
-        }
-        word |= f.place(move4_rows);
-        let f = def.fields()[3];
-        if !f.fits(src_b_row) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: src_b_row,
-                width: f.width(),
-            });
-        }
-        word |= f.place(src_b_row);
-        Ok(Instruction::new(word, def))
-    }
-
-    /// `ELWADD_BH`, built field by field.
-    ///
-    /// 7 operands is too many to pass positionally without inviting a
-    /// transposition, so each is named: `Elwadd::ZERO.flip_src_b(1).encode()`.
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-    pub struct Elwadd {
-        flip_src_b: u32,
-        flip_src_a: u32,
-        add_dst: u32,
-        broadcast_src_b_row: u32,
-        broadcast_src_b_col0: u32,
-        addr_mod: u32,
-        dst_row: u32,
-    }
-
-    impl Elwadd {
-        /// Every operand zero. Fixed bits are added by [`Self::encode`].
-        pub const ZERO: Self = Elwadd {
-            flip_src_b: 0,
-            flip_src_a: 0,
-            add_dst: 0,
-            broadcast_src_b_row: 0,
-            broadcast_src_b_col0: 0,
-            addr_mod: 0,
-            dst_row: 0,
-        };
-
-        pub const fn flip_src_b(mut self, value: u32) -> Self {
-            self.flip_src_b = value;
-            self
-        }
-
-        pub const fn flip_src_a(mut self, value: u32) -> Self {
-            self.flip_src_a = value;
-            self
-        }
-
-        pub const fn add_dst(mut self, value: u32) -> Self {
-            self.add_dst = value;
-            self
-        }
-
-        pub const fn broadcast_src_b_row(mut self, value: u32) -> Self {
-            self.broadcast_src_b_row = value;
-            self
-        }
-
-        pub const fn broadcast_src_b_col0(mut self, value: u32) -> Self {
-            self.broadcast_src_b_col0 = value;
-            self
-        }
-
-        pub const fn addr_mod(mut self, value: u32) -> Self {
-            self.addr_mod = value;
-            self
-        }
-
-        pub const fn dst_row(mut self, value: u32) -> Self {
-            self.dst_row = value;
-            self
-        }
-
-        pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::ELWADD;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.flip_src_b) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_b,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.flip_src_b);
-            let f = def.fields()[1];
-            if !f.fits(self.flip_src_a) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_a,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.flip_src_a);
-            let f = def.fields()[2];
-            if !f.fits(self.add_dst) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.add_dst,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.add_dst);
-            let f = def.fields()[3];
-            if !f.fits(self.broadcast_src_b_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.broadcast_src_b_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.broadcast_src_b_row);
-            let f = def.fields()[4];
-            if !f.fits(self.broadcast_src_b_col0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.broadcast_src_b_col0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.broadcast_src_b_col0);
-            let f = def.fields()[5];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[6];
-            if !f.fits(self.dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_row);
-            Ok(Instruction::new(word, def))
-        }
-    }
-
-    /// `ELWSUB_BH`, built field by field.
-    ///
-    /// 7 operands is too many to pass positionally without inviting a
-    /// transposition, so each is named: `Elwsub::ZERO.flip_src_b(1).encode()`.
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-    pub struct Elwsub {
-        flip_src_b: u32,
-        flip_src_a: u32,
-        add_dst: u32,
-        broadcast_src_b_row: u32,
-        broadcast_src_b_col0: u32,
-        addr_mod: u32,
-        dst_row: u32,
-    }
-
-    impl Elwsub {
-        /// Every operand zero. Fixed bits are added by [`Self::encode`].
-        pub const ZERO: Self = Elwsub {
-            flip_src_b: 0,
-            flip_src_a: 0,
-            add_dst: 0,
-            broadcast_src_b_row: 0,
-            broadcast_src_b_col0: 0,
-            addr_mod: 0,
-            dst_row: 0,
-        };
-
-        pub const fn flip_src_b(mut self, value: u32) -> Self {
-            self.flip_src_b = value;
-            self
-        }
-
-        pub const fn flip_src_a(mut self, value: u32) -> Self {
-            self.flip_src_a = value;
-            self
-        }
-
-        pub const fn add_dst(mut self, value: u32) -> Self {
-            self.add_dst = value;
-            self
-        }
-
-        pub const fn broadcast_src_b_row(mut self, value: u32) -> Self {
-            self.broadcast_src_b_row = value;
-            self
-        }
-
-        pub const fn broadcast_src_b_col0(mut self, value: u32) -> Self {
-            self.broadcast_src_b_col0 = value;
-            self
-        }
-
-        pub const fn addr_mod(mut self, value: u32) -> Self {
-            self.addr_mod = value;
-            self
-        }
-
-        pub const fn dst_row(mut self, value: u32) -> Self {
-            self.dst_row = value;
-            self
-        }
-
-        pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::ELWSUB;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.flip_src_b) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_b,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.flip_src_b);
-            let f = def.fields()[1];
-            if !f.fits(self.flip_src_a) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_a,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.flip_src_a);
-            let f = def.fields()[2];
-            if !f.fits(self.add_dst) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.add_dst,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.add_dst);
-            let f = def.fields()[3];
-            if !f.fits(self.broadcast_src_b_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.broadcast_src_b_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.broadcast_src_b_row);
-            let f = def.fields()[4];
-            if !f.fits(self.broadcast_src_b_col0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.broadcast_src_b_col0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.broadcast_src_b_col0);
-            let f = def.fields()[5];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[6];
-            if !f.fits(self.dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_row);
-            Ok(Instruction::new(word, def))
-        }
-    }
-
-    /// `ELWMUL_BH`, built field by field.
-    ///
-    /// 6 operands is too many to pass positionally without inviting a
-    /// transposition, so each is named: `Elwmul::ZERO.flip_src_b(1).encode()`.
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-    pub struct Elwmul {
-        flip_src_b: u32,
-        flip_src_a: u32,
-        broadcast_src_b_row: u32,
-        broadcast_src_b_col0: u32,
-        addr_mod: u32,
-        dst_row: u32,
-    }
-
-    impl Elwmul {
-        /// Every operand zero. Fixed bits are added by [`Self::encode`].
-        pub const ZERO: Self = Elwmul {
-            flip_src_b: 0,
-            flip_src_a: 0,
-            broadcast_src_b_row: 0,
-            broadcast_src_b_col0: 0,
-            addr_mod: 0,
-            dst_row: 0,
-        };
-
-        pub const fn flip_src_b(mut self, value: u32) -> Self {
-            self.flip_src_b = value;
-            self
-        }
-
-        pub const fn flip_src_a(mut self, value: u32) -> Self {
-            self.flip_src_a = value;
-            self
-        }
-
-        pub const fn broadcast_src_b_row(mut self, value: u32) -> Self {
-            self.broadcast_src_b_row = value;
-            self
-        }
-
-        pub const fn broadcast_src_b_col0(mut self, value: u32) -> Self {
-            self.broadcast_src_b_col0 = value;
-            self
-        }
-
-        pub const fn addr_mod(mut self, value: u32) -> Self {
-            self.addr_mod = value;
-            self
-        }
-
-        pub const fn dst_row(mut self, value: u32) -> Self {
-            self.dst_row = value;
-            self
-        }
-
-        pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::ELWMUL;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.flip_src_b) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_b,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.flip_src_b);
-            let f = def.fields()[1];
-            if !f.fits(self.flip_src_a) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_a,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.flip_src_a);
-            let f = def.fields()[2];
-            if !f.fits(self.broadcast_src_b_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.broadcast_src_b_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.broadcast_src_b_row);
-            let f = def.fields()[3];
-            if !f.fits(self.broadcast_src_b_col0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.broadcast_src_b_col0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.broadcast_src_b_col0);
-            let f = def.fields()[4];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[5];
-            if !f.fits(self.dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_row);
-            Ok(Instruction::new(word, def))
-        }
-    }
-
-    /// `DOTPV_BH`.
-    pub const fn dotpv(
-        flip_src_b: u32,
-        flip_src_a: u32,
-        addr_mod: u32,
-        dst_row: u32,
-    ) -> Result<Instruction, EncodeError> {
-        let def = &defs::DOTPV;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(flip_src_b) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: flip_src_b,
-                width: f.width(),
-            });
-        }
-        word |= f.place(flip_src_b);
-        let f = def.fields()[1];
-        if !f.fits(flip_src_a) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: flip_src_a,
-                width: f.width(),
-            });
-        }
-        word |= f.place(flip_src_a);
-        let f = def.fields()[2];
-        if !f.fits(addr_mod) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: addr_mod,
-                width: f.width(),
-            });
-        }
-        word |= f.place(addr_mod);
-        let f = def.fields()[3];
-        if !f.fits(dst_row) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: dst_row,
-                width: f.width(),
-            });
-        }
-        word |= f.place(dst_row);
-        Ok(Instruction::new(word, def))
-    }
-
-    /// `MOVDBGA2D_BH`, built field by field.
-    ///
-    /// 5 operands is too many to pass positionally without inviting a
-    /// transposition, so each is named: `Movdbga2D::ZERO.use_dst32b_lo(1).encode()`.
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-    pub struct Movdbga2D {
-        use_dst32b_lo: u32,
-        src_row: u32,
-        addr_mod: u32,
-        move8_rows: u32,
-        dst_row: u32,
-    }
-
-    impl Movdbga2D {
-        /// Every operand zero. Fixed bits are added by [`Self::encode`].
-        pub const ZERO: Self = Movdbga2D {
-            use_dst32b_lo: 0,
-            src_row: 0,
-            addr_mod: 0,
-            move8_rows: 0,
-            dst_row: 0,
-        };
-
-        pub const fn use_dst32b_lo(mut self, value: u32) -> Self {
-            self.use_dst32b_lo = value;
-            self
-        }
-
-        pub const fn src_row(mut self, value: u32) -> Self {
-            self.src_row = value;
-            self
-        }
-
-        pub const fn addr_mod(mut self, value: u32) -> Self {
-            self.addr_mod = value;
-            self
-        }
-
-        pub const fn move8_rows(mut self, value: u32) -> Self {
-            self.move8_rows = value;
-            self
-        }
-
-        pub const fn dst_row(mut self, value: u32) -> Self {
-            self.dst_row = value;
-            self
-        }
-
-        pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::MOVDBGA2D;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.use_dst32b_lo) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.use_dst32b_lo,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.use_dst32b_lo);
-            let f = def.fields()[1];
-            if !f.fits(self.src_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.src_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.src_row);
-            let f = def.fields()[2];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[3];
-            if !f.fits(self.move8_rows) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.move8_rows,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.move8_rows);
-            let f = def.fields()[4];
-            if !f.fits(self.dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_row);
-            Ok(Instruction::new(word, def))
-        }
-    }
-
-    /// `SHIFTXB_BH`.
-    pub const fn shiftxb(
-        addr_mod: u32,
-        shift_in_zero: u32,
-        src_row: u32,
-    ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SHIFTXB;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(addr_mod) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: addr_mod,
-                width: f.width(),
-            });
-        }
-        word |= f.place(addr_mod);
-        let f = def.fields()[1];
-        if !f.fits(shift_in_zero) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: shift_in_zero,
-                width: f.width(),
-            });
-        }
-        word |= f.place(shift_in_zero);
-        let f = def.fields()[2];
-        if !f.fits(src_row) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: src_row,
-                width: f.width(),
-            });
-        }
-        word |= f.place(src_row);
-        Ok(Instruction::new(word, def))
-    }
-
-    /// `ZEROACC_BH`.
-    pub const fn zeroacc(
-        mode: u32,
-        use_dst32b: u32,
-        addr_mod: u32,
-        imm10: u32,
-    ) -> Result<Instruction, EncodeError> {
-        let def = &defs::ZEROACC;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(mode) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mode,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mode);
-        let f = def.fields()[1];
-        if !f.fits(use_dst32b) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: use_dst32b,
-                width: f.width(),
-            });
-        }
-        word |= f.place(use_dst32b);
-        let f = def.fields()[2];
-        if !f.fits(addr_mod) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: addr_mod,
-                width: f.width(),
-            });
-        }
-        word |= f.place(addr_mod);
-        let f = def.fields()[3];
-        if !f.fits(imm10) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: imm10,
-                width: f.width(),
-            });
-        }
-        word |= f.place(imm10);
-        Ok(Instruction::new(word, def))
-    }
-
     /// Encoders for the forms Blackhole replaces. Reaching one has to be
     /// deliberate.
     pub mod wormhole {
@@ -14018,7 +14168,7 @@ pub mod encode {
 
         /// `SFPSTOCHRND`.
         pub const fn sfpstochrnd(
-            stochastic_rounding: u32,
+            rounding_mode: u32,
             vc: u32,
             vd: u32,
             mod1: u32,
@@ -14026,15 +14176,15 @@ pub mod encode {
             let def = &defs::wormhole::SFPSTOCHRND;
             let mut word = def.skeleton();
             let f = def.fields()[0];
-            if !f.fits(stochastic_rounding) {
+            if !f.fits(rounding_mode) {
                 return Err(EncodeError::FieldTooLarge {
                     instruction: def.key(),
                     field: f.name(),
-                    value: stochastic_rounding,
+                    value: rounding_mode,
                     width: f.width(),
                 });
             }
-            word |= f.place(stochastic_rounding);
+            word |= f.place(rounding_mode);
             let f = def.fields()[1];
             if !f.fits(vc) {
                 return Err(EncodeError::FieldTooLarge {
@@ -14071,10 +14221,10 @@ pub mod encode {
         /// `SFPSTOCHRNDi`, built field by field.
         ///
         /// 7 operands is too many to pass positionally without inviting a
-        /// transposition, so each is named: `SfpstochrnDi::ZERO.stochastic_rounding(1).encode()`.
+        /// transposition, so each is named: `SfpstochrnDi::ZERO.rounding_mode(1).encode()`.
         #[derive(Copy, Clone, Debug, Eq, PartialEq)]
         pub struct SfpstochrnDi {
-            stochastic_rounding: u32,
+            rounding_mode: u32,
             imm5: u32,
             vb: u32,
             vc: u32,
@@ -14086,7 +14236,7 @@ pub mod encode {
         impl SfpstochrnDi {
             /// Every operand zero. Fixed bits are added by [`Self::encode`].
             pub const ZERO: Self = SfpstochrnDi {
-                stochastic_rounding: 0,
+                rounding_mode: 0,
                 imm5: 0,
                 vb: 0,
                 vc: 0,
@@ -14095,8 +14245,8 @@ pub mod encode {
                 mod1: 0,
             };
 
-            pub const fn stochastic_rounding(mut self, value: u32) -> Self {
-                self.stochastic_rounding = value;
+            pub const fn rounding_mode(mut self, value: u32) -> Self {
+                self.rounding_mode = value;
                 self
             }
 
@@ -14134,15 +14284,15 @@ pub mod encode {
                 let def = &defs::wormhole::SFPSTOCHRNDi;
                 let mut word = def.skeleton();
                 let f = def.fields()[0];
-                if !f.fits(self.stochastic_rounding) {
+                if !f.fits(self.rounding_mode) {
                     return Err(EncodeError::FieldTooLarge {
                         instruction: def.key(),
                         field: f.name(),
-                        value: self.stochastic_rounding,
+                        value: self.rounding_mode,
                         width: f.width(),
                     });
                 }
-                word |= f.place(self.stochastic_rounding);
+                word |= f.place(self.rounding_mode);
                 let f = def.fields()[1];
                 if !f.fits(self.imm5) {
                     return Err(EncodeError::FieldTooLarge {

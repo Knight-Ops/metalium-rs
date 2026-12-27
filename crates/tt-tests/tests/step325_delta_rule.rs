@@ -1,4 +1,4 @@
-//! The Gated DeltaNet's delta rule as one op (`docs/plans/qwen4-loop.md` section 6.4, slice A):
+//! The Gated DeltaNet's delta rule as one op (`crates/tt-models/src/qwen4/README.md`):
 //! a decode step's rule for every value head, each head's recurrent state read into L1 once,
 //! carried through the rule's steps there and written back once (`tt_kernels::delta_rule`,
 //! `burn_tt::delta_rule`), where the composition (`tt_models::qwen35::delta_rule_composed`) takes

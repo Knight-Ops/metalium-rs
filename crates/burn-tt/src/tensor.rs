@@ -22,7 +22,7 @@ use burn_backend::{DType, QTensorPrimitive, Shape, TensorData, TensorMetadata};
 use crate::server::{self, BufferId, Elem};
 use crate::views::Strided;
 
-/// The device element type a Burn dtype is stored as (`hardware-coverage.md`
+/// The device element type a Burn dtype is stored as (`isa-coverage.md`
 /// D3): `F32`; `I32` -- Burn's `IntElem` here -- as its bits; a bool of any
 /// store as `0`/`1`. BF16 has a separate two-byte physical storage path.
 pub(crate) fn device_elem(dtype: DType) -> Option<Elem> {
@@ -137,7 +137,7 @@ impl DramRef {
     }
 
     /// This handle, refused by name if a capture has written its buffer in place since the
-    /// handle was made (`docs/completed-plans/in-place-cache-write.md`): a read of a cache the step
+    /// handle was made (`docs/guide/attention.md`): a read of a cache the step
     /// already overwrote, or of a view of it taken before the write, which would read rows
     /// from the step's future. Only a buffer the open capture owns as its state
     /// ([`server::donated_since`]) is written in place, so for every other buffer this is one
@@ -361,7 +361,18 @@ impl TtTensor {
                 return t.clone();
             }
         }
-        let t = make(self);
+        // Kept, it outlives a capture open now.
+        struct Keep(TtDevice);
+        impl Drop for Keep {
+            fn drop(&mut self) {
+                server::keep_past_capture(self.0, false);
+            }
+        }
+        server::keep_past_capture(self.device, true);
+        let t = {
+            let _keep = Keep(self.device);
+            make(self)
+        };
         self.cell
             .derived
             .lock()
@@ -664,7 +675,7 @@ impl TtTensor {
     /// Casting such a tensor on the card would upload the BF16 original
     /// first, write the F32 copy beside it and free the original, leaving a
     /// hole beside every widened table: a large one could then find no
-    /// contiguous run (Gemma 4's 11.3 GB table, `new-architectures.md`).
+    /// contiguous run (Gemma 4's 11.3 GB table).
     pub(crate) fn widened_on_host(&self) -> Option<TtTensor> {
         if self.cell.dtype != DType::BF16
             || self.cell.dram.get().is_some()
@@ -790,7 +801,7 @@ impl TtTensor {
                         transposed: false,
                         generation: 0,
                     };
-                    // E3a (`views::split_row_on`): a moved row or a read view where the view is one.
+                    // (`views::split_row_on`) A moved row or a read view where the view is one.
                     let moves_rows = crate::views::split_row_on()
                         && v.src.buffer.storage == crate::storage::StorageFormat::F32;
                     if let Some((first, r, c)) = v.row_prefix(&shape).filter(|_| moves_rows) {
@@ -831,34 +842,26 @@ impl TtTensor {
                         [rows, cols],
                     ));
                 }
-                // The host's copies of the values on their way up; the upload itself runs on the
-                // device's server thread.
+                // Values are shared with the upload, which runs on the device's server thread, not
+                // copied; ints and bools become words here.
                 let span = crate::startup::span(crate::startup::Stage::HostCopy);
                 span.bytes((self.cell.shape.num_elements() * self.cell.dtype.size()) as u64);
-                let data = self.host().clone().into_data();
+                let data = self.host().shared();
                 let id = if is_half(self.cell.dtype) {
-                    let mut data = data;
-                    data.dtype = DType::U16;
-                    let bits = data.to_vec::<u16>().expect("two-byte storage bits");
-                    server::upload_bf16(self.device, bits, rows, cols)
+                    server::upload_bf16(self.device, data, rows, cols)
                 } else {
                     match device_elem(self.cell.dtype) {
                         Some(Elem::F32) => match self.deal() {
                             // Dealt by expert as it goes up: each card its half, as F32.
                             Some((dim, experts)) => server::store_experts(
                                 self.device,
-                                Arc::new(data),
+                                data,
                                 [rows, cols],
                                 dim,
                                 experts,
                                 None,
                             ),
-                            None => {
-                                let values = data
-                                    .to_vec::<f32>()
-                                    .expect("an F32 tensor reads back as f32");
-                                server::upload(self.device, values, rows, cols)
-                            }
+                            None => server::upload(self.device, data, rows, cols),
                         },
                         Some(Elem::I32) => {
                             let v = data
@@ -868,7 +871,7 @@ impl TtTensor {
                             server::upload_bits(self.device, bits, rows, cols, Elem::I32)
                         }
                         Some(Elem::Bool) => {
-                            let v = data
+                            let v = burn_backend::TensorData::clone(&data)
                                 .convert_dtype(DType::Bool(burn_backend::BoolStore::Native))
                                 .to_vec::<bool>()
                                 .expect("a bool tensor reads back as bool");

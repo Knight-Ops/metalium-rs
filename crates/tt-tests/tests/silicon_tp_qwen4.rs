@@ -1,4 +1,4 @@
-//! Qwen4-35B-A3B on two cards (`docs/plans/qwen4-35b-a3b.md` phase 5): its routed experts dealt by
+//! Qwen4-35B-A3B on two cards (`crates/tt-models/src/qwen4/README.md`): its routed experts dealt by
 //! expert id (`Qwen4::pretrained_for_inference` with `halves`: experts 0-127 on card 0, 128-255 on
 //! card 1, each card's routed products over its own, `down`'s two halves summed card 0's first),
 //! everything else replicated, traced, under the performance contract (ADR 0006: BFP8 experts and
@@ -15,6 +15,7 @@
 //!   matrices) less 2 points of top-1 and top-5 (`silicon_tp_inkling`'s margins), and mean PCC
 //!   against it at least the reference contract's arithmetic on the same values less 0.005
 //!   ([`REFERENCE_ARITHMETIC_PCC_MEAN`], ADR 0006); the decode step timed, and what GDDR is left.
+//!   On Qwen4's default backend, `burn_tt::Tt` (`TT_GEN_FUSION=0`: `TtBackend`).
 //!   Top-1 equal at every position is not the claim at forty layers: routing near ties part
 //!   (run `1796431495` parted at flex's margin 0.044, the largest logit difference 1.21 of 32.6).
 //!
@@ -183,7 +184,7 @@ fn the_whole_model_on_two_cards_agrees_with_transformers() {
 
 /// The same claims, floors and prompts with each prompt one 32-row chunk: from
 /// `qwen35::DELTA_BLOCK_ROWS` rows the DeltaNets run the chunkwise delta rule
-/// (compute-bound-prefill.md Q3), which 8- and 16-row chunks never reach. The prompts are 19 to 27
+/// (`tt_kernels::delta_blocks`), which 8- and 16-row chunks never reach. The prompts are 19 to 27
 /// tokens, so each chunk has padding rows.
 #[test]
 #[cfg_attr(
@@ -197,8 +198,8 @@ fn the_whole_model_in_chunks_of_32_rows_agrees_with_transformers() {
 
 /// The same claims, floors and prompts with each prompt one 512-row chunk over a cache of 1,024:
 /// from `qwen35::ONLINE_ROWS` rows the full-attention layers run the online attention
-/// (`burn_tt::attention_online`, its key blocks combined as they come, `docs/plans/qwen4-flash-
-/// attention.md`), which 32-row chunks never reach. Each chunk is mostly padding rows.
+/// (`burn_tt::attention_online`, its key blocks combined as they come,
+/// `docs/guide/attention.md`), which 32-row chunks never reach. Each chunk is mostly padding rows.
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
@@ -304,8 +305,21 @@ fn judge(what: &str, got: &[Vec<Vec<f32>>], emulated: &[Vec<Vec<f32>>]) {
 }
 
 /// The whole model on two cards, traced for `shapes`, against HuggingFace and burn-flex's emulated
-/// model over the prompt set.
+/// model over the prompt set, on Qwen4's default backend, `burn_tt::Tt` (burn-fusion over
+/// `TtBackend`, with its fusers), or on `TtBackend` itself with `TT_GEN_FUSION=0`, as
+/// `silicon_bench_models::qwen4_traced_generation` chooses.
 fn the_whole_model_agrees(shapes: &Shapes) {
+    if std::env::var("TT_GEN_FUSION").is_ok_and(|v| v == "0") {
+        the_whole_model_agrees_on::<TtBackend>(shapes, "TtBackend");
+    } else {
+        the_whole_model_agrees_on::<burn_tt::Tt>(shapes, "Tt");
+    }
+}
+
+fn the_whole_model_agrees_on<B: tt_models::generate::TracedBackend>(
+    shapes: &Shapes,
+    backend: &str,
+) {
     let layers = QWEN4_35B_A3B.mixer.layers;
     let numerics = burn_tt::Numerics::Performance;
     let emulated = emulated_rows(layers, numerics);
@@ -315,7 +329,7 @@ fn the_whole_model_agrees(shapes: &Shapes) {
         burn_tt::startup::reset();
         let t0 = std::time::Instant::now();
         let (model, _) =
-            Qwen4::<TtBackend>::qwen4_35b_a3b_for_inference(layers, numerics, true, &d).unwrap();
+            Qwen4::<B>::qwen4_35b_a3b_for_inference(layers, numerics, true, &d).unwrap();
         let free = |what: &str| match burn_tt::gddr_free_bytes(d) {
             Ok((channel, all)) => eprintln!(
                 "{what}: GDDR free {:.2} GB, {:.2} GB on the fullest channel",
@@ -328,7 +342,7 @@ fn the_whole_model_agrees(shapes: &Shapes) {
         free("loaded");
         burn_tt::set_capture_reuse(d, true).unwrap();
         let t0 = std::time::Instant::now();
-        let g = TracedGenerator::<_, TtBackend>::new(&model, shapes, &d).unwrap();
+        let g = TracedGenerator::<_, B>::new(&model, shapes, &d).unwrap();
         eprintln!("traces built in {:.1} s", t0.elapsed().as_secs_f64());
         eprintln!("{}", burn_tt::startup::report());
         free("traced");
@@ -341,13 +355,14 @@ fn the_whole_model_agrees(shapes: &Shapes) {
         let steps: Vec<f64> = free_run.times[1..].iter().map(ms).collect();
         println!(
             "MEASURE tp qwen4: the whole model on two cards, prompts {prompts:.1?} ms, decode step \
-             (performance contract, traced, TtBackend, host): median {:.2} ms over {} steps",
+             (performance contract, traced, {backend}, host): median {:.2} ms over {} steps",
             median(&steps),
             steps.len()
         );
         eprintln!("free-running tokens: {:?}", free_run.tokens);
         let what = format!(
-            "tp qwen4: the whole model on two cards, chunks of {:?} rows, BFP8 experts dealt by id",
+            "tp qwen4: the whole model on two cards, chunks of {:?} rows, BFP8 experts dealt by id, \
+             on {backend}",
             shapes.chunks
         );
         judge(&what, &got, &emulated);
@@ -356,7 +371,7 @@ fn the_whole_model_agrees(shapes: &Shapes) {
     }
 }
 
-/// The whole model as a layer pipeline (`docs/plans/layer-pipeline.md`), layers 0-19 on card 0 and
+/// The whole model as a layer pipeline (`docs/guide/multi-card.md`), layers 0-19 on card 0 and
 /// 20-39 on card 1, held to the same floors as the tensor-parallel model: each prompt one 32-row
 /// chunk, which takes the chunkwise delta rule, then teacher-forced steps. One chunk a prompt, so no
 /// two overlap: overlapped chunks are `silicon_pipeline_qwen4`'s claim, bit for bit.
@@ -397,6 +412,69 @@ fn the_whole_model_as_two_stages_agrees_with_transformers() {
             &got,
             &emulated,
         );
+    });
+}
+
+/// The same two stages by rounds of guessed tokens (`crates/tt-models/src/qwen4/README.md`), held to the same floors:
+/// after each prompt, passes of three rows with the reference's tokens given, all of them kept, then one
+/// to three of them, other tokens in the refused places, whose own number the kept rows do not show.
+#[test]
+#[ignore = "pretrained weights; silicon (cards 0 and 1): cargo xtask silicon --release --device 0 \
+            --filter silicon_tp_qwen4::the_whole_models_rounds_agree_with_transformers"]
+fn the_whole_models_rounds_agree_with_transformers() {
+    let layers = QWEN4_35B_A3B.mixer.layers;
+    let numerics = burn_tt::Numerics::Performance;
+    let emulated = emulated_rows(layers, numerics);
+    let config = tt_tests::burn_device::Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Default::default()
+    };
+    tt_tests::burn_device::with_mesh_pair(config, |d| {
+        let (weights, files) = (QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
+        let mut stages = [(0..layers / 2, d[0]), (layers / 2..layers, d[1])].map(|(span, d)| {
+            burn_tt::set_capture_reuse(d, true).unwrap();
+            let zeros = burn_tt::Zeros::Last;
+            let stage = Qwen4::<TtBackend>::stage_for_inference(
+                &QWEN4_35B_A3B,
+                span,
+                weights,
+                files,
+                numerics,
+                zeros,
+                &d,
+            );
+            stage.unwrap().0
+        });
+        tt_models::qwen4::mtp::Mtp::guess_for(&mut stages, &QWEN4_35B_A3B, weights, files, &d[1])
+            .unwrap();
+        let shapes = Shapes::new(128, &[32]).with_prefixes(&[]).with_steps(&[]);
+        let g = TracedPipeline::<_, TtBackend>::new([&stages[0], &stages[1]], &shapes, d).unwrap();
+        let rounds = |kept: &[usize], other: i32| -> Vec<Vec<Vec<f32>>> {
+            let of = |c: &tt_models::prompt_sets::Case| {
+                let mut rows = vec![g.prefill(c.prompt).unwrap()];
+                let (mut at, n) = (0, c.continuation.len());
+                for &k in kept.iter().cycle() {
+                    let k = k.min(n - 1 - at);
+                    if k == 0 {
+                        break;
+                    }
+                    let tokens: Vec<i32> = (0..g.guesses() + 1)
+                        .map(|i| if i < k { c.continuation[at + i] } else { other })
+                        .collect();
+                    let got = g.round_logits(&tokens, c.prompt.len() + at).unwrap();
+                    rows.extend(got.into_iter().take(k));
+                    at += k;
+                }
+                rows
+            };
+            CASES.iter().map(of).collect()
+        };
+        let what = "pipeline qwen4: the whole model by rounds of three rows";
+        let whole = rounds(&[3], 1234);
+        judge(&format!("{what}, all kept"), &whole, &emulated);
+        let some = rounds(&[2, 1, 3, 1], 1234);
+        judge(&format!("{what}, one to three kept"), &some, &emulated);
+        assert!(some == rounds(&[2, 1, 3, 1], 777), "by what was refused");
     });
 }
 

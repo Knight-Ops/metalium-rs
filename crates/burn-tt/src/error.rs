@@ -73,6 +73,10 @@ pub enum TtError {
     /// spread capture on (`Session::set_spread_capture`) its programs may fit
     /// (`TracedInference`'s captures do).
     ProgramsCrowded { detail: String },
+    /// A capture refused because tensors that outlive it lie in other traces' scratch
+    /// (`TraceError::Outlived`): nothing was kept, and taken again it keeps them out of it
+    /// (`TracedInference`'s captures do).
+    Outlived { detail: String },
 }
 
 impl TtError {
@@ -120,9 +124,9 @@ impl std::fmt::Display for TtError {
                 write!(f, "{asked} tiles asked for, the chip has {have}")
             }
             TtError::Timeout { detail } => write!(f, "{detail}"),
-            TtError::ProgramsScattered { detail } | TtError::ProgramsCrowded { detail } => {
-                f.write_str(detail)
-            }
+            TtError::ProgramsScattered { detail }
+            | TtError::ProgramsCrowded { detail }
+            | TtError::Outlived { detail } => f.write_str(detail),
             TtError::OutOfMemory {
                 slots,
                 free,
@@ -243,6 +247,11 @@ impl From<TensorError> for TtError {
             TensorError::Trace(tt_kernels::trace::TraceError::ProgramsCrowded(detail)) => {
                 TtError::ProgramsCrowded { detail }
             }
+            TensorError::Trace(e @ tt_kernels::trace::TraceError::Outlived(_)) => {
+                TtError::Outlived {
+                    detail: e.to_string(),
+                }
+            }
             other => TtError::Device(other.to_string()),
         }
     }
@@ -273,6 +282,9 @@ fn on_card(at: String, error: TensorError) -> TtError {
         },
         TensorError::Trace(TraceError::ProgramsCrowded(detail)) => TtError::ProgramsCrowded {
             detail: format!("{at}{detail}"),
+        },
+        TensorError::Trace(e @ TraceError::Outlived(_)) => TtError::Outlived {
+            detail: format!("{at}{e}"),
         },
         other => TtError::Device(format!("{at}{other}")),
     }

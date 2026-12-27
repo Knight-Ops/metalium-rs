@@ -1,10 +1,10 @@
 //! What a parsed bit-layout diagram is.
 //!
-//! `Bits32.lua` is a drawing script: each entry places labelled rectangles over a
-//! 16-, 19- or 32-bit word. The labels are what carry the meaning, and they are not
+//! `Bits32.py` is a drawing script: each entry places labelled rectangles over a
+//! 16-, 19-, 20- or 32-bit word. The labels are what carry the meaning, and they are not
 //! all the same kind of thing — see [`Label`].
 
-/// One entry of `Bits32.lua`'s `diagrams` table.
+/// One entry of `Bits32.py`'s `DIAGRAMS` table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagram {
     /// The table key, e.g. `SFPSTORE_BH`. Not the mnemonic: mode variants such as
@@ -15,7 +15,7 @@ pub struct Diagram {
     pub nbits: u8,
     /// In the order the diagram lists them, which is descending `first_bit`.
     pub fields: Vec<DrawnField>,
-    /// Line in `Bits32.lua` the entry starts on, for error messages.
+    /// Line in `Bits32.py` the entry starts on, for error messages.
     pub line: usize,
 }
 

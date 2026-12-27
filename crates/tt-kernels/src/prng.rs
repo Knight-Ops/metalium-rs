@@ -1,4 +1,4 @@
-//! Native seeded random on the device (hardware-coverage S7).
+//! Native seeded random on the device (isa-coverage.md S7).
 //!
 //! # What the hardware gives
 //!
@@ -23,10 +23,9 @@
 //!   adjacent-lane correlation step91 asserts.
 //! * **Silicon** is the same shape shifted by one lane: seed 0 gives lane 0
 //!   `0xf173cc27 = advance^98(0)` and lane 1 `0xc5cf309e = advance^96(0)`, ttsim's
-//!   lane 0. The model's silicon constant is therefore `98 - 2 i`, established
-//!   for seed 0 lanes 0 and 1 only and **PENDING MEASUREMENT** for the other
-//!   lanes and seeds (probe: `step140_prng_model::silicon_lane_initialisation`,
-//!   which dumps all 32 lanes for 8 seeds and compares them with the model).
+//!   lane 0. The model's silicon constant is therefore `98 - 2 i`, measured for
+//!   all 32 lanes and 8 seeds on both cards
+//!   (`step140_prng_model::lane_initialisation_matches_the_model`).
 //!
 //! # The generator built on it
 //!
@@ -84,8 +83,8 @@ const LEFT: [u32; 5] = [10, 3, 15, 7, 5];
 pub enum Target {
     /// The pinned simulator: lane `i` starts `96 - 2 i` steps from the seed.
     Ttsim,
-    /// Blackhole silicon: one lane further, `98 - 2 i` (seed 0, lanes 0 and 1
-    /// measured; PENDING MEASUREMENT beyond them).
+    /// Blackhole silicon: one lane further, `98 - 2 i` (measured for all
+    /// 32 lanes and 8 seeds).
     Silicon,
 }
 
@@ -291,17 +290,23 @@ impl Kernel {
     /// directive words are carried as NOPs in the host's instruction list
     /// (`Instruction::new` with `NOP`'s definition) and are never pushed.
     pub fn seeded(&self, seed: u32) -> SeededRoles {
-        let nop = encode::nop().unwrap();
-        let words = seed_directive(seed);
+        let directive = seed_program(seed);
+        let words = directive.len() as u32;
         let mut roles = self.roles.clone();
-        let directive = words.map(|w| Instruction::new(w, nop.def()));
         roles[1].splice(0..0, directive);
         let mut loops = self.loops.clone();
         for l in &mut loops[1] {
-            l.start += words.len() as u32;
+            l.start += words;
         }
         (Arc::new(roles), Arc::new(loops))
     }
+}
+
+/// The head of a role program that restarts the PRNG from `seed` before the rest is pushed
+/// ([`seed_directive`]), its words carried as NOPs.
+pub fn seed_program(seed: u32) -> [Instruction; 2] {
+    let nop = encode::nop().unwrap();
+    seed_directive(seed).map(|w| Instruction::new(w, nop.def()))
 }
 
 /// Distinct draws of one `(base)`: each role is an independent tile stream.

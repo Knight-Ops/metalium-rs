@@ -1,5 +1,5 @@
 //! A `[rows, 1]` operand broadcast across a `[rows, cols]` one by the SFPU, not the mover
-//! (`docs/completed-plans/decode-to-bandwidth.md` Phase 3, the small ops): the mover reads the column's
+//! (`docs/guide/kernel-fusion.md`, the small ops): the mover reads the column's
 //! tile as it lies (`record::READ_RUN_COL_AS_IT_LIES`), and the program first copies column 0
 //! into every column in `Dst` (`sfpu::Program::broadcast_col0`). The mover's datum-at-a-time
 //! copy (`READ_BROADCAST_COL`) cost ~10 us a tile: RMSNorm's division and the softmax's
@@ -150,8 +150,8 @@ fn a_column_broadcast_in_the_sfpu_is_the_expanded_operand_s_result() {
 
 /// Rows long enough to hold a run (`tensor::row_runs`): each run keeps to one tile row and reads
 /// that row's one tile of the column once, held in one slot for the run (`b_once`), instead of
-/// once a tile (the long-context softmax's `SUB_EXP` and division, `docs/plans/long-context.md`,
-/// "Long-prompt softmax passes"). The same bits as the specification model over the expanded
+/// once a tile (the long-context softmax's `SUB_EXP` and division, `docs/guide/attention.md`).
+/// The same bits as the specification model over the expanded
 /// column, and as the runs that read it a tile (`tensor::set_col_once(false)`), with L1 and `Dst`
 /// primed with NaN first. Watched failing (ttsim): the run's tile of `B` read from the next row.
 #[test]

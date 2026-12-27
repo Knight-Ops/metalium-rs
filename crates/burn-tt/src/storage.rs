@@ -19,6 +19,7 @@ use burn_backend::{DType, TensorMetadata};
 use burn_tensor::{Tensor, TensorPrimitive};
 use std::sync::Arc;
 pub use tt_kernels::bfp::BfpFormat;
+pub use tt_kernels::source::{RowSource, Rows};
 
 /// Physical precision, independent of logical dtype. Higher values have higher
 /// precision; mixed arithmetic promotes using this ordering.
@@ -42,6 +43,28 @@ impl StorageFormat {
     }
 }
 impl TtTensor {
+    /// The whole of the card's buffer `id`, `[rows, cols]` in `format`.
+    fn stored_ref(
+        id: crate::BufferId,
+        [rows, cols]: [usize; 2],
+        storage: StorageFormat,
+        device: crate::TtDevice,
+    ) -> DramRef {
+        DramRef {
+            buffer: Arc::new(Buffer {
+                id,
+                device,
+                rows,
+                cols,
+                parent: None,
+                storage,
+                plain: Default::default(),
+            }),
+            transposed: false,
+            generation: 0,
+        }
+    }
+
     pub fn storage_format(&self) -> StorageFormat {
         self.physical_storage()
     }
@@ -74,20 +97,13 @@ impl TtTensor {
                     ),
                     None => crate::server::upload_bfp(self.device, data, rows, cols, packed),
                 };
-                let dram = DramRef {
-                    buffer: Arc::new(Buffer {
-                        id,
-                        device: self.device,
-                        rows,
-                        cols,
-                        parent: None,
-                        storage: format,
-                        plain: Default::default(),
-                    }),
-                    transposed: false,
-                    generation: 0,
-                };
-                return Self::on_device(dram, self.shape(), DType::F32, self.device);
+                let shape = self.shape();
+                return Self::on_device(
+                    Self::stored_ref(id, [rows, cols], format, self.device),
+                    shape,
+                    DType::F32,
+                    self.device,
+                );
             }
         }
         let input = if self.storage_format() != StorageFormat::F32 && format != StorageFormat::F32 {
@@ -180,8 +196,43 @@ pub trait StorageBackend: burn_backend::Backend {
         format: StorageFormat,
     ) -> Self::FloatTensorPrimitive;
     fn storage_format(tensor: &Self::FloatTensorPrimitive) -> StorageFormat;
+    /// The F32 matrix `source` gives, stored as `format`: what its values uploaded and then
+    /// [`StorageBackend::with_storage`] make, bit for bit. To a block format on one card it goes with no copy of the
+    /// matrix on the host, decoded on the card's own thread.
+    fn from_source(
+        source: Arc<dyn RowSource>,
+        format: StorageFormat,
+        device: &Self::Device,
+    ) -> Self::FloatTensorPrimitive {
+        let data = burn_backend::TensorData::new(source.values(), source.shape());
+        Self::with_storage(Self::float_from_data(data, device), format)
+    }
 }
 impl StorageBackend for TtBackend {
+    fn from_source(
+        source: Arc<dyn RowSource>,
+        format: StorageFormat,
+        device: &crate::TtDevice,
+    ) -> TtTensor {
+        let shape = source.shape();
+        let [rows, cols] = shape;
+        match format.packed() {
+            Some(packed) if rows * cols > 0 && crate::server::supports_dram(*device) => {
+                assert!(
+                    !crate::server::on_a_mesh(*device),
+                    "BFP mesh storage is not supported"
+                );
+                let id = crate::server::upload_bfp_source(*device, source, packed);
+                let dram = TtTensor::stored_ref(id, shape, format, *device);
+                TtTensor::on_device(dram, shape.into(), DType::F32, *device)
+            }
+            _ => {
+                let data = burn_backend::TensorData::new(source.values(), shape);
+                <Self as burn_backend::ops::FloatTensorOps<Self>>::float_from_data(data, device)
+                    .with_storage(format)
+            }
+        }
+    }
     fn with_storage(t: TtTensor, f: StorageFormat) -> TtTensor {
         t.with_storage(f)
     }
@@ -243,6 +294,25 @@ impl StorageBackend for burn_fusion::Fusion<TtBackend> {
     fn storage_format(t: &Self::FloatTensorPrimitive) -> StorageFormat {
         crate::fusion::resolve_float_tensor(t).storage_format()
     }
+    fn from_source(
+        source: Arc<dyn RowSource>,
+        format: StorageFormat,
+        device: &Self::Device,
+    ) -> Self::FloatTensorPrimitive {
+        let native = <TtBackend as StorageBackend>::from_source(source, format, device);
+        crate::fusion::register_float_tensor(native)
+    }
+}
+
+/// The F32 matrix `source` gives, on `device` in `format` ([`StorageBackend::from_source`]).
+pub fn from_source<B: StorageBackend>(
+    source: Arc<dyn RowSource>,
+    format: StorageFormat,
+    device: &B::Device,
+) -> Tensor<B, 2> {
+    Tensor::from_primitive(TensorPrimitive::Float(B::from_source(
+        source, format, device,
+    )))
 }
 
 /// Import this trait for `Tensor::with_storage` and `storage_format`.

@@ -408,6 +408,9 @@ fn sim_chips_factory(
         buffers: burn_tt::DramBuffers,
     }
     impl Engine for Sim<'_> {
+        fn claim_thread(&mut self) {
+            self.session.claim_thread();
+        }
         fn elementwise_mode(&self) -> burn_tt::ElementwiseMode {
             self.config.elementwise
         }
@@ -485,6 +488,14 @@ fn sim_chips_factory(
             format: tt_kernels::bfp::BfpFormat,
         ) -> Result<burn_tt::BufferId, TtError> {
             self.buffers.upload_bfp(&mut self.session, v, r, c, format)
+        }
+        fn upload_bfp_source(
+            &mut self,
+            source: &dyn tt_kernels::source::RowSource,
+            format: tt_kernels::bfp::BfpFormat,
+        ) -> Result<burn_tt::BufferId, TtError> {
+            self.buffers
+                .upload_bfp_source(&mut self.session, source, format)
         }
         fn metadata(
             &mut self,
@@ -674,13 +685,31 @@ fn sim_chips_factory(
         fn causal_conv(
             &mut self,
             x: burn_tt::BufferId,
+            x_cols: Option<tt_kernels::causal_conv::Cols>,
             state: burn_tt::BufferId,
             taps: burn_tt::BufferId,
             dilation: usize,
             epilogue: tt_kernels::causal_conv::Epilogue,
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.causal_conv(
+                &mut self.session,
+                x,
+                x_cols,
+                state,
+                taps,
+                dilation,
+                epilogue,
+            )
+        }
+        fn conv_carry(
+            &mut self,
+            x: burn_tt::BufferId,
+            x_cols: Option<tt_kernels::causal_conv::Cols>,
+            state: burn_tt::BufferId,
+            index: burn_tt::BufferId,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             self.buffers
-                .causal_conv(&mut self.session, x, state, taps, dilation, epilogue)
+                .conv_carry(&mut self.session, x, x_cols, state, index)
         }
         fn softmax_rows(
             &mut self,
@@ -748,6 +777,18 @@ fn sim_chips_factory(
             self.buffers
                 .rms_norm_grouped(&mut self.session, a, gamma, group, eps, out)
         }
+        fn rms_norm_blocks(
+            &mut self,
+            src: burn_tt::BufferId,
+            rows: usize,
+            width: usize,
+            at: Vec<[usize; 2]>,
+            gamma: Option<burn_tt::BufferId>,
+            eps: f32,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers
+                .rms_norm_blocks(&mut self.session, src, rows, width, &at, gamma, eps)
+        }
         fn argmax_row(
             &mut self,
             a: burn_tt::BufferId,
@@ -761,6 +802,13 @@ fn sim_chips_factory(
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             self.buffers.top_k_ids(&mut self.session, a, k)
         }
+        fn top_k_pairs(
+            &mut self,
+            a: burn_tt::BufferId,
+            of_pairs: bool,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.top_k_pairs(&mut self.session, a, of_pairs)
+        }
         fn leave_out(
             &mut self,
             a: burn_tt::BufferId,
@@ -768,6 +816,47 @@ fn sim_chips_factory(
             k: usize,
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             self.buffers.leave_out(&mut self.session, a, limits, k)
+        }
+        fn wide_top_k_ids(
+            &mut self,
+            a: burn_tt::BufferId,
+            limits: burn_tt::BufferId,
+            k: usize,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.wide_top_k_ids(&mut self.session, a, limits, k)
+        }
+        fn attention_chosen(
+            &mut self,
+            buffers: [burn_tt::BufferId; 5],
+            shape: tt_kernels::chosen_attention::Shape,
+            t: usize,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.attention_chosen(
+                &mut self.session,
+                buffers,
+                shape,
+                t,
+                self.config.fidelity,
+                self.config.budget,
+            )
+        }
+        fn write_blocks(
+            &mut self,
+            buffers: [burn_tt::BufferId; 3],
+            heads: &[[usize; 2]],
+            d: usize,
+            into: bool,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers
+                .write_blocks(&mut self.session, buffers, heads, d, into)
+        }
+        fn take_blocks(
+            &mut self,
+            cache: burn_tt::BufferId,
+            ids: burn_tt::BufferId,
+            d: usize,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.take_blocks(&mut self.session, cache, ids, d)
         }
         fn matmul_routed(
             &mut self,
@@ -810,6 +899,100 @@ fn sim_chips_factory(
             let f = fidelity.unwrap_or(self.config.fidelity);
             self.buffers
                 .matmul_grouped(&mut self.session, a, b, pid, block, mode, f, skip)
+        }
+        fn matmul_grouped_dense(
+            &mut self,
+            a: burn_tt::BufferId,
+            b: burn_tt::BufferId,
+            pid: burn_tt::BufferId,
+            block: usize,
+            mode: tt_kernels::tensor::Routed,
+            fidelity: Option<tt_kernels::matmul::Fidelity>,
+            skip: Option<usize>,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            let f = fidelity.unwrap_or(self.config.fidelity);
+            self.buffers
+                .matmul_grouped_dense(&mut self.session, a, b, pid, block, mode, f, skip)
+        }
+        fn moe_grouped_fused(
+            &mut self,
+            x: burn_tt::BufferId,
+            page_rows: burn_tt::BufferId,
+            wp: burn_tt::BufferId,
+            gate: burn_tt::BufferId,
+            up: burn_tt::BufferId,
+            down: burn_tt::BufferId,
+            pid: burn_tt::BufferId,
+            block: usize,
+            fidelity: Option<tt_kernels::matmul::Fidelity>,
+            h_bf16: bool,
+            skip: Option<usize>,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            let f = fidelity.unwrap_or(self.config.fidelity);
+            self.buffers.moe_grouped_fused(
+                &mut self.session,
+                x,
+                page_rows,
+                wp,
+                gate,
+                up,
+                down,
+                pid,
+                block,
+                f,
+                h_bf16,
+                skip,
+            )
+        }
+        fn hyper_write_norm(
+            &mut self,
+            x: burn_tt::BufferId,
+            y: burn_tt::BufferId,
+            w: burn_tt::BufferId,
+            scale: burn_tt::BufferId,
+            streams: usize,
+            eps: f32,
+        ) -> Result<Vec<(burn_tt::BufferId, [usize; 2])>, TtError> {
+            self.buffers
+                .hyper_write_norm(&mut self.session, x, y, w, scale, streams, eps)
+        }
+        fn sum_norm_add(
+            &mut self,
+            ids: &[burn_tt::BufferId],
+            eps: [f32; 2],
+            then: Option<tt_kernels::tensor::Elem>,
+        ) -> Result<Vec<(burn_tt::BufferId, [usize; 2])>, TtError> {
+            self.buffers.sum_norm_add(&mut self.session, ids, eps, then)
+        }
+        fn hyper_read_mix(
+            &mut self,
+            m_low: burn_tt::BufferId,
+            w_up: burn_tt::BufferId,
+            xn: burn_tt::BufferId,
+            streams: usize,
+            fidelity: Option<tt_kernels::matmul::Fidelity>,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            let f = fidelity.unwrap_or(self.config.fidelity);
+            self.buffers
+                .hyper_read_mix(&mut self.session, m_low, w_up, xn, streams, f)
+        }
+        fn select_dense(
+            &mut self,
+            slots: burn_tt::BufferId,
+            table: [usize; 2],
+            indices: burn_tt::BufferId,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers
+                .select_dense(&mut self.session, slots, table, indices)
+        }
+        fn combine_dense(
+            &mut self,
+            slots: burn_tt::BufferId,
+            table: [usize; 2],
+            picks: burn_tt::BufferId,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers
+                .combine_dense(&mut self.session, slots, table, picks)
         }
         fn route_pages(
             &mut self,
@@ -912,6 +1095,23 @@ fn sim_chips_factory(
                 c.budget,
             )
         }
+        fn delta_blocks_raw(
+            &mut self,
+            operands: [burn_tt::BufferId; 6],
+            in_place: bool,
+            dims: [usize; 4],
+        ) -> Result<Vec<(burn_tt::BufferId, [usize; 2])>, TtError> {
+            let c = &self.config;
+            self.buffers.delta_blocks_raw(
+                &mut self.session,
+                operands,
+                in_place,
+                dims,
+                c.route,
+                c.fidelity,
+                c.budget,
+            )
+        }
         fn delta_rule(
             &mut self,
             operands: [burn_tt::BufferId; 6],
@@ -954,6 +1154,28 @@ fn sim_chips_factory(
                 c.fidelity,
                 c.budget,
                 sinks,
+            )
+        }
+        fn attention_bounded(
+            &mut self,
+            q: burn_tt::BufferId,
+            segments: &[burn_tt::BoundedSegment],
+            chains: &[tt_kernels::attention_bounded::Chain],
+            dims: [usize; 3],
+            out: [usize; 2],
+            scale: f32,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            let c = &self.config;
+            self.buffers.attention_bounded(
+                &mut self.session,
+                q,
+                segments,
+                chains,
+                dims,
+                out,
+                scale,
+                c.fidelity,
+                c.budget,
             )
         }
         fn attention_online(
@@ -1044,8 +1266,10 @@ fn sim_chips_factory(
             &mut self,
             table: burn_tt::BufferId,
             indices: burn_tt::BufferId,
+            block: usize,
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.select_rows(&mut self.session, table, indices)
+            self.buffers
+                .select_rows(&mut self.session, table, indices, block)
         }
         fn select_taps(
             &mut self,
@@ -1232,6 +1456,22 @@ fn sim_chips_factory(
         fn release_trace(&mut self, trace: u64) {
             self.buffers.release_trace(&mut self.session, trace)
         }
+        fn snapshot_state(&mut self) -> Result<Vec<u8>, TtError> {
+            self.buffers.snapshot_state(&mut self.session)
+        }
+        fn take_snapshot(&mut self, start: &[u8]) -> Result<burn_tt::EngineSnapshot, TtError> {
+            self.buffers.take_snapshot(&mut self.session, start, &[])
+        }
+        fn put_snapshot(
+            &mut self,
+            start: &[u8],
+            state: &[u8],
+            contents: &[u8],
+        ) -> Result<(), TtError> {
+            let (b, s) = (&mut self.buffers, &mut self.session);
+            let read = b.read_snapshot(s, start, state, contents.len(), &[])?;
+            b.put_read(s, read, contents)
+        }
         fn set_op_label(&mut self, label: &'static str) {
             self.session.set_op_label(label);
         }
@@ -1266,6 +1506,16 @@ fn sim_chips_factory(
             dst: burn_tt::BufferId,
         ) -> Result<(), TtError> {
             self.buffers.copy_into(&mut self.session, src, dst)
+        }
+        fn rows_to_host(&mut self, groups: &[burn_tt::RowGroup]) -> Result<Vec<Vec<u8>>, TtError> {
+            self.buffers.rows_to_host(&mut self.session, groups)
+        }
+        fn rows_from_host(
+            &mut self,
+            groups: &[burn_tt::RowGroup],
+            from: &[&[u8]],
+        ) -> Result<(), TtError> {
+            self.buffers.rows_from_host(&mut self.session, groups, from)
         }
         fn run_generic_trace(
             &mut self,

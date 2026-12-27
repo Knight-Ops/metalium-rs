@@ -1,5 +1,5 @@
 //! A batch selected on the card from a resident dataset (`burn_tt::resident::ResidentSet`,
-//! `docs/plans/data-parallel-training.md` Stage 4): what a traced training step reads instead of
+//! `docs/guide/multi-card.md`): what a traced training step reads instead of
 //! having its batch written each step. Op level, on the simulator and on card 0.
 //!
 //! What is claimed:

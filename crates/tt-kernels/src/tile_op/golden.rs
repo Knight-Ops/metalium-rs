@@ -83,6 +83,13 @@ fn job(out: &mut String, k: usize, job: &Job) {
                 loops,
                 half,
             } => {
+                for t in 0..3 {
+                    let code = crate::code::Code {
+                        ins: roles[t].clone(),
+                        loops: loops[t].clone(),
+                    };
+                    assert_eq!(code.unsettled(), None, "role {t}: `datapath::gpr_settled`");
+                }
                 let roles: Vec<String> = roles
                     .iter()
                     .map(|r| format!("{}:{:016x}", r.len(), fnv(r.iter().map(|i| i.word()))))
@@ -546,6 +553,7 @@ fn session_reads() -> Reads<'static> {
         resident_a: true,
         unpack_b: true,
         packed_a: None,
+        stacked_a: None,
         stream_k: true,
         stream_prefetch: true,
         prefetch_units: [crate::session::PREFETCH_UNITS; 2],
@@ -615,8 +623,8 @@ impl Product {
         // The packed row in FP32 slots whatever its format, as `tensor::pack_row` allocates it.
         let p = operand(&mut alloc, [k / 32, 32], Elem::F32);
         let mut reads = self.reads;
-        // As `Session::matmul_dram` reads a packed `A`: whole tiles of its format.
-        reads.thin &= self.formats[0] == TileFormat::FP32;
+        // As `Session::matmul_dram` reads a packed `A`: whole tiles, but BF16's live rows.
+        reads.thin &= matches!(self.formats[0], TileFormat::FP32 | TileFormat::BF16);
         if self.packed_a {
             reads.packed_a = Some(&p);
         }

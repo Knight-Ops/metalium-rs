@@ -1,5 +1,5 @@
 //! Traces across a [`Fabric`]: a stretch of mesh work captured once and
-//! replayed with the host doing nothing but ordering (`hardware-coverage.md`
+//! replayed with the host doing nothing but ordering (`isa-coverage.md`
 //! X4d and R4; [`crate::trace`] is the single-chip machinery this builds on).
 //!
 //! **What a mesh capture is.** Compute on a chip is a [`Session`] op, which a

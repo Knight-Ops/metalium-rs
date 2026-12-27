@@ -1,5 +1,5 @@
 //! Batched decode: `n` sequences decoded together, a token of each a step, so each step reads the
-//! weights once for all of them (`docs/plans/batched-decode.md`, roadmap W3).
+//! weights once for all of them (`crates/tt-models/README.md`).
 //!
 //! The sequences are the rows of the step's activations (`[n, 1, hidden]`), so every product sees
 //! `m = n` and reads each weight tile once for the batch. Their caches are the blocks of one
@@ -196,6 +196,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedBatch<'m, M, B> {
                 .hash(&mut h);
             h.finish()
         });
+        traces.set_plan_name(format!("{}, batch {batch}", std::any::type_name::<M>()));
         for &len in &shapes.steps {
             let tokens = column::<B>(&zeros, device);
             let position = index::<B>(0, device);

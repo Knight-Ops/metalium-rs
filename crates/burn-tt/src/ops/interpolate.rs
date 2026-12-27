@@ -14,7 +14,7 @@
 //! Nearest forward is the copy alone, so it moves words (NaN payloads, `-0.0`, subnormals) exactly.
 //! The gradient is the transpose of the forward map: each input element lists the output elements
 //! that read it, in the order burn-flex's scatter visits them. Lanczos3 has no burn-flex gradient;
-//! this is its adjoint (`docs/plans/burn-op-notes.md`).
+//! this is its adjoint (`docs/guide/burn-op-notes.md`).
 //!
 //! What it does not do: it does not matmul by an interpolation matrix (F32 matmul truncates its
 //! operands to TF32), and it makes one pass of up to 36 taps rather than a separable pair, so the

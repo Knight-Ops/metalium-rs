@@ -1,4 +1,4 @@
-//! GDDR reused within a capture (`docs/plans/long-context.md` 1.G): with
+//! GDDR reused within a capture (`docs/guide/l1-residency.md`): with
 //! `Session::set_capture_reuse`, a tensor a capture makes and frees gives its slots to the
 //! capture's later allocations, instead of the trace holding every intermediate until it is
 //! released. On more than one unit every captured op ends in a barrier that counts every earlier

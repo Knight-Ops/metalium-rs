@@ -210,7 +210,7 @@ fn every_kind_matches_flex_bit_for_bit() {
 }
 
 /// The one documented difference: a denormal result is flushed to zero, where
-/// Flex keeps it (`BabyRISCV/InstructionSet.md:21`).
+/// Flex keeps it (`BabyRISCV/InstructionSet.md`).
 #[test]
 fn a_denormal_result_is_flushed() {
     with_session(|s| {

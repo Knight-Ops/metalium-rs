@@ -100,7 +100,7 @@ impl TileFormat {
     }
 
     /// The tile's descriptor: 1024 datums in one row (zero `Z` and `W` mean one,
-    /// `UNPACR_Regular.md:70-71`), uncompressed, no digest. The shape alone: the data format
+    /// `UNPACR_Regular.md`), uncompressed, no digest. The shape alone: the data format
     /// fields are the unpack's to set.
     pub const fn descriptor(self) -> TileDescriptor {
         TileDescriptor::zeroed()
@@ -175,8 +175,8 @@ impl TileFormat {
     /// 1,024 datums (a block-float tile's exponent section with them), its rows then reached
     /// through the RWCs, instead of a face at a time. Each `true` is measured on silicon, bit for
     /// bit against the face order:
-    /// - FP32 as TF32, into either `Src`, and BF16 into `SrcA` (`docs/plans/prefill-operand-reuse.md`
-    ///   P4, card 1);
+    /// - FP32 as TF32, into either `Src`, and BF16 into `SrcA` (`docs/guide/matmul.md`,
+    ///   measured on card 1);
     /// - BFP8, BFP4 and BFP2 into `SrcA`, hypothesis H7 of `docs/learnings/dataflow-compiler.md`
     ///   (`step239`, ttsim and card 0 `1793160473`);
     /// - BF16, BFP8, BFP4 and BFP2 into `SrcB` (a packed `A`, roadmap W1), the whole tile or its

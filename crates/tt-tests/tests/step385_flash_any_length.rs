@@ -1,4 +1,4 @@
-//! Flash attention's block part at any length (`docs/plans/operand-reuse.md` R0): with every block
+//! Flash attention's block part at any length (`docs/guide/attention.md`): with every block
 //! read in order (no chosen blocks), `burn_tt::attention_partials`' one op takes any number of key
 //! blocks. Before, it refused more than 32, the limit of a chosen-block index's registers, so
 //! Inkling's full-attention layers were composed at 8k (33 blocks of 256 at a cache of 8,448).

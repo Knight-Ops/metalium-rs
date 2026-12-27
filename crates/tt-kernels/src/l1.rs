@@ -86,7 +86,7 @@ pub(crate) fn half_arena() -> Region {
 /// end, or, while a capture plans into the trace arena (`tt_isa::l1::TRACE_ARENA`), the base of its
 /// persistent region above `DATA` -- the one layout that reaches past `DATA`, so every other
 /// layout, and every choice sized from the arena, is as it is outside a capture
-/// (`docs/completed-plans/decode-to-bandwidth.md` Phase 8, P3). Whatever caches a ring's layout, or programs
+/// (`docs/guide/l1-residency.md`). Whatever caches a ring's layout, or programs
 /// that name its addresses, keys them by it.
 pub fn ring_end() -> u64 {
     match RING_END.with(|e| e.get()) {
@@ -115,7 +115,7 @@ pub(crate) fn set_ring_end(end: Option<u64>) -> Option<u64> {
 /// against the arena's end, with a gap below it), and takes in what a choice sized from the arena tested
 /// (`matmul::plan_floor`: the widest block that fits, probed with `A` unpacked), so `need` may pass
 /// `top`. A capture's ops all have their layouts in any arena ending at or above their highest
-/// need, which is what sizes a residency plan's region (`docs/completed-plans/planned-l1-residency.md` 2h).
+/// need, which is what sizes a residency plan's region (`docs/guide/l1-residency.md`).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct Planned {
     pub top: u64,
@@ -153,6 +153,12 @@ pub(crate) fn take_planned() -> Planned {
 /// The highest `DATA` address noted since the last call ([`take_planned`]'s `top`), and start again.
 pub(crate) fn take_planned_top() -> u64 {
     take_planned().top
+}
+
+/// What was noted since [`take_planned`] last ran, kept: for a builder of two ops, whose second is
+/// submitted after the first has taken the note, to note again before it is.
+pub(crate) fn planned() -> Planned {
+    PLANNED.with(|t| t.get())
 }
 
 /// Run `f` and forget what it plans: a measurement's layouts, which no op runs.
@@ -366,7 +372,7 @@ impl Requirements {
 
     /// Place `b` against the arena's end rather than at the lowest address it fits: a ring that a
     /// read ahead of the op fills, above what the ops before it plan (a product's `B` ring,
-    /// `docs/completed-plans/decode-to-bandwidth.md` Phase 8). Nothing live with it may be placed above it.
+    /// `docs/guide/l1-residency.md`). Nothing live with it may be placed above it.
     /// A plan notes what the layout needs as if `b` lay where first fit puts it
     /// ([`Planned::need`]), which is what a smaller arena would still have to hold.
     ///

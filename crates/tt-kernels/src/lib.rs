@@ -16,16 +16,23 @@
 //! this crate, not a condition a caller could handle. The runner, which talks
 //! to a device, returns [`runtime::RunError`] instead.
 
+pub use tt_layout::source;
+
 pub mod adc_copy;
 pub mod atomics;
 pub mod attention;
+pub mod attention_bounded;
 pub mod barriers;
 pub mod bf16;
 pub mod bfp;
+pub mod block_cache;
 pub mod cache;
 pub mod causal_conv;
 pub mod channel;
+pub mod chosen_attention;
 pub mod code;
+#[doc(hidden)]
+pub mod codec;
 pub mod datapath;
 pub mod delta_blocks;
 pub mod delta_rule;
@@ -33,6 +40,7 @@ pub mod dm;
 pub mod fp16;
 pub mod fpu;
 pub mod graph;
+pub mod hyper_fused;
 pub mod index;
 pub mod kind;
 pub mod l1;
@@ -42,6 +50,8 @@ pub mod matmul;
 pub mod matrix_eltwise;
 pub mod mesh;
 pub mod mesh_trace;
+pub mod moe_fused;
+pub mod plan_store;
 pub mod prng;
 pub mod profile;
 pub mod profile_mode;
@@ -49,15 +59,20 @@ pub mod program_cache;
 pub mod residency;
 pub mod route;
 pub mod runtime;
+pub mod sandwich;
+mod scratch;
 pub mod session;
 pub mod sfpu;
 pub mod shard;
+pub mod shortlist;
 pub mod softmax;
 pub mod source_banks;
 pub mod startup;
 pub mod tensor;
 pub mod tile_op;
 pub mod trace;
+pub mod trace_snapshot;
+pub mod wide_top_k;
 
 mod local_movement;
 

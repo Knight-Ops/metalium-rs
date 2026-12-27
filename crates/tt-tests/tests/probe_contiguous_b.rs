@@ -1,5 +1,5 @@
 //! The contiguous-weight probe (`tt_kernels::tensor::probe_contiguous_b`,
-//! `docs/plans/decode-bytes-in-flight.md`, roadmap Track 2 follow-ups item 2b) on ttsim, before
+//! `docs/guide/matmul.md`) on ttsim, before
 //! the card times it: a one-row product's weight stream, moved to plain reads of a scratch region
 //! in large entries, runs to its end with nothing refused, and its `B` comes from the scratch.
 //!

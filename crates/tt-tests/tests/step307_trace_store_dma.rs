@@ -1,4 +1,4 @@
-//! A trace's streams stored by the card's DMA (`Session::end_trace`, trace-build.md (a)): each
+//! A trace's streams stored by the card's DMA (`Session::end_trace`): each
 //! unit's region is encoded straight into the pinned staging ring and written to GDDR by the
 //! card (`tensor::host_bytes_upload_jobs`: B brings it in, NC writes it), not through the BAR.
 //!

@@ -4,16 +4,15 @@
 //! One `MOP` instruction expands, at the front of its thread's frontend, into
 //! a loop of instructions held in the thread's `MopCfg`: nine words that only
 //! the thread's own RISC-V core can write, through a write-only window at
-//! `TENSIX_MOP_CFG_BASE` (`BabyRISCV/README.md:120`). The instruction stream
+//! `TENSIX_MOP_CFG_BASE` (`BabyRISCV/README.md`). The instruction stream
 //! cannot set them, so a kernel passes them in its role's mailbox
 //! (`crate::mailbox::MOP_CFG`): the runner, before pushing the program, waits
-//! until the expander is idle (`MOPExpanderDoneCheck`, `ManualTTSync.md:40-55`
+//! until the expander is idle (`MOPExpanderDoneCheck`, `ManualTTSync.md`
 //! -- reconfiguring under an expansion is undefined) and writes the nine
 //! words. One configuration per run.
 //!
-//! `MOP` and `MOP_CFG` are drawn only on Wormhole pages; their layouts are
-//! `CONFIRMED` unchanged on Blackhole, ttsim and silicon, by
-//! `step36_mop` (`xtask/src/gen_isa/measured.rs`, `CONFIRMED`).
+//! The layouts of `MOP` and `MOP_CFG` were measured on ttsim and silicon by `step36_mop`
+//! (`xtask/src/gen_isa/measured.rs`, `CORROBORATED`).
 //!
 //! [`expand`] is the page's functional model, the oracle for every program
 //! that uses one.

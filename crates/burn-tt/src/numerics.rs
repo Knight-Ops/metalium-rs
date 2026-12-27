@@ -11,12 +11,12 @@
 //!   model is gated on teacher-forced top-1/top-5 agreement and logit PCC, with thresholds
 //!   derived from a reference run (`crates/tt-tests/tests/step269_performance_contract.rs`).
 //!
-//! **What the performance contract is today (roadmap W1, its first box):** BFP8 weights,
-//! chosen where a model is loaded (`tt_models::quant::Plan::for_numerics`); activations stay
-//! F32, products HiFi4. No op of this crate computes differently under it yet, so its
-//! specification model is exact: the F32 model holding the BFP8-rounded weights. Later W1 boxes
-//! (BF16 activations, derived fidelity, packer L1 accumulation) make ops read
-//! [`numerics`] and extend that model.
+//! **What the performance contract is** (`docs/guide/storage-formats.md`): BFP8 weights,
+//! chosen where a model is loaded (`tt_models::quant::Plan::for_numerics`), BF16 activations
+//! where a model asks for them, and the ops that add in another order than `K` ascending
+//! (`attention_online`, `attention_bounded`, `attention_chosen`), which refuse or compose
+//! under the reference contract. Ops read [`numerics`] when they are built; ADR 0008 says
+//! what holds a result.
 //!
 //! The contract is chosen two ways, as [`MatmulMode`](crate::MatmulMode) is:
 //! [`TtConfig::numerics`](crate::TtConfig::numerics) (or `TT_NUMERICS`) fixes it for an

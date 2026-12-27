@@ -601,7 +601,7 @@ fn m11_what_the_first_four_positions_hold() {
 ///
 /// m02: a few positions per run come back with mantissa bits cleared (6.0 as
 /// 4.0), and *which* positions changes run to run -- a race, which ttsim cannot
-/// exhibit. `UNPACR_Regular.md:325-346` models "SrcA burst drop cases" for
+/// exhibit. `UNPACR_Regular.md` models "SrcA burst drop cases" for
 /// exactly this shape -- unpacker 0, into `SrcA`, more than 16 datums, with
 /// Blackhole's default x4 throttle -- and says the model is "mildly simplified".
 /// Three variants, three runs each: 20 datums at the default throttle; 16
@@ -794,7 +794,7 @@ fn m14_which_positions_the_src_path_leaves_unwritten() {
 
 /// m14 follow-up: is it the RISC-V `Dst` read racing the Matrix Unit's write?
 ///
-/// `Dst.md:101`: after an instruction writes `Dst`, its 8x16 block cannot be
+/// `Dst.md`: after an instruction writes `Dst`, its 8x16 block cannot be
 /// read for four cycles, and hardware stalls only Matrix Unit and `PACR`
 /// readers. The firmware reads `Dst` from RISC-V as soon as the coprocessor
 /// reports idle, which nothing makes wait for that write-back. Padding before
@@ -1148,7 +1148,7 @@ fn m20_src_formats_declared_to_the_matrix_unit() {
 /// Is stale `LaneConfig.BLOCK_DEST_MOV` what drops the columns?
 ///
 /// `MOVA2D`/`MOVB2D`/`MOVD2A` skip column `c` when bit `c & 1` of
-/// `LaneConfig[c / 2].BLOCK_DEST_MOV` is set (`SFPCONFIG.md`, `MOVA2D.md:91`), a
+/// `LaneConfig[c / 2].BLOCK_DEST_MOV` is set (`SFPCONFIG.md`, `MOVA2D.md:253`), a
 /// per-column-pair mechanism that fits losses fixed by column across rows and
 /// tiles. `LaneConfig` is Vector Unit state that leaving SFPU soft reset should
 /// zero; this zeroes it explicitly -- `SFPCONFIG` with `VD = 15`,

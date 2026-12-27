@@ -1,4 +1,4 @@
-//! T4 steps 1 and 2 of `docs/plans/tensor-parallelism.md` on silicon, cards 0 and 1: an
+//! Tensor parallelism (`docs/guide/multi-card.md`) on silicon, cards 0 and 1: an
 //! `N`-split product gathered into one whole-width tensor a card through column views and one
 //! exchange (`tt_tests::tp`; the simulator's twin is `step291_mesh_gather`'s
 //! `an_n_split_product_gathered_into_views_needs_no_join` and
@@ -15,7 +15,7 @@ use tt_kernels::mesh::Mesh;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::Elem;
 use tt_tests::tp::{
-    a_traced_chain_of_gathers_replays, a_traced_chain_of_gathers_replays_lagged,
+    self, a_traced_chain_of_gathers_replays, a_traced_chain_of_gathers_replays_lagged,
     split_gathered_is_the_whole_product, Split,
 };
 use tt_ttsim::fork_scope;
@@ -106,5 +106,15 @@ fn a_traced_chain_with_a_card_behind_replays() {
                 );
             }
         }
+    });
+}
+
+/// A link's window waits for its reads before it sends: firmware without that wait fails here. (One
+/// that signals before its writes are acknowledged was not caught: they arrive before the reader.)
+#[test]
+fn exchanges_are_read_as_they_land() {
+    with_mesh(|mesh| {
+        let shapes = [(1, 32), (1, 512), (32, 480), (160, 1024)];
+        tp::exchanges_are_read_as_they_land(mesh, &shapes, 20);
     });
 }

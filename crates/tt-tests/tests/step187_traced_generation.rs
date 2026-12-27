@@ -214,7 +214,7 @@ fn chunks_over_an_unshared_cache_diverge() {
 
 /// A chunk size whose capture the device refuses is dropped with the larger ones, the build
 /// keeping the rest (`tt_models::generate::probe_refuse_chunks_from` refuses as the device would:
-/// slice 9 S9.4's chunks past a mesh exchange's descriptors): the generator's chunks are the
+/// chunks past a mesh exchange's descriptors): the generator's chunks are the
 /// smaller ones, and it generates as one built with them alone, bit for bit. The smallest refused
 /// fails the build by name.
 #[test]
@@ -394,10 +394,17 @@ impl<B: Backend> FixedShapeCache<B> for GptCache<B> {
     fn set_state(&mut self, state: Vec<Tensor<B, 4>>) {
         self.kv.set_state(state)
     }
+    fn running(&self) -> Vec<usize> {
+        Vec::new()
+    }
 }
 
 impl<B: Backend> FixedShapeDecoder<B> for Gpt<B> {
     type Cache = GptCache<B>;
+
+    fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
+        None
+    }
 
     fn new_cache(&self, max_len: usize, device: &B::Device) -> GptCache<B> {
         assert!(
@@ -544,7 +551,7 @@ fn a_step_attending_to_too_few_positions_diverges() {
     });
 }
 
-/// Chunks attending to 8, 32 and then all 64 positions (`docs/plans/long-context.md` D2), decode
+/// Chunks attending to 8, 32 and then all 64 positions (`docs/guide/attention.md`), decode
 /// steps to 32 and 64.
 fn prefix_shapes() -> Shapes {
     long_shapes().with_prefixes(&[8, 32])

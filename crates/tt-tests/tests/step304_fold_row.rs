@@ -1,5 +1,5 @@
 //! A wide row folded into dense rows on the card as one op (`burn_tt::fold_row`,
-//! `Session::fold_row`, `tt_kernels::tensor::fold_row`; `docs/plans/serving.md`: a sampled token's
+//! `Session::fold_row`, `tt_kernels::tensor::fold_row`; for a sampled token's
 //! logits, whose `[1, vocab]` row holds one row of 32 a tile, laid out for its cut-offs).
 //!
 //! The claims, bit for bit against the host's row-major layout of the same values (signed zeros,

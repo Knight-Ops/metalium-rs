@@ -1,5 +1,5 @@
-//! Probes for a K-tile pair that holds an operand's tile whole in its `Src` (`docs/plans/prefill-operand-reuse.md`
-//! P4, B3): each a product run alone on one unit, exact against host integer sums and bit for bit
+//! Probes for a K-tile pair that holds an operand's tile whole in its `Src` (`docs/guide/matmul.md`,
+//! "Schedules"): each a product run alone on one unit, exact against host integer sums and bit for bit
 //! the faces order (`matmul::PairOrder::Faces`), at one to four phases, `B` transposed or stored
 //! BF16, one, sixteen and all of a tile's rows, on the other paths and blocked.
 //!

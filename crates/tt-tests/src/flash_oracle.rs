@@ -1,4 +1,4 @@
-//! The host oracle of decode attention (`docs/plans/long-context.md` Part 2): what the card
+//! The host oracle of decode attention (`docs/learnings/failed-approaches.md`): what the card
 //! computes for one key/value head, exactly, in today's order ([`unsplit`],
 //! `tt_kernels::attention`'s seven kernels and burn-tt's composition alike).
 //!

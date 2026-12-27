@@ -353,7 +353,7 @@ fn bare_loop_against_interpreter() {
 /// tile of a `READ_RUN` record (32 tiles an entry group), all resident
 /// lists rerun from the sequence word with no upload, device cycles by the host clock less an empty list's
 /// time, per tile, for N = 64, 256 and 448 tiles of a tensor spread over the eight channels. This is the
-/// gate for sealing static records (`docs/plans`: the saving per record tile decides it). Every repetition
+/// gate for sealing static records (the saving per record tile decides it). Every repetition
 /// poisons the 64-slot destination window and compares what landed, tile by tile.
 #[test]
 #[ignore = "benchmark"]

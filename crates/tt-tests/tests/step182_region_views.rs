@@ -1,4 +1,4 @@
-//! Slices and swaps as views, and ragged views copied by tiles (`docs/completed-plans/decode-host-cost.md`, P2).
+//! Slices and swaps as views, and ragged views copied by tiles.
 //!
 //! A slice of rank three or more was an element repack of everything it selected, and `swap_dims`
 //! materialised a view before swapping it: ViT-Tiny spent 83 of its 392 ms of server time on them

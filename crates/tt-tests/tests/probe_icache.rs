@@ -1,5 +1,5 @@
 //! How big RISCV B's and RISCV NC's instruction caches are on Blackhole: not
-//! documented (the Blackhole tree links a Wormhole page; `riscv-guide-review.md`),
+//! documented (the Blackhole tree links a Wormhole page; `silicon-operating-notes.md`),
 //! and on card 0 the mover's per-entry cost moved with code layout. The probe
 //! (`tt-firmware/src/icache_probe.rs`) runs the last `size` bytes of two 8 KiB
 //! blocks -- straight-line `nop`s, and a chain of jumps 32 bytes apart -- and

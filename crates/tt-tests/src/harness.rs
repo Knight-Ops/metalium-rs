@@ -37,7 +37,7 @@ pub use crate::backend::{
 /// **T0 on silicon, T1 on the simulator**, and the difference is load-bearing.
 /// `UNPACR` in multi-context mode -- the only mode the specification supports --
 /// takes its X counters from `ADCs[ContextADC]`, an instruction field that is 0,
-/// not from the issuing thread (`UNPACR_Regular.md:45-59`). The packer and the
+/// not from the issuing thread (`UNPACR_Regular.md`). The packer and the
 /// `SETADC*` instructions use the issuing thread. So an unpack issued from thread
 /// 1 is programmed through thread 1's ADCs and executed with thread 0's: on
 /// silicon it moved exactly one datum (m10 in `silicon_measure.rs`). ttsim uses

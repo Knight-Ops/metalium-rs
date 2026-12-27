@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
+use tt_kernels::codec::{Reader, Writer};
 use tt_kernels::tensor::{Block, BlockMove};
 
 use tt_kernels::matmul::{Fidelity, SrcRoute};
@@ -46,6 +47,10 @@ pub trait Engine {
     fn failure_context(&mut self) -> Option<String> {
         None
     }
+    /// Before a job of this engine's on a thread that serves other engines too
+    /// ([`Serve::serve_together`]): what the thread holds for a session is made this one's
+    /// (`Session::claim_thread`).
+    fn claim_thread(&mut self) {}
     fn elementwise_mode(&self) -> ElementwiseMode {
         ElementwiseMode::Sfpu
     }
@@ -54,6 +59,11 @@ pub trait Engine {
     /// its own.
     fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
         None
+    }
+    /// Whether the cards can still run anything: an error once they cannot until they are opened
+    /// again, which no op's own failure says (a replay's goes to its caller alone).
+    fn usable(&mut self) -> Result<(), TtError> {
+        Ok(())
     }
     /// How matmuls accumulate on this engine, fixed for its attachment: the
     /// fast FPU path unless the engine was built for exact F32.
@@ -120,6 +130,16 @@ pub trait Engine {
     ) -> Result<BufferId, TtError> {
         Err(unsupported())
     }
+    /// [`Engine::upload_bfp`] of a matrix given by the block (`Session::upload_bfp_source`): the same bytes. An engine
+    /// without one takes the whole matrix.
+    fn upload_bfp_source(
+        &mut self,
+        source: &dyn tt_kernels::source::RowSource,
+        format: tt_kernels::bfp::BfpFormat,
+    ) -> Result<BufferId, TtError> {
+        let [rows, cols] = source.shape();
+        self.upload_bfp(&source.values(), rows, cols, format)
+    }
     /// Materialize operation geometry from replayable mover immediates.
     fn metadata(
         &mut self,
@@ -184,7 +204,7 @@ pub trait Engine {
         Err(unsupported())
     }
     /// Put a row-major `[rows, cols]` matrix of `elem` datums on the device, as
-    /// their bits (`hardware-coverage.md` D3): an `I32`'s two's complement, a
+    /// their bits (`isa-coverage.md` D3): an `I32`'s two's complement, a
     /// `Bool`'s `0` or `1`.
     fn upload_bits(
         &mut self,
@@ -202,15 +222,15 @@ pub trait Engine {
     /// Forget one.
     fn free(&mut self, _id: BufferId) {}
     /// Place weight `id` (`[K, N]`) split along `dim` over a tensor-parallel device's cards
-    /// (`docs/plans/tensor-parallelism.md` T4): `segments`, `(width, unit)` of the matrices fused
+    /// (`docs/guide/multi-card.md`): `segments`, `(width, unit)` of the matrices fused
     /// along `dim` (`[q, k, v]`, `[gate, up]`, or the whole), each dealt over the cards in whole
     /// units (32, a tile column; a head's or a key/value head's query heads' width, so that a
     /// head's columns stay on one card). One card holds everything: nothing to do.
     ///
     /// `dim` 0 names a row-parallel projection (`o`, `down`: `segments` its `K`, split where its
     /// `A`'s producer deals its columns): one card holds it whole, unless
-    /// `TT_ROW_PARALLEL=halves` asks for the Megatron layout's arithmetic on one card (T4 item 14,
-    /// `DramBuffers::place_split`), which an engine without resident buffers refuses by name.
+    /// `TT_ROW_PARALLEL=halves` asks for the Megatron layout's arithmetic on one card
+    /// (`DramBuffers::place_split`), which an engine without resident buffers refuses by name.
     fn place_split(
         &mut self,
         _id: BufferId,
@@ -226,13 +246,13 @@ pub trait Engine {
     }
     /// Place a model's state `id` (a KV cache's `[positions, kv_heads head_dim]` matrix) by its
     /// columns' `unit`s (a key/value head's `head_dim`) over a tensor-parallel device's cards:
-    /// each card holds its heads' columns only (`docs/plans/tensor-parallelism.md` T4 v2). One
+    /// each card holds its heads' columns only (`docs/guide/multi-card.md`). One
     /// card holds everything: nothing to do.
     fn place_heads(&mut self, _id: BufferId, _unit: usize) -> Result<(), TtError> {
         Ok(())
     }
     /// Place a mixture-of-experts layer's expert matrix `id` by expert over a tensor-parallel
-    /// device's cards (`docs/plans/tensor-parallelism.md` T5 design v2): `experts` experts of
+    /// device's cards (`docs/guide/multi-card.md`): `experts` experts of
     /// equal width along `dim` (1: `gate`/`up`, the experts' column blocks; 0: `down`, their row
     /// blocks), laid out as two halves `[E0..h, Z, Eh..2h, Z]` (`h = experts / 2`, `Z` one zero
     /// block), each card holding its half. Then read only by a routed product, each card over its
@@ -369,6 +389,16 @@ pub trait Engine {
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         Err(unsupported())
     }
+    /// The fused L1-resident chunkwise delta rule starting from token-major
+    /// `[s, q, k, v, g, beta]` (`Session::delta_blocks_raw_with`).
+    fn delta_blocks_raw(
+        &mut self,
+        _operands: [BufferId; 6],
+        _in_place: bool,
+        _dims: [usize; 4],
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        Err(unsupported())
+    }
     /// Attention for a few query rows a key/value head, as one op
     /// (`Session::attention_rows_with`): `[q, k, v, mask]`, each head's blocks in `items`, and
     /// `[bias, sink]` where its softmax has them (`attention::Softmax::BiasSink`).
@@ -383,6 +413,37 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// Rows that each chose their keys (`Session::attention_chosen`): `[q, k, v, ids, skip]`, `t`
+    /// positions.
+    fn attention_chosen(
+        &mut self,
+        _buffers: [BufferId; 5],
+        _shape: tt_kernels::chosen_attention::Shape,
+        _t: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// Positions written into a cache laid by block (`Session::write_blocks`): `[cache, positions,
+    /// values]`, each head's rows of `d` columns from `heads[h]`. Into the cache itself with `into`,
+    /// else into a copy, which is what is returned.
+    fn write_blocks(
+        &mut self,
+        _buffers: [BufferId; 3],
+        _heads: &[[usize; 2]],
+        _d: usize,
+        _into: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// Blocks of such a cache as rows (`Session::take_blocks`).
+    fn take_blocks(
+        &mut self,
+        _cache: BufferId,
+        _ids: BufferId,
+        _d: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// A flash-style attention's whole rows (`Session::attention_online`): `[q, k, v, mask]`.
     #[allow(clippy::too_many_arguments)]
     fn attention_online(
@@ -391,6 +452,20 @@ pub trait Engine {
         _chains: &[tt_kernels::attention::OnlineChain],
         _dims: [usize; 3],
         _rows: usize,
+        _scale: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// Attention whose scores are bounded (`Session::attention_bounded`): the queries, then each
+    /// segment's `[k, v, bias]`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_bounded(
+        &mut self,
+        _q: BufferId,
+        _segments: &[BoundedSegment],
+        _chains: &[tt_kernels::attention_bounded::Chain],
+        _dims: [usize; 3],
+        _out: [usize; 2],
         _scale: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
@@ -445,10 +520,12 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// Rows of `table`, `block` of them an index (`tt_kernels::session::Session::select_row_blocks`).
     fn select_rows(
         &mut self,
         _table: BufferId,
         _indices: BufferId,
+        _block: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -662,13 +739,27 @@ pub trait Engine {
     /// The causal depthwise convolution of `x` (`[t, c]`) after `state`'s rows with `taps`
     /// (`[k, c]`) at `dilation`, then `epilogue`, left on the device
     /// (`tt_kernels::session::Session::causal_conv`).
+    #[allow(clippy::too_many_arguments)]
     fn causal_conv(
         &mut self,
         _x: BufferId,
+        _x_cols: Option<tt_kernels::causal_conv::Cols>,
         _state: BufferId,
         _taps: BufferId,
         _dilation: usize,
         _epilogue: tt_kernels::causal_conv::Epilogue,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// A padded chunk's next convolution state: the rows of the window `[state, x]` (`x` the
+    /// column window `x_cols` of its buffer) that `index` names, left on the device
+    /// (`tt_kernels::session::Session::conv_carry`).
+    fn conv_carry(
+        &mut self,
+        _x: BufferId,
+        _x_cols: Option<tt_kernels::causal_conv::Cols>,
+        _state: BufferId,
+        _index: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -765,6 +856,21 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// A grouped RMSNorm over each group's `[rows, width]` block of `src`, read where it lies
+    /// (`tt_kernels::session::Session::rms_norm_grouped_blocks_as`; R1-general step 1): a view's
+    /// heads as tile-aligned blocks, no copy of them made first. `gamma` `[1, groups width]` or
+    /// `[1, width]`.
+    fn rms_norm_blocks(
+        &mut self,
+        _src: BufferId,
+        _rows: usize,
+        _width: usize,
+        _at: Vec<[usize; 2]>,
+        _gamma: Option<BufferId>,
+        _eps: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// The index of a `[1, cols]` row's largest element, `[1, 1]` I32, left on the device
     /// (`tt_kernels::session::Session::argmax_row`).
     fn argmax_row(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
@@ -775,9 +881,29 @@ pub trait Engine {
     fn top_k_ids(&mut self, _a: BufferId, _k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// Each row's 16 largest elements, best first, then their indices, `[rows, 32]` F32, left on the
+    /// device; with `of_pairs` the best of such results side by side
+    /// (`tt_kernels::session::Session::top_k_pairs`).
+    fn top_k_pairs(
+        &mut self,
+        _a: BufferId,
+        _of_pairs: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// The columns each row of `a` leaves out keeping its `k` best of its first `limits[r]`, a Bool
     /// `[rows, cols]` left on the device (`tt_kernels::session::Session::leave_out`).
     fn leave_out(
+        &mut self,
+        _a: BufferId,
+        _limits: BufferId,
+        _k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// The ids of each row's `k` largest of its first `limits[r]` scores, ascending, 0 past them, an
+    /// I32 `[rows, k]` left on the device (`tt_kernels::session::Session::wide_top_k_ids`).
+    fn wide_top_k_ids(
         &mut self,
         _a: BufferId,
         _limits: BufferId,
@@ -802,7 +928,7 @@ pub trait Engine {
     }
     /// Routed products of `a` against several matrices `bs` of one shape as one joined op, a
     /// result each in `bs`' order (`tt_kernels::session::Session::matmul_routed_many`;
-    /// `docs/plans/inkling-vertical-slice.md`), at `fidelity` or the engine's own.
+    /// `docs/guide/mixture-of-experts.md`), at `fidelity` or the engine's own.
     #[allow(clippy::too_many_arguments)]
     fn matmul_routed_many(
         &mut self,
@@ -817,9 +943,9 @@ pub trait Engine {
         Err(unsupported())
     }
     /// A grouped product: `a`'s tile rows are pages, page `p` against the block of `b` that row
-    /// `p` of `pid` names (`tt_kernels::session::Session::matmul_grouped_skipping`; slice 9), at
+    /// `p` of `pid` names (`tt_kernels::session::Session::matmul_grouped_skipping`), at
     /// `fidelity` or the engine's own; pages naming `skip` or past it hold no tokens and read
-    /// nothing (`docs/plans/operand-reuse.md` R1).
+    /// nothing (`docs/guide/mixture-of-experts.md`).
     #[allow(clippy::too_many_arguments)]
     fn matmul_grouped(
         &mut self,
@@ -833,7 +959,100 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
-    /// A chunk's route table (`tt_kernels::session::Session::route_pages`; slice 9): `ids`
+    /// [`Engine::matmul_grouped`] with its result's rows laid dense
+    /// (`tt_kernels::session::Session::matmul_grouped_dense`): the slots, as a buffer of their own
+    /// shape, for [`Engine::select_dense`].
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_grouped_dense(
+        &mut self,
+        _a: BufferId,
+        _b: BufferId,
+        _pid: BufferId,
+        _block: usize,
+        _mode: tt_kernels::tensor::Routed,
+        _fidelity: Option<Fidelity>,
+        _skip: Option<usize>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// Rows of the `[rows, cols]` table whose dense rows are `slots` ([`Engine::matmul_grouped_dense`])
+    /// chosen by the resident `[1, n]` I32 `indices` (`tt_kernels::session::Session::select_dense`).
+    fn select_dense(
+        &mut self,
+        _slots: BufferId,
+        _table: [usize; 2],
+        _indices: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// The MoE combine as one op (`tt_kernels::session::Session::combine_dense`): the sum, in
+    /// pick order from the first, of the rows `picks` (a resident `[t, k]` I32 buffer) names of
+    /// the `[rows, cols]` table whose dense rows are `slots` ([`Engine::matmul_grouped_dense`]).
+    fn combine_dense(
+        &mut self,
+        _slots: BufferId,
+        _table: [usize; 2],
+        _picks: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// Fused L1-resident grouped MoE expert-page stage
+    /// (`tt_kernels::session::Session::moe_grouped_fused`): gathers `x` rows, runs `gate`, `up`,
+    /// `silu(g) * u * wp`, and `down` wholly in L1, writing dense rows consumed unchanged by
+    /// [`Engine::combine_dense`].
+    #[allow(clippy::too_many_arguments)]
+    fn moe_grouped_fused(
+        &mut self,
+        _x: BufferId,
+        _page_rows: BufferId,
+        _wp: BufferId,
+        _gate: BufferId,
+        _up: BufferId,
+        _down: BufferId,
+        _pid: BufferId,
+        _block: usize,
+        _fidelity: Option<Fidelity>,
+        _h_bf16: bool,
+        _skip: Option<usize>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// Fused L1-resident hyper-connection write + grouped RMSNorm (`Session::hyper_write_norm`):
+    /// returns `[x_next, xn]`.
+    fn hyper_write_norm(
+        &mut self,
+        _x: BufferId,
+        _y: BufferId,
+        _w: BufferId,
+        _scale: BufferId,
+        _streams: usize,
+        _eps: f32,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        Err(unsupported())
+    }
+    /// What lies between two products of a stream with sandwich norms (`Session::sum_norm_add`):
+    /// `ids` its two parts, the stream, the scale and, with `then`, the next norm's scale; `[y]` or
+    /// `[y, normed]`.
+    fn sum_norm_add(
+        &mut self,
+        _ids: &[BufferId],
+        _eps: [f32; 2],
+        _then: Option<Elem>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        Err(unsupported())
+    }
+    /// Fused L1-resident hyper-connection read mix (`Session::hyper_read_mix`).
+    fn hyper_read_mix(
+        &mut self,
+        _m_low: BufferId,
+        _w_up: BufferId,
+        _xn: BufferId,
+        _streams: usize,
+        _fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// A chunk's route table (`tt_kernels::session::Session::route_pages`): `ids`
     /// (`[t, k]` I32, each row's experts distinct) counting-sorted by expert into pages of up to
     /// 32 picks, over `experts` experts laid out as `halves` says (two halves each
     /// closed by a zero block, which unused pages name, or plain). Four results, I32: the pages'
@@ -848,7 +1067,7 @@ pub trait Engine {
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         Err(unsupported())
     }
-    /// Each card's own partial result (a tensor local to each card, slice 9's experts' combine)
+    /// Each card's own partial result (a tensor local to each card, the grouped experts' combine)
     /// summed over the cards, card 0's first: a tensor-parallel engine's. Other engines hold no
     /// card-local tensors.
     fn sum_cards(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
@@ -978,6 +1197,11 @@ pub trait Engine {
     fn begin_trace_planned(&mut self, _key: u64) -> Result<bool, TtError> {
         Ok(false)
     }
+    /// Keep the residency plan captured under `key` for later processes as `name`, and look for one
+    /// there (`Session::keep_plan_as`). Nothing where the engine keeps no plans.
+    fn keep_plan_as(&mut self, _key: u64, _name: &str) -> Result<(), TtError> {
+        Ok(())
+    }
     /// Start capturing a trace that applies the residency plan kept under `key`
     /// (`Session::begin_trace_cached`): `false`, starting nothing, without one.
     fn begin_trace_cached(&mut self, _key: u64) -> Result<bool, TtError> {
@@ -995,6 +1219,11 @@ pub trait Engine {
             "this engine keeps no program cache to clear",
         ))
     }
+    /// The same on the units alone that refused the capture (`Session::clear_scattered_programs`):
+    /// `false`, clearing nothing, where the engine does not know them.
+    fn clear_scattered_programs(&mut self) -> Result<bool, TtError> {
+        Ok(false)
+    }
     /// Whether captures begun from now deal their small ops from a hashed start unit, for a
     /// capture refused with [`TtError::ProgramsCrowded`] to be taken again
     /// (`Session::set_spread_capture`).
@@ -1003,6 +1232,13 @@ pub trait Engine {
             "this engine keeps no program cache to spread",
         ))
     }
+    /// Whether captures begun from now that reuse their own GDDR share the live traces' scratch, for a
+    /// caller that captures again on [`TtError::Outlived`] (`Session::set_scratch_sharing`). Nothing
+    /// where the engine keeps no traces.
+    fn set_scratch_sharing(&mut self, _on: bool) {}
+    /// While `on`, what is made is kept past the open capture, if there is one
+    /// (`Session::keep_past_capture`).
+    fn keep_past_capture(&mut self, _on: bool) {}
     /// Start capturing a trace that, with residency on, plans the next and is kept only if it
     /// plans nothing (`Session::begin_trace_planning`: where it makes a plan, its trace is not
     /// stored and can only be released); otherwise [`Engine::begin_trace`].
@@ -1159,7 +1395,37 @@ pub trait Engine {
         Err(no_traces())
     }
     /// Copy `src` into `dst` on the device without allocating a new buffer.
+    /// The state a trace snapshot is good for, before a build ([`DramBuffers::snapshot_state`]).
+    fn snapshot_state(&mut self) -> Result<Vec<u8>, TtError> {
+        Err(no_traces())
+    }
+    /// What was made since it was `start` ([`DramBuffers::take_snapshot`]).
+    fn take_snapshot(&mut self, _start: &[u8]) -> Result<EngineSnapshot, TtError> {
+        Err(no_traces())
+    }
+    /// Be the engine a snapshot was taken of ([`DramBuffers::read_snapshot`], [`DramBuffers::put_read`]).
+    fn put_snapshot(
+        &mut self,
+        _start: &[u8],
+        _state: &[u8],
+        _contents: &[u8],
+    ) -> Result<(), TtError> {
+        Err(no_traces())
+    }
     fn copy_into(&mut self, _src: BufferId, _dst: BufferId) -> Result<(), TtError> {
+        Err(unsupported())
+    }
+    /// [`Engine::copy_into`] of each `(source, destination)`, no destination another tensor of the call:
+    /// in one op where the engine has one.
+    fn copy_all_into(&mut self, pairs: &[(BufferId, BufferId)]) -> Result<(), TtError> {
+        pairs.iter().try_for_each(|&(s, d)| self.copy_into(s, d))
+    }
+    /// Each group's rows `(buffer, first, rows)`, as their tiles lie ([`crate::rows_to_host`]).
+    fn rows_to_host(&mut self, _groups: &[RowGroup]) -> Result<Vec<Vec<u8>>, TtError> {
+        Err(unsupported())
+    }
+    /// [`Engine::rows_to_host`]'s reverse.
+    fn rows_from_host(&mut self, _groups: &[RowGroup], _from: &[&[u8]]) -> Result<(), TtError> {
         Err(unsupported())
     }
     /// Overwrite multiple inputs, replay `trace`, and read multiple outputs back.
@@ -1301,9 +1567,59 @@ pub struct DramBuffers {
     /// Row-parallel weights held as two `K` row blocks (`TT_ROW_PARALLEL=halves`, the Megatron
     /// layout's one-card oracle: [`DramBuffers::place_split`]): each weight's id and its halves'.
     halves: HashMap<BufferId, [BufferId; 2]>,
-    /// Route tables' constants by shape (`Session::route_plan`; slice 9): uploaded the first time
+    /// Route tables' constants by shape (`Session::route_plan`): uploaded the first time
     /// a chunk of that shape routes, kept for the traces that read them.
     route_plans: HashMap<tt_kernels::route::RouteShape, tt_kernels::route::RoutePlan>,
+}
+
+/// [`DramBuffers`]' own state, as a snapshot holds it.
+struct Tables {
+    next: BufferId,
+    live: HashMap<BufferId, tt_kernels::tensor::DramTensor>,
+    bf16: HashMap<BufferId, tt_kernels::bf16::Bf16Tensor>,
+    next_trace: u64,
+    traces: HashMap<u64, tt_kernels::trace::TraceId>,
+    route_plans: HashMap<tt_kernels::route::RouteShape, tt_kernels::route::RoutePlan>,
+}
+
+impl Tables {
+    fn read(r: &mut Reader, of: &[tt_isa::dram::DramChannel]) -> Option<Tables> {
+        use tt_kernels::{bf16::Bf16Tensor, route::RoutePlan, tensor::DramTensor, trace::TraceId};
+        Some(Tables {
+            next: r.u64()?,
+            live: (r.all(|r| Some((r.u64()?, DramTensor::read_from(r, of)?)))?)
+                .into_iter()
+                .collect(),
+            bf16: (r.all(|r| Some((r.u64()?, Bf16Tensor::read_from(r, of)?)))?)
+                .into_iter()
+                .collect(),
+            next_trace: r.u64()?,
+            traces: (r.all(|r| Some((r.u64()?, TraceId::from_raw(r.u64()?))))?)
+                .into_iter()
+                .collect(),
+            route_plans: (r.all(|r| RoutePlan::read_from(r, of))?)
+                .into_iter()
+                .map(|p| (p.shape, p))
+                .collect(),
+        })
+    }
+}
+
+/// A snapshot read and found this engine's ([`DramBuffers::read_snapshot`]).
+pub struct ReadEngine {
+    session: tt_kernels::session::ReadSnapshot,
+    tables: Tables,
+}
+
+/// What a build added to an engine ([`DramBuffers::take_snapshot`]).
+#[derive(Clone, Debug, Default)]
+pub struct EngineSnapshot {
+    /// Everything but tensor contents, for [`DramBuffers::read_snapshot`].
+    pub state: Vec<u8>,
+    /// The tensors' bytes and the traces'.
+    pub contents: Vec<u8>,
+    /// The buffers made since, and each one's `[rows, cols]`.
+    pub made: Vec<(BufferId, [usize; 2])>,
 }
 
 impl DramBuffers {
@@ -1311,7 +1627,7 @@ impl DramBuffers {
     /// (`crate::tp::set_row_parallel_halves`) and `dim` is 0 (a row-parallel projection, `o` or
     /// `down`): then the weight is held as two `K` row blocks split where two cards in the
     /// Megatron layout split it (`crate::tp::row_split`), and every product over it is the halves'
-    /// arithmetic (`Session::matmul_dram_halves_as`), bit for bit the two cards' (T4 item 14). The
+    /// arithmetic (`Session::matmul_dram_halves_as`), bit for bit the two cards'. The
     /// halves are read only as a product's `B`, cast (stored) half by half, and freed together;
     /// anything else is refused by name.
     pub fn place_split<T: tt_device::Transport>(
@@ -1605,6 +1921,150 @@ impl DramBuffers {
         self.bf16.insert(self.next, t);
         (self.next, dims)
     }
+    /// The buffers and the session's state (`Session::snapshot_state`, which reads a few tiles of each
+    /// buffer): engines of equal states do the same with the same jobs. An error where a trace lives.
+    pub fn snapshot_state<T: tt_device::Transport>(
+        &self,
+        s: &mut Session<T>,
+    ) -> Result<Vec<u8>, TtError> {
+        let mut w = Writer::default();
+        w.bytes(&s.snapshot_state(&self.held())?);
+        self.write_tables(&mut w)?;
+        Ok(w.0)
+    }
+
+    /// Every buffer's place, in the order of their numbers.
+    fn held(&self) -> Vec<&tt_kernels::tensor::Placement> {
+        let live = self.live.iter().map(|(id, t)| (id, &t.placement));
+        let bf16 = self.bf16.iter().map(|(id, t)| (id, t.placement()));
+        let mut all: Vec<_> = live.chain(bf16).collect();
+        all.sort_unstable_by_key(|&(id, _)| id);
+        all.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// What was made since the state was `start`: the session's (`Session::take_snapshot`), and the
+    /// buffers and traces by number. Refused where a buffer of `start` is gone: whoever held it then holds
+    /// it in the next process. `meshed`: the traces that exchange with the other card, whose snapshot is
+    /// taken with this one.
+    pub fn take_snapshot<T: tt_device::Transport>(
+        &self,
+        s: &mut Session<T>,
+        start: &[u8],
+        meshed: &[tt_kernels::trace::TraceId],
+    ) -> Result<EngineSnapshot, TtError> {
+        let mut r = Reader(start);
+        let whole = || TtError::Device("a snapshot's start that is not whole".into());
+        let of = s.dram_channels()?;
+        let session = r.bytes().ok_or_else(whole)?;
+        let before = Tables::read(&mut r, &of).ok_or_else(whole)?;
+        let same = before
+            .live
+            .iter()
+            .all(|(id, t)| self.live.get(id) == Some(t))
+            && before
+                .bf16
+                .iter()
+                .all(|(id, t)| self.bf16.get(id) == Some(t));
+        if !same {
+            return Err(TtError::Device(
+                "a buffer made before the build was freed or replaced during it".into(),
+            ));
+        }
+        let taken = s.take_snapshot_beside(session, meshed)?;
+        let mut w = Writer::default();
+        w.bytes(&taken.state);
+        self.write_tables(&mut w)?;
+        let live = self.live.iter().map(|(&id, t)| (id, [t.rows, t.cols]));
+        let bf16 = self.bf16.iter().map(|(&id, t)| (id, [t.rows, t.cols]));
+        let mut made: Vec<_> = live
+            .chain(bf16)
+            .filter(|(id, _)| !before.live.contains_key(id) && !before.bf16.contains_key(id))
+            .collect();
+        made.sort_unstable();
+        Ok(EngineSnapshot {
+            state: w.0,
+            contents: taken.contents,
+            made,
+        })
+    }
+
+    /// Be the engine a snapshot was taken of, its build begun at `start` (`Session::put_snapshot`): each
+    /// buffer and trace has its number there. Read here, and refused where the state here is not `start`;
+    /// [`DramBuffers::put_read`] then changes the engine. `bytes`, `meshed`: `Session::read_snapshot`'s.
+    pub fn read_snapshot<T: tt_device::Transport>(
+        &self,
+        s: &mut Session<T>,
+        start: &[u8],
+        state: &[u8],
+        bytes: usize,
+        meshed: &[tt_kernels::trace::TraceId],
+    ) -> Result<ReadEngine, TtError> {
+        if self.snapshot_state(s)? != start {
+            return Err(TtError::Device(
+                "what is on the card is not what was there when the snapshot was made".into(),
+            ));
+        }
+        let whole = || TtError::Device("a snapshot that is not whole".into());
+        let of = s.dram_channels()?;
+        let session = Reader(start).bytes().ok_or_else(whole)?;
+        let mut r = Reader(state);
+        let after = r.bytes().ok_or_else(whole)?;
+        let tables = Tables::read(&mut r, &of).filter(|_| r.0.is_empty());
+        let tables = tables.ok_or_else(whole)?;
+        let session = s.read_snapshot(session, &self.held(), after, bytes, meshed)?;
+        Ok(ReadEngine { session, tables })
+    }
+
+    /// Be the engine `read` was read of, with the snapshot's `contents`.
+    pub fn put_read<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        read: ReadEngine,
+        contents: &[u8],
+    ) -> Result<(), TtError> {
+        let ReadEngine { session, tables } = read;
+        s.put_read(session, contents)?;
+        self.next = tables.next;
+        self.live = tables.live;
+        self.bf16 = tables.bf16;
+        self.next_trace = tables.next_trace;
+        self.traces = tables.traces;
+        self.route_plans = tables.route_plans;
+        Ok(())
+    }
+
+    /// As [`Tables::read`] reads.
+    fn write_tables(&self, w: &mut Writer) -> Result<(), TtError> {
+        if !self.halves.is_empty() {
+            return Err(TtError::Device(
+                "weights held as two halves are in no snapshot".into(),
+            ));
+        }
+        fn sorted<V>(m: &HashMap<u64, V>) -> Vec<(&u64, &V)> {
+            let mut all: Vec<_> = m.iter().collect();
+            all.sort_unstable_by_key(|(&id, _)| id);
+            all
+        }
+        w.u64(self.next);
+        w.all(&sorted(&self.live), |w, (&id, t)| {
+            w.u64(id);
+            t.write_to(w);
+        });
+        w.all(&sorted(&self.bf16), |w, (&id, t)| {
+            w.u64(id);
+            t.write_to(w);
+        });
+        w.u64(self.next_trace);
+        w.all(&sorted(&self.traces), |w, (&id, t)| {
+            w.u64(id);
+            w.u64(t.raw());
+        });
+        let mut plans: Vec<_> = self.route_plans.values().collect();
+        plans.sort_unstable_by_key(|p| (p.shape.tokens, p.shape.k, p.shape.experts));
+        w.all(&plans, |w, p| p.write_to(w));
+        Ok(())
+    }
+
     pub fn begin_trace<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -1714,6 +2174,43 @@ impl DramBuffers {
         }
     }
 
+    /// Where the tiles of each group's rows lie, whatever their storage.
+    fn row_placements(
+        &self,
+        groups: &[RowGroup],
+    ) -> Result<Vec<Vec<tt_kernels::tensor::Placement>>, TtError> {
+        let one = |&(id, at, rows): &(BufferId, usize, usize)| {
+            if let Some(t) = self.bf16.get(&id) {
+                return Ok(t.rows_view(at, rows)?.placement().clone());
+            }
+            if self.is_bfp(id) {
+                return Err(TtError::Device("rows of a packed tensor".into()));
+            }
+            Ok(self.get(id)?.rows_view(at, rows)?.placement)
+        };
+        let of = groups.iter().map(|g| g.iter().map(one).collect());
+        of.collect()
+    }
+
+    /// [`Engine::rows_to_host`].
+    pub fn rows_to_host<T: tt_device::Transport>(
+        &self,
+        s: &mut Session<T>,
+        groups: &[RowGroup],
+    ) -> Result<Vec<Vec<u8>>, TtError> {
+        Ok(s.slots_to_host(&self.row_placements(groups)?)?)
+    }
+
+    /// [`Engine::rows_from_host`].
+    pub fn rows_from_host<T: tt_device::Transport>(
+        &self,
+        s: &mut Session<T>,
+        groups: &[RowGroup],
+        from: &[&[u8]],
+    ) -> Result<(), TtError> {
+        Ok(s.slots_from_host(&self.row_placements(groups)?, from)?)
+    }
+
     pub fn copy_into<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -1742,6 +2239,36 @@ impl DramBuffers {
         let src_t = self.get(src)?;
         let dst_t = self.get(dst)?;
         s.copy_into(src_t, dst_t).map_err(TtError::from)
+    }
+
+    /// [`Engine::copy_all_into`]: the F32 pairs and the BF16 ones of whole tiles in one op, any other by itself.
+    pub fn copy_all_into<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        pairs: &[(BufferId, BufferId)],
+    ) -> Result<(), TtError> {
+        use tt_kernels::tensor::{DramTensor, Pad};
+        let mut together: Vec<(DramTensor, DramTensor)> = Vec::new();
+        for &(src, dst) in pairs {
+            let halves = (self.bf16.get(&src), self.bf16.get(&dst));
+            if let (Some(a), Some(b)) = halves {
+                let whole = [a.rows, a.cols].iter().all(|n| n % 32 == 0 && *n > 0);
+                if whole && [a.rows, a.cols] == [b.rows, b.cols] {
+                    let wide = |t: &tt_kernels::bf16::Bf16Tensor| {
+                        DramTensor::from_bf16(t.clone(), Pad::Undefined)
+                    };
+                    together.push((wide(a), wide(b)));
+                    continue;
+                }
+            }
+            if halves != (None, None) || self.is_bfp(src) || self.is_bfp(dst) {
+                self.copy_into(s, src, dst)?;
+                continue;
+            }
+            together.push((self.get(src)?.clone(), self.get(dst)?.clone()));
+        }
+        let together: Vec<_> = together.iter().map(|(a, b)| (a, b)).collect();
+        s.copy_all_into(&together).map_err(TtError::from)
     }
 
     pub fn run_generic_trace<T: tt_device::Transport>(
@@ -1927,6 +2454,16 @@ impl DramBuffers {
         Ok(self.insert(t).0)
     }
 
+    pub fn upload_bfp_source<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        source: &dyn tt_kernels::source::RowSource,
+        format: tt_kernels::bfp::BfpFormat,
+    ) -> Result<BufferId, TtError> {
+        let t = s.upload_bfp_source(source, format).map_err(TtError::from)?;
+        Ok(self.insert(t).0)
+    }
+
     pub fn upload_bfp<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -1957,6 +2494,14 @@ impl DramBuffers {
         s: &mut Session<T>,
         id: BufferId,
     ) -> Result<Vec<f32>, TtError> {
+        // A BF16 buffer (a trace's BF16 output among them) widened exactly: each value one it was.
+        if let Some(t) = self.bf16.get(&id) {
+            let bits = s.download_bf16(t).map_err(TtError::from)?;
+            return Ok(bits
+                .into_iter()
+                .map(|b| f32::from_bits(u32::from(b) << 16))
+                .collect());
+        }
         if let Ok(t) = self.bfp(id) {
             return s.download_bfp(&t).map_err(TtError::from);
         }
@@ -2218,6 +2763,37 @@ impl DramBuffers {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn delta_blocks_raw<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        operands: [BufferId; 6],
+        in_place: bool,
+        dims: [usize; 4],
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let t = operands
+            .iter()
+            .map(|&id| self.get(id).cloned())
+            .collect::<Result<Vec<_>, _>>()?;
+        let refs: [&_; 6] = std::array::from_fn(|i| &t[i]);
+        let (o, fresh) = s
+            .delta_blocks_raw_with(
+                refs,
+                in_place.then_some(&t[0]),
+                dims,
+                route,
+                fidelity,
+                budget,
+            )
+            .map_err(TtError::from)?;
+        let mut made = vec![self.insert(o)];
+        made.extend(fresh.map(|f| self.insert(f)));
+        Ok(made)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn attention_rows<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -2259,6 +2835,77 @@ impl DramBuffers {
         Ok(self.insert(c))
     }
 
+    pub fn attention_chosen<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        [q, k, v, ids, skip]: [BufferId; 5],
+        shape: tt_kernels::chosen_attention::Shape,
+        t: usize,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tq, ti, ts) = (
+            self.get(q)?.clone(),
+            self.get(ids)?.clone(),
+            self.get(skip)?.clone(),
+        );
+        let (tk, tv) = (self.operand(k)?, self.operand(v)?);
+        // Each position's row of every query head's.
+        let heads = shape.kv * shape.per;
+        let rows: Vec<u32> = (0..t * heads)
+            .map(|i| (i % heads * t + i / heads) as u32)
+            .collect();
+        let rows = s
+            .metadata(&rows, [t, heads], tt_kernels::tensor::Elem::I32)
+            .map_err(TtError::from)?;
+        let of = tt_kernels::chosen_attention::Operands {
+            q: &tq,
+            k: &tk,
+            v: &tv,
+            ids: &ti,
+            skip: &ts,
+            rows: &rows,
+        };
+        let c = s.attention_chosen(of, &shape, fidelity, budget);
+        s.free(rows).map_err(TtError::from)?;
+        Ok(self.insert(c.map_err(TtError::from)?))
+    }
+
+    pub fn write_blocks<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        [cache, positions, values]: [BufferId; 3],
+        heads: &[[usize; 2]],
+        d: usize,
+        into: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tc, tv) = (self.operand(cache)?, self.operand(values)?);
+        let at = self.get(positions)?.clone();
+        if into {
+            s.write_blocks(&tc, &at, &tv, heads, d)
+                .map_err(TtError::from)?;
+            return Ok((cache, [tc.rows, tc.cols]));
+        }
+        let copy = s.copy(&tc).map_err(TtError::from)?;
+        if let Err(e) = s.write_blocks(&copy, &at, &tv, heads, d) {
+            let _ = s.free(copy);
+            return Err(e.into());
+        }
+        Ok(self.insert_any(copy))
+    }
+
+    pub fn take_blocks<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        cache: BufferId,
+        ids: BufferId,
+        d: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tc, ti) = (self.operand(cache)?, self.get(ids)?.clone());
+        let c = s.take_blocks(&tc, &ti, d).map_err(TtError::from)?;
+        Ok(self.insert_any(c))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn attention_online<T: tt_device::Transport>(
         &mut self,
@@ -2278,6 +2925,44 @@ impl DramBuffers {
             .attention_online(
                 &tq, &tk, &tv, &tm, chains, dims, rows, scale, fidelity, budget,
             )
+            .map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_bounded<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        q: BufferId,
+        segments: &[BoundedSegment],
+        chains: &[tt_kernels::attention_bounded::Chain],
+        dims: [usize; 3],
+        out: [usize; 2],
+        scale: f32,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let tq = self.get(q)?.clone();
+        // Keys, values and bias are read as they lie, BF16 as BF16.
+        let operands = segments
+            .iter()
+            .map(|&(k, v, bias)| {
+                let bias = bias
+                    .map(|(b, by)| Ok::<_, TtError>((self.operand(b)?, by)))
+                    .transpose()?;
+                Ok((self.operand(k)?, self.operand(v)?, bias))
+            })
+            .collect::<Result<Vec<_>, TtError>>()?;
+        let segments: Vec<_> = operands
+            .iter()
+            .map(|(k, v, bias)| tt_kernels::attention_bounded::Segment {
+                k,
+                v,
+                bias: bias.as_ref().map(|(b, by)| (b, *by)),
+            })
+            .collect();
+        let c = s
+            .attention_bounded(&tq, &segments, chains, dims, out, scale, fidelity, budget)
             .map_err(TtError::from)?;
         Ok(self.insert(c))
     }
@@ -2535,12 +3220,14 @@ impl DramBuffers {
     }
 
     /// `table`'s rows chosen by the resident `[1, n]` index tensor `indices`
-    /// ([`Session::select_rows`]): a 32-bit table only, a packed one refused.
+    /// ([`Session::select_rows`]), or with `block` past 1 its blocks of that many rows
+    /// ([`Session::select_row_blocks`]): a 32-bit or BF16 table, a packed one refused.
     pub fn select_rows<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
         table: BufferId,
         indices: BufferId,
+        block: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         // A BF16 table's rows through `SELECT_ROWS_BF16` (roadmap W1, the BF16 lookup); a BFP
         // one's rows are not whole face-rows of their own.
@@ -2550,9 +3237,12 @@ impl DramBuffers {
             ));
         }
         let indices = self.get(indices)?.clone();
-        let out = s
-            .select_rows(&self.operand(table)?, &indices)
-            .map_err(TtError::from)?;
+        let table = self.operand(table)?;
+        let out = match block {
+            1 => s.select_rows(&table, &indices),
+            _ => s.select_row_blocks(&table, &indices, block),
+        }
+        .map_err(TtError::from)?;
         Ok(self.insert_any(out))
     }
 
@@ -2935,10 +3625,12 @@ impl DramBuffers {
         Ok(self.insert(c))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn causal_conv<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
         x: BufferId,
+        x_cols: Option<tt_kernels::causal_conv::Cols>,
         state: BufferId,
         taps: BufferId,
         dilation: usize,
@@ -2950,8 +3642,25 @@ impl DramBuffers {
             self.get(taps)?.clone(),
         );
         let c = s
-            .causal_conv(&tx, &ts, &tw, dilation, epilogue)
+            .causal_conv_cols(&tx, x_cols, &ts, &tw, dilation, epilogue)
             .map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    pub fn conv_carry<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        x: BufferId,
+        x_cols: Option<tt_kernels::causal_conv::Cols>,
+        state: BufferId,
+        index: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tx, ts, ti) = (
+            self.get(x)?.clone(),
+            self.get(state)?.clone(),
+            self.get(index)?.clone(),
+        );
+        let c = s.conv_carry(&tx, x_cols, &ts, &ti).map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
@@ -3072,6 +3781,29 @@ impl DramBuffers {
         Ok(self.insert_any(c))
     }
 
+    /// A grouped RMSNorm over each group's block of `src` (`Session::rms_norm_grouped_blocks_as`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_blocks<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        src: BufferId,
+        rows: usize,
+        width: usize,
+        at: &[[usize; 2]],
+        gamma: Option<BufferId>,
+        eps: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let ta = self.get(src)?.clone();
+        let tg = match gamma {
+            Some(g) => Some(self.get(g)?.clone()),
+            None => None,
+        };
+        let c = s
+            .rms_norm_grouped_blocks_as(&ta, rows, width, at, tg.as_ref(), eps, Elem::F32)
+            .map_err(TtError::from)?;
+        Ok(self.insert_any(c))
+    }
+
     pub fn argmax_row<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -3106,6 +3838,17 @@ impl DramBuffers {
         Ok(self.insert(c))
     }
 
+    pub fn top_k_pairs<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        of_pairs: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let ta = self.get(a)?.clone();
+        let c = s.top_k_pairs(&ta, of_pairs).map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
     pub fn leave_out<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -3115,6 +3858,18 @@ impl DramBuffers {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (ta, tl) = (self.get(a)?.clone(), self.get(limits)?.clone());
         let c = s.leave_out(&ta, &tl, k).map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    pub fn wide_top_k_ids<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        limits: BufferId,
+        k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (ta, tl) = (self.get(a)?.clone(), self.get(limits)?.clone());
+        let c = s.wide_top_k_ids(&ta, &tl, k, 0).map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
@@ -3246,6 +4001,171 @@ impl DramBuffers {
             .matmul_grouped_skipping(&ta, &tb, &tp, block, mode, fidelity, Elem::F32, skip)
             .map_err(TtError::from)?;
         Ok(self.insert(c))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_grouped_dense<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        b: BufferId,
+        pid: BufferId,
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Fidelity,
+        skip: Option<usize>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (ta, tb, tp) = (
+            self.get(a)?.clone(),
+            self.get(b)?.clone(),
+            self.get(pid)?.clone(),
+        );
+        let dense = s
+            .matmul_grouped_dense(&ta, &tb, &tp, block, mode, fidelity, skip)
+            .map_err(TtError::from)?;
+        Ok(self.insert(dense.into_slots()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped_fused<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        x: BufferId,
+        page_rows: BufferId,
+        wp: BufferId,
+        gate: BufferId,
+        up: BufferId,
+        down: BufferId,
+        pid: BufferId,
+        block: usize,
+        fidelity: Fidelity,
+        h_bf16: bool,
+        skip: Option<usize>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tx, tpr, twp, tg, tu, td, tp) = (
+            self.get(x)?.clone(),
+            self.get(page_rows)?.clone(),
+            self.get(wp)?.clone(),
+            self.get(gate)?.clone(),
+            self.get(up)?.clone(),
+            self.get(down)?.clone(),
+            self.get(pid)?.clone(),
+        );
+        let h_elem = if h_bf16 { Elem::BF16 } else { Elem::F32 };
+        let dense = s
+            .moe_grouped_fused(
+                &tx, &tpr, &twp, &tg, &tu, &td, &tp, block, fidelity, h_elem, skip,
+            )
+            .map_err(TtError::from)?;
+        Ok(self.insert(dense.into_slots()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyper_write_norm<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        x: BufferId,
+        y: BufferId,
+        w: BufferId,
+        scale: BufferId,
+        streams: usize,
+        eps: f32,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let (tx, ty, tw, ts) = (
+            self.get(x)?.clone(),
+            self.get(y)?.clone(),
+            self.get(w)?.clone(),
+            self.get(scale)?.clone(),
+        );
+        let (x_next, xn) = s
+            .hyper_write_norm(&tx, &ty, &tw, &ts, streams, eps)
+            .map_err(TtError::from)?;
+        Ok(vec![self.insert(x_next), self.insert(xn)])
+    }
+
+    pub fn sum_norm_add<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        ids: &[BufferId],
+        eps: [f32; 2],
+        then: Option<Elem>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let t: Vec<_> = ids
+            .iter()
+            .map(|&id| self.operand(id))
+            .collect::<Result<_, _>>()?;
+        if t.len() != 4 + usize::from(then.is_some()) {
+            return Err(TtError::Device(format!(
+                "a stream's sum and norm of {} buffers",
+                t.len()
+            )));
+        }
+        let then = then.map(|elem| (&t[4], eps[1], elem));
+        let (y, normed) = s
+            .sum_norm_add([&t[0], &t[1]], (&t[3], eps[0]), &t[2], then)
+            .map_err(TtError::from)?;
+        let made = std::iter::once(y).chain(normed);
+        Ok(made.map(|t| self.insert_any(t)).collect())
+    }
+
+    pub fn hyper_read_mix<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        m_low: BufferId,
+        w_up: BufferId,
+        xn: BufferId,
+        streams: usize,
+        fidelity: Fidelity,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tm, tw, tx) = (
+            self.get(m_low)?.clone(),
+            self.get(w_up)?.clone(),
+            self.get(xn)?.clone(),
+        );
+        let out = s
+            .hyper_read_mix(&tm, &tw, &tx, streams, fidelity)
+            .map_err(TtError::from)?;
+        Ok(self.insert(out))
+    }
+
+    pub fn select_dense<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        slots: BufferId,
+        [rows, cols]: [usize; 2],
+        indices: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        // Whole tile columns have no padding datums past `cols`; a ragged table's are unknown.
+        let pad = match cols % 32 {
+            0 => tt_kernels::tensor::Pad::Zero,
+            _ => tt_kernels::tensor::Pad::Undefined,
+        };
+        let table =
+            tt_kernels::index::DenseRows::from_slots(self.get(slots)?.clone(), rows, cols, pad)
+                .map_err(TtError::from)?;
+        let indices = self.get(indices)?.clone();
+        let out = s.select_dense(&table, &indices).map_err(TtError::from)?;
+        Ok(self.insert(out))
+    }
+
+    pub fn combine_dense<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        slots: BufferId,
+        [rows, cols]: [usize; 2],
+        picks: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        // As [`DramBuffers::select_dense`]: whole tile columns have no padding datums past `cols`.
+        let pad = match cols % 32 {
+            0 => tt_kernels::tensor::Pad::Zero,
+            _ => tt_kernels::tensor::Pad::Undefined,
+        };
+        let table =
+            tt_kernels::index::DenseRows::from_slots(self.get(slots)?.clone(), rows, cols, pad)
+                .map_err(TtError::from)?;
+        let picks = self.get(picks)?.clone();
+        let out = s.combine_dense(&table, &picks).map_err(TtError::from)?;
+        Ok(self.insert(out))
     }
 
     pub fn scan<T: tt_device::Transport>(
@@ -3655,6 +4575,21 @@ impl Serve {
     /// reply get the panic's message ([`TtError::ServerPanicked`]) rather
     /// than a closed channel.
     pub fn serve(self, engine: &mut dyn Engine) {
+        self.serve_in_turns(engine, |_| ());
+    }
+
+    /// The device whose jobs these are.
+    pub(crate) fn device(&self) -> TtDevice {
+        self.device
+    }
+
+    /// [`Serve::serve`], each job run while what `turn` returned for it is held: how a card whose
+    /// sessions another thread also reaches ([`crate::mesh_pair`]) keeps it out during a job.
+    pub(crate) fn serve_in_turns<G>(
+        self,
+        engine: &mut dyn Engine,
+        mut turn: impl FnMut(&mut dyn Engine) -> G,
+    ) {
         let _ = self.ready.send(Ok((
             engine.elementwise_mode(),
             engine.matmul_mode(),
@@ -3665,6 +4600,7 @@ impl Serve {
             if self.poison.get().is_some() {
                 continue;
             }
+            let _turn = turn(engine);
             let _ = guarded(&self.poison, self.device, || job(engine, &mut ids));
         }
     }
@@ -3703,7 +4639,10 @@ impl Serve {
             if poison.get().is_some() {
                 continue;
             }
-            let _ = guarded(poison, *device, || job(&mut **engine, ids));
+            let _ = guarded(poison, *device, || {
+                engine.claim_thread();
+                job(&mut **engine, ids)
+            });
         }
         for f in forwarders {
             let _ = f.join();
@@ -3732,6 +4671,7 @@ struct Attached {
     supports_dram: Arc<OnceLock<bool>>,
     /// Whether the engine takes `Engine::matmul_dram_batched_layout`, asked once.
     supports_layout: Arc<OnceLock<bool>>,
+    on_a_mesh: Arc<OnceLock<bool>>,
     /// This attachment's number, unique in the process: what a cache of
     /// device buffers made for it ([`attachment`]) is keyed by, so a later
     /// attachment of the same device never reads them.
@@ -3995,6 +4935,7 @@ where
                     epoch,
                     supports_dram: Arc::default(),
                     supports_layout: Arc::default(),
+                    on_a_mesh: Arc::default(),
                     serial: SERIAL.fetch_add(1, Ordering::Relaxed),
                 },
             );
@@ -4013,7 +4954,13 @@ where
     }
     let failed: Vec<_> = serves.iter().map(|s| s.ready.clone()).collect();
     let spawned = std::thread::Builder::new()
-        .name(format!("burn-tt {}", devices.len()))
+        // The first's: a pair of cards serves its second on a thread of its own
+        // (`crate::mesh_pair::serve_pair`).
+        .name(
+            devices
+                .first()
+                .map_or("burn-tt".into(), |d| format!("burn-tt {d}")),
+        )
         .spawn(move || {
             let e = match factory(serves) {
                 Ok(()) => TtError::Device("the engine factory returned without serving".into()),
@@ -4127,6 +5074,7 @@ where
                     epoch,
                     supports_dram: Arc::default(),
                     supports_layout: Arc::default(),
+                    on_a_mesh: Arc::default(),
                     serial: SERIAL.fetch_add(1, Ordering::Relaxed),
                 },
             );
@@ -4264,6 +5212,17 @@ pub(crate) fn run_if_attached<R: Send + 'static>(
     try_run(device, job).ok()
 }
 
+/// [`Engine::keep_past_capture`] in the queue's order, without waiting: `on` holds for what is queued after
+/// it. Nothing for a device that is not attached or has stopped, whose next op says so.
+pub(crate) fn keep_past_capture(device: TtDevice, on: bool) {
+    if !is_attached(device) {
+        return;
+    }
+    if let Ok((sender, _)) = handle(device) {
+        let _ = sender.send(tagged(Box::new(move |e, _| e.keep_past_capture(on))));
+    }
+}
+
 /// Wait for everything queued on `device`, and report the first failure, if
 /// there was one. Nothing to do, and no error, for a device that is not
 /// attached.
@@ -4271,7 +5230,7 @@ pub(crate) fn try_sync(device: TtDevice) -> Result<(), TtError> {
     if !is_attached(device) {
         return Ok(());
     }
-    try_run(device, |_, ids| ids.healthy())?
+    try_run(device, |e, ids| ids.healthy().and_then(|()| e.usable()))?
 }
 
 /// [`run`], timed by `kind` (`crate::traffic::device_time`).
@@ -4485,6 +5444,18 @@ pub(crate) fn supports_batched_layout(device: TtDevice) -> bool {
     *known.get_or_init(|| run(device, |engine, _| engine.supports_batched_layout()))
 }
 
+/// Whether `device` is several cards that compute as one ([`mesh_execution`]), which waits for nothing but the first
+/// time it is asked an attachment.
+pub(crate) fn on_a_mesh(device: TtDevice) -> bool {
+    let known = with_attached(|a| {
+        a.get(&device)
+            .filter(|d| d.live())
+            .map(|d| d.on_a_mesh.clone())
+    })
+    .unwrap_or_else(|| panic!("{}", TtError::NotAttached { device }));
+    *known.get_or_init(|| mesh_execution(device).is_some())
+}
+
 /// Can `device` be used for device ops: it has an engine, or the registry
 /// attaches one now? `false` for a device nothing can serve (no such card),
 /// whose tensors then stay on the host. The reason is remembered and the next
@@ -4507,8 +5478,36 @@ pub fn mesh_execution(device: TtDevice) -> Option<tt_kernels::shard::FabricExecu
     run(device, |engine, _| engine.mesh_execution())
 }
 
+/// The values of an F32 host tensor: its own bytes, copied only where they are not aligned.
+fn f32s(data: &burn_backend::TensorData) -> Result<std::borrow::Cow<'_, [f32]>, TtError> {
+    match data.as_slice::<f32>() {
+        Ok(v) => Ok(v.into()),
+        Err(_) => data
+            .to_vec::<f32>()
+            .map(Into::into)
+            .map_err(|e| TtError::Device(format!("an upload's F32 values: {e:?}"))),
+    }
+}
+
+/// The bits of a host tensor of two-byte values, as [`f32s`].
+fn u16s(data: &burn_backend::TensorData) -> std::borrow::Cow<'_, [u16]> {
+    let bytes: &[u8] = &data.bytes;
+    match bytemuck::try_cast_slice(bytes) {
+        Ok(bits) => bits.into(),
+        Err(_) => bytes
+            .chunks_exact(2)
+            .map(|b| u16::from_ne_bytes([b[0], b[1]]))
+            .collect(),
+    }
+}
+
 /// Upload, panicking on a device error.
-pub(crate) fn upload(device: TtDevice, values: Vec<f32>, rows: usize, cols: usize) -> BufferId {
+pub(crate) fn upload(
+    device: TtDevice,
+    values: Arc<burn_backend::TensorData>,
+    rows: usize,
+    cols: usize,
+) -> BufferId {
     crate::traffic::uploaded(rows, cols);
     crate::report::uploaded(rows, cols);
     submit(
@@ -4518,7 +5517,7 @@ pub(crate) fn upload(device: TtDevice, values: Vec<f32>, rows: usize, cols: usiz
         move || format!("upload [{rows}, {cols}]"),
         move |engine, _| {
             engine
-                .upload(&values, rows, cols)
+                .upload(&f32s(&values)?, rows, cols)
                 .map(|e| (e, [rows, cols]))
         },
     )
@@ -4552,18 +5551,8 @@ pub(crate) fn store_experts(
         [rows, cols],
         move || format!("experts dealt by expert, {format:?} [{rows}, {cols}] along {dim}"),
         move |engine, _| {
-            let owned;
-            let v: &[f32] = match values.as_slice::<f32>() {
-                Ok(v) => v,
-                Err(_) => {
-                    owned = values.to_vec::<f32>().map_err(|e| {
-                        TtError::Device(format!("an expert matrix's values: {e:?}"))
-                    })?;
-                    &owned
-                }
-            };
             engine
-                .store_experts(v, [rows, cols], dim, experts, format)
+                .store_experts(&f32s(&values)?, [rows, cols], dim, experts, format)
                 .map(|e| (e, [rows, cols]))
         },
     )
@@ -4590,19 +5579,36 @@ pub(crate) fn upload_bfp(
         [rows, cols],
         move || format!("upload {format:?} [{rows}, {cols}]"),
         move |engine, _| {
-            let owned;
-            let v: &[f32] = match values.as_slice::<f32>() {
-                Ok(v) => v,
-                Err(_) => {
-                    owned = values
-                        .to_vec::<f32>()
-                        .map_err(|e| TtError::Device(format!("a packed upload's values: {e:?}")))?;
-                    &owned
-                }
-            };
             engine
-                .upload_bfp(v, rows, cols, format)
+                .upload_bfp(&f32s(&values)?, rows, cols, format)
                 .map(|e| (e, [rows, cols]))
+        },
+    )
+    .0
+}
+
+/// [`upload_bfp`] of a matrix given by the block, decoded on the device's thread as it is packed.
+pub(crate) fn upload_bfp_source(
+    device: TtDevice,
+    source: Arc<dyn tt_kernels::source::RowSource>,
+    format: tt_kernels::bfp::BfpFormat,
+) -> BufferId {
+    let dims = source.shape();
+    let [rows, cols] = dims;
+    let packed = tt_isa::format::TileFormat::new(format.l1_format());
+    let tiles = rows.div_ceil(32) * cols.div_ceil(32);
+    let bytes = tiles * (packed.tile_bytes() - tt_isa::dm::TILE_DATA as usize);
+    crate::traffic::uploaded_bytes(rows, cols, bytes as u64);
+    crate::report::uploaded_bytes(bytes as u64);
+    submit(
+        "upload",
+        device,
+        dims,
+        move || format!("upload {format:?} [{rows}, {cols}], read as it is packed"),
+        move |engine, _| {
+            engine
+                .upload_bfp_source(&*source, format)
+                .map(|e| (e, dims))
         },
     )
     .0
@@ -4619,7 +5625,12 @@ pub(crate) fn metadata(device: TtDevice, bits: Vec<u32>, dims: [usize; 2], elem:
     .0
 }
 
-pub(crate) fn upload_bf16(device: TtDevice, bits: Vec<u16>, rows: usize, cols: usize) -> BufferId {
+pub(crate) fn upload_bf16(
+    device: TtDevice,
+    values: Arc<burn_backend::TensorData>,
+    rows: usize,
+    cols: usize,
+) -> BufferId {
     crate::traffic::uploaded_width(rows, cols, 2);
     crate::report::uploaded_width(rows, cols, 2);
     submit(
@@ -4629,7 +5640,7 @@ pub(crate) fn upload_bf16(device: TtDevice, bits: Vec<u16>, rows: usize, cols: u
         move || format!("BF16 [{rows}, {cols}]"),
         move |engine, _| {
             engine
-                .upload_bf16(&bits, rows, cols)
+                .upload_bf16(&u16s(&values), rows, cols)
                 .map(|id| (id, [rows, cols]))
         },
     )
@@ -5065,6 +6076,23 @@ pub(crate) fn top_k_ids(
     )
 }
 
+/// Each row's 16 largest elements with their indices on the device, `[rows, 32]`, or the best of
+/// such pairs, without waiting (`Engine::top_k_pairs`).
+pub(crate) fn top_k_pairs(
+    device: TtDevice,
+    a: BufferId,
+    rows: usize,
+    of_pairs: bool,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "top_k_pairs",
+        device,
+        [rows, 32],
+        move || format!("top-16 pairs of {rows} rows"),
+        move |engine, ids| engine.top_k_pairs(ids.get(a)?, of_pairs),
+    )
+}
+
 /// The columns each row of `a` (`[rows, cols]`) leaves out on the device, without waiting
 /// (`Engine::leave_out`).
 pub(crate) fn leave_out(
@@ -5080,6 +6108,24 @@ pub(crate) fn leave_out(
         [rows, cols],
         move || format!("what {rows} rows of {cols} leave out keeping {k}"),
         move |engine, ids| engine.leave_out(ids.get(a)?, ids.get(limits)?, k),
+    )
+}
+
+/// The ids of each of `rows` rows' `k` largest scores on the device, without waiting
+/// (`Engine::wide_top_k_ids`).
+pub(crate) fn wide_top_k_ids(
+    device: TtDevice,
+    a: BufferId,
+    limits: BufferId,
+    rows: usize,
+    k: usize,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "wide_top_k_ids",
+        device,
+        [rows, k],
+        move || format!("the ids of the {k} best of each of {rows} rows"),
+        move |engine, ids| engine.wide_top_k_ids(ids.get(a)?, ids.get(limits)?, k),
     )
 }
 
@@ -5123,7 +6169,7 @@ pub(crate) fn matmul_routed(
 
 /// Where a mixture-of-experts layer's dense matrices keep zero blocks among their experts'
 /// blocks: what an unused page of a route table can name, so that a grouped product skips it
-/// (`docs/plans/operand-reuse.md` R1).
+/// (`docs/guide/mixture-of-experts.md`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Zeros {
     /// Nowhere (`[E0..E]`): on one card an unused page names the experts' count, past the weight's
@@ -5139,7 +6185,7 @@ pub enum Zeros {
 
 /// What a one-card engine's route table names for an unused page: the layout's last zero block, or
 /// with none the experts' count, past the weight's blocks. Either way a grouped product skips those
-/// pages (`docs/plans/operand-reuse.md` R1; [`crate::ops::Pages::unused`]).
+/// pages (`docs/guide/mixture-of-experts.md`; [`crate::ops::Pages::unused`]).
 pub fn one_card_unused(zeros: Zeros) -> tt_kernels::route::Unused {
     match zeros {
         Zeros::Last | Zeros::Halves => tt_kernels::route::Unused::ZeroBlock,
@@ -5219,6 +6265,191 @@ pub(crate) fn matmul_grouped(
                 )
             }
         },
+    )
+}
+
+/// [`matmul_grouped`] with its result's rows laid dense, without waiting
+/// (`Engine::matmul_grouped_dense`): the slots, `[pages 32 32, ceil(N / 1024) 32]`.
+pub(crate) fn matmul_grouped_dense(
+    device: TtDevice,
+    a: BufferId,
+    b: BufferId,
+    pid: BufferId,
+    block: usize,
+    mode: tt_kernels::tensor::Routed,
+    skip: Option<usize>,
+) -> (BufferId, [usize; 2]) {
+    let n = match mode {
+        tt_kernels::tensor::Routed::Columns => block * 32,
+        tt_kernels::tensor::Routed::Rows => dims_of(b)[1],
+    };
+    submit(
+        "matmul_grouped_dense",
+        device,
+        [dims_of(a)[0] * 32, n.div_ceil(32).div_ceil(32) * 32],
+        move || format!("grouped matmul ({mode:?}) to dense rows"),
+        {
+            let fidelity = crate::matmul_mode::fidelity_override();
+            move |engine, i| {
+                engine.matmul_grouped_dense(
+                    i.get(a)?,
+                    i.get(b)?,
+                    i.get(pid)?,
+                    block,
+                    mode,
+                    fidelity,
+                    skip,
+                )
+            }
+        },
+    )
+}
+
+/// Fused L1-resident grouped MoE expert-page stage, without waiting
+/// (`Engine::moe_grouped_fused`): the slots, `[pages 32 32, ceil(H / 1024) 32]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_grouped_fused(
+    device: TtDevice,
+    x: BufferId,
+    page_rows: BufferId,
+    wp: BufferId,
+    gate: BufferId,
+    up: BufferId,
+    down: BufferId,
+    pid: BufferId,
+    block: usize,
+    skip: Option<usize>,
+) -> (BufferId, [usize; 2]) {
+    let p32 = dims_of(wp)[0];
+    let n = dims_of(down)[1];
+    let h_bf16 = crate::numerics::reorders(device);
+    submit(
+        "moe_grouped_fused",
+        device,
+        [p32 * 32, n.div_ceil(32).div_ceil(32) * 32],
+        || "fused L1-resident grouped MoE stage".into(),
+        {
+            let fidelity = crate::matmul_mode::fidelity_override();
+            move |engine, i| {
+                engine.moe_grouped_fused(
+                    i.get(x)?,
+                    i.get(page_rows)?,
+                    i.get(wp)?,
+                    i.get(gate)?,
+                    i.get(up)?,
+                    i.get(down)?,
+                    i.get(pid)?,
+                    block,
+                    fidelity,
+                    h_bf16,
+                    skip,
+                )
+            }
+        },
+    )
+}
+
+/// Fused L1-resident hyper-connection write + grouped RMSNorm (`Engine::hyper_write_norm`).
+pub(crate) fn hyper_write_norm(
+    device: TtDevice,
+    x: BufferId,
+    y: BufferId,
+    w: BufferId,
+    scale: BufferId,
+    streams: usize,
+    eps: f32,
+) -> Vec<(BufferId, [usize; 2])> {
+    let dims = dims_of(x);
+    submit_many(
+        "hyper_write_norm",
+        device,
+        vec![dims, dims],
+        || "fused hyper-connection write and grouped RMSNorm".into(),
+        move |engine, i| {
+            engine.hyper_write_norm(i.get(x)?, i.get(y)?, i.get(w)?, i.get(scale)?, streams, eps)
+        },
+    )
+}
+
+/// What lies between two products of a stream with sandwich norms (`Engine::sum_norm_add`), without
+/// waiting: the stream `dims`, and with `then` its norm.
+pub(crate) fn sum_norm_add(
+    device: TtDevice,
+    ids: Vec<BufferId>,
+    eps: [f32; 2],
+    then: Option<Elem>,
+    dims: [usize; 2],
+) -> Vec<(BufferId, [usize; 2])> {
+    submit_many(
+        "sum_norm_add",
+        device,
+        vec![dims; 1 + usize::from(then.is_some())],
+        || "a stream's sum and norms".into(),
+        move |engine, map| {
+            let ids: Vec<_> = ids.iter().map(|&i| map.get(i)).collect::<Result<_, _>>()?;
+            engine.sum_norm_add(&ids, eps, then)
+        },
+    )
+}
+
+/// Fused L1-resident hyper-connection read mix (`Engine::hyper_read_mix`).
+pub(crate) fn hyper_read_mix(
+    device: TtDevice,
+    m_low: BufferId,
+    w_up: BufferId,
+    xn: BufferId,
+    streams: usize,
+) -> (BufferId, [usize; 2]) {
+    let [t, _] = dims_of(m_low);
+    let h_cols = dims_of(xn)[1] / streams;
+    submit(
+        "hyper_read_mix",
+        device,
+        [t, h_cols],
+        || "fused hyper-connection read mix".into(),
+        {
+            let fidelity = crate::matmul_mode::fidelity_override();
+            move |engine, i| {
+                engine.hyper_read_mix(i.get(m_low)?, i.get(w_up)?, i.get(xn)?, streams, fidelity)
+            }
+        },
+    )
+}
+
+/// Rows of the `table`-shaped product whose dense rows are `slots`, chosen by `indices` (a
+/// resident `[1, n]` I32 buffer), without waiting (`Engine::select_dense`): `[n, cols]`.
+pub(crate) fn select_dense(
+    device: TtDevice,
+    slots: BufferId,
+    table: [usize; 2],
+    indices: BufferId,
+    n: usize,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "select_dense",
+        device,
+        [n, table[1]],
+        || "a row select from dense rows".into(),
+        move |engine, i| engine.select_dense(i.get(slots)?, table, i.get(indices)?),
+    )
+}
+
+/// The sum, in pick order from the first, of the rows of the `table`-shaped product whose dense
+/// rows are `slots` that `picks` (a resident `[t, k]` I32 buffer) names, without waiting
+/// (`Engine::combine_dense`): `[t, cols]`.
+pub(crate) fn combine_dense(
+    device: TtDevice,
+    slots: BufferId,
+    table: [usize; 2],
+    picks: BufferId,
+    t: usize,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "combine_dense",
+        device,
+        [t, table[1]],
+        || "the MoE combine from dense rows".into(),
+        move |engine, i| engine.combine_dense(i.get(slots)?, table, i.get(picks)?),
     )
 }
 
@@ -5314,6 +6545,38 @@ pub(crate) fn rms_norm_as(
                 false => engine.rms_norm(ids.get(a)?, gamma, eps),
                 true => engine.rms_norm_as(ids.get(a)?, gamma, eps, true),
             }
+        },
+    )
+}
+
+/// A grouped RMSNorm over each group's block of `src` (`Engine::rms_norm_blocks`), without
+/// waiting: the result `[rows, at.len() width]`.
+pub(crate) fn rms_norm_blocks(
+    device: TtDevice,
+    src: BufferId,
+    rows: usize,
+    width: usize,
+    at: Vec<[usize; 2]>,
+    gamma: Option<BufferId>,
+    eps: f32,
+) -> (BufferId, [usize; 2]) {
+    let dims = [rows, width * at.len()];
+    submit(
+        "rms_norm_blocks",
+        device,
+        dims,
+        move || {
+            format!(
+                "{rows} rows, groups of {width}, eps {eps:e}, scaled {}",
+                gamma.is_some()
+            )
+        },
+        move |engine, ids| {
+            let gamma = match gamma {
+                Some(g) => Some(ids.get(g)?),
+                None => None,
+            };
+            engine.rms_norm_blocks(ids.get(src)?, rows, width, at, gamma, eps)
         },
     )
 }
@@ -5461,12 +6724,14 @@ pub(crate) fn l2_clip(
 pub(crate) fn causal_conv(
     device: TtDevice,
     x: BufferId,
+    x_cols: Option<tt_kernels::causal_conv::Cols>,
     state: BufferId,
     taps: BufferId,
     dilation: usize,
     epilogue: tt_kernels::causal_conv::Epilogue,
 ) -> (BufferId, [usize; 2]) {
-    let dims = dims_of(x);
+    let [rows, cols] = dims_of(x);
+    let dims = [rows, x_cols.map_or(cols, |w| w.cols)];
     submit(
         "causal_conv",
         device,
@@ -5480,12 +6745,32 @@ pub(crate) fn causal_conv(
         move |engine, ids| {
             engine.causal_conv(
                 ids.get(x)?,
+                x_cols,
                 ids.get(state)?,
                 ids.get(taps)?,
                 dilation,
                 epilogue,
             )
         },
+    )
+}
+
+/// A padded chunk's next convolution state, `[past, c]` (`state`'s dims): the rows of the window
+/// `[state, x]` that `index` names (`Engine::conv_carry`), without waiting.
+pub(crate) fn conv_carry(
+    device: TtDevice,
+    x: BufferId,
+    x_cols: Option<tt_kernels::causal_conv::Cols>,
+    state: BufferId,
+    index: BufferId,
+) -> (BufferId, [usize; 2]) {
+    let dims = dims_of(state);
+    submit(
+        "conv_carry",
+        device,
+        dims,
+        move || format!("[{}, {}] from the window", dims[0], dims[1]),
+        move |engine, ids| engine.conv_carry(ids.get(x)?, x_cols, ids.get(state)?, ids.get(index)?),
     )
 }
 
@@ -5774,6 +7059,132 @@ pub(crate) fn delta_blocks_in_place(
     Ok((made, next_generation(s)))
 }
 
+/// The fused raw chunkwise delta rule (`Engine::delta_blocks_raw`), returning token-major output
+/// `[T, vh * vd]` and next state (`s`'s dims).
+pub(crate) fn delta_blocks_raw(
+    device: TtDevice,
+    operands: [BufferId; 6],
+    dims: [usize; 4],
+) -> [(BufferId, [usize; 2]); 2] {
+    let state = dims_of(operands[0]);
+    let out = [dims_of(operands[1])[0], dims[1] * dims[3]];
+    let made = submit_many(
+        "delta_blocks_raw",
+        device,
+        vec![out, state],
+        || "the raw delta rule's blocks".to_string(),
+        move |engine, ids| {
+            let ops = [
+                ids.get(operands[0])?,
+                ids.get(operands[1])?,
+                ids.get(operands[2])?,
+                ids.get(operands[3])?,
+                ids.get(operands[4])?,
+                ids.get(operands[5])?,
+            ];
+            engine.delta_blocks_raw(ops, false, dims)
+        },
+    );
+    [made[0], made[1]]
+}
+
+/// [`delta_blocks_raw`] writing `s` in place (for state of an open capture).
+pub(crate) fn delta_blocks_raw_in_place(
+    device: TtDevice,
+    operands: [BufferId; 6],
+    dims: [usize; 4],
+) -> Result<((BufferId, [usize; 2]), u64), TtError> {
+    let s = operands[0];
+    if donated_since(s).is_none() {
+        return Err(TtError::Device(format!(
+            "buffer {s} is not state of the open capture: it is not written in place"
+        )));
+    }
+    let out = [dims_of(operands[1])[0], dims[1] * dims[3]];
+    let made = submit(
+        "delta_blocks_raw",
+        device,
+        out,
+        || "the raw delta rule's blocks, its state in place".to_string(),
+        move |engine, ids| {
+            let ops = [
+                ids.get(operands[0])?,
+                ids.get(operands[1])?,
+                ids.get(operands[2])?,
+                ids.get(operands[3])?,
+                ids.get(operands[4])?,
+                ids.get(operands[5])?,
+            ];
+            let made = engine.delta_blocks_raw(ops, true, dims)?;
+            Ok(made[0])
+        },
+    );
+    Ok((made, next_generation(s)))
+}
+
+/// Rows that each chose their keys, on the device, without waiting (`Engine::attention_chosen`).
+pub(crate) fn attention_chosen(
+    device: TtDevice,
+    buffers: [BufferId; 5],
+    shape: tt_kernels::chosen_attention::Shape,
+    t: usize,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "attention_chosen",
+        device,
+        [shape.kv * shape.per * t, shape.d],
+        move || format!("{t} rows' attention over blocks of their own"),
+        move |engine, ids| {
+            let mut b = buffers;
+            for x in &mut b {
+                *x = ids.get(*x)?;
+            }
+            engine.attention_chosen(b, shape, t)
+        },
+    )
+}
+
+/// A copy of a cache laid by block (`dims` as stored) with positions written into it, without
+/// waiting (`Engine::write_blocks`).
+pub(crate) fn write_blocks(
+    device: TtDevice,
+    buffers: [BufferId; 3],
+    heads: Vec<[usize; 2]>,
+    d: usize,
+    dims: [usize; 2],
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "write_blocks",
+        device,
+        dims,
+        || "positions written into a cache laid by block".into(),
+        move |engine, ids| {
+            let mut b = buffers;
+            for x in &mut b {
+                *x = ids.get(*x)?;
+            }
+            engine.write_blocks(b, &heads, d, false)
+        },
+    )
+}
+
+/// Blocks of a cache laid by block, as rows, without waiting (`Engine::take_blocks`).
+pub(crate) fn take_blocks(
+    device: TtDevice,
+    cache: BufferId,
+    ids_at: BufferId,
+    d: usize,
+    dims: [usize; 2],
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "take_blocks",
+        device,
+        dims,
+        || "blocks taken from a cache".into(),
+        move |engine, ids| engine.take_blocks(ids.get(cache)?, ids.get(ids_at)?, d),
+    )
+}
+
 /// A flash-style attention's block part on the device, without waiting.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attention_online(
@@ -5795,6 +7206,43 @@ pub(crate) fn attention_online(
                 *x = ids.get(id)?;
             }
             engine.attention_online(b, &chains, dims, rows, scale)
+        },
+    )
+}
+
+/// A bounded attention's keys, values and bias (`tt_kernels::attention_bounded::Segment`).
+pub type BoundedSegment = (
+    BufferId,
+    BufferId,
+    Option<(BufferId, tt_kernels::attention_bounded::Bias)>,
+);
+
+/// Attention whose scores are bounded on the device, without waiting.
+pub(crate) fn attention_bounded(
+    device: TtDevice,
+    q: BufferId,
+    segments: Vec<BoundedSegment>,
+    chains: Vec<tt_kernels::attention_bounded::Chain>,
+    dims: [usize; 3],
+    out: [usize; 2],
+    scale: f32,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "attention_bounded",
+        device,
+        out,
+        || "bounded attention".into(),
+        move |engine, ids| {
+            let segments = segments
+                .iter()
+                .map(|&(k, v, bias)| {
+                    let bias = bias
+                        .map(|(b, by)| Ok::<_, TtError>((ids.get(b)?, by)))
+                        .transpose()?;
+                    Ok((ids.get(k)?, ids.get(v)?, bias))
+                })
+                .collect::<Result<Vec<_>, TtError>>()?;
+            engine.attention_bounded(ids.get(q)?, &segments, &chains, dims, out, scale)
         },
     )
 }
@@ -6002,12 +7450,13 @@ pub(crate) fn gather_indexed(
     )
 }
 
-/// `table`'s rows chosen by `indices` (a resident `[1, n]` I32 buffer): the
-/// result is `dims`, `[n, table columns]`.
+/// `table`'s rows chosen by `indices` (a resident `[1, n]` I32 buffer), `block` of them an index:
+/// the result is `dims`, `[n block, table columns]`.
 pub(crate) fn select_rows(
     device: TtDevice,
     table: BufferId,
     indices: BufferId,
+    block: usize,
     dims: [usize; 2],
 ) -> (BufferId, [usize; 2]) {
     submit(
@@ -6015,7 +7464,7 @@ pub(crate) fn select_rows(
         device,
         dims,
         || "checked resident row select".into(),
-        move |engine, ids| engine.select_rows(ids.get(table)?, ids.get(indices)?),
+        move |engine, ids| engine.select_rows(ids.get(table)?, ids.get(indices)?, block),
     )
 }
 
@@ -6194,6 +7643,10 @@ pub trait SessionSlot {
     fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
         None
     }
+    /// Whether what the session is part of still works ([`Engine::usable`]).
+    fn usable(&mut self) -> Result<(), TtError> {
+        Ok(())
+    }
 }
 
 impl<T: tt_device::Transport> SessionSlot for SessionBox<T> {}
@@ -6217,8 +7670,17 @@ where
     T: tt_device::Transport,
     S: std::ops::DerefMut<Target = Session<T>> + SessionSlot,
 {
+    fn claim_thread(&mut self) {
+        self.session.claim_thread();
+    }
     fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
         self.session.mesh_pair()
+    }
+    fn usable(&mut self) -> Result<(), TtError> {
+        if let Some(why) = self.session.broken() {
+            return Err(TtError::Device(why.into()));
+        }
+        SessionSlot::usable(&mut self.session)
     }
     fn matmul_mode(&self) -> MatmulMode {
         self.matmul
@@ -6317,6 +7779,14 @@ where
     ) -> Result<BufferId, TtError> {
         let b = self.buffers.as_mut().ok_or_else(unsupported)?;
         b.upload_bfp(&mut *self.session, v, rows, cols, format)
+    }
+    fn upload_bfp_source(
+        &mut self,
+        source: &dyn tt_kernels::source::RowSource,
+        format: tt_kernels::bfp::BfpFormat,
+    ) -> Result<BufferId, TtError> {
+        let b = self.buffers.as_mut().ok_or_else(unsupported)?;
+        b.upload_bfp_source(&mut *self.session, source, format)
     }
     fn metadata(
         &mut self,
@@ -6543,13 +8013,32 @@ where
     fn causal_conv(
         &mut self,
         x: BufferId,
+        x_cols: Option<tt_kernels::causal_conv::Cols>,
         state: BufferId,
         taps: BufferId,
         dilation: usize,
         epilogue: tt_kernels::causal_conv::Epilogue,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.causal_conv(&mut *self.session, x, state, taps, dilation, epilogue)
+        bufs.causal_conv(
+            &mut *self.session,
+            x,
+            x_cols,
+            state,
+            taps,
+            dilation,
+            epilogue,
+        )
+    }
+    fn conv_carry(
+        &mut self,
+        x: BufferId,
+        x_cols: Option<tt_kernels::causal_conv::Cols>,
+        state: BufferId,
+        index: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.conv_carry(&mut *self.session, x, x_cols, state, index)
     }
     fn softmax_rows(
         &mut self,
@@ -6629,6 +8118,18 @@ where
         let out = if bf16 { Elem::BF16 } else { Elem::F32 };
         bufs.rms_norm_grouped(&mut *self.session, a, gamma, group, eps, out)
     }
+    fn rms_norm_blocks(
+        &mut self,
+        src: BufferId,
+        rows: usize,
+        width: usize,
+        at: Vec<[usize; 2]>,
+        gamma: Option<BufferId>,
+        eps: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.rms_norm_blocks(&mut *self.session, src, rows, width, &at, gamma, eps)
+    }
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.argmax_row(&mut *self.session, a)
@@ -6636,6 +8137,14 @@ where
     fn top_k_ids(&mut self, a: BufferId, k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.top_k_ids(&mut *self.session, a, k)
+    }
+    fn top_k_pairs(
+        &mut self,
+        a: BufferId,
+        of_pairs: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.top_k_pairs(&mut *self.session, a, of_pairs)
     }
     fn leave_out(
         &mut self,
@@ -6645,6 +8154,50 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.leave_out(&mut *self.session, a, limits, k)
+    }
+    fn wide_top_k_ids(
+        &mut self,
+        a: BufferId,
+        limits: BufferId,
+        k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.wide_top_k_ids(&mut *self.session, a, limits, k)
+    }
+    fn attention_chosen(
+        &mut self,
+        buffers: [BufferId; 5],
+        shape: tt_kernels::chosen_attention::Shape,
+        t: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.attention_chosen(
+            &mut *self.session,
+            buffers,
+            shape,
+            t,
+            self.fidelity,
+            self.budget,
+        )
+    }
+    fn write_blocks(
+        &mut self,
+        buffers: [BufferId; 3],
+        heads: &[[usize; 2]],
+        d: usize,
+        into: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.write_blocks(&mut *self.session, buffers, heads, d, into)
+    }
+    fn take_blocks(
+        &mut self,
+        cache: BufferId,
+        ids: BufferId,
+        d: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.take_blocks(&mut *self.session, cache, ids, d)
     }
     fn matmul_routed(
         &mut self,
@@ -6687,6 +8240,102 @@ where
         let f = fidelity.unwrap_or(self.fidelity);
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.matmul_grouped(&mut *self.session, a, b, pid, block, mode, f, skip)
+    }
+    fn matmul_grouped_dense(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        pid: BufferId,
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+        skip: Option<usize>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.matmul_grouped_dense(&mut *self.session, a, b, pid, block, mode, f, skip)
+    }
+    fn select_dense(
+        &mut self,
+        slots: BufferId,
+        table: [usize; 2],
+        indices: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.select_dense(&mut *self.session, slots, table, indices)
+    }
+    fn combine_dense(
+        &mut self,
+        slots: BufferId,
+        table: [usize; 2],
+        picks: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.combine_dense(&mut *self.session, slots, table, picks)
+    }
+    fn moe_grouped_fused(
+        &mut self,
+        x: BufferId,
+        page_rows: BufferId,
+        wp: BufferId,
+        gate: BufferId,
+        up: BufferId,
+        down: BufferId,
+        pid: BufferId,
+        block: usize,
+        fidelity: Option<Fidelity>,
+        h_bf16: bool,
+        skip: Option<usize>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.moe_grouped_fused(
+            &mut *self.session,
+            x,
+            page_rows,
+            wp,
+            gate,
+            up,
+            down,
+            pid,
+            block,
+            f,
+            h_bf16,
+            skip,
+        )
+    }
+    fn hyper_write_norm(
+        &mut self,
+        x: BufferId,
+        y: BufferId,
+        w: BufferId,
+        scale: BufferId,
+        streams: usize,
+        eps: f32,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.hyper_write_norm(&mut *self.session, x, y, w, scale, streams, eps)
+    }
+    fn sum_norm_add(
+        &mut self,
+        ids: &[BufferId],
+        eps: [f32; 2],
+        then: Option<Elem>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.sum_norm_add(&mut *self.session, ids, eps, then)
+    }
+    fn hyper_read_mix(
+        &mut self,
+        m_low: BufferId,
+        w_up: BufferId,
+        xn: BufferId,
+        streams: usize,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.hyper_read_mix(&mut *self.session, m_low, w_up, xn, streams, f)
     }
     fn route_pages(
         &mut self,
@@ -6782,6 +8431,23 @@ where
             self.budget,
         )
     }
+    fn delta_blocks_raw(
+        &mut self,
+        operands: [BufferId; 6],
+        in_place: bool,
+        dims: [usize; 4],
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.delta_blocks_raw(
+            &mut *self.session,
+            operands,
+            in_place,
+            dims,
+            self.route,
+            self.fidelity,
+            self.budget,
+        )
+    }
     fn delta_rule(
         &mut self,
         operands: [BufferId; 6],
@@ -6824,6 +8490,28 @@ where
             self.fidelity,
             self.budget,
             sinks,
+        )
+    }
+    fn attention_bounded(
+        &mut self,
+        q: BufferId,
+        segments: &[BoundedSegment],
+        chains: &[tt_kernels::attention_bounded::Chain],
+        dims: [usize; 3],
+        out: [usize; 2],
+        scale: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.attention_bounded(
+            &mut *self.session,
+            q,
+            segments,
+            chains,
+            dims,
+            out,
+            scale,
+            self.fidelity,
+            self.budget,
         )
     }
     fn attention_online(
@@ -6913,11 +8601,13 @@ where
         &mut self,
         table: BufferId,
         indices: BufferId,
+        block: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers.as_mut().ok_or_else(unsupported)?.select_rows(
             &mut *self.session,
             table,
             indices,
+            block,
         )
     }
     fn select_taps(
@@ -7084,6 +8774,10 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.begin_trace_planned(&mut *self.session, key)
     }
+    fn keep_plan_as(&mut self, key: u64, name: &str) -> Result<(), TtError> {
+        self.session.keep_plan_as(key, name);
+        Ok(())
+    }
     fn begin_trace_cached(&mut self, key: u64) -> Result<bool, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.begin_trace_cached(&mut *self.session, key)
@@ -7121,6 +8815,28 @@ where
     }
     fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
         Ok(self.session.clear_unprotected_programs()?)
+    }
+    fn snapshot_state(&mut self) -> Result<Vec<u8>, TtError> {
+        let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
+        bufs.snapshot_state(&mut *self.session)
+    }
+    fn take_snapshot(&mut self, start: &[u8]) -> Result<EngineSnapshot, TtError> {
+        let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
+        bufs.take_snapshot(&mut *self.session, start, &[])
+    }
+    fn put_snapshot(&mut self, start: &[u8], state: &[u8], contents: &[u8]) -> Result<(), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        let read = bufs.read_snapshot(&mut *self.session, start, state, contents.len(), &[])?;
+        bufs.put_read(&mut *self.session, read, contents)
+    }
+    fn clear_scattered_programs(&mut self) -> Result<bool, TtError> {
+        Ok(self.session.clear_scattered_programs()?)
+    }
+    fn set_scratch_sharing(&mut self, on: bool) {
+        self.session.set_scratch_sharing(on);
+    }
+    fn keep_past_capture(&mut self, on: bool) {
+        self.session.keep_past_capture(on);
     }
     fn set_spread_capture(&mut self, on: bool) -> Result<(), TtError> {
         self.session.set_spread_capture(on);
@@ -7233,6 +8949,18 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.copy_into(&mut *self.session, src, dst)
     }
+    fn copy_all_into(&mut self, pairs: &[(BufferId, BufferId)]) -> Result<(), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.copy_all_into(&mut *self.session, pairs)
+    }
+    fn rows_to_host(&mut self, groups: &[RowGroup]) -> Result<Vec<Vec<u8>>, TtError> {
+        let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
+        bufs.rows_to_host(&mut *self.session, groups)
+    }
+    fn rows_from_host(&mut self, groups: &[RowGroup], from: &[&[u8]]) -> Result<(), TtError> {
+        let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
+        bufs.rows_from_host(&mut *self.session, groups, from)
+    }
     fn run_generic_trace(
         &mut self,
         trace: u64,
@@ -7277,6 +9005,16 @@ where
 /// from one and cached ([`derived`](crate::tensor::TtTensor::derived)) could
 /// be stale, so none is kept for them.
 static WRITTEN: Mutex<Option<std::collections::HashSet<BufferId>>> = Mutex::new(None);
+
+/// Rows `(buffer, first, rows)` that go together ([`crate::rows_to_host`]).
+pub type RowGroup = Vec<(BufferId, usize, usize)>;
+
+/// `groups` with their buffers as the engine names them.
+pub(crate) fn resolved(ids: &Ids, groups: &[RowGroup]) -> Result<Vec<RowGroup>, TtError> {
+    let one = |&(id, at, rows): &(BufferId, usize, usize)| Ok((ids.get(id)?, at, rows));
+    let of = groups.iter().map(|g| g.iter().map(one).collect());
+    of.collect()
+}
 
 /// Record that `id`'s contents change after it is made.
 pub(crate) fn written_in_place(id: BufferId) {
@@ -7454,6 +9192,34 @@ fn write_rows_in_place(
     Ok(next_generation(table))
 }
 
+/// [`Engine::write_blocks`] into `[cache, positions, values]`'s cache, a state of the open capture,
+/// in place, as [`scatter_rows_into`] writes one: the write's generation of the cache.
+pub(crate) fn write_blocks_into(
+    device: TtDevice,
+    buffers: [BufferId; 3],
+    heads: Vec<[usize; 2]>,
+    d: usize,
+) -> Result<u64, TtError> {
+    let cache = buffers[0];
+    if donated_since(cache).is_none() {
+        return Err(TtError::Device(format!(
+            "buffer {cache} is not state of the open capture: it is not written in place"
+        )));
+    }
+    run(device, move |engine, ids| {
+        // As `write_rows_in_place`: a failed capture is refused at its end, the write skipped.
+        if engine.capture_failed() || ids.healthy().is_err() {
+            return Ok(());
+        }
+        let mut b = buffers;
+        for x in &mut b {
+            *x = ids.get(*x)?;
+        }
+        engine.write_blocks(b, &heads, d, true).map(|_| ())
+    })?;
+    Ok(next_generation(cache))
+}
+
 /// `table`'s write generation after one more write in place.
 fn next_generation(table: BufferId) -> u64 {
     let mut g = locked(&GENERATIONS);
@@ -7495,6 +9261,21 @@ pub fn copy_into(device: TtDevice, src: BufferId, dst: BufferId) -> Result<(), T
     run(device, move |engine, ids| {
         ids.healthy()?;
         engine.copy_into(ids.get(src)?, ids.get(dst)?)
+    })
+}
+
+/// [`copy_into`] of each `(source, destination)` in one op ([`Engine::copy_all_into`]).
+pub(crate) fn copy_all_into(
+    device: TtDevice,
+    pairs: Vec<(BufferId, BufferId)>,
+) -> Result<(), TtError> {
+    for &(_, dst) in &pairs {
+        written_in_place(dst);
+    }
+    run(device, move |engine, ids| {
+        ids.healthy()?;
+        let pairs = pairs.iter().map(|&(s, d)| Ok((ids.get(s)?, ids.get(d)?)));
+        engine.copy_all_into(&pairs.collect::<Result<Vec<_>, TtError>>()?)
     })
 }
 
@@ -7963,6 +9744,14 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         let b = &mut self.buffers;
         b.upload_bfp(self.fabric.chips[0].session(), v, rows, cols, format)
     }
+    fn upload_bfp_source(
+        &mut self,
+        source: &dyn tt_kernels::source::RowSource,
+        format: tt_kernels::bfp::BfpFormat,
+    ) -> Result<BufferId, TtError> {
+        let b = &mut self.buffers;
+        b.upload_bfp_source(self.fabric.chips[0].session(), source, format)
+    }
     fn metadata(
         &mut self,
         bits: &[u32],
@@ -8091,6 +9880,7 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     fn causal_conv(
         &mut self,
         x: BufferId,
+        x_cols: Option<tt_kernels::causal_conv::Cols>,
         state: BufferId,
         taps: BufferId,
         dilation: usize,
@@ -8100,11 +9890,22 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         bufs.causal_conv(
             self.fabric.chips[0].session(),
             x,
+            x_cols,
             state,
             taps,
             dilation,
             epilogue,
         )
+    }
+    fn conv_carry(
+        &mut self,
+        x: BufferId,
+        x_cols: Option<tt_kernels::causal_conv::Cols>,
+        state: BufferId,
+        index: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.conv_carry(self.fabric.chips[0].session(), x, x_cols, state, index)
     }
     fn softmax_rows(
         &mut self,
@@ -8180,6 +9981,26 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         let bufs = &mut self.buffers;
         bufs.rms_norm_grouped(self.fabric.chips[0].session(), a, gamma, group, eps, out)
     }
+    fn rms_norm_blocks(
+        &mut self,
+        src: BufferId,
+        rows: usize,
+        width: usize,
+        at: Vec<[usize; 2]>,
+        gamma: Option<BufferId>,
+        eps: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.rms_norm_blocks(
+            self.fabric.chips[0].session(),
+            src,
+            rows,
+            width,
+            &at,
+            gamma,
+            eps,
+        )
+    }
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
         bufs.argmax_row(self.fabric.chips[0].session(), a)
@@ -8187,6 +10008,14 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     fn top_k_ids(&mut self, a: BufferId, k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
         bufs.top_k_ids(self.fabric.chips[0].session(), a, k)
+    }
+    fn top_k_pairs(
+        &mut self,
+        a: BufferId,
+        of_pairs: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.top_k_pairs(self.fabric.chips[0].session(), a, of_pairs)
     }
     fn leave_out(
         &mut self,
@@ -8196,6 +10025,50 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
         bufs.leave_out(self.fabric.chips[0].session(), a, limits, k)
+    }
+    fn wide_top_k_ids(
+        &mut self,
+        a: BufferId,
+        limits: BufferId,
+        k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.wide_top_k_ids(self.fabric.chips[0].session(), a, limits, k)
+    }
+    fn attention_chosen(
+        &mut self,
+        buffers: [BufferId; 5],
+        shape: tt_kernels::chosen_attention::Shape,
+        t: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.attention_chosen(
+            self.fabric.chips[0].session(),
+            buffers,
+            shape,
+            t,
+            self.fidelity,
+            self.budget,
+        )
+    }
+    fn write_blocks(
+        &mut self,
+        buffers: [BufferId; 3],
+        heads: &[[usize; 2]],
+        d: usize,
+        into: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.write_blocks(self.fabric.chips[0].session(), buffers, heads, d, into)
+    }
+    fn take_blocks(
+        &mut self,
+        cache: BufferId,
+        ids: BufferId,
+        d: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.take_blocks(self.fabric.chips[0].session(), cache, ids, d)
     }
     fn matmul_routed(
         &mut self,
@@ -8265,6 +10138,111 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
             f,
             skip,
         )
+    }
+    fn matmul_grouped_dense(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        pid: BufferId,
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+        skip: Option<usize>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = &mut self.buffers;
+        bufs.matmul_grouped_dense(
+            self.fabric.chips[0].session(),
+            a,
+            b,
+            pid,
+            block,
+            mode,
+            f,
+            skip,
+        )
+    }
+    fn moe_grouped_fused(
+        &mut self,
+        x: BufferId,
+        page_rows: BufferId,
+        wp: BufferId,
+        gate: BufferId,
+        up: BufferId,
+        down: BufferId,
+        pid: BufferId,
+        block: usize,
+        fidelity: Option<Fidelity>,
+        h_bf16: bool,
+        skip: Option<usize>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = &mut self.buffers;
+        bufs.moe_grouped_fused(
+            self.fabric.chips[0].session(),
+            x,
+            page_rows,
+            wp,
+            gate,
+            up,
+            down,
+            pid,
+            block,
+            f,
+            h_bf16,
+            skip,
+        )
+    }
+    fn hyper_write_norm(
+        &mut self,
+        x: BufferId,
+        y: BufferId,
+        w: BufferId,
+        scale: BufferId,
+        streams: usize,
+        eps: f32,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        self.buffers
+            .hyper_write_norm(self.fabric.chips[0].session(), x, y, w, scale, streams, eps)
+    }
+    fn sum_norm_add(
+        &mut self,
+        ids: &[BufferId],
+        eps: [f32; 2],
+        then: Option<Elem>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        self.buffers
+            .sum_norm_add(self.fabric.chips[0].session(), ids, eps, then)
+    }
+    fn hyper_read_mix(
+        &mut self,
+        m_low: BufferId,
+        w_up: BufferId,
+        xn: BufferId,
+        streams: usize,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        self.buffers
+            .hyper_read_mix(self.fabric.chips[0].session(), m_low, w_up, xn, streams, f)
+    }
+    fn select_dense(
+        &mut self,
+        slots: BufferId,
+        table: [usize; 2],
+        indices: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.select_dense(self.fabric.chips[0].session(), slots, table, indices)
+    }
+    fn combine_dense(
+        &mut self,
+        slots: BufferId,
+        table: [usize; 2],
+        picks: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.combine_dense(self.fabric.chips[0].session(), slots, table, picks)
     }
     fn route_pages(
         &mut self,
@@ -8417,9 +10395,10 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         &mut self,
         table: BufferId,
         indices: BufferId,
+        block: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers
-            .select_rows(self.fabric.chips[0].session(), table, indices)
+            .select_rows(self.fabric.chips[0].session(), table, indices, block)
     }
     fn select_taps(
         &mut self,

@@ -1,5 +1,5 @@
 //! SFPU programs: a builder whose output is correct by construction, and an
-//! interpreter that says what any program computes (`hardware-coverage.md` F2,
+//! interpreter that says what any program computes (`isa-coverage.md` F2,
 //! F5).
 //!
 //! The builder ([`Program`]) is where the Vector Unit's hazards live, as code:
@@ -31,6 +31,7 @@
 pub mod approx;
 pub mod chain;
 pub mod choose;
+pub mod choose_ids;
 pub mod integer;
 pub mod interp;
 pub mod kernel;
@@ -160,6 +161,10 @@ pub struct Program {
     /// The last instruction was one whose result `SFPMAD`'s stalling covers
     /// (the MAD sub-unit's), so the next may need an `SFPNOP`.
     after_mad: bool,
+    /// Where the last instruction was a multiply-add, the register it wrote, if a next one that does
+    /// not read it is to go without the `SFPNOP` ([`Program::interleaved`]).
+    mad_wrote: Option<u32>,
+    exact_stalls: bool,
     /// Inside a row loop's body: no nested loop, no `REPLAY`.
     in_loop: bool,
     loops: Vec<LoopForm>,
@@ -169,11 +174,15 @@ pub struct Program {
     /// The tensor rows of a tile a whole-tile row loop runs over ([`with_rows`]): 32, or
     /// fewer for a program built for tiles whose rows past these are padding.
     rows: u32,
+    /// Built for tiles of which only column 0 is computed ([`with_col0`]).
+    col0: bool,
 }
 
 std::thread_local! {
     /// The row limit programs built now take ([`with_rows`]).
     static ROWS: std::cell::Cell<u32> = const { std::cell::Cell::new(32) };
+    /// Whether programs built now compute column 0 alone ([`with_col0`]).
+    static COL0: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `f`'s programs, built for tiles of which only the first `rows` (1..=32) tensor rows are
@@ -192,6 +201,23 @@ pub fn with_rows<R>(rows: u32, f: impl FnOnce() -> R) -> R {
 /// The row limit programs built now take ([`with_rows`]): 32 outside it.
 pub(crate) fn row_limit() -> u32 {
     ROWS.with(|r| r.get())
+}
+
+/// `f`'s programs, built for tiles of which only column 0 is read: each whole-tile row loop runs only
+/// the row groups that hold it (face 0's and face 2's even-column loads, 8 of 32: the bases
+/// [`Program::broadcast_col0`] reads), unrolled; the other columns of the output are left as `Dst`
+/// held them. Only for a lanewise kind (`ops::row_limited`), whose computed lanes then keep their
+/// bits, and whose every reader reads column 0 alone (a column broadcast, a column's state).
+pub fn with_col0<R>(f: impl FnOnce() -> R) -> R {
+    let old = COL0.with(|c| c.replace(true));
+    let out = f();
+    COL0.with(|c| c.set(old));
+    out
+}
+
+/// Whether programs built now compute column 0 alone ([`with_col0`]).
+pub(crate) fn col0() -> bool {
+    COL0.with(|c| c.get())
 }
 
 impl Default for Program {
@@ -213,11 +239,14 @@ impl Program {
             ins: Vec::new(),
             depth: 0,
             after_mad: false,
+            mad_wrote: None,
+            exact_stalls: false,
             in_loop: false,
             loops: Vec::new(),
             policy,
             repeats: Vec::new(),
             rows: ROWS.with(|r| r.get()),
+            col0: col0(),
         };
         // `SFPENCC_MOD1_EI | SFPENCC_MOD1_RI`, both immediate bits set.
         p.push(encode::sfpencc(3, 0, 2 | 8).unwrap());
@@ -232,9 +261,10 @@ impl Program {
 
     /// Append `i`, first inserting the `SFPNOP` automatic stalling would miss.
     fn push(&mut self, i: Instruction) {
-        if self.after_mad && !i.stalls_automatically_after_mad() {
+        if self.after_mad && !i.stalls_automatically_after_mad() && self.reads_the_mad(i) {
             self.ins.push(enc::nop());
         }
+        self.mad_wrote = i.operand("VD");
         self.after_mad = matches!(
             i.def().mnemonic(),
             "SFPMAD"
@@ -247,6 +277,27 @@ impl Program {
                 | "SFPLUTFP32"
         );
         self.ins.push(i);
+    }
+
+    /// From here on an `SFPNOP` goes only where an instruction names the register the multiply-add
+    /// right before it writes. A result is late by one cycle alone (`SFPMAD.md`), so what another
+    /// instruction separates from it reads it whole: rows computed two groups in turn need none.
+    pub fn interleaved(&mut self) {
+        self.exact_stalls = true;
+    }
+
+    /// Whether `i` may read the last multiply-add's result: always, unless [`Program::interleaved`].
+    fn reads_the_mad(&self, i: Instruction) -> bool {
+        // These name every register they read.
+        let named = matches!(i.def().mnemonic(), "SFPSHFT" | "SFPIADD");
+        let reads = ["VB", "VC", "VD"].map(|f| i.operand(f));
+        !self.exact_stalls || !named || self.mad_wrote.is_none() || reads.contains(&self.mad_wrote)
+    }
+
+    /// `x = max(x, floor)` in [`Program::min_max`]'s order, the constant kept (`SFPSWAP` writes no
+    /// register past seven).
+    pub fn at_least(&mut self, x: LReg, floor: ConfigLReg) {
+        self.push(encode::sfpswap(floor.lreg().index(), Self::dst(x), 9).unwrap());
     }
 
     /// An instruction the builder has no method for -- a measurement of a
@@ -480,25 +531,28 @@ impl Program {
     }
 
     /// `Dst`'s tile at `at` with its column 0 in every column, as raw bits: datum `(r, c)`
-    /// from `(r, 0)`, the tile the mover's `READ_BROADCAST_COL` makes -- in the row groups
-    /// this program computes ([`with_rows`]). Column 0 is the first lane of each lane row of
-    /// face 0's and face 2's even-column loads; seven rotations within each lane row, its
-    /// first lane held, carry it to the other seven, which are then stored to the group's
-    /// four places (even and odd columns, both faces of its rows). Uses `L0..L4` and `L7`.
-    pub fn broadcast_col0(&mut self, at: u32) {
+    /// Broadcast column `col` (`0..32`) across every column of `at` — in the row groups this
+    /// program computes ([`with_rows`]). Uses `L0..L4` and `L7`.
+    pub fn broadcast_col(&mut self, at: u32, col: u32) {
         assert!(!self.in_loop, "a broadcast inside a row loop");
+        assert!(col < 32, "column {col} outside 0..32");
         let bases: Vec<u32> = reduce::row_offsets(self.rows)
             .into_iter()
             .filter(|o| o % 4 == 0 && o % 32 < 16)
             .collect();
-        // `L7` = `2 * (lane & 7)`: zero only in a lane row's first lane.
+        let src_off = (col / 16) * 16 + (col % 2) * 2;
+        let lane = ((col % 16) / 2) as i32;
+        // `L7` = `2 * (lane & 7) - 2 * lane`: zero only in the lane holding column `col`.
         self.loadi_bits(LReg::L7, 14);
         self.and(LReg::LANE_X2, LReg::L7, LReg::L7);
+        if lane > 0 {
+            self.iadd_imm(LReg::L7, -2 * lane, LReg::L7);
+        }
         let regs = [LReg::L0, LReg::L1, LReg::L2, LReg::L3];
         for batch in bases.chunks(regs.len()) {
             let regs = &regs[..batch.len()];
             for (&o, &r) in batch.iter().zip(regs) {
-                self.load(r, Format::Int32, at + o);
+                self.load(r, Format::Int32, at + o + src_off);
             }
             self.if_(Cond::Ne0(LReg::L7), |p| {
                 for _ in 0..7 {
@@ -513,6 +567,11 @@ impl Program {
                 }
             }
         }
+    }
+
+    /// Broadcast column 0 across every column of `at` — [`Self::broadcast_col`]`(at, 0)`.
+    pub fn broadcast_col0(&mut self, at: u32) {
+        self.broadcast_col(at, 0);
     }
 
     /// Transpose each lane column's 4x4 block of `L0..L4` (and of `L4..L8`):
@@ -590,7 +649,7 @@ impl Program {
     /// takes both its value and its predication from lanes 0..8 alone. Every
     /// program writes the constants it reads: the interpreter starts these
     /// registers unknown, so a program relying on one an earlier program left
-    /// (concepts review G11) is refused there.
+    /// (`tt-metal-comparison.md` G11) is refused there.
     pub fn constant(&mut self, c: ConfigLReg, bits: u32) {
         assert_eq!(
             self.depth, 0,
@@ -788,22 +847,37 @@ impl Program {
     /// the rest; the counter is cleared again after, so later addresses are
     /// absolute. Unrolled otherwise, with the offset in each address.
     pub fn for_each_row_group(&mut self, rows: u32, body: impl Fn(&mut Self, u32)) {
+        self.row_loop(rows, 2, body);
+    }
+
+    /// [`Program::for_each_row_group`] two row groups at a time, at the offset `body` is handed and
+    /// two rows on: one group's instructions fill the cycle another's multiply-add takes to land. Of
+    /// whole tiles only.
+    pub fn for_each_two_row_groups(&mut self, rows: u32, body: impl Fn(&mut Self, u32)) {
+        assert!(self.rows == 32 && !self.col0, "pairs of a whole tile's");
+        self.row_loop(rows, 4, body);
+    }
+
+    fn row_loop(&mut self, rows: u32, step: u16, body: impl Fn(&mut Self, u32)) {
         assert!(!self.in_loop, "a row loop inside a row loop");
         assert!(
             rows % 4 == 0 && rows > 0,
             "{rows} rows are not whole groups of four"
         );
-        let iterations = rows / 2;
+        let iterations = rows / u32::from(step);
         // The body once, at offset 0, to measure and patch.
         let mut b = Program {
             ins: Vec::new(),
             depth: self.depth,
             after_mad: self.after_mad,
+            mad_wrote: self.mad_wrote,
+            exact_stalls: self.exact_stalls,
             in_loop: true,
             loops: Vec::new(),
             policy: self.policy,
             repeats: Vec::new(),
             rows: self.rows,
+            col0: self.col0,
         };
         body(&mut b, 0);
         assert_eq!(
@@ -826,9 +900,14 @@ impl Program {
                 .first()
                 .is_some_and(|i| !i.stalls_automatically_after_mad());
         let fits = b.ins.len() + usize::from(wraps_nop) <= frontend::REPLAY_BUFFER as usize;
-        if rows == 64 && self.rows < 32 {
-            // Built for tiles of `self.rows` rows ([`with_rows`]): their row groups, unrolled.
-            for o in reduce::row_offsets(self.rows) {
+        if rows == 64 && (self.rows < 32 || self.col0) {
+            // Built for tiles of `self.rows` rows ([`with_rows`]), or for column 0 alone
+            // ([`with_col0`]): their row groups, unrolled.
+            let col0 = self.col0;
+            for o in reduce::row_offsets(self.rows)
+                .into_iter()
+                .filter(|o| !col0 || (o % 4 == 0 && o % 32 < 16))
+            {
                 body(self, o);
             }
             self.loops.push(LoopForm::Unrolled { body: b.ins.len() });
@@ -836,14 +915,14 @@ impl Program {
         }
         if self.policy == LoopPolicy::Unrolled {
             for k in 0..iterations {
-                body(self, 2 * k);
+                body(self, u32::from(step) * k);
             }
             self.loops.push(LoopForm::Unrolled { body: b.ins.len() });
             return;
         }
         let mut ins = b.ins;
-        let step = ins[last_dst];
-        ins[last_dst] = Instruction::new(step.word() | (ROW_LOOP_ADDR_MOD << 13), step.def());
+        let last = ins[last_dst];
+        ins[last_dst] = Instruction::new(last.word() | (ROW_LOOP_ADDR_MOD << 13), last.def());
         if wraps_nop {
             ins.push(enc::nop());
         }
@@ -852,7 +931,7 @@ impl Program {
         let row = crate::datapath::addr_mod_entry(0);
         let stepping = crate::datapath::addr_mod_entry(ROW_LOOP_ADDR_MOD as usize);
         self.ins.push(thread_entry(row.dst_incr, 0));
-        self.ins.push(thread_entry(stepping.dst_incr, 2));
+        self.ins.push(thread_entry(stepping.dst_incr, step));
         self.ins.push(clear_dst_rwc());
         if fits {
             frontend::record(0, &ins, true, &mut self.ins).expect("fits, and a body has no REPLAY");
@@ -1113,5 +1192,53 @@ mod tests {
             .map(|i| i.operand("Imm10").unwrap())
             .collect();
         assert_eq!(addrs, [0, 2], "group 0, both halves");
+    }
+
+    #[test]
+    fn broadcast_col_copies_any_column_bit_for_bit() {
+        use super::interp::Vector;
+        let special = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(0x7fc0_1234),
+            f32::from_bits(0x0000_0007),
+        ];
+        let mut tile = vec![0u32; 1024];
+        for r in 0..32 {
+            for c in 0..32 {
+                let face = (r / 16) * 2 + (c / 16);
+                let v = if c == 0 || c == 31 || (r + c) % 13 == 0 {
+                    special[(r + c) % special.len()].to_bits()
+                } else {
+                    ((r * 100 + c + 1) as f32 * if (r ^ c) & 1 != 0 { -0.5 } else { 0.25 })
+                        .to_bits()
+                };
+                tile[face * 256 + (r % 16) * 16 + (c % 16)] = v;
+            }
+        }
+        for col in [0u32, 1, 2, 3, 7, 8, 15, 16, 17, 23, 31] {
+            let mut v = Vector::new();
+            v.put_tile(0, &tile);
+            let mut p = Program::with_policy(LoopPolicy::Unrolled);
+            p.broadcast_col(0, col);
+            v.run(&p.finish()).unwrap();
+            let got = v.tile(0);
+            for r in 0..32 {
+                let src_face = (r / 16) * 2 + (col as usize / 16);
+                let want = tile[src_face * 256 + (r % 16) * 16 + (col as usize % 16)];
+                for c in 0..32 {
+                    let face = (r / 16) * 2 + (c / 16);
+                    assert_eq!(
+                        got[face * 256 + (r % 16) * 16 + (c % 16)],
+                        want,
+                        "col={col} r={r} c={c}"
+                    );
+                }
+            }
+        }
     }
 }

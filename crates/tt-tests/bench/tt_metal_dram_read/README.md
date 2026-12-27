@@ -1,22 +1,28 @@
 # tt-metal DRAM read bandwidth (development only)
 
-The counterpart, on tt-metal, of `gddr_aggregate`'s Read mix: N cores each read their share of one DRAM buffer into
-their own L1, `--batch` requests per barrier, timed by the tile wall clock from inside the kernel, every iteration's
-bytes checked against a poisoned window. Not part of any build or suite; it needs a built tt-metal checkout
-(`/home/carl/projects/tt-metal-v077`, `build_Release`).
+tt-metal's counterpart of this repository's GDDR read benchmark (`silicon_bench_memory`). N cores each read their
+share of one DRAM buffer into their own L1; the tile's wall clock times it from inside the kernel, and the bytes of
+every iteration are checked. No build or suite uses it. It needs a built tt-metal checkout: both scripts name theirs
+(`/home/carl/projects/tt-metal-v077`, `build_Release`), so edit the paths on another host.
 
 ```sh
-crates/tt-tests/bench/tt_metal_dram_read/build.sh           # clang++ against build_Release, flags from `ninja -t commands`
+crates/tt-tests/bench/tt_metal_dram_read/build.sh
 CORES=1,2,4,8,16,32,64,110 crates/tt-tests/bench/tt_metal_dram_read/run_bw.sh out.log \
-    --page 4096 --batch 8 --noc 0 [--pinned 1] --iters 7
+    --page 4096 --batch 8 --noc 0 --iters 7
 ```
 
-`--page` bytes per page (2048 and 4096 are BF16 and F32 tiles), `--batch` requests per barrier, `--noc 0|1` (BRISC on
-NoC0, or NCRISC on NoC1, tt-metal's default reader), `--pinned 1` core i reads DRAM bank i mod 8 directly instead of the
-interleaved accessor. `run_bw.sh` sets `TT_VISIBLE_DEVICES=1` (card 1 only: tt-metal's cluster start touches every card
-it can see) and fast dispatch, which reserves cores: the grid is 11x10 = 110 here, not 120.
+| Option | Meaning |
+|---|---|
+| `--page` | Bytes a page: 2048 is a BF16 tile, 4096 an F32 one. |
+| `--batch` | Requests a barrier. |
+| `--noc 0\|1` | BRISC on NoC0, or NCRISC on NoC1 (tt-metal's default reader). |
+| `--pinned 1` | Core `i` reads bank `i mod 8` directly instead of through the interleaved accessor. |
 
-**Before the first run after this repo's gates, reset the board** (`tt-smi -r <PCI address>`): our Ethernet image stays
-on the E1 cores across processes and tt-metal times out returning them to base firmware
-(`silicon-operating-notes.md`, "Running tt-metal after this repo's gates"). Results and what they mean:
+- `run_bw.sh` uses card 1 only (`TT_VISIBLE_DEVICES=1`): tt-metal starts every card it can see. Hold that card's lock.
+- Fast dispatch reserves cores, so the grid is 11x10 = 110.
+- **Reset the card before the first run after this repository's gates.** Our Ethernet image stays on the E1 cores, and
+  tt-metal times out returning them to its firmware
+  ([silicon-operating-notes.md](../../../../docs/learnings/silicon-operating-notes.md)).
+
+Results:
 [performance-log.md](../../../../docs/learnings/performance-log.md#tt-metal-reference-dram-reads-by-core-count-2026-10-13-card-1).

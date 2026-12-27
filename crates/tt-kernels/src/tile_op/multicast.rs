@@ -113,7 +113,7 @@ pub fn probe_overwait(on: bool) {
 
 /// The transfer stream's credit `action`, two deep: a block-stream product's packet's capacity
 /// (`session::streaming_segments`; its kernels are staged in halves).
-fn transfer(action: Action) -> [u32; 8] {
+pub(crate) fn transfer(action: Action) -> [u32; 8] {
     Channel::local(0, Stream::Transfer, 2).credit(action)
 }
 
@@ -182,7 +182,7 @@ pub fn push(
     let mut senders = vec![false; units];
     let mut totals = vec![[0u32; WORDS]; units];
     // A strip a rectangle in one entry (NC issues its 16 KiB requests back to back): an entry
-    // a request cost NC ~0.47 us each (`silicon-operating-notes.md`, 2026-11-26).
+    // a request cost NC ~0.47 us each (`silicon-operating-notes.md`, "Moving L1 between tiles").
     let max = dm::MCAST_LEN_MAX;
     for (operand, holder_of) in [
         (Operand::A, &shared.holder_of),
@@ -450,6 +450,7 @@ mod tests {
             resident_a: true,
             unpack_b: true,
             packed_a: None,
+            stacked_a: None,
             stream_k: true,
             stream_prefetch: true,
             prefetch_units: [crate::session::PREFETCH_UNITS; 2],

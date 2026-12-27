@@ -1,4 +1,4 @@
-//! decode-to-bandwidth.md Phase 5, the weight stream under the small ops: in a capture, a one-row
+//! `docs/guide/matmul.md`, the weight stream under the small ops: in a capture, a one-row
 //! product with a packed `A` and its `K` whole puts its first columns on units that ran nothing
 //! since the last such product (`Session::set_weight_prefetch`). Each of those units reads its
 //! columns' `B` (`tensor::PREFETCH`) as soon as that product is done, under the ops between the
@@ -33,9 +33,8 @@
 //!   same. Watched failing with three chunks read ahead (the third overwrites the first's half
 //!   before its kernel reads it).
 //!
-//! - **A unit's own anchor** (`Session::set_prefetch_anchor`; decode-to-bandwidth.md Phase 8,
-//!   "The GDDR idle before `o`"): with the prefetch held to units 4-5, units 6-7 sit out the
-//!   second product, and under `OwnOldest` the third takes them, each list waiting for the first
+//! - **A unit's own anchor** (`Session::set_prefetch_anchor`; `docs/guide/matmul.md`):
+//!   with the prefetch held to units 4-5, units 6-7 sit out the second product, and under `OwnOldest` the third takes them, each list waiting for the first
 //!   product's barrier, not the second's; `Own` keeps index order (4-5), `Last` today's waits.
 //!   The bits are the same. Two negative controls, each watched failing through a probe:
 //!   - a `B` the capture makes between the first and second products (an element-wise result of
@@ -245,8 +244,8 @@ fn prefetched_products_replay_as_the_ops_run_fresh() {
     });
 }
 
-/// X10's even deal (`Session::set_even_deal`, on by default; `docs/plans/decode-bytes-in-flight.md`,
-/// "X10: evenness"): the in-span columns dealt over the prefetching units too (units 4-7, past
+/// The even deal (`Session::set_even_deal`, on by default;
+/// `docs/guide/matmul.md`): the in-span columns dealt over the prefetching units too (units 4-7, past
 /// their job read ahead), evenly, and by a probe's weights (`tensor::probe_deal`). The capture's
 /// run and its replays are the ops run fresh, bit for bit, and the prefetching units hold more of
 /// the products than with the deal off. Watched failing with the jobs read ahead dropped.
@@ -800,7 +799,7 @@ fn a_busy_unit_reads_ahead_from_its_own_anchor_but_not_across_an_op_in_its_ring(
         // Where the list lands after its anchor's barrier; early, it lands before it (`step216`).
         s.set_read_ahead_early(false);
         // The 64-row product must plan into the third product's ring: as a 2-D blocked product
-        // (`docs/plans/prefill-operand-reuse.md`) it plans low in `DATA`, and the read ahead
+        // (`docs/guide/matmul.md`) it plans low in `DATA`, and the read ahead
         // rightly crosses it (card 0, `1792861197`: the bits agree even with `l1_top` ignored).
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         s.set_spread(Spread::Fixed(4));

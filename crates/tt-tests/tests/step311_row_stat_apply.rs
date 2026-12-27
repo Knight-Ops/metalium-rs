@@ -1,4 +1,4 @@
-//! A small multi-row statistic and its apply as one op (`docs/plans/inkling-loop.md` E2';
+//! A small multi-row statistic and its apply as one op (`docs/learnings/performance-log.md`;
 //! `tt_kernels::tensor::row_statistic_apply`): a decode step's heads -- up to 32 rows of up to
 //! 256 columns, Inkling's v head norm (`[8, 128]`), its q/k L2 clips (`[24, 128]`, `[8, 128]`,
 //! `[24, 16]`), Qwen3.5-4B's `q_norm` / `k_norm` (`[16, 256]`, `[4, 256]`) and its Gated

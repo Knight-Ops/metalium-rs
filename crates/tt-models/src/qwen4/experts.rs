@@ -5,11 +5,14 @@
 //! token is routed to it. 256 experts a layer, 40 layers: 31 GB as FP8, 129 GB as F32.
 
 use std::collections::{HashMap, VecDeque};
+use std::ops::{Deref, Range};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use burn_tt::storage::RowSource;
+
 use super::Qwen4Config;
-use crate::fp8::{dequantize_blocks, dequantize_blocks_transposed};
+use crate::fp8::{dequantize_blocks, dequantize_blocks_transposed, whole};
 use crate::load::LoadError;
 use crate::moe::ExpertWeights;
 use crate::quant::{bfp_round_trip, Format};
@@ -38,6 +41,8 @@ struct Packed {
 pub struct ExpertBank {
     paths: Vec<PathBuf>,
     maps: Vec<memmap2::Mmap>,
+    /// The layer `experts` begin with.
+    first: usize,
     /// `[layer][expert]`: gate, up, down.
     experts: Vec<Vec<[Packed; 3]>>,
     hidden: usize,
@@ -46,6 +51,58 @@ pub struct ExpertBank {
     capacity: usize,
     /// The block format each expert is put through as it is read ([`Self::rounded`]).
     format: Option<Format>,
+}
+
+/// One of [`ExpertBank::dense`]'s three matrices of a layer (0 `gate`, 1 `up`, 2 `down`), dequantised by the block from
+/// the mapped file: what the card's tiles are packed from.
+pub struct Projection<B> {
+    pub bank: B,
+    pub layer: usize,
+    pub which: usize,
+}
+
+impl<B: Deref<Target = ExpertBank> + Send + Sync> RowSource for Projection<B> {
+    fn shape(&self) -> [usize; 2] {
+        let bank = &*self.bank;
+        let wide = bank.experts[self.layer - bank.first].len() * bank.ff;
+        match self.which {
+            2 => [wide, bank.hidden],
+            _ => [bank.hidden, wide],
+        }
+    }
+
+    fn fill(&self, rows: Range<usize>, cols: Range<usize>, out: &mut [f32], stride: usize) {
+        let bank = &*self.bank;
+        let ff = bank.ff;
+        // The experts lie along `gate` and `up`'s columns and `down`'s rows, `ff` each.
+        let down = self.which == 2;
+        let along = if down { rows.clone() } else { cols.clone() };
+        let experts = &bank.experts[self.layer - bank.first];
+        let mut at = along.start;
+        while at < along.end {
+            let x = at / ff;
+            let until = ((x + 1) * ff).min(along.end);
+            let own = at - x * ff..until - x * ff;
+            let p = &experts[x][self.which];
+            // The file's `[out, in]` transposed: its columns are the block's rows.
+            let (cs, rs, to) = match down {
+                true => (own, cols.clone(), (at - along.start) * stride),
+                false => (rows.clone(), own, at - along.start),
+            };
+            dequantize_blocks_transposed(
+                &bank.maps[p.file][p.offset..][..p.rows * p.cols],
+                [p.rows, p.cols],
+                &p.scales,
+                BLOCK,
+                cs,
+                rs,
+                &mut out[to..],
+                stride,
+                0,
+            );
+            at = until;
+        }
+    }
 }
 
 impl std::fmt::Debug for ExpertBank {
@@ -60,12 +117,20 @@ impl std::fmt::Debug for ExpertBank {
 impl ExpertBank {
     /// The experts of the first `cfg.mixer.layers` layers in `files`, every shape checked.
     pub fn open(files: &[PathBuf], cfg: &Qwen4Config) -> Result<Self, LoadError> {
-        let (h, ff, e, layers) = (
-            cfg.mixer.hidden,
-            cfg.expert_ff,
-            cfg.experts,
-            cfg.mixer.layers,
-        );
+        Self::open_layers(files, cfg, 0..cfg.mixer.layers, &|l| {
+            format!("model.language_model.layers.{l}.")
+        })
+    }
+
+    /// The experts of `layers`, layer `l`'s tensors named from `stem(l)` on.
+    pub(crate) fn open_layers(
+        files: &[PathBuf],
+        cfg: &Qwen4Config,
+        layers: std::ops::Range<usize>,
+        stem: &dyn Fn(usize) -> String,
+    ) -> Result<Self, LoadError> {
+        let (h, ff, e) = (cfg.mixer.hidden, cfg.expert_ff, cfg.experts);
+        let stems: Vec<String> = layers.clone().map(stem).collect();
         let mut maps = Vec::new();
         let mut values: HashMap<String, (usize, usize, Vec<usize>, safetensors::Dtype)> =
             HashMap::new();
@@ -82,9 +147,7 @@ impl ExpertBank {
                 .map_err(|e| LoadError::Store(format!("{}: {e}", path.display())))?;
             let base = map.as_ptr() as usize;
             for (name, t) in tensors.tensors() {
-                if !name.starts_with("model.language_model.layers.")
-                    || !name.contains(".mlp.experts.")
-                {
+                if !name.contains(".mlp.experts.") || !stems.iter().any(|s| name.starts_with(s)) {
                     continue;
                 }
                 if let Some(stem) = name.strip_suffix("_scale_inv") {
@@ -106,13 +169,12 @@ impl ExpertBank {
             maps.push(map);
         }
         let mut problems = Vec::new();
-        let mut experts = Vec::with_capacity(layers);
-        for l in 0..layers {
+        let mut experts = Vec::with_capacity(stems.len());
+        for stem in &stems {
             let mut row = Vec::with_capacity(e);
             for x in 0..e {
                 let mut find = |proj: &str, rows: usize, cols: usize| {
-                    let name =
-                        format!("model.language_model.layers.{l}.mlp.experts.{x}.{proj}.weight");
+                    let name = format!("{stem}mlp.experts.{x}.{proj}.weight");
                     let grid = vec![rows.div_ceil(BLOCK[0]), cols.div_ceil(BLOCK[1])];
                     match (values.get(&name), scales.get(&name)) {
                         (Some((file, offset, shape, dtype)), Some((sshape, s)))
@@ -154,6 +216,7 @@ impl ExpertBank {
         Ok(Self {
             paths: files.to_vec(),
             maps,
+            first: layers.start,
             experts,
             hidden: h,
             ff,
@@ -185,6 +248,7 @@ impl ExpertBank {
         Ok(Self {
             paths: self.paths.clone(),
             maps,
+            first: self.first,
             experts: self.experts.clone(),
             hidden: self.hidden,
             ff: self.ff,
@@ -213,7 +277,7 @@ impl ExpertBank {
         if let Some(hit) = self.cache.lock().unwrap().0.get(&(layer, expert)) {
             return hit.clone();
         }
-        let [g, u, d] = &self.experts[layer][expert];
+        let [g, u, d] = &self.experts[layer - self.first][expert];
         let round = |v: Vec<f32>, cols: usize| match self.format {
             Some(format) => bfp_round_trip(&v, cols, format),
             None => v,
@@ -240,58 +304,17 @@ impl ExpertBank {
     /// experts ff]` (expert `e`'s columns `e ff..`), `down` `[experts ff, hidden]`. Dequantised
     /// in parallel, past the cache.
     pub fn dense(&self, layer: usize) -> [Vec<f32>; 3] {
-        use rayon::prelude::*;
         let (h, ff) = (self.hidden, self.ff);
-        let e = self.experts[layer].len();
+        let e = self.experts[layer - self.first].len();
         let span = burn_tt::startup::span(burn_tt::startup::Stage::Decode);
         span.bytes((3 * h * e * ff * 4) as u64);
-        // Each projection dequantised and transposed straight into its place (`fp8`), in
-        // parallel over disjoint rows of the result: the values `dequantise` gives, bit for bit.
-        let values = |p: &Packed| &self.maps[p.file][p.offset..][..p.rows * p.cols];
-        let side_by_side = |which: usize| {
-            // `gate` / `up`: `[hidden, experts ff]`, expert `x`'s `[ff, hidden]` transposed at
-            // columns `x ff..`; a task a block of rows.
-            let width = e * ff;
-            let mut out = vec![0f32; h * width];
-            out.par_chunks_mut(BLOCK[1] * width)
-                .enumerate()
-                .for_each(|(k, rows)| {
-                    let cs = k * BLOCK[1]..((k + 1) * BLOCK[1]).min(h);
-                    for (x, ex) in self.experts[layer].iter().enumerate() {
-                        let p = &ex[which];
-                        dequantize_blocks_transposed(
-                            values(p),
-                            [p.rows, p.cols],
-                            &p.scales,
-                            BLOCK,
-                            cs.clone(),
-                            rows,
-                            width,
-                            x * ff,
-                        );
-                    }
-                });
-            out
-        };
-        let gate = side_by_side(0);
-        let up = side_by_side(1);
-        // `down`: `[experts ff, hidden]`, expert `x`'s `[hidden, ff]` transposed at rows `x ff..`.
-        let mut down = vec![0f32; e * ff * h];
-        down.par_chunks_mut(ff * h)
-            .zip(self.experts[layer].par_iter())
-            .for_each(|(rows, [_, _, d])| {
-                dequantize_blocks_transposed(
-                    values(d),
-                    [d.rows, d.cols],
-                    &d.scales,
-                    BLOCK,
-                    0..ff,
-                    rows,
-                    h,
-                    0,
-                );
-            });
-        [gate, up, down]
+        [0, 1, 2].map(|which| {
+            whole(&Projection {
+                bank: self,
+                layer,
+                which,
+            })
+        })
     }
 
     /// [`ExpertBank::dense`] as it was assembled before the fused transpose: each expert
@@ -299,8 +322,8 @@ impl ExpertBank {
     #[cfg(test)]
     fn dense_by_expert(&self, layer: usize) -> [Vec<f32>; 3] {
         let (h, ff) = (self.hidden, self.ff);
-        let e = self.experts[layer].len();
-        let experts: Vec<[Vec<f32>; 3]> = self.experts[layer]
+        let e = self.experts[layer - self.first].len();
+        let experts: Vec<[Vec<f32>; 3]> = self.experts[layer - self.first]
             .iter()
             .map(|[g, u, d]| [self.dequantise(g), self.dequantise(u), self.dequantise(d)])
             .collect();
@@ -407,6 +430,27 @@ mod tests {
                     a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
                     "layer {layer} matrix {m}"
                 );
+            }
+        }
+        // By blocks that begin and end inside experts, scales and squares.
+        for which in 0..3 {
+            let source = Projection {
+                bank: &bank,
+                layer: 1,
+                which,
+            };
+            let whole = &bank.dense_by_expert(1)[which];
+            let [rows, cols] = source.shape();
+            for (r, c) in [(5..rows - 7, 30..cols - 1), (rows - 40..rows, 0..200)] {
+                let mut out = vec![f32::NAN; r.len() * c.len()];
+                source.fill(r.clone(), c.clone(), &mut out, c.len());
+                for (k, line) in r.zip(out.chunks(c.len())) {
+                    let want = &whole[k * cols..][c.clone()];
+                    assert!(line
+                        .iter()
+                        .zip(want)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()));
+                }
             }
         }
         drop(bank);

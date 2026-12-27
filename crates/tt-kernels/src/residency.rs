@@ -1,4 +1,4 @@
-//! Planned L1 residency (`docs/completed-plans/planned-l1-residency.md`): which of a captured graph's tensors
+//! Planned L1 residency (`docs/guide/l1-residency.md`): which of a captured graph's tensors
 //! could live in a persistent region at the top of each unit's `DATA` arena, from the op that makes
 //! them to the last op that reads them, instead of going through GDDR in between.
 //!
@@ -41,7 +41,7 @@ pub const ALIGN: u64 = tt_isa::dram::ALIGN;
 static PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PLANS: std::sync::Mutex<Vec<(Graph, Plan)>> = std::sync::Mutex::new(Vec::new());
 
-/// A development probe (`docs/completed-plans/planned-l1-residency.md` Phase 1): every capture plans its
+/// A development probe (`docs/guide/l1-residency.md`): every capture plans its
 /// graph as it ends, with an L1 path assumed for every op, prints the plan (`RESIDENCY ...`) and
 /// keeps it for [`take_plans`]. Nothing is made resident. Process-wide; dev-facing.
 #[doc(hidden)]
@@ -283,22 +283,6 @@ impl Tensor {
         (tiles * self.slot_bytes).div_ceil(ALIGN) * ALIGN
     }
 
-    /// Whether each unit reads only tiles it writes itself: what a unit can keep in its own L1
-    /// with no other unit's moves ([`Plan::place_below`]).
-    pub fn owner_local(&self) -> bool {
-        let mut wrote: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
-        for u in &self.uses {
-            for (&unit, tiles) in &u.writes {
-                wrote.entry(unit).or_default().extend(tiles);
-            }
-        }
-        self.uses.iter().all(|u| {
-            u.reads
-                .iter()
-                .all(|(unit, tiles)| wrote.get(unit).is_some_and(|w| tiles.is_subset(w)))
-        })
-    }
-
     /// Whether an op reads it whole on more than one unit ([`Layout::Replicated`]): a row many
     /// units need, which [`Rows`] decides how to deliver.
     pub fn replicated(&self) -> bool {
@@ -313,6 +297,41 @@ impl Tensor {
         let by = self.read_by();
         let mut sets = by.values();
         sets.next().is_some_and(|first| sets.all(|s| s == first))
+    }
+
+    /// The units that read it, over all its readers, by the tiles they read: a group's units read alike.
+    fn reader_groups(&self) -> BTreeMap<BTreeSet<u32>, Vec<usize>> {
+        let mut groups: BTreeMap<BTreeSet<u32>, Vec<usize>> = BTreeMap::new();
+        for (unit, tiles) in self.read_by() {
+            groups.entry(tiles).or_default().push(unit);
+        }
+        groups
+    }
+
+    /// Whether several units write one tile of it, each a piece, some tile has more readers than a
+    /// piece is written to by unicast ([`UNICAST_READERS`]), and no tile is read by more groups of
+    /// units than that: the packed rows of a product of a few rows, whose units compute a row or two
+    /// each ([`crate::tensor::pack_rows`]). A multicast a piece would serialize all of them (Qwen4's
+    /// three-row pass, 0.9 ms a product). A tensor written a whole tile a move is left as it is.
+    fn grouped_rows(&self) -> bool {
+        let in_pieces = self.uses.iter().any(|u| {
+            let mut seen = BTreeSet::new();
+            u.writes.values().flatten().any(|t| !seen.insert(t))
+        });
+        if !in_pieces {
+            return false;
+        }
+        // Each tile's groups, and its readers.
+        let mut read: BTreeMap<u32, [usize; 2]> = BTreeMap::new();
+        for (tiles, units) in self.reader_groups() {
+            for t in tiles {
+                let [groups, readers] = read.entry(t).or_default();
+                *groups += 1;
+                *readers += units.len();
+            }
+        }
+        read.values().any(|r| r[1] > UNICAST_READERS)
+            && read.values().all(|r| r[0] <= UNICAST_READERS)
     }
 
     /// Whether some tile of it is read on more than one unit, over all its readers: a producer then
@@ -342,7 +361,7 @@ pub struct Graph {
     pub unattributed: u64,
 }
 
-/// A development probe (`docs/plans/residency-scaling.md`): `TT_PROBE_RESIDENCY_GRAPHS=<dir>` writes
+/// A development probe (`docs/guide/l1-residency.md`): `TT_PROBE_RESIDENCY_GRAPHS=<dir>` writes
 /// every graph [`Plan::make_rows`] plans, with its budget and row delivery, to `<dir>` as it starts
 /// ([`Graph::write_text`]), and prints how long the plan took; a host-only bench replays them
 /// ([`Graph::read_text`]).
@@ -506,6 +525,16 @@ impl Graph {
     }
 }
 
+/// The serials of the tensors `c` made and freed before it ended ([`Tensor::internal`]).
+fn freed_inside(c: &Capture) -> std::collections::HashSet<u64> {
+    c.freed
+        .iter()
+        .chain(&c.pooled)
+        .filter(|f| f.owned())
+        .map(Placement::serial)
+        .collect()
+}
+
 /// Each op's signature: its label, its first list's name and its entries on each unit, sections
 /// included -- equal for the same op of two layers ([`period`]).
 pub(crate) fn signatures(c: &Capture) -> Vec<String> {
@@ -652,7 +681,7 @@ impl ChannelIndex {
 
 /// Which GDDR slots belong to which of a capture's tensors: each address, the latest allocation
 /// that holds it. A capture that reuses its tensors' GDDR allocates a tensor over the slots of one
-/// it freed, whose last reader was already queued (`docs/plans/long-context.md` 1.G); grown op by
+/// it freed, whose last reader was already queued (`docs/guide/l1-residency.md`); grown op by
 /// op ([`Index::extend`] to [`crate::trace::OpRecord::allocs`]), it names the tensor an address
 /// held at each op.
 #[derive(Default)]
@@ -1031,7 +1060,7 @@ fn op_alloc_prefixes(c: &Capture, allocs_len: usize) -> Vec<usize> {
 /// Whether move `w`, plain or expanded from the record `head`, is one [`Applied::rewrite`]
 /// redirects: a plain `READ` or `WRITE`, or a `READ_RUN` without flags, a `WRITE_RUN` or a
 /// `SCATTER`. A product's `SCATTER` expands to whole-tile writes as a `WRITE_RUN` does, so its
-/// output can go straight into its consumers' L1 (`docs/completed-plans/planned-l1-residency.md` Phase 3).
+/// output can go straight into its consumers' L1 (`docs/guide/l1-residency.md`).
 fn plain(head: Option<[u32; 8]>, w: [u32; 8]) -> bool {
     match head {
         None => matches!(w[0], op::READ | op::WRITE),
@@ -1088,13 +1117,7 @@ impl Graph {
         } else {
             Vec::new()
         };
-        let internal_serials: std::collections::HashSet<u64> = c
-            .freed
-            .iter()
-            .chain(&c.pooled)
-            .filter(|f| f.owned())
-            .map(Placement::serial)
-            .collect();
+        let internal_serials = freed_inside(c);
         let mut tensors: Vec<Tensor> = allocs
             .iter()
             .map(|p| Tensor {
@@ -1323,7 +1346,7 @@ enum LeaveOut {
 }
 
 /// How a plan delivers a resident row that an op reads whole on many units ([`Tensor::replicated`]:
-/// a product's packed `A`, RMSNorm's twin), `docs/completed-plans/planned-l1-residency.md` 2f.
+/// a product's packed `A`, RMSNorm's twin), `docs/guide/l1-residency.md`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Rows {
     /// Not at all: such a row stays in GDDR.
@@ -1331,13 +1354,14 @@ pub enum Rows {
     /// Phase 2's: a copy on every unit that reads it, written by each producer to itself and by
     /// multicast to every rectangle of the others. ~250 us a multiply on the 1.7B (2e).
     Multicast,
-    /// 2f (a): a copy on `h` of its readers ([`holders`]), each producer writing its tiles to each
+    /// A copy on `h` of its readers ([`holders`]), each producer writing its tiles to each
     /// by unicast, each reader pulling what it reads from its holder (`op::READ_L1`). Only for a
-    /// row every reader reads alike ([`Tensor::read_alike`]), so a holder's copy serves each.
+    /// row every reader reads alike ([`Tensor::read_alike`]), so a holder's copy serves each, or
+    /// rows a few groups of units read, each alike ([`Tensor::grouped_rows`]), `h` holders a group.
     Held(usize),
 }
 
-/// What 2f measured best on the 1.7B's decode step (card 0, `1792537293`: 20.06 ms, against 20.18
+/// What measured best on the 1.7B's decode step (card 0, `1792537293`: 20.06 ms, against 20.18
 /// with 4 and 21.03 without residency). Delivering one row alone, 4 were best
 /// (`silicon_probe_row_delivery`, `1792533708`: 8-10 us a `[1, 2048]` row to 32-104 readers
 /// against 9-17 through GDDR); in a step the other rows have fewer readers, and 2 holders cost
@@ -1388,15 +1412,9 @@ pub struct Plan {
     /// tensor is held by each unit that reads it.
     pub held: BTreeMap<usize, Held>,
     /// Tensors made inside the graph that nothing reads ([`Reason::NeverRead`]), every write of
-    /// them a plain move: a planned capture writes them nowhere (2g; a row written both as tiles
+    /// them a plain move: a planned capture writes them nowhere (a row written both as tiles
     /// and as its packed twin, where the next op reads one).
     pub dropped: BTreeSet<usize>,
-    /// Tensors kept in the ops' own room below `below_top` ([`Plan::place_below`], L1 dataflow 1B):
-    /// each one's depth, its slot ending that far under `below_top`. Each is
-    /// [`Place::Resident`] with that depth as its offset, outside the region.
-    pub below: BTreeMap<usize, u64>,
-    /// Where the room [`Plan::below`] uses ends: the top of `DATA`, or the region's base below it.
-    pub below_top: u64,
 }
 
 /// A plan that breaks a rule ([`Plan::check`]).
@@ -1417,11 +1435,6 @@ pub enum Hazard {
     /// A tensor whose writes are dropped is read, or is not the graph's own, or is resident, or is
     /// written other than by plain moves.
     ReadDropped { tensor: usize },
-    /// A tensor kept below the region reaches into the L1 op `op` lays out for itself (its
-    /// `l1_top`), or op `op` laid out nothing the plan can see while it lives.
-    OverlapsOpScratch { tensor: usize, op: usize },
-    /// A tensor kept below the region is read on a unit that does not write it, or is held.
-    NotOwnerLocal { tensor: usize },
 }
 
 impl std::fmt::Display for Hazard {
@@ -1449,14 +1462,6 @@ impl std::fmt::Display for Hazard {
             Hazard::ReadDropped { tensor } => {
                 write!(f, "tensor {tensor}'s writes are dropped, but it is needed")
             }
-            Hazard::OverlapsOpScratch { tensor, op } => write!(
-                f,
-                "tensor {tensor}, kept below the region, reaches into what op {op} lays out"
-            ),
-            Hazard::NotOwnerLocal { tensor } => write!(
-                f,
-                "tensor {tensor}, kept below the region, is read where it is not written"
-            ),
         }
     }
 }
@@ -1511,7 +1516,7 @@ fn classes(g: &Graph, period: Option<Period>) -> Vec<Vec<usize>> {
 /// The most a region at the top of an arena ending at `data_end` can take with every op of `g`
 /// laid out as it was: `data_end` less the highest of the ops' needs
 /// ([`crate::trace::OpRecord::l1_need`], the lowest arena end each op's layouts stand at), in whole
-/// [`ALIGN`]s (`docs/completed-plans/planned-l1-residency.md` 2h). At the 1.7B, the `K` = 2048 products'
+/// [`ALIGN`]s (`docs/guide/l1-residency.md`). At the 1.7B, the `K` = 2048 products'
 /// widest blocks set it: 110,464 bytes.
 pub fn cap(g: &Graph, data_end: u64) -> u64 {
     let (_, need) = neediest(g);
@@ -1530,7 +1535,7 @@ impl Plan {
     /// (`Session::set_residency`), every op planned below it.
     ///
     /// The period's pinning (one address for the tensor at one place of every repeat) is what
-    /// lets a layer's repeats share a body (`docs/completed-plans/layer-sub-traces.md`), not what makes
+    /// lets a layer's repeats share a body (retired: `docs/learnings/failed-approaches.md`), not what makes
     /// a plan correct. Where it costs tensors (a repeat's two tensors live at once, one stays in
     /// GDDR, or a class finds no room), the graph is planned without it too, and the plan that
     /// spares more GDDR bytes is kept (the periodic one on a tie). Where a class finds no room,
@@ -1918,19 +1923,7 @@ impl Plan {
                         }
                     }
                     let held = match rows {
-                        Rows::Held(h) => place
-                            .iter()
-                            .enumerate()
-                            .filter(|&(t, p)| {
-                                matches!(p, Place::Resident { .. }) && g.tensors[t].replicated()
-                            })
-                            .map(|(t, _)| {
-                                let readers: Vec<usize> =
-                                    g.tensors[t].read_by().into_keys().collect();
-                                let (holders, of) = holders(&readers, h);
-                                (t, Held { holders, of })
-                            })
-                            .collect(),
+                        Rows::Held(h) => held_rows(g, &place, h),
                         _ => BTreeMap::new(),
                     };
                     return Plan {
@@ -1942,8 +1935,6 @@ impl Plan {
                         pinned: true,
                         held,
                         dropped,
-                        below: BTreeMap::new(),
-                        below_top: 0,
                     };
                 }
             }
@@ -1971,7 +1962,6 @@ impl Plan {
             .place
             .iter()
             .enumerate()
-            .filter(|(t, _)| !self.below.contains_key(t))
             .filter_map(|(t, p)| match *p {
                 Place::Resident { offset, bytes, .. } => {
                     Some((t, offset, bytes, g.tensors[t].lifetime()?))
@@ -1979,7 +1969,6 @@ impl Plan {
                 Place::Gddr(_) => None,
             })
             .collect();
-        self.check_below(g)?;
         for &(t, offset, bytes, _) in &resident {
             if offset + bytes > self.region || offset % ALIGN != 0 {
                 return Err(Hazard::OutOfRegion { tensor: t });
@@ -2031,13 +2020,15 @@ impl Plan {
         }
         for (&t, h) in &self.held {
             let tensor = &g.tensors[t];
-            let readers: BTreeSet<usize> = tensor.read_by().into_keys().collect();
+            let by = tensor.read_by();
+            // A holder holds what it reads itself, so it serves the readers of the same tiles.
             let serves = matches!(self.place.get(t), Some(Place::Resident { .. }))
-                && tensor.read_alike()
                 && !h.holders.is_empty()
-                && h.holders.iter().all(|v| readers.contains(v))
-                && h.of.keys().copied().eq(readers.iter().copied())
-                && h.of.values().all(|v| h.holders.contains(v));
+                && h.holders.iter().all(|v| by.contains_key(v))
+                && h.of.keys().eq(by.keys())
+                && h.of
+                    .iter()
+                    .all(|(u, v)| h.holders.contains(v) && by[u] == by[v]);
             if !serves {
                 return Err(Hazard::NotHeld { tensor: t });
             }
@@ -2048,10 +2039,6 @@ impl Plan {
                     .tensors
                     .iter()
                     .map(|&t| match self.place[t] {
-                        // Below the region is another space than the region's offsets.
-                        Place::Resident { offset, .. } if self.below.contains_key(&t) => {
-                            Some(offset | 1 << 63)
-                        }
                         Place::Resident { offset, .. } => Some(offset),
                         Place::Gddr(_) => None,
                     })
@@ -2064,167 +2051,6 @@ impl Plan {
             }
         }
         Ok(())
-    }
-
-    /// Keep what the region left out for room in the ops' own room below `top` (L1 dataflow 1B):
-    /// a class of tensors (those sharing an address a period apart) whose every member was left out
-    /// for room, is owner-local ([`Tensor::owner_local`]) and not held, goes at the shallowest depth
-    /// under `top` that clears every op it lives across (`top` less the op's `l1_top`) and what is
-    /// placed already, the most GDDR bytes spared a byte of L1 an op first. An op that laid out
-    /// nothing the plan can see (`l1_top` 0), or past `top`, has no room. Returns the tensors kept.
-    pub fn place_below(&mut self, g: &Graph, top: u64) -> usize {
-        // A class's lifetimes, op to op.
-        type Lives = Vec<(usize, usize)>;
-        let room: Vec<u64> = g
-            .ops
-            .iter()
-            .map(|o| match o.l1_top {
-                0 => 0,
-                t if t > top => 0,
-                t => (top - t) / ALIGN * ALIGN,
-            })
-            .collect();
-        let fits = |t: usize| {
-            matches!(self.place[t], Place::Gddr(Reason::Room))
-                && !self.held.contains_key(&t)
-                && g.tensors[t].owner_local()
-                && g.tensors[t].lifetime().is_some()
-        };
-        let classes = classes(g, self.period.filter(|_| self.pinned));
-        let mut order: Vec<(f64, Vec<usize>, Lives, u64)> = classes
-            .into_iter()
-            .filter(|m| m.iter().all(|&t| fits(t)))
-            .map(|m| {
-                let lives: Lives = m.iter().filter_map(|&t| g.tensors[t].lifetime()).collect();
-                let bytes = m
-                    .iter()
-                    .map(|&t| g.tensors[t].bytes_a_unit())
-                    .max()
-                    .unwrap_or(0);
-                let spared: u64 = m
-                    .iter()
-                    .map(|&t| g.tensors[t].gddr_bytes().iter().sum::<u64>())
-                    .sum();
-                let life: usize = lives.iter().map(|(a, z)| z - a + 1).sum();
-                let worth = spared as f64 / (bytes.max(1) as f64 * life as f64);
-                (worth, m, lives, bytes)
-            })
-            .collect();
-        order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        // What is placed: its lifetimes and its depths.
-        let mut placed: Vec<(Lives, u64, u64)> = Vec::new();
-        let mut kept = 0;
-        for (_, members, lives, bytes) in order {
-            if bytes == 0 {
-                continue;
-            }
-            let cap = lives
-                .iter()
-                .flat_map(|&(a, z)| room[a..=z].iter().copied())
-                .min()
-                .unwrap_or(0);
-            if bytes > cap {
-                continue;
-            }
-            let meet = |other: &[(usize, usize)]| {
-                lives
-                    .iter()
-                    .any(|&(a, z)| other.iter().any(|&(b, y)| a <= y && b <= z))
-            };
-            let mut near: Vec<(u64, u64)> = placed
-                .iter()
-                .filter(|p| meet(&p.0))
-                .map(|p| (p.1, p.2))
-                .collect();
-            near.sort_unstable();
-            let mut depth = 0;
-            for (s, e) in near {
-                if depth + bytes <= s {
-                    break;
-                }
-                depth = depth.max(e);
-            }
-            if depth + bytes > cap {
-                continue;
-            }
-            placed.push((lives, depth, depth + bytes));
-            for &t in &members {
-                self.place[t] = Place::Resident {
-                    class: usize::MAX,
-                    offset: depth,
-                    bytes,
-                };
-                self.below.insert(t, depth);
-                kept += 1;
-            }
-        }
-        if kept > 0 {
-            self.below_top = top;
-        }
-        kept
-    }
-
-    /// [`Plan::check`]'s rules for what is kept below the region: inside `below_top`, clear of
-    /// every op it lives across, owner-local, and apart from each other.
-    fn check_below(&self, g: &Graph) -> Result<(), Hazard> {
-        let mut below = Vec::new();
-        for (&t, &depth) in &self.below {
-            let Some(Place::Resident { offset, bytes, .. }) = self.place.get(t).copied() else {
-                return Err(Hazard::OutOfRegion { tensor: t });
-            };
-            let tensor = &g.tensors[t];
-            if offset != depth || self.held.contains_key(&t) || !tensor.owner_local() {
-                return Err(Hazard::NotOwnerLocal { tensor: t });
-            }
-            let Some((a, z)) = tensor.lifetime() else {
-                return Err(Hazard::OutOfRegion { tensor: t });
-            };
-            let at = match self.below_top.checked_sub(depth + bytes) {
-                Some(at) if at % ALIGN == 0 => at,
-                _ => return Err(Hazard::OutOfRegion { tensor: t }),
-            };
-            if let Some(k) = (a..=z).find(|&k| {
-                let top = g.ops[k].l1_top;
-                top == 0 || top > at
-            }) {
-                return Err(Hazard::OverlapsOpScratch { tensor: t, op: k });
-            }
-            below.push((t, depth, depth + bytes, a, z));
-        }
-        for (i, &(a, da, ea, sa, za)) in below.iter().enumerate() {
-            for &(b, db, eb, sb, zb) in &below[i + 1..] {
-                if da < eb && db < ea && sa <= zb && sb <= za {
-                    return Err(Hazard::Overlap {
-                        a,
-                        b,
-                        op: sa.max(sb),
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Where tensor `t`'s slot begins below the region, if it is kept there.
-    pub fn below_at(&self, t: usize) -> Option<u64> {
-        let &depth = self.below.get(&t)?;
-        let Place::Resident { bytes, .. } = self.place[t] else {
-            return None;
-        };
-        Some(self.below_top - depth - bytes)
-    }
-
-    /// The lowest address a tensor kept below the region takes while op `k` runs.
-    pub fn below_floor_at(&self, g: &Graph, k: usize) -> Option<u64> {
-        self.below
-            .keys()
-            .filter(|&&t| {
-                g.tensors[t]
-                    .lifetime()
-                    .is_some_and(|(a, z)| a <= k && k <= z)
-            })
-            .filter_map(|&t| self.below_at(t))
-            .min()
     }
 
     /// The resident tensors.
@@ -2252,11 +2078,9 @@ impl Plan {
                     held.holders.hash(&mut h);
                 }
                 self.dropped.contains(&t).hash(&mut h);
-                self.below.contains_key(&t).hash(&mut h);
             }
         }
         self.region.hash(&mut h);
-        self.below_top.hash(&mut h);
         h.finish()
     }
 
@@ -2272,8 +2096,7 @@ impl Plan {
             .enumerate()
             .filter_map(|(t, p)| match *p {
                 Place::Resident { offset, bytes, .. }
-                    if !self.below.contains_key(&t)
-                        && per.span().contains(&g.tensors[t].lifetime()?.0) =>
+                    if per.span().contains(&g.tensors[t].lifetime()?.0) =>
                 {
                     Some(offset + bytes)
                 }
@@ -2438,7 +2261,7 @@ impl Plan {
     }
 }
 
-/// A plan applied to a capture of the same graph (`docs/completed-plans/planned-l1-residency.md` Phase 2):
+/// A plan applied to a capture of the same graph (`docs/guide/l1-residency.md`):
 /// what the planned capture's ops' lists become, op by op, so its resident tensors move between
 /// units' L1 and never through GDDR.
 ///
@@ -2456,9 +2279,9 @@ impl Plan {
 ///
 /// A dropped tensor's writes ([`Plan::dropped`]) go nowhere: removed from the list.
 ///
-/// A held tensor ([`Plan::held`], [`Rows::Held`]) is held by its holders alone, each holding
-/// every tile its readers read: a read becomes an `op::READ_L1` of the reader's holder's region,
-/// and a write one `op::WRITE_L1` to each holder, no multicast. Reads of consecutive slots from
+/// A held tensor ([`Plan::held`], [`Rows::Held`]) is held by its holders alone, each holding the
+/// tiles its readers read: a read becomes an `op::READ_L1` of the reader's holder's region, and a
+/// write one `op::WRITE_L1` to each holder of the tile, no multicast. Reads of consecutive slots from
 /// one tile into consecutive slots are one `READ_L1`, up to a request.
 ///
 /// A record that touches a resident tensor is rewritten whole, so all its moves must; anything
@@ -2533,13 +2356,11 @@ impl Applied {
             .map(|(t, tensor)| {
                 let per_unit = tensor.read_by();
                 match plan.held.get(&t) {
-                    Some(h) => {
-                        let all: BTreeSet<u32> = per_unit.into_values().flatten().collect();
-                        h.holders
-                            .iter()
-                            .map(|&v| (v, all.iter().copied().collect()))
-                            .collect()
-                    }
+                    Some(h) => per_unit
+                        .into_iter()
+                        .filter(|(unit, _)| h.holders.contains(unit))
+                        .map(|(unit, tiles)| (unit, tiles.into_iter().collect()))
+                        .collect(),
                     None => per_unit
                         .into_iter()
                         .map(|(unit, tiles)| (unit, tiles.into_iter().collect()))
@@ -2692,13 +2513,68 @@ impl Applied {
         if same {
             Ok(())
         } else {
-            Err(format!("op {k} moves other tensors than the plan pass's"))
+            Err(format!(
+                "op {k} moves other tensors than the plan pass's: {}",
+                self.difference(k, want, &uses, unread)
+            ))
         }
     }
 
+    /// How op `k`'s `uses` differ from the plan pass's, of its tensors `want`, for a person.
+    fn difference(
+        &self,
+        k: usize,
+        want: &[usize],
+        uses: &BTreeMap<usize, Use>,
+        unread: u64,
+    ) -> String {
+        let name = self.graph.ops.get(k).map_or("past the plan's", |o| {
+            if o.what.is_empty() {
+                o.label
+            } else {
+                o.what
+            }
+        });
+        let mut said = vec![format!("the plan's is `{name}`")];
+        if unread > 0 {
+            said.push(format!("{unread} moves of a kind it does not read"));
+        }
+        let count = |m: &BTreeMap<usize, BTreeSet<u32>>| {
+            let tiles: BTreeSet<u32> = m.values().flatten().copied().collect();
+            format!("{} tiles on {} units", tiles.len(), m.len())
+        };
+        let of = |u: Option<&Use>| {
+            u.map_or("not at all".into(), |u| {
+                format!(
+                    "reads {}, writes {}, {:?} bytes, kinds {:#b}",
+                    count(&u.reads),
+                    count(&u.writes),
+                    u.bytes,
+                    u.kinds
+                )
+            })
+        };
+        let all: BTreeSet<usize> = want.iter().copied().chain(uses.keys().copied()).collect();
+        for t in all {
+            let planned = self.graph.tensors[t].uses.iter().find(|u| u.op == k);
+            let got = uses.get(&t);
+            if planned != got {
+                let tiles = self.graph.tensors[t].tiles;
+                let (planned, got) = (of(planned), of(got));
+                said.push(format!(
+                    "tensor {t} of {tiles} tiles: {got}; planned {planned}"
+                ));
+            }
+        }
+        said.join("; ")
+    }
+
     /// Whether capture `c`, ending, with `allocs` its tensors, is the plan applied: the plan pass's
-    /// ops laid out alike, the same tensors allocated in order, nothing stopped the rewrite, and no
-    /// resident tensor moved through GDDR (its graph, read off the streams as the plan pass's was).
+    /// ops laid out alike, the same tensors allocated in order, nothing stopped the rewrite, no
+    /// resident tensor moved through GDDR (its graph, read off the streams as the plan pass's was),
+    /// and none, resident or dropped, wanted there by what the streams do not show: whoever reads it
+    /// after the capture, or the other card's E1. A graph alike in every move can differ in those (a
+    /// later build's step that also returns a tensor its plan keeps in L1).
     pub(crate) fn verify(&self, c: &Capture, allocs: &[Placement]) -> Result<(), String> {
         self.verify_threads(c, allocs, worker_threads(c.ops.len()))
     }
@@ -2744,9 +2620,37 @@ impl Applied {
         if !tracked.iter().any(|&b| b) {
             return Ok(());
         }
+        let internal = freed_inside(c);
+        if let Some(t) =
+            (0..allocs.len()).find(|&t| tracked[t] && !internal.contains(&allocs[t].serial()))
+        {
+            return Err(format!(
+                "tensor {t}, never in GDDR by the plan, outlives the capture"
+            ));
+        }
         let op_allocs = op_alloc_prefixes(c, allocs.len());
         let max_allocs = op_allocs.last().copied().unwrap_or(0);
         let timed = TimedIndex::build(&allocs[..max_allocs]);
+        for (k, rec) in c.ops.iter().enumerate() {
+            let Some(agent) = rec.desc.agent else {
+                continue;
+            };
+            let index = timed.snapshot_at(op_allocs[k]);
+            let mut cache = [None; 16];
+            let moved = rec.desc.reads.iter().chain(&rec.desc.writes);
+            for &(channel, base, _) in moved.flat_map(|d| &d.gddr) {
+                let at = u32::try_from(base).ok();
+                if let Some((t, _)) =
+                    at.and_then(|o| index.find_cached(channel.into(), o, &mut cache))
+                {
+                    if tracked[t] {
+                        return Err(format!(
+                            "tensor {t}, never in GDDR by the plan, is moved by {agent} at op {k}"
+                        ));
+                    }
+                }
+            }
+        }
         // Birth/death events for resident and dropped extents only; their `died` steps were
         // computed against every allocation so reuse by non-resident tensors kills them at the
         // exact allocation index where `Index::extend` would drop them.
@@ -2958,18 +2862,7 @@ impl Applied {
             return None;
         };
         let pos = self.holds[t].get(&u)?.iter().position(|&x| x == tile)?;
-        let base = self.plan.below_at(t).unwrap_or(self.region_base + offset);
-        Some(base + pos as u64 * self.graph.tensors[t].slot_bytes)
-    }
-
-    /// The lowest address the plan keeps anything at: the region's base, or lower where it keeps
-    /// tensors below the region.
-    pub fn floor(&self) -> u64 {
-        self.plan
-            .below
-            .keys()
-            .filter_map(|&t| self.plan.below_at(t))
-            .fold(self.region_base, u64::min)
+        Some(self.region_base + offset + pos as u64 * self.graph.tensors[t].slot_bytes)
     }
 
     /// The units that hold tile `tile` of `t`, by the address they hold it at.
@@ -3074,12 +2967,19 @@ impl Applied {
                         done += n;
                     }
                 } else if let Some(h) = self.plan.held.get(&t) {
-                    let to = self.address(t, h.holders[0], tile).ok_or_else(|| {
-                        format!("op {k}: tile {tile} of held tensor {t} has no holder")
-                    })? + byte;
+                    let before = out.len();
                     for &v in &h.holders {
+                        let Some(at) = self.address(t, v, tile) else {
+                            continue;
+                        };
                         let (x, y) = self.coords[v];
-                        out.push([op::WRITE_L1, x as u32, y as u32, to as u32, w[4], len, 0, 0]);
+                        let to = (at + byte) as u32;
+                        out.push([op::WRITE_L1, x as u32, y as u32, to, w[4], len, 0, 0]);
+                    }
+                    if out.len() == before {
+                        return Err(format!(
+                            "op {k}: tile {tile} of held tensor {t} has no holder"
+                        ));
                     }
                 } else {
                     for (at, units) in self.holders(t, tile) {
@@ -3177,7 +3077,7 @@ pub fn rectangles(tiles: &[(u8, u8)]) -> Vec<((u8, u8), (u8, u8))> {
     out
 }
 
-/// How a row that many units read whole reaches them (`docs/completed-plans/planned-l1-residency.md` 2f):
+/// How a row that many units read whole reaches them (`docs/guide/l1-residency.md`):
 /// a product's packed `A`, RMSNorm's twin. Its producers each hold a few of its face rows; every
 /// reader needs all of them. [`crate::session::Session::probe_row_delivery`] measures each.
 #[doc(hidden)]
@@ -3190,16 +3090,37 @@ pub enum RowScheme {
     /// multicasts it to every rectangle of the other readers (2e: ~250 us a multiply, the
     /// rectangles' multicasts serialized).
     Multicast,
-    /// 2f (c): [`RowScheme::Multicast`], its multicasts marked as runs
-    /// ([`tt_isa::dm::MCAST_RUN_ACKS`]): a producer's acknowledgements counted once, after its last.
+    /// [`RowScheme::Multicast`], its multicasts marked as runs
+    /// ([`tt_isa::dm::MCAST_RUN_ACKS`]): each one's acknowledgements waited for by the next.
     MulticastRunAcks,
-    /// 2f (a): each producer writes each face row to `h` holders among the readers ([`holders`]);
+    /// Each producer writes each face row to `h` holders among the readers ([`holders`]);
     /// each reader pulls the row whole from its holder, one `READ_L1` a request.
     Held(usize),
-    /// 2f (b): each producer writes each face row to one gatherer (the middle reader); an op of its
+    /// Each producer writes each face row to one gatherer (the middle reader); an op of its
     /// own then multicasts the row whole from there, a request at a time, to every rectangle of the
     /// other readers, which read their own copy.
     Relay,
+}
+
+/// The rows of `g` a plan of `place` holds on `h` readers of each group that reads them alike
+/// ([`Rows::Held`]): a row every reader reads whole (one group), and [`Tensor::grouped_rows`].
+fn held_rows(g: &Graph, place: &[Place], h: usize) -> BTreeMap<usize, Held> {
+    let held = |(t, p): (usize, &Place)| {
+        let tensor = &g.tensors[t];
+        let resident = matches!(p, Place::Resident { .. });
+        if !(resident && (tensor.replicated() || tensor.grouped_rows())) {
+            return None;
+        }
+        let (mut all, mut of) = (Vec::new(), BTreeMap::new());
+        for readers in tensor.reader_groups().values() {
+            let (holders, theirs) = holders(readers, h);
+            all.extend(holders);
+            of.extend(theirs);
+        }
+        all.sort_unstable();
+        Some((t, Held { holders: all, of }))
+    };
+    place.iter().enumerate().filter_map(held).collect()
 }
 
 /// The holders of a row read whole by `readers` (ascending unit indices) when `h` of them hold it
@@ -3357,8 +3278,8 @@ fn first_fit(
     (offsets, region)
 }
 
-/// Ops within which two classes' lifetimes are near (slice 5, `slot-gap`, row N3 of
-/// `docs/plans/inkling-codesign-loop.md`): a class whose bytes another one's last read left fewer
+/// Ops within which two classes' lifetimes are near
+/// (`docs/guide/l1-residency.md`): a class whose bytes another one's last read left fewer
 /// than this many ops before is written by an op that waits for that read on every unit that made
 /// it (a write-after-read barrier the GDDR round trip used to hide). 2 measured -0.1 ms ahead of 1.
 const NEAR_OPS: usize = 2;
@@ -3369,7 +3290,7 @@ fn near(a: &[(usize, usize)], b: &[(usize, usize)], near: usize) -> bool {
         .any(|&(sa, ea)| b.iter().any(|&(sb, eb)| sa <= eb + near && sb <= ea + near))
 }
 
-/// The repair after a fit that fits (slice 5): the classes `kept`, earliest first (then first), each
+/// The repair after a fit that fits: the classes `kept`, earliest first (then first), each
 /// sharing bytes with a class whose lifetimes come within `near` ops of its own, move to the lowest
 /// place that shares bytes with none of the classes within `near` ops of it -- those it overlaps in
 /// time among them -- where that place ends within `budget`. A class with no such place stays where
@@ -3460,7 +3381,7 @@ fn lowest_free(conflicts: &mut [(u64, u64)], bytes: u64) -> u64 {
         .expect("past every conflict fits")
 }
 
-/// The planner as it was before `docs/plans/residency-scaling.md` (one class left out a fit, each
+/// The planner in its first, slow form (one class left out a fit, each
 /// fit quadratic in the classes): the reference the new one is held to, plan for plan.
 #[cfg(test)]
 impl Plan {
@@ -3622,18 +3543,7 @@ impl Plan {
                     }
                 }
                 let held = match rows {
-                    Rows::Held(h) => place
-                        .iter()
-                        .enumerate()
-                        .filter(|&(t, p)| {
-                            matches!(p, Place::Resident { .. }) && g.tensors[t].replicated()
-                        })
-                        .map(|(t, _)| {
-                            let readers: Vec<usize> = g.tensors[t].read_by().into_keys().collect();
-                            let (holders, of) = holders(&readers, h);
-                            (t, Held { holders, of })
-                        })
-                        .collect(),
+                    Rows::Held(h) => held_rows(g, &place, h),
                     _ => BTreeMap::new(),
                 };
                 return Plan {
@@ -3645,8 +3555,6 @@ impl Plan {
                     pinned: true,
                     held,
                     dropped,
-                    below: BTreeMap::new(),
-                    below_top: 0,
                 };
             }
             let worst = match leave {
@@ -3698,7 +3606,7 @@ impl Plan {
 /// and its first fit as they are, a class's bytes read once, and a fit skipped only where the bytes
 /// live at one op already exceed the budget (a fit puts classes live at one op in disjoint ranges, so
 /// its region is at least their sum; every fit it does make is checked against that bound). The new
-/// planner is held to it where the reference itself takes hours (`docs/plans/residency-scaling.md`).
+/// planner is held to it where the reference itself takes hours (`docs/guide/l1-residency.md`).
 #[cfg(test)]
 impl Plan {
     pub(crate) fn make_rows_certified(
@@ -3888,18 +3796,7 @@ impl Plan {
                     }
                 }
                 let held = match rows {
-                    Rows::Held(h) => place
-                        .iter()
-                        .enumerate()
-                        .filter(|&(t, p)| {
-                            matches!(p, Place::Resident { .. }) && g.tensors[t].replicated()
-                        })
-                        .map(|(t, _)| {
-                            let readers: Vec<usize> = g.tensors[t].read_by().into_keys().collect();
-                            let (holders, of) = holders(&readers, h);
-                            (t, Held { holders, of })
-                        })
-                        .collect(),
+                    Rows::Held(h) => held_rows(g, &place, h),
                     _ => BTreeMap::new(),
                 };
                 return Plan {
@@ -3911,8 +3808,6 @@ impl Plan {
                     pinned: true,
                     held,
                     dropped,
-                    below: BTreeMap::new(),
-                    below_top: 0,
                 };
             }
             let worst = match leave {
@@ -4064,7 +3959,7 @@ mod tests {
     /// The recorded graphs in `TT_RESIDENCY_GRAPHS` (a directory of [`Graph::write_text`] files:
     /// `TT_PROBE_RESIDENCY_GRAPHS` writes them), each planned as the session plans it, timed; and
     /// what the plan is. Host only; `cargo test -p tt-kernels --release --lib bench_recorded --
-    /// --ignored --nocapture` (`docs/plans/residency-scaling.md`).
+    /// --ignored --nocapture` (`docs/guide/l1-residency.md`).
     #[test]
     #[ignore = "a bench over recorded graphs: TT_RESIDENCY_GRAPHS=<dir>"]
     fn bench_recorded_graphs() {
@@ -4184,82 +4079,6 @@ mod tests {
             of(None, [op::READ_TRANSPOSED, 0, 0, 0, 0, 64, 0, 0]),
             TRANSPOSED
         );
-    }
-
-    /// L1 dataflow 1B: what a one-slot region leaves out for room goes below it, clear of every op
-    /// it lives across and of each other, the period's addresses kept; an op reaching into one,
-    /// or a tensor read where it is not written, is refused by name.
-    #[test]
-    fn what_the_region_leaves_out_goes_below_it_clear_of_every_op() {
-        let mut g = residual(4);
-        let top = tt_isa::l1::DATA.end;
-        let mut plan = Plan::make_rows(&g, SLOT, Rows::Held(2), |_: &Op, u: &Use| u.plain);
-        let room_before = plan
-            .place
-            .iter()
-            .filter(|p| matches!(p, Place::Gddr(Reason::Room)))
-            .count();
-        assert!(room_before > 0, "a one-slot region leaves some out");
-        let kept = plan.place_below(&g, top);
-        assert!(kept > 0, "some go below");
-        plan.check(&g).unwrap();
-        for &t in plan.below.keys() {
-            let at = plan.below_at(t).unwrap();
-            let (a, z) = g.tensors[t].lifetime().unwrap();
-            assert!((a..=z).all(|k| g.ops[k].l1_top <= at), "tensor {t}");
-        }
-        // An op reaching into one: refused by name.
-        let (&t, _) = plan.below.iter().next().unwrap();
-        let (a, _) = g.tensors[t].lifetime().unwrap();
-        let saved = g.ops[a].l1_top;
-        g.ops[a].l1_top = plan.below_at(t).unwrap() + SLOT;
-        assert_eq!(
-            plan.check(&g),
-            Err(Hazard::OverlapsOpScratch { tensor: t, op: a })
-        );
-        g.ops[a].l1_top = 0;
-        assert_eq!(
-            plan.check(&g),
-            Err(Hazard::OverlapsOpScratch { tensor: t, op: a })
-        );
-        g.ops[a].l1_top = saved;
-        plan.check(&g).unwrap();
-        // Two below at one depth while both live: refused.
-        let live: Vec<usize> = plan.below.keys().copied().collect();
-        let pair = live.iter().find_map(|&x| {
-            let (sx, ex) = g.tensors[x].lifetime()?;
-            live.iter()
-                .copied()
-                .find(|&y| {
-                    let (sy, ey) = g.tensors[y].lifetime().unwrap();
-                    x != y && sx <= ey && sy <= ex
-                })
-                .map(|y| (x, y))
-        });
-        if let Some((x, y)) = pair {
-            let mut forged = plan.clone();
-            let d = forged.below[&x];
-            forged.below.insert(y, d);
-            if let Place::Resident { offset, .. } = &mut forged.place[y] {
-                *offset = d;
-            }
-            assert!(matches!(forged.check(&g), Err(Hazard::Overlap { .. })));
-        }
-        // A tensor read on a unit that does not write it never goes below; forged there, refused.
-        let mut g2 = residual(2);
-        g2.tensors[3].uses[1].reads.insert(1, [0].into());
-        assert!(!g2.tensors[3].owner_local());
-        let mut p2 = Plan::make_rows(&g2, SLOT, Rows::Gddr, |_: &Op, u: &Use| u.plain);
-        p2.place_below(&g2, top);
-        assert!(!p2.below.contains_key(&3));
-        p2.place[3] = Place::Resident {
-            class: usize::MAX,
-            offset: 0,
-            bytes: SLOT,
-        };
-        p2.below.insert(3, 0);
-        p2.below_top = top;
-        assert_eq!(p2.check(&g2), Err(Hazard::NotOwnerLocal { tensor: 3 }));
     }
 
     /// For the census: each tensor of `eligible` at the shallowest depth below `DATA`'s top where it
@@ -4812,7 +4631,7 @@ mod tests {
         );
         assert_ne!(xs[0], hs[0]);
         // At most three live at once (x, y and h at the first add): the fit takes three slots,
-        // and with room the repair gives each of a layer's five classes its own (slice 5).
+        // and with room the repair gives each of a layer's five classes its own.
         assert_eq!(p.region, 5 * ONE);
         let plain = Plan::make_within(&g, 3 * ONE, |_, _| true);
         plain.check(&g).expect("the plan keeps its rules");
@@ -4910,7 +4729,7 @@ mod tests {
         n
     }
 
-    /// Slice 5: two tensors one op apart (`a` read by op 1, `b` written by op 2) share a slot in the
+    /// Two tensors one op apart (`a` read by op 1, `b` written by op 2) share a slot in the
     /// fit, beside `c`, which `b`'s last reader writes. With room for three slots the repair moves
     /// `a` off `b`'s; with room for two (the fit) they stay together, and nothing leaves the region
     /// for it. Either plan keeps the rules.
@@ -4939,7 +4758,7 @@ mod tests {
         assert!(near_sharing(&tight, &g) > 0);
     }
 
-    /// Slice 5 over random graphs: every plan's region stays within its budget, every plan that
+    /// Over random graphs: every plan's region stays within its budget, every plan that
     /// keeps the fit's classes keeps the rules, and with room no tensor shares bytes with one near
     /// it in ops.
     #[test]
@@ -5421,6 +5240,70 @@ mod tests {
         }
     }
 
+    /// Two rows (a tile each), each read by six units of its own: held on two of each row's readers,
+    /// each piece written to its row's holders alone and each reader served by one of its own row's.
+    /// A reader of both rows is a group of its own. Written a tile a move, nothing is held; nor where
+    /// more groups read a tile than it is worth writing to.
+    #[test]
+    fn each_group_s_row_is_held_by_its_own_readers() {
+        const ROWS: [&[u32]; 2] = [&[0], &[1]];
+        let mut alloc = crate::tensor::DramAlloc::new(&tt_isa::dram::Dram::FULL);
+        alloc.start_log();
+        let twin = crate::tensor::DramTensor::alloc(&mut alloc, 64, 32).unwrap();
+        let index = Index::new(alloc.logged());
+        let of_two_rows = |pieces: usize, more: &[&'static [u32]]| {
+            let writes: Vec<Access> = (0..2 * pieces)
+                .map(|u| (0, u, true, ROWS[u / pieces]))
+                .collect();
+            let mut reads: Vec<Access> = (0..12).map(|u| (0, u, false, ROWS[u / 6])).collect();
+            reads.extend(
+                more.iter()
+                    .zip(12..)
+                    .map(|(&tiles, u)| (0, u, false, tiles)),
+            );
+            let g = graph(&[6], &[("pack_row", &writes), ("matmul", &reads)]);
+            let plan = Plan::make_rows(&g, 96 << 10, Rows::Held(2), |_, _| true);
+            plan.check(&g).unwrap();
+            assert!(matches!(plan.place[0], Place::Resident { .. }));
+            (g, plan)
+        };
+        let (g, plan) = of_two_rows(2, &[]);
+        let held = &plan.held[&0];
+        assert_eq!(held.holders, [1, 4, 7, 10]);
+        let of: Vec<usize> = held.of.values().copied().collect();
+        assert_eq!(of, [1, 1, 1, 4, 4, 4, 7, 7, 7, 10, 10, 10]);
+        // A reader served by the other row's holder is refused.
+        let mut bad = plan.clone();
+        bad.held.get_mut(&0).unwrap().of.insert(0, 7);
+        assert_eq!(bad.check(&g), Err(Hazard::NotHeld { tensor: 0 }));
+
+        let coords: Vec<(u8, u8)> = (1..13).map(|x| (x, 2)).collect();
+        let base = tt_isa::l1::DATA.end - (96 << 10);
+        let a = Applied::new(g, plan, vec![0, 0], base, coords).unwrap();
+        for (row, holders) in [(0, [1, 4]), (1, [7, 10])] {
+            // Output tiles `32 row..` of the pack: this row's pieces.
+            let writes = crate::tensor::packed_twin_writes(&twin, 32 * row, 16, 0x4_0000);
+            let out = a.rewrite(&index, 0, 2 * row, &writes).unwrap();
+            assert_eq!(out.len(), 2 * writes.len());
+            for (w, pair) in writes.iter().zip(out.chunks(2)) {
+                let (_, tile, byte) = index.locate(w[1], w[3]).unwrap();
+                assert_eq!(tile as usize, row);
+                for (e, v) in pair.iter().zip(holders) {
+                    let to = (a.address(0, v, tile).unwrap() + byte) as u32;
+                    let x = a.coords[v].0 as u32;
+                    assert_eq!(*e, [op::WRITE_L1, x, 2, to, w[4], 64, 0, 0]);
+                }
+            }
+        }
+
+        let (_, both) = of_two_rows(2, &[&[0, 1]]);
+        assert_eq!(both.held[&0].holders, [1, 4, 7, 10, 12]);
+        assert_eq!(both.held[&0].of[&12], 12);
+        assert!(of_two_rows(1, &[]).1.held.is_empty());
+        let many: [&[u32]; 4] = [&[0, 2], &[0, 3], &[0, 4], &[0, 5]];
+        assert!(of_two_rows(2, &many).1.held.is_empty());
+    }
+
     /// Phase 3: a product's output (`[1, 4]` tiles, tensor 0) written by `SCATTER`s, units 0 and 1
     /// two columns each, and read by the next op sharded: tile 0 by its writer, tile 1 by unit 2,
     /// tile 2 by unit 3, tile 3 by units 4 and 5 (a RoPE partner). Each expanded write is plain
@@ -5529,7 +5412,7 @@ mod tests {
         assert_eq!(held.plan.check(&held.graph), Ok(()));
     }
 
-    /// 2g: a tensor the graph makes and never reads (tensor 1, beside a held twin) has its writes
+    /// A tensor the graph makes and never reads (tensor 1, beside a held twin) has its writes
     /// dropped: they leave the list, the twin's are rewritten as before. A read of it is refused
     /// by the rewrite, and a plan dropping a tensor that is read by the check.
     #[test]
@@ -5616,6 +5499,72 @@ mod tests {
             uses: vec![u(vec![one(0, &[0]), one(1, &[1])]), u(vec![one(0, &[1])])],
         };
         assert_eq!(t.bytes_a_unit(), (2 * SLOT).div_ceil(ALIGN) * ALIGN);
+    }
+
+    /// The other card writes a landing tensor, and this card's E1 reads a sent one, unordered with
+    /// this card's ops but by the exchanges: no op's tensor takes a landing's slots, no landing an
+    /// op's or one freed since the last exchange, nothing a sent one's until two exchanges on, and
+    /// no landing the first exchange's.
+    #[test]
+    fn a_capture_reuses_what_crosses_only_once_the_other_card_is_past_it() {
+        let mut alloc = crate::tensor::DramAlloc::new(&tt_isa::dram::Dram::FULL);
+        alloc.start_pool();
+        let n = alloc.channel_count();
+        let base = |p: &Placement| p.extents().next().unwrap().1;
+        // One exchange: a part made and sent, the other's landed, both read and freed.
+        let exchange = |alloc: &mut crate::tensor::DramAlloc| {
+            let part = alloc.alloc(n).unwrap();
+            let land = alloc.landing(|a| a.alloc(n)).unwrap();
+            alloc.note_exchange([&part].into_iter(), true);
+            assert!(alloc.give_to_pool(&part) && alloc.give_to_pool(&land));
+            (base(&part), base(&land))
+        };
+        let turns: Vec<(u64, u64)> = (0..9).map(|_| exchange(&mut alloc)).collect();
+        let (parts, lands): (Vec<_>, Vec<_>) = turns.into_iter().unzip();
+        assert!(
+            parts.iter().all(|p| !lands.contains(p)),
+            "{parts:?} {lands:?}"
+        );
+        for w in [&parts, &lands].iter().flat_map(|x| x.windows(2)) {
+            assert_ne!(w[0], w[1], "{parts:?} {lands:?}");
+        }
+        assert!(!lands[1..].contains(&lands[0]), "the next replay's first");
+        // Reused at all: two landings in turn beside the first's, and two parts.
+        let count = |x: &[u64]| x.iter().collect::<std::collections::BTreeSet<_>>().len();
+        assert_eq!(
+            (count(&lands), count(&parts)),
+            (3, 2),
+            "{parts:?} {lands:?}"
+        );
+        // The trace keeps every slot it took.
+        let kept = alloc.take_pool();
+        let kept = kept.own.bytes() + kept.exchanged.iter().map(|r| r.2).sum::<u64>();
+        assert_eq!(kept, 5 * n as u64 * tt_isa::dm::TILE_SLOT);
+    }
+
+    /// A tensor sent in the last exchange out of other traces' scratch and given back before the capture
+    /// ends outlives it there, since the other card may still read it, but nobody holds it: it has no
+    /// serial to wait for. One its caller holds has.
+    #[test]
+    fn what_was_sent_last_from_shared_scratch_outlives_the_capture_unheld() {
+        let mut alloc = crate::tensor::DramAlloc::new(&tt_isa::dram::Dram::FULL);
+        let n = alloc.channel_count();
+        let lent = 64 * tt_isa::dm::TILE_SLOT;
+        let shared = crate::scratch::Ranges::of((0..n).map(|c| (c, 1 << 20, lent)));
+        alloc.start_log();
+        alloc.start_pool_over(&shared, Default::default());
+        let sent = [0, 1].map(|_| {
+            let part = alloc.alloc(n).unwrap();
+            alloc.note_exchange([&part].into_iter(), true);
+            assert!(alloc.give_to_pool(&part));
+            part
+        });
+        let held = alloc.alloc(n).unwrap();
+        let mut outlived = alloc.take_pool().outlived;
+        outlived.sort_by_key(|o| o.1);
+        // The first is the pool's again: an exchange came after it.
+        let _ = sent;
+        assert_eq!(outlived, [(None, 1), (Some(held.serial()), 2)]);
     }
 
     /// A capture that reuses its GDDR (`DramAlloc::start_pool`): `a` freed into the pool beside
@@ -5832,7 +5781,8 @@ mod tests {
             index: Default::default(),
             reuse: false,
             pooled,
-            pool: Vec::new(),
+            pool: Default::default(),
+            within: false,
         }
     }
 
@@ -6065,6 +6015,50 @@ mod tests {
         assert_eq!(applied.verify_threads(&clean, &log, 1), Ok(()));
         assert_eq!(applied.verify_threads(&clean, &log, 4), Ok(()));
         assert_eq!(reference_verify(&clean), Ok(()));
+
+        // The same moves, and `t0` (resident) or `t1` (dropped) kept past the capture: its reader
+        // would find what GDDR held before.
+        let again = |freed: Vec<Placement>, pooled: Vec<Placement>, agent: Option<&Placement>| {
+            let mut ops = vec![
+                make_test_op_one("a", "w", 0..1, 2, 10),
+                make_test_op_one("b", "r", 1..2, 2, 20),
+                make_test_op_one("c", "w", 2..3, 3, 30),
+                make_test_op_one("d", "r", 3..4, 3, 40),
+            ];
+            if let Some(p) = agent {
+                let mut desc = crate::graph::OpDesc::test();
+                desc.agent = Some("e1");
+                desc.reads.push(crate::graph::Declared::of(p));
+                ops[1].desc = std::sync::Arc::new(desc);
+            }
+            let unit = UnitCapture {
+                stream: vec![l1_op, l1_op, write(c2, o2), read(c2, o2)],
+                ..Default::default()
+            };
+            let c = make_test_capture(vec![unit], ops, freed, pooled);
+            applied.verify_threads(&c, &log, 1)
+        };
+        let (f, p) = (vec![t1.clone()], vec![t0.clone()]);
+        assert_eq!(
+            again(f.clone(), p.clone(), None),
+            Ok(()),
+            "as the clean one"
+        );
+        let outlives = |t: usize| {
+            Err(format!(
+                "tensor {t}, never in GDDR by the plan, outlives the capture"
+            ))
+        };
+        assert_eq!(again(f.clone(), vec![], None), outlives(0));
+        assert_eq!(again(vec![], p.clone(), None), outlives(1));
+        // Or read by the other card's E1 while the capture runs.
+        let sent = |t: usize| {
+            Err(format!(
+                "tensor {t}, never in GDDR by the plan, is moved by e1 at op 1"
+            ))
+        };
+        assert_eq!(again(f.clone(), p.clone(), Some(&t0)), sent(0));
+        assert_eq!(again(f, p, Some(&t1)), sent(1));
 
         // 2) Dropped tensor t1 leaks at op 0, resident tensor t0 leaks at op 1 via PAIR_CALL:
         //    resident() comes before dropped, so t0 at op 1 must be reported.

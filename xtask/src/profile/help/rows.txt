@@ -1,0 +1,40 @@
+usage: cargo xtask profile rows <run> <file> [options]
+
+  The lines of one of the profile's TSV files, for what the other commands do not answer.
+  Use it in place of awk: it knows the columns by name and says what was left out.
+
+  <file> is ops, skew (each unit of an op), channels, tails, replays, waits (the data mover),
+  or what the profile was asked to add: pipeline, nc, entries, release, counters, stamps.
+
+options:
+  --columns           list the file's columns, each with its first value
+  --trace <trace>     only this trace's lines
+  --where <test>      only lines that pass: <column><comparison><value>, with one of
+                      = != > >= < <= or ~ (contains) !~ (does not). Give it again to add a
+                      test. Quote it. A blank cell passes no > >= < <=
+  --cols <a,b,...>    which columns, in this order
+  --sort <column>     largest first (blank cells last); --asc for smallest first
+  -n <count>, --all   how many (20), or all
+  --chip <text>       which profile, where the run has several
+  --tsv               plain rows
+
+  The last line gives the sum over all matching lines, also those not shown; of
+  replays.tsv it gives the median.
+
+examples:
+  $ cargo xtask profile rows latest skew --trace Step --where index=11 --cols unit,work_us,wait_us --sort work_us -n 3
+  Step(9216): 12 of 12 ops timed, 2.35 of 2.40 ms a replay on the card
+  unit   work_us  wait_us
+    26  1452.964  1.002
+    24  1424.384  28.750
+    36  1400.776  52.500
+  ... 6 more rows not shown (-n <count> or --all)
+  9 of 147 rows match; the sum of all of them: work_us 11407.239, wait_us 1674.899
+
+  $ cargo xtask profile rows latest ops --trace Step --where 'label~matmul' --where 'span_us>50' --cols index,span_us,gbps,label
+  Step(9216): 12 of 12 ops timed, 2.35 of 2.40 ms a replay on the card
+  index   span_us   gbps  label
+      1    95.667  166.0  float_matmul
+      6    95.460  166.4  float_matmul
+     11  1452.347  406.8  float_matmul
+  3 of 22 rows match; the sum of all of them: span_us 1643.474

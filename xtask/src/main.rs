@@ -22,6 +22,7 @@ mod pin;
 mod pipeline_report;
 mod plan;
 mod plan_score;
+mod profile;
 mod profile_diff;
 mod ship;
 mod silicon;
@@ -66,6 +67,7 @@ fn main() -> ExitCode {
         Some("plan-fit") => plan::fit(args),
         Some("plan-score") => plan_score::run(args),
         Some("plan-estimate") => plan::estimate(args),
+        Some("profile") => profile::run(args),
         Some("profile-diff") => profile_diff::run(args),
         Some("fw-size") => fw_size::run(args),
         Some("pipeline-report") => pipeline_report::run(args),
@@ -98,8 +100,9 @@ tasks:
                           vit-tiny, smollm2-135m, smollm2-1.7b-instruct) and test
                           images (images) into vendor/weights/<name>/ and verify
                           each against its pinned length and SHA-256; tt-models
-                          reads them. The larger architectures (qwen3.5-4b,
-                          nemotron-3.5-bolt-e4b, moss-image-base) are
+                          reads them. The larger checkpoints (qwen3.5-4b,
+                          nemotron-3.5-bolt-e4b, moss-image-base,
+                          inkling-2-mini, qwen4-35b-a3b, muse-glimmer-1.5) are
                           fetched only when named with --model
   fetch-burn-tests [--force]
                           download Burn's backend test suite (the pinned tag's
@@ -110,7 +113,7 @@ tasks:
                           from the pinned cfg_defines.h; --check fails if the
                           committed file is out of date rather than rewriting it
   gen-isa [--check]       regenerate tt-isa's instruction table from the pinned
-                          Bits32.lua, cross-checked against the specification's
+                          Bits32.py, cross-checked against the specification's
                           syntax blocks; --check fails if the committed file is
                           out of date rather than rewriting it
   gen-burn-ops [--check]
@@ -118,11 +121,11 @@ tasks:
                           operations from the pinned burn-backend source;
                           --check fails if the committed file is out of date
   burn-coverage [--check]
-                          regenerate docs/plans/burn-op-coverage.md: each Burn
+                          regenerate docs/guide/burn-op-coverage.md: each Burn
                           trait method native, composed or unsupported, with a
                           disposition for every unsupported one; --check also
                           fails on a missing or stale disposition
-  check-isa-sources       parse the pinned Bits32.lua and report what it holds,
+  check-isa-sources       parse the pinned Bits32.py and report what it holds,
                           without generating anything
   check-no-flex-in-backend assert burn-tt has no Flex dependency, including tests
   check-no-sim-in-ship    assert tt-ttsim is absent from shippable dependency graphs

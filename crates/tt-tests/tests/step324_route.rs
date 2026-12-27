@@ -1,5 +1,5 @@
-//! Slice 1 of `docs/plans/inkling-codesign-loop.md` (spec
-//! `docs/plans/inkling-codesign-loop/slice-1-router.md`): **a MoE visit's router as one joined op**,
+//! A mixture-of-experts router's joined ops
+//! (`docs/guide/mixture-of-experts.md`): **a MoE visit's router as one joined op**,
 //! the micro-harness. A router (`tt_models::moe::sigmoid_routing`, Inkling's; `softmax_routing`,
 //! Qwen4's) captured on `Tt` at its real shape on ttsim, its trace's entries counted.
 
@@ -355,7 +355,7 @@ mod products {
         }
     }
 
-    /// Q4 (`docs/plans/qwen4-loop.md`): a router's `t` rows of scores as one op
+    /// `docs/guide/mixture-of-experts.md`: a router's `t` rows of scores as one op
     /// ([`Session::sum_products_columns`], `x` the hidden rows transposed), each column's sums bit
     /// for bit its own composition: Qwen4's router (`[2048, 256]`, a chunk's 16 rows) and
     /// Inkling's shape, then ragged ones, one column, and more columns than a tile holds (column
@@ -870,7 +870,7 @@ mod tail {
     }
 }
 
-/// Q4 (`docs/plans/qwen4-loop.md`): a router's `t` rows of logits as one op through Burn
+/// `docs/guide/mixture-of-experts.md`: a router's `t` rows of logits as one op through Burn
 /// (`burn_tt::row_products`, Qwen4's `moe`), against the composition it replaces, a row at a time
 /// (`(x_i.reshape([h, 1]) * w).sum_dim(0)`, then `cat`) on `TtBackend`, bit for bit: Qwen4's
 /// router shape (`[2048, 256]`), a chunk's 16 rows and a step's one, on `TtBackend` and through

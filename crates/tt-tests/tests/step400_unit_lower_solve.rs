@@ -1,4 +1,4 @@
-//! The fused chunkwise delta rule's solve on the device (`docs/plans/compute-bound-prefill.md` Q3):
+//! The fused chunkwise delta rule's solve on the device (`docs/learnings/prefill-prior-art.md` section 1):
 //! `tt_kernels::sfpu::solve`, `Y = (I + A)^-1 X` by forward substitution in F32 on the SFPU, one
 //! tile pair unpacked to `Dst` rows 0 and 64, run, and packed from row 128 (as `step26_sfpu_isa`).
 //!

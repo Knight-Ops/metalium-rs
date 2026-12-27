@@ -1,4 +1,4 @@
-//! Long context (`docs/plans/long-context.md`): a decoder's traces build, fit and generate at
+//! Long context (`docs/guide/attention.md`): a decoder's traces build, fit and generate at
 //! real context lengths, not only the 512 positions everything ran at before.
 //!
 //! What failed (2026-10-23): a `TracedGenerator` holds every trace's programs in one unit's

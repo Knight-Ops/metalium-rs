@@ -1,5 +1,5 @@
-//! A trace whose programs outgrow a unit's program cache (`docs/plans/compute-bound-prefill.md`
-//! Q2, `Session::set_program_segments`): the capture begins a program segment where its own
+//! A trace whose programs outgrow a unit's program cache (`docs/guide/traced-execution.md`,
+//! `Session::set_program_segments`): the capture begins a program segment where its own
 //! programs fill the unit, instead of being refused, and the trace's stream copies back, by the
 //! unit's B mover from the trace's program store in GDDR, each program it runs from there on that
 //! a replay will not have left in the cache.
@@ -22,13 +22,19 @@
 //!   (`check_replay_records`). An eager op, the other trace's replay or a cleared cache between two
 //!   makes the next one walk, and every output stays the eager one.
 //!
+//! - **Its first replay, straight after the capture on many units, copies back what was stored**:
+//!   the op that stores the trace ("store trace") runs on a few units, and a unit's first program
+//!   copies are ordered after it (`Trace::store_landed`). Watched failing
+//!   (`probe_unfenced_store`): a unit copies the program store before it is written, and a role
+//!   runs words of zeros.
+//!
 //! Watched failing (the simulator only: on silicon a wrong program can hang a core): with the
 //! copies left out of the stream (`probe_skip_stream_restore`), a replay runs what the first
 //! segment left at the later segments' addresses, and its outputs are not the eager ones, or the
 //! simulator refuses it.
 
 use tt_kernels::kind;
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::{Session, Spread, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::tensor::{DramTensor, Eltwise, TensorError};
 use tt_kernels::trace::TraceError;
@@ -73,13 +79,18 @@ type Transport<'a> = tt_kmd::Kmd;
 
 #[cfg(not(feature = "silicon"))]
 fn open<R>(f: impl FnOnce(&mut Session<Transport<'_>>) -> R) -> Result<(), String> {
+    open_on(TileChoice::First, f)
+}
+
+#[cfg(not(feature = "silicon"))]
+fn open_on<R>(
+    tiles: TileChoice,
+    f: impl FnOnce(&mut Session<Transport<'_>>) -> R,
+) -> Result<(), String> {
     fork_scope(|| {
         let mut sim = tt_ttsim::Simulator::open().unwrap();
         let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(dev, tt_firmware_images::ROLES, TileChoice::First, |_, _| {
-            Ok(None)
-        })
-        .unwrap();
+        let mut s = Session::open(dev, tt_firmware_images::ROLES, tiles, |_, _| Ok(None)).unwrap();
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         f(&mut s);
@@ -89,11 +100,19 @@ fn open<R>(f: impl FnOnce(&mut Session<Transport<'_>>) -> R) -> Result<(), Strin
 
 #[cfg(feature = "silicon")]
 fn open<R>(f: impl FnOnce(&mut Session<Transport<'_>>) -> R) -> Result<(), String> {
+    open_on(TileChoice::First, f)
+}
+
+#[cfg(feature = "silicon")]
+fn open_on<R>(
+    tiles: TileChoice,
+    f: impl FnOnce(&mut Session<Transport<'_>>) -> R,
+) -> Result<(), String> {
     fork_scope(|| {
         let mut s = Session::open_card(
             tt_tests::backend::device_index(),
             tt_firmware_images::ROLES,
-            TileChoice::First,
+            tiles,
         )
         .unwrap();
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
@@ -156,12 +175,14 @@ fn program_bytes<T: tt_device::Transport>(s: &mut Session<T>, ops: Ops<T>) -> u6
 
 /// What a run of [`segmented`] saw: each replay's outputs against the eager ones, in order
 /// (segmented, fitting, segmented, per input), the eager ops' again after the last, and the
-/// segmented trace's copies and their bytes.
+/// segmented trace's copies and their bytes, and the replays that called its stored list of its
+/// first programs' copies.
 struct Run {
     same: Vec<bool>,
     eager_after: bool,
     copies: u32,
     copy_bytes: u64,
+    stored: u64,
 }
 
 /// The cache cut to two thirds of the segmented trace's programs; both traces captured; each
@@ -208,6 +229,7 @@ fn segmented<T: tt_device::Transport>(s: &mut Session<T>) -> Run {
     );
     assert_eq!(fb.stream_restores, 0, "the trace that fits copies nothing");
     let mut same = Vec::new();
+    let stored = s.stored_restores();
     for (i, &seed) in seeds.iter().enumerate() {
         let x = s.upload(&values(seed, N), 1, N).unwrap();
         s.copy_into(&x, &xa).unwrap();
@@ -219,6 +241,7 @@ fn segmented<T: tt_device::Transport>(s: &mut Session<T>) -> Run {
         s.replay(a).unwrap();
         same.push(outputs(s, &ya) == want[i].0);
     }
+    let stored = s.stored_restores() - stored;
     // The eager ops after the last replay place their programs by the model the replays left.
     let x = s.upload(&values(seeds[0], N), 1, N).unwrap();
     let y = ops_a(s, &x);
@@ -230,6 +253,7 @@ fn segmented<T: tt_device::Transport>(s: &mut Session<T>) -> Run {
         eager_after,
         copies: fa.stream_restores,
         copy_bytes: fa.stream_restore_bytes,
+        stored,
     }
 }
 
@@ -239,6 +263,9 @@ fn a_trace_whose_programs_outgrow_the_cache_replays_as_the_eager_ops() {
         assert!(s.program_segments(), "program segments are the default");
         let run = segmented(s);
         assert!(run.copies > 0, "the trace copied no program");
+        // Every replay of the segmented trace, on its one unit: straight after itself, and after
+        // the other trace.
+        assert_eq!(run.stored, 6, "replays that called the stored copies");
         assert!(
             run.same.iter().all(|&x| x),
             "replays against eager: {:?}",
@@ -539,6 +566,7 @@ fn the_host_restores_the_first_segment_with_mover_restores_off() {
         s.set_mover_restore(false);
         let run = segmented(s);
         assert!(run.copies > 0, "the trace copied no program");
+        assert_eq!(run.stored, 0, "no copies are stored");
         assert!(
             run.same.iter().all(|&x| x),
             "replays against eager: {:?}",
@@ -599,8 +627,8 @@ fn without_the_copies_a_replay_runs_an_earlier_segment_s_programs() {
     }
 }
 
-/// The program store and the stream in pieces (`Session::set_trace_piece_bytes`, trace-records.md
-/// T-S): each copy's `READ` names its program's piece, each piece of the stream its own `CALL`.
+/// The program store and the stream in pieces (`Session::set_trace_piece_bytes`): each copy's
+/// `READ` names its program's piece, each piece of the stream its own `CALL`.
 /// The replays are still the eager ops, bit for bit.
 #[test]
 fn in_pieces_the_trace_still_replays_as_the_eager_ops() {
@@ -750,6 +778,234 @@ fn a_capture_scattered_in_a_cleared_cache_begins_a_segment() {
                 "kept"
             }
         );
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// A capture refused as scattered on one unit is taken again with that unit alone cleared
+/// (`Session::clear_scattered_programs`): on the other, which had room, the program it shares with
+/// a live trace stays where that trace holds it, so the two replayed in turn put nothing back
+/// there. The control: every unit cleared (`Session::clear_unprotected_programs`), it is packed over
+/// the live trace's, and each puts its own back at every replay. Both ways the replays are the
+/// eager ops.
+#[test]
+fn a_scattered_capture_moves_no_program_on_a_unit_that_had_room() {
+    use tt_kernels::program_cache::{Event, Outcome};
+    const FILLER: usize = 128;
+    let put_back = |e: &Event| match e {
+        Event::Restore { result, .. } | Event::RestoreQueued { result, .. } => {
+            matches!(result, Outcome::Upload(_))
+        }
+        _ => false,
+    };
+    open_on(TileChoice::Count(2), |s| {
+        // The live trace: two programs a unit, on both units.
+        let live = |s: &mut Session<_>, x: &DramTensor| {
+            s.set_spread(Spread::Fixed(2));
+            let a = s.eltwise(op(kind_sfpu::LOG), x, None).unwrap();
+            let y = s.eltwise(op(kind_sfpu::ATAN), x, None).unwrap();
+            vec![a, y]
+        };
+        // The other: the second of them on both units, then a chain on the first alone.
+        let other = |s: &mut Session<_>, x: &DramTensor, kinds: &[u32], filler: usize| {
+            s.set_spread(Spread::Fixed(2));
+            let y = s.eltwise(op(kind_sfpu::ATAN), x, None)?;
+            s.set_spread(Spread::Fixed(1));
+            Ok::<_, TensorError>(vec![y, spread(s, x, kinds, filler)?])
+        };
+        // Its programs are the live trace's in nothing but the one they share.
+        let chain = &SPREAD.map(|k| {
+            if k == kind_sfpu::ATAN {
+                kind_sfpu::RECIP
+            } else {
+                k
+            }
+        });
+        let x = s.upload(&values(1, N), 1, N).unwrap();
+        let y = live(s, &x);
+        let want_live = outputs(s, &y);
+        let y = other(s, &x, chain, 0).unwrap();
+        let want_other = outputs(s, &y);
+        let bytes = |s: &mut Session<_>, kinds: &[u32]| {
+            s.begin_trace().unwrap();
+            other(s, &x, kinds, 0).unwrap();
+            let id = s.end_trace().unwrap();
+            let f = s.trace_footprint(id).unwrap()[0].clone().unwrap();
+            s.release_trace(id).unwrap();
+            f.program_bytes
+        };
+        // Room for all of it only where it packs: what the last op needs lies in pieces.
+        let room = bytes(s, chain) + 64;
+
+        // The bytes the two traces put back, replayed in turn, once they have settled.
+        let round = |s: &mut Session<_>, alone: bool| {
+            s.limit_program_cache(room.next_multiple_of(16)).unwrap();
+            s.begin_trace().unwrap();
+            let ya = live(s, &x);
+            let a = s.end_trace().unwrap();
+            assert!(!s.clear_scattered_programs().unwrap(), "none was refused");
+            s.begin_trace().unwrap();
+            let _ = other(s, &x, chain, FILLER);
+            let refused = s.end_trace();
+            assert!(
+                matches!(
+                    refused,
+                    Err(TensorError::Trace(TraceError::ProgramsScattered(_)))
+                ),
+                "not scattered: {:?}",
+                refused.map(|id| id.raw())
+            );
+            match alone {
+                true => assert!(s.clear_scattered_programs().unwrap(), "no unit was named"),
+                false => s.clear_unprotected_programs().unwrap(),
+            }
+            s.begin_trace().unwrap();
+            let yb = other(s, &x, chain, FILLER).unwrap();
+            let b = s.end_trace().unwrap();
+            assert!(!s.clear_scattered_programs().unwrap(), "it was kept since");
+            // How many programs each unit puts back a round.
+            let mut each = Vec::new();
+            for i in 0..4 {
+                s.set_program_log(true);
+                s.replay(a).unwrap();
+                s.replay(b).unwrap();
+                let back = |log: &Vec<Event>| log.iter().filter(|e| put_back(e)).count();
+                each.push(s.take_program_log().iter().map(back).collect());
+                assert!(outputs(s, &ya) == want_live, "the live trace, round {i}");
+                assert!(outputs(s, &yb) == want_other, "the other, round {i}");
+            }
+            for id in [a, b] {
+                s.release_trace(id).unwrap();
+            }
+            eprintln!("cleared alone {alone}: programs put back, a unit each round: {each:?}");
+            each
+        };
+        let alone: Vec<Vec<usize>> = round(s, true);
+        assert!(alone.iter().all(|r| r[1] == 0), "{alone:?}");
+        assert!(
+            alone.iter().all(|r| r[0] > 0),
+            "the first had room: {alone:?}"
+        );
+        let all = round(s, false);
+        assert!(all.iter().all(|r| r[1] > 0), "the control: {all:?}");
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Units for the first replay's claims: the "store trace" op runs on a few of them, the trace on
+/// all of them.
+const MANY: usize = 120;
+/// Rows of the many-unit trace's input (each of [`N`] columns): a tile row or more for every unit.
+const MANY_ROWS: usize = 128;
+
+/// [`ops_a`] on [`MANY`] units, then a chain of SFPU ops on one unit (the first), which keeps that
+/// unit busy after the others are done: the op that stores the trace runs there too (one unit, as
+/// the spread is when the capture ends), so the store lands well after the other units could
+/// copy from it. The cache cut to two thirds of the programs on the unit that holds the most
+/// but the first, so that every unit copies programs back, captured, and replayed straight after the capture, nothing synced between; then replayed again
+/// on a new input. Whether each replay's outputs are the eager ones, and the trace's copies a
+/// replay.
+fn first_replay_on_many<T: tt_device::Transport>(s: &mut Session<T>) -> (Vec<bool>, u32) {
+    let shape = (MANY_ROWS, N);
+    let up = |s: &mut Session<T>, seed| {
+        s.upload(&values(seed, shape.0 * shape.1), shape.0, shape.1)
+            .unwrap()
+    };
+    // The trace's ops; the spread left at one unit, for the store.
+    let ops = |s: &mut Session<T>, x: &DramTensor| {
+        s.set_spread(Spread::All);
+        let mut ys = ops_a(s, x);
+        s.set_spread(Spread::Fixed(1));
+        let mut y = s.eltwise(op(kind_sfpu::TANH), x, None).unwrap();
+        for k in [
+            kind_sfpu::SIN,
+            kind_sfpu::COS,
+            kind_sfpu::ATAN,
+            kind_sfpu::SIGMOID,
+        ] {
+            y = s.eltwise(op(k), &y, None).unwrap();
+        }
+        ys.push(y);
+        ys
+    };
+    let mut want = Vec::new();
+    for seed in [1u64, 2] {
+        let x = up(s, seed);
+        let y = ops(s, &x);
+        want.push(outputs(s, &y));
+    }
+    let x = up(s, 1);
+    s.begin_trace().unwrap();
+    let _ = ops(s, &x);
+    let id = s.end_trace().unwrap();
+    // The most on any unit but the first, which holds the chain's programs too.
+    let most = s
+        .trace_footprint(id)
+        .unwrap()
+        .into_iter()
+        .skip(1)
+        .flatten()
+        .map(|f| f.program_bytes)
+        .max()
+        .unwrap();
+    s.release_trace(id).unwrap();
+    s.limit_program_cache((2 * most / 3).next_multiple_of(16))
+        .unwrap();
+    s.begin_trace().unwrap();
+    let y = ops(s, &x);
+    let id = s.end_trace().unwrap();
+    s.set_spread(Spread::All);
+    let copies: u32 = s
+        .trace_footprint(id)
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .map(|f| f.stream_restores)
+        .sum();
+    eprintln!("{most} program bytes on the busiest unit but the first; {copies} copies a replay");
+    let mut same = Vec::new();
+    s.replay(id).unwrap();
+    same.push(outputs(s, &y) == want[0]);
+    let fresh = up(s, 2);
+    s.copy_into(&fresh, &x).unwrap();
+    s.replay(id).unwrap();
+    same.push(outputs(s, &y) == want[1]);
+    s.release_trace(id).unwrap();
+    s.limit_program_cache(tt_isa::l1::PROGRAM_CACHE.len())
+        .unwrap();
+    (same, copies)
+}
+
+/// A segmented trace on many units replayed straight after its capture: the first replay's program
+/// copies read what was stored, and every replay is the eager ops.
+#[test]
+fn the_first_replay_on_many_units_copies_what_was_stored() {
+    open_on(TileChoice::Count(MANY), |s| {
+        let (same, copies) = first_replay_on_many(s);
+        assert!(copies > 0, "the trace copied no program");
+        assert!(same.iter().all(|&x| x), "replays against eager: {same:?}");
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The negative control (the simulator only: on silicon a wrong program can hang a core): the
+/// first replay's program copies queued before their units are ordered after the op that stored
+/// the trace (`probe_unfenced_store`, the code before 2026-12-22) copy back a program store not yet
+/// written. The simulator stops the child (`UndefinedBehavior: tensix_decode_and_execute:
+/// opcode=0x0`) or its outputs are not the eager ones. A replay that agrees exits the child
+/// cleanly, so the control fails.
+#[cfg(not(feature = "silicon"))]
+#[test]
+#[should_panic(expected = "the forked child")]
+fn unfenced_the_first_replay_copies_a_store_not_yet_written() {
+    open_on(TileChoice::Count(MANY), |s| {
+        tt_kernels::session::probe_unfenced_store(true);
+        let (same, copies) = first_replay_on_many(s);
+        if copies == 0 || same.iter().all(|&x| x) {
+            eprintln!("the control did not fail: {copies} copies, replays against eager {same:?}");
+            std::process::exit(0);
+        }
+        panic!("replays against eager: {same:?}");
     })
     .unwrap_or_else(|e| panic!("{e}"));
 }

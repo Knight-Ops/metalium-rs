@@ -11,6 +11,9 @@
 //!   one unit (perf-log, 2026-10-13). On every unit it says whether the card's GDDR can serve
 //!   reads that fast. If it cannot, a cheaper loop in the mover is worth only what this shows.
 //!
+//! - **banded**: an elementwise operand's tiles `k` a read from one channel (stage 2's P1), against a
+//!   tile a read.
+//!
 //! Single face-row `READ` entries, the row-gather path, are `step357_face_row_issue`'s (one unit and
 //! all). Every run's landed bytes are compared, and each half has a control that must not match.
 
@@ -27,8 +30,8 @@ use tt_tests::backend::{device_index, tensix_grid};
 use tt_tests::bench::{on_card, report, Conditions, Stats};
 use tt_tests::harness::{tensix_tile, tile, Dev};
 use tt_tests::read_cost::{
-    as_a_select, holds, indexed, scattered, select, Entry, Placed, Table, Work, BFP8, FACE_ROW,
-    IDX, L1,
+    as_a_select, band, holds, indexed, scattered, select, Entry, Placed, Table, Work, BANDS, BFP8,
+    FACE_ROW, IDX, L1,
 };
 use tt_tests::read_loop::{finished, go, hold, load, repetitions, set_passes, sum, wait, Run};
 
@@ -194,6 +197,116 @@ fn shipped_records() {
         for m in movers {
             m.set_in_flight_cap(d, &card.w, dm::TILE_IN_FLIGHT_CAP)
                 .unwrap();
+            m.stop(d, &card.w).unwrap();
+        }
+    });
+}
+
+/// What an elementwise operand's reads cost B when `k` tiles lie together in one channel and one
+/// read brings them (`read_cost::band`; the audit's channel bands, stage 2's probe P1), against a
+/// tile a read: cycles a tile a unit, host-timed from the units' common start, on 1, 8, 32 and every
+/// unit at the shipped in-flight cap. Every run's bytes are checked; a read from another channel is not
+/// them.
+#[test]
+#[ignore = "benchmark"]
+fn banded_reads() {
+    on_card(|d| {
+        let card = Card::open(d);
+        let mut movers: Vec<DataMover<Noc0>> = card
+            .tiles
+            .iter()
+            .map(|&t| {
+                DataMover::start(d, &card.w, t, &card.dram, tt_firmware_images::DM_B.1).unwrap()
+            })
+            .collect();
+        let together = |d: &mut Dev<'_>, m: &mut [DataMover<Noc0>], lists: &[Vec<Entry>]| {
+            let at = card.tiles[0];
+            d.write32(&card.w, at, dm::BARRIER_COUNTER, 0).unwrap();
+            let barrier = [
+                op::BARRIER,
+                lists.len() as u32,
+                at.x() as u32,
+                at.y() as u32,
+                0,
+                0,
+                0,
+                0,
+            ];
+            let mut t0 = Instant::now();
+            for (m, list) in m.iter_mut().zip(lists) {
+                let list: Vec<Entry> = std::iter::once(barrier)
+                    .chain(list.iter().copied())
+                    .collect();
+                t0 = Instant::now();
+                m.submit_list(d, &card.w, &list).unwrap();
+            }
+            for m in &m[..lists.len()] {
+                m.wait(d, &card.w).unwrap();
+            }
+            t0.elapsed().as_secs_f64() * 1e6
+        };
+        let cap = dm::TILE_IN_FLIGHT_CAP;
+        for m in &movers {
+            m.set_in_flight_cap(d, &card.w, cap).unwrap();
+        }
+        for (name, k, slot, tiles) in BANDS {
+            let works: Vec<Work> = (0..card.tiles.len())
+                .map(|u| band(&card, u, k, slot, tiles))
+                .collect();
+            for units in card.units() {
+                let lists: Vec<Vec<Entry>> =
+                    works[..units].iter().map(|w| w.list.clone()).collect();
+                let idle = vec![vec![[op::WAIT, 0, 0, 0, 0, 0, 0, 0]]; units];
+                together(d, &mut movers, &lists);
+                let mut cycles = Vec::new();
+                for _ in 0..SAMPLES {
+                    for u in 0..units {
+                        d.l1_write(
+                            &card.w,
+                            card.tiles[u],
+                            L1 as u64,
+                            &vec![0xA5u8; (tiles * slot) as usize],
+                        )
+                        .unwrap();
+                    }
+                    let empty = together(d, &mut movers, &idle);
+                    let us = together(d, &mut movers, &lists) - empty;
+                    // Cycles a read: `say` turns them into the card's rate at `k` slots a read.
+                    cycles.push(us * card.c.counter_mhz / (works[0].reads / k) as f64);
+                    for (u, work) in works[..units].iter().enumerate() {
+                        assert!(
+                            holds(d, &card, card.tiles[u], work),
+                            "{name}: unit {u} read other bytes"
+                        );
+                    }
+                }
+                card.say(&format!("banded, {name}"), units, k * slot, cap, &cycles);
+                let s = Stats::of(cycles.iter().map(|c| c / k as f64));
+                report(
+                    &format!("read cost: banded, {name}, {units} units: cycles a tile"),
+                    "cycles",
+                    "host",
+                    s,
+                );
+            }
+            // The control: unit 0's every pass's first read from the next channel over.
+            let mut wrong = works[0].list.clone();
+            let bands = (tiles / k) as usize;
+            for e in wrong.iter_mut().step_by(bands) {
+                let c = card
+                    .dram
+                    .channels()
+                    .position(|ch| ch.index() as u32 == e[1])
+                    .unwrap();
+                e[1] = card.dram.channels().nth((c + 1) % 8).unwrap().index() as u32;
+            }
+            together(d, &mut movers, &[wrong]);
+            assert!(
+                !holds(d, &card, card.tiles[0], &works[0]),
+                "{name}: a read from another channel was not caught"
+            );
+        }
+        for m in movers {
             m.stop(d, &card.w).unwrap();
         }
     });

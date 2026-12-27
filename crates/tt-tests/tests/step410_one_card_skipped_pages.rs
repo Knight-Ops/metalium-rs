@@ -1,5 +1,5 @@
 //! A one-card grouped product's unused pages read no weights (`route::Unused::Skipped`;
-//! `docs/plans/operand-reuse.md` R1 without a zero block): its route table names them `E`, past the
+//! `docs/guide/mixture-of-experts.md` without a zero block): its route table names them `E`, past the
 //! weight's `E` blocks, and the product skips from `E` (`record::GATHER_INDEXED`'s skip word), the
 //! table's last page included, where before they named the last expert and read its weights.
 //!

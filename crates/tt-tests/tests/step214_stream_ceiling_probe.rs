@@ -1,4 +1,4 @@
-//! decode-to-bandwidth.md Phase 8, the feasibility probe's two switches, checked before they are
+//! `docs/guide/matmul.md`, the feasibility probe's two switches, checked before they are
 //! used on silicon (`silicon_bench_models::traced_generation_stream_ceiling`):
 //! - `tensor::probe_skip_weight_reads`: a product with a packed `A` gathers no `B` and nothing
 //!   prefetches, so a step's weight stream is free (its products are wrong; only time counts);

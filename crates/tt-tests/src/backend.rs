@@ -2,7 +2,7 @@
 //!
 //! The simulator and silicon differ in one way that matters more than the
 //! transport: the simulator hands out a *fresh chip* per call, and silicon does
-//! not. `Dst` has no power-on reset value and nothing scrubs it (`Dst.md:15`), L1
+//! not. `Dst` has no power-on reset value and nothing scrubs it (`Dst.md`), L1
 //! keeps whatever the last run left there, and every baby RISC-V keeps running
 //! whatever it was running. On the simulator that isolation is free; here it has
 //! to be performed, and the cost of forgetting is a gate that passes on the

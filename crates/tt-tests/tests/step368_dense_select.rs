@@ -5,6 +5,8 @@
 //! rows laid dense (1,024 datums a slot), and B reads a pick's datums in pieces of up to 2 KB
 //! (`SELECT_ROWS_DENSE`) into a row-major block that it lays out as tiles (`TILIZE`).
 //!
+//! Card 0 (2026-12-22): the isolated probe of the copy kernel and every arm passed (runs `1797947860`-`1797947938`).
+//!
 //! The claims, each against the host indexing a `Vec` (a raw copy: bit for bit):
 //! - every datum comes through unchanged (signed zero, subnormals, NaN payloads, infinities),
 //!   with rows and columns ragged against the tile, a table wider than one dense slot (32 tile
@@ -12,11 +14,27 @@
 //! - the output's padding is zero, as `Session::select_face_rows`' is;
 //! - `Session::select_rows` takes this path where `index::dense_pays`, with the same bits;
 //! - a trace replays it with the indices and the table it finds;
-//! - an index at the row count, or negative, stops the mover with `DOMAIN`.
+//! - an index at the row count, or negative, stops the mover with `DOMAIN`;
+//! - Inkling's dispatch at its own shapes (a 128-row chunk of `[128, 2304]`, 8 picks a token,
+//!   and the pick weights' `[1025, 1]` table by the route table's 5,120 slots) is the host's.
+//!
+//! **The copy** (`Session::dense_rows`, `index::dense_rows_jobs`) reads each source tile once and
+//! writes each row's piece of a slot (up to 2 KB) in one write; the tiles are laid out as rows on
+//! the unit (`index::DenseBuild`): on ttsim by B's `UNTILIZE` (`Mover`: ttsim refuses the packer
+//! untilize, divergence rows 111 and 112), on the card by a copy kernel, T0 unpacking each tile
+//! into `Dst` and T2 packing it untilized (`Packer`). Its table is today's layout datum for datum
+//! (the host's: slot `(r, s)` holds row `r`'s datums `1024 s..` of its whole tile columns), on
+//! each build; the negative control: a block's tiles shifted a column (`probe_dense_rows`) do not
+//! match.
+//!
+//! **Silicon** (card 0): first contact alone, nothing checked
+//! (`silicon_probe_dense_rows_packer_isolated`); then `the_dense_table_is_today_s_layout`,
+//! `silicon_both_builds_are_today_s_table`, `a_shifted_column_mismatches` and every arm above.
 //!
 //! `cargo test --release -p tt-tests --test step368_dense_select`
 
 use tt_device::Transport;
+use tt_kernels::index::{probe_dense_rows, DenseBuild, DenseRowsProbe};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{Elem, Pad};
 use tt_ttsim::fork_scope;
@@ -194,6 +212,33 @@ fn an_index_outside_the_table_is_domain() {
     }
 }
 
+/// [`an_index_outside_the_table_is_domain`] over eight units: the unit whose picks hold the bad
+/// index refuses, every other unit finishes or waits at the op's barrier for it, and the sync
+/// reports `DOMAIN` (code 11), where it reported the first waiting unit's time-out, after ttsim's
+/// whole budget (`DataMover::drain_watching`). The session goes on.
+#[test]
+fn an_index_outside_the_table_over_units_is_domain() {
+    with_units(8, |s| {
+        let (rows, cols, n) = (40, 2048, 256);
+        let bits = raw_bits(5, rows * cols);
+        let table = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
+        let mut idx: Vec<u32> = (0..n as u32).map(|i| i % rows as u32).collect();
+        idx[200] = rows as u32;
+        let bad = s.upload_bits(&idx, 1, n, Elem::I32).unwrap();
+        let _pending = s.select_rows_dense(&table, &bad).unwrap();
+        let err = s.sync().unwrap_err().to_string();
+        assert!(err.contains("code 11"), "{err}");
+        idx[200] = 0;
+        s.write_bits(&bad, &idx).unwrap();
+        let out = s.select_rows_dense(&table, &bad).unwrap();
+        same(
+            &padded(s, &out),
+            &expected(&bits, cols, &idx),
+            "after the refusal",
+        );
+    });
+}
+
 /// One chunk's dispatch, us, on 120 units: `t` rows of 2,048 columns picked into the pages a route
 /// table makes (8 picks a token, 256 experts, `ceil(8 t / 32) + 256` pages of 32 slots, the used
 /// slots first), by face rows and through the dense copy, with an unused slot naming token 0 and
@@ -251,5 +296,417 @@ fn how_long_a_dispatch_takes() {
             }
             s.free(table).unwrap();
         }
+    });
+}
+
+/// Today's dense table of a `[rows, cols]` table whose whole tiles are `whole` (`[32 rt, 32 ct]`,
+/// row-major, its padding as the card holds it), as `download_padded` returns its slots (`[32
+/// rows, 32 s]`): slot `(r, s)`'s datum `p` (tile row `i`, column `c`: `p = face_index(i, c)`) is
+/// row `r`'s datum `1024 s + p`, or `None` past the table's last tile column (never written).
+fn todays_table(whole: &[u32], rows: usize, cols: usize) -> Vec<Option<u32>> {
+    let ct = cols.div_ceil(32);
+    let slots = ct.div_ceil(32);
+    let width = 32 * slots;
+    let mut out = vec![None; 32 * rows * width];
+    for r in 0..rows {
+        for sl in 0..slots {
+            for i in 0..32 {
+                for c in 0..32 {
+                    let q = 1024 * sl + tt_isa::dm::face_index(i, c);
+                    if q < 32 * ct {
+                        out[(32 * r + i) * width + 32 * sl + c] = Some(whole[r * 32 * ct + q]);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The datums of `rows x cols` raw bits' dense copy, made as `how` says (the transport's own for
+/// `None`), that differ from today's table: the copy's slots downloaded whole against
+/// [`todays_table`].
+fn dense_table_misses<T: Transport>(
+    s: &mut Session<T>,
+    rows: usize,
+    cols: usize,
+    how: Option<DenseBuild>,
+) -> usize {
+    let bits = raw_bits((rows * 7 + cols) as u64, rows * cols);
+    let table = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
+    let whole = padded(s, &table);
+    s.set_dense_build(how);
+    let dense = s.dense_rows(&table).unwrap();
+    s.set_dense_build(None);
+    let got = padded(s, dense.slots());
+    let want = todays_table(&whole, rows, cols);
+    assert_eq!(got.len(), want.len(), "[{rows}, {cols}]: the slots' size");
+    let misses = got
+        .iter()
+        .zip(&want)
+        .filter(|(g, w)| w.is_some_and(|w| w != **g))
+        .count();
+    s.free_dense(dense).unwrap();
+    s.free(table).unwrap();
+    misses
+}
+
+/// The shapes the copy's table is checked at: ragged rows and columns, a second tile row, two
+/// slots a row (the last ragged), one tile column of a ragged 33 tile rows (a pick weights'
+/// table), Inkling's 128-row chunk (`[128, 2304]`: three slots, the last of 8 tile columns), and on
+/// the card Qwen4's 1,024-row chunk (`[1024, 2048]`).
+fn table_shapes() -> Vec<(usize, usize)> {
+    let mut v = vec![(4, 70), (33, 64), (3, 1100), (1025, 1), (128, 2304)];
+    if cfg!(feature = "silicon") {
+        v.push((1024, 2048));
+    }
+    v
+}
+
+/// The copy's table is today's layout, datum for datum, by the transport's own build, on one unit
+/// and on 16 (and 120 on the card).
+#[test]
+#[cfg_attr(
+    feature = "silicon",
+    ignore = "UNVERIFIED on silicon: cargo xtask silicon --release --profile --device 0 \
+              --include-ignored --filter step368_dense_select::the_dense_table_is_today_s_layout"
+)]
+fn the_dense_table_is_today_s_layout() {
+    let mut counts = vec![1, 16];
+    if cfg!(feature = "silicon") {
+        counts.push(120);
+    }
+    for units in counts {
+        with_units(units, |s| {
+            let own = s.dense_build();
+            let want = if s.is_simulated() {
+                DenseBuild::Mover
+            } else {
+                DenseBuild::Packer
+            };
+            assert_eq!(own, want, "the transport's own build");
+            for (rows, cols) in table_shapes() {
+                let misses = dense_table_misses(s, rows, cols, None);
+                assert_eq!(misses, 0, "[{rows}, {cols}] on {units} units by {own:?}");
+            }
+        });
+    }
+}
+
+/// On the card, both builds (B's `UNTILIZE` and the copy kernel's packer untilize) give today's
+/// table, datum for datum.
+#[cfg(feature = "silicon")]
+#[test]
+#[ignore = "UNVERIFIED on silicon: cargo xtask silicon --release --profile --device 0 \
+            --include-ignored --filter step368_dense_select::silicon_both_builds_are_today_s_table"]
+fn silicon_both_builds_are_today_s_table() {
+    for how in [DenseBuild::Mover, DenseBuild::Packer] {
+        with_units(120, |s| {
+            for (rows, cols) in table_shapes() {
+                let misses = dense_table_misses(s, rows, cols, Some(how));
+                assert_eq!(misses, 0, "[{rows}, {cols}] by {how:?}");
+            }
+        });
+    }
+}
+
+/// Negative control: a block's tiles each shifted a column of the block (the last to the first)
+/// put datums where today's table has others, by every build the transport runs; and the same
+/// copy unshifted matches.
+#[test]
+#[cfg_attr(
+    feature = "silicon",
+    ignore = "UNVERIFIED on silicon: cargo xtask silicon --release --profile --device 0 \
+              --include-ignored --filter step368_dense_select::a_shifted_column_mismatches"
+)]
+fn a_shifted_column_mismatches() {
+    let builds: &[DenseBuild] = if cfg!(feature = "silicon") {
+        &[DenseBuild::Mover, DenseBuild::Packer]
+    } else {
+        &[DenseBuild::Mover]
+    };
+    for &how in builds {
+        with_units(4, |s| {
+            probe_dense_rows(DenseRowsProbe::ColumnShifted);
+            let misses = dense_table_misses(s, 33, 1100, Some(how));
+            probe_dense_rows(DenseRowsProbe::Off);
+            assert!(
+                misses > 0,
+                "{how:?}: the shifted copy matched today's table"
+            );
+            assert_eq!(dense_table_misses(s, 33, 1100, Some(how)), 0, "{how:?}");
+        });
+    }
+}
+
+/// First contact, alone: the copy kernel (T0 unpacking tiles into `Dst`, T2 packing them
+/// untilized into a block at a 2 KB pitch) and its row writes, on one unit, synced. Nothing
+/// checked.
+#[cfg(feature = "silicon")]
+#[test]
+#[ignore = "UNVERIFIED on silicon: cargo xtask silicon --release --profile --device 0 \
+            --include-ignored --filter step368_dense_select::silicon_probe_dense_rows_packer_isolated"]
+fn silicon_probe_dense_rows_packer_isolated() {
+    with_units(1, |s| {
+        let table = s
+            .upload_bits(&raw_bits(3, 33 * 64), 33, 64, Elem::F32)
+            .unwrap();
+        s.set_dense_build(Some(DenseBuild::Packer));
+        let dense = s.dense_rows(&table).unwrap();
+        s.sync().unwrap();
+        s.free_dense(dense).unwrap();
+        s.free(table).unwrap();
+    });
+}
+
+/// Inkling's dispatch at its own shapes (`tt_models::inkling::INKLING_2_MINI`: hidden 2,304, 8
+/// picks a token, 128 experts; prefill in 128-row chunks): a chunk's rows of `x` (`[128, 2304]`)
+/// picked by its 1,024 picks, and the pick weights (`[128 * 8 + 1, 1]`, the appended zero) by the
+/// route table's `32 (ceil(1024 / 32) + 128)` = 5,120 slots, the unused ones naming the zero.
+/// Both through `Session::select_rows`, which takes the dense copy for each (`dense_pays`), bit
+/// for bit the host's indexing.
+#[test]
+#[cfg_attr(
+    feature = "silicon",
+    ignore = "UNVERIFIED on silicon: cargo xtask silicon --release --profile --device 0 \
+              --include-ignored --filter step368_dense_select::inkling_s_dispatch_is_the_host_s_indexing"
+)]
+fn inkling_s_dispatch_is_the_host_s_indexing() {
+    let (t, h, k, experts) = (128usize, 2304usize, 8usize, 128usize);
+    let slots = 32 * ((t * k).div_ceil(32) + experts);
+    with_units(16, |s| {
+        // `x`'s rows, each token's picks in turn.
+        let bits = raw_bits(11, t * h);
+        let table = s.upload_bits(&bits, t, h, Elem::F32).unwrap();
+        let idx: Vec<u32> = (0..t * k).map(|i| ((i * 37) % t) as u32).collect();
+        assert!(tt_kernels::index::dense_pays(idx.len(), t));
+        let di = s.upload_bits(&idx, 1, idx.len(), Elem::I32).unwrap();
+        let out = s.select_rows(&table, &di).unwrap();
+        same(&padded(s, &out), &expected(&bits, h, &idx), "x's picks");
+        for x in [out, di, table] {
+            s.free(x).unwrap();
+        }
+        // The pick weights' table and the route table's slots.
+        let rows = t * k + 1;
+        let w = raw_bits(13, rows);
+        let table = s.upload_bits(&w, rows, 1, Elem::F32).unwrap();
+        let idx: Vec<u32> = (0..slots)
+            .map(|i| match i < t * k {
+                true => ((i * 61) % (t * k)) as u32,
+                false => (t * k) as u32,
+            })
+            .collect();
+        assert!(tt_kernels::index::dense_pays(idx.len(), rows));
+        let di = s.upload_bits(&idx, 1, idx.len(), Elem::I32).unwrap();
+        let out = s.select_rows(&table, &di).unwrap();
+        same(
+            &padded(s, &out),
+            &expected(&w, 1, &idx),
+            "the weights' picks",
+        );
+        for x in [out, di, table] {
+            s.free(x).unwrap();
+        }
+    });
+}
+
+/// Stage 2's probe P2: the gather alone from a table already dense (as a producer that wrote its rows
+/// dense would leave it: the copy is made before the trace), against face rows, us on 120 units: `t`
+/// rows of 2,048 columns, each row picked once and eight times, in a scattered order. Each a trace
+/// of one select, the median of nine synced replays; every output checked.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "a timing: the simulator's clock says nothing"
+)]
+fn how_long_a_gather_from_dense_rows_takes() {
+    with_units(120, |s| {
+        for t in [256usize, 1024] {
+            let cols = 2048;
+            let bits = raw_bits(t as u64 + 7, t * cols);
+            let table = s.upload_bits(&bits, t, cols, Elem::F32).unwrap();
+            let dense = s.dense_rows(&table).unwrap();
+            for picks in [1usize, 8] {
+                let n = picks * t;
+                let idx: Vec<u32> = (0..n).map(|i| (i * 37 % t) as u32).collect();
+                let di = s.upload_bits(&idx, 1, n, Elem::I32).unwrap();
+                for from_dense in [false, true] {
+                    s.begin_trace().unwrap();
+                    let out = match from_dense {
+                        true => s.select_dense(&dense, &di),
+                        false => s.select_face_rows(&table, &di),
+                    }
+                    .unwrap();
+                    let id = s.end_trace().unwrap();
+                    let mut us: Vec<f64> = (0..12)
+                        .map(|_| {
+                            let start = std::time::Instant::now();
+                            s.replay(id).unwrap();
+                            s.sync().unwrap();
+                            start.elapsed().as_secs_f64() * 1e6
+                        })
+                        .skip(3)
+                        .collect();
+                    us.sort_by(f64::total_cmp);
+                    println!(
+                        "MEASURE [host] row select, {t} rows, {picks} picks a row, {}: {:.1} us ({:.1} to {:.1})",
+                        if from_dense { "gather from dense rows" } else { "face rows" },
+                        us[4], us[0], us[8]
+                    );
+                    same(&padded(s, &out), &expected(&bits, cols, &idx), "timed");
+                    s.release_trace(id).unwrap();
+                    s.free(out).unwrap();
+                }
+                s.free(di).unwrap();
+            }
+            s.free_dense(dense).unwrap();
+            s.free(table).unwrap();
+        }
+    });
+}
+
+/// A session starts each unit's movers from nothing a process before it left (L1 keeps every
+/// mover word between processes; card 0, 2026-12-22: after this file's
+/// `an_index_outside_the_table_is_domain`, the next process's mover found its stopped queue,
+/// `[seq done error queue_head queue_done queue_error queue_error_at]` = `[0, 0, 0, 4, 3, 0xb, 4]`).
+/// One unit refuses an index and the session ends on the refusal, as that arm does; a new
+/// 8-unit session finds the refusal's words on that unit's mover (`DOMAIN` at the failed list),
+/// and its select is the host's. Then every mover word a refusal or a queue leaves -- the single
+/// descriptor's, the queue's head, completion, error and failed list, its slots -- is planted stale
+/// on every tile (cores held, as the driver's cleanup write leaves them), and a third session's
+/// select is the host's, its movers having found exactly the planted words.
+///
+/// Negative control: the same stale error under a running mover is the card's failure of
+/// 2026-12-22 word for word (`queued list 0 failed (code 10, DIRECTION)`, run `1797954376`): a
+/// `QUEUE_ERROR` with no failed list, which the mover's own refusal never writes (it writes the
+/// list, from 1).
+#[cfg(not(feature = "silicon"))]
+#[test]
+fn a_new_session_starts_its_movers_from_nothing_left_behind() {
+    use tt_device::tlb::WindowKind;
+    use tt_isa::dm;
+    let (rows, cols, n) = (40, 256, 64);
+    let bits = raw_bits(5, rows * cols);
+    let good: Vec<u32> = (0..n as u32).map(|i| (i * 7) % rows as u32).collect();
+    let want = expected(&bits, cols, &good);
+    // Stale: what a stopped queue and a finished descriptor leave, past anything a session
+    // would number.
+    let planted = [3u32, 2, 10, 7, 5, 10, 0];
+    fork_scope(|| {
+        let mut sim = tt_ttsim::Simulator::open().unwrap();
+        let open = |dev, units| {
+            let mut s = Session::open(
+                dev,
+                tt_firmware_images::ROLES,
+                TileChoice::Count(units),
+                |_, _| Ok(None),
+            )
+            .unwrap();
+            s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+                .unwrap();
+            s
+        };
+        let select = |s: &mut Session<Link<'_>>, idx: &[u32]| {
+            let table = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
+            let di = s.upload_bits(idx, 1, n, Elem::I32).unwrap();
+            let out = s.select_rows_dense(&table, &di);
+            let got = out.and_then(|o| {
+                s.sync()?;
+                Ok(padded(s, &o))
+            });
+            got.map_err(|e| e.to_string())
+        };
+        // One unit refuses, and its session ends there.
+        let mut a = open(tt_device::Device::open(sim.transport()).unwrap(), 1);
+        let mut bad = good.clone();
+        bad[50] = rows as u32;
+        let err = select(&mut a, &bad).expect_err("an index past the table");
+        assert!(err.contains("code 11"), "{err}");
+        let mut b = open(a.into_device(), 8);
+        same(&select(&mut b, &good).unwrap(), &want, "after a refusal");
+        let left = b.movers_found()[0].expect("unit 0's mover started");
+        assert!(
+            left[5] == dm::error::DOMAIN && left[6] != 0 && left[6] == left[3],
+            "unit 0's mover found the refusal's stopped queue: {left:x?}"
+        );
+        // Every word stale, on every tile.
+        let tiles = b.tiles();
+        let mut dev = b.into_device();
+        let w = dev.alloc_window(WindowKind::TwoMib).unwrap();
+        for &tile in &tiles {
+            dev.write32(
+                &w,
+                tile,
+                tt_isa::tensix::SOFT_RESET_0,
+                tt_kernels::session::ALL_BABIES_HELD,
+            )
+            .unwrap();
+            for mover in [dm::Mover::B, dm::Mover::NC] {
+                for (&word, &v) in tt_kernels::dm::FOUND_WORDS.iter().zip(&planted) {
+                    dev.write32(&w, tile, mover.at(word), v).unwrap();
+                }
+                for i in 0..dm::QUEUE_LEN as u64 {
+                    dev.write32(&w, tile, mover.at(dm::QUEUE_SLOTS + 4 * i), 0xdead_beef)
+                        .unwrap();
+                }
+            }
+        }
+        drop(w);
+        let mut c = open(dev, 8);
+        same(&select(&mut c, &good).unwrap(), &want, "a new session");
+        for (u, found) in c.movers_found().iter().enumerate() {
+            assert_eq!(
+                *found,
+                Some(planted),
+                "unit {u}'s mover found the planted words"
+            );
+        }
+        // The negative control: the stale error under a running mover.
+        let tile = c.tile();
+        let dev = c.device();
+        let w = dev.alloc_window(WindowKind::TwoMib).unwrap();
+        dev.write32(&w, tile, dm::QUEUE_ERROR_AT, 0).unwrap();
+        dev.write32(&w, tile, dm::QUEUE_ERROR, dm::error::DIRECTION)
+            .unwrap();
+        drop(w);
+        let err = select(&mut c, &good).expect_err("a stale queue error");
+        assert!(
+            err.contains("queued list 0 failed (code 10, DIRECTION)"),
+            "the card's failure: {err}"
+        );
+    })
+    .unwrap();
+}
+
+/// A plain select on eight units, the host's, that prints what each unit's mover found as it
+/// started (`Session::movers_found`: the words a process before left). Run straight after a
+/// refusal with no reset between (`card-carry.sh`): the refusal's process is the one before.
+#[cfg(feature = "silicon")]
+#[test]
+#[ignore = "a probe: cargo xtask silicon --release --profile --device 0 --include-ignored \
+            --filter step368_dense_select::silicon_probe_what_a_session_finds"]
+fn silicon_probe_what_a_session_finds() {
+    with_units(8, |s| {
+        let (rows, cols, n) = (40, 256, 64);
+        let bits = raw_bits(5, rows * cols);
+        let table = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
+        let idx: Vec<u32> = (0..n as u32).map(|i| (i * 7) % rows as u32).collect();
+        let di = s.upload_bits(&idx, 1, n, Elem::I32).unwrap();
+        let out = s.select_rows_dense(&table, &di);
+        let tiles = s.tiles();
+        for (u, found) in s.movers_found().iter().enumerate() {
+            println!(
+                "PROBE found unit {u} tile ({}, {}) [seq done error queue_head queue_done \
+                 queue_error queue_error_at]: {found:x?}",
+                tiles[u].x(),
+                tiles[u].y()
+            );
+        }
+        let out = out.unwrap_or_else(|e| panic!("{e}"));
+        same(
+            &padded(s, &out),
+            &expected(&bits, cols, &idx),
+            "a plain select",
+        );
     });
 }

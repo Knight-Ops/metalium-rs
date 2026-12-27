@@ -26,7 +26,7 @@ use crate::{ElementwiseMode, Fidelity, MatmulMode, Numerics, SrcRoute, TileChoic
 /// `Tf32FromFp32` at `HiFi4`, with SFPU element-wise arithmetic and the fast (FPU) matmul
 /// ([`MatmulMode`]), under the reference contract ([`Numerics`]). Fewer tiles are the caller's choice ([`TtConfig::tiles`], `TT_TILES`):
 /// one tile cannot hold a model's traces and is never the fast choice for a model
-/// (`docs/plans/tt-metal-parity.md`, W6).
+/// (its programs do not fit one tile's program cache).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TtConfig {
     topology: Option<Topology>,

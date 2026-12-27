@@ -1,8 +1,8 @@
 """Rooflines on one Blackhole card for the model ladder's architectures past Llama: what a decode
 step, a prefill and an image cannot beat, from the models' shapes and the card's ceilings.
 
-Dev-only, standard library only: `python3 crates/tt-models/reference/roofline.py`. The tables in
-`docs/plans/new-architectures.md` ("Roofline") are its output. SmolLM2-1.7B is computed first as
+Dev-only, standard library only: `python3 crates/tt-models/reference/roofline.py`. It prints
+the tables of each model's floors. SmolLM2-1.7B is computed first as
 the calibration: the scoreboard's roofline (`docs/learnings/performance-scoreboard.md`) puts its
 F32 decode step at 13.8 ms (6.85 GB of weights and 0.2 GB of cache at 512 GB/s).
 

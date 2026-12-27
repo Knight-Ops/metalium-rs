@@ -1,4 +1,4 @@
-//! A traced step's state written in place (`docs/completed-plans/in-place-cache-write.md` D1-D3).
+//! A traced step's state written in place (`docs/guide/attention.md`).
 //!
 //! A [`SharedStateTraces`] capture names its state before the step runs (a decoder's key/value
 //! cache), so a row scatter into a state tensor (`scatter_nd` with `Assign`, the cache write)
@@ -18,7 +18,7 @@
 //!   tensor copies it and leaves it as it was;
 //! - **a decoder's generation:** a synthetic Llama's traced decode steps write their caches in
 //!   place, and its traced generation equals the copying one's token for token and bit for bit;
-//! - **the position-major cache** (`decode-to-bandwidth.md`, the A-layout): a step writes its
+//! - **the position-major cache** (`docs/guide/attention.md`, the A-layout): a step writes its
 //!   projection's row as it is, with no repack (the head-major cache's repacks are the negative
 //!   control), and generates the head-major cache's tokens and logits bit for bit.
 //!
@@ -423,6 +423,10 @@ struct InLayout<'a> {
 impl FixedShapeDecoder<TtBackend> for InLayout<'_> {
     type Cache = LlamaCache<TtBackend>;
 
+    fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
+        None
+    }
+
     fn new_cache(&self, max_len: usize, device: &TtDevice) -> LlamaCache<TtBackend> {
         self.model
             .fixed_cache_in(max_len, self.layout, burn::tensor::DType::F32, device)
@@ -452,7 +456,7 @@ impl FixedShapeDecoder<TtBackend> for InLayout<'_> {
 
 /// A position-major cache (`[1, 1, max_len, kv_heads head_dim]`) takes a step's keys and values
 /// as the projection's row they are: its decode steps relay nothing for the write (no `native
-/// repack`), where the head-major cache's relay each head's row (the negative control), and its
+/// repack`, no `split row`), where the head-major cache's relay each head's row (the negative control), and its
 /// generation is the head-major one's, token for token and bit for bit. The steps attend to 32
 /// positions, a ragged 48 (whose operands are not whole tiles of the cache's rows) and the whole
 /// 128-position cache, and a prefill of two chunks writes through the layout too.
@@ -485,6 +489,8 @@ fn a_position_major_cache_writes_the_projection_s_row_as_it_is() {
             "the layout a Llama takes"
         );
         burn_tt::set_state_in_place(true);
+        // The ops that lay a row out as its heads' rows.
+        let relays = ["native repack", "split row"];
         let mut runs = Vec::new();
         for layout in [
             CacheLayout::HeadMajor { kv_heads, head_dim },
@@ -500,7 +506,7 @@ fn a_position_major_cache_writes_the_projection_s_row_as_it_is() {
                 if key.starts_with("Step") {
                     repacks += ops
                         .iter()
-                        .filter(|op| op.label == "float_scatter_nd" && op.what == "native repack")
+                        .filter(|op| op.label == "float_scatter_nd" && relays.contains(&op.what))
                         .count();
                 }
             }
@@ -645,6 +651,27 @@ fn blocks_written(fd: [usize; 4], bd: [usize; 4], d: &TtDevice) {
         expect([[1, 5], [7, 9], [1, 5]]),
         "a write to block 2 must show"
     );
+
+    // Each block read back over other values, the state left as it was; a block that is not whole tile
+    // rows is refused.
+    if (fd[1] * fd[2]) % 32 == 0 {
+        for (block, seeds) in [(1, [7, 9]), (2, [11, 13]), (0, [1, 5])] {
+            let to = one(15, 17, 0);
+            set.read_state_block(block, &to).unwrap();
+            let read = to.map(|t| {
+                let t = Tensor::<TtBackend, 4>::from_primitive(TensorPrimitive::Float(t));
+                bits(&t.cast(DType::F32).into_data().to_vec::<f32>().unwrap())
+            });
+            let want = one(seeds[0], seeds[1], block).map(|t| {
+                let t = Tensor::<TtBackend, 4>::from_primitive(TensorPrimitive::Float(t));
+                bits(&t.cast(DType::F32).into_data().to_vec::<f32>().unwrap())
+            });
+            assert_eq!(read, want, "block {block} read back");
+        }
+        assert_eq!(got(&set), expect([[1, 5], [7, 9], [11, 13]]), "after reads");
+    } else {
+        assert!(set.read_state_block(1, &one(15, 17, 0)).is_err(), "a part");
+    }
 
     // Refusals, each leaving the state as it was.
     let [vf, vb] = one(15, 17, 0);

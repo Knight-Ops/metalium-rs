@@ -180,7 +180,7 @@ pub const ICACHE_T: [Image; 3] = [
 ];
 
 /// The `.ttinsn` push-fusion experiment's T1 image
-/// (`docs/completed-plans/ttinsn-push-experiment.md`): [`ROLES`]'s math image with two hooks,
+/// (`docs/guide/kernel-fusion.md`): [`ROLES`]'s math image with two hooks,
 /// built with fused `.ttinsn` words for a few programs. Only with the
 /// `ttinsn-experiment` feature, which no shippable build turns on.
 #[cfg(feature = "ttinsn-experiment")]
@@ -355,6 +355,17 @@ mod tests {
             assert_eq!(entry(name).map(u64::from), Some(at));
             assert_eq!(at, core.default_reset_pc() as u64);
             assert!(image.len() as u64 <= tt_isa::dm::IMAGE_MAX);
+            // Its first word jumps past the counter the ARC firmware keeps in L1, which no code
+            // of the image shares: `j _start`, then `nop`s.
+            let word = |at: u64| {
+                u32::from_le_bytes(image[at as usize..at as usize + 4].try_into().unwrap())
+            };
+            let past = tt_isa::l1::ARC_COUNTER.end;
+            assert_eq!(word(0) & 0xfff, 0x6f, "{name}: not a jump");
+            if name == "dm_b" {
+                assert_eq!(word(0) >> 12, (past as u32) << 8, "straight past it");
+            }
+            assert!((4..past).step_by(4).all(|at| word(at) == 0x13), "{name}");
         }
     }
 

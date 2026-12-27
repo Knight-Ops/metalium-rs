@@ -1,5 +1,5 @@
 //! A row's argmax as one native op (`Session::argmax_row`, `tt_kernels::sfpu::select`;
-//! decode-to-bandwidth Phase 7): a decode step's next token chosen on the card, its logits never
+//! `docs/guide/kernel-fusion.md`): a decode step's next token chosen on the card, its logits never
 //! downloaded. burn-tt's `float_argmax` and `float_argmin` take it for one row along its last
 //! dimension; the composition of predicates, masks and reductions took ~9 ms for 49,152 logits
 //! on card 0 (`silicon_probe_sampling`).
@@ -19,10 +19,14 @@
 //!   sides of a level's boundary: the first. The simulator runs the narrowest row that folds
 //!   (65,601 columns, one level); silicon the vocabularies too.
 //!
-//! - **A batch's rows at once** (W3, `docs/plans/batched-decode.md`): `[n, cols]` for `n` up to 32
+//! - **A batch's rows at once** (`crates/tt-models/README.md`): `[n, cols]` for `n` up to 32
 //!   (one tile row) is one op too, each row's index its own row's choice, the composition's and
 //!   the host's: 2, 5 and 32 rows, each row a different one of the cases above, and rows wide
 //!   enough to fold in levels.
+//!
+//! - **Any number of short rows at once** (a draft's candidate pairs, `[n k, k]`): past 32 rows, of
+//!   at most 1,024 columns, one op with a job a tile row, the last one ragged or not; longer ones a
+//!   tile row at a time (a check of 64 rows of logits).
 //!
 //! Negative controls: the same rows with the first maximum moved by one give the other index; the
 //! larger of two values on either side of a level's boundary, swapped, gives the other index; two
@@ -229,8 +233,20 @@ fn batched(rows: &[Vec<f32>], d: &burn_tt::TtDevice) -> Tensor<TtBackend, 2> {
 #[test]
 fn a_batch_s_argmax_is_each_row_s() {
     with_device(config(), |d| {
-        for cols in [100usize, 3000, 4096] {
-            for n in [2usize, 5, 32] {
+        let tall = [
+            (16usize, 512usize),
+            (16, 40),
+            (100, 70),
+            (1024, 33),
+            (3000, 70),
+        ];
+        for cols in [100usize, 3000, 4096, 0] {
+            // One tile row of long rows, then more rows of short ones.
+            let shapes = match cols {
+                0 => tall.to_vec(),
+                _ => [2usize, 5, 32].map(|n| (cols, n)).to_vec(),
+            };
+            for (cols, n) in shapes {
                 let rows = batch(n, cols);
                 let x = batched(&rows, &d);
                 let want: Vec<usize> = rows.iter().map(|v| select::host(v)).collect();

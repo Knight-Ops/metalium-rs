@@ -29,7 +29,7 @@ pub enum Topology {
         relay: (u8, u8),
     },
     /// Two cabled cards computing as one, every tile of each, joined by both links
-    /// (`crate::tp::TpEngine`, `docs/plans/tensor-parallelism.md` T4): weights the model deals
+    /// (`crate::tp::TpEngine`, `docs/guide/multi-card.md`): weights the model deals
     /// over the cards (`crate::tp::place_split`) are split, column-parallel products along `N`,
     /// row-parallel ones (`o`, `down`: the Megatron layout) along `K` with one cross-card sum,
     /// everything else replicated: bit for bit one card under `TT_ROW_PARALLEL=halves` (its

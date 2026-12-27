@@ -1,4 +1,4 @@
-//! What one expert page computes for on a unit (`docs/plans/operand-reuse.md` §4.2): `gate`, `up`
+//! What one expert page computes for on a unit (`docs/guide/mixture-of-experts.md`): `gate`, `up`
 //! and `down` over one tile row at Inkling 2 Mini's shapes (hidden 2304, `ff` 1152) against BFP8
 //! experts, an F32 result. 2,048-row chunks are bound by traffic below [`LINE_MS`] a page and by
 //! compute above it. Four arms ([`ARMS`]): an F32 `A` at HiFi4, what the model's products run at
@@ -41,7 +41,7 @@ const REPLAYS: [usize; 2] = if cfg!(feature = "silicon") {
     [0, 1]
 };
 /// A page's compute where a 2,048-row chunk's busiest unit takes as long as its traffic
-/// (`docs/plans/operand-reuse.md` §4.2).
+/// (`docs/guide/mixture-of-experts.md`).
 const LINE_MS: f64 = 0.45;
 /// The card's clock under load, in GHz (`bench::Conditions`): the fastest a floor may assume.
 const GHZ: f64 = 1.35;

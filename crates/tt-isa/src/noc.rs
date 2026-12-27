@@ -38,7 +38,7 @@ impl NocId for Noc1 {
     const NAME: &'static str = "NoC1";
 }
 
-/// The NoC grid is 17 tiles wide and 12 tall (`NoC/MemoryMap.md:183-184`).
+/// The NoC grid is 17 tiles wide and 12 tall (`NoC/MemoryMap.md`).
 pub const GRID_WIDTH: u8 = 17;
 /// See [`GRID_WIDTH`].
 pub const GRID_HEIGHT: u8 = 12;
@@ -57,7 +57,7 @@ pub struct NocCoord<N: NocId> {
 
 impl<N: NocId> NocCoord<N> {
     /// Both axes are 6-bit fields in every register that carries a coordinate
-    /// (`NoC/MemoryMap.md:110-115`), so anything wider is a programming error
+    /// (`NoC/MemoryMap.md`), so anything wider is a programming error
     /// rather than an out-of-range tile.
     pub const fn new(x: u8, y: u8) -> Option<Self> {
         if x < 64 && y < 64 {
@@ -80,7 +80,7 @@ impl<N: NocId> NocCoord<N> {
     }
 
     /// Pack as `x | (y << 6)`, the layout shared by `NOC_*_ADDR_HI` unicast
-    /// coordinates (`NoC/MemoryMap.md:110-115`) and the TLB `x_end`/`y_end` pair.
+    /// coordinates (`NoC/MemoryMap.md`) and the TLB `x_end`/`y_end` pair.
     pub const fn packed(self) -> u16 {
         (self.x as u16) | ((self.y as u16) << 6)
     }
@@ -95,12 +95,12 @@ impl<N: NocId> fmt::Debug for NocCoord<N> {
 /// A coordinate in the translated space used when `NIU_CFG_0` bit 14 is set.
 ///
 /// Blackhole's translation is a *combined* X/Y table — the Y value selects which X
-/// table applies (`Coordinates.md:26`) — unlike Wormhole's separable per-axis
+/// table applies (`Coordinates.md`) — unlike Wormhole's separable per-axis
 /// tables. So a translated coordinate cannot be decomposed and re-translated
 /// axis-by-axis, and it is not interchangeable with either raw space.
 ///
 /// Note also that Blackhole, unlike Wormhole, does **not** write translated
-/// coordinates back into MMIO registers (`NoC/MemoryMap.md:158-166`), so read-back
+/// coordinates back into MMIO registers (`NoC/MemoryMap.md`), so read-back
 /// code must not expect to recover one.
 #[derive(Copy, Clone, Eq, PartialEq, Hash)]
 pub struct Translated {
@@ -143,7 +143,7 @@ impl fmt::Debug for Translated {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Default)]
 pub struct ChipId(pub u16);
 
-/// Tile type, decoded from `NOC_ENDPOINT_ID` bits 8..=23 (`NoC/MemoryMap.md:196-200`).
+/// Tile type, decoded from `NOC_ENDPOINT_ID` bits 8..=23 (`NoC/MemoryMap.md`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum TileType {
     Tensix,
@@ -211,10 +211,10 @@ mod tests {
 
 /// NIU register addresses, as seen from a tile's own address space.
 ///
-/// Spec: `BlackholeA0/NoC/MemoryMap.md:5-37`. These are reachable from the host
+/// Spec: `BlackholeA0/NoC/MemoryMap.md:5-38`. These are reachable from the host
 /// through a TLB window like any other tile address.
 pub mod niu {
-    /// NIU base for NoC #0 in a Tensix or Ethernet tile (`MemoryMap.md:5-12`).
+    /// NIU base for NoC #0 in a Tensix or Ethernet tile (`MemoryMap.md`).
     pub const NOC0_BASE: u64 = 0xFFB2_0000;
     /// NIU base for NoC #1.
     pub const NOC1_BASE: u64 = 0xFFB3_0000;
@@ -248,7 +248,7 @@ pub mod niu {
     }
 
     /// Identifies the tile: index in bits 0..=7, type in bits 8..=23, NoC index in
-    /// bits 24..=31 (`MemoryMap.md:196-200`).
+    /// bits 24..=31 (`MemoryMap.md`).
     pub const NOC_ENDPOINT_ID: u64 = 0x0048;
 
     /// This NIU's raw (untranslated) coordinate, `x | y << 6`, with the grid's
@@ -256,7 +256,7 @@ pub mod niu {
     /// tile physically sits, whatever translation renumbers it to.
     pub const NOC_NODE_ID: u64 = 0x0044;
 
-    /// `MemoryMap.md:228-238`. Bit 12 marks a tile fused off by harvesting; bit 14
+    /// `MemoryMap.md`. Bit 12 marks a tile fused off by harvesting; bit 14
     /// enables coordinate translation.
     pub const NIU_CFG_0: u64 = 0x0100;
 
@@ -265,7 +265,7 @@ pub mod niu {
     /// Bit 14 of `NIU_CFG_0`: coordinate translation is enabled.
     pub const NIU_CFG_0_TRANSLATION_ENABLED: u32 = 1 << 14;
 
-    /// Translated X/Y of this tile, packed `x | (y << 6)` (`MemoryMap.md:219`).
+    /// Translated X/Y of this tile, packed `x | (y << 6)` (`MemoryMap.md`).
     pub const NOC_ID_LOGICAL: u64 = 0x0148;
 
     /// One of the NIU's four request initiators (`MemoryMap.md`, "NIU Request
@@ -293,7 +293,7 @@ pub mod niu {
 
     /// `NIU_MST_REQS_OUTSTANDING_ID(id)` (`Counters.md`): back to zero once every
     /// response-marked request with this transaction ID has completed. Read
-    /// `CMD_CTRL` back first (`Counters.md:42-43`).
+    /// `CMD_CTRL` back first (`Counters.md`).
     pub const fn reqs_outstanding(id: TxnId) -> u64 {
         0x0200 + (16 + id.0 as u64) * 4
     }
@@ -587,7 +587,7 @@ pub mod niu {
             to_local: u32,
         },
         /// Write `len` bytes of this tile's L1 at `from_local` over all of `to`
-        /// (C16, WH `NoC/Alignment.md:32`).
+        /// (C16, WH `NoC/Alignment.md:34`).
         WriteDram {
             from_local: u32,
             to: crate::dram::DramRange,
@@ -626,7 +626,7 @@ pub mod niu {
     pub(crate) const CMD_WR: u32 = 2;
     pub(crate) const CMD_RD: u32 = 0;
     pub(crate) const CMD_AT: u32 = 1;
-    /// `NOC_AT_LEN_BE`'s opcode for an increment (`Bits32.lua`,
+    /// `NOC_AT_LEN_BE`'s opcode for an increment (`Bits32.py`,
     /// `NOC_AT_LEN_BE_Increment`: bits 12..16 = 1).
     const AT_INCREMENT: u32 = 1 << 12;
     const WR_INLINE: u32 = 1 << 3;
@@ -783,6 +783,37 @@ pub mod niu {
                 (AT_LEN_BE, self.len),
                 (AT_DATA, 0),
             ]
+        }
+    }
+
+    impl DramRequest {
+        /// One read of `len` bytes from another tile's L1 at `from` to this tile's at `to_local`: the
+        /// registers [`Command::Read`]'s [`Command::registers`] lays out, refused as it refuses, as
+        /// values the issuing core writes from its registers (the mover's `READ_L1`), with no
+        /// register array built and read back.
+        #[inline(always)]
+        pub fn l1_read(
+            from: Endpoint,
+            to_local: u32,
+            len: u32,
+            me: (u8, u8),
+            txn: TxnId,
+        ) -> Result<Self, RequestError> {
+            check_copy(from.addr, to_local, len)?;
+            Ok(DramRequest {
+                targ: from.addr,
+                targ_hi: from.hi(),
+                ret: to_local,
+                ret_hi: Endpoint {
+                    x: me.0,
+                    y: me.1,
+                    addr: 0,
+                }
+                .hi(),
+                tag: (txn.0 as u32) << 10,
+                ctrl: CMD_RD | RESP_MARKED | STATIC_VC_1,
+                len,
+            })
         }
     }
 
@@ -1242,9 +1273,52 @@ pub mod niu {
             r.iter().find(|(o, _)| *o == off).unwrap().1
         }
 
+        /// An L1 read's values are [`Command::Read`]'s registers, and it is refused where they are.
+        #[test]
+        fn an_l1_read_request_is_the_read_command_word_for_word() {
+            for (x, y) in [(1, 2), (16, 11), (63, 63)] {
+                for (from, to, len) in [
+                    (0x4_0000, 0x6_0000, 64),
+                    (0x4_0010, 0x2_0010, 4160),
+                    (0x1_0000, 0x7_0000, MAX_REQUEST_BYTES),
+                    (0x4_0004, 0x6_0004, 12),
+                ] {
+                    let cmd = Command::Read {
+                        from: at(x, y, from),
+                        to_local: to,
+                        len,
+                    };
+                    let want = cmd.registers((3, 1), T, Niu::Noc0).unwrap();
+                    let got = DramRequest::l1_read(at(x, y, from), to, len, (3, 1), T).unwrap();
+                    assert_eq!(
+                        got.registers(),
+                        want,
+                        "({x}, {y}) {from:#x} -> {to:#x}, {len}"
+                    );
+                }
+            }
+            for (from, to, len) in [
+                (0x4_0000, 0x6_0000, 0),
+                (0x4_0000, 0x6_0000, MAX_REQUEST_BYTES + 16),
+                (0x4_0000, 0x6_0010, 64),
+                (MMIO_START, 0x6_0000, 64),
+                (0x4_0000, MMIO_START, 64),
+            ] {
+                let cmd = Command::Read {
+                    from: at(1, 2, from),
+                    to_local: to,
+                    len,
+                };
+                assert_eq!(
+                    DramRequest::l1_read(at(1, 2, from), to, len, (3, 1), T).err(),
+                    cmd.registers((3, 1), T, Niu::Noc0).err()
+                );
+            }
+        }
+
         #[test]
         fn a_write_names_the_local_source_as_target() {
-            // MemoryMap.md:99-104: for a non-inline write NOC_TARG_ADDR is the
+            // MemoryMap.md: for a non-inline write NOC_TARG_ADDR is the
             // *source* and NOC_RET_ADDR the destination -- the reverse of a read.
             let w = Command::Write {
                 from_local: 0x2_0000,
@@ -1510,7 +1584,7 @@ pub mod niu {
 ///
 /// | Measured | Documented | Tile |
 /// |---|---|---|
-/// | `0x0018_0000` (1536 KiB) | `BabyRISCV/README.md:102` | Tensix |
+/// | `0x0018_0000` (1536 KiB) | `BabyRISCV/README.md` | Tensix |
 /// | `0x0008_0000` (512 KiB)  | `EthernetTile/README.md` | Ethernet |
 /// | `0xFF00_0000`            | DRAM channel size        | DRAM |
 ///
@@ -1533,7 +1607,7 @@ pub mod niu {
 pub mod grid {
     use super::{NocCoord, NocId};
 
-    /// L1 per Tensix tile (`BabyRISCV/README.md:102`).
+    /// L1 per Tensix tile (`BabyRISCV/README.md`).
     pub const TENSIX_L1_SIZE: u64 = 1536 * 1024;
     /// L1 per Ethernet tile (`EthernetTile/README.md`).
     pub const ETHERNET_L1_SIZE: u64 = 512 * 1024;

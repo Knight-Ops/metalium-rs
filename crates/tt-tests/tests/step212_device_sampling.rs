@@ -1,5 +1,5 @@
 //! A decode step's next token chosen on the card (`tt_models::generate::choose`,
-//! `TracedGenerator::generate_tokens`; decode-to-bandwidth Phase 7): each step and chunk trace
+//! `TracedGenerator::generate_tokens`; `docs/guide/kernel-fusion.md`): each step and chunk trace
 //! carries its token as a second output, and only the token is read back, not the `[1, vocab]`
 //! logits (~0.45 ms a 1.7B step on card 1).
 //!
@@ -328,8 +328,8 @@ fn a_traced_sampled_generation_is_the_same_choices_eagerly() {
     });
 }
 
-/// What one sampled choice costs on the card at a wide vocabulary (`docs/plans/serving.md`: 66.5 s a
-/// token on Inkling 2 Mini's ~200k): `choose` run eagerly over `[1, vocab]` logits, as
+/// What one sampled choice costs on the card at a wide vocabulary (49,152 for SmolLM2,
+/// 200,058 for Inkling 2 Mini): `choose` run eagerly over `[1, vocab]` logits, as
 /// `TracedGenerator::decode_token_with` runs it after a trace, at SmolLM2's vocabulary and
 /// Inkling's, with and without a `top_k`. Printed, nothing asserted; under `--profile`, by op.
 #[test]

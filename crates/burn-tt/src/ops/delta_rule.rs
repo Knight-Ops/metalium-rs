@@ -1,5 +1,5 @@
 //! The Gated DeltaNet's delta rule for a token or a chunk's tokens as one op (`tt_kernels::delta_rule`,
-//! `docs/plans/qwen4-loop.md` section 6.4): each value head's recurrent state through L1 once
+//! `crates/tt-models/src/qwen4/README.md`): each value head's recurrent state through L1 once
 //! instead of the composition's ~13 ops (decay, `k S`, `v - k S`, the write strength, `S + k^T d`,
 //! `q S`, a token) and the key heads' widening; a chunk's tokens run in order inside it. The bits are the composition's (the module documentation
 //! of `tt_kernels::delta_rule` says why). The state is written over its own buffer where the open
@@ -10,8 +10,8 @@ use burn_backend::{DType, Shape, TensorMetadata};
 
 use crate::tensor::{DramRef, TtTensor};
 
-/// Whether the delta rule runs as one op ([`set_delta_rule_one_op`]): on (qwen4-loop slice A,
-/// kept 2026-12-15: Qwen4 two cards -13.57% decode, -8.9% prefill; Qwen3.5-4B -8.8% decode, -22%
+/// Whether the delta rule runs as one op ([`set_delta_rule_one_op`]): on (measured
+/// 2026-12-15: Qwen4 two cards -13.57% decode, -8.9% prefill; Qwen3.5-4B -8.8% decode, -22%
 /// prefill); off only for gates' comparisons.
 fn knob() -> &'static std::sync::atomic::AtomicBool {
     static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -374,7 +374,7 @@ pub(crate) fn delta_wy_tt(all: &[&TtTensor; 8]) -> Option<(TtTensor, TtTensor)> 
 }
 
 /// The chunkwise delta rule as one fused op a chunk (the WY form's `T` and its products in F32,
-/// `docs/plans/compute-bound-prefill.md` Q3), on `TtBackend` and `Tt`: for each value head and each
+/// `docs/learnings/prefill-prior-art.md` section 1), on `TtBackend` and `Tt`: for each value head and each
 /// block of [`tt_kernels::delta_blocks::BLOCK`] rows in order, `(I + A) [W | U] = [beta K exp(G) |
 /// beta V]` solved by forward substitution on the SFPU (`tt_kernels::sfpu::solve`), then
 /// `V' = U - W S`, `O = Qg S + P V'`, `S = gamma S + Kd^T V'`. From the WY form's wide part
@@ -471,6 +471,224 @@ pub fn delta_wy<B: burn_backend::Backend>(
     let refs: [&TtTensor; 8] = std::array::from_fn(|i| &ops[i]);
     let (y, next) = delta_wy_tt(&refs)?;
     let y = Tensor::<crate::TtBackend, 4>::from_primitive(TensorPrimitive::Float(y));
+    let next = Tensor::<crate::TtBackend, 4>::from_primitive(TensorPrimitive::Float(next));
+    Some((cast(y)?, cast(next)?))
+}
+
+fn raw_dims_of(shapes: &[Vec<usize>], dtypes: &[DType]) -> Option<[usize; 5]> {
+    if dtypes.iter().any(|&d| d != DType::F32) || shapes[0].len() != 4 {
+        return None;
+    }
+    let [n, vh, kd, vd] = [shapes[0][0], shapes[0][1], shapes[0][2], shapes[0][3]];
+    if n != 1 || shapes[1].len() != 3 {
+        return None;
+    }
+    let t = shapes[1][1];
+    let key_dim = shapes[1][2];
+    if t == 0 || kd == 0 || key_dim % kd != 0 {
+        return None;
+    }
+    let kh = key_dim / kd;
+    let ok = vh > 0
+        && kh > 0
+        && vh % kh == 0
+        && shapes[1] == [1, t, kh * kd]
+        && shapes[2] == [1, t, kh * kd]
+        && shapes[3] == [1, t, vh * vd]
+        && shapes[4] == [1, t, vh]
+        && shapes[5] == [1, t, vh]
+        && tt_kernels::delta_blocks::fits_raw([kd, vd.min(kd)])
+        && {
+            let split = tt_kernels::delta_blocks::slices(vh, [kd, vd], 120);
+            tt_kernels::delta_blocks::fits_raw([kd, vd / split])
+        };
+    ok.then_some([t, kh, vh, kd, vd])
+}
+
+/// Fused L1-resident raw chunkwise delta rule on `TtBackend` tensors
+/// (`[s, q, k, v, g, beta]`): returns token-major `[1, T, vh * vd]` and next state `[1, vh, kd, vd]`.
+pub(crate) fn delta_wy_raw_tt(
+    s: &TtTensor,
+    q: &TtTensor,
+    k: &TtTensor,
+    v: &TtTensor,
+    g: &TtTensor,
+    beta: &TtTensor,
+    keep: bool,
+) -> Option<(TtTensor, TtTensor)> {
+    let all = [s, q, k, v, g, beta];
+    let shapes: Vec<Vec<usize>> = all.iter().map(|t| t.shape().to_vec()).collect();
+    let dtypes: Vec<DType> = all.iter().map(|t| t.dtype()).collect();
+    let [t_rows, kh, vh, kd, vd] = raw_dims_of(&shapes, &dtypes)?;
+    if !delta_rule_one_op()
+        || all.iter().any(|t| t.device != s.device)
+        || !crate::server::supports_dram(s.device)
+    {
+        return None;
+    }
+    let _op = crate::report::enter("delta rule WY raw", true);
+    let device = s.device;
+    let d: Vec<DramRef> = all.iter().map(|t| super::plain_dram(t)).collect();
+    let plain = |dr: &DramRef, shape: &[usize]| {
+        let cols = *shape.last().expect("shape");
+        dr.buffer.storage == crate::storage::StorageFormat::F32
+            && !dr.transposed
+            && dr.buffer.cols == cols
+            && dr.buffer.rows * cols == shape.iter().product::<usize>()
+    };
+    if d.iter().zip(&shapes).any(|(dr, sh)| !plain(dr, sh)) {
+        return None;
+    }
+    let ids: [crate::server::BufferId; 6] = std::array::from_fn(|i| d[i].buffer.id);
+    let dims = [kh, vh, kd, vd];
+    let out_shape = Shape::new([1, t_rows, vh * vd]);
+    let wrap = |(id, made): (crate::server::BufferId, [usize; 2]), shape: Shape| {
+        let t = super::device_view(device, id, made, None, DType::F32);
+        TtTensor::on_device(t.to_dram().clone(), shape, DType::F32, device)
+    };
+    let own =
+        !keep && d[0].buffer.parent.is_none() && crate::server::donated_since(ids[0]).is_some();
+    if own {
+        if let Ok((o, generation)) = crate::server::delta_blocks_raw_in_place(device, ids, dims) {
+            crate::report::made(true);
+            let state = TtTensor::on_device(
+                DramRef::of(d[0].buffer.clone(), false, generation),
+                s.shape(),
+                DType::F32,
+                device,
+            );
+            return Some((wrap(o, out_shape), state));
+        }
+    }
+    let [o, state] = crate::server::delta_blocks_raw(device, ids, dims);
+    crate::report::made(true);
+    Some((wrap(o, out_shape), wrap(state, s.shape())))
+}
+
+/// Fused L1-resident chunkwise delta rule starting directly from token-major F32 tensors
+/// (`s: [1, vh, kd, vd]`, `q/k: [1, T, kh * kd]`, `v: [1, T, vh * vd]`, `g/beta: [1, T, vh]`) and
+/// returning token-major `[1, T, vh * vd]` + next state `[1, vh, kd, vd]`, for any `T >= 1`.
+/// `None` on non-TT backends, when `set_delta_rule_one_op(false)`, or for unsupported shapes/dtypes.
+pub fn delta_wy_raw<B: burn_backend::Backend>(
+    s: &burn_tensor::Tensor<B, 4>,
+    q: &burn_tensor::Tensor<B, 3>,
+    k: &burn_tensor::Tensor<B, 3>,
+    v: &burn_tensor::Tensor<B, 3>,
+    g: &burn_tensor::Tensor<B, 3>,
+    beta: &burn_tensor::Tensor<B, 3>,
+) -> Option<(burn_tensor::Tensor<B, 3>, burn_tensor::Tensor<B, 4>)> {
+    wy_raw([q, k, v, g, beta], s, false)
+}
+
+/// [`delta_wy_raw`]'s output with `s` left as it is, also where a capture owns `s`'s buffer and
+/// [`delta_wy_raw`] would write the next state over it: what tokens that may yet be refused would
+/// say from `s` (a speculative pass, `crates/tt-models/src/qwen4/README.md`).
+pub fn delta_wy_raw_from<B: burn_backend::Backend>(
+    s: &burn_tensor::Tensor<B, 4>,
+    q: &burn_tensor::Tensor<B, 3>,
+    k: &burn_tensor::Tensor<B, 3>,
+    v: &burn_tensor::Tensor<B, 3>,
+    g: &burn_tensor::Tensor<B, 3>,
+    beta: &burn_tensor::Tensor<B, 3>,
+) -> Option<burn_tensor::Tensor<B, 3>> {
+    wy_raw([q, k, v, g, beta], s, true).map(|(out, _)| out)
+}
+
+fn wy_raw<B: burn_backend::Backend>(
+    [q, k, v, g, beta]: [&burn_tensor::Tensor<B, 3>; 5],
+    s: &burn_tensor::Tensor<B, 4>,
+    keep: bool,
+) -> Option<(burn_tensor::Tensor<B, 3>, burn_tensor::Tensor<B, 4>)> {
+    use burn_tensor::{Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    let shapes = vec![
+        s.dims().to_vec(),
+        q.dims().to_vec(),
+        k.dims().to_vec(),
+        v.dims().to_vec(),
+        g.dims().to_vec(),
+        beta.dims().to_vec(),
+    ];
+    let dtypes = vec![
+        s.dtype(),
+        q.dtype(),
+        k.dtype(),
+        v.dtype(),
+        g.dtype(),
+        beta.dtype(),
+    ];
+    let [t_rows, _kh, vh, _kd, vd] = raw_dims_of(&shapes, &dtypes)?;
+    if !delta_rule_one_op() {
+        return None;
+    }
+    let out_shape = Shape::new([1, t_rows, vh * vd]);
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        type F = burn_fusion::FusionTensor<crate::fusion::TtFusionRuntime>;
+        fn f<B: burn_backend::Backend, const D: usize>(t: &Tensor<B, D>) -> Option<F> {
+            let t: Tensor<crate::Tt, D> = cast(t.clone())?;
+            match t.into_primitive() {
+                TensorPrimitive::Float(x) => Some(x),
+                _ => None,
+            }
+        }
+        let inputs = vec![f(s)?, f(q)?, f(k)?, f(v)?, f(g)?, f(beta)?];
+        let state = Shape::from(shapes[0].clone());
+        let out = crate::fusion::custom::register(
+            "burn-tt:delta_wy_raw",
+            inputs,
+            &[(out_shape, DType::F32), (state, DType::F32)],
+            std::sync::Arc::new(move |desc, h| {
+                let (ins, outs) = (&desc.inputs, &desc.outputs);
+                let ops: Vec<TtTensor> = ins
+                    .iter()
+                    .map(|i| h.get_float_tensor::<crate::TtBackend>(i))
+                    .collect();
+                let (y, next) =
+                    delta_wy_raw_tt(&ops[0], &ops[1], &ops[2], &ops[3], &ops[4], &ops[5], keep)
+                        .unwrap_or_else(|| {
+                            crate::unsupported::fail(
+                                "delta rule WY raw",
+                                crate::TtError::unsupported(
+                                    "the raw delta rule's operands on the card",
+                                ),
+                            )
+                        });
+                h.register_float_tensor::<crate::TtBackend>(&outs[0].id, y);
+                h.register_float_tensor::<crate::TtBackend>(&outs[1].id, next);
+            }),
+        );
+        let mut out = out.into_iter();
+        let y = Tensor::<crate::Tt, 3>::from_primitive(TensorPrimitive::Float(out.next()?));
+        let next = Tensor::<crate::Tt, 4>::from_primitive(TensorPrimitive::Float(out.next()?));
+        return Some((cast(y)?, cast(next)?));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
+        return None;
+    }
+    fn tt<B: burn_backend::Backend, const D: usize>(t: &Tensor<B, D>) -> Option<TtTensor> {
+        let t: Tensor<crate::TtBackend, D> = cast(t.clone())?;
+        match t.into_primitive() {
+            TensorPrimitive::Float(x) => Some(x),
+            _ => None,
+        }
+    }
+    let (y, next) = delta_wy_raw_tt(
+        &tt(s)?,
+        &tt(q)?,
+        &tt(k)?,
+        &tt(v)?,
+        &tt(g)?,
+        &tt(beta)?,
+        keep,
+    )?;
+    let y = Tensor::<crate::TtBackend, 3>::from_primitive(TensorPrimitive::Float(y));
     let next = Tensor::<crate::TtBackend, 4>::from_primitive(TensorPrimitive::Float(next));
     Some((cast(y)?, cast(next)?))
 }

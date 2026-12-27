@@ -1,11 +1,12 @@
-//! A prompt chunk's routed experts grouped by expert (slice 9, `tt_models::moe::grouped_experts`;
-//! `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`, ADR 0008's performance
+//! A prompt chunk's routed experts grouped by expert (`tt_models::moe::grouped_experts`;
+//! `docs/guide/mixture-of-experts.md`, ADR 0008's performance
 //! contract): the route table (`burn_tt::route_pages`), each page's tokens gathered, `gate`, `up`
 //! and `down` streamed once a page (`burn_tt::matmul_grouped`), and each token's picks' partials
 //! added in ascending id.
 //!
 //! The claims, on ttsim:
-//! - **One card.** The grouped layer is, bit for bit, the sum over a token's picks in order
+//! - **One card.** Its combine reads each pick from a `down` written as dense rows
+//!   (`step361_rows_combine`), the face-row combine's bits. The grouped layer is, bit for bit, the sum over a token's picks in order
 //!   (ascending id, from the first) of the routed layer of that one pick (`routed_experts` with
 //!   `k` = 1: the pick's `gate`, `up`, activation, weight and `down`, its `K` chain within its
 //!   expert from zero), at 37 tokens (two tile rows of pages' sources, a ragged last), plain
@@ -29,7 +30,8 @@ use burn::tensor::activation::silu;
 use burn::tensor::{Int, Tensor, TensorData};
 use tt_kernels::session::{Session, TileChoice};
 use tt_models::moe::{
-    probe_skip_from, routed_experts, set_grouped_rows, DenseExperts, ExpertLayout, Routing,
+    probe_dense_combine, probe_dense_combines, probe_skip_from, routed_experts, set_grouped_rows,
+    DenseExperts, ExpertLayout, Routing,
 };
 use tt_tests::tp::fractions;
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
@@ -250,8 +252,29 @@ fn on_one_card_the_grouped_layer_is_each_picks_routed_layer_added_in_order() {
     tt_tests::burn_device::with_device(device_config(), |d| {
         type B = burn_tt::TtBackend;
         let e = experts::<B>(false, &d);
+        let dense_before = probe_dense_combines();
         let got = grouped::<B>(&e, false, &d);
         assert!(got.iter().any(|&v| v != 0.0), "a result");
+        // One card's experts combine from a `down` written as dense rows (`step361_rows_combine`),
+        // the face-row combine's bits.
+        assert_eq!(
+            probe_dense_combines(),
+            dense_before + 1,
+            "the dense combine ran"
+        );
+        probe_dense_combine(false);
+        let faces = grouped::<B>(&e, false, &d);
+        probe_dense_combine(true);
+        assert_eq!(
+            probe_dense_combines(),
+            dense_before + 1,
+            "the face-row combine ran"
+        );
+        assert_eq!(
+            bits(&got),
+            bits(&faces),
+            "the dense combine is the face rows'"
+        );
         let order: Vec<usize> = (0..K).collect();
         let want = per_pick::<B>(&e, &order, &d);
         assert_eq!(
@@ -329,8 +352,8 @@ fn on_two_cards_the_grouped_layer_is_one_cards_halves_layer() {
     tt_tests::burn_device::with_device(device_config(), |d| {
         type B = burn_tt::TtBackend;
         let e = experts::<B>(true, &d);
-        // Every page read: the two cards skip their unused pages (`docs/plans/operand-reuse.md`
-        // R1), and must give these bits.
+        // Every page read: the two cards skip their unused pages (`docs/guide/mixture-of-experts.md`),
+        // and must give these bits.
         probe_skip_from(Some(usize::MAX));
         save("one_card", &bits(&grouped::<B>(&e, true, &d)));
         probe_skip_from(None);
@@ -441,7 +464,7 @@ fn traced_on_two_cards_the_grouped_layer_is_one_cards_halves_layer() {
     }
 }
 
-/// A capture whose exchange is refused (S9.4: a chunk's exchanges past a sender's descriptors,
+/// A capture whose exchange is refused (a chunk's exchanges past a sender's descriptors,
 /// forced here by `mesh::probe_list_pieces`) is refused as an error naming the exchange, even
 /// with a state written in place after it (a decode cache's scatter), and the device goes on: the
 /// same capture without the probe is the oracle's bits. (Before: the in-place write panicked on

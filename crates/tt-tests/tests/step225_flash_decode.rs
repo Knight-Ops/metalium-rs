@@ -1,4 +1,4 @@
-//! Flash-decode (`docs/plans/long-context.md` Part 2): decode attention past the fused op's L1
+//! Flash-decode (`docs/learnings/failed-approaches.md`): decode attention past the fused op's L1
 //! limit, a head's positions split over units and joined by a second op.
 //!
 //! P0, the oracle first. Before any split is built, the host oracle's `unsplit`
@@ -130,7 +130,7 @@ fn check(
 }
 
 #[test]
-#[ignore = "parked (docs/plans/long-context.md Part 2): the Matrix Unit model is not bit for bit on full-mantissa operands"]
+#[ignore = "parked (`docs/learnings/failed-approaches.md`): the Matrix Unit model is not bit for bit on full-mantissa operands"]
 fn the_oracle_is_today_s_op_bit_for_bit() {
     with_device(config(), |d| {
         // Multi-head, and grouped-query rows folded a key/value head.
@@ -142,7 +142,7 @@ fn the_oracle_is_today_s_op_bit_for_bit() {
 /// Diagnosis: a plain product of full-mantissa F32 operands on the TF32 route against the Matrix
 /// Unit model.
 #[test]
-#[ignore = "parked (docs/plans/long-context.md Part 2): the Matrix Unit model is not bit for bit on full-mantissa operands"]
+#[ignore = "parked (`docs/learnings/failed-approaches.md`): the Matrix Unit model is not bit for bit on full-mantissa operands"]
 fn probe_the_model_on_a_full_mantissa_product() {
     with_device(config(), |d| {
         let (m, k, n) = (4, 64, 32);
@@ -178,7 +178,7 @@ fn probe_the_model_on_a_full_mantissa_product() {
 /// Diagnosis: the same product against variants of the group rule (quantum's fraction bits,
 /// rounding of each product).
 #[test]
-#[ignore = "parked (docs/plans/long-context.md Part 2): the Matrix Unit model is not bit for bit on full-mantissa operands"]
+#[ignore = "parked (`docs/learnings/failed-approaches.md`): the Matrix Unit model is not bit for bit on full-mantissa operands"]
 fn probe_group_rule_variants() {
     use tt_isa::numerics::{src_a_fidelity_bits, src_b_fidelity_bits};
     fn exp2(x: f32) -> i32 {
@@ -279,7 +279,7 @@ fn probe_group_rule_variants() {
 
 /// Diagnosis: the group rule as measured, its sums reaching `Dst` in other groupings and roundings.
 #[test]
-#[ignore = "parked (docs/plans/long-context.md Part 2): the Matrix Unit model is not bit for bit on full-mantissa operands"]
+#[ignore = "parked (`docs/learnings/failed-approaches.md`): the Matrix Unit model is not bit for bit on full-mantissa operands"]
 fn probe_accumulation_variants() {
     use tt_isa::numerics::{src_a_fidelity_bits, src_b_fidelity_bits};
     fn exp2(x: f32) -> i32 {
@@ -396,7 +396,7 @@ fn probe_accumulation_variants() {
 
 /// Diagnosis: the measured rule with the fidelity phases in every order.
 #[test]
-#[ignore = "parked (docs/plans/long-context.md Part 2): the Matrix Unit model is not bit for bit on full-mantissa operands"]
+#[ignore = "parked (`docs/learnings/failed-approaches.md`): the Matrix Unit model is not bit for bit on full-mantissa operands"]
 fn probe_phase_orders() {
     use tt_isa::numerics::{src_a_fidelity_bits, src_b_fidelity_bits};
     fn exp2(x: f32) -> i32 {
@@ -509,7 +509,7 @@ fn probe_phase_orders() {
 
 /// Diagnosis: each product's rounding to the group's quantum, signed and with guard bits.
 #[test]
-#[ignore = "parked (docs/plans/long-context.md Part 2): the Matrix Unit model is not bit for bit on full-mantissa operands"]
+#[ignore = "parked (`docs/learnings/failed-approaches.md`): the Matrix Unit model is not bit for bit on full-mantissa operands"]
 fn probe_product_rounding() {
     use tt_isa::numerics::{src_a_fidelity_bits, src_b_fidelity_bits};
     fn exp2(x: f32) -> i32 {
@@ -625,7 +625,7 @@ fn probe_product_rounding() {
 
 /// Diagnosis: a product rounding chosen per fidelity phase.
 #[test]
-#[ignore = "parked (docs/plans/long-context.md Part 2): the Matrix Unit model is not bit for bit on full-mantissa operands"]
+#[ignore = "parked (`docs/learnings/failed-approaches.md`): the Matrix Unit model is not bit for bit on full-mantissa operands"]
 fn probe_per_phase_rounding() {
     use tt_isa::numerics::{src_a_fidelity_bits, src_b_fidelity_bits};
     fn exp2(x: f32) -> i32 {
@@ -725,7 +725,7 @@ fn probe_per_phase_rounding() {
 
 /// Diagnosis: the measured group rule, its sums added to `Dst` with guard bits floored.
 #[test]
-#[ignore = "parked (docs/plans/long-context.md Part 2): the Matrix Unit model is not bit for bit on full-mantissa operands"]
+#[ignore = "parked (`docs/learnings/failed-approaches.md`): the Matrix Unit model is not bit for bit on full-mantissa operands"]
 fn probe_dst_alignment() {
     use tt_isa::numerics::{src_a_fidelity_bits, src_b_fidelity_bits};
     fn exp2(x: f32) -> i32 {

@@ -15,7 +15,7 @@ use burn::module::{Module, Param};
 use burn::nn::{Linear, LinearConfig};
 use burn::tensor::activation::{sigmoid, silu};
 use burn::tensor::backend::Backend;
-use burn::tensor::{DType, Tensor};
+use burn::tensor::{DType, Int, Tensor};
 
 /// An RMSNorm over groups of `group` features (`Qwen4MoeTextRMSNorm` with `group_size`), its scale
 /// `1 + weight` per feature, in F32.
@@ -39,11 +39,19 @@ impl<B: Backend> GroupedNorm<B> {
         }
     }
 
+    pub(crate) fn scale(&self) -> Tensor<B, 1> {
+        self.weight.val().cast(DType::F32).add_scalar(1.0)
+    }
+
+    pub(crate) fn eps(&self) -> f64 {
+        self.eps
+    }
+
     /// `x` (`[n, t, width]`) normalised per group and scaled, in F32.
     ///
     /// From [`SLICED_ROWS`] rows each group is a column slice of `x`, not a reshape to
     /// `[n, t, groups, group]`: that reshape puts the groups down the rows, so a device stores
-    /// it as a repacked copy that grows with the rows (compute-bound-prefill.md, Q2: 59% of a
+    /// it as a repacked copy that grows with the rows (59% of a
     /// 128-row chunk's trace entries on four layers). Below it the reshape is the cheaper.
     pub(crate) fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
         let [n, t, width] = x.dims();
@@ -115,38 +123,102 @@ impl<B: Backend> HyperConnection<B> {
     /// The block input `[n, t, hidden]` read from the streams `x` (`[n, t, streams * hidden]`),
     /// and, for a block's read, its injection weights `[n, t, streams]`.
     pub fn read(&self, x: Tensor<B, 3>) -> (Tensor<B, 3>, Option<Tensor<B, 3>>) {
-        let [n, t, width] = x.dims();
-        let s = self.streams;
         let xn = self.hc_norm.forward(x);
-        let m = silu(
+        self.read_from_normed(xn)
+    }
+
+    /// [`Self::read`] starting from already-normalised streams `xn`.
+    pub(crate) fn read_from_normed(
+        &self,
+        xn: Tensor<B, 3>,
+    ) -> (Tensor<B, 3>, Option<Tensor<B, 3>>) {
+        let [n, t, width] = xn.dims();
+        let s = self.streams;
+        let m_low = silu(
             self.input_mix_weight_down
                 .forward(xn.clone())
                 .div_scalar(s as f64),
         );
-        let m = sigmoid(self.input_mix_weight_up.forward(m));
-        // From `SLICED_ROWS` rows, the mean over the streams as a sum of their column slices:
-        // `mean_dim` over the stream axis of `[n, t, s, hidden]` moves that axis into the
-        // columns first, a copy padded from `s` to a tile's 32 columns.
-        let gated = m * xn.clone();
         let hidden = width / s;
-        let mixed = if n * t < SLICED_ROWS {
-            gated
-                .reshape([n, t, s, hidden])
-                .mean_dim(2)
-                .reshape([n, t, hidden])
+        let mixed = if n * t >= SLICED_ROWS {
+            burn_tt::hyper_read_mix(&m_low, &self.input_mix_weight_up.weight.val(), &xn, s)
         } else {
-            (1..s)
-                .fold(gated.clone().narrow(2, 0, hidden), |sum, i| {
-                    sum + gated.clone().narrow(2, i * hidden, hidden)
-                })
-                .div_scalar(s as f64)
-        };
-        let w = self
-            .block_inject_weight
-            .as_ref()
-            .map(|inject| sigmoid(inject.forward(xn).div_scalar(s as f64)).mul_scalar(2.0));
+            None
+        }
+        .unwrap_or_else(|| {
+            let m = sigmoid(self.input_mix_weight_up.forward(m_low));
+            // From `SLICED_ROWS` rows, the mean over the streams as a sum of their column slices:
+            // `mean_dim` over the stream axis of `[n, t, s, hidden]` moves that axis into the
+            // columns first, a copy padded from `s` to a tile's 32 columns.
+            let gated = m * xn.clone();
+            if n * t < SLICED_ROWS {
+                gated
+                    .reshape([n, t, s, hidden])
+                    .mean_dim(2)
+                    .reshape([n, t, hidden])
+            } else {
+                (1..s)
+                    .fold(gated.clone().narrow(2, 0, hidden), |sum, i| {
+                        sum + gated.clone().narrow(2, i * hidden, hidden)
+                    })
+                    .div_scalar(s as f64)
+            }
+        });
+        // The backend's own sigmoid wherever the stream puts it (`burn_tt::sigmoid`): on `Tt` this
+        // product reads `xn` while the mean's graph is still open, so Burn's composed sigmoid
+        // after it would run as its eight ops, with other bits (`step425_tt_native_sigmoid`).
+        let w = self.block_inject_weight.as_ref().map(|inject| {
+            burn_tt::sigmoid(row_by_row(inject, xn).div_scalar(s as f64)).mul_scalar(2.0)
+        });
         (mixed, w)
     }
+
+    /// Fuse the previous block's residual [`write`] with this block's [`Self::read`]: returns
+    /// `(x_next, mixed, w_next)`, keeping `x_next` wholly in L1 between write and norm when
+    /// `burn_tt::hyper_write_norm` takes it.
+    pub fn write_and_read(
+        &self,
+        x: Tensor<B, 3>,
+        y: Tensor<B, 3>,
+        w_prev: Tensor<B, 3>,
+    ) -> (Tensor<B, 3>, Tensor<B, 3>, Option<Tensor<B, 3>>) {
+        let [n, t, _] = x.dims();
+        if n * t >= SLICED_ROWS {
+            let scale = self.hc_norm.weight.val().cast(DType::F32).add_scalar(1.0);
+            if let Some((x_next, xn)) =
+                burn_tt::hyper_write_norm(&x, &y, &w_prev, &scale, self.streams, self.hc_norm.eps)
+            {
+                let (mixed, w_next) = self.read_from_normed(xn);
+                return (x_next, mixed, w_next);
+            }
+        }
+        let x_next = write(x, y, w_prev);
+        let (mixed, w_next) = self.read(x_next.clone());
+        (x_next, mixed, w_next)
+    }
+}
+
+/// `layer` of a few rows (2 to `SLICED_ROWS`), each row its own product of its packed row: a routed
+/// product that chooses every block in order. The plain product of a few rows reads two faces of every
+/// tile of `K` on one unit (159 us at `[3, 8192] @ [8192, 4]` against 74 so, 2026-12-24). `layer`'s
+/// own forward where the backend has no routed product.
+fn row_by_row<B: Backend>(layer: &Linear<B>, x: Tensor<B, 3>) -> Tensor<B, 3> {
+    const BLOCK: usize = 32;
+    let [n, t, k] = x.dims();
+    let blocks = k / (32 * BLOCK);
+    if (2..SLICED_ROWS).contains(&(n * t)) && layer.bias.is_none() && blocks * 32 * BLOCK == k {
+        let ids = Tensor::<B, 1, Int>::arange(0..blocks as i64, &x.device())
+            .reshape([1, blocks])
+            .expand([n * t, blocks]);
+        let w = layer.weight.val();
+        let cols = w.dims()[1];
+        let flat = x.clone().reshape([n * t, k]);
+        let rows = burn_tt::Routed::Rows;
+        if let Some(y) = burn_tt::matmul_routed(&flat, &w, &ids, [0, blocks], BLOCK, rows) {
+            return y.reshape([n, t, cols]);
+        }
+    }
+    layer.forward(x)
 }
 
 /// The streams `x` (`[n, t, streams * hidden]`) after a block's output `y` (`[n, t, hidden]`) is

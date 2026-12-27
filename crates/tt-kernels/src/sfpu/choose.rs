@@ -41,23 +41,37 @@ pub const MAX_TILES: usize = 6;
 const HALF_MOD: u32 = 6;
 
 /// The smallest key in sign-magnitude order, and the largest.
-const NONE: u32 = 0xffff_ffff;
-const LAST: u32 = 0x7fff_ffff;
+pub(super) const NONE: u32 = 0xffff_ffff;
+pub(super) const LAST: u32 = 0x7fff_ffff;
 
 /// Vectors one recorded count body takes, three instructions each (the replay buffer holds 32).
 const COUNTED: u32 = 8;
 
 /// Where a row of `tiles` dense tiles keeps its limit, and the rounds their state.
 #[derive(Copy, Clone)]
-struct At {
-    limit: u32,
-    value: u32,
-    bit: u32,
-    need: u32,
+pub(super) struct At {
+    pub limit: u32,
+    pub value: u32,
+    pub bit: u32,
+    pub need: u32,
+}
+
+/// What a bisection's candidates count: its keys as they are, none below 0, or every key a score
+/// has, by its rank ([`rank_key`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum Order {
+    Magnitudes,
+    Ranks,
+}
+
+/// `r`, a rank, as its key: the sign-magnitude word that `r` words lie below. Uses `spare`.
+pub(super) fn rank_key(p: &mut Program, r: LReg, spare: LReg) {
+    p.loadi_bits(spare, 1 << 31);
+    p.if_else(Cond::Lt0(r), |p| p.xor(spare, r), |p| p.not(r, r));
 }
 
 impl At {
-    fn of(tiles: usize) -> At {
+    pub fn of(tiles: usize) -> At {
         let limit = 64 * tiles as u32;
         At {
             limit,
@@ -86,7 +100,7 @@ fn set_rwc_zero() -> Instruction {
 
 /// `L0` = the sum over all 32 lanes of the integer in `L2`, in every lane. Uses `L0..L3`, and leaves
 /// `L4..L7` transposed: their values are lost.
-fn fold(p: &mut Program) {
+pub(super) fn fold(p: &mut Program) {
     p.mov(LReg::L2, LReg::L0);
     for _ in 0..7 {
         p.rotate_row(LReg::L2, LReg::L2);
@@ -138,13 +152,16 @@ fn count_above(p: &mut Program, cols: usize) {
 
 /// One round: the candidate `value + bit` is kept where at least `need` keys are at or above it;
 /// then the next bit.
-fn round(cols: usize) -> Vec<Instruction> {
+fn round(cols: usize, order: Order) -> Vec<Instruction> {
     let at = At::of(tiles(cols));
     let mut p = Program::with_policy(LoopPolicy::Unrolled);
     p.load(LReg::L5, Format::Int32, at.value);
     p.load(LReg::L4, Format::Int32, at.bit);
     p.iadd(LReg::L4, LReg::L5);
     p.iadd_imm(LReg::L5, -1, LReg::L5);
+    if order == Order::Ranks {
+        rank_key(&mut p, LReg::L5, LReg::L3);
+    }
     p.loadi_bits(LReg::L2, 0);
     count_above(&mut p, cols);
     fold(&mut p);
@@ -163,14 +180,14 @@ fn round(cols: usize) -> Vec<Instruction> {
 }
 
 /// `count` rounds from bit `count - 1`, stored once.
-fn rounds(cols: usize, count: u32) -> Code {
+pub(super) fn rounds(cols: usize, count: u32, order: Order) -> Code {
     let at = At::of(tiles(cols));
     let mut p = Program::with_policy(LoopPolicy::Unrolled);
     p.loadi_bits(LReg::L0, 0);
     p.store(LReg::L0, Format::Int32, at.value);
     p.loadi_bits(LReg::L0, 1 << (count - 1));
     p.store(LReg::L0, Format::Int32, at.bit);
-    let ins = round(cols);
+    let ins = round(cols, order);
     let len = ins.len() as u32;
     Code::plain(p.finish()).then(Code {
         ins,
@@ -184,7 +201,11 @@ fn rounds(cols: usize, count: u32) -> Code {
 
 /// `each` over every vector of the dense row's half tiles (the last one whole), its key in `L0` and its column in `L1`, then `L0`
 /// stored as its new key. `each` may use `L2`; `constants` sets `L3..L5` before. Uses `L6`, `L7`.
-fn keys(cols: usize, constants: impl FnOnce(&mut Program), each: impl Fn(&mut Program)) -> Code {
+pub(super) fn keys(
+    cols: usize,
+    constants: impl FnOnce(&mut Program),
+    each: impl Fn(&mut Program),
+) -> Code {
     let mut p = Program::with_policy(LoopPolicy::Unrolled);
     p.raw(thread_entry(addr_mod_entry(HALF_MOD as usize).dst_incr, 32));
     p.raw(set_rwc_zero());
@@ -227,7 +248,7 @@ fn keys(cols: usize, constants: impl FnOnce(&mut Program), each: impl Fn(&mut Pr
 }
 
 /// Rounds of the cut: every place is below `2^13`, the rounds' widest candidate.
-const CUT_ROUNDS: u32 = 13;
+pub(super) const CUT_ROUNDS: u32 = 13;
 
 /// The math role's program for a dense row of `cols` columns, `k` of its complete ones kept.
 pub fn math(cols: usize, k: usize) -> Code {
@@ -298,9 +319,9 @@ pub fn math(cols: usize, k: usize) -> Code {
     });
     Code::plain(p.finish())
         .then(scores)
-        .then(rounds(cols, 31))
+        .then(rounds(cols, 31, Order::Magnitudes))
         .then(places)
-        .then(rounds(cols, CUT_ROUNDS))
+        .then(rounds(cols, CUT_ROUNDS, Order::Magnitudes))
         .then(out.finish_code())
 }
 

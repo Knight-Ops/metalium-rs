@@ -1,7 +1,7 @@
 //! Step 360: a strided copy (`tt_isa::dm::op::COPY_WORDS` and `COPY_HALFWORDS`, words 4 and 5: the
 //! source's and the destination's byte strides), as a repack's folded copies use them
 //! (`tt_kernels::tensor::fold_copies`: single words a constant step apart on both sides, one
-//! copy; D1, `docs/plans/trace-chunk-layers.md`).
+//! copy; `docs/learnings/performance-log.md`).
 //!
 //! - **A strided copy lands as its expansion**, on B: words and halfwords, a column of a tile's
 //!   faces gathered, a row spread, the most datums one copy carries, beside a contiguous copy.
@@ -130,15 +130,15 @@ fn the_tile_refuses_a_malformed_copy_by_itself() {
         let past = end - 15 * 64;
         let bad = [
             (
-                "word 6 set",
-                [op::COPY_WORDS, SRC, DST, 8, 4, 4, 2, 0],
+                "word 6 set to 1",
+                [op::COPY_WORDS, SRC, DST, 8, 4, 4, 1, 0],
                 dm::error::LENGTH,
                 Mover::B,
             ),
             (
-                "word 7 set",
+                "word 7 set without repetitions",
                 [op::COPY_WORDS, SRC, DST, 8, 4, 4, 0, 64],
-                dm::error::LENGTH,
+                dm::error::OP,
                 Mover::B,
             ),
             (

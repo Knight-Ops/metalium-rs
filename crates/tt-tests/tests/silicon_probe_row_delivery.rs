@@ -1,4 +1,4 @@
-//! 2f of `docs/completed-plans/planned-l1-residency.md`: what each way of delivering a row that many units
+//! `docs/guide/l1-residency.md`: what each way of delivering a row that many units
 //! read whole costs on the card (`tt_kernels::residency::RowScheme`,
 //! `Session::probe_row_delivery`).
 //!
@@ -10,8 +10,8 @@
 //!   product's, prefetching idle units included); and a `[1, 8192]` row (256 tiles, an 8-tile
 //!   twin), 4 tiles a producer, read by 64, as `silu_mul`'s is by `down`;
 //! - **the schemes:** through GDDR (the baseline), Phase 2's multicast from every producer, the
-//!   same with a producer's acknowledgements counted once (2f (c)), 1, 2, 4 and 8 holders pulled
-//!   from (2f (a)), and a relay op multicasting the row whole from one gatherer (2f (b));
+//!   same with a producer's acknowledgements counted once, 1, 2, 4 and 8 holders pulled
+//!   from, and a relay op multicasting the row whole from one gatherer;
 //! - **two conditions:** the card otherwise idle, and under a GDDR stream on every unit the
 //!   delivery leaves idle (`probe_background_stream`), what a weight stream is to the small ops.
 //!

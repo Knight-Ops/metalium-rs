@@ -1,4 +1,4 @@
-//! RMSNorm's statistic over only the rows a tile row has (`docs/completed-plans/decode-small-ops.md` S3):
+//! RMSNorm's statistic over only the rows a tile row has (`docs/guide/kernel-fusion.md`):
 //! a tile row of fewer than 32 rows -- a decode step's `[1, d]` -- runs the kernel's programs
 //! over only the row groups its rows occupy (`tt_kernels::sfpu::reduce::row_offsets`: one of
 //! eight for one row), on the card.
@@ -142,9 +142,8 @@ fn a_decode_row_s_statistic_reads_it_packed() {
                 for (n, packed) in [true, false].into_iter().enumerate() {
                     s.set_packed_rms(packed);
                     if !packed && !norm::fits(cols) {
-                        // Past one job's tiles the row is refused by name; packed it is not.
-                        let e = s.rms(&a, eps).unwrap_err().to_string();
-                        assert!(e.contains("does not fit"), "{label}: {e}");
+                        // Past one job's tiles the row is split over units, whose sums add in
+                        // another order: `step390_split_row_statistic` holds it to its own model.
                         continue;
                     }
                     let before = s.dataflow_stats().transfer_packets;

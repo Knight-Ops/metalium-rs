@@ -58,6 +58,19 @@ pub enum DmError {
         ring: u32,
         held: u32,
     },
+    /// List `seq` made no progress (last finished: `done`) while another unit's queue had
+    /// stopped on a refusal ([`DataMover::drain_watching`]): this unit waits, at a barrier, for a
+    /// unit that will never arrive. The refusal is the other unit's to report.
+    PeerRefused {
+        seq: u32,
+        done: u32,
+    },
+    /// The mover's own words (`[SEQ, DONE, ERROR, QUEUE_HEAD, QUEUE_DONE, QUEUE_ERROR,
+    /// QUEUE_ERROR_AT]`) were not all zero once its image ran, though the host zeroed them with
+    /// the core held ([`DataMover::start_on`]): something else wrote them.
+    Unsettled {
+        words: [u32; 7],
+    },
 }
 
 impl From<TransportError> for DmError {
@@ -96,8 +109,26 @@ impl std::fmt::Display for DmError {
                     f,
                     "queued list {list} failed (code {code}, {}); the queue has stopped",
                     tt_isa::dm::error::name(*code)
-                )
+                )?;
+                if *list == 0 {
+                    // The mover's own refusal names the list, from 1.
+                    write!(
+                        f,
+                        " (no failed list: an error word the mover did not write)"
+                    )?;
+                }
+                Ok(())
             }
+            DmError::Unsettled { words } => write!(
+                f,
+                "the data mover's words [seq done error queue_head queue_done queue_error \
+                 queue_error_at] were {words:x?} once it started, after the host zeroed them"
+            ),
+            DmError::PeerRefused { seq, done } => write!(
+                f,
+                "descriptor {seq} waits (last finished: {done}) behind another unit's queue, \
+                 stopped on a refusal"
+            ),
             DmError::RingFull { need, ring, held } => write!(
                 f,
                 "the mover's {ring}-entry list ring has no room for {need} more entries until \
@@ -111,6 +142,30 @@ impl std::fmt::Display for DmError {
 impl std::error::Error for DmError {}
 
 pub type Result<T> = std::result::Result<T, DmError>;
+
+/// How long a queue may make no progress before [`DataMover::drain_watching`] asks whether
+/// another unit's queue has stopped on a refusal, and again every as long: short against the
+/// deadline (a second), long against a list's run.
+pub const PEER_WATCH: Duration = Duration::from_millis(20);
+
+/// The mover's words [`DataMover::start_on`] reads before it zeroes them
+/// ([`DataMover::found_at_start`]): its single descriptor's sequence, completion and error, and its
+/// queue's head, completion, error and failed list.
+pub const FOUND_WORDS: [u64; 7] = [
+    dm::SEQ,
+    dm::DONE,
+    dm::ERROR,
+    dm::QUEUE_HEAD,
+    dm::QUEUE_DONE,
+    dm::QUEUE_ERROR,
+    dm::QUEUE_ERROR_AT,
+];
+
+/// [`DataMover::drain_watching`]'s question: has another unit's queue stopped on a refusal?
+pub type PeerQuestion<'a, T> = dyn FnMut(&mut Device<T>) -> bool + 'a;
+
+/// [`PEER_WATCH`] on ttsim, in simulated cycles (against its 50M-cycle budget).
+pub const PEER_WATCH_CYCLES: u64 = 1_000_000;
 
 /// Where a list of `n` entries fits in the queue's ring (`tt_isa::dm::LIST`,
 /// `LIST_MAX` entries) beside the lists in flight, oldest first, the next
@@ -247,9 +302,34 @@ fn decode_contained(
     usable: u32,
     e: [u32; 8],
 ) -> std::result::Result<(), u32> {
-    if let Entry::Move { descriptor, .. } = Entry::decode(usable, e)? {
-        contained(arena, e[0], descriptor.l1, descriptor.range.len())
-            .map_err(|_| dm::error::RANGE)?;
+    match Entry::decode(usable, e)? {
+        Entry::Move { descriptor, .. } => {
+            contained(arena, e[0], descriptor.l1, descriptor.range.len())
+                .map_err(|_| dm::error::RANGE)?;
+        }
+        Entry::CopyWords {
+            src,
+            dst,
+            count,
+            src_stride,
+            dst_stride,
+            reps,
+            src_rep,
+            dst_rep,
+            halfwords,
+        } => {
+            let width = if halfwords { 2u64 } else { 4u64 };
+            for (at, stride, step) in [(src, src_stride, src_rep), (dst, dst_stride, dst_rep)] {
+                let end = at as u64
+                    + (reps - 1) as u64 * step as u64
+                    + (count - 1) as u64 * stride as u64
+                    + width;
+                if (at as u64) < arena.base || end > arena.end {
+                    return Err(dm::error::RANGE);
+                }
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -269,6 +349,9 @@ pub struct DataMover<N: NocId> {
     write_at: u32,
     /// What the image said it can do (`dm::CAPS`), read as it started.
     caps: u32,
+    /// What the mover's own words held before the host zeroed them to start it
+    /// ([`DataMover::found_at_start`]).
+    found: [u32; FOUND_WORDS.len()],
     /// Where this mover's [`op::WRITE_L1`] entries may write ([`DataMover::set_l1_writes`]): none
     /// until the session says.
     l1_writes: L1Writes,
@@ -322,31 +405,53 @@ impl<N: NocId> DataMover<N> {
         if image.len() as u64 > mover.image_max {
             return Err(DmError::NotStarted);
         }
+        // Held first: a mover image still running (a recovery that dropped the host's handle,
+        // a session given back with `into_device`) would act on the words below as they change
+        // -- a queue head zeroed under a `QUEUE_DONE` it had reached is lists to run, from slots
+        // of the last process.
+        d.set_core_reset(w, tile, mover.core, true)?;
+        let mut found = [0u32; FOUND_WORDS.len()];
+        for (f, &word) in found.iter_mut().zip(FOUND_WORDS.iter()) {
+            *f = d.read32(w, tile, mover.at(word))?;
+        }
         d.write32(w, tile, mover.at(dm::MY_X), tile.x() as u32)?;
         d.write32(w, tile, mover.at(dm::MY_Y), tile.y() as u32)?;
         d.write32(w, tile, mover.at(dm::USABLE), dram.usable_mask() as u32)?;
-        // L1 survives between processes: a stale `TRACE` from a profiled run
-        // would have the mover store to a timestamper ttsim does not model.
-        for word in [
-            mover.at(dm::SEQ),
-            mover.at(dm::DONE),
-            mover.at(dm::ERROR),
-            mover.at(dm::TRACE),
-            mover.at(dm::THROTTLE_STALLS),
-            mover.at(dm::THROTTLE_CYCLES),
-            mover.at(dm::WRITE_NOC),
-            mover.at(dm::READ_FAST),
-            mover.at(dm::CAPS),
-            mover.at(dm::QUEUE_HEAD),
-            mover.at(dm::QUEUE_DONE),
-            mover.at(dm::QUEUE_ERROR),
-            mover.at(dm::QUEUE_ERROR_AT),
-            mover.at(dm::TRACE_PROGRESS),
-        ] {
-            d.write32(w, tile, word, 0)?;
+        // L1 survives between processes, and so does every word of the mover's own: a stale
+        // `TRACE` from a profiled run would have the mover store to a timestamper ttsim does not
+        // model; the queue's words, its slots and its single descriptor are written whole.
+        let slots = (0..dm::QUEUE_LEN as u64).map(|i| dm::QUEUE_SLOTS + 4 * i);
+        for word in FOUND_WORDS
+            .iter()
+            .copied()
+            .chain([
+                dm::OP,
+                dm::CHANNEL,
+                dm::PORT,
+                dm::DRAM_OFFSET,
+                dm::L1_ADDR,
+                dm::LEN,
+                dm::TRACE,
+                dm::THROTTLE_STALLS,
+                dm::THROTTLE_CYCLES,
+                dm::WRITE_NOC,
+                dm::READ_FAST,
+                dm::CAPS,
+                dm::TRACE_PROGRESS,
+                dm::TRACE_WINDOW,
+                dm::PROBE_GATHER,
+                dm::BARRIER_POLL,
+                dm::BARRIER_RET,
+                dm::CREDIT_RET,
+                dm::ACK_WAIT,
+                dm::ACK_WAIT + 4,
+            ])
+            .chain(slots)
+        {
+            d.write32(w, tile, mover.at(word), 0)?;
         }
         // B's own reads' cap: `TILE_IN_FLIGHT_CAP`, or `TT_IN_FLIGHT_CAP` (a development knob,
-        // decode-to-bandwidth.md Phase 8, "The stream's rate": whether a lower cap evens the NoC's
+        // `docs/guide/matmul.md`: whether a lower cap evens the NoC's
         // service between units). NC's writes keep the tile cap.
         let cap = match mover.core {
             tt_isa::tensix::Core::B => std::env::var("TT_IN_FLIGHT_CAP")
@@ -358,14 +463,14 @@ impl<N: NocId> DataMover<N> {
         d.write32(w, tile, mover.at(dm::IN_FLIGHT_CAP), cap)?;
         if mover.core == tt_isa::tensix::Core::B {
             // The prefetch reads' cap: `PREFETCH_CAP_DEFAULT`, or `TT_PREFETCH_CAP` (a development
-            // knob, decode-to-bandwidth.md Phase 8; 0 is `TILE_IN_FLIGHT_CAP`).
+            // knob, `docs/guide/matmul.md`; 0 is `TILE_IN_FLIGHT_CAP`).
             let cap = std::env::var("TT_PREFETCH_CAP")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(dm::PREFETCH_CAP_DEFAULT);
             d.write32(w, tile, mover.at(dm::PREFETCH_CAP), cap)?;
             // A weight stream's reads' cap: `STREAM_CAP_DEFAULT`, or `TT_STREAM_CAP` (a development
-            // knob, decode-to-bandwidth.md Phase 8; 0 is `TILE_IN_FLIGHT_CAP`).
+            // knob, `docs/guide/matmul.md`; 0 is `TILE_IN_FLIGHT_CAP`).
             // `TT_STREAM_CAP_BF16`, a BF16 weights' stream's (`dm::stream_caps`).
             let env = |key: &str, default: u32| {
                 std::env::var(key)
@@ -415,6 +520,14 @@ impl<N: NocId> DataMover<N> {
                 |c| c & dm::caps::VALID != 0,
             )?
             .map_err(|_| DmError::NotStarted)?;
+        // Nothing but this image writes them now, and it has queued nothing.
+        let mut words = [0u32; 7];
+        for (v, word) in words.iter_mut().zip(FOUND_WORDS) {
+            *v = d.read32(w, tile, mover.at(word))?;
+        }
+        if words != [0; 7] {
+            return Err(DmError::Unsettled { words });
+        }
         Ok(DataMover {
             tile,
             mover,
@@ -424,6 +537,7 @@ impl<N: NocId> DataMover<N> {
             in_flight: Default::default(),
             write_at: 0,
             caps,
+            found,
             l1_writes: L1Writes::default(),
             held: Vec::new(),
             eth_writes: EthWrites::default(),
@@ -431,6 +545,12 @@ impl<N: NocId> DataMover<N> {
             arena: tt_isa::l1::DATA,
             deadline: Duration::from_secs(1),
         })
+    }
+
+    /// What [`FOUND_WORDS`] held before the host zeroed them to start this mover: what the
+    /// mover before it (this process's, or a previous process's) left behind.
+    pub fn found_at_start(&self) -> [u32; FOUND_WORDS.len()] {
+        self.found
     }
 
     pub fn tile(&self) -> NocCoord<N> {
@@ -472,7 +592,7 @@ impl<N: NocId> DataMover<N> {
     }
 
     /// Let this mover's lists name `arena` in L1: `tt_isa::l1::DATA`, or `tt_isa::l1::TRACE_ARENA`
-    /// while a capture plans into it (`docs/completed-plans/decode-to-bandwidth.md` Phase 8, P3). Host state
+    /// while a capture plans into it (`docs/guide/l1-residency.md`). Host state
     /// only: what a list is checked against before it is queued.
     pub fn set_arena(&mut self, arena: tt_isa::l1::Region) -> Result<()> {
         if arena != tt_isa::l1::DATA && arena != tt_isa::l1::TRACE_ARENA {
@@ -763,6 +883,67 @@ impl<N: NocId> DataMover<N> {
         }
         let mut i = 0;
         while i < entries.len() {
+            if entries[i][0] == op::LOOP {
+                if mover != Mover::B {
+                    return Err(DmError::Invalid(dm::error::DIRECTION));
+                }
+                let check_one = |e: [u32; 8]| {
+                    decode_contained(self.arena, usable, e)?;
+                    let ethernet = matches!(e[0], op::WRITE_L1 | op::CREDIT)
+                        && u8::try_from(e[1])
+                            .ok()
+                            .zip(u8::try_from(e[2]).ok())
+                            .is_some_and(|(x, y)| tt_isa::noc::grid::is_ethernet_translated(x, y));
+                    if ethernet {
+                        return Err(dm::error::DIRECTION);
+                    }
+                    if matches!(
+                        e[0],
+                        op::WRITE_L1 | op::WRITE_L1_MCAST | op::READ_L1 | op::CREDIT
+                    ) && !self.l1_writes.admits(e)
+                    {
+                        return Err(dm::error::RANGE);
+                    }
+                    let credits = tt_isa::dm::CREDITS..tt_isa::dm::CREDITS_END;
+                    if e[0] == op::WAIT_CREDIT && !credits.contains(&(e[1] as u64)) {
+                        contained(self.arena, op::WAIT_CREDIT, e[1], 4)
+                            .map_err(|_| dm::error::RANGE)?;
+                    }
+                    Ok(())
+                };
+                let (reps, delta_entries, body_len, _gen_step) =
+                    dm::validate_loop(&entries[i..]).map_err(DmError::Invalid)?;
+                let total = 1 + delta_entries + body_len;
+                let mut body = [[0u32; 8]; dm::TRACE_CHUNK_ENTRIES as usize];
+                body[..body_len].copy_from_slice(&entries[i + 1 + delta_entries..i + total]);
+                let deltas = &entries[i + 1..i + 1 + delta_entries];
+                for iter in 0..reps {
+                    if iter > 0 {
+                        for d in deltas {
+                            for pair in d.chunks_exact(2) {
+                                let (pos, step) = (pair[0], pair[1]);
+                                if pos == 0 && step == 0 {
+                                    continue;
+                                }
+                                let (ei, wi) = dm::loop_delta_unpack(pos);
+                                body[ei][wi] = body[ei][wi].wrapping_add(step);
+                            }
+                        }
+                    }
+                    let mut k = 0;
+                    while k < body_len {
+                        let n = record::len(body[k][0]).max(1);
+                        if n == 1 {
+                            check_one(body[k]).map_err(DmError::Invalid)?;
+                        } else {
+                            record::expand(&body[k..k + n], check_one).map_err(DmError::Invalid)?;
+                        }
+                        k += n;
+                    }
+                }
+                i += total;
+                continue;
+            }
             let n = record::len(entries[i][0]);
             if !mover.permits(entries[i][0]) {
                 return Err(DmError::Invalid(dm::error::DIRECTION));
@@ -994,7 +1175,7 @@ impl<N: NocId> DataMover<N> {
     /// done only once it has succeeded, and stops at one that fails, so a queue done through its
     /// last list has nothing to report. One uncached read a unit for a drained queue, where it was
     /// two (and three more in [`DataMover::wait_for`]): a sync is a read a unit
-    /// (`docs/plans/replay-start.md` on `w9-replay-start`, "The sync").
+    /// (`docs/guide/traced-execution.md`, "Replay").
     pub fn refresh<T: Transport>(&mut self, d: &mut Device<T>, w: &Window) -> Result<u32> {
         if self.in_flight.is_empty() {
             return Ok(self.head);
@@ -1029,6 +1210,31 @@ impl<N: NocId> DataMover<N> {
         w: &Window,
         number: u32,
     ) -> Result<()> {
+        self.wait_for_watching(d, w, number, None)
+    }
+
+    /// [`DataMover::drain`], and while the queue makes no progress, every [`PEER_WATCH`] (on
+    /// ttsim, [`PEER_WATCH_CYCLES`] simulated cycles) `peer_refused` asked whether another unit's
+    /// queue has stopped on a refusal: if so, [`DmError::PeerRefused`] at once. A unit whose op
+    /// ends at a barrier waits there for every unit of the op; one that refused never arrives, so
+    /// without the question the wait ran to the deadline and reported this unit's time-out, not the
+    /// refusal. A queue that moves is never asked about.
+    pub fn drain_watching<T: Transport>(
+        &mut self,
+        d: &mut Device<T>,
+        w: &Window,
+        peer_refused: &mut PeerQuestion<'_, T>,
+    ) -> Result<()> {
+        self.wait_for_watching(d, w, self.head, Some(peer_refused))
+    }
+
+    fn wait_for_watching<T: Transport>(
+        &mut self,
+        d: &mut Device<T>,
+        w: &Window,
+        number: u32,
+        mut peer_refused: Option<&mut PeerQuestion<'_, T>>,
+    ) -> Result<()> {
         let simulated = d.transport().is_simulated();
         let first = self.refresh(d, w)?;
         // Done already, as a sync finds most queues: no more reads.
@@ -1036,6 +1242,7 @@ impl<N: NocId> DataMover<N> {
             return Ok(());
         }
         let (mut last, mut since, mut ticks) = (first, Instant::now(), 0u64);
+        let (mut watched, mut watched_ticks) = (Instant::now(), 0u64);
         let mut trace_progress = d.read32(w, self.tile, self.mover.at(dm::TRACE_PROGRESS))?;
         loop {
             let done = self.refresh(d, w)?;
@@ -1044,6 +1251,17 @@ impl<N: NocId> DataMover<N> {
             }
             if done != last {
                 (last, since, ticks) = (done, Instant::now(), 0);
+                (watched, watched_ticks) = (Instant::now(), 0);
+            }
+            let due = match simulated {
+                true => ticks >= watched_ticks + PEER_WATCH_CYCLES,
+                false => watched.elapsed() >= PEER_WATCH,
+            };
+            if let Some(refused) = peer_refused.as_mut().filter(|_| due) {
+                (watched, watched_ticks) = (Instant::now(), ticks);
+                if refused(d) {
+                    return Err(DmError::PeerRefused { seq: number, done });
+                }
             }
             let stuck = if simulated {
                 ticks > 50_000_000
@@ -1229,6 +1447,28 @@ impl<N: NocId> DataMover<N> {
             );
     }
 
+    /// Where the queue stands: `None` once every list enqueued has finished, else the lists
+    /// finished and the replay's chunks (`tt_isa::dm::TRACE_PROGRESS`), which move while it does;
+    /// [`DmError::Queued`] if it stopped on a refusal. No wait.
+    pub fn progress<T: Transport>(
+        &mut self,
+        d: &mut Device<T>,
+        w: &Window,
+    ) -> Result<Option<(u32, u32)>> {
+        let done = self.refresh(d, w)?;
+        if (done.wrapping_sub(self.head) as i32) >= 0 {
+            return Ok(None);
+        }
+        let chunks = d.read32(w, self.tile, self.mover.at(dm::TRACE_PROGRESS))?;
+        Ok(Some((done, chunks)))
+    }
+
+    /// Where this mover's queue error word is (`tt_isa::dm::QUEUE_ERROR`): another unit's wait
+    /// reads it ([`DataMover::drain_watching`]).
+    pub fn queue_error_at(&self) -> u64 {
+        self.mover.at(dm::QUEUE_ERROR)
+    }
+
     /// Wait for every list enqueued so far.
     pub fn drain<T: Transport>(&mut self, d: &mut Device<T>, w: &Window) -> Result<()> {
         self.wait_for(d, w, self.head)
@@ -1302,7 +1542,7 @@ impl EthWrites {
 /// of a tile this chip does not have is a NoC access nothing answers, which hangs the NoC and can
 /// take the host down (`docs/learnings/ttsim-divergence.md` row 35). So the host refuses every
 /// `WRITE_L1` but those into the tiles its session runs on (each read off the chip's grid) and the
-/// window it keeps for them (a capture's persistent region, `docs/completed-plans/planned-l1-residency.md`).
+/// window it keeps for them (a capture's persistent region, `docs/guide/l1-residency.md`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct L1Writes {
     /// `(x, y)` as the session names its tiles.
@@ -1379,6 +1619,13 @@ pub fn check_pair(entries: &[[u32; 8]]) -> std::result::Result<(), u32> {
         let mut index = 0;
         while index < section.len() {
             let head = section[index];
+            if head[0] == op::LOOP {
+                if writer {
+                    return Err(dm::error::DIRECTION);
+                }
+                index += dm::loop_span(head).ok_or(dm::error::LENGTH)?;
+                continue;
+            }
             let count = record::len(head[0]);
             if count > 1 {
                 // Only the L1 -> GDDR records may be the writer's.
@@ -1402,7 +1649,7 @@ pub fn check_pair(entries: &[[u32; 8]]) -> std::result::Result<(), u32> {
                     Entry::L1Write { .. } | Entry::L1Multicast { .. } if writer => {}
                     // A cross-core channel's credits, either way (`crate::channel`).
                     Entry::Credit { .. } | Entry::WaitCredit { .. } if writer => {}
-                    Entry::CheckFlags { .. } if writer => {}
+                    Entry::CheckFlags { .. } | Entry::Compact(_) if writer => {}
                     _ if writer => return Err(dm::error::OP),
                     _ => {}
                 }
@@ -1415,8 +1662,8 @@ pub fn check_pair(entries: &[[u32; 8]]) -> std::result::Result<(), u32> {
     each(&entries[1 + readers..], true)
 }
 
-/// Split barriers from a mover's start (`tt_isa::dm::SPLIT_BARRIERS`): on (`docs/plans/inkling-loop.md`
-/// P0, kept 2026-12-09: -2.73% one card, -2.64% two). A session turns them off only for gates
+/// Split barriers from a mover's start (`tt_isa::dm::SPLIT_BARRIERS`): on (Inkling
+/// 2 Mini -2.73%; `docs/learnings/streaming-dataflow-architecture.md`). A session turns them off only for gates
 /// comparing the two (`Session::set_split_barriers`).
 pub const SPLIT_BARRIERS_DEFAULT: bool = true;
 

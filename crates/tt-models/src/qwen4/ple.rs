@@ -26,12 +26,14 @@ use burn::module::{Module, Param};
 use burn::nn::{Linear, LinearConfig};
 use burn::tensor::activation::{sigmoid, silu};
 use burn::tensor::backend::Backend;
-use burn::tensor::{DType, Distribution, Int, Tensor};
+use burn::tensor::{DType, Distribution, Tensor};
+use burn_tt::available_memory;
 
 use super::hyper::GroupedNorm;
 use super::Qwen4Config;
 use crate::fp8::scaled_bf16;
 use crate::load::LoadError;
+use crate::short_conv::After;
 
 const MASK63: u64 = (1 << 63) - 1;
 const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -633,14 +635,6 @@ impl NgramRows for NgramTable {
 /// buffers, the build, and the rest of the machine.
 const RAM_HEADROOM: u64 = 8 << 30;
 
-/// The host's available memory (`MemAvailable`), if `/proc/meminfo` says.
-fn available_memory() -> Option<u64> {
-    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
-    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kib * 1024)
-}
-
 /// Whether `path` lies on a rotational disk (`/sys/dev/block/<dev>/queue/rotational`, or its
 /// parent's for a partition); nothing where sysfs doesn't say (a network or virtual filesystem).
 fn on_rotational_disk(path: &Path) -> Option<bool> {
@@ -889,6 +883,10 @@ impl NgramRows for SyntheticTable {
     }
 }
 
+/// The rows from which per-stream gating uses column slices instead of a 4-D reshape
+/// (matching `hyper::SLICED_ROWS`).
+const SLICED_ROWS: usize = 32;
+
 /// The PLE layer (`Qwen4MoeTextPLELayer`). It turns a token's looked-up rows `e` (`[n, t,
 /// ple_dim]`, from [`NgramTable::lookup`]) into an addition to the streams `x` (`[n, t,
 /// streams * hidden]`):
@@ -946,30 +944,86 @@ impl<B: Backend> PleLayer<B> {
     }
 
     /// The addition to the streams `x` for the rows `rows`. `state` holds the convolution's last
-    /// [`Self::past`] inputs, and is advanced past these tokens: to the last `past` of `[state,
-    /// x]`'s convolution inputs, or with `ending` to those rows of them (a padded chunk's, which
-    /// end at its prompt's last token).
+    /// [`Self::past`] inputs, and becomes what `after` says of `[state, x]`'s convolution
+    /// inputs.
     pub fn forward(
         &self,
         x: Tensor<B, 3>,
         rows: Tensor<B, 3>,
         state: &mut Tensor<B, 3>,
-        ending: Option<Tensor<B, 1, Int>>,
+        after: &After<B>,
     ) -> Tensor<B, 3> {
-        let [n, t, width] = x.dims();
+        let query = self.norm_query.forward(x);
+        self.forward_with_query(query, rows, state, after)
+    }
+
+    /// [`Self::forward`] starting from already-normalised streams `query = norm_query(x)`.
+    /// From [`SLICED_ROWS`] rows, per-stream dot products and gating stay on whole-tile column
+    /// slices (avoiding the 4-D reshape and broadcast that produced 524,288 tiny reads).
+    pub(crate) fn forward_with_query(
+        &self,
+        query: Tensor<B, 3>,
+        rows: Tensor<B, 3>,
+        state: &mut Tensor<B, 3>,
+        after: &After<B>,
+    ) -> Tensor<B, 3> {
+        let [n, t, width] = query.dims();
         let (s, h) = (self.streams, self.hidden);
         let rows = rows.cast(DType::F32);
-        let key = self
-            .norm_key
-            .forward(self.key_proj.forward(rows.clone()))
-            .reshape([n, t, s, h]);
+        let key = self.norm_key.forward(self.key_proj.forward(rows.clone()));
         let value = self.value_proj.forward(rows);
-        let query = self.norm_query.forward(x).reshape([n, t, s, h]);
-        let g = (key * query).sum_dim(3).div_scalar((h as f64).sqrt());
-        let g = g.clone().abs().clamp_min(1e-6).sqrt() * g.sign();
-        let gated = (sigmoid(g) * value.unsqueeze_dim::<4>(2)).reshape([n, t, width]);
+        let gated = if n * t < SLICED_ROWS {
+            let key = key.reshape([n, t, s, h]);
+            let query = query.reshape([n, t, s, h]);
+            let g = (key * query).sum_dim(3).div_scalar((h as f64).sqrt());
+            let g = g.clone().abs().clamp_min(1e-6).sqrt() * g.sign();
+            (sigmoid(g) * value.unsqueeze_dim::<4>(2)).reshape([n, t, width])
+        } else {
+            let kq = key * query;
+            let inv_sqrt_h = (h as f64).sqrt();
+            let g_parts: Vec<Tensor<B, 3>> = (0..s)
+                .map(|i| kq.clone().narrow(2, i * h, h).sum_dim(2))
+                .collect();
+            let g = Tensor::cat(g_parts, 2).div_scalar(inv_sqrt_h);
+            let g = g.clone().abs().clamp_min(1e-6).sqrt() * g.sign();
+            let sig = burn_tt::sigmoid(g);
+            let parts: Vec<Tensor<B, 3>> = (0..s)
+                .map(|i| value.clone() * sig.clone().narrow(2, i, 1))
+                .collect();
+            Tensor::cat(parts, 2)
+        };
         let normed = self.norm_conv.forward(gated.clone());
-        gated + self.convolve(normed, state, ending)
+        gated + self.convolve(normed, state, after)
+    }
+
+    /// Fuse the previous block's residual [`super::hyper::write`] with `self.norm_query` and
+    /// run [`Self::forward_with_query`]: returns `(x_next, delta)`.
+    pub(crate) fn write_and_forward(
+        &self,
+        x: Tensor<B, 3>,
+        y: Tensor<B, 3>,
+        w_prev: Tensor<B, 3>,
+        rows: Tensor<B, 3>,
+        state: &mut Tensor<B, 3>,
+        after: &After<B>,
+    ) -> (Tensor<B, 3>, Tensor<B, 3>) {
+        let [n, t, _] = x.dims();
+        if n * t >= SLICED_ROWS {
+            if let Some((x_next, query)) = burn_tt::hyper_write_norm(
+                &x,
+                &y,
+                &w_prev,
+                &self.norm_query.scale(),
+                self.streams,
+                self.norm_query.eps(),
+            ) {
+                let delta = self.forward_with_query(query, rows, state, after);
+                return (x_next, delta);
+            }
+        }
+        let x_next = super::hyper::write(x, y, w_prev);
+        let delta = self.forward(x_next.clone(), rows, state, after);
+        (x_next, delta)
     }
 
     /// `silu` of the causal dilated depthwise convolution of `x` after `state`'s inputs:
@@ -978,7 +1032,7 @@ impl<B: Backend> PleLayer<B> {
         &self,
         x: Tensor<B, 3>,
         state: &mut Tensor<B, 3>,
-        ending: Option<Tensor<B, 1, Int>>,
+        after: &After<B>,
     ) -> Tensor<B, 3> {
         let [n, t, c] = x.dims();
         let past = self.past();
@@ -997,10 +1051,10 @@ impl<B: Backend> PleLayer<B> {
             debug_assert_eq!(state.dims()[1], past);
             // The next state, F32 as the window's rows are.
             *state = carried;
-            crate::short_conv::advance_past(state, x, ending.as_ref());
+            after.advance(state, x);
             return y;
         }
-        let padded = crate::short_conv::window(&carried, x);
+        let padded = crate::short_conv::window(&carried, x.clone());
         let tap = |j: usize| taps.clone().slice([0..1, j..j + 1, 0..c]);
         let at = |j: usize| {
             padded
@@ -1013,9 +1067,10 @@ impl<B: Backend> PleLayer<B> {
         }
         let y = silu(out);
         // The next state after the window's last reader: in place on the card where it can be.
-        match ending {
-            Some(rows) => *state = padded.select(1, rows),
-            None => {
+        match after {
+            After::Ending(rows) => *state = padded.select(1, rows.rows.clone()),
+            After::Inputs => *state = x,
+            After::Advanced => {
                 debug_assert_eq!(state.dims()[1], past);
                 crate::short_conv::advance(state, &padded, t)
             }
@@ -1089,22 +1144,25 @@ mod tests {
             touched.set(std::time::Instant::now());
             awake.reads() >= 5
         });
-        // Once the window has passed since the last lookup, the reads stop (a read decided just
-        // before may still land: wait for 100 ms without one), and stay stopped.
+        // Once the window has passed since the last lookup, the reads stop: none begins, and only the
+        // one begun before may still land, however long the disk takes over it (more than 100 ms on a
+        // CI runner, 2026-12-24). A reader that went on would make a hundred in this time.
         std::thread::sleep(
             (touched.get() + window + Duration::from_millis(20))
                 .saturating_duration_since(std::time::Instant::now()),
         );
-        until("100 ms without a read after the window", &|| {
-            let before = awake.reads();
-            std::thread::sleep(Duration::from_millis(100));
-            awake.reads() == before
+        let most = awake.reads() + 1;
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            awake.reads() <= most,
+            "{} reads, more than {most}, after the window passed",
+            awake.reads()
+        );
+        // Past that one, so a read the next lookups caused.
+        until("a read after the next lookup", &|| {
+            awake.touch();
+            awake.reads() > most
         });
-        let idle = awake.reads();
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(awake.reads(), idle, "it reads after the window passed");
-        awake.touch();
-        until("a read after the next lookup", &|| awake.reads() > idle);
         drop(awake);
         std::fs::remove_file(&path).unwrap();
     }
@@ -1209,7 +1267,7 @@ mod tests {
         let e = Tensor::<Flex, 3>::random([1, t, 6], Distribution::Normal(0.0, 1.0), &dev);
 
         let mut state = layer.state(1, &dev);
-        let whole = layer.forward(x.clone(), e.clone(), &mut state, None);
+        let whole = layer.forward(x.clone(), e.clone(), &mut state, &After::Advanced);
         let mut split_state = layer.state(1, &dev);
         let mut parts = Vec::new();
         for (a, b) in [(0, 1), (1, 5), (5, 6), (6, t)] {
@@ -1217,7 +1275,7 @@ mod tests {
                 x.clone().slice([0..1, a..b, 0..8]),
                 e.clone().slice([0..1, a..b, 0..6]),
                 &mut split_state,
-                None,
+                &After::Advanced,
             ));
         }
         let flat = |v: Tensor<Flex, 3>| v.into_data().to_vec::<f32>().unwrap();
@@ -1304,6 +1362,53 @@ mod tests {
                     "{tok} {c}: {got} vs {want}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_ple_forward_of_many_rows_is_each_rows_forward() {
+        use burn_flex::{Flex, FlexDevice};
+        let dev = FlexDevice;
+        let mut cfg = QWEN4_35B_A3B;
+        cfg.mixer.hidden = 4;
+        cfg.hc_count = 3;
+        cfg.ple_dim = 6;
+        let mut layer = PleLayer::<Flex>::new(&cfg, &dev);
+        let rand = |shape: [usize; 2], sd| {
+            Tensor::<Flex, 2>::random(shape, Distribution::Normal(0.0, sd), &dev)
+        };
+        layer.key_proj.weight = Param::from_tensor(rand([6, 12], 0.5));
+        layer.value_proj.weight = Param::from_tensor(rand([6, 4], 0.5));
+        for norm in [
+            &mut layer.norm_key,
+            &mut layer.norm_query,
+            &mut layer.norm_conv,
+        ] {
+            norm.weight =
+                Param::from_tensor(Tensor::random([12], Distribution::Normal(0.0, 0.2), &dev));
+        }
+        let t = 40; // >= SLICED_ROWS (32)
+        let x = Tensor::<Flex, 3>::random([1, t, 12], Distribution::Normal(0.0, 1.0), &dev);
+        let e = Tensor::<Flex, 3>::random([1, t, 6], Distribution::Normal(0.0, 1.0), &dev);
+        let mut s_whole = layer.state(1, &dev);
+        let whole = layer.forward(x.clone(), e.clone(), &mut s_whole, &After::Advanced);
+        let mut s_tok = layer.state(1, &dev);
+        let mut parts = Vec::with_capacity(t);
+        for i in 0..t {
+            parts.push(layer.forward(
+                x.clone().slice([0..1, i..i + 1, 0..12]),
+                e.clone().slice([0..1, i..i + 1, 0..6]),
+                &mut s_tok,
+                &After::Advanced,
+            ));
+        }
+        let flat = |v: Tensor<Flex, 3>| v.into_data().to_vec::<f32>().unwrap();
+        let (wv, tv) = (flat(whole), flat(Tensor::cat(parts, 1)));
+        for (i, (a, b)) in wv.iter().zip(&tv).enumerate() {
+            assert!((a - b).abs() <= 1e-5 * (1.0 + a.abs()), "{i}: {a} vs {b}");
+        }
+        for (a, b) in flat(s_whole).iter().zip(flat(s_tok)) {
+            assert!((a - b).abs() <= 1e-5 * (1.0 + a.abs()), "{a} vs {b}");
         }
     }
 

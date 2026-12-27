@@ -61,7 +61,7 @@ fn qwen35_in_f32_on_the_device_agrees_with_flex() {
 }
 
 /// The checkpoint's BF16 weights stored as they are, the arithmetic F32 (what the 1.7B ships). `Precision::Bf16` (BF16 activations) is not gated: on the
-/// card it holds over 40 GB of host memory (`docs/plans/new-architectures.md`, phase B).
+/// card it holds over 40 GB of host memory.
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),

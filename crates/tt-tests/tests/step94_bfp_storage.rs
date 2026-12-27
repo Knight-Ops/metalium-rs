@@ -217,6 +217,71 @@ fn resident_formats_match_physical_and_decoded_oracles() {
     });
 }
 
+/// The three threads of a run start a few cycles apart, and the unpacker loads the first tile while
+/// the math thread may not have begun: what it does to `Dst` on starting must not touch the tile.
+/// Seen in SmolLM2-1.7B's weights, the first tile of a unit's runs (run `1798166868`).
+#[test]
+fn a_math_thread_that_starts_late_loses_no_datum() {
+    with_session(|s| {
+        let (rows, cols) = (64, 96);
+        let values: Vec<_> = (0..rows * cols)
+            .map(|i| (i as f32 % 73.0 + 1.0) / 8.0)
+            .collect();
+        let input = s.upload(&values, rows, cols).unwrap();
+        for format in [BfpFormat::Bfp8, BfpFormat::Bfp4, BfpFormat::Bfp2] {
+            let (raw, decoded) = expected(&values, rows, cols, format);
+            for nops in [0, 100, 400, 1000, 2000, 4000, 7000] {
+                tt_kernels::matmul::probe_late_math(nops, false);
+                let packed = s.bfp_from_f32(&input, format).unwrap();
+                let got = s.download_bfp(&packed).unwrap();
+                tt_kernels::matmul::probe_late_math(0, false);
+                let got_raw = s.download_bfp_raw(&packed).unwrap();
+                for (tile, (got, want)) in got_raw.iter().zip(&raw).enumerate() {
+                    let off = (16..want.len()).filter(|&i| got[i] != want[i]).count();
+                    assert_eq!(off, 0, "{format:?}, {nops} late, tile {tile}: bytes wrong");
+                }
+                for (i, (&got, &want)) in got.iter().zip(&decoded).enumerate() {
+                    assert_eq!(got.to_bits(), want, "{format:?}, {nops} late, datum {i}");
+                }
+                s.free_bfp(packed).unwrap();
+            }
+        }
+        s.free(input).unwrap();
+    });
+}
+
+/// The control of [`a_math_thread_that_starts_late_loses_no_datum`]: with the clear of `Dst` back at
+/// the start of the math role, a role late enough erases what was unpacked, and only that: a wrong
+/// datum is a zero. It prints how late that is, in instructions.
+#[test]
+fn a_late_clear_erases_what_was_unpacked() {
+    with_session(|s| {
+        let (rows, cols) = (64, 96);
+        let values = vec![1.0f32; rows * cols];
+        let input = s.upload(&values, rows, cols).unwrap();
+        let mut worst = 0;
+        // On the card the unpacker first waits for its tiles' reads from GDDR, which the simulator
+        // answers at once, so a math role races it only when it is later still.
+        let late = (0..100).step_by(10).chain((100..1000).step_by(50));
+        for nops in late.chain((1000..=7000).step_by(250)) {
+            tt_kernels::matmul::probe_late_math(nops, true);
+            let packed = s.bfp_from_f32(&input, BfpFormat::Bfp8).unwrap();
+            tt_kernels::matmul::probe_late_math(0, false);
+            let got = s.download_bfp(&packed).unwrap();
+            s.free_bfp(packed).unwrap();
+            assert!(got.iter().all(|&x| x == 0.0 || x == 1.0), "{nops} late");
+            let erased = got.iter().filter(|&&x| x == 0.0).count();
+            println!(
+                "{nops} instructions late: {erased} of {} datums erased",
+                got.len()
+            );
+            worst = worst.max(erased);
+        }
+        assert!(worst > 0, "the clear never raced the unpack");
+        s.free(input).unwrap();
+    });
+}
+
 #[test]
 fn conversion_replays_changed_input_and_defers_packed_frees() {
     with_session(|s| {

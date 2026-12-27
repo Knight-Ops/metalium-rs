@@ -1,4 +1,4 @@
-//! What the gates of a grouped product's operand reuse share (`docs/plans/operand-reuse.md`;
+//! What the gates of a grouped product's operand reuse share (`docs/guide/mixture-of-experts.md`;
 //! `step381`, `step384`): its operands, its runs, and the poison that shows a skipped
 //! page's undefined rows where something reads them.
 

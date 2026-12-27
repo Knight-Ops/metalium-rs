@@ -7,20 +7,16 @@
 # The ISA specification. Fetched by `cargo xtask fetch-spec`; a local checkout at
 # ../tt-isa-documentation is equivalent and gets the same check.
 repo = "https://github.com/tenstorrent/tt-isa-documentation"
-rev  = "f848eb668c2aeae742a88a49a86157e24a0a20c6"
+rev  = "9471ccb11ff2f86965ea88cc9ea4aa0da29690bd"
 # SHA-256 over the *contents* of the files this workspace reads from the
-# specification -- Diagrams/Src/Bits32.lua, every page under the two
-# TensixCoprocessor trees, the two NoC/Atomics.md, and Miscellaneous/FMA/fma.c --
-# as (path, length, bytes) in sorted path order.
+# specification (`MARKDOWN_ROOTS`, `EXTRA_FILES` and `BITS32` in xtask/src/spec.rs)
+# as (path, length, bytes) in sorted path order. That includes every page a test
+# compiles or parses as an oracle: `crates/tt-tests/build.rs` compiles the C of
+# VectorUnitMAD.md, and the numerics gates assert device results against its port.
+# An oracle that can change without the pin noticing is not an oracle.
 #
-# fma.c joined the set when `tt_isa::numerics::fma_bh` was written: it is a hand
-# port of that file's `fma_model_bh`, `crates/tt-tests/build.rs` compiles the file
-# itself to differential-test the port, and every Phase 5 numerics gate asserts
-# device results against it. An oracle that can change without the pin noticing is
-# not an oracle. Adding it changed the digest from
-# d08a44478ad67fa2c5516366536644741963203925f69b91976fe67eded9ae76 -- recorded here
-# so the bump is legible as a deliberate widening of the set rather than a
-# specification revision. The tree itself is unchanged, still rev f848eb66.
+# Every checkout checks its own vendor/ tree, so a bump needs
+# `cargo xtask fetch-spec --force` wherever vendor/ is shared.
 #
 # Not the tarball's hash: GitHub regenerates source archives on demand and does
 # not promise their bytes are stable, so a tarball hash can fail for reasons that
@@ -28,7 +24,7 @@ rev  = "f848eb668c2aeae742a88a49a86157e24a0a20c6"
 # construction, applies equally to a git checkout, and pins exactly the bytes the
 # generator reads. Confirmed here by extracting the tarball and diffing it
 # against an independent git checkout at this rev.
-content_sha256 = "218cc3281f0216070c2586db23cc747b3ba3ae0b23de81114cbd15820abbfc30"
+content_sha256 = "eb8ee1cb4dbdec770a17e94d81a8e2cbc12c5274a6ff84f5e7c8b8f0adbb02a2"
 
 [ttsim]
 # The golden-reference simulator. Fetched by `cargo xtask fetch-ttsim`.
@@ -84,16 +80,16 @@ sha256 = "bc2636abc3ea04e6ca322923e6f2713b242857d021d8ef39b9180a14bcb1a5b8"
 # tt-tests as dev-only and enforces that.
 #
 # Burn moves quickly and 0.21 is a restructuring: the associated `Device` now lives
-# on `BackendTypes` rather than on `Backend`. The supertrait list in
-# docs/completed-plans/phases-0-10-roadmap.md predates that, which is why Phase 7 re-verifies it against
-# whatever version is pinned then rather than against the plan.
+# on `BackendTypes` rather than on `Backend`. What a backend must
+# implement is therefore read from the pinned version (`cargo xtask gen-burn-ops`),
+# never from a document.
 #
-# Pinned exactly (`=0.21.0` in the workspace manifest) since Phase 7: burn-tt's
-# forwarding of every op to burn-flex is generated from burn-backend's op traits
-# (`cargo xtask gen-burn-delegate`), so the version the generator read and the
-# version compiled must be the same one. burn-backend and burn-flex are real
-# dependencies of burn-tt, which ships; `burn` (autodiff, nn, optim) is a
-# tt-tests dependency only, for the training gates. Cargo.lock's checksums are
+# Pinned exactly (`=0.21.0` in the workspace manifest) because burn-tt's
+# routing of every op is generated from burn-backend's op traits
+# (`cargo xtask gen-burn-ops`), so the version the generator read and the
+# version compiled must be the same one. burn-backend is a real dependency of
+# burn-tt, which ships; burn-flex is not (`cargo xtask check-no-flex-in-backend`
+# holds it to that): the gates, the dev-only crates and tt-mnist's baseline use it. Cargo.lock's checksums are
 # what verify the sources.
 repo    = "https://github.com/tracel-ai/burn"
 version = "0.21.0"
@@ -101,7 +97,7 @@ crates  = ["burn-backend", "burn-flex", "burn-tensor", "burn"]
 
 [burn-backend-tests]
 # Burn's own backend test suite, which `burn-tt-conformance` runs against `TtBackend`
-# (`docs/plans/burn-backend-parity.md` 5.2). `burn-backend-tests` is not published to
+# (`crates/burn-tt-conformance/README.md`). `burn-backend-tests` is not published to
 # crates.io and 0.21 has no `testgen!` macro, so the suite is fetched from the Burn
 # repository at the tag matching the `=0.21.0` crates the workspace compiles against:
 # `cargo xtask fetch-burn-tests` extracts `crates/burn-backend-tests/tests/` into
@@ -364,7 +360,7 @@ bytes      = 19526019168
 sha256     = "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1"
 on_request = true
 
-# Its DSpark draft (`tt_models::inkling_dspark`, docs/plans/inkling-dspark.md): three dense layers
+# Its DSpark draft (`tt_models::inkling_dspark`, crates/tt-models/src/inkling/README.md): three dense layers
 # that read the target's states and propose seven tokens for speculative decoding. BF16, 636 MB.
 [[weights.files]]
 model      = "inkling-2-mini"
@@ -416,8 +412,9 @@ on_request = true
 # 256 experts top 8 plus a shared expert, 4-stream hyper-connections, and a 20.5B-parameter n-gram table
 # that stays on the host SSD (ADR 0007). Weights are E4M3 with [128,128] `weight_scale_inv` blocks where
 # quantized, BF16 elsewhere; dequantised exactly on load. The vision tower and the MTP head share the
-# shards and are not read. Fetched only by `--model qwen4-35b-a3b` (`on_request`): 60.2 GB in 33 files.
-# docs/plans/qwen4-35b-a3b.md.
+# shards and are not read. Fetched only by `--model qwen4-35b-a3b` (`on_request`): 60.2 GB in 33 files,
+# and its tokenizer.
+# crates/tt-models/src/qwen4/README.md.
 [[weights.files]]
 model      = "qwen4-35b-a3b"
 repo       = "Qwen/Qwen4-35B-A3B-FP8"
@@ -715,9 +712,38 @@ bytes      = 1775814456
 sha256     = "bce1b59b7063c104c42f02f646120f041233cf26f05ecaf59ad9e7207a96cc4c"
 on_request = true
 
+# Its tokenizer and chat template as files (the checkpoint's own are Python code; `tokenizer-compat/`
+# holds the conventional ones), for serving (`crates/tt-serve`).
+[[weights.files]]
+model      = "qwen4-35b-a3b"
+repo       = "Qwen/Qwen4-35B-A3B-FP8"
+revision   = "4d35041fcd017a5608bd83bb65388757919d029c"
+file       = "tokenizer-compat/tokenizer.json"
+bytes      = 13305274
+sha256     = "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+on_request = true
+
+[[weights.files]]
+model      = "qwen4-35b-a3b"
+repo       = "Qwen/Qwen4-35B-A3B-FP8"
+revision   = "4d35041fcd017a5608bd83bb65388757919d029c"
+file       = "tokenizer-compat/tokenizer_config.json"
+bytes      = 8645
+sha256     = "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"
+on_request = true
+
+[[weights.files]]
+model      = "qwen4-35b-a3b"
+repo       = "Qwen/Qwen4-35B-A3B-FP8"
+revision   = "4d35041fcd017a5608bd83bb65388757919d029c"
+file       = "tokenizer-compat/chat_template.jinja"
+bytes      = 11897
+sha256     = "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+on_request = true
+
 # Muse Glimmer 1.5 (30B), Meta's BF16 release: a dense decoder of 52 layers, three sliding-window
 # (2,048) layers to each global one, the global layers without rotary embeddings, a sigmoid output
-# gate on attention (`tt_models::glimmer`, docs/plans/muse-glimmer.md). Text only: the vision tower
+# gate on attention (`tt_models::glimmer`, crates/tt-models/src/glimmer/README.md). Text only: the vision tower
 # shares the last shard and is not read. Fetched only by `--model muse-glimmer-1.5` (`on_request`):
 # 59.6 GB.
 [[weights.files]]
@@ -864,6 +890,19 @@ revision   = "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"
 file       = "generation_config.json"
 bytes      = 178
 sha256     = "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9"
+on_request = true
+
+# Its DFlash-2 drafter for speculative decoding (Apache 2.0): five Qwen3-style layers over the target's
+# hidden states, BF16, without an embedding or a head of its own (`tt_models::glimmer::dflash`,
+# crates/tt-models/src/glimmer/README.md). Fetched only by `--model muse-glimmer-1.5-assistant`
+# (`on_request`): 5.5 GB. `config.json` is not pinned, as for every model.
+[[weights.files]]
+model      = "muse-glimmer-1.5-assistant"
+repo       = "meta-models/Muse-Glimmer-1.5-30B-assistant"
+revision   = "f8417c127ef82fd30337acd210ea2a89c9f9f65c"
+file       = "model.safetensors"
+bytes      = 5544328424
+sha256     = "8efd4ed1bdafd9f0b606a58a5c6d7fe36ae56cc0b64989140a0c5f1a8cbeecfa"
 on_request = true
 
 # The ladder's test inputs: natural photographs, so a top-1 comparison between burn-tt and

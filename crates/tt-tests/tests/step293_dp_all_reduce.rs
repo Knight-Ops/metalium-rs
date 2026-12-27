@@ -4,7 +4,7 @@
 //! three ranks), every chip served by the simulator's one thread
 //! (`burn_device::with_devices`); on silicon cards 0 and 1.
 //!
-//! What is claimed (`docs/plans/data-parallel-training.md`, "The contract"):
+//! What is claimed (`docs/guide/multi-card.md`):
 //!
 //! * **Every card gets the host's fold, bit for bit.** On ordinary normals the cards' F32 add and
 //!   multiply are IEEE's, so the oracle is the host folding the same parts left to right in rank

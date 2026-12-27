@@ -25,10 +25,12 @@
 use std::time::{Duration, Instant};
 
 use burn::tensor::backend::Backend;
-use burn::tensor::{DType, Int, Tensor, TensorData, TensorPrimitive};
+use burn::tensor::{DType, Int, Tensor, TensorData, TensorMetadata, TensorPrimitive};
 use burn_tt::{
     InputPayload, OutputPayload, SharedStateTraces, Tt, TtBackend, TtDevice, TtError, TtTensor,
 };
+
+use crate::saved::{self, PageShapes, Saved};
 
 /// The logits a run of next-token predictions produced.
 #[derive(Debug)]
@@ -132,9 +134,185 @@ pub enum Sampler {
 }
 
 impl Sampler {
-    fn draws(&self) -> bool {
+    pub(crate) fn draws(&self) -> bool {
         matches!(self, Sampler::Sample { .. })
     }
+}
+
+/// The largest of `block`, NaNs passed over: lanes of their own, so it runs as vectors.
+fn block_max(block: &[f32]) -> f32 {
+    const LANES: usize = 16;
+    let mut most = [f32::NEG_INFINITY; LANES];
+    let whole = block.chunks_exact(LANES);
+    let rest = whole.remainder();
+    for lanes in whole {
+        for (m, &x) in most.iter_mut().zip(lanes) {
+            *m = if x > *m { x } else { *m };
+        }
+    }
+    let larger = |m: f32, &x: &f32| if x > m { x } else { m };
+    most.iter().chain(rest).fold(f32::NEG_INFINITY, larger)
+}
+
+/// The values of a [`block_max`] taken at once: a cut-off passes over most of a vocabulary's blocks.
+const BLOCK: usize = 512;
+
+/// [`argmax`] of `parts` side by side.
+fn argmax_of(parts: &[&[f32]]) -> usize {
+    let nan = |p: &&[f32]| p.iter().fold(false, |any, x| any | x.is_nan());
+    if parts.iter().any(nan) {
+        return argmax(&parts.concat());
+    }
+    let most = parts.iter().map(|p| block_max(p));
+    let most = most.fold(f32::NEG_INFINITY, f32::max);
+    let mut before = 0;
+    for part in parts {
+        for block in part.chunks(BLOCK) {
+            if let Some(i) = block.iter().position(|&x| x == most) {
+                return before + i;
+            }
+            before += block.len();
+        }
+    }
+    0
+}
+
+/// The `k`-th largest number of `parts` (NaNs passed over), `-inf` where they hold fewer than `k`.
+fn kth_of_parts(parts: &[&[f32]], k: usize) -> f32 {
+    let (k, mut edge) = (k.max(1), f32::NEG_INFINITY);
+    let mut held: Vec<f32> = Vec::new();
+    let cut = |held: &mut Vec<f32>| {
+        let edge = *held.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a)).1;
+        held.truncate(k);
+        edge
+    };
+    for block in parts.iter().flat_map(|p| p.chunks(BLOCK)) {
+        if block_max(block) <= edge {
+            continue;
+        }
+        held.extend(block.iter().filter(|&&x| x > edge));
+        if held.len() >= 2 * k + BLOCK {
+            edge = cut(&mut held);
+        }
+    }
+    match held.len() >= k {
+        true => cut(&mut held),
+        false => f32::NEG_INFINITY,
+    }
+}
+
+/// What a pass of several rows (several sequences', a round's) brought back to choose each row's token
+/// from, on the host.
+pub(crate) struct Choices {
+    /// Every row's greedy token; empty where only the logits came.
+    pub greedy: Vec<i32>,
+    /// Every row's logits, end to end: a part of the vocabulary from each card. Empty where no row draws.
+    pub logits: Vec<Vec<f32>>,
+    /// How many rows.
+    pub rows: usize,
+}
+
+impl Choices {
+    /// `sampler`'s token after `row`: a draw where it draws ([`choose_on_host`]), none where it is
+    /// greedy.
+    pub fn choose(&self, row: usize, sampler: &Sampler, draws: &mut Draws) -> i32 {
+        if !sampler.draws() {
+            return self.greedy[row];
+        }
+        let of = |card: &'_ Vec<f32>| {
+            let part = card.len() / self.rows;
+            row * part..(row + 1) * part
+        };
+        let parts: Vec<&[f32]> = self.logits.iter().map(|card| &card[of(card)]).collect();
+        choose_on_host(&parts, sampler, draws.uniform()) as i32
+    }
+}
+
+/// The token `sampler` draws on the host from the logits `parts` hold side by side (each card's),
+/// `u` its uniform in `[0, 1)` ([`Draws::uniform`]); [`argmax`]'s where it is greedy. The distribution
+/// is [`Sampler::Sample`]'s, its cut-offs exact and what lies more than [`REACH`] below the largest left
+/// out; the draw is by the kept tokens' cumulative probability, not the card's Gumbel, so a seed gives
+/// another token here than there. For a decoder whose logits lie on several cards, or several
+/// sequences' at once.
+///
+/// With `top_k`, only its logits are weighed: one pass finds the `k`-th largest.
+pub fn choose_on_host(parts: &[&[f32]], sampler: &Sampler, u: f64) -> usize {
+    use rayon::prelude::*;
+    let best = argmax_of(parts);
+    let Sampler::Sample {
+        temperature,
+        top_k,
+        top_p,
+        ..
+    } = *sampler
+    else {
+        return best;
+    };
+    let score = |x: f32| f64::from(x) / f64::from(temperature);
+    let from = |i: usize| parts[..i].iter().map(|p| p.len()).sum::<usize>();
+    let parts_at: Vec<(usize, &[f32])> = (parts.iter().enumerate())
+        .map(|(i, &p)| (from(i), p))
+        .collect();
+    let largest = parts_at.iter().rev().find(|(at, _)| *at <= best);
+    let top = score(largest.map_or(f32::NAN, |(at, p)| p[best - at]));
+    let weigh = |(i, x): (usize, f32)| {
+        (score(x) >= top - f64::from(REACH)).then(|| (i, (score(x) - top).exp()))
+    };
+    // `(token, its weight)`, the largest's 1.
+    let mut kept: Vec<(usize, f64)> = Vec::new();
+    match top_k {
+        Some(k) => {
+            let edge = kth_of_parts(parts, k);
+            for (at, part) in parts_at {
+                for (b, block) in part.chunks(BLOCK).enumerate() {
+                    if block_max(block) >= edge {
+                        let of = block.iter().enumerate().filter(|(_, &x)| x >= edge);
+                        kept.extend(of.filter_map(|(i, &x)| weigh((at + b * BLOCK + i, x))));
+                    }
+                }
+            }
+        }
+        None => {
+            for (at, part) in parts_at {
+                let of = part.par_iter().enumerate().with_min_len(8192);
+                kept.par_extend(of.filter_map(|(i, &x)| weigh((at + i, x))));
+            }
+        }
+    }
+    if let Some(k) = top_k.filter(|&k| k < kept.len()) {
+        let mut weights: Vec<f64> = kept.iter().map(|w| w.1).collect();
+        let (_, &mut edge, _) = weights.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
+        kept.retain(|w| w.1 >= edge);
+    }
+    if let Some(p) = top_p.filter(|&p| p < 1.0) {
+        let mut weights: Vec<f64> = kept.iter().map(|w| w.1).collect();
+        let whole = f64::from(p) * weights.iter().sum::<f64>();
+        // Only as many of the largest sorted as reach `p`: a few of a vocabulary, mostly.
+        let mut head = 512;
+        let edge = loop {
+            let n = head.min(weights.len());
+            if n < weights.len() {
+                weights.select_nth_unstable_by(n - 1, |a, b| b.total_cmp(a));
+            }
+            weights[..n].sort_unstable_by(|a, b| b.total_cmp(a));
+            let mut left = whole;
+            let edge = weights[..n].iter().find(|w| {
+                left -= *w;
+                left <= 0.0
+            });
+            if edge.is_some() || n == weights.len() {
+                break edge.copied().unwrap_or(0.0);
+            }
+            head *= 16;
+        };
+        kept.retain(|w| w.1 >= edge);
+    }
+    let mut left = u * kept.iter().map(|w| w.1).sum::<f64>();
+    let drawn = kept.iter().find(|w| {
+        left -= w.1;
+        left < 0.0
+    });
+    drawn.or(kept.last()).map_or(best, |w| w.0)
 }
 
 /// How far below the largest logit (after temperature) a token can still be drawn: a Gumbel draw
@@ -455,6 +633,13 @@ impl Draws {
         self.next_bits() as f32 / (1u64 << 24) as f32
     }
 
+    /// A uniform draw in `[0, 1)` of 48 bits: a token's whole noise where the host chooses it
+    /// ([`choose_on_host`]).
+    pub fn uniform(&mut self) -> f64 {
+        let high = u64::from(self.next_bits());
+        (high << 24 | u64::from(self.next_bits())) as f64 / (1u64 << 48) as f64
+    }
+
     /// `n` Gumbel draws, `-ln(-ln u)` for uniforms `u = (bits + 0.5) / 2^24` in
     /// `[2^-25, 1 - 2^-25]` (never 0 or 1), computed in `f64` and rounded once: a sampled token's
     /// noise ([`choose`]), the same values whichever backend reads them. The `n` draws are made
@@ -535,6 +720,61 @@ pub(crate) fn try_read<B: Backend>(logits: Tensor<B, 2>) -> Result<Vec<f32>, Gen
         .map_err(|e| GenerateError::Refused(format!("the logits came back as {e:?}")))
 }
 
+/// `sampler`'s token of those `allowed` from the logits after row `row` of the `rows` that `trace`'s last
+/// replay left on the card, read back: for a caller that refuses the one that was chosen from all of
+/// them. So chosen, the token is as likely as if only those allowed had been there from the first.
+pub(crate) fn choose_among(
+    trace: &burn_tt::TracedInference,
+    [row, rows]: [usize; 2],
+    allowed: &dyn Fn(usize) -> bool,
+    sampler: &Sampler,
+    draws: &mut Draws,
+) -> Result<i32, GenerateError> {
+    let left =
+        Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(trace.output_tensor(0)?));
+    let mut all = try_read(left)?;
+    if row >= rows || all.len() % rows != 0 {
+        return Err(GenerateError::Refused(format!(
+            "row {row} of {rows} rows, {} logits",
+            all.len()
+        )));
+    }
+    let vocab = all.len() / rows;
+    choose_allowed(
+        &mut all[row * vocab..(row + 1) * vocab],
+        allowed,
+        sampler,
+        draws,
+    )
+}
+
+/// `sampler`'s token of those `allowed`, from a row of `of` logits: those of the others are gone after.
+pub(crate) fn choose_allowed(
+    of: &mut [f32],
+    allowed: &dyn Fn(usize) -> bool,
+    sampler: &Sampler,
+    draws: &mut Draws,
+) -> Result<i32, GenerateError> {
+    let mut any = false;
+    for (i, x) in of.iter_mut().enumerate() {
+        match allowed(i) {
+            true => any = true,
+            false => *x = f32::NEG_INFINITY,
+        }
+    }
+    if !any {
+        return Err(GenerateError::Refused("no token is allowed next".into()));
+    }
+    let chosen = choose_on_host(&[of], sampler, draws.uniform());
+    // Where those allowed are all -inf the first of the vocabulary is as good as they, and may not be one.
+    match allowed(chosen) {
+        true => Ok(chosen as i32),
+        false => Err(GenerateError::Refused(
+            "no allowed token is at all likely".into(),
+        )),
+    }
+}
+
 /// A decoder's cache: state tensors that a step reads and returns anew.
 pub trait FixedShapeCache<B: Backend> {
     /// Positions the cache holds.
@@ -543,6 +783,16 @@ pub trait FixedShapeCache<B: Backend> {
     fn state(&self) -> Vec<Tensor<B, 4>>;
     /// Take a step's new state (an eager step's write-back).
     fn set_state(&mut self, state: Vec<Tensor<B, 4>>);
+    /// Which of [`Self::state`]'s tensors every pass replaces, so that they say what the tokens so
+    /// far left and nothing of any earlier position: a recurrence's state, a convolution's last
+    /// inputs. The others hold a row a position (keys and values), and a pass writes only its own. To
+    /// go on from an earlier position a sequence needs these as they were there ([`Kept`]).
+    fn running(&self) -> Vec<usize>;
+    /// Which of [`Self::state`]'s tensors are only of the last pass, for the next one, and no part of
+    /// a sequence that is gone on from later.
+    fn passing(&self) -> Vec<usize> {
+        Vec::new()
+    }
 }
 
 /// A language model run eagerly, a prompt then a token a step, with a cache it grows: what a gate
@@ -628,6 +878,11 @@ pub trait FixedShapeDecoder<B: Backend>: Sync {
         None
     }
 
+    /// What the model's trace snapshots are of (`burn_tt::snapshot`): its name and setup, and the files it
+    /// was loaded from. Everything about it that its traces follow from, but its code and its weights' places
+    /// on the card, must be in one of the two. `None`: it keeps none, and is built each time.
+    fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity>;
+
     /// An empty cache of `max_len` positions, in the model's dtype.
     fn new_cache(&self, max_len: usize, device: &B::Device) -> Self::Cache;
 
@@ -646,7 +901,7 @@ pub trait FixedShapeDecoder<B: Backend>: Sync {
     /// An empty cache of `max_len` positions for each of `batch` sequences, whose [`Self::step`]
     /// takes a token of each (`[batch, 1]`) at one shared position and gives each one's logits
     /// (`[batch, vocab]`), each row its own step's alone bit for bit (`crate::batched`,
-    /// `docs/plans/batched-decode.md`). A decoder that steps one sequence at a time refuses a
+    /// `crates/tt-models/README.md`). A decoder that steps one sequence at a time refuses a
     /// batch by name.
     fn new_batched_cache(
         &self,
@@ -790,6 +1045,38 @@ pub trait FixedShapeDecoder<B: Backend>: Sync {
         cache: &Self::Cache,
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
         self.chunk_with(tokens, start, last, rows, len, cache)
+    }
+
+    /// The tokens a pass takes that may yet be refused ([`Self::round_with`]): the last token
+    /// chosen and the guesses after it. 0: the decoder has no such pass, or its caches no room for one.
+    fn held_rows(&self) -> usize {
+        0
+    }
+
+    /// The first `kept` (`[1]`) tokens of the last round settled ([`Self::settled`]), then
+    /// [`Self::held_rows`]' tokens (`[1, t]`) from `start` (`[1]`, not 0) that may yet be refused,
+    /// attending to the first `len` positions: the logits after each, `[t, vocab]`, and the new
+    /// state. What later tokens overwrite (keys and values) is written; what they cannot (a
+    /// recurrence's state) stays as the settling left it, the tokens' updates of it held beside it.
+    fn round_with(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        start: Tensor<B, 1, Int>,
+        kept: Tensor<B, 1, Int>,
+        rows: Option<Tensor<B, 3>>,
+        len: usize,
+        cache: &Self::Cache,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        let _ = (tokens, start, kept, rows, len, cache);
+        unreachable!("{} has no pass of guesses", std::any::type_name::<Self>())
+    }
+
+    /// The cache's state past the first `kept` (`[1]`, 0 to all) tokens of its last
+    /// [`Self::round_with`], as [`Self::caught_up`]'s tensors: their held updates applied, the
+    /// others' dropped.
+    fn settled(&self, kept: Tensor<B, 1, Int>, cache: &Self::Cache) -> Vec<Tensor<B, 4>> {
+        let _ = (kept, cache);
+        unreachable!("{} has no pass of guesses", std::any::type_name::<Self>())
     }
 
     /// [`Self::step`] with the host's row of its token (`[1, 1, width]`).
@@ -1042,6 +1329,11 @@ pub struct Shapes {
 }
 
 impl Shapes {
+    /// The largest chunk: every chunk of a prompt but its last is one.
+    pub fn largest_chunk(&self) -> usize {
+        *self.chunks.last().expect("a chunk size")
+    }
+
     /// Chunks of `chunks` over a cache of `max_len` positions, decode steps and chunks attending
     /// to 64, 128, 256, ... positions below `max_len`, then all of them.
     pub fn new(max_len: usize, chunks: &[usize]) -> Self {
@@ -1265,7 +1557,8 @@ pub(crate) fn padded(prompt: &[i32], chunk: Chunk) -> Vec<i32> {
 
 /// Greedy decoding with `model`'s fixed-shape steps, eagerly: the prompt fed as
 /// [`schedule`] says, then a step a token, in `shapes`. What a [`TracedGenerator`] with the same
-/// shapes computes, op for op.
+/// shapes computes, op for op, and so under the contract its traces are captured under: the model's
+/// ([`FixedShapeDecoder::numerics`]), else what is in force.
 pub fn generate_fixed<B: Backend, M: FixedShapeDecoder<B>>(
     model: &M,
     prompt: &[i32],
@@ -1278,6 +1571,20 @@ pub fn generate_fixed<B: Backend, M: FixedShapeDecoder<B>>(
 
 /// [`generate_fixed`], and the cache it leaves.
 pub(crate) fn generate_fixed_cached<B: Backend, M: FixedShapeDecoder<B>>(
+    model: &M,
+    prompt: &[i32],
+    steps: usize,
+    shapes: &Shapes,
+    device: &B::Device,
+) -> Result<(Generation, M::Cache), GenerateError> {
+    let run = || run_fixed(model, prompt, steps, shapes, device);
+    match model.numerics() {
+        Some(numerics) => burn_tt::with_numerics(numerics, run),
+        None => run(),
+    }
+}
+
+fn run_fixed<B: Backend, M: FixedShapeDecoder<B>>(
     model: &M,
     prompt: &[i32],
     steps: usize,
@@ -1380,6 +1687,221 @@ impl CatchUp {
     }
 }
 
+/// How many of a prompt's chunk boundaries a cache can be gone on from ([`Kept`]). Two: a
+/// conversation's next prompt often parts from the one before a few tokens before its end (where the
+/// reply was to begin), which can be just short of the last boundary.
+const KEPT: usize = 2;
+
+/// What lets a cache go on from the middle of the sequence it holds: copies, on the card, of its
+/// running state ([`FixedShapeCache::running`]) at the last [`KEPT`] boundaries of the prompt read
+/// into it. Every other state tensor holds a row a position, which later tokens leave in place. A
+/// boundary is a multiple of the largest chunk, so a sequence read on from one is cut into the chunks
+/// the whole of it would be, and gives the same bits.
+pub(crate) struct Kept {
+    which: Vec<usize>,
+    copies: [Vec<TtTensor>; KEPT],
+    /// The position each of `copies` is of.
+    at: [Option<usize>; KEPT],
+    /// The position the running state itself is at, if it is known.
+    now: Option<usize>,
+}
+
+impl Kept {
+    /// The copies' buffers for `cache`, made before its traces are captured.
+    pub(crate) fn new<B: TracedBackend, C: FixedShapeCache<B>>(
+        cache: &C,
+        device: &TtDevice,
+    ) -> Self {
+        let (which, state) = (cache.running(), cache.state());
+        let copies = [(); KEPT].map(|()| {
+            let of = which.iter().map(|&i| &state[i]);
+            of.map(|t| float_input(&Tensor::<B, 4>::zeros(t.dims(), (device, t.dtype()))))
+                .collect()
+        });
+        Self {
+            which,
+            copies,
+            at: [None; KEPT],
+            now: None,
+        }
+    }
+
+    /// Its copies' buffers, a boundary's after another's.
+    pub(crate) fn tensors(&self) -> impl Iterator<Item = &TtTensor> {
+        self.copies.iter().flatten()
+    }
+
+    /// [`Kept::new`] for `cache` over the buffers `of`, as [`Kept::tensors`] gave them, taken from its
+    /// front. `None` where there are too few.
+    pub(crate) fn over<B: Backend, C: FixedShapeCache<B>>(
+        cache: &C,
+        of: &mut impl Iterator<Item = TtTensor>,
+    ) -> Option<Self> {
+        let which = cache.running();
+        let mut copies = [(); KEPT].map(|()| Vec::new());
+        for c in &mut copies {
+            c.extend(of.by_ref().take(which.len()));
+        }
+        let whole = copies.iter().all(|c| c.len() == which.len());
+        whole.then_some(Self {
+            which,
+            copies,
+            at: [None; KEPT],
+            now: None,
+        })
+    }
+
+    /// The furthest position, at most `common` and a multiple of `chunk`, that the sequence can be
+    /// gone on from: the caller's rows below `common` are in the cache.
+    pub(crate) fn resumes(&self, common: usize, chunk: usize) -> usize {
+        match self.which.is_empty() {
+            true => common / chunk * chunk,
+            false => self
+                .at
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|&at| at <= common)
+                .max()
+                .unwrap_or(0),
+        }
+    }
+
+    /// Put `set`'s running state where it was at `start`, before tokens are fed from there on. At 0
+    /// the first chunk or [`FixedShapeDecoder::fresh_state`] resets it.
+    pub(crate) fn go_to(
+        &mut self,
+        set: &SharedStateTraces<Key>,
+        start: usize,
+    ) -> Result<(), GenerateError> {
+        // What was kept of tokens past `start` is another sequence's from here on.
+        for at in &mut self.at {
+            at.take_if(|at| *at > start);
+        }
+        if start == 0 || self.which.is_empty() || self.now == Some(start) {
+            return Ok(());
+        }
+        let Some(i) = self.at.iter().position(|&at| at == Some(start)) else {
+            return Err(GenerateError::Refused(format!(
+                "tokens from position {start} on: the state there is not kept ({:?} are)",
+                self.at
+            )));
+        };
+        self.now = None;
+        set.restore_state(&self.which, &self.copies[i])?;
+        self.now = Some(start);
+        Ok(())
+    }
+
+    /// The boundaries kept, but for a model with no running state, which needs none.
+    pub(crate) fn boundaries(&self) -> Vec<usize> {
+        self.at.iter().flatten().copied().collect()
+    }
+
+    /// Copy what is kept at `position` into `to`, tensors as these.
+    pub(crate) fn give(&self, position: usize, to: &[TtTensor]) -> Result<(), GenerateError> {
+        SharedStateTraces::<Key>::new(to.to_vec())?.write_state(self.kept_at(position)?)?;
+        Ok(())
+    }
+
+    /// What is kept at `position`.
+    pub(crate) fn kept_at(&self, position: usize) -> Result<&[TtTensor], GenerateError> {
+        match self.at.iter().position(|&at| at == Some(position)) {
+            Some(i) => Ok(&self.copies[i]),
+            None => Err(GenerateError::Refused(format!(
+                "the state at position {position}, where {:?} are kept",
+                self.at
+            ))),
+        }
+    }
+
+    /// The sequence is to be another: what to write its running state into, and [`Self::given`] then says
+    /// where that is.
+    pub(crate) fn give_way(&mut self) -> &[TtTensor] {
+        self.forget();
+        &self.copies[0]
+    }
+
+    pub(crate) fn given(&mut self, position: usize) {
+        self.at[0] = Some(position);
+    }
+
+    /// The sequence is another now, `from` its running state at `position`: the one place it can be
+    /// gone on from.
+    pub(crate) fn take(&mut self, position: usize, from: &[TtTensor]) -> Result<(), GenerateError> {
+        SharedStateTraces::<Key>::new(self.give_way().to_vec())?.write_state(from)?;
+        self.given(position);
+        Ok(())
+    }
+
+    /// Nothing says what the cache holds.
+    pub(crate) fn forget(&mut self) {
+        (self.at, self.now) = ([None; KEPT], None);
+    }
+
+    /// The running state is on its way elsewhere: [`Self::arrived`] says where, if it gets there.
+    pub(crate) fn leave(&mut self) {
+        self.now = None;
+    }
+
+    /// The tokens before `position` have been fed; `keep` the state there, in place of the
+    /// earliest kept.
+    pub(crate) fn arrived(
+        &mut self,
+        set: &SharedStateTraces<Key>,
+        position: usize,
+        keep: bool,
+    ) -> Result<(), GenerateError> {
+        self.now = Some(position);
+        if !keep || self.which.is_empty() || self.at.contains(&Some(position)) {
+            return Ok(());
+        }
+        let i = (0..KEPT).min_by_key(|&i| self.at[i]).expect("two places");
+        self.at[i] = None;
+        set.save_state(&self.which, &self.copies[i])?;
+        self.at[i] = Some(position);
+        Ok(())
+    }
+}
+
+/// `tokens` from position `start` on as `buckets` cut them ([`schedule`]).
+pub(crate) fn schedule_from(start: usize, tokens: usize, buckets: &[usize]) -> Vec<Chunk> {
+    let mut chunks = schedule(tokens, buckets);
+    chunks.iter_mut().for_each(|c| c.start += start);
+    chunks
+}
+
+/// Whether the state after chunk `i` of `chunks` is one to keep ([`Kept`]): at a boundary, with
+/// fewer than [`KEPT`] boundaries after it.
+pub(crate) fn keeps(chunks: &[Chunk], i: usize, largest: usize) -> bool {
+    let end = |c: &Chunk| c.start + c.n;
+    let boundary = |c: &&Chunk| end(c) % largest == 0;
+    boundary(&&chunks[i]) && chunks[i + 1..].iter().filter(boundary).count() < KEPT
+}
+
+/// The sequence of `history`'s tokens before `start`, then `tokens`; refused where `history` is
+/// shorter, or `start` is not a multiple of the largest chunk.
+pub(crate) fn sequence(
+    history: &[i32],
+    tokens: &[i32],
+    start: usize,
+    shapes: &Shapes,
+) -> Result<Vec<i32>, GenerateError> {
+    let largest = shapes.largest_chunk();
+    if start > history.len() || start % largest != 0 {
+        return Err(GenerateError::Refused(format!(
+            "a prompt gone on with from position {start}, after {} tokens in chunks of {largest}",
+            history.len()
+        )));
+    }
+    let whole = [&history[..start], tokens].concat();
+    check_request(&whole, 1, shapes.max_len)?;
+    if tokens.is_empty() {
+        return Err(GenerateError::Refused("no tokens to read".into()));
+    }
+    Ok(whole)
+}
+
 /// Which trace of a [`TracedGenerator`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Key {
@@ -1387,10 +1909,21 @@ pub(crate) enum Key {
     Step(usize),
     /// A chunk of `c` tokens attending to `len` positions.
     Chunk { c: usize, len: usize },
+    /// A step of `rows` tokens a sequence, drafted ones it checks, attending to `len` positions.
+    Check { rows: usize, len: usize },
+    /// A block of `rows` tokens a sequence, drafted and checked, attending to `len` positions.
+    DraftRound { rows: usize, len: usize },
     /// A prompt's start ([`FixedShapeDecoder::fresh_state`]), before its first chunk.
     Fresh,
     /// The state caught up for a longer pass ([`FixedShapeDecoder::caught_up`]).
     CatchUp,
+    /// The kept tokens of the last round settled, then a pass of tokens that may yet be refused,
+    /// attending to this many positions ([`FixedShapeDecoder::round_with`]).
+    Round(usize),
+    /// The guesses for the round after it, attending to this many positions.
+    Guess(usize),
+    /// The kept tokens of the last round settled ([`FixedShapeDecoder::settled`]).
+    Settle,
 }
 
 /// A backend whose steps a [`TracedGenerator`] captures: `TtBackend`, and `burn_tt::Tt` (burn-fusion
@@ -1401,6 +1934,8 @@ pub trait TracedBackend: Backend<Device = TtDevice> + burn_tt::storage::StorageB
     fn float_native(t: Self::FloatTensorPrimitive) -> TtTensor;
     /// The device tensor of an int primitive.
     fn int_native(t: Self::IntTensorPrimitive) -> TtTensor;
+    /// A float device tensor as this backend's: one made outside its ops (an exchange between cards).
+    fn from_native(t: TtTensor) -> Self::FloatTensorPrimitive;
 }
 
 impl TracedBackend for TtBackend {
@@ -1408,6 +1943,9 @@ impl TracedBackend for TtBackend {
         t
     }
     fn int_native(t: TtTensor) -> TtTensor {
+        t
+    }
+    fn from_native(t: TtTensor) -> TtTensor {
         t
     }
 }
@@ -1418,6 +1956,9 @@ impl TracedBackend for Tt {
     }
     fn int_native(t: Self::IntTensorPrimitive) -> TtTensor {
         burn_tt::resolve_int_tensor(&t)
+    }
+    fn from_native(t: TtTensor) -> Self::FloatTensorPrimitive {
+        burn_tt::register_float_tensor(t)
     }
 }
 
@@ -1455,7 +1996,7 @@ pub(crate) fn clear_unprotected_programs(device: &TtDevice) -> Result<(), Genera
 }
 
 /// `capture` run with a chunk's traces reusing their own intermediates' GDDR
-/// (`burn_tt::set_capture_reuse`, `docs/plans/long-context.md` 1.G; `TT_CHUNK_REUSE=0` turns it
+/// (`burn_tt::set_capture_reuse`, `docs/guide/l1-residency.md`; `TT_CHUNK_REUSE=0` turns it
 /// off): a long chunk's scores are held a layer at a time, not every layer's, and their L1
 /// residency plans are made over the reused slots (G2), as the steps' are. An engine without it
 /// (a mesh) captures as before, unless `TT_CHUNK_REUSE=1` asked for it.
@@ -1506,6 +2047,46 @@ pub(crate) fn logits(out: Vec<OutputPayload>) -> Result<Vec<f32>, GenerateError>
     }
 }
 
+/// Where the build called `build` of `model` begins on `device`, every weight there: `None` where `model` keeps
+/// no snapshot, or none are made ([`burn_tt::snapshot`]).
+pub(crate) fn snapshot_point<B: TracedBackend, M: FixedShapeDecoder<B>>(
+    model: &M,
+    build: &str,
+    device: &TtDevice,
+) -> Result<Option<burn_tt::snapshot::Point>, GenerateError> {
+    let Some(of) = (model.snapshot_identity()).filter(|_| burn_tt::snapshot::enabled()) else {
+        return Ok(None);
+    };
+    B::sync(device).map_err(|e| GenerateError::Refused(format!("the weights: {e:?}")))?;
+    Ok(burn_tt::snapshot::Point::here(&[*device], &of, build))
+}
+
+/// A cache of `model` over the state a snapshot gave back, that state, and the kept boundaries' copies: taken
+/// from the front of `tensors`, the state then [`Kept::tensors`]. `None` where they are not a cache's.
+#[allow(clippy::type_complexity)]
+pub(crate) fn cache_over<B: TracedBackend, M: FixedShapeDecoder<B>>(
+    model: &M,
+    max_len: usize,
+    tensors: &mut impl Iterator<Item = TtTensor>,
+    device: &TtDevice,
+) -> Option<(M::Cache, Vec<TtTensor>, Kept)> {
+    // For what a cache is besides its state; the state it made is dropped.
+    let mut cache = model.new_cache(max_len, device);
+    let shape = |t: &Tensor<B, 4>| (t.dims().to_vec(), t.dtype());
+    let made: Vec<_> = cache.state().iter().map(shape).collect();
+    let state: Vec<TtTensor> = tensors.by_ref().take(made.len()).collect();
+    let alike = |(t, made): (&TtTensor, &(Vec<usize>, DType))| {
+        t.shape().to_vec() == made.0 && t.dtype() == made.1
+    };
+    if state.len() != made.len() || !state.iter().zip(&made).all(alike) {
+        return None;
+    }
+    let of = |t: &TtTensor| Tensor::new(TensorPrimitive::Float(B::from_native(t.clone())));
+    cache.set_state(state.iter().map(of).collect());
+    let kept = Kept::over(&cache, tensors)?;
+    Some((cache, state, kept))
+}
+
 /// A decoder's step and its prefill chunks, captured once as traces over one cache on the card,
 /// then replayed for any prompt and any number of tokens: see the module documentation.
 ///
@@ -1530,25 +2111,123 @@ pub struct TracedGenerator<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
     sampler: Sampler,
     /// The numeric contract every trace was captured under ([`Self::numerics`]).
     numerics: burn_tt::Numerics,
-    /// The sampled choice captured after each trace ([`choose_with`]), by the trace and the cut-offs
-    /// its sampler applies ([`cut_offs`]): reading the logits the trace leaves in its output, its
-    /// inputs the noise and the parameters, its output the token. Captured at a trace's first
-    /// sampled pick; `None` where the capture was refused, whose picks stay eager.
-    samplers: std::cell::RefCell<SamplerTraces>,
-    /// Whether sampled picks replay their captured choices ([`Self::set_sampler_capture`]).
-    sampler_capture: std::cell::Cell<bool>,
+    /// The sampled choices captured after the traces.
+    choices: SampledChoices,
     /// The sequence's tokens fed so far, for a decoder that takes host rows
     /// ([`FixedShapeDecoder::host_rows`]): what each one's rows are computed after.
     history: std::sync::Mutex<Vec<i32>>,
     /// Whether each of `sets`' caches is caught up for a longer pass
     /// ([`FixedShapeDecoder::catch_up_past`]), whose trace is [`Key::CatchUp`].
     catch_up: Vec<std::cell::RefCell<CatchUp>>,
+    /// Where the last round's tokens begin ([`Self::round`]), until they are settled.
+    pending: std::cell::Cell<Option<usize>>,
+    /// The trace that chose last, and the position of the token it was fed last.
+    chose: std::cell::Cell<Option<(Key, usize)>>,
+    /// Where the chunks' cache can be gone on from ([`Self::resumes`]).
+    kept: std::cell::RefCell<Kept>,
+    /// Earlier sequences ([`Self::keep_sequences`]).
+    saved: std::cell::RefCell<Saved>,
 }
 
-/// [`TracedGenerator`]'s sampler traces, by the trace whose logits they read (its address, fixed for
-/// the generator's life) and the cut-offs.
+/// Sampler traces, by the trace whose logits they read (its address, fixed for the generator's
+/// life) and the cut-offs.
 type SamplerTraces =
     std::collections::HashMap<(usize, bool, bool), Option<burn_tt::TracedInference>>;
+
+/// The sampled choices ([`choose_with`]) made on the card from the logits a trace left in its first
+/// output: [`TracedGenerator`]'s, and a [`crate::pipeline::TracedPipeline`]'s last stage's.
+pub(crate) struct SampledChoices {
+    /// The choice captured after each trace, by the trace and the cut-offs its sampler applies
+    /// ([`cut_offs`]): reading the logits the trace leaves in its output, its inputs the noise and
+    /// the parameters, its output the token. Captured at a trace's first sampled pick; `None` where
+    /// the capture was refused, whose picks stay eager.
+    traces: std::cell::RefCell<SamplerTraces>,
+    /// Whether sampled picks replay their captured choices.
+    capture: std::cell::Cell<bool>,
+}
+
+impl SampledChoices {
+    pub(crate) fn new() -> Self {
+        Self {
+            traces: Default::default(),
+            capture: std::cell::Cell::new(true),
+        }
+    }
+
+    pub(crate) fn set_capture(&self, on: bool) {
+        self.capture.set(on);
+    }
+
+    /// The choices captured so far, and those whose capture was refused.
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        let s = self.traces.borrow();
+        let captured = s.values().filter(|t| t.is_some()).count();
+        (captured, s.len() - captured)
+    }
+
+    /// The token `sampler`, which draws, chooses from the logits `trace`'s last replay left on the
+    /// card, its noise read from `draws`. Only the token is read back.
+    pub(crate) fn choose(
+        &self,
+        trace: &burn_tt::TracedInference,
+        sampler: &Sampler,
+        draws: &mut Draws,
+    ) -> Result<i32, GenerateError> {
+        // On two cards a column-parallel head leaves its logits split by columns: the captured
+        // choice holds their join, each of its replays joining this replay's columns.
+        let logits = trace.output_tensor(0)?;
+        let x = Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(logits));
+        let vocab = x.dims()[1];
+        let (k, p) = cut_offs(sampler, vocab);
+        let key = (trace as *const burn_tt::TracedInference as usize, k, p);
+        let (noise, layout) = gumbel_values(draws, vocab, sampler);
+        let values = SamplerInputs::<TtBackend>::values(sampler, vocab);
+        // A replay of the choice captured after this trace: the noise and the parameters written,
+        // the token read back, no host work an op.
+        let capture = self.capture.get();
+        if let Some(Some(chosen)) = self.traces.borrow().get(&key).filter(|_| capture) {
+            let mut payloads = vec![InputPayload::F32(noise)];
+            payloads.extend(values.iter().map(|&v| InputPayload::F32(vec![v])));
+            return token(chosen.run_outputs(payloads, &[0])?.outputs);
+        }
+        let device = x.device();
+        let g = Tensor::<TtBackend, 2>::from_data(TensorData::new(noise, layout), &device);
+        let params = SamplerInputs::<TtBackend>::of(sampler, vocab, &device);
+        let tried = self.traces.borrow().contains_key(&key);
+        if capture && !tried {
+            // The first sampled pick after this trace: the choice captured (its run is this
+            // pick), its inputs the noise and the parameters; refused, it stays eager.
+            let native = |t: &Tensor<TtBackend, 2>| match t.clone().into_primitive() {
+                TensorPrimitive::Float(t) => t,
+                TensorPrimitive::QFloat(_) => unreachable!("the sampler's inputs are F32"),
+            };
+            let mut held = vec![native(&g), native(&params.inv_temperature)];
+            held.extend(params.top_k.iter().map(native));
+            held.extend(params.top_p.iter().map(native));
+            let refs: Vec<&burn_tt::TtTensor> = held.iter().collect();
+            let captured = burn_tt::TracedInference::capture(&refs, || {
+                vec![choose_with(x.clone(), &params, g.clone()).into_primitive()]
+            });
+            match captured {
+                Ok((chosen, out)) => {
+                    self.traces.borrow_mut().insert(key, Some(chosen));
+                    return token(out);
+                }
+                Err(e) => {
+                    if std::env::var_os("TT_MODELS_TRACE").is_some() {
+                        eprintln!("the sampled choice stays eager: its capture was refused: {e}");
+                    }
+                    self.traces.borrow_mut().insert(key, None);
+                }
+            }
+        }
+        let next = choose_with(x, &params, g);
+        Ok(next
+            .into_data()
+            .to_vec::<i32>()
+            .map_err(|e| GenerateError::Refused(format!("a sampled token came back as {e:?}")))?[0])
+    }
+}
 
 impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     /// Capture `model`'s step at each length and a chunk of each size `shapes` names, over one
@@ -1584,15 +2263,13 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     /// for gates that compare the two on one generator. Dev-facing.
     #[doc(hidden)]
     pub fn set_sampler_capture(&self, on: bool) {
-        self.sampler_capture.set(on);
+        self.choices.set_capture(on);
     }
 
     /// The sampled choices captured after the traces so far, and those whose capture was refused
     /// (their picks eager): a gate's evidence that a sampled generation replayed its choices.
     pub fn sampler_traces(&self) -> (usize, usize) {
-        let s = self.samplers.borrow();
-        let captured = s.values().filter(|t| t.is_some()).count();
-        (captured, s.len() - captured)
+        self.choices.counts()
     }
 
     /// The numeric contract the traces were captured under (ADR 0006): the model's
@@ -1609,11 +2286,110 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         private: bool,
         sampler: Sampler,
     ) -> Result<Self, GenerateError> {
-        let build = || Self::build_under(model, shapes, device, private, sampler);
+        let build = || {
+            let (built, point) = Self::build_under(model, shapes, device, private, sampler)?;
+            // Once what the build made in passing is gone from the card.
+            if let Some(point) = point {
+                B::sync(device)
+                    .map_err(|e| GenerateError::Refused(format!("the traces' build: {e:?}")))?;
+                built.keep(point);
+            }
+            Ok(built)
+        };
         match model.numerics() {
             Some(numerics) => burn_tt::with_numerics(numerics, build),
             None => build(),
         }
+    }
+
+    /// The traces a build of `shapes` makes, over one cache.
+    fn keys(model: &M, shapes: &Shapes) -> Vec<Key> {
+        let steps = shapes.steps.iter();
+        let held = model.held_rows() > 0;
+        let rounds = steps.clone().filter(|_| held).map(|&l| Key::Round(l));
+        let past = model.catch_up_past(shapes.max_len);
+        (steps.map(|&l| Key::Step(l)))
+            .chain(rounds)
+            .chain(held.then_some(Key::Settle))
+            .chain(model.has_fresh_state().then_some(Key::Fresh))
+            .chain(
+                shapes
+                    .chunk_keys()
+                    .into_iter()
+                    .map(|(c, len)| Key::Chunk { c, len }),
+            )
+            .chain(past.is_some().then_some(Key::CatchUp))
+            .collect()
+    }
+
+    /// Keep what was just built for the next process ([`Self::put_back`]).
+    fn keep(&self, point: burn_tt::snapshot::Point) {
+        let set = &self.sets[0];
+        let mut tensors = set.state().to_vec();
+        tensors.extend(self.kept.borrow().tensors().cloned());
+        let traces = set.traces().map(|(key, t)| (format!("{key:?}"), t.into()));
+        point.save(&tensors, &traces.collect::<Vec<_>>());
+    }
+
+    /// The build [`Self::keep`] kept where `point` is, if there is one of `shapes`: all its chunk sizes, or
+    /// those the card took of them ([`Self::capture_chunks`]).
+    fn put_back(
+        model: &'m M,
+        point: &burn_tt::snapshot::Point,
+        shapes: &Shapes,
+        device: &TtDevice,
+        sampler: &Sampler,
+        numerics: burn_tt::Numerics,
+    ) -> Result<Option<Self>, GenerateError> {
+        let fewer = |n: usize| Shapes {
+            chunks: shapes.chunks[..n].to_vec(),
+            ..shapes.clone()
+        };
+        let of: Vec<(Shapes, Vec<Key>)> = (1..=shapes.chunks.len())
+            .rev()
+            .map(fewer)
+            .map(|s| (s.clone(), Self::keys(model, &s)))
+            .collect();
+        let named = |keys: &Vec<Key>| keys.iter().map(|key| format!("{key:?}")).collect();
+        let sets: Vec<Vec<String>> = of.iter().map(|(_, keys)| named(keys)).collect();
+        let Some(mut kept) = point.restore(&sets) else {
+            return Ok(None);
+        };
+        let which = (sets.iter()).position(|s| {
+            s.len() == kept.traces.len() && s.iter().all(|n| kept.traces.contains_key(n))
+        });
+        let (shapes, keys) = &of[which.expect("restored as one of them")];
+        let mut tensors = kept.tensors.into_iter();
+        let Some((cache, state, own)) =
+            cache_over::<B, M>(model, shapes.max_len, &mut tensors, device)
+        else {
+            return Ok(None);
+        };
+        if tensors.next().is_some() {
+            return Ok(None);
+        }
+        let traces = keys.iter().map(|&key| {
+            let trace = kept.traces.remove(&format!("{key:?}"));
+            (key, trace.expect("restored by these names"))
+        });
+        let set = SharedStateTraces::new(state)?.with_traces(traces.collect::<Vec<_>>())?;
+        let past = model.catch_up_past(shapes.max_len);
+        Ok(Some(Self {
+            model,
+            shapes: shapes.clone(),
+            caches: vec![cache],
+            sets: vec![set],
+            prefill: 0,
+            sampler: *sampler,
+            numerics,
+            choices: SampledChoices::new(),
+            history: Default::default(),
+            catch_up: vec![std::cell::RefCell::new(CatchUp::new(past))],
+            pending: Default::default(),
+            chose: Default::default(),
+            kept: std::cell::RefCell::new(own),
+            saved: Default::default(),
+        }))
     }
 
     fn build_under(
@@ -1622,12 +2398,22 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         device: &TtDevice,
         private: bool,
         sampler: Sampler,
-    ) -> Result<Self, GenerateError> {
+    ) -> Result<(Self, Option<burn_tt::snapshot::Point>), GenerateError> {
         use burn_tt::startup::{span, Stage};
         let _build = span(Stage::Build);
         let numerics = burn_tt::numerics(*device)?;
         let mut shapes = shapes.rounded(|l| model.length_block(l)).checked()?;
         let max_len = shapes.max_len;
+        let point = match private {
+            true => None,
+            false => snapshot_point::<B, M>(model, &format!("a card's, {shapes:?}"), device)?,
+        };
+        if let Some(point) = &point {
+            let back = Self::put_back(model, point, &shapes, device, &sampler, numerics)?;
+            if let Some(back) = back {
+                return Ok((back, None));
+            }
+        }
         let mut caches = vec![model.new_cache(max_len, device)];
         if private {
             caches.push(model.new_cache(max_len, device));
@@ -1646,13 +2432,14 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             // An eager step of each length and chunk of each size first, so what the model keeps
             // between calls (a weight transposed once for its product, a zero row) is in place
             // before the captures, which then read it rather than make it. Each one is needed even
-            // where nothing is kept beside a source (trace-build.md (c), Qwen4's four layers,
+            // where nothing is kept beside a source (Qwen4's four layers,
             // 2026-12-08): with none, the first capture refused a model table's first upload
             // (run `1796692371`); with the first only, each chunk's plan pass made that chunk's
             // state, Chunk(8)'s planned capture was refused for it, and every trace's words moved
             // with the allocations (run `1796692421`). A shape the card refuses is returned by
             // name, so a caller can choose a shorter cache.
             for &len in &shapes.steps {
+                burn_tt::may_build()?;
                 let _warm = span(Stage::WarmUp);
                 noted(format!("warm-up {:?}", Key::Step(len)), || {
                     let rows = host_tensor(model, &[], &[0], 1, device);
@@ -1666,11 +2453,31 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                     })
                 })?;
             }
+            for &len in shapes.steps.iter().filter(|_| model.held_rows() > 0) {
+                burn_tt::may_build()?;
+                let _warm = span(Stage::WarmUp);
+                noted(format!("warm-up {:?}", Key::Round(len)), || {
+                    let t = model.held_rows();
+                    let rows = host_tensor(model, &[], &vec![0; t], t, device);
+                    let (tokens, at) = (ids(&vec![0; t], device), index(1, device));
+                    let none = index(0, device);
+                    let (l, state) = model.round_with(tokens, at, none, rows, len, cache);
+                    cache.set_state(state);
+                    cache.set_state(model.settled(index(1, device), cache));
+                    try_read(l).map_err(|e| {
+                        GenerateError::Refused(format!(
+                            "the pass of {t} tokens attending to {len} positions: {e}"
+                        ))
+                    })
+                })?;
+            }
             if model.has_fresh_state() {
+                burn_tt::may_build()?;
                 let _warm = span(Stage::WarmUp);
                 cache.set_state(model.fresh_state(cache));
             }
             for (c, len) in shapes.chunk_keys() {
+                burn_tt::may_build()?;
                 let _warm = span(Stage::WarmUp);
                 noted(format!("warm-up {:?}", Key::Chunk { c, len }), || {
                     let rows = host_tensor(model, &[], &[0], c, device);
@@ -1696,6 +2503,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                 })?;
             }
             if model.catch_up_past(max_len).is_some() {
+                burn_tt::may_build()?;
                 let _warm = span(Stage::WarmUp);
                 cache.set_state(model.caught_up(cache));
             }
@@ -1717,8 +2525,13 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         for cache in &caches {
             let mut set = SharedStateTraces::new(cache.state().into_iter().map(float).collect())?;
             set.set_plan_scope(scope);
+            // Whether a prompt has a cache of its own is part of the name: the two builds' first
+            // traces find the arena and the units' program caches as differently.
+            set.set_plan_name(format!("{}, private {private}", std::any::type_name::<M>()));
             sets.push(set);
         }
+
+        let kept = Kept::new::<B, _>(&caches[caches.len() - 1], device);
 
         // Each trace's outputs: its logits, then its greedy next token chosen on the card. A
         // sampler draws on the card from the logits where the trace left them
@@ -1748,6 +2561,10 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             })?;
         }
 
+        if model.held_rows() > 0 {
+            Self::capture_rounds(model, &shapes, &mut sets[0], cache, device)?;
+        }
+
         let prefill = caches.len() - 1;
         let cache = &caches[prefill];
         shapes.chunks = with_chunk_reuse(device, || {
@@ -1771,7 +2588,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             .iter()
             .map(|_| std::cell::RefCell::new(CatchUp::new(past)))
             .collect();
-        Ok(Self {
+        let built = Self {
             model,
             shapes,
             caches,
@@ -1779,11 +2596,56 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             prefill,
             sampler,
             numerics,
-            samplers: Default::default(),
-            sampler_capture: std::cell::Cell::new(true),
+            choices: SampledChoices::new(),
             history: std::sync::Mutex::new(Vec::new()),
             catch_up,
-        })
+            pending: Default::default(),
+            chose: Default::default(),
+            kept: std::cell::RefCell::new(kept),
+            saved: Default::default(),
+        };
+        Ok((built, point))
+    }
+
+    /// Capture a round ([`Self::round`]) at each length the steps attend to, and [`Key::Settle`].
+    fn capture_rounds(
+        model: &M,
+        shapes: &Shapes,
+        set: &mut SharedStateTraces<Key>,
+        cache: &M::Cache,
+        device: &TtDevice,
+    ) -> Result<(), GenerateError> {
+        let t = model.held_rows();
+        let kept = index::<B>(0, device);
+        let kp = input(&kept);
+        for &len in &shapes.steps {
+            let tokens = ids::<B>(&vec![0; t], device);
+            let start = index::<B>(1, device);
+            let rows = host_tensor(model, &[], &vec![0; t], t, device);
+            let (tp, sp) = (input(&tokens), input(&start));
+            let rp = rows.as_ref().map(float_input);
+            let mut inputs = vec![&tp, &sp, &kp];
+            inputs.extend(rp.as_ref());
+            noted(format!("capture {:?}", Key::Round(len)), || {
+                set.capture(Key::Round(len), &inputs, || {
+                    let (tokens, start) = (tokens.clone(), start.clone());
+                    let (y, state) =
+                        model.round_with(tokens, start, kept.clone(), rows.clone(), len, cache);
+                    let next = greedy(y.clone());
+                    (
+                        vec![float(y), B::int_native(next.into_primitive())],
+                        state.into_iter().map(float).collect(),
+                    )
+                })
+            })?;
+        }
+        noted(format!("capture {:?}", Key::Settle), || {
+            set.capture(Key::Settle, &[&kp], || {
+                let state = model.settled(kept.clone(), cache);
+                (Vec::new(), state.into_iter().map(float).collect())
+            })
+        })?;
+        Ok(())
     }
 
     /// Capture a chunk trace for each size and length `shapes` names, over `cache`: the sizes
@@ -1953,18 +2815,169 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     /// Feed `prompt` from position 0 (as [`schedule`] says) and return the logits after its last
     /// token. Whatever the cache held is overwritten as it is reached.
     pub fn prefill(&self, prompt: &[i32]) -> Result<Vec<f32>, GenerateError> {
-        check_request(prompt, 1, self.shapes.max_len)?;
-        self.model.prefetch_host_rows(prompt);
         let mut out = None;
-        self.start_prompt()?;
-        let chunks = schedule(prompt.len(), &self.shapes.chunks);
-        with_rows_ahead(self.model, prompt, &chunks, |chunk, rows| {
-            let trace = self.chunk_trace(chunk)?;
-            out = Some(trace.run_outputs(chunk_payloads(prompt, chunk, rows), &[0])?);
+        self.feed(prompt, 0, |trace, inputs, last| {
+            out = match last {
+                true => Some(trace.run_outputs(inputs, &[0])?.outputs),
+                false => {
+                    trace.run_outputs(inputs, &[])?;
+                    None
+                }
+            };
             Ok(())
         })?;
-        *self.history.lock().unwrap() = prompt.to_vec();
-        logits(out.expect("a chunk").outputs)
+        logits(out.expect("a chunk"))
+    }
+
+    /// The furthest position [`Self::prefill_on`] can go on from, for a prompt whose first `common`
+    /// tokens are the last prompt's: a multiple of the largest chunk, at most `common`.
+    pub fn resumes(&self, common: usize) -> usize {
+        // Steps over a cache of their own leave the chunks' as it was.
+        self.kept
+            .borrow()
+            .resumes(common, self.shapes.largest_chunk())
+    }
+
+    /// Keep the prompts read from here on beside the last one, as many as fit in `bytes` of GDDR, the
+    /// least recently used given up first, so that sequences taking turns each go on from their own
+    /// ([`Self::recalls`]). The positions there is room for: 0, and nothing is kept, where that is less
+    /// than one whole cache, or a chunk is not whole tile rows of every state tensor. What was kept on the
+    /// card is dropped.
+    pub fn keep_sequences(&self, bytes: u64) -> Result<usize, GenerateError> {
+        let chunk = self.shapes.largest_chunk();
+        let device = self.sets[self.prefill].device();
+        let shapes = [PageShapes::of::<B, _>(&self.caches[self.prefill], chunk)];
+        self.saved.borrow_mut().leave_card();
+        let Some(room) = saved::room(&shapes, bytes, self.shapes.max_len / chunk) else {
+            return Ok(0);
+        };
+        let caches = shapes.into_iter().flatten();
+        let caches = caches
+            .map(|s| s.make::<B>(room, &device))
+            .collect::<Result<_, _>>()?;
+        self.saved.borrow_mut().keep_on_card(chunk, caches);
+        Ok(room[0] * chunk)
+    }
+
+    /// [`Self::keep_sequences`] in `bytes` of the host's memory as well, or instead: what the card gives up
+    /// is still there, and comes back by its DMA. The memory is taken as prompts come.
+    pub fn keep_on_host(&self, bytes: u64) -> Result<usize, GenerateError> {
+        let chunk = self.shapes.largest_chunk();
+        let shapes = vec![PageShapes::of::<B, _>(&self.caches[self.prefill], chunk)];
+        let of = [&self.sets[self.prefill]];
+        let least = self.shapes.max_len / chunk;
+        let mut saved = self.saved.borrow_mut();
+        Ok(saved.keep_on_host(chunk, shapes, bytes, least, &of)? * chunk)
+    }
+
+    /// The furthest position, within its first `common` tokens, that `prompt` can go on from by what
+    /// is kept of earlier sequences ([`Self::keep_sequences`]), once [`Self::recall`] has put it back.
+    pub fn recalls(&self, prompt: &[i32], common: usize) -> usize {
+        self.saved.borrow().furthest(prompt, common)
+    }
+
+    /// Put back what is kept of `prompt` within its first `common` tokens in place of the last
+    /// prompt's: [`Self::prefill_on`] goes on from the position returned. After an error, only from 0.
+    pub fn recall(&self, prompt: &[i32], common: usize) -> Result<usize, GenerateError> {
+        let mut saved = self.saved.borrow_mut();
+        if saved.is_empty() {
+            return Ok(0);
+        }
+        let mut history = self.history.lock().unwrap();
+        let live = std::mem::take(&mut *history);
+        let live = live.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        let mut kept = self.kept.borrow_mut();
+        let loaded = saved.load(
+            prompt,
+            common,
+            live,
+            &mut [(&self.sets[self.prefill], &mut kept)],
+        );
+        match loaded {
+            Ok(at) => *history = prompt[..at].to_vec(),
+            Err(_) => kept.forget(),
+        }
+        loaded
+    }
+
+    /// Feed `tokens` from position `start` on, the tokens before it the last prompt's
+    /// ([`Self::resumes`] says from where) or fed just before: with `pick`, the token its sampler
+    /// chooses after them, as [`Self::prefill_token_with`] of the whole prompt chooses it.
+    pub fn prefill_on(
+        &self,
+        tokens: &[i32],
+        start: usize,
+        pick: Option<(&Sampler, &mut Draws)>,
+    ) -> Result<Option<i32>, GenerateError> {
+        if let Some((sampler, _)) = &pick {
+            check_sampler(sampler)?;
+        }
+        let (mut pick, mut picked) = (pick, None);
+        self.feed(tokens, start, |trace, inputs, last| {
+            match pick.take_if(|_| last) {
+                Some((sampler, draws)) => picked = Some(self.pick(trace, inputs, sampler, draws)?),
+                None => drop(trace.run_outputs(inputs, &[])?),
+            }
+            Ok(())
+        })?;
+        if picked.is_some() {
+            let mut kept = self.kept.borrow_mut();
+            let of = &mut [(&self.sets[self.prefill], &mut *kept)];
+            self.saved
+                .borrow_mut()
+                .save(&self.history.lock().unwrap(), of);
+        }
+        Ok(picked)
+    }
+
+    /// Each chunk of `tokens`, from position `start` on, to `run`: its trace, its inputs, and
+    /// whether it is the last. The state is left as [`Kept`] can go on from.
+    fn feed(
+        &self,
+        tokens: &[i32],
+        start: usize,
+        mut run: impl FnMut(
+            &burn_tt::TracedInference,
+            Vec<InputPayload>,
+            bool,
+        ) -> Result<(), GenerateError>,
+    ) -> Result<(), GenerateError> {
+        // Until every token is fed, the sequence is the one before `start`.
+        let whole = {
+            let mut history = self.history.lock().unwrap();
+            let whole = sequence(&history, tokens, start, &self.shapes)?;
+            history.truncate(start);
+            whole
+        };
+        let largest = self.shapes.largest_chunk();
+        self.model.prefetch_host_rows(&whole);
+        let mut kept = self.kept.borrow_mut();
+        let set = &self.sets[self.prefill];
+        kept.go_to(set, start)?;
+        kept.leave();
+        // The state is the one kept at `start`, before any round.
+        if self.prefill == 0 {
+            self.pending.set(None);
+        }
+        if start == 0 {
+            self.start_prompt()?;
+        }
+        let chunks = schedule_from(start, tokens.len(), &self.shapes.chunks);
+        let mut i = 0;
+        with_rows_ahead(self.model, &whole, &chunks, |chunk, rows| {
+            let trace = self.chunk_trace(chunk)?;
+            let last = i + 1 == chunks.len();
+            self.chose.set(None);
+            run(trace, chunk_payloads(&whole, chunk, rows), last)?;
+            let (c, len) = (chunk.c, self.shapes.chunk_len(chunk));
+            self.chose
+                .set(Some((Key::Chunk { c, len }, chunk.start + chunk.n - 1)));
+            kept.arrived(set, chunk.start + chunk.n, keeps(&chunks, i, largest))?;
+            i += 1;
+            Ok(())
+        })?;
+        *self.history.lock().unwrap() = whole;
+        Ok(())
     }
 
     /// A step's inputs: its token and position, and the host's row of the token where the model
@@ -1974,8 +2987,21 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         token: i32,
         position: usize,
     ) -> Result<Vec<InputPayload>, GenerateError> {
+        self.settle(position)?;
+        self.payloads(&[token], position)
+    }
+
+    /// [`Self::step_payloads`] of several tokens from `position` on.
+    fn payloads(
+        &self,
+        tokens: &[i32],
+        position: usize,
+    ) -> Result<Vec<InputPayload>, GenerateError> {
+        if self.prefill == 0 {
+            self.kept.borrow_mut().leave();
+        }
         let mut inputs = vec![
-            InputPayload::Bits(vec![token as u32]),
+            InputPayload::Bits(tokens.iter().map(|&t| t as u32).collect()),
             InputPayload::Bits(vec![position as u32]),
         ];
         if self.model.host_rows() > 0 {
@@ -1989,9 +3015,10 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             }
             history.truncate(position);
             let t0 = std::time::Instant::now();
-            inputs.extend(host_rows(self.model, &history, &[token], 1).map(InputPayload::F32));
+            let rows = host_rows(self.model, &history, tokens, tokens.len());
+            inputs.extend(rows.map(InputPayload::F32));
             burn_tt::profile::host_inputs_took(t0.elapsed());
-            history.push(token);
+            history.extend(tokens);
         }
         Ok(inputs)
     }
@@ -2058,59 +3085,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             return token(trace.run_outputs(inputs, &[1])?.outputs);
         }
         trace.run_outputs(inputs, &[])?;
-        // On two cards a column-parallel head leaves its logits split by columns: the captured
-        // choice holds their join, each of its replays joining this replay's columns.
-        let logits = trace.output_tensor(0)?;
-        let x = Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(logits));
-        let vocab = x.dims()[1];
-        let (k, p) = cut_offs(sampler, vocab);
-        let key = (trace as *const burn_tt::TracedInference as usize, k, p);
-        let (noise, layout) = gumbel_values(draws, vocab, sampler);
-        let values = SamplerInputs::<TtBackend>::values(sampler, vocab);
-        // A replay of the choice captured after this trace: the noise and the parameters written,
-        // the token read back, no host work an op.
-        let capture = self.sampler_capture.get();
-        if let Some(Some(chosen)) = self.samplers.borrow().get(&key).filter(|_| capture) {
-            let mut payloads = vec![InputPayload::F32(noise)];
-            payloads.extend(values.iter().map(|&v| InputPayload::F32(vec![v])));
-            return token(chosen.run_outputs(payloads, &[0])?.outputs);
-        }
-        let device = x.device();
-        let g = Tensor::<TtBackend, 2>::from_data(TensorData::new(noise, layout), &device);
-        let params = SamplerInputs::<TtBackend>::of(sampler, vocab, &device);
-        let tried = self.samplers.borrow().contains_key(&key);
-        if capture && !tried {
-            // The first sampled pick after this trace: the choice captured (its run is this
-            // pick), its inputs the noise and the parameters; refused, it stays eager.
-            let native = |t: &Tensor<TtBackend, 2>| match t.clone().into_primitive() {
-                TensorPrimitive::Float(t) => t,
-                TensorPrimitive::QFloat(_) => unreachable!("the sampler's inputs are F32"),
-            };
-            let mut held = vec![native(&g), native(&params.inv_temperature)];
-            held.extend(params.top_k.iter().map(native));
-            held.extend(params.top_p.iter().map(native));
-            let refs: Vec<&burn_tt::TtTensor> = held.iter().collect();
-            let captured = burn_tt::TracedInference::capture(&refs, || {
-                vec![choose_with(x.clone(), &params, g.clone()).into_primitive()]
-            });
-            match captured {
-                Ok((chosen, out)) => {
-                    self.samplers.borrow_mut().insert(key, Some(chosen));
-                    return token(out);
-                }
-                Err(e) => {
-                    if std::env::var_os("TT_MODELS_TRACE").is_some() {
-                        eprintln!("the sampled choice stays eager: its capture was refused: {e}");
-                    }
-                    self.samplers.borrow_mut().insert(key, None);
-                }
-            }
-        }
-        let next = choose_with(x, &params, g);
-        Ok(next
-            .into_data()
-            .to_vec::<i32>()
-            .map_err(|e| GenerateError::Refused(format!("a sampled token came back as {e:?}")))?[0])
+        self.choices.choose(trace, sampler, draws)
     }
 
     /// Feed `prompt` from position 0 and return the token the sampler chooses after its last,
@@ -2128,24 +3103,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         sampler: &Sampler,
         draws: &mut Draws,
     ) -> Result<i32, GenerateError> {
-        check_sampler(sampler)?;
-        check_request(prompt, 1, self.shapes.max_len)?;
-        self.model.prefetch_host_rows(prompt);
-        let chunks = schedule(prompt.len(), &self.shapes.chunks);
-        let last = chunks.last().map(|chunk| chunk.start);
-        *self.history.lock().unwrap() = prompt.to_vec();
-        self.start_prompt()?;
-        let mut picked = None;
-        with_rows_ahead(self.model, prompt, &chunks, |chunk, rows| {
-            let trace = self.chunk_trace(chunk)?;
-            let inputs = chunk_payloads(prompt, chunk, rows);
-            if Some(chunk.start) == last {
-                picked = Some(self.pick(trace, inputs, sampler, draws)?);
-            } else {
-                trace.run_outputs(inputs, &[])?;
-            }
-            Ok(())
-        })?;
+        let picked = self.prefill_on(prompt, 0, Some((sampler, draws)))?;
         Ok(picked.expect("a prompt has a chunk"))
     }
 
@@ -2180,7 +3138,125 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         let len = self.shapes.step_len(position);
         let trace = self.step_trace(len)?;
         let fixed = self.step_payloads(token_in, position)?;
-        self.pick(trace, fixed, sampler, draws)
+        self.chose.set(None);
+        let next = self.pick(trace, fixed, sampler, draws)?;
+        self.chose.set(Some((Key::Step(len), position)));
+        Ok(next)
+    }
+
+    /// Choose again after the token at `position`, the last that was fed, only from those `allowed`
+    /// ([`choose_among`]).
+    pub fn choose_again(
+        &self,
+        position: usize,
+        allowed: &dyn Fn(usize) -> bool,
+        sampler: &Sampler,
+        draws: &mut Draws,
+    ) -> Result<i32, GenerateError> {
+        check_sampler(sampler)?;
+        let chose = self.chose.get().filter(|&(_, at)| at == position);
+        let trace = chose.and_then(|(key, _)| match key {
+            Key::Chunk { .. } => self.sets[self.prefill].get(key),
+            _ => self.sets[0].get(key),
+        });
+        let trace = trace.ok_or_else(|| {
+            GenerateError::Refused(format!("another choice after position {position}"))
+        })?;
+        choose_among(trace, [0, 1], allowed, sampler, draws)
+    }
+
+    /// The tokens a [`Self::round`] takes, 0 where the model has none.
+    pub fn round_tokens(&self) -> usize {
+        self.model.held_rows()
+    }
+
+    /// Feed `tokens` ([`Self::round_tokens`] of them: the last token chosen, then guesses at those
+    /// after it) from `position` on and return the greedy choice after each. Those from the first
+    /// wrong guess on are the caller's to refuse, by feeding what follows from an earlier position:
+    /// the next round's or step's `position` says how many of these were kept.
+    pub fn round(&self, tokens: &[i32], position: usize) -> Result<Vec<i32>, GenerateError> {
+        let out = self.run_round(tokens, position, 1)?;
+        match out.into_iter().next() {
+            Some(OutputPayload::Bits(v)) if v.len() == tokens.len() => {
+                Ok(v.into_iter().map(|t| t as i32).collect())
+            }
+            other => Err(GenerateError::Refused(format!(
+                "a round's {} choices came back as {other:?}",
+                tokens.len()
+            ))),
+        }
+    }
+
+    /// [`Self::round`]'s logits, a row of the vocabulary a token.
+    pub fn round_logits(
+        &self,
+        tokens: &[i32],
+        position: usize,
+    ) -> Result<Vec<Vec<f32>>, GenerateError> {
+        let all = logits(self.run_round(tokens, position, 0)?)?;
+        let row = all.len() / tokens.len();
+        Ok(all.chunks(row).map(<[f32]>::to_vec).collect())
+    }
+
+    /// A round's output `which`: 0 its logits, 1 its choices.
+    fn run_round(
+        &self,
+        tokens: &[i32],
+        position: usize,
+        which: usize,
+    ) -> Result<Vec<OutputPayload>, GenerateError> {
+        let t = self.model.held_rows();
+        if t == 0 || tokens.len() != t || position == 0 {
+            return Err(GenerateError::Refused(format!(
+                "a round of {} tokens at position {position}: this model's take {t}, after a prompt",
+                tokens.len()
+            )));
+        }
+        if position + t > self.shapes.max_len {
+            return Err(GenerateError::Capacity {
+                needed: position + t,
+                max_len: self.shapes.max_len,
+            });
+        }
+        let len = self.shapes.step_len(position + t - 1);
+        let trace = self.sets[0]
+            .get(Key::Round(len))
+            .ok_or_else(|| GenerateError::Refused(format!("no round attending to {len}")))?;
+        let kept = self.kept_before(position)?;
+        self.catch_up(0, len)?;
+        let mut inputs = self.payloads(tokens, position)?;
+        inputs.insert(2, InputPayload::Bits(vec![kept as u32]));
+        // Until the round has run, what is pending is not known; an error leaves it so.
+        self.pending.set(None);
+        let out = trace.run_outputs(inputs, &[which])?.outputs;
+        self.pending.set(Some(position));
+        Ok(out)
+    }
+
+    /// How many of the last round's tokens lie before `position`: 0 with none pending.
+    fn kept_before(&self, position: usize) -> Result<usize, GenerateError> {
+        let Some(start) = self.pending.get() else {
+            return Ok(0);
+        };
+        let kept = position.checked_sub(start);
+        kept.filter(|&k| k <= self.model.held_rows())
+            .ok_or_else(|| {
+                GenerateError::Refused(format!(
+                    "tokens at position {position} after a round of {} from {start}",
+                    self.model.held_rows()
+                ))
+            })
+    }
+
+    /// Before a step at `position`: the last round's tokens before it settled.
+    fn settle(&self, position: usize) -> Result<(), GenerateError> {
+        let kept = self.kept_before(position)?;
+        if self.pending.take().is_some() {
+            let trace = self.sets[0].get(Key::Settle);
+            let trace = trace.expect("a model with rounds has their settling's trace");
+            trace.run_outputs(vec![InputPayload::Bits(vec![kept as u32])], &[])?;
+        }
+        Ok(())
     }
 
     /// `steps` tokens after `prompt`, each chosen on the card by the generator's sampler, only
@@ -2276,6 +3352,140 @@ mod tests {
 
     /// A chunk's rows made while the chunk before it runs are the rows made just before it: every
     /// chunk once, in order, each after its own history. An error ends the prompt at its chunk.
+    /// Every `u` of a fine grid drawn on the host: each token's share of them is its probability
+    /// among what the cut-offs keep, and nothing else is ever drawn.
+    #[test]
+    fn a_host_draw_follows_the_cut_distribution() {
+        let logits = [1.0f32, 3.0, -2.0, 2.5, 2.5, 0.0, -90.0];
+        let shares = |top_k, top_p, temperature: f32| {
+            let sampler = super::Sampler::Sample {
+                temperature,
+                top_k,
+                top_p,
+                seed: 0,
+            };
+            let mut n = [0usize; 7];
+            for i in 0..100_000 {
+                n[super::choose_on_host(&[&logits], &sampler, (i as f64 + 0.5) / 1e5)] += 1;
+            }
+            n.map(|n| n as f64 / 1e5)
+        };
+        let of = |kept: &[usize], temperature: f64| {
+            let w = |i: usize| (f64::from(logits[i]) / temperature).exp();
+            let total: f64 = kept.iter().map(|&i| w(i)).sum();
+            std::array::from_fn::<_, 7, _>(|i| if kept.contains(&i) { w(i) / total } else { 0.0 })
+        };
+        let check = |got: [f64; 7], want: [f64; 7]| {
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() < 5e-5, "{got:?} for {want:?}");
+            }
+        };
+        check(shares(None, None, 1.0), of(&[0, 1, 2, 3, 4, 5], 1.0));
+        check(shares(None, None, 0.5), of(&[0, 1, 2, 3, 4, 5], 0.5));
+        // A tie at the edge is kept whole.
+        check(shares(Some(2), None, 1.0), of(&[1, 3, 4], 1.0));
+        check(shares(Some(4), None, 2.0), of(&[0, 1, 3, 4], 2.0));
+        // Token 1 holds about 0.42 of it, and with its two equal followers 0.93.
+        check(shares(None, Some(0.3), 1.0), of(&[1], 1.0));
+        check(shares(None, Some(0.6), 1.0), of(&[1, 3, 4], 1.0));
+        check(shares(Some(1), Some(0.9), 1.0), of(&[1], 1.0));
+        assert_eq!(
+            super::choose_on_host(&[&logits], &super::Sampler::Greedy, 0.9),
+            1
+        );
+    }
+
+    /// The rule by itself: every token weighed, then sorted.
+    fn chosen_plainly(logits: &[f32], sampler: &super::Sampler, u: f64) -> usize {
+        let best = super::argmax(logits);
+        let super::Sampler::Sample {
+            temperature,
+            top_k,
+            top_p,
+            ..
+        } = *sampler
+        else {
+            return best;
+        };
+        let score = |x: f32| f64::from(x) / f64::from(temperature);
+        let top = score(logits[best]);
+        let mut kept: Vec<(usize, f64)> = (0..logits.len())
+            .filter(|&i| score(logits[i]) >= top - f64::from(super::REACH))
+            .map(|i| (i, (score(logits[i]) - top).exp()))
+            .collect();
+        let sorted = |kept: &[(usize, f64)]| {
+            let mut w: Vec<f64> = kept.iter().map(|w| w.1).collect();
+            w.sort_by(|a, b| b.total_cmp(a));
+            w
+        };
+        if let Some(k) = top_k.filter(|&k| k < kept.len()) {
+            let edge = sorted(&kept)[k - 1];
+            kept.retain(|w| w.1 >= edge);
+        }
+        if let Some(p) = top_p.filter(|&p| p < 1.0) {
+            let w = sorted(&kept);
+            let mut left = f64::from(p) * w.iter().sum::<f64>();
+            let edge = w.iter().find(|w| {
+                left -= *w;
+                left <= 0.0
+            });
+            let edge = edge.copied().unwrap_or(0.0);
+            kept.retain(|w| w.1 >= edge);
+        }
+        let mut left = u * kept.iter().map(|w| w.1).sum::<f64>();
+        let drawn = kept.iter().find(|w| {
+            left -= w.1;
+            left < 0.0
+        });
+        drawn.or(kept.last()).map_or(best, |w| w.0)
+    }
+
+    #[test]
+    fn a_choice_on_the_host_is_the_rule_whatever_the_logits_and_their_parts() {
+        use super::{Draws, Sampler};
+        let mut d = Draws::new(11);
+        let mut differ = 0;
+        for case in 0..400 {
+            let n = [1, 5, 511, 1024, 3000][case % 5];
+            // Few values, so ties at a cut-off are common, over a spread past `REACH` at times.
+            let (levels, spread) = ([4.0, 64.0, 1e6][case % 3], [1.0, 12.0, 80.0][case / 3 % 3]);
+            let mut v: Vec<f32> = (0..n)
+                .map(|_| (d.draw() * levels).floor() / levels * spread - spread / 2.0)
+                .collect();
+            match case % 7 {
+                1 => v[n / 2] = f32::NAN,
+                2 => v[n / 3] = f32::NEG_INFINITY,
+                3 => v.fill(-0.0),
+                4 => v[..n - 1].fill(f32::NEG_INFINITY),
+                _ => {}
+            }
+            let at = (d.draw() * n as f32) as usize;
+            let parts = [&v[..at], &v[at..], &[]];
+            let u = f64::from(d.draw());
+            for (top_k, top_p) in [
+                (None, None),
+                (Some(1), None),
+                (Some(40), Some(0.9)),
+                (Some(700), Some(0.5)),
+                (None, Some(0.3)),
+                (Some(9000), None),
+            ] {
+                let s = Sampler::Sample {
+                    temperature: [1.0, 0.3, 2.0][case % 3],
+                    top_k,
+                    top_p,
+                    seed: 0,
+                };
+                let got = super::choose_on_host(&parts, &s, u);
+                assert_eq!(got, chosen_plainly(&v, &s, u), "case {case}, {s:?}");
+                differ += usize::from(got != super::argmax(&v));
+            }
+            let greedy = super::choose_on_host(&parts, &Sampler::Greedy, u);
+            assert_eq!(greedy, super::argmax(&v), "case {case}, greedy");
+        }
+        assert!(differ > 400, "{differ} draws off the largest");
+    }
+
     #[test]
     fn rows_made_ahead_are_the_rows_made_in_turn() {
         use crate::qwen4::{model::Qwen4, QWEN4_TOY};

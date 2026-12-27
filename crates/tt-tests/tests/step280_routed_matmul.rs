@@ -1,6 +1,6 @@
 //! A routed product: only the blocks of a weight that indices on the card name are read
 //! (`Session::matmul_routed`, `tensor::matmul_routed`, `tt_isa::dm::record::GATHER_INDEXED`;
-//! `docs/completed-plans/sparse-moe.md` phases 2-3): a mixture-of-experts layer's `gate`/`up` (the chosen
+//! `docs/guide/mixture-of-experts.md`): a mixture-of-experts layer's `gate`/`up` (the chosen
 //! column blocks of `[K, experts block]`) and its `down` (the chosen row blocks of
 //! `[experts block, N]`), inside the mover, from the router's top-k ids where they lie.
 //!
@@ -13,7 +13,7 @@
 //! - For FP32, BF16, BFP8 and BFP4 weights, interleaved and laid by column (the decode layout), at
 //!   HiFi4 and LoFi (`Fidelity::Lo`); the ids from rows 0, 5 and 17 of an ids tensor (its face-row offsets).
 //!
-//! - **Several rows at once** (`tensor::matmul_routed_rows`, `docs/plans/inkling-loop.md` C3): row
+//! - **Several rows at once** (`tensor::matmul_routed_rows`, `docs/guide/mixture-of-experts.md`): row
 //!   `i` of one op over `t` rows is bit for bit the one-row product of row `i` with its own ids row
 //!   (and the dense oracle), at 2, 5, 8 and 20 rows, rows sharing experts and the zero block; a
 //!   planned trace of a toy layer's three routed products replays new ids as fresh runs, each
@@ -439,7 +439,7 @@ fn rows_and_alone<T: tt_device::Transport>(
 }
 
 /// Several rows in one routed op (`Session::matmul_routed` of an `A` of `t` rows,
-/// `tensor::matmul_routed_rows`; `docs/plans/inkling-loop.md` C3): row `i` of the result is bit for
+/// `tensor::matmul_routed_rows`; `docs/guide/mixture-of-experts.md`): row `i` of the result is bit for
 /// bit the one-row product of `A`'s row `i` with ids row `row0 + i` (the same jobs), and the dense
 /// oracle's, in both modes, for FP32, BF16 and BFP8 weights, rows that choose the same experts and
 /// the zero block, at 2, 5 (ragged, across face-row 16 of the ids), 8 and 20 rows (results past row
@@ -491,6 +491,70 @@ fn several_rows_at_once_are_each_rows_product_alone_bit_for_bit() {
         }
         s.free(di).unwrap();
         println!("MEASURE routed rows: {cases} cases bit for bit each row alone");
+    });
+}
+
+/// A rows product into fewer columns than a tile (Qwen4's hyper-connections: `[8192, 4]`, every block
+/// chosen in order): each row bit for bit its product alone and the dense oracle's, the columns past the
+/// weight's never in the result. A columns product of such a weight has no whole block and is refused.
+#[test]
+fn several_rows_into_a_few_columns_are_each_rows_product_alone_bit_for_bit() {
+    with_session(|s| {
+        let (block, experts, n) = (2usize, 3usize, 4usize);
+        let kdim = 32 * block * experts;
+        let di = rows_ids(s, &[[0, 1, 2]; 8]);
+        for (format, layout) in [
+            (TileFormat::FP32, Layout::Interleaved),
+            (TileFormat::BF16, Layout::ByColumn),
+            (TileFormat::BFP8, Layout::ByColumn),
+        ] {
+            // `rows_weight` zeroes block 3, which three blocks do not have.
+            let b = rows_weight(s, 33, [kdim, n], 0, block, format, layout);
+            for t in [2usize, 3, 7] {
+                let what = format!("{format:?} [{t}, {kdim}] @ [{kdim}, {n}]");
+                let av = values(60 + t as u64, t * kdim);
+                let (together, alone) = rows_and_alone(s, &av, t, &b, &di, 0, block, Routed::Rows);
+                assert_eq!(together.len(), t * n, "{what}: the result's size");
+                for (i, one) in alone.iter().enumerate() {
+                    assert_eq!(&together[i * n..(i + 1) * n], &one[..], "{what}, row {i}");
+                    let row = &av[i * kdim..(i + 1) * kdim];
+                    let want = dense_row(s, row, &b, &[0, 1, 2], block, experts, Routed::Rows);
+                    assert_eq!(one, &bits(&want), "{what}, row {i}: dense");
+                }
+                assert!(
+                    (1..t).all(|i| alone[i] != alone[0]),
+                    "{what}: rows alike would hide a swap"
+                );
+            }
+            s.free(b).unwrap();
+        }
+        let narrow = rows_weight(
+            s,
+            34,
+            [96, n],
+            1,
+            block,
+            TileFormat::FP32,
+            Layout::Interleaved,
+        );
+        let a = s.upload(&values(35, 96), 1, 96).unwrap();
+        assert!(
+            s.matmul_routed(
+                &a,
+                &narrow,
+                &di,
+                [0, 3],
+                block,
+                Routed::Columns,
+                Fidelity::HiFi4,
+                Elem::F32
+            )
+            .is_err(),
+            "a columns product of {n} columns"
+        );
+        for t in [a, narrow, di] {
+            s.free(t).unwrap();
+        }
     });
 }
 
@@ -569,8 +633,20 @@ fn routed_layer<T: tt_device::Transport>(
 /// fresh on them. The routed op is one op of the trace a product, not one a row.
 #[test]
 fn a_planned_trace_of_several_rows_replays_new_ids_as_fresh_runs() {
-    with_session(|s| {
-        let (hidden, block, experts, t) = (64usize, 2usize, 8usize, 8usize);
+    planned_rows([64, 2, 8], false);
+}
+
+/// The same of three rows that six of the eight units compute each: a unit reads two of `down`'s packed
+/// rows or all, from a holder that reads the same (`residency::Rows::Held`), and no piece is multicast.
+#[test]
+fn a_planned_trace_holds_each_row_s_packed_row_among_its_own_units() {
+    planned_rows([192, 4, 3], true);
+}
+
+/// `[hidden, block, rows]`; `grouped` where the plan is to hold a row by group.
+fn planned_rows([hidden, block, t]: [usize; 3], grouped: bool) {
+    with_session(move |s| {
+        let experts = 8usize;
         let w = 32 * block;
         let gate = rows_weight(
             s,
@@ -658,6 +734,12 @@ fn a_planned_trace_of_several_rows_replays_new_ids_as_fresh_runs() {
         assert_eq!(replays(s, plain, &out), fresh, "the plain trace");
         s.write(&x, &inputs[0].0).unwrap();
         s.write_bits(&di, &inputs[0].1).unwrap();
+        // One group's row has at most `HOLDERS` holders.
+        let applied = s.probe_last_plan().expect("the plan");
+        let by_group = (applied.plan.held.values())
+            .filter(|h| h.holders.len() > tt_kernels::residency::HOLDERS)
+            .count();
+        assert_eq!(by_group > 0, grouped, "{by_group} tensors held by group");
         assert!(
             s.begin_trace_planned().unwrap(),
             "a plan with something resident"

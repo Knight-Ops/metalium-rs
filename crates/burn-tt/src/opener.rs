@@ -100,7 +100,8 @@ pub(crate) fn discover_links<T: tt_device::Transport>(
         if started.elapsed() > std::time::Duration::from_secs(10) {
             return Err(TtError::Device(format!(
                 "tensor parallelism: {} of 2 links between cards {} and {} up after 10 s \
-                 (a link that stays down needs a card reset, `tt-smi -r`)",
+                 (a link that stays down needs both cards reset in one call, \
+                 `cargo xtask card-reset`)",
                 found.len(),
                 cards[0],
                 cards[1]

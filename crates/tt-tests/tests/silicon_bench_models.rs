@@ -48,7 +48,7 @@ fn conditions(card: usize) {
 }
 
 /// The device a model benchmark attaches: every tile of the card, as burn-tt opens one by default
-/// (`docs/plans/tt-metal-parity.md` W6), unless `TT_TILES` says otherwise. The gate tile alone
+/// (`TtConfig`'s default), unless `TT_TILES` says otherwise. The gate tile alone
 /// cannot hold a 1.7B step's programs: a capture overflows its program cache.
 fn bench_config() -> Config {
     Config {
@@ -136,7 +136,7 @@ fn measure(key: &str, mut forward: impl FnMut() -> Vec<f32>) -> Vec<f32> {
     last
 }
 
-/// What a captured trace is made of (`docs/completed-plans/replay-fixed-cost.md`, P0): its ops, the
+/// What a captured trace is made of (`docs/guide/traced-execution.md`): its ops, the
 /// barriers among them, how many units each op ran on (a unit whose share of the op is only the
 /// barrier entry sat it out), and by the Burn op that queued each (`OpRecord::label`). Reported as
 /// `BENCH` counts under `key`; the table goes to stderr, and the whole list, one op a line, to the
@@ -950,7 +950,7 @@ fn smollm2_decode_with_the_embedding_lookup() {
 ///
 /// The model runs on `burn_tt::Tt` (burn-fusion over `TtBackend`, with its fusers) for the
 /// warm-up, the captures and the validation; `TT_GEN_FUSION=0` runs it on `TtBackend` itself,
-/// its rows named "on TtBackend" (`docs/completed-plans/decode-small-ops.md` F0; gates
+/// its rows named "on TtBackend" (`docs/guide/kernel-fusion.md`; gates
 /// `step193_fusion_decode_trace`, `step194_fused_sigmoid_silu`).
 #[test]
 #[ignore = "a benchmark: cargo xtask bench --filter silicon_bench_models"]
@@ -1047,7 +1047,7 @@ fn traced_generation() {
     });
 }
 
-/// Batched decode (roadmap W3, `docs/plans/batched-decode.md` P1): `TT_GEN_MODEL` decoding a
+/// Batched decode (`crates/tt-models/README.md`): `TT_GEN_MODEL` decoding a
 /// batch of sequences together (`tt_models::batched::TracedBatch`), every one at one shared
 /// position, at each batch of `TT_GEN_BATCH` (`1,8,16,32`), after each of [`GEN_PROMPTS`].
 ///
@@ -1380,8 +1380,8 @@ fn weight_storage_probe() -> Option<Option<tt_models::quant::Format>> {
 /// `TT_PROBE_FREE_OPS` (comma-separated Burn op labels, the profile mode's: `float_add`,
 /// `tt_silu_mul`, `float_cast`, ...): every element-wise op charged to one of them is left out, its
 /// result one of its operands or a stand-in ([`burn_tt::probe_free`]): a fusion family's bound, the
-/// step as if those ops were fused away for nothing (review G2.0,
-/// `docs/plans/kernel-ceiling-and-l2-graph.md`). **Timing only.** Returns the tag to add to a run's
+/// step as if those ops were fused away for nothing (`burn_tt::probe_free`,
+/// `docs/guide/kernel-fusion.md`). **Timing only.** Returns the tag to add to a run's
 /// name ("" when unset).
 fn probe_free_ops() -> String {
     let labels: Vec<&'static str> = std::env::var("TT_PROBE_FREE_OPS").map_or(Vec::new(), |v| {
@@ -1852,7 +1852,7 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
     }
 }
 
-/// The Phase 8 feasibility probe (`docs/completed-plans/decode-to-bandwidth.md`): what a decode step costs
+/// The weight stream's feasibility probe (`docs/guide/matmul.md`): what a decode step costs
 /// with its weight stream made free, and what its ops cost under a stream. **Timing only**: under
 /// the probe the products read no weights, so the tokens are not checked.
 ///
@@ -1868,7 +1868,7 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
 ///
 /// With `TT_PROBE_FREE_OPS` (comma-separated Burn op labels, e.g. `float_add,tt_silu_mul`), those
 /// element-wise ops are left out, for any model ([`probe_free_ops`]): the step with them made free,
-/// a fusion family's bound (H10, `docs/completed-plans/dataflow-compiler.md` F6.0; review G2.0).
+/// a fusion family's bound (H10, `docs/learnings/dataflow-compiler.md`).
 /// Timing only.
 ///
 /// With `TT_PROBE_UNORDER` (comma-separated op labels, e.g. `tt_silu_mul`), captures drop the
@@ -1876,7 +1876,7 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
 /// on into them as soon as its own work before is done, the overlap H5's pipeline could take with
 /// today's placement (F6.4). Timing only.
 ///
-/// **Over two cards** (`TT_TOPOLOGY=tp:0,1`, `docs/plans/tensor-parallelism.md` T4 item 12), the
+/// **Over two cards** (`TT_TOPOLOGY=tp:0,1`, `docs/guide/multi-card.md`), the
 /// step is decomposed: after each prompt's timed generations, one more (untimed) runs with the
 /// exchange meter armed ([`report_tp_meter`]: each exchange of one replay of the decode step, by
 /// what made the gathered result, its bytes and its stages on the E1 counters); with
@@ -1889,7 +1889,7 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
 /// Every capture also prints its space report (`SPACE` lines, [`tt_kernels::session::probe_space_report`]):
 /// what its ops take of a unit's `DATA`, the program cache and the stream. With `TT_PROBE_RESIDENCY=1`,
 /// its residency plan too (`RESIDENCY` lines, [`tt_kernels::residency::probe_residency_plan`]: what
-/// could stay in L1 between ops; `docs/completed-plans/planned-l1-residency.md` Phase 1).
+/// could stay in L1 between ops; `docs/guide/l1-residency.md`).
 ///
 /// The model is `TT_GEN_MODEL` (default SmolLM2-1.7B-Instruct), over a `TT_GEN_MAX_LEN`-position
 /// cache with the cache's default chunks (`Shapes::for_cache`, or the comma-separated
@@ -2155,7 +2155,7 @@ fn traced_generation_stream_ceiling() {
     probe_background_stream(background);
     // `TT_PROBE_CONTIGUOUS_B=<entry bytes>`: each one-row product's weight stream read from a
     // contiguous scratch in entries of that size, under B's own cap (`TT_IN_FLIGHT_CAP`), its
-    // products wrong (`tt_kernels::tensor::probe_contiguous_b`, `docs/plans/decode-bytes-in-flight.md`).
+    // products wrong (`tt_kernels::tensor::probe_contiguous_b`, `docs/guide/matmul.md`).
     let contiguous: Option<u32> = std::env::var("TT_PROBE_CONTIGUOUS_B")
         .ok()
         .filter(|v| v != "off")
@@ -2167,7 +2167,7 @@ fn traced_generation_stream_ceiling() {
     // `TT_PROBE_DEAL=even|<file>`: X10's probe, each one-row product's in-span columns dealt over
     // its prefetching units too, evenly or by the file's per-unit weights (whitespace-separated,
     // by unit index), over the session's own choice (`TT_EVEN_DEAL`, even by default); bit for bit
-    // (`tt_kernels::tensor::probe_deal`, `docs/plans/decode-bytes-in-flight.md`, "X10: evenness").
+    // (`tt_kernels::tensor::probe_deal`, `docs/guide/matmul.md`).
     let deal: Option<Vec<u32>> = std::env::var("TT_PROBE_DEAL")
         .ok()
         .filter(|v| v != "off")
@@ -2231,7 +2231,7 @@ fn traced_generation_stream_ceiling() {
         true => format!("{tag}, no exchanges (timing only)"),
         false => tag,
     };
-    // The Megatron layout's one-card oracle (T4 item 14), named in the keys.
+    // The Megatron layout's one-card oracle, named in the keys.
     let tag = match std::env::var("TT_ROW_PARALLEL").as_deref() {
         Ok("halves") => format!("{tag}, row-parallel halves"),
         _ => tag,
@@ -2280,7 +2280,7 @@ fn traced_generation_stream_ceiling() {
             |v| v.split(',').map(|n| n.trim().parse().unwrap()).collect(),
         );
         // The lengths a chunk attends to (`TT_GEN_PREFIXES`, comma-separated; `none` for the
-        // whole cache, as before `docs/plans/long-context.md` D2; default the step lengths).
+        // whole cache; `docs/guide/attention.md`; default the step lengths).
         let shapes = match std::env::var("TT_GEN_PREFIXES").as_deref() {
             Ok("none") => Shapes::new(max_len, &chunks).with_prefixes(&[]),
             Ok(v) => Shapes::new(max_len, &chunks).with_prefixes(
@@ -2291,7 +2291,7 @@ fn traced_generation_stream_ceiling() {
             Err(_) => Shapes::new(max_len, &chunks),
         };
         // The build, and a second one (with residency on, its plans cached: one capture a trace;
-        // `docs/completed-plans/planned-l1-residency.md` 2h).
+        // `docs/guide/l1-residency.md`).
         let build = |what: &str| {
             let t = std::time::Instant::now();
             let g = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2308,7 +2308,7 @@ fn traced_generation_stream_ceiling() {
                 "host",
                 Stats::of(vec![t.elapsed().as_secs_f64() * 1e3]),
             );
-            // What the weights, the cache and the traces leave of GDDR (`long-context.md` 1.G).
+            // What the weights, the cache and the traces leave of GDDR (`docs/guide/l1-residency.md`).
             let (fullest, all) = burn_tt::gddr_free_bytes(d).unwrap();
             report(
                 &format!("{name} stream ceiling ({tag}), {what} build, GDDR free"),
@@ -2649,7 +2649,7 @@ fn inkling_traced_generation() {
     let free = probe_free_ops();
     // `TT_INKLING_EXPERTS=bfp8`: BFP8 experts (default BFP4). On a tensor-parallel device
     // (`TT_TOPOLOGY=tp:0,1`) the experts are dealt by expert in two halves
-    // (`docs/plans/tensor-parallelism.md` T5); BFP8 fits only so.
+    // (`docs/guide/multi-card.md`); BFP8 fits only so.
     let experts = match std::env::var("TT_INKLING_EXPERTS").as_deref() {
         Ok("bfp8") => Format::Bfp8,
         _ => Format::Bfp4,
@@ -2850,12 +2850,23 @@ fn inkling_traced_generation() {
 /// first half of `TT_QWEN4_LAYERS` layers (default all forty) on card 0: what
 /// [`qwen4_traced_generation`] times with `TT_TOPOLOGY=tp:0,1`, by the same variables
 /// (`TT_GEN_MAX_LEN`, `TT_GEN_CHUNKS`, `TT_GEN_PREFIXES`, `TT_GEN_STEPS`, `TT_GEN_SAMPLES`,
-/// `TT_GEN_PREFILLS`, `TT_GEN_PREFILL_LEN`), so that the two are arms of one comparison. Every slot
+/// `TT_GEN_PREFILLS`, `TT_GEN_PREFILL_LEN`), so that the two are arms of one comparison.
+/// `TT_GEN_GUESS=1` loads the multi-token-prediction layer too. With it or with `TT_GEN_GUESS=0`,
+/// greedy and sampled tokens over every prompt of the set are timed after the steps (`TT_GEN_NEW`
+/// tokens each, default 64), by rounds of guesses or by steps. Every slot
 /// of each prefill length's last run is printed first: each card's replay, how much the two
 /// overlapped, how long one waited for the other, and the hop.
 #[test]
 #[ignore = "a benchmark: cargo xtask bench --filter silicon_bench_models::qwen4_pipeline_generation_on_cards"]
 fn qwen4_pipeline_generation_on_cards() {
+    if std::env::var("TT_GEN_FUSION").is_ok_and(|v| v == "0") {
+        qwen4_pipeline_generation_on_cards_on::<TtBackend>(", on TtBackend");
+    } else {
+        qwen4_pipeline_generation_on_cards_on::<burn_tt::Tt>("");
+    }
+}
+
+fn qwen4_pipeline_generation_on_cards_on<B: tt_models::generate::TracedBackend>(backend: &str) {
     use tt_models::generate::Shapes;
     use tt_models::pipeline::TracedPipeline;
     use tt_models::prompt_sets::qwen4_35b_a3b::CASES;
@@ -2876,15 +2887,15 @@ fn qwen4_pipeline_generation_on_cards() {
         conditions(card());
         let layers = number("TT_QWEN4_LAYERS", QWEN4_35B_A3B.mixer.layers);
         let config = QWEN4_35B_A3B.with_layers(layers);
-        let name = format!("qwen4-35b-a3b, {layers} layers, pipeline");
+        let name = format!("qwen4-35b-a3b, {layers} layers, pipeline{backend}");
         let one = |what: &str, took: std::time::Duration| {
             let stats = Stats::of(vec![ms(took)]);
             report(&format!("{name}, {what}"), "ms", "host", stats);
         };
         let t0 = Instant::now();
-        let stages = [(0..layers / 2, d[0]), (layers / 2..layers, d[1])].map(|(span, d)| {
+        let mut stages = [(0..layers / 2, d[0]), (layers / 2..layers, d[1])].map(|(span, d)| {
             burn_tt::set_capture_reuse(d, true).unwrap();
-            let stage = Qwen4::<TtBackend>::stage_for_inference(
+            let stage = Qwen4::<B>::stage_for_inference(
                 &config,
                 span,
                 QWEN4_35B_A3B_MODEL,
@@ -2895,6 +2906,11 @@ fn qwen4_pipeline_generation_on_cards() {
             );
             stage.unwrap().0
         });
+        if number("TT_GEN_GUESS", 0) > 0 {
+            let (weights, files) = (QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
+            tt_models::qwen4::mtp::Mtp::guess_for(&mut stages, &config, weights, files, &d[1])
+                .unwrap();
+        }
         one("load", t0.elapsed());
         let max_len = number("TT_GEN_MAX_LEN", 64);
         let chunks = list("TT_GEN_CHUNKS").unwrap_or(vec![8, 16]);
@@ -2906,7 +2922,7 @@ fn qwen4_pipeline_generation_on_cards() {
             shapes = shapes.with_steps(&v);
         }
         let t0 = Instant::now();
-        let g = TracedPipeline::<_, TtBackend>::new([&stages[0], &stages[1]], &shapes, d).unwrap();
+        let g = TracedPipeline::<_, B>::new([&stages[0], &stages[1]], &shapes, d).unwrap();
         one("build", t0.elapsed());
         eprintln!("{}", burn_tt::startup::report());
         eprint!("{}", g.fit_report().unwrap());
@@ -2939,12 +2955,14 @@ fn qwen4_pipeline_generation_on_cards() {
                 eprintln!(
                     "{n} tokens, slot {i}: card 0 {a:.2} ms, card 1 {b:.2} ms, slot {:.2} ms, \
                      overlap at least {:.2} ms, difference {:.2} ms, hop {:.2} ms, host before it \
-                     {:.2} ms",
+                     {:.2} ms, state kept {:.2} + {:.2} ms",
                     ms(s.wall),
                     ms(s.overlap()),
                     ms(s.difference()),
                     ms(s.hop),
-                    ms(s.host)
+                    ms(s.host),
+                    ms(s.kept[0]),
+                    ms(s.kept[1])
                 );
             }
             // The slots in which both cards work: the others' difference is the pipeline's ends.
@@ -2964,6 +2982,10 @@ fn qwen4_pipeline_generation_on_cards() {
                 ),
                 ("hops", slots.iter().map(|s| ms(s.hop)).sum()),
                 ("host between slots", slots.iter().map(|s| ms(s.host)).sum()),
+                (
+                    "state kept",
+                    slots.iter().flat_map(|s| s.kept).map(ms).sum(),
+                ),
             ] {
                 let key = format!("{name}, prefill of {n} tokens: {what}, its slots' sum");
                 report(&key, "ms", "host", Stats::of(vec![of]));
@@ -3002,14 +3024,95 @@ fn qwen4_pipeline_generation_on_cards() {
         }
         let key = format!("{name}, decode step, traced");
         report(&key, "ms", "host", Stats::of(steps));
+        if std::env::var_os("TT_GEN_GUESS").is_some() {
+            guessed_generation(&g, &name, number("TT_GEN_NEW", 64));
+        }
     });
+}
+
+/// Rounds of guesses over the prompt set, greedy and sampled: the time a round and a token, and the
+/// tokens a round.
+fn guessed_generation<B: tt_models::generate::TracedBackend>(
+    g: &tt_models::pipeline::TracedPipeline<'_, tt_models::qwen4::model::Qwen4<B>, B>,
+    name: &str,
+    new: usize,
+) {
+    use tt_models::generate::{Draws, Sampler};
+    use tt_models::prompt_sets::qwen4_35b_a3b::CASES;
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+    let drawn = Sampler::Sample {
+        temperature: 0.6,
+        top_k: Some(20),
+        top_p: Some(0.95),
+        seed: 7,
+    };
+    for (how, sampler) in [("greedy", Sampler::Greedy), ("sampled", drawn)] {
+        let (mut rounds, mut a_token) = (Vec::new(), Vec::new());
+        let mut slots: [Vec<f64>; 3] = Default::default();
+        let before = g.rounds();
+        for (i, case) in CASES.iter().enumerate() {
+            let mut draws = Draws::new(7);
+            let new = new.min(g.max_len() - case.prompt.len());
+            let mut next = (g.prefill_token_with(case.prompt, &sampler, &mut draws)).unwrap();
+            // The first case warms up: not timed.
+            let mut timed = Vec::new();
+            for step in 0..new - 1 {
+                let (t0, r0) = (Instant::now(), g.rounds().rounds);
+                let at = case.prompt.len() + step;
+                next = (g.decode_token_with(next, at, &sampler, &mut draws)).unwrap();
+                timed.push((ms(t0.elapsed()), g.rounds().rounds > r0));
+            }
+            let all = g.slot_times();
+            let of_rounds = all.len() - all.len() % 3;
+            if i == 0 {
+                continue;
+            }
+            rounds.extend(timed.iter().filter(|t| t.1).map(|t| t.0));
+            a_token.push(timed.iter().map(|t| t.0).sum::<f64>() / timed.len() as f64);
+            let mine = timed.iter().filter(|t| t.1).count() * 3;
+            for three in all[all.len() - mine.min(of_rounds)..].chunks(3) {
+                (0..3)
+                    .for_each(|s| slots[s].push(ms(three[s].host + three[s].wall + three[s].hop)));
+            }
+        }
+        report(
+            &format!("{name}, {how}, a token"),
+            "ms",
+            "host",
+            Stats::of(a_token),
+        );
+        let all = g.rounds();
+        let (n, chosen) = (all.rounds - before.rounds, all.tokens - before.tokens);
+        if n == 0 {
+            continue;
+        }
+        println!(
+            "MEASURE {name}, {how}: {chosen} tokens in {n} rounds, {:.3} a round",
+            chosen as f64 / n as f64
+        );
+        for (what, slot) in ["the guesses", "stage 0", "stage 1"].iter().zip(slots) {
+            report(
+                &format!("{name}, {how} round: {what}"),
+                "ms",
+                "host",
+                Stats::of(slot),
+            );
+        }
+        report(
+            &format!("{name}, {how} round"),
+            "ms",
+            "host",
+            Stats::of(rounds),
+        );
+    }
 }
 
 /// Qwen4-35B-A3B's decode step (performance contract, BFP8 experts and matrices), as
 /// `silicon_tp_qwen4`'s whole-model gate times it but with no agreement asserted, so that
 /// probes can leave work out: `TT_QWEN4_LAYERS` layers (default all forty, which need two cards:
-/// `TT_TOPOLOGY=tp:0,1`, the experts then dealt by id; four fit card 0), on `TtBackend` as the
-/// gate runs it or on `burn_tt::Tt` (`TT_GEN_FUSION=1`). Traces built as the gate builds them
+/// `TT_TOPOLOGY=tp:0,1`, the experts then dealt by id; four fit card 0), on `burn_tt::Tt`
+/// (burn-fusion over `TtBackend`, with its fusers) as the gate runs it, or on `TtBackend` itself
+/// (`TT_GEN_FUSION=0`, its rows named "on TtBackend"). Traces built as the gate builds them
 /// (`Shapes::new(64, &[8, 16])`, capture reuse on); then `TT_GEN_SAMPLES` greedy runs (default 3)
 /// of 32 tokens from the prompt set's first prompt, every step past each run's first timed;
 /// `TT_GEN_PREFILLS` prefills of `TT_GEN_PREFILL_LEN` tokens (default 56; a comma list for
@@ -3030,10 +3133,10 @@ fn qwen4_pipeline_generation_on_cards() {
 #[test]
 #[ignore = "a benchmark: cargo xtask bench --filter silicon_bench_models::qwen4_traced_generation"]
 fn qwen4_traced_generation() {
-    if std::env::var("TT_GEN_FUSION").is_ok_and(|v| v == "1") {
-        qwen4_traced_generation_on::<burn_tt::Tt>(", on Tt");
+    if std::env::var("TT_GEN_FUSION").is_ok_and(|v| v == "0") {
+        qwen4_traced_generation_on::<TtBackend>(", on TtBackend");
     } else {
-        qwen4_traced_generation_on::<TtBackend>("");
+        qwen4_traced_generation_on::<burn_tt::Tt>("");
     }
 }
 
@@ -3064,13 +3167,19 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
         let mut screened = String::new();
         for layers in screen.prefixes() {
             let t0 = Instant::now();
-            let (model, _) = Qwen4::<B>::qwen4_35b_a3b_for_inference(
+            let (mut model, _) = Qwen4::<B>::qwen4_35b_a3b_for_inference(
                 layers,
                 burn_tt::Numerics::Performance,
                 tp,
                 &d,
             )
             .unwrap();
+            // `TT_GEN_ROUNDS=n`: `n` rounds of three tokens after a short prompt, two of them kept
+            // (`TracedGenerator::round`: what speculative decoding of two guesses runs).
+            let rounds: usize = std::env::var("TT_GEN_ROUNDS").map_or(0, |v| v.parse().unwrap());
+            if rounds > 0 {
+                model.set_held_rows(3);
+            }
             report(
                 &format!("qwen4-35b-a3b, {layers} layers, load"),
                 "ms",
@@ -3168,6 +3277,23 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
                 steps.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
             }
             put_back = restored(put_back, &format!("{samples} generations of 32 tokens"));
+            if rounds > 0 {
+                let prompt = CASES[0].prompt;
+                g.prefill(prompt).unwrap();
+                let mut took = Vec::new();
+                for i in 0..rounds {
+                    let tokens = [prompt[i % prompt.len()]; 3];
+                    let t0 = Instant::now();
+                    g.round(&tokens, prompt.len() + 2 * i).unwrap();
+                    took.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                report(
+                    &format!("{name}, a round of 3"),
+                    "ms",
+                    "host",
+                    Stats::of(took),
+                );
+            }
             let steps = Stats::of(steps);
             screen.took("decode step", layers, steps.median);
             report(&format!("{name}, decode step, traced"), "ms", "host", steps);

@@ -1,4 +1,4 @@
-//! Operand reuse across cores (`docs/completed-plans/dataflow-compiler.md` F4b, H1; `tile_op::reuse`): the
+//! Operand reuse across cores (`docs/learnings/dataflow-compiler.md`, H1; `tile_op::reuse`): the
 //! units of a blocked product that read the same strip of `A` share its reads. A holder reads it
 //! from GDDR and credits its readers; each reader copies it from the holder's L1 (`op::READ_L1`)
 //! into the slots its own read would fill, credits the holder free, and reads only `B`. With `B`
@@ -536,6 +536,66 @@ fn a_stalled_shared_product_leaves_the_session_usable() {
     });
 }
 
+/// A stalled shared product, then an upload and its download as the first work since, bit for bit:
+/// the session recovered (one that did not would say so by name, `Session::broken`, rather than wait
+/// out a deadline). The first work after a stalled hyper boundary once waited out its deadline
+/// instead (run `1797922223`, unexplained; it did not recur in 11 later tries, nor here in 5).
+/// Silicon only, as its sibling above.
+#[cfg(feature = "silicon")]
+#[test]
+fn a_stalled_shared_product_then_an_upload() {
+    with_session(4, |s| {
+        s.set_block_stream(BlockStream::Fixed([2, 2, 3]));
+        let a = s.upload(&values(96 * 256, 9), 96, 256).unwrap();
+        let b = s.upload(&values(256 * 320, 10), 256, 320).unwrap();
+        let (plain, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
+        let both = Reuse::Pull {
+            holders: 1,
+            b_holders: Some(1),
+        };
+        s.set_operand_reuse(both).unwrap();
+        reuse::probe_overwait(true);
+        let stalled = s
+            .matmul_dram(
+                &a,
+                false,
+                &b,
+                false,
+                SrcRoute::Tf32FromFp32,
+                Fidelity::HiFi4,
+                BUDGET * 40,
+            )
+            .and_then(|out| s.sync().map(|_| out));
+        reuse::probe_overwait(false);
+        assert!(stalled.is_err(), "a reader waiting past its credits stalls");
+        let t = std::time::Instant::now();
+        let probe = values(64 * 64, 11);
+        let round = s.upload(&probe, 64, 64).and_then(|x| s.download(&x));
+        // Bit for bit: the probe holds NaN, which `==` never matches (run `1797928907` read a
+        // right round trip as wrong data that way).
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        println!(
+            "VERDICT step244 an upload after a stalled shared product: {} ({:.1} s)",
+            match &round {
+                Ok(got) if bits(got) == bits(&probe) => "recovered".to_string(),
+                Ok(_) => "recovered, wrong data".to_string(),
+                Err(e) => format!(
+                    "failed: {}",
+                    e.to_string().chars().take(300).collect::<String>()
+                ),
+            },
+            t.elapsed().as_secs_f64()
+        );
+        same(&round.unwrap(), &probe, "the round trip after a stall");
+        let (shared, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, both);
+        same(
+            &plain,
+            &shared,
+            "after a stalled shared product and an upload",
+        );
+    });
+}
+
 /// H1's product on every tile, shared, against unshared: the scale the bench runs at.
 #[cfg(feature = "silicon")]
 #[test]
@@ -669,7 +729,7 @@ fn weight<T: tt_device::Transport>(
     }
 }
 
-/// A one-tile-row product of `m` rows (W3's batched decode, `docs/plans/batched-decode.md` P1:
+/// A one-tile-row product of `m` rows (batched decode, `docs/guide/matmul.md`:
 /// `m` sequences, one a row) on `units`, `K` whole or blocked to `k_block` tiles (`down`'s
 /// `KBlocks`), `A` in `a_format` and `B` in `b_format`, its `A` pulled from `holders` holders
 /// (`tensor::thin_share`). The claims:
@@ -847,8 +907,8 @@ fn a_thin_product_s_misrouted_copy_changes_it() {
 }
 
 /// A one-tile-row product of `m` rows run as 2-D blocks of one tile row, `K` streamed in chunks
-/// with its partials in L1 (`tensor::BlockStream::Fixed`, `block` = `[1, kq, nb]`: review D1,
-/// `docs/plans/kernel-ceiling-and-l2-graph.md`), against the paths it runs today (`Blocks`, or
+/// with its partials in L1 (`tensor::BlockStream::Fixed`, `block` = `[1, kq, nb]`:
+/// `docs/guide/matmul.md`), against the paths it runs today (`Blocks`, or
 /// `KBlocks` with `K` blocked to `k_block`). The claims:
 /// - it is today's product bit for bit;
 /// - each of the `rows` checked is that row's product alone (`m` = 1: the packed row, streamed)

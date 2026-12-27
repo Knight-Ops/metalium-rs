@@ -175,7 +175,7 @@ impl Counter {
     pub const L1_NOC1_OTHERS: [Counter; 2] = [Counter::l1(1, 6), Counter::l1(1, 7)];
 }
 
-/// The counters a tile's NoC interfaces keep (`BlackholeA0/NoC/Counters.md`). They run always, need no
+/// The counters a tile's NoC interfaces keep (`WormholeB0/NoC/Counters.md`). They run always, need no
 /// start, and only their differences mean anything.
 pub mod niu {
     /// Counter `index` of NoC `noc`'s interface.

@@ -1,6 +1,6 @@
 //! Rows out of `Dst` through the packer: face order from a tileized block, and the packer
-//! untilize (row layout, `docs/plans/row-layout.md` §5.4 and Phase 0's open "packer untilize
-//! probe"; the sibling of `step367_unpack_tilize`).
+//! untilize ("Dense rows" of `docs/guide/storage-formats.md`;
+//! the sibling of `step367_unpack_tilize`).
 //!
 //! **What it proves.**
 //! * **A, face order from a row-major block** (ttsim and silicon). `step367` showed that an

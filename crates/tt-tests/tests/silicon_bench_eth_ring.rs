@@ -1,4 +1,4 @@
-//! Z1 of `docs/proposals/zero-copy.md` on silicon (cards 0 and 1): E1's ring
+//! The Ethernet ring (`docs/guide/multi-card.md`) on silicon (cards 0 and 1): E1's ring
 //! mode (`tt_isa::eth::mover::ring`), pages pipelined through `depth` slots
 //! each way, against the store-and-forward mover (`silicon_bench_eth::
 //! mover_breakdown`, run `1795967599`: Tensix -> Tensix at 44-45% of the link,
@@ -483,7 +483,7 @@ fn ring_meter() {
     });
 }
 
-/// Push mode (Z0 d's producer, the zero-copy design's mode): a Tensix NC on
+/// Push mode (the producer writes into E1's slots, E1 pulls nothing): a Tensix NC on
 /// card 0 writes each page into the sending E1's TX slot and credits its
 /// doorbell (`channel::Ring::eth`: `WRITE_L1` at the tile's translated
 /// coordinate on NoC #1, `CREDIT` of `ring::READY`, waiting on a `freed` word
@@ -902,8 +902,8 @@ fn e1_read_rate() {
 /// slots, all at once, against the same NC writing another Tensix tile's L1;
 /// and with a `CREDIT` of the ring's doorbell after every page (the T7 wait a
 /// credit). Host-timed from the first enqueue to the last list's end (E1 is
-/// parked: nothing reads the slots). Several producers is how the zero-copy
-/// design pushes anyway: each producing unit its own output.
+/// parked: nothing reads the slots). Several producers model
+/// each producing unit pushing its own output.
 #[test]
 #[ignore = "benchmark"]
 fn nc_write_rate() {

@@ -245,8 +245,8 @@ pub(crate) const SOFTMAX: Pattern = Pattern {
 /// (Inkling's `attention_residual`, `softmax(q S^T * h^-0.5)`), the product dying inside. One op
 /// where the row fits, the scale a kernel on the row in L1 (`tt_kernels::tensor::softmax_short_rows`),
 /// bit for bit the six; one batch and a GDDR round trip fewer than the product run before
-/// [`SOFTMAX`]. Above it (60 to 50) where both match (slice 4 `mix-softmax`,
-/// `docs/plans/inkling-codesign-loop/slice-4-mix-softmax.md`: -1.44% one card, -1.40% two).
+/// [`SOFTMAX`]. Above it (60 to 50) where both match (Inkling 2 Mini:
+/// -1.44% one card, -1.40% two; `docs/learnings/performance-log.md`).
 pub(crate) const SCALED_SOFTMAX: Pattern = Pattern {
     steps: &[
         Step::MulScalar(Expect::Bind),
@@ -265,8 +265,8 @@ pub(crate) const SCALED_SOFTMAX: Pattern = Pattern {
 /// A router's weights from its picks as Burn composes them: `x.gather(1, ids)`, its `sum_dim(1)`,
 /// `add_scalar(eps)`, the division of the picks by that column, `mul_scalar(scale)` (Inkling's
 /// `route`; without the scale, a router that only renormalises with an `eps`). One op where the
-/// picks fit (`tt_kernels::tensor::pick_normalize_rows`), bit for bit: `docs/plans/inkling-loop.md`
-/// C2u.
+/// picks fit (`tt_kernels::tensor::pick_normalize_rows`), bit for bit:
+/// `docs/guide/mixture-of-experts.md`.
 pub(crate) const PICK_NORMALIZE: Pattern = Pattern {
     steps: &[
         Step::Gather(Arg::Input(0), Arg::Input(1)),
@@ -299,7 +299,7 @@ pub(crate) const PICK_RENORMALIZE: Pattern = Pattern {
 /// hidden row as a column times the router's matrix, summed over the rows,
 /// `(x.reshape([h, 1]) * w).sum_dim(0)`. One op where the matrix's column fits L1
 /// (`tt_kernels::tensor::sum_products_rows`), bit for bit, the product never written:
-/// `docs/plans/inkling-codesign-loop/slice-1-router.md` L0.
+/// `docs/guide/mixture-of-experts.md`.
 pub(crate) const SUM_PRODUCTS: Pattern = Pattern {
     steps: &[Step::Mul(Arg::Input(0), Arg::Input(1)), Step::SumRows],
     ends: &[(2, ChainKind::SumProducts)],
@@ -1061,7 +1061,7 @@ mod tests {
         f
     }
 
-    /// Slice 4: the scaled softmax is one match with its scale bound, and outscores
+    /// The scaled softmax is one match with its scale bound, and outscores
     /// [`SOFTMAX`], which passes over the product as its lead; a subtraction of the unscaled
     /// input, or a product read after the chain, is not the pattern.
     #[test]

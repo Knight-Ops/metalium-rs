@@ -1,18 +1,16 @@
 //! Our instruction encodings against tt-metal's LLK, the vendor's own Blackhole
 //! encodings (`tt_llk_blackhole/common/inc/ckernel_ops.h`, `TT_OP_*` macros).
 //!
-//! The generated table comes from the specification's diagrams, and for the
-//! Matrix Unit and the ADC/RWC instructions those diagrams are Wormhole's
-//! (`Provenance::WormholeOnly`). Twice now a field has sat one bit lower on
-//! Blackhole and applied the wrong operand silently: `MVMUL`'s `AddrMod`
-//! (divergence row 42), and `MOVB2D`'s `Move4Rows`, found here -- the whole of
-//! what row 38 recorded as ttsim "moving one row" -- along with the `AddrMod` of
-//! every Matrix Unit instruction LLK encodes with `addr_mode << 14`, and
-//! `ZEROACC`'s `use_32_bit_mode`. All are now measured layouts (`Bits32_BH.lua`).
-//! `GMPOOL`/`GAPOOL` keep `AddrMod` at 15 in LLK too; measured kernels require
-//! LLK's `instr_mod19=1`, now fixed in our measured layouts. The
-//! LLK macros are a second, independent source that runs on these chips, so every
-//! encoding the datapath emits is checked against one.
+//! The generated table comes from the specification's diagrams. Twice a field sat one bit
+//! lower on Blackhole than the specification then drew it, and applied the wrong operand
+//! silently: `MVMUL`'s `AddrMod` (divergence row 42), and `MOVB2D`'s `Move4Rows`, found
+//! here -- the whole of what row 38 recorded as ttsim "moving one row" -- along with the
+//! `AddrMod` of every Matrix Unit instruction LLK encodes with `addr_mode << 14`, and
+//! `ZEROACC`'s `use_32_bit_mode`. The specification now draws them as they were measured
+//! (`xtask/src/gen_isa/measured.rs`, `CORROBORATED`). `GMPOOL`/`GAPOOL` keep `AddrMod` at
+//! 15, and have bit 19 (LLK's `instr_mod19`) at 1. The LLK macros are a second,
+//! independent source that runs on these chips, so every encoding the datapath emits is
+//! checked against one.
 //!
 //! Each case builds the same instruction twice: through our encoder, and from
 //! the LLK macro's shifts, transcribed with the macro named.
@@ -209,7 +207,7 @@ fn the_datapath_encodings_agree_with_llk() {
             op(0x09, (2 << 12) | (1 << 14)),
         ),
         // TT_OP_GMPOOL/GAPOOL(clear_dvalid<<22, instr_mod19<<19, pool_addr_mode<<15, max_pool_index_en<<14, dst):
-        // AddrMod stays at 15; the measured path selects instr_mod19=1.
+        // AddrMod is at 15 and instr_mod19 is 1.
         (
             "GMPOOL",
             encode::Gmpool::ZERO
@@ -263,8 +261,7 @@ fn the_datapath_encodings_agree_with_llk() {
                 .flip_src(1)
                 .encode()
                 .unwrap()
-                .word()
-                | 1,
+                .word(),
             op(0x42, (1 << 7) | (1 << 6) | 1),
         ),
         (
@@ -275,8 +272,7 @@ fn the_datapath_encodings_agree_with_llk() {
                 .flip_src(1)
                 .encode()
                 .unwrap()
-                .word()
-                | 1,
+                .word(),
             op(0x42, (1 << 23) | (1 << 7) | (1 << 6) | 1),
         ),
         // TT_OP_PACR(..., ReadIntfSel<<8, ..., Last)
@@ -318,24 +314,35 @@ fn the_datapath_encodings_agree_with_llk() {
 
 /// LLK's Blackhole `addr_mode` is three bits at 14 in every Matrix Unit macro
 /// that has one (`TT_*_VALID`: `is_valid(addr_mode, 3)`), selecting entries 0..7.
-/// Pooling uses LLK's distinct two-bit pool_addr_mode at 15.
+/// Pooling's `pool_addr_mode` starts at 15, and LLK's validity check leaves it four bits
+/// (`is_valid(pool_addr_mode, 4)`), up to `instr_mod19`; the specification draws three.
 #[test]
-fn every_measured_addr_mod_matches_llks_matrix_or_pooling_field() {
-    use tt_isa::isa::generated::ALL;
-    use tt_isa::isa::Provenance;
-    let measured: Vec<_> = ALL
-        .iter()
-        .filter(|d| {
-            matches!(d.provenance(), Provenance::Measured { .. }) && d.field("AddrMod").is_some()
-        })
-        .collect();
-    assert_eq!(measured.len(), 15);
-    for d in measured {
+fn every_matrix_unit_addr_mod_matches_llks_matrix_or_pooling_field() {
+    use tt_isa::isa::generated::defs;
+    let matrix = [
+        &defs::MVMUL,
+        &defs::MOVA2D,
+        &defs::MOVB2D,
+        &defs::MOVD2A,
+        &defs::MOVD2B,
+        &defs::MOVB2A,
+        &defs::MOVDBGA2D,
+        &defs::ELWADD,
+        &defs::ELWSUB,
+        &defs::ELWMUL,
+        &defs::DOTPV,
+        &defs::SHIFTXB,
+        &defs::ZEROACC,
+        &defs::GMPOOL,
+        &defs::GAPOOL,
+    ];
+    for d in matrix {
+        assert!(d.provenance().is_documented_for_blackhole(), "{}", d.key());
         let f = d
             .field("AddrMod")
             .unwrap_or_else(|| panic!("{} has no AddrMod", d.key()));
         let expected = if ["GMPOOL_BH", "GAPOOL_BH"].contains(&d.key()) {
-            (15, 2)
+            (15, 3)
         } else {
             (14, 3)
         };

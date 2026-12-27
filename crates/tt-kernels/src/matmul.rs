@@ -88,13 +88,52 @@ pub fn unpack_prelude(op: Operands) -> Vec<Instruction> {
     p
 }
 
-/// The math role's setup: address modifiers, fidelity phase 0, the RWCs
-/// pointed at the operands, and all of `Dst` cleared.
+static PROBE_LATE_MATH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PROBE_CLEAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `nops` ahead of the math role of the one-tile conversions (`bfp`, `bf16`, `fp16`): a math thread
+/// that starts late, as one does on the card now and then. With `clear`, those whose tile is
+/// unpacked to `Dst` clear it as they start, as they once did: the gate's control. Gates only
+/// (`step94_bfp_storage`).
+#[doc(hidden)]
+pub fn probe_late_math(nops: u32, clear: bool) {
+    PROBE_LATE_MATH.store(nops, std::sync::atomic::Ordering::Relaxed);
+    PROBE_CLEAR.store(clear, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The start of a one-tile conversion's math role: [`math_prelude`], or, where the unpacker writes
+/// `Dst` itself (`to_dst`), [`math_setup`].
+pub(crate) fn conversion_math(to_dst: bool) -> Vec<Instruction> {
+    let nops = PROBE_LATE_MATH.load(std::sync::atomic::Ordering::Relaxed);
+    let mut p = vec![tt_isa::sfpu::nop(); nops as usize];
+    p.extend(
+        match to_dst && !PROBE_CLEAR.load(std::sync::atomic::Ordering::Relaxed) {
+            true => math_setup(),
+            false => math_prelude(),
+        },
+    );
+    p
+}
+
+/// [`math_setup`], and all of `Dst` cleared. For a kernel that unpacks to `Src`, or whose unpack
+/// role waits for the clear before it loads `Dst`: nothing else keeps the two threads in order at
+/// the start of a run, and a math role a few cycles late clears what was just unpacked.
+pub fn math_prelude() -> Vec<Instruction> {
+    let mut p = math_setup();
+    // All of `Dst`: mode 3 is `CLR_ALL` in LLK's encoding too (row 40).
+    // (mode, use_dst32b, addr_mod, imm10)
+    p.push(encode::zeroacc(3, 0, 0, 0).unwrap());
+    p
+}
+
+/// The math role's setup: address modifiers, fidelity phase 0 and the RWCs
+/// pointed at the operands. `Dst` is left as it is, so this is what a kernel whose
+/// unpack role writes `Dst` starts with (a whole tile's unpack needs no clear).
 ///
 /// Address modifier 0 moves nothing; 1 advances the fidelity phase only (with
 /// the measured Blackhole `AddrMod` position; divergence row 42). These are the
 /// *math* thread's `ThreadConfig` and counters, so they are set there.
-pub fn math_prelude() -> Vec<Instruction> {
+pub(crate) fn math_setup() -> Vec<Instruction> {
     let mut p = vec![state_id()];
     p.push(thread_entry(thread::ADDR_MOD_AB_SEC0_SrcAIncr, 0));
     p.push(thread_entry(thread::ADDR_MOD_DST_SEC0_DestIncr, 0));
@@ -117,9 +156,6 @@ pub fn math_prelude() -> Vec<Instruction> {
             .encode()
             .unwrap(),
     );
-    // All of `Dst`: mode 3 is `CLR_ALL` in LLK's encoding too (row 40).
-    // (mode, use_dst32b, addr_mod, imm10)
-    p.push(encode::zeroacc(3, 0, 0, 0).unwrap());
     p
 }
 
@@ -240,6 +276,8 @@ use tt_isa::matrix::{Banks, Loaded};
 use tt_isa::sync::{self, Semaphore, Unit};
 use tt_isa::tile::TileDescriptor;
 
+pub mod weight_stream;
+
 /// The matmul's names for the two semaphores its math and pack roles hand
 /// `Dst` over with, as its plan assigned them. The semaphores themselves are
 /// ordinary `crate::l1` declarations, as any kernel's are -- a starting value
@@ -336,10 +374,10 @@ pub const TILE_DST_ROWS: u32 = 64;
 /// GPRs the matmul's unpack role steps its tiles with: each operand's base
 /// address (in `tile_base_units`) and its stride from one pair to the next.
 /// Clear of `datapath::SCRATCH_GPR`, the only other GPR a kernel uses.
-const A_BASE_GPR: u32 = 24;
-const B_BASE_GPR: u32 = 25;
-const A_STRIDE_GPR: u32 = 26;
-const B_STRIDE_GPR: u32 = 27;
+pub(crate) const A_BASE_GPR: u32 = 24;
+pub(crate) const B_BASE_GPR: u32 = 25;
+pub(crate) const A_STRIDE_GPR: u32 = 26;
+pub(crate) const B_STRIDE_GPR: u32 = 27;
 
 /// The constant step from each tile pair to the next, in bytes, if there is
 /// one: `(da, db)`, both non-negative multiples of the tile alignment. One
@@ -414,7 +452,7 @@ fn gpr_retarget(a_tile: u64, b_tile: u64, da: u64, db: u64) -> Vec<Instruction> 
 /// Both bases from their GPRs into the unpackers' configuration, and the
 /// separation `WRCFG.md` asks for before an unpack reads it. `A` is in0 and
 /// goes to `SrcB` (unpacker 1, `THCON_SEC1`); `B` to `SrcA` (`THCON_SEC0`).
-fn write_bases() -> [Instruction; 4] {
+pub(crate) fn write_bases() -> [Instruction; 4] {
     [
         backend::write_word(A_BASE_GPR, thcon::THCON_SEC1_REG3_Base_address.addr32()).unwrap(),
         backend::write_word(B_BASE_GPR, thcon::THCON_SEC0_REG3_Base_address.addr32()).unwrap(),
@@ -428,35 +466,25 @@ fn write_bases() -> [Instruction; 4] {
 }
 
 /// On to the next tile pair: once both unpackers have drained, each base
-/// plus its stride (`ADDDMAREG`, `step38_gpr_add`), written back. The same
-/// eight words every pair.
-fn gpr_step() -> Vec<Instruction> {
-    let mut p = Vec::new();
-    if !PROBE_NO_DRAIN.load(std::sync::atomic::Ordering::Relaxed) {
-        p.extend([
-            backend::wait_for_unpacker0(Before::CONFIG).unwrap(),
-            backend::wait_for_unpacker1(Before::CONFIG).unwrap(),
-        ]);
-    }
-    p.extend([
+/// plus its stride (`ADDDMAREG`, `step38_gpr_add`), settled and written back. The same
+/// nine words every pair.
+pub(crate) fn gpr_step() -> Vec<Instruction> {
+    let mut p = vec![
+        backend::wait_for_unpacker0(Before::CONFIG).unwrap(),
+        backend::wait_for_unpacker1(Before::CONFIG).unwrap(),
         encode::adddmareg(A_BASE_GPR, A_STRIDE_GPR, A_BASE_GPR).unwrap(),
         encode::adddmareg(B_BASE_GPR, B_STRIDE_GPR, B_BASE_GPR).unwrap(),
-    ]);
+        // A `WRCFG` may read a GPR's old value while the sum is still being made (`ScalarUnit.md`).
+        crate::datapath::gpr_settled(),
+    ];
     p.extend(write_bases());
     p
 }
 
-/// A probe only (`silicon_probe_pair_cost`): [`gpr_step`] without its wait for both unpackers to
-/// drain, so the next pair's bases may land under an unpack still reading: the products are
-/// **wrong**, and only their time means anything (how much of a K-tile pair the drain costs).
-/// Process-wide, and set before any product's programs are built (the program caches do not key
-/// on it).
-static PROBE_NO_DRAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// A probe only (`silicon_probe_pair_cost`): each unpacker's `Throttle_mode` in a product's
 /// `Src` configuration, unpacker 0 (`B`, into `SrcA`) in the low byte and unpacker 1 (`A`, into
 /// `SrcB`) in the next; 0 (the default) is x1, 16 bytes a cycle from L1, and 1 and 2 ask for x2
-/// and x4 (Wormhole's `UNPACR_Regular.md`, "Performance"; not documented for Blackhole).
+/// and x4 (`UNPACR_Regular.md`, "Performance").
 /// Process-wide, set before any product's programs are built.
 static PROBE_THROTTLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -490,11 +518,6 @@ fn with_throttle_override(pw: &mut ConfigWords) {
     }
 }
 
-#[doc(hidden)]
-pub fn probe_no_drain(on: bool) {
-    PROBE_NO_DRAIN.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
 /// A probe only (`silicon_probe_performance_contract`, roadmap W1): a continuing K chunk's unpack
 /// role skips reloading its priors into `Dst` (the `UnpackToDst` and the `Config` switches either
 /// side of it) but keeps the handshake with the math role (`cleared`, then `loaded`), so the
@@ -513,7 +536,7 @@ fn skip_reload() -> bool {
     PROBE_SKIP_RELOAD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// A probe only (H23, `docs/plans/kernel-ceiling-and-l2-graph.md`): in the subblocked block kernel
+/// A probe only (`docs/guide/matmul.md`): in the subblocked block kernel
 /// every `B` tile of a subblock's `K` step unpacks the subblock's first column, with no base
 /// rewrite between them (the wait for the unpacker, the add, the settle, the `WRCFG`, the `NOP`
 /// and the stall each further tile takes today). The products are **wrong**; every read stays in
@@ -628,7 +651,7 @@ pub fn tile_roles(
 }
 
 /// How many of the Matrix Unit's four fidelity phases each `MVMUL` block runs
-/// (`MatrixUnit.md:143-165`; LLK's `MathFidelity`).
+/// (`MatrixUnit.md`; LLK's `MathFidelity`).
 ///
 /// Phase `p` multiplies one slice of `SrcA`'s mantissa by one slice of `SrcB`'s,
 /// and the four together are the whole product: [`Fidelity::HiFi4`] is exact
@@ -776,12 +799,14 @@ pub fn matmul_kernel_with(
         b_transposed,
         live,
         Out::Fp32,
+        PackLayout::Tiles,
     )
 }
 
 /// [`matmul_kernel_with`], each output packed as `out` says: FP32, or rounded to BF16 by the
 /// compress's quantize in the math role once its `K` chain is done, then packed as BF16
-/// ([`Out`]; roadmap W1, native BF16 arithmetic).
+/// ([`Out`]; roadmap W1, native BF16 arithmetic); laid in L1 as `pack_layout` says
+/// ([`PackLayout`]).
 #[allow(clippy::too_many_arguments)]
 pub fn matmul_kernel_as(
     outputs: &[OutputTile],
@@ -792,9 +817,19 @@ pub fn matmul_kernel_as(
     b_transposed: bool,
     live: LiveRows,
     out: Out,
+    pack_layout: PackLayout,
 ) -> ([Vec<Instruction>; 3], [Option<MopConfig>; 3]) {
-    let [unpack, math, pack] =
-        matmul_items_reloading(outputs, sems, fmts, fidelity, None, b_transposed, live, out);
+    let [unpack, math, pack] = matmul_items_laid(
+        outputs,
+        sems,
+        fmts,
+        fidelity,
+        None,
+        b_transposed,
+        live,
+        out,
+        pack_layout,
+    );
     // With `allow_mop`, a `MOP` on the math role only: on silicon (row AE) one
     // on the unpack or pack role made MNIST inference slower (0.487 -> 0.500,
     // 0.528 ms a batch), and the math role's is no faster end to end on the
@@ -1192,7 +1227,7 @@ impl StreamLayout {
 }
 
 /// The L1 of a 2-D blocked product streamed over `K` ([`block_stream_layout`],
-/// `docs/plans/prefill-operand-reuse.md`): a job's `mb x nb` output tiles, its `K` in chunks of at
+/// `docs/guide/matmul.md`): a job's `mb x nb` output tiles, its `K` in chunks of at
 /// most `kq` tiles. Chunk `c` gathers `A`'s `mb x kq` tiles and `B`'s `kq x nb` into input half
 /// `c % 2`, reloads each output's partial from output set `1 - c % 2` (none for the first chunk)
 /// and packs it into set `c % 2`: [`StreamLayout`]'s halves, for a block. The sets alternate as
@@ -1217,9 +1252,27 @@ pub(crate) struct BlockStreamLayout {
     /// `j count + kk`), as the gather takes a `B` laid by column a column a request
     /// (`record::REF_L1_BY_COLUMN`, `record::BSpan`); else by row (`kk cols + j`, a tile a read).
     pub b_by_column: bool,
+    /// `A`'s one tile row read from a stack of this many rows a tile (`tensor::stack_rows`), its
+    /// tiles a [`tt_isa::dm::TILE_SLOT`] apart from the start of its half, and how many of `K` the
+    /// first of them holds before the chunk's own.
+    pub a_stacked: Option<[usize; 2]>,
 }
 
 impl BlockStreamLayout {
+    /// Where `A` tile `q` of a half is, row-major over the chunk, from the half's start. A
+    /// stacked one's rows are `rows` of a face's, so the unpacker, which reads two faces from here
+    /// on, takes them as the tile's first and the next tiles' as its later ones: rows past those the
+    /// product has.
+    pub fn a_offset(&self, q: usize) -> u64 {
+        let Some([rows, before]) = self.a_stacked else {
+            return q as u64 * self.slots.a;
+        };
+        let q = before + q;
+        let (tile, row) = ((q * rows / 32) as u64, (q * rows % 32) as u64);
+        let line = crate::tensor::packed_row_bytes(TileFormat::BF16);
+        tile * tt_isa::dm::TILE_SLOT + (row / 16) * 32 * line + (row % 16) * line
+    }
+
     /// Where `B` tile `(kk, j)` of a chunk of `count` `K` tiles and `cols` columns sits in its half,
     /// in slots ([`BlockStreamLayout::b_by_column`]).
     pub fn b_index(&self, kk: usize, j: usize, count: usize, cols: usize) -> usize {
@@ -1255,7 +1308,7 @@ impl BlockStreamLayout {
                 let pairs = (0..count)
                     .map(|kk| {
                         (
-                            a_at + (i * count + kk) as u64 * self.slots.a,
+                            a_at + self.a_offset(i * count + kk),
                             b_at + self.b_index(kk, j, count, cols) as u64 * self.slots.b,
                         )
                     })
@@ -1285,7 +1338,7 @@ pub(crate) fn block_stream_layout(
     slots: Slots,
 ) -> Result<BlockStreamLayout, crate::runtime::RunError> {
     use crate::l1::PlanError;
-    let req = std::sync::Arc::new(block_stream_requirements(tiles, slots));
+    let req = std::sync::Arc::new(block_stream_requirements(tiles, slots, false));
     let bytes = block_stream_bytes(tiles, slots);
     let plan = req.plan(crate::l1::arena()).map_err(|e| match e {
         PlanError::DoesNotFit { .. } | PlanError::TooManyPages { .. } => {
@@ -1300,15 +1353,20 @@ pub(crate) fn block_stream_layout(
     Ok(BlockStreamLayout::placed(
         tiles,
         slots,
+        false,
         &crate::l1::Placed::new(req, plan, 0),
     ))
 }
 
 /// What a [`BlockStreamLayout`] of `[mb, kq, nb]` needs: two halves of `A`'s and `B`'s rings, two
-/// output sets and four semaphores ([`BlockStreamLayout::placed`] reads them back).
+/// output sets and four semaphores ([`BlockStreamLayout::placed`] reads them back). With `b_top`, a
+/// product of one tile row (a decode step's), both of `B`'s halves lie against the arena's end
+/// ([`crate::l1::Requirements::against_end`]), above what the small ops between two products plan, so
+/// that a unit can read them ahead under those ops (`tile_op::lower`).
 pub(crate) fn block_stream_requirements(
     [mb, kq, nb]: [usize; 3],
     slots: Slots,
+    b_top: bool,
 ) -> crate::l1::Requirements {
     use crate::l1::{Endpoint, Requirements};
     use tt_isa::dm::TILE_SLOT;
@@ -1331,11 +1389,17 @@ pub(crate) fn block_stream_requirements(
     for name in BLOCK_A {
         ring(name, slots.a, mb * kq, input.0, input.1);
     }
-    for name in BLOCK_B {
-        ring(name, slots.b, kq * nb, input.0, input.1);
+    if !b_top {
+        for name in BLOCK_B {
+            ring(name, slots.b, kq * nb, input.0, input.1);
+        }
     }
     for name in BLOCK_OUT {
         ring(name, TILE_SLOT, mb * nb, output.0, output.1);
+    }
+    if b_top {
+        let b = ring(BLOCK_B_TOP, slots.b, 2 * kq * nb, input.0, input.1);
+        req.against_end(b);
     }
     MatmulSemaphores::declare(&mut req, 0..1);
     req.semaphore("matmul cleared", 0, 0..1);
@@ -1343,17 +1407,33 @@ pub(crate) fn block_stream_requirements(
     req
 }
 
+/// Both of `B`'s halves, one after the other, of a product of one tile row.
+const BLOCK_B_TOP: &str = "matmul B, both halves";
+
 const BLOCK_A: [&str; 2] = ["matmul A, half 0", "matmul A, half 1"];
 const BLOCK_B: [&str; 2] = ["matmul B, half 0", "matmul B, half 1"];
 const BLOCK_OUT: [&str; 2] = ["matmul out, set 0", "matmul out, set 1"];
 
 impl BlockStreamLayout {
     /// The layout of `tiles` where its [`block_stream_requirements`] were placed.
-    pub fn placed(tiles: [usize; 3], slots: Slots, l1: &crate::l1::Placed) -> BlockStreamLayout {
+    pub fn placed(
+        tiles: [usize; 3],
+        slots: Slots,
+        b_top: bool,
+        l1: &crate::l1::Placed,
+    ) -> BlockStreamLayout {
+        let [_, kq, nb] = tiles;
+        let b_at = match b_top {
+            true => {
+                let b = l1.addr(BLOCK_B_TOP);
+                [b, b + (kq * nb) as u64 * slots.b]
+            }
+            false => BLOCK_B.map(|b| l1.addr(b)),
+        };
         BlockStreamLayout {
             tiles,
             a_at: BLOCK_A.map(|a| l1.addr(a)),
-            b_at: BLOCK_B.map(|b| l1.addr(b)),
+            b_at,
             slots,
             out: BLOCK_OUT.map(|o| l1.addr(o)),
             sems: MatmulSemaphores::placed(l1),
@@ -1361,6 +1441,7 @@ impl BlockStreamLayout {
             loaded: l1.semaphore("matmul loaded"),
             init: l1.semaphore_init(),
             b_by_column: false,
+            a_stacked: None,
         }
     }
 }
@@ -1416,7 +1497,7 @@ const OUT_GPR: u32 = 42;
 const B_SLOT_GPR: u32 = 43;
 
 /// [`block_stream_kernel`] with each output tile's block of each role stored once and repeated
-/// by the role runner (`crate::code::Loop`; `docs/plans/prefill-operand-reuse.md` P1b): its
+/// by the role runner (`crate::code::Loop`; `docs/guide/matmul.md`): its
 /// addresses -- `A`'s row and `B`'s column, the prior partial, the output -- stepped in GPRs, so a
 /// role's program does not grow with the block. The unpack role repeats an output a column inside
 /// a row; the math and pack roles an output a tile. Every output takes its pairs in the same order
@@ -1436,6 +1517,10 @@ pub(crate) fn block_stream_kernel_looped(
     use crate::code::Loop;
     use crate::datapath::{pack_dest_units, tile_base_units as units};
     use tt_isa::dm::{TILE_DATA, TILE_SLOT};
+    // A stacked `A`'s tiles are not one step apart.
+    if layout.a_stacked.is_some() {
+        return None;
+    }
     let h = c % 2;
     let continuing = c > 0;
     let (a_at, b_at) = (layout.a_at[h], layout.b_at[h]);
@@ -1514,6 +1599,7 @@ pub(crate) fn block_stream_kernel_looped(
     // `ADDDMAREG` names its result first.
     unpack.push(encode::adddmareg(A_BASE_GPR, ZERO_GPR, A_ROW_GPR).unwrap());
     unpack.push(encode::adddmareg(B_BASE_GPR, ZERO_GPR, B_COL_GPR).unwrap());
+    unpack.push(crate::datapath::gpr_settled());
     unpack.extend(write_bases());
     let body: Vec<Item> = ub.iter().copied().chain(gpr_step()).map(Item::I).collect();
     unpack.extend(lowered(vec![Item::Repeat {
@@ -1618,6 +1704,11 @@ const B_KSTEP_GPR: [u32; 2] = [47, 48];
 /// further each, so no step from the last back to the first is negative.
 const B_KROW_GPR: u32 = 49;
 const PACK_ROW_GPR: u32 = 50;
+/// The unpack role's steps over a stacked `A` ([`BlockStreamLayout::a_offset`]) beside
+/// [`A_STRIDE_GPR`], one tile to the next in a face: to the tile's other pair of faces, and to the
+/// next tile of the stack.
+const A_FACES_GPR: u32 = 51;
+const A_TILE_GPR: u32 = 52;
 
 /// A negative control of the subblocked kernel (`step246_dst_subblocks`), process-wide and set
 /// before any product's programs are built: the program caches key on it. Each makes the products
@@ -1664,7 +1755,7 @@ thread_local! {
 }
 
 /// [`block_stream_kernel_looped`] with its outputs held in `Dst` subblocks under half-sync
-/// (`docs/completed-plans/dataflow-compiler.md` F5, H2; [`crate::tile_op::dst`]): each block row is cut into
+/// (`docs/learnings/dataflow-compiler.md`, H2; [`crate::tile_op::dst`]): each block row is cut into
 /// `plan`'s subblocks of `w` <= 4 output tiles; the math role accumulates a subblock in one half of
 /// `Dst` while the pack role drains the one before from the other (`ready`/`free` start at `(0,
 /// 2)`, the run's `init` says so: [`subblock_init`]); each `K` step unpacks `A`'s tile into `SrcB`
@@ -1766,7 +1857,18 @@ pub(crate) fn block_stream_kernel_subblocked(
 
     // Unpack.
     let mut unpack = prelude;
-    set(&mut unpack, A_STRIDE_GPR, units(layout.slots.a));
+    // `A`'s step past each of a chunk's tiles: its GPR.
+    let a_step = |q: usize| match layout.a_stacked {
+        Some([rows, before]) if (before + q + 1) * rows % 32 == 0 => A_TILE_GPR,
+        Some([rows, before]) if (before + q + 1) * rows % 16 == 0 => A_FACES_GPR,
+        _ => A_STRIDE_GPR,
+    };
+    let a_steps: std::collections::BTreeMap<u32, u64> = (0..count)
+        .map(|q| (a_step(q), layout.a_offset(q + 1) - layout.a_offset(q)))
+        .collect();
+    for (&gpr, &bytes) in &a_steps {
+        set(&mut unpack, gpr, units(bytes));
+    }
     // `B`'s column step, in slots ([`BlockStreamLayout::b_index`]): a subblock's columns are
     // that far apart, a subblock `w` of them; its next `K` tile is a slot past the current one's
     // first column (by column, from [`B_KROW_GPR`]) or a row less its `w - 1` columns past its
@@ -1788,7 +1890,8 @@ pub(crate) fn block_stream_kernel_subblocked(
     }
     let a_row_step = units(count as u64 * layout.slots.a);
     set(&mut unpack, A_ROW_STEP_GPR, a_row_step);
-    set(&mut unpack, A_ROW_GPR, units(a_at) - a_row_step);
+    let a_first = a_at + layout.a_offset(0);
+    set(&mut unpack, A_ROW_GPR, units(a_first) - a_row_step);
     let prior0 = layout.out_slot(1 - h, cols, 0, 0);
     if continuing {
         set(&mut unpack, PRIOR_GPR, units(prior0) - slot);
@@ -1869,10 +1972,11 @@ pub(crate) fn block_stream_kernel_subblocked(
                 [
                     backend::wait_for_unpacker0(Before::CONFIG).unwrap(),
                     backend::wait_for_unpacker1(Before::CONFIG).unwrap(),
-                    encode::adddmareg(A_BASE_GPR, A_STRIDE_GPR, A_BASE_GPR).unwrap(),
                 ]
                 .map(Item::I),
             );
+            // Where `A`'s step goes.
+            let a_at = step.len();
             // By column, both read the `K` row's first column: neither waits on the other's sum.
             step.extend(
                 match by_column {
@@ -1889,10 +1993,30 @@ pub(crate) fn block_stream_kernel_subblocked(
             );
             step.push(Item::I(crate::datapath::gpr_settled()));
             step.extend(write_bases().map(Item::I));
-            p.extend(lowered(vec![Item::Repeat {
-                times: count as u32,
-                body: step,
-            }]));
+            let by = |q: usize| encode::adddmareg(A_BASE_GPR, a_step(q), A_BASE_GPR).unwrap();
+            p.extend(lowered(match layout.a_stacked {
+                // The step that differs right after `A`'s own unpack, which has waited for the
+                // last write of its base: the rest is one body, recorded once.
+                Some(_) => {
+                    let rest = Item::unrolled(&step[1..]);
+                    (0..count)
+                        .flat_map(|q| {
+                            let rest = Item::Shared {
+                                key: 0,
+                                body: rest.clone(),
+                            };
+                            [step[0].clone(), Item::I(by(q)), rest]
+                        })
+                        .collect()
+                }
+                None => {
+                    step.insert(a_at, Item::I(by(0)));
+                    vec![Item::Repeat {
+                        times: count as u32,
+                        body: step,
+                    }]
+                }
+            }));
         }
         p
     };
@@ -2116,7 +2240,7 @@ pub(crate) fn block_stream_kernel_subblocked(
 /// fraction of the words.
 ///
 /// [`datapath::tile_unpack_config`]: crate::datapath::tile_unpack_config
-fn reload_switch(words: &ConfigWords, prior: u64) -> (ConfigWords, ConfigWords) {
+pub(crate) fn reload_switch(words: &ConfigWords, prior: u64) -> (ConfigWords, ConfigWords) {
     let mut prior_words = ConfigWords::new();
     crate::datapath::tile_unpack_config(&mut prior_words, prior);
     let value = |w: &ConfigWords, a: u16| w.words().iter().find(|&&(x, _)| x == a).map(|&(_, v)| v);
@@ -2147,12 +2271,12 @@ fn reload_switch(words: &ConfigWords, prior: u64) -> (ConfigWords, ConfigWords) 
 ///
 /// [`datapath::src_thread_config`]: crate::datapath::src_thread_config
 /// [`datapath::thread_config`]: crate::datapath::thread_config
-fn src_set_ovrd(on: bool) -> Instruction {
+pub(crate) fn src_set_ovrd(on: bool) -> Instruction {
     crate::datapath::thread_entry(thread::SRCA_SET_SetOvrdWithAddr, u16::from(on))
 }
 
 /// `ZEROACC` sixteen-row blocks an FP32 tile's 64 rows take (eight FP32 rows each).
-const fn dst_tile_blocks() -> u32 {
+pub(crate) const fn dst_tile_blocks() -> u32 {
     TILE_DST_ROWS / 8
 }
 
@@ -2282,7 +2406,8 @@ pub(crate) fn block_stream_programs(
         Fidelity,
         bool,
         LiveRows,
-        u64,
+        // Where its rings and output sets are: a shape is laid two ways ([`block_stream_requirements`]).
+        [[u64; 2]; 3],
         MatmulSemaphores,
         bool,
         (
@@ -2291,6 +2416,7 @@ pub(crate) fn block_stream_programs(
             DstMutation,
             Out,
             bool,
+            Option<[usize; 2]>,
         ),
     );
     static CACHE: OnceLock<Mutex<HashMap<Key, BlockPrograms>>> = OnceLock::new();
@@ -2314,7 +2440,7 @@ pub(crate) fn block_stream_programs(
         fidelity,
         b_transposed,
         live,
-        crate::l1::arena().end,
+        [layout.a_at, layout.b_at, layout.out],
         layout.sems,
         looped,
         (
@@ -2323,6 +2449,7 @@ pub(crate) fn block_stream_programs(
             dst_mutation(),
             out,
             layout.b_by_column,
+            layout.a_stacked,
         ),
     );
     let count = |v: &BlockPrograms| {
@@ -2423,7 +2550,7 @@ pub(crate) fn k_block_kernel(
 /// released by the second. Each face is picked by `SETADCZW` alone --
 /// `FirstDatum = ((W * ZDim + Z) * YDim + Y) * XDim + X`, `Z` from the issuing
 /// thread's ADCs and `X`/`Y` from `ContextADC`'s, thread 0 for both on the
-/// unpack role (`UNPACR_Regular.md:136-182`) -- and the `X` range is the whole
+/// unpack role (`UNPACR_Regular.md`) -- and the `X` range is the whole
 /// face throughout, so it is set once at the start rather than before every
 /// unpack. A pair's block is 24 words on the
 /// unpack role, which the replay buffer holds; on the math role it is 32 words
@@ -2502,20 +2629,20 @@ pub(crate) struct Continuation<'a> {
 /// configuration it writes (`words`, which a reload writes again after unpacking a prior to
 /// `Dst`), the pair's face block on the unpack role (`ub`, 24 words: the replay buffer holds it with
 /// [`gpr_step`]), and the pair on the math role.
-struct PairCode {
-    prelude: Vec<Instruction>,
-    words: ConfigWords,
-    ub: Vec<Instruction>,
-    pair_math: Vec<Item>,
+pub(crate) struct PairCode {
+    pub(crate) prelude: Vec<Instruction>,
+    pub(crate) words: ConfigWords,
+    pub(crate) ub: Vec<Instruction>,
+    pub(crate) pair_math: Vec<Item>,
     /// The math role's address modifiers the order needs beyond [`math_prelude`]'s, written
     /// after it.
-    math_mods: Vec<Instruction>,
+    pub(crate) math_mods: Vec<Instruction>,
     /// The unpackers' `X` ranges (and `Z` where an operand is unpacked whole), in the prelude
     /// and again after a reload's `UnpackToDst`.
-    adc: Vec<Instruction>,
+    pub(crate) adc: Vec<Instruction>,
 }
 
-/// The order a K-tile pair's `MVMUL`s take (`docs/plans/prefill-operand-reuse.md` P4). Every
+/// The order a K-tile pair's `MVMUL`s take (`docs/guide/matmul.md`). Every
 /// order gives each `Dst` 8x16 block the same terms in the same order -- `k'`, then the phases
 /// -- so every order's products are the same bits ([`order`]'s checker holds each to
 /// [`order::canonical`]); they differ in how close together the `MVMUL`s on one block come
@@ -2530,12 +2657,12 @@ pub enum PairOrder {
     /// [`PairOrder::Tiles`] where both operands' unpacks are measured whole on silicon
     /// ([`TileFormat::whole_tile_unpack`]: FP32 through TF32, and BF16 or BFP as it is, in either
     /// `Src`), else [`PairOrder::Faces`]. The tiles kernel is ~1.4-1.9x the faces kernel alone, and
-    /// the 1.7B's prefill 7-14% faster (card 1, `docs/plans/prefill-operand-reuse.md` P4).
+    /// the 1.7B's prefill 7-14% faster (card 1, `docs/guide/matmul.md`).
     Auto,
     /// `B`'s whole tile in `SrcA` rows 0-63 (one 1,024-datum unpack, each face once a pair),
     /// `A`'s faces one at a time in `SrcB`: five unpacks a pair, four `Dst` blocks between a
     /// block's `MVMUL`s, phases outer. A probe until silicon licenses `SrcA` past row 16
-    /// (`docs/plans/prefill-operand-reuse.md` P4, B3).
+    /// (`docs/guide/matmul.md`).
     SrcAWhole,
     /// `A`'s whole tile in `SrcB` rows 0-63 (or its first face row in 0-31), `B`'s faces one at
     /// a time in `SrcA`: five unpacks a pair. A probe, as [`PairOrder::SrcAWhole`].
@@ -2661,7 +2788,7 @@ fn phases_outer_mods() -> Vec<Instruction> {
 
 /// [`PairCode`] for a product whose first pair is `(a0, b0)` (the bases its configuration names
 /// until a retarget moves them).
-fn pair_code(
+pub(crate) fn pair_code(
     (a0, b0): (u64, u64),
     fmts: SrcFormats,
     fidelity: Fidelity,
@@ -3185,6 +3312,112 @@ pub(crate) fn matmul_items_continuing(
     live: LiveRows,
     out: Out,
 ) -> [Vec<Item>; 3] {
+    matmul_items_laid(
+        outputs,
+        sems,
+        fmts,
+        fidelity,
+        reload,
+        b_transposed,
+        live,
+        out,
+        PackLayout::Tiles,
+    )
+}
+
+/// How a product's pack role lays its output tiles in L1.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PackLayout {
+    /// Each output tile in face order at its own `out` (the tiles a scatter writes).
+    #[default]
+    Tiles,
+    /// **Rows** (`docs/guide/storage-formats.md`): the outputs, one tile row of `n` tiles
+    /// laid one slot apart from the first's `out`, packed by the packer untilize
+    /// ([`crate::datapath::pack_rows_untilized_body`]) as the 32 rows of one row-major
+    /// `[32, 32 n]` FP32 block from the first's `out`: row `r` at `out + r 128 n`, tile `o`'s
+    /// datums of it at `+ 128 o`. Each tile is unpacked and computed as for [`PackLayout::Tiles`];
+    /// only where the packer writes its datums differs, so the bits are the same. Silicon only:
+    /// ttsim refuses the untilize's single-interface `PACR`s (divergence rows 111, 112).
+    Rows,
+}
+
+/// The pack role's configuration and `PACR`s of output `o` of `n` under [`PackLayout::Rows`]:
+/// the untilize's whole configuration (at the pitch of `n` tiles) before the first, then only its
+/// first row's address (`L1_Dest_addr`, the column `o` of the block from `first`).
+fn untilized_output(first: u64, o: usize, n: usize, out: Out) -> (ConfigWords, Vec<Item>) {
+    let at = first + o as u64 * u64::from(crate::datapath::TILE_ROW_BYTES);
+    let mut pw = ConfigWords::new();
+    if o == 0 {
+        let pitch = crate::datapath::TILE_ROW_BYTES * n as u32;
+        crate::datapath::pack_rows_untilized_config(&mut pw, at, pitch, 0, 1)
+            .expect("a row block the builder checked ([`untilized_fits`])");
+        with_throttle_override(&mut pw);
+        pw.set(
+            tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_Out_data_format,
+            out_format(out),
+        )
+        .unwrap();
+    } else {
+        pw.set(
+            tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr,
+            crate::datapath::pack_dest_units(at),
+        )
+        .unwrap();
+    }
+    let body = crate::datapath::pack_rows_untilized_body(1)
+        .into_iter()
+        .map(Item::I)
+        .collect();
+    (pw, body)
+}
+
+/// Whether `n` output tiles from `first` (one slot apart) can be packed as [`PackLayout::Rows`]:
+/// the pitch of `n` tiles within the packer's output stride and the block in L1.
+pub(crate) fn untilized_fits(first: u64, n: usize) -> bool {
+    let mut words = ConfigWords::new();
+    n > 0
+        && n as u64 * u64::from(crate::datapath::TILE_ROW_BYTES)
+            <= u64::from(crate::datapath::MAX_PACK_OUT_STRIDE_BYTES)
+        && crate::datapath::pack_rows_untilized_config(
+            &mut words,
+            first,
+            crate::datapath::TILE_ROW_BYTES * n as u32,
+            0,
+            1,
+        )
+        .is_ok()
+}
+
+/// [`matmul_items_continuing`] with its outputs packed as `pack` lays them ([`PackLayout`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matmul_items_laid(
+    outputs: &[OutputTile],
+    sems: MatmulSemaphores,
+    fmts: SrcFormats,
+    fidelity: Fidelity,
+    reload: Option<Continuation<'_>>,
+    b_transposed: bool,
+    live: LiveRows,
+    out: Out,
+    pack_layout: PackLayout,
+) -> [Vec<Item>; 3] {
+    if pack_layout == PackLayout::Rows {
+        assert!(
+            reload.is_none() && out == Out::Fp32 && live == LiveRows::All,
+            "an untilized pack is of whole FP32 outputs, K whole"
+        );
+        assert!(
+            outputs
+                .iter()
+                .enumerate()
+                .all(|(o, t)| t.out == outputs[0].out + o as u64 * tt_isa::dm::TILE_SLOT),
+            "an untilized pack's outputs lie one slot apart"
+        );
+        assert!(
+            untilized_fits(outputs[0].out, outputs.len()),
+            "an untilized pack's block fits the packer's stride and L1"
+        );
+    }
     if let Some(r) = reload {
         assert_eq!(
             r.priors.len(),
@@ -3306,28 +3539,36 @@ pub(crate) fn matmul_items_continuing(
         math.extend(finish_output(out, &[0], live, sems.ready));
 
         // The packer's whole configuration before the first output; then only where each output
-        // goes, the one word that differs (`docs/plans/long-context.md` A3): every `PACR` sees what
+        // goes, the one word that differs (`docs/guide/traced-execution.md`): every `PACR` sees what
         // a whole rewrite a tile gave it, at a few words an output instead of the configuration's
         // dozens, so a block's pack role no longer grows by those with its outputs.
-        let mut pw = ConfigWords::new();
-        if pack.is_empty() {
-            crate::datapath::pack_config(&mut pw, output.out);
-            with_throttle_override(&mut pw);
-            pw.set(
-                tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_Out_data_format,
-                out_format(out),
-            )
-            .unwrap();
-        } else {
-            pw.set(
-                tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr,
-                crate::datapath::pack_dest_units(output.out),
-            )
-            .unwrap();
-        }
+        let (pw, pacrs) = match pack_layout {
+            PackLayout::Tiles => {
+                let mut pw = ConfigWords::new();
+                if pack.is_empty() {
+                    crate::datapath::pack_config(&mut pw, output.out);
+                    with_throttle_override(&mut pw);
+                    pw.set(
+                        tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_Out_data_format,
+                        out_format(out),
+                    )
+                    .unwrap();
+                } else {
+                    pw.set(
+                        tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr,
+                        crate::datapath::pack_dest_units(output.out),
+                    )
+                    .unwrap();
+                }
+                (pw, crate::datapath::pack_rows_items(TILE_DST_ROWS))
+            }
+            // The previous output's `PACR`s drained before `sems.free` was posted, so its
+            // configuration words land on an idle packer, as the tiles' do.
+            PackLayout::Rows => untilized_output(outputs[0].out, o, outputs.len(), out),
+        };
         pack.extend(i(config_program(&pw)));
         pack.extend(i(sync::take(sems.ready, Before::PACKER)));
-        pack.extend(crate::datapath::pack_rows_items(TILE_DST_ROWS));
+        pack.extend(pacrs);
         pack.extend(i(sync::post_after(Unit::Packer, sems.free)));
     }
     unpack.push(Item::I(
@@ -3417,8 +3658,8 @@ pub fn tilize_into(
 /// bits) packed in `format` as the card's packer packs them (`tt_layout::bfp::pack_tiles`) into
 /// `out`, one every `stride` bytes:
 /// [`tilize_into`]'s threads, straight into the pinned buffer a packed upload sends from.
-pub fn pack_bfp_into(
-    get: &(impl Fn(usize) -> u32 + Sync),
+pub fn pack_bfp_into<'a>(
+    row: &(impl Fn(usize) -> &'a [f32] + Sync),
     rows: usize,
     cols: usize,
     tiles: std::ops::Range<usize>,
@@ -3426,10 +3667,35 @@ pub fn pack_bfp_into(
     out: &mut [u8],
     stride: usize,
 ) {
+    over_tiles(tiles, out, stride, &|run, out| {
+        tt_layout::bfp::pack_tiles(row, rows, cols, run, format, out, stride)
+    })
+}
+
+/// [`pack_bfp_into`] of a matrix given by the block, decoded by the threads that pack it.
+pub fn pack_source_into(
+    source: &dyn tt_layout::source::RowSource,
+    tiles: std::ops::Range<usize>,
+    format: tt_layout::bfp::BfpFormat,
+    out: &mut [u8],
+    stride: usize,
+) {
+    over_tiles(tiles, out, stride, &|run, out| {
+        tt_layout::bfp::pack_source(source, run, format, out, stride)
+    })
+}
+
+/// `pack` over `tiles`, each `stride` bytes of `out`, in runs over the host's threads.
+fn over_tiles(
+    tiles: std::ops::Range<usize>,
+    out: &mut [u8],
+    stride: usize,
+    pack: &(impl Fn(std::ops::Range<usize>, &mut [u8]) + Sync),
+) {
     let n = tiles.len();
     let threads = host_threads(n);
     if threads <= 1 {
-        return tt_layout::bfp::pack_tiles(get, rows, cols, tiles, format, out, stride);
+        return pack(tiles, out);
     }
     let per = n.div_ceil(threads);
     std::thread::scope(|scope| {
@@ -3441,9 +3707,7 @@ pub fn pack_bfp_into(
             let take = (run.len() * stride).min(rest.len());
             let (chunk, tail) = std::mem::take(&mut rest).split_at_mut(take);
             rest = tail;
-            scope.spawn(move || {
-                tt_layout::bfp::pack_tiles(get, rows, cols, run, format, chunk, stride)
-            });
+            scope.spawn(move || pack(run, chunk));
             first += per;
         }
     });
@@ -3852,7 +4116,7 @@ pub fn matmul_requirements_with(tiles: [usize; 3], a_slots: usize) -> MatmulBuff
 
 /// [`matmul_requirements_with`] with `B`'s ring against the arena's end
 /// ([`crate::l1::Requirements::against_end`]): `A` and the outputs first, `B` above them at the
-/// end (`docs/completed-plans/decode-to-bandwidth.md` Phase 8: the ops between two products plan low, and a
+/// end (`docs/guide/matmul.md`: the ops between two products plan low, and a
 /// prefetch of the next product's `B` lands above them).
 pub fn matmul_requirements_top_b(tiles: [usize; 3], a_slots: usize, slots: Slots) -> MatmulBuffers {
     matmul_requirements_placed(tiles, a_slots, true, slots)
@@ -4148,7 +4412,7 @@ pub fn stage_matmul_with(
 }
 
 /// How operands reach `Src`, and so the precision the Matrix Unit multiplies
-/// at (`UNPACR_Regular.md:495-520`; codes measured, divergence rows G and H).
+/// at (`UNPACR_Regular.md`; codes measured, divergence rows G and H).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum SrcRoute {
     /// FP32 in L1, truncated to TF32 by the unpacker.
@@ -4167,7 +4431,7 @@ pub enum SrcRoute {
     /// one whose low three mantissa bits are clear, and BFP converts to BF16 losslessly, so the
     /// product is [`SrcRoute::Tf32FromFp32`]'s over the values the operands decode to, bit for bit
     /// (gates `step232` for a BF16 `B`, `step239` for BFP, `step241` for every pair;
-    /// `docs/completed-plans/bf16-weight-storage.md`).
+    /// `docs/guide/storage-formats.md`).
     Edges { a: TileFormat, b: TileFormat },
 }
 
@@ -4320,7 +4584,7 @@ impl SrcRoute {
 
     /// The bytes a `B` tile takes in a GDDR-staged plan's L1: a packed `B`'s own slot (its format's,
     /// [`tt_isa::dm::record::gather_b_format`] reads it there), so a ring holds more tiles
-    /// (`docs/completed-plans/bf16-weight-storage.md` A5b); [`tt_isa::dm::TILE_SLOT`] otherwise.
+    /// (`docs/guide/storage-formats.md`); [`tt_isa::dm::TILE_SLOT`] otherwise.
     pub const fn b_slot(self) -> u64 {
         match self.packed_b() {
             Some(format) => format.slot_bytes(),
@@ -4491,7 +4755,7 @@ pub fn chunk_fits(tiles: [usize; 3], route: SrcRoute, fidelity: Fidelity) -> boo
 }
 
 /// How many columns a job of a product with a BF16 `B` (compact rings, [`SrcRoute::b_slot`]) is
-/// planned to take (`docs/completed-plans/bf16-weight-storage.md` A5b). Its rings are compact whichever.
+/// planned to take (`docs/guide/storage-formats.md`). Its rings are compact whichever.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Bf16Plans {
     /// An FP32 `B`'s columns: the same jobs in about half the bytes.
@@ -4726,7 +4990,7 @@ pub fn plan_in(
 /// [`plan_in`] without noting, and the lowest arena end ([`crate::l1::arena`]) at which its
 /// answer is the same: the chunk it chose is the widest that fits, so it stands while that chunk's
 /// own probe layout fits (`A` unpacked, as [`chunk_fits_in`] lays it out), and a smaller arena
-/// narrows it (`docs/completed-plans/planned-l1-residency.md` 2h: at `K` = 2048, `DATA.end` less 110,464
+/// narrows it (`docs/guide/l1-residency.md`: at `K` = 2048, `DATA.end` less 110,464
 /// bytes). [`Staging::SlotsHalf`] holds it in [`half`] the arena, which keeps it while the arena
 /// is twice the probe on [`half`]'s 4096-byte boundary. 0 for [`Staging::Host`], whose layout is
 /// not planned in the arena.
@@ -4928,7 +5192,7 @@ pub(crate) mod order;
 
 #[cfg(test)]
 mod tests {
-    /// The block kernels' instruction census (`docs/plans/kernel-ceiling-and-l2-graph.md` K2): for
+    /// The block kernels' instruction census (`docs/guide/matmul.md`): for
     /// the blocks the prefill probe chooses, each role's words the runner pushes a K-tile pair,
     /// by mnemonic, for a first chunk and a continuing one. K0 found the kernel bound by T0's and
     /// T2's pushing (~15 and ~11 words a pair at H1); this says which words they are. Prints with
@@ -5265,7 +5529,7 @@ mod tests {
         ));
     }
 
-    /// `docs/completed-plans/planned-l1-residency.md` 2h: a product's plan stands in any arena ending at or
+    /// `docs/guide/l1-residency.md`: a product's plan stands in any arena ending at or
     /// above its floor, and narrows 64 bytes below it. For a one-row product with `K` whole, the
     /// floor is the widest block's probe with `A` unpacked, `(kt + 1)(nc + 1) - 1` slots: at `K` =
     /// 2048, 110,464 bytes of `DATA` left for a region. `plan_in` notes it, hit or miss.
@@ -5315,7 +5579,7 @@ mod tests {
     }
 
     /// A BF16 `B` ([`SrcRoute::TF32_WITH_BF16_B`]) takes 2,112-byte slots in every slot layout
-    /// (`docs/completed-plans/bf16-weight-storage.md` A5b): its pairs step by them, its rings take that many
+    /// (`docs/guide/storage-formats.md`): its pairs step by them, its rings take that many
     /// bytes a page, and a decode product's plan holds more columns than an FP32 `B`'s in the
     /// same arena. An FP32 `B`'s plans are unchanged.
     #[test]

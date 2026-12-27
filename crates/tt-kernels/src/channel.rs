@@ -249,7 +249,7 @@ const MAX_REQUEST: u32 = tt_isa::noc::niu::MAX_REQUEST_BYTES;
 
 impl Ring {
     /// A ring whose consumer is an Ethernet tile's E1 (`tt_isa::eth::mover::ring`,
-    /// `docs/proposals/zero-copy.md` Z1): `producer`'s NC writes page `k` into the tile's TX slot
+    /// `docs/guide/multi-card.md`): `producer`'s NC writes page `k` into the tile's TX slot
     /// `k % depth` (at its translated coordinate, on NoC #1: `DataMover::set_eth_writes`) and
     /// credits its doorbell, `ring::READY`; E1 sends the slot over the link and, once the far end
     /// has written it out, credits `freed` on the producer by one. The same protocol as any
@@ -391,7 +391,7 @@ impl Ring {
     /// from `from + j * page_bytes`: one wait for the last page's slot to be freed, every page's
     /// writes, then **one** credit of `n` (`dm::op::CREDIT` waits for every write's
     /// acknowledgement before its atomic, T7, so a credit a page cost the producer that wait a page:
-    /// Z1's push, `docs/plans/tensor-parallelism.md`). `n` at most the depth.
+    /// `silicon_bench_eth_ring`). `n` at most the depth.
     pub fn send_batch(&self, first: u32, n: u32, from: u32) -> Result<Vec<[u32; 8]>, ChannelError> {
         self.validate()?;
         if self.consumers.len() != 1 || n == 0 || n > self.depth as u32 {

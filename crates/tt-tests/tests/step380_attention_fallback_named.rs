@@ -1,4 +1,4 @@
-//! No silent attention fallback (`docs/plans/operand-reuse.md`, R0's first step): where
+//! No silent attention fallback (`docs/guide/attention.md`): where
 //! `burn_tt::attention_partials`' one op refuses a shape for one of its own limits (more than
 //! `burn_tt::ATTENTION_MAX_BLOCKS` blocks the card chooses, or a job that does not fit L1), it says so
 //! once on standard error (`burn_tt::attention_fallbacks_named`), and on `burn_tt::Tt` the composition

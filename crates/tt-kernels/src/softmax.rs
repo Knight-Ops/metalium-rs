@@ -1,5 +1,5 @@
-//! Attention's softmax over rows of any length, as one op (`docs/plans/roadmap.md` Track 1, "Then
-//! the long-context softmax"): `p = softmax(scale x, masked)` over each row of `x`, bit for bit the
+//! Attention's softmax over rows of any length, as one op
+//! (`docs/guide/attention.md`): `p = softmax(scale x, masked)` over each row of `x`, bit for bit the
 //! composition burn-tt's attention runs -- `SCALE_MASK_FILL`, the row maximum and its clamp,
 //! `SUB_EXP`, the row sum and its clamp, `DIV` -- with the scores read three times and written
 //! twice instead of eleven passes, and no row too long for it.

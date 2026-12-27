@@ -1,4 +1,4 @@
-//! decode-to-bandwidth.md Phase 8, Step 3: RISCV B's prefetch reads on a transaction ID of their own
+//! `docs/guide/matmul.md`: RISCV B's prefetch reads on a transaction ID of their own
 //! (`dm::TXN_PREFETCH`). A `GATHER` with `record::GATHER_PREFETCH` issues its reads there, so the
 //! entries that drain the mover's own ID -- every kernel launch, barrier, `WAIT` and chunk end --
 //! leave them in flight; only a `WAIT` with `dm::WAIT_PREFETCH` drains them, and so does the end of

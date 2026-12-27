@@ -1,25 +1,16 @@
 # tt-ttsim-sys
 
-Raw FFI bindings to Tenstorrent's `libttsim.so`, the Blackhole simulator.
-**Development and test only**: listed in `DEV_ONLY` in `xtask/src/ship.rs`, and
-`cargo xtask check-no-sim-in-ship` fails if any shippable crate depends on it.
+Raw FFI bindings to Tenstorrent's `libttsim.so`, the Blackhole simulator. **Development and test only**: it is in
+`DEV_ONLY` in `xtask/src/ship.rs`, and `cargo xtask check-no-sim-in-ship` fails if a shipped crate depends on it.
 
-- Declares exactly the ten symbols ttsim's linker version script exports
-  (`src/libttsim.map` upstream); signatures from ttsim's `docs/libttsim_api.md`.
-  ttsim ships no header. Both are pinned in `PINS.toml` (`[ttsim]`).
-- The library is loaded with `dlopen` (`libloading`), not linked, so the path is
-  configurable and a missing simulator does not break the link step.
+Use [`tt-ttsim`](../tt-ttsim/README.md) instead. Every entry point here acts on one simulator per process that is
+single-threaded, not reentrant and has no handle, and any violation of its contract ends the process through `_Exit`: no
+unwinding, no destructors, no panic hook.
 
-## Use `tt-ttsim` instead
-
-Nothing here is safe to call directly. Every entry point belongs to a process-wide,
-single-threaded, non-reentrant singleton with no context handle, and any contract
-violation terminates the process via `_Exit` (no unwinding, no destructors, no panic
-hook). `tt-ttsim` wraps it with a singleton guard, fork isolation and a validation
-layer.
-
-## Getting the library
+- It declares the ten symbols that ttsim's linker script exports. ttsim ships no header; the signatures come from
+  `libttsim_api.md` in ttsim's own source tree, which is not vendored here. `PINS.toml` (`[ttsim]`) pins the release.
+- The library is opened with `dlopen`, so its path can be configured and a missing simulator does not break the build.
 
 ```bash
-cargo xtask fetch-ttsim   # this host's vendor/libttsim_bh*.so, _x2*.so, _x4*.so, SHA-256 verified
+cargo xtask fetch-ttsim   # this host's one-, two- and four-chip builds into vendor/, SHA-256 checked
 ```

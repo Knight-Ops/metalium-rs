@@ -6,13 +6,13 @@ affected_paths:
   - "crates/tt-models/src/qwen4/ple.rs"
   - "crates/tt-models/src/generate.rs"
   - "crates/tt-tests/tests/ladder_support/mod.rs"
-  - "docs/plans/qwen4-35b-a3b.md"
+  - "crates/tt-models/src/qwen4/README.md"
 ---
 
 # 7. Hashed n-gram embedding tables stay host/SSD-resident
 
 ## Context
-Qwen4-35B-A3B ([qwen4-35b-a3b.md](../plans/qwen4-35b-a3b.md)) adds a per-layer n-gram embedding (PLE):
+Qwen4-35B-A3B ([README](../../crates/tt-models/src/qwen4/README.md)) adds a per-layer n-gram embedding (PLE):
 - **Size.** About 1.6e8 rows of 128 values, so 20.5B parameters: ~41 GB in BF16, ~20 GB in the FP8 checkpoint.
 - **Reads.** One layer reads it. Each token reads 16 rows, whose ids come from a hash of the previous three token ids. That is about 4 KB a token.
 

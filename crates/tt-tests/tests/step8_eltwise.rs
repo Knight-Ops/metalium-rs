@@ -6,11 +6,9 @@
 //!
 //! # The tolerance policy, concretely
 //!
-//! There is no tolerance. `tt_isa::numerics::fma_bh` is a port of
-//! `Miscellaneous/FMA/fma.c`'s `fma_model_bh`, which
-//! `Miscellaneous/FMA/README.md` says matches "Blackhole Tensix Vector Unit (SFPU)
-//! `SFPMAD` family of instructions". `tests/fma_oracle.rs` checks the port against
-//! the C itself over 200 000 cases. So every expected value here is a bit pattern,
+//! There is no tolerance. `tt_isa::numerics::fma_bh` is a port of the model in
+//! `VectorUnitMAD.md`, which describes what `SFPMAD` computes on Blackhole, and
+//! `tests/fma_oracle.rs` checks the port against the page's own C. So every expected value here is a bit pattern,
 //! asserted with `assert_eq`, and a mismatch is a finding rather than noise.
 //!
 //! # Why FP32 only
@@ -336,8 +334,8 @@ fn the_element_pairing_matches_burn() {
     use burn_tensor::{Tensor, TensorData};
 
     // In Burn 0.21 the associated `Device` lives on `BackendTypes`, not on
-    // `Backend` — one of the restructurings `docs/completed-plans/phases-0-10-roadmap.md`'s Phase 7
-    // supertrait list predates. Naming the concrete device type sidesteps it.
+    // `Backend`, where older code
+    // looks for it. Naming the concrete device type sidesteps it.
     type B = burn_flex::Flex;
     let device = burn_flex::FlexDevice;
 

@@ -75,7 +75,7 @@ fn raw_bf16_views_preserve_all_payloads_and_use_two_byte_transfers() {
 
 /// A BF16 tensor still on the host is widened there and uploaded once, as F32
 /// -- not uploaded as BF16 and cast on the card, which left a freed hole beside
-/// every widened table (`new-architectures.md`, defect 4). The values are the
+/// every widened table of a large model. The values are the
 /// card's own widening of every one of the 65,536 patterns, NaN payloads
 /// (signalling ones too) included.
 #[test]

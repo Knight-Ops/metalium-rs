@@ -1,5 +1,5 @@
 //! The math of attention's softmax over rows too long for L1, as `crate::softmax` streams them
-//! (`docs/plans/roadmap.md` Track 1, "Then the long-context softmax"): bit for bit the ops
+//! (`docs/guide/attention.md`): bit for bit the ops
 //! burn-tt's attention composes it from -- `SCALE_MASK_FILL`, the row maximum and its clamp,
 //! `SUB_EXP`, the row sum and its clamp, `DIV` -- in three passes over a tile row:
 //!

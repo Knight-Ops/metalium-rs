@@ -1,5 +1,5 @@
-//! The E1 mover's receiver hardening in queue mode (`tt_isa::eth::mover::INBOX`, `ACK`),
-//! dual-chip simulator.
+//! The E1 mover's receiver hardening in queue mode (`tt_isa::eth::mover::INBOX`, `ACK`) and in a
+//! window (`mover::queue::WINDOW`, a mesh's exchanges), dual-chip simulator.
 //!
 //! Every session of a mover starts each direction at a random nonzero number
 //! (`tt_kernels::link::Mover::start_seq`), so a record or acknowledgement an earlier session left
@@ -24,16 +24,26 @@
 //!   cleared (the next exchange waits out its deadline and is named from the stopped E1), and an
 //!   `ACK_SEQ` whose partner card is not told (its exchange too).
 //!
+//! In a window, whose records and counts have places of their own (`ring::RX_RECORDS`,
+//! `ring::TX_ACKED`):
+//! * an earlier session's record in the next transfer's place is stopped; **negative control:** a
+//!   session whose count starts where the earlier one's stood, as every window's did at 0, takes it;
+//! * a count acknowledged that falls, passes what was sent, or has more written out than landed is
+//!   an anomaly; **negative control:** the unchecked image goes on.
+//!
 //! The bring-up proof's own anomaly (named, no abort, before any tile is configured) is
 //! `step396_link_bringup::a_record_out_of_sequence_fails_the_proof_by_name`.
 
 #![cfg(not(feature = "silicon"))]
 
 use tt_device::{tlb::WindowKind, Device, Window};
+use tt_isa::eth::mover::{queue, ring};
 use tt_isa::eth::{mover, EthTile, Ethernet};
+use tt_isa::noc::niu::Niu;
 use tt_isa::noc::{Noc0, NocCoord};
 use tt_kernels::link::{
-    probe_seq_start, Dest, Dir, Doorbell, Link, LinkError, Mover, Signal, Source, Transfer,
+    probe_seq_start, Dest, Dir, Doorbell, Entry, Link, LinkError, Mover, Piece, Signal, Source,
+    Transfer,
 };
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::mesh::{probe_stream, Mesh, MeshError};
@@ -491,7 +501,8 @@ fn bits(v: &[f32]) -> Vec<u32> {
 }
 
 /// Every end of the mesh: running, no anomaly; each sender's `SENT` and each receiver's
-/// `RECEIVED` the same number. A sequence anomaly stops its E1 (`error`); a receiver's
+/// `RECEIVED` the same number, both counts acknowledged the last transfer's (before the first,
+/// the session's start: a proof's send is none). Returns that number. A sequence anomaly stops its E1 (`error`); a receiver's
 /// `anomalies` also counts signals whose old value was not the last plus one, which a mesh's
 /// exchange op makes normal (it takes its `ARRIVED` credits back off the word), so only a
 /// sender's, which signals nothing, must stay 0.
@@ -507,17 +518,20 @@ fn all_ends_clean(mesh: &mut Mesh<LibTtsim<'_>>) -> [u32; 2] {
         let d = mesh.card(s).device();
         let w = d.alloc_window(WindowKind::TwoMib).unwrap();
         let st = Mover::state(d, &w, tx).unwrap();
+        let counts = [0, 4].map(|o| d.read32(&w, tx.coord(), ring::TX_ACKED + o).unwrap());
         d.free_window(w);
         let d = mesh.card(1 - s).device();
         let w = d.alloc_window(WindowKind::TwoMib).unwrap();
         let r = Mover::state(d, &w, rx).unwrap();
         d.free_window(w);
         assert_eq!(
-            (st.error, st.anomalies, st.acked, r.error, r.received),
-            (0, 0, st.sent, 0, st.sent),
+            (st.error, st.anomalies, r.error, r.received),
+            (0, 0, 0, st.sent),
             "link {s}: sender {st:?}, receiver {r:?}"
         );
-        sent[s] = st.sent;
+        let last = if st.issued == 0 { st.sent - 1 } else { st.sent };
+        assert_eq!(counts, [last; 2], "link {s}'s counts: {st:?}");
+        sent[s] = last;
     }
     sent
 }
@@ -529,12 +543,12 @@ fn all_ends_clean(mesh: &mut Mesh<LibTtsim<'_>>) -> [u32; 2] {
 fn a_traced_chain_replays_twice_metered_and_streamed_across_the_wrap() {
     const CHAIN: usize = 6;
     const COLS: usize = 2048;
-    // The capture's exchanges run too (18 transfers a sender: 3 a row of 2,048): starts 25 and
-    // 26 short of the wrap leave each sender a few short of it, so the metered replay crosses.
-    const STARTS: [u32; 2] = [0xFFFF_FFE6, 0xFFFF_FFE5];
+    // The capture's exchanges run too (30 transfers a sender: 5 a row of 2,048): starts 35 and
+    // 36 short of the wrap leave each sender a few short of it, so the metered replay crosses.
+    const STARTS: [u32; 2] = [0xFFFF_FFDD, 0xFFFF_FFDC];
     with_mesh(Some(STARTS), |mesh| {
         let after_proof = all_ends_clean(mesh);
-        assert_eq!(after_proof, STARTS.map(mover::next_seq));
+        assert_eq!(after_proof, STARTS, "the proof is no transfer of a window");
         let x = [fractions(60, COLS), fractions(61, COLS)];
         let start: Vec<DramTensor> = (0..2)
             .map(|c| mesh.card(c).upload(&x[c], 1, COLS).unwrap())
@@ -556,21 +570,21 @@ fn a_traced_chain_replays_twice_metered_and_streamed_across_the_wrap() {
         let m = mesh.replay_metered(&trace).unwrap();
         check(mesh, &cur, "metered replay");
         assert!(m.numbered(), "{:?}", m.sent);
-        assert_eq!(m.first_seq, before.map(mover::next_seq));
+        assert_eq!(m.first_seq, before.map(|n| n.wrapping_add(1)));
         let after = all_ends_clean(mesh);
         for s in 0..2 {
             assert!(
                 after[s] < before[s],
                 "sender {s} crossed the wrap: {before:?} -> {after:?}"
             );
-            assert_eq!(mover::seq_advance(before[s], m.sent[s]), after[s]);
+            assert_eq!(before[s].wrapping_add(m.sent[s]), after[s]);
         }
         let per = m.sent;
         mesh.replay(&trace).unwrap();
         mesh.sync().unwrap();
         check(mesh, &cur, "second replay");
         let again = all_ends_clean(mesh);
-        assert_eq!([0, 1].map(|s| mover::seq_advance(after[s], per[s])), again);
+        assert_eq!([0, 1].map(|s| after[s].wrapping_add(per[s])), again);
         probe_stream(Some(4), None, 0);
         for k in 0..2 {
             mesh.replay(&trace).unwrap();
@@ -583,10 +597,7 @@ fn a_traced_chain_replays_twice_metered_and_streamed_across_the_wrap() {
             assert!(s.entries > 4, "card {c}: {s:?}: more entries than slots");
         }
         let last = all_ends_clean(mesh);
-        assert_eq!(
-            [0, 1].map(|s| mover::seq_advance(again[s], 2 * per[s])),
-            last
-        );
+        assert_eq!([0, 1].map(|s| again[s].wrapping_add(2 * per[s])), last);
     });
 }
 
@@ -615,19 +626,8 @@ fn an_anomaly_ends_the_exchange_with_its_code() {
             d.free_window(w);
             st.received
         };
-        let skip = mover::seq_advance(received, 2);
-        {
-            let d = mesh.card(0).device();
-            let w = d.alloc_window(WindowKind::TwoMib).unwrap();
-            inject(
-                d,
-                &w,
-                l.a,
-                mover::INBOX,
-                &record(skip, 16, (mover::NO_TILE as u8, 0, 0)),
-            );
-            d.free_window(w);
-        }
+        let skip = received + 2;
+        inject_at(mesh, 0, 0, record_at(received + 1), &window_record(skip));
         let began = std::time::Instant::now();
         let r = mesh.exchange([&t[0], &t[1]]).and_then(|_| mesh.sync());
         let took = began.elapsed();
@@ -641,7 +641,7 @@ fn an_anomaly_ends_the_exchange_with_its_code() {
                 "link 0's receiver on card 1 stopped with code {} (RECORD_SEQ), expected {:#x}, \
                  got {skip:#x}",
                 mover::error::RECORD_SEQ,
-                mover::next_seq(received)
+                received + 1
             )),
             "{why}"
         );
@@ -669,6 +669,161 @@ fn an_anomaly_ends_the_exchange_with_its_code() {
             other => panic!("an exchange after the anomaly: {other:?}"),
         }
     });
+}
+
+/// A mesh's window (`tt_kernels::mesh`).
+const DEPTH: u32 = 4;
+
+/// Where transfer `n`'s record lands in a window of [`DEPTH`].
+fn record_at(n: u32) -> u64 {
+    ring::RX_RECORDS + u64::from(n.wrapping_sub(1) % DEPTH) * ring::RECORD_BYTES
+}
+
+/// A window's whole record of transfer `n`: one piece of 64 bytes, no signal.
+fn window_record(n: u32) -> [u32; 8] {
+    [n, 80, queue::VECTORED, 1, 64, 0, 0, n]
+}
+
+/// A window from a to b on link 0 whose session starts at `start`, and an abort tile named at each
+/// end; `sent` transfers of 64 bytes sent and acknowledged.
+fn window_after(
+    (a, wa): (&mut Dev<'_>, &Window),
+    (b, wb): (&mut Dev<'_>, &Window),
+    sent: u32,
+) -> Mover {
+    let l = link(0);
+    let image = tt_firmware_images::ETH_E1;
+    let mut m = Mover::start_one_way(a, wa, b, wb, l, image, Niu::Noc1, Dir::AToB, DEPTH).unwrap();
+    let t = tensix(ABORT_AT.0, ABORT_AT.1);
+    for at in [tt_isa::dataflow::ABORT & !15, tt_isa::dm::CREDITS] {
+        a.write_fenced(wa, t, at, &[0; 16]).unwrap();
+        b.write_fenced(wb, t, at, &[0; 16]).unwrap();
+    }
+    Mover::set_abort_tile(a, wa, l.a, Some(t)).unwrap();
+    Mover::set_abort_tile(b, wb, l.b, Some(t)).unwrap();
+    if sent != 0 {
+        let list: Vec<Entry> = (0..sent)
+            .map(|i| Entry::Pieces {
+                pieces: vec![Piece {
+                    src: Source::Tensix(tensix(3, 4), 0x9_0000 + i * 64),
+                    dst: Dest::Tensix(tensix(6, 7), 0xA_0000 + i * 64),
+                    len: 64,
+                }],
+                signal: Signal::Tensix(t, tt_isa::dm::CREDITS as u32),
+            })
+            .collect();
+        m.load_entries(a, wa, Dir::AToB, Doorbell::Ready, &list, 0)
+            .unwrap();
+        m.ring(a, wa, Dir::AToB, sent).unwrap();
+        m.wait_word(b, wb, l.b, t, tt_isa::dm::CREDITS, sent)
+            .unwrap();
+        a.tick(300_000);
+    }
+    m
+}
+
+/// An earlier session's record, transfer 5 whole with its data in its slot, reaching a window's
+/// receiver before anything of this session: a session started anywhere else stops
+/// (`RECORD_SEQ`, abort written, nothing written out). Negative control: a session started where
+/// the earlier one stood takes it as its own and writes its data out, which is what a window whose
+/// every session starts at the same count does.
+#[test]
+fn a_window_stops_an_old_sessions_record_that_an_equal_start_takes() {
+    const OLD: u32 = 5;
+    // The same place: slots repeat every `DEPTH`.
+    const OTHER: u32 = 0x5EED_0004;
+    for (start, taken) in [(OTHER, false), (OLD - 1, true)] {
+        in_two_chips(Some([start, 0x77]), |a, wa, b, wb| {
+            let l = link(0);
+            let m = window_after((a, wa), (b, wb), 0);
+            assert_eq!(m.start_seq(Dir::AToB), start);
+            assert_eq!(record_at(start + 1), record_at(OLD));
+            let (x, y, addr) = DST;
+            let to = tensix(x, y);
+            b.write_fenced(wb, to, u64::from(addr), &[0xEE; 64])
+                .unwrap();
+            let data = pattern(64, 9);
+            let piece = queue::piece_words(0, 0, queue::xy(x, y), addr, 0, 64);
+            let slot: Vec<u32> = data
+                .chunks(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .chain(piece)
+                .collect();
+            inject(a, wa, l.a, queue::window_slot(DEPTH, OLD), &slot);
+            inject(a, wa, l.a, record_at(OLD), &window_record(OLD));
+            let got = read(b, wb, to, u64::from(addr), 64);
+            let st = Mover::state(b, wb, l.b).unwrap();
+            let t = tensix(ABORT_AT.0, ABORT_AT.1);
+            let abort = b.read32(wb, t, tt_isa::dataflow::ABORT).unwrap();
+            if taken {
+                assert_eq!((st.error, st.received, abort), (0, OLD, 0), "{st:?}");
+                assert_eq!(got, data, "the control forwards it");
+            } else {
+                assert_eq!(
+                    (st.error, st.anomalies, st.anomaly, st.received, abort),
+                    (
+                        mover::error::RECORD_SEQ,
+                        1,
+                        [start + 1, OLD],
+                        start,
+                        mover::ANOMALY_ABORT
+                    ),
+                    "{st:?}"
+                );
+                assert_eq!(got, [0xEE; 64], "nothing forwarded");
+            }
+        });
+    }
+}
+
+/// A window's sender after three transfers acknowledged takes neither a count that falls, nor one
+/// past what it sent, nor more written out than landed (`ACK_SEQ`, abort written); the counts it
+/// has, come again, are idle and the link runs on. Negative control: the unchecked image
+/// (`PROBE_LEGACY_ACCEPT`) takes a count past what it sent and goes on.
+#[test]
+fn a_window_takes_only_the_counts_of_what_it_sent() {
+    const START: u32 = 0x5EED_0001;
+    const SENT: u32 = START + 3;
+    // Written out, landed; what the anomaly names; checked.
+    let cases = [
+        ([SENT - 1, SENT - 1], Some(SENT - 1), true),
+        ([1, 1], Some(1), true),
+        ([SENT + 1, SENT + 1], Some(SENT + 1), true),
+        ([SENT, SENT + 1], Some(SENT + 1), true),
+        ([SENT + 1, SENT], Some(SENT + 1), true),
+        ([SENT, SENT - 1], Some(SENT - 1), true),
+        ([SENT, SENT], None, true),
+        ([SENT + 1, SENT + 1], None, false),
+    ];
+    for (counts, named, checked) in cases {
+        in_two_chips(Some([START, 0x77]), |a, wa, b, wb| {
+            let l = link(0);
+            let m = window_after((a, wa), (b, wb), 3);
+            assert_eq!(m.queue_issued(a, wa, Dir::AToB).unwrap(), 3);
+            if !checked {
+                a.write32(wa, l.a.coord(), mover::PROBE_LEGACY_ACCEPT, 1)
+                    .unwrap();
+            }
+            inject(b, wb, l.b, ring::TX_ACKED, &[counts[0], counts[1], 0, 0]);
+            let st = Mover::state(a, wa, l.a).unwrap();
+            let t = tensix(ABORT_AT.0, ABORT_AT.1);
+            let abort = a.read32(wa, t, tt_isa::dataflow::ABORT).unwrap();
+            match named {
+                Some(got) => assert_eq!(
+                    (st.error, st.anomalies, st.anomaly, abort),
+                    (mover::error::ACK_SEQ, 1, [SENT, got], mover::ANOMALY_ABORT),
+                    "{counts:x?}: {st:?}"
+                ),
+                None => {
+                    let beat = st.heartbeat;
+                    a.tick(100_000);
+                    let on = Mover::state(a, wa, l.a).unwrap();
+                    assert_eq!((on.error, on.anomalies, abort), (0, 0, 0), "{on:?}");
+                    assert_ne!(on.heartbeat, beat, "still running");
+                }
+            }
+        });
+    }
 }
 
 /// A mesh end's state: link `l`'s end on card `card` (card 0 at each link's `a`).
@@ -725,14 +880,8 @@ fn an_abort_cleared_by_a_later_packet_still_ends_the_exchange_named() {
             .collect();
         exchange_ok(mesh, &t, &x);
         let received = end_state(mesh, 0, 1).received;
-        let skip = mover::seq_advance(received, 2);
-        inject_at(
-            mesh,
-            0,
-            0,
-            mover::INBOX,
-            &record(skip, 16, (mover::NO_TILE as u8, 0, 0)),
-        );
+        let skip = received + 2;
+        inject_at(mesh, 0, 0, record_at(received + 1), &window_record(skip));
         assert_eq!(
             abort_word(mesh, 1),
             mover::ANOMALY_ABORT,
@@ -774,7 +923,7 @@ fn an_abort_cleared_by_a_later_packet_still_ends_the_exchange_named() {
                 "link 0's receiver on card 1 stopped with code {} (RECORD_SEQ), expected {:#x}, \
                  got {skip:#x}",
                 mover::error::RECORD_SEQ,
-                mover::next_seq(received)
+                received + 1
             )) && why.contains("its unit 0 not aborted"),
             "{why}"
         );
@@ -803,9 +952,8 @@ fn an_ack_anomaly_the_partner_is_not_told_of_still_ends_its_exchange_named() {
         exchange_ok(mesh, &t, &x);
         // Link 1 carries card 1's sends: its sender is link 1's end on card 1.
         let sender = end_state(mesh, 1, 1);
-        assert_eq!(sender.acked, sender.sent, "idle");
-        let ahead = mover::next_seq(sender.sent);
-        inject_at(mesh, 1, 0, mover::ACK, &ack(ahead));
+        let ahead = all_ends_clean(mesh)[1] + 1;
+        inject_at(mesh, 1, 0, ring::TX_ACKED, &[ahead, ahead, 0, 0]);
         let st = end_state(mesh, 1, 1);
         assert_eq!(
             (st.error, st.anomalies, st.anomaly),

@@ -13,11 +13,10 @@
 //! number worked out by hand, so the model cannot agree with the device by
 //! being wrong the same way.
 //!
-//! `MOP` and `MOP_CFG` are drawn only on Wormhole pages: this gate is what
-//! confirms their layouts on Blackhole (every field set to more than one
+//! This gate is what measured the layouts of `MOP` and `MOP_CFG` on Blackhole (every field set to more than one
 //! value: both templates, a `Count1` of 19, a mask with bits in both halves),
 //! on ttsim and then on silicon in its own run on a healthy tile, and the
-//! generated table cites it (`xtask/src/gen_isa/measured.rs`, `CONFIRMED`).
+//! generated table cites it (`xtask/src/gen_isa/measured.rs`, `CORROBORATED`).
 
 use tt_isa::backend::{self, Before};
 use tt_isa::frontend::mop::{self, MopConfig, Template0, Template1};

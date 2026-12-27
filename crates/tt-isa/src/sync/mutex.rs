@@ -1,6 +1,6 @@
 //! Tensix mutexes: `ATGETM` and `ATRELM` (Sync Unit).
 //!
-//! `BlackholeA0/TensixTile/TensixCoprocessor/{ATGETM,ATRELM,SyncUnit}.md`.
+//! `TensixTile/TensixCoprocessor/{ATGETM,ATRELM,SyncUnit}.md`.
 //! These are mutexes of the *Sync Unit*, shared by the three Tensix threads of
 //! one tile. They are not words in L1 and no RISC-V core can read or change
 //! them: the only way to take or drop one is a Tensix instruction issued by the

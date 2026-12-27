@@ -1,5 +1,5 @@
 //! The flash op's block part reads a block of keys and values once a job (`tt_kernels::attention::
-//! attention_partials`, `docs/plans/qwen4-flash-attention.md`): the items that read one block go in
+//! attention_partials`, `docs/guide/attention.md`): the items that read one block go in
 //! one job of up to `PARTIALS_MAX_ROUNDS` rounds, the first reading the block, the rest finding it in
 //! its slots. Qwen4's 1,024-row chunk read each 256-key block 256 times a key/value head (screen
 //! `1797872768`, read-bound).

@@ -1,5 +1,5 @@
 # Trace size budgets: `cargo xtask plan-budget` plans each configuration on the dummy device and
-# checks its traces against these limits (docs/plans/compute-bound-prefill.md, Q0). Run it daily and
+# checks its traces against these limits. Run it daily and
 # before a merge. A limit is about 5% above the planned value when it was set; when a change lands
 # that shrinks a trace, tighten its limit in the same change (the check flags limits 20%+ slack).
 # Tab-separated:
@@ -10,7 +10,7 @@
 # Set 2026-12-18 from plan qwen4-chunks-l4-hyper2 (main e566690e + item 4 + 6a + the hyper-connection
 # column slices). Chunk(128) is refused for program room until program segments land; it is planned
 # but holds no limit yet.
-config	qwen4-l4	qwen4_traced_generation	docs/plans/qwen4-codesign-loop/blocks.tsv	TT_QWEN4_LAYERS=4 TT_GEN_MAX_LEN=2048 TT_GEN_CHUNKS=32,64 TT_GEN_PREFIXES= TT_GEN_STEPS=64
+config	qwen4-l4	qwen4_traced_generation	.agents/skills/optimization/workloads/qwen4/blocks.tsv	TT_QWEN4_LAYERS=4 TT_GEN_MAX_LEN=2048 TT_GEN_CHUNKS=32,64 TT_GEN_PREFIXES= TT_GEN_STEPS=64
 max	qwen4-l4	Step(64)	entries	605000
 max	qwen4-l4	Step(64)	gddr_bytes	20800000
 max	qwen4-l4	Step(64)	refusals	0

@@ -5,7 +5,7 @@
 //! questions, each answered on the simulator before the silicon survey asks it:
 //!
 //! 1. Do the three NoC endpoints of a channel alias one memory
-//!    (`BlackholeA0/README.md:5`, "each 4 GiB is exposed identically on 3 tiles")?
+//!    (`BlackholeA0/README.md`, "each 4 GiB is exposed identically on 3 tiles")?
 //! 2. Does ttsim answer at the translated DRAM coordinates, X 17-18 and
 //!    Y 12-23 (`NoC/Coordinates.md:35-42`), or only at the raw ones?
 //! 3. Is a 4 GiB window a working path into a channel?
@@ -140,9 +140,8 @@ fn a_four_gib_window_reaches_the_whole_channel() {
     }
 }
 
-/// What congruence ttsim demands of a DRAM -> L1 read. Wormhole's table says
-/// C32 (`WormholeB0/NoC/Alignment.md:18`); Blackhole's `MemoryMap.md:106` links
-/// an `Alignment.md` its tree does not have. Measured with the `dm_b` mover and
+/// What congruence ttsim demands of a DRAM -> L1 read. The page says C32 on
+/// Wormhole and C64 on Blackhole (`WormholeB0/NoC/Alignment.md`). Measured with the `dm_b` mover and
 /// raw descriptors, so the host-side check does not decide the answer.
 #[test]
 #[ignore = "exploratory"]

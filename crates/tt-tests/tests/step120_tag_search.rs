@@ -1005,7 +1005,7 @@ mod silicon {
     }
 
     #[test]
-    #[ignore = "hangs the baby core on card 0 (hardware finding, see hardware-coverage.md L1CacheTagSearchAccel) and leaves the block armed; do not run"]
+    #[ignore = "hangs the baby core on card 0 (hardware finding, see isa-coverage.md L1CacheTagSearchAccel) and leaves the block armed; do not run"]
     fn silicon_tag_search_minimal_probe() {
         // One search over four tags, one load, disarm. Hung core or dead NoC
         // fails the child, not the host.
@@ -1018,7 +1018,7 @@ mod silicon {
 
     macro_rules! per_scenario {
         ($($test:ident => $name:literal),* $(,)?) => {
-            $( #[test] #[ignore = "hangs the baby core on card 0 (hardware finding, see hardware-coverage.md L1CacheTagSearchAccel) and leaves the block armed; do not run"] fn $test() { run_checked($name); } )*
+            $( #[test] #[ignore = "hangs the baby core on card 0 (hardware finding, see isa-coverage.md L1CacheTagSearchAccel) and leaves the block armed; do not run"] fn $test() { run_checked($name); } )*
         };
     }
     per_scenario! {
@@ -1052,13 +1052,13 @@ mod silicon {
     }
 
     #[test]
-    #[ignore = "hangs the baby core on card 0 (hardware finding, see hardware-coverage.md L1CacheTagSearchAccel) and leaves the block armed; do not run"]
+    #[ignore = "hangs the baby core on card 0 (hardware finding, see isa-coverage.md L1CacheTagSearchAccel) and leaves the block armed; do not run"]
     fn silicon_rejects_the_tag_compare_mutant() {
         mutant_diverges(Mutant::TagCompareLowByte, "width16");
     }
 
     #[test]
-    #[ignore = "hangs the baby core on card 0 (hardware finding, see hardware-coverage.md L1CacheTagSearchAccel) and leaves the block armed; do not run"]
+    #[ignore = "hangs the baby core on card 0 (hardware finding, see isa-coverage.md L1CacheTagSearchAccel) and leaves the block armed; do not run"]
     fn silicon_rejects_the_invalidate_scope_mutant() {
         mutant_diverges(Mutant::InvalidateAllFirstWord, "invalidate_all");
     }

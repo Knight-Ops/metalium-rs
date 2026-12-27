@@ -1,5 +1,5 @@
 //! Tiles from row-major rows on the core: the unpacker's tileize mode (row layout, Phase 0,
-//! `docs/plans/row-layout.md` §3, §5.4).
+//! `docs/guide/storage-formats.md`).
 //!
 //! **What it proves.** One `UNPACR` with `Tileize_mode` (`UNPACR_Regular.md`'s
 //! `DiscontiguousInputRows`, Blackhole branches) reads a 32x32 block of a row-major matrix

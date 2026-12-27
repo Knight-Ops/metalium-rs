@@ -6,17 +6,13 @@
 //!
 //! # What the documentation is, and is not
 //!
-//! Blackhole has a real `PACR.md`, unlike the unpacker — but it is self-labelled
-//! *"basic"*, it documents only the `Dst` read interfaces, and it admits its
-//! `ReadIntfSel`/`DstAccessMode` interaction is undocumented. Everything about the
-//! pipeline either side of that comes from `WormholeB0/.../Packers/`, a directory
-//! with no Blackhole counterpart at all, so every fact taken from it is
-//! `UNVERIFIED` and this file exists to turn as much of it as possible into
-//! measurement.
+//! `PACR.md` has a section for Blackhole, and the `Packers/` pages say where it
+//! differs from Wormhole. When this file was written the documentation had
+//! neither, so what it measures it took for unknown.
 //!
 //! Blackhole has **one** packer with four `Dst` read interfaces where Wormhole had
-//! four packers, and `PACR` selects interfaces rather than packers. The Wormhole
-//! pages are still written in terms of `Packers[i]`, so "packer 0's configuration"
+//! four packers, and `PACR` selects interfaces rather than packers. The
+//! pages are written in terms of `Packers[i]`, so "packer 0's configuration"
 //! is `THCON_SEC0_REG1_*` and that is what this configures.
 
 use tt_isa::isa::Instruction;

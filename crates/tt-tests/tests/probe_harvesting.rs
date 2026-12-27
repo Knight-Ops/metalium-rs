@@ -54,7 +54,7 @@ fn report_what_this_chip_is() {
     println!("telemetry tags published ({}): {:?}", tags.len(), tags);
 
     // The ARC has to be alive for any of this to mean anything, and the heartbeat
-    // is the published way to tell (`docs/sysfs-attributes.md:68`). Reading it
+    // is the published way to tell (tt-kmd's `sysfs-attributes.md`). Reading it
     // twice is the whole check: a frozen counter means a wedged ARC, in which case
     // every other word here is stale rather than wrong.
     let hb1 = table

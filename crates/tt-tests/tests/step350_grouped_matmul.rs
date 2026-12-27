@@ -1,5 +1,5 @@
-//! A grouped product (slice 9, `Session::matmul_grouped`, `tensor::matmul_grouped`;
-//! `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`): `A`'s tile rows are pages of
+//! A grouped product (`Session::matmul_grouped`, `tensor::matmul_grouped`;
+//! `docs/guide/mixture-of-experts.md`): `A`'s tile rows are pages of
 //! tokens, and page `p` is multiplied by the block of a weight that row `p` of an id tensor names on
 //! the card, a mixture-of-experts layer's experts streamed once a page rather than once a token.
 //!

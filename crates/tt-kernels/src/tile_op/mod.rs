@@ -1,7 +1,7 @@
 //! The tile-generic op (L1 of `docs/learnings/dataflow-compiler.md` §5): an op described by its
 //! iteration domain, its operands' tile maps and edges, a body of microkernel calls and its
 //! numeric contract, so that distribution, blocking, allocation, channels, the role split and
-//! lowering are written once for every op (Stage F3 of `docs/completed-plans/dataflow-compiler.md`, H6).
+//! lowering are written once for every op (its H6).
 //!
 //! - [`TileOp`] is the description. Its constructors ([`eltwise`], [`reduce`], [`matmul()`]) check what a client accepts
 //!   and build it; nothing past them names a client.
@@ -203,10 +203,20 @@ pub enum Layout {
     /// A one-row result's data rows, written again packed `[K / 32, 32]` as a product's `A` reads
     /// them: no packing op (`tensor::packed_twin_writes`).
     PackedRow(DramTensor),
+    /// A few-row BF16 result's data rows, written again stacked, `rows` a tile
+    /// (`tensor::stack_writes`).
+    StackedRows { stack: DramTensor, rows: usize },
     /// A one-row operand's tiles (`tiles`, which a record names) also packed `[K / 32, 32]`
     /// (`row`, `tensor::pack_row`): read from the packed row into slots it is then held in, a
     /// tile holding 32 terms.
     Packed { tiles: TensorRef, row: TensorRef },
+    /// A BF16 operand of a few rows (`tiles`) read from `stack` instead, which holds its first
+    /// `rows` rows alone, `32 / rows` tiles' in one (`tensor::stack_rows`).
+    Stacked {
+        tiles: TensorRef,
+        stack: TensorRef,
+        rows: usize,
+    },
 }
 
 /// An operand or result: where it lies, which tile each domain index reads ([`TileMap`]), and

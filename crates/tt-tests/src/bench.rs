@@ -121,15 +121,15 @@ impl Conditions {
     }
 
     /// One NIU's link into its router: one 512-bit flit per NoC cycle
-    /// (`BlackholeA0/NoC/README.md:64`), at AICLK -- the NoC runs at 1.35 GHz
-    /// (`NoC/README.md:44`), and 1350 MHz is the busy AICLK here (divergence
+    /// (`WormholeB0/NoC/README.md`), at AICLK -- the NoC runs at 1.35 GHz
+    /// (`NoC/README.md`), and 1350 MHz is the busy AICLK here (divergence
     /// row N). Raw: a 16 KiB packet's header flit costs 1/257 of it.
     pub fn noc_link(&self) -> Peak {
         let mhz = self.aiclk_mhz.map(f64::from).unwrap_or(self.counter_mhz);
         Peak {
             name: "noc_link",
             bytes_per_sec: 64.0 * mhz * 1e6,
-            source: format!("64 B/flit x 1 flit/cycle x {mhz:.0} MHz (NoC/README.md:64)"),
+            source: format!("64 B/flit x 1 flit/cycle x {mhz:.0} MHz (NoC/README.md)"),
         }
     }
 
@@ -405,7 +405,7 @@ pub const UNIT_STREAM_CHANNELS: usize = 8;
 
 /// One decode product's weight share on each of `units` units, as the per-unit GDDR read meter
 /// streams it (`silicon_bench_memory::decode_unit_read_rate`, its mechanics gated on ttsim by
-/// `step301_unit_read_meter`; `docs/plans/tensor-parallelism.md` T4 item 13d).
+/// `step301_unit_read_meter`; `docs/guide/multi-card.md`).
 ///
 /// Unit `t`'s share is `entries` plain `READ`s of `len` bytes, contiguous in channel
 /// `(t + shift) % 8`, as a weight laid by column keeps column `j` in channel `j % 8`; the units
@@ -641,7 +641,7 @@ pub fn wait_for_links<T: tt_device::Transport, U: tt_device::Transport>(
             let up: Vec<(u8, u8)> = links.iter().map(|l| (l.a.x(), l.b.x())).collect();
             panic!(
                 "only {} of {want} links up after {timeout:?} ({up:?}, as (card 0 X, card 1 X)): \
-                 a link that stays down needs a card reset (`tt-smi -r`)",
+                 a link that stays down needs both cards reset (`cargo xtask card-reset`)",
                 links.len()
             );
         }

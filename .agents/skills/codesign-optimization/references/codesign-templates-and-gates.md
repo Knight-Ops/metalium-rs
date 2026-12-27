@@ -1,4 +1,4 @@
-# Co-Design Templates, Structural Gates & Loop Contract
+# Co-Design Templates and Structural Gates
 
 Shared reference for the handoff between `optimization` and `codesign-optimization`. Keep all silicon commands and env vars in `../../optimization/references/metalium-probes-and-gates.md`.
 
@@ -11,12 +11,12 @@ Emit this artifact whenever `optimization` hits `STALLED_NEEDS_CODESIGN`:
 ```markdown
 ### Stall Dossier — <workload> @ <date> (<git_sha>)
 - **Hardware & Topology:** <cards, clocks, link topology>
-- **Numeric Contract:** <Reference Performance contract named |>
+- **Numeric Contract:** <Reference | Performance>
 - **Run IDs:** <baseline profile dir / bench run IDs>
 
 #### Roofline & Bucket Decomposition
 - **Measured Wall Time:** <X.XX ms/step>
-- **Bucket A (Hardware Floor):** <Y.YY ms/step> (source: `roofline.py`, limiting resource: <GDDR6 Compute Eth |>)
+- **Bucket A (Hardware Floor):** <Y.YY ms/step> (source: `roofline.py`, limiting resource: <GDDR6 | Compute | Ethernet>)
 - **Roofline Gap Ratio:** <X / Y>×
 - **Bucket B (Non-Barrier Op Execution above Floor):** <ms> (<%>)
 - **Bucket C (Structural Tax — barriers, dispatch, small ops, syncs):** <ms> (<%>)
@@ -25,13 +25,13 @@ Emit this artifact whenever `optimization` hits `STALLED_NEEDS_CODESIGN`:
 - **Dispatched Ops / Step:** <N>
 - **Global Barriers / Step:** <N> (avg <µs/barrier>)
 - **Host-Device Syncs inside Step:** <N> (locations: <...>)
-- **Dominant Op Class Achieved BW / Compute:** <GB/s TFLOPS or> (<% of sustainable card ceiling>)
+- **Dominant Op Class Achieved BW / Compute:** <GB/s or TFLOPS> (<% of sustainable card ceiling>)
 - **Collective Time (if multi-card):** <ms total across N collectives> (<µs/collective>)
 
 #### Mandatory Synthetic Ablation Upper Bounds (Phase 3B)
 - `TT_PROBE_STREAM=skip` (reads free): <delta ms> → non-weight floor = <ms>
 - `TT_PROBE_FREE_OPS=<classes>` (small ops free): <delta ms>
-- `TT_PROBE_BARRIERS` / `pipeline.tsv` top stall reason: <B DRAM NC T0/T2 backpressure gather wait |>
+- `TT_PROBE_BARRIERS` / `pipeline.tsv` top stall reason: <B gather | DRAM wait | NC wait | T0/T2 backpressure>
 - `TT_SPACE_REPORT=1` L1 headroom / spill summary: <...>
 
 #### Escalation Trigger(s) Fired
@@ -55,7 +55,7 @@ Fill out and obtain approval before implementing a Regime 3 vertical slice:
 ### L0–L3 Contract Spec — <short_slug>
 - **Dossier Reference:** <link/run ID>
 - **General Mechanism (ADRs 0001/0003/0004):** <why this is not model- or format-hardcoded>
-- **Numeric Contract Impact (ADRs 0005/0006):** <bit-exact | named Performance contract + oracle gate>
+- **Numeric Contract Impact (ADRs 0005/0006/0008):** <bit-exact | performance contract: error bound, oracle gate, model thresholds>
 
 #### Layer Changes
 - **L0 (`burn-tt`, `tt-models`):**
@@ -63,7 +63,7 @@ Fill out and obtain approval before implementing a Regime 3 vertical slice:
 - **L1 (`tt-kernels::tile_op`):**
   - <tile-generic op / indexing map / `TileFormat` edge attribute>
 - **L2 (`tt-kernels` graph, residency, barriers, channels):**
-  - <L1 (`l1::Requirements`), barriers, boundary contract fusion global lifetime local semaphores vs.>
+  - <L1 lifetimes (`l1::Requirements`), global barriers vs. local semaphores, fusion boundary contract>
 - **L3 (`tt-kernels::session`, `tt-isa`, `tt-firmware`):**
   - <`mover.rs` record/indirection, `.ttinsn`, `eth_e1.rs`, `program_cache.rs` impact>
 
@@ -97,40 +97,12 @@ When E2E latency is temporarily masked by adjacent unmigrated layers, gate verti
 
 ## 4. Secondary-Cliff Audit Checklist
 
-Every vertical slice must clear all five checks before full-model cutover:
+Every vertical slice must clear all six checks before full-model cutover:
 
 - [ ] **Firmware Size & Icache:** `cargo xtask fw-size` passes for `dm_b`, `dm_nc`, `role_t0..2`, and `eth_e1` with headroom; `TT_PROFILE_DETAIL=pipeline` shows no new icache-miss regression.
 - [ ] **Program Cache Footprint:** `program_cache.rs` entry count does not explode across shapes/formats (parameterize via runtime args/tables instead of specialized kernel images).
 - [ ] **L1 Space & Fragmentation:** `TT_SPACE_REPORT=1` confirms peak L1 allocation stays within budget without forcing smaller blocking factors or DRAM spills elsewhere in the graph.
-- [ ] **Numerics & Determinism:** Passes conformance / oracle gate under the declared contract (ADRs 0005 & 0006), including multi-step drift check if touching recurrent/KV/looped state.
+- [ ] **Numerics & Determinism:** Passes conformance / oracle gate under the declared contract (ADRs 0005, 0006, 0008), including multi-step drift check if touching recurrent/KV/looped state.
 - [ ] **Cross-Regime Non-Regression:** Prefill, batched decode, and single-op microbenchmarks stay within `≤ 0.5%` of baseline.
 - [ ] **L0 Fusion Overhead & Conformance:** Host-side `burn-tt::fusion` DAG/key-hashing time stays negligible on steady-state trace replay; cluster shapes don't explode `program_cache.rs`; and `burn-tt-conformance` fusion suites (`expected-failures-fusion*.toml`) stay green with zero new regressions.
 
----
-
-## 5. Automated Loop Harness Contract
-
-If an automated runner drives iterative optimization, configure its stopping condition to distinguish **true convergence** from a **structural stall**:
-
-```yaml
-loop_exit_states:
-  LANDED:
-    action: continue_inner_loop
-  KILLED:
-    action: try_next_regime1_hypothesis
-  CONVERGED:
-    require_all:
-      - no_regime1_candidate_above_threshold
-      - roofline_gap_ratio <= 1.8
-      - bucket_c_share < 0.20
-      - escalation_triggers_fired == 0
-    action: stop_success
-  STALLED_NEEDS_CODESIGN:
-    trigger_when:
-      - no_regime1_candidate_above_threshold
-      - any:
-          - roofline_gap_ratio > 1.8
-          - bucket_c_share >= 0.25
-          - escalation_triggers_fired > 0
-    action: run_phase3b_ablations_then_emit_stall_dossier_and_pause_for_codesign
-```

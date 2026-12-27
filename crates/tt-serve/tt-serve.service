@@ -1,0 +1,24 @@
+# tt-serve for one user, started at login or, with `loginctl enable-linger`, at boot.
+#
+#   install -Dm644 crates/tt-serve/tt-serve.service ~/.config/systemd/user/tt-serve.service
+#   $EDITOR ~/.config/tt-serve/config.toml       # README, "As a service"
+#   systemctl --user daemon-reload && systemctl --user enable --now tt-serve
+#   journalctl --user -fu tt-serve
+[Unit]
+Description=Language models on Tenstorrent cards (tt-serve)
+
+[Service]
+ExecStartPre=%h/.local/bin/tt-serve --config %E/tt-serve/config.toml --check
+ExecStart=%h/.local/bin/tt-serve --config %E/tt-serve/config.toml
+# A lost card, or a panic: the server says so and ends with an error.
+Restart=on-failure
+RestartSec=30
+# Killed with its cards open it can leave them needing a reset. A stop waits for the replies under way
+# (--grace), then for the card call or the trace under way, then for the cards to close.
+KillMode=mixed
+TimeoutStopSec=15min
+# A model is loaded and traced before the server listens; systemd does not wait for that.
+TimeoutStartSec=2min
+
+[Install]
+WantedBy=default.target

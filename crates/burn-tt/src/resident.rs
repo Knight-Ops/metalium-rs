@@ -1,5 +1,5 @@
 //! A dataset kept on the card, its batches selected there: what a traced training step reads
-//! instead of having each batch written to it (`docs/plans/data-parallel-training.md`, Stage 4).
+//! instead of having each batch written to it (`docs/guide/multi-card.md`).
 //!
 //! **Use.** Upload a dataset's columns once ([`ResidentSet::upload`]: inputs, targets, any
 //! rank-2 F32 or I32 table of `N` rows, higher ranks flattened to `[N, w]`), then select a batch

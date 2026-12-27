@@ -65,7 +65,7 @@ pub fn attention_sinks<B: Backend>(
 /// [`flash_block`]s ([`attention_sinks_flash`]).
 pub const FLASH_PAST: usize = 512;
 
-/// Attention with sinks as the shape decides (slice 8, ADR 0006's amendment): over at most
+/// Attention with sinks as the shape decides (ADR 0006's amendment): over at most
 /// [`FLASH_PAST`] positions one softmax, today's arithmetic bit for bit ([`attention_sinks`]);
 /// over more, flash-style blocks ([`attention_sinks_flash`]). Fixed by `l`, never by the backend or
 /// the units, so every backend computes the same arithmetic for a shape. Operands as
@@ -103,8 +103,8 @@ pub fn flash_block(l: usize) -> usize {
     (1usize << l.trailing_zeros()).min(FLASH_BLOCK)
 }
 
-/// [`attention_sinks`]' attention in flash-style blocks (ADR 0006's performance contract; the
-/// slice 8 record, `docs/plans/inkling-codesign-loop/slice-8-attention.md`): the keys in blocks of
+/// [`attention_sinks`]' attention in flash-style blocks (ADR 0006's performance contract;
+/// `docs/guide/attention.md`): the keys in blocks of
 /// [`flash_block`] positions, each block's own maximum, exponentials, sum and product with its
 /// values, then the blocks combined with the sink, in block order:
 ///
@@ -263,7 +263,7 @@ fn flash<B: Backend>(
             [p.matmul(vb), m, lb]
         }
     };
-    // The combine over the blocks as they lie, `[b h, nb, t, _]` (slice 10, S10.2): block `j`'s
+    // The combine over the blocks as they lie, `[b h, nb, t, _]`: block `j`'s
     // slice `[b h, 1, t, _]` of each part, folded in block order. Every op works on whole tiles;
     // swapping the blocks into rows first (`[b h, t, nb, _]`) made each part a native repack, a
     // fifth of a full-attention visit's trace entries at 32-row chunks. The same running maximum,

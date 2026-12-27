@@ -1,9 +1,9 @@
 //! The Tensix instruction set, generated from the specification.
 //!
-//! [`generated`] is produced by `cargo xtask gen-isa` from `Diagrams/Src/Bits32.lua`
+//! [`generated`] is produced by `cargo xtask gen-isa` from `Diagrams/Src/Bits32.py`
 //! at the revision `PINS.toml` pins, cross-checked against the `TT_*(…)` syntax
 //! block on the page that embeds each diagram. It is **generated, never
-//! transcribed**: 145 encodings and 814 bit fields, and hand-copying them is a
+//! transcribed**: 166 encodings and more than 900 bit fields, and hand-copying them is a
 //! guaranteed bug source. The five SFPU encoders that predate it were hand-written,
 //! and the tests that pinned them are what now check the generator.
 //!
@@ -25,11 +25,11 @@
 //!
 //! # Provenance
 //!
-//! The Blackhole documentation is a delta over Wormhole's, and `crate`'s module doc
-//! states the consequence: a fact sourced from a Wormhole page is a hypothesis. For
-//! the instruction set that is 79 of 145 encodings — too many to mark by hand, and
-//! the specification already knows the answer. Every [`InstructionDef`] carries its
-//! [`Provenance`], derived from which tree embeds its diagram. See that type.
+//! One page describes an instruction for Wormhole, Blackhole and Quasar together, and
+//! says where they differ. A layout it gives for Wormhole alone is a hypothesis here, so
+//! every [`InstructionDef`] carries its [`Provenance`], read from the page's own words. See
+//! that type. Encodings of Quasar alone are not in the table: they reuse opcodes of this
+//! chip's.
 
 pub mod generated;
 
@@ -130,30 +130,30 @@ impl Field {
 
 /// Which chip an encoding is evidence for.
 ///
-/// Derived from which documentation tree embeds the diagram, which is a fact rather
-/// than a naming convention — classifying by a `_BH` suffix would be a guess.
+/// Read from what the page says of each diagram ("On Blackhole, …, giving this
+/// encoding:"), which is a statement — classifying by a `_BH` suffix would be a guess. A
+/// page that says nothing speaks for every chip: `TensixTile/README.md` states that
+/// convention, and `xtask/src/gen_isa/syntax.rs` holds the rules.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Provenance {
-    /// A Blackhole page embeds this diagram. Authoritative.
+    /// The page gives this layout for Blackhole and not for Wormhole.
     Blackhole,
-    /// Only a Wormhole page embeds it, but the Blackhole tree carries the same page
-    /// stating the document is shared and the behaviour identical. Documented to
-    /// apply here, rather than assumed to.
+    /// The page gives this layout for Wormhole and Blackhole both.
     SharedWithWormhole,
-    /// Only a Wormhole page embeds it, and the Blackhole page of the same name
-    /// embeds a *different* diagram. **This layout is Wormhole's.** Such encodings
+    /// The page gives this layout for Wormhole and a *different* diagram for
+    /// Blackhole. **This layout is Wormhole's.** Such encodings
     /// live under `generated::encode::wormhole`, so reaching one on Blackhole has to
     /// be deliberate.
     SupersededOnBlackhole { by: &'static str },
-    /// Only a Wormhole page embeds it, and Blackhole has no such page at all.
+    /// The page gives this layout for Wormhole and draws none for Blackhole.
     /// **`UNVERIFIED`**: a hypothesis until silicon or the simulator says otherwise.
     WormholeOnly,
     /// **`MEASURED`, not documented.** The specification draws only Wormhole's
-    /// layout, and the `moved` fields were measured against ttsim to sit elsewhere
+    /// layout, and the `moved` fields were measured to sit elsewhere
     /// on Blackhole, by the gate(s) `evidence` names. Replaces that Wormhole layout,
     /// which becomes `SupersededOnBlackhole`. Every field *not* in `moved` is
     /// carried from the Wormhole diagram and is exactly as unverified as it was.
-    /// Enters the table only through `xtask/src/gen_isa/Bits32_BH.lua`.
+    /// Enters the table only through `xtask/src/gen_isa/Bits32_BH.py`.
     Measured {
         evidence: &'static str,
         moved: &'static [&'static str],
@@ -163,12 +163,6 @@ pub enum Provenance {
         /// Fields whose width differs from the Wormhole diagram's.
         widened: &'static [&'static str],
     },
-    /// **`CONFIRMED`, not documented.** Only a Wormhole page draws it and
-    /// Blackhole has none, but the gate(s) `evidence` names ran it on ttsim and
-    /// silicon with every field exercised, and found the Wormhole layout
-    /// unchanged. Enters the table only through `xtask/src/gen_isa/measured.rs`
-    /// (`CONFIRMED`).
-    Confirmed { evidence: &'static str },
 }
 
 impl Provenance {
@@ -217,7 +211,7 @@ impl InstructionDef {
         }
     }
 
-    /// The `Bits32.lua` diagram key, e.g. `SFPSTORE_BH`.
+    /// The `Bits32.py` diagram key, e.g. `SFPSTORE_BH`.
     ///
     /// Not the mnemonic: mode variants such as `UNPACR_Regular` and
     /// `UNPACR_FlushCache` are separate encodings of one mnemonic.
@@ -454,7 +448,7 @@ impl Instruction {
     /// The same instruction encoded as the operand of a `.ttinsn` pseudo-instruction.
     ///
     /// `.ttinsn IMM32` is `IMM32` rotated left by two bits
-    /// (`PushTensixInstruction.md:21`); the core rotates it back and stores the
+    /// (`PushTensixInstruction.md`); the core rotates it back and stores the
     /// result to `INSTRN_BUF_BASE`, which is what a `sw` there does. The point of
     /// the encoding is that adjacent `.ttinsn`s sit in the instruction stream, where
     /// the T0/T1/T2 instruction caches can fuse up to four of them into one push.
@@ -485,9 +479,9 @@ mod tests {
     fn the_table_has_the_expected_shape() {
         assert_eq!(
             ALL.len(),
-            165,
-            "instruction encodings: 145 diagrams, of which RMWCIB is four, plus 17 \
-             measured (`Bits32_BH.lua`)"
+            166,
+            "instruction encodings: 161 diagrams, of which RMWCIB is four, plus 2 \
+             measured (`Bits32_BH.py`)"
         );
         assert_eq!(ALL_LAYOUTS.len(), 19, "Src/Dst/NoC datum layouts");
     }
@@ -504,24 +498,19 @@ mod tests {
                 Provenance::SupersededOnBlackhole { .. } => "SupersededOnBlackhole",
                 Provenance::WormholeOnly => "WormholeOnly",
                 Provenance::Measured { .. } => "Measured",
-                Provenance::Confirmed { .. } => "Confirmed",
             };
             *counts.entry(name).or_default() += 1;
         }
-        assert_eq!(counts["Blackhole"], 39);
-        assert_eq!(counts["SharedWithWormhole"], 24);
+        assert_eq!(counts["Blackhole"], 33);
+        assert_eq!(counts["SharedWithWormhole"], 99);
         assert_eq!(counts["SupersededOnBlackhole"], 28);
         assert_eq!(
-            counts["WormholeOnly"], 53,
-            "half the instruction set is a hypothesis; that is the point of recording it"
+            counts["WormholeOnly"], 4,
+            "the `UNPACR_NOP` forms the page draws for Wormhole alone"
         );
         assert_eq!(
-            counts["Measured"], 17,
-            "MVMUL, the six MOV*, ELWADD, ELWSUB, ELWMUL, DOTPV, SHIFTXB, ZEROACC, GMPOOL, GAPOOL, UNPACR_NOP_ZEROSRC, UNPACR_NOP_SETDVALID"
-        );
-        assert_eq!(
-            counts["Confirmed"], 4,
-            "MOP, MOP_CFG (step36_mop), ADDDMAREG (step38_gpr_add), MULDMAREG (step100_scalar_config)"
+            counts["Measured"], 2,
+            "UNPACR_NOP_ZEROSRC, UNPACR_NOP_SETDVALID"
         );
     }
 

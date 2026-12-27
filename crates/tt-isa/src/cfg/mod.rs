@@ -2,7 +2,7 @@
 //!
 //! The field table in [`generated`] is produced by `cargo xtask gen-cfg` from
 //! tt-metal's `cfg_defines.h` at the commit `PINS.toml` records — the same commit
-//! `BackendConfiguration.md:17` cites. It is **generated, never transcribed**:
+//! `BackendConfiguration.md` cites. It is **generated, never transcribed**:
 //! there are 820 fields, and hand-copying them is a guaranteed bug source.
 //!
 //! # The two variables, and why they are different types
@@ -437,7 +437,7 @@ mod tests {
 
     #[test]
     fn the_whole_region_fits_the_documented_aperture() {
-        // TENSIX_CFG_BASE spans 0xFFEF_0000..=0xFFEF_FFFF (BabyRISCV/README.md:135).
+        // TENSIX_CFG_BASE spans 0xFFEF_0000..=0xFFEF_FFFF (BabyRISCV/README.md:271).
         let t = ThreadConfigField::new((THD_STATE_SIZE - 1) as u16, 0, 0xFFFF);
         let last = t.riscv_read_address(THREAD_CONFIG_BANKS - 1);
         assert!(

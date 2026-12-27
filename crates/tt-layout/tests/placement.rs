@@ -2,7 +2,7 @@
 //!
 //! # What this gate can and cannot establish
 //!
-//! `UNPACR_Regular.md:55-212` determines the byte offset of a datum **given its
+//! `UNPACR_Regular.md` determines the byte offset of a datum **given its
 //! `(W, Z, Y, X)` coordinate**. That much is specification, and the first two tests
 //! here check it against a transcription of the formula written from the document
 //! rather than by calling [`tt_isa::tile::TileImage`].

@@ -210,7 +210,7 @@ fn l3_release_zeroes_local_ram_unless_disable_reset_is_set() {
                 dev.set_core_reset(&w, tile, core, false).unwrap();
 
                 let (kept, zero) = census(dev, &w, tile, core);
-                // Speculative (`BabyRISCV/README.md:163-173`): the first silicon
+                // Speculative (`BabyRISCV/README.md:308-318`): the first silicon
                 // run of a `j .` read loop + 4, the sequential fetch past the jump,
                 // so the snapshot names the loop or the word after it, nothing else.
                 let pcs: std::collections::BTreeSet<u32> = (0..16)

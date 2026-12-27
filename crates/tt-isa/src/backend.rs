@@ -10,7 +10,7 @@
 //! RISC-V can write `Config` with `sw` (see `tt_firmware::cfg`), but it cannot write
 //! `ThreadConfig` at all — `SETC16` is the only path, and `UNPACR` with
 //! `UnpackToDst` reads `ThreadConfig[CurrentThread].SRCA_SET_SetOvrdWithAddr` and
-//! calls `UndefinedBehavior()` if it is set (`UNPACR_Regular.md:313`), so at least
+//! calls `UndefinedBehavior()` if it is set (`UNPACR_Regular.md`), so at least
 //! one `SETC16` is mandatory for the unpacker path regardless.
 //!
 //! Emitting configuration as Tensix instructions also means a host-side test stages
@@ -32,7 +32,7 @@ use crate::isa::{self};
 
 pub use crate::isa::Instruction;
 
-/// Tensix GPRs per thread (`ScalarUnit.md:30`: `uint32_t GPRs[3][64]`).
+/// Tensix GPRs per thread (`ScalarUnit.md`: `uint32_t GPRs[3][64]`).
 pub const GPR_COUNT: u32 = 64;
 
 /// `Config` words in one bank, and therefore the exclusive upper bound on a
@@ -42,7 +42,7 @@ pub const CONFIG_INDEX_LIMIT: u32 = crate::cfg::CONFIG_WORDS_PER_BANK;
 
 /// The `Config` word whose every write is a configuration reset.
 ///
-/// `BackendConfiguration.md:40`: writing anything here, except via `RMWCIB`, zeroes
+/// `BackendConfiguration.md`: writing anything here, except via `RMWCIB`, zeroes
 /// `Config[i][0 .. GLOBAL_CFGREG_BASE_ADDR32]`.
 pub const STATE_RESET_EN_ADDR32: u16 = crate::cfg::generated::alu::STATE_RESET_EN.addr32();
 
@@ -177,7 +177,7 @@ impl core::fmt::Display for EncodeError {
             EncodeError::WouldResetConfig => write!(
                 f,
                 "a write to STATE_RESET_EN zeroes every Config word below \
-                 GLOBAL_CFGREG_BASE_ADDR32 (BackendConfiguration.md:40), not just \
+                 GLOBAL_CFGREG_BASE_ADDR32 (BackendConfiguration.md), not just \
                  the field asked for"
             ),
             EncodeError::FieldTooLarge { name, value, bits } => {
@@ -237,7 +237,7 @@ pub fn write_prng_seed(gpr: u32, seed: u32) -> Result<[Instruction; 4], EncodeEr
 /// `WRCFG`: copy one GPR into one `Config` word of the bank the issuing thread's
 /// `CFG_STATE_ID_StateID` selects.
 ///
-/// Refuses [`STATE_RESET_EN_ADDR32`]. `BackendConfiguration.md:40` says writing
+/// Refuses [`STATE_RESET_EN_ADDR32`]. `BackendConfiguration.md` says writing
 /// *anything* to that word — by any instruction but `RMWCIB` — instantaneously
 /// zeroes every `Config` word below `GLOBAL_CFGREG_BASE_ADDR32`. It is a
 /// whole-configuration reset wearing the shape of an ordinary field write, and
@@ -270,7 +270,7 @@ pub const fn write_word(gpr: u32, addr32: u16) -> Result<Instruction, EncodeErro
 /// Zero every `Config` word below `GLOBAL_CFGREG_BASE_ADDR32`, on purpose.
 ///
 /// The spec's own whole-configuration reset: any write to `STATE_RESET_EN` other
-/// than by `RMWCIB` does it (`BackendConfiguration.md:40`). [`write_word`] refuses
+/// than by `RMWCIB` does it (`BackendConfiguration.md`). [`write_word`] refuses
 /// that write because an *accidental* one looks like an ordinary field write;
 /// this is the deliberate form. Needed on silicon, where `Config` outlives the
 /// program that wrote it -- including tt-metal's: a tile it had used still held
@@ -729,6 +729,98 @@ pub const fn wait_for_matrix(before: Before) -> Result<Instruction, EncodeError>
     stallwait(block::MATRIX | before.0, cond::MATRIX_BUSY)
 }
 
+/// CFGSHIFTMASK ALU operations, in specification order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum ConfigOperation {
+    Or,
+    And,
+    Xor,
+    Add,
+    OrNot,
+    AndNot,
+    XorNot,
+    Sub,
+}
+/// Replace clears the rotated mask before applying the ALU operation;
+/// Preserve applies the operation directly to the existing destination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum MaskMode {
+    Replace,
+    Preserve,
+}
+/// Scratch words are global across banks. CurrentThread selects slot 0/1/2
+/// by issuing thread, not a bank-local value. Serialize shared scratch use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Scratch {
+    Slot0,
+    Slot1,
+    Slot2,
+    CurrentThread,
+}
+
+/// Read a whole Config word from the issuing thread's selected bank.
+/// The wait blocks every subsequent consumer until the Configuration Unit retires.
+/// This accepts word indices, never ThreadConfig fields.
+pub fn read_word(result_gpr: u32, addr32: u16) -> Result<[Instruction; 2], EncodeError> {
+    check_gpr(result_gpr)?;
+    if u32::from(addr32) >= CONFIG_INDEX_LIMIT {
+        return Err(EncodeError::ConfigIndexOutOfBounds {
+            index: addr32.into(),
+        });
+    }
+    Ok([
+        encode::rdcfg(result_gpr, addr32.into()).map_err(EncodeError::from_isa)?,
+        stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY)?,
+    ])
+}
+
+/// Mutate only scratch words or THCON_SEC0/1_REG3_Base_address.
+/// Drain active unpackers before changing base addresses. Scratch is shared
+/// across both banks and all threads, so callers must serialize its use.
+/// Width is 1–32 bits; rotation is a right rotation of 0–31 bits.
+pub fn modify_word(
+    target: u16,
+    scratch: Scratch,
+    operation: ConfigOperation,
+    mask_mode: MaskMode,
+    width: u32,
+    rotation: u32,
+) -> Result<[Instruction; 2], EncodeError> {
+    use crate::cfg::generated::{global, thcon};
+    if ![
+        global::SCRATCH_SEC0_val.addr32(),
+        global::SCRATCH_SEC1_val.addr32(),
+        global::SCRATCH_SEC2_val.addr32(),
+        thcon::THCON_SEC0_REG3_Base_address.addr32(),
+        thcon::THCON_SEC1_REG3_Base_address.addr32(),
+    ]
+    .contains(&target)
+    {
+        return Err(EncodeError::InvalidMutationTarget { index: target });
+    }
+    if !(1..=32).contains(&width) {
+        return Err(EncodeError::BadMaskWidth { width });
+    }
+    if rotation > 31 {
+        return Err(EncodeError::BadRotation { rotation });
+    }
+    Ok([
+        encode::Cfgshiftmask::ZERO
+            .cfg_index(target.into())
+            .scratch_index(scratch as u32)
+            .alu_mode(operation as u32)
+            .mask_mode(mask_mode as u32)
+            .mask_width(width - 1)
+            .rotate_amt(rotation)
+            .encode()
+            .map_err(EncodeError::from_isa)?,
+        stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY)?,
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -972,7 +1064,7 @@ mod tests {
     fn the_stall_masks_are_blackholes() {
         assert_eq!(
             defs::STALLWAIT.page(),
-            "BlackholeA0/TensixTile/TensixCoprocessor/STALLWAIT.md"
+            "TensixTile/TensixCoprocessor/STALLWAIT.md"
         );
         assert!(defs::STALLWAIT.provenance().is_documented_for_blackhole());
         // Nine block bits and thirteen condition bits, per the page's own tables.
@@ -985,96 +1077,4 @@ mod tests {
             "C12 is the highest condition bit"
         );
     }
-}
-
-/// CFGSHIFTMASK ALU operations, in specification order.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u32)]
-pub enum ConfigOperation {
-    Or,
-    And,
-    Xor,
-    Add,
-    OrNot,
-    AndNot,
-    XorNot,
-    Sub,
-}
-/// Replace clears the rotated mask before applying the ALU operation;
-/// Preserve applies the operation directly to the existing destination.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u32)]
-pub enum MaskMode {
-    Replace,
-    Preserve,
-}
-/// Scratch words are global across banks. CurrentThread selects slot 0/1/2
-/// by issuing thread, not a bank-local value. Serialize shared scratch use.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u32)]
-pub enum Scratch {
-    Slot0,
-    Slot1,
-    Slot2,
-    CurrentThread,
-}
-
-/// Read a whole Config word from the issuing thread's selected bank.
-/// The wait blocks every subsequent consumer until the Configuration Unit retires.
-/// This accepts word indices, never ThreadConfig fields.
-pub fn read_word(result_gpr: u32, addr32: u16) -> Result<[Instruction; 2], EncodeError> {
-    check_gpr(result_gpr)?;
-    if u32::from(addr32) >= CONFIG_INDEX_LIMIT {
-        return Err(EncodeError::ConfigIndexOutOfBounds {
-            index: addr32.into(),
-        });
-    }
-    Ok([
-        encode::rdcfg(result_gpr, addr32.into()).map_err(EncodeError::from_isa)?,
-        stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY)?,
-    ])
-}
-
-/// Mutate only scratch words or THCON_SEC0/1_REG3_Base_address.
-/// Drain active unpackers before changing base addresses. Scratch is shared
-/// across both banks and all threads, so callers must serialize its use.
-/// Width is 1–32 bits; rotation is a right rotation of 0–31 bits.
-pub fn modify_word(
-    target: u16,
-    scratch: Scratch,
-    operation: ConfigOperation,
-    mask_mode: MaskMode,
-    width: u32,
-    rotation: u32,
-) -> Result<[Instruction; 2], EncodeError> {
-    use crate::cfg::generated::{global, thcon};
-    if ![
-        global::SCRATCH_SEC0_val.addr32(),
-        global::SCRATCH_SEC1_val.addr32(),
-        global::SCRATCH_SEC2_val.addr32(),
-        thcon::THCON_SEC0_REG3_Base_address.addr32(),
-        thcon::THCON_SEC1_REG3_Base_address.addr32(),
-    ]
-    .contains(&target)
-    {
-        return Err(EncodeError::InvalidMutationTarget { index: target });
-    }
-    if !(1..=32).contains(&width) {
-        return Err(EncodeError::BadMaskWidth { width });
-    }
-    if rotation > 31 {
-        return Err(EncodeError::BadRotation { rotation });
-    }
-    Ok([
-        encode::Cfgshiftmask::ZERO
-            .cfg_index(target.into())
-            .scratch_index(scratch as u32)
-            .alu_mode(operation as u32)
-            .mask_mode(mask_mode as u32)
-            .mask_width(width - 1)
-            .rotate_amt(rotation)
-            .encode()
-            .map_err(EncodeError::from_isa)?,
-        stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY)?,
-    ])
 }

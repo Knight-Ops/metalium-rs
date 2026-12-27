@@ -1,7 +1,7 @@
-//! A probe of Inkling's routed MoE in traces (`docs/completed-plans/sparse-moe.md` phase 3): how long the toy
+//! A probe of Inkling's routed MoE in traces (`docs/guide/mixture-of-experts.md`): how long the toy
 //! model's traced generator takes to build with prompt chunks of one row, every step routed one token
 //! at a time, with the routed form and with the dense, and what its steps take, residency planned as
-//! by default (`docs/plans/residency-scaling.md`). Printed; nothing is asserted but that each finishes.
+//! by default (`docs/guide/l1-residency.md`). Printed; nothing is asserted but that each finishes.
 //! Silicon only.
 
 mod ladder_support;

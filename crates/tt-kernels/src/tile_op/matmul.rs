@@ -40,8 +40,13 @@ pub struct Side {
 /// How a product's output tiles and terms are cut into runs.
 pub enum Schedule {
     /// `[mb, nb]` blocks of output tiles (`tiles`, `[mb, kq, nb]`), a job each, `K` in chunks of
-    /// `kq` continued in L1 halves ([`Combine::L1Halves`]; `docs/plans/prefill-operand-reuse.md`).
-    BlockStream { tiles: [usize; 3] },
+    /// `kq` continued in L1 halves ([`Combine::L1Halves`]; `docs/guide/matmul.md`).
+    /// With `stacked`, a one-tile-row product's `A` read from its stack of that many rows
+    /// (`tensor::stack_rows`), each chunk whole tiles of it.
+    BlockStream {
+        tiles: [usize; 3],
+        stacked: Option<(TensorRef, usize)>,
+    },
     /// `K` whole in `Dst` ([`Combine::InDst`]): `[mc, nc]` blocks, or one tile row's columns in
     /// the runs `cols` deals (`tensor::thin_runs`), staged in alternating halves under
     /// [`Staging::SlotsHalf`]; `A` held across a unit's blocks where `resident_a` (or packed).
@@ -73,6 +78,9 @@ pub enum Schedule {
 /// output rounded to BF16 once its `K` chain is done, in the run of its last `K` chunk, and packed
 /// as BF16 into a BF16 result. Every partial before stays FP32, in `Dst` or an L1 half; the
 /// schedule whose partials go through the result in GDDR (`KBlocks`) is refused a BF16 one.
+/// `pack` lays each run's outputs in L1 ([`matmul::PackLayout`]): as tiles, or as the rows of
+/// one tile row's block (an FP32 result, `K` whole in `Dst`, one tile row a run), which the
+/// caller's writer then writes as rows (`tensor::matmul_grouped`'s dense rows).
 #[allow(clippy::too_many_arguments)]
 pub fn matmul(
     a: Side,
@@ -84,6 +92,7 @@ pub fn matmul(
     packed: Option<TensorRef>,
     schedule: Schedule,
     out: matmul::Out,
+    pack: matmul::PackLayout,
 ) -> Result<TileOp> {
     if out != matmul::Out::Fp32 && matches!(schedule, Schedule::KBlocks { .. }) {
         return Err(TensorError::Shape(format!(
@@ -91,9 +100,17 @@ pub fn matmul(
              pass through the result ([{m}, {k}] @ [{k}, {n}])"
         )));
     }
+    if pack == matmul::PackLayout::Rows
+        && (out != matmul::Out::Fp32 || !matches!(schedule, Schedule::Blocks { .. }))
+    {
+        return Err(TensorError::Shape(format!(
+            "a product packed as rows: an FP32 result with `K` whole in `Dst`, not {out:?} \
+             ([{m}, {k}] @ [{k}, {n}])"
+        )));
+    }
     let out_elem = result_elem(out);
     let combine = match &schedule {
-        Schedule::BlockStream { tiles } => Combine::L1Halves { chunk: tiles[1] },
+        Schedule::BlockStream { tiles, .. } => Combine::L1Halves { chunk: tiles[1] },
         Schedule::Blocks { .. } => Combine::InDst,
         Schedule::KBlocks { k_block } => Combine::GddrPartials { chunk: *k_block },
         Schedule::Stream { kq, .. } => Combine::L1Halves { chunk: *kq },
@@ -126,9 +143,27 @@ pub fn matmul(
             "a product on TileOp reads its tiles into slots, not as the host stages them".into(),
         ));
     }
-    let a_layout = match packed {
-        Some(row) => Layout::Packed { tiles: a.at, row },
-        None => Layout::Tiles(a.at),
+    let a_layout = match (packed, &schedule) {
+        (Some(row), _) => Layout::Packed { tiles: a.at, row },
+        (
+            None,
+            &Schedule::BlockStream {
+                tiles,
+                stacked: Some((stack, rows)),
+            },
+        ) => {
+            if m > rows || a.transposed || !tensor::stacks(tiles[1]) {
+                return Err(TensorError::Shape(format!(
+                    "[{m}, {k}] @ [{k}, {n}] of an `A` stacked {rows} rows a tile"
+                )));
+            }
+            Layout::Stacked {
+                tiles: a.at,
+                stack,
+                rows,
+            }
+        }
+        _ => Layout::Tiles(a.at),
     };
     Ok(TileOp {
         domain: vec![
@@ -164,9 +199,11 @@ pub fn matmul(
                             }
                     )),
             b_runs: b_runs(&b, unpack_b, packed.is_some(), &schedule, [k, n]),
+            one_row: m.div_ceil(32) == 1,
             kt: k.div_ceil(32),
             schedule,
             out,
+            pack,
         }),
         contract: NumericContract::Program,
         out: ([m, n], out_elem),
@@ -234,10 +271,15 @@ struct Mma {
     /// (`tensor::channel_runs`). The pairs name the same tiles in the same order, so the sum is
     /// the same.
     b_runs: Option<usize>,
+    /// Whether the product is one tile row: a streamed block's `B` then lies against the arena's end,
+    /// where a unit can read it ahead ([`matmul::block_stream_requirements`]).
+    one_row: bool,
     kt: usize,
     schedule: Schedule,
     /// How the result is packed, in the run of each output's last `K` chunk ([`matmul()`]).
     out: matmul::Out,
+    /// How a run's outputs lie in L1 ([`matmul::PackLayout`]).
+    pack: matmul::PackLayout,
 }
 
 /// The columns `cols` deals, or every `every`.
@@ -251,7 +293,8 @@ fn cols_of(cols: &Option<Vec<Range<usize>>>, every: usize) -> Cols<'_> {
 /// What a run of [`Mma`] needs, by shape: the requirements are built once a shape.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Shape {
-    BlockStream([usize; 3], Slots),
+    /// With whether both of `B`'s halves lie against the arena's end.
+    BlockStream([usize; 3], Slots, bool),
     Slots([usize; 3], usize, bool, Slots),
     KBlock(usize, usize, Slots),
     Stream(usize, usize, u64),
@@ -310,7 +353,9 @@ impl Microkernel for Mma {
             return Err(at.refused());
         };
         let shape = match &self.schedule {
-            Schedule::BlockStream { tiles } => Shape::BlockStream(*tiles, self.route.slots()),
+            Schedule::BlockStream { tiles, .. } => {
+                Shape::BlockStream(*tiles, self.route.slots(), self.one_row)
+            }
             Schedule::Blocks { staging, .. } => {
                 let (a_slots, slots, top_b) = self.slots(chunk.tiles, *staging);
                 Shape::Slots(chunk.tiles, a_slots, top_b, slots)
@@ -324,7 +369,9 @@ impl Microkernel for Mma {
             }
         };
         Ok(allocate::declared(&MEMO, shape, || match shape {
-            Shape::BlockStream(tiles, slots) => matmul::block_stream_requirements(tiles, slots),
+            Shape::BlockStream(tiles, slots, b_top) => {
+                matmul::block_stream_requirements(tiles, slots, b_top)
+            }
             Shape::Slots(tiles, a_slots, top_b, slots) => {
                 matmul::matmul_requirements_placed(tiles, a_slots, top_b, slots).req
             }
@@ -369,9 +416,13 @@ impl Microkernel for Mma {
             mop,
         };
         match &self.schedule {
-            Schedule::BlockStream { tiles: shape } => {
-                let mut layout = BlockStreamLayout::placed(*shape, route.slots(), l1);
+            Schedule::BlockStream {
+                tiles: shape,
+                stacked,
+            } => {
+                let mut layout = BlockStreamLayout::placed(*shape, route.slots(), self.one_row, l1);
                 layout.b_by_column = self.b_by_column;
+                layout.a_stacked = stacked.map(|(_, rows)| [rows, k0 % (32 / rows)]);
                 let (chunk, _) = layout.chunk(c, tiles);
                 // The `Dst` pass: the block row's subblocks, half-sync (`tile_op::dst`).
                 let dst = matmul::dst_row_plan(cols);
@@ -442,12 +493,25 @@ impl Microkernel for Mma {
                     true => matmul::packed_a_pairs(&outputs, a_at, 0, route.packed_row_bytes()),
                     false => outputs,
                 };
+                let rows = self.pack == matmul::PackLayout::Rows;
+                if rows
+                    && (tiles[0] != 1
+                        || live != LiveRows::All
+                        || !matmul::untilized_fits(outputs[0].out, tiles[2]))
+                {
+                    return Err(TensorError::Shape(format!(
+                        "a product packed as rows: one whole tile row a run, its block within \
+                         the packer's stride, not {tiles:?} ({live:?})"
+                    )));
+                }
                 // The cache tells the stagings and halves apart: their programs name different
                 // addresses.
                 let variant = half.map_or(0, |h| 1 + u32::from(h))
                     | if self.packed { 0x40 } else { 0 }
                     | if self.b_by_column { 0x100 } else { 0 }
-                    | runs.map_or(0, |n| 0x200 | (n as u32) << 12);
+                    | runs.map_or(0, |n| 0x200 | (n as u32) << 12)
+                    | if rows { 0x400 } else { 0 };
+                let pack = self.pack;
                 let (roles, mop) = matmul::kernel_programs(
                     tiles,
                     variant,
@@ -468,6 +532,7 @@ impl Microkernel for Mma {
                             unpack_b,
                             live,
                             out,
+                            pack,
                         )
                     },
                 );
@@ -586,7 +651,7 @@ impl Microkernel for Mma {
 
     fn block(&self) -> Option<Blocks<'_>> {
         Some(match &self.schedule {
-            Schedule::BlockStream { tiles } => Blocks {
+            Schedule::BlockStream { tiles, .. } => Blocks {
                 rows: tiles[0],
                 cols: Cols::Every(tiles[2]),
                 pipelined: false,
@@ -688,6 +753,9 @@ pub(crate) struct Plan {
     pub(crate) deal: Option<Vec<u32>>,
     /// How the result is packed ([`matmul()`]): FP32, or BF16 into a BF16 result.
     pub(crate) out: matmul::Out,
+    /// How a run's outputs lie in L1 ([`matmul::PackLayout`]): rows only for a caller that
+    /// rewrites the scatters to write them (`tensor::matmul_grouped`'s dense rows).
+    pub(crate) pack: matmul::PackLayout,
     /// How its units share their reads of `A` (`tile_op::reuse`): a one-tile-row product of
     /// several rows, its blocks or `K` chunks dealt as unshared ([`crate::tensor::thin_share`]).
     /// Only where its jobs are the first pushed (`push_jobs` onto an empty list): a shared deal
@@ -755,6 +823,7 @@ impl Plan {
             self.packed_a,
             schedule,
             self.out,
+            self.pack,
         )?;
         op.results[0].layout = crate::tile_op::Layout::Tiles(rc);
         op.ahead = self.busy.clone();
@@ -911,5 +980,21 @@ impl Plan {
         }
         jobs.extend(laid);
         Ok(tiles)
+    }
+}
+
+#[cfg(test)]
+mod stacked {
+    use super::*;
+
+    #[test]
+    fn a_chunk_s_stacked_tiles_fit_where_its_own_do() {
+        let slot = TileFormat::BF16.slot_bytes() as usize;
+        for each in [4usize, 8, 16] {
+            for kq in (1..=128).filter(|&kq| tensor::stacks(kq)) {
+                let most = (kq + each - 1).div_ceil(each);
+                assert!(most * TILE_SLOT as usize <= kq * slot, "{kq} of {each}");
+            }
+        }
     }
 }

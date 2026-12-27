@@ -1,5 +1,5 @@
-//! The chunkwise (WY) delta rule's exact value and a rigorous bound on any evaluation's error
-//! (qwen4-loop 6.13a): the oracle and tolerance of `qwen35::delta_rule_chunkwise` on flex and on
+//! The chunkwise (WY) delta rule's exact value and a rigorous bound on any evaluation's error:
+//! the oracle and tolerance of `qwen35::delta_rule_chunkwise` on flex and on
 //! the card, derived, not guessed.
 //!
 //! Each quantity is computed in f64 (`v`) beside a componentwise bound `e` on both the f64

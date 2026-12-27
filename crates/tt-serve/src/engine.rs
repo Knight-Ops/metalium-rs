@@ -1,46 +1,91 @@
-//! The generation loop: one request at a time on the thread that owns the card, each token sent
-//! as it is chosen.
-//!
-//! A request's prompt is prefilled from position 0 (no cache is kept between requests), then each
-//! chosen token is fed back until an end id, `max_tokens`, or the cache's last position. The
-//! receiver going away (a client that disconnected, a stop string found) ends it at the next
-//! token.
+//! What the server's engine is given and answers with ([`Job`], [`Event`]), and a generator of one
+//! sequence ([`Decoder`]) as the scheduler of [`crate::slots`] drives it: a decoder of one slot
+//! ([`OneSlot`]).
 
-use std::sync::mpsc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{mpsc, Arc};
 
 use tokio::sync::mpsc::UnboundedSender;
 use tt_models::generate::TracedGenerator;
-use tt_models::generate::{Draws, FixedShapeDecoder, GenerateError, Sampler, TracedBackend};
+use tt_models::generate::{FixedShapeDecoder, GenerateError, Sampler, TracedBackend};
+use tt_models::pipeline::{Prompted, StagedDecoder, TracedPipeline};
 
-/// What the engine drives: a traced generator, or a test's stand-in.
+use crate::grammar::Rules;
+use crate::slots::{self, IsLost, Pick, Policy, SlotDecoder};
+
+/// A generator of one sequence at a time: a traced one, or a test's stand-in.
 pub trait Decoder {
     /// Positions the cache holds: a prompt and its reply together fit in them.
     fn max_len(&self) -> usize;
-    /// Prefill `prompt` from position 0 and choose the token after it (a sampler's noise read
-    /// from `draws`).
-    fn first(
+    /// [`SlotDecoder::chunk_rows`].
+    fn chunk_rows(&self) -> usize;
+    /// [`SlotDecoder::turn_rows`].
+    fn turn_rows(&self) -> usize {
+        self.chunk_rows()
+    }
+    /// The furthest position a prompt can be read on from, its first `common` tokens the last
+    /// prompt's: a multiple of [`Self::chunk_rows`], at most `common`. 0, the default, is always right.
+    fn resumes(&self, common: usize) -> usize {
+        let _ = common;
+        0
+    }
+    /// [`SlotDecoder::recalls`].
+    fn recalls(&self, prompt: &[i32], common: usize) -> usize {
+        let _ = (prompt, common);
+        0
+    }
+    /// [`SlotDecoder::recall`]: [`Self::resumes`] is then of `prompt`.
+    fn recall(&self, prompt: &[i32], common: usize) -> Result<usize, GenerateError> {
+        let _ = (prompt, common);
+        Ok(0)
+    }
+    /// Keep earlier prompts, as many as fit in `bytes` of each card: the positions there is room for
+    /// (`TracedGenerator::keep_sequences`).
+    fn keep_sequences(&self, bytes: u64) -> Result<usize, GenerateError> {
+        let _ = bytes;
+        Ok(0)
+    }
+    /// Read a prompt's `tokens` from position `start` on: 0, where [`Self::resumes`] said, or where
+    /// the call before ended. With `last`, they are the prompt's last, and the token after them is
+    /// chosen and returned.
+    fn read(
         &self,
-        prompt: &[i32],
-        sampler: &Sampler,
-        draws: &mut Draws,
-    ) -> Result<i32, GenerateError>;
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+    ) -> Result<Option<i32>, GenerateError>;
+    /// [`SlotDecoder::chunk_while`].
+    fn read_while(
+        &self,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<Prompted<Option<i32>>, GenerateError> {
+        let _ = go_on;
+        self.read(tokens, start, last).map(Prompted::All)
+    }
     /// Feed `token` at `position` and choose the token after it.
-    fn next(
+    fn next(&self, token: i32, position: usize, pick: Pick<'_>) -> Result<i32, GenerateError>;
+    /// [`SlotDecoder::choose_again`].
+    fn choose_again(
         &self,
-        token: i32,
         position: usize,
-        sampler: &Sampler,
-        draws: &mut Draws,
-    ) -> Result<i32, GenerateError>;
-    /// `steps` greedy tokens after `prompt` by the generator's own loop
-    /// (`TracedGenerator::generate_tokens`, which the model gates hold to HuggingFace): the
-    /// oracle a gate checks the engine's replies against. `None` for a decoder that has none.
+        allowed: &dyn Fn(usize) -> bool,
+        pick: Pick<'_>,
+    ) -> Result<i32, GenerateError> {
+        let _ = (position, allowed, pick);
+        Err(slots::no_second_choice())
+    }
     /// Sampled picks replay their captured choices, or run them eagerly
     /// (`TracedGenerator::set_sampler_capture`): a gate's comparison of the two. Nothing for a
     /// decoder that captures nothing.
     fn set_sampler_capture(&self, on: bool) {
         let _ = on;
     }
+    /// `steps` greedy tokens after `prompt` by the generator's own loop
+    /// (`TracedGenerator::generate_tokens`, which the model gates hold to HuggingFace): the
+    /// oracle a gate checks the engine's replies against. `None` for a decoder that has none.
     fn reference_greedy(
         &self,
         prompt: &[i32],
@@ -52,31 +97,62 @@ pub trait Decoder {
 }
 
 impl<M: FixedShapeDecoder<B>, B: TracedBackend> Decoder for TracedGenerator<'_, M, B> {
-    fn set_sampler_capture(&self, on: bool) {
-        TracedGenerator::set_sampler_capture(self, on);
-    }
-
     fn max_len(&self) -> usize {
         TracedGenerator::max_len(self)
     }
 
-    fn first(
-        &self,
-        prompt: &[i32],
-        sampler: &Sampler,
-        draws: &mut Draws,
-    ) -> Result<i32, GenerateError> {
-        self.prefill_token_with(prompt, sampler, draws)
+    fn chunk_rows(&self) -> usize {
+        self.shapes().largest_chunk()
     }
 
-    fn next(
+    fn turn_rows(&self) -> usize {
+        // A chunk's host rows are made while the chunk before it runs, within one call.
+        match self.model().host_rows() {
+            0 => self.chunk_rows(),
+            _ => usize::MAX,
+        }
+    }
+
+    fn resumes(&self, common: usize) -> usize {
+        TracedGenerator::resumes(self, common)
+    }
+
+    fn recalls(&self, prompt: &[i32], common: usize) -> usize {
+        TracedGenerator::recalls(self, prompt, common)
+    }
+
+    fn recall(&self, prompt: &[i32], common: usize) -> Result<usize, GenerateError> {
+        TracedGenerator::recall(self, prompt, common)
+    }
+
+    fn keep_sequences(&self, bytes: u64) -> Result<usize, GenerateError> {
+        TracedGenerator::keep_sequences(self, bytes)
+    }
+
+    fn read(
         &self,
-        token: i32,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+    ) -> Result<Option<i32>, GenerateError> {
+        self.prefill_on(tokens, start, last.map(|p| (p.sampler, p.draws)))
+    }
+
+    fn next(&self, token: i32, position: usize, pick: Pick<'_>) -> Result<i32, GenerateError> {
+        self.decode_token_with(token, position, pick.sampler, pick.draws)
+    }
+
+    fn choose_again(
+        &self,
         position: usize,
-        sampler: &Sampler,
-        draws: &mut Draws,
+        allowed: &dyn Fn(usize) -> bool,
+        pick: Pick<'_>,
     ) -> Result<i32, GenerateError> {
-        self.decode_token_with(token, position, sampler, draws)
+        TracedGenerator::choose_again(self, position, allowed, pick.sampler, pick.draws)
+    }
+
+    fn set_sampler_capture(&self, on: bool) {
+        TracedGenerator::set_sampler_capture(self, on);
     }
 
     fn reference_greedy(
@@ -87,6 +163,289 @@ impl<M: FixedShapeDecoder<B>, B: TracedBackend> Decoder for TracedGenerator<'_, 
         // The server's generators are built by `TracedGenerator::new`: their own sampler is greedy.
         Some(self.generate_tokens(prompt, steps).map(|t| t.tokens))
     }
+}
+
+/// A model's layers in two stages, one on each of two cards (Qwen4).
+impl<B: TracedBackend, M: StagedDecoder<B> + Sync> Decoder for TracedPipeline<'_, M, B> {
+    fn max_len(&self) -> usize {
+        TracedPipeline::max_len(self)
+    }
+
+    fn chunk_rows(&self) -> usize {
+        self.shapes().largest_chunk()
+    }
+
+    fn turn_rows(&self) -> usize {
+        // The chunks of one call overlap on the two cards.
+        usize::MAX
+    }
+
+    fn resumes(&self, common: usize) -> usize {
+        TracedPipeline::resumes(self, common)
+    }
+
+    fn recalls(&self, prompt: &[i32], common: usize) -> usize {
+        TracedPipeline::recalls(self, prompt, common)
+    }
+
+    fn recall(&self, prompt: &[i32], common: usize) -> Result<usize, GenerateError> {
+        TracedPipeline::recall(self, prompt, common)
+    }
+
+    fn keep_sequences(&self, bytes: u64) -> Result<usize, GenerateError> {
+        TracedPipeline::keep_sequences(self, bytes)
+    }
+
+    fn read(
+        &self,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+    ) -> Result<Option<i32>, GenerateError> {
+        self.prefill_on(tokens, start, last.map(|p| (p.sampler, p.draws)))
+    }
+
+    fn next(&self, token: i32, position: usize, pick: Pick<'_>) -> Result<i32, GenerateError> {
+        self.decode_token_with(token, position, pick.sampler, pick.draws)
+    }
+
+    fn read_while(
+        &self,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<Prompted<Option<i32>>, GenerateError> {
+        let pick = last.map(|p| (p.sampler, p.draws));
+        self.prefill_while(0, tokens, start, pick, go_on)
+    }
+
+    fn choose_again(
+        &self,
+        position: usize,
+        allowed: &dyn Fn(usize) -> bool,
+        pick: Pick<'_>,
+    ) -> Result<i32, GenerateError> {
+        TracedPipeline::choose_again(self, 0, position, allowed, pick.sampler, pick.draws)
+    }
+
+    fn set_sampler_capture(&self, on: bool) {
+        TracedPipeline::set_sampler_capture(self, on);
+    }
+
+    fn reference_greedy(
+        &self,
+        prompt: &[i32],
+        steps: usize,
+    ) -> Option<Result<Vec<i32>, GenerateError>> {
+        Some(self.generate_tokens(prompt, steps).map(|t| t.tokens))
+    }
+}
+
+/// A [`Decoder`] as a decoder of one slot, whose cache is the staging cache too.
+pub struct OneSlot<'d, D: ?Sized>(pub &'d D);
+
+impl<D: Decoder + ?Sized> SlotDecoder for OneSlot<'_, D> {
+    fn slots(&self) -> usize {
+        1
+    }
+
+    fn max_len(&self) -> usize {
+        self.0.max_len()
+    }
+
+    fn chunk_rows(&self) -> usize {
+        self.0.chunk_rows()
+    }
+
+    fn turn_rows(&self, _decoding: bool) -> usize {
+        self.0.turn_rows()
+    }
+
+    fn resumes(&self, _held: usize, common: usize) -> usize {
+        self.0.resumes(common)
+    }
+
+    fn recalls(&self, prompt: &[i32], common: usize) -> usize {
+        self.0.recalls(prompt, common)
+    }
+
+    fn recall(
+        &self,
+        _staging: usize,
+        prompt: &[i32],
+        common: usize,
+    ) -> Result<usize, GenerateError> {
+        self.0.recall(prompt, common)
+    }
+
+    fn chunk(
+        &self,
+        _staging: usize,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+    ) -> Result<Option<i32>, GenerateError> {
+        self.0.read(tokens, start, last)
+    }
+
+    fn chunk_while(
+        &self,
+        _staging: usize,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<Prompted<Option<i32>>, GenerateError> {
+        self.0.read_while(tokens, start, last, go_on)
+    }
+
+    fn commit(&self, _staging: usize, _slot: usize, _len: usize) -> Result<(), GenerateError> {
+        Ok(())
+    }
+
+    fn choose_again(
+        &self,
+        _slot: usize,
+        position: usize,
+        allowed: &dyn Fn(usize) -> bool,
+        pick: Pick<'_>,
+    ) -> Result<i32, GenerateError> {
+        self.0.choose_again(position, allowed, pick)
+    }
+
+    fn step(
+        &self,
+        tokens: &[i32],
+        positions: &[usize],
+        picks: &mut [Option<Pick<'_>>],
+    ) -> Result<Vec<Vec<i32>>, GenerateError> {
+        let [Some(pick)] = picks else {
+            return Err(GenerateError::Refused("a step of no sequence".into()));
+        };
+        let pick = Pick {
+            sampler: pick.sampler,
+            draws: &mut *pick.draws,
+        };
+        Ok(vec![vec![self.0.next(tokens[0], positions[0], pick)?]])
+    }
+}
+
+/// A layer pipeline of several slots (`TracedPipeline::with_slots`), two of them in it at once.
+pub struct Overlapped<'p, 'm, M: FixedShapeDecoder<B>, B: TracedBackend>(
+    pub &'p TracedPipeline<'m, M, B>,
+);
+
+/// The chunks of a prompt read in one turn beside replies: together they overlap on the two cards, all
+/// but the first's and the last's halves, and a reply waits for them all.
+const TURN_CHUNKS: usize = 4;
+
+impl<B: TracedBackend, M: StagedDecoder<B> + Sync> SlotDecoder for Overlapped<'_, '_, M, B> {
+    fn slots(&self) -> usize {
+        self.0.slots()
+    }
+
+    fn max_len(&self) -> usize {
+        self.0.max_len()
+    }
+
+    fn chunk_rows(&self) -> usize {
+        self.0.shapes().largest_chunk()
+    }
+
+    fn turn_rows(&self, decoding: bool) -> usize {
+        match decoding {
+            true => TURN_CHUNKS * self.chunk_rows(),
+            false => usize::MAX,
+        }
+    }
+
+    fn in_place(&self) -> bool {
+        true
+    }
+
+    fn resumes_slot(&self, slot: usize, _held: usize, common: usize) -> usize {
+        self.0.resumes_slot(slot, common)
+    }
+
+    fn recalls(&self, prompt: &[i32], common: usize) -> usize {
+        self.0.recalls(prompt, common)
+    }
+
+    fn recall(&self, slot: usize, prompt: &[i32], common: usize) -> Result<usize, GenerateError> {
+        self.0.recall_slot(slot, prompt, common)
+    }
+
+    fn chunk(
+        &self,
+        slot: usize,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+    ) -> Result<Option<i32>, GenerateError> {
+        self.0
+            .prefill_slot(slot, tokens, start, last.map(|p| (p.sampler, p.draws)))
+    }
+
+    fn chunk_while(
+        &self,
+        slot: usize,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<Prompted<Option<i32>>, GenerateError> {
+        let pick = last.map(|p| (p.sampler, p.draws));
+        self.0.prefill_while(slot, tokens, start, pick, go_on)
+    }
+
+    fn commit(&self, _staging: usize, _slot: usize, _len: usize) -> Result<(), GenerateError> {
+        Ok(())
+    }
+
+    fn choose_again(
+        &self,
+        slot: usize,
+        position: usize,
+        allowed: &dyn Fn(usize) -> bool,
+        pick: Pick<'_>,
+    ) -> Result<i32, GenerateError> {
+        self.0
+            .choose_again(slot, position, allowed, pick.sampler, pick.draws)
+    }
+
+    fn step(
+        &self,
+        tokens: &[i32],
+        positions: &[usize],
+        picks: &mut [Option<Pick<'_>>],
+    ) -> Result<Vec<Vec<i32>>, GenerateError> {
+        let fed: Vec<_> = tokens
+            .iter()
+            .copied()
+            .zip(positions.iter().copied())
+            .collect();
+        // An idle slot is fed nothing: what it holds stays as it is.
+        let fed: Vec<_> = fed
+            .iter()
+            .zip(&*picks)
+            .map(|(&f, p)| p.is_some().then_some(f))
+            .collect();
+        let mut picks: Vec<_> = picks
+            .iter_mut()
+            .map(|p| p.as_mut().map(|p| (p.sampler, &mut *p.draws)))
+            .collect();
+        self.0.step_slots(&fed, &mut picks)
+    }
+}
+
+/// Serve `jobs` on `decoder`, one at a time in the order they come, until every sender is gone.
+pub fn run<D: Decoder + ?Sized>(
+    decoder: &D,
+    jobs: mpsc::Receiver<Job>,
+    is_lost: IsLost<'_>,
+) -> Result<(), String> {
+    slots::run(&OneSlot(decoder), jobs, Policy::default(), is_lost)
 }
 
 /// Why a reply ended.
@@ -117,6 +476,12 @@ pub struct Job {
     pub sampler: Sampler,
     /// Ids that end the reply.
     pub stops: Vec<u32>,
+    /// What the reply is held to, where it has tools; of a decoder that can
+    /// [choose again](SlotDecoder::choose_again).
+    pub rules: Option<Rules>,
+    /// Told, before the first event, how many of the prompt's tokens did not have to be read: those of an
+    /// earlier one that it goes on from.
+    pub cached: Arc<AtomicUsize>,
     pub events: UnboundedSender<Event>,
 }
 
@@ -126,200 +491,20 @@ pub fn room(prompt: usize, max_len: usize) -> usize {
     (max_len + 1).saturating_sub(prompt)
 }
 
-/// Run `job` on `decoder`.
-pub fn run_job<D: Decoder + ?Sized>(decoder: &D, job: Job) {
-    let send = |e: Event| job.events.send(e).is_ok();
+/// How many tokens `job`'s reply may take in a cache of `max_len` positions, or why it is refused.
+pub(crate) fn budget(job: &Job, max_len: usize) -> Result<usize, String> {
     let n = job.prompt.len();
     if n == 0 {
-        send(Event::Failed("an empty prompt".into()));
-        return;
+        return Err("an empty prompt".into());
     }
-    let budget = job.max_tokens.min(room(n, decoder.max_len()));
-    if budget == 0 {
-        let reason = if job.max_tokens == 0 {
-            "max_tokens is 0".to_string()
-        } else {
-            format!(
-                "a prompt of {n} tokens: the model's context holds {} positions",
-                decoder.max_len()
-            )
-        };
-        send(Event::Failed(reason));
-        return;
-    }
-    let mut draws = match job.sampler {
-        Sampler::Sample { seed, .. } => Draws::new(seed),
-        Sampler::Greedy => Draws::new(0),
-    };
-    let prompt: Vec<i32> = job.prompt.iter().map(|&t| t as i32).collect();
-    let mut next = match decoder.first(&prompt, &job.sampler, &mut draws) {
-        Ok(t) => t,
-        Err(e) => {
-            send(Event::Failed(e.to_string()));
-            return;
-        }
-    };
-    let mut made = 0;
-    loop {
-        let id = next as u32;
-        if job.stops.contains(&id) {
-            send(Event::End(Finish::Stop));
-            return;
-        }
-        if !send(Event::Token(id)) {
-            return;
-        }
-        made += 1;
-        if made == budget {
-            send(Event::End(Finish::Length));
-            return;
-        }
-        if job.events.is_closed() {
-            return;
-        }
-        next = match decoder.next(next, n + made - 1, &job.sampler, &mut draws) {
-            Ok(t) => t,
-            Err(e) => {
-                send(Event::Failed(e.to_string()));
-                return;
-            }
-        };
-    }
-}
-
-/// Serve `jobs` in order until every sender is gone.
-pub fn run<D: Decoder + ?Sized>(decoder: &D, jobs: mpsc::Receiver<Job>) {
-    for job in jobs {
-        run_job(decoder, job);
+    match job.max_tokens.min(room(n, max_len)) {
+        0 if job.max_tokens == 0 => Err("max_tokens is 0".into()),
+        0 => Err(format!(
+            "a prompt of {n} tokens: the model's context holds {max_len} positions"
+        )),
+        budget => Ok(budget),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::RefCell;
-
-    /// A decoder whose next token is `script[position]`, recording each call's position.
-    struct Script {
-        max_len: usize,
-        script: Vec<i32>,
-        calls: RefCell<Vec<usize>>,
-    }
-
-    impl Decoder for Script {
-        fn max_len(&self) -> usize {
-            self.max_len
-        }
-        fn first(&self, prompt: &[i32], _: &Sampler, _: &mut Draws) -> Result<i32, GenerateError> {
-            self.calls.borrow_mut().push(prompt.len() - 1);
-            Ok(self.script[prompt.len() - 1])
-        }
-        fn next(
-            &self,
-            _: i32,
-            position: usize,
-            _: &Sampler,
-            _: &mut Draws,
-        ) -> Result<i32, GenerateError> {
-            assert!(position < self.max_len, "fed past the cache");
-            self.calls.borrow_mut().push(position);
-            Ok(self.script[position])
-        }
-    }
-
-    fn job(prompt: usize, max_tokens: usize) -> (Job, tokio::sync::mpsc::UnboundedReceiver<Event>) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        (
-            Job {
-                prompt: vec![7; prompt],
-                max_tokens,
-                sampler: Sampler::Greedy,
-                stops: vec![99],
-                events: tx,
-            },
-            rx,
-        )
-    }
-
-    fn events(mut rx: tokio::sync::mpsc::UnboundedReceiver<Event>) -> Vec<Event> {
-        let mut v = Vec::new();
-        while let Ok(e) = rx.try_recv() {
-            v.push(e);
-        }
-        v
-    }
-
-    fn script(max_len: usize, script: Vec<i32>) -> Script {
-        Script {
-            max_len,
-            script,
-            calls: RefCell::new(Vec::new()),
-        }
-    }
-
-    #[test]
-    fn a_reply_ends_at_an_end_id_which_is_not_sent() {
-        let d = script(16, vec![0, 10, 11, 99, 12, 0, 0, 0]);
-        let (j, rx) = job(2, 100);
-        run_job(&d, j);
-        assert_eq!(
-            events(rx),
-            [Event::Token(10), Event::Token(11), Event::End(Finish::Stop)]
-        );
-        assert_eq!(*d.calls.borrow(), [1, 2, 3]);
-    }
-
-    #[test]
-    fn max_tokens_ends_a_reply_without_feeding_its_last_token() {
-        let d = script(16, (0..16).map(|i| 20 + i).collect());
-        let (j, rx) = job(3, 2);
-        run_job(&d, j);
-        assert_eq!(
-            events(rx),
-            [
-                Event::Token(22),
-                Event::Token(23),
-                Event::End(Finish::Length)
-            ]
-        );
-        assert_eq!(*d.calls.borrow(), [2, 3]);
-    }
-
-    #[test]
-    fn the_cache_s_end_ends_a_reply() {
-        // 4 positions, a prompt of 3: tokens at positions 3 (fed) and 4 (not fed), so 2.
-        assert_eq!(room(3, 4), 2);
-        let d = script(4, (0..8).map(|i| 20 + i).collect());
-        let (j, rx) = job(3, 100);
-        run_job(&d, j);
-        assert_eq!(
-            events(rx),
-            [
-                Event::Token(22),
-                Event::Token(23),
-                Event::End(Finish::Length)
-            ]
-        );
-    }
-
-    #[test]
-    fn prompts_that_do_not_fit_are_refused_by_name() {
-        let d = script(4, vec![0; 8]);
-        let (j, rx) = job(5, 10);
-        run_job(&d, j);
-        match &events(rx)[..] {
-            [Event::Failed(e)] => assert!(e.contains("5 tokens"), "{e}"),
-            other => panic!("{other:?}"),
-        }
-        assert!(d.calls.borrow().is_empty());
-    }
-
-    #[test]
-    fn a_receiver_that_leaves_ends_the_reply() {
-        let d = script(64, vec![5; 64]);
-        let (j, rx) = job(1, 50);
-        drop(rx);
-        run_job(&d, j);
-        assert!(d.calls.borrow().len() <= 1);
-    }
-}
+mod tests;

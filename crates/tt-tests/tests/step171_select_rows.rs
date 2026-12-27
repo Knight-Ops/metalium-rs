@@ -508,7 +508,7 @@ fn select_takes_the_row_select_and_is_the_host_s_indexing() {
 /// `module::embedding` of a BF16 table (a model's tables kept BF16, roadmap W1) moves its rows as
 /// they lie through the BF16 row select: no cast of the table (before, `TtBackend`'s dispatch
 /// widened the whole table to F32 a lookup, 1.85 GB a decode step for Inkling's 201k rows;
-/// inkling-speed.md phase 4a), and every BF16 bit -- signed zeros, subnormals, NaN payloads,
+/// `docs/learnings/performance-log.md`), and every BF16 bit -- signed zeros, subnormals, NaN payloads,
 /// infinities -- the host's. Watched failing: with the widening put back, a cast ran.
 #[test]
 fn a_bf16_embedding_moves_its_rows_without_a_cast() {
@@ -650,9 +650,9 @@ fn integer_and_boolean_tables_select_through_burn() {
 }
 
 /// A trace captured with a lookup replays the *device's* indices: the row is
-/// the argmax of the replayed input, which a cache of host indices could not
-/// follow (`traced-execution.md` 5 left whether changed ids take effect on
-/// replay "not asserted").
+/// the argmax of the replayed input, which a cache of host indices could
+/// not follow: changed ids take effect
+/// on replay.
 #[test]
 fn a_trace_replays_a_row_select_with_the_indices_it_finds() {
     with_device(

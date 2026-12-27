@@ -1,4 +1,4 @@
-//! `docs/plans/qwen4-loop.md` 6.9: a capture whose own programs fill unit 0's program cache is
+//! `docs/guide/traced-execution.md`: a capture whose own programs fill unit 0's program cache is
 //! refused typed ([`TraceError::ProgramsCrowded`]), and taken again with
 //! `Session::set_spread_capture` on it fits: the ops between two products are dealt from a start
 //! unit hashed from the product before them, not unit 0, so their programs land on other units.

@@ -3,8 +3,10 @@
 //! experts ([`Routing`]); the routed form reads only those experts, the dense form (every expert,
 //! the unrouted weighted zero) takes [`Routing::dense`].
 
+use burn_tt::storage::RowSource;
 use burn_tt::Zeros;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use burn::module::{Module, Param};
@@ -288,6 +290,58 @@ impl ExpertLayout {
     }
 }
 
+/// [`ExpertLayout::lay_out`] of a matrix given by the block: `inner` with the layout's zero blocks along `dim`.
+pub struct LaidOut<S> {
+    pub layout: ExpertLayout,
+    pub inner: S,
+    pub dim: usize,
+}
+
+impl<S: RowSource> RowSource for LaidOut<S> {
+    fn shape(&self) -> [usize; 2] {
+        let mut shape = self.inner.shape();
+        shape[self.dim] = self.layout.blocks() * self.layout.ff;
+        shape
+    }
+
+    fn fill(&self, rows: Range<usize>, cols: Range<usize>, out: &mut [f32], stride: usize) {
+        let (runs, held) = self.layout.closed();
+        let along = if self.dim == 0 { &rows } else { &cols };
+        if runs == 0 {
+            return self.inner.fill(rows, cols, out, stride);
+        }
+        // Each `run` positions of experts are followed by `ff` of zeros.
+        let run = held * self.layout.ff;
+        let period = run + self.layout.ff;
+        let (start, end) = (along.start, along.end);
+        let mut at = start;
+        while at < end {
+            let (h, within) = (at / period, at % period);
+            let zeros = within >= run;
+            let until = (h * period + if zeros { period } else { run }).min(end);
+            let (r, c, to) = match self.dim {
+                0 => (at..until, cols.clone(), (at - start) * stride),
+                _ => (rows.clone(), at..until, at - start),
+            };
+            let out = &mut out[to..];
+            if zeros {
+                for k in 0..r.len() {
+                    out[k * stride..][..c.len()].fill(0.0);
+                }
+            } else {
+                // The same block of `inner`, which has none of the `h` zero blocks before it.
+                let back = h * self.layout.ff;
+                let (r, c) = match self.dim {
+                    0 => (r.start - back..r.end - back, c),
+                    _ => (r, c.start - back..c.end - back),
+                };
+                self.inner.fill(r, c, out, stride);
+            }
+            at = until;
+        }
+    }
+}
+
 /// A chunk of `n` experts as three dense matrices: `gate` and `up` `[hidden, n ff]` (expert `i`'s
 /// columns `i ff..`), `down` `[n ff, hidden]`, in an [`ExpertLayout`]. What the card computes a
 /// layer's experts with: the routed form ([`routed_experts`]) reads only the chosen experts'
@@ -374,7 +428,7 @@ pub fn dense_experts<B: Backend>(
 
 /// The fewest rows [`routed_experts`] takes grouped by expert ([`grouped_experts`]); below it, a
 /// row's experts stream once a row. 32, a page's picks: at 32-row chunks the grouped form is 7.1%
-/// faster end to end (slice 9, runs `1797473792` / `1797480906`); [`set_grouped_rows`] for gates
+/// faster end to end (runs `1797473792` / `1797480906`); [`set_grouped_rows`] for gates
 /// that compare the two forms.
 pub const GROUPED_ROWS: usize = 32;
 
@@ -395,9 +449,9 @@ pub fn set_grouped_rows(rows: usize) {
 /// `0`: the layout's zero block; `usize::MAX`: none.
 static SKIP_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The block from which [`grouped_experts`]' pages read nothing (`docs/plans/operand-reuse.md`
-/// R1), process-wide, for gates: `None`, the layout's zero block (the default); `usize::MAX`,
-/// every page read, as slice 9 first did (a halves layout only: with no zero block an unused page
+/// The block from which [`grouped_experts`]' pages read nothing (`docs/guide/mixture-of-experts.md`),
+/// process-wide, for gates: `None`, the layout's zero block (the default); `usize::MAX`,
+/// every page read (a halves layout only: with no zero block an unused page
 /// names no block, so it is skipped whatever this says); any other block, a negative control
 /// (**results wrong**: the pages of every expert from it on are taken as unused).
 #[doc(hidden)]
@@ -405,8 +459,8 @@ pub fn probe_skip_from(block: Option<usize>) {
     SKIP_FROM.store(block.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// A prompt chunk's routed experts **grouped by expert** (slice 9,
-/// `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`; ADR 0008's performance contract):
+/// A prompt chunk's routed experts **grouped by expert**
+/// (`docs/guide/mixture-of-experts.md`; ADR 0008's performance contract):
 /// the card counts each expert's picks and lays them in pages of up to 32
 /// (`burn_tt::route_pages`); each page gathers its tokens' rows of `x` and streams its expert's
 /// `gate`, `up` and `down` once for them all (`burn_tt::matmul_grouped`), where the routed form
@@ -421,6 +475,17 @@ pub fn grouped_experts<B: Backend>(
     x: Tensor<B, 2>,
     routing: &Routing<B>,
     act: &dyn Fn(Tensor<B, 2>, Tensor<B, 2>) -> Tensor<B, 2>,
+) -> Option<Tensor<B, 2>> {
+    grouped_experts_inner(layout, experts, x, routing, act, false)
+}
+
+fn grouped_experts_inner<B: Backend>(
+    layout: ExpertLayout,
+    experts: &DenseExperts<B>,
+    x: Tensor<B, 2>,
+    routing: &Routing<B>,
+    act: &dyn Fn(Tensor<B, 2>, Tensor<B, 2>) -> Tensor<B, 2>,
+    is_swiglu: bool,
 ) -> Option<Tensor<B, 2>> {
     use burn_tt::Routed;
     let [t, _] = x.dims();
@@ -446,24 +511,65 @@ pub fn grouped_experts<B: Backend>(
     };
     let slots = pages.slots.clone();
     let p32 = pages.rows.dims()[0];
-    // Each page slot's token row of `x`, and its pick's weight (an unused slot's, the zero
-    // appended at `t k`).
-    let xp = x.select(0, pages.rows.clone());
     let w = Tensor::cat(
         vec![
             routing.weights.clone().reshape([t * k, 1]),
-            Tensor::<B, 2>::zeros([1, 1], (&xp.device(), DType::F32)),
+            Tensor::<B, 2>::zeros([1, 1], (&x.device(), DType::F32)),
         ],
         0,
     );
     let wp = w.select(0, pages.picks.clone());
     drop(s);
+    // Slice 1: fused L1-resident grouped MoE stage for one card's SwiGLU experts (skips
+    // `x.select(0, pages.rows)` and keeps `a_page`, `g_page`, `u_page`, `h_page` wholly in L1).
+    if is_swiglu && cards < 2 && !layout.halves() && dense_combine() {
+        let s = section("experts_fused");
+        if let Some(d) = burn_tt::moe_grouped_fused(
+            &x,
+            &pages.rows,
+            &wp,
+            &gate,
+            &up,
+            &down,
+            &pages.ids,
+            block,
+            unused,
+        ) {
+            drop(s);
+            let _s = section("combine");
+            debug_assert_eq!(d.dims()[0], p32);
+            DENSE_COMBINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(
+                burn_tt::combine_dense(&d, &slots)
+                    .expect("the combine of the dense rows of the fused grouped MoE"),
+            );
+        }
+    }
+    // Each page slot's token row of `x`.
+    let xp = x.select(0, pages.rows.clone());
     let s = section("gate_up");
     let g = burn_tt::matmul_grouped(&xp, &gate, &pages.ids, block, Routed::Columns, unused)?;
     let u = burn_tt::matmul_grouped(&xp, &up, &pages.ids, block, Routed::Columns, unused)?;
     let h = act(g, u) * wp;
     drop(s);
     let s = section("down");
+    // One card's experts, not the halves' oracle: `down` writes its rows laid dense and each pick
+    // is read from there in one piece (`docs/guide/mixture-of-experts.md`), the same rows and the
+    // same adds in the same order, so the same bits.
+    if cards < 2 && !layout.halves() && dense_combine() {
+        let d = burn_tt::matmul_grouped_dense(&h, &down, &pages.ids, block, Routed::Rows, unused)?;
+        drop(s);
+        let _s = section("combine");
+        debug_assert_eq!(d.dims()[0], p32);
+        DENSE_COMBINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Each token's picks' rows added in pick order from the first, as one op (stage 3): the
+        // card took the dense product, so a combine it then refuses is an error, not another
+        // form. On one card the cards' sum is the card's own (`burn_tt::sum_cards`).
+        return Some(
+            burn_tt::combine_dense(&d, &slots)
+                .expect("the combine of the dense rows of the grouped `down`"),
+        );
+    }
     let d = burn_tt::matmul_grouped(&h, &down, &pages.ids, block, Routed::Rows, unused)?;
     drop(s);
     let _s = section("combine");
@@ -495,12 +601,37 @@ pub fn grouped_experts<B: Backend>(
     burn_tt::sum_cards(&sum(slots)?)
 }
 
+/// Whether [`grouped_experts`] on one card's experts writes `down`'s rows dense and picks each
+/// token's rows from them ([`probe_dense_combine`]): on by default.
+fn dense_combine() -> bool {
+    DENSE_COMBINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static DENSE_COMBINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+static DENSE_COMBINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many layers [`grouped_experts`] has combined from a `down` written as dense rows in this
+/// process: for gates that show the form ran.
+#[doc(hidden)]
+pub fn probe_dense_combines() -> usize {
+    DENSE_COMBINES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set whether [`grouped_experts`] combines from a `down` written as dense rows (on by default)
+/// or from its tiles by face rows, as before: the same bits. Process-wide, for gates that compare
+/// the two forms.
+#[doc(hidden)]
+pub fn probe_dense_combine(on: bool) {
+    DENSE_COMBINE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// `0`: on (the default); `1`: off; `2`: on ([`probe_moe_joined`]).
 static JOINED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Whether [`routed_experts`] runs a visit's routed `gate` and `up` as one joined op
-/// (`burn_tt::matmul_routed_pair`), bit for bit the two products alone: on, kept on 2026-12-09
-/// (`docs/plans/inkling-vertical-slice.md` 7: -1.67% one card, -1.79% two). Off only through
+/// (`burn_tt::matmul_routed_pair`), bit for bit the two products alone: on
+/// (`docs/learnings/performance-log.md`: Inkling 2 Mini -1.67% one card; two -1.79%). Off only through
 /// [`probe_moe_joined`], for gates that compare the two forms.
 pub fn moe_joined() -> bool {
     JOINED.load(std::sync::atomic::Ordering::Relaxed) != 1
@@ -527,12 +658,34 @@ pub fn probe_moe_joined(on: Option<bool>) {
 /// apart and weighted zero, and their zero rows of `down` add exact zeros to the same ascending
 /// chain. Several tokens (a prompt chunk, a batch) go through each routed product together, up to
 /// `burn_tt::routed_rows_max` at once, each row's bits its own product's.
+/// [`routed_experts`] for exact SwiGLU (`silu(g) * u`), allowing the fused L1-resident grouped
+/// MoE expert-page stage when one card runs it.
+pub fn routed_experts_swiglu<B: Backend>(
+    layout: ExpertLayout,
+    experts: &DenseExperts<B>,
+    x: Tensor<B, 2>,
+    routing: &Routing<B>,
+) -> Option<Tensor<B, 2>> {
+    routed_experts_inner(layout, experts, x, routing, &swiglu, true)
+}
+
 pub fn routed_experts<B: Backend>(
     layout: ExpertLayout,
     experts: &DenseExperts<B>,
     x: Tensor<B, 2>,
     routing: &Routing<B>,
     act: &dyn Fn(Tensor<B, 2>, Tensor<B, 2>) -> Tensor<B, 2>,
+) -> Option<Tensor<B, 2>> {
+    routed_experts_inner(layout, experts, x, routing, act, false)
+}
+
+fn routed_experts_inner<B: Backend>(
+    layout: ExpertLayout,
+    experts: &DenseExperts<B>,
+    x: Tensor<B, 2>,
+    routing: &Routing<B>,
+    act: &dyn Fn(Tensor<B, 2>, Tensor<B, 2>) -> Tensor<B, 2>,
+    is_swiglu: bool,
 ) -> Option<Tensor<B, 2>> {
     use burn_tt::Routed;
     let [t, _] = x.dims();
@@ -542,7 +695,8 @@ pub fn routed_experts<B: Backend>(
     }
     let block = ff / 32;
     if t >= grouped_rows() {
-        if let Some(y) = grouped_experts(layout, experts, x.clone(), routing, act) {
+        if let Some(y) = grouped_experts_inner(layout, experts, x.clone(), routing, act, is_swiglu)
+        {
             return Some(y);
         }
     }
@@ -640,12 +794,46 @@ mod tests {
     use burn::tensor::Distribution;
     use burn_flex::{Flex, FlexDevice};
 
+    /// A source laid out gives what the matrix laid out holds, whole and by blocks that begin and end
+    /// anywhere, zero blocks and experts alike.
+    fn a_source_has_them_too() {
+        use burn_tt::storage::Rows;
+        for zeros in [Zeros::None, Zeros::Last, Zeros::Halves] {
+            let layout = ExpertLayout {
+                experts: 4,
+                ff: 3,
+                zeros,
+            };
+            for (dim, [rows, cols]) in [(0, [12, 5]), (1, [5, 12])] {
+                let v: Vec<f32> = (1..=60).map(|i| i as f32).collect();
+                let want = layout.lay_out(v.clone(), rows, cols, dim);
+                let source = LaidOut {
+                    layout,
+                    inner: Rows::new(v, [rows, cols]),
+                    dim,
+                };
+                let [r, c] = source.shape();
+                assert_eq!(source.values(), want, "{zeros:?} along {dim}");
+                for (r0, r1, c0, c1) in [(0, r, 2, 4), (1, 4, 0, c), (2, r, 1, c), (3, 5, 3, 5)] {
+                    let stride = c1 - c0 + 2;
+                    let mut out = vec![f32::NAN; (r1 - r0) * stride];
+                    source.fill(r0..r1, c0..c1, &mut out, stride);
+                    for (k, line) in out.chunks(stride).enumerate() {
+                        assert_eq!(line[..c1 - c0], want[(r0 + k) * c + c0..][..c1 - c0]);
+                        assert!(line[c1 - c0..].iter().all(|x| x.is_nan()), "past the block");
+                    }
+                }
+            }
+        }
+    }
+
     /// The bank form against every expert computed and weighted (zero for the unrouted), in f64:
     /// three tokens, five experts, two a token.
     /// Each layout with zero blocks, against it built row by row: a zero block after each half, or
     /// after the last expert, along either dimension.
     #[test]
     fn a_layout_puts_its_zero_blocks_where_it_says() {
+        a_source_has_them_too();
         let ff = 3;
         for (zeros, runs) in [(Zeros::None, 0), (Zeros::Last, 1), (Zeros::Halves, 2)] {
             let layout = ExpertLayout {

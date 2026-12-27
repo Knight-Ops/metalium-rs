@@ -1,5 +1,5 @@
-//! The `Dst` tiling pass (`docs/completed-plans/dataflow-compiler.md` F5, H2; the G4 sketch in
-//! `docs/learnings/tt-metal-concepts-review.md`): how a block's output tiles are held in `Dst` while
+//! The `Dst` tiling pass (`docs/learnings/dataflow-compiler.md`, H2; G4 in
+//! `docs/learnings/tt-metal-comparison.md`): how a block's output tiles are held in `Dst` while
 //! their `K` chains accumulate, and how the math and pack roles hand `Dst` over.
 //!
 //! `Dst` holds eight FP32 tiles (`DEST_REGISTER_FULL_SIZE` 1,024 sixteen-bit rows, two a 32-bit

@@ -76,11 +76,11 @@ pub const CFG_DEFINES_SHA256: &str =
     "bc2636abc3ea04e6ca322923e6f2713b242857d021d8ef39b9180a14bcb1a5b8";
 
 /// The ISA specification commit. Fetched and verified by `cargo xtask fetch-spec`.
-pub const SPEC_REV: &str = "f848eb668c2aeae742a88a49a86157e24a0a20c6";
+pub const SPEC_REV: &str = "9471ccb11ff2f86965ea88cc9ea4aa0da29690bd";
 /// SHA-256 over the specification files the generator reads — not over the
 /// tarball, which GitHub does not promise is byte-stable. See `crate::spec`.
 pub const SPEC_CONTENT_SHA256: &str =
-    "218cc3281f0216070c2586db23cc747b3ba3ae0b23de81114cbd15820abbfc30";
+    "eb8ee1cb4dbdec770a17e94d81a8e2cbc12c5274a6ff84f5e7c8b8f0adbb02a2";
 
 /// The tt-kmd release whose `ioctl.h` defines the userspace ABI `tt-kmd` binds.
 ///
@@ -329,7 +329,7 @@ pub const WEIGHT_FILES: &[WeightFile] = &[
         on_request: true,
     },
     // Its DSpark draft (`tt_models::inkling_dspark`): three dense layers reading the target's states,
-    // for speculative decoding. docs/plans/inkling-dspark.md.
+    // for speculative decoding. crates/tt-models/src/inkling/README.md.
     WeightFile {
         model: "inkling-2-mini",
         repo: "thinkingmachines/Inkling-2-Mini",
@@ -377,7 +377,7 @@ pub const WEIGHT_FILES: &[WeightFile] = &[
         on_request: true,
     },
     // Qwen4-35B-A3B, Qwen's FP8 release: E4M3 with [128,128] block scales where quantized, BF16
-    // elsewhere. The n-gram table stays on the host SSD (ADR 0007). docs/plans/qwen4-35b-a3b.md.
+    // elsewhere. The n-gram table stays on the host SSD (ADR 0007). crates/tt-models/src/qwen4/README.md.
     WeightFile {
         model: "qwen4-35b-a3b",
         repo: "Qwen/Qwen4-35B-A3B-FP8",
@@ -675,8 +675,37 @@ pub const WEIGHT_FILES: &[WeightFile] = &[
         sha256: "bce1b59b7063c104c42f02f646120f041233cf26f05ecaf59ad9e7207a96cc4c",
         on_request: true,
     },
+    // qwen4-35b-a3b's tokenizer and chat template as files (the checkpoint's own are Python code),
+    // for serving (`crates/tt-serve`).
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "tokenizer-compat/tokenizer.json",
+        bytes: 13_305_274,
+        sha256: "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "tokenizer-compat/tokenizer_config.json",
+        bytes: 8_645,
+        sha256: "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "tokenizer-compat/chat_template.jinja",
+        bytes: 11_897,
+        sha256: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0",
+        on_request: true,
+    },
     // Muse Glimmer 1.5 (30B), Meta's BF16 release: a dense decoder of local and global attention with
-    // an output gate (`tt_models::glimmer`, docs/plans/muse-glimmer.md). The vision tower shares the
+    // an output gate (`tt_models::glimmer`, crates/tt-models/src/glimmer/README.md). The vision tower shares the
     // last shard and is not read.
     WeightFile {
         model: "muse-glimmer-1.5",
@@ -821,6 +850,17 @@ pub const WEIGHT_FILES: &[WeightFile] = &[
         file: "generation_config.json",
         bytes: 178,
         sha256: "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9",
+        on_request: true,
+    },
+    // muse-glimmer-1.5's DFlash-2 drafter, BF16, without an embedding or a head of its own
+    // (`tt_models::glimmer::dflash`, crates/tt-models/src/glimmer/README.md).
+    WeightFile {
+        model: "muse-glimmer-1.5-assistant",
+        repo: "meta-models/Muse-Glimmer-1.5-30B-assistant",
+        revision: "f8417c127ef82fd30337acd210ea2a89c9f9f65c",
+        file: "model.safetensors",
+        bytes: 5_544_328_424,
+        sha256: "8efd4ed1bdafd9f0b606a58a5c6d7fe36ae56cc0b64989140a0c5f1a8cbeecfa",
         on_request: true,
     },
 ];

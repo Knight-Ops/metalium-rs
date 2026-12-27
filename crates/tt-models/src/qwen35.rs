@@ -40,11 +40,13 @@ use burn::tensor::module::attention;
 use burn::tensor::ops::AttentionModuleOptions;
 use burn::tensor::{Bool, DType, Distribution, Int, Tensor, TensorData};
 
+use crate::chosen_keys::{ChosenKeys, BY_ROW};
 use crate::generate::{eager, EagerDecoder, FixedShapeCache, FixedShapeDecoder, Generation};
 use crate::kv_cache::{CacheLayout, FixedCache, FixedWrite};
 use crate::llama::{project, repeat_kv, Precision};
 use crate::load::{load_safetensors_shards, weights_files, Layout, LoadError, Loaded};
 use crate::rope::Rope;
+use crate::short_conv::After;
 
 /// The shape of a Qwen3.5 text model.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -224,6 +226,12 @@ impl<B: Backend> CenteredNorm<B> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn weight(&self) -> Tensor<B, 1> {
+        assert!(!self.shifted, "the weight as loaded");
+        self.weight.val()
+    }
+
     /// `1 + weight`, in F32.
     fn scale(&self) -> Tensor<B, 1> {
         let w = self.weight.val().cast(DType::F32);
@@ -244,6 +252,15 @@ impl<B: Backend> CenteredNorm<B> {
     pub fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
         let dtype = x.dtype();
         let scale = self.scale();
+        // Heads `[n, t, heads, d]` that are tile-aligned blocks of one buffer (a chunk's q and k
+        // heads of the joined projection): normed where they lie, no copy of the view first
+        // (`burn_tt::rms_norm_heads`, R1-general); a decode step's heads are not such blocks.
+        if D == 4 {
+            let x4 = Tensor::<B, 4>::from_primitive(x.clone().into_primitive());
+            if let Some(y) = burn_tt::rms_norm_heads(&x4, &scale, self.eps) {
+                return Tensor::<B, D>::from_primitive(y.into_primitive());
+            }
+        }
         if let Some(y) = burn_tt::rms_norm(&x, &scale, self.eps) {
             return y;
         }
@@ -300,6 +317,19 @@ impl<B: Backend> GatedNorm<B> {
     /// [`Self::forward`] over token-major rows `[n, t, heads width]` of `x` and `z`: on the card one
     /// grouped norm in groups of `width` (`burn_tt::rms_norm_grouped`, gamma `weight_heads`), so
     /// neither `x`, `z` nor the result is laid out by head; else the heads' norms as rows.
+    /// [`Self::forward_grouped`] over heads `x` `[n, t, heads, width]` read where they lie
+    /// (`burn_tt::rms_norm_heads`, gamma `weight_heads`), `z` and the result `[n, t, heads
+    /// width]`; `None` where the heads are not tile-aligned blocks of one buffer.
+    fn forward_heads(&self, x: Tensor<B, 4>, z: Tensor<B, 3>) -> Option<Tensor<B, 3>> {
+        let [n, t, heads, width] = x.dims();
+        let w = self.weight_heads.as_ref().map(Param::val)?;
+        if x.dtype() != DType::F32 || w.dtype() != DType::F32 {
+            return None;
+        }
+        let normed = burn_tt::rms_norm_heads(&x, &w, self.eps)?.reshape([n, t, heads * width]);
+        Some(self.gate(z) * normed)
+    }
+
     fn forward_grouped(&self, x: Tensor<B, 3>, z: Tensor<B, 3>, heads: usize) -> Tensor<B, 3> {
         let [n, t, cols] = x.dims();
         let width = cols / heads;
@@ -555,10 +585,47 @@ impl<B: Backend> GatedAttention<B> {
         project(context * sigmoid(gate), &self.o_proj)
     }
 
+    /// The layer's new keys and values with the projections `k` and `v` (`[n, t, kv_heads d]`)
+    /// written: in the cache's dtype, rounded once here, after RoPE, where the cache is narrower than
+    /// the stream (a BF16 cache, `Qwen35::for_inference`).
+    fn written(
+        &self,
+        cfg: &Qwen35Config,
+        [k, v]: [Tensor<B, 3>; 2],
+        rope: &Rope<B>,
+        [cache_k, cache_v]: [Tensor<B, 4>; 2],
+        write: &FixedWrite<B>,
+    ) -> (Tensor<B, 4>, Tensor<B, 4>) {
+        let [n, t, _] = k.dims();
+        let k = k.reshape([n, t, cfg.kv_heads, cfg.head_dim]);
+        let v = v.reshape([n, t, cfg.kv_heads, cfg.head_dim]);
+        let kv_dtype = cache_k.dtype();
+        let in_cache = |t: Tensor<B, 4>| match t.dtype() == kv_dtype {
+            true => t,
+            false => t.cast(kv_dtype),
+        };
+        let k = Self::rotate(cfg, self.k_norm.forward(k).swap_dims(1, 2), rope);
+        let (k, v) = (in_cache(k), in_cache(v.swap_dims(1, 2)));
+        (write.write(cache_k, k), write.write(cache_v, v))
+    }
+
+    /// [`Self::forward_fixed`]'s keys and values without its output.
+    pub(crate) fn keys_fixed(
+        &self,
+        cfg: &Qwen35Config,
+        x: Tensor<B, 3>,
+        rope: &Rope<B>,
+        cache_k: Tensor<B, 4>,
+        cache_v: Tensor<B, 4>,
+        write: &FixedWrite<B>,
+    ) -> (Tensor<B, 4>, Tensor<B, 4>) {
+        let [_, k, v] = self.project_in(cfg, x);
+        self.written(cfg, [k, v], rope, [cache_k, cache_v], write)
+    }
+
     /// [`Self::forward`] over a [`FixedCache`] layer (`cache_k`, `cache_v`, as it stores them):
     /// the keys and values written where `write` says, each query attending to the positions
-    /// `write` reads but those `mask` (`[1, 1, groups t, len]`, or `[1, 1, 1, len]` for one
-    /// token) sets, with each group of query heads folded into the rows, as
+    /// `reads` says, with each group of query heads folded into the rows, as
     /// `crate::llama::Layer::forward` does. The output and the layer's new keys and values.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_fixed(
@@ -569,7 +636,7 @@ impl<B: Backend> GatedAttention<B> {
         cache_k: Tensor<B, 4>,
         cache_v: Tensor<B, 4>,
         write: &FixedWrite<B>,
-        mask: &Tensor<B, 4, Bool>,
+        reads: Reads<'_, B>,
         online: bool,
     ) -> (Tensor<B, 3>, Tensor<B, 4>, Tensor<B, 4>) {
         let [n, t, _] = x.dims();
@@ -581,27 +648,43 @@ impl<B: Backend> GatedAttention<B> {
         let gate = qg
             .slice([0..n, 0..t, 0..heads, d..2 * d])
             .reshape([n, t, heads * d]);
-        let k = k.reshape([n, t, kv_heads, d]);
-        let v = v.reshape([n, t, kv_heads, d]);
         let q = Self::rotate(cfg, self.q_norm.forward(q).swap_dims(1, 2), rope);
-        // The keys and values in the cache's dtype: rounded once here, after RoPE, where the
-        // cache is narrower than the stream (a BF16 cache, `Qwen35::for_inference`).
-        let kv_dtype = cache_k.dtype();
-        let in_cache = |t: Tensor<B, 4>| match t.dtype() == kv_dtype {
-            true => t,
-            false => t.cast(kv_dtype),
-        };
-        let k = in_cache(Self::rotate(
-            cfg,
-            self.k_norm.forward(k).swap_dims(1, 2),
-            rope,
-        ));
-        let v = in_cache(v.swap_dims(1, 2));
-
-        let new_k = write.write(cache_k, k);
-        let new_v = write.write(cache_v, v);
+        let (new_k, new_v) = self.written(cfg, [k, v], rope, [cache_k, cache_v], write);
         let q = q.reshape([n, kv_heads, groups * t, d]);
-        let (keys, values) = (write.attended(new_k.clone()), write.attended(new_v.clone()));
+        let out_of = |out: Tensor<B, 4>, gate: Tensor<B, 3>| {
+            let context = out
+                .reshape([n, heads, t, d])
+                .swap_dims(1, 2)
+                .reshape([n, t, heads * d]);
+            project(context * sigmoid(gate), &self.o_proj)
+        };
+        let one;
+        let (keys, values, mask) = match &reads {
+            Reads::Prefix(mask) => (
+                write.attended(new_k.clone()),
+                write.attended(new_v.clone()),
+                *mask,
+            ),
+            // The written cache's rows: a query's own block holds its own keys.
+            Reads::Chosen(chosen, ids) if t == 1 => {
+                one = chosen.skip();
+                (
+                    chosen.gather(write.layout(), new_k.clone(), ids),
+                    chosen.gather(write.layout(), new_v.clone(), ids),
+                    &one,
+                )
+            }
+            Reads::Chosen(chosen, ids) if t <= BY_ROW => {
+                let out = chosen.attend_by_row(write.layout(), q, [&new_k, &new_v], ids);
+                return (out_of(out, gate), new_k, new_v);
+            }
+            Reads::Chosen(chosen, ids) => {
+                let kv = [new_k.clone(), new_v.clone()];
+                let scale = (d as f64).powf(-0.5);
+                let out = burn_tt::attention_chosen(q, kv, ids, chosen.skips(), scale);
+                return (out_of(out, gate), new_k, new_v);
+            }
+        };
         // `online`: a chunk's rows (whole tile rows a head) as one op on the card, its key blocks
         // combined as they come (`burn_tt::attention_online`, the performance contract; the cache
         // read as it lies). `None` (another backend, the reference contract, a shape it refuses, by
@@ -615,37 +698,26 @@ impl<B: Backend> GatedAttention<B> {
             })
             .flatten();
         let out = fast.unwrap_or_else(|| {
-            // A narrower cache is read as it lies where the backend's attention takes it
-            // (`burn_tt::attention_wide`), else widened.
-            let (keys, values) = if keys.dtype() == q.dtype() || burn_tt::attention_wide::<B>() {
-                (keys, values)
-            } else {
-                (keys.cast(q.dtype()), values.cast(q.dtype()))
-            };
             // The mask over every folded row: a query head's `t` rows each, the same for each head.
             let mask = match mask.dims()[2] {
                 rows if rows == t && groups > 1 && t > 1 => mask.clone().repeat_dim(2, groups),
                 _ => mask.clone(),
             };
-            attention(
-                q,
-                keys,
-                values,
-                Some(mask),
-                None,
-                AttentionModuleOptions {
-                    scale: None,
-                    softcap: None,
-                    is_causal: false,
-                },
-            )
+            crate::chosen_keys::composed(q, keys, values, mask)
         });
-        let context = out
-            .reshape([n, heads, t, d])
-            .swap_dims(1, 2)
-            .reshape([n, t, heads * d]);
-        (project(context * sigmoid(gate), &self.o_proj), new_k, new_v)
+        (out_of(out, gate), new_k, new_v)
     }
+}
+
+/// What of a layer's written cache a fixed-shape pass's queries attend to.
+pub(crate) enum Reads<'a, B: Backend> {
+    /// The positions the write reads but those the mask (`[1, 1, groups t, len]`, or
+    /// `[1, 1, 1, len]` for one token) sets.
+    Prefix(&'a Tensor<B, 4, Bool>),
+    /// Each query's chosen blocks, by their ids ([`ChosenKeys::choose`]): a step's one query's
+    /// gathered, a chunk's each read by the attention itself (`burn_tt::attention_chosen`, a cache
+    /// laid by block).
+    Chosen(&'a ChosenKeys<B>, Tensor<B, 2, Int>),
 }
 
 /// The fewest chunk rows a head [`GatedAttention::forward_fixed`] runs as the online attention
@@ -705,15 +777,14 @@ impl<B: Backend> GatedDeltaNet<B> {
     }
 
     /// The depthwise causal convolution of `x` (`[1, t, conv_dim]`) after the `conv_kernel - 1`
-    /// inputs in `state`, then SiLU; `state` becomes the last `conv_kernel - 1` inputs, or, for a
-    /// padded chunk ([`Padding`]), the last `conv_kernel - 1` before its padding rows.
+    /// inputs in `state`, then SiLU; `state` becomes what `after` says.
     fn convolve(
         &self,
         x: Tensor<B, 3>,
         state: &mut Tensor<B, 3>,
-        padding: Option<&Padding<B>>,
+        after: &After<B>,
     ) -> Tensor<B, 3> {
-        crate::short_conv::silu(x, state, self.taps(), padding.map(|p| &p.conv_rows))
+        crate::short_conv::silu(x, state, self.taps(), after)
     }
 
     /// The taps as rows, `[1, conv_kernel, conv_dim]`.
@@ -769,6 +840,65 @@ impl<B: Backend> GatedDeltaNet<B> {
         }
     }
 
+    /// For gates: a DeltaNet of `cfg` with random weights, prepared as a loaded model's is (its
+    /// in-projections fused, the grouped norms' scales made), every parameter made: a clone is
+    /// then the same layer (a random parameter not yet read is made when first read, a clone's
+    /// apart).
+    #[doc(hidden)]
+    pub fn random_prepared(cfg: &Qwen35Config, device: &B::Device) -> Self {
+        struct Made;
+        impl<B: Backend> ModuleMapper<B> for Made {
+            fn map_float<const D: usize>(
+                &mut self,
+                param: Param<Tensor<B, D>>,
+            ) -> Param<Tensor<B, D>> {
+                Param::from_tensor(param.val())
+            }
+        }
+        let mut net = Self::new(cfg, device);
+        net.prepare(cfg);
+        net.map(&mut Made)
+    }
+
+    /// For gates: this DeltaNet without the grouped norms' scales, so its q/k norms and its gated
+    /// norm run per head, the heads as rows (the token-major path the grouped norms replaced).
+    #[doc(hidden)]
+    pub fn heads_as_rows(mut self) -> Self {
+        self.q_scale_heads = None;
+        self.k_scale_heads = None;
+        self.norm.weight_heads = None;
+        self
+    }
+
+    /// For gates: the forward pass of a chunk `x` (`[1, t, hidden]`) with the chunkwise rule,
+    /// from the convolution inputs `conv` (`[1, conv_kernel - 1, conv_dim]`) and the state `s`
+    /// (`[1, v_heads, k_dim, v_dim]`), both advanced; the rows from `fed` on are a fixed chunk's
+    /// padding (decay 1, write 0; the convolution keeps the inputs that end at row `fed - 1`).
+    #[doc(hidden)]
+    pub fn chunk_for_gate(
+        &self,
+        cfg: &Qwen35Config,
+        x: Tensor<B, 3>,
+        conv: &mut Tensor<B, 3>,
+        s: &mut Tensor<B, 4>,
+        fed: usize,
+    ) -> Tensor<B, 3> {
+        let [_, t, _] = x.dims();
+        assert!(fed >= 1 && fed <= t, "{fed} rows fed of {t}");
+        let device = x.device();
+        let padding = (fed < t).then(|| Padding {
+            rows: Tensor::<B, 1, Int>::arange(0..t as i64, &device)
+                .greater_elem(fed as i64 - 1)
+                .reshape([1, t, 1])
+                .expand([1, t, cfg.linear_v_heads]),
+            conv_rows: burn_tt::WindowRows::new(
+                Tensor::<B, 1, Int>::arange(0..(cfg.conv_kernel - 1) as i64, &device)
+                    .add_scalar(fed as i64),
+            ),
+        });
+        self.forward(cfg, x, conv, s, padding.as_ref(), true)
+    }
+
     /// The constants a step would otherwise make again ([`Qwen35::prepared`]).
     pub(crate) fn prepare(&mut self, cfg: &Qwen35Config) {
         if let (Some(qkv), Some(z), Some(b), Some(a)) = (
@@ -812,7 +942,7 @@ impl<B: Backend> GatedDeltaNet<B> {
     /// their decay is 1 and their write strength 0, so the recurrence carries the state through
     /// them unchanged, and the convolution keeps the inputs that end at the prompt's last token.
     /// `blocks`: from [`DELTA_BLOCK_ROWS`] rows, the rule chunkwise ([`delta_rule_blocks`]: the
-    /// performance contract's prefill, compute-bound-prefill.md Q3), else a token at a time.
+    /// performance contract's prefill), else a token at a time.
     pub(crate) fn forward(
         &self,
         cfg: &Qwen35Config,
@@ -822,6 +952,85 @@ impl<B: Backend> GatedDeltaNet<B> {
         padding: Option<&Padding<B>>,
         blocks: bool,
     ) -> Tensor<B, 3> {
+        let rows = padding.map_or(Rows::Tokens, Rows::Padded);
+        self.pass(cfg, x, conv, s, rows, blocks).0
+    }
+
+    /// [`Self::forward`] of tokens that may yet be refused: `conv` and `s` are left as they are
+    /// (never written over, on the card either), and what the tokens would do to them is
+    /// returned, `[1, t, held_width]`, for [`Self::settle`].
+    pub(crate) fn forward_held(
+        &self,
+        cfg: &Qwen35Config,
+        x: Tensor<B, 3>,
+        conv: &Tensor<B, 3>,
+        s: &Tensor<B, 4>,
+        blocks: bool,
+    ) -> (Tensor<B, 3>, Tensor<B, 3>) {
+        let (mut conv, mut s) = (conv.clone(), s.clone());
+        let (y, held) = self.pass(cfg, x, &mut conv, &mut s, Rows::Held, blocks);
+        (y, held.expect("a held pass's updates"))
+    }
+
+    /// The columns of a held token ([`Self::forward_held`]): its convolution inputs, key, value,
+    /// log decay and write strength.
+    pub(crate) fn held_width(cfg: &Qwen35Config) -> usize {
+        cfg.conv_dim() + cfg.key_dim() + cfg.value_dim() + 2 * cfg.linear_v_heads
+    }
+
+    /// `conv` and `s` past the first tokens of `held` ([`Self::forward_held`]), the others given as
+    /// padding in `refused`: their decay is 1 and their write strength 0.
+    pub(crate) fn settle(
+        &self,
+        cfg: &Qwen35Config,
+        held: Tensor<B, 3>,
+        refused: &Padding<B>,
+        conv: &mut Tensor<B, 3>,
+        s: &mut Tensor<B, 4>,
+        blocks: bool,
+    ) {
+        let [n, t, _] = held.dims();
+        let (c, kw, vw) = (cfg.conv_dim(), cfg.key_dim(), cfg.value_dim());
+        let vh = cfg.linear_v_heads;
+        let at = [0, c, c + kw, c + kw + vw, c + kw + vw + vh];
+        let [x, k, v, g, beta] = split_columns(held, at);
+        let inputs = x.cast(conv.dtype());
+        After::Ending(refused.conv_rows.clone()).advance(conv, inputs);
+        let g = g.mask_fill(refused.rows.clone(), 0.0);
+        let beta = beta.mask_fill(refused.rows.clone(), 0.0);
+        // The rule's outputs are not read, so any queries do.
+        if blocks && n == 1 {
+            if let Some((_, next)) = burn_tt::delta_wy_raw(s, &k, &k, &v, &g, &beta) {
+                *s = next;
+                return;
+            }
+        }
+        let k = k.reshape([n, t, cfg.linear_k_heads, cfg.linear_k_dim]);
+        let v = v.reshape([n, t, vh, cfg.linear_v_dim]);
+        let decay = g.exp().mask_fill(refused.rows.clone(), 1.0);
+        match burn_tt::delta_rule(s, &k, &k, &v, &decay, &beta) {
+            Some((_, next)) => *s = next,
+            None => {
+                delta_rule_composed(s, k.clone(), k, v, decay, beta);
+            }
+        }
+    }
+
+    /// [`Self::forward`] and [`Self::forward_held`]: the output, and a held pass's updates.
+    fn pass(
+        &self,
+        cfg: &Qwen35Config,
+        x: Tensor<B, 3>,
+        conv: &mut Tensor<B, 3>,
+        s: &mut Tensor<B, 4>,
+        rows: Rows<'_, B>,
+        blocks: bool,
+    ) -> (Tensor<B, 3>, Option<Tensor<B, 3>>) {
+        let padding = match rows {
+            Rows::Padded(p) => Some(p),
+            Rows::Tokens | Rows::Held => None,
+        };
+        let holds = matches!(rows, Rows::Held);
         let [n, t, _] = x.dims();
         let stream = x.dtype();
         let (kh, kd, vh, vd) = (
@@ -838,7 +1047,12 @@ impl<B: Backend> GatedDeltaNet<B> {
         let [qkv, z, b, a] = self.project_in(cfg, x);
         drop(in_section);
         let conv_section = section("deltanet.conv");
-        let mixed = self.convolve(qkv, conv, padding);
+        let after = match rows {
+            Rows::Tokens => After::Advanced,
+            Rows::Padded(p) => After::Ending(p.conv_rows.clone()),
+            Rows::Held => After::Inputs,
+        };
+        let mixed = self.convolve(qkv, conv, &after);
         drop(conv_section);
         let prep = section("deltanet.prep");
         let beta = sigmoid(b).cast(DType::F32);
@@ -857,17 +1071,13 @@ impl<B: Backend> GatedDeltaNet<B> {
         // rule takes the log decay, a padding row's 0 (its decay `exp(0)`, its update zeros all
         // the same).
         let chunkwise = blocks && n * t >= DELTA_BLOCK_ROWS;
-        let (rate, beta) = match (padding, chunkwise) {
-            (None, true) => (g, beta),
-            (None, false) => (g.exp(), beta),
-            (Some(p), true) => (
-                g.mask_fill(p.rows.clone(), 0.0),
-                beta.mask_fill(p.rows.clone(), 0.0),
-            ),
-            (Some(p), false) => (
-                g.exp().mask_fill(p.rows.clone(), 1.0),
-                beta.mask_fill(p.rows.clone(), 0.0),
-            ),
+        let log_decay = |g: Tensor<B, 3>| match padding {
+            Some(p) => g.mask_fill(p.rows.clone(), 0.0),
+            None => g,
+        };
+        let beta = match padding {
+            Some(p) => beta.mask_fill(p.rows.clone(), 0.0),
+            None => beta,
         };
 
         let split = |from: usize, to: usize, heads: usize, width: usize| {
@@ -881,7 +1091,7 @@ impl<B: Backend> GatedDeltaNet<B> {
         // they lie, so each head stays a run of whole tile columns of its token's row (the rule's
         // head-major blocks are then whole tiles), else [`Self::unit`] over each head's `k_dim`.
         type Scale<B> = Option<Param<Tensor<B, 1>>>;
-        let normed = |from: usize, gamma: &Scale<B>, heads: &Scale<B>, scale: f64| {
+        let normed_flat = |from: usize, gamma: &Scale<B>, heads: &Scale<B>, scale: f64| {
             let x = mixed
                 .clone()
                 .slice([0..n, 0..t, from..from + key_dim])
@@ -890,28 +1100,71 @@ impl<B: Backend> GatedDeltaNet<B> {
                 .as_ref()
                 .and_then(|w| burn_tt::rms_norm_grouped(&x, &w.val(), kd, 1e-6 / kd as f64))
             {
-                return y.reshape([n, t, kh, kd]);
+                return y;
             }
-            Self::unit(x.reshape([n, t, kh, kd]), gamma, scale)
+            Self::unit(x.reshape([n, t, kh, kd]), gamma, scale).reshape([n, t, key_dim])
         };
-        let q = normed(
+        let q_flat = normed_flat(
             0,
             &self.q_scale,
             &self.q_scale_heads,
             (kd as f64).powf(-0.5),
         );
-        let k = normed(key_dim, &self.k_scale, &self.k_scale_heads, 1.0);
-        let v = split(2 * key_dim, 2 * key_dim + value_dim, vh, vd);
+        let k_flat = normed_flat(key_dim, &self.k_scale, &self.k_scale_heads, 1.0);
+        let v_flat = mixed
+            .clone()
+            .slice([0..n, 0..t, 2 * key_dim..2 * key_dim + value_dim])
+            .cast(DType::F32);
+        let held = holds.then(|| {
+            let inputs = conv.clone().cast(DType::F32);
+            let of = [
+                inputs,
+                k_flat.clone(),
+                v_flat.clone(),
+                g.clone(),
+                beta.clone(),
+            ];
+            Tensor::cat(of.to_vec(), 2)
+        });
         drop(prep);
         let rule = section("deltanet.rule");
-        // The rule as one op on the card, each head's state through L1 once for every token (a
-        // chunk's padding rows decay 1 and write 0, as here) and the key heads read for their
-        // value heads, not widened (`burn_tt::delta_rule`); bit for bit the composition, which
-        // runs wherever it does not apply.
-        let out = if chunkwise {
-            delta_rule_blocks(s, q, k, v, rate, beta)
+        // Under `blocks`, one sequence's rows go through the fused raw WY block op, which takes any
+        // number of them (a decode step's row alone too: 0.10 ms a layer against the token-at-a-time
+        // op's 0.24, Qwen4 on card 1): no `wy_wide` intermediates, a token-major output fed straight
+        // into the grouped norm. Where it does not run, `delta_rule_blocks` or the token-at-a-time op.
+        let raw_out = if blocks && n == 1 {
+            let g = log_decay(g.clone());
+            match holds {
+                true => burn_tt::delta_wy_raw_from(s, &q_flat, &k_flat, &v_flat, &g, &beta),
+                false => burn_tt::delta_wy_raw(s, &q_flat, &k_flat, &v_flat, &g, &beta).map(
+                    |(out, next)| {
+                        *s = next;
+                        out
+                    },
+                ),
+            }
         } else {
-            let decay = rate;
+            None
+        };
+        if let Some(out_tok) = raw_out {
+            drop(rule);
+            let _out = section("deltanet.out");
+            let out = self.norm.forward_grouped(out_tok.cast(stream), z, vh);
+            return (project(out, &self.out_proj), held);
+        }
+        let q = q_flat.reshape([n, t, kh, kd]);
+        let k = k_flat.reshape([n, t, kh, kd]);
+        let v = split(2 * key_dim, 2 * key_dim + value_dim, vh, vd);
+        let out = if holds {
+            // The other forms write the next state over `s` where a capture owns it.
+            delta_rule_composed(s, q, k, v, g.exp(), beta)
+        } else if chunkwise {
+            delta_rule_blocks(s, q, k, v, log_decay(g), beta)
+        } else {
+            let decay = match padding {
+                Some(p) => g.exp().mask_fill(p.rows.clone(), 1.0),
+                None => g.exp(),
+            };
             match burn_tt::delta_rule(s, &q, &k, &v, &decay, &beta) {
                 Some((out, next)) => {
                     *s = next;
@@ -929,15 +1182,25 @@ impl<B: Backend> GatedDeltaNet<B> {
         // token's 32 heads fill a tile row, where its one row would be 1/32 of each of
         // `value_dim / 32` tiles (+0.27 ms a four-layer step on the card).
         let out = if t >= GROUPED_NORM_ROWS {
-            let out = out.reshape([n, t, value_dim]);
-            self.norm.forward_grouped(out.cast(stream), z, vh)
+            // The rule's head-major heads normed where they lie (`burn_tt::rms_norm_heads`,
+            // R1-general: no token-major copy first), else that copy and the grouped norm.
+            let heads = (out.dtype() == stream)
+                .then(|| self.norm.forward_heads(out.clone(), z.clone()))
+                .flatten();
+            match heads {
+                Some(y) => y,
+                None => {
+                    let out = out.reshape([n, t, value_dim]);
+                    self.norm.forward_grouped(out.cast(stream), z, vh)
+                }
+            }
         } else {
             let z = z.reshape([n, t, vh, vd]);
             self.norm
                 .forward(out.cast(stream), z)
                 .reshape([n, t, value_dim])
         };
-        project(out, &self.out_proj)
+        (project(out, &self.out_proj), held)
     }
 }
 
@@ -1001,7 +1264,7 @@ pub fn delta_rule_composed<B: Backend>(
 /// The delta rule of [`delta_rule_composed`] computed a block of up to `block` tokens at a time
 /// (the chunkwise, WY form: `torch_chunk_gated_delta_rule`, flash-linear-attention's, and
 /// `ttnn.transformer.chunk_gated_delta_rule`'s): the same function, its sums taken in another
-/// order, so it agrees with the token-at-a-time rule to rounding (qwen4-loop 6.13a), not bit for
+/// order, so it agrees with the token-at-a-time rule to rounding (`delta_bound`), not bit for
 /// bit. `g` is the log of the decay (`decay = exp(g)`; a padding row's 0, its `beta` 0), the other
 /// shapes [`delta_rule_composed`]'s. Per value head and block, `G` the running sum of `g` in the
 /// block and `Kb = beta K`:
@@ -1013,10 +1276,10 @@ pub fn delta_rule_composed<B: Backend>(
 ///
 /// Every `exp` argument is at most 0: the triangle's are masked before it.
 ///
-/// No model runs it (qwen4-loop 6.13a, killed 2026-12-17): composed of Burn ops on the card it has
+/// No model runs it (`docs/learnings/failed-approaches.md`): composed of Burn ops on the card it has
 /// no block both within Qwen4's quality floor and faster than `burn_tt::delta_rule` (the Matrix
 /// Unit's products lose `T` of alike keys at blocks of 8 or more; blocks of 4 are 17% slower).
-/// Retried 2026-12-18 (compute-bound-prefill.md, Q3) at blocks of 64 with `MatmulMode::Accurate`
+/// Retried 2026-12-18 at blocks of 64 with `MatmulMode::Accurate`
 /// products and `T` merged from blocks of 16 ([`unit_lower_inverse`]): numerically it holds (ttsim,
 /// step341's `probe_accurate_products_at_large_blocks`), but composed it multiplies a 32-row chunk's
 /// ops tenfold (four layers on the dummy: 500 to 4,796 ops, 2.9M to 29M entries, estimate +77%).
@@ -1244,6 +1507,7 @@ pub fn delta_blocks_wide<B: Backend>(
 /// [`DeltaBlocks`] from the wide part's tensors before `T`: `T` from [`unit_lower_inverse`] (power
 /// products on blocks of up to 4 rows), `W` and `U` one product of it.
 fn blocks_from<B: Backend>(x: Wide<B>) -> DeltaBlocks<B> {
+    let kdt = x.kdt();
     let [n, h, c, kd] = x.rw.dims();
     let vd = x.ru.dims()[3];
     let vh = x.vh;
@@ -1259,7 +1523,7 @@ fn blocks_from<B: Backend>(x: Wide<B>) -> DeltaBlocks<B> {
         u: u.reshape([n, vh, tp, vd]),
         qg: x.qg,
         p: x.p,
-        kdt: x.kdt,
+        kdt,
         gamma: x.gamma,
     }
 }
@@ -1291,9 +1555,21 @@ struct Wide<B: Backend> {
     ru: Tensor<B, 4>,
     qg: Tensor<B, 4>,
     p: Tensor<B, 4>,
-    kdt: Tensor<B, 4>,
+    /// `Kd` per block, `[n, vh nb, 32, kd]`: `Kd^T` is its blocks transposed ([`Wide::kdt`]).
+    kd: Tensor<B, 4>,
     gamma: Tensor<B, 4>,
     vh: usize,
+}
+
+impl<B: Backend> Wide<B> {
+    /// `Kd^T` stacked, `[n, vh, nb kd, 32]`: each block's `Kd` transposed (a copy).
+    fn kdt(&self) -> Tensor<B, 4> {
+        let [n, h, c, kd] = self.kd.dims();
+        self.kd
+            .clone()
+            .swap_dims(2, 3)
+            .reshape([n, self.vh, h / self.vh * kd, c])
+    }
 }
 
 /// Everything of the wide part but `T` and its products.
@@ -1381,14 +1657,13 @@ fn wy_wide<B: Backend>(
     let last = big_g.clone().slice([0..n, 0..h, C - 1..C]);
     let gamma = last.clone().exp().expand([n, h, C]).reshape([n, vh, tp, 1]);
     let tail = (last.expand([n, h, C]) - big_g).exp().unsqueeze_dim::<4>(3);
-    let kdt = (k * tail).swap_dims(2, 3).reshape([n, vh, nb * kd, C]);
     Wide {
         a,
         rw: kbeta * grow,
         ru: (v * bb.clone().reshape([n, vh, nb, C, 1])).reshape([n, h, C, vd]),
         qg: qg.reshape([n, vh, tp, kd]),
         p: p.reshape([n, vh, tp, C]),
-        kdt,
+        kd: k * tail,
         gamma,
         vh,
     }
@@ -1410,6 +1685,7 @@ pub fn delta_wy_wide<B: Backend>(
 
 /// [`DeltaWy`] from the wide part's tensors before `T`.
 fn wy_from<B: Backend>(x: Wide<B>) -> DeltaWy<B> {
+    let kdt = x.kdt();
     let [n, h, c, kd] = x.rw.dims();
     let vd = x.ru.dims()[3];
     let tp = h / x.vh * c;
@@ -1419,7 +1695,7 @@ fn wy_from<B: Backend>(x: Wide<B>) -> DeltaWy<B> {
         ru: x.ru.reshape([n, x.vh, tp, vd]),
         qg: x.qg,
         p: x.p,
-        kdt: x.kdt,
+        kdt,
         gamma: x.gamma,
     }
 }
@@ -1456,7 +1732,7 @@ pub fn delta_blocks_composed<B: Backend>(s: &mut Tensor<B, 4>, x: &DeltaBlocks<B
 }
 
 /// The delta rule of [`delta_rule_composed`] chunkwise in blocks of [`DELTA_BLOCK_ROWS`] (the
-/// performance contract's prefill, compute-bound-prefill.md Q3). On the card one fused op a
+/// performance contract's prefill). On the card one fused op a
 /// chunk: the wide part's element-wise work and `A`, `P` as batched ops
 /// ([`delta_wy_wide`]), then `burn_tt::delta_wy`, which solves each block's `W` and `U` in F32 and
 /// runs the recurrence, each head's state through L1 once. Where it does not apply (another
@@ -1641,8 +1917,9 @@ impl<B: Backend> Layer<B> {
                 (y, [conv.reshape([1, 1, past, c]), s])
             }
             (None, Some(attn)) => {
-                let (write, mask) = at.attend.as_ref().expect("a write for an attention layer");
-                let (y, k, v) = attn.forward_fixed(cfg, h, &at.rope, a, b, write, mask, false);
+                let write = at.attend.as_ref().expect("a write for an attention layer");
+                let reads = Reads::Prefix(&write.later());
+                let (y, k, v) = attn.forward_fixed(cfg, h, &at.rope, a, b, write, reads, false);
                 (y, [k, v])
             }
             _ => unreachable!("a layer has one mixer"),
@@ -1653,21 +1930,33 @@ impl<B: Backend> Layer<B> {
     }
 }
 
+/// What a DeltaNet's pass leaves in its state ([`GatedDeltaNet::pass`]).
+#[derive(Clone, Copy)]
+enum Rows<'a, B: Backend> {
+    /// Every row a token.
+    Tokens,
+    /// Padding after the tokens.
+    Padded(&'a Padding<B>),
+    /// Tokens that may yet be refused: the state stays, the updates are returned.
+    Held,
+}
+
 /// A padded chunk's rows past the prompt, for a DeltaNet ([`GatedDeltaNet::forward`]).
 #[derive(Clone, Debug)]
 pub(crate) struct Padding<B: Backend> {
     /// `[1, c, v_heads]`: set on the rows past the prompt's last.
     rows: Tensor<B, 3, Bool>,
-    /// The `conv_kernel - 1` rows of `[carried inputs, chunk]` that end at the prompt's last token.
-    conv_rows: Tensor<B, 1, Int>,
+    /// The `conv_kernel - 1` rows of `[carried inputs, chunk]` that end at the prompt's last token,
+    /// and their reads, made once a chunk for every DeltaNet layer.
+    conv_rows: crate::short_conv::Carry<B>,
 }
 
 /// What every layer of a fixed-shape step shares: where an attention layer writes and what it
 /// attends to, the rotary rows of the step's positions, and a chunk's padding.
 pub(crate) struct FixedAt<B: Backend> {
-    /// Where the keys and values go, and that write's mask with each row repeated for the query
-    /// heads folded into it (`None` for a model without attention layers).
-    pub(crate) attend: Option<(FixedWrite<B>, Tensor<B, 4, Bool>)>,
+    /// Where the keys and values go, and that write's mask, a row a position (`[1, 1, t, len]`),
+    /// but where the pass asked for none (`None` for a model without attention layers).
+    pub(crate) attend: Option<FixedWrite<B>>,
     pub(crate) rope: Rope<B>,
     pub(crate) padding: Option<Padding<B>>,
 }
@@ -1692,6 +1981,10 @@ pub struct Qwen35<B: Backend> {
     /// The full-attention layers' KV cache dtype where it is not the stream's: BF16 under the
     /// performance contract ([`Qwen35::for_inference`], as `Llama`'s). Not a parameter.
     kv: Option<DType>,
+    /// What it was loaded from ([`burn_tt::snapshot::files`]); empty where that is not known, and it keeps no
+    /// trace snapshot then.
+    #[module(skip)]
+    files: String,
 }
 
 /// Widens every float parameter to F32.
@@ -1722,6 +2015,7 @@ impl<B: Backend> Qwen35<B> {
             lm_head: (!config.tied_head).then(|| linear(config.hidden, config.vocab, device)),
             config: *config,
             numerics: None,
+            files: String::new(),
             stream: None,
             kv: None,
         }
@@ -1802,10 +2096,12 @@ impl<B: Backend> Qwen35<B> {
                 ignore: &ignore,
             },
         )?;
-        let model = match precision {
+        let mut model = match precision {
             Precision::Bf16 => model,
             Precision::F32 => model.map(&mut ToF32),
         };
+        let files = weights_files(weights, files);
+        model.files = burn_tt::snapshot::files(&files).unwrap_or_default();
         Ok((model.prepared(), loaded))
     }
 
@@ -2073,7 +2369,10 @@ impl<B: Backend> HybridCache<B> {
     /// recurrent states in F32. With `whole`, the keys and values are kept whole on every card of
     /// a tensor-parallel device ([`FixedCache::zeros_whole_in`]: a model whose attention such a
     /// device runs replicated), else placed by heads ([`FixedCache::zeros_in`]). `layers` are the
-    /// layers the cache serves, all of the model's or a pipeline stage's.
+    /// layers the cache serves, all of the model's or a pipeline stage's. With `blocks`, attention
+    /// past some length chooses its keys by blocks of that many positions, and the cache is laid by
+    /// them where it can be ([`CacheLayout::for_chosen_blocks`]).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         cfg: &Qwen35Config,
         layers: std::ops::Range<usize>,
@@ -2081,11 +2380,15 @@ impl<B: Backend> HybridCache<B> {
         max_len: usize,
         dtype: DType,
         (kv, whole): (DType, bool),
+        blocks: Option<usize>,
         device: &B::Device,
     ) -> Self {
         let full = layers.filter(|&i| cfg.is_full(i)).count();
         assert!(max_len >= cfg.conv_kernel, "a cache of {max_len} positions");
-        let layout = CacheLayout::for_heads(cfg.kv_heads, cfg.head_dim);
+        let layout = match blocks {
+            Some(block) => CacheLayout::for_chosen_blocks(cfg.kv_heads, cfg.head_dim, block),
+            None => CacheLayout::for_heads(cfg.kv_heads, cfg.head_dim),
+        };
         let kv = (full > 0).then(|| match whole {
             true => FixedCache::zeros_whole_in(full, layout, max_len, kv, device),
             false => FixedCache::zeros_in(full, layout, max_len, kv, device),
@@ -2113,45 +2416,47 @@ impl<B: Backend> HybridCache<B> {
     /// What every layer of a fixed-shape pass of `t` rows at `at`, attending to the first `len`
     /// positions, shares ([`FixedAt`]): where an attention layer writes and what it attends to,
     /// the rotary rows, and a chunk's padding. And the DeltaNets' states it starts from: zeros for
-    /// a chunk from position 0, whatever the cache held.
+    /// a chunk from position 0, whatever the cache held. Without `masked` the write has no mask over
+    /// the cache ([`FixedCache::step_write_rows`]): its layers choose what they read.
     pub(crate) fn fixed_at(
         &self,
         cfg: &Qwen35Config,
         at: &At<B>,
         t: usize,
         len: usize,
+        masked: bool,
     ) -> (FixedAt<B>, Vec<Tensor<B, 4>>) {
         let rows = || self.positions.clone().narrow(0, 0, t);
         // Each token's position, where its keys and values go, and what each query attends to.
-        let (own, write) = match at {
+        // The mask is a row a position, `[1, 1, t, len]`: what the online attention reads, and what
+        // QSA's skip is or-ed into; the composition repeats it over the groups itself
+        // (`GatedAttention::forward_fixed`).
+        let (own, attend) = match at {
             At::Step(position) => (
                 position.clone(),
-                self.kv
-                    .as_ref()
-                    .map(|kv| kv.step_write_within(position.clone(), len)),
+                self.kv.as_ref().map(|kv| match masked {
+                    true => kv.step_write_within(position.clone(), len),
+                    false => kv.step_write_rows(position.clone(), len),
+                }),
             ),
-            At::Chunk { start, .. } => match &self.kv {
+            At::Chunk { start, .. } | At::Held { start } => match &self.kv {
                 Some(kv) => {
-                    let (write, own) = kv.chunk_write_within(start.clone(), t, len);
+                    let (write, own) = match masked {
+                        true => kv.chunk_write_within(start.clone(), t, len),
+                        false => kv.chunk_write_rows(start.clone(), t, len),
+                    };
                     (own, Some(write))
                 }
                 None => (start.clone().expand([t]) + rows(), None),
             },
         };
-        // The mask a row a position, `[1, 1, t, len]`: what the online attention reads, and what
-        // QSA's skip is or-ed into; the composition repeats it over the groups itself
-        // (`GatedAttention::forward_fixed`).
-        let attend = write.map(|write| {
-            let later = write.later();
-            (write, later)
-        });
         // A padding row's rotary row is clamped into the table (its keys land past the prompt and
         // are overwritten before anything reads them).
         let rope = self.rope.at(own.clamp_max(self.max_len as i64 - 1));
 
         let mut recurrent = self.recurrent.clone();
         let padding = match at {
-            At::Step(_) => None,
+            At::Step(_) | At::Held { .. } => None,
             At::Chunk { start, last, mask } => {
                 // A prompt's first chunk starts from zeros, whatever the state held.
                 let fresh = start.clone().equal_elem(0).reshape([1, 1, 1, 1]);
@@ -2159,18 +2464,7 @@ impl<B: Backend> HybridCache<B> {
                     let shape = s.dims();
                     *s = s.clone().mask_fill(fresh.clone().expand(shape), 0.0);
                 }
-                mask.then(|| {
-                    let vh = cfg.linear_v_heads;
-                    let past = cfg.conv_kernel - 1;
-                    Padding {
-                        rows: rows()
-                            .greater(last.clone().expand([t]))
-                            .reshape([1, t, 1])
-                            .expand([1, t, vh]),
-                        conv_rows: self.positions.clone().narrow(0, 0, past)
-                            + last.clone().add_scalar(1).expand([past]),
-                    }
-                })
+                mask.then(|| self.padding_after(cfg, last, t))
             }
         };
         let at_all = FixedAt {
@@ -2180,6 +2474,23 @@ impl<B: Backend> HybridCache<B> {
         };
 
         (at_all, recurrent)
+    }
+
+    /// The rows of `t` after row `last` (`[1]`; -1: all of them) as padding.
+    pub(crate) fn padding_after(
+        &self,
+        cfg: &Qwen35Config,
+        last: &Tensor<B, 1, Int>,
+        t: usize,
+    ) -> Padding<B> {
+        let rows = self.positions.clone().narrow(0, 0, t);
+        Padding {
+            rows: rows
+                .greater(last.clone().expand([t]))
+                .reshape([1, t, 1])
+                .expand([1, t, cfg.linear_v_heads]),
+            conv_rows: crate::short_conv::carry(&self.positions, last, cfg.conv_kernel - 1),
+        }
     }
 
     /// The rotary table every position's rows are selected from.
@@ -2234,9 +2545,16 @@ impl<B: Backend> FixedShapeCache<B> for HybridCache<B> {
             kv.set_state(state);
         }
     }
+
+    /// The DeltaNets'.
+    fn running(&self) -> Vec<usize> {
+        let at = self.kv_tensors();
+        (at..at + self.recurrent.len()).collect()
+    }
 }
 
 /// Where a fixed-shape pass's tokens are.
+#[derive(Clone)]
 pub(crate) enum At<B: Backend> {
     /// One token at this position (`[1]`).
     Step(Tensor<B, 1, Int>),
@@ -2248,6 +2566,8 @@ pub(crate) enum At<B: Backend> {
         last: Tensor<B, 1, Int>,
         mask: bool,
     },
+    /// Tokens from `start` (`[1]`, not 0) that may yet be refused ([`GatedDeltaNet::forward_held`]).
+    Held { start: Tensor<B, 1, Int> },
 }
 
 impl<B: Backend> Qwen35<B> {
@@ -2279,6 +2599,7 @@ impl<B: Backend> Qwen35<B> {
             max_len,
             dtype,
             (kv, false),
+            None,
             device,
         )
     }
@@ -2304,7 +2625,7 @@ impl<B: Backend> Qwen35<B> {
         if x.dtype() != dtype {
             x = x.cast(dtype);
         }
-        let (at_all, recurrent) = cache.fixed_at(cfg, &at, t, len);
+        let (at_all, recurrent) = cache.fixed_at(cfg, &at, t, len, true);
 
         let kv = cache.kv.as_ref().map_or_else(Vec::new, |kv| kv.state());
         let (mut kv_new, mut rec_new) = (Vec::with_capacity(kv.len()), Vec::new());
@@ -2327,6 +2648,7 @@ impl<B: Backend> Qwen35<B> {
         }
         let normed = self.norm.forward(x);
         let row = match at {
+            At::Held { .. } => unreachable!("Qwen3.5 runs no pass of guesses"),
             At::Step(_) => normed.reshape([1, hidden]),
             At::Chunk { last, .. } => normed
                 .reshape([t, hidden])
@@ -2359,6 +2681,17 @@ impl<B: Backend> FixedShapeDecoder<B> for Qwen35<B> {
 
     fn numerics(&self) -> Option<burn_tt::Numerics> {
         self.numerics
+    }
+
+    /// All that is skipped as no parameter. A model of random weights keeps none.
+    fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
+        (!self.files.is_empty()).then(|| burn_tt::snapshot::Identity {
+            model: format!(
+                "Qwen35 {:?} {:?} {:?} {:?}",
+                self.config, self.numerics, self.stream, self.kv
+            ),
+            files: self.files.clone(),
+        })
     }
 
     /// A cache whose keys and values are in the contract's dtype ([`Qwen35::kv_dtype`]), its
@@ -2399,6 +2732,10 @@ pub struct UnmaskedPadding<'a, B: Backend>(pub &'a Qwen35<B>);
 
 impl<B: Backend> FixedShapeDecoder<B> for UnmaskedPadding<'_, B> {
     type Cache = HybridCache<B>;
+
+    fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
+        None
+    }
 
     fn new_cache(&self, max_len: usize, device: &B::Device) -> HybridCache<B> {
         self.0.new_cache(max_len, device)

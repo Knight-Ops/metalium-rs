@@ -47,7 +47,7 @@ fn telemetry_directory() {
 }
 
 /// Row 1, minus the non-memory and DRAM columns (`ethdump.c:462-463`). Raw
-/// coordinates: `NoC/Coordinates.md:28-29` does not translate X on rows 0 and 1.
+/// coordinates: `NoC/Coordinates.md` does not translate X on rows 0 and 1.
 fn candidates() -> impl Iterator<Item = u8> {
     (1..=16u8).filter(|x| *x != 8 && *x != 9)
 }

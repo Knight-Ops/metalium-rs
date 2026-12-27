@@ -1,4 +1,4 @@
-//! C4 of `docs/plans/inkling-loop.md`: a mixture of experts' glue between its routed `up` and
+//! Column blocks (`docs/learnings/performance-log.md`): a mixture of experts' glue between its routed `up` and
 //! `down` products -- `act(g, u).reshape([t, k, ff]) * w.reshape([t, k, 1])` and the reshape back
 //! to `[t, k ff]` (`tt_models::moe::routed_experts`) -- as one element-wise op on the card, its
 //! weights a **column-block operand** (`tt_kernels::tile_op::eltwise_spread`, spread by

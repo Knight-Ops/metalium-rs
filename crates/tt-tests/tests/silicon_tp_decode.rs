@@ -1,6 +1,6 @@
-//! T4 of `docs/plans/tensor-parallelism.md`: SmolLM2-1.7B under the performance contract (BFP8
+//! Tensor parallelism (`docs/guide/multi-card.md`): the 1.7B under the performance contract (BFP8
 //! weights, BF16 activations into the products, a BF16 KV cache; ADR 0006), traced, on two cards
-//! in the Megatron layout (`Topology::TensorParallel`, `burn_tt::tp::TpEngine`, item 14: `q|k|v`
+//! in the Megatron layout (`Topology::TensorParallel`, `burn_tt::tp::TpEngine`: `q|k|v`
 //! and `gate|up` dealt by columns, `q|k|v` by heads; `o` and `down` row-parallel, one cross-card
 //! sum after attention and one after the MLP; the KV cache placed by heads, RoPE, `v`'s cast, the
 //! cache's writes and attention on each card's heads; everything else replicated) against its
@@ -179,7 +179,7 @@ fn the_megatron_decode_is_the_one_card_oracles_bit_for_bit() {
                 .iter()
                 .filter(|l| l.ends_with("dense partials, read by the halves' sum"))
                 .count();
-            // The greedy pick on the tied head's halves (item 11), where the step captures it.
+            // The greedy pick on the tied head's halves, where the step captures it.
             let picks = labels
                 .iter()
                 .filter(|l| l.ends_with("read by the pick's choice"))

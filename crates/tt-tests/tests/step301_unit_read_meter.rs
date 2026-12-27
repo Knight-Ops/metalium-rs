@@ -1,4 +1,4 @@
-//! The per-unit GDDR read meter's mechanics (`docs/plans/tensor-parallelism.md` T4 item 13d;
+//! The per-unit GDDR read meter's mechanics (`docs/guide/multi-card.md`;
 //! the meter is `silicon_bench_memory::decode_unit_read_rate`, silicon only). Its timing means
 //! nothing here; what ttsim checks is that what it times is what it claims to read:
 //!

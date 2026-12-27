@@ -138,6 +138,11 @@ pub mod trace_mode {
     /// Flag: B keeps its totals ([`super::b_totals`]), one row a barrier inside the window. Not with
     /// [`NC_LOG`] or the batch tables, whose log the rows lie in.
     pub const TOTALS: u32 = 1 << 11;
+    /// Flag, with [`TOTALS`]: B also times every list entry by what it is
+    /// ([`super::b_totals::of_entry`]), not only its records. Two clock reads and a sum an entry,
+    /// ~94 cycles on card 0 (`step403_mover_totals`), so ops bound by their entries run slower:
+    /// asked for alone (`TT_PROFILE_ENTRIES=1`), never by a plain profile.
+    pub const ENTRIES: u32 = 1 << 12;
 
     /// Is an entry headed by `op` stamped in `OPS` mode?
     pub const fn ops_stamped(op: u32) -> bool {
@@ -221,8 +226,8 @@ pub const TXN_NC: u8 = 4;
 /// The NoC transaction ID of RISCV B's prefetch reads ([`record::GATHER_PREFETCH`]): apart from
 /// [`TXN_B`], so the entries that drain B's moves -- a kernel's launch, a barrier, a chunk's end
 /// -- leave them in flight. Only an [`op::WAIT`] with [`WAIT_PREFETCH`] drains them, which the
-/// op that reads what they bring puts before its kernel (`docs/completed-plans/decode-to-bandwidth.md`
-/// Phase 8). Its cap is [`TILE_IN_FLIGHT_CAP`], set once when the mover starts.
+/// op that reads what they bring puts before its kernel (`docs/guide/matmul.md`).
+/// Its cap is [`TILE_IN_FLIGHT_CAP`], set once when the mover starts.
 pub const TXN_PREFETCH: u8 = 6;
 /// The NoC transaction ID of RISCV NC's multicasts ([`op::WRITE_L1_MCAST`]): apart from
 /// [`TXN_NC`], whose counter a broadcast would leave meaningless. Nothing waits on it: a multicast
@@ -241,7 +246,7 @@ pub const TXN_FETCH: u8 = 8;
 /// waits for its own credit's response.
 pub const TXN_CREDIT_B: u8 = 9;
 pub const TXN_CREDIT_NC: u8 = 10;
-/// Word 6 of an [`op::WRITE_L1_MCAST`]: counted with the run it belongs to, not on its own.
+/// Word 6 of an [`op::WRITE_L1_MCAST`]: its acknowledgements are waited for by the entry after it.
 pub const MCAST_RUN_ACKS: u32 = 1;
 /// The most bytes one [`op::WRITE_L1_MCAST`] moves: NC issues it as requests of at most
 /// `crate::noc::niu::MAX_REQUEST_BYTES` (a multicast product's strip, up to 16 of them).
@@ -370,7 +375,7 @@ pub const fn credit_addr(addr: u32) -> bool {
             || (addr as u64 >= CREDITS && addr as u64 + 4 <= CREDITS_END))
 }
 
-/// The mover's list queue (`hardware-coverage.md` X4a): the host writes a
+/// The mover's list queue (`isa-coverage.md` X4a): the host writes a
 /// list into the ring of entries at [`LIST`] (never across its end), a slot
 /// `(first entry, entries)` into [`QUEUE_SLOTS`], and then bumps
 /// [`QUEUE_HEAD`]; the mover runs queued lists in order, bumping
@@ -421,8 +426,8 @@ const _: () = assert!(TRACE_PROGRESS + 4 <= READ_FAST);
 pub const CAPS: u64 = MAILBOX_BASE + 0xEC;
 const _: () = assert!(READ_FAST + 4 <= CAPS);
 
-/// Host -> RISCV B: 1 splits each barrier in two (on by default, kept 2026-12-09,
-/// `docs/plans/inkling-loop.md` P0): B arrives at an `op::BARRIER` at once and waits for it only
+/// Host -> RISCV B: 1 splits each barrier in two (on by default;
+/// `docs/learnings/streaming-dataflow-architecture.md`): B arrives at an `op::BARRIER` at once and waits for it only
 /// before the first later entry that is not its own control ([`split_early`]), so the next op's
 /// start (a pair's start, its reader chunk's fetch and patch, the roles' descriptors and launch)
 /// runs under the barrier's release. The coordinator checks its counter between those entries and
@@ -467,11 +472,11 @@ const _: () = assert!(MAILBOX_BASE + 0xF0 + 4 <= TRACE_WINDOW);
 /// Host -> RISCV B: [`TXN_PREFETCH`]'s in-flight cap, applied as each list starts (nothing is then
 /// in flight on it: the last list's end drained it); 0 is [`TILE_IN_FLIGHT_CAP`]. Prefetch reads
 /// share GDDR with the ops they run under, whose latency-bound reads queue behind them
-/// (`docs/completed-plans/decode-to-bandwidth.md` Phase 8).
+/// (`docs/guide/matmul.md`).
 pub const PREFETCH_CAP: u64 = MAILBOX_BASE + 0xF8;
 /// The [`PREFETCH_CAP`] a host sets unless told otherwise (`tt_kernels::dm::DataMover::start`,
 /// `TT_PREFETCH_CAP`): two reads in flight, where busy-unit prefetch measured best on a 1.7B decode
-/// step (18.40 ms against 18.73 at 4 and 19.08 at 8, `docs/completed-plans/planned-l1-residency.md` 3b).
+/// step (18.40 ms against 18.73 at 4 and 19.08 at 8, `docs/learnings/performance-log.md`).
 pub const PREFETCH_CAP_DEFAULT: u32 = 2;
 /// Host -> RISCV B: the in-flight cap of a weight stream's reads (`record::GATHER_STREAM`),
 /// read as each such record starts; 0 is [`TILE_IN_FLIGHT_CAP`]. The low 16 bits are an FP32
@@ -501,7 +506,7 @@ const _: () = assert!(STREAM_CAP + 4 <= MAILBOX_BASE + 0x100);
 /// The [`STREAM_CAP`] a host sets unless told otherwise (`tt_kernels::dm::DataMover::start`,
 /// `TT_STREAM_CAP`): two reads in flight. With every B read at 2, a 1.7B decode step measured
 /// 17.27 / 18.91 ms against 18.28 / 19.84 at the tile cap of 8 (4: 17.80 / 19.32, 1: 18.13 /
-/// 19.99), its products' units served evenly (`docs/completed-plans/decode-to-bandwidth.md` Phase 8).
+/// 19.99), its products' units served evenly (`docs/learnings/performance-log.md`).
 pub const STREAM_CAP_DEFAULT: u32 = 2;
 /// [`STREAM_CAP_DEFAULT`] for a stream of BF16 weights (`TT_STREAM_CAP_BF16`): three in flight, half
 /// the bytes each. SmolLM2-1.7B with its weights stored BF16, 96 stream units (card 0, 2026-10-26):
@@ -565,18 +570,37 @@ pub mod op {
     /// DRAM -> L1.
     pub const READ: u32 = 1;
     /// Copy aligned words inside the data arena: [COPY_WORDS, src, dst,
-    /// count, src_stride, dst_stride, 0, 0]. Strides are in bytes. B waits
+    /// count, src_stride, dst_stride, reps, rep_strides]. Strides are in bytes. B waits
     /// for preceding reads before copying; this performs no arithmetic.
+    ///
+    /// `reps` 0 copies once (then `rep_strides` is 0); 2 to [`COPY_REPS_MAX`] repeats the
+    /// `count` copies that many times, the `r`th from `src + r * src_rep` to
+    /// `dst + r * dst_rep`, `rep_strides` holding the two unsigned 16-bit byte steps
+    /// ([`copy_rep_strides`]). 1 is refused: one form a copy.
     pub const COPY_WORDS: u32 = 0x45;
     /// Copy aligned 16-bit datums in the data arena, with byte strides.
     /// Same descriptor as COPY_WORDS. Used for bit-preserving BF16 views.
     pub const COPY_HALFWORDS: u32 = 0x46;
+    /// The most repetitions one [`COPY_WORDS`] or [`COPY_HALFWORDS`] runs.
+    pub const COPY_REPS_MAX: u32 = 1024;
+
+    /// A copy's word 7: the source's and the destination's byte steps between repetitions.
+    pub const fn copy_rep_strides(src_rep: u16, dst_rep: u16) -> u32 {
+        src_rep as u32 | (dst_rep as u32) << 16
+    }
     /// BF16 tile padding fill, same descriptor/region convention as FILL.
     pub const FILL_HALFWORDS: u32 = 0x47;
     /// Validate a packed tile of canonical device status flags before NC
     /// writes a result: `[CHECK_FLAGS, slot, rows, cols, 0, ...]`.
     /// Only valid logical lanes are checked; zero reports DOMAIN.
     pub const CHECK_FLAGS: u32 = 0x48;
+    /// NC slides a dense row's chosen datums together, in L1, before it writes them:
+    /// `[COMPACT, flags, keys, ids, count, first, keep, fill]` ([`crate::compact`]). Of the first
+    /// `count` places those whose flag is 1 are kept, in order: their keys to the front of `keys`
+    /// (0: no keys), their ids over `flags` from its front, an id being `ids`' datum at the place
+    /// or, where `ids` is 0, `first` plus the place. The rest of the first `keep` places is `fill`
+    /// among the ids and [`crate::compact::NONE`] among the keys. More kept than `keep` is DOMAIN.
+    pub const COMPACT: u32 = 0x51;
     /// B selects one datum per row using resident I32 indices. All three slots
     /// are in L1: `[INDEX_PICK, indices, source, output, bound, first, rows,
     /// flags]`, `flags` built by [`index_pick_flags`]: the datum's bytes (2 or 4),
@@ -601,11 +625,11 @@ pub mod op {
     /// `crate::l1::LISTED`, congruent mod 16; `len` at most `crate::noc::niu::MAX_REQUEST_BYTES`;
     /// `(x, y)` a coordinate a Tensix tile could have (`crate::noc::grid::is_tensix_geometry`),
     /// which is all the card can check: the host narrows it to the tiles of its session that read
-    /// what is written, and every one of them exists (`docs/completed-plans/planned-l1-residency.md`).
+    /// what is written, and every one of them exists (`docs/guide/l1-residency.md`).
     /// **Or an Ethernet tile's translated coordinate** (`crate::noc::grid::is_ethernet_translated`),
     /// writing into its E1 ring's TX slots (`crate::eth::tensix_may_write`), which NC runs only on
     /// NoC #1 with its writes not alternating (else [`super::error::DIRECTION`]): E1 is on NoC #1,
-    /// and base firmware on E0 uses NoC #0 (`docs/proposals/zero-copy.md` Z0 d).
+    /// and base firmware on E0 uses NoC #0 (`docs/guide/multi-card.md`).
     /// Response-marked, so the drain at a list's end waits for it: a unit's writes have landed
     /// before it reports done and arrives at its barrier. NC's only. Only in a list entry.
     pub const WRITE_L1: u32 = 0x24;
@@ -621,7 +645,8 @@ pub mod op {
     /// is B's barrier release's). So its writes too have landed before NC reports done. Every tile of the
     /// rectangle must be one a Tensix tile could have (`crate::noc::grid::is_tensix_geometry`):
     /// no non-memory or DRAM column inside it, which a broadcast would otherwise rely on masks to
-    /// skip; the tile running it is never one (no broadcast to itself); the ranges as
+    /// skip; the tile running it may be one of several, and gets nothing (the NIU leaves the sender
+    /// out, and one acknowledgement fewer comes back), never the only one; the ranges as
     /// [`WRITE_L1`]'s, or, with `len` 16, one op-level credit word ([`super::CREDITS`]) to another
     /// (a count set in other tiles' credit words: `tt_kernels::tile_op::multicast`'s ready
     /// words). The host narrows the rectangle to its session's tiles. NC's only. Only in a list
@@ -630,21 +655,19 @@ pub mod op {
     /// `len` may be up to [`super::MCAST_LEN_MAX`]: NC issues it as requests of at most
     /// `crate::noc::niu::MAX_REQUEST_BYTES`, back to back, each counted with the rest, the range
     /// checked whole here. A request costs NC ~0.47 us as an entry of its own and far less in the
-    /// loop (`silicon-operating-notes.md`, 2026-11-26), so a strip is one entry a rectangle.
+    /// loop (`silicon-operating-notes.md`, "Moving L1 between tiles"), so a strip is one entry a rectangle.
     ///
-    /// Word 6 may be [`super::MCAST_RUN_ACKS`]: a multicast so marked that follows another so
-    /// marked neither waits for earlier writes nor counts its own acknowledgements before the
-    /// next entry; the run's acknowledgements are counted together before the first entry that is
-    /// not one of it, and at the list's end (`docs/completed-plans/planned-l1-residency.md` 2f (c)). The
-    /// run's first still waits for NC's earlier writes, so nothing else is in flight to add to the
-    /// count.
+    /// Word 6 may be [`super::MCAST_RUN_ACKS`]: a multicast so marked does not wait for its own
+    /// acknowledgements; the next entry does, or the list's end (`docs/guide/l1-residency.md`).
+    /// The next multicast waits too, one of the same run or not: two in flight from one tile can
+    /// jam the NoC (`crate::noc::multicast`, `PATH_RESERVE`).
     pub const WRITE_L1_MCAST: u32 = 0x25;
     /// Another (or this) Tensix tile's L1 -> this tile's L1: `[READ_L1, x, y, from, to, len, 0,
     /// 0]`, [`WRITE_L1`]'s mirror on the reader. RISCV B reads `len` bytes at `from` in the L1 of
     /// the tile at `(x, y)` -- this tile's own, a loopback -- into its own L1 at `to`, one request
     /// through NoC #0 under its read ID, so what drains its reads (a kernel's launch, a list's
     /// end) drains it. The checks are [`WRITE_L1`]'s; the host narrows `(x, y)` to its session's
-    /// tiles and `from` to the window it keeps (`docs/completed-plans/planned-l1-residency.md`). B's only.
+    /// tiles and `from` to the window it keeps (`docs/guide/l1-residency.md`). B's only.
     /// Only in a list entry.
     pub const READ_L1: u32 = 0x26;
     /// A channel's credit to a peer (`tt_kernels::channel`): `[CREDIT, x, y, addr, value, 0, 0,
@@ -672,6 +695,28 @@ pub mod op {
     /// `addr` a word inside `crate::l1::LISTED` or [`super::CREDITS`] ([`super::credit_addr`]).
     /// Both movers. Only in a list entry.
     pub const WAIT_CREDIT: u32 = 0x4E;
+    /// The rest of a batch's data work skipped on a word in L1: `[SKIP_IF, at, bound, 0, 0, 0, 0,
+    /// 0]`. B reads the word at `at` (4-aligned, inside `crate::l1::LISTED`) and, if
+    /// [`crate::dataflow::dead`]`(word, bound)`, steps over every following data entry
+    /// ([`super::skippable`]: a record whole, by its length, undecoded) until the next [`CB`],
+    /// which runs and ends the skip, or the pair's end; any other entry under the skip is refused
+    /// ([`super::error::OP`]), so a credit, a release, a barrier or a launch is never left out.
+    /// The word must have landed before: the host places it in an earlier batch's gather (whose
+    /// `CB` push waited for its reads), so the entry waits for nothing. A gated batch's kernels
+    /// read the same word ([`crate::dataflow::gate`]) and skip their bodies, their credits kept.
+    /// B's only. Only in a list entry.
+    pub const SKIP_IF: u32 = 0x4C;
+    /// Chunk-local inline loop: `[LOOP, reps, body_len, delta_entries, gen_step, 0, 0, 0]`,
+    /// followed by `delta_entries` entries (each holding four `(packed_pos, step_i32)` pairs where
+    /// `packed_pos = (entry_idx << 3) | word_idx`, `word_idx` in `1..=7`, unused slots `(0, 0)`),
+    /// then `body_len` body entries, all inside one [`super::TRACE_CHUNK_ENTRIES`]-entry chunk.
+    ///
+    /// B runs the body `reps` times (`2..=record::MAX_EXTENT`). Before each iteration `iter > 0`,
+    /// B adds `step` (wrapping) to each specified word of the body in L1 and advances top-level
+    /// `KERNEL`/`LAUNCH`/`KERNEL_WAIT` generations by `gen_step`. Every iteration runs full
+    /// card-side decode and bounds checks. B's only; refused inside `LOOP`, `CALL`, `PAIR_CALL`,
+    /// `PAIR`, `BARRIER`, or `SKIP_IF`.
+    pub const LOOP: u32 = 0x50;
     /// Run [`super::LEN`] list entries ([`super::Entry`]) from [`super::LIST`],
     /// in order. The other descriptor words are unused.
     pub const LIST: u32 = 3;
@@ -848,7 +893,7 @@ pub mod fill {
 ///
 /// Between NC's default reset PC region (NC is not used) and the matmul
 /// staging area (`tt_kernels::matmul::MATMUL_STAGE`, `0x2_0000`).
-pub const LIST: u64 = 0x1_4000;
+pub const LIST: u64 = 0x1_4700;
 pub const LIST_MAX: u32 = 512;
 /// Bytes per list entry: eight words, `[op, channel, port, offset, l1, len, 0, 0]`.
 pub const ENTRY_BYTES: u64 = 32;
@@ -856,7 +901,7 @@ pub const ENTRY_BYTES: u64 = 32;
 pub const SCRATCH: u64 = LIST + LIST_MAX as u64 * ENTRY_BYTES;
 /// Where an [`op::CALL`] streams its entries, a chunk at a time: in the free
 /// L1 between the scratch slot and the data arena.
-pub const TRACE_CHUNK: u64 = 0x1_9100;
+pub const TRACE_CHUNK: u64 = 0x1_9800;
 /// Entries one chunk holds.
 pub const TRACE_CHUNK_ENTRIES: u32 = 64;
 const _: () = assert!(SCRATCH + TILE_SLOT <= 0x2_0000);
@@ -909,6 +954,7 @@ impl Mover {
                     && op != op::WRITE_L1
                     && op != op::WRITE_L1_MCAST
                     && op != op::CHECK_FLAGS
+                    && op != op::COMPACT
                     && !matches!(record::direction(op), Some(record::Direction::Write))
             }
             _ => {
@@ -916,6 +962,7 @@ impl Mover {
                     || op == op::WRITE_L1
                     || op == op::WRITE_L1_MCAST
                     || op == op::CHECK_FLAGS
+                    || op == op::COMPACT
                     || op == op::WAIT
                     || op == op::CB
                     || op == op::CREDIT
@@ -966,7 +1013,7 @@ impl Mover {
 /// the image ([`nc::stub`]). Its reset PC is never moved:
 /// ttsim refuses NC's reset-PC override (divergence row 43), and the default
 /// is the same on silicon. NC fetches only from L1 on Blackhole -- no
-/// instruction RAM (`BabyRISCV/README.md:39`) -- so the image runs in place.
+/// instruction RAM (`BabyRISCV/README.md`) -- so the image runs in place.
 pub mod nc {
     /// Where NC starts on leaving reset: the stub.
     pub const STUB_AT: u64 = crate::tensix::Core::NC.default_reset_pc() as u64;
@@ -979,7 +1026,7 @@ pub mod nc {
     );
     /// NC's list ring, as [`super::LIST`] is B's: last in the mailboxes, past
     /// both movers' mailboxes and the probes' scratch.
-    pub const LIST: u64 = crate::mailbox::MAILBOX_BASE + 0x4000;
+    pub const LIST: u64 = crate::mailbox::MAILBOX_BASE + 0x3A00;
     const _: () = assert!(
         LIST >= crate::mailbox::DUMP
             + (crate::mailbox::DUMP_MAX_ROWS * crate::mailbox::DUMP_ROW_WORDS * 4) as u64
@@ -1014,9 +1061,11 @@ pub mod nc {
 }
 
 /// What RISCV B did between its barriers, in a `profile` image ([`trace_mode::TOTALS`]): one row a
-/// barrier in [`BATCH_LOG`], of sums it kept in its own RAM. Sums do not outrun a buffer as stamps do,
-/// and no entry pays for them but those that wait or loop. Word 0 counts the rows and word 1 the rows that did not fit; the host zeroes
-/// both when it reads them.
+/// barrier in [`BATCH_LOG`], of sums it kept in its own RAM. Sums do not outrun a buffer as stamps do.
+/// A record pays two clock reads for its own sum, and with [`trace_mode::ENTRIES`] every entry the sums
+/// time by what it is ([`b_totals::of_entry`]) does; what B does to add them up falls between
+/// entries, in no sum. Word 0 counts the rows and word 1 the
+/// rows that did not fit; the host zeroes both when it reads them.
 pub mod b_totals {
     /// One of a row's sums, in the order they lie in it. All but the last are tile cycles of which
     /// none is in two sums, nor in an entry the `OPS` mode stamps.
@@ -1046,14 +1095,63 @@ pub mod b_totals {
         /// (`crate::dataflow::Release::Packed`): they are behind. Right after [`What::Written`]: the
         /// mover adds one for it.
         Packed = 8,
-        /// Expanding records and issuing their moves, less what the sums above count inside them.
-        Records = 9,
+        /// From here to [`What::Singles`], each entry's own time by what it is ([`of_entry`]), less
+        /// what the sums above count inside it. A record's always, from its header read to its end;
+        /// the others' only with [`super::trace_mode::ENTRIES`], from reading the entry out of the
+        /// list to its end. A [`super::record::GATHER`]: expanding it and issuing its moves.
+        Gather = 9,
+        /// A [`super::record::SELECT_ROWS`].
+        Select = 10,
+        /// A [`super::record::GATHER_INDEXED`].
+        Indexed = 11,
+        /// Any other record B expands (`READ_RUN`, `FILL_PAD`).
+        Records = 12,
+        /// A GDDR read of its own (`READ`, and the tile rearranged as it is read, less
+        /// [`What::Rearrange`]).
+        Reads = 13,
+        /// A move between L1s of its own (`READ_L1`).
+        L1 = 14,
+        /// A copy, fill, pick or tilizing of its own, less [`What::Copy`] and [`What::Loops`]: its
+        /// decode, checks and fences.
+        Copies = 15,
+        /// Every other entry neither stamped nor in the sums above: credits, releases, and the
+        /// like, less [`What::Credits`], [`What::Written`] and [`What::Packed`].
+        Singles = 16,
         /// Not cycles: the words [`What::Copy`] copied.
-        Words = 10,
+        Words = 17,
     }
     /// How many sums a row has, and how many of them are cycles.
-    pub const COUNT: usize = 11;
-    pub const CYCLES: usize = 10;
+    pub const COUNT: usize = 18;
+    pub const CYCLES: usize = 17;
+    /// The first of the sums an entry's own time goes to ([`of_entry`]); they run to [`CYCLES`].
+    pub const ENTRIES: usize = What::Gather as usize;
+
+    /// The sum an entry headed by `op` adds its own time to, or `None` for one whose time is told
+    /// otherwise: the entries the `OPS` mode stamps ([`super::trace_mode::ops_stamped`]), a
+    /// `PAIR_CALL` and a `WAIT` (which stamp their waits inside them), and a `CALL` or `PAIR`.
+    pub const fn of_entry(op: u32) -> Option<What> {
+        use super::{op, record};
+        if super::trace_mode::ops_stamped(op) {
+            return None;
+        }
+        Some(match op {
+            record::GATHER => What::Gather,
+            record::SELECT_ROWS => What::Select,
+            record::GATHER_INDEXED => What::Indexed,
+            op::PAIR_CALL | op::PAIR | op::WAIT | op::CALL => return None,
+            op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL => What::Reads,
+            op::READ_L1 | op::WRITE_L1 | op::WRITE_L1_MCAST => What::L1,
+            op::COPY_WORDS
+            | op::COPY_HALFWORDS
+            | op::FILL_HALFWORDS
+            | op::FILL
+            | op::INDEX_PICK
+            | op::TILIZE
+            | op::UNTILIZE => What::Copies,
+            o if record::is_record(o) => What::Records,
+            _ => What::Singles,
+        })
+    }
     pub const HEADER_WORDS: u32 = 2;
     /// The barriers the replay had passed (with [`SAT_OUT`]), the clock when the row began (the last
     /// barrier's entry done: its release, or under split barriers B's arrival there), the clock
@@ -1177,6 +1275,180 @@ pub const TILE_DATA: u64 = 16;
 const _: () = assert!(TILE_SLOT % crate::dram::ALIGN == 0);
 const _: () = assert!(TILE_DATA + 4096 <= TILE_SLOT);
 
+/// Most delta entries a [`op::LOOP`] header may carry (4 `(pos, step)` pairs per entry).
+pub const LOOP_DELTA_ENTRIES_MAX: u32 = 8;
+/// `(packed_pos, step_i32)` pairs stored in one [`op::LOOP`] delta entry (8 words).
+pub const LOOP_DELTAS_PER_ENTRY: usize = 4;
+
+/// Pack `(entry_idx, word_idx)` for a [`op::LOOP`] delta slot (`word_idx` must be in `1..=7`).
+pub const fn loop_delta_pos(entry_idx: u32, word_idx: u32) -> u32 {
+    (entry_idx << 3) | (word_idx & 7)
+}
+
+/// Unpack a [`op::LOOP`] delta position into `(entry_idx, word_idx)`.
+pub const fn loop_delta_unpack(pos: u32) -> (usize, usize) {
+    ((pos >> 3) as usize, (pos & 7) as usize)
+}
+
+/// Build an [`op::LOOP`] header word array.
+pub const fn loop_header(count: u32, body_len: u32, delta_entries: u32, gen_step: u32) -> [u32; 8] {
+    [op::LOOP, count, body_len, delta_entries, gen_step, 0, 0, 0]
+}
+
+/// Total entries consumed by an [`op::LOOP`] block (`1 + delta_entries + body_len`), or `None`
+/// if its header is malformed or exceeds [`TRACE_CHUNK_ENTRIES`].
+pub const fn loop_span(header: [u32; 8]) -> Option<usize> {
+    if header[0] != op::LOOP {
+        return None;
+    }
+    let body_len = header[2];
+    let delta_entries = header[3];
+    if body_len == 0 || delta_entries > LOOP_DELTA_ENTRIES_MAX {
+        return None;
+    }
+    let total = 1u32 + delta_entries + body_len;
+    if total > TRACE_CHUNK_ENTRIES {
+        return None;
+    }
+    Some(total as usize)
+}
+
+/// Entries consumed by the entry or compound block starting at `header`: for [`op::LOOP`],
+/// its header + deltas + body (when valid); otherwise `record::len(header[0]).max(1)`.
+pub const fn entry_span(header: [u32; 8]) -> usize {
+    if header[0] == op::LOOP {
+        match loop_span(header) {
+            Some(n) => n,
+            None => 1,
+        }
+    } else {
+        let n = record::len(header[0]);
+        if n > 1 {
+            n
+        } else {
+            1
+        }
+    }
+}
+
+/// Whether `op` is forbidden inside an [`op::LOOP`] body (control-flow nesting or global sync).
+pub const fn loop_forbidden_in_body(op: u32) -> bool {
+    matches!(
+        op,
+        op::LOOP | op::CALL | op::PAIR_CALL | op::PAIR | op::BARRIER | op::SKIP_IF
+    )
+}
+
+/// Validate an [`op::LOOP`] block at the front of `entries` (header, deltas, and body alignment /
+/// permitted ops). Returns `(reps, delta_entries, body_len, gen_step)`.
+pub fn validate_loop(entries: &[[u32; 8]]) -> Result<(u32, usize, usize, u32), u32> {
+    let header = *entries.first().ok_or(error::LENGTH)?;
+    if header[0] != op::LOOP {
+        return Err(error::OP);
+    }
+    if header[5..].iter().any(|&v| v != 0) {
+        return Err(error::OP);
+    }
+    let reps = header[1];
+    let body_len = header[2] as usize;
+    let delta_entries = header[3] as usize;
+    let gen_step = header[4];
+    if !(2..=record::MAX_EXTENT).contains(&reps) {
+        return Err(error::RANGE);
+    }
+    if header[3] > LOOP_DELTA_ENTRIES_MAX || body_len == 0 {
+        return Err(error::LENGTH);
+    }
+    let total = 1 + delta_entries + body_len;
+    if total > TRACE_CHUNK_ENTRIES as usize || total > entries.len() {
+        return Err(error::LENGTH);
+    }
+    for d in &entries[1..1 + delta_entries] {
+        for pair in d.chunks_exact(2) {
+            let (pos, step) = (pair[0], pair[1]);
+            if pos == 0 && step == 0 {
+                continue;
+            }
+            let (entry_idx, word_idx) = loop_delta_unpack(pos);
+            if word_idx == 0 || entry_idx >= body_len {
+                return Err(error::RANGE);
+            }
+        }
+    }
+    let body = &entries[1 + delta_entries..total];
+    let mut k = 0;
+    while k < body_len {
+        let head = body[k][0];
+        if loop_forbidden_in_body(head) {
+            return Err(error::OP);
+        }
+        if !Mover::B.permits(head) {
+            return Err(error::DIRECTION);
+        }
+        let n = record::len(head).max(1);
+        if k + n > body_len {
+            return Err(error::LENGTH);
+        }
+        k += n;
+    }
+    Ok((reps, delta_entries, body_len, gen_step))
+}
+
+/// Expand an [`op::LOOP`] block at the front of `entries` iteration by iteration, calling
+/// `emit(entry, gen_offset)` for each body entry across all `reps` iterations. Returns the total
+/// entries consumed (`1 + delta_entries + body_len`).
+pub fn expand_loop(
+    entries: &[[u32; 8]],
+    mut emit: impl FnMut([u32; 8], u32) -> Result<(), u32>,
+) -> Result<usize, u32> {
+    let (reps, delta_entries, body_len, gen_step) = validate_loop(entries)?;
+    let total = 1 + delta_entries + body_len;
+    let mut body = [[0u32; 8]; TRACE_CHUNK_ENTRIES as usize];
+    body[..body_len].copy_from_slice(&entries[1 + delta_entries..total]);
+    let deltas = &entries[1..1 + delta_entries];
+    for iter in 0..reps {
+        if iter > 0 {
+            for d in deltas {
+                for pair in d.chunks_exact(2) {
+                    let (pos, step) = (pair[0], pair[1]);
+                    if pos == 0 && step == 0 {
+                        continue;
+                    }
+                    let (entry_idx, word_idx) = loop_delta_unpack(pos);
+                    body[entry_idx][word_idx] = body[entry_idx][word_idx].wrapping_add(step);
+                }
+            }
+        }
+        let gen_off = iter.wrapping_mul(gen_step);
+        for e in &body[..body_len] {
+            emit(*e, gen_off)?;
+        }
+    }
+    Ok(total)
+}
+
+/// Whether B may step over an entry headed `op` while an [`op::SKIP_IF`] holds: a move into its
+/// own L1 or a copy inside it (no credit, release, barrier, launch, write or call), or such a
+/// record, skipped whole by [`record::len`]. Everything else under a skip is refused.
+pub const fn skippable(op: u32) -> bool {
+    matches!(
+        op,
+        op::READ
+            | op::READ_TRANSPOSED
+            | op::READ_BROADCAST_COL
+            | op::READ_L1
+            | op::FILL
+            | op::FILL_HALFWORDS
+            | op::COPY_WORDS
+            | op::COPY_HALFWORDS
+            | op::INDEX_PICK
+            | record::GATHER
+            | record::GATHER_INDEXED
+            | record::READ_RUN
+            | record::SELECT_ROWS
+    )
+}
+
 /// The datum index of tile position `(row, col)` in the face order `tt_layout`
 /// and the packer use: four 16x16 faces, `[0 1; 2 3]`, each row-major.
 pub const fn face_index(row: usize, col: usize) -> usize {
@@ -1204,6 +1476,8 @@ pub const fn index_pick_flags(bytes: u32, columns: u32, tiles: u32) -> u32 {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Entry {
+    /// [`op::SKIP_IF`]: the word at `at` read against `bound`.
+    SkipIf { at: u32, bound: u32 },
     IndexPick {
         indices: u32,
         source: u32,
@@ -1223,6 +1497,11 @@ pub enum Entry {
         count: u32,
         src_stride: u32,
         dst_stride: u32,
+        /// Times the `count` copies run (1 for a plain copy), each from `src_rep` and
+        /// `dst_rep` bytes past the one before.
+        reps: u32,
+        src_rep: u32,
+        dst_rep: u32,
         halfwords: bool,
     },
     Released {
@@ -1250,7 +1529,7 @@ pub enum Entry {
         to: u32,
         from: u32,
         len: u32,
-        /// Counted with its run ([`MCAST_RUN_ACKS`]).
+        /// Its acknowledgements left to the next entry ([`MCAST_RUN_ACKS`]).
         run: bool,
     },
     /// [`op::WRITE_L1`]: `len` bytes of this tile's L1 at `from` to `to` in the L1 of `(x, y)`.
@@ -1310,6 +1589,8 @@ pub enum Entry {
     Poke { address: u32, value: u32 },
     /// Device-generated domain flags, checked by the writer before scatter.
     CheckFlags { slot: u32, rows: u32, cols: u32 },
+    /// [`op::COMPACT`].
+    Compact(crate::compact::Compact),
     /// [`op::LAUNCH`]: [`Entry::Kernel`] without the wait.
     Launch {
         generation: u32,
@@ -1338,6 +1619,66 @@ pub enum Entry {
 }
 
 impl Entry {
+    /// [`Entry::decode`] of an [`op::READ_L1`] or [`op::WRITE_L1`] (`w[0]` is one of them): what the
+    /// mover's own `READ_L1` path runs before its request, so the two refuse alike.
+    #[inline(always)]
+    pub fn decode_l1(w: [u32; 8]) -> Result<Self, u32> {
+        // The same five words: the remote address third, the local fourth.
+        let (x, y, to, from, len) = (w[1], w[2], w[3], w[4], w[5]);
+        if len == 0 || len > crate::noc::niu::MAX_REQUEST_BYTES || w[6] != 0 || w[7] != 0 {
+            return Err(error::LENGTH);
+        }
+        if w[0] == op::WRITE_L1
+            && x <= 0x3f
+            && y <= 0x3f
+            && crate::noc::grid::is_ethernet_translated(x as u8, y as u8)
+        {
+            // Into an Ethernet tile's ring TX slots only
+            // (`crate::eth::tensix_may_write`); only NC on NoC #1 sends it.
+            if from % 16 != to % 16
+                || !crate::l1::LISTED.contains(from as u64, len as u64)
+                || !crate::eth::tensix_may_write(to as u64, len as u64)
+            {
+                return Err(error::ALIGNMENT);
+            }
+            return Ok(Entry::L1Write {
+                x: x as u8,
+                y: y as u8,
+                to,
+                from,
+                len,
+            });
+        }
+        if x > 0x3f || y > 0x3f || !crate::noc::grid::is_tensix_geometry(x as u8, y as u8) {
+            return Err(error::RANGE);
+        }
+        if from % 16 != to % 16
+            || !crate::l1::LISTED.contains(from as u64, len as u64)
+            || !crate::l1::LISTED.contains(to as u64, len as u64)
+        {
+            return Err(error::ALIGNMENT);
+        }
+        Ok(if w[0] == op::READ_L1 {
+            Entry::L1Read {
+                x: x as u8,
+                y: y as u8,
+                from: to,
+                to: from,
+                len,
+            }
+        } else {
+            Entry::L1Write {
+                x: x as u8,
+                y: y as u8,
+                to,
+                from,
+                len,
+            }
+        })
+    }
+
+    /// Decode entry words against the `usable` mask. A transposed read must be
+    /// exactly one slot into a 16-aligned L1 slot inside L1.
     /// Decode entry words against the `usable` mask. A transposed read must be
     /// exactly one slot into a 16-aligned L1 slot inside L1.
     #[inline(always)]
@@ -1358,6 +1699,9 @@ impl Entry {
             }
             return Ok(Entry::CheckFlags { slot, rows, cols });
         }
+        if w[0] == op::COMPACT {
+            return crate::compact::Compact::decode(w).map(Entry::Compact);
+        }
         // The hot path first: a plain read or write is most of every list
         // (`silicon_perf::mover_read_shapes` times it per entry).
         if w[0] == op::READ || w[0] == op::WRITE {
@@ -1369,14 +1713,26 @@ impl Entry {
             );
         }
         if matches!(w[0], op::COPY_WORDS | op::COPY_HALFWORDS) {
-            if w[3] == 0 || w[3] > 1024 || w[6] != 0 || w[7] != 0 {
+            let reps = match w[6] {
+                0 if w[7] == 0 => 1,
+                0 => return Err(error::OP),
+                2..=op::COPY_REPS_MAX => w[6],
+                _ => return Err(error::LENGTH),
+            };
+            if w[3] == 0 || w[3] > 1024 {
                 return Err(error::LENGTH);
             }
+            let (src_rep, dst_rep) = (w[7] & 0xffff, w[7] >> 16);
             let width = if w[0] == op::COPY_HALFWORDS { 2 } else { 4 };
-            for (at, stride) in [(w[1], w[4]), (w[2], w[5])] {
-                let end = at as u64 + (w[3] - 1) as u64 * stride as u64 + width as u64;
-                if at % width != 0
-                    || stride % width != 0
+            for (at, stride, step) in [(w[1], w[4], src_rep), (w[2], w[5], dst_rep)] {
+                let end = (at as u64)
+                    .checked_add(((reps - 1) as u64) * (step as u64))
+                    .and_then(|v| v.checked_add(((w[3] - 1) as u64) * (stride as u64)))
+                    .and_then(|v| v.checked_add(width as u64));
+                let Some(end) = end else {
+                    return Err(error::ALIGNMENT);
+                };
+                if (at | stride | step) % width != 0
                     || (at as u64) < crate::l1::LISTED.base
                     || end > crate::l1::LISTED.end
                 {
@@ -1389,6 +1745,9 @@ impl Entry {
                 count: w[3],
                 src_stride: w[4],
                 dst_stride: w[5],
+                reps,
+                src_rep,
+                dst_rep,
                 halfwords: width == 2,
             });
         }
@@ -1483,58 +1842,7 @@ impl Entry {
             return Ok(Entry::WaitCredit { addr, target });
         }
         if w[0] == op::WRITE_L1 || w[0] == op::READ_L1 {
-            // The same five words: the remote address third, the local fourth.
-            let (x, y, to, from, len) = (w[1], w[2], w[3], w[4], w[5]);
-            if len == 0 || len > crate::noc::niu::MAX_REQUEST_BYTES || w[6] != 0 || w[7] != 0 {
-                return Err(error::LENGTH);
-            }
-            if w[0] == op::WRITE_L1
-                && x <= 0x3f
-                && y <= 0x3f
-                && crate::noc::grid::is_ethernet_translated(x as u8, y as u8)
-            {
-                // Into an Ethernet tile's ring TX slots only
-                // (`crate::eth::tensix_may_write`); only NC on NoC #1 sends it.
-                if from % 16 != to % 16
-                    || !crate::l1::LISTED.contains(from as u64, len as u64)
-                    || !crate::eth::tensix_may_write(to as u64, len as u64)
-                {
-                    return Err(error::ALIGNMENT);
-                }
-                return Ok(Entry::L1Write {
-                    x: x as u8,
-                    y: y as u8,
-                    to,
-                    from,
-                    len,
-                });
-            }
-            if x > 0x3f || y > 0x3f || !crate::noc::grid::is_tensix_geometry(x as u8, y as u8) {
-                return Err(error::RANGE);
-            }
-            if from % 16 != to % 16
-                || !crate::l1::LISTED.contains(from as u64, len as u64)
-                || !crate::l1::LISTED.contains(to as u64, len as u64)
-            {
-                return Err(error::ALIGNMENT);
-            }
-            return Ok(if w[0] == op::READ_L1 {
-                Entry::L1Read {
-                    x: x as u8,
-                    y: y as u8,
-                    from: to,
-                    to: from,
-                    len,
-                }
-            } else {
-                Entry::L1Write {
-                    x: x as u8,
-                    y: y as u8,
-                    to,
-                    from,
-                    len,
-                }
-            });
+            return Self::decode_l1(w);
         }
         if w[0] == op::INDEX_PICK {
             let (bytes, columns, tiles) = (
@@ -1743,6 +2051,18 @@ impl Entry {
             return Ok(Entry::Poke {
                 address: w[1],
                 value: w[2],
+            });
+        }
+        if w[0] == op::SKIP_IF {
+            if w[3..].iter().any(|&v| v != 0) {
+                return Err(error::OP);
+            }
+            if w[1] % 4 != 0 || !crate::l1::LISTED.contains(w[1] as u64, 4) {
+                return Err(error::ALIGNMENT);
+            }
+            return Ok(Entry::SkipIf {
+                at: w[1],
+                bound: w[2],
             });
         }
         if w[0] == op::HOST_READ || w[0] == op::HOST_WRITE {
@@ -2396,6 +2716,39 @@ pub mod nc_counters {
 #[cfg(test)]
 mod tests {
 
+    /// An entry's own time goes to one entry sum by what it is, and an entry whose time the `OPS`
+    /// mode stamps, or that stamps waits inside it, to none: a row never holds a stamped span twice.
+    #[test]
+    fn an_entry_is_timed_in_one_sum_or_none() {
+        use super::b_totals::{of_entry, What, CYCLES, ENTRIES};
+        use super::{op, record, trace_mode};
+        for o in 0..0x100 {
+            match of_entry(o) {
+                Some(w) => {
+                    assert!((ENTRIES..CYCLES).contains(&(w as usize)), "{o:#x}");
+                    assert!(!trace_mode::ops_stamped(o), "{o:#x}");
+                }
+                None => assert!(
+                    trace_mode::ops_stamped(o)
+                        || matches!(o, op::PAIR_CALL | op::PAIR | op::WAIT | op::CALL),
+                    "{o:#x}"
+                ),
+            }
+        }
+        assert_eq!(of_entry(record::GATHER), Some(What::Gather));
+        assert_eq!(of_entry(record::SELECT_ROWS), Some(What::Select));
+        assert_eq!(of_entry(record::GATHER_INDEXED), Some(What::Indexed));
+        assert_eq!(of_entry(record::READ_RUN), Some(What::Records));
+        assert_eq!(of_entry(record::POKE_RUN), None);
+        assert_eq!(of_entry(op::READ), Some(What::Reads));
+        assert_eq!(of_entry(op::READ_TRANSPOSED), Some(What::Reads));
+        assert_eq!(of_entry(op::READ_L1), Some(What::L1));
+        assert_eq!(of_entry(op::FILL), Some(What::Copies));
+        assert_eq!(of_entry(op::CREDIT), Some(What::Singles));
+        assert_eq!(of_entry(op::BARRIER), None);
+        assert_eq!(of_entry(op::KERNEL), None);
+    }
+
     /// A list's plain `READ` on RISCV B (`read_one` in the mover) is its plan's request read from the
     /// chip's table, and goes to the general path only where that gives none. This holds it to the
     /// general path, `Entry::decode` and then the move, for every form a plain read can take: every
@@ -3015,7 +3368,7 @@ mod tests {
     /// Every entry that names L1 may name the trace arena -- `DATA`, the capture-only arena and
     /// the program slots, where a trace's capture plans -- and nothing past it: placed at the
     /// capture-only arena's start, the program slots' start and their last slot, each decodes; at
-    /// the mailboxes' base, none does (`docs/completed-plans/decode-to-bandwidth.md` Phase 8, P1).
+    /// the mailboxes' base, none does (`docs/guide/l1-residency.md`).
     #[test]
     fn entries_name_the_trace_arena_and_not_the_mailboxes() {
         use super::*;
@@ -3025,6 +3378,9 @@ mod tests {
         let entries = |at: u32| {
             [
                 [op::CHECK_FLAGS, at, 32, 32, 0, 0, 0, 0],
+                [op::COMPACT, at, local, local, 1024, 0, 512, 0],
+                [op::COMPACT, local, at, local, 1024, 0, 512, 0],
+                [op::COMPACT, local, local, at, 1024, 0, 512, 0],
                 [op::COPY_WORDS, local, at, 16, 4, 4, 0, 0],
                 [op::COPY_WORDS, at, local, 16, 4, 4, 0, 0],
                 [op::COPY_HALFWORDS, local, at, 16, 2, 2, 0, 0],
@@ -3124,11 +3480,45 @@ mod tests {
             (4, 3),
             (5, u32::MAX),
             (6, 1),
+            (6, op::COPY_REPS_MAX + 1),
+            (7, op::copy_rep_strides(64, 64)),
         ] {
             let mut bad = entry;
             bad[index] = value;
             assert!(Entry::decode(0xff, bad).is_err());
         }
+        // Valid 2-D word and halfword copies.
+        let rep = [
+            op::COPY_WORDS,
+            at,
+            at + 4096,
+            8,
+            4,
+            4,
+            16,
+            op::copy_rep_strides(256, 64),
+        ];
+        assert_eq!(
+            Entry::decode(0xff, rep),
+            Ok(Entry::CopyWords {
+                src: at,
+                dst: at + 4096,
+                count: 8,
+                src_stride: 4,
+                dst_stride: 4,
+                reps: 16,
+                src_rep: 256,
+                dst_rep: 64,
+                halfwords: false,
+            })
+        );
+        // Misaligned rep step and overflow past LISTED are refused.
+        let mut bad_align = rep;
+        bad_align[7] = op::copy_rep_strides(258, 64);
+        assert_eq!(Entry::decode(0xff, bad_align), Err(error::ALIGNMENT));
+        let mut bad_end = rep;
+        bad_end[2] = crate::l1::LISTED.end as u32 - 64;
+        assert_eq!(Entry::decode(0xff, bad_end), Err(error::ALIGNMENT));
     }
 
     #[test]
@@ -3355,6 +3745,156 @@ mod tests {
         let mut extra = wait;
         extra[3] = 1;
         assert_eq!(Entry::decode(ALL, extra), Err(error::OP));
+    }
+
+    /// `SKIP_IF` decodes its word and bound, and refuses a word outside the listed arena, a
+    /// misaligned one, or a trailing word set; `dead` is `>=` unsigned; what a skip may step over
+    /// is the reads, fills, copies and their records, never a credit, release, barrier, launch,
+    /// write or call (the negative controls of `skippable`).
+    #[test]
+    fn skip_if_decodes_refuses_and_skips_only_data() {
+        let at = crate::l1::LISTED.base as u32 + 0x40;
+        assert_eq!(
+            Entry::decode(ALL, [op::SKIP_IF, at, 7, 0, 0, 0, 0, 0]),
+            Ok(Entry::SkipIf { at, bound: 7 })
+        );
+        for bad in [at + 2, 0x10, crate::l1::LISTED.end as u32] {
+            assert_eq!(
+                Entry::decode(ALL, [op::SKIP_IF, bad, 7, 0, 0, 0, 0, 0]),
+                Err(error::ALIGNMENT),
+                "{bad:#x}"
+            );
+        }
+        for k in 3..8 {
+            let mut w = [op::SKIP_IF, at, 7, 0, 0, 0, 0, 0];
+            w[k] = 1;
+            assert_eq!(Entry::decode(ALL, w), Err(error::OP), "word {k}");
+        }
+        use crate::dataflow::{dead, gate};
+        assert!(dead(7, 7) && dead(8, 7) && !dead(6, 7) && dead(u32::MAX, 7) && !dead(7, u32::MAX));
+        assert!(dead(0, 0), "a bound of 0 is always dead");
+        assert!(gate(0, 0) && gate(at, 3) && !gate(0, 3) && !gate(at + 1, 3) && !gate(0x10, 3));
+        for op in [
+            op::READ,
+            op::READ_TRANSPOSED,
+            op::READ_BROADCAST_COL,
+            op::FILL,
+            op::COPY_WORDS,
+            op::INDEX_PICK,
+            record::GATHER,
+            record::GATHER_INDEXED,
+            record::READ_RUN,
+            record::SELECT_ROWS,
+        ] {
+            assert!(skippable(op), "{op:#x}");
+        }
+        for op in [
+            op::CB,
+            op::RELEASED,
+            op::BARRIER,
+            op::KERNEL,
+            op::LAUNCH,
+            op::KERNEL_WAIT,
+            op::CREDIT,
+            op::WAIT_CREDIT,
+            op::WRITE,
+            op::WRITE_L1,
+            op::WRITE_L1_MCAST,
+            op::CALL,
+            op::PAIR,
+            op::PAIR_CALL,
+            op::SHARED,
+            op::SKIP_IF,
+            op::POKE,
+            op::CHECK_FLAGS,
+            op::COMPACT,
+            record::SCATTER,
+            record::WRITE_RUN,
+            record::SCATTER_ROWS,
+            record::FILL_PAD,
+            record::PAD_WRITE,
+            record::POKE_RUN,
+        ] {
+            assert!(!skippable(op), "{op:#x}");
+        }
+    }
+
+    #[test]
+    fn loop_record_validates_expands_and_refuses_malformed() {
+        use super::*;
+        let at = crate::l1::LISTED.base as u32 + 0x100;
+        let header = loop_header(3, 1, 1, 1);
+        let deltas = [
+            loop_delta_pos(0, 1),
+            64,
+            loop_delta_pos(0, 2),
+            (-16i32) as u32,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let body = [op::COPY_WORDS, at, at + 4096, 4, 4, 4, 0, 0];
+        let block = [header, deltas, body];
+        let mut seen = [(0u32, 0u32, 0u32); 3];
+        let mut idx = 0usize;
+        assert_eq!(
+            expand_loop(&block, |e, g| {
+                seen[idx] = (e[1], e[2], g);
+                idx += 1;
+                Ok(())
+            }),
+            Ok(3)
+        );
+        assert_eq!(idx, 3);
+        assert_eq!(
+            seen,
+            [
+                (at, at + 4096, 0),
+                (at + 64, at + 4096 - 16, 1),
+                (at + 128, at + 4096 - 32, 2),
+            ]
+        );
+        assert_eq!(entry_span(header), 3);
+        assert!(Mover::B.permits(op::LOOP));
+        assert!(!Mover::NC.permits(op::LOOP));
+        assert!(Entry::decode(ALL, header).is_err());
+
+        // Refusals: reps 0/1/>MAX_EXTENT, nonzero reserved header word, word 0 delta,
+        // entry_idx >= body_len, forbidden body op, truncated body.
+        for bad_reps in [0, 1, record::MAX_EXTENT + 1] {
+            let mut b = block;
+            b[0][1] = bad_reps;
+            assert_eq!(validate_loop(&b), Err(error::RANGE));
+        }
+        let mut bad_res = block;
+        bad_res[0][5] = 1;
+        assert_eq!(validate_loop(&bad_res), Err(error::OP));
+        let mut bad_w0 = block;
+        bad_w0[1][0] = loop_delta_pos(0, 0);
+        assert_eq!(validate_loop(&bad_w0), Err(error::RANGE));
+        let mut bad_idx = block;
+        bad_idx[1][0] = loop_delta_pos(1, 1);
+        assert_eq!(validate_loop(&bad_idx), Err(error::RANGE));
+        for forbidden in [
+            op::LOOP,
+            op::CALL,
+            op::PAIR_CALL,
+            op::PAIR,
+            op::BARRIER,
+            op::SKIP_IF,
+        ] {
+            let b = [loop_header(2, 1, 0, 0), [forbidden, 0, 0, 0, 0, 0, 0, 0]];
+            assert_eq!(validate_loop(&b), Err(error::OP));
+        }
+        let nc_write = [loop_header(2, 1, 0, 0), [op::WRITE, 0, 0, 0, 0, 0, 0, 0]];
+        assert_eq!(validate_loop(&nc_write), Err(error::DIRECTION));
+        assert_eq!(validate_loop(&block[..2]), Err(error::LENGTH));
+        let trunc_rec = [
+            loop_header(2, 1, 0, 0),
+            [record::GATHER, 0, 0, 0, 0, 0, 0, 0],
+        ];
+        assert_eq!(validate_loop(&trunc_rec), Err(error::LENGTH));
     }
 
     #[test]

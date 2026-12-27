@@ -1,5 +1,5 @@
-//! Split barriers (`Session::set_split_barriers`, `dm::SPLIT_BARRIERS`, on by default since 2026-12-09;
-//! `docs/plans/inkling-loop.md`, P0 per-entry barrier and control): RISCV B arrives at a barrier at
+//! Split barriers (`Session::set_split_barriers`, `dm::SPLIT_BARRIERS`, on by default;
+//! `docs/learnings/streaming-dataflow-architecture.md`): RISCV B arrives at a barrier at
 //! once and waits for it only before the first later entry that is not its own control
 //! (`dm::split_early`: a pair's start, its reader chunk's fetch and patch, the roles' pokes and
 //! launch), so the next op's start runs under the barrier's release; unit 0 checks its counter

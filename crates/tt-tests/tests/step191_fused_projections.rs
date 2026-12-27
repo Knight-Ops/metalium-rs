@@ -1,4 +1,4 @@
-//! decode-matmul-bandwidth P3: a Llama with each layer's `q|k|v` and `gate|up` projections one
+//! `docs/guide/matmul.md`: a Llama with each layer's `q|k|v` and `gate|up` projections one
 //! matrix each (`Llama::fused`), the products' outputs split back by column views.
 //!
 //! The claims:

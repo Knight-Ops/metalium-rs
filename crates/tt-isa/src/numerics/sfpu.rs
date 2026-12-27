@@ -3,7 +3,7 @@
 //!
 //! Each is a function of one lane's bits, transcribed from its instruction
 //! page, and held to the page's own C -- extracted from the pinned tree and
-//! compiled by `tt-tests/build.rs`, as `fma.c` is -- by `sfpu_models_oracle`.
+//! compiled by `tt-tests/build.rs` -- by `sfpu_models_oracle`.
 //! The lookup tables were copied out of the page by script, not by hand, and
 //! the oracle compares every input that reaches them.
 

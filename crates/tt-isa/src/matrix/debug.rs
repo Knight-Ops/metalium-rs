@@ -8,8 +8,8 @@
 //!
 //! `MOVDBGA2D` is `MOVA2D` without the wait for
 //! `SrcA[MatrixUnit.SrcABank].AllowedClient == MatrixUnit`
-//! (`WormholeB0/.../MOVDBGA2D.md`; Blackhole has no page, only the measured
-//! `AddrMod` position, `MOVDBGA2D_BH`). Its value is that it can read a bank the
+//! (`MOVDBGA2D.md`, which calls it `UnsupportedFunctionality` and gives
+//! Blackhole's `AddrMod` position, `MOVDBGA2D_BH`, as it was measured here). Its value is that it can read a bank the
 //! unpacker still owns -- staged rows that were never handed over -- where
 //! `MOVA2D` would wait forever. The price is that the hardware no longer
 //! orders the read against the unpacker, so this module does it:
@@ -45,8 +45,8 @@
 //! "There is a one-slot operand cache between `SrcB` and the Matrix Unit. This
 //! instruction will forcibly invalidate the cache. It should only be required if
 //! there are hardware bugs in the cache invalidation logic"
-//! (`WormholeB0/.../GATESRCRST.md`; `UNVERIFIED` on Blackhole: the encoding is a
-//! Wormhole page's, and the page defines no observable cache state). The helper
+//! (`GATESRCRST.md`; the page covers Blackhole, where the instruction waits for
+//! `SrcB` as a reader does, and defines no observable cache state). The helper
 //! [`invalidate_src_b_cache`] only encodes. Whether it *does* anything is the
 //! open question; [`src_b_cache_probe`] is the controlled experiment, with a
 //! pre-declared decision rule on [`CacheOutcome`].
@@ -274,7 +274,7 @@ impl AddrModTable {
     }
 
     /// Entries 4..8 copy entries 0..4, so an index shifted up by four (the
-    /// Wormhole page's `ExtraAddrModBit`) lands on the same increments.
+    /// Wormhole's `ExtraAddrModBit`) lands on the same increments.
     pub const fn mirrored(mut self) -> Self {
         let mut i = 0;
         while i < 4 {
@@ -463,7 +463,7 @@ impl<A: DebugReadable, B> Banks<A, B> {
     }
 }
 
-/// `GATESRCRST` with `InvalidateSrcBCache` set. `UNVERIFIED` on Blackhole.
+/// `GATESRCRST` with `InvalidateSrcBCache` set. No effect was observed on Blackhole (step111).
 pub fn invalidate_src_b_cache() -> Instruction {
     encode::gatesrcrst(1).expect("InvalidateSrcBCache is one bit")
 }

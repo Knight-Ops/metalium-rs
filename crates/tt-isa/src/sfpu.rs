@@ -1,7 +1,7 @@
 //! Vector Unit (SFPU) instruction encoding, with the hazards the hardware imposes.
 //!
 //! The encodings themselves are generated — see [`crate::isa`], which turns
-//! `Diagrams/Src/Bits32.lua` into a table and a `const fn` per instruction. What is
+//! `Diagrams/Src/Bits32.py` into a table and a `const fn` per instruction. What is
 //! here is the layer above: the rules the specification states about *using* these
 //! instructions, which the bits alone do not express.
 //!
@@ -41,7 +41,7 @@ pub mod loadi_mode {
 /// `SFPLOAD` / `SFPSTORE` `Mod0` data-type modes.
 ///
 /// One table, because both instructions use it and Blackhole documents the two
-/// `#define` blocks identically (`SFPLOAD.md:144-159`, `SFPSTORE.md:138-153`).
+/// `#define` blocks identically (`SFPLOAD.md`, `SFPSTORE.md`).
 /// Which conversion each mode performs differs by direction — `SFPLOAD`'s
 /// `MOD0_FMT_BF16` widens `Dst`'s BF16 to FP32, `SFPSTORE`'s narrows FP32 to BF16 —
 /// but the *numbering* is shared, so duplicating it would be two places to get
@@ -437,7 +437,7 @@ pub const fn store(
 /// Reading a `Dst` row whose `DstRowValid` is false is `UndefinedBehavior`
 /// (`ZEROACC.md`), and nothing here can check that: `Dst` has no power-on reset
 /// value, so a program that loads before anything has written must scrub first
-/// (`Dst.md:15` wants an `SFPSTORE` sweep, not merely a `ZEROACC`).
+/// (`Dst.md` wants an `SFPSTORE` sweep, not merely a `ZEROACC`).
 pub const fn load(
     vd: u32,
     format: u32,
@@ -679,7 +679,7 @@ mod tests {
 
     #[test]
     fn ttinsn_is_a_two_bit_left_rotation() {
-        // PushTensixInstruction.md:21. The rotation moves the top two bits into
+        // PushTensixInstruction.md. The rotation moves the top two bits into
         // the low two, which is why the form is only valid below 0xC000_0000: the
         // low two bits must not both be set.
         let i = loadi(0, loadi_mode::UPPER, 0x4040).unwrap();

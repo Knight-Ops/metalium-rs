@@ -1,4 +1,4 @@
-//! An L2 clip as one op on `Tt` (`docs/plans/inkling-speed.md` phase 4b): burn-fusion's chain
+//! An L2 clip as one op on `Tt` (`docs/guide/kernel-fusion.md`): burn-fusion's chain
 //! fuser recognises `x * min(t / (|x| + eps), 1)`, `|x|` the L2 norm over the last dimension
 //! (Inkling's `Inkling2LoopL2Clip`, a QK-clip) as Burn composes it -- `x * x`, the sum, `sqrt`,
 //! `+ eps`, `recip`, `* t`, and `clamp_max(1)`, which reaches burn-fusion as Burn's default

@@ -32,12 +32,29 @@ impl Region {
     }
 }
 
-/// The five baby RISC-V images, from B's hardwired reset PC 0 to the end of
+/// RISCV B's hardwired reset PC: one jump, over [`ARC_COUNTER`] to its image's own start.
+pub const B_RESET: Region = Region {
+    name: "RISCV B's reset vector",
+    base: 0,
+    end: 0x10,
+};
+
+/// Where the ARC firmware (bundle 19.3.0 on) counts its throttle changes, on every Tensix tile and
+/// at any time: a 32-bit word at `0x10`, odd while kernels are asked to slow down
+/// (`TensixTile/L1.md`, "Addresses written by firmware"). Nothing of ours is read
+/// or run from here; B's image loads `nop`s over it.
+pub const ARC_COUNTER: Region = Region {
+    name: "ARC firmware's counter",
+    base: 0x10,
+    end: 0x20,
+};
+
+/// The five baby RISC-V images, from B's own start ([`B_RESET`] jumps to it) to the end of
 /// NC's slot (which holds only the jump to NC's mover image, `dm::nc::stub`).
 pub const IMAGES: Region = Region {
     name: "firmware images",
-    base: 0,
-    end: tensix::Core::NC.default_reset_pc() as u64 + 0x2000,
+    base: ARC_COUNTER.end,
+    end: roles::BASE[2] + roles::SLOT,
 };
 
 /// Where the three role images (T0 unpack, T1 math, T2 pack) are linked and
@@ -46,37 +63,33 @@ pub const IMAGES: Region = Region {
 /// for every core but B). The slots are what T0..T2's default reset PCs would
 /// leave -- 16 KiB each, of which the images used about half -- and the space
 /// they free goes to B's mover ([`dm::IMAGE_MAX`]), which cannot be moved: its
-/// entry point is L1 offset 0. 7,168 bytes each since 2026-11-06 (9,600 from
-/// 2026-11-04, 10 KiB before): the production role images leave guarded runs out
-/// (`tt_firmware::corpus::run_guarded_role`, the probe images `guarded_t0..2`), so
-/// the largest is 6,496 bytes (a `profile` one) and B's mover took the 7,296
-/// bytes the three slots gave up. `cargo xtask fw-size` prints each image's room.
+/// entry point is L1 offset 0. The production role images leave guarded runs out
+/// (`tt_firmware::corpus::run_guarded_role`, the probe images `guarded_t0..2`).
+/// `cargo xtask fw-size` prints each image's size and room.
 /// The link scripts of B and the role images are generated from these constants
 /// (`crates/tt-firmware/build.rs`).
 pub mod roles {
     use crate::tensix::Core;
 
-    /// One role image's slot. In a `profile` build 64 bytes less, which gives B's mover the 192 its
-    /// stamping needs; the largest role image there is T1's, 6,916 bytes of the 7,104, so 188 are
-    /// left. Host and firmware take it from here, so an image's load address is always the one it was
-    /// linked at, and an image that outgrows its slot does not link.
-    pub const SLOT: u64 = if cfg!(feature = "profile") {
-        0x1BC0
-    } else {
-        0x1C00
-    };
-    /// The end of the last slot: NC's default reset PC, where its stub lives.
+    /// One role image's slot, the same in every build. Host and firmware take it from here, so an
+    /// image's load address is always the one it was linked at, and an image that outgrows its slot
+    /// does not link.
+    pub const SLOT: u64 = 0x1E00;
+    /// The boundary where NC's 8-byte jump stub sits (`0x1_2000..0x1_2008`).
     pub const END: u64 = Core::NC.default_reset_pc() as u64;
-    /// The load address (and link address) of the T0, T1 and T2 role images.
-    pub const BASE: [u64; 3] = [END - 3 * SLOT, END - 2 * SLOT, END - SLOT];
+    /// The load address (and link address) of the T0, T1 and T2 role images:
+    /// T0 and T1 below NC's stub, T2 right after it (ending at `0x1_3E20`).
+    pub const BASE: [u64; 3] = [END - 2 * SLOT, END - SLOT, END + 0x20];
     const _: () = assert!(BASE[0] % 32 == 0);
+    const _: () = assert!(BASE[2] >= crate::dm::nc::STUB_AT + 8);
+    const _: () = assert!(BASE[2] + SLOT <= crate::dataflow::AHEAD_CHUNK);
 }
 
 /// The data mover's descriptor list, its transpose scratch slot, and the
 /// chunk a trace streams through (`dm::op::CALL`).
 pub const MOVER: Region = Region {
     name: "mover list, scratch and trace chunk",
-    base: dm::LIST,
+    base: crate::dataflow::AHEAD_CHUNK,
     end: dm::TRACE_CHUNK + dm::TRACE_CHUNK_ENTRIES as u64 * dm::ENTRY_BYTES,
 };
 
@@ -92,8 +105,8 @@ pub const DATA: Region = Region {
 };
 
 /// What the mailboxes left when they were packed above the program slots
-/// (`docs/completed-plans/decode-to-bandwidth.md` Phase 8, "Room for a second job's `B`",
-/// M2): L1 between [`DATA`] and [`PROGRAMS`] that only a trace's capture plans
+/// (`docs/guide/l1-residency.md`):
+/// L1 between [`DATA`] and [`PROGRAMS`] that only a trace's capture plans
 /// into, with the program slots ([`TRACE_ARENA`]). Ops outside a capture never
 /// see it, so their layouts, block widths and run lengths are sized from
 /// [`DATA`] alone.
@@ -164,7 +177,9 @@ pub const NC_IMAGE: Region = Region {
 
 /// Every region, in address order. The sliver between [`MOVER`] and
 /// [`NC_IMAGE`] is unused.
-pub const REGIONS: [Region; 9] = [
+pub const REGIONS: [Region; 11] = [
+    B_RESET,
+    ARC_COUNTER,
     IMAGES,
     MOVER,
     NC_IMAGE,
@@ -222,7 +237,7 @@ const fn batch_times(name: &'static str, m: mailbox::role::Mailbox) -> Region {
 
 /// Every block of [`MAILBOXES`] the firmware and the host name by a constant, in address order:
 /// whatever of the region is not in one of these is unused.
-pub const FIXED: [Region; 16] = {
+pub const FIXED: [Region; 17] = {
     use mailbox::role::Mailbox;
     [
         mailbox_words("single-core mailbox", Mailbox::single_core()),
@@ -251,9 +266,9 @@ pub const FIXED: [Region; 16] = {
             end: dm::BATCH_LOG_END,
         },
         Region {
-            name: "NC mover mailbox and stream words",
+            name: "NC mover mailbox, stream words and reserved bytes",
             base: dm::nc::MAILBOX_BASE,
-            end: crate::dataflow::NC_WAITS + crate::dataflow::NC_WAIT_WORDS * 4,
+            end: dm::Mover::NC.at(dm::RESERVED_ENDPOINTS_END),
         },
         Region {
             name: "probe scratch",
@@ -264,6 +279,11 @@ pub const FIXED: [Region; 16] = {
             name: "NC mover list, scratch and trace chunk",
             base: dm::nc::LIST,
             end: dm::nc::END,
+        },
+        Region {
+            name: "B outer trace chunk",
+            base: crate::dataflow::OUTER_CHUNK,
+            end: crate::dataflow::OUTER_CHUNK + dm::TRACE_CHUNK_ENTRIES as u64 * dm::ENTRY_BYTES,
         },
     ]
 };
@@ -300,7 +320,7 @@ mod tests {
         assert_eq!(CAPTURE_ONLY.len(), 0x1_6000);
         // Overlapping regions are refused.
         let mut bad = REGIONS;
-        bad[2].base = MOVER.base;
+        bad[4].base = MOVER.base;
         assert!(!ordered(&bad));
     }
 

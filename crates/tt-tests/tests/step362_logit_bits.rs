@@ -3,7 +3,7 @@
 //! `BITS <model> <digest>`. Run before and after the change on the same card; the digests must be
 //! equal. Probes, not gates: there is no stored digest (a deliberate arithmetic change moves it).
 //!
-//! First used for the broadcast operands of `docs/plans/compute-bound-prefill.md` Q12 (an explicit
+//! First used for operands that broadcast by a view (an explicit
 //! `expand` before an element-wise op dropped for the kernel's broadcast read): Inkling's toy (the
 //! log scale past its floor, sliding and full layers, the band of the position bias, flash
 //! attention's combine), Inkling 2 Mini at 128-row chunks over a 1,016-token prompt, and

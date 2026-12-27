@@ -1,5 +1,5 @@
 //! Traces: a stretch of device ops captured once and replayed without the host
-//! (`hardware-coverage.md` X4d; tt-metal's `BeginTraceCapture`/`ReplayTrace`
+//! (`isa-coverage.md` X4d; tt-metal's `BeginTraceCapture`/`ReplayTrace`
 //! the model).
 //!
 //! `Session::begin_trace` ... `Session::end_trace` around any ops captures what
@@ -62,6 +62,10 @@ pub enum TraceError {
     /// The tiles have been reset or a mover restarted since the capture: the
     /// programs, descriptors and counters it was made against are gone.
     Stale,
+    /// [`TraceError::Stale`] at the end of a capture, because an op failed on the card meanwhile and
+    /// its recovery reset tiles (why it failed): nothing was kept, and every trace captured before
+    /// the failure is stale too.
+    Lost(String),
     /// A host transfer during the capture -- `what` -- which a replay could
     /// not repeat.
     HostTransfer(&'static str),
@@ -85,6 +89,9 @@ pub enum TraceError {
     /// there fill it (`why`). Nothing was kept; taken again with `Session::set_spread_capture`
     /// on, the ops between products put their programs on other units.
     ProgramsCrowded(String),
+    /// Tensors that outlive the capture lie in other traces' scratch, which those traces' replays write
+    /// (`Session::set_scratch_sharing`; how many). Nothing was kept; the next capture keeps them out of it.
+    Outlived(usize),
     /// A joined op whose parts race (`crate::barriers::check_parts`): a part reads or writes, on
     /// one unit, what another part wrote on another, with no barrier between them (why). Nothing
     /// was kept.
@@ -101,6 +108,44 @@ pub enum TraceError {
     },
 }
 
+/// Why a capture that ends keeps nothing, if it does: an op that `failed` in it, and whether the
+/// session's epoch moved since it began (`stale`) with, where a failure on the card moved it, that
+/// failure (`lost`). The failure is told before what it led to: a stale capture that named neither
+/// sent its reader after the resets instead (`1798240502`).
+pub(crate) fn refusal(
+    stale: bool,
+    lost: Option<String>,
+    failed: Option<String>,
+    [scattered, crowded]: [bool; 2],
+) -> Option<crate::tensor::TensorError> {
+    let why = match (failed, lost) {
+        (Some(failed), Some(lost)) if stale && !failed.contains(&lost) => {
+            Some(format!("{failed}; on the card: {lost}"))
+        }
+        (failed, lost) => failed.or(lost.filter(|_| stale)),
+    };
+    let error = match why {
+        None if !stale => return None,
+        None => TraceError::Stale,
+        Some(why) if stale => TraceError::Lost(why),
+        Some(why) if scattered => TraceError::ProgramsScattered(format!(
+            "an op failed during the trace capture ({why}): nothing was kept; taken again once \
+             other traces' programs are evicted (`Session::clear_unprotected_programs`), its \
+             programs pack"
+        )),
+        Some(why) if crowded => TraceError::ProgramsCrowded(format!(
+            "an op failed during the trace capture ({why}): nothing was kept; taken again with its \
+             small ops dealt from other units (`Session::set_spread_capture`), its programs may fit"
+        )),
+        Some(why) => {
+            return Some(crate::tensor::TensorError::Shape(format!(
+                "an op failed during the trace capture ({why}): nothing was kept"
+            )))
+        }
+    };
+    Some(error.into())
+}
+
 impl core::fmt::Display for TraceError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -111,6 +156,11 @@ impl core::fmt::Display for TraceError {
                 f,
                 "the trace is stale: a tile was reset or a data mover restarted since it was \
                  captured, so the programs and counters it names are gone; capture it again"
+            ),
+            TraceError::Lost(why) => write!(
+                f,
+                "an op failed on the card during the trace capture ({why}): nothing was kept, and \
+                 its recovery made every trace captured before it stale; capture them again"
             ),
             TraceError::HostTransfer(what) => write!(
                 f,
@@ -131,6 +181,11 @@ impl core::fmt::Display for TraceError {
             TraceError::ProgramsScattered(why) | TraceError::ProgramsCrowded(why) => {
                 f.write_str(why)
             }
+            TraceError::Outlived(n) => write!(
+                f,
+                "{n} tensors that outlive the capture lie in other traces' scratch: nothing was kept; \
+                 taken again, they are kept out of it"
+            ),
             TraceError::UnorderedParts(why) => {
                 write!(f, "a joined op's parts are not ordered: {why}")
             }
@@ -164,6 +219,12 @@ impl TraceId {
     /// The number, as the profile mode reports traces by it (`crate::profile_mode`).
     pub fn raw(self) -> u64 {
         self.0
+    }
+
+    /// The trace of number `raw`, as a snapshot names it (`Session::put_snapshot`).
+    #[doc(hidden)]
+    pub fn from_raw(raw: u64) -> Self {
+        TraceId(raw)
     }
 }
 
@@ -272,6 +333,9 @@ pub struct OpCost {
     /// `flops`, each product's times the fidelity phases it runs: what the matrix unit's time is
     /// held against (a phase is one pass over the same operands). An SFPU op's are not in it.
     pub flop_phases: u64,
+    /// Of `flops`, those on the SFPU (`Session::note_flops` without a fidelity): F32 products
+    /// summed on the vector unit, at a small fraction of the matrix unit's rate.
+    pub sfpu_flops: u64,
 }
 
 impl OpCost {
@@ -283,6 +347,7 @@ impl OpCost {
         self.program_bytes_busiest = self.program_bytes_busiest.max(o.program_bytes_busiest);
         self.flops += o.flops;
         self.flop_phases += o.flop_phases;
+        self.sfpu_flops += o.sfpu_flops;
     }
 }
 
@@ -314,7 +379,7 @@ impl Composition {
                 Some(n) => *n += 1,
                 None => *heads.entry(head).or_insert(0) += 1,
             }
-            i += record::len(head).max(1);
+            i += dm::entry_span(entries[i]);
         }
         for (head, &n) in small.iter().enumerate().filter(|(_, &n)| n > 0) {
             heads.insert(head as u32, n);
@@ -572,13 +637,15 @@ pub(crate) struct Capture {
     /// While it applies a plan: its tensors' GDDR slots so far, grown as it allocates.
     pub(crate) index: crate::residency::Index,
     /// Whether its own tensors' freed slots go to later allocations of it
-    /// (`Session::set_capture_reuse`, `docs/plans/long-context.md` 1.G).
+    /// (`Session::set_capture_reuse`, `docs/guide/l1-residency.md`).
     pub(crate) reuse: bool,
     /// The tensors it freed into its pool, in order: its own, never given back by the trace (their
     /// slots are in `pool`, or another of its tensors').
     pub(crate) pooled: Vec<Placement>,
-    /// What its pool held free when it ended (`DramAlloc::take_pool`): the trace's to give back.
-    pub(crate) pool: Vec<(usize, u64, u64)>,
+    /// What its pool held when it ended (`DramAlloc::take_pool`): the trace's to give back.
+    pub(crate) pool: crate::tensor::Pooled,
+    /// Whether it began while another was paused (`Session::paused`): it shares nothing.
+    pub(crate) within: bool,
 }
 
 impl Capture {
@@ -697,6 +764,10 @@ pub(crate) struct UnitTrace {
     /// mover restores off (`TT_MOVER_RESTORE=0`): the host writes them back instead.
     pub(crate) program_store: Vec<Placement>,
     pub(crate) restore_reads: Vec<[u32; 8]>,
+    /// [`UnitTrace::restore_reads`] in GDDR as well, beside the store, as [`UnitTrace::calls`] names
+    /// the stream: a segmented trace's, whose replays put most of them back every time, so that the
+    /// host queues one `CALL` and not a list of them ([`stored_restores_pay`]). Empty: not kept.
+    pub(crate) restore_calls: Vec<[u32; 3]>,
     /// The program cache's generation and change count when the programs were last known
     /// resident, so a replay that finds them unchanged restores nothing.
     pub(crate) restored: Option<(u64, u64)>,
@@ -734,6 +805,14 @@ pub(crate) struct UnitTrace {
     pub(crate) barriers: [u32; 3],
 }
 
+/// Whether a replay that must put `gone` of a unit's `all` first programs back calls the stored list
+/// of them all ([`UnitTrace::restore_calls`]) or is sent the `gone` alone. The host sends a copy in
+/// ~0.1 us, one unit after another with the card waiting; the B movers make the copies of a stored
+/// list all units at once, those of programs still there among them (the same words over themselves).
+pub(crate) fn stored_restores_pay(gone: usize, all: usize) -> bool {
+    gone >= 4 && 8 * gone >= all
+}
+
 /// A segmented trace's replay on one unit, straight after its last one: the first segment's
 /// programs its B mover copies back, and what the host records of the whole replay.
 pub(crate) struct SettledReplay {
@@ -763,9 +842,14 @@ pub(crate) struct Trace {
     pub(crate) free_at_end: FreeSnapshot,
     /// Frees of what it holds, deferred to its release.
     pub(crate) freed: Vec<Placement>,
-    /// Slots its capture's own tensors gave back and no tensor took again (`Capture::pool`): its
-    /// replays write them, and its release gives them back.
-    pub(crate) pool: Vec<(usize, u64, u64)>,
+    /// Slots its capture's own tensors gave back and no tensor took again (`Capture::pool`), and those it
+    /// took of other traces': its replays write them before reading them. Its release gives back what no
+    /// other trace's scratch covers.
+    pub(crate) scratch: crate::scratch::Ranges,
+    /// The same, but another card may write or read them when it does: nobody else's, given back with it.
+    pub(crate) exchanged: Vec<crate::scratch::Range>,
+    /// [`Capture::within`].
+    pub(crate) within: bool,
     pub(crate) ops: Vec<OpRecord>,
     /// Per unit, its barriers in stream order, for the profile mode's per-unit times; empty
     /// unless the trace was stored in the profile mode.
@@ -774,6 +858,10 @@ pub(crate) struct Trace {
     /// each unit's held programs, released with it. It holds what a trace holds until released,
     /// and is never replayed.
     pub(crate) unstored: Option<Vec<Vec<(u64, u64)>>>,
+    /// Whether every unit that runs it has been ordered after the op that stored it ("store
+    /// trace", queued on a few units): until then a unit's B mover may copy programs back from
+    /// a program store not yet written (`Session::queue_replay`).
+    pub(crate) store_landed: bool,
 }
 
 impl Trace {
@@ -792,7 +880,7 @@ pub(crate) fn chunked(entries: &[[u32; 8]]) -> Vec<[u32; 8]> {
     let mut out = Vec::with_capacity(entries.len() + entries.len() / chunk + 1);
     let mut i = 0;
     while i < entries.len() {
-        let n = record::len(entries[i][0]).max(1);
+        let n = dm::entry_span(entries[i]);
         if out.len() % chunk + n > chunk {
             while out.len() % chunk != 0 {
                 out.push(wait);
@@ -807,7 +895,7 @@ pub(crate) fn chunked(entries: &[[u32; 8]]) -> Vec<[u32; 8]> {
 /// A unit's `PAIR_CALL`s by stream position, searched by halves: each call's index among the
 /// unit's (the first at a position, as a scan finds it), and the entries of the sections of the
 /// calls up to each. A scan of every call for each one looked up grew with the square of a unit's
-/// calls (trace-build.md (b)).
+/// calls.
 pub(crate) struct CallIndex {
     /// `(position, index)`, by position.
     calls: Vec<(usize, usize)>,
@@ -858,7 +946,7 @@ pub(crate) fn chunked_len(entries: &[[u32; 8]]) -> usize {
     let mut laid = 0;
     let mut i = 0;
     while i < entries.len() {
-        let n = record::len(entries[i][0]).max(1);
+        let n = dm::entry_span(entries[i]);
         if laid % chunk + n > chunk {
             laid = laid.next_multiple_of(chunk);
         }
@@ -866,6 +954,287 @@ pub(crate) fn chunked_len(entries: &[[u32; 8]]) -> usize {
         i += n;
     }
     laid
+}
+
+/// Compress repeating B-mover sequences in `entries` into chunk-local `op::LOOP` blocks,
+/// calling `on_verbatim(old_entry_idx, new_entry_idx)` for each item emitted unlooped.
+/// Every emitted loop expands bit-for-bit to the original entries via `dm::expand_loop`.
+fn compress_loops_with(
+    entries: &[[u32; 8]],
+    mut on_verbatim: impl FnMut(usize, usize),
+) -> Vec<[u32; 8]> {
+    // A bounded attention's body is two blocks, its halves in turn: 20 items of 44 entries on a unit
+    // that reads three operands and credits three others, 32 of one entry on a unit that copies them.
+    // A body fits a chunk with its header and a delta entry.
+    const MAX_BODY_ITEMS: usize = 36;
+    const MAX_BODY_ENTRIES: usize = 56;
+    let max_deltas = dm::LOOP_DELTA_ENTRIES_MAX as usize * dm::LOOP_DELTAS_PER_ENTRY;
+    let max_block = dm::TRACE_CHUNK_ENTRIES as usize;
+
+    // Split into atomic items (single entries, records, or existing `op::LOOP` blocks).
+    let mut items: Vec<(usize, usize)> = Vec::with_capacity(entries.len());
+    let mut pos = 0;
+    while pos < entries.len() {
+        let span = dm::entry_span(entries[pos]).min(entries.len() - pos);
+        items.push((pos, span));
+        pos += span;
+    }
+
+    let is_gen_op = |w0: u32| matches!(w0, op::KERNEL | op::LAUNCH | op::KERNEL_WAIT);
+    let item_ok = |item: (usize, usize)| {
+        let w0 = entries[item.0][0];
+        dm::Mover::B.permits(w0) && !dm::loop_forbidden_in_body(w0)
+    };
+
+    let mut out = Vec::with_capacity(entries.len());
+    let mut under_skip = false;
+    let mut idx = 0;
+    while idx < items.len() {
+        let (start0, span0) = items[idx];
+        let op0 = entries[start0][0];
+        if op0 == op::SKIP_IF {
+            under_skip = true;
+            on_verbatim(start0, out.len());
+            out.extend_from_slice(&entries[start0..start0 + span0]);
+            idx += 1;
+            continue;
+        }
+        if op0 == op::CB {
+            under_skip = false;
+        }
+        if under_skip || !item_ok((start0, span0)) {
+            on_verbatim(start0, out.len());
+            out.extend_from_slice(&entries[start0..start0 + span0]);
+            idx += 1;
+            continue;
+        }
+
+        // Best candidate: (saved, neg_body_len, reps, k, body_len, delta_entries, gen_step, deltas).
+        #[allow(clippy::type_complexity)]
+        let mut best: Option<(usize, usize, usize, usize, usize, u32, Vec<(u32, u32)>)> = None;
+        let mut body_len = 0usize;
+        for k in 1..=MAX_BODY_ITEMS {
+            if idx + 2 * k > items.len() {
+                break;
+            }
+            let last_item = items[idx + k - 1];
+            if !item_ok(last_item) {
+                break;
+            }
+            body_len += last_item.1;
+            if body_len > MAX_BODY_ENTRIES {
+                break;
+            }
+            let iter0_start = start0;
+            let iter1_start = items[idx + k].0;
+            // Item spans in iter 1 must match iter 0 exactly.
+            let spans_match = (0..k).all(|j| items[idx + j].1 == items[idx + k + j].1);
+            if !spans_match {
+                continue;
+            }
+            let iter0 = &entries[iter0_start..iter0_start + body_len];
+            let iter1 = &entries[iter1_start..iter1_start + body_len];
+            // Word 0 cannot be stepped by a loop delta (including record continuation entries).
+            if (0..body_len).any(|ei| iter0[ei][0] != iter1[ei][0]) {
+                continue;
+            }
+            // Detect whether all top-level KERNEL/LAUNCH/KERNEL_WAIT items share one non-zero gen_step.
+            let mut gen_step_opt: Option<u32> = None;
+            let mut gen_ok = true;
+            let mut rel_ei = 0usize;
+            for j in 0..k {
+                let w0 = iter0[rel_ei][0];
+                if is_gen_op(w0) {
+                    let dg = iter1[rel_ei][1].wrapping_sub(iter0[rel_ei][1]);
+                    if dg == 0 {
+                        gen_ok = false;
+                        break;
+                    }
+                    match gen_step_opt {
+                        None => gen_step_opt = Some(dg),
+                        Some(prev) if prev != dg => {
+                            gen_ok = false;
+                            break;
+                        }
+                        Some(_) => {}
+                    }
+                }
+                rel_ei += items[idx + j].1;
+            }
+            let gen_step = if gen_ok { gen_step_opt.unwrap_or(0) } else { 0 };
+
+            // Collect per-(entry, word) deltas; `eff_steps` includes `gen_step` for matching.
+            let mut eff_steps = [[0u32; 8]; MAX_BODY_ENTRIES];
+            let mut deltas: Vec<(u32, u32)> = Vec::new();
+            let mut too_many = false;
+            rel_ei = 0;
+            'collect: for j in 0..k {
+                let span = items[idx + j].1;
+                let top_gen = gen_step != 0 && is_gen_op(iter0[rel_ei][0]);
+                for ei in rel_ei..rel_ei + span {
+                    for wi in 1..8 {
+                        let d = iter1[ei][wi].wrapping_sub(iter0[ei][wi]);
+                        eff_steps[ei][wi] = d;
+                        if d != 0 && !(top_gen && ei == rel_ei && wi == 1) {
+                            if deltas.len() >= max_deltas {
+                                too_many = true;
+                                break 'collect;
+                            }
+                            deltas.push((dm::loop_delta_pos(ei as u32, wi as u32), d));
+                        }
+                    }
+                }
+                rel_ei += span;
+            }
+            if too_many {
+                continue;
+            }
+            let delta_entries = deltas.len().div_ceil(dm::LOOP_DELTAS_PER_ENTRY);
+            let total = 1 + delta_entries + body_len;
+            if total > max_block {
+                continue;
+            }
+            // Extend repetition count while every word matches its linear progression.
+            let mut reps = 2usize;
+            while reps < dm::record::MAX_EXTENT as usize && idx + (reps + 1) * k <= items.len() {
+                let r_start = items[idx + reps * k].0;
+                let ok_spans = (0..k).all(|j| items[idx + j].1 == items[idx + reps * k + j].1);
+                if !ok_spans {
+                    break;
+                }
+                let r_entries = &entries[r_start..r_start + body_len];
+                let r_u32 = reps as u32;
+                let mut matches = true;
+                'chk: for ei in 0..body_len {
+                    if r_entries[ei][0] != iter0[ei][0] {
+                        matches = false;
+                        break;
+                    }
+                    for wi in 1..8 {
+                        let want =
+                            iter0[ei][wi].wrapping_add(r_u32.wrapping_mul(eff_steps[ei][wi]));
+                        if r_entries[ei][wi] != want {
+                            matches = false;
+                            break 'chk;
+                        }
+                    }
+                }
+                if !matches {
+                    break;
+                }
+                reps += 1;
+            }
+            let flat = reps * body_len;
+            if total + 16 > flat {
+                continue;
+            }
+            let saved = flat - total;
+            let better = match &best {
+                None => true,
+                Some((bs, _, br, bbl, _, _, _)) => {
+                    (saved, usize::MAX - body_len, reps) > (*bs, usize::MAX - *bbl, *br)
+                }
+            };
+            if better {
+                best = Some((saved, k, reps, body_len, delta_entries, gen_step, deltas));
+            }
+        }
+
+        if let Some((_, k, reps, body_len, delta_entries, gen_step, deltas)) = best {
+            let block_start = out.len();
+            out.push(dm::loop_header(
+                reps as u32,
+                body_len as u32,
+                delta_entries as u32,
+                gen_step,
+            ));
+            for chunk in deltas.chunks(dm::LOOP_DELTAS_PER_ENTRY) {
+                let mut e = [0u32; 8];
+                for (p, &(pos_word, step)) in chunk.iter().enumerate() {
+                    e[2 * p] = pos_word;
+                    e[2 * p + 1] = step;
+                }
+                out.push(e);
+            }
+            out.extend_from_slice(&entries[start0..start0 + body_len]);
+            debug_assert!(
+                dm::validate_loop(&out[block_start..]).is_ok(),
+                "compressed loop failed dm::validate_loop"
+            );
+            idx += reps * k;
+        } else {
+            on_verbatim(start0, out.len());
+            out.extend_from_slice(&entries[start0..start0 + span0]);
+            idx += 1;
+        }
+    }
+    out
+}
+
+/// Compress repeating B-mover sequences in `entries` into chunk-local `op::LOOP` blocks.
+#[cfg(test)]
+pub(crate) fn compress_loops(entries: &[[u32; 8]]) -> Vec<[u32; 8]> {
+    compress_loops_with(entries, |_, _| {})
+}
+
+/// Compress repeating sequences in a unit capture's B-mover reader sections and top-level stream
+/// into chunk-local `op::LOOP` blocks when doing so strictly reduces the number of 64-entry GDDR
+/// chunks fetched, keeping `pair_calls`, `sections`, `PAIR_CALL[3]`, and `sections_composition`
+/// consistent. NC's writer sections (odd indices) are left untouched.
+pub(crate) fn compress_unit_capture(uc: &mut UnitCapture) {
+    let chunk = dm::TRACE_CHUNK_ENTRIES as usize;
+    let mut shrank_section = false;
+    for p in 0..uc.pair_calls.len() {
+        let sec_idx = 2 * p;
+        let orig_len = uc.pending_sections[sec_idx].len();
+        if orig_len <= chunk {
+            continue;
+        }
+        let compressed = compress_loops_with(&uc.pending_sections[sec_idx], |_, _| {});
+        if compressed.len() < orig_len {
+            let rechunked = chunked(&compressed);
+            if rechunked.len().div_ceil(chunk) < orig_len.div_ceil(chunk) {
+                let new_len = rechunked.len() as u32;
+                uc.pending_sections[sec_idx] = rechunked;
+                uc.sections[sec_idx] = new_len;
+                uc.stream[uc.pair_calls[p]][3] = new_len;
+                shrank_section = true;
+            }
+        }
+    }
+    if shrank_section {
+        let mut comp = Composition::default();
+        for sec in &uc.pending_sections {
+            comp.add(&Composition::of(sec, sec.len()));
+        }
+        uc.sections_composition = comp;
+    }
+
+    if uc.stream.len() <= chunk {
+        return;
+    }
+    let mut pairs_sorted: Vec<(usize, usize)> = uc
+        .pair_calls
+        .iter()
+        .enumerate()
+        .map(|(p, &at)| (at, p))
+        .collect();
+    pairs_sorted.sort_unstable();
+    let mut new_pair_calls = vec![0usize; uc.pair_calls.len()];
+    let mut cursor = 0usize;
+    let compressed_stream = compress_loops_with(&uc.stream, |old_pos, new_pos| {
+        while cursor < pairs_sorted.len() && pairs_sorted[cursor].0 < old_pos {
+            cursor += 1;
+        }
+        if cursor < pairs_sorted.len() && pairs_sorted[cursor].0 == old_pos {
+            new_pair_calls[pairs_sorted[cursor].1] = new_pos;
+            cursor += 1;
+        }
+    });
+    if chunked_len(&compressed_stream).div_ceil(chunk) < chunked_len(&uc.stream).div_ceil(chunk) {
+        uc.stream = compressed_stream;
+        uc.pair_calls = new_pair_calls;
+    }
 }
 
 /// Entries as their little-endian bytes into `out`, from its start (whole slices at once, not
@@ -894,7 +1263,7 @@ fn put_entries(out: &mut [u8], entries: &[[u32; 8]]) {
 /// base, or the piece holding it), then each section at its offset, and zeros
 /// everywhere else. `out` is the whole region. The same bytes as laying the stream out, filling the
 /// calls in and copying a word at a time into a zeroed buffer, without a copy of the stream or a
-/// second layout (trace-build.md (a): the host's encoding was 24.8 s of a two-card Qwen4 build).
+/// second layout (the host's encoding was 24.8 s of a two-card Qwen4 build).
 pub(crate) fn encode_region(
     uc: &UnitCapture,
     place: &dyn Fn(u64) -> (u32, u64),
@@ -920,7 +1289,7 @@ pub(crate) fn encode_region(
     // any `PAIR_CALL` inside `[i, i + n)` is patched right after its run is copied into `out`.
     let (mut i, mut laid, mut run, mut run_at) = (0, 0, 0, 0);
     while i < stream.len() {
-        let n = record::len(stream[i][0]).max(1);
+        let n = dm::entry_span(stream[i]);
         if laid % chunk + n > chunk {
             put_entries(&mut out[run_at * E..], &stream[run..i]);
             while laid % chunk != 0 {
@@ -967,6 +1336,44 @@ pub(crate) fn encode_region(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A capture whose op failed on the card says so, not only that it is stale.
+    #[test]
+    fn a_failure_is_told_before_the_stale_epoch_it_led_to() {
+        use crate::tensor::TensorError;
+        let why = |s: &str| Some(s.to_string());
+        let got = |stale, lost, failed, room| refusal(stale, lost, failed, room);
+        assert!(got(false, None, None, [false; 2]).is_none());
+        // A failure from before the capture is not its own.
+        assert!(got(false, why("list 3 timed out"), None, [false; 2]).is_none());
+        let trace = |e: Option<TensorError>| match e {
+            Some(TensorError::Trace(e)) => e,
+            e => panic!("{e:?}"),
+        };
+        assert_eq!(trace(got(true, None, None, [false; 2])), TraceError::Stale);
+        for (lost, failed) in [
+            (why("list 3 timed out"), None),
+            (None, why("list 3 timed out")),
+            (why("list 3 timed out"), why("matmul: list 3 timed out")),
+            (why("list 3 timed out"), why("matmul: gave up")),
+        ] {
+            // Its programs' room is not why, whatever they were refused for: taking it again would
+            // not bring the traces beside it back.
+            let e = trace(got(true, lost, failed, [true, true]));
+            assert!(matches!(e, TraceError::Lost(_)), "{e:?}");
+            assert!(e.to_string().contains("list 3 timed out"), "{e}");
+        }
+        let room = |s, c| got(false, None, why("no room"), [s, c]);
+        assert!(matches!(
+            trace(room(true, false)),
+            TraceError::ProgramsScattered(_)
+        ));
+        assert!(matches!(
+            trace(room(false, true)),
+            TraceError::ProgramsCrowded(_)
+        ));
+        assert!(matches!(room(false, false), Some(TensorError::Shape(_))));
+    }
 
     /// A capture of one unit whose entries are numbered (word 1), with `PAIR_CALL`s at `calls`
     /// and one op a range of `ranges`.
@@ -1042,7 +1449,8 @@ mod tests {
             index: Default::default(),
             reuse: false,
             pooled: Vec::new(),
-            pool: Vec::new(),
+            pool: Default::default(),
+            within: false,
         }
     }
 
@@ -1373,5 +1781,232 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn expand_all(entries: &[[u32; 8]]) -> Vec<[u32; 8]> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < entries.len() {
+            if entries[i][0] == op::LOOP {
+                let consumed = dm::expand_loop(&entries[i..], |mut e, gen_off| {
+                    if matches!(e[0], op::KERNEL | op::LAUNCH | op::KERNEL_WAIT) {
+                        e[1] = e[1].wrapping_add(gen_off);
+                    }
+                    out.push(e);
+                    Ok(())
+                })
+                .unwrap();
+                i += consumed;
+            } else {
+                let n = dm::entry_span(entries[i]);
+                out.extend_from_slice(&entries[i..i + n]);
+                i += n;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn compress_loops_round_trips_bit_for_bit() {
+        // 1. Strided COPY_WORDS repeated 20 times -> single op::LOOP (saves 17 >= 16).
+        let copies: Vec<[u32; 8]> = (0..20u32)
+            .map(|r| {
+                [
+                    op::COPY_WORDS,
+                    0x2_0000 + r * 64,
+                    0x3_0000 + r * 32,
+                    4,
+                    4,
+                    4,
+                    0,
+                    0,
+                ]
+            })
+            .collect();
+        let comp = compress_loops(&copies);
+        assert_eq!(comp.len(), 3, "header + 1 delta + 1 body");
+        assert_eq!(comp[0][0], op::LOOP);
+        assert_eq!(expand_all(&comp), copies);
+
+        // 2. POKE + KERNEL advancing gen_step = 1 across 10 iterations (saves 16 >= 16).
+        let mb_arg = tt_isa::mailbox::role::Mailbox::of(1).arg(0) as u32;
+        let mut pk = Vec::new();
+        for r in 0..10u32 {
+            pk.push([op::POKE, mb_arg, 100 + r * 7, 0, 0, 0, 0, 0]);
+            pk.push([op::KERNEL, 10 + r, 0, 0, 0x14_2000, 16, 0, 0]);
+        }
+        let comp_pk = compress_loops(&pk);
+        assert_eq!(comp_pk[0][0], op::LOOP);
+        assert_eq!(comp_pk[0][4], 1, "gen_step inferred as 1");
+        assert_eq!(comp_pk.len(), 4, "header + 1 delta + 2 body");
+        assert_eq!(expand_all(&comp_pk), pk);
+
+        // 3. Multi-entry READ_RUN (record::len == 3) with matching vs varying continuation word 0.
+        let rr_ok: Vec<[u32; 8]> = (0..10u32)
+            .flat_map(|r| {
+                [
+                    [record::READ_RUN, 0, 0, 1, 0, 0, 0, 0],
+                    [0x1111, 0x100 + r * 64, 0x2_0000 + r * 64, 64, 0, 0, 0, 0],
+                    [0x2222, 0, 0, 0, 0, 0, 0, 0],
+                ]
+            })
+            .collect();
+        let comp_rr = compress_loops(&rr_ok);
+        assert_eq!(comp_rr[0][0], op::LOOP);
+        assert_eq!(expand_all(&comp_rr), rr_ok);
+
+        let rr_bad: Vec<[u32; 8]> = (0..10u32)
+            .flat_map(|r| {
+                [
+                    [record::READ_RUN, 0, 0, 1, 0, 0, 0, 0],
+                    [
+                        0x1111 + r,
+                        0x100 + r * 64,
+                        0x2_0000 + r * 64,
+                        64,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                    [0x2222, 0, 0, 0, 0, 0, 0, 0],
+                ]
+            })
+            .collect();
+        let comp_bad = compress_loops(&rr_bad);
+        assert_eq!(comp_bad, rr_bad, "varying continuation w[0] cannot loop");
+
+        // 4. Forbidden ops split runs; SKIP_IF suppresses looping until CB.
+        let mut mixed = copies.clone();
+        mixed.push([op::BARRIER, 1, 0, 0, 0, 0, 0, 0]);
+        mixed.push([op::SKIP_IF, 0x2_0000, 1, 0, 0, 0, 0, 0]);
+        mixed.extend_from_slice(&copies);
+        mixed.push([op::CB, 0, 0, 0, 0, 0, 0, 0]);
+        mixed.extend_from_slice(&copies);
+        let comp_mixed = compress_loops(&mixed);
+        assert_eq!(comp_mixed[0][0], op::LOOP);
+        let skip_pos = comp_mixed.iter().position(|e| e[0] == op::SKIP_IF).unwrap();
+        assert_eq!(comp_mixed[skip_pos + 1][0], op::COPY_WORDS);
+        assert_eq!(comp_mixed.last().unwrap()[0], op::COPY_WORDS);
+        assert_eq!(expand_all(&comp_mixed), mixed);
+
+        // 5. Unprofitable short loop (saves < 16 entries) stays uncompressed.
+        let short = copies[..12].to_vec();
+        assert_eq!(compress_loops(&short), short);
+    }
+
+    /// Two blocks a turn of 22 entries each, a gather record of five among them, the halves' slots their
+    /// own and the references and counts stepping: one loop, as a bounded attention's reader keeps.
+    #[test]
+    fn a_body_of_two_blocks_folds() {
+        let block = |b: u32| -> Vec<[u32; 8]> {
+            let half = b % 2;
+            let mut p = vec![
+                [op::RELEASED, b + 1, 1, 0, 0, 0, 0, 0],
+                [op::CB, 0, 0, 2, 0, 0, 0, 0],
+                [op::WAIT_CREDIT, 0x1000 + 16 * half, 3 * b, 0, 0, 0, 0, 0],
+            ];
+            for t in 0..3 {
+                let slot = 0x4_0000 + half * 0x1_0000 + t * 0x4000;
+                p.push([record::GATHER, 0x800, 0x2_0000, slot, 0, 1, 0, 4]);
+                p.extend([[7, 0, 0, 0, 0, 0, 0, 0]; 2]);
+                p.push([9 + t, b * 0x4200, 0, 0, 0, 0, 0, 0]);
+                p.push([1, 0, 0, 0, 0, 0, 0, 0]);
+            }
+            p.extend((0..3).map(|r| [op::CREDIT, r, 2, 0x1000, 1, 0, 0, 0]));
+            p.push([op::CB, 0, 2, 2, 0, 0, 0, 0]);
+            p
+        };
+        let flat: Vec<[u32; 8]> = (0..14).flat_map(block).collect();
+        assert_eq!(flat.len(), 14 * 22);
+        let folded = compress_loops(&flat);
+        assert_eq!(folded[0][..3], [op::LOOP, 7, 44]);
+        assert!(folded.len() <= dm::TRACE_CHUNK_ENTRIES as usize);
+        assert_eq!(expand_all(&folded), flat);
+    }
+
+    #[test]
+    fn compress_unit_capture_remaps_pair_calls_and_reader_sections() {
+        // Long (> 64 entries) reader section saves a 64-entry GDDR chunk fetch;
+        // short (<= 64 entries) reader section is left flat.
+        let loopable_big: Vec<[u32; 8]> = (0..70u32)
+            .map(|r| {
+                [
+                    op::COPY_WORDS,
+                    0x2_0000 + r * 64,
+                    0x3_0000 + r * 32,
+                    4,
+                    4,
+                    4,
+                    0,
+                    0,
+                ]
+            })
+            .collect();
+        let loopable_small: Vec<[u32; 8]> = loopable_big[..16].to_vec();
+        let writer: Vec<[u32; 8]> = (0..70u32)
+            .map(|r| [op::WRITE, 0, 0, r * 64, 0x3_0000 + r * 64, 64, 0, 0])
+            .collect();
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&loopable_big);
+        let p0_at = stream.len();
+        stream.push([
+            op::PAIR_CALL,
+            0,
+            0,
+            loopable_big.len() as u32,
+            0,
+            0,
+            writer.len() as u32,
+            0,
+        ]);
+        stream.extend_from_slice(&loopable_big);
+        let p1_at = stream.len();
+        stream.push([
+            op::PAIR_CALL,
+            0,
+            0,
+            loopable_small.len() as u32,
+            0,
+            0,
+            writer.len() as u32,
+            1,
+        ]);
+        // Reordered pair_calls (as move_block can produce).
+        let mut uc = UnitCapture {
+            stream: stream.clone(),
+            pair_calls: vec![p1_at, p0_at],
+            sections: vec![
+                loopable_small.len() as u32,
+                writer.len() as u32,
+                loopable_big.len() as u32,
+                writer.len() as u32,
+            ],
+            pending_sections: vec![
+                loopable_small.clone(),
+                writer.clone(),
+                loopable_big.clone(),
+                writer.clone(),
+            ],
+            ..Default::default()
+        };
+        compress_unit_capture(&mut uc);
+        assert_eq!(uc.stream[uc.pair_calls[0]][0], op::PAIR_CALL);
+        assert_eq!(uc.stream[uc.pair_calls[0]][7], 1);
+        assert_eq!(uc.stream[uc.pair_calls[1]][0], op::PAIR_CALL);
+        assert_eq!(uc.stream[uc.pair_calls[1]][7], 0);
+        // Short reader section (pair 0) stays flat; long reader section (pair 1) compresses.
+        assert_eq!(uc.pending_sections[0], loopable_small);
+        assert_eq!(uc.sections[0], loopable_small.len() as u32);
+        assert_eq!(uc.stream[uc.pair_calls[0]][3], loopable_small.len() as u32);
+        assert_eq!(uc.pending_sections[2].len(), 3);
+        assert_eq!(uc.sections[2], 3);
+        assert_eq!(uc.stream[uc.pair_calls[1]][3], 3);
+        assert_eq!(expand_all(&uc.pending_sections[2]), loopable_big);
+        // Writer sections (odd) stay untouched.
+        assert_eq!(uc.pending_sections[1], writer);
+        assert_eq!(uc.pending_sections[3], writer);
+        assert_eq!(expand_all(&uc.stream)[0..70], loopable_big[..]);
+        assert!(uc.stream.len() < stream.len());
     }
 }

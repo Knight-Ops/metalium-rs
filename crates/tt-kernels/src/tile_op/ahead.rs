@@ -11,7 +11,7 @@ use tt_isa::dm::record;
 use crate::tensor::{Job, Step};
 
 /// A `GATHER` record and its two tensor references, two words each.
-const GATHER_ENTRIES: usize = 5;
+pub(super) const GATHER_ENTRIES: usize = 5;
 
 /// The first `n` gathers' contraction records split out of `job`'s lists, in order, each list
 /// keeping what came before its record (a packed operand's reads). With `prefetch`, each record

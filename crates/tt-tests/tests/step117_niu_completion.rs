@@ -234,7 +234,7 @@ fn mutants_are_caught() {
 
 fn vendored(file: &str) -> String {
     std::fs::read_to_string(format!(
-        "{}/../../vendor/tt-isa-documentation/BlackholeA0/NoC/{file}",
+        "{}/../../vendor/tt-isa-documentation/{file}",
         env!("CARGO_MANIFEST_DIR")
     ))
     .expect("vendor/tt-isa-documentation is fetched")
@@ -242,7 +242,7 @@ fn vendored(file: &str) -> String {
 
 /// The example address of the table row naming `name` in `MemoryMap.md`.
 fn memory_map_offset(name: &str) -> u64 {
-    let text = vendored("MemoryMap.md");
+    let text = vendored("BlackholeA0/NoC/MemoryMap.md");
     let row = text
         .lines()
         .find(|l| l.starts_with(&format!("|[`{name}`]")) || l.starts_with(&format!("|`{name}`")))
@@ -274,11 +274,12 @@ fn register_offsets_match_the_vendored_memory_map() {
         niu::initiator::BRCST_EXCLUDE,
         memory_map_offset("NOC_BRCST_EXCLUDE")
     );
-    // The clear register is addressed in prose and the counters by index.
-    let map = vendored("MemoryMap.md");
+    // The clear register is addressed in prose and the counters by index, in the page
+    // both chips share.
+    let map = vendored("BlackholeA0/NoC/MemoryMap.md");
     assert!(map.contains("|`NIU_BASE + 0x0060`|`0xFFB2_0060` to `0xFFB2_0063`|"));
     assert_eq!(niu::CLEAR_OUTSTANDING, 0x60);
-    let counters = vendored("Counters.md");
+    let counters = vendored("WormholeB0/NoC/Counters.md");
     let index_of = |name: &str| -> u64 {
         let row = counters
             .lines()

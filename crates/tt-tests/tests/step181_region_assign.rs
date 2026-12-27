@@ -1,4 +1,4 @@
-//! `slice_assign` of whole rows as one row gather (`docs/completed-plans/decode-host-cost.md`, P3).
+//! `slice_assign` of whole rows as one row gather.
 //!
 //! `slice_assign` mapped every element of the whole destination on the host and repacked all of
 //! it: a SmolLM2 cache write of one position into a `[1, 3, 64, 64]` cache cost 254 us of server

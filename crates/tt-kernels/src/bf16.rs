@@ -32,6 +32,27 @@ pub struct Bf16Tensor {
 }
 
 impl Bf16Tensor {
+    /// As `DramTensor::write_to`.
+    #[doc(hidden)]
+    pub fn write_to(&self, w: &mut crate::codec::Writer) {
+        w.len(self.rows);
+        w.len(self.cols);
+        self.placement.write_to(w);
+    }
+
+    /// As `DramTensor::read_from`.
+    #[doc(hidden)]
+    pub fn read_from(
+        r: &mut crate::codec::Reader,
+        of: &[tt_isa::dram::DramChannel],
+    ) -> Option<Bf16Tensor> {
+        Some(Bf16Tensor {
+            rows: r.size()?,
+            cols: r.size()?,
+            placement: Placement::read_from(r, of)?,
+        })
+    }
+
     pub fn rows_view(&self, first_row: usize, rows: usize) -> Result<Self> {
         let end = first_row
             .checked_add(rows)
@@ -61,6 +82,10 @@ impl Bf16Tensor {
     /// Physical slot range, useful for inspecting actual format bytes.
     pub fn slot(&self, tile: usize) -> DramRange {
         self.placement.slot(tile)
+    }
+
+    pub fn placement(&self) -> &Placement {
+        &self.placement
     }
 }
 
@@ -149,7 +174,7 @@ fn roles(layout: &kernel::Layout, compress: bool) -> [Vec<Instruction>; 3] {
     let s = layout.sems;
     let mut unpack = datapath::thread_config();
     unpack.extend(datapath::clear_unpacker0_adcs());
-    let mut math = crate::matmul::math_prelude();
+    let mut math = crate::matmul::conversion_math(compress);
     if compress {
         unpack.extend(sync::take(s.free, Before::UNPACKER));
         let mut words = ConfigWords::new();
@@ -597,6 +622,16 @@ fn repack_tiles(
 
 #[cfg(test)]
 mod tests {
+    /// The unpacker writes `Dst` with nothing ordering it after the math role's start
+    /// (`step94_bfp_storage`'s late math thread): that role must not clear it.
+    #[test]
+    fn a_math_role_whose_tile_is_unpacked_to_dst_does_not_clear_it() {
+        let layout = crate::sfpu::kernel::plan_layout(1, crate::sfpu::kernel::Operands::Unary);
+        let layout = layout.unwrap();
+        let clear = tt_isa::isa::generated::encode::zeroacc(3, 0, 0, 0).unwrap();
+        assert!(!super::roles(&layout, true)[1].contains(&clear));
+    }
+
     #[test]
     fn quantization_preserves_zero_and_rounds_ties_even() {
         let values: Vec<_> = (0..1024)

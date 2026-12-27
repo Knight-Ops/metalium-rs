@@ -1,11 +1,11 @@
-//! The meter of a mesh trace's exchanges (`docs/plans/tensor-parallelism.md` T4 item 12):
+//! The meter of a mesh trace's exchanges (`docs/guide/multi-card.md`):
 //! what each exchange of one replay moved, and where its time went on the E1s.
 //!
 //! A capture records each exchange's transfers, pieces and bytes a sender, labelled with card
 //! 0's op label when it was enqueued ([`ExchangeRecord`]; burn-tt's tensor-parallel engine sets
 //! `tp gather: <what made the result>`). [`super::Mesh::replay_metered`] runs one replay with
-//! every E1's trace ring on and reads each sender's `SENT` before and after: a sender's
-//! transfers are numbered in order (`mover::next_seq` of `SENT` each, skipping 0, `eth_e1`'s queue mode), so exchange
+//! every E1's trace ring on and reads each sender's `queue::ISSUED` before and after: a sender's
+//! transfers are numbered in order (from its session's start, `Mover::start_seq`, plus `ISSUED` + 1), so exchange
 //! `i`'s transfers on sender `s` are the next `transfers[s]` numbers after exchange `i - 1`'s.
 //! [`MeteredReplay::spans`] joins the rings' events to the exchanges by those numbers.
 //!
@@ -75,9 +75,9 @@ pub type E1Rings = [[Vec<EthEvent>; 2]; 2];
 #[derive(Clone, Debug)]
 pub struct MeteredReplay {
     pub exchanges: Vec<ExchangeRecord>,
-    /// Per sender: the number of the replay's first transfer (`mover::next_seq` of `SENT` before it).
+    /// Per sender: the number of the replay's first transfer (its start plus `ISSUED` + 1 before it).
     pub first_seq: [u32; 2],
-    /// Per sender: how far its `SENT` advanced over the replay (its list's length when the
+    /// Per sender: how far its `ISSUED` advanced over the replay (its list's length when the
     /// numbering holds).
     pub sent: [u32; 2],
     /// `[s][0]` card `s`'s sending end, `[s][1]` the other card's receiving end of the same
@@ -122,7 +122,7 @@ pub struct ExchangeSpans {
 }
 
 impl MeteredReplay {
-    /// Whether every sender's `SENT` advanced by exactly its transfers in the records: the
+    /// Whether every sender's `ISSUED` advanced by exactly its transfers in the records: the
     /// numbering [`MeteredReplay::spans`] joins by.
     pub fn numbered(&self) -> bool {
         (0..2).all(|s| self.exchanges.iter().map(|e| e.transfers[s]).sum::<u32>() == self.sent[s])
@@ -161,12 +161,7 @@ impl MeteredReplay {
                 let mut whole = true;
                 let mut prev_ack: Option<u32> = None;
                 let mut first_pick = None;
-                let numbers = (0..n).scan(seq, |q, _| {
-                    let this = *q;
-                    *q = tt_isa::eth::mover::next_seq(this);
-                    Some(this)
-                });
-                for q in numbers {
+                for q in (0..n).map(|k| seq.wrapping_add(k)) {
                     let got = (|| {
                         let pick = at(tx, ev::SEND_PICKUP, q)?;
                         let read = at(tx, ev::NOC_IN_DONE, q)?;
@@ -195,7 +190,7 @@ impl MeteredReplay {
                     first_pick.get_or_insert(pick);
                     prev_ack = Some(acked);
                 }
-                seq = tt_isa::eth::mover::seq_advance(seq, n);
+                seq = seq.wrapping_add(n);
                 if !whole {
                     // Past a filled ring: nothing later is whole either.
                     last_ack = None;
@@ -280,17 +275,16 @@ mod tests {
         assert_eq!(s[2].stages[1].unwrap().idle_before, Some(5000 - 250));
     }
 
-    /// A sender's numbers across the wrap: `u32::MAX`, then 1 (0 is never a send's), joined to
-    /// their exchanges as any others.
+    /// A window's numbers cross the wrap through 0, which is one of them.
     #[test]
     fn spans_join_transfers_across_the_wrap() {
         let (mut tx, mut rx) = (vec![], vec![]);
-        let end = transfer(&mut tx, &mut rx, u32::MAX - 1, 0);
-        let end = transfer(&mut tx, &mut rx, u32::MAX, end + 5);
+        let end = transfer(&mut tx, &mut rx, u32::MAX, 0);
+        let end = transfer(&mut tx, &mut rx, 0, end + 5);
         transfer(&mut tx, &mut rx, 1, end + 7);
         let m = MeteredReplay {
             exchanges: vec![record("a", [2, 0]), record("b", [1, 0])],
-            first_seq: [u32::MAX - 1, 1],
+            first_seq: [u32::MAX, 1],
             sent: [3, 0],
             rings: Some([[tx, rx], [vec![], vec![]]]),
             filled: Default::default(),

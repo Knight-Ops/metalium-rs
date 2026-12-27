@@ -1,5 +1,5 @@
-//! Tensor parallelism: one Burn device computing on two cards (`docs/plans/tensor-parallelism.md`
-//! T4), an [`Engine`] over a [`Mesh`] of two sessions.
+//! Tensor parallelism: one Burn device computing on two cards
+//! (`docs/guide/multi-card.md`), an [`Engine`] over a [`Mesh`] of two sessions.
 //!
 //! **What a buffer is.** Every buffer the engine names is either *replicated* -- the same bits on
 //! both cards, each card's copy in its own [`DramBuffers`] -- or a weight's *parts*: the columns of
@@ -12,14 +12,14 @@
 //! a replicated `A` (at most 32 rows: a decode row, or a chunk's) and a split `B` runs as one
 //! product a card, as one card runs it, each of its output columns written where it lies in one
 //! whole-width tensor on that card (`Session::matmul_dram_into_runs`: `q_c`'s, `k_c`'s and
-//! `v_c`'s columns are three runs of it; T4 item 13a), and one exchange sends each card's columns
+//! `v_c`'s columns are three runs of it), and one exchange sends each card's columns
 //! into the same columns on the other ([`Mesh::exchange_many_into`]): the product, whole and
 //! replicated, with no join op, bit for bit one card's (each output column's `K` sum whole on
 //! one unit in its single-card order). A large transposed replicated `B` (a tied table read as
 //! the head) is dealt the same way by row views of it: no weight moves. Any other op that reads a
 //! split buffer is refused by name.
 //!
-//! **The Megatron layout** (T4 item 14, the only layout since 2026-11-30): `o` and `down` are
+//! **The Megatron layout** (the only layout): `o` and `down` are
 //! row-parallel, each card its `K` half's rows of the weight over every column ([`RowParts`]); a
 //! product over one is each card's half summed into an F32 partial, one exchange of the
 //! partials, and on both cards the halves added (card 0's first) and rounded once at the pack.
@@ -116,7 +116,7 @@ pub fn probe_reuse_at_once(on: bool) {
 
 static NO_EXCHANGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// A meter (`docs/plans/tensor-parallelism.md` T4 item 12): every gather from here on is the
+/// A meter (`docs/guide/multi-card.md`): every gather from here on is the
 /// exchange's op alone, its entries met at once (`Mesh::null_exchange`): no E1 transfer and no
 /// wait for the other card, the op and its barrier kept. Captured that way, a trace replays the
 /// step's compute with the exchanges taken out in place, so `step - step(no exchanges)` is what
@@ -170,7 +170,7 @@ type CardCols = [Ranges; 2];
 
 /// One of a split weight's parts on one card: its columns `col0..col0 + cols` of the whole. A
 /// card's parts share one tensor `id`, side by side in the whole's order (`[q_c | k_c | v_c]`),
-/// so a product over them is one product a card (T4 item 13a); a KV cache placed by heads has
+/// so a product over them is one product a card; a KV cache placed by heads has
 /// one part a card, the whole tensor.
 #[derive(Clone, Copy, Debug)]
 struct Part {
@@ -187,7 +187,7 @@ struct Parts {
     cards: [Vec<Part>; 2],
 }
 
-/// A result held split (v2, `docs/plans/tensor-parallelism.md` T4): card `c`'s buffer is a
+/// A result held split (`docs/guide/multi-card.md`): card `c`'s buffer is a
 /// whole-width tensor of which only its columns `cols[c]` hold the result yet. One exchange of
 /// those columns ([`TpEngine::gather`]) makes it replicated, done when an op reads it whole; an
 /// element-wise op on alike splits runs on each card's columns and stays split.
@@ -224,7 +224,7 @@ fn intern(s: String) -> &'static str {
     n
 }
 
-/// A result valid in some of its rows a card (v2 part 2, attention by head): a prompt chunk's
+/// A result valid in some of its rows a card (attention by head): a prompt chunk's
 /// batched products over a KV cache placed by heads run every item on both cards, an item whose
 /// block is the other card's pointed at a block of its own part, so card `c`'s buffer (the whole
 /// tensor) holds the result in its rows `rows[c]` alone (its own items'), the rest garbage. Never
@@ -236,7 +236,7 @@ struct Rows {
     rows: [Vec<(usize, usize)>; 2],
 }
 
-/// A row-parallel weight dealt over the cards by its rows (the Megatron layout, T4 item 14):
+/// A row-parallel weight dealt over the cards by its rows (the Megatron layout):
 /// card `c` holds rows `k[c]` (`(first, count)`) of `[rows, cols]`, every column, as a tensor of
 /// its own `ids[c]`. Read only as a product's `B` ([`TpEngine::row_product`]).
 #[derive(Clone, Debug)]
@@ -247,8 +247,8 @@ struct RowParts {
     ids: [BufferId; 2],
 }
 
-/// A mixture-of-experts layer's expert matrix dealt over the cards by expert (T5 design v2,
-/// [`Engine::place_experts`]): card `c` holds experts `c held..(c + 1) held` and after them one
+/// A mixture-of-experts layer's expert matrix dealt over the cards by expert
+/// ([`Engine::place_experts`]): card `c` holds experts `c held..(c + 1) held` and after them one
 /// zero block, `held + 1` blocks along `dim` (1: column blocks, `gate`/`up`; 0: row blocks,
 /// `down`), as a tensor of its own `ids[c]`. Read only by a routed product
 /// ([`TpEngine::routed_by_expert`]).
@@ -261,7 +261,7 @@ struct Experts {
     ids: [BufferId; 2],
 }
 
-/// Each card's own values of one shape (T5 design v2): a routed product over experts dealt by
+/// Each card's own values of one shape: a routed product over experts dealt by
 /// expert reads only the card's experts (the other card's as its zero block), so the cards'
 /// results differ. Element-wise ops and repacks run on each card and keep it ([`TpEngine::local_op`]);
 /// a routed `down` over experts dealt alike makes it the halves of a sum; anything else refuses it
@@ -283,13 +283,13 @@ enum Placed {
     RowParts(RowParts),
     Pending(Pending),
     Rows(Rows),
-    /// A row-parallel product's result held as its two halves' partials, not yet summed (T4 item
-    /// 16 (b)): summed into the residual by the next add (`ADD_ADD`), or summed on its own when any
+    /// A row-parallel product's result held as its two halves' partials, not yet summed:
+    /// summed into the residual by the next add (`ADD_ADD`), or summed on its own when any
     /// other op reads it.
     Halves(HalvesSum),
-    /// An expert matrix dealt by expert (T5).
+    /// An expert matrix dealt by expert.
     Experts(Experts),
-    /// Each card's own values (T5): a routed product's over experts dealt by expert.
+    /// Each card's own values: a routed product's over experts dealt by expert.
     Local(Local),
 }
 
@@ -309,7 +309,7 @@ struct HalvesSum {
 
 static ONE_TILE_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// A negative control for one product a card over a fused weight's parts (T4 item 13a): each
+/// A negative control for one product a card over a fused weight's parts: each
 /// card's second part written one tile column on from its place in the result.
 /// **The results are wrong** wherever a card holds more than one part. Process-wide; never for
 /// real work.
@@ -362,14 +362,14 @@ static K_HALF_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 static SUM_ONE_BLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static FUSED_ADDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// How many residual adds took a held sum ([`TpEngine`]'s `ADD_ADD`, T4 item 16 (b)) in this
+/// How many residual adds took a held sum ([`TpEngine`]'s `ADD_ADD`) in this
 /// process: what a gate reads to see a model's route fuse them. For gates.
 #[doc(hidden)]
 pub fn probe_fused_adds() -> u64 {
     FUSED_ADDS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// A negative control for the fused sum (T4 item 16 (b)): the residual's add reads card 0's half
+/// A negative control for the fused sum: the residual's add reads card 0's half
 /// twice (`x + (p0 + p0)`). **Results wrong.** Process-wide; never for real work.
 #[doc(hidden)]
 pub fn probe_fused_sum_one_block(on: bool) {
@@ -380,7 +380,7 @@ static HALVES_SWAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 
 static EXPERT_IDS_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Negative control (T5): card 1's local expert ids one expert off (each of its experts read as
+/// Negative control: card 1's local expert ids one expert off (each of its experts read as
 /// the next one down: `id - held + 1`), so a routed product over experts dealt by expert reads
 /// the wrong blocks on card 1.
 #[doc(hidden)]
@@ -408,7 +408,7 @@ pub fn probe_halves_card1_first(on: bool) {
 /// 0: the environment says; 1: one chain (the default); 2: the halves.
 static ROW_PARALLEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// The one-card oracle of the Megatron layout (T4 item 14), on any topology: with `on`, a weight
+/// The one-card oracle of the Megatron layout, on any topology: with `on`, a weight
 /// placed along its rows (`Llama::place_split`'s `o` and `down`, `Engine::place_split` with `dim`
 /// 0) is held on one card as two `K` row blocks split where two cards would split it, and every
 /// product over it is the two halves' partials, each from zero in the product's own order, added
@@ -827,7 +827,7 @@ pub struct TpEngine<T: Transport> {
     /// While the exchange meter is armed ([`probe_exchange_meter`]): each trace's replays so
     /// far and its last one metered, by name.
     metered: Option<std::collections::BTreeMap<String, (u32, tt_kernels::mesh::MeteredReplay)>>,
-    /// Each card's local expert ids of a routed product's ids buffer (T5: [`TpEngine::local_ids`]),
+    /// Each card's local expert ids of a routed product's ids buffer ([`TpEngine::local_ids`]),
     /// by the ids' buffer and the experts a card holds; freed with the ids.
     local_ids: HashMap<(BufferId, usize), [BufferId; 2]>,
 }
@@ -844,7 +844,7 @@ pub struct TraceMeter {
 }
 
 /// Arm (`on`) the exchange meter on `device`'s tensor-parallel engine, or disarm it and return
-/// what it recorded (`docs/plans/tensor-parallelism.md` T4 item 12): while armed, every replay
+/// what it recorded (`docs/guide/multi-card.md`): while armed, every replay
 /// of a trace runs once with every E1's trace ring on ([`Mesh::replay_metered`]), and the last
 /// replay of each trace is kept with its exchanges' records (transfers, pieces and bytes a
 /// sender, labelled `tp gather: <what made the result>`). Each replay then pays the rings'
@@ -891,7 +891,7 @@ where
             Err(_) => {}
         }
         // Retired 2026-11-30 (failed-approaches): v1's gathers at the product and the columns
-        // layout; the Megatron layout is the only one (T4 item 14).
+        // layout; the Megatron layout is the only one.
         for retired in [
             "TT_TP_LAYOUT",
             "TT_TP_GATHER",
@@ -1518,7 +1518,7 @@ where
         Ok(())
     }
 
-    /// [`Engine::place_experts`] (T5 design v2): the matrix dealt as two halves of `held + 1`
+    /// [`Engine::place_experts`]: the matrix dealt as two halves of `held + 1`
     /// blocks, each card its own (its experts, then its zero block), by [`TpEngine::place_parts`]
     /// (`gate`/`up`, dimension 1) or [`TpEngine::place_rows`] (`down`, dimension 0).
     fn place_by_expert(&mut self, id: BufferId, dim: usize, experts: usize) -> Result<(), TtError> {
@@ -1573,7 +1573,7 @@ where
         Ok(())
     }
 
-    /// Each card's local expert ids for a routed product over experts dealt by expert (T5):
+    /// Each card's local expert ids for a routed product over experts dealt by expert:
     /// card 0 `fill(id, id >= held, held)`, card 1 `fill(id - held, id < held, held)` (an id
     /// the card does not hold names its zero block, `held`), on the card, made once for an ids
     /// buffer (its `gate`, `up` and `down` share them) and freed with it.
@@ -1626,7 +1626,7 @@ where
         Ok(out)
     }
 
-    /// A routed product whose `B` is dealt by expert (T5 design v2): each card's product over its
+    /// A routed product whose `B` is dealt by expert: each card's product over its
     /// own experts (its local ids, [`TpEngine::local_ids`]). `gate`/`up` (`Columns`) give each
     /// card's own values ([`Local`]); `down` (`Rows`) gives each card's `K` half over its experts,
     /// held as the halves of their sum (card 0's first), as a row-parallel product's. Several rows
@@ -2223,7 +2223,7 @@ where
     }
 
     /// RoPE on a block of a split result whose cards' columns are whole heads: each card's heads
-    /// into its columns of a new split result (`Session::rope_into`), no exchange (T4 v2).
+    /// into its columns of a new split result (`Session::rope_into`), no exchange.
     fn split_rope(
         &mut self,
         x: BlockArg,
@@ -2398,7 +2398,7 @@ where
         Ok([map(0).id(id)?, map(1).id(id)?])
     }
 
-    /// Decode attention over keys and values placed by heads (T4 v2): each card runs the items
+    /// Decode attention over keys and values placed by heads: each card runs the items
     /// whose keys and values lie in its parts (their columns rebased to the parts), its query rows
     /// from its own columns of a split query (else the query gathered first) or a replicated one,
     /// into its columns of one destination of `place.out` (at most 32 rows): the context held
@@ -2517,7 +2517,7 @@ where
     }
 
     /// A batched product whose `B` is placed by heads (a prompt chunk's `Q K^T` or `P V` over a
-    /// KV cache, T4 v2): every item on both cards, so every output keeps its rows, an item whose
+    /// KV cache): every item on both cards, so every output keeps its rows, an item whose
     /// `B` block is the other card's pointed at the same rows of this card's part (its output
     /// rows garbage here); each card's own items' rows valid. `A` replicated, held split with
     /// each item's block in its card's columns (else gathered first), or valid rows a card with
@@ -2817,7 +2817,7 @@ where
                 "tensor parallelism: segments {segments:?} do not make the tensor's {cols} columns"
             )));
         }
-        // Each card's parts side by side in one tensor (T4 item 13a): one product a card. A part
+        // Each card's parts side by side in one tensor: one product a card. A part
         // starts a tile column of the whole, and a ragged one ends it (it is then its card's last).
         let dealt = [0, 1].map(|c| deal_units(segments, c));
         for &(col0, w) in dealt.iter().flatten() {
@@ -2882,7 +2882,7 @@ where
         Ok(())
     }
 
-    /// `id`'s rows dealt over the cards (the Megatron layout, T4 item 14): card 0 its rows
+    /// `id`'s rows dealt over the cards (the Megatron layout): card 0 its rows
     /// `0..h`, card 1 `h..K` ([`row_split`] of `segments`), each a tensor of its own copied out of
     /// its replicated buffer, which is freed. A weight one card would hold all of stays
     /// replicated. `perturb`: [`probe_perturb_next_split`]'s control (card 1's rows doubled).
@@ -2957,7 +2957,7 @@ where
         Ok(())
     }
 
-    /// `A @ B` over a row-parallel `B` (the Megatron layout, T4 item 14): each card its `K` half,
+    /// `A @ B` over a row-parallel `B` (the Megatron layout): each card its `K` half,
     /// `A`'s columns `k[c]` times its rows of `B`, into its block of an F32 partials destination
     /// (`Session::matmul_dram_half_into`: `[m, 2 np]`, card 0's at column 0, card 1's at `np`);
     /// one exchange of the partials (each card's block into the same block on the other); then on
@@ -3086,8 +3086,8 @@ where
             let (id, whole) = dest.as_ref().map_err(Clone::clone)?;
             let block = |w: &DramTensor, c: usize| w.cols_view(c * 32 * t, 32 * t);
             for c in 0..2 {
-                // The product, then its rows packed by the units that wrote them (item 16 (a):
-                // in a trace no barrier between, so the product in effect writes them dense).
+                // The product, then its rows packed by the units that wrote them
+                // (in a trace no barrier between, so the product in effect writes them dense).
                 let a_c = self.bufs[c].operand(a_ids[c])?;
                 let half = self.bufs[c].operand(r.ids[c])?;
                 let k0 = r.k[c].0 - if off && c == 1 { 32 } else { 0 };
@@ -3129,7 +3129,7 @@ where
             }
             return Err(e);
         }
-        // The sum held, not made (T4 item 16 (b)): the next add takes the partials as they lie
+        // The sum held, not made: the next add takes the partials as they lie
         // (`ADD_ADD`); any other reader makes it first ([`TpEngine::gather_for`]). Where the sum is
         // not F32 or `n` not whole tiles (no whole-tile blocks to add), made now.
         let mut held = [BufferId::MAX; 2];
@@ -3186,7 +3186,7 @@ where
         let ta0 = self.bufs[0].operand(a_ids[0])?;
         let m = if ta { ta0.cols } else { ta0.rows };
         // Each card's `B` (one tensor of its parts side by side) and the whole's columns its
-        // product's columns go to, in order: one product a card (T4 item 13a).
+        // product's columns go to, in order: one product a card.
         let mut dealt: [Option<(DramTensor, Ranges)>; 2] = Default::default();
         let n;
         self.gather_for(b, "a product's B")?;
@@ -3388,7 +3388,7 @@ where
         self.halves_add(a.id, b.id, bf16)
     }
 
-    /// The greedy pick on a row held split (T4 item 11; a tied head's logits): each card's
+    /// The greedy pick on a row held split (a tied head's logits): each card's
     /// argmax over its own columns as one partial of `tt_kernels::sfpu::select` (its best key
     /// and that key's index, counted as the row's own column), in its tile of a reserve
     /// destination; one exchange of those tiles; then on both cards the argmax's own choice over
@@ -3457,6 +3457,15 @@ where
         Some(self.mesh.diagnose())
     }
 
+    fn usable(&mut self) -> Result<(), TtError> {
+        for c in 0..2 {
+            if let Some(why) = self.mesh.card(c).broken() {
+                return Err(TtError::Device(format!("card {c}: {why}")));
+            }
+        }
+        Ok(self.mesh.usable()?)
+    }
+
     fn matmul_mode(&self) -> MatmulMode {
         MatmulMode::Fast
     }
@@ -3499,7 +3508,7 @@ where
         let perturb = PERTURB.swap(false, std::sync::atomic::Ordering::Relaxed);
         match dim {
             // A row-parallel projection (`o`, `down`): dealt by its `K` rows (the Megatron
-            // layout, T4 item 14).
+            // layout).
             0 => self.place_rows(id, segments, perturb),
             1 => {
                 check_units(segments)?;
@@ -3670,7 +3679,7 @@ where
         for (c, i) in card_ids {
             self.bufs[c].free(self.mesh.card(c), i);
         }
-        // The ids' local forms go with them (T5).
+        // The ids' local forms go with them.
         let keys: Vec<_> = self
             .local_ids
             .keys()
@@ -4003,7 +4012,7 @@ where
         skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let f = fidelity.unwrap_or(self.fidelity);
-        // Experts dealt by expert (slice 9): each card's pages (and their ids, local to its
+        // Experts dealt by expert: each card's pages (and their ids, local to its
         // experts and its zero block) against its own half, a result local to each card; the
         // combine after the products sums the cards' halves.
         if let Some(Placed::Experts(x)) = self.placed.get(&b).cloned() {
@@ -4031,6 +4040,212 @@ where
         }
         self.rep_op("matmul_grouped", |bf, s, m| {
             bf.matmul_grouped(s, m.id(a)?, m.id(b)?, m.id(pid)?, block, mode, f, skip)
+        })
+    }
+    fn matmul_grouped_dense(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        pid: BufferId,
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+        skip: Option<usize>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        // Experts dealt by expert combine over the cards from tiles (`Engine::sum_cards`).
+        if let Some(Placed::Experts(_)) = self.placed.get(&b) {
+            return Err(TtError::unsupported(
+                "tensor parallelism: a grouped product written as dense rows over experts dealt \
+                 by expert (their combine sums the cards' tiles)"
+                    .to_string(),
+            ));
+        }
+        if self.any_local(&[Some(a), Some(pid)]) {
+            return self.local_op("matmul_grouped_dense", |bf, s, m| {
+                bf.matmul_grouped_dense(s, m.id(a)?, m.id(b)?, m.id(pid)?, block, mode, f, skip)
+            });
+        }
+        self.rep_op("matmul_grouped_dense", |bf, s, m| {
+            bf.matmul_grouped_dense(s, m.id(a)?, m.id(b)?, m.id(pid)?, block, mode, f, skip)
+        })
+    }
+    fn moe_grouped_fused(
+        &mut self,
+        x: BufferId,
+        page_rows: BufferId,
+        wp: BufferId,
+        gate: BufferId,
+        up: BufferId,
+        down: BufferId,
+        pid: BufferId,
+        block: usize,
+        fidelity: Option<Fidelity>,
+        h_bf16: bool,
+        skip: Option<usize>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        if matches!(self.placed.get(&gate), Some(Placed::Experts(_)))
+            || matches!(self.placed.get(&up), Some(Placed::Experts(_)))
+            || matches!(self.placed.get(&down), Some(Placed::Experts(_)))
+        {
+            return Err(TtError::unsupported(
+                "tensor parallelism: fused grouped MoE over experts dealt by expert".to_string(),
+            ));
+        }
+        if self.any_local(&[Some(x), Some(page_rows), Some(wp), Some(pid)]) {
+            return self.local_op("moe_grouped_fused", |bf, s, m| {
+                bf.moe_grouped_fused(
+                    s,
+                    m.id(x)?,
+                    m.id(page_rows)?,
+                    m.id(wp)?,
+                    m.id(gate)?,
+                    m.id(up)?,
+                    m.id(down)?,
+                    m.id(pid)?,
+                    block,
+                    f,
+                    h_bf16,
+                    skip,
+                )
+            });
+        }
+        self.rep_op("moe_grouped_fused", |bf, s, m| {
+            bf.moe_grouped_fused(
+                s,
+                m.id(x)?,
+                m.id(page_rows)?,
+                m.id(wp)?,
+                m.id(gate)?,
+                m.id(up)?,
+                m.id(down)?,
+                m.id(pid)?,
+                block,
+                f,
+                h_bf16,
+                skip,
+            )
+        })
+    }
+    fn sum_norm_add(
+        &mut self,
+        ids: &[BufferId],
+        eps: [f32; 2],
+        then: Option<Elem>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let local = self.any_local(&ids.iter().map(|&i| Some(i)).collect::<Vec<_>>());
+        let r = self.each_with("sum_norm_add", None, local, |bf, s, m| {
+            let ids: Vec<_> = ids.iter().map(|&i| m.id(i)).collect::<Result<_, _>>()?;
+            bf.sum_norm_add(s, &ids, eps, then)
+        })?;
+        if r[0].len() != r[1].len() || r[0].iter().zip(&r[1]).any(|(a, b)| a.1 != b.1) {
+            for (c, list) in r.into_iter().enumerate() {
+                for (i, _) in list {
+                    self.bufs[c].free(self.mesh.card(c), i);
+                }
+            }
+            return Err(TtError::Device(
+                "tensor parallelism: the cards made mismatched sum_norm_add outputs".into(),
+            ));
+        }
+        let mut out = Vec::with_capacity(r[0].len());
+        for (a, b) in r[0].iter().zip(&r[1]) {
+            let id = if local {
+                self.name(Placed::Local(Local {
+                    ids: [a.0, b.0],
+                    made: intern("sum_norm_add of each card's own".to_string()),
+                }))
+            } else {
+                self.rep([*a, *b])?.0
+            };
+            out.push((id, a.1));
+        }
+        Ok(out)
+    }
+    fn hyper_write_norm(
+        &mut self,
+        x: BufferId,
+        y: BufferId,
+        w: BufferId,
+        scale: BufferId,
+        streams: usize,
+        eps: f32,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let local = self.any_local(&[Some(x), Some(y), Some(w), Some(scale)]);
+        let r = self.each_with("hyper_write_norm", None, local, |bf, s, m| {
+            bf.hyper_write_norm(s, m.id(x)?, m.id(y)?, m.id(w)?, m.id(scale)?, streams, eps)
+        })?;
+        if r[0].len() != r[1].len() || r[0].iter().zip(&r[1]).any(|(a, b)| a.1 != b.1) {
+            for (c, list) in r.into_iter().enumerate() {
+                for (i, _) in list {
+                    self.bufs[c].free(self.mesh.card(c), i);
+                }
+            }
+            return Err(TtError::Device(
+                "tensor parallelism: the cards made mismatched hyper_write_norm outputs".into(),
+            ));
+        }
+        let mut out = Vec::with_capacity(r[0].len());
+        for (a, b) in r[0].iter().zip(&r[1]) {
+            let id = if local {
+                self.name(Placed::Local(Local {
+                    ids: [a.0, b.0],
+                    made: intern("hyper_write_norm of each card's experts".to_string()),
+                }))
+            } else {
+                self.rep([*a, *b])?.0
+            };
+            out.push((id, a.1));
+        }
+        Ok(out)
+    }
+    fn hyper_read_mix(
+        &mut self,
+        m_low: BufferId,
+        w_up: BufferId,
+        xn: BufferId,
+        streams: usize,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        if self.any_local(&[Some(m_low), Some(w_up), Some(xn)]) {
+            return self.local_op("hyper_read_mix", |bf, s, m| {
+                bf.hyper_read_mix(s, m.id(m_low)?, m.id(w_up)?, m.id(xn)?, streams, f)
+            });
+        }
+        self.rep_op("hyper_read_mix", |bf, s, m| {
+            bf.hyper_read_mix(s, m.id(m_low)?, m.id(w_up)?, m.id(xn)?, streams, f)
+        })
+    }
+    fn select_dense(
+        &mut self,
+        slots: BufferId,
+        table: [usize; 2],
+        indices: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if self.any_local(&[Some(slots), Some(indices)]) {
+            return self.local_op("select_dense", |bf, s, m| {
+                bf.select_dense(s, m.id(slots)?, table, m.id(indices)?)
+            });
+        }
+        self.rep_op("select_dense", |bf, s, m| {
+            bf.select_dense(s, m.id(slots)?, table, m.id(indices)?)
+        })
+    }
+    fn combine_dense(
+        &mut self,
+        slots: BufferId,
+        table: [usize; 2],
+        picks: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if self.any_local(&[Some(slots), Some(picks)]) {
+            return self.local_op("combine_dense", |bf, s, m| {
+                bf.combine_dense(s, m.id(slots)?, table, m.id(picks)?)
+            });
+        }
+        self.rep_op("combine_dense", |bf, s, m| {
+            bf.combine_dense(s, m.id(slots)?, table, m.id(picks)?)
         })
     }
 
@@ -4252,13 +4467,33 @@ where
     fn causal_conv(
         &mut self,
         x: BufferId,
+        x_cols: Option<tt_kernels::causal_conv::Cols>,
         state: BufferId,
         taps: BufferId,
         dilation: usize,
         epilogue: tt_kernels::causal_conv::Epilogue,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.rep_op("causal_conv", |bf, s, m| {
-            bf.causal_conv(s, m.id(x)?, m.id(state)?, m.id(taps)?, dilation, epilogue)
+            bf.causal_conv(
+                s,
+                m.id(x)?,
+                x_cols,
+                m.id(state)?,
+                m.id(taps)?,
+                dilation,
+                epilogue,
+            )
+        })
+    }
+    fn conv_carry(
+        &mut self,
+        x: BufferId,
+        x_cols: Option<tt_kernels::causal_conv::Cols>,
+        state: BufferId,
+        index: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("conv_carry", |bf, s, m| {
+            bf.conv_carry(s, m.id(x)?, x_cols, m.id(state)?, m.id(index)?)
         })
     }
     fn softmax_rows(
@@ -4356,6 +4591,19 @@ where
             bf.rms_norm_grouped(s, m.id(a)?, m.opt(gamma)?, group, eps, out)
         })
     }
+    fn rms_norm_blocks(
+        &mut self,
+        src: BufferId,
+        rows: usize,
+        width: usize,
+        at: Vec<[usize; 2]>,
+        gamma: Option<BufferId>,
+        eps: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("rms_norm_blocks", |bf, s, m| {
+            bf.rms_norm_blocks(s, m.id(src)?, rows, width, &at, m.opt(gamma)?, eps)
+        })
+    }
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         if let Some(r) = self.split_argmax(a)? {
             return Ok(r);
@@ -4365,6 +4613,13 @@ where
     fn top_k_ids(&mut self, a: BufferId, k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
         self.rep_op("top_k", |bf, s, m| bf.top_k_ids(s, m.id(a)?, k))
     }
+    fn top_k_pairs(
+        &mut self,
+        a: BufferId,
+        of_pairs: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("top_k", |bf, s, m| bf.top_k_pairs(s, m.id(a)?, of_pairs))
+    }
     fn leave_out(
         &mut self,
         a: BufferId,
@@ -4373,6 +4628,16 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.rep_op("leave_out", |bf, s, m| {
             bf.leave_out(s, m.id(a)?, m.id(limits)?, k)
+        })
+    }
+    fn wide_top_k_ids(
+        &mut self,
+        a: BufferId,
+        limits: BufferId,
+        k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("wide_top_k_ids", |bf, s, m| {
+            bf.wide_top_k_ids(s, m.id(a)?, m.id(limits)?, k)
         })
     }
     fn scan(
@@ -4417,6 +4682,35 @@ where
                 m.id(operands[7])?,
             ];
             bf.delta_blocks(s, ops, in_place, items, out, dims, route, fidelity, budget)
+        })?;
+        let mut made = vec![self.rep([a[0], b[0]])?];
+        if !in_place {
+            made.push(self.rep([a[1], b[1]])?);
+        }
+        Ok(made)
+    }
+    fn delta_blocks_raw(
+        &mut self,
+        operands: [BufferId; 6],
+        in_place: bool,
+        dims: [usize; 4],
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        if in_place && !matches!(self.placed.get(&operands[0]), Some(Placed::Rep(_))) {
+            return Err(TtError::unsupported(
+                "tensor parallelism: a raw delta rule's state written in place that is not replicated",
+            ));
+        }
+        let (route, fidelity, budget) = (self.route, self.fidelity, self.budget);
+        let [a, b] = self.each("delta_blocks_raw", |bf, s, m| {
+            let ops = [
+                m.id(operands[0])?,
+                m.id(operands[1])?,
+                m.id(operands[2])?,
+                m.id(operands[3])?,
+                m.id(operands[4])?,
+                m.id(operands[5])?,
+            ];
+            bf.delta_blocks_raw(s, ops, in_place, dims, route, fidelity, budget)
         })?;
         let mut made = vec![self.rep([a[0], b[0]])?];
         if !in_place {
@@ -4491,6 +4785,77 @@ where
                 None => None,
             };
             bf.attention_rows(s, b, items, place, dims, scale, route, fidelity, budget, k)
+        })
+    }
+    fn attention_chosen(
+        &mut self,
+        buffers: [BufferId; 5],
+        shape: tt_kernels::chosen_attention::Shape,
+        t: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        // Replicated, as the online attention is.
+        let (fidelity, budget) = (self.fidelity, self.budget);
+        self.rep_op("chosen attention", |bf, s, m| {
+            let mut b = buffers;
+            for x in &mut b {
+                *x = m.id(*x)?;
+            }
+            bf.attention_chosen(s, b, shape, t, fidelity, budget)
+        })
+    }
+    fn write_blocks(
+        &mut self,
+        buffers: [BufferId; 3],
+        heads: &[[usize; 2]],
+        d: usize,
+        into: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let mut write = |bf: &mut DramBuffers, s: &mut Session<T>, m: &Map<'_>| {
+            let mut b = buffers;
+            for x in &mut b {
+                *x = m.id(*x)?;
+            }
+            bf.write_blocks(s, b, heads, d, into)
+        };
+        if into {
+            let [(_, dims), _] = self.each("a cache's write", &mut write)?;
+            return Ok((buffers[0], dims));
+        }
+        self.rep_op("a cache's write", write)
+    }
+    fn take_blocks(
+        &mut self,
+        cache: BufferId,
+        ids: BufferId,
+        d: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("a cache's blocks", |bf, s, m| {
+            bf.take_blocks(s, m.id(cache)?, m.id(ids)?, d)
+        })
+    }
+    fn attention_bounded(
+        &mut self,
+        q: BufferId,
+        segments: &[crate::server::BoundedSegment],
+        chains: &[tt_kernels::attention_bounded::Chain],
+        dims: [usize; 3],
+        out: [usize; 2],
+        scale: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        // Replicated, as the attention it is (each card holds the whole cache).
+        let (fidelity, budget) = (self.fidelity, self.budget);
+        self.rep_op("bounded attention", |bf, s, m| {
+            let q = m.id(q)?;
+            let segments = segments
+                .iter()
+                .map(|&(k, v, bias)| {
+                    let bias = bias
+                        .map(|(b, by)| Ok::<_, TtError>((m.id(b)?, by)))
+                        .transpose()?;
+                    Ok((m.id(k)?, m.id(v)?, bias))
+                })
+                .collect::<Result<Vec<_>, TtError>>()?;
+            bf.attention_bounded(s, q, &segments, chains, dims, out, scale, fidelity, budget)
         })
     }
     fn attention_online(
@@ -4581,16 +4946,17 @@ where
         &mut self,
         table: BufferId,
         indices: BufferId,
+        block: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        // Indices local to each card (slice 9's pages, each card's own experts' tokens): each
+        // Indices local to each card (grouped pages, each card's own experts' tokens): each
         // card's rows of the table, a result local to each card.
         if self.any_local(&[Some(table), Some(indices)]) {
             return self.local_op("select", |bf, s, m| {
-                bf.select_rows(s, m.id(table)?, m.id(indices)?)
+                bf.select_rows(s, m.id(table)?, m.id(indices)?, block)
             });
         }
         self.rep_op("select", |bf, s, m| {
-            bf.select_rows(s, m.id(table)?, m.id(indices)?)
+            bf.select_rows(s, m.id(table)?, m.id(indices)?, block)
         })
     }
     fn select_taps(
@@ -4934,6 +5300,23 @@ where
         }
         Ok(())
     }
+    fn clear_scattered_programs(&mut self) -> Result<bool, TtError> {
+        let mut any = false;
+        for c in 0..2 {
+            any |= self.mesh.card(c).clear_scattered_programs()?;
+        }
+        Ok(any)
+    }
+    fn set_scratch_sharing(&mut self, on: bool) {
+        for c in 0..2 {
+            self.mesh.card(c).set_scratch_sharing(on);
+        }
+    }
+    fn keep_past_capture(&mut self, on: bool) {
+        for c in 0..2 {
+            self.mesh.card(c).keep_past_capture(on);
+        }
+    }
     fn set_spread_capture(&mut self, on: bool) -> Result<(), TtError> {
         for c in 0..2 {
             self.mesh.card(c).set_spread_capture(on);
@@ -4991,8 +5374,12 @@ where
         }
         self.begin_mesh_trace(Begin::Planned(key))
     }
+    fn keep_plan_as(&mut self, key: u64, name: &str) -> Result<(), TtError> {
+        self.mesh.keep_plan_as(key, name);
+        Ok(())
+    }
     fn begin_trace_cached(&mut self, key: u64) -> Result<bool, TtError> {
-        if !(0..2).any(|c| self.mesh.card(c).has_plan(key)) {
+        if !self.mesh.has_plan(key) {
             return Ok(false);
         }
         self.begin_mesh_trace(Begin::Cached(key))
@@ -5004,7 +5391,7 @@ where
         let k = self
             .capturing
             .ok_or_else(|| TtError::Device("tensor parallelism: no capture is open".into()))?;
-        // A row-parallel sum still held is made inside the capture (T4 item 16 (b)): a replay
+        // A row-parallel sum still held is made inside the capture: a replay
         // rewrites its partials, so only a sum the trace makes is this replay's.
         let mut held: Vec<BufferId> = self
             .placed
@@ -5345,11 +5732,11 @@ pub(crate) fn card_tp_engine<O: crate::opener::CardOpener>(
 /// Deal `weight` (a `[K, N]` linear weight, as Burn's `Linear` keeps it) over a tensor-parallel
 /// device's cards along `dim` (1, its columns: the outputs), `segments` the widths of the matrices
 /// fused side by side in it (`[q, k, v]`; `[gate, up]`; `[N]` for one), each split on its own,
-/// in whole tile columns (`docs/plans/tensor-parallelism.md` T4): what a model's loader calls on
+/// in whole tile columns (`docs/guide/multi-card.md`): what a model's loader calls on
 /// each projection, the same call for any model. On one card it does nothing. A weight that is
 /// not a plain device or host matrix (a view, a transposed one) is refused by name.
 ///
-/// `dim` 0 names a **row-parallel** projection (`o`, `down`; T4 item 14), `segments` its `K` in
+/// `dim` 0 names a **row-parallel** projection (`o`, `down`), `segments` its `K` in
 /// one segment, split where its `A`'s producer deals its columns: two cards deal its rows (the
 /// Megatron layout), and one card holds it whole, or as two `K` halves under
 /// `TT_ROW_PARALLEL=halves` ([`set_row_parallel_halves`], the two cards' oracle).
@@ -5365,7 +5752,7 @@ pub fn place_split<B: burn_backend::Backend>(
 /// [`place_split`] with each segment dealt in whole `units` (`(width, unit)`): a projection whose
 /// outputs are heads (`q` by a key/value head's query heads, `groups head_dim`; `k` and `v` by
 /// `head_dim`), so each card holds whole heads and attention runs by head with no exchange
-/// (T4 v2). A unit is whole tile columns (a multiple of 32); others are refused by name.
+/// Each unit is whole tile columns (a multiple of 32); others are refused by name.
 pub fn place_split_units<B: burn_backend::Backend>(
     weight: &burn_tensor::Tensor<B, 2>,
     dim: usize,
@@ -5419,7 +5806,7 @@ fn expert_extent([rows, cols]: [usize; 2], dim: usize, experts: usize) -> Result
 }
 
 /// Place a mixture-of-experts layer's expert matrix `weight` by expert over a tensor-parallel
-/// device's cards (`docs/plans/tensor-parallelism.md` T5 design v2): `experts` experts of equal
+/// device's cards (`docs/guide/multi-card.md`): `experts` experts of equal
 /// width along `dim` (1: `gate`/`up`, `[hidden, (experts + 2) ff]`; 0: `down`,
 /// `[(experts + 2) ff, hidden]`), laid out as two halves each closed by a zero block,
 /// `[E0..h, Z, Eh..2h, Z]` (`h = experts / 2`). Each card then holds its half, and a routed
@@ -5451,7 +5838,7 @@ pub fn place_experts<B: burn_backend::Backend>(
 /// Place a model's state `tensor` (a position-major KV cache, `[.., positions, kv_heads
 /// head_dim]`, its matrix `[positions, kv_heads head_dim]`) by heads over a tensor-parallel
 /// device's cards: each card holds only its key/value heads' columns (`unit`, a head's
-/// `head_dim`, a multiple of 32), a tensor of half the columns, so half the GDDR (T4 v2). The
+/// `head_dim`, a multiple of 32), a tensor of half the columns, so half the GDDR. The
 /// state is then written and read by head (its row writes, decode attention, a prompt chunk's
 /// batched products), each card its heads; any other reader is refused by name. A model-generic
 /// call a cache makes when it is made; on one card it does nothing, and a single head stays whole

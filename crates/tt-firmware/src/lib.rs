@@ -52,8 +52,22 @@ _start:
 3:
     j       3b
     .size _start, . - _start
+
+    // RISCV B's reset vector, at L1 0 (`link_b.x`; no other image keeps it): on to `_start`,
+    // past the word the ARC firmware counts in while the chip runs (`tt_isa::l1::ARC_COUNTER`).
+    // `nop`s, never run, fill the region.
+    .section .text.reset, "ax"
+    .global _reset
+    .type _reset, @function
+_reset:
+    j       _start
+    .rept {reset_nops}
+    nop
+    .endr
+    .size _reset, . - _reset
 "#,
     main = sym crate::main_trampoline,
+    reset_nops = const tt_isa::l1::ARC_COUNTER.end / 4 - 1,
 );
 
 extern "Rust" {
@@ -128,7 +142,7 @@ const CFG0_DIS_TRISC_CACHE: u32 = 1 << 18;
 /// Blackhole boots with gathering on. It buys nothing here: this repo's
 /// firmware pushes Tensix instructions with stores, not `.ttinsn`, and
 /// measuring a `.ttinsn` push with gathering on or off gave identical cycles
-/// (`docs/completed-plans/ttinsn-push-experiment.md`). Off removes the hazard for free.
+/// (`docs/learnings/silicon-operating-notes.md`). Off removes the hazard for free.
 ///
 /// The sequence is tt-metal's: set `DisBp`, set `DisTriscCache`, clear `DisBp`,
 /// with fences. `cfg0` is then read back, and a core where the bit did not
@@ -789,6 +803,32 @@ pub mod noc {
         write_read(
             r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn,
         );
+    }
+
+    /// RISCV B's read of another tile's L1 on NoC #0 (`DramRequest::l1_read`, the mover's
+    /// `READ_L1`), issued as [`issue_dram_read`] issues a GDDR read: room made under `txn`'s cap,
+    /// then the initiator written from arguments, no register array. Not counted as GDDR bytes.
+    #[inline(always)]
+    pub fn issue_l1_read(r: tt_isa::noc::niu::DramRequest, txn: TxnId) {
+        room_for_read(txn);
+        write_l1_read(
+            r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn,
+        );
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_l1_read(
+        targ: u32,
+        targ_hi: u32,
+        ret: u32,
+        ret_hi: u32,
+        tag: u32,
+        ctrl: u32,
+        len: u32,
+        txn: TxnId,
+    ) {
+        write_request(Niu::Noc0, targ, targ_hi, ret, ret_hi, tag, ctrl, len, txn);
     }
 
     #[inline(never)]

@@ -1,7 +1,7 @@
 //! The Matrix Unit's group adder, as measured (`step158_matmul_accumulation`, silicon operating
 //! notes "Matmul accumulation: the Matrix Unit's group adder"): a host model of what a tile matmul's
 //! `Dst` chain computes, shared by the gates whose oracles predict a product exactly (step158, and
-//! flash-decode's split order, `docs/plans/long-context.md` Part 2).
+//! flash-decode's split order, `docs/learnings/failed-approaches.md`).
 //!
 //! One `MVMUL` is a 16-term dot product run once a fidelity phase, its terms two groups of eight.
 //! A group is aligned once, to a quantum of `2^(max term exponent - 10)` (a term's exponent the sum

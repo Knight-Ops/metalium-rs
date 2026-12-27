@@ -1,4 +1,4 @@
-//! The SFPU tile kernel (`hardware-coverage.md` F3): a run of tiles through
+//! The SFPU tile kernel (`isa-coverage.md` F3): a run of tiles through
 //! `Dst`, an SFPU program over each.
 //!
 //! Three roles, as LLK splits them: T0 unpacks each tile's operands into
@@ -66,8 +66,8 @@ pub enum Operands {
     Ternary,
 }
 
-/// How a run holds its operands and its result (roadmap W1, native BF16 arithmetic;
-/// `docs/plans/tt-metal-parity.md` §5 W1). A BF16 run computes what widening each operand
+/// How a run holds its operands and its result: FP32, or BF16 arithmetic without a widening op
+/// first (`docs/adr/0006-two-numeric-contracts-reference-and-performance.md`). A BF16 run computes what widening each operand
 /// (`bf16::expand`), the F32 op, and narrowing its result (`bf16::compress`) compute, bit for
 /// bit: its prologue is the expand's own sequence -- each operand through `SrcA` in eight chunks
 /// of 128 datums, a `MOVA2D` each into its `Dst` rows, FP32 there -- its program is the F32 op's,
@@ -375,7 +375,7 @@ fn widen_math(operands: Operands, s: SfpuSemaphores) -> Vec<Instruction> {
 
 /// The unpack role's start: everything the unpacker's address generators read, set here -- a
 /// kernel inherits the thread's ADCs from whatever ran before (a matmul leaves Z at its last
-/// face), and a stale counter moves where a tile is read from (`tt-metal-concepts-review.md`
+/// face), and a stale counter moves where a tile is read from (`tt-metal-comparison.md`,
 /// G11) -- and its configuration: whole FP32 tiles into `Dst`, or a BF16 run's chunks into
 /// `SrcA` (`datapath::bf16_chunk_config`, with the `Src` path's `ThreadConfig`).
 fn unpack_prelude(layout: &Layout, bf16: bool) -> Vec<Instruction> {
@@ -432,7 +432,7 @@ fn b_per(layout: &Layout) -> Option<usize> {
 /// The roles with every tile's unpack and pack the same words, its addresses
 /// stepped in GPRs a slot a tile, the tile's block stored once and repeated
 /// (`crate::code::Loop`): a program's size is one tile's, whatever the run's
-/// length (`docs/plans/long-context.md` 1.A). The unpackers and packer see the
+/// length (`docs/guide/traced-execution.md`). The unpackers and packer see the
 /// same addresses, in the same order, as [`roles_unrolled`] gives them; the
 /// math role is the same. `None` where there is nothing to repeat, or the run
 /// is longer than one loop counts.
@@ -650,6 +650,59 @@ fn roles_looped(
     let code = [unpack, m, pack];
     let loops = [unpack_loops, math_loops, vec![pack_loop]];
     let fits = (0..3).all(|t| crate::code::check(&loops[t], code[t].len() as u32).is_ok());
+    fits.then_some((code, loops))
+}
+
+/// [`roles_code_as`] with a program of its own for each stretch of the run: `math` is each stretch's
+/// program and its tiles, in order, `layout.tiles` of them together. What one stretch leaves in the
+/// `Dst` rows no operand is unpacked to ([`SPILL_ROW`] on) the next finds there: a first tile kept
+/// for the run, a sum over its tiles packed as a last one. `None` as [`roles_looped`].
+pub(crate) fn roles_staged(
+    layout: &Layout,
+    operands: Operands,
+    math: &[(crate::code::Code, usize)],
+    formats: Formats,
+) -> Option<crate::code::LoopedRoles> {
+    use crate::code::{Code, Loop};
+    assert_eq!(
+        math.iter().map(|m| m.1).sum::<usize>(),
+        layout.tiles,
+        "a program for every tile"
+    );
+    let any = Code::plain(vec![tt_isa::sfpu::nop()]);
+    let ([unpack, _, pack], [unpack_loops, _, pack_loops]) =
+        roles_looped(layout, operands, &any, false, formats)?;
+    let bf16 = formats.bf16_in;
+    let mut m = math_prelude(bf16);
+    let mut loops = Vec::new();
+    for (code, tiles) in math.iter().filter(|m| m.1 > 0) {
+        let block = m.len() as u32;
+        if bf16 {
+            m.extend(widen_math(operands, layout.sems));
+        } else {
+            m.extend(sync::take(layout.sems.unpacked, Before::SFPU));
+        }
+        let at = m.len() as u32;
+        m.extend_from_slice(&code.ins);
+        m.extend(sync::post_after(Unit::Sfpu, layout.sems.computed));
+        if *tiles > 1 {
+            loops.push(Loop {
+                start: block,
+                len: m.len() as u32 - block,
+                count: *tiles as u32,
+            });
+        }
+        loops.extend(code.loops.iter().map(|l| Loop {
+            start: l.start + at,
+            ..*l
+        }));
+    }
+    let code = [unpack, m, pack];
+    let loops = [unpack_loops, loops, pack_loops];
+    let fits = (0..3).all(|t| {
+        crate::code::check(&loops[t], code[t].len() as u32).is_ok()
+            && code[t].len() <= tt_isa::mailbox::PROGRAM_MAX as usize
+    });
     fits.then_some((code, loops))
 }
 

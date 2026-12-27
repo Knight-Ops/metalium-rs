@@ -173,7 +173,7 @@ fn pump_reads(c: &mut record::PrefetchCursor, most: u32, all: bool) -> bool {
 /// waiting on `PREFETCH_TXN` waited for B's reads. B, pumping more of them while it waited for NC
 /// to finish a pair, kept the count above zero, and NC's `DONE` came only when the count
 /// happened to reach it: ~46 us a residual add under busy-unit prefetch
-/// (`docs/completed-plans/planned-l1-residency.md`, Phase 3's finding).
+/// (`docs/guide/l1-residency.md`).
 fn finish_prefetch() -> Result<(), u32> {
     if IS_NC {
         return Ok(());
@@ -206,7 +206,17 @@ fn fetch_ahead(me: (u8, u8), usable: u32, after: Option<u32>) {
     while i < n {
         let a = at + i as u64 * dm::ENTRY_BYTES;
         let head = rd(a);
-        i += record::len(head) as u32;
+        let step = if head == op::LOOP {
+            let body = rd(a + 8);
+            let deltas = rd(a + 12);
+            if body > dm::TRACE_CHUNK_ENTRIES || deltas > dm::LOOP_DELTA_ENTRIES_MAX {
+                break;
+            }
+            1u32 + body + deltas
+        } else {
+            record::len(head) as u32
+        };
+        i = i.wrapping_add(step);
         if head == op::PAIR_CALL {
             let (channel, offset, count) = (rd(a + 4), rd(a + 8), rd(a + 12));
             if after.is_none_or(|after| offset > after) {
@@ -463,7 +473,7 @@ fn issue_l1_write(me: (u8, u8), at: (u8, u8), to: u32, from: u32, len: u32) -> R
 /// An Ethernet tile (its translated coordinate, which the decode admits only
 /// into its ring) is written and credited by NC alone, on NoC #1 alone, with
 /// its writes not alternating: E1 issues on NoC #1, and base firmware on E0
-/// uses NoC #0 (`docs/proposals/zero-copy.md` Z0 d). Anything else is
+/// uses NoC #0 (`docs/guide/multi-card.md`). Anything else is
 /// [`dm::error::DIRECTION`], before any request.
 #[inline(always)]
 fn ethernet_on_noc1(at: (u8, u8)) -> Result<(), u32> {
@@ -512,13 +522,15 @@ fn credit(me: (u8, u8), at: (u8, u8), addr: u32, value: u32) -> Result<(), u32> 
 /// [`op::WRITE_L1_MCAST`], NC's: once its earlier writes have landed, the multicast of `len` bytes
 /// at `from` to `to` in every tile of `start..=end` through NoC #1, as requests of at most
 /// `MAX_REQUEST_BYTES` issued back to back (`dm::MCAST_LEN_MAX` an entry: a strip's whole range is
-/// decoded and checked once, not a request at a time), then their acknowledgements
-/// counted on that NIU's write-ack counter, which nothing else then moves (B never writes through
-/// NoC #1). Refused through NoC #0, whose counter B's barrier release moves, and for a rectangle
-/// holding this tile. One of a run ([`dm::MCAST_RUN_ACKS`]) adds its acknowledgements to the run's
-/// and does not wait for them; the run's first still waits for NC's earlier writes, and a later
-/// one finds only the run's multicasts in flight ([`settle_multicasts`] ends a run before any
-/// other entry).
+/// decoded and checked once, not a request at a time) and linked, one reservation of the tree for
+/// all of them, then their acknowledgements counted on that NIU's write-ack counter, which nothing
+/// else then moves (B never writes through NoC #1). Refused through NoC #0, whose counter B's
+/// barrier release moves, and for a rectangle of this tile alone (one holding it is every other
+/// tile's). One of a run ([`dm::MCAST_RUN_ACKS`]) adds its acknowledgements to the run's and does
+/// not wait for them; the run's first still waits for NC's earlier writes, and a later one waits
+/// for the one before it ([`settle_multicasts`], as before any other entry): a reservation refused
+/// by an earlier multicast's can jam the NoC (`noc::multicast`, `PATH_RESERVE`), so no tile has two
+/// in flight that are not linked.
 #[link_section = ".text.warm"]
 #[inline(never)]
 fn multicast_l1(
@@ -537,7 +549,11 @@ fn multicast_l1(
     if w.niu != Niu::Noc1 {
         return Err(dm::error::DIRECTION);
     }
-    if (start.0..=end.0).contains(&me.0) && (start.1..=end.1).contains(&me.1) {
+    // The NIU leaves its own tile out of its broadcast (`NOC_CMD_BRCST_SRC_INCLUDE` clear), so a
+    // rectangle holding it acknowledges once fewer; one of nothing else is refused.
+    let inside = (start.0..=end.0).contains(&me.0) && (start.1..=end.1).contains(&me.1);
+    let acks = (end.0 - start.0 + 1) as u32 * (end.1 - start.1 + 1) as u32 - inside as u32;
+    if acks == 0 {
         return Err(dm::error::RANGE);
     }
     let hi = corners_hi(start, end, Niu::Noc1);
@@ -547,20 +563,19 @@ fn multicast_l1(
     let mut off = 0;
     while off < len {
         let piece = (len - off).min(max);
-        registers_to(from + off, to + off, piece, hi, w.me1, MCAST_TXN)
+        registers_to(from + off, to + off, piece, hi, w.me1, MCAST_TXN, false)
             .map_err(|_| dm::error::ALIGNMENT)?;
         off += piece;
     }
-    let acks = (end.0 - start.0 + 1) as u32 * (end.1 - start.1 + 1) as u32;
+    settle_multicasts()?;
+    noc::wait(TXN);
     let r = mcast_run();
-    if r.acks == 0 {
-        noc::wait(TXN);
-        r.before = noc::wr_acks_on(Niu::Noc1);
-    }
+    r.before = noc::wr_acks_on(Niu::Noc1);
     let mut off = 0;
     while off < len {
         let piece = (len - off).min(max);
-        if let Ok(regs) = registers_to(from + off, to + off, piece, hi, w.me1, MCAST_TXN) {
+        let more = off + piece < len;
+        if let Ok(regs) = registers_to(from + off, to + off, piece, hi, w.me1, MCAST_TXN, more) {
             noc::issue_multicast_on(Niu::Noc1, &regs);
             r.acks += acks;
         }
@@ -789,6 +804,40 @@ fn issue_request(r: tt_isa::noc::niu::DramRequest, txn: TxnId) {
     } else {
         noc::issue_dram_read(r, txn);
     }
+}
+
+/// A list's `READ_L1` entry `w` on RISCV B, first thing in [`exec`]: decoded by its own arm of
+/// `Entry::decode` (`Entry::decode_l1`, so the two refuse alike), then [`read_l1_at`].
+#[link_section = ".text.hot"]
+#[inline(never)]
+fn read_l1(me: (u8, u8), w: &[u32; 8]) -> Result<(), u32> {
+    match Entry::decode_l1(*w)? {
+        Entry::L1Read {
+            x,
+            y,
+            from,
+            to,
+            len,
+        } => read_l1_at(me, (x, y), from, to, len),
+        _ => Err(dm::error::OP),
+    }
+}
+
+/// A decoded `READ_L1`'s one request: `len` bytes of tile `at`'s L1 at `from` to this tile's at
+/// `to`, encoded with `Command::Read`'s registers and checks (`DramRequest::l1_read`) and issued
+/// from arguments as a GDDR read is ([`noc::issue_l1_read`]), not through a register array.
+#[inline(always)]
+fn read_l1_at(me: (u8, u8), at: (u8, u8), from: u32, to: u32, len: u32) -> Result<(), u32> {
+    use tt_isa::noc::niu::{DramRequest, Endpoint};
+    let txn = read_txn();
+    let from = Endpoint {
+        x: at.0,
+        y: at.1,
+        addr: from,
+    };
+    let r = DramRequest::l1_read(from, to, len, me, txn).map_err(|_| dm::error::ALIGNMENT)?;
+    noc::issue_l1_read(r, txn);
+    Ok(())
 }
 
 /// A list's plain READ entry `w` on RISCV B: checked and encoded once by
@@ -1411,9 +1460,10 @@ fn reached(v: u32, target: u32) -> bool {
 
 /// The coordinator's release of `target`: once the last release's acknowledgements are in, one
 /// multicast write of it a rectangle of `dm::BARRIER_RECTS`, response-marked (non-posted, as
-/// Blackhole needs a multicast), path-reserved, on static virtual channel 4. It does not wait for
-/// these: a later release writes a later target, so a recipient that sees this one late waits no
-/// longer than its target needs.
+/// Blackhole needs a multicast), path-reserved, on static virtual channel 4, each once the one
+/// before it is acknowledged (their trees share routers: `noc::multicast`, `PATH_RESERVE`). It does
+/// not wait for the last: a later release writes a later target, so a recipient that sees this one
+/// late waits no longer than its target needs.
 #[cold]
 #[inline(never)]
 fn release(me: (u8, u8), target: u32) -> Result<(), u32> {
@@ -1428,12 +1478,16 @@ fn release(me: (u8, u8), target: u32) -> Result<(), u32> {
         return Ok(());
     }
     wr(dm::BARRIER_RELEASE_STAGE, target);
-    // The store lands before the NIU reads it.
+    // `publish`'s `fence`, a counter's read and the request's register writes come between the store
+    // and the NIU's read of it. `Ordering.md` promises that order only after a consumed read-back.
     publish();
     let start = noc::wr_acks();
     let mut acks = 0u32;
     for i in 0..n as u64 {
         let hi = rd(dm::BARRIER_RECTS + 4 + 8 * i);
+        if acks != 0 && noc::wr_acks().wrapping_sub(start) < acks {
+            wait_acks(Niu::Noc0, start, acks)?;
+        }
         acks = acks.wrapping_add(rd(dm::BARRIER_RECTS + 8 + 8 * i));
         let regs = tt_isa::noc::multicast::registers_to(
             dm::BARRIER_RELEASE_STAGE as u32,
@@ -1442,6 +1496,7 @@ fn release(me: (u8, u8), target: u32) -> Result<(), u32> {
             hi,
             me,
             RELEASE_TXN,
+            false,
         )
         .map_err(|_| dm::error::ALIGNMENT)?;
         noc::issue_multicast(&regs);
@@ -1698,12 +1753,17 @@ struct Totals {
     /// `noc::room(TXN)` at the last barrier.
     room: u32,
     released: u32,
+    /// The cycles of `sums` added since the last barrier, by [`spent`], [`spent_at`] and
+    /// [`entry_spent`]: with the room and register waits, what an entry's own time leaves out
+    /// ([`inside`]).
+    counted: u32,
 }
 #[link_section = ".local"]
 static mut TOTALS: Totals = Totals {
     sums: [0; dm::b_totals::COUNT],
     room: 0,
     released: 0,
+    counted: 0,
 };
 
 const TOTALS_BUILT: bool = STAMPS && !IS_NC && !GATHER_PROBE;
@@ -1728,8 +1788,9 @@ fn since_now() -> u32 {
 fn spent(what: dm::b_totals::What, since: u32) {
     if TOTALS_BUILT {
         let t = totals();
-        t.sums[what as usize] =
-            t.sums[what as usize].wrapping_add(wall_clock().wrapping_sub(since));
+        let cycles = wall_clock().wrapping_sub(since);
+        t.sums[what as usize] = t.sums[what as usize].wrapping_add(cycles);
+        t.counted = t.counted.wrapping_add(cycles);
     }
 }
 
@@ -1739,7 +1800,9 @@ fn spent(what: dm::b_totals::What, since: u32) {
 fn spent_at(what: usize, since: u32) {
     if TOTALS_BUILT {
         let t = totals();
-        t.sums[what] = t.sums[what].wrapping_add(wall_clock().wrapping_sub(since));
+        let cycles = wall_clock().wrapping_sub(since);
+        t.sums[what] = t.sums[what].wrapping_add(cycles);
+        t.counted = t.counted.wrapping_add(cycles);
     }
 }
 
@@ -1782,31 +1845,38 @@ fn register() -> u32 {
     0
 }
 
-/// [`run_record`], its time less what the other sums count inside it added to
-/// `dm::b_totals::What::Records`. A `POKE_RUN` is stamped, so it is in none.
+/// Every cycle the sums hold since the last barrier, the waits for room and for the command register
+/// included: what an entry's own time leaves out ([`entry_spent`]).
 #[inline(always)]
-fn run_counted(me: (u8, u8), usable: u32, at: u64, n: usize, op: u32) -> Result<(), u32> {
-    if TOTALS_BUILT && op != record::POKE_RUN {
-        record_counted(me, usable, at, n)
-    } else {
-        run_record(me, usable, at, n)
-    }
+fn inside() -> u32 {
+    totals()
+        .counted
+        .wrapping_add(room())
+        .wrapping_add(register())
 }
 
+/// An entry's clock and [`inside`] as it begins, for [`entry_spent`]. Out of line, as that is: the
+/// list loop carries a call, not the meter.
 #[cold]
 #[inline(never)]
-fn record_counted(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
-    let inside = || {
-        let sums = totals().sums;
-        sums[..dm::b_totals::CYCLES]
-            .iter()
-            .fold(room().wrapping_add(register()), |a, &b| a.wrapping_add(b))
-    };
-    let (since, before) = (wall_clock(), inside());
-    let result = run_record(me, usable, at, n);
-    let counted = inside().wrapping_sub(before);
-    spent(dm::b_totals::What::Records, since.wrapping_add(counted));
-    result
+fn entry_begin() -> (u32, u32) {
+    (wall_clock(), inside())
+}
+
+/// The entry headed by `op` that began at `begun` ([`entry_begin`]) is done: its own time, less
+/// what the sums count inside it, added to its sum (`dm::b_totals::of_entry`), or to none.
+#[cold]
+#[inline(never)]
+fn entry_spent(op: u32, begun: (u32, u32)) {
+    let now = wall_clock();
+    if let Some(what) = dm::b_totals::of_entry(op) {
+        let own = now
+            .wrapping_sub(begun.0)
+            .wrapping_sub(inside().wrapping_sub(begun.1));
+        let t = totals();
+        t.sums[what as usize] = t.sums[what as usize].wrapping_add(own);
+        t.counted = t.counted.wrapping_add(own);
+    }
 }
 
 /// The sums start again: a replay begins, or a barrier released B.
@@ -1817,6 +1887,7 @@ fn totals_begin() {
         sums: [0; dm::b_totals::COUNT],
         room: room(),
         released: wall_clock(),
+        counted: 0,
     };
     #[cfg(feature = "profile")]
     {
@@ -1862,12 +1933,123 @@ const CAPS: u32 = dm::caps::VALID | if STAMPS { dm::caps::STAMPS } else { 0 };
 /// Run one list entry: plain entries are issued without waiting; a transposed
 /// read waits for its own tile before rearranging it; a kernel or a wait entry
 /// first waits for everything before it.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn copy_words(
+    mut src: u32,
+    mut dst: u32,
+    count: u32,
+    src_stride: u32,
+    dst_stride: u32,
+    reps: u32,
+    src_rep: u32,
+    dst_rep: u32,
+    halfwords: bool,
+) {
+    // SAFETY: decode checks every datum of every repetition lies inside the listed arena.
+    unsafe {
+        if halfwords {
+            for _ in 0..reps {
+                let (mut s, mut d) = (src, dst);
+                for _ in 0..count {
+                    let v = core::ptr::read_volatile(s as *const u16);
+                    core::ptr::write_volatile(d as *mut u16, v);
+                    s = s.wrapping_add(src_stride);
+                    d = d.wrapping_add(dst_stride);
+                }
+                src = src.wrapping_add(src_rep);
+                dst = dst.wrapping_add(dst_rep);
+            }
+        } else if src_stride == 4 && dst_stride == 4 && (dst <= src || dst - src >= 16) {
+            for _ in 0..reps {
+                let (mut s, mut d) = (src, dst);
+                let mut n = 0u32;
+                while n + 4 <= count {
+                    let v0 = core::ptr::read_volatile(s as *const u32);
+                    let v1 = core::ptr::read_volatile(s.wrapping_add(4) as *const u32);
+                    let v2 = core::ptr::read_volatile(s.wrapping_add(8) as *const u32);
+                    let v3 = core::ptr::read_volatile(s.wrapping_add(12) as *const u32);
+                    core::ptr::write_volatile(d as *mut u32, v0);
+                    core::ptr::write_volatile(d.wrapping_add(4) as *mut u32, v1);
+                    core::ptr::write_volatile(d.wrapping_add(8) as *mut u32, v2);
+                    core::ptr::write_volatile(d.wrapping_add(12) as *mut u32, v3);
+                    s = s.wrapping_add(16);
+                    d = d.wrapping_add(16);
+                    n += 4;
+                }
+                while n < count {
+                    let v = core::ptr::read_volatile(s as *const u32);
+                    core::ptr::write_volatile(d as *mut u32, v);
+                    s = s.wrapping_add(4);
+                    d = d.wrapping_add(4);
+                    n += 1;
+                }
+                src = src.wrapping_add(src_rep);
+                dst = dst.wrapping_add(dst_rep);
+            }
+        } else {
+            for _ in 0..reps {
+                let (mut s, mut d) = (src, dst);
+                for _ in 0..count {
+                    let v = core::ptr::read_volatile(s as *const u32);
+                    core::ptr::write_volatile(d as *mut u32, v);
+                    s = s.wrapping_add(src_stride);
+                    d = d.wrapping_add(dst_stride);
+                }
+                src = src.wrapping_add(src_rep);
+                dst = dst.wrapping_add(dst_rep);
+            }
+        }
+    }
+}
+
 #[link_section = ".text.hot"]
 fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
-    // NC runs no copy (B's, `reader_only`): refused before decode, which is inlined here, so
-    // NC's image carries none of a copy's checks.
-    if IS_NC && matches!(w[0], dm::op::COPY_WORDS | dm::op::COPY_HALFWORDS) {
+    // Reject the other mover's ops with explicit `const IS_NC` opcode lists before `Entry::decode`
+    // (which is inlined here) so LLVM dead-code-eliminates every decode branch this mover never
+    // runs. Unknown/retired ops fall through to `Entry::decode` and report `error::OP`.
+    if IS_NC
+        && matches!(
+            w[0],
+            op::READ
+                | op::READ_TRANSPOSED
+                | op::READ_BROADCAST_COL
+                | op::READ_L1
+                | op::COPY_WORDS
+                | op::COPY_HALFWORDS
+                | op::INDEX_PICK
+                | op::RELEASED
+                | op::PAIR_CALL
+                | op::LIST
+                | op::KERNEL_WAIT
+                | op::KERNEL
+                | op::LAUNCH
+                | op::BARRIER
+                | op::CALL
+                | op::POKE
+                | op::SKIP_IF
+                | op::HOST_READ
+                | op::HOST_WRITE
+                | op::TILIZE
+                | op::UNTILIZE
+                | op::FILL
+                | op::FILL_HALFWORDS
+                | op::LOOP
+        )
+    {
         return Err(dm::error::DIRECTION);
+    }
+    if !IS_NC
+        && matches!(
+            w[0],
+            op::WRITE | op::WRITE_L1 | op::WRITE_L1_MCAST | op::CHECK_FLAGS | op::COMPACT
+        )
+    {
+        return Err(dm::error::DIRECTION);
+    }
+    // B's peer read skips the general decode, as a GDDR read skips `exec` ([`read_l1`]).
+    if !IS_NC && w[0] == op::READ_L1 {
+        return read_l1(me, &w);
     }
     match Entry::decode(usable, w)? {
         Entry::IndexPick { indices, source, output, bound, first, rows, bytes, columns, tiles } => {
@@ -1909,27 +2091,28 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             publish();
             spent_at(dm::b_totals::What::Loops as usize, since);
         }
-        Entry::CopyWords { src, dst, count, src_stride, dst_stride, halfwords } => {
+        Entry::CopyWords {
+            src,
+            dst,
+            count,
+            src_stride,
+            dst_stride,
+            reps,
+            src_rep,
+            dst_rep,
+            halfwords,
+        } => {
             reader_only()?;
             land();
             publish();
             let since = since_now();
-            for n in 0..count {
-                // SAFETY: decode checks every word lies inside the data arena.
-                unsafe {
-                    if halfwords {
-                        let value = core::ptr::read_volatile((src + n * src_stride) as *const u16);
-                        core::ptr::write_volatile((dst + n * dst_stride) as *mut u16, value);
-                    } else {
-                        let value = core::ptr::read_volatile((src + n * src_stride) as *const u32);
-                        core::ptr::write_volatile((dst + n * dst_stride) as *mut u32, value);
-                    }
-                }
-            }
+            copy_words(
+                src, dst, count, src_stride, dst_stride, reps, src_rep, dst_rep, halfwords,
+            );
             publish();
             spent(dm::b_totals::What::Copy, since);
             if TOTALS_BUILT {
-                totals().sums[dm::b_totals::What::Words as usize] += count;
+                totals().sums[dm::b_totals::What::Words as usize] += reps * count;
             }
         }
         Entry::Buffer {
@@ -2034,12 +2217,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             len,
         } => {
             reader_only()?;
-            let cmd = Command::Read {
-                from: tt_isa::noc::niu::Endpoint { x, y, addr: from },
-                to_local: to,
-                len,
-            };
-            noc::issue(Niu::Noc0, &cmd, me, read_txn()).map_err(|_| dm::error::ALIGNMENT)?;
+            read_l1_at(me, (x, y), from, to, len)?;
         }
         Entry::L1Multicast {
             start,
@@ -2128,6 +2306,13 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             wr(address as u64, value);
             publish();
         }
+        Entry::SkipIf { at, bound } => {
+            reader_only()?;
+            // The word landed before its batch's `CB` push, an earlier batch's: nothing to wait for.
+            let dead = tt_isa::dataflow::dead(rd(at as u64), bound);
+            // SAFETY: one core, no interrupts.
+            unsafe { DEAD = dead };
+        }
         Entry::CheckFlags { slot, rows, cols } => {
             if !IS_NC { return Err(dm::error::DIRECTION); }
             // The packet's ready credit follows pack retirement. Fence the
@@ -2142,6 +2327,14 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
                     }
                 }
             }
+        }
+        Entry::Compact(c) => {
+            if !IS_NC { return Err(dm::error::DIRECTION); }
+            // As `CHECK_FLAGS`: the packed flags are visible first, and the slid datums before
+            // the writes that follow read them.
+            publish();
+            c.run(|at| rd(at as u64), |at, v| wr(at as u64, v))?;
+            publish();
         }
         // Only as a list of its own, which `run_list_at` runs (B's).
         Entry::Call { .. } => {
@@ -2322,6 +2515,8 @@ fn run_list_at(me: (u8, u8), usable: u32, first: u32, count: u32) -> Result<(), 
     if count > dm::LIST_MAX || first + count > dm::LIST_MAX {
         return Err(dm::error::LENGTH);
     }
+    // SAFETY: one core, no interrupts.
+    unsafe { DEAD = false };
     let base = M.list + first as u64 * dm::ENTRY_BYTES;
     // A `CALL` is a list of its own (a replay's), run here rather than from
     // the list loop: there it makes the loop recursive. `exec` checks it, as
@@ -2364,11 +2559,21 @@ const IS_CALL: u32 = u32::MAX;
 
 static mut CALL_BASE: u32 = 0;
 static mut PAIR_ACTIVE: bool = false;
+/// B: an `op::SKIP_IF` read dead, and the batch's data entries are stepped over until its `CB`
+/// ([`run_entries_based`]). Cleared at a pair's and a list's start.
+#[link_section = ".local"]
+static mut DEAD: bool = false;
+#[link_section = ".local"]
 static mut TRACE_DEPTH: u32 = 0;
+// These four are in local data RAM: not in L1, where the profile image has few bytes left, and
+// written at start (`run`), as nothing initialises local data RAM.
 /// `BARRIER` entries the outermost traced list has run (`dm::TRACE_WINDOW`), and that list's window.
+#[link_section = ".local"]
 static mut TRACE_BARRIERS: u32 = 0;
+#[link_section = ".local"]
 static mut TRACE_WINDOW: (u32, u32) = (0, 0);
 /// A replay ([`call`]) is running: its chunks are lists of one stamped scope, not each its own.
+#[link_section = ".local"]
 static mut IN_CALL: bool = false;
 
 /// Whether stamps now fall inside the scope's window (`dm::TRACE_WINDOW`): every stamp the mover
@@ -2412,6 +2617,7 @@ fn begin_pair() -> Result<u32, u32> {
     }
     unsafe {
         PAIR_ACTIVE = true;
+        DEAD = false;
     }
     if STAMPS {
         arm_nc_log();
@@ -2582,6 +2788,10 @@ fn run_entries_based(
     let mode = word & dm::trace_mode::MODE;
     let credits = word & dm::trace_mode::CREDITS != 0;
     let traced = mode != 0;
+    // Records' own time in B's sums (`dm::b_totals::of_entry`), with the sums asked for; every
+    // entry's with `ENTRIES` too, from before it is read out of the list.
+    let metered = TOTALS_BUILT && word & dm::trace_mode::TOTALS != 0;
+    let every = metered && word & dm::trace_mode::ENTRIES != 0;
     let logged = nc_log_armed();
     if logged {
         nc_log_begin();
@@ -2601,9 +2811,12 @@ fn run_entries_based(
         read_mark(true);
     }
     let result = (|| {
-        let at = |i: u64| entry_at(base + i * dm::ENTRY_BYTES);
-        let mut i = 0u64;
-        while i < count as u64 {
+        let base32 = base as u32;
+        let at = |i: u32| entry_at((base32 + i * dm::ENTRY_BYTES as u32) as u64);
+        let mut dead = !IS_NC && unsafe { DEAD };
+        let mut i = 0u32;
+        while i < count {
+            let mut begun = if every { entry_begin() } else { (0, 0) };
             let mut head = at(i);
             match head[0] {
                 op::KERNEL | op::LAUNCH | op::KERNEL_WAIT => {
@@ -2612,7 +2825,35 @@ fn run_entries_based(
                 op::BARRIER => head[1] = head[1].wrapping_add(bases[1]),
                 _ => {}
             }
-            let n = record::len(head[0]) as u64;
+            let n = record::len(head[0]) as u32;
+            // Under an `op::SKIP_IF` read dead (B's only): data entries stepped over (a record
+            // whole, undecoded), the `CB` that ends the batch runs and ends the skip, anything
+            // else refused. Cached in a register and refreshed only on `SKIP_IF` or `CB`.
+            if !IS_NC && dead {
+                if under_skip(head[0], i + n > count)? {
+                    i += n;
+                    continue;
+                }
+                dead = false;
+            }
+            if head[0] == op::LOOP {
+                if IS_NC {
+                    wr(M.mailbox + offset::RESULT, head[0]);
+                    return Err(dm::error::DIRECTION);
+                }
+                match run_loop(
+                    me, usable, base32, i, count, bases, mode, credits, traced, metered, every,
+                ) {
+                    Ok(consumed) => {
+                        i += consumed;
+                        continue;
+                    }
+                    Err(code) => {
+                        wr(M.mailbox + offset::RESULT, head[0]);
+                        return Err(code);
+                    }
+                }
+            }
             // `trace_mode::LISTS` leaves the reads out, so they keep the untraced paths;
             // `trace_mode::OPS` stamps only what bounds an op's phases; a window
             // (`dm::TRACE_WINDOW`) only the ops within it.
@@ -2622,6 +2863,10 @@ fn run_entries_based(
                 if let Err(code) = before_entry(me, &head) {
                     wr(M.mailbox + offset::RESULT, head[0]);
                     return Err(code);
+                }
+                // Its wait for the barrier is the barrier's, stamped as such: not the entry's.
+                if every {
+                    begun = entry_begin();
                 }
             }
             let entry_traced = traced
@@ -2649,18 +2894,30 @@ fn run_entries_based(
                     wr(M.mailbox + offset::RESULT, head[0]);
                     return Err(code);
                 }
+                if !IS_NC && head[0] == op::SKIP_IF {
+                    dead = unsafe { DEAD };
+                }
             } else {
-                if i + n > count as u64 {
+                if i + n > count {
                     return Err(dm::error::LENGTH);
                 }
-                if let Err(code) =
-                    run_counted(me, usable, base + i * dm::ENTRY_BYTES, n as usize, head[0])
-                {
+                if metered && !every {
+                    begun = entry_begin();
+                }
+                if let Err(code) = run_record(
+                    me,
+                    usable,
+                    (base32 + i * dm::ENTRY_BYTES as u32) as u64,
+                    n as usize,
+                ) {
                     wr(M.mailbox + offset::RESULT, head[0]);
                     return Err(code);
                 }
             }
             trace(entry_traced, ev::ENTRY_END, dm::entry_detail(&head));
+            if metered && !entry_traced && (every || n > 1) {
+                entry_spent(head[0], begun);
+            }
             if traced && head[0] == op::BARRIER {
                 // An arrival is one of the trace's barriers; a wait stands for those the unit
                 // sat out (`dm::BARRIER_STANDS_FOR`), so the window counts ops on every unit.
@@ -3049,6 +3306,15 @@ pub extern "Rust" fn firmware_main() -> ! {
     unsafe {
         PUMP_ERROR = 0;
         READ_MARKED = noc::read_bytes();
+    }
+    if STAMPS {
+        // SAFETY: as `pump_slot`; before the first list.
+        unsafe {
+            TRACE_DEPTH = 0;
+            TRACE_BARRIERS = 0;
+            TRACE_WINDOW = (0, 0);
+            IN_CALL = false;
+        }
     }
     let mut stalls = noc::stalls();
     loop {
@@ -3446,4 +3712,172 @@ fn empty_pump_slot() {
     if STAMPS && IS_NC {
         unsafe { COUNTERS = (0, 0, [0; dm::nc_counters::MAX_READS as usize], false) };
     }
+}
+
+/// An entry under an `op::SKIP_IF` read dead ([`run_entries_based`], B's only): `Ok(true)` steps
+/// over a data entry or record (`dm::skippable`; one past the list is `LENGTH`), `Ok(false)` runs
+/// the `CB` that ends the batch and ends the skip, anything else is refused (`OP`). Out of the
+/// loop: the hot path pays one load and a branch for it.
+#[cold]
+#[inline(never)]
+fn under_skip(op: u32, past_end: bool) -> Result<bool, u32> {
+    if op == op::CB {
+        // SAFETY: one core, no interrupts.
+        unsafe { DEAD = false };
+        return Ok(false);
+    }
+    if !dm::skippable(op) {
+        wr(M.mailbox + offset::RESULT, op);
+        return Err(dm::error::OP);
+    }
+    if past_end {
+        return Err(dm::error::LENGTH);
+    }
+    Ok(true)
+}
+
+/// [`dm::op::LOOP`] (B's only, out of `.text.hot`): validate header, delta table, and body
+/// bounds/ops once, precompute active `(addr, step)` pairs into an uninitialized stack buffer (no
+/// `memset`), then execute the body `reps` times directly in place inside the current chunk (no
+/// per-iteration `publish()` fence, no repeated `trace_word()` or `LIST_BEGIN`, no `run_slice`
+/// call).
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_loop(
+    me: (u8, u8),
+    usable: u32,
+    base: u32,
+    i: u32,
+    count: u32,
+    bases: [u32; 2],
+    mode: u32,
+    credits: bool,
+    traced: bool,
+    metered: bool,
+    every: bool,
+) -> Result<u32, u32> {
+    use tt_isa::mailbox::trace as ev;
+    const E: u32 = dm::ENTRY_BYTES as u32;
+    let header = entry_at((base + i * E) as u64);
+    if header[5..].iter().any(|&v| v != 0) {
+        return Err(dm::error::OP);
+    }
+    let reps = header[1];
+    let body_len = header[2];
+    let delta_entries = header[3];
+    let gen_step = header[4];
+    if !(2..=record::MAX_EXTENT).contains(&reps) {
+        return Err(dm::error::RANGE);
+    }
+    if delta_entries > dm::LOOP_DELTA_ENTRIES_MAX || body_len == 0 {
+        return Err(dm::error::LENGTH);
+    }
+    let total = 1 + delta_entries + body_len;
+    if total > dm::TRACE_CHUNK_ENTRIES || i + total > count {
+        return Err(dm::error::LENGTH);
+    }
+    let delta_base = base + (i + 1) * E;
+    let body_base = delta_base + delta_entries * E;
+    // Validate delta slots once and precompute active `(l1_addr, step)` pairs on the stack.
+    let mut active = [core::mem::MaybeUninit::<(u32, u32)>::uninit();
+        dm::LOOP_DELTA_ENTRIES_MAX as usize * dm::LOOP_DELTAS_PER_ENTRY];
+    let mut n_active = 0usize;
+    for d in 0..delta_entries {
+        let de = entry_at((delta_base + d * E) as u64);
+        for p in 0..dm::LOOP_DELTAS_PER_ENTRY {
+            let (pos, step) = (de[2 * p], de[2 * p + 1]);
+            if pos == 0 && step == 0 {
+                continue;
+            }
+            let (entry_idx, word_idx) = dm::loop_delta_unpack(pos);
+            let (entry_idx, word_idx) = (entry_idx as u32, word_idx as u32);
+            if word_idx == 0 || entry_idx >= body_len {
+                return Err(dm::error::RANGE);
+            }
+            if step != 0 {
+                active[n_active].write((body_base + entry_idx * E + word_idx * 4, step));
+                n_active += 1;
+            }
+        }
+    }
+    // Validate body opcodes and record alignment.
+    let mut k = 0u32;
+    while k < body_len {
+        let op = rd((body_base + k * E) as u64);
+        if dm::loop_forbidden_in_body(op) {
+            return Err(dm::error::OP);
+        }
+        if !dm::Mover::B.permits(op) {
+            return Err(dm::error::DIRECTION);
+        }
+        let n = record::len(op).max(1) as u32;
+        if k + n > body_len {
+            return Err(dm::error::LENGTH);
+        }
+        k += n;
+    }
+    // Execute validated body entries directly; only B writes/reads `body_base`, so no fence is
+    // needed between iterations on the same RISC-V hart.
+    let mut gen_base = bases[0];
+    for iter in 0..reps {
+        if iter > 0 {
+            for slot in &active[..n_active] {
+                // SAFETY: `active[..n_active]` was initialized during delta validation above.
+                let (addr, step) = unsafe { slot.assume_init() };
+                wr(addr as u64, rd(addr as u64).wrapping_add(step));
+            }
+            gen_base = gen_base.wrapping_add(gen_step);
+        }
+        let mut k = 0u32;
+        while k < body_len {
+            let mut begun = if every { entry_begin() } else { (0, 0) };
+            let entry_addr = (body_base + k * E) as u64;
+            let mut head = entry_at(entry_addr);
+            if matches!(head[0], op::KERNEL | op::LAUNCH | op::KERNEL_WAIT) {
+                head[1] = head[1].wrapping_add(gen_base);
+            }
+            let n = record::len(head[0]) as u32;
+            if is_pending() {
+                if let Err(code) = before_entry(me, &head) {
+                    wr(M.mailbox + offset::RESULT, head[0]);
+                    return Err(code);
+                }
+                if every {
+                    begun = entry_begin();
+                }
+            }
+            let entry_traced = traced
+                && !(mode == dm::trace_mode::LISTS && head[0] == op::READ)
+                && (mode != dm::trace_mode::OPS
+                    || dm::trace_mode::ops_stamped_with(head[0], credits))
+                && in_window();
+            trace(entry_traced, ev::ENTRY_BEGIN, dm::entry_detail(&head));
+            if n == 1 {
+                let ran = if head[0] == op::READ {
+                    read_one(me, usable, &head)
+                } else {
+                    exec(me, usable, head)
+                };
+                if let Err(code) = ran {
+                    wr(M.mailbox + offset::RESULT, head[0]);
+                    return Err(code);
+                }
+            } else {
+                if metered && !every {
+                    begun = entry_begin();
+                }
+                if let Err(code) = run_record(me, usable, entry_addr, n as usize) {
+                    wr(M.mailbox + offset::RESULT, head[0]);
+                    return Err(code);
+                }
+            }
+            trace(entry_traced, ev::ENTRY_END, dm::entry_detail(&head));
+            if metered && !entry_traced && (every || n > 1) {
+                entry_spent(head[0], begun);
+            }
+            k += n;
+        }
+    }
+    Ok(total)
 }

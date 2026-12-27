@@ -51,8 +51,8 @@ fn traces_of<M: tt_models::generate::FixedShapeDecoder<B>, B: TracedBackend>(
 
 /// [`finish_plan`]; with `held`, also the same build by the residency fit alone
 /// (`residency::probe_put_back`), to whose estimate every trace is held: bytes spared are not time,
-/// and a plan that spares more can be slower (`docs/completed-plans/planned-l1-residency.md`, "The
-/// put-back").
+/// and a plan that spares more can be slower (see
+/// `docs/guide/l1-residency.md`).
 fn finish_plan_held<'m, M: tt_models::generate::FixedShapeDecoder<B> + 'm, B: TracedBackend>(
     bench: &str,
     held: bool,
@@ -110,7 +110,7 @@ fn the_put_back_slows_no_qwen4_plan() {
         ("TT_GEN_PREFIXES", ""),
         ("TT_GEN_STEPS", "64"),
     ]);
-    qwen4_on::<burn_tt::TtBackend>(true);
+    qwen4_on_default(true);
 }
 
 /// [`the_put_back_slows_no_qwen4_plan`] for Inkling 2 Mini's first six layers: decode steps and a
@@ -143,14 +143,20 @@ fn bench_config() -> Config {
 /// `silicon_bench_models::qwen4_traced_generation`'s build: `TT_QWEN4_LAYERS` layers of
 /// Qwen4-35B-A3B under the performance contract, its traces built as the benchmark builds them
 /// (`TT_GEN_MAX_LEN`, `TT_GEN_CHUNKS`, `TT_GEN_PREFIXES`, `TT_GEN_STEPS`, capture reuse on), on
-/// `TtBackend` or `burn_tt::Tt` (`TT_GEN_FUSION=1`). No generation.
+/// `burn_tt::Tt` or `TtBackend` (`TT_GEN_FUSION=0`). No generation.
 #[test]
 #[ignore = "a plan: cargo xtask plan --filter qwen4_traced_generation"]
 fn qwen4_traced_generation() {
-    if std::env::var("TT_GEN_FUSION").is_ok_and(|v| v == "1") {
-        qwen4_on::<burn_tt::Tt>(false);
+    qwen4_on_default(false);
+}
+
+/// [`qwen4_on`] on Qwen4's default backend, `burn_tt::Tt`, or `TtBackend` with `TT_GEN_FUSION=0`
+/// (as `silicon_bench_models::qwen4_traced_generation` chooses).
+fn qwen4_on_default(held: bool) {
+    if std::env::var("TT_GEN_FUSION").is_ok_and(|v| v == "0") {
+        qwen4_on::<burn_tt::TtBackend>(held);
     } else {
-        qwen4_on::<burn_tt::TtBackend>(false);
+        qwen4_on::<burn_tt::Tt>(held);
     }
 }
 
@@ -266,6 +272,157 @@ fn qwen4_pipeline_generation() {
     eprintln!("{}", burn_tt::startup::report());
     let g = g.expect("both stages' traces build");
     eprint!("{}", g.fit_report().unwrap());
+    burn_tt::snapshot::wait();
+    eprintln!("{} stages put back", burn_tt::snapshot::restored());
+}
+
+/// Qwen4's weights alone on two dummy cards, a stage each, as the server loads them: how long the host takes, by
+/// stage of the load. `TT_QWEN4_LAYERS` (default all forty). What a card's own DMA and its packing take is not in it.
+#[test]
+#[ignore = "pretrained weights, dummy cards: cargo test --release -p tt-tests --test plan_models -- --ignored qwen4_load"]
+fn qwen4_load() {
+    use tt_models::qwen4::model::Qwen4;
+    use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
+    let layers =
+        std::env::var("TT_QWEN4_LAYERS").map_or(QWEN4_35B_A3B.mixer.layers, |v| v.parse().unwrap());
+    let d = [0, 1].map(burn_tt::TtDevice::new);
+    let _guards = burn_tt::mesh_pair::attach_with_opener(
+        tt_dummy::DummyOpener::new(tt_dummy::Fixture::from_env().unwrap()),
+        d,
+        burn_tt::TileChoice::All,
+        burn_tt::mesh_pair::PairConfig::default(),
+    )
+    .unwrap();
+    burn_tt::startup::reset();
+    let config = QWEN4_35B_A3B.with_layers(layers);
+    let t0 = Instant::now();
+    let stages = tt_models::pipeline::load_stages(d, |s, d| {
+        Qwen4::<burn_tt::TtBackend>::stage_for_inference(
+            &config,
+            [0..layers / 2, layers / 2..layers][s].clone(),
+            QWEN4_35B_A3B_MODEL,
+            &QWEN4_35B_A3B_FILES,
+            burn_tt::Numerics::Performance,
+            burn_tt::Zeros::Last,
+            &d,
+        )
+        .map(|(stage, _)| stage)
+    })
+    .unwrap();
+    let queued = t0.elapsed().as_secs_f64();
+    let left = d.map(|d| burn_tt::gddr_free_bytes(d).unwrap());
+    eprintln!(
+        "load: {:.1} s, its last job queued after {queued:.1} s; free {left:?}",
+        t0.elapsed().as_secs_f64()
+    );
+    eprintln!("{}", burn_tt::startup::report());
+    drop(stages);
+}
+
+/// Two conversations decoded in turn on Qwen4's pipeline, built as the server builds it, put no more programs
+/// back into a card's caches than one does: a call of `step_slots` runs a pass of each through a stage, so at
+/// most what a round of one alone, two calls, puts back. Slots whose traces hold a program at different places
+/// put it back at every turn, 10-13 MB a call on the second card where one capture was refused as scattered
+/// (`docs/guide/multi-card.md`). `TT_QWEN4_LAYERS` (default 4), `TT_GEN_MAX_LEN`, `TT_GEN_CHUNKS`; the
+/// whole model fills the caches as the cards do only with their block choices (`TT_BLOCK_CHOICES`).
+#[test]
+#[ignore = "pretrained weights, dummy cards: cargo test --release -p tt-tests --test plan_models -- --ignored qwen4_slots"]
+fn qwen4_slots_in_turn_put_back_what_one_does() {
+    use tt_models::generate::{Draws, Sampler, Shapes};
+    use tt_models::pipeline::TracedPipeline;
+    use tt_models::qwen4::model::Qwen4;
+    use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
+    let list = |key: &str, or: &str| -> Vec<usize> {
+        let v = std::env::var(key).unwrap_or(or.into());
+        v.split(',').map(|s| s.parse().unwrap()).collect()
+    };
+    let layers = list("TT_QWEN4_LAYERS", "4")[0];
+    let d = [0, 1].map(burn_tt::TtDevice::new);
+    let _guards = burn_tt::mesh_pair::attach_with_opener(
+        tt_dummy::DummyOpener::new(tt_dummy::Fixture::from_env().unwrap()),
+        d,
+        burn_tt::TileChoice::All,
+        burn_tt::mesh_pair::PairConfig::default(),
+    )
+    .unwrap();
+    burn_tt::startup::reset();
+    let config = QWEN4_35B_A3B.with_layers(layers);
+    let (weights, files) = (QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
+    let mut stages = tt_models::pipeline::load_stages(d, |s, d| {
+        burn_tt::set_capture_reuse(d, true).unwrap();
+        let span = [0..layers / 2, layers / 2..layers][s].clone();
+        let (contract, zeros) = (burn_tt::Numerics::Performance, burn_tt::Zeros::Last);
+        Qwen4::<burn_tt::Tt>::stage_for_inference(
+            &config, span, weights, files, contract, zeros, &d,
+        )
+        .map(|(stage, _)| stage)
+    })
+    .unwrap();
+    tt_models::qwen4::mtp::Mtp::guess_for(&mut stages, &config, weights, files, &d[1]).unwrap();
+    let shapes = Shapes::new(
+        list("TT_GEN_MAX_LEN", "9216")[0],
+        &list("TT_GEN_CHUNKS", "64,256,1024"),
+    )
+    .with_prefixes(&[])
+    .with_steps(&[]);
+    let t0 = Instant::now();
+    let g = TracedPipeline::<_, burn_tt::Tt>::with_slots([&stages[0], &stages[1]], &shapes, d, 2);
+    eprintln!("build: {:.1} s", t0.elapsed().as_secs_f64());
+    eprintln!(
+        "free after it, fullest channel and all: {:?}",
+        d.map(|d| burn_tt::gddr_free_bytes(d).unwrap())
+    );
+    eprintln!("{}", burn_tt::startup::report());
+    let g = g.unwrap();
+    eprint!("{}", g.fit_report().unwrap());
+    let put_back = || {
+        d.map(|d| burn_tt::probe_restored_bytes(d).unwrap())
+            .map(|(h, m)| h + m)
+    };
+    burn_tt::snapshot::wait();
+    eprintln!("{} stages put back", burn_tt::snapshot::restored());
+    let mut rounds = Vec::new();
+    for of in [&[0][..], &[1], &[0, 1]] {
+        let mut at = [None; 2];
+        for &s in of {
+            let pick = (&Sampler::Greedy, &mut Draws::new(0));
+            let first = g.prefill_slot(s, &[9; 40], 0, Some(pick)).unwrap();
+            at[s] = Some((first.unwrap(), 40));
+        }
+        let mut each = Vec::new();
+        for _ in 0..16 {
+            let before = put_back();
+            let mut draws = [Draws::new(0), Draws::new(0)];
+            let mut draws = draws.iter_mut();
+            let mut picks = at.map(|a| a.and(draws.next().map(|d| (&Sampler::Greedy, d))));
+            let next = g.step_slots(&at, &mut picks).unwrap();
+            for (a, next) in at.iter_mut().zip(next) {
+                if let (Some(a), Some(&last)) = (a, next.last()) {
+                    *a = (last, a.1 + next.len());
+                }
+            }
+            let after = put_back();
+            each.push([0, 1].map(|c| after[c] - before[c]));
+        }
+        eprintln!("PUT BACK slots {of:?}, bytes a call [card 0, card 1]: {each:?}");
+        // The first calls put back what the prompts' chunks took. One slot's round is two calls.
+        let settled = each[4..].chunks(3 - of.len());
+        let round = |c: usize| {
+            settled
+                .clone()
+                .map(move |r| r.iter().map(|b| b[c]).sum::<u64>())
+        };
+        rounds.push([0, 1].map(|c| round(c).max().unwrap()));
+    }
+    let [a, b, both] = rounds[..] else {
+        unreachable!("three runs")
+    };
+    for c in 0..2 {
+        assert!(
+            both[c] <= a[c].max(b[c]),
+            "card {c}: {both:?} bytes a round, alone {a:?} and {b:?}"
+        );
+    }
 }
 
 /// `step305_qwen4::the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them`'s
@@ -307,8 +464,8 @@ fn step305_four_layers_traced() {
 /// Does a long cache fit? Qwen4's first four layers (`TT_QWEN4_LAYERS` to change) with a cache of
 /// 8,192 positions and prefill chunks of 1,024 rows (`Shapes::new(8192, &[1024])`, its default
 /// prefixes and steps), capture reuse on, as `qwen4_traced_generation` builds them with
-/// `TT_GEN_MAX_LEN=8192 TT_GEN_CHUNKS=1024`: the build either fits, its plan written, or fails by
-/// name (a refusal for room, GDDR).
+/// `TT_GEN_MAX_LEN=8192 TT_GEN_CHUNKS=1024` on its default backend, `burn_tt::Tt`: the build
+/// either fits, its plan written, or fails by name (a refusal for room, GDDR).
 #[test]
 #[ignore = "a plan: cargo xtask plan --filter fits_8192_with_chunks_of_1024"]
 fn fits_8192_with_chunks_of_1024() {
@@ -316,7 +473,7 @@ fn fits_8192_with_chunks_of_1024() {
     use tt_models::qwen4::model::Qwen4;
     let layers: usize = std::env::var("TT_QWEN4_LAYERS").map_or(4, |v| v.parse().unwrap());
     with_dummy_device(bench_config(), |d| {
-        let (model, _) = Qwen4::<burn_tt::TtBackend>::qwen4_35b_a3b_for_inference(
+        let (model, _) = Qwen4::<burn_tt::Tt>::qwen4_35b_a3b_for_inference(
             layers,
             burn_tt::Numerics::Performance,
             false,
@@ -326,8 +483,7 @@ fn fits_8192_with_chunks_of_1024() {
         burn_tt::set_capture_reuse(d, true).unwrap();
         burn_tt::set_count_trace_bytes(d, true).unwrap();
         let t0 = Instant::now();
-        let g =
-            TracedGenerator::<_, burn_tt::TtBackend>::new(&model, &Shapes::new(8192, &[1024]), &d);
+        let g = TracedGenerator::<_, burn_tt::Tt>::new(&model, &Shapes::new(8192, &[1024]), &d);
         eprintln!("build: {:.1} s", t0.elapsed().as_secs_f64());
         eprintln!("{}", burn_tt::startup::report());
         let g = g.unwrap_or_else(|e| panic!("8,192 positions in chunks of 1,024 do not fit: {e}"));
@@ -401,7 +557,7 @@ fn inkling_on(held: bool) {
     });
 }
 
-/// What an eager prefill chunk costs the host, by stage (`docs/plans/trace-records.md` §6, option A):
+/// What an eager prefill chunk costs the host, by stage (`docs/learnings/failed-approaches.md`):
 /// Inkling 2 Mini as `inkling_traced_generation` loads it, then `TT_EAGER_PASSES` (default 3) eager
 /// chunks of `TT_GEN_CHUNKS`'s first size (default 512) over a `TT_GEN_MAX_LEN` cache (default
 /// 1,024), each synced. Prints each pass's wall time and the session's host stages
@@ -568,4 +724,213 @@ fn chunk_replay_host_stages() {
             }
         }
     });
+}
+
+/// `silicon_bench_glimmer::glimmer_half_layers`'s traces: `TT_GEN_LAYERS` (1), `TT_GEN_MAX_LEN`
+/// (1024), `TT_GEN_SLOTS` (1), `TT_GEN_CHUNKS` (`960`) and `TT_GEN_ROUNDS` (none). Every capture must be its plan's: one that is
+/// not runs without L1 residency.
+#[test]
+#[ignore = "a plan: cargo xtask plan --filter glimmer_half_layers"]
+fn glimmer_half_layers() {
+    use tt_models::glimmer::checkpoint::Checkpoint;
+    use tt_models::glimmer::dflash::{DFlashConfig, MUSE_GLIMMER_1_5_DFLASH};
+    use tt_models::glimmer::sharded::ShardedGlimmer;
+    use tt_models::glimmer::traced::{card_storage, Plan, Traced};
+    use tt_models::glimmer::MUSE_GLIMMER_1_5;
+    let number = |key: &str, default: usize| -> usize {
+        std::env::var(key).map_or(default, |v| v.parse().unwrap())
+    };
+    let depth = number("TT_GEN_LAYERS", 1);
+    with_dummy_device(bench_config(), |d| {
+        burn_tt::set_capture_reuse(d, true).unwrap();
+        let weights = Checkpoint::muse_glimmer_1_5(depth).unwrap();
+        let config = &MUSE_GLIMMER_1_5;
+        let model =
+            ShardedGlimmer::<burn_tt::Tt>::lone(config, depth, &weights, &card_storage(), &d, 2);
+        // With `TT_GEN_ROUNDS`, the draft too, as `silicon_bench_glimmer` gives it to few layers.
+        let rounds: Vec<usize> = std::env::var("TT_GEN_ROUNDS").map_or(Vec::new(), |v| {
+            v.split(',').map(|r| r.trim().parse().unwrap()).collect()
+        });
+        let model = match rounds.is_empty() {
+            true => model,
+            false => {
+                let taps = MUSE_GLIMMER_1_5_DFLASH.taps.iter();
+                let taps: Vec<usize> = taps.map(|&l| l.min(depth - 1)).collect();
+                let config = DFlashConfig {
+                    taps: taps.leak(),
+                    ..MUSE_GLIMMER_1_5_DFLASH
+                };
+                let weights = Checkpoint::muse_glimmer_1_5_draft().unwrap();
+                model.with_draft(&config, &weights, &card_storage())
+            }
+        };
+        let mut plan = Plan::for_context(
+            number("TT_GEN_MAX_LEN", 1024),
+            number("TT_GEN_SLOTS", 1),
+            &std::env::var("TT_GEN_CHUNKS").map_or(vec![960], |v| {
+                v.split(',').map(|c| c.parse().unwrap()).collect()
+            }),
+        );
+        plan.rounds = rounds;
+        let t0 = Instant::now();
+        let g = Traced::new(&model, &plan).unwrap();
+        eprintln!("build: {:.1} s", t0.elapsed().as_secs_f64());
+        let lists = g.lists().unwrap();
+        let mb = |b: u64| b as f64 / 1e6;
+        for (what, bytes) in g.taken() {
+            let of = lists.iter().find(|(key, _)| key == what);
+            let [l, p] = of.map_or([0; 2], |&(_, b)| b);
+            eprintln!(
+                "TAKEN {what}: {:.1} MB, of it lists {:.1}, programs {:.1}",
+                mb(*bytes),
+                mb(l),
+                mb(p)
+            );
+        }
+        let (fullest, all) = burn_tt::gddr_free_bytes(d).unwrap();
+        eprintln!("FIT: GDDR free {all} B, {fullest} B on the fullest channel");
+        let report = burn_tt::startup::report().to_string();
+        eprintln!("{report}");
+        assert!(
+            !report.contains("capture refused"),
+            "a trace without its L1 plan"
+        );
+    });
+}
+
+/// Muse Glimmer's weights alone on two dummy cards, as the server loads them: how long the host takes, by stage of
+/// the load. `TT_GEN_LAYERS` (default all).
+#[test]
+#[ignore = "pretrained weights, dummy cards: cargo test --release -p tt-tests --test plan_models -- --ignored glimmer_load"]
+fn glimmer_load() {
+    use tt_models::glimmer::checkpoint::Checkpoint;
+    use tt_models::glimmer::sharded::ShardedGlimmer;
+    use tt_models::glimmer::traced::{card_storage, Ethernet};
+    use tt_models::glimmer::MUSE_GLIMMER_1_5;
+    let depth =
+        std::env::var("TT_GEN_LAYERS").map_or(MUSE_GLIMMER_1_5.layers, |v| v.parse().unwrap());
+    let d = [0, 1].map(burn_tt::TtDevice::new);
+    let _guards = burn_tt::mesh_pair::attach_with_opener(
+        tt_dummy::DummyOpener::new(tt_dummy::Fixture::from_env().unwrap()),
+        d,
+        burn_tt::TileChoice::All,
+        burn_tt::mesh_pair::PairConfig::default(),
+    )
+    .unwrap();
+    burn_tt::startup::reset();
+    let t0 = Instant::now();
+    let weights = Checkpoint::muse_glimmer_1_5(depth).unwrap();
+    let model = ShardedGlimmer::<burn_tt::Tt>::new(
+        &MUSE_GLIMMER_1_5,
+        depth,
+        &weights,
+        &card_storage(),
+        &d,
+        std::sync::Arc::new(Ethernet),
+    );
+    let queued = t0.elapsed().as_secs_f64();
+    let left = d.map(|d| burn_tt::gddr_free_bytes(d).unwrap());
+    eprintln!(
+        "load: {:.1} s, its last job queued after {queued:.1} s; free {left:?}",
+        t0.elapsed().as_secs_f64()
+    );
+    eprintln!("{}", burn_tt::startup::report());
+    drop(model);
+}
+
+/// `tt-serve`'s Muse Glimmer 1.5 on two dummy cards joined by their links, half of every layer on
+/// each: a capture on both cards at once with the cards' exchanges in it, and what its caches and traces
+/// take. `TT_GEN_LAYERS` (2), `TT_GEN_MAX_LEN` (1024), `TT_GEN_SLOTS` (1), `TT_GEN_CHUNKS` (`960`) and
+/// `TT_GEN_ROUNDS` (none; with few layers the draft taps the last of them). Every capture must be its
+/// plan's, as in [`glimmer_half_layers`].
+#[test]
+#[ignore = "a plan: cargo xtask plan --filter glimmer_on_a_pair"]
+fn glimmer_on_a_pair() {
+    use tt_models::glimmer::checkpoint::Checkpoint;
+    use tt_models::glimmer::dflash::{DFlashConfig, MUSE_GLIMMER_1_5_DFLASH};
+    use tt_models::glimmer::sharded::ShardedGlimmer;
+    use tt_models::glimmer::traced::{card_storage, Ethernet, Plan, Traced};
+    use tt_models::glimmer::MUSE_GLIMMER_1_5;
+    let list = |key: &str| -> Option<Vec<usize>> {
+        let v = std::env::var(key).ok()?;
+        Some(v.split(',').map(|s| s.trim().parse().unwrap()).collect())
+    };
+    let number = |key: &str, default: usize| list(key).map_or(default, |v| v[0]);
+    let depth = number("TT_GEN_LAYERS", 2);
+    let devices = [0, 1].map(burn_tt::TtDevice::new);
+    let _guards = burn_tt::mesh_pair::attach_with_opener(
+        tt_dummy::DummyOpener::new(tt_dummy::Fixture::from_env().unwrap()),
+        devices,
+        burn_tt::TileChoice::All,
+        burn_tt::mesh_pair::PairConfig {
+            fidelity: tt_models::glimmer::traced::FIDELITY,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for d in devices {
+        burn_tt::set_capture_reuse(d, true).unwrap();
+    }
+    let free = |when: &str| {
+        let (fullest, all) = burn_tt::gddr_free_bytes(devices[0]).unwrap();
+        let [fullest, all] = [fullest, all].map(|b| b as f64 / 1e9);
+        eprintln!("FIT {when}: {all:.3} GB free a card, {fullest:.3} on the fullest channel");
+    };
+    free("empty");
+    let weights = Checkpoint::muse_glimmer_1_5(depth).unwrap();
+    let model = ShardedGlimmer::<burn_tt::Tt>::new(
+        &MUSE_GLIMMER_1_5,
+        depth,
+        &weights,
+        &card_storage(),
+        &devices,
+        std::sync::Arc::new(Ethernet),
+    );
+    let rounds = list("TT_GEN_ROUNDS").unwrap_or_default();
+    let model = match rounds.is_empty() {
+        true => model,
+        false => {
+            let taps = MUSE_GLIMMER_1_5_DFLASH.taps.iter();
+            let taps: Vec<usize> = taps.map(|&l| l.min(depth - 1)).collect();
+            let config = DFlashConfig {
+                taps: taps.leak(),
+                ..MUSE_GLIMMER_1_5_DFLASH
+            };
+            let weights = Checkpoint::muse_glimmer_1_5_draft().unwrap();
+            model.with_draft(&config, &weights, &card_storage())
+        }
+    };
+    free("loaded");
+    let mut plan = Plan::for_context(
+        number("TT_GEN_MAX_LEN", 1024),
+        number("TT_GEN_SLOTS", 1),
+        &list("TT_GEN_CHUNKS").unwrap_or(vec![960]),
+    );
+    plan.rounds = rounds;
+    let t0 = Instant::now();
+    let g = Traced::new(&model, &plan).unwrap();
+    eprintln!("build: {:.1} s", t0.elapsed().as_secs_f64());
+    for (what, bytes) in g.taken() {
+        eprintln!("TAKEN {what}: {:.1} MB a card", *bytes as f64 / 1e6);
+    }
+    free("built");
+    let left = || devices.map(|d| burn_tt::gddr_free_bytes(d).unwrap());
+    let before = left();
+    for slot in (0..plan.slots).cycle().take(2 * plan.slots) {
+        let t = Instant::now();
+        g.park(slot, 0).unwrap();
+        eprintln!(
+            "PARK slot {slot}: {:.2} ms",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    assert_eq!(left(), before, "GDDR the first request still had to take");
+    burn_tt::snapshot::wait();
+    eprintln!("{} builds put back", burn_tt::snapshot::restored());
+    let report = burn_tt::startup::report().to_string();
+    eprintln!("{report}");
+    assert!(
+        !report.contains("capture refused"),
+        "a trace without its L1 plan"
+    );
 }

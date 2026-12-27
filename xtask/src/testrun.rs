@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A test binary `cargo test --no-run` produced.
 #[derive(Clone)]
@@ -186,7 +186,7 @@ pub fn run_one(
     std::thread::spawn(move || {
         let _ = tx.send(child.wait());
     });
-    let verdict = match rx.recv_timeout(timeout) {
+    let verdict = match recv_while_running(&rx, timeout) {
         Ok(status) => {
             if status.map_err(|e| e.to_string())?.success() {
                 Verdict::Pass
@@ -212,6 +212,36 @@ pub fn run_one(
         let _ = f.sync_all();
     }
     Ok(verdict)
+}
+
+/// How long one wait for the test lasts: past it, a wait that comes back much later was stopped.
+const STEP: Duration = Duration::from_millis(500);
+/// A late wake-up still counted in full: a busy host may delay one this much.
+const LATE: Duration = Duration::from_secs(2);
+
+/// What a wait that took `gap` counts against a test's limit: all of it, up to `STEP + LATE`.
+/// Longer, this process was stopped (a host wrapper's SIGSTOP, which stops the test with it, or
+/// a suspend), and that time is not the test's.
+fn counted(gap: Duration) -> Duration {
+    gap.min(STEP + LATE)
+}
+
+/// `rx.recv_timeout(limit)`, with `limit` counted only while this process runs: a wrapper that
+/// paused a conformance run for ~4 minutes timed out seven tests it had started (run
+/// `1797950509`), which passed in seconds alone (`1797952023`).
+fn recv_while_running<T>(rx: &mpsc::Receiver<T>, limit: Duration) -> Result<T, RecvTimeoutError> {
+    let mut ran = Duration::ZERO;
+    loop {
+        let left = limit.saturating_sub(ran);
+        if left.is_zero() {
+            return Err(RecvTimeoutError::Timeout);
+        }
+        let since = Instant::now();
+        match rx.recv_timeout(left.min(STEP)) {
+            Err(RecvTimeoutError::Timeout) => ran += counted(since.elapsed()),
+            other => return other,
+        }
+    }
 }
 
 /// SIGKILL every process in the group `pgid` leads (the test and any child it forked).
@@ -242,6 +272,41 @@ fn wait_group_gone(pgid: u32, most: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wait counts in full while it runs, late wake-ups included, and a stop counts no more than one step.
+    #[test]
+    fn a_stopped_wait_counts_one_step() {
+        assert_eq!(
+            counted(Duration::from_millis(500)),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            counted(Duration::from_millis(2400)),
+            Duration::from_millis(2400)
+        );
+        assert_eq!(counted(Duration::from_secs(232)), STEP + LATE);
+    }
+
+    /// The limit still holds while the process runs: a test that answers after the limit times out,
+    /// one that answers before it does not.
+    #[test]
+    fn a_running_wait_still_times_out() {
+        let answer_after = |d: Duration| {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                std::thread::sleep(d);
+                let _ = tx.send(());
+            });
+            rx
+        };
+        let rx = answer_after(Duration::from_millis(1500));
+        assert_eq!(
+            recv_while_running(&rx, Duration::from_secs(1)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        let rx = answer_after(Duration::from_millis(700));
+        assert_eq!(recv_while_running(&rx, Duration::from_secs(2)), Ok(()));
+    }
 
     /// A timeout must take the test's forked children with it: the gates fork their device work, and
     /// a survivor keeps the card "in use" for the next run.

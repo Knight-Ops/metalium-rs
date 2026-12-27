@@ -1,5 +1,5 @@
 //! A prompt chunk's grouped experts (`tt_models::moe::grouped_experts`) with their unused pages'
-//! reads skipped (`docs/plans/operand-reuse.md` R1), from the route table to the layer's result.
+//! reads skipped (`docs/guide/mixture-of-experts.md`), from the route table to the layer's result.
 //!
 //! The claims, on one card over the halves' layout (a zero block for unused pages to name):
 //! - **Nothing reads a skipped page's rows.** With 1e30 run through the same layer first, so every
@@ -109,7 +109,7 @@ fn nothing_reads_a_skipped_page() {
             );
         };
         let x = values(35, TOKENS * HIDDEN);
-        // Slice 9's form: every page read.
+        // Every page read.
         probe_skip_from(Some(usize::MAX));
         let want = bits(&run(x.clone()));
         assert!(want.iter().any(|&b| b << 1 != 0));

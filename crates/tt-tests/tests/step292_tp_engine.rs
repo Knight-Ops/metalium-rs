@@ -1,4 +1,4 @@
-//! T4 step 3 of `docs/plans/tensor-parallelism.md`, dual-chip simulator: the tensor-parallel
+//! Tensor parallelism (`docs/guide/multi-card.md`), dual-chip simulator: the tensor-parallel
 //! engine (`burn_tt::tp::TpEngine`) op by op, driven through its `Engine` methods as the Burn
 //! server drives them.
 //!
@@ -25,7 +25,7 @@
 //!   bit; a chain with a row sum gathers its operands first. **Negative control:** a split operand
 //!   beside a replicated one is gathered (the engine before the merge gathered every chain).
 //!
-//! * attention by head (T4 v2 part 2): a layer whose `qkv` is dealt by heads and whose KV cache
+//! * attention by head: a layer whose `qkv` is dealt by heads and whose KV cache
 //!   is placed by heads (`place_heads`, half its columns a card) runs RoPE, the cache's writes
 //!   and decode attention on each card's heads, eager and traced, multi-head, grouped-query and
 //!   an odd count of key/value heads, every output bit for bit one card's, gathering only the
@@ -35,7 +35,7 @@
 //!   other op, a chunk's rows a card read by any other op, and a head not whole tiles are refused
 //!   by name.
 //!
-//! * the greedy pick on a row held split (T4 item 11, a tied head's logits): each card's argmax
+//! * the greedy pick on a row held split (a tied head's logits): each card's argmax
 //!   of its columns as one partial, one small exchange, the choice over both on both cards: the
 //!   single card's id bit for bit over crafted rows (ties across and within the halves, NaN in
 //!   either, both or a whole half, `-0`/`+0`, infinities, all `-inf`, ragged, a tile row of rows,
@@ -49,25 +49,25 @@
 //!   the fix (a capture's start joined it eagerly, the capture holding no join) it failed from its
 //!   first round.
 //!
-//! * the step's meter (T4 item 12): the decode step's trace holds the exchanges the model's
+//! * the step's meter: the decode step's trace holds the exchanges the model's
 //!   dimensions predict (two a layer, the Megatron layout's partials), each labelled by what made
 //!   the result, each sender's entries moving its tensors' bytes, each sender's `SENT` advancing by
 //!   the records' transfers over a replay; with `tp::probe_no_exchanges`, the step replays with
 //!   every gather but the pick's the exchange op alone (nothing else sent, the logits no longer the
 //!   real run's), and the probe off again, the real run's bit for bit (**positive control**).
 //!
-//! * one product per projection a card (T4 item 13a): a card holds a fused weight's shares as one
+//! * one product per projection a card: a card holds a fused weight's shares as one
 //!   weight, and card 0 runs as many ops for a product over it as for the weight replicated, its
 //!   replays one card's and the host's bit for bit. **Negative control**
 //!   (`tp::probe_parts_one_tile_off`): a card's second part one tile column off changes the product.
 //!
-//! * the Megatron layout (T4 item 14, the only layout since 2026-11-30: v1's gathers at the
+//! * the Megatron layout (the only layout: gathers at the
 //!   product and the columns layout are retired): row-parallel products bit for bit the one-card
 //!   oracle (`TT_ROW_PARALLEL=halves`) and the host's, and Burn's Llama on two cards bit for bit
 //!   the oracle on ttsim's one-chip engine. **Negative controls:** a `K` half one tile off, card
 //!   1's rows doubled.
 //!
-//! * planned L1 residency on a mesh capture (`docs/plans/inkling-loop.md` C1): each card plans
+//! * planned L1 residency on a mesh capture (`docs/guide/l1-residency.md`): each card plans
 //!   its own capture, and a plan pass, its planned capture and the one applying the kept plan
 //!   replay the host's product bit for bit, what the exchanges move kept in GDDR. **Negative
 //!   control:** card 0's plan with its resident tensors at one offset replays wrong bits.
@@ -243,7 +243,7 @@ fn a_corrupted_half_changes_the_product_in_every_stored_format() {
     });
 }
 
-/// v2's first part (`docs/plans/tensor-parallelism.md` T4 step 7): `silu(gate) * up` on a split
+/// `silu(gate) * up` on a split
 /// `gate|up` product runs on each card's columns and stays split, so the chain gathers
 /// `silu * up`'s columns once (the next product's `A`), never `gate|up`'s; every result bit for
 /// bit one card's, eager and traced. A block not split alike (one tile column off) runs whole: gathered first, still bit for bit.
@@ -592,7 +592,7 @@ fn traced_split_products_replay_as_fresh_runs() {
     });
 }
 
-/// Planned L1 residency on a mesh capture (`docs/plans/inkling-loop.md` C1): each card plans its
+/// Planned L1 residency on a mesh capture (`docs/guide/l1-residency.md`): each card plans its
 /// own capture (a plan pass, then a capture applying it, then one applying the plan kept under its
 /// key), and the tensors the exchange moves stay in GDDR, where the E1s read and write them
 /// (`residency::Reason::Agent`): a column-split product, element-wise ops on its result, a
@@ -882,7 +882,7 @@ fn a_freed_destination_waits_two_exchanges() {
     );
 }
 
-// ---- v2 part 2: attention by head (`docs/plans/tensor-parallelism.md` T4 item 9) ----
+// ---- attention by head (`docs/guide/multi-card.md`) ----
 
 use burn_tt::BlockArg;
 use tt_kernels::attention::{Item, Placement};
@@ -1227,7 +1227,7 @@ fn decode_by_head_matches(e: &mut E<'_>, a: Attn) -> bool {
     same
 }
 
-/// Attention by head (T4 v2 part 2), decode: the cache placed by heads, RoPE, the cache's writes
+/// Attention by head, decode: the cache placed by heads, RoPE, the cache's writes
 /// and one-op attention on each card's heads; multi-head, grouped-query and an odd count of
 /// key/value heads; eager and traced; every output bit for bit one card's. **Negative control**
 /// (`tp::probe_heads_at_part_start`, every card's heads rebased to its part's first column):
@@ -1374,7 +1374,7 @@ fn chunk_by_head_matches(e: &mut E<'_>, a: Attn) -> bool {
     same
 }
 
-/// Attention by head (T4 v2 part 2), a prompt chunk: its batched products run every item on both
+/// Attention by head, a prompt chunk: its batched products run every item on both
 /// cards (an item whose cache block is the other card's pointed at this card's part, its rows
 /// garbage here), the scores and probabilities held as each card's rows (never gathered), the
 /// context's copy a column split again; then decode steps; multi-head, grouped-query and an odd
@@ -2069,7 +2069,7 @@ fn the_models_route_by_head_controls_bite() {
     }
 }
 
-// The step's meter (`docs/plans/tensor-parallelism.md` T4 item 12): the decode step's exchanges
+// The step's meter (`docs/guide/multi-card.md`): the decode step's exchanges
 // recorded by what made each gathered result, numbered as each sender sends them, with their
 // bytes; and the step's compute alone, every exchange but the pick's taken out in place.
 
@@ -2087,7 +2087,7 @@ fn metered_step(meters: &[burn_tt::tp::TraceMeter]) -> (u32, tt_kernels::mesh::M
     (step[0].replays, step[0].last.clone())
 }
 
-/// The meter over the model's own route (T4 item 12 (b)): the decode step's trace holds the
+/// The meter over the model's own route: the decode step's trace holds the
 /// exchanges TINY's dimensions predict in the Megatron layout ([`predicted_megatron`]), in
 /// order, each labelled by what made the result, each sender's entries moving exactly its
 /// tensors' tile bytes, and each sender's `SENT` advancing over a replay by exactly the records'
@@ -2132,7 +2132,7 @@ fn the_step_meter_records_each_exchange_by_what_made_it() {
     }
 }
 
-/// The step's compute alone (T4 item 12 (a)): with `probe_no_exchanges`, the decode step's
+/// The step's compute alone: with `probe_no_exchanges`, the decode step's
 /// trace captures every gather (the pick's would stay; this route has none) as the exchange op
 /// alone; it replays (no hang), neither sender sends anything, and its logits are no longer the
 /// real run's (the exchanges were really taken out). **Positive control:** the probe off again,
@@ -2191,7 +2191,7 @@ fn card0_ops(e: &mut E<'_>, t: u64) -> Vec<(&'static str, usize)> {
         .collect()
 }
 
-/// T4 item 13a: a card holds a fused weight's shares (`[q_c | k_c | v_c]`) as one weight and runs
+/// A card holds a fused weight's shares (`[q_c | k_c | v_c]`) as one weight and runs
 /// **one product per projection**, as one card does, each output column written where it lies in
 /// the whole-width result (`Session::matmul_dram_into_runs`). In a trace, card 0 runs as many ops
 /// for the product over the dealt weight (three segments, two, a ragged last one, segments dealt
@@ -2286,7 +2286,7 @@ fn a_fused_weights_card_runs_one_product() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The Megatron layout (`docs/plans/tensor-parallelism.md` T4 item 14): a row-parallel weight
+// The Megatron layout (`docs/guide/multi-card.md`): a row-parallel weight
 // (`place_split` along `dim` 0) dealt by its `K` rows, each card its half's F32 partial, one
 // exchange of the partials, the halves added on both cards, card 0's first, rounded once. Gated
 // bit for bit against the one-card oracle (`Session::matmul_dram_halves_as`, what
@@ -2536,7 +2536,7 @@ fn row_parallel_controls_bite() {
         let swapped = product(e, xf, bf);
         burn_tt::tp::probe_halves_card1_first(false);
         assert_eq!(bits(&swapped), want, "two halves added card 1's first");
-        // The dense partials (one row: T4 item 15): read 16 bytes late, or each tile's rows taken
+        // The dense partials (one row): read 16 bytes late, or each tile's rows taken
         // from row 1, the product is not exact.
         assert!(
             tt_kernels::tensor::dense_slots(m, n).is_some(),
@@ -2700,7 +2700,7 @@ fn traced_row_parallel_products_replay_as_fresh_runs() {
     });
 }
 
-// The model's own route in the Megatron layout (T4 item 14): Burn's Llama (TINY, F32) through
+// The model's own route in the Megatron layout: Burn's Llama (TINY, F32) through
 // `TracedGenerator`, two cards against one card's oracle. The oracle runs on ttsim's one-chip
 // engine (the engine `TT_ROW_PARALLEL=halves` changes on silicon's one card: `DramBuffers`), in a
 // fork of its own, its logits written to a file: the two-chip build serves the tensor-parallel
@@ -2749,7 +2749,7 @@ fn read_rows(name: &str, parent: u32) -> Vec<Vec<u32>> {
 
 /// A decode step's exchanges in the Megatron layout: two a layer, each card's F32 partial of `o`
 /// (`K` = the query heads' width) and of `down` (`K` = `ff`) in its dense form (a decode row's:
-/// `tensor::dense_slots` slots, T4 item 15), read by the halves' sum; nothing else (the context and
+/// `tensor::dense_slots` slots), read by the halves' sum; nothing else (the context and
 /// `silu * up` read where they lie; TINY's tied table runs whole).
 fn predicted_megatron() -> Vec<(String, u64)> {
     let c = &TINY;
@@ -2842,7 +2842,7 @@ fn the_models_megatron_route_is_the_one_card_oracles_bit_for_bit() {
     }
 }
 
-/// T4 item 16 (b): a row-parallel product's sum is held, and the residual's add takes the two
+/// A row-parallel product's sum is held, and the residual's add takes the two
 /// partials as they lie (`kind_sfpu::ADD_ADD`, `x + (p0 + p1)`; the other card's half put back
 /// in its rows first, merged into the add's op): bit for bit the one-card oracle's sum then its
 /// add (`x + s` and `s + x`), eager and in a trace replayed with new inputs, where the sum and the

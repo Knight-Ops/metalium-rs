@@ -2,7 +2,7 @@
 //! **looped mixture-of-experts** decoder. Layers 0-5 run once, layers 6-17 three times with the same
 //! weights (each pass its own keys, values and convolution state), layers 18-23 once: 48 **layer
 //! visits** a token ([`InklingConfig::visits`]). [`INKLING_2_MINI`] is the checkpoint the gates
-//! load; `docs/plans/inkling-2-mini.md` is the plan.
+//! load; `crates/tt-models/src/inkling/README.md` describes it.
 //!
 //! The reference is HuggingFace `transformers`' `modeling_inkling2_loop.py` (5.24.1). What it does,
 //! which the configuration does not say:
@@ -42,7 +42,7 @@
 //! reads the routed experts from the bank (the oracle); on the card a layer's experts are three
 //! whole matrices stored in a block floating-point format ([`Inkling::with_dense_experts`]), of
 //! which each token's products read only its routed experts' blocks, chosen on the card
-//! (`burn_tt::top_k_ids`, `burn_tt::matmul_routed`; `docs/completed-plans/sparse-moe.md`): bit for bit the
+//! (`burn_tt::top_k_ids`, `burn_tt::matmul_routed`; `docs/guide/mixture-of-experts.md`): bit for bit the
 //! dense form, every expert computed and the unrouted ones weighted zero, one arithmetic with the
 //! bank's ([`moe_experts`]).
 //!
@@ -57,6 +57,7 @@ use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig};
 use burn::tensor::activation::sigmoid;
 use burn::tensor::backend::Backend;
 use burn::tensor::{Bool, DType, Distribution, Int, Tensor, TensorData};
+use burn_tt::storage::RowSource;
 use rayon::prelude::*;
 
 use crate::fp8::e4m3;
@@ -102,7 +103,7 @@ pub struct InklingConfig {
     pub top_k: usize,
     pub expert_ff: usize,
     /// The experts laid out as two halves, each closed by a zero block (`[E0..h, Z, Eh..2h, Z]`,
-    /// `docs/plans/tensor-parallelism.md` T5 design v2): the layout two cards deal by expert
+    /// `docs/guide/multi-card.md`): the layout two cards deal by expert
     /// ([`Inkling::place_experts`]), each card's routed products over its own experts and
     /// `down`'s two halves summed card 0's first. On one card the same layout runs the two cards'
     /// oracle: each half's experts in turn, then the halves' sum.
@@ -411,7 +412,7 @@ pub struct Scale<B: Backend> {
 
 /// The relative position bias's bank of profiles, `[d_rel, extent]`, and once prepared
 /// ([`Inkling::prepared`]) as rows, `[extent, d_rel]` in F32: row `d` the profile at distance `d`,
-/// what a one-query step gathers; and as a prompt chunk's Toeplitz band (slice 10, S10.1).
+/// what a one-query step gathers; and as a prompt chunk's Toeplitz band.
 #[derive(Module, Debug)]
 pub struct RelProj<B: Backend> {
     proj: Param<Tensor<B, 2>>,
@@ -482,7 +483,7 @@ impl<B: Backend> RelProj<B> {
     }
 }
 
-/// A prompt chunk's position bias as a band (slice 10, S10.1; Lottolabs' Toeplitz table): for
+/// A prompt chunk's position bias as a band (Lottolabs' Toeplitz table): for
 /// `rs`, each query row's `d_rel` components (`[t heads, d_rel]`, rows `(query, head)`), the bias
 /// `[1, heads, t, n]` over the keys `at` names ([`RelativeIndex`]'s `band`, one index a query
 /// tile). A query tile's bias at distance tile `t` is `sum_k diag(rs[:, k]) W[t, k]`, every
@@ -743,6 +744,10 @@ pub struct Inkling<B: Backend> {
     /// The numeric contract the model was made for ([`Inkling::for_inference`]), or `None`.
     #[module(skip)]
     numerics: Option<burn_tt::Numerics>,
+    /// What it was loaded from ([`burn_tt::snapshot::files`]); empty where that is not known, and it keeps no
+    /// trace snapshot then.
+    #[module(skip)]
+    files: String,
 }
 
 impl<B: Backend> Layer<B> {
@@ -1151,44 +1156,14 @@ impl ExpertBank {
         }
         // Each value dequantised straight into its place, in parallel over disjoint rows of each
         // result: `rows`' values, bit for bit, with no expert's own copy.
-        let (h, ff, e) = (self.hidden, self.ff, range.len());
-        let packed = &self.layers[layer];
-        let width = e * ff;
-        let side_by_side = |which: usize| {
-            // `gate` (`which` 0) / `up` (1): `[hidden, n ff]`, expert `x`'s row `c` at
-            // `[c, x ff..]`, from w13's rows `2 f + which` (`[2 ff, h]`).
-            let mut out = vec![0f32; h * width];
-            out.par_chunks_mut(32 * width)
-                .enumerate()
-                .for_each(|(k, rows)| {
-                    let cs = k * 32..((k + 1) * 32).min(h);
-                    for (x, expert) in range.clone().enumerate() {
-                        let w13 = self.reader(&packed.w13, expert, 2 * ff, h);
-                        for f in 0..ff {
-                            let row = (2 * f + which) * h;
-                            for c in cs.clone() {
-                                rows[(c - cs.start) * width + x * ff + f] = w13(row + c);
-                            }
-                        }
-                    }
-                });
-            out
-        };
-        let gate = side_by_side(0);
-        let up = side_by_side(1);
-        // `down`: `[n ff, hidden]`, expert `x`'s `[ff, h]` (w2 `[h, ff]` transposed) at rows `x ff..`.
-        let mut down = vec![0f32; e * ff * h];
-        down.par_chunks_mut(ff * h)
-            .zip(range.clone().into_par_iter())
-            .for_each(|(rows, expert)| {
-                let w2 = self.reader(&packed.w2, expert, h, ff);
-                for r in 0..h {
-                    for c in 0..ff {
-                        rows[c * h + r] = w2(r * ff + c);
-                    }
-                }
-            });
-        [gate, up, down]
+        [0, 1, 2].map(|which| {
+            crate::fp8::whole(&Projection {
+                bank: self,
+                layer,
+                range: range.clone(),
+                which,
+            })
+        })
     }
 
     /// Value `i` (row-major) of `w`'s `rows x cols` matrix of expert `expert`, as [`Self::rows`]
@@ -1255,6 +1230,66 @@ impl ExpertBank {
             down.extend_from_slice(&ex.down);
         }
         [gate, up, down]
+    }
+}
+
+/// One of [`ExpertBank::dense`]'s three matrices of a layer (0 `gate`, 1 `up`, 2 `down`), dequantised by the block from
+/// the mapped file. Not of a bank that rounds.
+pub struct Projection<B> {
+    pub bank: B,
+    pub layer: usize,
+    pub range: std::ops::Range<usize>,
+    pub which: usize,
+}
+
+impl<B: std::ops::Deref<Target = ExpertBank> + Send + Sync> RowSource for Projection<B> {
+    fn shape(&self) -> [usize; 2] {
+        let wide = self.range.len() * self.bank.ff;
+        match self.which {
+            2 => [wide, self.bank.hidden],
+            _ => [self.bank.hidden, wide],
+        }
+    }
+
+    fn fill(
+        &self,
+        rows: std::ops::Range<usize>,
+        cols: std::ops::Range<usize>,
+        out: &mut [f32],
+        stride: usize,
+    ) {
+        let bank = &*self.bank;
+        assert!(bank.format.is_none(), "a bank that rounds gives no source");
+        let (h, ff) = (bank.hidden, bank.ff);
+        let packed = &bank.layers[self.layer];
+        // The experts lie along `gate` and `up`'s columns and `down`'s rows, `ff` each.
+        let down = self.which == 2;
+        let along = if down { rows.clone() } else { cols.clone() };
+        let mut at = along.start;
+        while at < along.end {
+            let x = at / ff;
+            let until = ((x + 1) * ff).min(along.end);
+            let expert = self.range.start + x;
+            if down {
+                // w2 is `[h, ff]`: its columns are the block's rows.
+                let w2 = bank.reader(&packed.w2, expert, h, ff);
+                for (k, r) in cols.clone().enumerate() {
+                    for row in at..until {
+                        out[(row - rows.start) * stride + k] = w2(r * ff + row - x * ff);
+                    }
+                }
+            } else {
+                // w13 is `[2 ff, h]`, gate's row `f` at `2 f` and up's at `2 f + 1`.
+                let w13 = bank.reader(&packed.w13, expert, 2 * ff, h);
+                for col in at..until {
+                    let row = (2 * (col - x * ff) + self.which) * h;
+                    for (k, c) in rows.clone().enumerate() {
+                        out[k * stride + col - cols.start] = w13(row + c);
+                    }
+                }
+            }
+            at = until;
+        }
     }
 }
 
@@ -1368,7 +1403,7 @@ pub fn attention_residual<B: Backend>(
         .collect()
 }
 
-/// [`attention_residual`] over `t > 1` rows without a product a position (slice 10, S10.3): each
+/// [`attention_residual`] over `t > 1` rows without a product a position: each
 /// state's scores for every row at once, `normed_n [t, h] x queries^T [h, nq]`, the softmax over the
 /// `n` states element by element, and each query's mix `sum_n p_n[:, q] * normed_n`. The same dot
 /// products over `h` as the per-position form; the softmax's sums run over the states in order
@@ -1435,7 +1470,7 @@ impl<B: Backend> Conv<B> {
         &self,
         x: Tensor<B, 3>,
         state: &mut Tensor<B, 3>,
-        carry: Option<&Tensor<B, 1, Int>>,
+        carry: Option<&crate::short_conv::Carry<B>>,
     ) -> Tensor<B, 3> {
         let taps = self
             .taps
@@ -1455,7 +1490,7 @@ impl<B: Backend> KvConv<B> {
         x: Tensor<B, 3>,
         input: Tensor<B, 3>,
         state: &mut Tensor<B, 3>,
-        carry: Option<&Tensor<B, 1, Int>>,
+        carry: Option<&crate::short_conv::Carry<B>>,
     ) -> Tensor<B, 3> {
         let k = cfg.conv_kernel;
         let prepared = match &self.taps {
@@ -1563,8 +1598,8 @@ impl<B: Backend> RelativeIndex<B> {
             "one position table extent for both kinds of layer"
         );
         let extent = cfg.rel_extent as i64;
-        // A chunk of whole query tiles from a tile's start makes its bias as a band (slice 10,
-        // S10.1).
+        // A chunk of whole query tiles from a tile's start makes its bias as a
+        // band.
         let banded = tile_start && t >= 32 && t % 32 == 0;
         let tiles = band_tiles(cfg.rel_extent);
         // Each query's pairs with the keys at `keys` (`n` of them): the table rows and the far
@@ -1649,7 +1684,7 @@ impl<B: Backend> Attention<B> {
         v_in: Tensor<B, 3>,
         kv: &mut dyn KvSlot<B>,
         conv: [&mut Tensor<B, 3>; 2],
-        carry: Option<&Tensor<B, 1, Int>>,
+        carry: Option<&crate::short_conv::Carry<B>>,
         at: &RelativeIndex<B>,
         ones: &Ones<B>,
     ) -> Tensor<B, 3> {
@@ -1702,7 +1737,7 @@ impl<B: Backend> Attention<B> {
         let rs = l2_clip(rs.reshape([1, t, hs, dr]), cfg.rel_clip);
         let rs = log_scaled(rs).reshape([t * hs, dr]);
         let bias = match (band, index, far) {
-            // A prompt chunk of whole query tiles: the band (slice 10, S10.1), its far pairs zero.
+            // A prompt chunk of whole query tiles: the band, its far pairs zero.
             (Some(band), ..) => {
                 let rel = &self.rel_logits_proj;
                 let prepared;
@@ -1757,7 +1792,7 @@ impl<B: Backend> Attention<B> {
         };
         // The softmax over the scores and the sink, the sink's column dropped: over at most 512
         // positions one softmax (one op a decode step on the card), past them flash-style blocks,
-        // each block's part one op, combined with the sink in order (slice 8; ADR 0006's amendment).
+        // each block's part one op, combined with the sink in order (ADR 0006's amendment).
         let scale = (hd as f64).powf(-0.5);
         let o = match window {
             Some(w) => crate::attention_sinks::attention_sinks_window(
@@ -1826,7 +1861,7 @@ impl<B: Backend> Inkling<B> {
         messages: Option<&[Tensor<B, 3>; 4]>,
         kv: &mut dyn KvSlot<B>,
         convs: &mut Convs<B>,
-        carry: Option<&Tensor<B, 1, Int>>,
+        carry: Option<&crate::short_conv::Carry<B>>,
         at: &RelativeIndex<B>,
     ) -> Tensor<B, 3> {
         let cfg = &self.config;
@@ -1962,7 +1997,7 @@ impl<B: Backend> Inkling<B> {
         x: Tensor<B, 3>,
         kv: &mut [Box<dyn KvSlot<B> + '_>],
         convs: &mut [Convs<B>],
-        carry: Option<&Tensor<B, 1, Int>>,
+        carry: Option<&crate::short_conv::Carry<B>>,
         at: &RelativeIndex<B>,
     ) -> Tensor<B, 3> {
         self.decode_tapped(x, kv, convs, carry, at, &[], &mut Vec::new())
@@ -1977,7 +2012,7 @@ impl<B: Backend> Inkling<B> {
         x: Tensor<B, 3>,
         kv: &mut [Box<dyn KvSlot<B> + '_>],
         convs: &mut [Convs<B>],
-        carry: Option<&Tensor<B, 1, Int>>,
+        carry: Option<&crate::short_conv::Carry<B>>,
         at: &RelativeIndex<B>,
         taps: &[usize],
         taps_out: &mut Vec<Tensor<B, 3>>,
@@ -2237,6 +2272,7 @@ impl<B: Backend> Inkling<B> {
             ones_hidden: Param::from_tensor(Tensor::ones([config.hidden], device)),
             ones_head: Param::from_tensor(Tensor::ones([config.head_dim], device)),
             numerics: None,
+            files: String::new(),
         }
     }
 
@@ -2261,7 +2297,7 @@ impl<B: Backend> Inkling<B> {
     }
 
     /// Deal every layer's experts by expert over a tensor-parallel device's two cards
-    /// (`docs/plans/tensor-parallelism.md` T5 design v2, `burn_tt::tp::place_experts`): each card
+    /// (`docs/guide/multi-card.md`, `burn_tt::tp::place_experts`): each card
     /// holds half the experts (its `gate`, `up` and `down` blocks and a zero block), and its
     /// routed products read only those; everything else stays replicated. Needs the halves'
     /// layout ([`InklingConfig::expert_halves`]); on one card it does nothing.
@@ -2340,6 +2376,7 @@ impl<B: Backend> Inkling<B> {
                 path: Vec::new(),
             })
             .prepared();
+        model.files = burn_tt::snapshot::files(&path).unwrap_or_default();
         // The pieces, each `width` rows of the vocabulary (whole tiles), the last the rest.
         let width = config.vocab.div_ceil(parts).div_ceil(32) * 32;
         for (name, bits, shape) in stashed {
@@ -2498,9 +2535,9 @@ impl<B: burn_tt::storage::StorageBackend> Inkling<B> {
     ///
     /// - **Reference**: the experts F32 (an NVFP4 value is not a BF16 one), the checkpoint's BF16
     ///   matrices stored BF16 (exact), the embedding table BF16.
-    /// - **Performance**: the experts in `experts` (BFP8, or BFP4 the option), the attention's,
-    ///   the message gates' and the head's matrices BFP8, the embedding table BF16, the KV cache
-    ///   BF16 ([`FixedShapeDecoder::new_cache`]).
+    /// - **Performance**: the experts in `experts` (BFP8, or BFP4 the option), the attention's
+    ///   and the message gates' matrices BFP8, the embedding table BF16, the head as loaded, the KV
+    ///   cache BF16 ([`FixedShapeDecoder::new_cache`]).
     ///
     /// Under both the router, the sinks, the dynamic taps' projections, the queries and every
     /// scale stay F32: small, and the routing is the reference's own F32 ([`route`]).
@@ -2523,7 +2560,7 @@ impl<B: burn_tt::storage::StorageBackend> Inkling<B> {
     ) -> Result<(Self, Loaded), LoadError> {
         let _load = burn_tt::startup::span(burn_tt::startup::Stage::Load);
         let path = weights_files(INKLING_FILES.0, &[INKLING_FILES.1]);
-        let bank = ExpertBank::open(&path[0], config)?;
+        let bank = Arc::new(ExpertBank::open(&path[0], config)?);
         let dense: Vec<Vec<DenseChunk<B>>> = (0..config.layers)
             .map(|i| dense_layer::<B>(&bank, i, config, experts, device))
             .collect();
@@ -2548,7 +2585,7 @@ impl<B: burn_tt::storage::StorageBackend> Inkling<B> {
     ) -> Result<(Self, Loaded), LoadError> {
         let _load = burn_tt::startup::span(burn_tt::startup::Stage::Load);
         let path = weights_files(INKLING_FILES.0, &[INKLING_FILES.1]);
-        let bank = ExpertBank::open(&path[0], config)?;
+        let bank = Arc::new(ExpertBank::open(&path[0], config)?);
         let dense: Vec<Vec<DenseChunk<B>>> = (0..config.layers)
             .map(|i| dense_layer::<B>(&bank, i, config, experts, device))
             .collect();
@@ -2880,7 +2917,7 @@ fn plan_onto(
 /// Layer `layer`'s experts from `bank` as [`Moe`]'s dense chunks on `device`, stored in `format`:
 /// each matrix passes through the card as F32 once, one at a time.
 fn dense_layer<B: burn_tt::storage::StorageBackend>(
-    bank: &ExpertBank,
+    bank: &Arc<ExpertBank>,
     layer: usize,
     cfg: &InklingConfig,
     format: Format,
@@ -2906,6 +2943,26 @@ fn dense_layer<B: burn_tt::storage::StorageBackend>(
         };
         Param::from_tensor(t)
     };
+    // To a block format on one card each goes straight from the file, packed as it is read.
+    let packed = matches!(format, Format::Bfp8 | Format::Bfp4 | Format::Bfp2);
+    if packed && !cfg.expert_halves {
+        return (0..cfg.experts / n)
+            .map(|c| {
+                let [gate, up, down] = [0, 1, 2].map(|which| {
+                    let source = Projection {
+                        bank: bank.clone(),
+                        layer,
+                        range: c * n..(c + 1) * n,
+                        which,
+                    };
+                    let source = Arc::new(source);
+                    burn_tt::storage::from_source::<B>(source, format.storage(), device)
+                });
+                let [gate, up, down] = [gate, up, down].map(Param::from_tensor);
+                DenseChunk { gate, up, down }
+            })
+            .collect();
+    }
     (0..cfg.experts / n)
         .map(|c| {
             use burn_tt::startup::{timed, Stage};
@@ -3154,6 +3211,12 @@ impl<B: Backend> FixedShapeCache<B> for InklingCache<B> {
         self.convs = convs;
         self.kv.set_state(state);
     }
+
+    /// The convolutions'.
+    fn running(&self) -> Vec<usize> {
+        let at = 2 * self.kv.layers();
+        (at..at + self.convs.len()).collect()
+    }
 }
 
 /// A slot's keys and values in a [`FixedCache`]: the step's written where it writes, every attended
@@ -3191,7 +3254,7 @@ impl<B: Backend> Inkling<B> {
             .collect();
         InklingCache {
             // Whole on each card of a tensor-parallel device: its attention, with a bias and sinks,
-            // runs replicated there, not by head (`docs/plans/tensor-parallelism.md` T5).
+            // runs replicated there, not by head (`docs/guide/multi-card.md`).
             kv: FixedCache::zeros_whole_in(
                 cfg.slots(),
                 CacheLayout::for_heads(cfg.kv_heads, cfg.head_dim),
@@ -3221,8 +3284,7 @@ impl<B: Backend> Inkling<B> {
         // The convolutions carry the inputs that end at the prompt's last token: rows
         // `last + 1 ..= last + kernel - 1` of `[state, chunk]`.
         let past = self.config.conv_kernel - 1;
-        let carry =
-            cache.positions.clone().narrow(0, 0, past) + last.clone().add_scalar(1).expand([past]);
+        let carry = crate::short_conv::carry(&cache.positions, &last, past);
         let x = {
             let _s = section::<B>(&tokens.device(), "embed");
             self.embed(tokens)
@@ -3339,7 +3401,7 @@ enum FixedAt<B: Backend> {
     /// chunk that continues the state, the prompt started apart), read logits from row
     /// `last`.
     Chunk {
-        carry: Tensor<B, 1, Int>,
+        carry: crate::short_conv::Carry<B>,
         fresh: Option<Tensor<B, 1, Int>>,
         last: Tensor<B, 1, Int>,
     },
@@ -3359,6 +3421,20 @@ impl<B: Backend> FixedShapeDecoder<B> for Inkling<B> {
 
     fn numerics(&self) -> Option<burn_tt::Numerics> {
         self.numerics
+    }
+
+    /// All that is skipped as no parameter. A model of random weights keeps none.
+    fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
+        (!self.files.is_empty()).then(|| burn_tt::snapshot::Identity {
+            model: format!(
+                "Inkling {:?} {:?} {} {}",
+                self.config,
+                self.numerics,
+                self.embed_parts.len(),
+                self.bank.is_some()
+            ),
+            files: self.files.clone(),
+        })
     }
 
     /// A cache whose keys and values are in the contract's dtype: BF16 under the performance
@@ -3394,7 +3470,7 @@ impl<B: Backend> FixedShapeDecoder<B> for Inkling<B> {
 
     /// The convolution states are zeroed apart, once a prompt ([`Self::fresh_state`]), not by a
     /// mask in every chunk (48 slot visits x 4 states): the 56-token prefill -5.5% on two cards
-    /// (`docs/plans/inkling-codesign-loop/slice-7-batch.md`).
+    /// (`docs/learnings/performance-log.md`).
     fn has_fresh_state(&self) -> bool {
         true
     }
@@ -3510,6 +3586,24 @@ mod tests {
                         a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
                         "layer {layer} {range:?} matrix {m}"
                     );
+                    // By a block that begins and ends inside experts.
+                    let source = Projection {
+                        bank: &bank,
+                        layer,
+                        range: range.clone(),
+                        which: m,
+                    };
+                    let [rows, cols] = source.shape();
+                    let (r, c) = (5..rows - 7, 9..cols - 3);
+                    let mut out = vec![f32::NAN; r.len() * c.len()];
+                    source.fill(r.clone(), c.clone(), &mut out, c.len());
+                    for (row, line) in r.zip(out.chunks(c.len())) {
+                        let want = &b[row * cols..][c.clone()];
+                        assert!(line
+                            .iter()
+                            .zip(want)
+                            .all(|(x, y)| x.to_bits() == y.to_bits()));
+                    }
                 }
             }
         }
@@ -3865,7 +3959,7 @@ mod tests {
         assert!(l.iter().all(|v| v.is_finite() && v.abs() <= 30.0));
     }
 
-    /// S10.3: the per-row block residual ([`attention_residual_rows`]) against an F64 reference,
+    /// The per-row block residual ([`attention_residual_rows`]) against an F64 reference,
     /// within a derived bound. With `u = 2^-24`, a state `n`'s score is a dot product over `h`
     /// times the scale: its error is at most `sigma_n = (h + 1) u scale sum_i |s_ni q_i|` (the dot
     /// product's `gamma_h`, the scale's rounding). The top is one of the scores, so each
@@ -3874,7 +3968,7 @@ mod tests {
     /// `(n - 1) u` and the division `u`, so `|p_n - exact| <= (2 eps_max + n u) p_n`. The mix's
     /// products and `n - 1` additions add `(n + 1) u`:
     /// `|out - exact| <= (2 eps_max + (2 n + 1) u) sum_n p_n |s_n|`.
-    /// The banded position bias (slice 10, S10.1) against its definition in F64: for query `q`
+    /// The banded position bias against its definition in F64: for query `q`
     /// (position `start + q`) and key `p`, `sum_k rs[(q, h), k] proj[k, d]` at distance
     /// `d = start + q - p` in `0..extent`, zero at or past it. Each is a sum of `d_rel` products
     /// among the band product's zero ones; a product rounds once and an exact zero adds without

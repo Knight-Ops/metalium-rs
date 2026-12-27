@@ -1,4 +1,4 @@
-//! Reductions over one dimension on the SFPU (`hardware-coverage.md` R1).
+//! Reductions over one dimension on the SFPU (`isa-coverage.md` R1).
 //!
 //! A `[rows, cols]` tensor reduced over its columns (`Axis::Cols`, Burn's
 //! `dim = 1`) gives `[rows, 1]`; over its rows (`Axis::Rows`, `dim = 0`),
@@ -196,6 +196,12 @@ pub fn accumulate_squares(first: bool, valid: Option<u32>, rows: u32) -> Vec<Ins
     accumulate_with(ReduceOp::Sum, Axis::Cols, first, valid, true, rows)
 }
 
+/// [`accumulate`] for a sum over columns of whole tiles, over the tile's first `rows` rows only:
+/// what [`accumulate_squares`] does to a tile without squaring it.
+pub fn accumulate_rows(first: bool, rows: u32) -> Vec<Instruction> {
+    accumulate_with(ReduceOp::Sum, Axis::Cols, first, None, false, rows)
+}
+
 /// The `Dst` offsets, from a tile's first row and as `for_each_row_group(64, ..)` hands them,
 /// of the row groups that hold the tile's first `rows` (1..=32) tensor rows. Tensor rows 0..16
 /// are faces 0 (offsets 0..16) and 1 (16..32), rows 16..32 faces 2 and 3; each face is four
@@ -355,7 +361,7 @@ const PRODUCTS_ACC: u32 = 4;
 /// [`accumulate_in_order`]'s transposes and adds, whose sums use one lane row of four. The sums run
 /// at [`PRODUCTS_ACC`] from the `first` input (which zeroes the accumulator tile) to the `last`,
 /// which moves them to row 0 of their blocks, where [`finish`] and the packer read them, and zeroes
-/// rows 4..8 again. `docs/plans/inkling-codesign-loop/slice-1-router.md`.
+/// rows 4..8 again. `docs/guide/mixture-of-experts.md`.
 pub fn accumulate_products_in_order(first: bool, last: bool, valid: u32) -> Vec<Instruction> {
     accumulate_products_of_column(first, last, valid, 0)
 }
@@ -877,7 +883,7 @@ pub fn roles_code(
 /// [`roles_at`], with an output's middle inputs -- the same math program,
 /// read from consecutive slots -- one block repeated, and the outputs one
 /// block repeated around it, their addresses stepped in GPRs
-/// (`docs/plans/long-context.md` 1.A): a program's size does not grow with
+/// (`docs/guide/traced-execution.md`): a program's size does not grow with
 /// the inputs an output reduces, or the outputs. The unpacker and packer see
 /// the same addresses, in the same order, as [`roles_at`] gives them, and the
 /// math runs the same programs. [`roles_at`]'s programs where the inputs do not
@@ -1128,7 +1134,7 @@ const PRODUCT_STEP_GPR: u32 = SLOT_GPR;
 /// one column is stored once and repeated (`code::Loop`), its addresses stepped from registers and
 /// its lane from [`LANE_COUNTER`], so a job's kernels are a few programs whatever its columns:
 /// a program a column, as [`roles_products`] makes them, filled the program cache (Qwen4's
-/// router, 158 programs on a unit an op at 512 rows, `docs/plans/compute-bound-prefill.md` Q9).
+/// router, 158 programs on a unit an op at 512 rows).
 /// Each column's products, adds and roundings are [`accumulate_products_of_column`]'s, in its
 /// order: bit for bit `roles_products` a column at a time.
 #[allow(clippy::too_many_arguments)]

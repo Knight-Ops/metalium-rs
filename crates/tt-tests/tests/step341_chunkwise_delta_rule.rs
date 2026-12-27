@@ -1,4 +1,4 @@
-//! The Gated DeltaNet's delta rule chunkwise on the card (`docs/plans/qwen4-loop.md` 6.13a): the
+//! The Gated DeltaNet's delta rule chunkwise on the card (`docs/learnings/failed-approaches.md`): the
 //! WY form (`tt_models::qwen35::delta_rule_chunkwise`, composed of Burn ops) run on `TtBackend`
 //! for a toy's heads (4 value heads of 2 key heads, `[32, 32]` states) and Qwen4's head shape
 //! (`[128, 128]`, 2 of 1), 16 tokens with the last two padding (log decay 0, write strength 0),
@@ -272,7 +272,7 @@ fn relative_error(c: Case, x: &[Vec<f32>; 6], card: &(Vec<f32>, Vec<f32>)) -> (f
     (eo, es)
 }
 
-/// A measurement, not a gate (compute-bound-prefill Q3): the WY form with every product in
+/// A measurement, not a gate (`docs/learnings/prefill-prior-art.md` section 1): the WY form with every product in
 /// `MatmulMode::Accurate` (integer slices on the Matrix Unit, no group-adder rounding), at blocks of
 /// 16, 32 and 64 over 64 tokens at Qwen4's head shape, keys alike to several degrees, beside the
 /// token-at-a-time op and the fast products at 16. Does a block of 64 come within the token op's

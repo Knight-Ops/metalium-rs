@@ -1,23 +1,22 @@
 # tt-device
 
-Host-side access to one Blackhole chip, written entirely against the `Transport`
-trait so the simulator (`tt-ttsim`) and silicon (`tt-kmd`) are the same code path.
-No `#[cfg]` distinguishes them. `#![forbid(unsafe_code)]`; depends only on `tt-isa`.
+Host access to one Blackhole chip, written against the `Transport` trait, so that the simulator (`tt-ttsim`), a card
+(`tt-kmd`) and the planning dummy (`tt-dummy`) share one code path. `#![forbid(unsafe_code)]`; depends only on `tt-isa`.
 
-## Key types and modules
+## What it provides
 
 | Item | What it does |
 |---|---|
-| `Transport` (`transport`) | BAR and config-space access, TLB programming, `tick`, `is_simulated`. Implemented by `tt_ttsim::LibTtsim` and `tt_kmd::Kmd`. |
-| `Device<T>` (`device`) | Owns a transport: TLB window allocator, split reads/writes, `l1_read`/`l1_write`, `traffic()`. `Device::open` verifies it is a Blackhole. |
-| `PowerPolicy` | `Busy` (default): `open` sends the ARC `GO_BUSY` and `Drop` returns the chip to idle. `Manual`: caller must call `set_busy` before compute. |
-| `tlb` | The 210 PCIe TLB windows (`WindowKind`). Window 201 belongs to the driver and is never handed out. |
-| `telemetry` | ARC telemetry table: `Device::chip_telemetry`, `Device::tensix_grid` (harvesting). |
-| `arc_msg` | ARC message queue (busy/idle and other messages). |
-| `core_control` | Starting, stopping and loading the baby RISC-V cores. |
-| `dram` | GDDR6 channel grid from the chip, host reads/writes by `DramRange`. |
-| `ethernet` | Ethernet tiles, their L1 (firmware-owned ranges refused), TT-link writes, RISCV E1. |
-| `trace` | The tile's debug timestamper buffer. |
+| `Transport` | Access to the BARs and config space, window programming, `tick`, `is_simulated` |
+| `Device<T>` | Owns a transport. `open` checks that the chip is a Blackhole; `traffic()` counts PCIe bytes and calls |
+| `Window`, `tlb` | The 210 PCIe windows. Dropping a `Window` returns it; window 201 is the driver's and is never handed out |
+| `read`, `write`, `l1_read`, `l1_write` | Transfers of any length, split at window boundaries |
+| `write_fenced`, `l1_write_fenced`, `eth_write_fenced`, `FencedWrite` | Writes that have landed when they return |
+| `PowerPolicy` | `Busy` (default): opening raises the chip's clocks and dropping lowers them. `Manual`: call `set_busy` before compute |
+| `telemetry` | The ARC's table: `chip_telemetry`, and `tensix_grid`, the tiles this chip really has |
+| `core_control` | Loading, starting, stopping and parking the RISC-V cores; their status words and `pc` snapshots |
+| `dram`, `ethernet` | GDDR channels by `DramRange`; Ethernet tiles, link state, RISCV E1 |
+| `arc_msg`, `trace` | Messages to the ARC; a tile's timestamper buffer |
 
 ## Test
 
@@ -25,19 +24,19 @@ No `#[cfg]` distinguishes them. `#![forbid(unsafe_code)]`; depends only on `tt-i
 cargo test -p tt-device
 ```
 
-Unit tests only. The device gates live in `tt-tests`, which can depend on the
-simulator; this crate must not.
+These are unit tests on a fake transport. Gates that need a device are in `tt-tests`, because this crate must not depend
+on the simulator.
 
-## Gotchas
+## Rules
 
-- **Read the grid before touching a Tensix tile on silicon.** Use
-  `Device::tensix_grid`. A fused-off tile does not answer, the NoC hangs, and the
-  recovery reset drops the PCIe link. `probe_tile` / `discover_tiles` read tile
-  registers and are not safe on unknown silicon coordinates.
-- **One `Device` per chip.** Busy/idle is chip-wide and not reference-counted.
-- **At idle the Matrix Unit's `Src` reads are unreliable** (divergence row 48), so
-  `PowerPolicy::Manual` callers must raise the chip themselves.
-- Plain reads and writes refuse the local data RAM aperture (`0xFFB1_4000..0xFFB1_E000`):
-  touching it with its core in reset hangs the NoC. Use `Device::local_ram_read` /
-  `local_ram_write`, which check the core first.
-- See "Silicon operating notes" in `docs/completed-plans/phases-0-10-checklist.md`.
+- **Read the grid before touching a Tensix tile.** Nothing answers at a fused-off tile, so the NoC hangs, and the reset
+  that recovers it drops the PCIe link. `probe_tile` and `discover_tiles` are not safe on coordinates you are unsure of.
+- **A plain write is posted.** It can still be in flight when `write` returns, and any agent other than the host may see
+  the old bytes. Use a fenced write when a core or a link will read them next.
+- **One `Device` a chip.** The power state is chip-wide and not reference-counted.
+- **At idle clocks the Matrix Unit reads `Src` unreliably**
+  ([row 48](../../docs/learnings/ttsim-divergence.md)), so `Manual` callers must raise the chip themselves.
+- **Local data RAM** (`0xFFB1_4000..0xFFB1_E000`) does not answer while its core is in reset, which hangs the NoC. Plain
+  reads and writes refuse it; `local_ram_read` and `local_ram_write` check the core first.
+
+More: [silicon-operating-notes.md](../../docs/learnings/silicon-operating-notes.md).

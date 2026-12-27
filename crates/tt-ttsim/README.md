@@ -1,30 +1,21 @@
 # tt-ttsim
 
-A safe wrapper over `libttsim.so` (via `tt-ttsim-sys`) that implements
-`tt_device::Transport`, so every device gate runs bit-exact against the simulator.
-**Development and test only**: `cargo xtask check-no-sim-in-ship` keeps it out of
-every shippable crate's dependency graph.
+A safe wrapper over Tenstorrent's Blackhole simulator (`libttsim.so`, through `tt-ttsim-sys`) that implements
+`tt_device::Transport`, so that device gates run bit-exact without a card. **Development and test only**:
+`cargo xtask check-no-sim-in-ship` keeps it out of every shipped crate.
 
-## Key items
+## What it provides
 
 | Item | What it does |
 |---|---|
-| `Simulator::open()` / `open_path()` | The one-per-process simulator. Neither `Send` nor `Sync`. `chip_count`, `transports()`, `clock(n)`. |
-| `LibTtsim` (`transport`) | The `Transport`. Validates every access against a mirror of ttsim's decode map before calling, returning `TransportError` instead of letting ttsim `_Exit`. |
-| `fork_scope(f)` | Runs simulator work in a forked child, so a fatal ttsim error becomes a test failure that names the test. |
-| `outside_fork(f)` | Library work in the parent (a host reference, say) that must not overlap a fork. |
-| `default_lib_path`, `x2_lib_path`, `x4_lib_path` | Single, dual (P300) and four chip builds in `vendor/`, with this host's architecture suffix (none on x86-64, `_aarch64` on aarch64). |
+| `Simulator::open()`, `open_path()` | The one simulator a process may have; neither `Send` nor `Sync`. `chip_count`, `transport`, `transports`, `clock(n)` |
+| `LibTtsim` | The `Transport`. It checks each access against a copy of ttsim's decode map first, and returns `TransportError` where ttsim would end the process |
+| `fork_scope(f)` | Runs `f` in a forked child, so that a fatal simulator error becomes a failure of the test that caused it |
+| `outside_fork(f)` | For library work in the parent (a burn-flex reference, say) that could hold a lock across a fork |
+| `default_lib_path`, `x2_lib_path`, `x4_lib_path` | The one-, two- and four-chip builds in `vendor/` for this host's architecture |
 
-## Environment
-
-| Variable | Overrides |
-|---|---|
-| `TT_TTSIM_LIB` | The single-chip library (default `vendor/libttsim_bh*.so` for this host) |
-| `TT_TTSIM_LIB_X2` | The dual-chip library (`vendor/libttsim_bh_x2*.so` for this host) |
-| `TT_TTSIM_LIB_X4` | The four-chip library (`vendor/libttsim_bh_x4*.so` for this host) |
-
-Pointing `TT_TTSIM_LIB_X2` at the single-chip build is how the multi-chip gates are
-checked for vacuity.
+`TT_TTSIM_LIB`, `TT_TTSIM_LIB_X2` and `TT_TTSIM_LIB_X4` override those paths. Pointing `TT_TTSIM_LIB_X2` at the one-chip
+build shows whether a two-chip gate proves anything.
 
 ## Test
 
@@ -33,13 +24,12 @@ cargo xtask fetch-ttsim
 cargo test -p tt-ttsim
 ```
 
-`tests/fatality.rs` bypasses the wrapper and proves, inside forked children, that
-the accesses `validate` refuses really are fatal. If one starts passing, the
-matching rule should be deleted, not kept.
+`tests/fatality.rs` goes around the wrapper and shows, in forked children, that the accesses it refuses really are fatal.
+If one starts to pass, delete the matching rule.
 
-## Gotchas
+## Rules
 
-- `init` may be called once per process, and libttsim is not thread safe. Never use
-  it outside `Simulator`, and run test bodies in `fork_scope`.
-- ttsim is not silicon. It models an unharvested chip and differs in logged ways
-  ([`docs/learnings/ttsim-divergence.md`](../../docs/learnings/ttsim-divergence.md)). A simulator pass is evidence about the simulator.
+- The library is initialized once a process and is not thread-safe. Use it only through `Simulator`, in `fork_scope`.
+- The simulator is not the card. It has every tile, no cycle-accurate timing, and
+  [logged differences](../../docs/learnings/ttsim-divergence.md); a pass is evidence about the simulator. Which gates
+  belong on it: [test-tiers.md](../../docs/learnings/test-tiers.md).
