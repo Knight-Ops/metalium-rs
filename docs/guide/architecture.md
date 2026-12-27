@@ -50,6 +50,7 @@ tt-mnist   tt-models   tt-serve          applications
 | `burn-tt` | Burn's operations over `tt-kernels` | Fall back to the host for arithmetic |
 | `tt-ttsim`, `tt-ttsim-sys` | The simulator's `Transport` | Reach a shipped crate |
 | `tt-dummy` | A `Transport` that executes nothing, for planning without a card | Reach a shipped crate |
+| `tt-quant` | Offline quantization of a model's matrices to BFP8, BFP4 and BFP2; a card can compute its large products | Reach a shipped crate |
 | `tt-tests`, `burn-tt-conformance` | The gates; Burn's own backend tests | Reach a shipped crate |
 
 `xtask/src/ship.rs` lists every workspace crate as `SHIPPABLE` or `DEV_ONLY`, and CI enforces two boundaries:
