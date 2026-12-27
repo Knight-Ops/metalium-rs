@@ -224,6 +224,12 @@ impl Point {
         let tensors = r.all(Kept::read).ok_or_else(whole)?;
         let traces = r.all(KeptTrace::read).filter(|_| r.0.is_empty());
         let traces = traces.ok_or_else(whole)?;
+        let on_cards = |t: &KeptTrace| {
+            t.cards.len() == t.parts.len() && t.cards.iter().all(|&c| c < self.devices.len())
+        };
+        if !traces.iter().all(on_cards) {
+            return Err(whole());
+        }
         if cards.iter().map(|c| c.bytes).sum::<usize>() != contents.len() {
             return Err(whole());
         }
@@ -305,7 +311,7 @@ impl Point {
                 let (id, every) = (t.id, every.clone());
                 match self.devices.len() {
                     2.. => {
-                        let devices = self.devices.clone();
+                        let devices = t.cards.iter().map(|&c| self.devices[c]).collect();
                         let trace = GroupTrace::from_parts(devices, id, parts, every)?;
                         restored.groups.insert(t.name, trace);
                     }
@@ -363,13 +369,18 @@ impl Point {
         }
         let mut of_traces = Vec::new();
         for (name, trace) in traces {
-            let (id, numerics, parts) = match (trace, self.devices.len()) {
+            let (id, numerics, cards, parts) = match (trace, self.devices.len()) {
                 (Trace::One(t), 1) => {
                     let (inputs, outputs) = t.parts();
                     let parts = vec![(inputs.iter().collect::<Vec<_>>(), outputs)];
-                    (t.id(), t.numerics(), parts)
+                    (t.id(), t.numerics(), vec![0], parts)
                 }
-                (Trace::Group(t), 2..) => (t.id(), Numerics::Reference, t.parts()),
+                (Trace::Group(t), 2..) => {
+                    let at = |d| self.devices.iter().position(|of| of == d);
+                    let cards = t.devices().iter().map(at).collect::<Option<Vec<_>>>();
+                    let cards = cards.ok_or("a trace to keep is on another device")?;
+                    (t.id(), Numerics::Reference, cards, t.parts())
+                }
                 _ => return Err(format!("the trace {name} is not of these cards")),
             };
             let mut named_parts: Vec<GroupPart<Named>> = Vec::new();
@@ -378,11 +389,11 @@ impl Point {
                 let outputs = outputs.into_iter().map(|(k, t)| Ok((k, named(t)?)));
                 named_parts.push((inputs, outputs.collect::<Result<_, String>>()?));
             }
-            of_traces.push((name, id, numerics, named_parts));
+            of_traces.push((name, id, numerics, cards, named_parts));
         }
 
         let every = || {
-            let parts = of_traces.iter().flat_map(|t| &t.3);
+            let parts = of_traces.iter().flat_map(|t| &t.4);
             let of = parts.flat_map(|(i, o)| i.iter().chain(o.iter().map(|o| &o.1)));
             kept.iter().chain(of)
         };
@@ -440,10 +451,11 @@ impl Point {
         w.bytes(&group_traces);
         let put = |w: &mut Writer, t: &Named| t.kept.write(engine[&(t.kept.card, t.id)], w);
         w.all(&kept, put);
-        w.all(&of_traces, |w, (name, id, numerics, parts)| {
+        w.all(&of_traces, |w, (name, id, numerics, cards, parts)| {
             w.text(name);
             w.u64(*id);
             w.flag(*numerics == Numerics::Performance);
+            w.all(cards, |w, &c| w.len(c));
             w.all(parts, |w, (inputs, outputs)| {
                 w.all(inputs, put);
                 w.all(outputs, |w, (kind, t)| {
@@ -598,7 +610,9 @@ struct KeptTrace {
     name: String,
     id: u64,
     numerics: Numerics,
-    /// A card's inputs and outputs each.
+    /// Which of the build's cards it is of.
+    cards: Vec<usize>,
+    /// Each of `cards`' inputs and outputs.
     parts: Vec<GroupPart<Kept>>,
 }
 
@@ -611,6 +625,7 @@ impl KeptTrace {
                 true => Numerics::Performance,
                 false => Numerics::Reference,
             },
+            cards: r.all(Reader::size)?,
             parts: r.all(|r| {
                 let inputs = r.all(Kept::read)?;
                 let outputs = r.all(|r| {

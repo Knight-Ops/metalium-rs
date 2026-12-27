@@ -8,7 +8,9 @@
 //! * a step of all four cards that gathers and updates each card's state replays, its inputs new
 //!   and any card held back, as the same step run on one card;
 //! * traces of single cards run together, on some of the cards or all;
-//! * refused by name: cards that are not neighbours, a trace of some of a mesh's cards.
+//! * two stages of two shards each, a set of traces over a stage's cards, step at once on inputs of
+//!   their own and apart, as the same steps run on one card;
+//! * refused by name: cards that are not neighbours, a card in two traces of one slot.
 
 #![cfg(not(feature = "silicon"))]
 // `c` names a card.
@@ -17,7 +19,7 @@
 use burn_tensor::{Tensor, TensorData, TensorPrimitive};
 use burn_tt::distributed::{all_reduce_with, HostStaged, ReduceOp};
 use burn_tt::mesh_group::{
-    all_gather, run_slot, send_into, Ethernet, GroupStateTraces, GroupTrace, Slot,
+    all_gather, run_groups, run_slot, send_into, Ethernet, GroupSlot, GroupStateTraces, Slot,
 };
 use burn_tt::{
     InputPayload, LayoutSpec, TileChoice, TracedInference, TtBackend, TtDevice, TtTensor,
@@ -236,10 +238,87 @@ fn a_slot_replays_a_trace_a_card_on_those_that_have_one() {
                 );
             }
         }
-        // A trace of some of the mesh's cards.
-        let x = [0, 1].map(|c| [native(&on(vec![0.0; 32 * 64], shape, &d[c]))]);
-        let e = GroupTrace::capture(&d[..2], &x, || (Vec::<Vec<TtTensor>>::new(), Vec::new()));
-        let e = e.err().expect("half a mesh").to_string();
-        assert!(e.contains("every card of one mesh"), "{e}");
+    });
+}
+
+/// A stage's step on `d`, two shards: each card's product, gathered and added in shard order into
+/// its state, `state = state / 2 + sum`.
+fn stage(d: &[TtDevice], seed: u64) -> GroupStateTraces<u8> {
+    let shape = [32, 128];
+    let zeros = |d: &TtDevice| native(&on(vec![0.0; 32 * 128], shape, d));
+    let w = |i: usize| on(values(seed + i as u64, 128 * 128), [128, 128], &d[i]);
+    let ws = [w(0), w(1)];
+    let x: Vec<[TtTensor; 1]> = d.iter().map(|d| [zeros(d)]).collect();
+    let state: Vec<Vec<TtTensor>> = d.iter().map(|d| vec![zeros(d)]).collect();
+    let mut set = GroupStateTraces::new(d, state.clone()).unwrap();
+    let step = || {
+        let made = [0, 1].map(|i| [native(&of(&x[i][0]).matmul(ws[i].clone()))]);
+        let got = all_gather(&[&made[0], &made[1]]).unwrap();
+        let new = [0, 1].map(|i| {
+            let sum = of(&got[i][0][0]) + of(&got[i][1][0]);
+            vec![native(&(of(&state[i][0]).mul_scalar(0.5) + sum))]
+        });
+        let outs = new
+            .each_ref()
+            .map(|n| vec![native(&of(&n[0]).mul_scalar(1.0))]);
+        (outs, new)
+    };
+    set.capture(0, &x, step).unwrap();
+    set
+}
+
+#[test]
+fn two_stages_of_two_shards_step_at_once_and_apart() {
+    four(|d| {
+        let layout = LayoutSpec::parse("cards=0,1,2,3;tp=2;pp=2").unwrap();
+        let on_card = |c: &u16| d[*c as usize];
+        let cards = [0, 1].map(|s| {
+            layout
+                .stage_cards(s)
+                .iter()
+                .map(on_card)
+                .collect::<Vec<_>>()
+        });
+        let sets = [stage(&cards[0], 70), stage(&cards[1], 80)];
+        let traces = sets.each_ref().map(|s| s.get(0).unwrap());
+        // The same on one card, from where the captures' passes left each stage's state.
+        let ws =
+            [70, 80].map(|seed| [0, 1].map(|i| on(values(seed + i, 128 * 128), [128, 128], &d[0])));
+        let mut one = sets.each_ref().map(|s| {
+            let v = read(&s.state()[0][0]).into_iter().map(f32::from_bits);
+            on(v.collect(), [32, 128], &d[0])
+        });
+        for (round, which) in [&[0, 1][..], &[1], &[0], &[0], &[1, 0], &[0, 1]]
+            .into_iter()
+            .enumerate()
+        {
+            let x = |s: usize| {
+                [0, 1].map(|i| values(100 + 10 * round as u64 + 2 * s as u64 + i, 32 * 128))
+            };
+            let slots = which.iter().map(|&s| GroupSlot {
+                trace: traces[s],
+                inputs: x(s).map(|x| vec![Some(InputPayload::F32(x))]).to_vec(),
+                outputs: vec![&[0]; 2],
+            });
+            let runs = run_groups(slots.collect()).unwrap();
+            assert_eq!(runs.len(), which.len());
+            for (&s, run) in which.iter().zip(&runs) {
+                let [a, b] = x(s).map(|x| on(x, [32, 128], &d[0]));
+                let sum = a.matmul(ws[s][0].clone()) + b.matmul(ws[s][1].clone());
+                one[s] = one[s].clone().mul_scalar(0.5) + sum;
+                let want = read(&native(&one[s]));
+                for (i, run) in run.runs.iter().enumerate() {
+                    let got = bits(run.outputs[0].as_f32().unwrap());
+                    assert_eq!(got, want, "round {round}, stage {s}, shard {i}");
+                }
+            }
+        }
+        let slot = |s: usize| GroupSlot {
+            trace: traces[s],
+            inputs: vec![vec![None]; 2],
+            outputs: vec![&[]; 2],
+        };
+        let e = run_groups(vec![slot(0), slot(0)]).unwrap_err().to_string();
+        assert!(e.contains("each card once"), "{e}");
     });
 }

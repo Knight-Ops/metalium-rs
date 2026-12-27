@@ -255,14 +255,17 @@ pub struct Move<'a> {
 /// cards' ops ring and wait for.
 #[derive(Clone)]
 struct Captured {
+    /// The cards it is of.
+    cards: Vec<usize>,
     lists: Vec<Vec<Entry>>,
     /// Each exchange's part of `lists`, in order ([`meter`]).
     exchanges: Vec<ExchangeRecord>,
 }
 
 impl Captured {
-    fn of(lanes: usize) -> Self {
+    fn of(cards: &[usize], lanes: usize) -> Self {
         Captured {
+            cards: cards.to_vec(),
             lists: vec![Vec::new(); lanes],
             exchanges: Vec::new(),
         }
@@ -282,9 +285,25 @@ fn arrived_at(words: NocCoord<Noc0>) -> Signal {
     Signal::Tensix(words, tt_isa::dm::credit_word(ARRIVED))
 }
 
-/// A mesh trace: each card's session trace and the transfers its replay
+/// How [`Mesh::begin_trace_as`] opens a capture on each card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Begin {
+    Plain,
+    /// As a residency plan pass ([`Session::begin_trace_planning`]): each card plans its own capture,
+    /// the tensors its exchanges send and receive kept in GDDR (the E1s read and write them there:
+    /// `crate::residency::Graph`). Where a card makes a plan, its part of the trace is not stored
+    /// and the mesh trace can only be released.
+    Planning,
+    /// Applying each card's last plan ([`Session::begin_trace_planned_as`], kept under the key).
+    Planned(u64),
+    /// Applying each card's plan kept under the key ([`Session::begin_trace_cached`]).
+    Cached(u64),
+}
+
+/// A mesh trace: the session trace of each card it is of and the transfers its replay
 /// sends, in order.
 pub struct MeshTrace {
+    /// By `captured.cards`.
     traces: Vec<TraceId>,
     captured: Captured,
     /// This mesh's number for it: which trace's transfers a sender's list holds
@@ -1040,6 +1059,14 @@ impl<T: Transport> Mesh<T> {
         let mut bytes = vec![0; self.lanes.len()];
         for (i, m) in moves.iter().enumerate() {
             let (from, to) = (m.from, m.to);
+            if let Some(c) = &self.capture {
+                if !(c.cards.contains(&from) && c.cards.contains(&to)) {
+                    return Err(MeshError::Refused(format!(
+                        "a move from card {from} to card {to} in a capture of cards {:?}",
+                        c.cards
+                    )));
+                }
+            }
             let l = self.lane(from, to).ok_or_else(|| {
                 MeshError::Refused(format!(
                     "card {from} has no link to card {to}: a tensor goes from a card to its \
@@ -1631,83 +1658,77 @@ impl<T: Transport> Mesh<T> {
     /// Open a capture on every card: the ops and exchanges until
     /// [`Mesh::end_trace`] run now and are recorded.
     pub fn begin_trace(&mut self) -> Result<()> {
-        if self.capture.is_some() {
-            return Err(MeshError::Refused("a mesh capture is open".into()));
+        let all: Vec<usize> = (0..self.len()).collect();
+        self.begin_trace_as(&all, Begin::Plain).map(|_| ())
+    }
+
+    /// Open a capture on `cards` as `begin` says, one of them without a plan to apply capturing
+    /// plainly. `false`, beginning nothing, where none has one. The mesh's other cards run on; an
+    /// exchange that is not between `cards` is refused until [`Mesh::end_trace`].
+    pub fn begin_trace_as(&mut self, cards: &[usize], begin: Begin) -> Result<bool> {
+        let named = |(i, c): (usize, &usize)| *c < self.len() && !cards[..i].contains(c);
+        if cards.is_empty() || !cards.iter().enumerate().all(named) {
+            return Err(MeshError::Refused(format!(
+                "a capture of cards {cards:?} of {}",
+                self.len()
+            )));
         }
-        for (c, card) in self.cards.iter_mut().enumerate() {
-            card.session.begin_trace().map_err(on(c))?;
-        }
-        self.capture = Some(Captured::of(self.lanes.len()));
-        Ok(())
-    }
-
-    /// [`Mesh::begin_trace`] as a residency plan pass on each card (`Session::begin_trace_planning`):
-    /// each card plans its own capture, the tensors its exchanges send and receive kept in GDDR
-    /// (the E1s read and write them there: `crate::residency::Graph`). Where a card makes a plan,
-    /// its half of the trace is not stored and the mesh trace can only be released.
-    pub fn begin_trace_planning(&mut self) -> Result<()> {
-        self.begin_each(|s| s.begin_trace_planning().map(|()| true))
-            .map(|_| ())
-    }
-
-    /// Whether any card's last plan pass made a plan ([`Session::has_pending_plan`]).
-    pub fn has_pending_plan(&self) -> bool {
-        self.cards.iter().any(|c| c.session.has_pending_plan())
-    }
-
-    /// A capture applying each card's last plan ([`Session::begin_trace_planned_as`], kept under
-    /// `key`); a card without one captures plainly. `false`, beginning nothing, if none has one.
-    pub fn begin_trace_planned(&mut self, key: u64) -> Result<bool> {
-        if !self.has_pending_plan() {
-            return Ok(false);
-        }
-        self.begin_each(|s| s.begin_trace_planned_as(key))
-    }
-
-    /// [`Session::keep_plan_as`] on each card, each its own half's plan.
-    pub fn keep_plan_as(&mut self, key: u64, name: &str) {
-        for (c, card) in self.cards.iter_mut().enumerate() {
-            card.session.keep_plan_as(key, &format!("{name}, card {c}"));
+        match begin {
+            Begin::Plain => self.begin_each(cards, |s| s.begin_trace().map(|()| true)),
+            Begin::Planning => self.begin_each(cards, |s| s.begin_trace_planning().map(|()| true)),
+            Begin::Planned(_) if !self.has_pending_plan(cards) => Ok(false),
+            Begin::Planned(key) => self.begin_each(cards, |s| s.begin_trace_planned_as(key)),
+            Begin::Cached(key) if !self.has_plan(cards, key) => Ok(false),
+            Begin::Cached(key) => self.begin_each(cards, |s| s.begin_trace_cached(key)),
         }
     }
 
-    /// Whether [`Mesh::begin_trace_cached`] would apply a plan: a card keeps one under `key`, and
-    /// each that does not is known to plan nothing. One card's file of an earlier process lost, the
+    /// Whether the last plan pass of any of `cards` made a plan ([`Session::has_pending_plan`]).
+    pub fn has_pending_plan(&self, cards: &[usize]) -> bool {
+        let mut cards = cards.iter().map(|&c| &self.cards[c]);
+        cards.any(|c| c.session.has_pending_plan())
+    }
+
+    /// [`Session::keep_plan_as`] on each of `cards`, each its own part's plan.
+    pub fn keep_plan_as(&mut self, cards: &[usize], key: u64, name: &str) {
+        for &c in cards {
+            let session = &mut self.cards[c].session;
+            session.keep_plan_as(key, &format!("{name}, card {c}"));
+        }
+    }
+
+    /// Whether [`Begin::Cached`] would apply a plan on `cards`: one keeps it under `key`, and each
+    /// that does not is known to plan nothing. One card's file of an earlier process lost, the
     /// others' are not used either: all plan again.
-    pub fn has_plan(&mut self, key: u64) -> bool {
+    pub fn has_plan(&mut self, cards: &[usize], key: u64) -> bool {
         // Every card asked: each reads its own.
-        let has: Vec<bool> = (self.cards.iter_mut())
-            .map(|c| c.session.has_plan(key))
+        let has: Vec<(bool, bool)> = (cards.iter())
+            .map(|&c| {
+                let session = &mut self.cards[c].session;
+                (session.has_plan(key), session.plans_nothing(key))
+            })
             .collect();
-        let lost = (self.cards.iter().zip(&has)).any(|(c, &h)| !h && !c.session.plans_nothing(key));
+        let lost = has.iter().any(|&(has, nothing)| !has && !nothing);
         if lost {
-            for c in &mut self.cards {
-                c.session.drop_plan(key);
+            for &c in cards {
+                self.cards[c].session.drop_plan(key);
             }
         }
-        !lost && has.contains(&true)
+        !lost && has.iter().any(|h| h.0)
     }
 
-    /// A capture applying each card's plan kept under `key` ([`Session::begin_trace_cached`]); a
-    /// card without one captures plainly. `false`, beginning nothing, if none keeps one.
-    pub fn begin_trace_cached(&mut self, key: u64) -> Result<bool> {
-        if !self.has_plan(key) {
-            return Ok(false);
-        }
-        self.begin_each(|s| s.begin_trace_cached(key))
-    }
-
-    /// Open a capture on each card by `begin` (`true`: begun), or plainly where it begins nothing;
-    /// `true` if any card's `begin` began. A card that fails ends what the others began.
+    /// Open a capture on each of `cards` by `begin` (`true`: begun), or plainly where it begins
+    /// nothing; `true` if any card's `begin` began. A card that fails ends what the others began.
     fn begin_each(
         &mut self,
+        cards: &[usize],
         begin: impl Fn(&mut Session<T>) -> std::result::Result<bool, TensorError>,
     ) -> Result<bool> {
         if self.capture.is_some() {
             return Err(MeshError::Refused("a mesh capture is open".into()));
         }
         let mut any = false;
-        for c in 0..self.cards.len() {
+        for (i, &c) in cards.iter().enumerate() {
             let session = &mut self.cards[c].session;
             let begun = begin(session).and_then(|b| match b {
                 true => Ok(true),
@@ -1716,16 +1737,17 @@ impl<T: Transport> Mesh<T> {
             match begun {
                 Ok(b) => any |= b,
                 Err(e) => {
-                    for card in &mut self.cards[..c] {
-                        if let Ok(t) = card.session.end_trace() {
-                            let _ = card.session.release_trace(t);
+                    for &c in &cards[..i] {
+                        let session = &mut self.cards[c].session;
+                        if let Ok(t) = session.end_trace() {
+                            let _ = session.release_trace(t);
                         }
                     }
                     return Err(on(c)(e));
                 }
             }
         }
-        self.capture = Some(Captured::of(self.lanes.len()));
+        self.capture = Some(Captured::of(cards, self.lanes.len()));
         Ok(any)
     }
 }
@@ -1744,24 +1766,26 @@ where
             .capture
             .take()
             .ok_or_else(|| MeshError::Refused("no mesh capture is open".into()))?;
-        let ended = self.each_card(|_, s| s.end_trace());
-        let mut traces = Vec::with_capacity(ended.len());
-        if ended.iter().all(|r| r.is_ok()) {
-            traces.extend(ended.into_iter().flatten());
-        } else {
-            let mut first = None;
-            for (c, r) in ended.into_iter().enumerate() {
-                match r {
-                    Ok(t) => {
-                        let _ = self.cards[c].session.release_trace(t);
-                    }
-                    Err(e) => {
-                        first.get_or_insert(on(c)(e));
-                    }
+        let cards = &captured.cards;
+        let ended = self.each_card(|c, s| cards.contains(&c).then(|| s.end_trace()));
+        let mut ended: Vec<_> = ended.into_iter().map(Some).collect();
+        let mut traces = Vec::with_capacity(cards.len());
+        let mut failed = None;
+        for &c in cards {
+            match ended[c].take().flatten().expect("each card once") {
+                Ok(t) => traces.push((c, t)),
+                Err(e) => {
+                    failed.get_or_insert(on(c)(e));
                 }
             }
-            return Err(first.expect("a card failed"));
         }
+        if let Some(e) = failed {
+            for (c, t) in traces {
+                let _ = self.cards[c].session.release_trace(t);
+            }
+            return Err(e);
+        }
+        let traces = traces.into_iter().map(|(_, t)| t).collect();
         let id = self.next_trace;
         self.next_trace += 1;
         // What each sender's loaded list holds against what its descriptors fit, in the startup
@@ -1825,21 +1849,38 @@ where
     /// after card 0 and every exchange waited for it (the data-parallel
     /// lane's meter, MNIST's 0.435-ms replay issue).
     pub fn replay(&mut self, t: &MeshTrace) -> Result<()> {
+        self.replay_all(&[t])
+    }
+
+    /// [`Mesh::replay`] of several traces at once, no two of them of the same card.
+    pub fn replay_all(&mut self, ts: &[&MeshTrace]) -> Result<()> {
         self.usable()?;
+        let of: Vec<usize> = ts.iter().flat_map(|t| t.cards()).copied().collect();
+        if (1..of.len()).any(|i| of[..i].contains(&of[i])) {
+            return Err(MeshError::Refused(format!(
+                "traces of cards {of:?} replayed at once: each card once"
+            )));
+        }
+        // A lane's list is the trace's that has its ends: of the cards' own traces, one at most.
+        let lists: Vec<Option<(u64, &[Entry])>> = (0..self.lanes.len())
+            .map(|l| {
+                let mut lists = ts.iter().map(|t| (t.id, &t.captured.lists[l][..]));
+                lists.find(|(_, list)| !list.is_empty())
+            })
+            .collect();
         let mut streams: Vec<Option<QueueStream>> = self.lanes.iter().map(|_| None).collect();
         for s in 0..self.lanes.len() {
-            let list = &t.captured.lists[s];
-            if list.is_empty() {
+            let Some((id, list)) = lists[s] else {
                 continue;
-            }
+            };
             let (entries, pieces) = list_size(list.iter());
             let probe = PROBE_STREAM_SLOTS.load(std::sync::atomic::Ordering::Relaxed);
             if probe == 0 && tt_isa::eth::mover::queue::fits(entries, pieces) {
-                if self.lanes[s].loaded == Some(t.id) {
+                if self.lanes[s].loaded == Some(id) {
                     self.settle_sender(s)?;
                 } else {
                     self.load(s, list)?;
-                    self.lanes[s].loaded = Some(t.id);
+                    self.lanes[s].loaded = Some(id);
                 }
             } else {
                 streams[s] = Some(self.stream_start(s, list, probe)?);
@@ -1848,9 +1889,9 @@ where
         for c in &mut self.cards {
             c.session.defer_sync(true);
         }
-        let traces = &t.traces;
-        let issued = self.each_card(|c, s| s.replay(traces[c]));
-        // Refilled while both cards run, before any sync a card's session deferred: a sync
+        let part = |c: usize| ts.iter().find_map(|t| t.on(c));
+        let issued = self.each_card(|c, s| part(c).map_or(Ok(()), |t| s.replay(t)));
+        // Refilled while the cards run, before any sync a card's session deferred: a sync
         // would wait for exchanges whose transfers are not yet written.
         let all_issued = issued.iter().all(|r| r.is_ok());
         let streamed = match all_issued {
@@ -1880,8 +1921,9 @@ where
                 first = r.and(finished).map_err(on(c));
             }
         }
-        for (lane, list) in self.lanes.iter_mut().zip(&t.captured.lists) {
-            lane.rung = lane.rung.wrapping_add(list.len() as u32);
+        for (lane, list) in self.lanes.iter_mut().zip(&lists) {
+            let sent = list.map_or(0, |(_, list)| list.len() as u32);
+            lane.rung = lane.rung.wrapping_add(sent);
         }
         // A card whose replay was not issued says why; otherwise a failed stream does.
         match all_issued {
@@ -2116,9 +2158,20 @@ where
 }
 
 impl MeshTrace {
-    /// Each card's session trace, in card order.
+    /// The cards it is of, in the order its capture named them.
+    pub fn cards(&self) -> &[usize] {
+        &self.captured.cards
+    }
+
+    /// Each card's session trace, in the order of [`MeshTrace::cards`].
     pub fn traces(&self) -> &[TraceId] {
         &self.traces
+    }
+
+    /// Card `c`'s session trace, if it is of that card.
+    pub fn on(&self, c: usize) -> Option<TraceId> {
+        let i = self.cards().iter().position(|&of| of == c)?;
+        Some(self.traces[i])
     }
 
     /// The capture's exchanges, in order, each with what its senders send ([`meter`]).
@@ -2138,7 +2191,11 @@ impl<T: Transport> Mesh<T> {
     /// (`Session::take_snapshot_beside`): which trace each card's is, and what its senders send.
     /// Refused where a transfer is not what a capture makes ([`pack`]).
     pub fn write_trace(&self, t: &MeshTrace, w: &mut Writer) -> Result<()> {
-        t.traces.iter().for_each(|id| w.u64(id.raw()));
+        w.len(t.traces.len());
+        for (c, id) in t.cards().iter().zip(&t.traces) {
+            w.len(*c);
+            w.u64(id.raw());
+        }
         for (list, lane) in t.captured.lists.iter().zip(&self.lanes) {
             w.len(list.len());
             for e in list {
@@ -2184,10 +2241,11 @@ impl<T: Transport> Mesh<T> {
         }
         let (n, lanes) = (self.lanes.len(), &self.lanes);
         let read = |r: &mut Reader| {
-            let traces: Option<Vec<_>> = (channels.iter())
-                .map(|_| r.u64().map(TraceId::from_raw))
-                .collect();
-            let traces = traces?;
+            let of = r.all(|r| {
+                let c = r.size().filter(|&c| c < channels.len())?;
+                Some((c, TraceId::from_raw(r.u64()?)))
+            })?;
+            let (cards, traces) = of.into_iter().unzip();
             let place = |r: &mut Reader, c: usize| {
                 let (channel, at) = (r.u64()?, r.u64()?);
                 let mut of = channels[c].iter();
@@ -2224,7 +2282,12 @@ impl<T: Transport> Mesh<T> {
                     tensor_bytes,
                 })
             })?;
-            Some((traces, Captured { lists, exchanges }))
+            let captured = Captured {
+                cards,
+                lists,
+                exchanges,
+            };
+            Some((traces, captured))
         };
         Ok(read(r).map(|(traces, captured)| {
             let id = self.next_trace;
@@ -2244,8 +2307,8 @@ impl<T: Transport> Mesh<T> {
                 l.loaded = None;
             }
         }
-        for (c, card) in self.cards.iter_mut().enumerate() {
-            card.session.release_trace(t.traces[c]).map_err(on(c))?;
+        for (&c, &id) in t.cards().iter().zip(&t.traces) {
+            self.cards[c].session.release_trace(id).map_err(on(c))?;
         }
         Ok(())
     }

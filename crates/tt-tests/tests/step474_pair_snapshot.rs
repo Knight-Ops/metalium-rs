@@ -7,14 +7,19 @@
 //!   for bit, in processes of their own.
 //! - **Both cards are as they were or neither is changed**: one tile more on card 1 alone, or another weight
 //!   there, and the build is made anew, right.
+//! - **Traces of some of a mesh's cards each** (two stages of two shards) are put back on their own.
 //! - **A card alone keeps no trace that exchanges**: its half would wait for a card that does not send.
 //!
 //! The control: the other weight gives other states, so a snapshot of the first put back would show.
 
 use burn::tensor::{Tensor, TensorData, TensorPrimitive};
+#[cfg(not(feature = "silicon"))]
+use burn_tt::mesh_group::{run_groups, GroupSlot, GroupTrace};
 use burn_tt::mesh_pair::{exchange_many, PairStateTraces};
 use burn_tt::snapshot::{self, Identity, Point};
 use burn_tt::{InputPayload, TtBackend, TtDevice, TtTensor};
+#[cfg(not(feature = "silicon"))]
+use tt_tests::burn_device::with_mesh_group;
 use tt_tests::burn_device::{with_mesh_pair, Config};
 
 type T2 = Tensor<TtBackend, 2>;
@@ -176,5 +181,95 @@ fn a_pair_s_build_put_back_replays_as_the_one_that_was_made() {
         (want, 1),
         "the same tile more"
     );
+    std::fs::remove_dir_all(&at).unwrap();
+}
+
+/// [`replayed`] of a build of four cards: a trace over cards 0 and 1 and one over 3 and 2, replayed
+/// at once and then the second alone.
+#[cfg(not(feature = "silicon"))]
+fn staged(dir: &std::path::Path) -> (Vec<u32>, u32) {
+    let out = std::env::temp_dir().join(format!("tt-stage-replays-{}", std::process::id()));
+    with_mesh_group(Config::default(), 4, |d| {
+        std::env::set_var("TT_TRACE_SNAPSHOTS", "1");
+        std::env::set_var("TT_CACHE_DIR", dir);
+        let w: Vec<T2> = (0..4)
+            .map(|c| on(1 + c as u64, [WIDTH, WIDTH], &d[c]))
+            .collect();
+        let of_model = Identity {
+            model: "two stages' toy".into(),
+            files: "none".into(),
+        };
+        let point = Point::here(d, &of_model, "both");
+        let names = ["0", "1"].map(String::from).to_vec();
+        let kept = point.as_ref().and_then(|p| p.restore(&[names]));
+        let traces = match kept {
+            Some(mut kept) => ["0", "1"].map(|n| kept.groups.remove(n).unwrap()),
+            None => {
+                let traces = [[0, 1], [3, 2]].map(|cards| {
+                    let x = cards.map(|c| [native(&on(4, [32, WIDTH], &d[c]))]);
+                    let pass = || {
+                        let y = [0, 1].map(|i| of(&x[i][0]).matmul(w[cards[i]].clone()));
+                        let y = y.map(|y| native(&y));
+                        let [r0, r1] = exchange_many([&y[..1], &y[1..]]).unwrap();
+                        let sum = [(&y[0], &r0[0]), (&y[1], &r1[0])];
+                        let sum = sum.map(|(a, b)| vec![native(&(of(a) + of(b)))]);
+                        (sum, Vec::new())
+                    };
+                    let on = cards.map(|c| d[c]);
+                    GroupTrace::capture(on, [&x[0], &x[1]], pass).unwrap().0
+                });
+                if let Some(point) = point {
+                    let named = traces.iter().enumerate();
+                    let named: Vec<_> = named.map(|(i, t)| (i.to_string(), t.into())).collect();
+                    point.save(&[], &named);
+                }
+                traces
+            }
+        };
+        let mut words = Vec::new();
+        for (round, which) in [&[0, 1][..], &[1]].into_iter().enumerate() {
+            let slots = which.iter().map(|&s| {
+                let seed = |c: usize| (20 + 4 * round + 2 * s + c) as u64;
+                let x = |c| vec![Some(InputPayload::F32(values(32 * WIDTH, seed(c))))];
+                GroupSlot {
+                    trace: &traces[s],
+                    inputs: vec![x(0), x(1)],
+                    outputs: vec![&[0]; 2],
+                }
+            });
+            for run in run_groups(slots.collect()).unwrap() {
+                let [a, b] = &run.runs[..] else {
+                    panic!("two cards a stage")
+                };
+                let of = |r: &burn_tt::GenericTraceRun| {
+                    let y = r.outputs[0].as_f32().unwrap().iter();
+                    y.map(|x| x.to_bits()).collect::<Vec<_>>()
+                };
+                assert_eq!(of(a), of(b), "both shards have the sum");
+                words.extend(of(a));
+            }
+        }
+        snapshot::wait();
+        words.push(snapshot::restored() as u32);
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(&out, bytes).unwrap();
+    });
+    let bytes = std::fs::read(&out).unwrap();
+    std::fs::remove_file(&out).unwrap();
+    let words = bytes.chunks_exact(4);
+    let words = words.map(|w| u32::from_le_bytes(w.try_into().unwrap()));
+    let mut words: Vec<u32> = words.collect();
+    let restored = words.pop().unwrap();
+    (words, restored)
+}
+
+#[test]
+#[cfg(not(feature = "silicon"))]
+fn two_stages_traces_are_put_back_on_their_own_cards() {
+    let at = std::env::temp_dir().join(format!("tt-stage-builds-{}", std::process::id()));
+    let (want, restored) = staged(&at);
+    assert!(want.iter().any(|w| w << 1 != 0), "sums of zeros");
+    assert_eq!(restored, 0, "the first is built");
+    assert_eq!(staged(&at), (want, 1), "the second put back");
     std::fs::remove_dir_all(&at).unwrap();
 }

@@ -60,8 +60,8 @@ Built: [Mesh groups](../guide/multi-card.md#mesh-groups-a-device-a-card). What l
 
 - `LayoutSpec` refuses layouts with a hop between cards that are no neighbours: `tp >= 3` or `tp = 2, pp >= 3`, with
   several stages. Two shards by two stages is the only hybrid a ring takes.
-- `GroupTrace` takes every card of its mesh. A stage of several shards in a larger mesh therefore needs either a trace
-  of some of the cards or one trace of all of them a slot: step 3 decides.
+- `GroupTrace` and `GroupStateTraces` take some of a mesh's cards, and `run_groups` replays several of them at once: a
+  stage of several shards has traces of its own cards.
 - Models call the `mesh_pair` wrappers until steps 3 and 4 move them.
 
 ### Step 3: Shared sharding and N-stage pipeline abstractions
@@ -79,8 +79,7 @@ New file: `crates/tt-models/src/parallel.rs`. Modified: [pipeline.rs](../../crat
      estimated time (accounting for embeddings on stage 0 and `lm_head` + MTP on the last stage), not bare `layers / S`.
 2. **Hybrid `TP x PP`.** `Schedule` and `TracedPipeline` take any number of stages of one card
    ([Layer pipeline](../guide/multi-card.md#layer-pipeline)). For stages in shards:
-   - A stage owns a `tp`-wide slice of cards, its traces `GroupStateTraces` of those. A mesh trace is of all the mesh's
-     cards today: let one be of some, and let a replay take several of cards that are not each other's.
+   - A stage owns a `tp`-wide slice of cards, its traces `GroupStateTraces` of those, a slot one `run_groups`.
    - A hop sends shard `r` of stage `s` to shard `r` of stage `s + 1`, all in one exchange (`mesh_group::send_into`
      takes it already).
 3. **Gates:**

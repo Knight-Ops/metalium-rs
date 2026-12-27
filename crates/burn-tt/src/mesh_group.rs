@@ -52,16 +52,7 @@ pub struct GroupRun {
     pub wait: std::time::Duration,
 }
 
-/// How a capture on every card opens (`Mesh::begin_trace` and its planned forms): plainly, as a
-/// residency plan pass, or applying each card's last plan (kept under the key) or the one kept
-/// under a key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Begin {
-    Plain,
-    Planning,
-    Planned(u64),
-    Cached(u64),
-}
+pub use tt_kernels::mesh::Begin;
 
 /// Tensors copied into a neighbour's existing ones ([`GroupOps::send_into`]): from card, to card,
 /// what is sent and what takes it, as the engines number them.
@@ -93,30 +84,25 @@ pub trait GroupOps {
         &mut self,
         jobs: Vec<Option<SlotJob>>,
     ) -> Result<Vec<Option<GenericTraceRun>>, TtError>;
-    /// Open a capture on every card as `begin` says; `false`, opening nothing, where it applies a
-    /// residency plan and no card has one.
-    fn begin_trace(&mut self, begin: Begin) -> Result<bool, TtError>;
-    /// Each card's plan captured under `key` kept for later processes as `name`
+    /// Open a capture on `cards` as `begin` says; `false`, opening nothing, where it applies a
+    /// residency plan and none of them has one (`Mesh::begin_trace_as`).
+    fn begin_trace(&mut self, cards: &[usize], begin: Begin) -> Result<bool, TtError>;
+    /// Each of `cards`' plan captured under `key` kept for later processes as `name`
     /// (`Mesh::keep_plan_as`).
-    fn keep_plan_as(&mut self, key: u64, name: &str);
-    /// Whether any card's last plan pass made a plan (`Mesh::has_pending_plan`).
-    fn has_pending_plan(&mut self) -> bool;
-    /// Every card's program cache cleared of what no trace holds, and their next captures' small
+    fn keep_plan_as(&mut self, cards: &[usize], key: u64, name: &str);
+    /// Whether the last plan pass of any of `cards` made a plan (`Mesh::has_pending_plan`).
+    fn has_pending_plan(&mut self, cards: &[usize]) -> bool;
+    /// The program caches of `cards` cleared of what no trace holds, and their next captures' small
     /// ops spread over the units or not (`Session::set_spread_capture`).
-    fn repack_programs(&mut self, spread: bool) -> Result<(), TtError>;
-    fn set_spread_capture(&mut self, on: bool);
-    /// [`crate::server::Engine::set_scratch_sharing`], on every card.
-    fn set_scratch_sharing(&mut self, on: bool);
-    /// Close it: the group's trace number.
+    fn repack_programs(&mut self, cards: &[usize], spread: bool) -> Result<(), TtError>;
+    fn set_spread_capture(&mut self, cards: &[usize], on: bool);
+    /// [`crate::server::Engine::set_scratch_sharing`], on `cards`.
+    fn set_scratch_sharing(&mut self, cards: &[usize], on: bool);
+    /// Close it: the trace's number.
     fn end_trace(&mut self) -> Result<u64, TtError>;
-    /// Write each card's inputs, replay every card's trace with their exchanges, wait for
-    /// them all, read each card's outputs back.
-    fn replay(
-        &mut self,
-        trace: u64,
-        inputs: &[Vec<(BufferId, InputPayload)>],
-        outputs: &[Vec<(BufferId, OutputKind)>],
-    ) -> Result<GroupRun, TtError>;
+    /// Write each card's inputs, replay `jobs`' traces at once with their exchanges, wait for
+    /// them all, read each card's outputs back. No two traces are of the same card.
+    fn replay(&mut self, jobs: &[GroupJob]) -> Result<Vec<GroupRun>, TtError>;
     /// Release a trace.
     fn release(&mut self, trace: u64);
     /// [`crate::server::Engine::snapshot_state`] of every card, and how they are joined.
@@ -133,6 +119,15 @@ pub trait GroupOps {
         traces: &[u8],
         contents: &[&[u8]],
     ) -> Result<(), TtError>;
+}
+
+/// A trace of several cards to replay ([`GroupOps::replay`]): its number, and each of its cards'
+/// inputs to write and outputs to read, in the order of the trace's cards.
+#[derive(Clone, Debug)]
+pub struct GroupJob {
+    pub trace: u64,
+    pub inputs: Vec<Vec<(BufferId, InputPayload)>>,
+    pub outputs: Vec<Vec<(BufferId, OutputKind)>>,
 }
 
 /// What a build added to a group ([`GroupOps::take_snapshot`]).
@@ -185,6 +180,40 @@ fn cards_of(devices: &[TtDevice], what: &str) -> Result<(Vec<usize>, Vec<TtDevic
         mesh = Some(all);
     }
     Ok((cards, mesh.unwrap_or_default()))
+}
+
+/// Some cards of one mesh, or all, in an order of their own.
+#[derive(Clone, Debug)]
+struct Members {
+    devices: Vec<TtDevice>,
+    /// Which cards of the mesh they are, and all its devices.
+    cards: Vec<usize>,
+    mesh: Vec<TtDevice>,
+}
+
+impl Members {
+    fn of(devices: &[TtDevice], what: &str) -> Result<Self, TtError> {
+        let (cards, mesh) = cards_of(devices, what)?;
+        if (1..cards.len()).any(|i| cards[..i].contains(&cards[i])) {
+            return Err(TtError::Device(format!(
+                "{what} on cards {devices:?}: each card once"
+            )));
+        }
+        Ok(Self {
+            devices: devices.to_vec(),
+            cards,
+            mesh,
+        })
+    }
+
+    /// `f` on the mesh, given which cards of it these are.
+    fn run<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut dyn GroupOps, &[usize]) -> Result<R, TtError> + Send + 'static,
+    ) -> Result<R, TtError> {
+        let cards = self.cards.clone();
+        on_group(&self.mesh, move |g| f(g, &cards))
+    }
 }
 
 /// What one card replays in a slot ([`GroupOps::run_slot`]): its engine's trace number, the
@@ -472,48 +501,41 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         }))
     }
 
-    fn begin_trace(&mut self, begin: Begin) -> Result<bool, TtError> {
+    fn begin_trace(&mut self, cards: &[usize], begin: Begin) -> Result<bool, TtError> {
+        let mesh = &mut self.all().group.mesh;
+        mesh.begin_trace_as(cards, begin).map_err(mesh_err)
+    }
+
+    fn keep_plan_as(&mut self, cards: &[usize], key: u64, name: &str) {
+        self.all().group.mesh.keep_plan_as(cards, key, name);
+    }
+
+    fn has_pending_plan(&mut self, cards: &[usize]) -> bool {
+        self.all().group.mesh.has_pending_plan(cards)
+    }
+
+    fn repack_programs(&mut self, cards: &[usize], spread: bool) -> Result<(), TtError> {
         let all = self.all();
-        let mesh = &mut all.group.mesh;
-        match begin {
-            Begin::Plain => mesh.begin_trace().map(|()| true),
-            Begin::Planning => mesh.begin_trace_planning().map(|()| true),
-            Begin::Planned(key) => mesh.begin_trace_planned(key),
-            Begin::Cached(key) => mesh.begin_trace_cached(key),
-        }
-        .map_err(mesh_err)
-    }
-
-    fn keep_plan_as(&mut self, key: u64, name: &str) {
-        self.all().group.mesh.keep_plan_as(key, name);
-    }
-
-    fn has_pending_plan(&mut self) -> bool {
-        self.all().group.mesh.has_pending_plan()
-    }
-
-    fn repack_programs(&mut self, spread: bool) -> Result<(), TtError> {
-        let all = self.all();
-        let mesh = &mut all.group.mesh;
-        for c in 0..mesh.len() {
-            mesh.card(c).set_spread_capture(spread);
-            mesh.card(c)
+        for &c in cards {
+            let session = all.group.mesh.card(c);
+            session.set_spread_capture(spread);
+            session
                 .clear_unprotected_programs()
                 .map_err(TtError::from)?;
         }
         Ok(())
     }
 
-    fn set_scratch_sharing(&mut self, on: bool) {
+    fn set_scratch_sharing(&mut self, cards: &[usize], on: bool) {
         let all = self.all();
-        for c in 0..all.group.mesh.len() {
+        for &c in cards {
             all.group.mesh.card(c).set_scratch_sharing(on);
         }
     }
 
-    fn set_spread_capture(&mut self, on: bool) {
+    fn set_spread_capture(&mut self, cards: &[usize], on: bool) {
         let all = self.all();
-        for c in 0..all.group.mesh.len() {
+        for &c in cards {
             all.group.mesh.card(c).set_spread_capture(on);
         }
     }
@@ -527,19 +549,22 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         Ok(group.next)
     }
 
-    fn replay(
-        &mut self,
-        trace: u64,
-        inputs: &[Vec<(BufferId, InputPayload)>],
-        outputs: &[Vec<(BufferId, OutputKind)>],
-    ) -> Result<GroupRun, TtError> {
+    fn replay(&mut self, jobs: &[GroupJob]) -> Result<Vec<GroupRun>, TtError> {
         use std::time::Instant;
         let all = self.all();
         let group = &mut *all.group;
-        let t = group
-            .traces
-            .get(&trace)
-            .ok_or_else(|| TtError::Device(format!("no trace of a group {trace}")))?;
+        let mut traces = Vec::with_capacity(jobs.len());
+        // Which job each card is in, and its place there.
+        let mut at: Vec<Option<(usize, usize)>> = vec![None; group.mesh.len()];
+        for (j, job) in jobs.iter().enumerate() {
+            let t = group.traces.get(&job.trace);
+            let t =
+                t.ok_or_else(|| TtError::Device(format!("no trace of a group {}", job.trace)))?;
+            for (i, &c) in t.cards().iter().enumerate() {
+                at[c] = Some((j, i));
+            }
+            traces.push(t);
+        }
         group.mesh.sync().map_err(mesh_err)?;
         // Each card's inputs written and outputs read on its own thread where the transports
         // allow it (`Mesh::each_card`): the cards' host work at once. Each call touches
@@ -547,36 +572,45 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         let buffers = Buffers(&group.buffers);
         let writes = group.mesh.each_card(|c, s| {
             let w = Instant::now();
-            // SAFETY: card `c`'s buffers only, while the group's thread waits in `each_card`.
-            let b = unsafe { buffers.card(c) }?;
-            b.write_trace_inputs(s, &inputs[c])?;
+            if let Some((j, i)) = at[c] {
+                // SAFETY: card `c`'s buffers only, while the group's thread waits in `each_card`.
+                let b = unsafe { buffers.card(c) }?;
+                b.write_trace_inputs(s, &jobs[j].inputs[i])?;
+            }
             Ok::<_, TtError>(w.elapsed())
         });
         let write = each(writes)?;
         let t1 = Instant::now();
-        group.mesh.replay(t).map_err(mesh_err)?;
+        group.mesh.replay_all(&traces).map_err(mesh_err)?;
         let issue = t1.elapsed();
         let t2 = Instant::now();
         group.mesh.sync().map_err(mesh_err)?;
         let wait = t2.elapsed();
         let replay = t1.elapsed();
         let reads = group.mesh.each_card(|c, s| {
+            let Some((j, i)) = at[c] else {
+                return Ok(None);
+            };
             let r = Instant::now();
             // SAFETY: as above.
             let b = unsafe { buffers.card(c) }?;
-            let out = b.read_trace_outputs(s, &outputs[c])?;
-            Ok::<_, TtError>(GenericTraceRun {
+            let out = b.read_trace_outputs(s, &jobs[j].outputs[i])?;
+            Ok::<_, TtError>(Some(GenericTraceRun {
                 outputs: out,
                 write: write[c],
                 replay,
                 read: r.elapsed(),
-            })
+            }))
         });
-        Ok(GroupRun {
-            runs: each(reads)?,
+        let mut reads = each(reads)?;
+        let runs = traces.iter().map(|t| GroupRun {
+            runs: (t.cards().iter())
+                .map(|&c| reads[c].take().expect("a run a card"))
+                .collect(),
             issue,
             wait,
-        })
+        });
+        Ok(runs.collect())
     }
 
     fn release(&mut self, trace: u64) {
@@ -614,7 +648,7 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
             let written = group.mesh.write_trace(&group.traces[n], &mut w);
             written.map_err(mesh_err)?;
         }
-        let of = |c: usize| group.traces.values().map(move |t| t.traces()[c]);
+        let of = |c: usize| group.traces.values().filter_map(move |t| t.on(c));
         let meshed: Vec<Vec<_>> = (0..group.mesh.len()).map(|c| of(c).collect()).collect();
         let buffers = Buffers(&group.buffers);
         let cards = group.mesh.each_card(|c, s| {
@@ -652,7 +686,7 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         }
         let mut ready = Vec::new();
         for c in 0..group.mesh.len() {
-            let meshed: Vec<_> = read.iter().map(|(_, t)| t.traces()[c]).collect();
+            let meshed: Vec<_> = read.iter().filter_map(|(_, t)| t.on(c)).collect();
             let (b, s) = (group.buffers(c)?, group.mesh.card(c));
             let bytes = contents[c].len();
             let card = b.read_snapshot(s, start[c], state[c], bytes, &meshed)?;
@@ -1128,7 +1162,7 @@ impl crate::distributed::Transport for Ethernet {
 /// A trace of every card's work and the exchanges between them, replayed together: one trace a
 /// card, no host step between the cards' parts.
 pub struct GroupTrace {
-    devices: Vec<TtDevice>,
+    on: Members,
     id: u64,
     inputs: Vec<Vec<BufferId>>,
     outputs: Vec<Vec<(BufferId, OutputKind)>>,
@@ -1157,7 +1191,7 @@ fn engine_ids(device: TtDevice, ts: &[TtTensor]) -> Result<Vec<BufferId>, TtErro
 }
 
 impl GroupTrace {
-    /// Capture `f` on the group `devices` (every card of one mesh, in its order): `inputs[c]` are card `c`'s trace
+    /// Capture `f` on `devices`, cards of one mesh, all of them or some: `inputs[c]` are card `c`'s trace
     /// inputs (each owning its buffer: every replay writes it), and `f` returns each card's
     /// outputs and `(new, state)` pairs to write in place (a training step's parameters, any
     /// card's), as `crate::TracedInference::capture_training`. The capture runs `f` once: each
@@ -1191,11 +1225,7 @@ impl GroupTrace {
         f: impl FnOnce() -> (Vec<Vec<TtTensor>>, Vec<(TtTensor, TtTensor)>),
     ) -> Result<Option<(Self, Vec<Vec<OutputPayload>>)>, TtError> {
         crate::trace::may_build()?;
-        if cards_of(devices, "a group's trace")?.1 != devices {
-            return Err(TtError::Device(format!(
-                "a group's trace needs every card of one mesh, in its order: {devices:?}"
-            )));
-        }
+        let on = Members::of(devices, "a group's trace")?;
         if inputs.len() != devices.len() {
             return Err(TtError::Device(format!(
                 "inputs of {} cards for a trace of {}",
@@ -1232,7 +1262,7 @@ impl GroupTrace {
         }
         let donation = crate::trace::Donation::of(donated);
         // The other cards' queues drained, then the capture opened on every card.
-        let opened = on_group(devices, move |g| g.begin_trace(begin))?;
+        let opened = on.run(move |g, cards| g.begin_trace(cards, begin))?;
         if !opened {
             return Ok(None);
         }
@@ -1244,18 +1274,18 @@ impl GroupTrace {
             guard
         });
         let guards: Vec<_> = guards.collect();
-        let end = |devices: &[TtDevice]| on_group(devices, |g| g.end_trace());
+        let end = || on.run(|g, _| g.end_trace());
         // If `f` panics (an op or an exchange failed inside the capture), the capture is ended
         // and released on the way out, so no card is left capturing: a later read (the
         // profile mode's at detach, any download) is refused while a session captures.
-        struct Unwind<'a>(&'a [TtDevice]);
+        struct Unwind<'a>(&'a Members);
         impl Drop for Unwind<'_> {
             fn drop(&mut self) {
                 if std::thread::panicking() {
-                    for d in &self.0[1..] {
+                    for d in &self.0.mesh {
                         let _ = server::try_run(*d, |_, _| ());
                     }
-                    let _ = server::try_run(self.0[0], |e, _| {
+                    let _ = server::try_run(self.0.mesh[0], |e, _| {
                         if let Some(g) = e.mesh_group() {
                             if let Ok(t) = g.end_trace() {
                                 g.release(t);
@@ -1265,7 +1295,7 @@ impl GroupTrace {
                 }
             }
         }
-        let unwind = Unwind(devices);
+        let unwind = Unwind(&on);
         let open = |(&d, &n): (&TtDevice, _)| crate::numerics::Capture::open(d, n);
         let mut contracts: Vec<_> = devices.iter().zip(&numerics).map(open).collect();
         let (outs, updates) = f();
@@ -1276,14 +1306,14 @@ impl GroupTrace {
         let mut held = Vec::new();
         for (new, state) in updates {
             if new.device != state.device {
-                let _ = end(devices);
+                let _ = end();
                 return Err(TtError::Device(
                     "a state update must stay on its card".into(),
                 ));
             }
             let (n, s) = (new.to_dram(), state.to_dram());
             if n.transposed || s.transposed || s.buffer.parent.is_some() {
-                let _ = end(devices);
+                let _ = end();
                 return Err(TtError::Device(
                     "state must own its buffer, and neither side be a transposed view".into(),
                 ));
@@ -1297,7 +1327,7 @@ impl GroupTrace {
             held.push(state);
         }
         if outs.len() != devices.len() {
-            let _ = end(devices);
+            let _ = end();
             return Err(TtError::Device(format!(
                 "outputs of {} cards from a trace of {}",
                 outs.len(),
@@ -1310,14 +1340,14 @@ impl GroupTrace {
                     TtError::Device("a trace output must be computed on the device".into())
                 })?;
                 if o.device != devices[c] || d.transposed {
-                    let _ = end(devices);
+                    let _ = end();
                     return Err(TtError::Device(
                         "a group's trace's outputs are plain tensors on their own card".into(),
                     ));
                 }
             }
         }
-        let id = end(devices)?;
+        let id = end()?;
         drop(guards);
         let (mut out_ids, mut first) = (Vec::new(), Vec::new());
         for (&device, outs) in devices.iter().zip(&outs) {
@@ -1350,7 +1380,7 @@ impl GroupTrace {
         held.extend(outs.into_iter().flatten());
         Ok(Some((
             GroupTrace {
-                devices: devices.to_vec(),
+                on,
                 id,
                 inputs: in_ids,
                 outputs: out_ids,
@@ -1367,6 +1397,11 @@ impl GroupTrace {
         self.id
     }
 
+    /// The cards it is of, in the order its capture named them.
+    pub(crate) fn devices(&self) -> &[TtDevice] {
+        &self.on.devices
+    }
+
     /// Its parts, for a snapshot (`crate::snapshot`).
     pub(crate) fn parts(&self) -> Vec<GroupPart<&TtTensor>> {
         let of = |c: usize| {
@@ -1374,7 +1409,7 @@ impl GroupTrace {
             let outputs = kinds.zip(&self.out_tensors[c]).collect();
             (self.in_tensors[c].iter().collect(), outputs)
         };
-        (0..self.devices.len()).map(of).collect()
+        (0..self.outputs.len()).map(of).collect()
     }
 
     /// The trace [`Self::parts`] was of, put back on `devices` as number `id`.
@@ -1385,7 +1420,7 @@ impl GroupTrace {
         made: Made,
     ) -> Result<Self, TtError> {
         let mut trace = GroupTrace {
-            devices,
+            on: Members::of(&devices, "a group's trace put back")?,
             id,
             inputs: Vec::new(),
             outputs: Vec::new(),
@@ -1395,7 +1430,7 @@ impl GroupTrace {
             _made: Some(made),
         };
         for (c, (inputs, outputs)) in parts.into_iter().enumerate() {
-            let device = trace.devices[c];
+            let device = devices[c];
             let (kinds, outputs): (Vec<_>, Vec<_>) = outputs.into_iter().unzip();
             trace.inputs.push(engine_ids(device, &inputs)?);
             let ids = engine_ids(device, &outputs)?;
@@ -1442,9 +1477,23 @@ impl GroupTrace {
         inputs: impl IntoIterator<Item = Vec<InputPayload>>,
         which: impl IntoIterator<Item = W>,
     ) -> Result<GroupRun, TtError> {
-        let inputs: Vec<_> = inputs.into_iter().collect();
+        let inputs = inputs.into_iter();
+        let inputs = inputs.map(|of| of.into_iter().map(Some).collect());
         let which: Vec<W> = which.into_iter().collect();
-        let cards = self.devices.len();
+        let which: Vec<&[usize]> = which.iter().map(W::as_ref).collect();
+        let job = self.job(inputs.collect(), &which)?;
+        let mut runs = self.on.run(move |g, _| g.replay(&[job]))?;
+        Ok(runs.pop().expect("a run a trace"))
+    }
+
+    /// A replay's inputs, `None` for one that holds what it is to read already, and the outputs to
+    /// read, as the engines number them.
+    fn job(
+        &self,
+        inputs: Vec<Vec<Option<InputPayload>>>,
+        which: &[&[usize]],
+    ) -> Result<GroupJob, TtError> {
+        let cards = self.on.devices.len();
         if inputs.len() != cards || which.len() != cards {
             return Err(TtError::Device(format!(
                 "inputs of {} cards and outputs of {} for a trace of {cards}",
@@ -1461,25 +1510,53 @@ impl GroupTrace {
                     wanted.len()
                 )));
             }
-            ins.push(wanted.iter().copied().zip(given).collect::<Vec<_>>());
+            let given = wanted.iter().copied().zip(given);
+            ins.push(given.filter_map(|(id, x)| Some((id, x?))).collect());
         }
         let mut outs = Vec::with_capacity(cards);
-        for (known, which) in self.outputs.iter().zip(&which) {
-            let named = which.as_ref().iter().map(|&i| {
+        for (known, which) in self.outputs.iter().zip(which) {
+            let named = which.iter().map(|&i| {
                 let known = known.get(i).copied();
                 known.ok_or_else(|| TtError::Device(format!("output {i} of a card's outputs")))
             });
             outs.push(named.collect::<Result<Vec<_>, _>>()?);
         }
-        let id = self.id;
-        on_group(&self.devices, move |g| g.replay(id, &ins, &outs))
+        Ok(GroupJob {
+            trace: self.id,
+            inputs: ins,
+            outputs: outs,
+        })
     }
+}
+
+/// What a stage of several cards does in a slot ([`run_groups`]).
+pub struct GroupSlot<'a> {
+    pub trace: &'a GroupTrace,
+    /// By card, a payload an input; `None`: what is there.
+    pub inputs: Vec<Vec<Option<InputPayload>>>,
+    /// By card: the outputs to read.
+    pub outputs: Vec<&'a [usize]>,
+}
+
+/// [`run_slot`] of traces of several cards of one mesh, no two of the same card: all replayed at
+/// once, each with its own exchanges.
+pub fn run_groups(slots: Vec<GroupSlot<'_>>) -> Result<Vec<GroupRun>, TtError> {
+    let Some(first) = slots.first() else {
+        return Ok(Vec::new());
+    };
+    let on = &first.trace.on;
+    let all = slots.iter().flat_map(|s| &s.trace.on.devices).copied();
+    let all = Members::of(&all.collect::<Vec<_>>(), "a slot")?;
+    let jobs = slots.into_iter().map(|s| s.trace.job(s.inputs, &s.outputs));
+    let jobs = jobs.collect::<Result<Vec<_>, _>>()?;
+    debug_assert_eq!(on.mesh, all.mesh);
+    all.run(move |g, _| g.replay(&jobs))
 }
 
 impl Drop for GroupTrace {
     fn drop(&mut self) {
         let id = self.id;
-        server::run_if_attached(self.devices[0], move |e, _| {
+        server::run_if_attached(self.on.mesh[0], move |e, _| {
             if let Some(g) = e.mesh_group() {
                 g.release(id);
             }
@@ -1491,7 +1568,7 @@ impl Drop for GroupTrace {
 /// [`crate::SharedStateTraces`] of a group. A step that exchanges between its cards is one trace of
 /// them all ([`GroupTrace`]), and the state its replays read is each card's own.
 pub struct GroupStateTraces<K: Ord + Copy + std::fmt::Debug> {
-    devices: Vec<TtDevice>,
+    on: Members,
     state: Vec<Vec<TtTensor>>,
     traces: std::collections::BTreeMap<K, GroupTrace>,
     /// [`GroupStateTraces::set_plan_name`].
@@ -1502,8 +1579,8 @@ pub struct GroupStateTraces<K: Ord + Copy + std::fmt::Debug> {
 pub type GroupStep = (Vec<Vec<TtTensor>>, Vec<Vec<TtTensor>>);
 
 impl<K: Ord + Copy + std::fmt::Debug> GroupStateTraces<K> {
-    /// A set over each card's state, `state[c]` card `c`'s, each tensor resident and owning its
-    /// buffer.
+    /// A set over `devices`, all the cards of a mesh or some, and each card's state, `state[c]` card
+    /// `c`'s, each tensor resident and owning its buffer.
     pub fn new(
         devices: impl Into<Vec<TtDevice>>,
         state: impl Into<Vec<Vec<TtTensor>>>,
@@ -1528,7 +1605,7 @@ impl<K: Ord + Copy + std::fmt::Debug> GroupStateTraces<K> {
             }
         }
         Ok(Self {
-            devices,
+            on: Members::of(&devices, "a group's traces")?,
             state,
             traces: Default::default(),
             plan_name: None,
@@ -1546,7 +1623,7 @@ impl<K: Ord + Copy + std::fmt::Debug> GroupStateTraces<K> {
         traces: impl IntoIterator<Item = (K, GroupTrace)>,
     ) -> Result<Self, TtError> {
         for (key, trace) in traces {
-            if trace.devices != self.devices {
+            if trace.on.devices != self.on.devices {
                 return Err(TtError::Device(format!(
                     "the trace of {key:?} is on other devices than its state"
                 )));
@@ -1619,7 +1696,7 @@ impl<K: Ord + Copy + std::fmt::Debug> GroupStateTraces<K> {
         let plan = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            let numerics = crate::numerics(self.devices[0])?;
+            let numerics = crate::numerics(self.on.devices[0])?;
             (format!("{key:?}"), numerics).hash(&mut h);
             let state = self.state.iter().map(Vec::as_slice);
             for t in inputs.iter().copied().chain(state) {
@@ -1635,38 +1712,31 @@ impl<K: Ord + Copy + std::fmt::Debug> GroupStateTraces<K> {
                 .copied()
                 .flatten()
                 .chain(self.state.iter().flatten());
-            let numerics = crate::numerics(self.devices[0])?;
+            let numerics = crate::numerics(self.on.devices[0])?;
             let named = crate::trace::kept_plan_name(name, &key, numerics, tensors);
-            self.on_group(move |g| {
-                g.keep_plan_as(plan, &named);
+            self.on.run(move |g, cards| {
+                g.keep_plan_as(cards, plan, &named);
                 Ok(())
             })?;
         }
-        self.on_group(|g| {
-            g.set_scratch_sharing(crate::trace::shares_scratch());
+        self.on.run(|g, cards| {
+            g.set_scratch_sharing(cards, crate::trace::shares_scratch());
             Ok(())
         })?;
         let taken = self.capture_passes(plan, inputs, &mut f);
-        let unspread = self.on_group(|g| {
-            g.set_scratch_sharing(false);
-            g.set_spread_capture(false);
+        let unspread = self.on.run(|g, cards| {
+            g.set_scratch_sharing(cards, false);
+            g.set_spread_capture(cards, false);
             Ok(())
         });
         let (trace, first) = taken.map_err(|cause| TtError::Op {
-            what: format!("the capture of {key:?} on {} cards", self.devices.len()),
-            device: self.devices[0],
+            what: format!("the capture of {key:?} on {} cards", self.on.devices.len()),
+            device: self.on.devices[0],
             cause: Arc::new(cause),
         })?;
         unspread?;
         self.traces.insert(key, trace);
         Ok(first)
-    }
-
-    fn on_group<R: Send + 'static>(
-        &self,
-        f: impl FnOnce(&mut dyn GroupOps) -> Result<R, TtError> + Send + 'static,
-    ) -> Result<R, TtError> {
-        on_group(&self.devices, f)
     }
 
     #[allow(clippy::type_complexity)]
@@ -1683,7 +1753,7 @@ impl<K: Ord + Copy + std::fmt::Debug> GroupStateTraces<K> {
         }
         let planned = self.capture_packed(inputs, Begin::Planning, f)?;
         let planned = planned.expect("a plan pass always opens");
-        if !self.on_group(|g| Ok(g.has_pending_plan()))? {
+        if !self.on.run(|g, cards| Ok(g.has_pending_plan(cards)))? {
             return Ok(planned);
         }
         // Released first: its programs and the planned capture's would both hold the cache.
@@ -1707,38 +1777,39 @@ impl<K: Ord + Copy + std::fmt::Debug> GroupStateTraces<K> {
         let donated: Vec<TtTensor> = self.state.iter().flatten().cloned().collect();
         let (mut packed, mut spread, mut outlived) = (false, false, 0);
         loop {
-            let before = self.devices.iter();
+            let before = self.on.devices.iter();
             let before = before.map(|&d| server::try_run(d, |_, ids| ids.first_failure()));
             let before = before.collect::<Result<Vec<_>, _>>()?;
             let mut wrong = None;
-            let got = GroupTrace::capture_as(&self.devices, inputs, &donated, begin, false, || {
-                let (outs, new) = f();
-                let mut updates = Vec::new();
-                if new.len() != self.state.len() {
-                    wrong = Some("a step's new state is not of its cards");
-                }
-                for (new, state) in new.into_iter().zip(&self.state) {
-                    let same = new.len() == state.len()
-                        && new
-                            .iter()
-                            .zip(state)
-                            .all(|(n, s)| n.shape() == s.shape() && n.dtype() == s.dtype());
-                    if !same {
-                        wrong = Some("a step's new state is not of its state's shapes");
+            let got =
+                GroupTrace::capture_as(&self.on.devices, inputs, &donated, begin, false, || {
+                    let (outs, new) = f();
+                    let mut updates = Vec::new();
+                    if new.len() != self.state.len() {
+                        wrong = Some("a step's new state is not of its cards");
                     }
-                    updates.extend(new.into_iter().zip(state.iter().cloned()));
-                }
-                if wrong.is_some() {
-                    updates.clear();
-                }
-                (outs, updates)
-            });
+                    for (new, state) in new.into_iter().zip(&self.state) {
+                        let same = new.len() == state.len()
+                            && new
+                                .iter()
+                                .zip(state)
+                                .all(|(n, s)| n.shape() == s.shape() && n.dtype() == s.dtype());
+                        if !same {
+                            wrong = Some("a step's new state is not of its state's shapes");
+                        }
+                        updates.extend(new.into_iter().zip(state.iter().cloned()));
+                    }
+                    if wrong.is_some() {
+                        updates.clear();
+                    }
+                    (outs, updates)
+                });
             if let Some(why) = wrong {
                 return Err(TtError::Device(why.into()));
             }
             let Err(e) = got else { return got };
             // A refused capture kept nothing: what failed in it is forgotten with it.
-            for (d, before) in self.devices.iter().zip(before) {
+            for (d, before) in self.on.devices.iter().zip(before) {
                 server::try_run(*d, move |_, ids| ids.forget_failures_since(before))?;
             }
             match e.root() {
@@ -1755,7 +1826,8 @@ impl<K: Ord + Copy + std::fmt::Debug> GroupStateTraces<K> {
                 _ => return Err(e),
             }
             eprintln!("burn-tt: {e}; the group's program caches cleared, capturing again");
-            self.on_group(move |g| g.repack_programs(spread))?;
+            self.on
+                .run(move |g, cards| g.repack_programs(cards, spread))?;
         }
     }
 }

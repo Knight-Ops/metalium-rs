@@ -113,9 +113,10 @@ their own card as on a card alone. In addition:
   the mesh's cards;
 - `send_into`: from cards to their neighbours, one way, into existing F32 buffers, finished when it returns. Sends
   between different pairs of cards are one exchange;
-- `GroupTrace`: all the cards' work with its exchanges, one trace a card, replayed together; `GroupStateTraces` keeps
-  several over one state (KV caches);
+- `GroupTrace`: the work of all the mesh's cards or of some, with their exchanges, one trace a card, replayed together;
+  `GroupStateTraces` keeps several over one state (KV caches). While one is captured, only its own cards may exchange;
 - `run_slot`: a trace of each card alone, or of some of the cards, replayed at the same time;
+- `run_groups`: several `GroupTrace`s replayed at the same time, each of cards of its own: stages of several shards;
 - `Ethernet`: the transport for `burn_tt::distributed`, over any such group.
 
 `burn_tt::mesh_pair` is the same for two cards, its arguments and results as arrays (`exchange`, `exchange_many`,
