@@ -96,7 +96,7 @@ ops fast too, since anything can break a match.
 
 Some shapes cannot be recovered from the stream: a `Reshape` starts a block of its own, and an op no fuser takes can
 split one. For these burn-tt has explicit ops, called by the model: `rms_norm_as`, `silu_mul_as`, `matmul_as`,
-`rope_as`, `sum_norm_add`, the attention ops, the grouped and routed products, `moe_grouped_fused`, `hyper_read_mix`,
+`matmul_stored`, `rope_as`, `sum_norm_add`, the attention ops, the grouped and routed products, `moe_grouped_fused`, `hyper_read_mix`,
 `hyper_write_norm` and others (`crates/burn-tt/src/lib.rs` re-exports them).
 
 Each has a form for `Tt`, registered in the stream by `fusion::custom::register`. **A model runs on `Tt` only if every

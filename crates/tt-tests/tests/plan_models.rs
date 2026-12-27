@@ -296,7 +296,7 @@ fn qwen4_load() {
     burn_tt::startup::reset();
     let config = QWEN4_35B_A3B.with_layers(layers);
     let t0 = Instant::now();
-    let stages = tt_models::pipeline::load_stages(d, |s, d| {
+    let stages = tt_models::pipeline::load_stages(&d, |s, d| {
         Qwen4::<burn_tt::TtBackend>::stage_for_inference(
             &config,
             [0..layers / 2, layers / 2..layers][s].clone(),
@@ -348,7 +348,7 @@ fn qwen4_slots_in_turn_put_back_what_one_does() {
     burn_tt::startup::reset();
     let config = QWEN4_35B_A3B.with_layers(layers);
     let (weights, files) = (QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
-    let mut stages = tt_models::pipeline::load_stages(d, |s, d| {
+    let mut stages = tt_models::pipeline::load_stages(&d, |s, d| {
         burn_tt::set_capture_reuse(d, true).unwrap();
         let span = [0..layers / 2, layers / 2..layers][s].clone();
         let (contract, zeros) = (burn_tt::Numerics::Performance, burn_tt::Zeros::Last);
@@ -805,8 +805,9 @@ fn glimmer_half_layers() {
 fn glimmer_load() {
     use tt_models::glimmer::checkpoint::Checkpoint;
     use tt_models::glimmer::sharded::ShardedGlimmer;
-    use tt_models::glimmer::traced::{card_storage, Ethernet};
+    use tt_models::glimmer::traced::card_storage;
     use tt_models::glimmer::MUSE_GLIMMER_1_5;
+    use tt_models::parallel::RingLink;
     let depth =
         std::env::var("TT_GEN_LAYERS").map_or(MUSE_GLIMMER_1_5.layers, |v| v.parse().unwrap());
     let d = [0, 1].map(burn_tt::TtDevice::new);
@@ -826,7 +827,7 @@ fn glimmer_load() {
         &weights,
         &card_storage(),
         &d,
-        std::sync::Arc::new(Ethernet),
+        std::sync::Arc::new(RingLink),
     );
     let queued = t0.elapsed().as_secs_f64();
     let left = d.map(|d| burn_tt::gddr_free_bytes(d).unwrap());
@@ -849,8 +850,9 @@ fn glimmer_on_a_pair() {
     use tt_models::glimmer::checkpoint::Checkpoint;
     use tt_models::glimmer::dflash::{DFlashConfig, MUSE_GLIMMER_1_5_DFLASH};
     use tt_models::glimmer::sharded::ShardedGlimmer;
-    use tt_models::glimmer::traced::{card_storage, Ethernet, Plan, Traced};
+    use tt_models::glimmer::traced::{card_storage, Plan, Traced};
     use tt_models::glimmer::MUSE_GLIMMER_1_5;
+    use tt_models::parallel::RingLink;
     let list = |key: &str| -> Option<Vec<usize>> {
         let v = std::env::var(key).ok()?;
         Some(v.split(',').map(|s| s.trim().parse().unwrap()).collect())
@@ -884,7 +886,7 @@ fn glimmer_on_a_pair() {
         &weights,
         &card_storage(),
         &devices,
-        std::sync::Arc::new(Ethernet),
+        std::sync::Arc::new(RingLink),
     );
     let rounds = list("TT_GEN_ROUNDS").unwrap_or_default();
     let model = match rounds.is_empty() {

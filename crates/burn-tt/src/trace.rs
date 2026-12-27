@@ -963,7 +963,7 @@ impl TracedInference {
         server::run_generic_trace(self.device, self.id, in_pairs, out_pairs)
     }
 
-    /// What a replay on `device` is asked for (`crate::mesh_pair::run_slot`): the trace's number, the
+    /// What a replay on `device` is asked for (`crate::mesh_group::run_slot`): the trace's number, the
     /// inputs given, by buffer, and the outputs `which` names.
     #[allow(clippy::type_complexity)]
     pub(crate) fn on(

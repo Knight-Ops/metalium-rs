@@ -77,7 +77,7 @@ use std::collections::HashMap;
 use tt_device::Transport;
 use tt_kernels::index::Repeats;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::mesh::{Mesh, MeshTrace};
+use tt_kernels::mesh::{Begin, Mesh, MeshTrace};
 use tt_kernels::session::{BatchedLayout, Session};
 use tt_kernels::tensor::{Block, BlockMove, BlockOperand, DramTensor, Elem, Layout};
 
@@ -856,15 +856,8 @@ pub fn probe_exchange_meter(device: crate::TtDevice, on: bool) -> Result<Vec<Tra
     crate::server::run(device, move |e, _| e.probe_exchange_meter(on))
 }
 
-/// How [`TpEngine::begin_mesh_trace`] opens a capture on both cards (`Mesh::begin_trace` and its
-/// residency forms).
-#[derive(Copy, Clone)]
-enum Begin {
-    Plain,
-    Planning,
-    Planned(u64),
-    Cached(u64),
-}
+/// Both cards of the mesh.
+const BOTH: [usize; 2] = [0, 1];
 
 impl<T: Transport> TpEngine<T>
 where
@@ -1201,12 +1194,7 @@ where
         let kept: Vec<BufferId> = left.iter().map(|(id, _)| *id).collect();
         self.gather_all_but(&kept)?;
         self.idle()?;
-        let begun = match begin {
-            Begin::Plain => self.mesh.begin_trace().map(|()| true),
-            Begin::Planning => self.mesh.begin_trace_planning().map(|()| true),
-            Begin::Planned(key) => self.mesh.begin_trace_planned(key),
-            Begin::Cached(key) => self.mesh.begin_trace_cached(key),
-        }?;
+        let begun = self.mesh.begin_trace_as(&BOTH, begin)?;
         if !begun {
             return Ok(false);
         }
@@ -3766,14 +3754,22 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.product(a, ta, b, tb, self.fidelity, Elem::F32)
     }
-    fn matmul_dram_bf16(
+    fn matmul_dram_as(
         &mut self,
         a: BufferId,
         ta: bool,
         b: BufferId,
         tb: bool,
+        out: Elem,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.product(a, ta, b, tb, self.fidelity, Elem::BF16)
+        if out != Elem::BFP8 {
+            return self.product(a, ta, b, tb, self.fidelity, out);
+        }
+        // A split weight's parts gather in F32 or BF16: stored once whole.
+        let (c, _) = self.product(a, ta, b, tb, self.fidelity, Elem::F32)?;
+        let stored = self.cast_bfp(c, Some(tt_kernels::bfp::BfpFormat::Bfp8));
+        self.free(c);
+        stored
     }
     fn matmul_dram_at(
         &mut self,
@@ -5289,7 +5285,7 @@ where
         }
         Ok(())
     }
-    /// Each card plans its own captures (`Mesh::begin_trace_planning`): a plan per card, the
+    /// Each card plans its own captures (`tt_kernels::mesh::Begin::Planning`): a plan per card, the
     /// tensors the exchanges move kept in GDDR.
     fn set_residency(&mut self, bytes: u64) -> Result<(), TtError> {
         for c in 0..2 {
@@ -5378,23 +5374,23 @@ where
         self.begin_mesh_trace(Begin::Planning).map(|_| ())
     }
     fn begin_trace_planned(&mut self, key: u64) -> Result<bool, TtError> {
-        if !self.mesh.has_pending_plan() {
+        if !self.mesh.has_pending_plan(&BOTH) {
             return Ok(false);
         }
         self.begin_mesh_trace(Begin::Planned(key))
     }
     fn keep_plan_as(&mut self, key: u64, name: &str) -> Result<(), TtError> {
-        self.mesh.keep_plan_as(key, name);
+        self.mesh.keep_plan_as(&BOTH, key, name);
         Ok(())
     }
     fn begin_trace_cached(&mut self, key: u64) -> Result<bool, TtError> {
-        if !self.mesh.has_plan(key) {
+        if !self.mesh.has_plan(&BOTH, key) {
             return Ok(false);
         }
         self.begin_mesh_trace(Begin::Cached(key))
     }
     fn has_pending_plan(&mut self) -> Result<bool, TtError> {
-        Ok(self.mesh.has_pending_plan())
+        Ok(self.mesh.has_pending_plan(&BOTH))
     }
     fn end_trace(&mut self) -> Result<u64, TtError> {
         let k = self

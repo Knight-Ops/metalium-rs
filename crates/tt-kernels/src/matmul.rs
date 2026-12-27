@@ -868,6 +868,7 @@ fn finish_output(out: Out, rows: &[u32], live: LiveRows, ready: Semaphore) -> Ve
 fn out_format(out: Out) -> u32 {
     let f = match out {
         Out::Bf16 | Out::Bf16Unrounded => L1Format::Bf16,
+        Out::Bfp8 => L1Format::Bfp8,
         Out::Fp32 | Out::Bf16AsFp32 => L1Format::Fp32,
     };
     f.code().expect("FP32's and BF16's codes are measured")
@@ -1891,7 +1892,9 @@ pub(crate) fn block_stream_kernel_subblocked(
     let a_row_step = units(count as u64 * layout.slots.a);
     set(&mut unpack, A_ROW_STEP_GPR, a_row_step);
     let a_first = a_at + layout.a_offset(0);
-    set(&mut unpack, A_ROW_GPR, units(a_first) - a_row_step);
+    // `ADDDMAREG` adds modulo 2^32, so a step longer than `A`'s own address comes out right.
+    let a_row = units(a_first).wrapping_sub(a_row_step);
+    set(&mut unpack, A_ROW_GPR, a_row);
     let prior0 = layout.out_slot(1 - h, cols, 0, 0);
     if continuing {
         set(&mut unpack, PRIOR_GPR, units(prior0) - slot);
@@ -4754,76 +4757,14 @@ pub fn chunk_fits(tiles: [usize; 3], route: SrcRoute, fidelity: Fidelity) -> boo
     chunk_fits_in(tiles, route, fidelity, Staging::Host)
 }
 
-/// How many columns a job of a product with a BF16 `B` (compact rings, [`SrcRoute::b_slot`]) is
-/// planned to take (`docs/guide/storage-formats.md`). Its rings are compact whichever.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub enum Bf16Plans {
-    /// An FP32 `B`'s columns: the same jobs in about half the bytes.
-    F32,
-    /// As many columns as fit the bytes an FP32 `B`'s ring takes (3 against 2 at `K` = 2048): more
-    /// of a product read ahead a unit, its ring no lower in `DATA`.
-    Ring,
-    /// As many as fit the arena (twice an FP32 `B`'s at `K` = 2048). Measured slower on the 1.7B:
-    /// its rings reach below the ops between products, so busy units no longer read them ahead.
-    Wide,
-}
-
-/// [`Bf16Plans`], process-wide: `TT_BF16_PLANS=f32|ring|wide` at first use, [`set_bf16_plans`].
-static BF16_PLANS: std::sync::OnceLock<std::sync::atomic::AtomicU8> = std::sync::OnceLock::new();
-
-fn bf16_plans_cell() -> &'static std::sync::atomic::AtomicU8 {
-    BF16_PLANS.get_or_init(|| {
-        let mode = match std::env::var("TT_BF16_PLANS").as_deref() {
-            Ok("f32") | Err(_) => Bf16Plans::F32,
-            Ok("ring") => Bf16Plans::Ring,
-            Ok("wide") => Bf16Plans::Wide,
-            Ok(other) => panic!("TT_BF16_PLANS={other}: f32, ring or wide"),
-        };
-        std::sync::atomic::AtomicU8::new(mode as u8)
-    })
-}
-
-/// The current [`Bf16Plans`].
-pub fn bf16_plans() -> Bf16Plans {
-    match bf16_plans_cell().load(std::sync::atomic::Ordering::Relaxed) {
-        0 => Bf16Plans::F32,
-        1 => Bf16Plans::Ring,
-        _ => Bf16Plans::Wide,
-    }
-}
-
-/// Set [`Bf16Plans`], process-wide. The plan caches key on it.
-pub fn set_bf16_plans(mode: Bf16Plans) {
-    bf16_plans_cell().store(mode as u8, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// The slots a product's width is first planned with ([`plan_uncached`]): [`SrcRoute::slots`]
-/// under [`Bf16Plans::Wide`], else FP32 operands'. A packed operand then lays out in no more room
-/// than the plan's.
-fn planned_slots_of(route: SrcRoute) -> Slots {
-    match bf16_plans() {
-        Bf16Plans::Wide => route.slots(),
-        _ => Slots::FP32,
-    }
-}
-
-/// [`chunk_fits`] for either [`Staging`]. Its probe plans the operands at [`planned_slots_of`].
+/// [`chunk_fits`] for either [`Staging`]. Its probe plans both operands in FP32 slots: a
+/// packed operand then lays out in no more room than the plan's, and a product with a BF16 `B` takes
+/// an FP32 `B`'s columns, the same jobs in about half the bytes.
 pub fn chunk_fits_in(
     tiles: [usize; 3],
     route: SrcRoute,
     fidelity: Fidelity,
     staging: Staging,
-) -> bool {
-    chunk_fits_at(tiles, route, fidelity, staging, planned_slots_of(route))
-}
-
-/// [`chunk_fits_in`] with the operands' tiles `slots` apart.
-fn chunk_fits_at(
-    tiles: [usize; 3],
-    route: SrcRoute,
-    fidelity: Fidelity,
-    staging: Staging,
-    slots: Slots,
 ) -> bool {
     let in_fmt = route.formats().0;
     // Slots hold FP32 and BF16, and any edge format a gather reads ([`SrcRoute::Edges`]).
@@ -4832,7 +4773,7 @@ fn chunk_fits_at(
     if staging != Staging::Host && !slotted {
         return false;
     }
-    let Ok(layout) = plan_layout_route(tiles, in_fmt, staging, slots) else {
+    let Ok(layout) = plan_layout_route(tiles, in_fmt, staging, Slots::FP32) else {
         return false;
     };
     let roles = programs(
@@ -5003,50 +4944,22 @@ pub fn plan_floor(
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     // By the arena's end too (`crate::l1::arena`): what fits it.
-    type Key = ([usize; 3], SrcRoute, Fidelity, Staging, u64, Bf16Plans);
+    type Key = ([usize; 3], SrcRoute, Fidelity, Staging, u64);
     type Value = (Option<ChunkShape>, u64);
     static CACHE: OnceLock<Mutex<HashMap<Key, Value>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    let key = (
-        mkn,
-        route,
-        fidelity,
-        staging,
-        crate::l1::arena().end,
-        bf16_plans(),
-    );
+    let key = (mkn, route, fidelity, staging, crate::l1::arena().end);
     if let Some(p) = cache.lock().unwrap().get(&key) {
         return *p;
     }
     let p = crate::l1::unnoted(|| {
-        let mut p = plan_uncached(mkn, route, fidelity, staging);
-        // A BF16 `B`'s ring in the bytes an FP32 one's takes: the most columns up to that which fit.
-        let ring = route.packed_b().is_some()
-            && bf16_plans() == Bf16Plans::Ring
-            && staging != Staging::Host;
-        if let (Some(s), true) = (p.as_mut(), ring) {
-            let [mc, kc, nc] = s.tiles;
-            let most = (nc as u64 * tt_isa::dm::TILE_SLOT / route.b_slot()) as usize;
-            let nt = mkn[2].div_ceil(32).max(1);
-            if let Some(wider) = (nc + 1..=most.min(nt))
-                .rev()
-                .find(|&w| chunk_fits_at([mc, kc, w], route, fidelity, staging, route.slots()))
-            {
-                s.tiles = [mc, kc, wider];
-            }
-        }
-        // The floor of what is laid out: compact past `Bf16Plans::F32` (whose floor stays an FP32
-        // `B`'s probe, as before compact rings).
-        let floor_slot = match bf16_plans() {
-            Bf16Plans::F32 => planned_slots_of(route),
-            _ => route.slots(),
-        };
+        let p = plan_uncached(mkn, route, fidelity, staging);
         let floor = match (p, staging) {
             (None, _) | (_, Staging::Host) => 0,
             (Some(s), _) => {
                 crate::l1::take_planned();
                 let laid =
-                    plan_layout_route(s.tiles, route.formats().0, staging, floor_slot).is_ok();
+                    plan_layout_route(s.tiles, route.formats().0, staging, Slots::FP32).is_ok();
                 let need = crate::l1::take_planned().need;
                 let base = tt_isa::l1::DATA.base;
                 match staging {
@@ -5580,8 +5493,7 @@ mod tests {
 
     /// A BF16 `B` ([`SrcRoute::TF32_WITH_BF16_B`]) takes 2,112-byte slots in every slot layout
     /// (`docs/guide/storage-formats.md`): its pairs step by them, its rings take that many
-    /// bytes a page, and a decode product's plan holds more columns than an FP32 `B`'s in the
-    /// same arena. An FP32 `B`'s plans are unchanged.
+    /// bytes a page, and a decode product is planned an FP32 `B`'s columns.
     #[test]
     fn a_bf16_b_plans_compact_slots() {
         use tt_isa::dm::{BF16_TILE_SLOT, TILE_SLOT};
@@ -5591,42 +5503,17 @@ mod tests {
             (f32_b.b_slot(), bf16_b.b_slot()),
             (TILE_SLOT, BF16_TILE_SLOT)
         );
-        // 1.7B `qkv`, `gate|up`, `o`; Qwen2.5-1.5B's `gate|up`: an FP32 `B`'s columns a job, as
-        // many as its ring's bytes hold, or twice them.
-        let plans = |mode, mkn| {
-            set_bf16_plans(mode);
-            let p = plan_floor(mkn, bf16_b, fid, Staging::Slots)
-                .0
-                .unwrap()
-                .tiles;
-            set_bf16_plans(Bf16Plans::F32);
-            p
-        };
+        // 1.7B `qkv`, `gate|up`, `o`; Qwen2.5-1.5B's `gate|up`: an FP32 `B`'s columns a job.
         for (k, n, nc) in [
             (2048, 6144, 2),
             (2048, 16_384, 2),
             (2048, 2048, 2),
             (1536, 17_920, 3),
         ] {
-            let f = plan_floor([1, k, n], f32_b, fid, Staging::Slots);
-            let kt = k / 32;
-            assert_eq!(f.0.unwrap().tiles, [1, kt, nc], "[1, {k}, {n}], FP32 B");
-            assert_eq!(
-                plans(Bf16Plans::F32, [1, k, n]),
-                [1, kt, nc],
-                "[1, {k}, {n}], BF16 B"
-            );
-            let ring = (nc as u64 * TILE_SLOT / BF16_TILE_SLOT) as usize;
-            assert_eq!(
-                plans(Bf16Plans::Ring, [1, k, n]),
-                [1, kt, ring],
-                "[1, {k}, {n}], ring"
-            );
-            assert_eq!(
-                plans(Bf16Plans::Wide, [1, k, n]),
-                [1, kt, 2 * nc],
-                "[1, {k}, {n}], wide"
-            );
+            for b in [f32_b, bf16_b] {
+                let (p, _) = plan_floor([1, k, n], b, fid, Staging::Slots);
+                assert_eq!(p.unwrap().tiles, [1, k / 32, nc], "[1, {k}, {n}], {b:?}");
+            }
         }
         let tiles = [2, 5, 3];
         for st in [Staging::Slots, Staging::SlotsHalf] {

@@ -40,6 +40,7 @@ mod generated;
 mod host;
 mod host_rows;
 mod matmul_mode;
+pub mod mesh_group;
 pub mod mesh_pair;
 mod numerics;
 pub mod opener;
@@ -83,7 +84,9 @@ pub use ops::norm::{
 };
 #[doc(hidden)]
 pub use ops::rope::{rope, rope_as, rope_count};
-pub use ops::rounded::{attention_wide, matmul_as, matmul_wide, rms_norm_as, silu_mul_as};
+pub use ops::rounded::{
+    attention_wide, matmul_as, matmul_stored, matmul_wide, packs_bfp8, rms_norm_as, silu_mul_as,
+};
 pub use ops::sandwich::{sum_norm_add, sum_norm_add_on, NormScale};
 pub use ops::short_conv::{causal_conv, conv_state_shift, window_rows, ConvEpilogue, WindowRows};
 #[doc(hidden)]
@@ -158,7 +161,7 @@ pub use registry::{
     attach_with, attach_with_opener, detach, init, refuse_default_engine, reset_default_engine,
     set_default_engine, EngineFactory, TtConfig,
 };
-pub use topology::{parse_tiles, tiles_from_env, Topology};
+pub use topology::{parse_tiles, tiles_from_env, LayoutSpec, Topology};
 pub use traffic::{
     device_time, record_transfers, take_transfers, tensor_traffic, Direction, TensorTraffic,
     Transfer,

@@ -1232,6 +1232,8 @@ pub enum Elem {
 impl Elem {
     /// A weight stored BF16.
     pub const BF16: Elem = Elem::Packed(TileFormat::BF16);
+    /// BFP8 tiles: a stored weight's, or a product's result ([`crate::sfpu::kernel::Out::Bfp8`]).
+    pub const BFP8: Elem = Elem::Packed(TileFormat::BFP8);
 }
 
 /// The packed formats, as a snapshot numbers them ([`DramTensor::write_to`]).
@@ -1405,7 +1407,7 @@ impl DramTensor {
     pub fn alloc_elem(alloc: &mut DramAlloc, rows: usize, cols: usize, elem: Elem) -> Result<Self> {
         let tiles = rows.div_ceil(32).max(1) * cols.div_ceil(32).max(1);
         let slot = match elem {
-            Elem::BF16 => tt_isa::dm::BF16_TILE_SLOT,
+            Elem::Packed(format) => format.slot_bytes(),
             _ => TILE_SLOT,
         };
         let t = DramTensor {
@@ -4444,6 +4446,11 @@ pub(crate) fn matmul_dram_prefetching_into(
         ),
     };
     let [mc, nc] = blocks([mt, nt], [mc, nc], units);
+    if reads.packed_a.is_some() && (m != 1 || a_transposed) {
+        return Err(TensorError::Shape(format!(
+            "a packed `A` is one row read as it is, not [{m}, {k}] transposed {a_transposed}"
+        )));
+    }
     let (ra, rb) = (a.tensor_ref(), b.tensor_ref());
     let c = match into {
         Some(t) => t.alias(),
@@ -4453,11 +4460,6 @@ pub(crate) fn matmul_dram_prefetching_into(
     };
     let rc = c.tensor_ref();
     let mut jobs = Vec::new();
-    if reads.packed_a.is_some() && (m != 1 || a_transposed) {
-        return Err(TensorError::Shape(format!(
-            "a packed `A` is one row read as it is, not [{m}, {k}] transposed {a_transposed}"
-        )));
-    }
     let plan = crate::tile_op::matmul::Plan {
         tiles: [mt, kt, nt],
         m,
@@ -7875,7 +7877,10 @@ pub(crate) fn eltwise_formats(
         Elem::F32 => bf16_result(),
         _ => Out::Fp32,
     };
-    Ok(Formats { bf16_in: true, out })
+    Ok(Formats {
+        input: crate::sfpu::kernel::Input::Bf16,
+        out,
+    })
 }
 
 /// [`eltwise_formats`] with the result's element type asked for: `None` or the type the op makes
@@ -7894,8 +7899,8 @@ pub(crate) fn eltwise_formats_as(
     match out {
         None => Ok(formats),
         Some(e) if e == natural => Ok(formats),
-        Some(Elem::BF16) if natural == Elem::F32 && !formats.bf16_in => Ok(Formats {
-            bf16_in: false,
+        Some(Elem::BF16) if natural == Elem::F32 && !formats.input.packed() => Ok(Formats {
+            input: crate::sfpu::kernel::Input::Fp32,
             out: bf16_result(),
         }),
         Some(e) => Err(TensorError::Elem {
@@ -7923,6 +7928,7 @@ pub(crate) fn result_elem(kind: u32, formats: crate::sfpu::kernel::Formats) -> E
     use crate::sfpu::kernel::Out;
     match formats.out {
         Out::Bf16 | Out::Bf16Unrounded => Elem::BF16,
+        Out::Bfp8 => Elem::BFP8,
         Out::Fp32 | Out::Bf16AsFp32 => output_elem(kind),
     }
 }
@@ -7956,6 +7962,7 @@ pub fn probe_bf16_result(out: crate::sfpu::kernel::Out) {
         Out::Bf16AsFp32 => 1,
         Out::Fp32 => 2,
         Out::Bf16Unrounded => 3,
+        Out::Bfp8 => panic!("BFP8 is no way to make a BF16 result"),
     };
     PROBE_BF16_RESULT.store(v, std::sync::atomic::Ordering::Relaxed);
 }
@@ -9968,7 +9975,7 @@ pub fn rms_divide(
     let last = match out {
         Elem::F32 => Formats::FP32,
         Elem::BF16 => Formats {
-            bf16_in: false,
+            input: crate::sfpu::kernel::Input::Fp32,
             out: bf16_result(),
         },
         other => {
@@ -10354,7 +10361,7 @@ pub fn row_statistic_apply_from(
     let last = match out {
         Elem::F32 => Formats::FP32,
         Elem::BF16 => Formats {
-            bf16_in: false,
+            input: crate::sfpu::kernel::Input::Fp32,
             out: bf16_result(),
         },
         other => {
@@ -11532,7 +11539,7 @@ pub fn rope_blocks_into(
     let last = match out {
         Elem::F32 => Formats::FP32,
         Elem::BF16 => Formats {
-            bf16_in: false,
+            input: crate::sfpu::kernel::Input::Fp32,
             out: bf16_result(),
         },
         other => {
@@ -19331,5 +19338,15 @@ mod measured_choices_on_disk {
         for bad in ["", "pull:", "block:1,2", "other"] {
             assert_eq!(decode_thin(bad), None, "{bad:?}");
         }
+    }
+
+    /// A chunk of `K` so long that a row of `A` is wider than its address: Muse Glimmer's `o`.
+    #[test]
+    fn a_block_of_a_long_chunk_fits() {
+        let route = SrcRoute::edges(TileFormat::BF16, TileFormat::BFP8).unwrap();
+        let block = BlockStream::Fixed([1, 64, 4]);
+        let tiles = [1, 64, 208];
+        let shape = block_stream_choice(block, tiles, 96, f64::INFINITY, route, Fidelity::HiFi2);
+        assert!(shape.is_some_and(|s| s.tiles[1] > 60), "{shape:?}");
     }
 }

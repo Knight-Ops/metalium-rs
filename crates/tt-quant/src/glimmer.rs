@@ -845,6 +845,7 @@ mod tests {
             matrix: &|s, _, d| whole(s, d),
             table: &|s, d| whole(s, d),
             operand: DType::F32,
+            parts: None,
             kv: DType::F32,
         };
         let base = InMemory(&model);
@@ -872,7 +873,7 @@ mod tests {
         for shards in [1, 2] {
             let devices = vec![FlexDevice; shards];
             let load = || {
-                let link = Arc::new(tt_models::glimmer::sharded::SameDevice);
+                let link = Arc::new(tt_models::parallel::SameDevice);
                 ShardedGlimmer::<Flex>::new(&CFG, 2, &base, &storage, &devices, link)
             };
             let run = |kept: Vec<Unit>, stop: usize| {

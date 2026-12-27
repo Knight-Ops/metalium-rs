@@ -5,16 +5,16 @@ use std::cell::{Cell, RefCell};
 
 use burn::tensor::TensorMetadata;
 use burn::tensor::{DType, Int, Tensor, TensorData, TensorPrimitive};
-use burn_tt::mesh_pair::{exchange_many, PairStateTraces};
 use burn_tt::snapshot::Point;
 use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, TtBackend, TtDevice, TtTensor};
 use rayon::prelude::*;
 
-use super::sharded::{Link, Reads, ShardedCache, ShardedGlimmer, Weights, STEP_ROWS};
+use super::sharded::{Reads, ShardedCache, ShardedGlimmer, Weights, STEP_ROWS};
 use crate::generate::{
     check_sampler, choose_allowed, chunk_inputs, clear_unprotected_programs, float, greedy, input,
-    try_read, with_chunk_reuse, Choices, Chunk, Draws, GenerateError, Key, Sampler, TracedBackend,
+    try_read, Choices, Chunk, Draws, GenerateError, Key, Sampler, TracedBackend,
 };
+use crate::parallel::{with_reuse_on, StateTraces};
 use crate::quant::Format;
 use crate::saved::{Host, PageShapes};
 use crate::speculative::{accept, Rounds};
@@ -146,186 +146,26 @@ impl Plan {
     }
 }
 
-/// Two shards on the cards of a mesh pair (`burn_tt::mesh_pair`): their parts cross over Ethernet,
-/// both ways in one exchange.
-#[derive(Clone, Copy, Debug)]
-pub struct Ethernet;
-
-impl<B: TracedBackend> Link<B> for Ethernet {
-    fn all(&self, parts: Vec<Tensor<B, 3>>) -> Vec<Vec<Tensor<B, 3>>> {
-        let own: [Tensor<B, 3>; 2] = parts.try_into().expect("a part on each of two cards");
-        let native = own.clone().map(|t| [float(t)]);
-        let [on0, on1] = exchange_many([&native[0], &native[1]])
-            .unwrap_or_else(|e| panic!("the shards' exchange: {e}"));
-        let wrap = |mut t: Vec<TtTensor>| {
-            Tensor::from_primitive(TensorPrimitive::Float(B::from_native(t.remove(0))))
-        };
-        let [p0, p1] = own;
-        vec![vec![p0, wrap(on0)], vec![wrap(on1), p1]]
-    }
-}
-
 /// The name in a snapshot of set `i`'s trace of `key`.
 fn kept_name(i: usize, key: Key) -> String {
     format!("{i} {key:?}")
 }
 
-/// Traces over one state: a card's, or both cards'.
-enum Set {
-    One(SharedStateTraces<Key>),
-    Pair(Box<PairStateTraces<Key>>),
-}
+/// Traces over one cache, on one card or on each shard's.
+type Set = StateTraces<Key>;
 
 /// A pass's outputs and new state, by shard.
 type Passed = (Vec<Vec<TtTensor>>, Vec<Vec<TtTensor>>);
 
-/// `[card 0's, card 1's]` of a pair's two.
-fn both<T>(v: Vec<T>) -> [T; 2] {
-    v.try_into().ok().expect("one a card")
-}
-
-impl Set {
-    fn new<B: TracedBackend>(
-        devices: &[TtDevice],
-        cache: &ShardedCache<B>,
-    ) -> Result<Self, GenerateError> {
-        Self::over(devices, native_state(cache.state().to_vec()))
-    }
-
-    /// Traces over `state`, `[card]` its tensors.
-    fn over(devices: &[TtDevice], mut state: Vec<Vec<TtTensor>>) -> Result<Self, GenerateError> {
-        Ok(match *devices {
-            [_] => Set::One(SharedStateTraces::new(state.remove(0))?),
-            [a, b] => Set::Pair(Box::new(PairStateTraces::new([a, b], both(state))?)),
-            _ => {
-                return Err(GenerateError::Refused(format!(
-                    "a model on {} cards",
-                    devices.len()
-                )))
-            }
-        })
-    }
-
-    /// Every trace it has, by its name as set `i`'s.
-    fn traces(&self, i: usize) -> Vec<(String, burn_tt::snapshot::Trace<'_>)> {
-        match self {
-            Set::One(set) => (set.traces())
-                .map(|(&key, t)| (kept_name(i, key), t.into()))
-                .collect(),
-            Set::Pair(set) => (set.traces())
-                .map(|(&key, t)| (kept_name(i, key), t.into()))
-                .collect(),
-        }
-    }
-
-    /// The traces of `keys` that [`Self::traces`] named, taken from `kept`, which has them.
-    fn with_traces(
-        self,
-        i: usize,
-        keys: &[Key],
-        kept: &mut burn_tt::snapshot::Restored,
-    ) -> Result<Self, GenerateError> {
-        fn of<T>(
-            i: usize,
-            keys: &[Key],
-            traces: &mut std::collections::HashMap<String, T>,
-        ) -> Vec<(Key, T)> {
-            let take = |&key: &Key| Some((key, traces.remove(&kept_name(i, key))?));
-            keys.iter().filter_map(take).collect()
-        }
-        Ok(match self {
-            Set::One(set) => Set::One(set.with_traces(of(i, keys, &mut kept.traces))?),
-            Set::Pair(set) => Set::Pair(Box::new(set.with_traces(of(i, keys, &mut kept.pairs))?)),
-        })
-    }
-
-    /// Keep its passes' residency plans for later processes (`SharedStateTraces::set_plan_name`).
-    fn set_plan_name(&mut self, name: String) {
-        match self {
-            Set::One(set) => set.set_plan_name(name),
-            Set::Pair(set) => set.set_plan_name(name),
-        }
-    }
-
-    fn capture(
-        &mut self,
-        key: Key,
-        inputs: &[Vec<TtTensor>],
-        mut f: impl FnMut() -> Passed,
-    ) -> Result<(), GenerateError> {
-        match self {
-            Set::One(set) => {
-                let inputs: Vec<&TtTensor> = inputs[0].iter().collect();
-                set.capture(key, &inputs, || {
-                    let (mut outs, mut new) = f();
-                    (outs.remove(0), new.remove(0))
-                })?;
-            }
-            Set::Pair(set) => {
-                set.capture(key, [&inputs[0], &inputs[1]], || {
-                    let (outs, new) = f();
-                    (both(outs), both(new))
-                })?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Replay `key` with the same `inputs` on every card, reading back `wanted` of each card's
-    /// outputs.
-    fn replay(
-        &self,
-        key: Key,
-        inputs: Vec<InputPayload>,
-        wanted: &[usize],
-    ) -> Result<Vec<Vec<OutputPayload>>, GenerateError> {
-        let missing = || GenerateError::Refused(format!("no trace of {key:?}"));
-        Ok(match self {
-            Set::One(set) => {
-                let trace = set.get(key).ok_or_else(missing)?;
-                vec![trace.run_outputs(inputs, wanted)?.outputs]
-            }
-            Set::Pair(set) => {
-                let trace = set.get(key).ok_or_else(missing)?;
-                let run = trace.run_outputs([inputs.clone(), inputs], [wanted, wanted])?;
-                run.runs.into_iter().map(|r| r.outputs).collect()
-            }
-        })
-    }
-
-    /// Each card's part of the logits that `key`'s last replay left there, where they are: to be read
-    /// before the next replay.
-    fn left(&self, key: Key) -> Result<Vec<TtTensor>, GenerateError> {
-        let missing = || GenerateError::Refused(format!("no trace of {key:?}"));
-        Ok(match self {
-            Set::One(set) => vec![set.get(key).ok_or_else(missing)?.output_tensor(LOGITS)?],
-            Set::Pair(set) => {
-                let trace = set.get(key).ok_or_else(missing)?;
-                vec![
-                    trace.output_tensor(0, LOGITS)?,
-                    trace.output_tensor(1, LOGITS)?,
-                ]
-            }
-        })
-    }
-
-    /// [`Self::left`], read back.
-    fn logits(&self, key: Key) -> Result<Vec<Vec<f32>>, GenerateError> {
-        let read = |t| {
-            try_read(Tensor::<TtBackend, 2>::from_primitive(
-                TensorPrimitive::Float(t),
-            ))
-        };
-        self.left(key)?.into_iter().map(read).collect()
-    }
-
-    /// Each card's state.
-    fn state(&self) -> Vec<&[TtTensor]> {
-        match self {
-            Set::One(set) => vec![set.state()],
-            Set::Pair(set) => set.state().iter().map(Vec::as_slice).collect(),
-        }
-    }
+/// Each card's part of the logits that `key`'s last replay in `set` left there, read back.
+fn left_logits(set: &Set, key: Key) -> Result<Vec<Vec<f32>>, GenerateError> {
+    let read = |t| {
+        try_read(Tensor::<TtBackend, 2>::from_primitive(
+            TensorPrimitive::Float(t),
+        ))
+    };
+    let left = set.output_tensors(key, LOGITS)?;
+    left.into_iter().map(read).collect()
 }
 
 /// On each card, block `slot` of every tensor of `slots` that `which` picks by its place, copied to
@@ -517,7 +357,12 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             .chain(self.rings.iter().flatten().cloned())
             .collect();
         let sets = self.sets.iter().enumerate();
-        let traces: Vec<_> = sets.flat_map(|(i, set)| set.traces(i)).collect();
+        let traces: Vec<_> = sets
+            .flat_map(|(i, set)| {
+                let traces = set.traces().into_iter();
+                traces.map(move |(key, t)| (kept_name(i, key), t))
+            })
+            .collect();
         point.save(&tensors, &traces);
     }
 
@@ -544,7 +389,8 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         let mut sets = Vec::with_capacity(n);
         for i in 0..n {
             let keys = Self::keys(plan, i);
-            sets.push(Set::over(devices, on_cards())?.with_traces(i, &keys, &mut kept)?);
+            let named = keys.iter().map(|&key| (key, kept_name(i, key)));
+            sets.push(Set::new(devices, on_cards())?.with_traces(named, &mut kept)?);
         }
         let rings = match plan.slots {
             1 => Vec::new(),
@@ -627,7 +473,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         took(format!("the caches of {} positions", plan.max_len));
         let mut sets = Vec::new();
         for (i, cache) in caches.iter().enumerate() {
-            let mut set = Set::new(&devices, cache)?;
+            let mut set = Set::new(&devices, native_state(cache.state().to_vec()))?;
             let model = std::any::type_name::<ShardedGlimmer<B>>();
             set.set_plan_name(format!("{model}, set {i} of {}", caches.len()));
             sets.push(set);
@@ -683,10 +529,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             }
             Ok(())
         };
-        match devices[..] {
-            [a, b] => with_chunk_reuse(&a, || with_chunk_reuse(&b, &mut capture_chunks)),
-            _ => with_chunk_reuse(&devices[0], capture_chunks),
-        }?;
+        with_reuse_on(&devices, &mut capture_chunks)?;
         Ok(Self {
             model,
             plan: plan.clone(),
@@ -805,7 +648,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         })?;
         let part = self.model.config().vocab / self.model.shards();
         let mut logits = Vec::with_capacity(self.model.config().vocab);
-        for card in self.sets[of.set].logits(of.key)? {
+        for card in left_logits(&self.sets[of.set], of.key)? {
             if card.len() != of.positions.len() * part {
                 return Err(GenerateError::Refused("a pass's logits".into()));
             }
@@ -1310,7 +1153,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             }
         }
         let set = &self.sets[self.sets.len() - 1];
-        set.replay(key(len), inputs, wanted)
+        Ok(set.replay(key(len), inputs, wanted)?)
     }
 }
 
@@ -1373,7 +1216,7 @@ impl<'m, B: TracedBackend> TracedTexts<'m, B> {
             drop(warm);
             let cache = model.cache(tokens, 1, tokens);
             cache.upload_tables();
-            let mut set = Set::new(&devices, &cache)?;
+            let mut set = Set::new(&devices, native_state(cache.state().to_vec()))?;
             devices.iter().try_for_each(clear_unprotected_programs)?;
             set.capture(key, &by_card([t, s, l]), || {
                 let (y, state) = model.chunk(&ids, &start, &last, tokens, &cache);
@@ -1404,7 +1247,7 @@ impl<B: TracedBackend> Reads<B> for TracedTexts<'_, B> {
         ];
         self.set
             .replay(self.key, inputs.map(InputPayload::Bits).into(), &[])?;
-        let left = self.set.left(self.key)?.into_iter();
+        let left = self.set.output_tensors(self.key, LOGITS)?.into_iter();
         let logits =
             left.map(|t| Tensor::from_primitive(TensorPrimitive::Float(B::from_native(t))));
         Ok(logits.collect())
@@ -1426,15 +1269,17 @@ impl<B: TracedBackend> Reads<B> for TracedTexts<'_, B> {
 }
 
 /// How a card holds the model: matrices in the format they were rounded for, BFP8 where they were
-/// for none, a BF16 token table, BF16 activations into the products and BF16 keys and values.
+/// for none, a BF16 token table, BF16 activations into the products and BF16 keys and values; a chunk's
+/// parts cross between the cards in BFP8.
 pub fn card_storage<B: TracedBackend>() -> super::sharded::Storage<'static, B> {
-    use burn_tt::storage::{from_source, StorageFormat};
+    use burn_tt::storage::{from_source, BfpFormat, StorageFormat};
     super::sharded::Storage {
         matrix: &|s, format, d| {
             from_source(s, format.map_or(StorageFormat::Bfp8, Format::storage), d)
         },
         table: &|s, d| super::sharded::f32s(&*s, d).cast(DType::BF16),
         operand: DType::BF16,
+        parts: Some(BfpFormat::Bfp8),
         kv: DType::BF16,
     }
 }

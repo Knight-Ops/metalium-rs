@@ -55,10 +55,10 @@ pub trait Engine {
     fn elementwise_mode(&self) -> ElementwiseMode {
         ElementwiseMode::Sfpu
     }
-    /// The two-card mesh this engine's card is one of (`crate::mesh_pair`): what a
+    /// The mesh this engine's card is one of (`crate::mesh_group`): what a
     /// data-parallel exchange over the cards' Ethernet reaches through. `None` for a card on
     /// its own.
-    fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
+    fn mesh_group(&mut self) -> Option<&mut dyn crate::mesh_group::GroupOps> {
         None
     }
     /// Whether the cards can still run anything: an error once they cannot until they are opened
@@ -295,19 +295,24 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
-    /// [`Engine::matmul_dram`] with a BF16 result (roadmap W1, native BF16 arithmetic): the F32
-    /// product narrowed once, ties-even (`Session::bf16_from_f32`'s rounding). An engine with its
-    /// own native product (`Session::matmul_dram_as`, each output rounded in `Dst` before a BF16
-    /// pack, bit for bit this) takes it; the default runs the composition.
-    fn matmul_dram_bf16(
+    /// [`Engine::matmul_dram`] with a result of `out`: BF16 (roadmap W1, native BF16 arithmetic),
+    /// the F32 product narrowed once, ties-even (`Session::bf16_from_f32`'s rounding), or BFP8, the
+    /// F32 product stored so (`Session::bfp_from_f32`'s). An engine with its own native product
+    /// (`Session::matmul_dram_as`, bit for bit this) takes it; the default runs the composition.
+    fn matmul_dram_as(
         &mut self,
         a: BufferId,
         a_transposed: bool,
         b: BufferId,
         b_transposed: bool,
+        out: Elem,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (c, _) = self.matmul_dram(a, a_transposed, b, b_transposed)?;
-        let out = self.cast_float(c, true);
+        let (c, dims) = self.matmul_dram(a, a_transposed, b, b_transposed)?;
+        let out = match out {
+            Elem::F32 => return Ok((c, dims)),
+            Elem::BFP8 => self.cast_bfp(c, Some(tt_kernels::bfp::BfpFormat::Bfp8)),
+            _ => self.cast_float(c, true),
+        };
         self.free(c);
         out
     }
@@ -4486,7 +4491,7 @@ impl Ids {
         self.failed = before;
     }
 
-    /// Record that the caller's `id` is the engine's buffer `engine` (`crate::mesh_pair`, whose
+    /// Record that the caller's `id` is the engine's buffer `engine` (`crate::mesh_group`, whose
     /// exchange makes buffers on both cards of a pair in one job).
     pub(crate) fn bind(&mut self, id: BufferId, engine: BufferId) {
         self.map.insert(id, Ok(engine));
@@ -4521,7 +4526,7 @@ fn dims_of(id: BufferId) -> [usize; 2] {
         .unwrap_or_else(|| panic!("buffer {id} has no recorded shape"))
 }
 
-/// A new caller-side buffer number of shape `dims` ([`name`]), for `crate::mesh_pair`.
+/// A new caller-side buffer number of shape `dims` ([`name`]), for `crate::mesh_group`.
 pub(crate) fn name_buffer(dims: [usize; 2]) -> BufferId {
     name(dims)
 }
@@ -4588,7 +4593,7 @@ impl Serve {
     }
 
     /// [`Serve::serve`], each job run while what `turn` returned for it is held: how a card whose
-    /// sessions another thread also reaches ([`crate::mesh_pair`]) keeps it out during a job.
+    /// sessions another thread also reaches ([`crate::mesh_group`]) keeps it out during a job.
     pub(crate) fn serve_in_turns<G>(
         self,
         engine: &mut dyn Engine,
@@ -4959,7 +4964,7 @@ where
     let failed: Vec<_> = serves.iter().map(|s| s.ready.clone()).collect();
     let spawned = std::thread::Builder::new()
         // The first's: a pair of cards serves its second on a thread of its own
-        // (`crate::mesh_pair::serve_pair`).
+        // (`crate::mesh_group::serve`).
         .name(
             devices
                 .first()
@@ -6832,14 +6837,15 @@ pub(crate) fn matmul_dram(
     })
 }
 
-/// [`matmul_dram`] with a BF16 result (`Engine::matmul_dram_bf16`; roadmap W1), without waiting. At
-/// a fidelity override, the product at it narrowed once (`cast_float`), which the native one is.
-pub(crate) fn matmul_dram_bf16(
+/// [`matmul_dram`] with a BF16 result (roadmap W1) or a BFP8 one (`Engine::matmul_dram_as`), without
+/// waiting. At a fidelity override, the product at it narrowed once, which the native one is.
+pub(crate) fn matmul_dram_as(
     device: TtDevice,
     a: BufferId,
     a_transposed: bool,
     b: BufferId,
     b_transposed: bool,
+    out: Elem,
 ) -> (BufferId, [usize; 2]) {
     let ([ar, ac], [br, bc]) = (dims_of(a), dims_of(b));
     let m = if a_transposed { ac } else { ar };
@@ -6848,16 +6854,21 @@ pub(crate) fn matmul_dram_bf16(
         "matmul_dram",
         device,
         [m, n],
-        move || "matmul, a BF16 result".into(),
+        move || format!("matmul, a {out:?} result"),
         {
             let fidelity = crate::matmul_mode::fidelity_override();
             move |engine, ids| {
                 let (a, b) = (ids.get(a)?, ids.get(b)?);
                 match fidelity {
-                    None => engine.matmul_dram_bf16(a, a_transposed, b, b_transposed),
+                    None => engine.matmul_dram_as(a, a_transposed, b, b_transposed, out),
                     Some(f) => {
                         let (c, _) = engine.matmul_dram_at(a, a_transposed, b, b_transposed, f)?;
-                        let out = engine.cast_float(c, true);
+                        let out = match out {
+                            Elem::BFP8 => {
+                                engine.cast_bfp(c, Some(tt_kernels::bfp::BfpFormat::Bfp8))
+                            }
+                            _ => engine.cast_float(c, true),
+                        };
                         engine.free(c);
                         out
                     }
@@ -7608,7 +7619,7 @@ pub(crate) fn repack_many(
 /// The silicon engine: a [`Session`] on `/dev/tenstorrent/N`.
 pub struct CardEngine<S> {
     /// The card's session: owned ([`SessionBox`], [`KmdEngine`]), or one card of a two-card
-    /// mesh shared by two engines served on one thread (`crate::mesh_pair`).
+    /// mesh shared by several engines served on one thread (`crate::mesh_group`).
     pub session: S,
     pub route: SrcRoute,
     pub fidelity: Fidelity,
@@ -7641,10 +7652,10 @@ impl<T: tt_device::Transport> std::ops::DerefMut for SessionBox<T> {
 }
 
 /// What a [`CardEngine`]'s session can do beyond its card: by default nothing (an owned
-/// session); one card of a mesh pair reaches the pair (`crate::mesh_pair`).
+/// session); one card of a mesh reaches the mesh (`crate::mesh_group`).
 pub trait SessionSlot {
     /// The two-card mesh this session is one card of, if any.
-    fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
+    fn mesh_group(&mut self) -> Option<&mut dyn crate::mesh_group::GroupOps> {
         None
     }
     /// Whether what the session is part of still works ([`Engine::usable`]).
@@ -7677,8 +7688,8 @@ where
     fn claim_thread(&mut self) {
         self.session.claim_thread();
     }
-    fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
-        self.session.mesh_pair()
+    fn mesh_group(&mut self) -> Option<&mut dyn crate::mesh_group::GroupOps> {
+        self.session.mesh_group()
     }
     fn usable(&mut self) -> Result<(), TtError> {
         if let Some(why) = self.session.broken() {
@@ -7857,12 +7868,13 @@ where
             self.budget,
         )
     }
-    fn matmul_dram_bf16(
+    fn matmul_dram_as(
         &mut self,
         a: BufferId,
         ta: bool,
         b: BufferId,
         tb: bool,
+        out: Elem,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.matmul_as(
@@ -7874,7 +7886,7 @@ where
             self.route,
             self.fidelity,
             self.budget,
-            Elem::BF16,
+            out,
         )
     }
     fn matmul_dram_at(

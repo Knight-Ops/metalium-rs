@@ -6,6 +6,7 @@ use burn::tensor::{Int, Tensor, TensorData};
 
 use super::{ShardedGlimmer, Storage, Weights};
 use crate::generate::GenerateError;
+use crate::parallel::ShardSpec;
 
 /// A sharded model that reads whole texts, each from position 0, and whose matrices can be changed.
 pub trait Reads<B: Backend> {
@@ -221,13 +222,20 @@ impl<B: Backend> Likeness<B> {
 }
 
 impl<B: Backend> ShardedGlimmer<B> {
+    fn spec(&self, rank: usize) -> ShardSpec {
+        ShardSpec {
+            rank,
+            world: self.of,
+        }
+    }
+
     /// Logits a host has (`[rows, vocab]`, row after row) to compare this model's with.
     pub fn likeness(&self, logits: &[f32]) -> Likeness<B> {
         let vocab = self.config.vocab;
         let rows = logits.len() / vocab;
         assert_eq!(logits.len(), rows * vocab, "whole rows of {vocab}");
         let parts = self.shards.iter().enumerate().map(|(i, s)| {
-            let own = super::share(vocab, i, self.of);
+            let own = self.spec(i).share(vocab);
             let part: Vec<f32> = (logits.chunks(vocab))
                 .flat_map(|row| &row[own.clone()])
                 .copied()
@@ -248,7 +256,7 @@ impl<B: Backend> ShardedGlimmer<B> {
         let shards = self.shards.iter().enumerate();
         shards
             .map(|(i, s)| {
-                let at = [i, self.of];
+                let at = self.spec(i);
                 super::projection(&self.config, at, l, name, weights, storage, &s.device)
             })
             .collect()
@@ -354,6 +362,7 @@ mod tests {
             matrix: &|s, _, d| f32s::<Flex>(&*s, d),
             table: &|s, d| f32s::<Flex>(&*s, d),
             operand: DType::F32,
+            parts: None,
             kv: DType::F32,
         };
         for shards in [1, 2] {

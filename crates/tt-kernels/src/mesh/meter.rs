@@ -5,7 +5,7 @@
 //! 0's op label when it was enqueued ([`ExchangeRecord`]; burn-tt's tensor-parallel engine sets
 //! `tp gather: <what made the result>`). [`super::Mesh::replay_metered`] runs one replay with
 //! every E1's trace ring on and reads each sender's `queue::ISSUED` before and after: a sender's
-//! transfers are numbered in order (`queue::ISSUED` + 1 each, `eth_e1`'s queue mode), so exchange
+//! transfers are numbered in order (from its session's start, `Mover::start_seq`, plus `ISSUED` + 1), so exchange
 //! `i`'s transfers on sender `s` are the next `transfers[s]` numbers after exchange `i - 1`'s.
 //! [`MeteredReplay::spans`] joins the rings' events to the exchanges by those numbers.
 //!
@@ -78,7 +78,7 @@ pub type E1Rings = Vec<[Vec<EthEvent>; 2]>;
 #[derive(Clone, Debug)]
 pub struct MeteredReplay {
     pub exchanges: Vec<ExchangeRecord>,
-    /// Per lane: the number of the replay's first transfer (`ISSUED` + 1 before it).
+    /// Per lane: the number of the replay's first transfer (its start plus `ISSUED` + 1 before it).
     pub first_seq: Vec<u32>,
     /// Per lane: how far its `ISSUED` advanced over the replay (its list's length when the
     /// numbering holds).
@@ -164,7 +164,7 @@ impl MeteredReplay {
                 let mut whole = true;
                 let mut prev_ack: Option<u32> = None;
                 let mut first_pick = None;
-                for q in seq..seq.wrapping_add(n) {
+                for q in (0..n).map(|k| seq.wrapping_add(k)) {
                     let got = (|| {
                         let pick = at(tx, ev::SEND_PICKUP, q)?;
                         let read = at(tx, ev::NOC_IN_DONE, q)?;
@@ -276,6 +276,26 @@ mod tests {
         let c0 = s[2].stages[0].unwrap();
         assert_eq!((c0.span, c0.idle_before), (200, Some(1000)));
         assert_eq!(s[2].stages[1].unwrap().idle_before, Some(5000 - 250));
+    }
+
+    /// A window's numbers cross the wrap through 0, which is one of them.
+    #[test]
+    fn spans_join_transfers_across_the_wrap() {
+        let (mut tx, mut rx) = (vec![], vec![]);
+        let end = transfer(&mut tx, &mut rx, u32::MAX, 0);
+        let end = transfer(&mut tx, &mut rx, 0, end + 5);
+        transfer(&mut tx, &mut rx, 1, end + 7);
+        let m = MeteredReplay {
+            exchanges: vec![record("a", [2, 0]), record("b", [1, 0])],
+            first_seq: vec![u32::MAX, 1],
+            sent: vec![3, 0],
+            rings: Some(vec![[tx, rx], [vec![], vec![]]]),
+            filled: vec![[false; 2]; 2],
+        };
+        assert!(m.numbered());
+        let s = m.spans();
+        assert_eq!(s[0].stages[0].unwrap().gaps, 5);
+        assert_eq!(s[1].stages[0].unwrap().idle_before, Some(7));
     }
 
     #[test]

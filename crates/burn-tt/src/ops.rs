@@ -78,16 +78,22 @@ fn packed_weight_matmul(a: &TtTensor, b: &TtTensor) -> Option<TtTensor> {
 /// card reads as they lie (`a` widened is exact, and a product of BF16 `A` is its widened
 /// product bit for bit). `None` for any other.
 pub(crate) fn packed_weight_matmul_as(a: &TtTensor, b: &TtTensor, out: DType) -> Option<TtTensor> {
-    use crate::storage::StorageFormat;
     // An F32 `a` against a packed weight, an F32 result; or (roadmap W1) a BF16 `a` against a
     // packed one, with a BF16 result; or a BF16 `a` against a logical F32 one
     // with an F32 result.
-    let bf16 = match (a.dtype(), b.dtype(), out) {
+    let out = match (a.dtype(), b.dtype(), out) {
         (DType::F32, DType::F32 | DType::BF16, DType::F32)
-        | (DType::BF16, DType::F32, DType::F32) => false,
-        (DType::BF16, DType::F32 | DType::BF16, DType::BF16) => true,
+        | (DType::BF16, DType::F32, DType::F32) => Elem::F32,
+        (DType::BF16, DType::F32 | DType::BF16, DType::BF16) => Elem::BF16,
         _ => return None,
     };
+    packed_weight_matmul_into(a, b, out)
+}
+
+/// The product of [`packed_weight_matmul_as`] for operands of any dtypes it takes, its result in
+/// `out`: F32, BF16, or BFP8 -- a logical F32 tensor stored so.
+pub(crate) fn packed_weight_matmul_into(a: &TtTensor, b: &TtTensor, out: Elem) -> Option<TtTensor> {
+    use crate::storage::StorageFormat;
     if b.storage_format() == StorageFormat::F32
         || a.storage_format() != StorageFormat::F32
         || b.is_transposed()
@@ -106,30 +112,22 @@ pub(crate) fn packed_weight_matmul_as(a: &TtTensor, b: &TtTensor, out: DType) ->
     }
     assert_eq!(a.device, b.device, "packed weight matmul devices differ");
     let rows: usize = ls[..ls.len() - 1].iter().product();
-    let mut out = vec![1; rs.len().saturating_sub(ls.len())];
-    out.extend_from_slice(&ls[..ls.len() - 1]);
-    out.push(n);
+    let mut shape = vec![1; rs.len().saturating_sub(ls.len())];
+    shape.extend_from_slice(&ls[..ls.len() - 1]);
+    shape.push(n);
+    let shape = burn_backend::Shape::from(shape);
     let a = float::float_reshape(a.clone(), burn_backend::Shape::new([rows, k]));
-    let (da, db) = (a.to_dram().clone(), b.to_dram().clone());
-    let (id, dims) = match bf16 {
-        true => crate::server::matmul_dram_bf16(
-            a.device,
-            da.buffer.id,
-            da.transposed,
-            db.buffer.id,
-            false,
-        ),
-        false => {
-            crate::server::matmul_dram(a.device, da.buffer.id, da.transposed, db.buffer.id, false)
-        }
+    let (device, da, db) = (a.device, a.to_dram().clone(), b.to_dram().clone());
+    let (ia, ta, ib) = (da.buffer.id, da.transposed, db.buffer.id);
+    let (id, dims) = match out {
+        Elem::F32 => crate::server::matmul_dram(device, ia, ta, ib, false),
+        _ => crate::server::matmul_dram_as(device, ia, ta, ib, false, out),
     };
-    Some(device_result_shaped(
-        a.device,
-        id,
-        dims,
-        burn_backend::Shape::from(out),
-        if bf16 { DType::BF16 } else { DType::F32 },
-    ))
+    Some(match out {
+        Elem::BFP8 => TtTensor::held_as(id, dims, StorageFormat::Bfp8, shape, device),
+        Elem::BF16 => device_result_shaped(device, id, dims, shape, DType::BF16),
+        _ => device_result_shaped(device, id, dims, shape, DType::F32),
+    })
 }
 
 /// `a @ b` over both operands' exact values -- each F32 or BF16, in its own slots -- with an F32
@@ -504,8 +502,14 @@ pub(crate) fn bf16_matmul(lhs: &TtTensor, rhs: &TtTensor) -> Option<TtTensor> {
     assert_eq!(a.buffer.cols, inner, "BF16 matmul inner dimensions differ");
     // A BF16 result: each output rounded once in `Dst` and packed as BF16 (roadmap W1), bit for
     // bit the F32 product narrowed.
-    let (id, dims) =
-        crate::server::matmul_dram_bf16(lhs.device, a.buffer.id, false, b.buffer.id, b.transposed);
+    let (id, dims) = crate::server::matmul_dram_as(
+        lhs.device,
+        a.buffer.id,
+        false,
+        b.buffer.id,
+        b.transposed,
+        Elem::BF16,
+    );
     Some(device_view(lhs.device, id, dims, None, DType::BF16))
 }
 
@@ -7513,7 +7517,7 @@ pub fn row_products<B: burn_backend::Backend>(
             .ok()
             .map(|b| *b)
     }
-    // `TT_ROW_PRODUCTS=0`: off, for the Qwen4 loop's A/B only (deleted with its verdict).
+    // `TT_ROW_PRODUCTS=0`: off, the caller's composition (`docs/guide/matmul.md`).
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *OFF.get_or_init(|| std::env::var("TT_ROW_PRODUCTS").as_deref() == Ok("0")) {
         return None;

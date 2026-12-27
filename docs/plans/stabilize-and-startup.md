@@ -4,7 +4,7 @@
 reclaim `profile` firmware headroom (`dm_nc` has **184 B** free), and cut 5-25 minute warm server startups down to
 **60 s or less** via verified on-disk trace snapshots.
 
-This covers Phases 0 and 1. It runs **before** [configurable-multi-card.md](configurable-multi-card.md) and
+This covers Phases 0 and 1. It runs **before**
 [blackhole-native-ptq.md](blackhole-native-ptq.md), so architectural work lands on a stable two-card baseline with
 firmware room to spare.
 
@@ -32,7 +32,6 @@ PR `#279` (`serve/status`: `/health` while loading and cached prompt token count
 | `#142` `profile/who-reads-whom` | Draft | Rebase and merge | Producer-to-consumer GDDR traffic attribution in `profile` and `cargo xtask plan` |
 | `#89`-`#94` | 1 Open, 5 Draft | Batch-rebase and merge | Type-safety cleanups: `VcMode`, `CaptureFailure`, `CatchUp`, `Grown`, `PlainTranspose`, profiler `Mailbox` |
 | `#262` `perf/startup-card-threads` | Draft | Silicon-validate, then merge | Per-card server threads in `mesh_pair.rs`; cuts dummy Qwen4 warm trace build 173 s -> 89-104 s |
-| `#194` `fix/e1-receiver-hardening` | Draft | Silicon-validate, then merge | Random session starts, strict sequence checks, 10 ms anomaly abort on E1 (+380 B of 61,440 B) |
 | `#104` `perrun/chain` | Draft | Park / close | Persistent 8-matmul decode chain experiment (124.9 vs 171.0 us); keep summary in learnings |
 | `#67` `nvme-kv-staging` | Open | Defer | Wait for paged KV cache in [serving-and-models.md](serving-and-models.md); host RAM prefix cache covers immediate need |
 
@@ -55,11 +54,11 @@ PR `#279` (`serve/status`: `/health` while loading and cached prompt token count
    [failed-approaches.md](../learnings/failed-approaches.md). Leave `#67` open with a note deferring it until paged KV
    lands.
 
-### Step 2: Silicon-validate and merge `#262` and `#194`
+### Step 2: Silicon-validate and merge `#262`
 
 #### `#262` (`perf/startup-card-threads`)
-Per-card server threads in [mesh_pair.rs](../../crates/burn-tt/src/mesh_pair.rs) are the direct precursor to the N-card
-thread pool in [configurable-multi-card.md](configurable-multi-card.md). It has only run on dummy cards so far.
+Per-card server threads in [mesh_group.rs](../../crates/burn-tt/src/mesh_group.rs) are what [mesh groups](../guide/multi-card.md#mesh-groups-a-device-a-card)
+run on. It has only run on dummy cards so far.
 
 1. Run the paired-card gates under the full-card lock:
    ```bash
@@ -71,22 +70,6 @@ thread pool in [configurable-multi-card.md](configurable-multi-card.md). It has 
    before/after startup times in [performance-log.md](../learnings/performance-log.md) and update
    [performance-scoreboard.md](../learnings/performance-scoreboard.md).
 3. Merge once all gates and the server start pass with matching logits/tokens.
-
-#### `#194` (`fix/e1-receiver-hardening`)
-Hardens `eth_e1` before we add ring forwarding in [configurable-multi-card.md](configurable-multi-card.md).
-
-1. Run the full Ethernet and mesh silicon gates under `/mnt/nvme/tt-lock.sh all`:
-   ```bash
-   /mnt/nvme/tt-lock.sh all cargo xtask silicon --release --device 0 --filter silicon_link_bringup
-   /mnt/nvme/tt-lock.sh all cargo xtask silicon --release --device 0 --filter silicon_eth_link
-   /mnt/nvme/tt-lock.sh all cargo xtask silicon --release --device 0 --filter step296_dp_ethernet
-   /mnt/nvme/tt-lock.sh all cargo xtask silicon --release --device 0 --filter silicon_tp_gather
-   /mnt/nvme/tt-lock.sh all cargo xtask silicon --release --device 0 --filter silicon_mesh_stream
-   cargo xtask silicon --release --device 0 --filter step12_mnist
-   ```
-2. Run a 3-pair A/B/B/A benchmark of `silicon_bench_mesh_exchange` (`main` vs `#194`) to confirm exchange latency
-   stays within noise (<= 0.5% regression on models).
-3. Confirm `step402_e1_receiver_hardening` negative controls still pass on `ttsim` after any rebase, then merge.
 
 ### Step 3: Root-cause and fix the `#266` multicast hang
 
@@ -129,7 +112,7 @@ Files: [mover.rs](../../crates/tt-firmware/src/mover.rs), `crates/tt-isa/src/dm.
 
 ## Done when
 
-- [ ] `#264`, `#280`, `#281`, `#142`, `#89`-`#94`, `#262`, and `#194` are merged on `main` (alongside already-merged
+- [ ] `#264`, `#280`, `#281`, `#142`, `#89`-`#94` and `#262` are merged on `main` (alongside already-merged
   `#279`).
 - [ ] The `#266` card-0 NoC #1 hang is root-caused and fixed with a stress gate; `#266` and `#268` are merged after a
   30-minute `tt-serve-soak` pass on Muse Glimmer 1.5.

@@ -539,7 +539,8 @@ fn held_out(a: &Args, cases: &[Case]) -> Result<Vec<Sequence>, String> {
 /// [`solve`] for Glimmer, on the two cards that hold it.
 fn solve_on_cards(a: &Args) -> Result<(), String> {
     use burn_tt::mesh_pair::{attach_kmd, PairConfig};
-    use tt_models::glimmer::traced::{card_storage, Ethernet, TracedTexts, FIDELITY};
+    use tt_models::glimmer::traced::{card_storage, TracedTexts, FIDELITY};
+    use tt_models::parallel::RingLink;
 
     let cases = &muse_glimmer_1_5::CASES;
     let depth = a.layers.unwrap_or(MUSE_GLIMMER_1_5.layers);
@@ -578,7 +579,7 @@ fn solve_on_cards(a: &Args) -> Result<(), String> {
             &base,
             &storage,
             &devices,
-            std::sync::Arc::new(Ethernet),
+            std::sync::Arc::new(RingLink),
         );
         let texts = |tokens: usize, rows: &[usize]| {
             TracedTexts::new(&model, tokens, rows).map_err(|e| e.to_string())

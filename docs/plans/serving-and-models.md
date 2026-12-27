@@ -5,10 +5,9 @@ close the remaining Qwen4-35B-A3B and Muse Glimmer 1.5 performance/quality gaps,
 `tt-kernels`.
 
 **Dependencies.** Builds on:
-- [stabilize-and-startup.md](stabilize-and-startup.md) (Phases 0-1: `#264`, `#280`, `#281`, `#262`, `#194`, `#266`,
+- [stabilize-and-startup.md](stabilize-and-startup.md) (Phases 0-1: `#264`, `#280`, `#281`, `#262`, `#266`,
   `#268`, trace snapshots),
-- [configurable-multi-card.md](configurable-multi-card.md) (Phase 2: `LayoutSpec`, `mesh_group`, ring N-card,
-  `TracedRunner`, `Saved`, `DraftVerify`),
+- [multi-card.md](../guide/multi-card.md) (`LayoutSpec`, mesh groups, shards and stages),
 - [blackhole-native-ptq.md](blackhole-native-ptq.md) (Phase 3: `.ttq` mixed-precision checkpoints and optional BFP8 KV
   cache).
 
@@ -20,10 +19,8 @@ close the remaining Qwen4-35B-A3B and Muse Glimmer 1.5 performance/quality gaps,
   all cards, so two 1-card models cannot share a 2-card machine (nor two 2-card models share a 4-card machine).
 - **Serving gaps.** `presence_penalty` (Qwen4 recommends 1.5 without thinking) and `logprobs` return 400; Muse
   Glimmer weight loading finishes reading all shards even after `SIGTERM`.
-- **Active model gaps.** Qwen4 8k prefill is 3,170.7 ms (171 ms above the 3,000 ms target in [prefill.md](prefill.md));
-  Glimmer exchanges are F32 (~4 ms/step above BFP8).
-- **Code hygiene.** [session.rs](../../crates/tt-kernels/src/session.rs) is ~21k LOC (939 KB); four retired knobs
-  remain in code (`TT_FOLLOW_RUNS`, `TT_BF16_PLANS`, `TT_IDLE_AHEAD_EARLY`, `dm::READ_FAST`).
+- **Active model gaps.** Qwen4 8k prefill is 3,170.7 ms (171 ms above the 3,000 ms target in [prefill.md](prefill.md)).
+- **Code hygiene.** [session.rs](../../crates/tt-kernels/src/session.rs) is ~21k LOC (939 KB).
 - **Inkling 2 Mini remains on hold** (see end of this plan).
 
 ## Implementation steps
@@ -105,17 +102,14 @@ Follow [prefill.md](prefill.md) to close the remaining **171 ms** on 8,192-token
    allowed uploads.
 
 #### Muse Glimmer 1.5
-1. **BFP8 inter-card exchanges.** Compress the two shard-sum exchanges per layer from F32 to BFP8 (half the bytes,
-   ~4 ms/step estimated win). Re-run the agreement gate (top-1 >= 98%, top-5 >= 99%, PCC >= 0.995) before enabling by
-   default.
-2. **Merge attention combine** (3 ops -> 1 op) and hoist masks/indices to once per step (~0.5 ms).
-3. **Long-context agreement:** Measure agreement against the base model past 8,192 positions.
+1. **Merge attention combine** (3 ops -> 1 op) and hoist masks/indices to once per step (~0.5 ms).
+2. **Long-context agreement:** Measure agreement against the base model past 8,192 positions.
 
 #### Inkling 2 Mini (on hold)
 No card time or feature work while the owner hold remains in effect. When un-held, it plugs directly into:
 - Phase 2: `pp=2` or `ShardedModel` (fixing replicated attention/KV without needing `TpEngine` bias/sink forms);
 - Phase 3: `.ttq` BFP4 PTQ (closing its 99.22% -> 92.19% 1-card RTN drop);
-- Phase 4: paged KV + `DraftVerify` for DSpark on-card verification + raising `tt-serve` defaults above 2,048 / 8-row
+- Phase 4: paged KV + DSpark verified on the card + raising `tt-serve` defaults above 2,048 / 8-row
   chunks.
 
 ### Step 5: Code hygiene (`tt-kernels` and `tt-isa`)
@@ -128,12 +122,7 @@ No card time or feature work while the owner hold remains in effect. When un-hel
    - `session/trace_ops.rs`
    - `session/transfers.rs`
    Verify with `TT_PROBE_TRACE_DIGEST=1` that trace digests are byte-identical before and after every move.
-2. **Delete retired losing knobs** still in code ([failed-approaches.md](../learnings/failed-approaches.md)):
-   - `TT_FOLLOW_RUNS`
-   - `TT_BF16_PLANS`
-   - `TT_IDLE_AHEAD_EARLY`
-   - `dm::READ_FAST`
-   Also fix the stale comment on `TT_ROW_PRODUCTS` and the misattached doc comments in `inkling.rs`, `moe.rs`, and
+2. Fix the misattached doc comments in `inkling.rs`, `moe.rs`, and
    `qwen4/model.rs`.
 
 ## Done when
@@ -145,6 +134,4 @@ No card time or feature work while the owner hold remains in effect. When un-hel
 - [ ] `presence_penalty` and `logprobs` work in `tt-serve`; Glimmer stops cleanly midway through weight loading.
 - [ ] Qwen4 prefills 8,192 tokens in **<= 3,000 ms** on two cards (moving the finished items out of
   [prefill.md](prefill.md) and deleting `prefill.md` once Inkling's hold is resolved or split).
-- [ ] BFP8 exchanges of Glimmer's are either kept (with measured win + passing ADR 0008
-  floors) or logged in [failed-approaches.md](../learnings/failed-approaches.md) and removed.
-- [ ] `session.rs` is split into submodules with identical trace digests, and all four dead knobs are deleted.
+- [ ] `session.rs` is split into submodules with identical trace digests.

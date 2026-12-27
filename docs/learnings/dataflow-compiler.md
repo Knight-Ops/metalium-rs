@@ -492,6 +492,7 @@ hypothesis states its contract, its predicted gain on a named model and its kill
   ceiling rises 20-24% at `[4,16,4]` and 11% at `[8,4,9]`. The build is a subblock's `B` tiles stepped by the
   unpacker's address counter. It pays in a model only once those blocks' gathers stop binding. Leaving out only the
   rewrite's wait for the unpacker is bit-exact and gains under 1% there ([failed-approaches.md](failed-approaches.md)).
+  In a streamed product it gains nothing ([log](performance-log.md#what-bounds-a-streamed-product-its-sender-and-its-chunks-not-its-base-rewrites-2026-12-26-card-0)).
 
 **F27** in code and documents is the probe of bank-local reads (D3). **F1's decode prediction**, that BFP4 weights
 make a batch-1 product 1.5x faster in proportion to their bytes, was refuted (1.09x): the *entries* paced the unit,

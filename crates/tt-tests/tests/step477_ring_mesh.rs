@@ -7,10 +7,14 @@
 //!   makes of the four;
 //! * a trace of such steps, each from what the last gathered, its GDDR reused, replays with new
 //!   inputs as one card computes them, in step and with each card in turn running behind;
-//! * refused by name: a move between cards that are not neighbours, a group out of order, and
-//!   tensors of the wrong shape;
+//! * traces of two cards each, of different lengths, replay together, apart and in turn, any card
+//!   of them running behind, each as one card computes it;
+//! * refused by name: a move between cards that are not neighbours, a group out of order, tensors
+//!   of the wrong shape, an exchange that leaves a capture's cards, a card in two replays at once;
 //! * negative controls: with one card's receivers parked only the parts that reach or pass it are
-//!   missing, reported and not hung.
+//!   missing, reported and not hung;
+//! * a record out of sequence from a card's second neighbour cancels the waits of the unit that
+//!   faces that neighbour, and of no other, and is named.
 
 #![cfg(not(feature = "silicon"))]
 // `c` names a card: it indexes the mesh and each card's tensors alike.
@@ -18,7 +22,7 @@
 
 use tt_device::Device;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::mesh::{Mesh, Move, RingTopology};
+use tt_kernels::mesh::{Begin, Mesh, MeshTrace, Move, RingTopology};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise};
 use tt_tests::harness::BUDGET;
@@ -295,6 +299,138 @@ fn a_card_behind_the_others_changes_no_traced_sum() {
     }
 }
 
+/// A trace of `cards`, two neighbours: `steps` times each adds both cards' tensors and scales the
+/// sum by its own weight for the next. Its inputs, and each card's last sum.
+fn pair_steps(
+    mesh: M<'_, '_>,
+    cards: [usize; 2],
+    steps: usize,
+) -> (MeshTrace, [DramTensor; 2], [DramTensor; 2]) {
+    let mul = Eltwise {
+        kind: tt_kernels::kind::MUL,
+        ..ADD
+    };
+    let up = |mesh: M<'_, '_>, c: usize, v: &[f32]| mesh.card(c).upload(v, 64, 96).unwrap();
+    let x = cards.map(|c| up(mesh, c, &[0.0; 64 * 96]));
+    let w = cards.map(|c| up(mesh, c, &fractions(90 + c as u64, 64 * 96)));
+    mesh.sync().unwrap();
+    assert!(mesh.begin_trace_as(&cards, Begin::Plain).unwrap());
+    let (mut cur, mut sums) = (x.clone(), x.clone());
+    for _ in 0..steps {
+        let mut got = mesh
+            .all_gather(&cards, &[&[&cur[0]], &[&cur[1]]])
+            .unwrap()
+            .into_iter()
+            .map(|of| of.into_iter().flatten().next().unwrap());
+        let got = [got.next().unwrap(), got.next().unwrap()];
+        let parts = [[&cur[0], &got[0]], [&got[1], &cur[1]]];
+        sums = [0, 1].map(|i| sum(mesh.card(cards[i]), &parts[i]));
+        cur = [0, 1].map(|i| {
+            let s = mesh.card(cards[i]);
+            s.eltwise(mul, &sums[i], Some(&w[i])).unwrap()
+        });
+    }
+    (mesh.end_trace().unwrap(), x, sums)
+}
+
+#[test]
+fn traces_of_two_cards_each_replay_at_once_and_apart() {
+    with_ring(4, |mesh| {
+        let mul = Eltwise {
+            kind: tt_kernels::kind::MUL,
+            ..ADD
+        };
+        // The second pair named across the ring's join, and against the order of its cards.
+        let pairs = [([0, 1], 3), ([3, 2], 1)];
+        let made = pairs.map(|(cards, steps)| pair_steps(mesh, cards, steps));
+        for (t, (cards, _)) in made.iter().zip(&pairs) {
+            assert_eq!(t.0.cards(), cards);
+            assert_eq!(t.0.on(cards[1]), Some(t.0.traces()[1]));
+        }
+        assert_eq!(made[0].0.on(2), None);
+        let long = [0, 1, 2, 3].map(|c| {
+            let s = mesh.card(c);
+            let a = s.upload(&fractions(7, 64 * 1024), 64, 1024).unwrap();
+            let b = s.upload(&fractions(8, 1024 * 256), 1024, 256).unwrap();
+            (a, b)
+        });
+        let rounds: [(&[usize], Option<usize>); 9] = [
+            (&[0, 1], None),
+            (&[0], None),
+            (&[1], None),
+            (&[1], None),
+            (&[1, 0], None),
+            (&[0, 1], Some(0)),
+            (&[0, 1], Some(1)),
+            (&[0, 1], Some(2)),
+            (&[0, 1], Some(3)),
+        ];
+        // What each pair's last replay left.
+        let mut left: [Option<Vec<u32>>; 2] = [None, None];
+        for (round, (which, behind)) in rounds.into_iter().enumerate() {
+            for &p in which {
+                let ((cards, steps), (_, x, _)) = (pairs[p], &made[p]);
+                let input = cards.map(|c| fractions(200 + 10 * round as u64 + c as u64, 64 * 96));
+                for i in 0..2 {
+                    mesh.card(cards[i]).write(&x[i], &input[i]).unwrap();
+                }
+                let s = mesh.card(0);
+                let mut one = [0, 1].map(|i| s.upload(&input[i], 64, 96).unwrap());
+                let w = cards.map(|c| fractions(90 + c as u64, 64 * 96));
+                let w = w.map(|w| s.upload(&w, 64, 96).unwrap());
+                for _ in 0..steps {
+                    let total = sum(s, &[&one[0], &one[1]]);
+                    left[p] = Some(bits(&s.download(&total).unwrap()));
+                    one = [0, 1].map(|i| s.eltwise(mul, &total, Some(&w[i])).unwrap());
+                }
+            }
+            if let Some(c) = behind {
+                let ((a, b), route) = (&long[c], SrcRoute::Tf32FromFp32);
+                let s = mesh.card(c);
+                let p = s.matmul_dram(a, false, b, false, route, Fidelity::HiFi4, BUDGET);
+                s.free(p.unwrap()).unwrap();
+            }
+            let ts: Vec<&MeshTrace> = which.iter().map(|&p| &made[p].0).collect();
+            mesh.replay_all(&ts).unwrap();
+            mesh.sync().unwrap();
+            // The pair that did not replay too: nothing of the other's landed on it.
+            for (p, want) in left.iter().enumerate() {
+                let Some(want) = want else { continue };
+                for i in 0..2 {
+                    let c = pairs[p].0[i];
+                    let got = mesh.card(c).download(&made[p].2[i]).unwrap();
+                    assert_eq!(
+                        &bits(&got),
+                        want,
+                        "round {round}, card {c}, {behind:?} behind"
+                    );
+                }
+            }
+        }
+        let e = mesh.replay_all(&[&made[0].0, &made[0].0]).unwrap_err();
+        assert!(e.to_string().contains("each card once"), "{e}");
+        // An exchange that leaves the capture's cards, or is between others.
+        mesh.begin_trace_as(&[0, 1], Begin::Plain).unwrap();
+        let x = |p: usize, i: usize| &made[p].1[i];
+        for (from, to, t) in [(1, 2, x(0, 1)), (3, 2, x(1, 0))] {
+            let e = mesh.moved(&[(from, to, &[t])]).unwrap_err().to_string();
+            assert!(e.contains("in a capture of cards [0, 1]"), "{e}");
+        }
+        // Neither ended it: the pair's own exchange is taken.
+        mesh.moved(&[(0, 1, &[x(0, 0)])]).unwrap();
+        let after = mesh.end_trace().unwrap();
+        assert_eq!(after.cards(), [0, 1]);
+        mesh.release(after).unwrap();
+        for cards in [&[][..], &[0, 0], &[4]] {
+            let e = mesh.begin_trace_as(cards, Begin::Plain).unwrap_err();
+            assert!(e.to_string().contains("a capture of cards"), "{e}");
+        }
+        for (t, ..) in made {
+            mesh.release(t).unwrap();
+        }
+    });
+}
+
 #[test]
 fn a_card_that_receives_nothing_is_reported_not_hung() {
     with_ring(2, |mesh| {
@@ -327,6 +463,67 @@ fn a_card_that_receives_nothing_is_reported_not_hung() {
             let got = mesh.card(to).download(&t[0]).unwrap();
             assert_eq!(bits(&got), bits(&data[from]), "card {from} to card {to}");
         }
+    });
+}
+
+/// An E1 names the unit that waits for its neighbour, not the card's first
+/// (`Mover::set_abort_tile`).
+#[test]
+fn a_record_out_of_sequence_cancels_the_unit_that_faces_its_sender() {
+    use tt_device::tlb::WindowKind;
+    use tt_isa::eth::mover::{self, queue, ring, ANOMALY_ABORT};
+    with_ring(2, |mesh| {
+        let data: Vec<Vec<f32>> = (0..N).map(|c| fractions(60 + c as u64, 64)).collect();
+        let x: Vec<DramTensor> = (0..N)
+            .map(|c| mesh.card(c).upload(&data[c], 1, 64).unwrap())
+            .collect();
+        let moves: [(usize, usize, &[&DramTensor]); 2] = [(0, 1, &[&x[0]]), (2, 1, &[&x[2]])];
+        let got = mesh.moved(&moves).unwrap();
+        mesh.sync().unwrap();
+        for (i, from) in [(0, 0), (1, 2)] {
+            let got = mesh.card(1).download(&got[i][0]).unwrap();
+            assert_eq!(bits(&got), bits(&data[from]), "card {from} to card 1");
+        }
+        // The second link of cards 1 and 2 carries card 2's sends.
+        let link = topology().links(1)[1];
+        let received = {
+            let d = mesh.card(1).device();
+            let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+            let n = d.read32(&w, link.a.coord(), mover::RECEIVED).unwrap();
+            d.free_window(w);
+            n
+        };
+        // One number past the next, whole, in the next one's place.
+        let bad = received.wrapping_add(2);
+        let record = [bad, 80, queue::VECTORED, 1, 64, 0, 0, bad];
+        let bytes: Vec<u8> = record.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let place = ring::RX_RECORDS + u64::from(received % 4) * ring::RECORD_BYTES;
+        let d = mesh.card(2).device();
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let stage = mover::TX_STAGE + 0x1000;
+        d.eth_write_fenced(&w, link.b, stage, &bytes).unwrap();
+        d.eth_tt_link_write(&w, link.b, stage, place, bytes.len())
+            .unwrap()
+            .unwrap();
+        d.tick(300_000);
+        d.free_window(w);
+        let e = mesh.moved(&moves[1..]).and_then(|_| mesh.sync());
+        let why = match e {
+            Err(tt_kernels::mesh::MeshError::Anomaly { card: 1, why }) => why,
+            other => panic!("an anomaly not named: {other:?}"),
+        };
+        assert!(
+            why.contains("receiver on card 1 stopped with code 11 (RECORD_SEQ)")
+                && why.contains("its unit 1's waits cancelled")
+                && !why.contains("unit 0"),
+            "{why}"
+        );
+        let tiles = mesh.card(1).tiles();
+        let d = mesh.card(1).device();
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let aborts = [0, 1].map(|u| d.read32(&w, tiles[u], tt_isa::dataflow::ABORT).unwrap());
+        d.free_window(w);
+        assert_eq!(aborts, [0, ANOMALY_ABORT]);
     });
 }
 

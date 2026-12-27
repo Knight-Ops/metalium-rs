@@ -9,12 +9,11 @@ use burn_flex::{Flex, FlexDevice};
 use burn_tt::storage::{RowSource, Rows};
 use burn_tt::Tt;
 use tt_models::glimmer::checkpoint::Checkpoint;
-use tt_models::glimmer::sharded::{
-    Eager, Like, Likeness, Reads, SameDevice, ShardedGlimmer, Storage, Weights,
-};
-use tt_models::glimmer::traced::{card_storage, Ethernet, Plan, Traced, TracedTexts, FIDELITY};
+use tt_models::glimmer::sharded::{Eager, Like, Likeness, Reads, ShardedGlimmer, Storage, Weights};
+use tt_models::glimmer::traced::{card_storage, Plan, Traced, TracedTexts, FIDELITY};
 use tt_models::glimmer::{Glimmer, MUSE_GLIMMER_1_5};
 use tt_models::llama::Precision;
+use tt_models::parallel::{RingLink, SameDevice};
 use tt_models::prompt_sets::{agreement, muse_glimmer_1_5::CASES, pearson};
 use tt_models::quant::{bfp_round_trip, Format};
 use tt_tests::burn_device::{with_device, with_mesh_pair, Config};
@@ -85,7 +84,7 @@ fn four_sequences_on_two_cards_agree_with_transformers() {
             &weights,
             &card_storage(),
             &devices,
-            Arc::new(Ethernet),
+            Arc::new(RingLink),
         );
         const ROWS: usize = 8;
         let plan = Plan {
@@ -388,6 +387,7 @@ fn a_matrix_in_fewer_bits_costs_on_a_card_what_it_does_on_the_host() {
             matrix: &|s, _, d| held(s, true, d),
             table: &|s, d| held(s, false, d),
             operand: DType::F32,
+            parts: None,
             kv: DType::F32,
         };
         let mut model =
@@ -483,7 +483,7 @@ fn four_layers_on_two_cards_are_burn_flex_s() {
             &weights,
             &card_storage(),
             &devices,
-            Arc::new(Ethernet),
+            Arc::new(RingLink),
         );
         let eager = least("eager", &eagerly(&model), &want);
         let traced = least(
@@ -569,7 +569,7 @@ fn a_long_prompt_past_the_window_on_two_cards_is_burn_flex_s() {
             &weights,
             &card_storage(),
             &devices,
-            Arc::new(Ethernet),
+            Arc::new(RingLink),
         );
         let got = traced(&model, &plan, &prompt);
         let least = least("a long prompt", &got, &want);
@@ -739,7 +739,7 @@ fn a_prompt_set_aside_goes_on_bit_for_bit_on_two_cards() {
             &weights,
             &card_storage(),
             &devices,
-            Arc::new(Ethernet),
+            Arc::new(RingLink),
         );
         let g = Traced::new(&model, &plan).unwrap();
         let read = |prompt: &[i32], from: usize| {
