@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [Room in the profiling images, and the movers' own `memcpy`](#room-in-the-profiling-images-and-the-movers-own-memcpy-2026-12-27-cards-0-and-1) | 2026-12-27 | `profile` `dm_b` 2,552 -> 6,400 bytes free, `dm_nc` 160 -> 2,204; decode steps level to 0.9% faster; a stamped entry 11-14 cycles dearer, a profiled step's times unchanged |
 | [Checking every record's number on a link costs Muse Glimmer nothing](#checking-every-records-number-on-a-link-costs-muse-glimmer-nothing-2026-12-27-cards-0-and-1) | 2026-12-27 | Muse Glimmer's chunk and rounds level; a chained exchange level at 4 KiB and from 64 KiB up, 16 and 32 KiB slower by the benchmark's rhythm |
 | [The mover without its opt-in fast read path](#the-mover-without-its-opt-in-fast-read-path-2026-12-27-card-0) | 2026-12-27 | gathers' reads 0.2-0.8% cheaper, row selects the same; a list of plain one-request reads 7-10 cycles an entry dearer |
 | [A chunk's parts cross between the cards in BFP8](#a-chunks-parts-cross-between-the-cards-in-bfp8-2026-12-27-cards-0-and-1) | 2026-12-27 | Muse Glimmer's chunk of 960 305.7 -> 277.6 ms, a round unchanged; agreement floors held |
@@ -365,6 +366,45 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## Room in the profiling images, and the movers' own `memcpy` (2026-12-27, cards 0 and 1)
+
+The `profile` images of the movers were nearly full. The code that only they have now lies in calls out of the list loop, an op is looked up in one
+table instead of four `match`es, and what a counter table may name is a bit table ([how](silicon-operating-notes.md#riscv-bs-image-budget)).
+Every image has its own small `memcpy` and `memset`. Main `ecbd5852` against the branch on it.
+
+| free bytes of the slot | main | now |
+|---|--:|--:|
+| `dm_b`, `profile` | 2,552 | **6,400** |
+| `dm_nc`, `profile` | 160 | **2,204** |
+| `dm_b`, normal | 11,508 | 11,992 |
+| `dm_nc`, normal | 4,680 | 5,400 |
+
+**Normal images, card 1, A B B A**, release, traced, performance contract, one pinned set of block choices a model:
+
+| a decode step, ms | main | now | |
+|---|--:|--:|--:|
+| Qwen4, 4 layers (`1798383685`, `1798390373`; `1798387031`, `1798389843`) | 7.434, 7.436 | 7.460, 7.392 | -0.1% |
+| SmolLM2-1.7B after 32 tokens (`1798386182`, `1798390473`; `1798387983`, `1798389951`) | 7.481, 7.573 | 7.458, 7.461 | -0.9% |
+| the same after 1,000 | 14.083, 14.082 | 13.991, 14.006 | -0.6% |
+
+- SmolLM2's 1,000-token prompt is level (189.7 against 188.5 ms). Qwen4's prefill of 8,192 tokens is too noisy to compare: 833 and 809 ms against 817 and 915, and the
+  915 waited 25 ms for the host's first rows where the others waited 11-13.
+- Reads (`1798391255`, `1798391591`; `1798391365`, `1798391476`: a list's plain reads; `1798391257`, `1798391592`; `1798391366`, `1798391477`:
+  the shipped records): plain reads of 64 B to 4 KiB within 0.3%, `SELECT_ROWS` level to 1.0% cheaper, `GATHER_INDEXED` 0.4-2.2% cheaper.
+- An earlier main gave the same order on both cards. There, an op looked up in the table in the **normal** images too gave less than the small copies alone
+  (SmolLM2 -1.2% and -0.1% against -1.7% and -0.8%), so they keep the `match`.
+
+**Profile images, card 1** (`1798377197` to `1798377213`): a stamp is a call now, ~28 cycles where it was ~13.
+
+- With the entries' stamps off an entry costs the same or less (a 64-byte read 225.2 -> 224.1 cycles, a 2-word copy 388.9 -> 384.8, `WAIT` 207 -> 192), with
+  them on 11-14 more. The benches that stamp each entry show it: a list of plain reads 197 -> 224 cycles a read, GDDR writes up to 16 KiB +5.5-6.7%.
+- **A profile reads the same.** Qwen4's step of four layers in the profile mode (`1798391702`, `1798393270` against `1798392107`, `1798392505`): 251 of 251 ops
+  timed, 7.70 and 7.65 against 7.70 and 7.69 ms on the card, each of the six largest groups of ops within 1.5%.
+- `GATHER` records are level (+0.3%). A 2,112-byte tile read is now 201 cycles at a cap of 8 reads and 191 at 64 (`1798377199`); it was 214 (`1795909023`).
+
+**A cheaper `GATHER` is not worth building for decode.** With `A`'s gathers skipped, a Qwen4 step of four layers takes 7.40 ms against 7.43-7.64 (`1798335751`),
+a SmolLM2 step 7.525 against 7.55-7.565 (`1798335896`). Products alone gain 14-56% from free gathers, so a model bound by one could.
 
 ## Checking every record's number on a link costs Muse Glimmer nothing (2026-12-27, cards 0 and 1)
 
