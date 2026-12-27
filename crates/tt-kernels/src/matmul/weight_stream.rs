@@ -52,6 +52,47 @@ pub fn probe_misroute(on: bool) {
     MISROUTE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// What a stream leaves out or does twice, for a timing bound. Without its reads or its multicasts the
+/// product is **wrong** and only its time means anything; the rest keep its bits. Every credit and
+/// handshake stays. Read as an op is built (`silicon_probe_weight_stream`).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Probe {
+    /// A sender's chunks (with [`Feed::Own`], every unit's) not read from GDDR.
+    pub no_read: bool,
+    /// A sender's chunks not multicast; the word that says they are there still is.
+    pub no_data: bool,
+    /// Only every other chunk treated so: a sender's cost a chunk halved, with both of the above.
+    pub alternate: bool,
+    /// Batches that do nothing after each chunk's: what a launch and the roles' meeting cost.
+    pub empty: u8,
+    /// Each chunk's kernel in two, over the same slot: a boundary without a sender's part.
+    pub cut: bool,
+    /// The unpack and math roles' setup only at a subblock's first kernel.
+    pub no_setup: bool,
+}
+
+impl Probe {
+    fn skips(self, what: bool, chunk: usize) -> bool {
+        what && !(self.alternate && chunk % 2 == 0)
+    }
+}
+
+static PROBE: std::sync::Mutex<Probe> = std::sync::Mutex::new(Probe {
+    no_read: false,
+    no_data: false,
+    alternate: false,
+    empty: 0,
+    cut: false,
+    no_setup: false,
+});
+
+/// Build the streams from now on with `p` left out, process-wide.
+#[doc(hidden)]
+pub fn probe(p: Probe) {
+    *PROBE.lock().unwrap() = p;
+}
+
 /// Unpack role: each strip row's `A` tile, each column's `B` tile (bases), and their `K` steps.
 const A_GPR: [u32; ROWS] = [28, 29];
 const B_GPR: [u32; WIDTH] = [30, 31, 32, 33];
@@ -70,11 +111,15 @@ struct ChunkCode {
     rows: usize,
     cols: usize,
     count: usize,
-    /// The chunk's `A` tile `(0, 0)`: row-major, `count` tiles a row.
+    /// The chunk's `A` tile `(0, 0)`: row-major, `laid` tiles a row.
     a_at: u64,
     b_at: u64,
-    /// `B`'s tiles in the chunk by column (`count` a column), else by row.
+    /// The `K` tiles the chunk's operands are laid with: `count`, unless [`Probe::cut`].
+    laid: usize,
+    /// `B`'s tiles in the chunk by column (`laid` a column), else by row.
     b_by_column: bool,
+    /// The roles' setup written: not where [`Probe::no_setup`] leaves the last kernel's.
+    setup: bool,
     /// The subblock's first chunk: `Dst` cleared, or loaded with the partial at this address.
     first: Option<Option<u64>>,
     /// Its last: packed as this at this address.
@@ -168,13 +213,14 @@ fn chunk_roles(
     };
 
     // Unpack.
-    let mut unpack = crate::code::Code::plain(pair.prelude);
+    let setup = |words: Vec<Instruction>| if c.setup { words } else { Vec::new() };
+    let mut unpack = crate::code::Code::plain(setup(pair.prelude));
     let p = &mut unpack.ins;
     for (r, &gpr) in A_GPR[..c.rows].iter().enumerate() {
-        set(p, gpr, units(c.a_at + (r * c.count) as u64 * slots.a));
+        set(p, gpr, units(c.a_at + (r * c.laid) as u64 * slots.a));
     }
     let (across, down) = if c.b_by_column {
-        (c.count, 1)
+        (c.laid, 1)
     } else {
         (1, c.cols)
     };
@@ -275,6 +321,7 @@ fn chunk_roles(
     let clear = math.ins.pop().expect("the clear");
     assert_eq!(clear, encode::zeroacc(3, 0, 0, 0).unwrap());
     math.ins.extend(pair.math_mods);
+    math.ins = setup(math.ins);
     if let Some(partial) = c.first {
         math.ins.extend(sync::take(sems.pack.free, Before::MATRIX));
         math.ins.push(clear);
@@ -680,6 +727,7 @@ pub(crate) fn jobs(
         }
         None => DramTensor::alloc_elem(alloc, a.rows, b.cols, elem)?,
     };
+    let probe = *PROBE.lock().unwrap();
     let built = (|| {
         let columns_of = |g: usize| g * nt / s.groups..(g + 1) * nt / s.groups;
         let subblocks = columns_of(0).len().div_ceil(WIDTH);
@@ -714,7 +762,7 @@ pub(crate) fn jobs(
                     let i0 = r * s.rows;
                     let rows = s.rows.min(mt - i0);
                     let ks = part_of(p);
-                    let mut seen = 0usize;
+                    let (mut seen, mut batches) = (0usize, 0usize);
                     // Chunk `c` of the stream: its first column and columns, `K` tile and `K` tiles.
                     let geometry = |c: usize| {
                         let (n, q) = (c / chunks, c % chunks);
@@ -786,7 +834,7 @@ pub(crate) fn jobs(
                                     chunk_b,
                                 ));
                             }
-                            if feed == Feed::Own {
+                            if feed == Feed::Own && !probe.skips(probe.no_read, seen) {
                                 read.extend(gather(
                                     record::GATHER_A_RESIDENT,
                                     geometry(seen),
@@ -823,11 +871,15 @@ pub(crate) fn jobs(
                                         use tt_isa::dataflow::Action;
                                         let of = geometry(c);
                                         read.push(transfer(Action::Reserve));
-                                        read.extend(match b_by_column {
-                                            true => column_reads(b, of, slot(c), slots.b),
-                                            false => gather(record::GATHER_A_RESIDENT, of, slot(c))
-                                                .into(),
-                                        });
+                                        if !probe.skips(probe.no_read, c) {
+                                            let at = slot(c);
+                                            read.extend(match b_by_column {
+                                                true => column_reads(b, of, at, slots.b),
+                                                false => {
+                                                    gather(record::GATHER_A_RESIDENT, of, at).into()
+                                                }
+                                            });
+                                        }
                                         read.push(transfer(Action::Push));
                                         write.push(transfer(Action::Wait));
                                         let frees = ((c / s.ring + 1) * readers) as u32;
@@ -861,7 +913,9 @@ pub(crate) fn jobs(
                                             .load(std::sync::atomic::Ordering::Relaxed)
                                             as u32
                                             * slots.b as u32;
-                                        write.extend(send(from + skew, from, bytes));
+                                        if !probe.skips(probe.no_data, c) {
+                                            write.extend(send(from + skew, from, bytes));
+                                        }
                                         // The credit settles the multicasts first: the count follows the data.
                                         write.push(to(me, READY, 1));
                                         write.extend(send(
@@ -1017,38 +1071,75 @@ pub(crate) fn jobs(
                             if write.is_empty() {
                                 write.push([op::WAIT, 0, 0, 0, 0, 0, 0, 0]);
                             }
+                            if read.is_empty() {
+                                read.push([op::WAIT, 0, 0, 0, 0, 0, 0, 0]);
+                            }
                             let code = ChunkCode {
                                 rows,
                                 cols,
                                 count,
                                 a_at: chunk_a,
                                 b_at: chunk_b,
+                                laid: count,
                                 b_by_column,
+                                setup: q == 0 || !probe.no_setup,
                                 first: (q == 0).then_some((p > 0).then_some(partial_at)),
                                 last: last.then_some((if end { out } else { Out::Fp32 }, out_at)),
                             };
-                            let (roles, loops) = programs
-                                .entry(code)
-                                .or_insert_with(|| {
-                                    let (roles, loops) = chunk_roles(&code, &sems, route, fidelity);
-                                    (Arc::new(roles), Arc::new(loops))
-                                })
-                                .clone();
-                            job.push(Step::List {
-                                what: if q == 0 { "weight-stream gather" } else { HELD },
-                                entries: read,
-                            });
-                            job.push(Step::Kernel {
-                                roles,
-                                init: init.clone(),
-                                mop: Box::new([None; 3]),
-                                loops,
-                                half: Some((seen % 2) as u8),
-                            });
-                            job.push(Step::List {
-                                what: "weight-stream write",
-                                entries: write,
-                            });
+                            let mut batch = |what, read, kernel: Option<ChunkCode>, write| {
+                                let (roles, loops) = match kernel {
+                                    None => Default::default(),
+                                    Some(code) => programs
+                                        .entry(code)
+                                        .or_insert_with(|| {
+                                            let (roles, loops) =
+                                                chunk_roles(&code, &sems, route, fidelity);
+                                            (Arc::new(roles), Arc::new(loops))
+                                        })
+                                        .clone(),
+                                };
+                                job.push(Step::List {
+                                    what,
+                                    entries: read,
+                                });
+                                job.push(Step::Kernel {
+                                    roles,
+                                    init: init.clone(),
+                                    mop: Box::new([None; 3]),
+                                    loops,
+                                    half: Some((batches % 2) as u8),
+                                });
+                                job.push(Step::List {
+                                    what: "weight-stream write",
+                                    entries: write,
+                                });
+                                batches += 1;
+                            };
+                            let what = if q == 0 { "weight-stream gather" } else { HELD };
+                            let nothing = || vec![[op::WAIT, 0, 0, 0, 0, 0, 0, 0]];
+                            if probe.cut && count > 1 {
+                                let (one, down) = (count / 2, if b_by_column { 1 } else { cols });
+                                let head = ChunkCode {
+                                    count: one,
+                                    last: None,
+                                    ..code
+                                };
+                                let tail = ChunkCode {
+                                    count: count - one,
+                                    a_at: chunk_a + one as u64 * slots.a,
+                                    b_at: chunk_b + (one * down) as u64 * slots.b,
+                                    setup: !probe.no_setup,
+                                    first: None,
+                                    ..code
+                                };
+                                batch(what, read, Some(head), nothing());
+                                batch(HELD, nothing(), Some(tail), write);
+                            } else {
+                                batch(what, read, Some(code), write);
+                            }
+                            for _ in 0..probe.empty {
+                                batch(HELD, nothing(), None, nothing());
+                            }
                             seen += 1;
                         }
                     }

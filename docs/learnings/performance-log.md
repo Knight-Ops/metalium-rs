@@ -23,6 +23,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [SmolLM2-1.7B quantized offline to BFP4: what `refine`'s options add](#smollm2-17b-quantized-offline-to-bfp4-what-refines-options-add-2026-12-26-cards-0-and-1) | 2026-12-26 | none beats plain GPTQ: KL 0.074 in order, 0.080 `--equalize`, 0.079-0.124 `--align` |
 | [A link has four transfers under way](#a-link-has-four-transfers-under-way-2026-12-26-cards-0-and-1) | 2026-12-26 | a large exchange 13.5 -> 33.5 GB/s each way; Muse Glimmer's chunk of 960 389 -> 335 ms, round of 8 82.3 -> 80.9, 78.9 with the restore lists |
 | [A trace keeps the list that puts its first programs back](#a-trace-keeps-the-list-that-puts-its-first-programs-back-2026-12-26-cards-0-and-1) | 2026-12-26 | Muse Glimmer's round of 8 for four slots 82.20 -> 80.34 ms, 1.7-1.9 ms at any depth |
+| [What bounds a streamed product: its sender and its chunks, not its base rewrites](#what-bounds-a-streamed-product-its-sender-and-its-chunks-not-its-base-rewrites-2026-12-26-card-0) | 2026-12-26 | Glimmer's `gate\|up` 185 TFLOPS as built, 214 with the sender's reads and multicasts free (`down` 153 -> 187); the kernel's base rewrites left out: no change; a chunk boundary costs the kernel 1.3 us, 0.9 of it the handoff of a batch that does nothing (2026-12-27) |
 | [Two servers' starts from saved traces, weights packed by the strip](#two-servers-starts-from-saved-traces-weights-packed-by-the-strip-2026-12-26-cards-0-and-1) | 2026-12-26 | Qwen4 at 131,072 positions ready in 45 s, Muse Glimmer at 263,040 in 43 s; from empty caches 559 and 803 s |
 | [The wait before a base address, and the instruction prefetchers: both killed](#the-wait-before-a-base-address-and-the-instruction-prefetchers-both-killed-2026-12-26-card-0) | 2026-12-26 | under 1% in a Glimmer and a Qwen4 chunk of four layers; the waits are not needed for the right bits |
 | [Four hazards from the instruction set's documentation](#four-hazards-from-the-instruction-sets-documentation-2026-12-25-card-0) | 2026-12-25 | no speed lost in a Glimmer chunk and step or a Qwen4 step of four layers; scopes left on the flag stack make a remainder wrong |
@@ -1830,6 +1831,78 @@ As first built, rounds lost to steps here. Two causes, from four layers profiled
   twice a round. With the op above gone they fit together: 23 and none.
 
 A round is still 9.8 ms longer than at 4,096 positions (94.6). Free with the traces built: 7.9 GB on card 0, 5.6 on card 1.
+
+## What bounds a streamed product: its sender and its chunks, not its base rewrites (2026-12-26, card 0)
+
+**Contract:** BF16 `A`, BFP8 `B` by column, HiFi2, F32 result. Release, safe images, traced (`trace_slope_us`, medians of 7), 120 units,
+run `1798315139`, one process, every arm there and back (within 1.6%, `down` as built 2.0%). `silicon_probe_weight_stream::what_bounds_a_stream`:
+the stream with parts left out, every credit kept (`weight_stream::Probe`; the products are then wrong, only the time counts). As built the
+product was the blocked one's bit for bit.
+
+`gate|up`, `[960, 6656] @ [6656, 19968]`, 26 `K` tiles a chunk, `K` over 2 units, 4 groups:
+
+| left out | us | TFLOPS |
+|---|--:|--:|
+| nothing | 1,376 | 185 |
+| the kernel's base rewrites (each `B` tile's; each further row's too; all but a chunk's first) | 1,379 / 1,380 / 1,373 | 185 / 185 / 186 |
+| the sender's multicasts of the data | 1,275 | 200 |
+| the sender's GDDR reads | 1,210 | 211 |
+| both, every other chunk | 1,226 | 208 |
+| both | 1,204 | 212 |
+| both and the rewrites | 1,190 | 214 |
+
+`down`, `[960, 9984] @ [9984, 6656]`, `K` over 4 units, 2 groups: 832 us as built, 682 with both and the rewrites left out (153 -> 187 TFLOPS).
+
+| `K` tiles a chunk | chunks a unit | as built | sender and rewrites free |
+|--:|--:|--:|--:|
+| 13 | 320 | 1,891 us | 1,400 |
+| 18 | 240 | 1,639 | 1,303 |
+| 26 | 160 | 1,376 | 1,190 |
+
+- **The base rewrites cost nothing here** (H23's 20-24% was the blocked kernel's at a deep `K` with its gathers skipped). They fit in the time
+  the Matrix Unit takes for a tile.
+- **The sender is the first bound: at most 13.5% of `gate|up`, 18% of `down`.** Its reads are more of it than its multicasts. Halving its cost gets most of it.
+- **A chunk boundary is the second.** With the sender free the time is a line in the chunks, within 6 us: 983 us + **1.31 us (~1,770 cycles) a
+  chunk**, so 210 us of 1,190 at 26 `K` tiles. The line without boundaries is 260 TFLOPS (extrapolated, not measured); the
+  `MVMUL`s alone take 789 us (323).
+- **What a model could gain from a free sender:** about 6% of a Glimmer chunk (its products are 2.85 of ~7.1 ms a layer), derived.
+
+### A chunk boundary taken apart (2026-12-27, card 0)
+
+The same contract and method after [the sender stopped waiting for its own results](#a-weight-streams-sender-does-not-wait-for-its-own-results-2026-12-27-cards-0-and-1),
+run `1798362170`, medians of 7, there and back; the arms below agree within 1% there and back unless said. New arms: **alone**, every unit
+with its own `B`, unread, so that no unit waits for another's chunks; **cut**, each chunk's kernel in two over the same slot, a boundary without
+a sender's part; **empty**, a batch that does nothing after each chunk's; **setup once**, the unpack and math roles' setup at a subblock's first
+kernel only. The last three keep the product's bits, checked on the card with the sender as built (cut, setup once) and on ttsim (all three).
+
+`gate|up`, 26 `K` tiles, 160 chunks from the first unit's start to the last's end (39 subblocks and the partner's one):
+
+| us | as built | sender free | alone |
+|---|--:|--:|--:|
+| nothing added | 1,284 | 1,195 | 1,177 |
+| cut | 1,626 | 1,407 | 1,380 |
+| empty | | 1,390 | 1,326 |
+| two empty | | 1,615 | |
+| setup once | 1,263 | 1,173 | 1,152 |
+| cut, setup once | | 1,354 | 1,327 |
+
+| A boundary, alone | us | cycles at 1.35 GHz | from |
+|---|--:|--:|---|
+| all of it | 1.27 | 1,710 | cut |
+| the batch's handoff: launch, credits, the three roles' meeting | 0.93 | 1,260 | empty |
+| the roles' setup | 0.18-0.20 | 240-270 | cut with and without it; setup once |
+| the rest: the pipeline's drain and refill | 0.14-0.16 | 190-220 | what is left |
+
+- **Three quarters of a boundary is the handoff**, which does no arithmetic and which every streamed op pays a batch. Which of its steps take the time is
+  not measured.
+- Cutting the chunks for real gives nearly the same: 13 against 26 `K` tiles is 1.20 us a chunk alone.
+- **Waiting for the other units is small**: 0.11 us a chunk (sender free against alone). The sender's own part is still 0.56 us a chunk, 7% of the product.
+- **As built the product keeps most of what the kernels save** (setup once: 21 us of the 24 alone, though its two runs are 1% apart), so a
+  cheaper handoff should show. All of it is at most 150 us, 12% of `gate|up`; derived.
+- **`down`** (`K` over 4 units, 87 chunks): 734 us as built, 679 with the sender free, 653 alone. A cut costs 1.50 us alone, an empty batch 1.69 (its two runs
+  1.8% apart): more than the whole boundary, since a batch between chunks also delays the partial handed to the next unit. So the parts do not add up there.
+  Setup once gains nothing as built.
+- 18 `K` tiles with the sender free: 1,267 and 1,310 us, 3.3% apart, not used. 35 `K` tiles do not fit the L1 arena.
 
 ## Weight streaming: a chunk's products over resident strips of `A`, kept (2026-12-24, card 0)
 
