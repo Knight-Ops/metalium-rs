@@ -430,6 +430,22 @@ prompt set of 232 positions, and 16 held-out texts without their first position.
 
   The matrices are 14% smaller, so only part of a step follows their bytes; the rest is small ops and barriers.
 
+## SmolLM2-1.7B: the smallest mix for an accuracy goal (2026-12-27, host)
+
+`tt-quant solve --min-pcc X` over the bank and costs above, scored on the host in F32 on the same 16 held-out texts (4,064
+positions). The next mix down, one step past each, misses its goal.
+
+| Goal | GB | BFP8 / BFP4 | PCC | Text top-1 | KL |
+|---|--:|---|--:|--:|--:|
+| all BFP8 | 1.812 | 96 / 0 | 0.99986 | 99.51% | 0.0003 |
+| PCC >= 0.995 | 1.569 (-13%) | 73 / 23 | 0.99522 | 96.75% | 0.0136 |
+| PCC >= 0.99 | 1.376 (-24%) | 56 / 40 | 0.99012 | 94.88% | 0.0264 |
+| PCC >= 0.98 | 1.126 (-38%) | 18 / 78 | 0.98011 | 93.55% | 0.0474 |
+
+- **The held-out texts are the stricter set:** the mix of 72 / 24 that passes the prompt set at 0.99609 has 0.99475 on them.
+- **BFP2 enters below 0.970,** the PCC with every matrix in BFP4.
+- Neither of the two lower mixes has been run on a card or timed.
+
 ## SmolLM2-1.7B quantized offline to BFP4: what `refine`'s options add (2026-12-26, cards 0 and 1)
 
 Every matrix in BFP4 by `tt-quant refine --card`, calibrated on 184 of 192 sequences of 512 tokens (`--fold N` leaves out
