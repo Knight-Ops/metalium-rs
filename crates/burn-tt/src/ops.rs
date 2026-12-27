@@ -7511,7 +7511,7 @@ pub fn row_products<B: burn_backend::Backend>(
             .ok()
             .map(|b| *b)
     }
-    // `TT_ROW_PRODUCTS=0`: off, for the Qwen4 loop's A/B only (deleted with its verdict).
+    // `TT_ROW_PRODUCTS=0`: off, the caller's composition (`docs/guide/matmul.md`).
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *OFF.get_or_init(|| std::env::var("TT_ROW_PRODUCTS").as_deref() == Ok("0")) {
         return None;

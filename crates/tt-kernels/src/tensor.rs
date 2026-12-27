@@ -4444,6 +4444,11 @@ pub(crate) fn matmul_dram_prefetching_into(
         ),
     };
     let [mc, nc] = blocks([mt, nt], [mc, nc], units);
+    if reads.packed_a.is_some() && (m != 1 || a_transposed) {
+        return Err(TensorError::Shape(format!(
+            "a packed `A` is one row read as it is, not [{m}, {k}] transposed {a_transposed}"
+        )));
+    }
     let (ra, rb) = (a.tensor_ref(), b.tensor_ref());
     let c = match into {
         Some(t) => t.alias(),
@@ -4453,11 +4458,6 @@ pub(crate) fn matmul_dram_prefetching_into(
     };
     let rc = c.tensor_ref();
     let mut jobs = Vec::new();
-    if reads.packed_a.is_some() && (m != 1 || a_transposed) {
-        return Err(TensorError::Shape(format!(
-            "a packed `A` is one row read as it is, not [{m}, {k}] transposed {a_transposed}"
-        )));
-    }
     let plan = crate::tile_op::matmul::Plan {
         tiles: [mt, kt, nt],
         m,

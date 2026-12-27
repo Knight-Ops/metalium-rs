@@ -116,8 +116,8 @@ pub extern "Rust" fn firmware_main() -> ! {
         } else {
             Niu::Noc0
         };
-        // The request initiator: 0, or 1 (`NIU_BASE + 0x800`) for the mover
-        // fast path's own (`flag::INITIATOR_1`).
+        // The request initiator: 0, or 1 (`NIU_BASE + 0x800`) the one
+        // `noc::issue_read` uses (`flag::INITIATOR_1`).
         let ini = if flags & flag::INITIATOR_1 != 0 {
             initiator::STRIDE
         } else {

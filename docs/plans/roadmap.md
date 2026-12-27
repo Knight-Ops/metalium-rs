@@ -233,8 +233,6 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
 
 ## Code
 
-- [ ] **Losing knobs still in the code:** `TT_FOLLOW_RUNS`, `TT_BF16_PLANS`, `TT_IDLE_AHEAD_EARLY`, `dm::READ_FAST`
-  ([failed-approaches.md](../learnings/failed-approaches.md)). `TT_ROW_PRODUCTS`' comment says it was deleted.
 - [ ] `Session` (over 21,000 lines) split into program cache, residency, product planning, traces and transfers.
 - [ ] One matmul entry through `TileOp`: retire `matmul_on`'s host-staged path. Port `rms_norm`, `rope`, `argmax` and
   `gather_rows` as they are touched.

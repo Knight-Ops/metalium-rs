@@ -109,7 +109,7 @@ pub const ARGMAX_UNITS: usize = 64;
 pub const THIN_STREAM_UNITS: usize = 64;
 
 /// [`THIN_STREAM_UNITS`] for a weight stored BF16 (`SrcRoute::TF32_WITH_BF16_B`,
-/// [`Session::set_thin_stream_count_bf16`], `TT_THIN_STREAM_UNITS_BF16`): a unit's reads are half
+/// `TT_THIN_STREAM_UNITS_BF16=<n>` at open): a unit's reads are half
 /// the bytes, so more units read together before GDDR saturates. Swept on SmolLM2-1.7B with its
 /// weights stored BF16 (card 0, 2026-10-26, `docs/learnings/performance-log.md`, "Re-tuned for BF16
 /// weights"): a step at a 32-token prompt 12.89 ms at 64, 12.26 at 80, 12.40 at 88, **11.96 at
@@ -123,7 +123,7 @@ pub const THIN_STREAM_K_TILES: usize = 32;
 
 /// The default of the most units a product's weight prefetch takes ([`Session::set_weight_prefetch`],
 /// [`Session::set_prefetch_units`], `TT_PREFETCH_UNITS`; a streamed product's,
-/// [`Session::set_stream_prefetch_units`]): each streams ~7 GB/s, and the ops the prefetch runs under
+/// `TT_STREAM_PREFETCH_UNITS`): each streams ~7 GB/s, and the ops the prefetch runs under
 /// read GDDR too. Re-swept with `down` prefetched (`docs/learnings/performance-log.md`, "`down`
 /// prefetched, and the unit counts re-swept"): a SmolLM2-1.7B step is fastest at 32-40 for whole-`K`
 /// products and 40 for streamed ones (24 and 56 slower), and 64 stream units ([`THIN_STREAM_UNITS`]).
@@ -261,8 +261,9 @@ fn region_top_of(base: u64) -> u64 {
     }
 }
 
-/// `TT_RESIDENCY_REGION=<bytes>`: a region both residency passes keep whole
-/// ([`Session::set_residency_fixed`]).
+/// `TT_RESIDENCY_REGION=<bytes>`: a region both residency passes keep whole, as before
+/// the region was sized by its plan (`docs/guide/l1-residency.md`). For measurement: a region past
+/// `crate::residency::cap` narrows the ops of both passes alike.
 fn residency_region_from_env() -> Option<u64> {
     std::env::var("TT_RESIDENCY_REGION")
         .ok()
@@ -1125,7 +1126,6 @@ pub struct Session<T: Transport> {
     units: Vec<Unit>,
     grid: Tensix,
     images: RoleImages<'static>,
-    /// Every run's phases since the last [`Session::take_profile`].
     /// Whether GDDR matmuls double-buffer their blocks so a unit's moves
     /// overlap its kernels (`Session::set_pipeline`, checklist 9.15). On by
     /// default.
@@ -1159,11 +1159,6 @@ pub struct Session<T: Transport> {
     barrier_prune: bool,
     /// What the last capture's pruning did ([`Session::last_barrier_prune`]).
     last_prune: Option<Result<crate::barriers::Pruned, String>>,
-    /// [`Session::set_follow_runs`].
-    follow_runs: bool,
-    /// The last element-wise op's output in a capture, its tiles and the units its runs went to:
-    /// what an element-wise op reading it next follows ([`Session::set_follow_runs`]).
-    last_runs: Option<(tensor::Placement, usize, usize)>,
     /// The leader's release rectangles (`dm::BARRIER_RECTS`, [`release_rects`]): `None` where
     /// the units need more than `BARRIER_RECTS_MAX`, and barriers poll.
     release_rects: Option<Vec<(u32, u32)>>,
@@ -1210,7 +1205,9 @@ pub struct Session<T: Transport> {
     /// Whether a block-cache miss is measured ([`Session::set_measurement`]); off, it is recorded
     /// as unanswered and runs what a failed measurement runs.
     measurement: bool,
-    /// [`Session::set_stream_prefetch_units`].
+    /// The most idle units a streamed product's prefetch takes ([`Session::set_stream_prefetch`];
+    /// [`Session::set_prefetch_units`] is a whole-`K` product's): [`PREFETCH_UNITS`] by default,
+    /// `TT_STREAM_PREFETCH_UNITS=<n>` at open.
     stream_prefetch_units: usize,
     /// [`Session::set_prefetch_anchor`].
     anchor_mode: PrefetchAnchor,
@@ -1226,8 +1223,6 @@ pub struct Session<T: Transport> {
     even_deal: bool,
     /// [`Session::set_read_ahead_early`].
     read_ahead_early: bool,
-    /// [`Session::set_idle_ahead_early`].
-    idle_ahead_early: bool,
     /// While a product with `BUSY_PREFETCH` lists is queued in a capture: each unit's stream
     /// length after the last weight-streaming product, and after its own anchor
     /// ([`PrefetchAnchor`]), between which its list moves (`enqueue_work`), and the lists queued
@@ -1285,13 +1280,13 @@ pub struct Session<T: Transport> {
     paused_protected: Vec<Vec<Vec<u64>>>,
     /// [`Session::mover_restored_bytes`].
     mover_restored_bytes: u64,
-    /// [`Session::kept_replays`].
     /// [`Session::moved_replays`].
     moved_replays: u64,
     /// [`Session::stored_restores`].
     stored_restores: u64,
+    /// [`Session::kept_replays`].
     kept_replays: u64,
-    /// [`Session::set_residency_fixed`].
+    /// Whether both residency passes keep the whole region ([`residency_region_from_env`]).
     residency_fixed: bool,
     /// [`Session::probe_planned_region`].
     probe_planned_region: Option<u64>,
@@ -1353,7 +1348,8 @@ pub struct Session<T: Transport> {
     thin_stream_units: bool,
     /// [`Session::set_thin_stream_count`].
     thin_stream_count: usize,
-    /// [`Session::set_thin_stream_count_bf16`].
+    /// [`Session::set_thin_stream_count`] for a product whose `B` is a stored BF16 weight:
+    /// [`THIN_STREAM_UNITS_BF16`] by default, `TT_THIN_STREAM_UNITS_BF16=<n>` at open.
     thin_stream_count_bf16: usize,
     /// [`Session::host_times`].
     host: HostTimes,
@@ -1398,6 +1394,7 @@ pub struct Session<T: Transport> {
     drains: u64,
     /// [`Session::restored_bytes`].
     restored_bytes: u64,
+    /// Every run's phases since the last [`Session::take_profile`].
     profile: runtime::Profile,
     /// GDDR, once [`Session::enable_dram`] has been called.
     dram: Option<DramState>,
@@ -1474,6 +1471,20 @@ pub struct Session<T: Transport> {
     /// first (on silicon, one driver file descriptor per tile: the driver keeps
     /// one cleanup write per descriptor).
     _cleanup: Vec<Box<dyn std::any::Any + Send>>,
+}
+
+/// The tensors a product makes for itself ([`Session::matmul_dram_inner`]), freed on every way out of it:
+/// a [`DramTensor`] gives nothing back when it is dropped, so a `?` past one held in a local leaks its GDDR.
+#[derive(Default)]
+struct ProductTemps {
+    /// `A` and `B` with their padding repaired, where they are copies ([`Session::meet`]).
+    a: Option<DramTensor>,
+    b: Option<DramTensor>,
+    /// One-row `A` packed (`tensor::pack_row`), or a few rows' stack of it (`tensor::stack_rows`).
+    packed: Option<DramTensor>,
+    stacked: Option<DramTensor>,
+    /// The result's packed twin until the result keeps it ([`Session::keep_twin`]).
+    twin: Option<DramTensor>,
 }
 
 /// One tile a session computes on.
@@ -4243,9 +4254,6 @@ impl<T: Transport> Session<T> {
             // `TT_BARRIER_PRUNE=0`: a capture keeps every barrier.
             barrier_prune: std::env::var("TT_BARRIER_PRUNE").map_or(true, |v| v != "0"),
             last_prune: None,
-            // `TT_FOLLOW_RUNS=1`: an element-wise op follows its operand's runs.
-            follow_runs: std::env::var("TT_FOLLOW_RUNS").is_ok_and(|v| v == "1"),
-            last_runs: None,
             release_rects: None,
             streamed_k: true,
             weight_prefetch: true,
@@ -4287,9 +4295,6 @@ impl<T: Transport> Session<T> {
             // 11.32 / 12.69 -> 10.95 / 12.16 ms at 32 / 256 tokens on card 1, bit for bit;
             // `TT_READ_AHEAD_EARLY=0` turns it off.
             read_ahead_early: std::env::var("TT_READ_AHEAD_EARLY").map_or(true, |v| v != "0"),
-            // `TT_IDLE_AHEAD_EARLY=1` turns it on (`docs/learnings/failed-approaches.md`: not
-            // faster, so off).
-            idle_ahead_early: std::env::var("TT_IDLE_AHEAD_EARLY").is_ok_and(|v| v == "1"),
             busy_anchor: None,
             busy_moves: Vec::new(),
             prefetch_lists: Vec::new(),
@@ -4302,8 +4307,8 @@ impl<T: Transport> Session<T> {
                 .unwrap_or(0),
             // Captures that can run twice are planned (`docs/guide/l1-residency.md`), each
             // region what its plan uses, at most 96 KiB, unless `TT_RESIDENCY=0`;
-            // `TT_RESIDENCY_REGION=<bytes>` keeps that many in both passes instead
-            // (`Session::set_residency_fixed`), for measurement.
+            // `TT_RESIDENCY_REGION=<bytes>` keeps that many in both passes instead,
+            // for measurement.
             residency_region: match (
                 std::env::var("TT_RESIDENCY").is_ok_and(|v| v == "0"),
                 residency_region_from_env(),
@@ -7021,34 +7026,6 @@ impl<T: Transport> Session<T> {
         self.barrier_prune = on;
     }
 
-    /// In a capture, an element-wise op whose first operand the op before it made, over the
-    /// same tiles in runs on fewer units (RMSNorm's division, at least two tiles a unit), takes
-    /// that op's units, so each unit reads the tiles it wrote and the barrier between them is
-    /// unneeded ([`Session::set_barrier_prune`]). Placement only. Off by default
-    /// (`TT_FOLLOW_RUNS=1` turns it on): on the 1.7B it prunes 49 more barriers a step, and the
-    /// scale on half the units costs what they saved (11.59 / 12.17 / 12.95 -> 11.63 / 12.11 /
-    /// 12.93 ms, card 0, `1793040730`).
-    pub fn set_follow_runs(&mut self, on: bool) {
-        self.follow_runs = on;
-    }
-
-    /// The units an element-wise op over `a` (its spread `units`) runs on: see
-    /// [`Session::set_follow_runs`].
-    fn follow_runs(&self, a: &DramTensor, units: usize) -> usize {
-        match &self.last_runs {
-            Some((p, tiles, u))
-                if self.follow_runs
-                    && self.capture.is_some()
-                    && a.placement.same_serial(p)
-                    && tiles_of(a) == *tiles
-                    && *u < units =>
-            {
-                *u
-            }
-            _ => units,
-        }
-    }
-
     /// What the last capture's barrier pruning did: `None` where it pruned nothing (off, nothing
     /// unneeded, one unit), `Err` where a check refused it (the trace then keeps every barrier).
     #[doc(hidden)]
@@ -7702,35 +7679,6 @@ impl<T: Transport> Session<T> {
             });
             if c.planned {
                 crate::graph::op_queued(c.ops.len());
-            }
-            // An idle unit's `PREFETCH` list, queued with the product behind a wait for its
-            // anchor, moves on to just before the unit's arrival at its anchor product's barrier
-            // where that is the entry before the wait ([`early_start`]): a pumped prefetch, read
-            // in that product's tail ([`Session::set_idle_ahead_early`]). The wait stays where it
-            // was; the list is the anchor product's to hold, and still the product's own
-            // (`OpRecord::ahead`, which `move_block` follows).
-            if self.read_ahead_early && self.idle_ahead_early {
-                let lists = c.ops.last().map_or(Vec::new(), |op| op.ahead.clone());
-                let coords: Vec<(u8, u8)> = self
-                    .units
-                    .iter()
-                    .map(|u| (u.tile.x(), u.tile.y()))
-                    .collect();
-                let wait_only = |e: &[u32; 8]| e[0] == tt_isa::dm::op::BARRIER && e[4] != 0;
-                for (u, block) in lists {
-                    let stream = &c.units[u].stream;
-                    let Some(wait) = block
-                        .start
-                        .checked_sub(1)
-                        .filter(|&w| wait_only(&stream[w]))
-                    else {
-                        continue;
-                    };
-                    let to = early_start(c, u, &stream[block.clone()], wait, &coords);
-                    if to != wait {
-                        c.move_block(u, block, to);
-                    }
-                }
             }
             // A unit's `BUSY_PREFETCH` list, queued with the product, moves back in its stream
             // to just after the last weight-streaming product, or as far towards its own anchor
@@ -8874,7 +8822,7 @@ impl<T: Transport> Session<T> {
     /// [`Session::begin_trace`] as a residency plan pass: with residency on
     /// ([`Session::set_residency`]), the capture ends by planning which of its tensors could stay
     /// in L1, for [`Session::begin_trace_planned`] to apply to a capture of the same graph. It
-    /// keeps no region (unless [`Session::set_residency_fixed`] or [`Session::set_l1_region`]
+    /// keeps no region (unless `TT_RESIDENCY_REGION` or [`Session::set_l1_region`]
     /// keeps one), so it is laid out as a plain capture is, and is the trace to keep if the planned
     /// capture is refused. Otherwise it is [`Session::begin_trace`].
     pub fn begin_trace_plan_pass(&mut self) -> Result<(), TensorError> {
@@ -12313,7 +12261,6 @@ impl<T: Transport> Session<T> {
         // of its own, so every memo and cache key below carries the mode.
         let op = op.in_mode(self.math);
         let units = self.spread_for(tiles_of(a).max(b.map_or(0, tiles_of)));
-        let units = self.follow_runs(a, units);
         let overlap = self.overlap();
         let (kind, bcast) = tensor::broadcast_of(op, a, b)?;
         let operands: Vec<&DramTensor> = [Some(a), b, c].into_iter().flatten().collect();
@@ -12344,7 +12291,6 @@ impl<T: Transport> Session<T> {
         let out = self.execute_on(work, units, RESET_BUDGET);
         self.keep_twin(&out, twin)?;
         let out = out?;
-        self.last_runs = Some((out.placement.clone(), tiles_of(&out), units));
         out.set_pad(match tensor::eltwise_rows(kind, a.rows) {
             // A row sum's result is its row 0; the links after it compute the others too.
             _ if reduces => tensor::Pad::Undefined,
@@ -12983,7 +12929,6 @@ impl<T: Transport> Session<T> {
     ) -> Result<DramTensor, TensorError> {
         let op = op.in_mode(self.math);
         let units = self.spread_for(tiles_of(a));
-        let units = self.follow_runs(a, units);
         let overlap = self.overlap();
         let twin = self.new_twin(a.rows, a.cols, tensor::output_elem(op.kind))?;
         let alloc = &mut self.dram_state()?.alloc;
@@ -13014,7 +12959,6 @@ impl<T: Transport> Session<T> {
         let out = self.execute_on(work, units, RESET_BUDGET);
         self.keep_twin(&out, twin)?;
         let out = out?;
-        self.last_runs = Some((out.placement.clone(), tiles_of(&out), units));
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }
@@ -14552,7 +14496,6 @@ impl<T: Transport> Session<T> {
         )?;
         let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
         let out = self.execute_on(work, units, RESET_BUDGET)?;
-        self.last_runs = Some((out.placement.clone(), tiles_of(&out), units));
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }
@@ -14638,7 +14581,6 @@ impl<T: Transport> Session<T> {
                     crate::hyper_fused::grouped_norm(&mut d.alloc, a, g, groups, eps, units)
                 })?;
                 let (_, xn) = self.submit_norm(work)?;
-                self.last_runs = None;
                 return Ok(xn);
             }
         }
@@ -14653,7 +14595,6 @@ impl<T: Transport> Session<T> {
         )?;
         let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
         let out = self.execute_on(work, units, RESET_BUDGET)?;
-        self.last_runs = Some((out.placement.clone(), tiles_of(&out), units));
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }
@@ -14714,7 +14655,6 @@ impl<T: Transport> Session<T> {
         )?;
         let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
         let out = self.execute_on(work, units, RESET_BUDGET)?;
-        self.last_runs = Some((out.placement.clone(), tiles_of(&out), units));
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }
@@ -14802,7 +14742,15 @@ impl<T: Transport> Session<T> {
             ),
             other => other,
         };
-        let twin = self.new_twin(a.rows, a.cols, packed_elem)?;
+        let twin = match self.new_twin(a.rows, a.cols, packed_elem) {
+            Ok(twin) => twin,
+            Err(e) => {
+                if made {
+                    let _ = self.free(packed);
+                }
+                return Err(e);
+            }
+        };
         let work = self.dram_state().and_then(|d| {
             tensor::rms_divide(
                 &mut d.alloc,
@@ -14824,7 +14772,6 @@ impl<T: Transport> Session<T> {
             self.free(packed)?;
         }
         let out = out?;
-        self.last_runs = Some((out.placement.clone(), tiles_of(&out), units));
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }
@@ -15289,9 +15236,9 @@ impl<T: Transport> Session<T> {
             return Ok(None);
         }
         let copy = self.copy(t)?;
-        let jobs = tensor::fill_pad(&copy, 0.0, units)?;
-        let desc = fill_pad_desc(&copy);
-        if let Err(e) = self.submit_jobs_on(jobs, desc, units, RESET_BUDGET) {
+        let filled = tensor::fill_pad(&copy, 0.0, units)
+            .and_then(|jobs| self.submit_jobs_on(jobs, fill_pad_desc(&copy), units, RESET_BUDGET));
+        if let Err(e) = filled {
             let _ = self.free(copy);
             return Err(e);
         }
@@ -15769,6 +15716,59 @@ impl<T: Transport> Session<T> {
         runs: Option<(&DramTensor, &[(usize, usize)])>,
         dense: Option<&DramTensor>,
     ) -> Result<DramTensor, TensorError> {
+        let mut temps = ProductTemps::default();
+        let out = self.matmul_dram_holding(
+            a,
+            a_transposed,
+            b,
+            b_transposed,
+            route,
+            fidelity,
+            budget,
+            out_elem,
+            into,
+            runs,
+            dense,
+            &mut temps,
+        );
+        let ProductTemps {
+            a,
+            b,
+            packed,
+            stacked,
+            twin,
+        } = temps;
+        // The twin first, as an allocation the result did not keep.
+        let mut freed = Ok(());
+        for t in [twin, a, b, packed, stacked].into_iter().flatten() {
+            freed = freed.and(self.free(t));
+        }
+        let out = out?;
+        if let Err(e) = freed {
+            let _ = self.free(out);
+            return Err(e);
+        }
+        Ok(out)
+    }
+
+    /// [`Session::matmul_dram_inner`]'s work. What it makes for itself it puts in `temps`, which the
+    /// caller frees however this returns: a `?` here leaks nothing held there.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_dram_holding(
+        &mut self,
+        a: &DramTensor,
+        a_transposed: bool,
+        b: &DramTensor,
+        b_transposed: bool,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        out_elem: tensor::Elem,
+        into: Option<&DramTensor>,
+        runs: Option<(&DramTensor, &[(usize, usize)])>,
+        dense: Option<&DramTensor>,
+        temps: &mut ProductTemps,
+    ) -> Result<DramTensor, TensorError> {
         use tensor::OpPadding;
         use tt_isa::format::TileFormat;
         let out = match out_elem {
@@ -15854,16 +15854,9 @@ impl<T: Transport> Session<T> {
             true => tensor::PadNeed::Any,
             false => need.requires(i),
         };
-        let ca = self.meet(a, needs(0))?;
-        let cb = match self.meet(b, needs(1)) {
-            Ok(c) => c,
-            Err(e) => {
-                if let Some(c) = ca {
-                    let _ = self.free(c);
-                }
-                return Err(e);
-            }
-        };
+        temps.a = self.meet(a, needs(0))?;
+        temps.b = self.meet(b, needs(1))?;
+        let (ca, cb) = (&temps.a, &temps.b);
         let [ar, ac] = a.grid();
         let [br, bc] = b.grid();
         let (mt, kt) = if a_transposed { (ac, ar) } else { (ar, ac) };
@@ -15956,15 +15949,7 @@ impl<T: Transport> Session<T> {
         // A constant's (an operand the capture neither made nor wrote): packed once, outside the
         // capture, and kept as its twin, so no replay packs it again (`tensor::row_twins`).
         let twin = match twin {
-            None if packs && ca.is_none() => match self.constant_twin(a, units, budget) {
-                Ok(t) => t,
-                Err(e) => {
-                    if let Some(c) = cb {
-                        let _ = self.free(c);
-                    }
-                    return Err(e);
-                }
-            },
+            None if packs && ca.is_none() => self.constant_twin(a, units, budget)?,
             t => t,
         };
         if let Some(t) = twin.as_ref().filter(|_| self.capture.is_some()) {
@@ -15976,48 +15961,29 @@ impl<T: Transport> Session<T> {
                 self.capture_twins.push(t.placement.clone());
             }
         }
-        let packed = if packs && twin.is_none() {
+        if packs && twin.is_none() {
             // On the product's own units: the rest stay out of the op (a unit that sits out ops
             // is free for other work, `docs/guide/matmul.md`).
-            let packing = self
-                .dram_state()
-                .and_then(|d| tensor::pack_row(&mut d.alloc, ca.as_ref().unwrap_or(a), units))
-                .and_then(|work| self.execute_on(work, units, budget));
-            match packing {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    for c in [ca, cb].into_iter().flatten() {
-                        let _ = self.free(c);
-                    }
-                    return Err(e);
-                }
-            }
-        } else {
-            None
-        };
+            let work = tensor::pack_row(
+                &mut self.dram_state()?.alloc,
+                ca.as_ref().unwrap_or(a),
+                units,
+            )?;
+            temps.packed = Some(self.execute_on(work, units, budget)?);
+        }
         let n = if b_transposed { b.rows } else { b.cols };
         let mkn = [m, if a_transposed { a.rows } else { a.cols }, n];
         let stacks = self.stack_for(a, a_transposed, mkn, b_transposed, (route, fidelity), units);
         let stack = self.stacked_twin(a).filter(|_| stacks).cloned();
-        let stacked = match stacks && stack.is_none() {
-            true => {
-                let stacking = self
-                    .dram_state()
-                    .and_then(|d| tensor::stack_rows(&mut d.alloc, ca.as_ref().unwrap_or(a), units))
-                    .and_then(|work| self.execute_on(work, units, budget));
-                match stacking {
-                    Ok(s) => Some(s),
-                    Err(e) => {
-                        for c in [ca, cb].into_iter().flatten() {
-                            let _ = self.free(c);
-                        }
-                        return Err(e);
-                    }
-                }
-            }
-            false => None,
-        };
-        let packed_a = packed.as_ref().or(twin.as_ref());
+        if stacks && stack.is_none() {
+            let work = tensor::stack_rows(
+                &mut self.dram_state()?.alloc,
+                ca.as_ref().unwrap_or(a),
+                units,
+            )?;
+            temps.stacked = Some(self.execute_on(work, units, budget)?);
+        }
+        let packed_a = temps.packed.as_ref().or(twin.as_ref());
         let packed_row = packed_a.is_some();
         // A product of few rows over a long `K`, a batched step's: its units read their first
         // blocks' `B` ahead as a one-row product's do (`tile_op::lower`), under the ops since the last.
@@ -16133,11 +16099,9 @@ impl<T: Transport> Session<T> {
         // A one-row output over a long `n` also writes its row packed, as an element-wise op's
         // does ([`Session::set_packed_twins`]): the norm after a residual sum reads it.
         let n = if b_transposed { b.rows } else { b.cols };
-        let out_twin = if m == 1 && n % 32 == 0 && into.is_none() {
-            self.new_twin(1, n, crate::tile_op::matmul::result_elem(out))?
-        } else {
-            None
-        };
+        if m == 1 && n % 32 == 0 && into.is_none() {
+            temps.twin = self.new_twin(1, n, crate::tile_op::matmul::result_elem(out))?;
+        }
         let mut twinned = false;
         // X10: the in-span columns over the prefetching units too, evenly ([`Session::set_even_deal`])
         // or by a development probe's weights.
@@ -16187,7 +16151,7 @@ impl<T: Transport> Session<T> {
                             resident_a,
                             unpack_b,
                             packed_a,
-                            stacked_a: stack.as_ref().or(stacked.as_ref()),
+                            stacked_a: stack.as_ref().or(temps.stacked.as_ref()),
                             stream_k,
                             stream_prefetch,
                             prefetch_units,
@@ -16206,9 +16170,18 @@ impl<T: Transport> Session<T> {
                 .and_then(|(mut work, dealt)| {
                     self.stage(HostStage::Build, built);
                     if let Some((whole, runs)) = runs {
-                        tensor::scatter_one_row_into_runs(&mut work.jobs, &work.out, whole, runs)?;
+                        let sent = tensor::scatter_one_row_into_runs(
+                            &mut work.jobs,
+                            &work.out,
+                            whole,
+                            runs,
+                        );
+                        if let Err(e) = sent {
+                            let _ = self.free(work.out);
+                            return Err(e);
+                        }
                     }
-                    if let Some(twin) = &out_twin {
+                    if let Some(twin) = &temps.twin {
                         twinned = tensor::twin_one_row_scatters(&mut work.jobs, &work.out, twin);
                         if twinned {
                             work.desc = work.desc.writing(twin);
@@ -16231,17 +16204,20 @@ impl<T: Transport> Session<T> {
                     self.prefetch_anchor = Vec::new();
                     self.busy_anchor = None;
                     self.busy_moves.clear();
-                    if let (Ok(_), Some((d, target, writers, jobs))) = (&r, dense) {
-                        let dealt = self.rows_to_dense_dealt(
-                            &target,
-                            &d,
-                            writers.as_deref(),
-                            jobs,
-                            spread,
-                        )?;
-                        self.last_dense_dealt = Some(dealt);
+                    let (out, (d, target, writers, jobs)) = match (r, dense) {
+                        (Ok(out), Some(dense)) => (out, dense),
+                        (r, _) => return r,
+                    };
+                    match self.rows_to_dense_dealt(&target, &d, writers.as_deref(), jobs, spread) {
+                        Ok(dealt) => {
+                            self.last_dense_dealt = Some(dealt);
+                            Ok(out)
+                        }
+                        Err(e) => {
+                            let _ = self.free(out);
+                            Err(e)
+                        }
                     }
-                    r
                 }),
         };
         // This product is the next one's anchor: a unit idle after it can prefetch for that one.
@@ -16265,18 +16241,12 @@ impl<T: Transport> Session<T> {
                 c.weight_units = if packed_row { units } else { lens_all };
             }
         }
-        let out_twin = match (out_twin, twinned) {
-            (Some(twin), false) => {
-                self.free(twin)?;
-                None
-            }
-            (twin, _) => twin,
-        };
-        self.keep_twin(&out, out_twin)?;
-        for c in [ca, cb, packed, stacked].into_iter().flatten() {
-            self.free(c)?;
-        }
         let out = out?;
+        if twinned {
+            if let Some(twin) = temps.twin.take() {
+                self.twins.push((out.placement.clone(), twin));
+            }
+        }
         // An operand used with its padding off `K` as it was leaves that padding's
         // image in the output's; a thin read of `A` leaves whatever its L1 slots
         // held past the rows it read.
@@ -17254,7 +17224,15 @@ impl<T: Transport> Session<T> {
         {
             let mut copies: Vec<Option<DramTensor>> = Vec::with_capacity(5);
             for t in &operands[1..] {
-                copies.push(self.meet(t, tensor::PadNeed::Zero)?);
+                match self.meet(t, tensor::PadNeed::Zero) {
+                    Ok(met) => copies.push(met),
+                    Err(e) => {
+                        for t in copies.into_iter().flatten() {
+                            let _ = self.free(t);
+                        }
+                        return Err(e);
+                    }
+                }
             }
             let whole = nb * crate::delta_blocks::BLOCK;
             let made = (operands[1..].iter().zip(&copies))
@@ -19850,13 +19828,6 @@ impl<T: Transport> Session<T> {
         self.stream_prefetch = on;
     }
 
-    /// The most idle units a streamed product's prefetch takes ([`Session::set_stream_prefetch`];
-    /// [`Session::set_prefetch_units`] is a whole-`K` product's): [`PREFETCH_UNITS`] by default,
-    /// `TT_STREAM_PREFETCH_UNITS=<n>` at open.
-    pub fn set_stream_prefetch_units(&mut self, units: usize) {
-        self.stream_prefetch_units = units;
-    }
-
     /// Whether, in a capture, the units a one-row product with a packed `A` runs on read their
     /// first job's `B` ahead too, as soon as the last such product is done and under the ops
     /// between (on by default; `TT_BUSY_PREFETCH=0` turns it off;
@@ -19889,20 +19860,6 @@ impl<T: Transport> Session<T> {
     /// product touches the L1 the list's reads land in (`barriers::others_touch_l1`).
     pub fn set_read_ahead_early(&mut self, on: bool) {
         self.read_ahead_early = on;
-    }
-
-    /// Whether, in a capture and with [`Session::set_read_ahead_early`] on, an idle unit's
-    /// `PREFETCH` list (`tensor::PREFETCH`, its anchor's wait before it) moves to just before the
-    /// unit's arrival at its anchor product's barrier, as a busy unit's does, where no other unit
-    /// of that product touches the L1 its reads land in (off by default; `TT_IDLE_AHEAD_EARLY=1`
-    /// at open; `docs/learnings/failed-approaches.md`). Its reads are a pumped prefetch
-    /// (`record::GATHER_PREFETCH`), which B issues while it waits at the barrier, and the job waits
-    /// for them before its kernel, so the list does not hold the barrier. Not faster: a 1.7B step
-    /// 10.93 / 12.11 -> 11.24 / 12.30 ms at 32 / 256 tokens on card 1 (ABBA `1793338877`-
-    /// `1793345003`), its reads moved from under the small ops, which had the room, into the
-    /// anchor's tail, which the product's own units and the busy units' lists already read in.
-    pub fn set_idle_ahead_early(&mut self, on: bool) {
-        self.idle_ahead_early = on;
     }
 
     /// Whether a residency region with too little room at `DATA`'s top goes above `DATA`, to the
@@ -20133,16 +20090,6 @@ impl<T: Transport> Session<T> {
         if bytes == 0 {
             self.last_plan = None;
         }
-    }
-
-    /// Whether both residency passes keep the whole [`Session::set_residency`] region, as before
-    /// the region was sized by its plan (`TT_RESIDENCY_REGION=<bytes>` at open;
-    /// `docs/guide/l1-residency.md`). For measurement: a region past
-    /// `crate::residency::cap` narrows the ops of both passes alike.
-    pub fn set_residency_fixed(&mut self, fixed: bool) {
-        self.residency_fixed = fixed;
-        self.plans.clear();
-        self.planned_base = None;
     }
 
     /// Make the next planned captures keep `bytes` a unit (at least what their plan uses) instead
@@ -20619,7 +20566,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// Where a capture's persistent region begins ([`Session::set_l1_region`], or a fixed
-    /// residency region: [`Session::set_residency_fixed`]), if it keeps one.
+    /// residency region: `TT_RESIDENCY_REGION`), if it keeps one.
     fn l1_region_base(&self) -> Option<u64> {
         let data = tt_isa::l1::DATA;
         let fixed = if self.residency_fixed {
@@ -20703,12 +20650,6 @@ impl<T: Transport> Session<T> {
     /// [`THIN_STREAM_UNITS`] by default, `TT_THIN_STREAM_UNITS=<n>` at open. At least 1.
     pub fn set_thin_stream_count(&mut self, units: usize) {
         self.thin_stream_count = units.max(1);
-    }
-
-    /// [`Session::set_thin_stream_count`] for a product whose `B` is a stored BF16 weight:
-    /// [`THIN_STREAM_UNITS_BF16`] by default, `TT_THIN_STREAM_UNITS_BF16=<n>` at open. At least 1.
-    pub fn set_thin_stream_count_bf16(&mut self, units: usize) {
-        self.thin_stream_count_bf16 = units.max(1);
     }
 
     /// How the transcendentals run from the next element-wise op on

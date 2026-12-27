@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [The mover without its opt-in fast read path](#the-mover-without-its-opt-in-fast-read-path-2026-12-27-card-0) | 2026-12-27 | gathers' reads 0.2-0.8% cheaper, row selects the same; a list of plain one-request reads 7-10 cycles an entry dearer |
 | [A weight stream's sender does not wait for its own results](#a-weight-streams-sender-does-not-wait-for-its-own-results-2026-12-27-cards-0-and-1) | 2026-12-27 | `gate\|up` 1,378 -> 1,282 us, `down` 824 -> 738, bit for bit; Muse Glimmer's chunk of 960 314.7 -> 305.6 ms |
 | [A cache's write is dealt over the units](#a-caches-write-is-dealt-over-the-units-2026-12-26-cards-0-and-1) | 2026-12-26 | rows promised distinct, and joins of whole tiles as tile copies: Muse Glimmer's chunk of 960 337.1 -> 312.8 ms |
 | [SmolLM2-1.7B: which matrices can take BFP4 or BFP2](#smollm2-17b-which-matrices-can-take-bfp4-or-bfp2-2026-12-26-host-and-card-0) | 2026-12-26 | 24 of 96 in BFP4 passes the contract's floors (1.812 -> 1.560 GB) and takes 5% off a decode step; no mix with BFP2 passes |
@@ -361,6 +362,40 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## The mover without its opt-in fast read path (2026-12-27, card 0)
+
+`dm::READ_FAST`, `noc::ReadBatch` and `niu::Batch` deleted: B issues every read one way, the one that was the default. The
+default path before (`ec319cd6`) against after (`24a0b214`), three release runs each, the after runs first, not
+interleaved; medians of the three. Before: `1798347787`, `1798347892`, `1798347996`. After: `1798347032`, `1798347136`,
+`1798347240`.
+
+`silicon_probe_read_cost::shipped_records`, cycles a read at 1,350 MHz:
+
+| Record | Units | Cap 8, before -> after | Cap 32, before -> after |
+|---|---:|---:|---:|
+| `GATHER_INDEXED`, 1,152 B | 1 | 161.2 -> 160.1 | 151.4 -> 150.5 |
+| | 8 | 163.8 -> 162.6 | 154.0 -> 153.1 |
+| | 32 | 164.9 -> 164.3 | 155.5 -> 154.2 |
+| | 120 | 408.1 -> 407.0 | 419.4 -> 418.7 |
+| `SELECT_ROWS`, 64 B | 1 | 196.7 -> 197.2 | 187.1 -> 187.4 |
+| | 8 | 197.4 -> 196.9 | 187.8 -> 187.7 |
+| | 32 | 197.9 -> 198.1 | 188.8 -> 188.7 |
+| | 120 | 251.3 -> 252.9 | 351.4 -> 350.9 |
+
+`silicon_perf::mover_read_shapes`, a list of plain `READ` entries on one unit:
+
+| List | Before | After |
+|---|---:|---:|
+| 256 x 64 B | 87.0 us | 88.9 us |
+| 256 x 4 KiB, one port | 87.4 us | 89.0 us |
+| 256 x 4 KiB, three ports | 87.6 us | 88.9 us |
+| 256 x 4 KiB, all channels | 87.6 us | 89.0 us |
+| 64 x 16 KiB, one port | 30.0 us | 30.0 us |
+| 16 x 64 KiB, all channels | 15.9 us | 15.9 us |
+
+A plain entry of one request costs 7-10 cycles (5-7 ns) more, in every run. The code it runs lost a branch and gained
+nothing, so where the code now lies in the instruction cache is the likely cause; that was not tested. No model was timed.
 
 ## A weight stream's sender does not wait for its own results (2026-12-27, cards 0 and 1)
 
