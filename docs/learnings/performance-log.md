@@ -16,6 +16,9 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [Equal lists are stored once, and Muse Glimmer attends to half its cache](#equal-lists-are-stored-once-and-muse-glimmer-attends-to-half-its-cache-2026-12-27-cards-0-and-1) | 2026-12-27 | a prompt that fills 262,144 positions 142.3 -> 132.3 s; 0.76 GB a card free with five attended lengths, 0.38 before with four; sharing short lists too made a round 0.9% slower |
+| [Where a Qwen4 round goes: 3,015 ops, held by requests and one unit](#where-a-qwen4-round-goes-3015-ops-held-by-requests-and-one-unit-2026-12-27-cards-0-and-1) | 2026-12-27 | 40 layers over two cards, profiled whole: hyper-connections 35 of 102 ms, 16 ms a card issuing requests, units idle 62%; each op's best sums to 25.8 ms |
+| [Room in the profiling images, and the movers' own `memcpy`](#room-in-the-profiling-images-and-the-movers-own-memcpy-2026-12-27-cards-0-and-1) | 2026-12-27 | `profile` `dm_b` 2,552 -> 6,400 bytes free, `dm_nc` 160 -> 2,204; decode steps level to 0.9% faster; a stamped entry 11-14 cycles dearer, a profiled step's times unchanged |
 | [Checking every record's number on a link costs Muse Glimmer nothing](#checking-every-records-number-on-a-link-costs-muse-glimmer-nothing-2026-12-27-cards-0-and-1) | 2026-12-27 | Muse Glimmer's chunk and rounds level; a chained exchange level at 4 KiB and from 64 KiB up, 16 and 32 KiB slower by the benchmark's rhythm |
 | [The mover without its opt-in fast read path](#the-mover-without-its-opt-in-fast-read-path-2026-12-27-card-0) | 2026-12-27 | gathers' reads 0.2-0.8% cheaper, row selects the same; a list of plain one-request reads 7-10 cycles an entry dearer |
 | [A chunk's parts cross between the cards in BFP8](#a-chunks-parts-cross-between-the-cards-in-bfp8-2026-12-27-cards-0-and-1) | 2026-12-27 | Muse Glimmer's chunk of 960 305.7 -> 277.6 ms, a round unchanged; agreement floors held |
@@ -365,6 +368,104 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## Equal lists are stored once, and Muse Glimmer attends to half its cache (2026-12-27, cards 0 and 1)
+
+Performance contract, 52 layers, four slots of 263,040 positions, chunks of 128 and 960, rounds of 8. A pass attends to the shortest length
+that holds its positions, and each length is a trace. The lengths were quarters of the cache, so a chunk past 66,240 read the keys of all 263,040.
+Lengths above 96 Ki are now halves: 131,520 is one more. Its traces did not fit until equal lists of a unit's traces were stored once
+([traced-execution.md](../guide/traced-execution.md), "Equal long sections").
+
+| `glimmer_reads_a_prompt_that_fills_its_caches`, medians, one run each | five lengths, lists shared (`1798403523`) | four lengths (`1798375148`) |
+|---|--:|--:|
+| the prompt | **132.3 s**, 261,866 tokens | 142.3 s, 261,937 tokens |
+| a chunk of 960 from 0 | 291 ms | 294 ms |
+| from 17,280 to 69,120 | 344-355 ms | 353-382 ms |
+| from 69,120 to 131,520 | **423-450 ms** | 553-579 ms |
+| past it | 569-593 ms | 568-590 ms |
+| a round of 8, every slot full | 98.67 ms | 98.63 ms |
+| GDDR free a card, and on the fullest channel | 0.760 GB, 23 MB | 0.378 GB, 1 MB |
+
+- **What changed between them.** The left run also has #194 (each record's number checked on a link) and #323. The plan on dummy cards gave
+  the free GDDR of both runs to the megabyte. A round at a position between 66,240 and 131,520, which reads the shorter length too, was not timed.
+- **Which lists to share.** All of them saved the most but made a round slower; only those of more than 32 entries (half a fetch) keep 79% of
+  the saving at no cost. 16 layers, lengths 17,280 and 4,800 of 66,240, a round of 8 at 3,000 positions, two runs an arm in mirrored order:
+
+| shared | a round, ms | a chunk of 960, ms | GDDR freed a card | runs |
+|---|--:|--:|--:|---|
+| none | 37.12, 36.93 | 114.9, 115.9 | - | `1798388502`, `1798389714` |
+| all | 37.34, 37.36 (+0.9%) | 115.0, 115.3 | 338 MB | `1798388941`, `1798389585` |
+| **more than 32 entries** | 36.96, 37.06 | 114.8, 114.8 | 266 MB | `1798389069`, `1798389456` |
+| more than 64 | 36.89, 36.97 | 114.8, 114.6 | 109 MB | `1798389199`, `1798389328` |
+
+  Why short ones cost was not measured; they are many, and shared they no longer lie one behind another in the unit's own region.
+- **Gates.** `step482_shared_sections` (`1798400254`) and `step471_trace_snapshot` (`1798400261`) on card 0; `step474`, `step147`, `step448` and all six of
+  `step398_glimmer` on both cards. Freeing the lender's region early makes the first of them fail.
+
+## Where a Qwen4 round goes: 3,015 ops, held by requests and one unit (2026-12-27, cards 0 and 1)
+
+`silicon_bench_models::qwen4_pipeline_generation_on_cards`, release, performance contract, commit `010ca284`, 4,096 positions, a 64-token
+prompt, chunks of 64, block choices pinned to the first run's. Two runs without the profiler and nine with it, one after another. The
+tables, the settings and a cut of the profile are in the [model's folder](../../crates/tt-models/src/qwen4/benchmarks/README.md).
+
+| ms | `1798392827` | `1798396884` |
+|---|--:|--:|
+| a greedy token | 38.61 | 38.29 |
+| a greedy round: guesses, card 0, card 1 | 95.76: 9.92, 43.01, 42.78 | 94.77: 9.89, 42.11, 42.75 |
+| a sampled token | 40.71 | 40.49 |
+
+| Profiled (`1798394208`) | ops | ms | sum of each op's best, ms |
+|---|--:|--:|--:|
+| card 0's pass | 1,403 | 45.73 | 10.50 |
+| card 1's pass | 1,386 | 46.68 | 11.71 |
+| the guesses | 226 | 9.81 | 3.58 |
+
+- **By part, both passes:** hyper-connections 35.2 ms (1,429 ops, best 7.7), routed experts 15.1, DeltaNet's rule 13.1, attention 7.4.
+- **By cause, card 0** (`1798397069`): 15.6 ms issuing requests, 1.3 waiting for memory. A gathered read costs 299 cycles, an indexed one
+  1,084, an L1 move 361. An estimate from counts at an idle card's rates gave 8.4 ms, about half.
+- **By deal:** units idle 62%. The norm's statistic (43 ops, 2.37 ms on the slowest unit, 0.31 on the median) and the router's top-k
+  (20 ops, 1.41 against 0.11) are always held by unit 0.
+- **Arithmetic** (`1798395019`, `1798397683`): FPU busy 2%, all arithmetic 7%, packer 1% of the time units have a share of an op.
+- **Not measured:** the fused `hyper_write_norm` and `hyper_read_mix` on three rows; they run only from 32.
+
+## Room in the profiling images, and the movers' own `memcpy` (2026-12-27, cards 0 and 1)
+
+The `profile` images of the movers were nearly full. The code that only they have now lies in calls out of the list loop, an op is looked up in one
+table instead of four `match`es, and what a counter table may name is a bit table ([how](silicon-operating-notes.md#riscv-bs-image-budget)).
+Every image has its own small `memcpy` and `memset`. Main `ecbd5852` against the branch on it.
+
+| free bytes of the slot | main | now |
+|---|--:|--:|
+| `dm_b`, `profile` | 2,552 | **6,400** |
+| `dm_nc`, `profile` | 160 | **2,204** |
+| `dm_b`, normal | 11,508 | 11,992 |
+| `dm_nc`, normal | 4,680 | 5,400 |
+
+**Normal images, card 1, A B B A**, release, traced, performance contract, one pinned set of block choices a model:
+
+| a decode step, ms | main | now | |
+|---|--:|--:|--:|
+| Qwen4, 4 layers (`1798383685`, `1798390373`; `1798387031`, `1798389843`) | 7.434, 7.436 | 7.460, 7.392 | -0.1% |
+| SmolLM2-1.7B after 32 tokens (`1798386182`, `1798390473`; `1798387983`, `1798389951`) | 7.481, 7.573 | 7.458, 7.461 | -0.9% |
+| the same after 1,000 | 14.083, 14.082 | 13.991, 14.006 | -0.6% |
+
+- SmolLM2's 1,000-token prompt is level (189.7 against 188.5 ms). Qwen4's prefill of 8,192 tokens is too noisy to compare: 833 and 809 ms against 817 and 915, and the
+  915 waited 25 ms for the host's first rows where the others waited 11-13.
+- Reads (`1798391255`, `1798391591`; `1798391365`, `1798391476`: a list's plain reads; `1798391257`, `1798391592`; `1798391366`, `1798391477`:
+  the shipped records): plain reads of 64 B to 4 KiB within 0.3%, `SELECT_ROWS` level to 1.0% cheaper, `GATHER_INDEXED` 0.4-2.2% cheaper.
+- An earlier main gave the same order on both cards. There, an op looked up in the table in the **normal** images too gave less than the small copies alone
+  (SmolLM2 -1.2% and -0.1% against -1.7% and -0.8%), so they keep the `match`.
+
+**Profile images, card 1** (`1798377197` to `1798377213`): a stamp is a call now, ~28 cycles where it was ~13.
+
+- With the entries' stamps off an entry costs the same or less (a 64-byte read 225.2 -> 224.1 cycles, a 2-word copy 388.9 -> 384.8, `WAIT` 207 -> 192), with
+  them on 11-14 more. The benches that stamp each entry show it: a list of plain reads 197 -> 224 cycles a read, GDDR writes up to 16 KiB +5.5-6.7%.
+- **A profile reads the same.** Qwen4's step of four layers in the profile mode (`1798391702`, `1798393270` against `1798392107`, `1798392505`): 251 of 251 ops
+  timed, 7.70 and 7.65 against 7.70 and 7.69 ms on the card, each of the six largest groups of ops within 1.5%.
+- `GATHER` records are level (+0.3%). A 2,112-byte tile read is now 201 cycles at a cap of 8 reads and 191 at 64 (`1798377199`); it was 214 (`1795909023`).
+
+**A cheaper `GATHER` is not worth building for decode.** With `A`'s gathers skipped, a Qwen4 step of four layers takes 7.40 ms against 7.43-7.64 (`1798335751`),
+a SmolLM2 step 7.525 against 7.55-7.565 (`1798335896`). Products alone gain 14-56% from free gathers, so a model bound by one could.
 
 ## Checking every record's number on a link costs Muse Glimmer nothing (2026-12-27, cards 0 and 1)
 

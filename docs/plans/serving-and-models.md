@@ -1,12 +1,9 @@
 # Plan: `tt-serve` concurrency, active model polish, and hygiene
 
 **Goal.** Finish turning `tt-serve` into a production multi-user, multi-model local host across configurable card pools,
-close the remaining Qwen4-35B-A3B and Muse Glimmer 1.5 performance/quality gaps, and remove the worst code debt in
-`tt-kernels`.
+and close the remaining Qwen4-35B-A3B and Muse Glimmer 1.5 performance/quality gaps.
 
 **Dependencies.** Builds on:
-- [stabilize-and-startup.md](stabilize-and-startup.md) (Phases 0-1: `#264`, `#280`, `#281`, `#262`, `#266`,
-  `#268`, trace snapshots),
 - [multi-card.md](../guide/multi-card.md) (`LayoutSpec`, mesh groups, shards and stages),
 - [blackhole-native-ptq.md](blackhole-native-ptq.md) (Phase 3: `.ttq` mixed-precision checkpoints and optional BFP8 KV
   cache).
@@ -20,7 +17,7 @@ close the remaining Qwen4-35B-A3B and Muse Glimmer 1.5 performance/quality gaps,
 - **Serving gaps.** `presence_penalty` (Qwen4 recommends 1.5 without thinking) and `logprobs` return 400; Muse
   Glimmer weight loading finishes reading all shards even after `SIGTERM`.
 - **Active model gaps.** Qwen4 8k prefill is 3,170.7 ms (171 ms above the 3,000 ms target in [prefill.md](prefill.md)).
-- **Code hygiene.** [session.rs](../../crates/tt-kernels/src/session.rs) is ~21k LOC (939 KB).
+- **Code hygiene.** Superseded by [code-quality.md](code-quality.md) (parallel workspace-wide remediation plan).
 - **Inkling 2 Mini remains on hold** (see end of this plan).
 
 ## Implementation steps
@@ -112,18 +109,10 @@ No card time or feature work while the owner hold remains in effect. When un-hel
 - Phase 4: paged KV + DSpark verified on the card + raising `tt-serve` defaults above 2,048 / 8-row
   chunks.
 
-### Step 5: Code hygiene (`tt-kernels` and `tt-isa`)
+### Step 5: Code hygiene (superseded)
 
-1. **Split [session.rs](../../crates/tt-kernels/src/session.rs) (~21k LOC)** into focused submodules with zero
-   functional changes:
-   - `session/program_cache.rs`
-   - `session/residency.rs`
-   - `session/matmul_plan.rs`
-   - `session/trace_ops.rs`
-   - `session/transfers.rs`
-   Verify with `TT_PROBE_TRACE_DIGEST=1` that trace digests are byte-identical before and after every move.
-2. Fix the misattached doc comments in `inkling.rs`, `moe.rs`, and
-   `qwen4/model.rs`.
+Superseded by [code-quality.md](code-quality.md): `session.rs` decomposition is Wave `W2.A`, and the misattached doc
+comments (9 total across `tt-models` and `tt-mnist`) are fixed in Waves 4–5.
 
 ## Done when
 
@@ -134,4 +123,4 @@ No card time or feature work while the owner hold remains in effect. When un-hel
 - [ ] `presence_penalty` and `logprobs` work in `tt-serve`; Glimmer stops cleanly midway through weight loading.
 - [ ] Qwen4 prefills 8,192 tokens in **<= 3,000 ms** on two cards (moving the finished items out of
   [prefill.md](prefill.md) and deleting `prefill.md` once Inkling's hold is resolved or split).
-- [ ] `session.rs` is split into submodules with identical trace digests.
+- (Code hygiene tracked in [code-quality.md](code-quality.md).)

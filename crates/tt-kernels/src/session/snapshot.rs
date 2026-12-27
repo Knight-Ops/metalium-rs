@@ -25,11 +25,11 @@ use crate::codec::{Reader, Writer};
 use crate::lease::Restored;
 use crate::scratch::Ranges;
 use crate::tensor::{self, DramTensor, FreeSnapshot, Placement, Slots, WeakTensor};
-use crate::trace::{Composition, Trace, UnitTrace};
+use crate::trace::{Composition, KeptSection, SectionKey, Trace, UnitTrace};
 
 /// The format of what [`Session::take_snapshot`] gives: raise it whenever its bytes, or what they
 /// mean, change.
-pub const SNAPSHOT_VERSION: u32 = 4;
+pub const SNAPSHOT_VERSION: u32 = 5;
 
 /// What a build added to a session, as [`Session::put_snapshot`] takes it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -719,6 +719,12 @@ fn write_unit(t: &UnitTrace, generation: u64, w: &mut Writer, programs: &mut Pro
     };
     w.all(&t.stream, |w, p| p.write_to(w));
     w.all(&t.calls, |w, c| c.iter().for_each(|&x| w.u64(x.into())));
+    w.all(&t.kept_sections, |w, s| {
+        let ([a, b], n) = (s.key.hashes, s.key.entries);
+        let words = [a, b, n.into(), s.channel.into(), s.at];
+        words.iter().for_each(|&x| w.u64(x));
+    });
+    w.all(&t.borrowed, |w, p| p.write_to(w));
     w.u64(t.generations.into());
     // A hold from before the cache was last cleared is of nothing.
     let held = t.held_programs.iter().filter(|h| h.0 == generation);
@@ -770,6 +776,18 @@ fn read_unit(
     Some(UnitTrace {
         stream: r.all(|r| Slots::read_from(r, of.channels()))?,
         calls: r.all(three)?,
+        kept_sections: r.all(|r| {
+            let key = SectionKey {
+                hashes: [r.u64()?, r.u64()?],
+                entries: r.u32()?,
+            };
+            Some(KeptSection {
+                key,
+                channel: r.u32()?,
+                at: r.u64()?,
+            })
+        })?,
+        borrowed: r.all(|r| Slots::read_from(r, of.channels()))?,
         generations: r.u32()?,
         held_programs: r.all(|r| Some((generation, r.u64()?)))?,
         program_store: r.all(|r| Slots::read_from(r, of.channels()))?,

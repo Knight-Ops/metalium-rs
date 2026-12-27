@@ -1581,7 +1581,7 @@ enum StagedEncode {
         uc: trace::UnitCapture,
         channel: u32,
         base: u64,
-        offsets: Vec<u64>,
+        sections: Vec<trace::SectionAt>,
         at: usize,
         len: usize,
     },
@@ -1591,7 +1591,7 @@ enum StagedEncode {
         uc: trace::UnitCapture,
         /// `(channel, base, start, end)` for each piece, in region-offset order.
         at_map: Vec<(u32, u64, u64, u64)>,
-        offsets: Vec<u64>,
+        sections: Vec<trace::SectionAt>,
         end: usize,
         /// `(start, end, staging_at, piece_len)` for each piece, in strictly increasing
         /// `staging_at` order.
@@ -10172,10 +10172,34 @@ impl<T: Transport> Session<T> {
         Ok(pieces)
     }
 
+    /// The live traces' regions on unit `u` that the held sections of `at` lie in, each once. A trace gone
+    /// stale keeps its regions until it is released, so no two of these overlap.
+    fn regions_of(&self, u: usize, at: &[trace::SectionAt]) -> Vec<tensor::Slots> {
+        let mut regions = std::collections::BTreeMap::new();
+        for t in self.traces.values().filter_map(|t| t.units[u].as_ref()) {
+            for p in t.stream.iter().chain(&t.borrowed) {
+                let r = p.region().expect("a one-channel placement");
+                regions.insert((r.channel().index() as u32, r.offset()), p);
+            }
+        }
+        let mut found = std::collections::BTreeMap::new();
+        for at in at {
+            if let &trace::SectionAt::Held { channel, at } = at {
+                let (&key, &p) = regions
+                    .range(..=(channel, at))
+                    .next_back()
+                    .expect("a held section lies in a live trace's region");
+                found.insert(key, p.clone());
+            }
+        }
+        found.into_values().collect()
+    }
+
     /// Unit `u`'s captured stream and its packets' sections, laid out for
     /// streaming and written to GDDR in one region: the stream first, then each
-    /// section from a 64-byte boundary (what a mover's chunk read needs,
-    /// `tt_isa::dram::ALIGN`), each `PAIR_CALL` given its sections' offsets. One
+    /// section no live trace of the unit has stored, once
+    /// ([`trace::lay_sections`]), each `PAIR_CALL` given where its sections lie.
+    /// The traces of one step at several lengths have most of theirs in common. One
     /// allocation and one write a unit, rather than a whole slot and a write for
     /// each section.
     ///
@@ -10195,14 +10219,13 @@ impl<T: Transport> Session<T> {
         use tt_isa::dm::ENTRY_BYTES;
         debug_assert_eq!(uc.pending_sections.len(), 2 * uc.pair_calls.len());
         trace::compress_unit_capture(&mut uc);
-        let align = |bytes: u64| bytes.next_multiple_of(tt_isa::dram::ALIGN);
         let top = trace::chunked_len(&uc.stream);
-        let mut offsets = Vec::with_capacity(uc.pending_sections.len());
-        let mut end = align(top as u64 * ENTRY_BYTES);
-        for section in &uc.pending_sections {
-            offsets.push(end);
-            end = align(end + section.len() as u64 * ENTRY_BYTES);
-        }
+        // A section some live trace has stored on the unit already is read from there.
+        let live = self.traces.values().filter(|t| t.epoch == self.epoch);
+        let held = live.filter_map(|t| t.units[u].as_ref());
+        let held = held.flat_map(|t| &t.kept_sections);
+        let laid = trace::lay_sections(top, &uc.pending_sections, held);
+        let (end, borrowed) = (laid.end, self.regions_of(u, &laid.at));
         // Each unit's on its own channel where it fits, so the movers' reads of their streams
         // spread out; else in pieces (`place_pieces`): the stream cut between chunks, a section
         // never cut.
@@ -10211,19 +10234,20 @@ impl<T: Transport> Session<T> {
         let mut cuts: Vec<u64> = (1..)
             .map(|k| k * chunk_bytes)
             .take_while(|&c| c < stream_bytes)
-            .chain(offsets.iter().copied())
+            .chain(laid.new_at())
             .chain([end])
             .collect();
         cuts.sort_unstable();
         cuts.dedup();
         let pieces = self.place_pieces(u, end, &cuts)?;
         if pieces.len() > 1 {
-            return self.store_stream_pieces(u, uc, generations, pending, pieces, offsets, top);
+            return self.store_stream_pieces(u, uc, generations, pending, pieces, laid, top);
         }
         let region = pieces.into_iter().next().expect("one piece").0;
         let range = region.region().expect("a one-channel placement");
         let (channel, base) = (range.channel().index() as u32, range.offset());
         let len = range.len() as usize;
+        let kept_sections = laid.kept(|at| (channel, base + at));
         let mut composition = trace::Composition::of(&uc.stream, top);
         composition.add(&uc.sections_composition);
         let top_level_padding = (top - uc.stream.len()) as u32;
@@ -10245,7 +10269,7 @@ impl<T: Transport> Session<T> {
                     uc,
                     channel,
                     base,
-                    offsets,
+                    sections: laid.at,
                     at,
                     len,
                 });
@@ -10262,7 +10286,7 @@ impl<T: Transport> Session<T> {
             let written = crate::startup::span(crate::startup::Stage::StreamWrite);
             written.bytes(len as u64);
             let mut bytes = vec![0u8; len];
-            trace::encode_region(&uc, &|at| (channel, base + at), &offsets, &mut bytes);
+            trace::encode_region(&uc, &|at| (channel, base + at), &laid.at, &mut bytes);
             let Session { dev, dram, .. } = self;
             let d = dram.as_mut().expect("checked at the capture's start");
             dev.dram_write(&d.w4, range, &bytes).map_err(Into::into)
@@ -10278,6 +10302,8 @@ impl<T: Transport> Session<T> {
         }
         Ok(trace::UnitTrace {
             calls: vec![[channel, base as u32, top as u32]],
+            kept_sections,
+            borrowed,
             generations,
             held_programs,
             programs: Vec::new(),
@@ -10314,7 +10340,7 @@ impl<T: Transport> Session<T> {
         generations: u32,
         pending: &mut PendingStore,
         pieces: Vec<(tensor::Slots, u64, u64)>,
-        offsets: Vec<u64>,
+        laid: trace::LaidSections,
         top: usize,
     ) -> Result<trace::UnitTrace, TensorError> {
         use tt_isa::dm::ENTRY_BYTES;
@@ -10326,6 +10352,15 @@ impl<T: Transport> Session<T> {
             })
             .collect();
         let end = at.last().map_or(0, |&(.., e)| e);
+        let place = |at: &[(u32, u64, u64, u64)], off: u64| {
+            let &(channel, base, start, _) = at
+                .iter()
+                .find(|&&(_, _, s, e)| s <= off && off < e)
+                .expect("every offset in a piece");
+            (channel, base + off - start)
+        };
+        let kept_sections = laid.kept(|off| place(&at, off));
+        let borrowed = self.regions_of(u, &laid.at);
         let stream_bytes = top as u64 * ENTRY_BYTES;
         let calls = at
             .iter()
@@ -10385,22 +10420,15 @@ impl<T: Transport> Session<T> {
                 pending.encodes.push(StagedEncode::Pieces {
                     uc,
                     at_map: at,
-                    offsets,
+                    sections: laid.at,
                     end: end as usize,
                     dests,
                 });
                 Ok(())
             })()
         } else {
-            let place = |off: u64| {
-                let &(channel, base, start, _) = at
-                    .iter()
-                    .find(|&&(_, _, s, e)| s <= off && off < e)
-                    .expect("every offset in a piece");
-                (channel, base + off - start)
-            };
             let mut bytes = vec![0u8; end as usize];
-            trace::encode_region(&uc, &place, &offsets, &mut bytes);
+            trace::encode_region(&uc, &|off| place(&at, off), &laid.at, &mut bytes);
             let written = crate::startup::span(crate::startup::Stage::StreamWrite);
             written.bytes(end);
             let mut result: Result<(), TensorError> = Ok(());
@@ -10460,6 +10488,8 @@ impl<T: Transport> Session<T> {
         let _ = u;
         Ok(trace::UnitTrace {
             calls,
+            kept_sections,
+            borrowed,
             generations,
             held_programs,
             programs: Vec::new(),
@@ -10510,13 +10540,13 @@ impl<T: Transport> Session<T> {
                     uc: &'a trace::UnitCapture,
                     channel: u32,
                     base: u64,
-                    offsets: &'a [u64],
+                    sections: &'a [trace::SectionAt],
                     dst: &'a mut [u8],
                 },
                 Pieces {
                     uc: &'a trace::UnitCapture,
                     at_map: &'a [(u32, u64, u64, u64)],
-                    offsets: &'a [u64],
+                    sections: &'a [trace::SectionAt],
                     end: usize,
                     dests: Vec<(usize, usize, &'a mut [u8])>,
                 },
@@ -10530,7 +10560,7 @@ impl<T: Transport> Session<T> {
                         uc,
                         channel,
                         base,
-                        offsets,
+                        sections,
                         at,
                         len,
                     } => {
@@ -10541,7 +10571,7 @@ impl<T: Transport> Session<T> {
                             uc,
                             channel: *channel,
                             base: *base,
-                            offsets,
+                            sections,
                             dst,
                         });
                         rest = tail;
@@ -10550,7 +10580,7 @@ impl<T: Transport> Session<T> {
                     StagedEncode::Pieces {
                         uc,
                         at_map,
-                        offsets,
+                        sections,
                         end,
                         dests,
                     } => {
@@ -10566,7 +10596,7 @@ impl<T: Transport> Session<T> {
                         work.push(Work::Pieces {
                             uc,
                             at_map,
-                            offsets,
+                            sections,
                             end: *end,
                             dests: slices,
                         });
@@ -10578,10 +10608,10 @@ impl<T: Transport> Session<T> {
                     uc,
                     channel,
                     base,
-                    offsets,
+                    sections,
                     dst,
                 } => {
-                    trace::encode_region(uc, &|off| (channel, base + off), offsets, dst);
+                    trace::encode_region(uc, &|off| (channel, base + off), sections, dst);
                     if flip && !dst.is_empty() {
                         dst[0] ^= 0x80;
                     }
@@ -10589,7 +10619,7 @@ impl<T: Transport> Session<T> {
                 Work::Pieces {
                     uc,
                     at_map,
-                    offsets,
+                    sections,
                     end,
                     dests,
                 } => {
@@ -10601,7 +10631,7 @@ impl<T: Transport> Session<T> {
                         (channel, base + off - start)
                     };
                     let mut bytes = vec![0u8; end];
-                    trace::encode_region(uc, &place, offsets, &mut bytes);
+                    trace::encode_region(uc, &place, sections, &mut bytes);
                     for (start, e, dst) in dests {
                         let src = &bytes[start..e];
                         dst[..src.len()].copy_from_slice(src);
@@ -11782,7 +11812,7 @@ impl<T: Transport> Session<T> {
                 unit.programs.release_held(generation, at);
             }
         }
-        for (unit, ut) in self.units.iter_mut().zip(t.units) {
+        for (u, (unit, ut)) in self.units.iter_mut().zip(t.units).enumerate() {
             let Some(ut) = ut else { continue };
             // A reset since the capture cleared the cache: what a hold named
             // is gone, and its address may be another trace's program now.
@@ -11790,7 +11820,11 @@ impl<T: Transport> Session<T> {
                 unit.programs.release_held(generation, at);
             }
             if let Some(d) = self.dram.as_mut() {
-                for p in ut.stream.iter().chain(&ut.program_store) {
+                // Not a region another trace reads: it goes with the last that does.
+                let others = || self.traces.values().filter_map(|t| t.units[u].as_ref());
+                let regions = ut.stream.iter().chain(&ut.borrowed);
+                let regions = regions.filter(|p| !others().any(|t| t.reads(p)));
+                for p in regions.chain(&ut.program_store) {
                     d.alloc.free(p);
                 }
             }
@@ -12037,6 +12071,7 @@ impl<T: Transport> Session<T> {
                     top_level_padding: ut.top_level_padding,
                     closing_entries: ut.closing_entries,
                     gddr_bytes: ut.gddr_bytes,
+                    borrowed_regions: ut.borrowed.len() as u32,
                     program_store_bytes: ut
                         .program_store
                         .iter()

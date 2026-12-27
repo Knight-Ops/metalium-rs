@@ -59,7 +59,7 @@ nowhere.
 | Slots | 4 | a step decodes a token of each |
 | Chunks | 128 and 960 | 960 rows fill a card's 120 units evenly in a chunk's attention; 128 is for short prompts, at lengths up to 32,768 |
 | Cache | 263,040 positions | rounded up to whole largest chunks |
-| Lengths the global layers attend to | 263,040, 66,240, 17,280, 4,800 | quarters of the cache; a pass takes the shortest that holds its positions, each length is a trace |
+| Lengths the global layers attend to | 263,040, 131,520, 66,240, 17,280, 4,800 | the cache halved while above 96 Ki, then quartered; a pass takes the shortest that holds its positions, each length is a trace |
 
 **Caches.** A global layer keeps every position. A sliding layer keeps a ring of the window and a chunk: position `p`
 at row `p mod R`, with `R >= window - 1 + chunk`, so that a chunk, padding included, never overwrites a position one
@@ -163,16 +163,16 @@ TT_GEN_SLOTS=4 cargo xtask bench --release --filter silicon_bench_glimmer::glimm
 `TT_GEN_MAX_LEN` (8,192), `TT_GEN_SLOTS` (1), `TT_GEN_CHUNKS` (960), `TT_GEN_LENS` and `TT_GEN_NEW` (64).
 `TT_GEN_CHUNK_RUNS` replays the chunk that many more times, so that a profile times all its ops (45 does).
 
-**Performance:** a round for four users takes 81.4 ms and gives each 3.66 tokens over eight replies (2.3 to 2.4 in prose);
+**Performance:** a round for four users takes 78.4 ms and gives each 3.66 tokens over eight replies (2.3 to 2.4 in prose);
 a step without guesses takes 57.1. A chunk of 960 takes 278 ms at 8,192 positions; a prompt that fills 262,144 positions
-is read in 167.2 s, and a round there takes 102.7 ms (`1798259443`, before the chunk's later speed work). Two cards, performance contract
+is read in 132 s, and a round there takes 98.7 ms (`1798403523`). Two cards, performance contract
 ([scoreboard](../../../../docs/learnings/performance-scoreboard.md)).
 
 ## Limits
 
 - Two cards only. The weights are 30.9 GB in BFP8.
-- 0.59 GB of GDDR a card is left at 262,144 positions and four slots, 16 MB on the fullest channel; without guesses
-  about 3.5 GB. A longer context means fewer slots.
+- 0.76 GB of GDDR a card is left at 262,144 positions and four slots, 23 MB on the fullest channel. A longer context means
+  fewer slots.
 - Agreement with the base model is measured up to 32,736 tokens: over the last 96, a step each, top-1 97.9%, top-5 100%,
   PCC 0.9997, no worse than after the text's last 1,920 tokens alone (`silicon_glimmer_agreement`, `1798154124`, before
   the drafter and the later speed work), and to 7,776 tokens as the model now runs: 99.0%, 100%, 0.9995 (`1798374110`).

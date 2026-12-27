@@ -639,6 +639,8 @@ pub const SMOKE: &[&str] = &[
     // A trace with more programs than the cache, replayed in a row with its records kept, after
     // anything else used the cache, and after a failed replay.
     "step354_program_segments::",
+    // Lists that equal another live trace's, read from its region, which outlives it.
+    "step482_shared_sections::",
     // A grouped-query mask read as a block of whole tile rows, not a
     // row gather.
     "step227_block_broadcast::",

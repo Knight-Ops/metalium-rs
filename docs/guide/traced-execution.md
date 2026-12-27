@@ -125,6 +125,14 @@ A unit's stream and sections go into one region on one channel if it fits. Other
 most `session::TRACE_PIECE_BYTES` (8 MiB), each on whichever channel has room, with one `CALL` list a piece. Sections
 start on 64-byte boundaries and are never cut.
 
+**Equal long sections are stored once a unit** (`trace::lay_sections`). A section of more than half a chunk that equals
+another of the same trace, or one a live trace of the unit reads, is not written again: the `PAIR_CALL` names the one that is
+there. A decoder's traces of one step at several lengths have most of their long lists in common, since only what attends to the
+length differs. Short ones are always the trace's own: they hold little, and are read sooner one behind another. Two
+sections are equal only where their operands lie at the same addresses too, which shared working memory (below) makes likely. A region
+goes back with the last trace that reads from it, so a released trace's may stay for another's sake
+(`UnitFootprint::borrowed_regions`).
+
 ### Barriers
 
 Every captured op ends in a barrier over the units it ran on. A unit that sat ops out gets one wait that stands for
@@ -333,6 +341,7 @@ All variables: [configuration](configuration.md). For traces:
 | `step219_residency_decode`, `step245_measured_block` | plans and choices, kept ones included |
 | `step471_trace_snapshot`, `step388_layer_pipeline`, `step474_pair_snapshot` | a build put back in another process, and refused where anything differs: a session's, one card's and a pipeline's, a pair's |
 | `step448_shared_scratch` | working GDDR shared between traces |
+| `step482_shared_sections` | equal long lists stored once, and kept while any trace reads them |
 | `step471_copies_in_one_op` | states kept and put back in one op |
 | `step421_traced_bf16_outputs` | BF16 outputs |
 | `step147_mesh_trace`, `step295_dp_traced`, `step296_dp_ethernet` | more than one card |

@@ -24,15 +24,16 @@ never holds a weight twice, and takes no GDDR that grows with the model.
 
 In execution order:
 
-1. [stabilize-and-startup.md](stabilize-and-startup.md) — PR triage (`#264`, `#280`, `#281`, `#142`, `#262`),
-   the `#266` multicast hang (unblocking `#268` and Glimmer drafting) and `profile` firmware headroom.
-2. [blackhole-native-ptq.md](blackhole-native-ptq.md) — BFP4 and BFP2 weights by offline quantization
+1. [blackhole-native-ptq.md](blackhole-native-ptq.md) — BFP4 and BFP2 weights by offline quantization
    ([`tt-quant`](../../crates/tt-quant/README.md)), on SmolLM2, then Glimmer and Qwen4.
-3. [serving-and-models.md](serving-and-models.md) — paged KV cache, card-pool `tt-serve-switch`, Qwen4/Glimmer polish,
+2. [serving-and-models.md](serving-and-models.md) — paged KV cache, card-pool `tt-serve-switch`, Qwen4/Glimmer polish,
    and `session.rs` cleanup (Inkling 2 Mini stays on hold).
-4. [prefill.md](prefill.md) — the 8,192-token prompt in 3 s or less.
-5. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful optimizers, LLM
+3. [prefill.md](prefill.md) — the 8,192-token prompt in 3 s or less.
+4. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful optimizers, LLM
    `Autodiff` ops, and LoRA fine-tuning.
+5. [code-quality.md](code-quality.md) — P0 soundness fixes, workspace lints and quality ratchets, parallel
+   decomposition of god files (`session.rs`, `tensor.rs`, `server.rs`, `ops.rs`, `mover.rs`, models), trait
+   consolidation, typed configuration, and `tt-tests` binary consolidation.
 
 ## Prefill
 
@@ -73,7 +74,7 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
   join and leave, a paged pool instead of a whole cache each. `TracedBatch` shares one position. Its gate needs
   prompts of mixed lengths.
 - [ ] 256-token prompts at batch 32 read together: 8,192 rows overflow the program cache, so they run one at a time.
-- [ ] Batched attention's deal measured in the capture (it moves attention ~5%), and more attended lengths.
+- [ ] Batched attention's deal measured in the capture (it moves attention ~5%).
 - [ ] At 131,072 positions Qwen4's round and guess do not fit the program cache together: about 10.5 MB of programs go
   back a call on the second card, for one user or two. What that costs is not measured.
 - [ ] Several conversations' rows in one pipeline pass, instead of one conversation a pass.
@@ -82,6 +83,8 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
 
 **Qwen4-35B-A3B** ([README](../../crates/tt-models/src/qwen4/README.md))
 
+- [ ] A faster decode round: candidates and what each has at stake are in the model's
+  [improvements.md](../../crates/tt-models/src/qwen4/benchmarks/improvements.md); none is started.
 - [ ] Agreement with the base model on longer prompts, and past the range where attention is dense. Today: 128 positions
   after prompts of 19-27 tokens.
 - [ ] `assert_native_model` counts the n-gram rows' upload by size and token, not only as one allowed upload.
@@ -210,8 +213,6 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
 
 [silicon-operating-notes.md](../learnings/silicon-operating-notes.md), [isa-coverage.md](../learnings/isa-coverage.md)
 
-- [ ] Room in B's image: run `cargo xtask fw-size` before a large change. The first candidate is the `profile` stamps
-  inlined into `run_record`. Cold op families could load as validated L1 code.
 - [ ] Barrier pruning checked against declared tensors: the L1 half. The GDDR half is in `step283_l2_graph`.
 - [ ] Units of one op whose multicasts meet on NoC #1 (`sandwich::linked` over several tile rows; opt-in,
   `TT_OPERAND_REUSE=mcast` and `TT_RESIDENCY_ROWS=mcast`). For `linked`: groups as rectangles of units, one hub each at the
@@ -232,6 +233,9 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
   and record it in the operating notes.
 
 ## Code
+
+All items below — plus P0 soundness fixes, lint/CI ratchets, trait consolidation, and `tt-tests` binary consolidation —
+are scheduled by parallel wave in [code-quality.md](code-quality.md).
 
 - [ ] `Session` (over 21,000 lines) split into program cache, residency, product planning, traces and transfers.
 - [ ] One matmul entry through `TileOp`: retire `matmul_on`'s host-staged path. Port `rms_norm`, `rope`, `argmax` and

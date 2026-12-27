@@ -50,6 +50,9 @@ use tt_isa::mailbox::{self, role::Mailbox, DESCRIPTOR_WORDS};
 
 use crate::tensor::{FreeSnapshot, Slots};
 
+mod sections;
+pub(crate) use sections::{lay_sections, KeptSection, LaidSections, SectionAt, SectionKey};
+
 /// Why a trace operation was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TraceError {
@@ -417,6 +420,8 @@ pub struct UnitFootprint {
     pub top_level_padding: u32,
     /// GDDR bytes of the stream and the sections, as allocated (whole slots).
     pub gddr_bytes: u64,
+    /// Other traces' regions it reads equal sections from, which are not in `gddr_bytes`.
+    pub borrowed_regions: u32,
     /// GDDR bytes of the copy of its programs a replay's B mover restores from, as allocated (whole
     /// slots; 0 with mover restores off, `Session::set_mover_restore`).
     pub program_store_bytes: u64,
@@ -751,6 +756,12 @@ pub(crate) struct UnitTrace {
     /// list's one entry), each with the same generation and barrier bases.
     pub(crate) stream: Vec<Slots>,
     pub(crate) calls: Vec<[u32; 3]>,
+    /// The long sections its replays read, each once, in [`UnitTrace::stream`] or
+    /// [`UnitTrace::borrowed`]: where a later trace of the unit finds an equal one of its own.
+    pub(crate) kept_sections: Vec<KeptSection>,
+    /// The regions of other traces that hold sections of this one's. A region goes back with the last
+    /// trace that has it here or in [`UnitTrace::stream`] ([`UnitTrace::reads`]).
+    pub(crate) borrowed: Vec<Slots>,
     /// Generations a replay takes on the unit.
     pub(crate) generations: u32,
     /// As [`UnitCapture::held_programs`].
@@ -803,6 +814,13 @@ pub(crate) struct UnitTrace {
     pub(crate) gddr_bytes: u64,
     /// Its stream's `BARRIER` entries: `[arrivals, wait-only, the barriers both stand for]`.
     pub(crate) barriers: [u32; 3],
+}
+
+impl UnitTrace {
+    /// Does a replay read its stream or a section from `region`?
+    pub(crate) fn reads(&self, region: &Slots) -> bool {
+        self.stream.contains(region) || self.borrowed.contains(region)
+    }
 }
 
 /// Whether a replay that must put `gone` of a unit's `all` first programs back calls the stored list
@@ -1259,17 +1277,18 @@ fn put_entries(out: &mut [u8], entries: &[[u32; 8]]) {
 
 /// A unit's stored region, the bytes `Session::store_stream` writes to GDDR: its stream laid out
 /// as [`chunked`] lays it, each `PAIR_CALL` given its two sections' channels and addresses (section
-/// `k` at region offset `offsets[k]`, which `place` maps to a channel and an address: one region's
-/// base, or the piece holding it), then each section at its offset, and zeros
+/// `k` at `sections[k]`, whose offset in the region `place` maps to a channel and an address: one
+/// region's base, or the piece holding it), then each new section at its offset, and zeros
 /// everywhere else. `out` is the whole region. The same bytes as laying the stream out, filling the
 /// calls in and copying a word at a time into a zeroed buffer, without a copy of the stream or a
 /// second layout (the host's encoding was 24.8 s of a two-card Qwen4 build).
 pub(crate) fn encode_region(
     uc: &UnitCapture,
     place: &dyn Fn(u64) -> (u32, u64),
-    offsets: &[u64],
+    sections: &[SectionAt],
     out: &mut [u8],
 ) {
+    let place = |k: usize| sections[k].placed(place);
     const E: usize = dm::ENTRY_BYTES as usize;
     let chunk = dm::TRACE_CHUNK_ENTRIES as usize;
     let wait = [op::WAIT, 0, 0, 0, 0, 0, 0, 0];
@@ -1303,8 +1322,8 @@ pub(crate) fn encode_region(
             put_entries(&mut out[run_at * E..], &stream[run..end_i]);
             while let Some(&(at, k)) = calls.peek().filter(|&&(at, _)| at < i + n) {
                 let e = (laid + at - i) * E;
-                let (read_ch, read_at) = place(offsets[2 * k]);
-                let (write_ch, write_at) = place(offsets[2 * k + 1]);
+                let (read_ch, read_at) = place(2 * k);
+                let (write_ch, write_at) = place(2 * k + 1);
                 let fill = [
                     (1, read_ch),
                     (2, read_at as u32),
@@ -1324,7 +1343,8 @@ pub(crate) fn encode_region(
     }
     put_entries(&mut out[run_at * E..], &stream[run..]);
     let mut end = laid * E;
-    for (section, &at) in uc.pending_sections.iter().zip(offsets) {
+    for (section, at) in uc.pending_sections.iter().zip(sections) {
+        let &SectionAt::New(at) = at else { continue };
         let at = at as usize;
         out[end..at].fill(0);
         put_entries(&mut out[at..], section);
@@ -1733,7 +1753,8 @@ mod tests {
             let (channel, base) = (case % 8, 0x4_0000 + 64 * case as u64);
             let want = region_reference(&uc, channel, base, &offsets, len);
             let mut got = vec![0xa5u8; len];
-            encode_region(&uc, &|at| (channel, base + at), &offsets, &mut got);
+            let new: Vec<_> = offsets.iter().map(|&at| SectionAt::New(at)).collect();
+            encode_region(&uc, &|at| (channel, base + at), &new, &mut got);
             assert!(got == want, "case {case}: the encoded region differs");
         }
     }

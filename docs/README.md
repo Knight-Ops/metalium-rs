@@ -9,7 +9,7 @@
 | [`proposals/`](proposals/) | Unscheduled ideas | Deleted once built or rejected. |
 
 Each crate has its own README, listed in the [root README](../README.md#layout). Each model has one beside its source,
-listed in [tt-models](../crates/tt-models/README.md).
+listed in [tt-models](../crates/tt-models/README.md), and its profiles go in a `benchmarks/` folder there.
 
 ## Guides
 
@@ -66,10 +66,10 @@ listed in [tt-models](../crates/tt-models/README.md).
 ## Plans and proposals
 
 - [roadmap.md](plans/roadmap.md): all open work, by area.
-- [stabilize-and-startup.md](plans/stabilize-and-startup.md): Phase 0-1 — PR triage, the `#266` multicast hang and `profile` firmware headroom.
 - [blackhole-native-ptq.md](plans/blackhole-native-ptq.md): BFP4 and BFP2 weights by offline quantization (`tt-quant`): what is left, and ideas not scheduled (a low-rank correction beside BFP2).
-- [serving-and-models.md](plans/serving-and-models.md): Phase 4 — paged KV cache, card-pool `tt-serve-switch`, active model polish, and `session.rs` cleanup.
+- [serving-and-models.md](plans/serving-and-models.md): Phase 4 — paged KV cache, card-pool `tt-serve-switch`, and active model polish.
 - [prefill.md](plans/prefill.md): the active prefill target, an 8,192-token prompt in 3 s.
 - [training.md](plans/training.md): training parity with traced/fused inference, stateful optimizers, LLM `Autodiff` ops, and LoRA fine-tuning.
+- [code-quality.md](plans/code-quality.md): workspace-wide soundness fixes, lint ratchets, parallel god-file splits, trait consolidation, and test-binary consolidation.
 - [inkling-attention-tp.md](proposals/inkling-attention-tp.md): Inkling's attention split by head over two cards.
 - [x280-on-card-dispatch.md](proposals/x280-on-card-dispatch.md): dispatch from the card's own Linux-capable cores.
