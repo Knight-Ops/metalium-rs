@@ -110,6 +110,7 @@ The barrier between ops costs 2.2 ms a card besides (`1798399037`), waiting for 
    4.50 GB).
 
 These costs overlap: a fused kernel also removes requests and barriers. Do not add their savings.
+[improvements.md](improvements.md) lists what could be done about them.
 
 ## The profile
 
