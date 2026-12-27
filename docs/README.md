@@ -67,7 +67,7 @@ listed in [tt-models](../crates/tt-models/README.md).
 - [roadmap.md](plans/roadmap.md): all open work, by area.
 - [stabilize-and-startup.md](plans/stabilize-and-startup.md): Phase 0-1 — PR triage, the `#266` multicast hang and `profile` firmware headroom.
 - [configurable-multi-card.md](plans/configurable-multi-card.md): Phase 2 — ring-based N-card extension point, configurable 1- and 2-card layouts, and cross-model generalization.
-- [blackhole-native-ptq.md](plans/blackhole-native-ptq.md): Phase 3 — offline Blackhole-native BFP PTQ (SmoothQuant/AWQ absorption, BFP-block GPTQ, mixed-precision solver, pre-packed `.ttq`).
+- [blackhole-native-ptq.md](plans/blackhole-native-ptq.md): BFP4 and BFP2 weights by offline quantization (`tt-quant`): what is left, and ideas not scheduled (a low-rank correction beside BFP2).
 - [serving-and-models.md](plans/serving-and-models.md): Phase 4 — paged KV cache, card-pool `tt-serve-switch`, active model polish, and `session.rs` cleanup.
 - [prefill.md](plans/prefill.md): the active prefill target, an 8,192-token prompt in 3 s.
 - [training.md](plans/training.md): training parity with traced/fused inference, stateful optimizers, LLM `Autodiff` ops, and LoRA fine-tuning.

@@ -7631,7 +7631,7 @@ pub(crate) fn row_products_tt(x: &TtTensor, w: &TtTensor) -> Option<TtTensor> {
 }
 
 pub use exact_matmul::set_chunk_products as set_exact_matmul_chunk_products;
-mod index;
+pub(crate) mod index;
 pub use index::{kv_write_fused, set_kv_write_fused};
 pub(crate) mod delta_rule;
 mod interpolate;

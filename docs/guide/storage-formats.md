@@ -124,6 +124,12 @@ let check = quant::apply(model_on_flex, &plan, &quant::Emulated);    // Emulated
 - Most models wrap this in `for_inference(numerics, ..)`, which also fuses projections, sets the activations' and the
   cache's dtype and records the contract. `WeightOptions` has the opt-outs: `mlp_bfp4`, `f32_activations`,
   `f32_kv_cache`, `untied_head`.
+- A checkpoint made by [`tt-quant`](../../crates/tt-quant/README.md) names each matrix's format itself:
+  `for_inference_as(numerics, options, &QuantManifest::read(dir)?.plan())`. Its values already lie on those formats' grids,
+  so packing them loses nothing. Packing any other weight to BFP4 or BFP2 **truncates** its magnitudes to 3 bits or 1.
+  BFP4 is a choice for each matrix, not for a model: on SmolLM2-1.7B a quarter of them pass the contract's floors and all
+  of them do not. Its attention inputs (`q`, `k`, `v`) are the most sensitive, `o` and the MLP's `down` the least. BFP2 cost it
+  about 20 times what BFP4 does and has not been usable.
 - Small tensors that decide something (a router, norms' scales, sinks) stay F32.
 - Compute in F32. `Precision::Bf16`, a whole model in the BF16 dtype, replays Burn's rounding at every op: slower than
   F32 with packed weights, and less accurate.
