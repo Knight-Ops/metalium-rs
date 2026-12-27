@@ -1084,10 +1084,28 @@ pub fn bf16_chunk_config(words: &mut ConfigWords, l1: u64) {
         .unwrap();
 }
 
-/// Unpack the chunk of a BF16 tile image at `l1` ([`bf16_chunk_config`]; `l1` is the slot's start
+/// [`bf16_chunk_config`] for whole BFP8 tiles, the first at `l1`: `SrcA` holds a tile's 64 rows, and
+/// takes the datums in the format they have, as `bfp::expand` does.
+pub fn bfp8_tile_config(words: &mut ConfigWords, l1: u64) {
+    let code = L1Format::Bfp8.code().expect("BFP8's code is measured");
+    unpack_src_config(
+        words,
+        Unpacker::SrcA,
+        flat_descriptor(TILE_DATUMS).with_in_data_format_raw(code),
+        l1,
+        code,
+    );
+    words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
+    words
+        .set(alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 1)
+        .unwrap();
+}
+
+/// Unpack `datums` of a packed tile image at `l1`: a chunk of a BF16 one ([`bf16_chunk_config`]) or a
+/// whole BFP8 one ([`bfp8_tile_config`]); `l1` is the slot's start
 /// plus 256 bytes a chunk, the header stepped over as for a whole tile) into `SrcA`, handing the
 /// bank to the Matrix Unit: `unpack` is the `UNPACR` [`tt_isa::matrix::Banks::unpack_a`] gave.
-pub fn unpack_src_chunk(l1: u64, unpack: Instruction) -> Vec<Instruction> {
+pub fn unpack_src_chunk(l1: u64, datums: u32, unpack: Instruction) -> Vec<Instruction> {
     use tt_isa::backend::{self, Before};
     let mut p = vec![backend::wait_for_unpacker0(Before::CONFIG).unwrap()];
     let mut words = ConfigWords::new();
@@ -1095,7 +1113,7 @@ pub fn unpack_src_chunk(l1: u64, unpack: Instruction) -> Vec<Instruction> {
         .set(thcon::THCON_SEC0_REG3_Base_address, tile_base_units(l1))
         .unwrap();
     p.extend(config_program(&words));
-    p.extend(src_chunk_tail(unpack));
+    p.extend(src_chunk_tail(datums, unpack));
     p
 }
 
@@ -1105,6 +1123,7 @@ pub fn unpack_src_chunk(l1: u64, unpack: Instruction) -> Vec<Instruction> {
 pub fn unpack_src_chunk_gpr(
     adds: &[(u32, u32, u32)],
     cur_gpr: u32,
+    datums: u32,
     unpack: Instruction,
 ) -> Vec<Instruction> {
     use tt_isa::backend::{self, Before};
@@ -1114,11 +1133,11 @@ pub fn unpack_src_chunk_gpr(
     }
     p.push(gpr_settled());
     p.push(backend::write_word(cur_gpr, thcon::THCON_SEC0_REG3_Base_address.addr32()).unwrap());
-    p.extend(src_chunk_tail(unpack));
+    p.extend(src_chunk_tail(datums, unpack));
     p
 }
 
-fn src_chunk_tail(unpack: Instruction) -> Vec<Instruction> {
+fn src_chunk_tail(datums: u32, unpack: Instruction) -> Vec<Instruction> {
     use tt_isa::backend;
     vec![
         backend::stallwait(
@@ -1126,7 +1145,7 @@ fn src_chunk_tail(unpack: Instruction) -> Vec<Instruction> {
             backend::cond::CONFIG_BUSY,
         )
         .unwrap(),
-        set_adc_x(Unpacker::SrcA, 0, BF16_CHUNK_DATUMS - 1),
+        set_adc_x(Unpacker::SrcA, 0, datums - 1),
         unpack,
     ]
 }

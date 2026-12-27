@@ -868,6 +868,7 @@ fn finish_output(out: Out, rows: &[u32], live: LiveRows, ready: Semaphore) -> Ve
 fn out_format(out: Out) -> u32 {
     let f = match out {
         Out::Bf16 | Out::Bf16Unrounded => L1Format::Bf16,
+        Out::Bfp8 => L1Format::Bfp8,
         Out::Fp32 | Out::Bf16AsFp32 => L1Format::Fp32,
     };
     f.code().expect("FP32's and BF16's codes are measured")

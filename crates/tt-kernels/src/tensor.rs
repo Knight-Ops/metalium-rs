@@ -1232,6 +1232,8 @@ pub enum Elem {
 impl Elem {
     /// A weight stored BF16.
     pub const BF16: Elem = Elem::Packed(TileFormat::BF16);
+    /// BFP8 tiles: a stored weight's, or a product's result ([`crate::sfpu::kernel::Out::Bfp8`]).
+    pub const BFP8: Elem = Elem::Packed(TileFormat::BFP8);
 }
 
 /// The packed formats, as a snapshot numbers them ([`DramTensor::write_to`]).
@@ -1405,7 +1407,7 @@ impl DramTensor {
     pub fn alloc_elem(alloc: &mut DramAlloc, rows: usize, cols: usize, elem: Elem) -> Result<Self> {
         let tiles = rows.div_ceil(32).max(1) * cols.div_ceil(32).max(1);
         let slot = match elem {
-            Elem::BF16 => tt_isa::dm::BF16_TILE_SLOT,
+            Elem::Packed(format) => format.slot_bytes(),
             _ => TILE_SLOT,
         };
         let t = DramTensor {
@@ -7875,7 +7877,10 @@ pub(crate) fn eltwise_formats(
         Elem::F32 => bf16_result(),
         _ => Out::Fp32,
     };
-    Ok(Formats { bf16_in: true, out })
+    Ok(Formats {
+        input: crate::sfpu::kernel::Input::Bf16,
+        out,
+    })
 }
 
 /// [`eltwise_formats`] with the result's element type asked for: `None` or the type the op makes
@@ -7894,8 +7899,8 @@ pub(crate) fn eltwise_formats_as(
     match out {
         None => Ok(formats),
         Some(e) if e == natural => Ok(formats),
-        Some(Elem::BF16) if natural == Elem::F32 && !formats.bf16_in => Ok(Formats {
-            bf16_in: false,
+        Some(Elem::BF16) if natural == Elem::F32 && !formats.input.packed() => Ok(Formats {
+            input: crate::sfpu::kernel::Input::Fp32,
             out: bf16_result(),
         }),
         Some(e) => Err(TensorError::Elem {
@@ -7923,6 +7928,7 @@ pub(crate) fn result_elem(kind: u32, formats: crate::sfpu::kernel::Formats) -> E
     use crate::sfpu::kernel::Out;
     match formats.out {
         Out::Bf16 | Out::Bf16Unrounded => Elem::BF16,
+        Out::Bfp8 => Elem::BFP8,
         Out::Fp32 | Out::Bf16AsFp32 => output_elem(kind),
     }
 }
@@ -7956,6 +7962,7 @@ pub fn probe_bf16_result(out: crate::sfpu::kernel::Out) {
         Out::Bf16AsFp32 => 1,
         Out::Fp32 => 2,
         Out::Bf16Unrounded => 3,
+        Out::Bfp8 => panic!("BFP8 is no way to make a BF16 result"),
     };
     PROBE_BF16_RESULT.store(v, std::sync::atomic::Ordering::Relaxed);
 }
@@ -9968,7 +9975,7 @@ pub fn rms_divide(
     let last = match out {
         Elem::F32 => Formats::FP32,
         Elem::BF16 => Formats {
-            bf16_in: false,
+            input: crate::sfpu::kernel::Input::Fp32,
             out: bf16_result(),
         },
         other => {
@@ -10354,7 +10361,7 @@ pub fn row_statistic_apply_from(
     let last = match out {
         Elem::F32 => Formats::FP32,
         Elem::BF16 => Formats {
-            bf16_in: false,
+            input: crate::sfpu::kernel::Input::Fp32,
             out: bf16_result(),
         },
         other => {
@@ -11532,7 +11539,7 @@ pub fn rope_blocks_into(
     let last = match out {
         Elem::F32 => Formats::FP32,
         Elem::BF16 => Formats {
-            bf16_in: false,
+            input: crate::sfpu::kernel::Input::Fp32,
             out: bf16_result(),
         },
         other => {

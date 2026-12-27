@@ -319,6 +319,16 @@ fn chunk_roles(
         crate::datapath::pack_config(&mut pw, out0);
         pw.set(thcon::THCON_SEC0_REG1_Out_data_format, out_format(out))
             .unwrap();
+        if out == Out::Bfp8 {
+            // As `bfp::compress` packs a tile.
+            let exponents = TileFormat::BFP8.image().exponent_section_bytes();
+            pw.set(
+                thcon::THCON_SEC0_REG1_Exp_section_size,
+                exponents as u32 / 16,
+            )
+            .unwrap();
+            pw.set(alu::ALU_ROUNDING_MODE_Packer_srnd_en, 0).unwrap();
+        }
         pack.extend(config_program(&pw));
         let offset_word = tt_isa::cfg::generated::global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset;
         let row_word = |row: u32| {
@@ -667,6 +677,7 @@ pub(crate) fn jobs(
         [place.a, place.ring, place.out, place.partial].map(|b| place.plan.addr(b));
     let elem = match out {
         Out::Bf16 | Out::Bf16Unrounded => Elem::BF16,
+        Out::Bfp8 => Elem::BFP8,
         Out::Fp32 | Out::Bf16AsFp32 => Elem::F32,
     };
     let b_by_column = b.placement.layout() == tensor::Layout::ByColumn;
@@ -920,7 +931,22 @@ pub(crate) fn jobs(
                             }
                             let last = q + 1 == chunks;
                             let end = p + 1 == s.parts;
-                            if last && end {
+                            if last && end && out == Out::Bfp8 {
+                                // Slots no record names (`TensorRef::slot`): a write a tile.
+                                write.extend((0..rows * cols).map(|t| {
+                                    let to = c.tile(i0 + t / cols, j0 + t % cols);
+                                    [
+                                        op::WRITE,
+                                        to.channel().index() as u32,
+                                        0,
+                                        (to.offset() + TILE_DATA) as u32,
+                                        (out_at + TILE_DATA + t as u64 * TILE_SLOT) as u32,
+                                        (TileFormat::BFP8.tile_bytes() as u64 - TILE_DATA) as u32,
+                                        0,
+                                        0,
+                                    ]
+                                }));
+                            } else if last && end {
                                 write.push([
                                     record::SCATTER,
                                     (out_at + TILE_DATA) as u32,
