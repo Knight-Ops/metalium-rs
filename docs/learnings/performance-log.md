@@ -17,7 +17,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
 | [Where a Qwen4 round goes: 3,015 ops, held by requests and one unit](#where-a-qwen4-round-goes-3015-ops-held-by-requests-and-one-unit-2026-12-27-cards-0-and-1) | 2026-12-27 | 40 layers over two cards, profiled whole: hyper-connections 35 of 102 ms, 16 ms a card issuing requests, units idle 62%; each op's best sums to 25.8 ms |
-| [A cheaper handoff between a stream's batches](#a-cheaper-handoff-between-a-streams-batches-2026-12-27-card-1) | 2026-12-27 | a wait that finds its result checks nothing else: Glimmer's `gate\|up` 1,279 -> 1,222 us, `down` 733 -> 696, bit for bit; a Qwen4 step of four layers 7.39 -> 7.13 ms |
+| [A cheaper handoff between a stream's batches](#a-cheaper-handoff-between-a-streams-batches-2026-12-27-card-1) | 2026-12-27 | a wait that finds its result checks nothing else: Glimmer's `gate\|up` 1,275 -> 1,226 us, `down` 732 -> 702, bit for bit; a Qwen4 step of four layers 7.39 -> 7.13 ms |
 | [Room in the profiling images, and the movers' own `memcpy`](#room-in-the-profiling-images-and-the-movers-own-memcpy-2026-12-27-cards-0-and-1) | 2026-12-27 | `profile` `dm_b` 2,552 -> 6,400 bytes free, `dm_nc` 160 -> 2,204; decode steps level to 0.9% faster; a stamped entry 11-14 cycles dearer, a profiled step's times unchanged |
 | [Checking every record's number on a link costs Muse Glimmer nothing](#checking-every-records-number-on-a-link-costs-muse-glimmer-nothing-2026-12-27-cards-0-and-1) | 2026-12-27 | Muse Glimmer's chunk and rounds level; a chained exchange level at 4 KiB and from 64 KiB up, 16 and 32 KiB slower by the benchmark's rhythm |
 | [The mover without its opt-in fast read path](#the-mover-without-its-opt-in-fast-read-path-2026-12-27-card-0) | 2026-12-27 | gathers' reads 0.2-0.8% cheaper, row selects the same; a list of plain one-request reads 7-10 cycles an entry dearer |
@@ -428,6 +428,13 @@ the same with the roles' meeting as above; the whole change.
 | a prefill of 8,192 tokens, ms | 821, 848, 851, 832 | 786, 797, 847, 829 |
 
 The tokens are the same in all eight. The prefills overlap, so nothing is claimed for them.
+
+**The merged build is a little behind the measured one.** The code was tidied after these runs. Nine of its ten images are the same bytes; `role_t0`'s normal image has other
+register allocation (8 bytes more). Against main again, A B B A (`1798411334`, `1798411351`; `1798411340`, `1798411346`): `gate|up` 1,274.8 -> **1,225.6** us (-3.9%),
+`down` 732.2 -> **701.8** (-4.2%). Qwen4 was not run again with it.
+
+**Gates of the merged build:** 116 on ttsim with the normal images and the same with the `profile` ones; on cards 15 and the profile mode's 9 on card 1 (`1798411357`,
+`1798411467`), 14 with both cards held (`1798412423`), `step60_streaming`'s 17, failures included, on card 0 (`1798412495`).
 
 **The check before the first kernel must stay.** Without it two of `step60_streaming`'s failure gates left tiles wedged on ttsim: a role started a kernel whose
 peers had refused, and nothing cancels a kernel.
