@@ -228,21 +228,30 @@ fn check<T: tt_device::Transport>(
     zeroed(s);
 }
 
+/// A BF16 `A` and a stored BFP8 `B` of `[m, k, n]` tiles.
+fn operands<T: tt_device::Transport>(
+    s: &mut Session<T>,
+    [m, k, n]: [usize; 3],
+) -> (DramTensor, DramTensor) {
+    let a: Vec<u16> = values(m * k * 1024, 3, false)
+        .iter()
+        .map(|v| (v.to_bits() >> 16) as u16)
+        .collect();
+    let a = s.upload_bf16(&a, m * 32, k * 32).unwrap();
+    let a = DramTensor::from_bf16(a, tt_kernels::tensor::Pad::Zero);
+    let bfp8 = BfpFormat::of(tt_isa::format::TileFormat::BFP8).unwrap();
+    let b = values(k * n * 1024, 5, false);
+    let b = s.upload_bfp(&b, k * 32, n * 32, bfp8).unwrap();
+    (a, b)
+}
+
 /// `case` over a BF16 `A` and a stored BFP8 `B`, as a model holds them.
 #[test]
 fn packed_operands_give_the_blocked_products_bits() {
     open(TileChoice::Rect { rows: 2, cols: 4 }, |s| {
         s.set_column_weights(true).unwrap();
         for case @ ([m, k, n], ..) in CASES {
-            let a: Vec<u16> = values(m * k * 1024, 3, false)
-                .iter()
-                .map(|v| (v.to_bits() >> 16) as u16)
-                .collect();
-            let a = s.upload_bf16(&a, m * 32, k * 32).unwrap();
-            let a = DramTensor::from_bf16(a, tt_kernels::tensor::Pad::Zero);
-            let bfp8 = BfpFormat::of(tt_isa::format::TileFormat::BFP8).unwrap();
-            let b = values(k * n * 1024, 5, false);
-            let b = s.upload_bfp(&b, k * 32, n * 32, bfp8).unwrap();
+            let (a, b) = operands(s, [m, k, n]);
             check(s, &a, &b, case, Fidelity::HiFi2, Elem::F32, "BF16 x BFP8");
             s.free(a).unwrap();
             s.free(b).unwrap();
@@ -460,5 +469,87 @@ fn streams_among_ops_without_barriers_between_them_replay_bit_for_bit() {
             assert_eq!(differ.count(), 0, "op {i}, of {}", want.len());
         }
         zeroed(s);
+    });
+}
+
+/// The bounds' arms (`weight_stream::Probe`, `silicon_probe_weight_stream`) run to their end and leave
+/// no credit behind. Those that leave out a sender's work take something out: their product is not the
+/// stream's. Those that cut a chunk's kernel, put empty batches between or leave a setup out keep its
+/// bits. With none, it is the stream's again.
+#[test]
+fn a_stream_with_work_left_out_still_ends() {
+    use weight_stream::Probe;
+    let none = Probe::default();
+    let free = Probe {
+        no_read: true,
+        no_data: true,
+        ..none
+    };
+    let half = Probe {
+        alternate: true,
+        ..free
+    };
+    let read = Probe {
+        no_read: true,
+        ..none
+    };
+    let data = Probe {
+        no_data: true,
+        ..none
+    };
+    let empty = Probe { empty: 2, ..none };
+    let cut = Probe { cut: true, ..none };
+    let no_setup = Probe {
+        no_setup: true,
+        ..none
+    };
+    let all = Probe {
+        empty: 1,
+        no_setup: true,
+        ..cut
+    };
+    let wrong = [
+        (Feed::Stream, read),
+        (Feed::Stream, data),
+        (Feed::Stream, half),
+        (Feed::Stream, free),
+        (Feed::Own, read),
+    ];
+    let right = [empty, cut, no_setup, all, none];
+    let arms = wrong.map(|(f, p)| (f, p, false));
+    let arms = arms
+        .into_iter()
+        .chain(right.map(|p| (Feed::Stream, p, true)));
+    let arms: Vec<_> = arms.collect();
+    open(TileChoice::Rect { rows: 2, cols: 4 }, |s| {
+        s.set_column_weights(true).unwrap();
+        for (tiles, shape, _) in CASES.into_iter().filter(|c| c.2 == Feed::Stream) {
+            let (a, b) = operands(s, tiles);
+            let mut run = |feed: Feed, p: Probe| {
+                weight_stream::probe(p);
+                let c = s
+                    .matmul_weight_stream(
+                        &a,
+                        &b,
+                        shape,
+                        Fidelity::HiFi2,
+                        Elem::F32,
+                        feed,
+                        BUDGET * 40,
+                    )
+                    .unwrap_or_else(|e| panic!("{tiles:?} {shape:?} {feed:?} {p:?}: {e}"));
+                let v = s.download(&c).unwrap();
+                s.free(c).unwrap();
+                zeroed(s);
+                v.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+            };
+            let want = run(Feed::Stream, none);
+            for &(feed, p, same) in &arms {
+                let got = run(feed, p) == want;
+                assert_eq!(got, same, "{tiles:?} {shape:?} {feed:?} {p:?}");
+            }
+            s.free(a).unwrap();
+            s.free(b).unwrap();
+        }
     });
 }
