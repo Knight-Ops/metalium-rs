@@ -110,8 +110,9 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
 **NemoChonk (Mistral 5 Nano)** ([plan](nemochonk.md), [README](../../crates/tt-models/src/nemochonk/README.md)) — first user of the NVMe-backed KV staging ([proposal](../proposals/nvme-kv-staging.md), PR #67)
 
 - [x] L0 checkpoint gate: plan, pattern, DSA sharing, every index tensor consumed once (`nemochonk` module).
-- [ ] L1 CPU forward and determinism gates (burn-vllm ledger's L1).
-- [ ] Sharded safetensors loader with FP8-block/MXFP4 repack; NVMe-staged weights (63 GB vs 32 GiB GDDR).
+- [x] L1 CPU forward and determinism gates (burn-vllm ledger's L1) — `nemochonk::model` on burn-flex.
+- [x] Sharded safetensors loader with FP8-block/MXFP4 dequant (`nemochonk::weights`).
+- [ ] NVMe-staged weights (63 GB vs 32 GiB GDDR).
 - [ ] Device model: DSA + indexer, GDP mamba2, wide residual, latent MoE, MTP, vision.
 
 **Others** ([tt-models](../../crates/tt-models/README.md))

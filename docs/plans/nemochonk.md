@@ -25,9 +25,11 @@ from KV pages to weight pages.
   72-slot layer plan derived from the index, DSA sharing, and every index tensor
   consumed exactly once. Verified against the real checkpoint
   (`NEMOCHONK_CHECKPOINT=... cargo test -p tt-models --lib nemochonk -- --ignored`).
-- [ ] **L1**: f32 CPU forward on burn-flex/tt-dummy from the validated plan;
-  determinism, prefill == decode, MTP greedy == plain greedy (the burn-vllm
-  ledger's L1).
+- [x] **L1**: f32 CPU forward on burn-flex from the validated plan
+  (`crates/tt-models/src/nemochonk/model.rs`); determinism, prefill == decode
+  bit-exact, MTP speculative greedy == plain greedy over 32 tokens (the
+  burn-vllm ledger's L1). Verified against the real checkpoint
+  (`NEMOCHONK_CHECKPOINT=... cargo test -p tt-models --lib nemochonk -- --ignored`).
 - [x] **Loader** (`weights.rs`): mmap'd sharded safetensors read with the
   inventory gate as its precondition; `fp8_dequant` (BF16 E4M3 fake-quant times
   F32 UE8M0 qscale per 32-block) and `mxfp4_dequant` (U8 E2M1 nibbles low-first

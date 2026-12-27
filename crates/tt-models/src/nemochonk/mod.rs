@@ -13,7 +13,15 @@
 //! (`../burn-vllm` `crates/model-loader/src/models/nemochonk/`).
 
 pub mod config;
+pub mod dsa;
+pub mod gdp;
 pub mod inventory;
+pub mod model;
+pub mod moe;
+pub mod mtp;
+pub mod ops;
+pub mod residual;
+pub mod runtime;
 pub mod weights;
 
 use std::fmt;
