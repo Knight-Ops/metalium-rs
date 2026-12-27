@@ -83,8 +83,8 @@ let v_cache = write.write(v_cache, new_v);
 let y = attention(q, write.attended(k_cache.clone()), write.attended(v_cache.clone()), Some(write.later()), ..);
 ```
 
-- **A write costs its own rows**, not the cache's length: it is a `scatter_nd` with `Assign` at the rows of its
-  positions.
+- **A write costs its own rows**, not the cache's length: it is a `burn_tt::write_rows` at the rows of its
+  positions: a `scatter_nd` with `Assign` whose caller promises that no row is named twice, so that the units share it.
 - **What attention reads follows `len`.** Positions after the query are masked; a masked position adds an exact zero,
   so the result is that of a cache cut at the query. Rows past what a step attends to are never read before a step
   overwrites them, so a chunk's padding needs no mask of its own. A position at or past `len` does not see itself:
