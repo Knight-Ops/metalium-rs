@@ -31,7 +31,7 @@ use burn::tensor::backend::Backend;
 use burn::tensor::module::attention;
 use burn::tensor::ops::AttentionModuleOptions;
 use burn::tensor::{Bool, DType, Int, Tensor, TensorData};
-use burn_tt::storage::RowSource;
+use burn_tt::storage::{BfpFormat, RowSource};
 use burn_tt::{BoundedBias, BoundedKeys, BOUNDED_MASKED};
 
 pub use draft::Round;
@@ -79,6 +79,10 @@ pub struct Storage<'a, B: Backend> {
     pub table: &'a Stored<B, B::Device>,
     /// The dtype the products read their activations in; the stream is F32 either way.
     pub operand: DType,
+    /// The block format in which the shards' parts of a sum cross, for a pass whose products pack
+    /// them so as they are made (`burn_tt::packs_bfp8`: a chunk's). `None`, any other pass, and a
+    /// backend without block storage: `operand`.
+    pub parts: Option<BfpFormat>,
     /// The keys' and values' dtype.
     pub kv: DType,
 }
@@ -197,6 +201,31 @@ fn product_as<B: Backend>(x: Tensor<B, 3>, w: &Tensor<B, 2>, dtype: DType) -> Te
         .unwrap_or_else(|| cast(cast(x, w.dtype()).matmul(w.clone().unsqueeze()), dtype))
 }
 
+/// How a shard's part of a sum leaves its product ([`Storage`]).
+#[derive(Clone, Copy, Debug)]
+struct Part {
+    operand: DType,
+    stored: Option<BfpFormat>,
+}
+
+impl Part {
+    /// `x @ w`, a shard's part.
+    fn product<B: Backend>(self, x: Tensor<B, 3>, w: &Tensor<B, 2>) -> Tensor<B, 3> {
+        let stored = self.stored.and_then(|f| burn_tt::matmul_stored(&x, w, f));
+        stored.unwrap_or_else(|| product_as(x, w, self.operand))
+    }
+
+    /// The sum of the shards' `parts`, in F32: a stored one's values are BF16's, and widened before
+    /// they are added, or the sum would be stored as they are.
+    fn sum<B: Backend>(self, parts: Vec<Tensor<B, 3>>) -> Tensor<B, 3> {
+        let parts = parts.into_iter().map(|p| match self.stored {
+            Some(_) => cast(cast(p, DType::BF16), DType::F32),
+            None => cast(p, DType::F32),
+        });
+        parts.reduce(|a, b| a + b).expect("a part a shard")
+    }
+}
+
 /// `y`'s column blocks of `widths`, left to right.
 fn split<B: Backend, const N: usize>(y: Tensor<B, 3>, widths: [usize; N]) -> [Tensor<B, 3>; N] {
     let mut at = 0;
@@ -247,6 +276,7 @@ pub struct ShardedGlimmer<B: Backend> {
     of: usize,
     link: Arc<dyn Link<B>>,
     operand: DType,
+    parts: Option<BfpFormat>,
     kv: DType,
     /// Whether passes attend by `burn_tt::attention_bounded`: `None`, where a card has it.
     bounded: Option<bool>,
@@ -738,7 +768,7 @@ impl<B: Backend> ShardLayer<B> {
         access: &Access<B>,
         [cache_k, cache_v]: [Tensor<B, 4>; 2],
         h: Tensor<B, 3>,
-        operand: DType,
+        part: Part,
     ) -> (Tensor<B, 3>, [Tensor<B, 4>; 2]) {
         let [n, t, _] = h.dims();
         let Heads { q: qh, kv, d } = heads;
@@ -784,8 +814,8 @@ impl<B: Backend> ShardLayer<B> {
             let bias = Some(bias.clone());
             let context = bounded(rows, &[BoundedKeys { k, v, bias }], shard.q_scale);
             let context = beside(context.narrow(2, 0, groups * t), qh);
-            let context = cast(context * sigmoid(gate), operand);
-            return (product_as(context, &self.o, operand), new);
+            let context = cast(context * sigmoid(gate), part.operand);
+            return (part.product(context, &self.o), new);
         }
         // Each head normed and turned where its projection left it.
         let [q, k] = split(shard.qk_norm.grouped(qk, d), [qh * d, kv * d]);
@@ -826,23 +856,24 @@ impl<B: Backend> ShardLayer<B> {
             }
             Seen::Stepped { .. } => unreachable!("returned above"),
         };
-        let context = cast(rows(context, qh) * sigmoid(gate), operand);
-        (product_as(context, &self.o, operand), new)
+        let context = cast(rows(context, qh) * sigmoid(gate), part.operand);
+        (part.product(context, &self.o), new)
     }
 
     /// The shard's part of the MLP's output for the normed stream `h`.
-    fn mlp_part(&self, h: Tensor<B, 3>, operand: DType) -> Tensor<B, 3> {
-        swiglu(h, &self.gate_up, &self.down, operand)
+    fn mlp_part(&self, h: Tensor<B, 3>, part: Part) -> Tensor<B, 3> {
+        swiglu(h, &self.gate_up, &self.down, part)
     }
 }
 
-/// `(silu(h gate) * h up) down`, the products' operand and the last one's result `operand`.
+/// `(silu(h gate) * h up) down`, the last product a shard's `part`.
 fn swiglu<B: Backend>(
     h: Tensor<B, 3>,
     gate_up: &Tensor<B, 2>,
     down: &Tensor<B, 2>,
-    operand: DType,
+    part: Part,
 ) -> Tensor<B, 3> {
+    let operand = part.operand;
     let gate_up = product(h, gate_up);
     let ff = gate_up.dims()[2] / 2;
     let [gate, up] = split(gate_up, [ff, ff]);
@@ -850,7 +881,7 @@ fn swiglu<B: Backend>(
         .then(|| burn_tt::silu_mul_as(&gate, &up, operand))
         .flatten()
         .unwrap_or_else(|| cast(silu(gate) * up, operand));
-    product_as(hidden, down, operand)
+    part.product(hidden, down)
 }
 
 /// Attention over bounded scores: the card's op, or its composition.
@@ -986,6 +1017,7 @@ impl<B: Backend> ShardedGlimmer<B> {
             of,
             link,
             operand: storage.operand,
+            parts: storage.parts,
             kv: storage.kv,
             bounded: None,
             draft: None,
@@ -1001,12 +1033,13 @@ impl<B: Backend> ShardedGlimmer<B> {
     pub fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
         (!self.files.is_empty()).then(|| burn_tt::snapshot::Identity {
             model: format!(
-                "Glimmer {:?} {} {} {} {:?} {:?} {:?} {:?}",
+                "Glimmer {:?} {} {} {} {:?} {:?} {:?} {:?} {:?}",
                 self.config,
                 self.depth(),
                 self.shards.len(),
                 self.of,
                 self.operand,
+                self.parts,
                 self.kv,
                 self.bounded,
                 self.draft_config()
@@ -1140,12 +1173,21 @@ impl<B: Backend> ShardedGlimmer<B> {
             .unwrap_or_else(|| whole && burn_tt::attention_bounded_on::<B>(&self.shards[s].device))
     }
 
+    /// How a pass of `rows` rows makes the parts it sums. One shard's cross to none.
+    fn part(&self, rows: usize) -> Part {
+        let crosses = self.of > 1 && burn_tt::packs_bfp8(rows);
+        Part {
+            operand: self.operand,
+            stored: self.parts.filter(|_| crosses),
+        }
+    }
+
     /// Each shard's stream with the norm of the shards' `parts` added, and, where the card makes it
-    /// with that, the stream normed by `next` for its next product. The parts cross as the
-    /// activations' dtype, each shard adding the same rounded parts, its own included, in F32 in shard
-    /// order.
+    /// with that, the stream normed by `next` for its next product. The parts cross as `part` made
+    /// them, each shard adding the same rounded parts, its own included, in F32 in shard order.
     fn settle<'a>(
         &'a self,
+        part: Part,
         parts: Vec<Tensor<B, 3>>,
         streams: &mut [Stream<B>],
         norm: impl Fn(&'a Shard<B>) -> &'a ScaledNorm<B>,
@@ -1161,8 +1203,7 @@ impl<B: Backend> ShardedGlimmer<B> {
             *stream = match norm.settle(&parts, &stream.x, next) {
                 Some((x, normed)) => Stream { x, normed },
                 None => {
-                    let parts = parts.into_iter().map(|p| cast(p, DType::F32));
-                    let sum = parts.reduce(|a, b| a + b).expect("a part a shard");
+                    let sum = part.sum(parts);
                     Stream {
                         x: stream.x.clone() + norm.forward(sum, DType::F32),
                         normed: None,
@@ -1202,6 +1243,7 @@ impl<B: Backend> ShardedGlimmer<B> {
     ) -> (Vec<Tensor<B, 3>>, Vec<Vec<Tensor<B, 4>>>) {
         let cfg = &self.config;
         let heads = self.heads();
+        let part = self.part(tokens[0].dims().iter().product());
         let mut xs: Vec<Stream<B>> = self
             .embedded(tokens)
             .into_iter()
@@ -1226,19 +1268,20 @@ impl<B: Backend> ShardedGlimmer<B> {
                 let kv = [2 * l, 2 * l + 1].map(|i| cache.state[s][i].clone());
                 let layer = &shard.layers[l];
                 let h = xs[s].normed(&layer.input_norm, self.operand);
-                let (part, new) = layer.attention_part(
+                let (made, new) = layer.attention_part(
                     shard,
                     heads,
                     cfg.rope_theta_of(l).map(|_| &pass.rope),
                     access,
                     kv,
                     h,
-                    self.operand,
+                    part,
                 );
-                parts.push(part);
+                parts.push(made);
                 state[s].extend(new);
             }
             self.settle(
+                part,
                 parts,
                 &mut xs,
                 |s| &s.layers[l].attention_norm,
@@ -1246,10 +1289,11 @@ impl<B: Backend> ShardedGlimmer<B> {
             );
             let parts = self.shards.iter().zip(&mut xs).map(|(s, x)| {
                 let h = x.normed(&s.layers[l].mlp_norm, self.operand);
-                s.layers[l].mlp_part(h, self.operand)
+                s.layers[l].mlp_part(h, part)
             });
             let parts = parts.collect();
             self.settle(
+                part,
                 parts,
                 &mut xs,
                 |s| &s.layers[l].output_norm,
@@ -1473,6 +1517,7 @@ pub(crate) mod tests {
             matrix: &same,
             table: &same,
             operand: DType::F32,
+            parts: None,
             kv: DType::F32,
         };
         // `TINY`'s heads are narrower than a tile, which only a card minds.

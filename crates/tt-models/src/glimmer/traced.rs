@@ -1176,13 +1176,14 @@ fn outputs(picks: &[Option<Pick<'_>>]) -> &'static [usize] {
 }
 
 /// How a card holds the model: BFP8 matrices, a BF16 token table, BF16 activations into the
-/// products and BF16 keys and values.
+/// products and BF16 keys and values; a chunk's parts cross between the cards in BFP8.
 pub fn card_storage<B: TracedBackend>() -> super::sharded::Storage<'static, B> {
-    use burn_tt::storage::{from_source, StorageFormat};
+    use burn_tt::storage::{from_source, BfpFormat, StorageFormat};
     super::sharded::Storage {
         matrix: &|s, d| from_source(s, StorageFormat::Bfp8, d),
         table: &|s, d| super::sharded::f32s(&*s, d).cast(DType::BF16),
         operand: DType::BF16,
+        parts: Some(BfpFormat::Bfp8),
         kv: DType::BF16,
     }
 }

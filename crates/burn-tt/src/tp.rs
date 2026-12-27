@@ -3754,14 +3754,22 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.product(a, ta, b, tb, self.fidelity, Elem::F32)
     }
-    fn matmul_dram_bf16(
+    fn matmul_dram_as(
         &mut self,
         a: BufferId,
         ta: bool,
         b: BufferId,
         tb: bool,
+        out: Elem,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.product(a, ta, b, tb, self.fidelity, Elem::BF16)
+        if out != Elem::BFP8 {
+            return self.product(a, ta, b, tb, self.fidelity, out);
+        }
+        // A split weight's parts gather in F32 or BF16: stored once whole.
+        let (c, _) = self.product(a, ta, b, tb, self.fidelity, Elem::F32)?;
+        let stored = self.cast_bfp(c, Some(tt_kernels::bfp::BfpFormat::Bfp8));
+        self.free(c);
+        stored
     }
     fn matmul_dram_at(
         &mut self,

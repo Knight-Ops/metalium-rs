@@ -426,6 +426,12 @@ fn estimate([mt, kt, nt]: [usize; 3], s: Shape, slots: Slots) -> f64 {
     load + (subblocks + s.parts - 1) as f64 * (chunks as f64 * (kernel.max(send) + 0.1) + handed)
 }
 
+/// Whether a product of `rows` rows may be a stream by its shape ([`choose`]), whole tile rows and
+/// strips enough: one whose BFP8 result is packed as it is made, not made in F32 and converted.
+pub fn takes_rows(rows: usize) -> bool {
+    rows % 32 == 0 && (rows / 32).div_ceil(ROWS) >= STRIPS
+}
+
 /// How to cut `a @ b` as a weight stream on `units` units: a BF16 `A`, a BFP8 `B` stored by column,
 /// HiFi2, strips enough to share a read, and a time modelled at least 10% under the blocked
 /// product's at 110 TFLOPS on 120 units, its best on the four products timed (90-97 on the narrower

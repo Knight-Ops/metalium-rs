@@ -410,6 +410,19 @@ fn on_tt_it_is_one_op_eager_and_traced() {
             let (y, n) = run(&a, &b, &x).expect("one op");
             let data = |t: Tensor<Tt, 3>| bits(&t.into_data().to_vec::<f32>().unwrap());
             assert_eq!([data(y), data(n.unwrap())], want, "eager");
+            // Parts held in BFP8, which the op reads as they lie; one alone is widened.
+            use burn_tt::storage::{StorageFormat, TensorStorageExt};
+            let mut held = Case::new(ROWS, COLS);
+            held.parts[0] = round_trip(&held.parts[0], ROWS, COLS);
+            let sa = a.clone().with_storage(StorageFormat::Bfp8);
+            let (y, n) = run(&sa, &b, &x).expect("one op");
+            let got = [data(y), data(n.unwrap())];
+            assert_eq!(got, predicted(&held), "one part stored");
+            held.parts[1] = round_trip(&held.parts[1], ROWS, COLS);
+            let sb = b.clone().with_storage(StorageFormat::Bfp8);
+            let (y, n) = run(&sa, &sb, &x).expect("one op");
+            let got = [data(y), data(n.unwrap())];
+            assert_eq!(got, predicted(&held), "both parts stored");
             let handle = |t: &Tensor<Tt, 3>| {
                 burn_tt::resolve_float_tensor(&t.clone().into_primitive().tensor())
             };
