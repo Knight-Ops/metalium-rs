@@ -9,7 +9,7 @@
 | [`proposals/`](proposals/) | Unscheduled ideas | Deleted once built or rejected. |
 
 Each crate has its own README, listed in the [root README](../README.md#layout). Each model has one beside its source,
-listed in [tt-models](../crates/tt-models/README.md).
+listed in [tt-models](../crates/tt-models/README.md), and its profiles go in a `benchmarks/` folder there.
 
 ## Guides
 

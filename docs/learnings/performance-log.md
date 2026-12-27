@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [Where a Qwen4 round goes: 3,015 ops, held by requests and one unit](#where-a-qwen4-round-goes-3015-ops-held-by-requests-and-one-unit-2026-12-27-cards-0-and-1) | 2026-12-27 | 40 layers over two cards, profiled whole: hyper-connections 35 of 102 ms, 16 ms a card issuing requests, units idle 62%; each op's best sums to 25.8 ms |
 | [Checking every record's number on a link costs Muse Glimmer nothing](#checking-every-records-number-on-a-link-costs-muse-glimmer-nothing-2026-12-27-cards-0-and-1) | 2026-12-27 | Muse Glimmer's chunk and rounds level; a chained exchange level at 4 KiB and from 64 KiB up, 16 and 32 KiB slower by the benchmark's rhythm |
 | [The mover without its opt-in fast read path](#the-mover-without-its-opt-in-fast-read-path-2026-12-27-card-0) | 2026-12-27 | gathers' reads 0.2-0.8% cheaper, row selects the same; a list of plain one-request reads 7-10 cycles an entry dearer |
 | [A chunk's parts cross between the cards in BFP8](#a-chunks-parts-cross-between-the-cards-in-bfp8-2026-12-27-cards-0-and-1) | 2026-12-27 | Muse Glimmer's chunk of 960 305.7 -> 277.6 ms, a round unchanged; agreement floors held |
@@ -365,6 +366,32 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## Where a Qwen4 round goes: 3,015 ops, held by requests and one unit (2026-12-27, cards 0 and 1)
+
+`silicon_bench_models::qwen4_pipeline_generation_on_cards`, release, performance contract, commit `010ca284`, 4,096 positions, a 64-token
+prompt, chunks of 64, block choices pinned to the first run's. Two runs without the profiler and nine with it, one after another. The
+tables, the settings and a cut of the profile are in the [model's folder](../../crates/tt-models/src/qwen4/benchmarks/README.md).
+
+| ms | `1798392827` | `1798396884` |
+|---|--:|--:|
+| a greedy token | 38.61 | 38.29 |
+| a greedy round: guesses, card 0, card 1 | 95.76: 9.92, 43.01, 42.78 | 94.77: 9.89, 42.11, 42.75 |
+| a sampled token | 40.71 | 40.49 |
+
+| Profiled (`1798394208`) | ops | ms | sum of each op's best, ms |
+|---|--:|--:|--:|
+| card 0's pass | 1,403 | 45.73 | 10.50 |
+| card 1's pass | 1,386 | 46.68 | 11.71 |
+| the guesses | 226 | 9.81 | 3.58 |
+
+- **By part, both passes:** hyper-connections 35.2 ms (1,429 ops, best 7.7), routed experts 15.1, DeltaNet's rule 13.1, attention 7.4.
+- **By cause, card 0** (`1798397069`): 15.6 ms issuing requests, 1.3 waiting for memory. A gathered read costs 299 cycles, an indexed one
+  1,084, an L1 move 361. An estimate from counts at an idle card's rates gave 8.4 ms, about half.
+- **By deal:** units idle 62%. The norm's statistic (43 ops, 2.37 ms on the slowest unit, 0.31 on the median) and the router's top-k
+  (20 ops, 1.41 against 0.11) are always held by unit 0.
+- **Arithmetic** (`1798395019`, `1798397683`): FPU busy 2%, all arithmetic 7%, packer 1% of the time units have a share of an op.
+- **Not measured:** the fused `hyper_write_norm` and `hyper_read_mix` on three rows; they run only from 32.
 
 ## Checking every record's number on a link costs Muse Glimmer nothing (2026-12-27, cards 0 and 1)
 
