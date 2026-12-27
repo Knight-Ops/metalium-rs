@@ -398,9 +398,9 @@ pub enum Feed {
 }
 
 /// What `[m, k, n]` tiles cut as `s` take on a card, us: a fit to cuts of Muse Glimmer 1.5's four
-/// chunk products (BF16 by BFP8, HiFi2, `docs/learnings/performance-log.md`, "Weight streaming").
-/// Within 6% of seven of the nine cuts of run `1798096133`, 9% and 15% under the other two; of
-/// eight products it was not fitted to (`1798117192`), within 8% of seven and 19% under one.
+/// chunk products (BF16 by BFP8, HiFi2; runs `1798327860` and `1798328108`,
+/// `docs/learnings/performance-log.md`, "A weight stream's sender"). Within 5% of fourteen cuts of
+/// three of them, and from 14% under to 7% over five of the smallest (`[30, 64, 208]`).
 fn estimate([mt, kt, nt]: [usize; 3], s: Shape, slots: Slots) -> f64 {
     let k_part = kt.div_ceil(s.parts);
     let chunks = k_part.div_ceil(s.kq);

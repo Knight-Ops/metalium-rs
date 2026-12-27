@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [A weight stream's sender does not wait for its own results](#a-weight-streams-sender-does-not-wait-for-its-own-results-2026-12-27-cards-0-and-1) | 2026-12-27 | `gate\|up` 1,378 -> 1,282 us, `down` 824 -> 738, bit for bit; Muse Glimmer's chunk of 960 314.7 -> 305.6 ms |
 | [A cache's write is dealt over the units](#a-caches-write-is-dealt-over-the-units-2026-12-26-cards-0-and-1) | 2026-12-26 | rows promised distinct, and joins of whole tiles as tile copies: Muse Glimmer's chunk of 960 337.1 -> 312.8 ms |
 | [SmolLM2-1.7B: which matrices can take BFP4 or BFP2](#smollm2-17b-which-matrices-can-take-bfp4-or-bfp2-2026-12-26-host-and-card-0) | 2026-12-26 | 24 of 96 in BFP4 passes the contract's floors (1.812 -> 1.560 GB); no mix with BFP2 does |
 | [SmolLM2-1.7B quantized offline to BFP4: what `refine`'s options add](#smollm2-17b-quantized-offline-to-bfp4-what-refines-options-add-2026-12-26-cards-0-and-1) | 2026-12-26 | none beats plain GPTQ: KL 0.074 in order, 0.080 `--equalize`, 0.079-0.124 `--align` |
@@ -360,6 +361,46 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## A weight stream's sender does not wait for its own results (2026-12-27, cards 0 and 1)
+
+Contract: performance's formats (BF16 `A`, BFP8 `B`, HiFi2); the bits are the blocked product's, eager and replayed. A streamed product's
+kernels alone, `B` never read, take 1,210 us of `gate|up`'s 1,378 and 680-690 of `down`'s 824 (`1798326753`, `1798326766`): the senders held
+the rest back, twice.
+
+- **A refill waited for a whole batch.** A sender multicasts chunk `c + 1` at the head of batch `c`'s scatter, and refills that ring slot three
+  chunks later. `streaming_segments` saw a gather land on what an earlier scatter reads and waited (`op::RELEASED`) until that batch was packed
+  and written. The transfer stream's reserve, in the same gather, already says the send is acknowledged. The batch is now waited for only where
+  no reserve covers the send, or where the refill lands on its results (`session::BatchTouch`).
+- **The mover walked a by-column `GATHER` at ~0.4 us a read.** The sender's reads are now plain `READ` entries (`weight_stream::column_reads`).
+
+| us, traced, card 1 | before (`1798326903`) | the first alone (`1798327534`) | both (`1798327860`) |
+|---|--:|--:|--:|
+| `gate\|up` `[30, 208, 624]` | 1,377.6 | 1,353.7 | **1,281.7** |
+| `down` `[30, 312, 208]` | 824.4 | 806.9 | **738.2** |
+| `q\|k\|v\|gate` `[30, 208, 136]` | 419.7 | 407.8 | **400.0** |
+| `o` `[30, 64, 208]` | - | 216.9 | 219.5 |
+
+| Muse Glimmer 1.5, eight layers over two cards, medians, ABAB | before (`1798333237`, `1798333874`) | after (`1798333554`, `1798333927`) |
+|---|--:|--:|
+| a chunk of 960 rows | 65.09, 64.55 ms | **63.61, 63.67 ms** (-1.8%) |
+| a round of 8 tokens a slot | 28.36, 28.12 ms | 28.06, 27.94 ms |
+
+Four layers on the card's clock (`1798331980`): `gate|up` 1,463 -> ~1,325 us, `down` 957 -> 909, `q|k|v|gate` 442 -> 414, the chunk 34.47 -> 33.58 ms.
+
+| The whole model, 52 layers, four slots of 8,192, medians, ABBA | before (`1798338416`, `1798339490`) | after (`1798338874`, `1798339328`) |
+|---|--:|--:|
+| a chunk of 960 rows (32 a run) | 316.5, 312.9 ms | **306.0, 305.2 ms** (-2.9%) |
+| a round of 8 tokens a slot, greedy | 78.44, 78.34 ms | 78.33, 78.36 ms |
+
+One earlier run of the change had said 312.1 ms (`1798329320`), against 312.8 before it on another day (`1798323469`): a chunk's median moves by a
+few ms from run to run, so a gain of 3% needs the arms in turn.
+
+What is left of the kernels' time over the arithmetic is at a subblock's end: the partial's load and the pack, about a third. What did not
+work: [failed-approaches.md](failed-approaches.md), "Weight streaming's senders".
+
+**A latent fault, fixed.** With all of `K` in one chunk and several subblocks a unit, the packer, two chunks ahead of NC, writes a result over one
+not yet sent. No product of Glimmer's is cut so; the builder now refuses it and `choose` takes two chunks.
 
 ## A cache's write is dealt over the units (2026-12-26, cards 0 and 1)
 
