@@ -35,8 +35,12 @@ TT_GEN_MODEL=smollm2-1.7b-instruct TT_GEN_CHECKPOINT=<absolute dir> cargo xtask 
     --filter silicon_bench_models::traced_generation_stream_ceiling                    # its speed; BFP8 without the dir
 ```
 
-`tt-quant` without arguments lists every option. The model is SmolLM2-1.7B-Instruct; another needs `Stages`
-(`src/stages.rs`): its layers one at a time, the activation each matrix reads, and which matrices inference fuses.
+`tt-quant` without arguments lists every option. The model is SmolLM2-1.7B-Instruct. `quantize --model muse-glimmer-1.5` takes
+Muse Glimmer 1.5 too, one layer in memory at a time (`src/glimmer.rs`): on the host about 8 minutes and 2.9 GB of bank a layer
+(`--layers N` for the first N). The other commands need a model held whole and do not take it yet.
+
+Another model needs `Stages` (`src/stages.rs`): its layers one at a time, the activation each matrix reads, and which matrices
+inference fuses. To be scored, exported or refined it needs `Whole` as well.
 
 | Command | What it does |
 |---|---|

@@ -12,7 +12,7 @@ use tt_layout::bfp::BfpFormat;
 use tt_models::quant::{Format, QuantManifest};
 
 use crate::bank::{bf16, plan_format};
-use crate::stages::Stages;
+use crate::stages::Whole;
 
 /// A tensor of the file that is not the base's: its type, shape and bytes.
 type Replaced = (Dtype, Vec<usize>, Vec<u8>);
@@ -29,7 +29,7 @@ pub struct Origin<'a> {
 /// Writes `model`, its matrices held as `formats` says (by stored matrix), into the directory
 /// `out`, which is then one like the base's. `file_name` is a parameter path's name in the file,
 /// and whether the file has it the other way around: `[outputs, inputs]`.
-pub fn write<M: Stages>(
+pub fn write<M: Whole>(
     out: &Path,
     origin: Origin,
     file_name: impl Fn(&str) -> (String, bool),

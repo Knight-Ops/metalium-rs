@@ -81,7 +81,7 @@ pub struct Index {
     /// SHA-256 of the calibration set's file.
     pub calibration: String,
     pub calibration_tokens: usize,
-    /// The model was [`Stages::equalized`] first.
+    /// The model was [`Whole::equalized`](crate::stages::Whole::equalized) first.
     #[serde(default)]
     pub equalized: bool,
     /// By matrix, then `<format>/<method>`.

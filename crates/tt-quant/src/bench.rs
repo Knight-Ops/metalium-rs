@@ -22,7 +22,7 @@ use tt_models::prompt_sets::{agreement, Agreement, Case};
 
 use crate::bank::{format_name, rounded, tensor, Bank, Method};
 use crate::calibrate::Sequence;
-use crate::stages::{Matrix, Stages};
+use crate::stages::{Matrix, Whole};
 
 /// How one matrix is held: `None` as the checkpoint has it (BF16).
 pub type Held = Option<(BfpFormat, Method)>;
@@ -75,7 +75,7 @@ fn rows(t: Tensor<Flex, 2>) -> (Vec<f32>, usize) {
 }
 
 /// The logits that predict each continuation token, the continuation fed (one causal pass).
-fn forced<M: Stages>(model: &M, case: &Case) -> Vec<Vec<f32>> {
+fn forced<M: Whole>(model: &M, case: &Case) -> Vec<Vec<f32>> {
     let fed = &case.continuation[..case.continuation.len() - 1];
     let tokens: Vec<i32> = case.prompt.iter().chain(fed).copied().collect();
     let (v, vocab) = rows(model.run(&tokens));
@@ -104,7 +104,7 @@ pub fn divergence(p: &[f32], q: &[f32], next: usize) -> (f64, f64, f64) {
 }
 
 impl<'a> Judge<'a> {
-    pub fn new<M: Stages>(model: &M, cases: &'a [Case], held_out: &'a [Sequence]) -> Self {
+    pub fn new<M: Whole>(model: &M, cases: &'a [Case], held_out: &'a [Sequence]) -> Self {
         Self {
             cases,
             held_out,
@@ -116,7 +116,7 @@ impl<'a> Judge<'a> {
         }
     }
 
-    pub fn score<M: Stages>(&self, model: &M) -> Score {
+    pub fn score<M: Whole>(&self, model: &M) -> Score {
         let got: Logits = self.cases.par_iter().map(|c| forced(model, c)).collect();
         let Agreement {
             top1,
@@ -182,7 +182,7 @@ impl<'a> Judge<'a> {
 }
 
 /// `model` with every matrix held as `held` says.
-pub fn hold<M: Stages>(
+pub fn hold<M: Whole>(
     model: &M,
     matrices: &[Matrix],
     bank: &Bank,

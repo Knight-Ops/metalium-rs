@@ -23,7 +23,7 @@ use burn_tt::{TtBackend, TtDevice, TtError, TtTensor};
 use tt_models::llama::{Llama, LlamaConfig};
 
 use crate::refine::{Moment, Products};
-use crate::stages::{site_of, Stages, Values};
+use crate::stages::{site_of, Values, Whole};
 
 type Hidden = Tensor<Flex, 3>;
 

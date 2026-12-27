@@ -18,7 +18,7 @@ use tt_quant::card::Card;
 use tt_quant::gptq::DAMP;
 use tt_quant::linalg::{cholesky, damped};
 use tt_quant::refine::{Host, Moment, Products};
-use tt_quant::stages::{replace, Stages};
+use tt_quant::stages::{replace, Stages, Whole};
 use tt_tests::burn_device::{with_device, Config};
 
 type Hidden = Tensor<Flex, 3>;

@@ -28,20 +28,25 @@ pub struct Matrix {
 /// A layer's inputs to its matrices, by site.
 pub type Sites = HashMap<String, Tensor<Flex, 3>>;
 
-/// What the quantizer asks of a model.
-pub trait Stages: Clone + Sync {
+/// What calibrating and rounding ask of a model: one layer at a time, so a model too large for
+/// the host can read each from its checkpoint ([`crate::glimmer`]).
+pub trait Stages: Sync {
     fn depth(&self) -> usize;
     fn matrices(&self) -> Vec<Matrix>;
     /// `[1, t, hidden]`.
     fn embed(&self, tokens: &[i32]) -> Tensor<Flex, 3>;
     /// Layer `index` over a whole sequence, and what each site saw.
     fn layer(&self, index: usize, x: Tensor<Flex, 3>) -> (Tensor<Flex, 3>, Sites);
+    /// The matrix `name`, `[inputs, outputs]`.
+    fn weight(&self, name: &str) -> Tensor<Flex, 2>;
+}
+
+/// A model held whole, which can be scored, changed and refined.
+pub trait Whole: Stages + Clone {
     /// What `site` of layer `index` sees over a whole sequence, computing little beyond it.
     fn site(&self, index: usize, x: Tensor<Flex, 3>, site: &str) -> Tensor<Flex, 3>;
     /// `[t, vocab]`: the prediction after every position.
     fn logits(&self, x: Tensor<Flex, 3>) -> Tensor<Flex, 2>;
-    /// The matrix `name`, `[inputs, outputs]`.
-    fn weight(&self, name: &str) -> Tensor<Flex, 2>;
     /// The same model with these matrices in place of its own.
     fn with_weights(self, weights: HashMap<String, Tensor<Flex, 2>>) -> Self;
 
@@ -79,7 +84,7 @@ pub fn strayed<B: Backend>(y: Tensor<B, 3>, target: Tensor<B, 3>) -> Tensor<B, 1
     ((y - target).powi_scalar(2).mean_dim(2) / own).mean()
 }
 
-/// [`Stages::site`] on any backend.
+/// [`Whole::site`] on any backend.
 pub fn site_of<B: Backend>(
     model: &Llama<B>,
     index: usize,
@@ -151,6 +156,60 @@ impl ModuleVisitor<Autodiff<Flex>> for Grads<'_> {
 }
 
 impl Stages for Llama<Flex> {
+    fn depth(&self) -> usize {
+        self.config().layers
+    }
+
+    fn matrices(&self) -> Vec<Matrix> {
+        (0..self.depth())
+            .flat_map(|layer| {
+                [
+                    ("self_attn.q_proj", "self_attn.qkv", "attn_in"),
+                    ("self_attn.k_proj", "self_attn.qkv", "attn_in"),
+                    ("self_attn.v_proj", "self_attn.qkv", "attn_in"),
+                    ("self_attn.o_proj", "self_attn.o_proj", "attn_ctx"),
+                    ("mlp.gate_proj", "mlp.gate_up", "mlp_in"),
+                    ("mlp.up_proj", "mlp.gate_up", "mlp_in"),
+                    ("mlp.down_proj", "mlp.down_proj", "mlp_hidden"),
+                ]
+                .map(|(kind, stored, site)| Matrix {
+                    name: format!("layers.{layer}.{kind}.weight"),
+                    kind,
+                    layer,
+                    stored: format!("layers.{layer}.{stored}.weight"),
+                    site,
+                })
+            })
+            .collect()
+    }
+
+    fn embed(&self, tokens: &[i32]) -> Tensor<Flex, 3> {
+        let ids = TensorData::new(tokens.to_vec(), [1, tokens.len()]);
+        Llama::embed(self, Tensor::<Flex, 2, Int>::from_data(ids, &FlexDevice))
+    }
+
+    fn layer(&self, index: usize, x: Tensor<Flex, 3>) -> (Tensor<Flex, 3>, Sites) {
+        let seen = Arc::new(Mutex::new(Sites::new()));
+        let tap: ActFn<Flex> = {
+            let seen = seen.clone();
+            Arc::new(move |name, t| {
+                let site = name.rsplit('.').next().unwrap_or(name);
+                seen.lock().unwrap().insert(site.to_string(), t.clone());
+                t
+            })
+        };
+        let y = self.whole_layer(index, x, Some(&tap));
+        let seen = std::mem::take(&mut *seen.lock().unwrap());
+        (y, seen)
+    }
+
+    fn weight(&self, name: &str) -> Tensor<Flex, 2> {
+        let (dims, v) = find(self, name);
+        Tensor::from_data(TensorData::new(v, dims), &FlexDevice)
+    }
+}
+
+impl Whole for Llama<Flex> {
     fn values(&self, name: &str) -> Values {
         find(self, name)
     }
@@ -209,64 +268,12 @@ impl Stages for Llama<Flex> {
         (loss.into_scalar() as f64, found)
     }
 
-    fn depth(&self) -> usize {
-        self.config().layers
-    }
-
-    fn matrices(&self) -> Vec<Matrix> {
-        (0..self.depth())
-            .flat_map(|layer| {
-                [
-                    ("self_attn.q_proj", "self_attn.qkv", "attn_in"),
-                    ("self_attn.k_proj", "self_attn.qkv", "attn_in"),
-                    ("self_attn.v_proj", "self_attn.qkv", "attn_in"),
-                    ("self_attn.o_proj", "self_attn.o_proj", "attn_ctx"),
-                    ("mlp.gate_proj", "mlp.gate_up", "mlp_in"),
-                    ("mlp.up_proj", "mlp.gate_up", "mlp_in"),
-                    ("mlp.down_proj", "mlp.down_proj", "mlp_hidden"),
-                ]
-                .map(|(kind, stored, site)| Matrix {
-                    name: format!("layers.{layer}.{kind}.weight"),
-                    kind,
-                    layer,
-                    stored: format!("layers.{layer}.{stored}.weight"),
-                    site,
-                })
-            })
-            .collect()
-    }
-
-    fn embed(&self, tokens: &[i32]) -> Tensor<Flex, 3> {
-        let ids = TensorData::new(tokens.to_vec(), [1, tokens.len()]);
-        Llama::embed(self, Tensor::<Flex, 2, Int>::from_data(ids, &FlexDevice))
-    }
-
-    fn layer(&self, index: usize, x: Tensor<Flex, 3>) -> (Tensor<Flex, 3>, Sites) {
-        let seen = Arc::new(Mutex::new(Sites::new()));
-        let tap: ActFn<Flex> = {
-            let seen = seen.clone();
-            Arc::new(move |name, t| {
-                let site = name.rsplit('.').next().unwrap_or(name);
-                seen.lock().unwrap().insert(site.to_string(), t.clone());
-                t
-            })
-        };
-        let y = self.whole_layer(index, x, Some(&tap));
-        let seen = std::mem::take(&mut *seen.lock().unwrap());
-        (y, seen)
-    }
-
     fn site(&self, index: usize, x: Tensor<Flex, 3>, site: &str) -> Tensor<Flex, 3> {
         site_of(self, index, x, site)
     }
 
     fn logits(&self, x: Tensor<Flex, 3>) -> Tensor<Flex, 2> {
         self.whole_logits(x)
-    }
-
-    fn weight(&self, name: &str) -> Tensor<Flex, 2> {
-        let (dims, v) = find(self, name);
-        Tensor::from_data(TensorData::new(v, dims), &FlexDevice)
     }
 
     fn with_weights(self, weights: HashMap<String, Tensor<Flex, 2>>) -> Self {

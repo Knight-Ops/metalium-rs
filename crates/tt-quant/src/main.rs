@@ -7,22 +7,26 @@ use std::path::{Path, PathBuf};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::TtDevice;
 use tt_layout::bfp::BfpFormat;
+use tt_models::glimmer::MUSE_GLIMMER_1_5;
 use tt_models::llama::{Llama, Precision, SMOLLM2_1_7B_INSTRUCT};
 use tt_models::load::weights_path;
-use tt_models::prompt_sets::{smollm2_1_7b, Case};
+use tt_models::prompt_sets::{muse_glimmer_1_5, smollm2_1_7b, Case};
 use tt_quant::bank::{format_name, Bank, Method, FORMATS, METHODS};
 use tt_quant::bench::{held_name, hold, Held, Judge, Score};
 use tt_quant::calibrate::{self, leak, Sequence};
 use tt_quant::card::{batch_of, Card};
 use tt_quant::checkpoint;
+use tt_quant::glimmer::Streamed;
 use tt_quant::refine::{refine, Host, Options};
 use tt_quant::solve::{frontier, sensitivity, Mix, Unit};
-use tt_quant::stages::{Matrix, Stages};
+use tt_quant::stages::{Matrix, Stages, Whole};
 
 const USAGE: &str = "\
-tt-quant quantize --data DIR [--bank DIR] [--equalize]
+tt-quant quantize --data DIR [--bank DIR] [--equalize] [--model NAME] [--layers N]
     Every matrix in BFP8, BFP4 and BFP2 (GPTQ against DIR/calibration.jsonl), into the bank.
     --equalize: with outputs of a size put side by side first, which the other commands follow.
+    --model: smollm2-1.7b-instruct (default) or muse-glimmer-1.5, read a layer at a time, which only
+    quantize takes so far. --layers: its first N layers, to time or try something.
 tt-quant bench --data DIR [--bank DIR] [--held-out N] [--only TEXT | --checkpoint DIR]
     What each format and method costs, by kind of matrix, on the prompt set and on N sequences of
     DIR/held-out.jsonl (default 16). A row a line, and DIR/bench.jsonl. --only: rows whose name has TEXT.
@@ -44,9 +48,11 @@ tt-quant refine --data DIR --all FORMAT | --max-kl X | --target-gb X [--out DIR]
     calibration set, to see how far a score moves with it.
 
 DIR is what crates/tt-quant/reference/calibration_set.py wrote. The bank is DIR/bank by default.
-The model is SmolLM2-1.7B-Instruct (cargo xtask fetch-weights --model smollm2-1.7b-instruct).";
+The weights are cargo xtask fetch-weights --model NAME's.";
 
 struct Args {
+    model: String,
+    layers: Option<usize>,
     data: PathBuf,
     bank: PathBuf,
     held_out: usize,
@@ -66,6 +72,8 @@ struct Args {
 
 fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut a = Args {
+        model: NAME.into(),
+        layers: None,
         data: PathBuf::new(),
         bank: PathBuf::new(),
         held_out: 16,
@@ -103,6 +111,8 @@ fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, String> {
             "--bank" => a.bank = PathBuf::from(value),
             "--out" => a.out = Some(PathBuf::from(value)),
             "--checkpoint" => a.checkpoint = Some(PathBuf::from(value)),
+            "--model" => a.model = value,
+            "--layers" => a.layers = Some(count()?),
             "--only" => a.only = Some(value),
             "--held-out" => a.held_out = count()?,
             "--text" => a.text = count()?,
@@ -130,12 +140,16 @@ fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, String> {
 fn main() {
     let mut argv = std::env::args().skip(1);
     let task = argv.next();
+    let whole = |a: Args| match a.model.as_str() {
+        NAME => Ok(a),
+        other => Err(format!("{other}: only quantize takes it so far")),
+    };
     let done = match task.as_deref() {
         Some("quantize") => args(argv).and_then(|a| quantize(&a)),
-        Some("bench") => args(argv).and_then(|a| bench(&a)),
-        Some("solve") => args(argv).and_then(|a| solve(&a)),
-        Some("refine") => args(argv).and_then(|a| refined(&a)),
-        Some("export") => args(argv).and_then(|a| export(&a)),
+        Some("bench") => args(argv).and_then(whole).and_then(|a| bench(&a)),
+        Some("solve") => args(argv).and_then(whole).and_then(|a| solve(&a)),
+        Some("refine") => args(argv).and_then(whole).and_then(|a| refined(&a)),
+        Some("export") => args(argv).and_then(whole).and_then(|a| export(&a)),
         _ => Err(USAGE.to_string()),
     };
     if let Err(e) = done {
@@ -178,10 +192,24 @@ fn sequences(path: &Path, cases: &[Case]) -> Result<(Vec<Sequence>, String), Str
     }
 }
 
+const GLIMMER: &str = "muse-glimmer-1.5";
+
 fn quantize(a: &Args) -> Result<(), String> {
-    let (set, digest) = sequences(&a.data.join("calibration.jsonl"), &smollm2_1_7b::CASES)?;
-    let model = model(a.equalize)?;
-    let bank = Bank::build(&a.bank, NAME, &model, &set, &digest, a.equalize)?;
+    match a.model.as_str() {
+        NAME => quantized(a, &model(a.equalize)?, &smollm2_1_7b::CASES),
+        GLIMMER if a.equalize => Err("--equalize does not know Glimmer's layers".into()),
+        GLIMMER => {
+            let depth = a.layers.unwrap_or(MUSE_GLIMMER_1_5.layers);
+            let model = Streamed::muse_glimmer_1_5(depth)?;
+            quantized(a, &model, &muse_glimmer_1_5::CASES)
+        }
+        other => Err(format!("no model {other}\n\n{USAGE}")),
+    }
+}
+
+fn quantized<M: Stages>(a: &Args, model: &M, cases: &[Case]) -> Result<(), String> {
+    let (set, digest) = sequences(&a.data.join("calibration.jsonl"), cases)?;
+    let bank = Bank::build(&a.bank, &a.model, model, &set, &digest, a.equalize)?;
     // The squared error of a product as a share of its square, by kind (geometric mean).
     let kinds = kinds(&model.matrices());
     println!("| matrix | format | packer | nearest | gptq |\n|---|---|--:|--:|--:|");

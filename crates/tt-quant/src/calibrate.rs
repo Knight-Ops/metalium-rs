@@ -84,8 +84,11 @@ pub fn run<M: Stages>(
     for layer in 0..model.depth() {
         let mut moments: BTreeMap<String, Moment> = BTreeMap::new();
         let mut waiting: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+        let started = std::time::Instant::now();
+        let mut running = std::time::Duration::ZERO;
         // Sequences side by side, their inputs added in order, so the sums do not depend on it.
         for some in hidden.chunks_mut(rayon::current_num_threads()) {
+            let since = std::time::Instant::now();
             let seen: Vec<_> = some
                 .par_iter_mut()
                 .map(|x| {
@@ -94,6 +97,7 @@ pub fn run<M: Stages>(
                     sites
                 })
                 .collect();
+            running += since.elapsed();
             for (site, t) in seen.into_iter().filter(|_| layer >= from).flatten() {
                 let [n, t_, width] = t.dims();
                 let values = t.into_data().to_vec::<f32>().expect("F32 activations");
@@ -116,6 +120,10 @@ pub fn run<M: Stages>(
                 add_second_moment(rows, m.width, &mut m.sum);
             }
         }
+        eprintln!(
+            "layer {layer}: run in {running:.1?}, moments in {:.1?}",
+            started.elapsed() - running
+        );
         if layer >= from {
             each(layer, moments);
         }

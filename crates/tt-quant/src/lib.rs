@@ -21,6 +21,7 @@ pub mod calibrate;
 pub mod card;
 pub mod checkpoint;
 pub mod equalize;
+pub mod glimmer;
 pub mod gptq;
 pub mod grid;
 pub mod linalg;
