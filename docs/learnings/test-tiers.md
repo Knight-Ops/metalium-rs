@@ -16,8 +16,8 @@ lists the silent differences.
 
 - **A model workload** is marked `#[cfg_attr(not(feature = "silicon"), ignore = "model workload, silicon tier:
   ...")]`. It compiles on ttsim and shows as ignored. The `silicon` feature removes the attribute.
-- **It must match a `SMOKE` filter** in `xtask/src/silicon.rs`: that is its only routine run. One that needs more than
-  the default 120 s needs a `LONG` entry too.
+- **It must match a `SMOKE` filter** in `xtask/src/silicon/smoke.rs`: that is its only routine run. One that needs more than
+  the default 120 s needs a `LONG` entry (`xtask/src/silicon/long.rs`) too.
 - **Pretrained models** need `cargo xtask fetch-weights`.
 - **An exploratory probe** is a plain `#[ignore]`. The silicon runner selects it only with `--include-ignored`.
 - **A single layer or op that tests a mechanism may stay on ttsim**, whatever its shape: `step17_resident`,

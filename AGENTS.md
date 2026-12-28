@@ -97,7 +97,7 @@ dead references in the Markdown. A change that lowers a count lowers its ceiling
 **Test tiers** ([test-tiers.md](docs/learnings/test-tiers.md)). ttsim validates encodings, single kernels and ops, firmware
 records, and risky instructions before silicon. Model workloads (MNIST, decoders, training loops, multi-layer stacks) never
 run on ttsim: such a gate is `#[cfg_attr(not(feature = "silicon"), ignore = "model workload, ...")]` and needs a `SMOKE`
-entry in `xtask/src/silicon.rs`, its only routine run. burn-flex is the CPU oracle at model scale.
+entry in `xtask/src/silicon/smoke.rs`, its only routine run. burn-flex is the CPU oracle at model scale.
 
 **Never execute silicon tests with plain `cargo test`.** Use the isolated runner:
 
