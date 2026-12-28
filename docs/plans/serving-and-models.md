@@ -25,7 +25,7 @@ and close the remaining Qwen4-35B-A3B and Muse Glimmer 1.5 performance/quality g
 ### Step 1: Paged KV cache and per-sequence positions
 
 Files: [kv_cache.rs](../../crates/tt-models/src/kv_cache.rs), `crates/tt-kernels/src/attention*.rs`,
-[slots.rs](../../crates/tt-serve/src/slots.rs).
+[slots.rs](../../crates/tt-serve/src/slots.rs) and its `slots/`.
 
 1. **Shared block pool (`BlockTable`).**
    - Divide KV cache GDDR into fixed-size blocks (64 or 128 tokens — matching tile-row multiples so no BFP exponent

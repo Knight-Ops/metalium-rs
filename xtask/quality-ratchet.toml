@@ -199,9 +199,6 @@ panics = 5
 undocumented_unsafe = 0
 unwraps = 10
 
-[crates.tt-serve.lines]
-"src/slots.rs" = 1107
-
 [crates.tt-tests]
 clippy_allows = 43
 env_reads = 273
