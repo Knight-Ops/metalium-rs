@@ -111,7 +111,7 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
 - **Scope:**
   - `KernelConfig`: parse and validate all 49 `TT_*` env vars once at startup without panicking (replacing inconsistent `!= "0"` / `== "1"` / panicking parsers).
   - Bounded `MemoCache<K, V>`: drop-in replacement for 25+ unbounded `OnceLock<Mutex<HashMap<K, V>>>` caches.
-  - `IntervalFreeList`: coalescing `BTreeMap<u64, u64>` allocator replacing 3 copies (`tensor.rs`, `program_cache.rs`, `scratch.rs`).
+  - `IntervalFreeList`: coalescing `BTreeMap<u64, u64>` allocator replacing 3 copies (`tensor/alloc.rs`, `program_cache.rs`, `scratch.rs`).
   - `KernelError` (`thiserror`): foundation consolidating 22 fragmented `*Error` enums and 26+ `Result<_, String>` returns.
   - `parallel::par_map`: shared scoped thread mapper replacing 4 ad-hoc `thread::scope` helpers.
   - `sfpu/op_kind.rs`: closed `enum SfpuOp` with temporary `TryFrom<u32>` bridge for incremental migration in Wave 2.
@@ -154,14 +154,14 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
   - Replace 43 `too_many_arguments` with `*Params` structs; break up `matmul_dram_holding` (548L), `store_trace` (358L), `end_trace_inner` (354L), `enqueue_work_inner` (335L), and `Session::open` (314L).
 - **Gate:** Byte-identical `TT_PROBE_TRACE_DIGEST=1`, `cargo test -p tt-kernels`, silicon decode bench confirming reduced replay host time.
 
-### `W2.B` — `tensor.rs` (19.3k LOC) split, `DramTensor` encapsulation & cache cleanup
-- **Owned files:** `crates/tt-kernels/src/tensor.rs` → `crates/tt-kernels/src/tensor/{mod,error,layout,alloc,padding,dma,matmul_work,block_cache,eltwise_work,reduce_work,movement_work,tests}.rs`.
+### `W2.B` — `tensor/`: `DramTensor` encapsulation & cache cleanup
+- **Owned files:** `crates/tt-kernels/src/tensor.rs`, `crates/tt-kernels/src/tensor/**` (split; the products are in `tensor/matmul_dram/`).
 - **Scope:**
   - Encapsulate `DramTensor` fields (`rows`, `cols`, `elem`, `placement`) behind accessors + validated constructors and add RAII `ScopedDramTensor` guard.
   - Adopt `free_list::IntervalFreeList`, `memo::MemoCache` (replacing 5 unbounded caches), and `KernelConfig` (removing panics on `TT_OPERAND_REUSE`/`TT_MATMUL_BLOCK`).
   - Introduce `MatmulPrefetchSpec`/`RowStatSpec` removing 22 `too_many_arguments` (including 18-param `matmul_dram_prefetching_into` and its 4-`bool` soup).
-  - Split `softmax_short_rows` (376L), `row_statistic_apply_from` (374L), and `gather_rows` (338L).
-  - Gate 18 `PROBE_*` statics behind `test-probes`; wrap global `MEASURED`/`DISK` condvar state in `BlockChoiceStore`.
+  - Split `softmax_short_rows` (`softmax_short.rs`, 369L), `row_statistic_apply_from` (`row_normalize.rs`, 364L), `gather_rows` (`gather.rs`, 336L), and `matmul_dram_prefetching_into` (`matmul_dram.rs`, 330L).
+  - Gate 18 `PROBE_*` statics behind `test-probes`; wrap global `MEASURED`/`DISK` condvar state (`matmul_dram/{measured,thin,choices_file}.rs`) in `BlockChoiceStore`.
 - **Gate:** `cargo test -p tt-kernels` + byte-identical `TT_PROBE_TRACE_DIGEST=1`.
 
 ### `W2.C` — `sfpu/` (`sfpu/ops.rs` 6.8k LOC + `SfpuOp` exhaustiveness)

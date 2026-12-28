@@ -5,7 +5,7 @@ out why a product is slow. Most of a language model's time is products, so most 
 them.
 
 Code, under `crates/tt-kernels/src/`: `tile_op/matmul.rs` (the kernels), `tile_op/{dst,reuse,multicast}.rs`,
-`tensor.rs` (planning), `session.rs` (`matmul_dram*`, timing candidates), `shortlist.rs`. What Burn sees of a product
+`tensor/matmul_dram.rs` and `tensor/matmul_dram/` (planning), `session.rs` (`matmul_dram*`, timing candidates), `shortlist.rs`. What Burn sees of a product
 (ranks, dtypes, `MatmulMode`) is in [burn-op-notes.md](burn-op-notes.md); formats are in
 [storage-formats.md](storage-formats.md).
 

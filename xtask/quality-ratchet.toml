@@ -131,7 +131,6 @@ unwraps = 843
 "src/sfpu/ops.rs" = 6763
 "src/sfpu/reduce.rs" = 2058
 "src/sfpu/sort.rs" = 1368
-"src/tensor.rs" = 19474
 "src/tile_op/matmul.rs" = 1001
 "src/tile_op/multicast.rs" = 1048
 "src/tile_op/reuse.rs" = 1162

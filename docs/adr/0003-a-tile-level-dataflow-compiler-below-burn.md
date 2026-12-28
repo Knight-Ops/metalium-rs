@@ -5,6 +5,8 @@ status: "accepted"
 affected_paths:
   - "docs/learnings/dataflow-compiler.md"
   - "crates/tt-kernels/src/tensor.rs"
+  - "crates/tt-kernels/src/tensor/work.rs"
+  - "crates/tt-kernels/src/tensor/matmul_dram.rs"
   - "crates/tt-kernels/src/session.rs"
   - "crates/tt-kernels/src/l1.rs"
   - "crates/tt-kernels/src/residency.rs"
