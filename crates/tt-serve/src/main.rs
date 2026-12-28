@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use burn_tt::LayoutSpec;
+use tracing::{error, info, warn};
 use tt_models::quant::Format;
 use tt_serve::api::{open, router, AppState, Open};
 use tt_serve::models::{self, EngineConfig, Model};
@@ -20,7 +21,7 @@ use tt_serve::slots::Policy;
 use tt_serve::stop::{Phase, Stop};
 use tt_serve::text::Text;
 use tt_serve::watch::{Limits, Watch};
-use tt_serve::{record, service};
+use tt_serve::{log, record, service};
 
 const USAGE: &str = "\
 tt-serve: an OpenAI-compatible server for a model on Blackhole cards
@@ -74,6 +75,9 @@ OPTIONS:
                        without it anyone who can reach the address is served
   --record <dir>       keep every request and its reply there, all that they say, for
                        `tt-serve-replay`; files only you can read (default: nothing is kept)
+  --log <what>         what is said on standard error: error, warn (requests refused, and why), info (the
+                       default: how each reply ended as well), debug (each request as it comes, without
+                       its text) or trace (its text too); or levels by module, tt_serve::log=trace
   --weights <dir>      where the checkpoints are, a directory each (default: this repository's
                        vendor/weights)
   --config <file>      these options from a TOML file, `context = \"128k\"` for `--context 128k`; one
@@ -100,6 +104,7 @@ struct Args {
     key: Option<String>,
     /// Where requests and replies are kept.
     record: Option<PathBuf>,
+    log: log::Filter,
     /// Only say whether it could start.
     check: bool,
 }
@@ -134,6 +139,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut limits = Limits::default();
     let mut key = None;
     let mut record = None;
+    let mut log = log::Filter::default();
     let mut check = false;
     let mut weights = None;
     let list = |v: &str| -> Result<Vec<usize>, String> {
@@ -231,6 +237,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--api-key-file" => key = Some(service::key(Path::new(&value()?))?),
             "--record" => record = Some(PathBuf::from(value()?)),
+            "--log" => log = value()?.parse().map_err(|e| format!("--log {e}"))?,
             "--weights" => {
                 let dir = PathBuf::from(value()?);
                 if !dir.is_dir() {
@@ -284,6 +291,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         limits,
         key,
         record,
+        log,
         check,
     })
 }
@@ -302,9 +310,10 @@ fn main() {
             });
         }
     };
+    log::start(args.log.clone());
     if let Err(e) = run(args) {
         let (Failed::Before(why) | Failed::Cards(why)) = &e;
-        eprintln!("error: {why}");
+        error!("{why}");
         std::process::exit(match e {
             Failed::Before(_) => tt_serve::service::NOT_STARTED,
             Failed::Cards(_) => 1,
@@ -337,20 +346,20 @@ fn run(args: Args) -> Result<(), Failed> {
         let missing = service::missing(&model.dir(), &args.config.layout.cards, args.bind);
         return match missing.is_empty() {
             true => {
-                eprintln!("tt-serve: nothing is missing to serve {}", model.name());
+                info!("nothing is missing to serve {}", model.name());
                 Ok(())
             }
             false => Err(missing.join("\nerror: ").into()),
         };
     }
     if args.key.is_none() && !args.bind.ip().is_loopback() {
-        eprintln!(
-            "tt-serve: warning: anyone who can reach {} is served: give an --api-key-file",
+        warn!(
+            "anyone who can reach {} is served: give an --api-key-file",
             args.bind
         );
     }
-    eprintln!(
-        "tt-serve: loading {} on {:?}, {} positions",
+    info!(
+        "loading {} on {:?}, {} positions",
         model.name(),
         args.config.layout,
         args.config.max_len
@@ -364,7 +373,7 @@ fn run(args: Args) -> Result<(), Failed> {
                 k.pcc
             )
         });
-        eprintln!("tt-serve: with matrices in fewer bits ({goal}{kept})");
+        info!("with matrices in fewer bits ({goal}{kept})");
     }
     let stop = Stop::on_signals(args.grace)?;
     // Before the minutes of loading: an address in use is found now, and clients are told to wait.
@@ -386,7 +395,7 @@ fn serve(args: Args, text: Text, open: Open, stop: Stop) -> Result<(), String> {
     let (model, slots) = (args.config.model, args.config.slots);
     let engine = match models::start(args.config, &stop) {
         Err(e) if stop.phase() >= Phase::Stopping => {
-            eprintln!("tt-serve: stopped before it served: {e}");
+            info!("stopped before it served: {e}");
             return Ok(());
         }
         started => started?,
@@ -397,15 +406,15 @@ fn serve(args: Args, text: Text, open: Open, stop: Stop) -> Result<(), String> {
         return ended
             .map_err(|_| "the engine thread panicked: the cards may need a reset".to_string())?;
     }
-    eprintln!(
-        "tt-serve: loaded in {:.1} s, traces built in {:.1} s, {} positions",
+    info!(
+        "loaded in {:.1} s, traces built in {:.1} s, {} positions",
         engine.ready.load_secs, engine.ready.build_secs, engine.ready.max_len
     );
     // Where that went, stage by stage and trace by trace.
-    eprintln!("{}", burn_tt::startup::report());
+    info!("{}", burn_tt::startup::report());
     if engine.ready.kept + engine.ready.kept_host > 0 {
-        eprintln!(
-            "tt-serve: room for {} tokens of earlier conversations on the cards, {} in the host's memory",
+        info!(
+            "room for {} tokens of earlier conversations on the cards, {} in the host's memory",
             engine.ready.kept, engine.ready.kept_host
         );
     }
@@ -413,8 +422,8 @@ fn serve(args: Args, text: Text, open: Open, stop: Stop) -> Result<(), String> {
     burn_tt::snapshot::prune();
     // Several slots are sampled by the host, from logits read back.
     if model != Model::MuseGlimmer1_5 && slots == 1 {
-        eprintln!(
-            "tt-serve: note: the first sampled token after each decode length captures its choice \
+        info!(
+            "the first sampled token after each decode length captures its choice \
              once (~0.6 s on inkling-2-mini over two cards); after that a sampled token costs \
              ~1-5 ms more than a greedy one (crates/tt-serve/README.md)"
         );
@@ -437,10 +446,7 @@ fn serve(args: Args, text: Text, open: Open, stop: Stop) -> Result<(), String> {
     });
     let mut routes = router(state);
     if let Some(dir) = &args.record {
-        eprintln!(
-            "tt-serve: every request and reply is kept in {}",
-            dir.display()
-        );
+        info!("every request and reply is kept in {}", dir.display());
         routes = record::recorded(routes, dir)?;
     }
     if let Some(key) = args.key {
