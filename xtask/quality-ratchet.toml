@@ -18,7 +18,6 @@ unwraps = 41
 "src/fusion/mod.rs" = 1022
 "src/ops.rs" = 10448
 "src/server.rs" = 11055
-"src/tensor.rs" = 1101
 # One item: goes under 1,000 when `Engine` is cut into sub-traits.
 "src/tp/engine.rs" = 2260
 
