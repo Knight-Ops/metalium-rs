@@ -201,7 +201,6 @@ unwraps = 10
 
 [crates.tt-serve.lines]
 "src/api.rs" = 1395
-"src/models.rs" = 1199
 "src/slots.rs" = 1107
 "src/text.rs" = 1342
 

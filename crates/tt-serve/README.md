@@ -356,10 +356,10 @@ reading it.
 ### Adding a model
 
 Pin its `tokenizer.json` and chat template beside its weights. Then add its `Model` variant with every default in
-`src/models.rs` (family, cards, context, chunks, trained length), its loading in `with_decoder` or `with_slots`, and
-its `Family` in `src/text.rs` if its replies are marked in a new way. For tools, a `Format` in `src/tools/`, what
-opens a call in `Text::open`, and its `Markup` in `src/grammar.rs`. Hold its chat template to the reference's ids
-(`reference/*.py`, `tests/text_against_huggingface.rs`) and give it a gate in `silicon_serve`.
+`src/models.rs` (family, cards, context, chunks, trained length), its loading in `with_decoder` or `with_slots`
+(`src/models/load.rs`), and its `Family` in `src/text.rs` if its replies are marked in a new way. For tools, a `Format`
+in `src/tools/`, what opens a call in `Text::open`, and its `Markup` in `src/grammar.rs`. Hold its chat template
+to the reference's ids (`reference/*.py`, `tests/text_against_huggingface.rs`) and give it a gate in `silicon_serve`.
 
 ## Tests
 
