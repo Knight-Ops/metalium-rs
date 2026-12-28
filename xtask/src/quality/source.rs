@@ -6,6 +6,7 @@ use super::Metric;
 /// What is counted in one file.
 #[derive(Debug, Default)]
 pub struct Source {
+    /// Its lines, without those of test-only items.
     pub lines: usize,
     pub hits: Vec<Hit>,
     pub pulls: Vec<Pull>,
@@ -44,12 +45,10 @@ pub fn scan(src: &str, is_config: bool) -> Result<Source, String> {
     let mut scan = Scan {
         test: vec![false; lexed.tokens.len()],
         lx: &lexed,
-        out: Source {
-            lines: src.lines().count(),
-            ..Source::default()
-        },
+        out: Source::default(),
     };
     scan.items();
+    scan.out.lines = src.lines().count() - scan.test_lines();
     scan.panics();
     scan.unsafes();
     if !is_config {
@@ -82,6 +81,24 @@ impl Scan<'_> {
     fn hit(&mut self, metric: Metric, at: usize) {
         let line = self.lx.tokens.get(at).map_or(0, |t| t.line);
         self.out.hits.push(Hit { metric, line });
+    }
+
+    /// The lines that hold test-only items, from each one's first token to its last.
+    fn test_lines(&self) -> usize {
+        let tokens = self.lx.tokens.iter().map(|t| t.line);
+        let mut count = 0;
+        // The line of the test-only token before this one, in the same run of them.
+        let mut before: Option<usize> = None;
+        let mut counted = 0;
+        for (line, &test) in tokens.zip(&self.test) {
+            if test {
+                let from = before.map_or(line, |b| b + 1).max(counted + 1);
+                count += (line + 1).saturating_sub(from);
+                counted = counted.max(line);
+            }
+            before = test.then_some(line);
+        }
+        count
     }
 
     /// Attributes, test-only ranges, and the files pulled in.

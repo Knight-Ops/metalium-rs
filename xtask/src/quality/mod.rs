@@ -47,8 +47,9 @@ usage: cargo xtask check-quality [--tighten | --list [<crate>]...]
   undocumented_unsafe  unsafe blocks and impls without a `// SAFETY:` comment right above them
                        or above their statement
   unwraps              .unwrap() and .unwrap_err(), not in test code
-  lines                a hand-written file outside tests/, benches/ and examples/ has at most
-                       1,000 lines, inline test modules included; one that was longer has its own cap
+  lines                a hand-written file outside tests/, benches/ and examples/ over 2,500 lines,
+                       test-only items not counted, is listed with its ceiling and the reason in a
+                       comment. From 1,000 lines a file is only noted: ask whether it does one job
 
   Also: tt-isa and tt-firmware have no external dependency, no Clippy lint is allowed for the
   whole workspace, and every relative link, anchor and file name in backticks in the tracked
@@ -61,10 +62,13 @@ usage: cargo xtask check-quality [--tighten | --list [<crate>]...]
 
 const RATCHET: &str = "xtask/quality-ratchet.toml";
 
-/// The most lines a hand-written file may have, unless the ratchet lists it.
-const LINE_CAP: usize = 1000;
+/// From here a hand-written file is worth a look. Length alone is no defect, so nothing fails.
+const NOTED_FILE: usize = 1000;
 
-/// Files a generator writes: exempt from [`LINE_CAP`], and from nothing else.
+/// A hand-written file over this many lines is listed in the ratchet, with a reason, or fails.
+const LONG_FILE: usize = 2500;
+
+/// Files a generator writes: exempt from [`LONG_FILE`], and from nothing else.
 const GENERATED: &[&str] = &[
     "crates/burn-tt/src/generated/ops.rs",
     "crates/tt-firmware/src/ttinsn_programs.in",
@@ -130,8 +134,10 @@ struct Found {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Counts {
     found: Vec<Found>,
-    /// The hand-written files over [`LINE_CAP`], from the crate's folder, with their lengths.
+    /// The hand-written files over [`LONG_FILE`], from the crate's folder, with their lengths.
     long_files: BTreeMap<String, usize>,
+    /// Those over [`NOTED_FILE`] and no longer than that.
+    noted_files: BTreeMap<String, usize>,
 }
 
 impl Counts {
@@ -277,7 +283,7 @@ fn print_totals(survey: &Survey, docs: &docs::Report, texts: &Texts) {
         })
         .collect();
     println!(
-        "ok: {} crates within their ceilings: {}; {} files over {LINE_CAP} lines within their own; \
+        "ok: {} crates within their ceilings: {}; {} files over {LONG_FILE} lines within their own; \
          {} links and {} file names in {} documents lead somewhere",
         survey.crates.len(),
         totals.join(", "),
@@ -286,6 +292,12 @@ fn print_totals(survey: &Survey, docs: &docs::Report, texts: &Texts) {
         docs.paths,
         texts.keys().filter(|p| p.ends_with(".md")).count(),
     );
+    let noted: usize = survey.crates.values().map(|c| c.noted_files.len()).sum();
+    if noted > 0 {
+        println!(
+            "note: {noted} files of {NOTED_FILE} to {LONG_FILE} lines: does each do one job? `--list` names them"
+        );
+    }
 }
 
 /// Whether the check reads this file's text.
@@ -438,8 +450,15 @@ fn survey(texts: &Texts, exists: impl Fn(&str) -> bool) -> Result<Survey, String
                 });
             }
         }
-        if source.lines > LINE_CAP && !is_test && !GENERATED.contains(&path.as_str()) {
-            counts.long_files.insert(inside.to_string(), source.lines);
+        if !is_test && !GENERATED.contains(&path.as_str()) {
+            let files = if source.lines > LONG_FILE {
+                &mut counts.long_files
+            } else if source.lines > NOTED_FILE {
+                &mut counts.noted_files
+            } else {
+                continue;
+            };
+            files.insert(inside.to_string(), source.lines);
         }
     }
 
@@ -594,7 +613,7 @@ fn print_hits(survey: &Survey, texts: &Texts, crates: &[String]) -> Result<(), S
                 );
             }
         }
-        for (file, lines) in &counts.long_files {
+        for (file, lines) in counts.long_files.iter().chain(&counts.noted_files) {
             println!("lines: {name}: {file}: {lines}");
         }
     }
