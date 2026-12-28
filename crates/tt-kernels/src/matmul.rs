@@ -1427,7 +1427,10 @@ impl BlockStreamLayout {
         let b_at = match b_top {
             true => {
                 let b = l1.addr(BLOCK_B_TOP);
-                [b, b + (kq * nb) as u64 * slots.b]
+                let upper = b + (kq * nb) as u64 * slots.b;
+                // The first chunk's half is the upper one, which fewer of the ops before reach: the
+                // product waits for the first chunk's reads, and computes it under the second's.
+                [upper, b]
             }
             false => BLOCK_B.map(|b| l1.addr(b)),
         };

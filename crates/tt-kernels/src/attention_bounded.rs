@@ -331,7 +331,16 @@ fn error(what: impl std::fmt::Display) -> TensorError {
     TensorError::Shape(format!("bounded attention: {what}"))
 }
 
-fn plan([kt, nt, dvt]: [usize; 3], g: usize, kv_slot: u64) -> Option<Slots> {
+fn plan(tiles: [usize; 3], g: usize, kv_slot: u64) -> Option<Slots> {
+    plan_in(crate::l1::arena(), tiles, g, kv_slot)
+}
+
+fn plan_in(
+    arena: tt_isa::l1::Region,
+    [kt, nt, dvt]: [usize; 3],
+    g: usize,
+    kv_slot: u64,
+) -> Option<Slots> {
     let mut req = Requirements::new(1);
     let mut take = |name, tiles: usize, slot: u64| {
         req.scratch(name, tiles as u64 * slot, tt_isa::dram::ALIGN, 0..1)
@@ -350,7 +359,7 @@ fn plan([kt, nt, dvt]: [usize; 3], g: usize, kv_slot: u64) -> Option<Slots> {
     let loaded = req.semaphore("bounded loaded", 0, 0..1);
     let stored = req.semaphore("bounded stored", 0, 0..1);
     let quotient_free = req.semaphore("bounded quotient free", 1, 0..1);
-    let plan = req.plan(crate::l1::arena()).ok()?;
+    let plan = req.plan(arena).ok()?;
     let sems = MatmulSemaphores::planned(&plan, sems);
     Some(Slots {
         q: plan.addr(q),
@@ -386,6 +395,30 @@ pub fn fits([d, lb, dv]: [usize; 3], g: usize, kv: Elem) -> bool {
     g > 0
         && [d, lb, dv].into_iter().all(whole)
         && kv_route(kv).is_some_and(|r| plan([d / 32, lb / 32, dv / 32], g, r.b_slot()).is_some())
+}
+
+/// Whether such a block lies in the arena's first two thirds, clear of the ring's half that the next
+/// product's first chunk of weights is read into (`matmul::BlockStreamLayout::placed`): its units
+/// then read those weights under this op.
+fn leaves_room([d, lb, dv]: [usize; 3], g: usize, kv: Elem) -> bool {
+    let mut arena = crate::l1::arena();
+    arena.end -= arena.len() / 3;
+    let tiles = [d / 32, lb / 32, dv / 32];
+    kv_route(kv)
+        .is_some_and(|r| crate::l1::unnoted(|| plan_in(arena, tiles, g, r.b_slot())).is_some())
+}
+
+/// The longest block no longer than `lb` that leaves the next product room ([`leaves_room`]), or
+/// `lb`.
+///
+/// For chains with a unit for every block, where shorter blocks cost the chain only more partials to
+/// add up. A unit with several blocks would read its partials back more often, and at long contexts
+/// lose more than the product gains.
+fn with_room([d, lb, dv]: [usize; 3], g: usize, kv: Elem) -> usize {
+    [lb].into_iter()
+        .chain(BLOCKS)
+        .find(|&shorter| shorter <= lb && leaves_room([d, shorter, dv], g, kv))
+        .unwrap_or(lb)
 }
 
 /// Cycles of an item's part of a block: its partials read back and packed, and each tile of keys'
@@ -430,12 +463,18 @@ pub fn shape(
         let work = (deep * g) as u64 * (ITEM_CYCLES + KEY_TILE_CYCLES * nt);
         work + (chains * blocks) as u64 * nt * tiles * slot / READ_BYTES_A_CYCLE
     };
-    (1..=groups)
+    let (g, lb) = (1..=groups)
         .rev()
         .filter(|g| groups % g == 0)
         .flat_map(|g| BLOCKS.map(|lb| (g, lb)))
         .filter(|&(g, lb)| fits([d, lb, dv], g, kv))
-        .min_by_key(|&(g, lb)| cycles(g, lb))
+        .min_by_key(|&(g, lb)| cycles(g, lb))?;
+    let chains = rows * (groups / g);
+    let blocks: usize = segments.iter().map(|l| l.div_ceil(lb)).sum();
+    Some(match chains * blocks <= units {
+        true => (g, with_room([d, lb, dv], g, kv)),
+        false => (g, lb),
+    })
 }
 
 /// Keys a block of [`shape_of_rows`]'s chains where each has blocks enough for its units.
@@ -461,7 +500,8 @@ const APART_KEYS: usize = 2 * 17_280;
 /// | 263,040 x 1, x 3 | 890, 5,266 | 607, 1,523 | 524, 1,198 |
 ///
 /// So a chain a stack, but where a chain a row has [`APART_PIECES`] and the keys are few. Its blocks
-/// are the longest where those leave it units without one, for there are fewer pieces then;
+/// are the longest that leave the next product room ([`with_room`]) where the longest leave it units
+/// without one, for there are fewer pieces then;
 /// where every unit has several, short ones, whose reads and arithmetic overlap sooner.
 /// Where L1 does not hold a stack's items at once, [`shape`]'s chains of one tile row.
 pub fn shape_of_rows(
@@ -487,7 +527,7 @@ pub fn shape_of_rows(
     };
     let blocks: usize = segments.iter().map(|l| l.div_ceil(longest)).sum();
     let lb = match blocks < units / rows.max(1) {
-        true => longest,
+        true => with_room([d, longest, dv], items, kv),
         false => longest.min(SHORT_BLOCK),
     };
     Some((deep, items, lb))
@@ -2111,8 +2151,8 @@ mod tests {
             shape_of_rows([128, 128], [1, deep], stacks, &[keys], Elem::BF16, 120).unwrap()
         };
         for (stacks, keys, lb) in [
-            (3, 4800, 384),
-            (4, 4800, 384),
+            (3, 4800, 224),
+            (4, 4800, 224),
             (3, 17280, 96),
             (4, 17280, 96),
             (1, 66240, 96),
@@ -2129,6 +2169,21 @@ mod tests {
         // Sixteen heads by thirty rows do not fit L1 together.
         let many = shape_of_rows([128, 128], [16, 30], 1, &[65536], Elem::BF16, 120).unwrap();
         assert_eq!((many.0, many.1), (1, 8));
+    }
+
+    /// Where every block has a unit, the longest block clear of the next product's first chunk of
+    /// weights, not the longest that fits. The control is the block a size up, which reaches it.
+    #[test]
+    fn a_block_with_a_unit_to_itself_leaves_the_next_product_room() {
+        let clear = |lb| leaves_room([128, lb, 128], 5, Elem::BF16);
+        let room = with_room([128, 384, 128], 5, Elem::BF16);
+        assert!(fits([128, 384, 128], 5, Elem::BF16) && !clear(384));
+        assert!(clear(room) && !clear(room + 32), "{room}");
+        assert_eq!(
+            with_room([128, 96, 128], 5, Elem::BF16),
+            96,
+            "already clear"
+        );
     }
 
     #[test]
