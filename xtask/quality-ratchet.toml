@@ -92,10 +92,6 @@ panics = 0
 undocumented_unsafe = 1
 unwraps = 843
 
-[crates.tt-kernels.lines]
-"src/mesh.rs" = 2911 # to be split: `W2.G` of docs/plans/code-quality.md
-"src/profile_mode.rs" = 6587 # to be split: `W2.G` of docs/plans/code-quality.md
-
 [crates.tt-kmd]
 clippy_allows = 0
 env_reads = 1

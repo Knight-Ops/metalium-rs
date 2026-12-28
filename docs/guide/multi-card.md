@@ -239,14 +239,14 @@ E1 pulls data over the NoC into its L1, sends it by TT-link (at most 128 KiB a t
 out and acknowledges. Our cards have two links. Card 0 sends on the first and card 1 on the second, so each E1 only
 sends or only receives.
 
-**A link has four transfers under way at once** (`queue::WINDOW`, `mesh::LINK_WINDOW`): E1's two buffers are four slots,
+**A link has four transfers under way at once** (`queue::WINDOW`, `mesh::transfers::LINK_WINDOW`): E1's two buffers are four slots,
 and a transfer is read while others are on the wire or being written.
 
 - A sender's slot is free once its transfer has landed; a receiver's once it is written out. The acknowledgement carries
   both counts.
 - E1 never waits for one transfer while another could go on. The NIU takes a request of 16 KiB only as fast as it moves
   the data, so E1 issues what it takes and returns to the queue.
-- `mesh::deal` takes an exchange's transfers from the GDDR channels in turn. In address order, transfers under way
+- `mesh::transfers::deal` takes an exchange's transfers from the GDDR channels in turn. In address order, transfers under way
   together would all be one channel's. Card 1 begins half the channels on, because its reads share the memory with card
   0's writes.
 - Four slots of 64 KiB. Smaller ones lengthen the list, and a list past the descriptor region is streamed by the host,

@@ -10,6 +10,9 @@ affected_paths:
   - "crates/tt-kernels/src/session.rs"
   - "crates/tt-kernels/src/session/memory.rs"
   - "crates/tt-kernels/src/mesh.rs"
+  - "crates/tt-kernels/src/mesh/exchange.rs"
+  - "crates/tt-kernels/src/mesh/lane.rs"
+  - "crates/tt-kernels/src/mesh/trace.rs"
   - "crates/burn-tt/src/tp.rs"
 ---
 
