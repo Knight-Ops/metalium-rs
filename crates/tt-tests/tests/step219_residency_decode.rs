@@ -1454,7 +1454,7 @@ fn a_traced_decoder_keeps_its_planned_traces_bit_for_bit() {
     use burn_tt::{Tt, TtDevice};
     use tt_models::generate::{Shapes, TracedGenerator};
     use tt_models::llama::{Llama, LlamaConfig};
-    use tt_tests::burn_device::{with_device, Config};
+    use tt_tests::burn_device::{with_device_uncached, Config};
     let config = LlamaConfig {
         hidden: 64,
         heads: 2,
@@ -1474,7 +1474,7 @@ fn a_traced_decoder_keeps_its_planned_traces_bit_for_bit() {
             .map(|(k, ops)| (k, ops.iter().map(|o| o.bytes.read + o.bytes.write).sum()))
             .collect()
     };
-    with_device(Config::default(), |d: TtDevice| {
+    with_device_uncached(Config::default(), |d: TtDevice| {
         burn_tt::set_count_trace_bytes(d, true).unwrap();
         let model = Llama::<Tt>::new(&config, &d).fused();
         let (shapes, prompt) = (Shapes::new(16, &[4]), [3, 14, 15, 92, 65]);

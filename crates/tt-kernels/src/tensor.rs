@@ -15500,12 +15500,12 @@ mod tests {
     };
     use crate::kind;
 
-    /// A placement allocated after a snapshot was free then, though its slots were in use at the
-    /// snapshot: what held them was freed and reused since. Before that rule, a slot in use at a
-    /// trace's end was the trace's for good, and an eager op's buffer landing on it could not be
-    /// freed while the trace lived.
     /// What is given back is known to be, a tensor still held is not.
     #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "what is gone is kept in a debug build only"
+    )]
     fn a_tensor_given_back_is_known_to_be_gone() {
         let mut alloc = DramAlloc::new(&Dram::FULL);
         let (kept, dropped) = (alloc.alloc(4).unwrap(), alloc.alloc(4).unwrap());
@@ -15519,6 +15519,10 @@ mod tests {
         assert_eq!(alloc.first_gone(serials.into_iter()), Some(serials[1]));
     }
 
+    /// A placement allocated after a snapshot was free then, though its slots were in use at the
+    /// snapshot: what held them was freed and reused since. Before that rule, a slot in use at a
+    /// trace's end was the trace's for good, and an eager op's buffer landing on it could not be
+    /// freed while the trace lived.
     #[test]
     fn a_placement_allocated_after_a_snapshot_was_free_then() {
         let mut alloc = DramAlloc::new(&tt_isa::dram::Dram::FULL);

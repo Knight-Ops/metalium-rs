@@ -715,6 +715,30 @@ impl Touched {
     }
 }
 
+/// `record::expand` of the whole record `rec`, for what counts its bytes: a
+/// `record::SCATTER_ROWS`'s indices, which only the card knows, are taken as all different. Read
+/// as zeros they would be one row written once. They are not a run upwards either (a whole tile row
+/// in one write: the same bytes).
+pub(crate) fn expand_every_row(
+    rec: &[[u32; 8]],
+    emit: impl FnMut([u32; 8]) -> Result<(), u32>,
+) -> Result<(), u32> {
+    use tt_isa::dm::record;
+    let head = rec[0];
+    if head[0] != record::SCATTER_ROWS {
+        return record::expand(rec, emit);
+    }
+    let (bound, mut seen) = (head[3], Vec::new());
+    let index = |at: u32| {
+        let k = seen.iter().position(|&s| s == at).unwrap_or_else(|| {
+            seen.push(at);
+            seen.len() - 1
+        });
+        bound.saturating_sub(1 + k as u32)
+    };
+    record::expand_writes(rec, index, emit)
+}
+
 impl OpBytes {
     pub fn add(&mut self, o: &OpBytes) {
         self.read += o.read;
@@ -918,21 +942,7 @@ impl OpBytes {
                     }
                     Ok(())
                 };
-                let _ = if head[0] == record::SCATTER_ROWS {
-                    // All-zero indices would be one row written once. Different ones, not a run
-                    // upwards (a whole tile row in one write: the same bytes).
-                    let (bound, mut seen) = (head[3], Vec::new());
-                    let index = |at: u32| {
-                        let k = seen.iter().position(|&s| s == at).unwrap_or_else(|| {
-                            seen.push(at);
-                            seen.len() - 1
-                        });
-                        bound.saturating_sub(1 + k as u32)
-                    };
-                    record::expand_writes(rec, index, emit)
-                } else {
-                    record::expand(rec, emit)
-                };
+                let _ = expand_every_row(rec, emit);
             } else {
                 self.steps[core as usize] += 1;
                 self.moved(&head, core, mover::Move::Read);

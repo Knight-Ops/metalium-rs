@@ -1019,7 +1019,7 @@ fn walk(entries: &[[u32; 8]], f: &mut impl FnMut([u32; 8], bool, u16)) -> u64 {
             let whole = plain(Some(entries[i]), entries[i]);
             let head = entries[i];
             let ok = i + n <= entries.len()
-                && record::expand(&entries[i..i + n], |w| {
+                && crate::profile_mode::expand_every_row(&entries[i..i + n], |w| {
                     f(w, whole, access::of(Some(head), w));
                     Ok(())
                 })

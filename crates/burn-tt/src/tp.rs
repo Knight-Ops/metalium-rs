@@ -5893,6 +5893,8 @@ pub fn place_heads<B: burn_backend::Backend, const D: usize>(
             "tensor parallelism: a state placed by heads must own its buffer, not be a view",
         ));
     }
+    // Named in the report: on any device this is where a new cache's zeros go up.
+    let _op = crate::report::enter("cache/place_heads", true);
     let d = t.to_dram();
     crate::server::place_heads(t.device, d.buffer.id, unit)
 }
