@@ -870,8 +870,7 @@ struct Block {
 }
 
 impl Block {
-    /// A BFP8 tile's slot: 1,104 bytes and padding.
-    const SLOT: u32 = 1152;
+    const SLOT: u32 = tt_isa::format::TileFormat::BFP8.slot_bytes() as u32;
     /// Half of the ring its chunks land in, below the trace buffer.
     const HALF: u32 = 0x5_0000;
 

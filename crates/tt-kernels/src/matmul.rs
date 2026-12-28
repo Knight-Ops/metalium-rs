@@ -428,18 +428,22 @@ fn even_runs(pairs: &[(u64, u64)]) -> Vec<(usize, usize, (u64, u64))> {
     runs
 }
 
-/// [`retarget`] to the pair `(a_tile, b_tile)`, with each base and its stride
+/// [`retarget`] to the pair in the slots at `(a_tile, b_tile)`, with each base and its stride
 /// left in the GPRs [`gpr_step`] adds: `SETDMAREG`s, then the bases written
 /// to the unpackers.
-fn gpr_retarget(a_tile: u64, b_tile: u64, da: u64, db: u64) -> Vec<Instruction> {
+fn gpr_retarget(
+    fmts: SrcFormats,
+    (a_tile, b_tile): (u64, u64),
+    (da, db): (u64, u64),
+) -> Vec<Instruction> {
     let units = |x: u64| crate::datapath::tile_base_units(x);
     let mut p = vec![
         backend::wait_for_unpacker0(Before::CONFIG).unwrap(),
         backend::wait_for_unpacker1(Before::CONFIG).unwrap(),
     ];
     for (gpr, v) in [
-        (A_BASE_GPR, units(a_tile)),
-        (B_BASE_GPR, units(b_tile)),
+        (A_BASE_GPR, fmts.a_base(a_tile)),
+        (B_BASE_GPR, fmts.b_base(b_tile)),
         (A_STRIDE_GPR, units(da)),
         (B_STRIDE_GPR, units(db)),
     ] {
@@ -585,12 +589,12 @@ pub fn probe_fp32_row_strides(on: bool) {
     PROBE_FP32_ROW_STRIDES.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Point both unpackers at a new pair of tile images, between `UNPACR`s.
+/// Point both unpackers at a new pair of tiles, in the slots at `a_tile` and `b_tile`, between `UNPACR`s.
 ///
 /// `REG3_Base_address` is sampled by the unpacker, so the previous unpack on
 /// each must have drained first, and the next must not start before the write
 /// has landed (`WRCFG` is not visible for two cycles, `ConfigurationUnit.md`).
-fn retarget(a_tile: u64, b_tile: u64) -> Vec<Instruction> {
+fn retarget(fmts: SrcFormats, a_tile: u64, b_tile: u64) -> Vec<Instruction> {
     let mut p = vec![
         backend::wait_for_unpacker0(Before::CONFIG).unwrap(),
         backend::wait_for_unpacker1(Before::CONFIG).unwrap(),
@@ -598,15 +602,9 @@ fn retarget(a_tile: u64, b_tile: u64) -> Vec<Instruction> {
     let mut words = ConfigWords::new();
     // `A` is in0 and goes to `SrcB`; `B` is in1 and goes to `SrcA`, as in LLK.
     words
-        .set(
-            thcon::THCON_SEC1_REG3_Base_address,
-            crate::datapath::tile_base_units(a_tile),
-        )
+        .set(thcon::THCON_SEC1_REG3_Base_address, fmts.a_base(a_tile))
         .unwrap()
-        .set(
-            thcon::THCON_SEC0_REG3_Base_address,
-            crate::datapath::tile_base_units(b_tile),
-        )
+        .set(thcon::THCON_SEC0_REG3_Base_address, fmts.b_base(b_tile))
         .unwrap();
     p.extend(config_program(&words));
     p.push(
@@ -864,14 +862,19 @@ fn finish_output(out: Out, rows: &[u32], live: LiveRows, ready: Semaphore) -> Ve
     p
 }
 
+/// The format `out`'s tiles are packed in.
+const fn out_tile(out: Out) -> TileFormat {
+    match out {
+        Out::Bf16 | Out::Bf16Unrounded => TileFormat::BF16,
+        Out::Bfp8 => TileFormat::BFP8,
+        Out::Fp32 | Out::Bf16AsFp32 => TileFormat::FP32,
+    }
+}
+
 /// `THCON_SEC0_REG1_Out_data_format` for `out`'s pack from 32-bit `Dst`.
 fn out_format(out: Out) -> u32 {
-    let f = match out {
-        Out::Bf16 | Out::Bf16Unrounded => L1Format::Bf16,
-        Out::Bfp8 => L1Format::Bfp8,
-        Out::Fp32 | Out::Bf16AsFp32 => L1Format::Fp32,
-    };
-    f.code().expect("FP32's and BF16's codes are measured")
+    let code = out_tile(out).l1().code();
+    code.expect("FP32's, BF16's and BFP8's codes are measured")
 }
 
 /// Key of the matmul's shared block (`crate::loops::Item::Shared`): one tile
@@ -1528,6 +1531,7 @@ pub(crate) fn block_stream_kernel_looped(
     let h = c % 2;
     let continuing = c > 0;
     let (a_at, b_at) = (layout.a_at[h], layout.b_at[h]);
+    let fmts = route.src_formats();
     let slot = units(TILE_SLOT);
     let set =
         |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(backend::set_gpr(gpr, v).unwrap());
@@ -1539,13 +1543,7 @@ pub(crate) fn block_stream_kernel_looped(
         pair_math,
         math_mods,
         adc,
-    } = pair_code(
-        (a_at, b_at),
-        route.src_formats(),
-        fidelity,
-        b_transposed,
-        live,
-    );
+    } = pair_code((a_at, b_at), fmts, fidelity, b_transposed, live);
 
     // Unpack: the strides `gpr_step` adds, and each stepped GPR a step before its first use (the
     // blocks add first).
@@ -1563,13 +1561,13 @@ pub(crate) fn block_stream_kernel_looped(
     set(&mut unpack, ZERO_GPR, 0);
     let a_row_step = units(count as u64 * layout.slots.a);
     set(&mut unpack, A_ROW_STEP_GPR, a_row_step);
-    set(&mut unpack, A_ROW_GPR, units(a_at) - a_row_step);
+    set(&mut unpack, A_ROW_GPR, fmts.a_base(a_at) - a_row_step);
     let prior0 = layout.out_slot(1 - h, cols, 0, 0);
     if continuing {
         set(&mut unpack, PRIOR_GPR, units(prior0) - slot);
     }
     let row_block = unpack.len() as u32;
-    set(&mut unpack, B_COL_GPR, units(b_at) - b_slot);
+    set(&mut unpack, B_COL_GPR, fmts.b_base(b_at) - b_slot);
     unpack.push(encode::adddmareg(A_ROW_GPR, A_ROW_STEP_GPR, A_ROW_GPR).unwrap());
     let col_block = unpack.len() as u32;
     if continuing && skip_reload() {
@@ -1882,7 +1880,7 @@ pub(crate) fn block_stream_kernel_subblocked(
     set(&mut unpack, SLOT_GPR, slot);
     set(&mut unpack, B_SLOT_GPR, units(col * layout.slots.b));
     set(&mut unpack, ZERO_GPR, 0);
-    set(&mut unpack, B_COL0_GPR, units(b_at));
+    set(&mut unpack, B_COL0_GPR, fmts.b_base(b_at));
     for (x, &w) in widths.iter().enumerate() {
         set(
             &mut unpack,
@@ -1896,7 +1894,7 @@ pub(crate) fn block_stream_kernel_subblocked(
     set(&mut unpack, A_ROW_STEP_GPR, a_row_step);
     let a_first = a_at + layout.a_offset(0);
     // `ADDDMAREG` adds modulo 2^32, so a step longer than `A`'s own address comes out right.
-    let a_row = units(a_first).wrapping_sub(a_row_step);
+    let a_row = fmts.a_base(a_first).wrapping_sub(a_row_step);
     set(&mut unpack, A_ROW_GPR, a_row);
     let prior0 = layout.out_slot(1 - h, cols, 0, 0);
     if continuing {
@@ -2792,8 +2790,8 @@ fn phases_outer_mods() -> Vec<Instruction> {
     ]
 }
 
-/// [`PairCode`] for a product whose first pair is `(a0, b0)` (the bases its configuration names
-/// until a retarget moves them).
+/// [`PairCode`] for a product whose first pair is in the slots at `(a0, b0)` (the bases its
+/// configuration names until a retarget moves them).
 pub(crate) fn pair_code(
     (a0, b0): (u64, u64),
     fmts: SrcFormats,
@@ -2807,7 +2805,7 @@ pub(crate) fn pair_code(
         &mut words,
         Unpacker::SrcA,
         tile_descriptor(fmts.b),
-        b0,
+        TileFormat::new(fmts.b).image_at(b0),
         fmts.b_out,
     );
     if b_transposed {
@@ -2817,7 +2815,7 @@ pub(crate) fn pair_code(
         &mut words,
         Unpacker::SrcB,
         tile_descriptor(fmts.a),
-        a0,
+        TileFormat::new(fmts.a).image_at(a0),
         fmts.a_out,
     );
     words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
@@ -3494,7 +3492,7 @@ pub(crate) fn matmul_items_laid(
             // words -- one loop, which the replay buffer and the MOP take.
             Some((da, db)) => {
                 let (a, b) = output.pairs[0];
-                unpack.extend(i(gpr_retarget(a, b, da, db)));
+                unpack.extend(i(gpr_retarget(fmts, (a, b), (da, db))));
                 let body: Vec<Item> = i(ub.iter().copied()).chain(i(gpr_step())).collect();
                 let n = output.pairs.len() as u32;
                 unpack.push(Item::Repeat { times: n, body });
@@ -3510,7 +3508,7 @@ pub(crate) fn matmul_items_laid(
             None if runs.iter().all(|r| r.1 >= MIN_EVEN_RUN) => {
                 for &(start, n, (da, db)) in &runs {
                     let (a, b) = output.pairs[start];
-                    unpack.extend(i(gpr_retarget(a, b, da, db)));
+                    unpack.extend(i(gpr_retarget(fmts, (a, b), (da, db))));
                     let body: Vec<Item> = i(ub.iter().copied()).chain(i(gpr_step())).collect();
                     unpack.push(Item::Repeat {
                         times: n as u32,
@@ -3526,7 +3524,7 @@ pub(crate) fn matmul_items_laid(
             None => {
                 for &(a, b) in &output.pairs {
                     if (a, b) != current {
-                        unpack.extend(i(retarget(a, b)));
+                        unpack.extend(i(retarget(fmts, a, b)));
                         current = (a, b);
                     }
                     unpack.push(Item::Shared {
@@ -4387,7 +4385,7 @@ pub fn stage_matmul_with(
         sems,
         init,
     } = plan_layout(tiles, a_fmt)?;
-    let (ta, la) = tilize_f32(a, m, k, a_fmt);
+    let (mut ta, la) = tilize_f32(a, m, k, a_fmt);
     let (mut tb, lb) = tilize_f32(b, k, n, b_fmt);
     assert_eq!(la.tiles_per_matrix(), tiles[0] * tiles[1]);
     assert_eq!(lb.tiles_per_matrix(), tiles[1] * tiles[2]);
@@ -4403,6 +4401,16 @@ pub fn stage_matmul_with(
             spread[t * img_a..t * img_a + img_b].copy_from_slice(image);
         }
         tb = spread;
+    }
+    // Each tile's values where its slot has them ([`TileFormat::data_offset`]): the host's image has
+    // a header, a block-float slot none.
+    for (tiles, format) in [(&mut ta, a_fmt), (&mut tb, b_fmt)] {
+        let format = TileFormat::new(format);
+        let (to, data) = (format.data_offset() as usize, format.data_bytes());
+        let from = format.image().header_bytes();
+        for tile in tiles.chunks_exact_mut(img_a) {
+            tile.copy_within(from..from + data, to);
+        }
     }
     debug_assert_eq!(b_at, (MATMUL_STAGE + ta.len() as u64).next_multiple_of(16));
     Ok(StagedMatmul {
@@ -4469,6 +4477,17 @@ const fn edge_code(format: TileFormat) -> u32 {
 }
 
 impl SrcFormats {
+    /// Unpacker 1's base address for `A`'s tile in the slot at `slot`
+    /// ([`crate::datapath::slot_base_units`]).
+    pub fn a_base(self, slot: u64) -> u32 {
+        crate::datapath::slot_base_units(self.a, slot)
+    }
+
+    /// Unpacker 0's base address for `B`'s tile in the slot at `slot`, as [`SrcFormats::a_base`].
+    pub fn b_base(self, slot: u64) -> u32 {
+        crate::datapath::slot_base_units(self.b, slot)
+    }
+
     /// Both operands in `in_fmt`, unpacked under `out`.
     pub const fn same(in_fmt: L1Format, out: u32) -> Self {
         SrcFormats {

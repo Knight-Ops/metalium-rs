@@ -1583,9 +1583,7 @@ fn weight_bytes<B: burn::tensor::backend::Backend>(m: &Llama<B>) -> f64 {
                 Format::Bfp2 => TileFormat::BFP2,
                 _ => TileFormat::FP32,
             };
-            let image = format.image();
-            let datum = (image.total_bytes() - image.header_bytes()) as f64
-                / TileFormat::TILE_DATUMS as f64;
+            let datum = format.data_bytes() as f64 / TileFormat::TILE_DATUMS as f64;
             self.2 += p.val().shape().num_elements() as f64 * datum;
         }
     }
@@ -1619,9 +1617,7 @@ fn qwen_step_bytes<B: burn::tensor::backend::Backend>(
                 (2, Format::Bfp2) => TileFormat::BFP2,
                 _ => TileFormat::FP32,
             };
-            let image = format.image();
-            let datum = (image.total_bytes() - image.header_bytes()) as f64
-                / TileFormat::TILE_DATUMS as f64;
+            let datum = format.data_bytes() as f64 / TileFormat::TILE_DATUMS as f64;
             self.2 += p.val().shape().num_elements() as f64 * datum;
         }
     }

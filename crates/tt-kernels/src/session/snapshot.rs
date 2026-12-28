@@ -63,12 +63,13 @@ const STORED: [TileFormat; 5] = [
     TileFormat::BFP2,
 ];
 
-/// The bytes of a tile's slot that hold its values. Its header and what follows them no upload writes and no
-/// unpacker reads: on a card they are whatever was there before.
+/// The bytes of a tile's slot that hold its values. The room for a header (an FP32 or BF16 tile's) and what
+/// follows the values no upload writes and no unpacker reads: on a card they are whatever was there before.
 fn values_in(slot: u64) -> std::ops::Range<usize> {
-    let of = STORED.iter().find(|f| f.slot_bytes() == slot);
-    let end = of.map_or(slot as usize, |f| f.tile_bytes());
-    tt_isa::dm::TILE_DATA as usize..end
+    match STORED.iter().find(|f| f.slot_bytes() == slot) {
+        Some(f) => f.data_offset() as usize..f.tile_bytes(),
+        None => tt_isa::dm::TILE_DATA as usize..slot as usize,
+    }
 }
 
 /// The programs of a snapshot, each once.

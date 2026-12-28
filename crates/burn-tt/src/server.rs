@@ -5587,11 +5587,7 @@ pub(crate) fn store_experts(
 ) -> BufferId {
     let tiles = rows.div_ceil(32) * cols.div_ceil(32);
     let bytes = match format {
-        Some(f) => {
-            tiles
-                * (tt_isa::format::TileFormat::new(f.l1_format()).tile_bytes()
-                    - tt_isa::dm::TILE_DATA as usize)
-        }
+        Some(f) => tiles * tt_isa::format::TileFormat::new(f.l1_format()).data_bytes(),
         None => rows * cols * 4,
     };
     crate::traffic::uploaded_bytes(rows, cols, bytes as u64);
@@ -5621,7 +5617,7 @@ pub(crate) fn upload_bfp(
 ) -> BufferId {
     let packed = tt_isa::format::TileFormat::new(format.l1_format());
     let tiles = rows.div_ceil(32) * cols.div_ceil(32);
-    let bytes = tiles * (packed.tile_bytes() - tt_isa::dm::TILE_DATA as usize);
+    let bytes = tiles * packed.data_bytes();
     crate::traffic::uploaded_bytes(rows, cols, bytes as u64);
     crate::report::uploaded_bytes(bytes as u64);
     submit(
@@ -5648,7 +5644,7 @@ pub(crate) fn upload_bfp_source(
     let [rows, cols] = dims;
     let packed = tt_isa::format::TileFormat::new(format.l1_format());
     let tiles = rows.div_ceil(32) * cols.div_ceil(32);
-    let bytes = tiles * (packed.tile_bytes() - tt_isa::dm::TILE_DATA as usize);
+    let bytes = tiles * packed.data_bytes();
     crate::traffic::uploaded_bytes(rows, cols, bytes as u64);
     crate::report::uploaded_bytes(bytes as u64);
     submit(

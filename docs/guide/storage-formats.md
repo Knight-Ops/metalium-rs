@@ -13,20 +13,26 @@ Code: `burn-tt/src/storage.rs` (storage of a Burn tensor), `burn-tt/src/numerics
 A tensor has a **dtype**, which is what Burn sees and computes in, and a **storage format**, which is how its bytes
 lie. Most tensors are F32 stored as F32. A weight is usually F32 by dtype and packed in storage.
 
-| Storage | Bytes a tile image | Values it holds |
+| Storage | Bytes a tile | Values it holds |
 |---|---|---|
 | F32 | 4,096 and a 16-byte header, in a slot of 4,160 | all |
 | BF16 | 2,048 and a header, in a slot of 2,112 | 8 significant bits, F32's exponents |
-| BFP8 | 1,104 | 7 magnitude bits, one exponent a run of 16 columns |
-| BFP4 | 592 | 3 magnitude bits, the same exponents |
-| BFP2 | 336 | 1 magnitude bit, the same exponents |
+| BFP8 | 1,088, its slot | 7 magnitude bits, one exponent a run of 16 columns |
+| BFP4 | 576, its slot | 3 magnitude bits, the same exponents |
+| BFP2 | 320, its slot | 1 magnitude bit, the same exponents |
 
 BF16 and F16 are also dtypes: a tensor computed in that type. FP8 (E4M3) is a checkpoint format only. `tt_models::fp8`
 decodes it on the host, with its scales, and the result is stored as one of the formats above.
 
+A block-float tile is its exponents and datums alone, which fill whole 64-byte units, so tiles lie end to end with
+nothing between them. F32 and BF16 tiles keep room for a 16-byte header. No unpacker reads a header, but each steps
+over one, so a block-float tile's base address is 16 bytes before its slot. `TileFormat::data_offset` and
+`TileFormat::image_at` (`tt-isa`) hold this rule. Take addresses from them, never from `TILE_DATA`, where a tile may be
+block float.
+
 ```rust
 use burn_tt::storage::{StorageFormat, TensorStorageExt};
-let w = w.with_storage(StorageFormat::Bfp8);       // logical F32, 1,104 bytes a tile
+let w = w.with_storage(StorageFormat::Bfp8);       // logical F32, 1,088 bytes a tile
 assert_eq!(w.storage_format(), StorageFormat::Bfp8);
 ```
 

@@ -106,7 +106,7 @@ pub enum Input {
     /// A BF16 tile in its L1 slot: its header, then 1,024 two-byte datums (as `record::READ_RUN`
     /// reads a BF16 tensor's slot whole).
     Bf16,
-    /// A BFP8 tile in its L1 slot, whole: its header, 64 exponents, then 1,024 one-byte datums.
+    /// A BFP8 tile in its L1 slot, whole: 64 exponents, then 1,024 one-byte datums, no header.
     /// Its exponents lie apart from its datums, so it goes through `SrcA` in one piece, which holds
     /// a tile, and to `Dst` in eight moves.
     Bfp8,
@@ -116,6 +116,15 @@ impl Input {
     /// Whether the operands go through `SrcA`, widened on their way to `Dst`.
     pub fn packed(self) -> bool {
         self != Input::Fp32
+    }
+
+    /// The format a tile lies in L1 in.
+    const fn tile(self) -> tt_isa::format::TileFormat {
+        match self {
+            Input::Fp32 => tt_isa::format::TileFormat::FP32,
+            Input::Bf16 => tt_isa::format::TileFormat::BF16,
+            Input::Bfp8 => tt_isa::format::TileFormat::BFP8,
+        }
     }
 
     /// The pieces a packed tile is unpacked in, and the datums of each.
@@ -493,9 +502,9 @@ fn roles_looped(
     debug_assert_eq!(stride as u64 * 16, TILE_SLOT);
     // Each stepped GPR starts a slot before its first tile: the block adds first.
     let back = |units: u32| units.checked_sub(stride).expect("a slot below the arena");
-    let base = |l1: u64| crate::datapath::tile_base_units(l1);
-
     let input = formats.input;
+    let base = |slot: u64| crate::datapath::slot_base_units(input.tile().l1(), slot);
+
     let bf16 = input.packed();
     let mut unpack = unpack_prelude(layout, input);
     let set = |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(set_gpr(gpr, v).unwrap());
@@ -786,7 +795,7 @@ fn roles_unrolled(
                 for c in 0..input.pieces().0 {
                     unpack.extend(sync::take(s.free, Before::UNPACKER));
                     unpack.extend(crate::datapath::unpack_src_chunk(
-                        at + c as u64 * CHUNK_BYTES,
+                        input.tile().image_at(at) + c as u64 * CHUNK_BYTES,
                         input.pieces().1,
                         piece(input, 0).0,
                     ));

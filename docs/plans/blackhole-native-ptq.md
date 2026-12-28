@@ -2,7 +2,7 @@
 
 **Goal.** Hold weights in BFP4, and in BFP2 where a matrix allows it, within
 [ADR 0008](../adr/0008-the-performance-contract-is-held-to-the-base-model-not-to-bits.md)'s thresholds, with nothing added
-at inference. BFP4 nearly halves BFP8's traffic (640 B a tile slot against 1,152 B; BFP2 384 B), and both multiply in one
+at inference. BFP4 nearly halves BFP8's traffic (576 B a tile slot against 1,088 B; BFP2 320 B), and both multiply in one
 fidelity phase against BFP8's two.
 
 **Scope.** Only formats the unpacker reads natively: BF16, BFP8, BFP4, BFP2. No unmeasured `FP8`, `INT8` or `BFP*a` codes
