@@ -365,7 +365,7 @@ opens a call in `Text::open`, and its `Markup` in `src/grammar.rs`. Hold its cha
 
 | Where | What |
 |---|---|
-| `tests/http_api.rs`, the modules' own tests | The APIs and the loop over canned decoders and a clock |
+| `tests/http_api/`, the modules' own tests | The APIs and the loop over canned decoders and a clock |
 | `tests/text_against_huggingface.rs`, `tests/grammar.rs` | Prompts to the reference's ids, replies routed; whatever a grammar allows is read as a call (`--features weights`) |
 | `tests/switch.rs`, `tests/signals.rs` | The switch over scripted servers; signals |
 | `tests/clients.rs` | The Codex, Claude Code and opencode installed here, each reading a file through a tool call (`-- --ignored --nocapture`) |
