@@ -90,7 +90,7 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
 - **Scope:**
   - Convert `include!("../mover.rs")` (3,809L) into a proper generic/`const`-generic library module `mover/{mod,prefetch,barrier,exec,loop_op,telemetry,nc}.rs` (new); call `Mover::permits` inside `exec` (removing duplicated 24/5-op `matches!` tables) and unify `run_loop` with `run_entries_based`.
   - Split `bin/eth_e1.rs` (1,884L) → `bin/eth_e1/{main,link,legacy,ring,window}.rs`; unify `txq_*` helpers and duplicate quiesce loops (`L1203`, `L1824`); replace raw `(u8, u8, u32)` with `Endpoint` (removing `type_complexity` allow); eliminate both runtime `unreachable!()` calls (`L84`, `L591`).
-  - Split `corpus.rs` (1,313L) → `corpus/{mod,guard,stream}.rs` and extract `lib.rs` inline `tensix`, `cfg`, and `noc` modules into files (unifying 5 NIU request writers and 5 `rd`/`wr` copies).
+  - Unify the 5 NIU request writers (`noc.rs`) and the 5 `rd`/`wr` copies; a `stream.rs` for `run_stream` and `push_body` beside `corpus.rs`'s other parts moves the role images' code.
   - Migrate the remaining 39 `static mut` globals (31 in `mover.rs`, 5 in `lib.rs`, 3 in `corpus.rs`) to `LocalCell<T>` (`lib.rs`), one cell a field where fields are set apart (silicon-operating-notes, "RISCV B's image budget").
   - Add `// SAFETY:` comments to all ~65 undocumented `unsafe` blocks, fix `fused.rs:43` `asm!("nop")` options, and flip `undocumented_unsafe_blocks = "deny"` in firmware.
   - Add `TxnId::from_const<const N: u8>()` to remove all 9 `const` panics; remove stale `too_many_arguments` on `issue_host` (`noc.rs`) and the remaining 8.

@@ -39,7 +39,7 @@ gate loads it. No session loads any of these.
 | `lib.rs` | Entry, stack, `.bss`; status, heartbeat and panic words |
 | `noc`, `cfg`, `tensix` | NIU access, configuration, pushes |
 | `cell` | `LocalCell`, a global of one core |
-| `corpus` | The body shared by every program runner |
+| `corpus` | The body shared by every program runner: guarded runs (`corpus/guarded.rs`), headers and arguments (`program.rs`), the push loop (`pusher.rs`), a profile image's sums (`totals.rs`) |
 | `dataflow` | Streamed role programs: waiting for credits, granting them |
 | `fused` | Calls the `.ttinsn` code the host wrote, after invalidating the core's instruction cache once a run |
 | `ttinsn` | `.ttinsn` emission at run time, for the experiment image |
