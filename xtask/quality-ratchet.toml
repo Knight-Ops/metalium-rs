@@ -174,7 +174,6 @@ unwraps = 53
 
 [crates.tt-models.lines]
 "src/delta_bound.rs" = 1021
-"src/generate.rs" = 3972
 "src/glimmer.rs" = 1255
 "src/glimmer/dflash.rs" = 1163
 "src/glimmer/sharded.rs" = 1861
