@@ -805,7 +805,7 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
             Ok(()) => self.held[staging] = held,
             // The prompt can still be read whole.
             Err(e) => {
-                eprintln!("slot {slot} not gone on from: {e}");
+                tracing::warn!("slot {slot} not gone on from: {e}");
                 self.failed(&e);
             }
         }
@@ -825,7 +825,7 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
             Ok(at) => at,
             // The prompt can still be read whole.
             Err(e) => {
-                eprintln!("an earlier prompt not gone on from: {e}");
+                tracing::warn!("an earlier prompt not gone on from: {e}");
                 self.failed(&e);
                 0
             }

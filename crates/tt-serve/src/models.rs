@@ -311,14 +311,14 @@ fn keep_sequences(
     keep(bytes).map_err(|e| failed(e.to_string()))
 }
 
-/// [`keep_sequences`] in the host's memory. A card without its DMA goes on without: said on stderr.
+/// [`keep_sequences`] in the host's memory. A card without its DMA goes on without: said in the log.
 fn keep_on_host(
     keep: impl FnOnce(u64) -> Result<usize, GenerateError>,
     config: &EngineConfig,
 ) -> usize {
     let quarter = || burn_tt::available_memory().unwrap_or(0) / 4;
     keep(config.keep_host.unwrap_or_else(quarter)).unwrap_or_else(|e| {
-        eprintln!("tt-serve: no earlier conversations are kept in the host's memory: {e}");
+        tracing::warn!("no earlier conversations are kept in the host's memory: {e}");
         0
     })
 }
@@ -867,9 +867,7 @@ pub fn start(config: EngineConfig, stop: &Stop) -> Result<Engine, String> {
     let ready = loop {
         if !stopped && stop.phase() >= Phase::Stopping {
             stopped = true;
-            eprintln!(
-                "tt-serve: the load ends after the step under way, then the cards are closed"
-            );
+            tracing::info!("the load ends after the step under way, then the cards are closed");
             burn_tt::stop_builds(true);
         }
         match ready_rx.recv_timeout(Duration::from_millis(200)) {

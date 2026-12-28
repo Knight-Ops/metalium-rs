@@ -66,6 +66,8 @@ fn config(
     max_len: usize,
     chunks: &[usize],
 ) -> EngineConfig {
+    // What the server's own code warns of is in the gate's log.
+    tt_serve::log::start(Default::default());
     EngineConfig {
         model,
         layout,

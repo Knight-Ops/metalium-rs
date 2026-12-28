@@ -17,7 +17,7 @@ use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderValue, Method, StatusCode, Uri};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -27,10 +27,12 @@ use serde_json::{json, Map, Value};
 use tokio::sync::mpsc::unbounded_channel;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tower::ServiceExt;
+use tracing::{debug, info, warn};
 use tt_models::generate::{check_sampler, Sampler};
 
 use crate::engine::{room, Event, Finish, Job};
 use crate::grammar::{Choice, Rules};
+use crate::log::{logged, Why};
 use crate::stop::{Phase, Stop};
 use crate::stuck::{circle, Circle};
 use crate::text::{Delta, Reply, StopStrings, Text};
@@ -97,7 +99,7 @@ pub fn open(bind: SocketAddr, stop: Stop, model: &str) -> Result<Open, String> {
         tokio::select! {
             () = stop.reached(Phase::Stopping) => {}
             _ = ended.wait_for(|&e| e) => {
-                eprintln!("tt-serve: the engine ended by itself: stopping");
+                warn!("the engine ended by itself: stopping");
             }
         }
     };
@@ -125,6 +127,8 @@ pub fn open(bind: SocketAddr, stop: Stop, model: &str) -> Result<Open, String> {
             }
         }
     });
+    // Outside of all else, so that what is refused before it comes to the routes is said too.
+    let front = logged(front).into_make_service_with_connect_info::<SocketAddr>();
     let serving = rt.spawn(async move {
         let serving = axum::serve(listener, front).with_graceful_shutdown(stop);
         tokio::select! {
@@ -156,7 +160,8 @@ fn loading(r: &Request, model: &str, since: Instant) -> Response {
         }}),
     };
     let after = [(RETRY_AFTER, RETRY_AFTER_SECS)];
-    (StatusCode::SERVICE_UNAVAILABLE, after, Json(body)).into_response()
+    let answer = (StatusCode::SERVICE_UNAVAILABLE, after, Json(body)).into_response();
+    Why(format!("{model} is still loading, for {secs} s now")).of(answer)
 }
 
 impl Open {
@@ -174,7 +179,7 @@ impl Open {
         });
         let _ = self.routes.set(routes);
         drop(self.routes);
-        eprintln!("tt-serve: listening on http://{}/v1", self.bind);
+        info!("listening on http://{}/v1", self.bind);
         let served = self.rt.block_on(self.serving);
         // What the runtime's tasks still hold of the queue goes with it.
         drop(self.rt);
@@ -222,8 +227,30 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/responses", post(responses::create))
         .route("/v1/messages", post(messages::create))
         .route("/v1/messages/count_tokens", post(messages::count_tokens))
+        .fallback(no_route)
+        .method_not_allowed_fallback(no_method)
         .layer(body)
         .with_state(state)
+}
+
+/// A path that is not served, most often for want of the `/v1` in a client's base URL.
+async fn no_route(uri: Uri) -> ApiError {
+    ApiError {
+        status: StatusCode::NOT_FOUND,
+        code: Some("unknown_url"),
+        ..ApiError::invalid(format!(
+            "there is no {} here: OpenAI's clients take the base URL with its /v1, Anthropic's without",
+            uri.path()
+        ))
+    }
+}
+
+async fn no_method(method: Method, uri: Uri) -> ApiError {
+    ApiError {
+        status: StatusCode::METHOD_NOT_ALLOWED,
+        code: Some("method_not_allowed"),
+        ..ApiError::invalid(format!("{} does not take a {method}", uri.path()))
+    }
 }
 
 /// An OpenAI-shaped error.
@@ -275,6 +302,13 @@ impl ApiError {
 }
 
 impl ApiError {
+    /// What the log says of it: its code and parameter, then the message its client gets.
+    fn why(&self) -> Why {
+        let (code, param) = (self.code.unwrap_or(self.kind), self.param);
+        let param = param.map_or_else(String::new, |p| format!(" ({p})"));
+        Why(format!("{code}{param}: {}", self.message))
+    }
+
     /// Too many requests wait.
     fn busy(waiting: usize) -> Self {
         ApiError {
@@ -295,13 +329,17 @@ const STOPPING: &str = "the server is stopping";
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let why = self.why();
         let body = json!({"error": {
             "message": self.message,
             "type": self.kind,
             "param": self.param,
             "code": self.code,
         }});
-        later(self.status, (self.status, Json(body)).into_response())
+        why.of(later(
+            self.status,
+            (self.status, Json(body)).into_response(),
+        ))
     }
 }
 
@@ -634,7 +672,7 @@ impl Settings {
                 ..ApiError::invalid(e.to_string())
             }),
             Err(e) => {
-                eprintln!("tt-serve: a reply's calls are not held to its tools: {e}");
+                warn!("the reply's calls are not held to its tools: {e}");
                 Ok(None)
             }
         }
@@ -817,6 +855,14 @@ fn submit(state: &AppState, prompt: &[u32], settings: &Settings) -> Result<Runni
             });
         }
     }
+    debug!(
+        "a prompt of {} tokens, {} at most in reply, {:?}, {} tools, streamed: {}",
+        prompt.len(),
+        settings.max_tokens,
+        settings.sampler,
+        settings.tools.len(),
+        settings.stream
+    );
     let rules = settings.rules(state, prompt)?;
     let (tx, rx) = unbounded_channel();
     let running = state.watch.enter(prompt.len(), rx);

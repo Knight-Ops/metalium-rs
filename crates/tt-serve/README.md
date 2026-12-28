@@ -63,6 +63,7 @@ for a 200. It holds its cards for as long as it runs, and knows nothing of other
 | `--same-calls <n>` | off | refuse an agent that made the same calls `n` times in a row with the same results |
 | `--api-key-file <file>` | none | the key clients have to give |
 | `--record <dir>` | off | keep every request and reply |
+| `--log <what>` | `info` | what is said on standard error ([below](#when-a-client-is-refused)) |
 | `--weights <dir>` | this repository's `vendor/weights` | a directory a model in it |
 | `--config <file>` | | these options from a TOML file; the command line counts over it |
 | `--check` | | say what is missing to start, open no card, end |
@@ -102,6 +103,41 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8000 ANTHROPIC_AUTH_TOKEN=none ANTHROPIC_MOD
   "options": {"baseURL": "http://127.0.0.1:8000/v1", "apiKey": "none"},
   "models": {"qwen4-35b-a3b": {"name": "Qwen4", "limit": {"context": 131072, "output": 16384}}}}}}
 ```
+
+**Zed** (`settings.json`), over `/v1/chat/completions`:
+
+```json
+{"language_models": {"openai_compatible": {"tt": {"api_url": "http://127.0.0.1:8000/v1",
+  "available_models": [{"name": "muse-glimmer-1.5", "max_tokens": 262144, "max_output_tokens": 32768,
+    "capabilities": {"tools": true, "images": false, "parallel_tool_calls": true,
+      "prompt_cache_key": false, "chat_completions": true, "interleaved_reasoning": true}}]}}}}
+```
+
+`name` is the served model's, as `/v1/models` has it. Zed sends nothing until it has a key, so give it any (its settings, or
+`TT_API_KEY` for a provider called `tt`) where the server asks for none.
+
+### When a client is refused
+
+Every request that is refused or fails is a line on standard error: who asked for what, and why not.
+
+```text
+WARN request{n=11}: tt_serve::log: refused: POST /v1/chat/completions from 10.0.0.2:59964 (Zed/1.33.0): 404 Not Found: model_not_found (model): the model `Glimmer` is not served here; this server serves `muse-glimmer-1.5`
+```
+
+| `--log` | What it adds |
+|---|---|
+| `warn` | requests refused or failed; cards or memory that did not do as they should |
+| `info` | how each reply ended, and the server's start and stop |
+| `debug` | each request as it comes, with every text in it replaced by its length; its prompt's tokens and sampler; each answer's status and time |
+| `trace` | each request's body whole, prompts and files included |
+
+- All lines of a request have its number, `request{n=..}`. Keys are in none. A reason may quote the value it refuses.
+- Levels by module are taken as well: `--log info,tt_serve::log=trace,hyper=debug`.
+- **No line at all**, not even at `debug`, is a request that never came: another address or port, the client's own
+  settings, or no key given to a client that wants one.
+- `--record` keeps the replies too, but only of requests that came with the key and once the model was loaded.
+- A server with its cards open takes minutes to start again: to try a client's settings, `tt-serve-scripted --log debug`
+  answers as the same model would, [with no card](#with-no-card).
 
 ## As a service
 
@@ -152,7 +188,7 @@ tt-serve-switch --models ~/.config/tt-serve/models
   which takes minutes. `GET /v1/models` lists all, the one that is there with `"loaded": true`. A client that streams
   gets an event every 15 s while it waits.
 - Each file has the options of that model's `tt-serve`. The address and the key are the switch's own: `--bind`,
-  `--api-key-file`, `--grace`, `--inner` (where the model's server listens, `127.0.0.1:8010`), `--server` (the
+  `--api-key-file`, `--log`, `--grace`, `--inner` (where the model's server listens, `127.0.0.1:8010`), `--server` (the
   program), `--config`, `--reset` (the command that resets the cards after a model's server that failed:
   `--reset "tt-smi -r"`).
 - A model gives way once it has been idle for `--hold` seconds (300), or once another has waited that long; never
@@ -285,8 +321,8 @@ cargo run -p tt-serve --release --bin tt-serve-soak -- --model muse-glimmer-1.5 
   one of full length.
 - **An agent that goes round in a circle** (the same calls in a row with the same results) is named in the log at 4
   times, 8, 16 and so on. With `--same-calls <n>` its request is refused from the n-th on, which ends the agent's run.
-- **What it is doing:** a line on standard error as each request ends (how, tokens in, cached and out, seconds to the first,
-  milliseconds a token; never its text), and `/metrics`, each name after `tt_serve_`:
+- **What it is doing:** a line on standard error as each reply ends (how, tokens in, cached and out, seconds to the first,
+  milliseconds a token; never its text) and for each request [refused](#when-a-client-is-refused), and `/metrics`, each name after `tt_serve_`:
 
   | Metric | |
   |---|---|
@@ -307,7 +343,8 @@ cargo run -p tt-serve --release --bin tt-serve-soak -- --model muse-glimmer-1.5 
 | `engine` | `Job`, `Event`, `Decoder` (a generator of one sequence), and the adapters that give one, or a pipeline of several slots, to the loop |
 | `models` | `Model`, `EngineConfig` (checked before loading), and each model loaded as its benches load it, on an engine thread that owns the cards |
 | `api` | Router, Chat Completions and Completions; under it `reply` (a reply as parts opened and closed in turn), `responses`, `messages` |
-| `watch`, `stuck` | The log line, the counts, the queue's limit, a reply that repeats itself; an agent in a circle |
+| `log` | What is said on standard error; the outermost layer, which numbers each request and says why one was refused |
+| `watch`, `stuck` | A reply's own log line, the counts, the queue's limit, a reply that repeats itself; an agent in a circle |
 | `record`, `score` | Requests and replies as files; how good a reply is (`tt-serve-replay`, `tt-serve-answers`) |
 | `service`, `stop`, `switch` | Options from a file, the key, what is missing to start; signals; several models behind one address |
 | `scripted` | Written replies in place of a model, in its own markup |

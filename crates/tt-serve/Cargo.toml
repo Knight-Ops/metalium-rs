@@ -55,6 +55,10 @@ toktrie_hf_tokenizers = { version = "1.11", default-features = false }
 hyper = { version = "1", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 
+# What it says as it runs, on standard error (`log`).
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "fmt"] }
+
 # The server's options from a file (`service::arguments`).
 toml = "1.1"
 
