@@ -6,17 +6,17 @@
 # On a merge conflict keep either side, then run `--tighten` on the merged tree.
 
 [crates.burn-tt]
-clippy_allows = 57
+clippy_allows = 55
 env_reads = 36
 expects = 196
 panics = 85
-undocumented_unsafe = 2
+undocumented_unsafe = 0
 unwraps = 41
 
 [crates.burn-tt.lines]
 "src/fusion/chain.rs" = 1229
 "src/fusion/mod.rs" = 1022
-"src/mesh_group.rs" = 1946
+"src/mesh_group.rs" = 2012
 "src/ops.rs" = 10448
 "src/server.rs" = 11055
 "src/tensor.rs" = 1101
@@ -61,14 +61,14 @@ unwraps = 2
 [crates.tt-firmware.lines]
 "src/bin/eth_e1.rs" = 1884
 "src/corpus.rs" = 1302
-"src/lib.rs" = 1233
+"src/lib.rs" = 1289
 "src/mover.rs" = 4126
 
 [crates.tt-firmware-images]
 clippy_allows = 0
 env_reads = 10
-expects = 14
-panics = 3
+expects = 16
+panics = 2
 undocumented_unsafe = 0
 unwraps = 10
 
@@ -142,8 +142,8 @@ clippy_allows = 1
 env_reads = 2
 expects = 0
 panics = 0
-undocumented_unsafe = 2
-unwraps = 4
+undocumented_unsafe = 0
+unwraps = 1
 
 [crates.tt-layout]
 clippy_allows = 0

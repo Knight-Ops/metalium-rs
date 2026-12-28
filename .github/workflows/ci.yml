@@ -49,6 +49,9 @@ jobs:
       - name: Burn backend is independent of Flex
         run: cargo xtask check-no-flex-in-backend
 
+      - name: Quality ceilings and document references
+        run: cargo xtask check-quality
+
       - name: Generated config table is current
         run: cargo xtask gen-cfg --check
 
