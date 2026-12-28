@@ -17,7 +17,7 @@ Current numbers: [performance-scoreboard.md](../learnings/performance-scoreboard
   [expected-failures.toml](../../crates/burn-tt-conformance/expected-failures.toml): listed items are unsupported `F64`,
   Matrix Unit TF32/group-adder precision tolerances (`gelu` grad, `conv3d`, `lu`/`det`, all passing under `--accurate`
   and `--exact`), and ttsim timeouts that pass on silicon.
-- **Native backward overrides.** [ops.rs](../../crates/burn-tt/src/ops.rs) and
+- **Native backward overrides.** [module.rs](../../crates/burn-tt/src/ops/module.rs) and
   [gen_burn.rs](../../xtask/src/gen_burn.rs) route `linear_weight_backward` (`X^T @ dY` flattened into one resident
   matmul over a transposed view), `linear_bias_backward`, `embedding_backward`, `conv2d`/`conv3d`/`conv_transpose`
   backwards, `avg_pool2d`/`adaptive_avg_pool2d`/`max_pool2d_with_indices` backwards,

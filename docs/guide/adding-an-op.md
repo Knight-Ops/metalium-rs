@@ -53,7 +53,7 @@ If ttsim refuses an instruction the operation needs, the simulator line is waive
 | L1 buffers and semaphores | declared through `tt_kernels::l1::Requirements`; fixed regions are `tt_isa::l1` |
 | Padding rules | `impl OpPadding` beside the kernel (`crates/tt-kernels/src/tensor.rs`) |
 | The engine call | the `Engine` trait in `crates/burn-tt/src/server.rs`, implemented by `CardEngine` |
-| The Burn method | `crates/burn-tt/src/ops.rs` or a module of `ops/` |
+| The Burn method | a module of `crates/burn-tt/src/ops/`: `float.rs` and `float/`, `int.rs`, `bool.rs`, `module.rs`, `activation.rs`, or the operation's own |
 | Routing | `OVERRIDDEN` in `xtask/src/gen_burn.rs`, then `cargo xtask gen-burn-ops` and `cargo xtask burn-coverage` |
 | Status of a method that always refuses | a `[-]` reason in `xtask/src/burn_coverage.rs` |
 | Smoke entry | `SMOKE` in `xtask/src/silicon.rs` |
