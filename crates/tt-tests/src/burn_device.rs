@@ -168,7 +168,23 @@ fn cards_of(count: usize, named: Option<&str>) -> Result<Vec<u16>, String> {
 /// Panics in `f` fail the calling test, with the child's message above.
 #[track_caller]
 pub fn with_device(config: Config, f: impl FnOnce(TtDevice)) {
+    with_device_after(|| (), config, f);
+}
+
+/// [`with_device`] with the on-disk caches off (`TT_CACHE=0`): for a gate that counts captures or
+/// reads the plans they make. Under a plan kept by an earlier process on the card a trace is
+/// captured once, with no plan pass.
+#[track_caller]
+pub fn with_device_uncached(config: Config, f: impl FnOnce(TtDevice)) {
+    // In the forked child, before its session reads the caches: the test's process keeps its own.
+    with_device_after(|| std::env::set_var("TT_CACHE", "0"), config, f);
+}
+
+/// [`with_device`], `before` run in the fork before the device is attached.
+#[track_caller]
+fn with_device_after(before: impl FnOnce(), config: Config, f: impl FnOnce(TtDevice)) {
     if let Err(e) = tt_ttsim::fork_scope(|| {
+        before();
         let device = device();
         let _guard = attach_engine(device, config)
             .unwrap_or_else(|e| panic!("could not attach {device}: {e}"));

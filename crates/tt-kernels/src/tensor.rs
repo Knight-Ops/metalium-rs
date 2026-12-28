@@ -33,6 +33,8 @@ use tt_isa::isa::Instruction;
 
 use crate::codec::{Reader, Writer};
 use crate::dm::DmError;
+pub use crate::lease::Placement;
+use crate::lease::{Restored, Returned, WeakPlacement};
 use crate::matmul::{self, Fidelity, SrcRoute, Staging};
 use crate::runtime::RunError;
 use crate::scratch::{Range, Ranges};
@@ -166,9 +168,9 @@ impl Layout {
 }
 
 /// Where one tensor's tiles are: a region of `slots` slots at `base[i]` on
-/// each of `channels[i]`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Placement {
+/// each of `channels[i]`. It owns nothing: a [`Placement`] does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Slots {
     channels: Vec<DramChannel>,
     base: Vec<u64>,
     slots: u64,
@@ -179,15 +181,15 @@ pub struct Placement {
     /// Laid by column ([`Layout::ByColumn`]): the grid's `[rows, columns]` in tiles; `None`
     /// interleaved.
     by_column: Option<[usize; 2]>,
-    /// Did this placement allocate its slots? A view ([`DramTensor::rows_view`])
-    /// did not, and freeing it gives nothing back.
+    /// Is it the whole allocation, as it was made? A view ([`DramTensor::rows_view`]) is not,
+    /// though it holds the allocation as the tensor it is of does.
     owned: bool,
     /// When its slots were allocated, in the allocator's order (a view's are its parent's):
     /// what a [`FreeSnapshot`] tells apart from its own moment.
     serial: u64,
 }
 
-impl Placement {
+impl Slots {
     /// The bytes it takes on each of its channels.
     pub(crate) fn channel_bytes(&self) -> u64 {
         self.slots * self.slot_bytes
@@ -201,7 +203,7 @@ impl Placement {
         }
     }
 
-    /// Its bytes in a snapshot (`Session::take_snapshot`); [`Placement::read_from`] reads them back.
+    /// Its bytes in a snapshot (`Session::take_snapshot`); [`Slots::read_from`] reads them back.
     pub(crate) fn write_to(&self, w: &mut Writer) {
         w.all(&self.channels, |w, c| w.u64(c.index().into()));
         w.all(&self.base, |w, &b| w.u64(b));
@@ -215,9 +217,9 @@ impl Placement {
         w.u64(self.serial);
     }
 
-    /// What [`Placement::write_to`] wrote, its channels among `of`, the chip's.
-    pub(crate) fn read_from(r: &mut Reader, of: &[DramChannel]) -> Option<Placement> {
-        Some(Placement {
+    /// What [`Slots::write_to`] wrote, its channels among `of`, the chip's.
+    pub(crate) fn read_from(r: &mut Reader, of: &[DramChannel]) -> Option<Slots> {
+        Some(Slots {
             channels: r.all(|r| {
                 let c = r.u64()?;
                 of.iter().copied().find(|k| u64::from(k.index()) == c)
@@ -280,15 +282,21 @@ impl Placement {
         }
         r
     }
-    pub(crate) fn borrowed_tiles(&self, first: usize, tiles: usize) -> Self {
-        Self {
-            first: self.first + first,
-            tiles,
-            owned: false,
+    /// The whole allocation these are slots of.
+    pub(crate) fn whole(&self) -> Slots {
+        if self.owned {
+            return self.clone();
+        }
+        Slots {
+            first: 0,
+            tiles: self.slots as usize * self.channels.len(),
+            by_column: None,
+            owned: true,
             ..self.clone()
         }
     }
-    /// Did this placement allocate its slots, or is it a view of another's?
+
+    /// Is this the allocation as it was made, or a view of it?
     pub fn owned(&self) -> bool {
         self.owned
     }
@@ -331,14 +339,14 @@ impl Placement {
 
     /// Do `self` and `other` name slots of one allocation (a view and what it borrows, or the
     /// same tensor twice)?
-    pub(crate) fn same_allocation(&self, other: &Placement) -> bool {
+    pub(crate) fn same_allocation(&self, other: &Slots) -> bool {
         self.channels == other.channels && self.base == other.base
     }
 
     /// Are `self` and `other` one allocation by when it was made, not where: where a capture
     /// reuses its own tensors' GDDR (`DramAlloc::start_pool`), a later tensor can take an earlier
     /// one's slots, base for base.
-    pub(crate) fn same_serial(&self, other: &Placement) -> bool {
+    pub(crate) fn same_serial(&self, other: &Slots) -> bool {
         self.serial == other.serial
     }
 
@@ -349,8 +357,8 @@ impl Placement {
 
     /// A placement known only by its serial, for the graph's unit tests.
     #[cfg(test)]
-    pub(crate) fn with_serial(serial: u64) -> Placement {
-        Placement {
+    pub(crate) fn with_serial(serial: u64) -> Slots {
+        Slots {
             channels: Vec::new(),
             base: Vec::new(),
             slots: 0,
@@ -369,6 +377,23 @@ impl Placement {
             [c] => c.range(self.base[0], self.slots * self.slot_bytes),
             _ => None,
         }
+    }
+}
+
+impl Placement {
+    /// All of it, as a view.
+    pub(crate) fn view(&self) -> Placement {
+        self.borrowed_tiles(0, self.tiles)
+    }
+
+    /// `tiles` of its tiles from `first` on, as a view.
+    pub(crate) fn borrowed_tiles(&self, first: usize, tiles: usize) -> Placement {
+        self.named(Slots {
+            first: self.first + first,
+            tiles,
+            owned: false,
+            ..(**self).clone()
+        })
     }
 }
 
@@ -421,7 +446,7 @@ impl FreeSnapshot {
     /// that, a slot in use at a trace's end and freed and reused since would be the trace's for
     /// good, and every eager op beside live traces would leak its buffers into them
     /// (`docs/learnings/performance-log.md`: an eager 32K prefill beside 13 traces filled 31 GB).
-    pub(crate) fn was_free(&self, p: &Placement) -> bool {
+    pub(crate) fn was_free(&self, p: &Slots) -> bool {
         if p.serial >= self.serial {
             return true;
         }
@@ -449,8 +474,8 @@ pub struct DramAlloc {
     free: Vec<BTreeMap<u64, u64>>,
     /// The tensors allocated since [`DramAlloc::start_log`], in order, while one is kept: a
     /// capture's own tensors (`crate::residency`).
-    log: Option<Vec<Placement>>,
-    /// The next placement's [`Placement::serial`].
+    log: Option<Vec<Slots>>,
+    /// The next placement's [`Slots::serial`].
     serial: u64,
     /// A capture's own freed slots, while it reuses them ([`DramAlloc::start_pool`]).
     pool: Option<Pool>,
@@ -459,12 +484,18 @@ pub struct DramAlloc {
     /// The channel the next narrow weight laid by column starts on ([`DramAlloc::alloc_laid`]):
     /// each starts where the last ended, so narrow weights spread over every channel.
     narrow_next: usize,
+    /// Where dropped placements leave their slots ([`crate::lease`]): the first list its own, the
+    /// others those of the snapshots it took on ([`Restored`]).
+    returned: Vec<Arc<Returned>>,
+    /// The placements given back, by serial, in a debug build: what an op may name no more
+    /// ([`DramAlloc::first_gone`]).
+    gone: std::collections::HashSet<u64>,
 }
 
 /// A paused capture's log and pool ([`DramAlloc::suspend`]).
 #[derive(Debug)]
 pub(crate) struct Suspended {
-    log: Option<Vec<Placement>>,
+    log: Option<Vec<Slots>>,
     pool: Option<Pool>,
 }
 
@@ -595,6 +626,8 @@ impl DramAlloc {
             pool: None,
             keeping: 0,
             narrow_next: 0,
+            returned: vec![Arc::default()],
+            gone: Default::default(),
         }
     }
 
@@ -661,7 +694,7 @@ impl DramAlloc {
     /// The card's ops so far end in an exchange, one op whatever it carries: `sends` each
     /// neighbour it sends to, what, and whether that one sends something back: only then does the
     /// exchange's end say that the neighbour has reached it.
-    pub(crate) fn note_exchange(&mut self, sends: &[(usize, Vec<&Placement>, bool)]) {
+    pub(crate) fn note_exchange(&mut self, sends: &[(usize, Vec<&Slots>, bool)]) {
         let Some(pool) = self.pool.as_mut() else {
             return;
         };
@@ -705,7 +738,7 @@ impl DramAlloc {
     }
 
     /// The host wrote `p` during the capture: as an upload, its slots are never given to the pool.
-    pub(crate) fn note_host_written(&mut self, p: &Placement) {
+    pub(crate) fn note_host_written(&mut self, p: &Slots) {
         if let Some(pool) = self.pool.as_mut() {
             pool.uploads.insert(p.serial);
         }
@@ -713,12 +746,15 @@ impl DramAlloc {
 
     /// Give `p`'s slots to the capture's pool if they are its own to reuse: allocated during the
     /// capture, not by an upload. `false` (nothing done) otherwise, or with no pool.
-    pub(crate) fn give_to_pool(&mut self, p: &Placement) -> bool {
+    pub(crate) fn give_to_pool(&mut self, p: &Slots) -> bool {
         let Some(pool) = self.pool.as_mut() else {
             return false;
         };
         if !p.owned || p.serial < pool.from || pool.uploads.contains(&p.serial) {
             return false;
+        }
+        if cfg!(debug_assertions) {
+            self.gone.insert(p.serial);
         }
         let x = &mut pool.exchanges;
         let bytes = p.slots * p.slot_bytes;
@@ -806,10 +842,13 @@ impl DramAlloc {
 
     /// Be the allocator that `free` and `narrow_next` were taken of, of this chip's channels: the
     /// next allocations are what its would have been.
-    pub(crate) fn set_state(&mut self, free: FreeSnapshot, narrow_next: usize) {
+    pub(crate) fn set_state(&mut self, free: FreeSnapshot, narrow_next: usize, of: &Restored) {
         debug_assert!(self.at_rest() && free.channels == self.channels);
         (self.free, self.serial) = (free.free, free.serial);
         self.narrow_next = narrow_next;
+        // Its serials are given out again.
+        self.gone.clear();
+        self.returned.push(of.returned.clone());
     }
 
     /// The chip's channel indices, by the channel numbers [`DramAlloc::take_pool`] gives.
@@ -854,18 +893,19 @@ impl DramAlloc {
     }
 
     /// What was allocated since [`DramAlloc::start_log`], so far.
-    pub(crate) fn logged(&self) -> &[Placement] {
+    pub(crate) fn logged(&self) -> &[Slots] {
         self.log.as_deref().unwrap_or(&[])
     }
 
     /// What was allocated since [`DramAlloc::start_log`], and stop keeping it.
-    pub(crate) fn take_log(&mut self) -> Vec<Placement> {
+    pub(crate) fn take_log(&mut self) -> Vec<Slots> {
         self.log.take().unwrap_or_default()
     }
 
     /// `bytes` contiguous on channel `channel` (an index into the chip's
-    /// channels), in whole slots: a trace's stream (`crate::trace`).
-    pub fn alloc_on(&mut self, channel: usize, bytes: u64) -> Result<Placement> {
+    /// channels), in whole slots: a trace's stream (`crate::trace`). Not held by a [`Placement`]: the trace that
+    /// stores it gives it back itself ([`DramAlloc::free`]).
+    pub(crate) fn alloc_on(&mut self, channel: usize, bytes: u64) -> Result<Slots> {
         let n = self.channels.len();
         if channel >= n {
             return Err(TensorError::Shape(format!("channel {channel} of {n}")));
@@ -910,7 +950,7 @@ impl DramAlloc {
             self.free[channel].insert(at + len, free - len);
         }
         self.serial += 1;
-        Ok(Placement {
+        Ok(Slots {
             channels: vec![self.channels[channel]],
             base: vec![at],
             slots,
@@ -945,17 +985,13 @@ impl DramAlloc {
                 }
                 let n = self.channels.len();
                 if cols < n {
-                    return self.alloc_narrow([rows, cols], slot_bytes);
+                    let narrow = self.take_narrow([rows, cols], slot_bytes)?;
+                    return Ok(self.hold(narrow));
                 }
-                let mut p = self.alloc_slots(cols.div_ceil(n) * n * rows, slot_bytes)?;
+                let mut p = self.take_slots(cols.div_ceil(n) * n * rows, slot_bytes)?;
                 debug_assert_eq!(p.slots, (cols.div_ceil(n) * rows) as u64);
                 (p.tiles, p.by_column) = (tiles, Some([rows, cols]));
-                if let Some(log) = &mut self.log {
-                    if let Some(last) = log.last_mut().filter(|l| l.serial == p.serial) {
-                        *last = p.clone();
-                    }
-                }
-                Ok(p)
+                Ok(self.hold(p))
             }
         }
     }
@@ -963,7 +999,7 @@ impl DramAlloc {
     /// A narrow grid by column ([`DramAlloc::alloc_laid`]): column `c` on channel
     /// `(narrow_next + c) % n`, `rows` slots there, from the free lists (as [`DramAlloc::alloc_on`]:
     /// a capture's pool is for grids on every channel).
-    fn alloc_narrow(&mut self, [rows, cols]: [usize; 2], slot_bytes: u64) -> Result<Placement> {
+    fn take_narrow(&mut self, [rows, cols]: [usize; 2], slot_bytes: u64) -> Result<Slots> {
         if slot_bytes == 0 || slot_bytes % tt_isa::dram::ALIGN != 0 {
             return Err(TensorError::Shape("unaligned physical tile slot".into()));
         }
@@ -993,7 +1029,7 @@ impl DramAlloc {
         }
         self.narrow_next = (start + cols) % n;
         self.serial += 1;
-        let p = Placement {
+        Ok(Slots {
             channels: chosen.iter().map(|&i| self.channels[i]).collect(),
             base,
             slots,
@@ -1003,11 +1039,15 @@ impl DramAlloc {
             by_column: Some([rows, cols]),
             owned: true,
             serial: self.serial - 1,
-        };
+        })
+    }
+
+    /// `slots`, just taken, as their one holder's; logged.
+    fn hold(&mut self, slots: Slots) -> Placement {
         if let Some(log) = &mut self.log {
-            log.push(p.clone());
+            log.push(slots.clone());
         }
-        Ok(p)
+        Placement::new(slots, &self.returned[0])
     }
 
     /// Room for `tiles` tile slots, interleaved.
@@ -1018,6 +1058,12 @@ impl DramAlloc {
     /// Format-aware tile allocation. The slot includes its header/alignment;
     /// it must preserve the NoC's 64-byte read alignment on every channel.
     pub(crate) fn alloc_slots(&mut self, tiles: usize, slot_bytes: u64) -> Result<Placement> {
+        let slots = self.take_slots(tiles, slot_bytes)?;
+        Ok(self.hold(slots))
+    }
+
+    /// [`DramAlloc::alloc_slots`], not held yet.
+    fn take_slots(&mut self, tiles: usize, slot_bytes: u64) -> Result<Slots> {
         if slot_bytes == 0 || slot_bytes % tt_isa::dram::ALIGN != 0 {
             return Err(TensorError::Shape("unaligned physical tile slot".into()));
         }
@@ -1078,10 +1124,10 @@ impl DramAlloc {
         Ok(self.placed(base, slots, slot_bytes, tiles))
     }
 
-    /// The placement [`DramAlloc::alloc_slots`] made at `base`, given its serial and logged.
-    fn placed(&mut self, base: Vec<u64>, slots: u64, slot_bytes: u64, tiles: usize) -> Placement {
+    /// What [`DramAlloc::take_slots`] took at `base`, given its serial.
+    fn placed(&mut self, base: Vec<u64>, slots: u64, slot_bytes: u64, tiles: usize) -> Slots {
         self.serial += 1;
-        let p = Placement {
+        Slots {
             channels: self.channels.clone(),
             base,
             slots,
@@ -1091,20 +1137,38 @@ impl DramAlloc {
             by_column: None,
             owned: true,
             serial: self.serial - 1,
-        };
-        if let Some(log) = &mut self.log {
-            log.push(p.clone());
         }
-        p
     }
 
-    /// Give `p`'s slots back; nothing, for a view. What an open capture made goes back to its pool, as an op
-    /// refused after its result was placed gives that back: the slots may be other traces' scratch, or ones that an
-    /// earlier op of the capture writes at each replay.
-    pub fn free(&mut self, p: &Placement) {
-        if !p.owned || self.give_to_pool(p) {
+    /// What dropped placements left to give back: the session's to go through, which knows what may
+    /// still name them.
+    pub(crate) fn take_returned(&self) -> Vec<Slots> {
+        self.returned.iter().flat_map(|l| l.take()).collect()
+    }
+
+    /// [`DramAlloc::take_returned`], given back at once: for an allocator with no session, whose
+    /// slots no card moves.
+    pub fn reclaim(&mut self) {
+        for p in self.take_returned() {
+            self.free(&p);
+        }
+    }
+
+    /// The serial the next placement takes: every one made so far has a smaller.
+    pub(crate) fn next_serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// Give `p`'s slots back, which nothing names any more: the end of the one path a tensor's take
+    /// (`Session::reclaim`), and a trace's own streams'. What an open capture made goes back to its
+    /// pool: the slots may be other traces' scratch, or ones that an earlier op of the capture
+    /// writes at each replay.
+    pub(crate) fn free(&mut self, p: &Slots) {
+        debug_assert!(p.owned, "a view gives nothing back");
+        if self.give_to_pool(p) {
             return;
         }
+        self.note_gone(p);
         // By channel, not position: an `alloc_on` placement has one.
         for (c, &b) in p.channels.iter().zip(&p.base) {
             let i = self
@@ -1114,6 +1178,18 @@ impl DramAlloc {
                 .expect("a placement's channel is the allocator's");
             release(&mut self.free[i], b, p.slots * p.slot_bytes);
         }
+    }
+
+    fn note_gone(&mut self, p: &Slots) {
+        if cfg!(debug_assertions) {
+            self.gone.insert(p.serial);
+        }
+    }
+
+    /// The first of `serials` whose slots were given back already, which may be another tensor's by
+    /// now. Known in a debug build only.
+    pub(crate) fn first_gone(&self, mut serials: impl Iterator<Item = u64>) -> Option<u64> {
+        serials.find(|s| self.gone.contains(s))
     }
 
     /// Where the free space is now ([`FreeSnapshot`]).
@@ -1159,6 +1235,13 @@ fn take_on_each(free: &mut [BTreeMap<u64, u64>], bytes: u64) -> Option<Vec<u64>>
 }
 
 fn release(free: &mut BTreeMap<u64, u64>, at: u64, len: u64) {
+    debug_assert!(
+        free.range(..at + len)
+            .next_back()
+            .is_none_or(|(&p, &n)| p + n <= at),
+        "{at:#x}..{:#x} given back twice",
+        at + len
+    );
     let (mut at, mut len) = (at, len);
     if let Some((&p, &plen)) = free.range(..at).next_back() {
         if p + plen == at {
@@ -1260,10 +1343,46 @@ pub struct DramTensor {
     pub(crate) pad: std::cell::Cell<Pad>,
 }
 
-impl DramTensor {
-    /// Its shape, format, padding and place in a snapshot (`Session::take_snapshot`), not its values.
-    #[doc(hidden)]
-    pub fn write_to(&self, w: &mut Writer) {
+/// What [`WeakTensor::write_to`] writes before the placement.
+fn read_header(r: &mut Reader) -> Option<(usize, usize, Elem, Pad)> {
+    let (rows, cols) = (r.size()?, r.size()?);
+    let elem = match r.size()? {
+        0 => Elem::F32,
+        1 => Elem::I32,
+        2 => Elem::Bool,
+        n => Elem::Packed(*PACKED.get(n - 3)?),
+    };
+    let pad = match r.flag()? {
+        true => Pad::Zero,
+        false => Pad::Undefined,
+    };
+    Some((rows, cols, elem, pad))
+}
+
+/// A tensor known but not held ([`WeakPlacement`]).
+#[derive(Clone, Debug)]
+pub(crate) struct WeakTensor {
+    rows: usize,
+    cols: usize,
+    elem: Elem,
+    pub(crate) placement: WeakPlacement,
+    pad: Pad,
+}
+
+impl WeakTensor {
+    /// The tensor, if something still holds it.
+    pub(crate) fn upgrade(&self) -> Option<DramTensor> {
+        Some(DramTensor {
+            rows: self.rows,
+            cols: self.cols,
+            elem: self.elem,
+            placement: self.placement.upgrade()?,
+            pad: std::cell::Cell::new(self.pad),
+        })
+    }
+
+    /// As [`DramTensor::write_to`].
+    pub(crate) fn write_to(&self, w: &mut Writer) {
         w.len(self.rows);
         w.len(self.cols);
         match self.elem {
@@ -1275,30 +1394,51 @@ impl DramTensor {
                 w.len(3 + at.expect("every packed format is listed"));
             }
         }
-        w.flag(self.pad() == Pad::Zero);
-        self.placement.write_to(w);
+        w.flag(self.pad == Pad::Zero);
+        self.placement.slots.write_to(w);
     }
 
-    /// What [`DramTensor::write_to`] wrote, on a chip of the channels `of`.
+    /// What it wrote, of a tensor `of` knows a holder of.
+    pub(crate) fn read_from(r: &mut Reader, of: &Restored) -> Option<WeakTensor> {
+        let (rows, cols, elem, pad) = read_header(r)?;
+        Some(WeakTensor {
+            rows,
+            cols,
+            elem,
+            placement: of.weak(r)?,
+            pad,
+        })
+    }
+}
+
+impl DramTensor {
+    /// Known, without holding its slots.
+    pub(crate) fn downgrade(&self) -> WeakTensor {
+        WeakTensor {
+            rows: self.rows,
+            cols: self.cols,
+            elem: self.elem,
+            placement: self.placement.downgrade(),
+            pad: self.pad(),
+        }
+    }
+
+    /// Its shape, format, padding and place in a snapshot (`Session::take_snapshot`), not its values.
     #[doc(hidden)]
-    pub fn read_from(r: &mut Reader, of: &[DramChannel]) -> Option<DramTensor> {
-        let (rows, cols) = (r.size()?, r.size()?);
-        let elem = match r.size()? {
-            0 => Elem::F32,
-            1 => Elem::I32,
-            2 => Elem::Bool,
-            n => Elem::Packed(*PACKED.get(n - 3)?),
-        };
-        let pad = std::cell::Cell::new(match r.flag()? {
-            true => Pad::Zero,
-            false => Pad::Undefined,
-        });
+    pub fn write_to(&self, w: &mut Writer) {
+        self.downgrade().write_to(w);
+    }
+
+    /// What [`DramTensor::write_to`] wrote, held as `of` holds a snapshot's tensors.
+    #[doc(hidden)]
+    pub fn read_from(r: &mut Reader, of: &Restored) -> Option<DramTensor> {
+        let (rows, cols, elem, pad) = read_header(r)?;
         Some(DramTensor {
             rows,
             cols,
             elem,
-            placement: Placement::read_from(r, of)?,
-            pad,
+            placement: of.placement(r)?,
+            pad: std::cell::Cell::new(pad),
         })
     }
 
@@ -1624,10 +1764,7 @@ impl DramTensor {
             rows: self.rows,
             cols: self.cols,
             elem,
-            placement: Placement {
-                owned: false,
-                ..self.placement.clone()
-            },
+            placement: self.placement.view(),
             pad: self.pad.clone(),
         };
         v.set_pad(self.pad());
@@ -1655,12 +1792,9 @@ impl DramTensor {
             rows,
             cols: self.cols,
             elem: self.elem,
-            placement: Placement {
-                tiles: rows.div_ceil(32) * ct,
-                first: self.placement.first + first_row / 32 * ct,
-                owned: false,
-                ..self.placement.clone()
-            },
+            placement: self
+                .placement
+                .borrowed_tiles(first_row / 32 * ct, rows.div_ceil(32) * ct),
             pad: self.pad.clone(),
         };
         // A view that stops at a tile row has none of the parent's padding
@@ -3003,6 +3137,11 @@ pub fn probe_unnamed_slot(t: Option<&DramTensor>) {
     PROBE_UNNAMED_SLOT.store(v, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Whether [`probe_unnamed_slot`] is on: ops then read outside the tensors they declare.
+pub(crate) fn probing_unnamed_slot() -> bool {
+    PROBE_UNNAMED_SLOT.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
 /// How a GDDR matmul reads `A` ([`matmul_dram_limited`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Reads<'a> {
@@ -3297,13 +3436,7 @@ pub fn unpack_rows(
         units,
         UNPACK_ROWS,
     );
-    let jobs = match jobs {
-        Ok(jobs) => jobs,
-        Err(e) => {
-            alloc.free(&out.placement);
-            return Err(e);
-        }
-    };
+    let jobs = jobs?;
     out.set_pad(Pad::Undefined);
     let desc = crate::graph::OpDesc::new("unpack_rows", [dense], [&out]);
     Ok(Work { out, jobs, desc })
@@ -3792,13 +3925,7 @@ pub fn split_row(
         units,
         SPLIT_ROW,
     );
-    let jobs = match jobs {
-        Ok(j) => j,
-        Err(e) => {
-            alloc.free(&out.placement);
-            return Err(e);
-        }
-    };
+    let jobs = jobs?;
     out.set_pad(Pad::Undefined);
     let mut desc = crate::graph::OpDesc::new("split_row", [t], [&out]);
     if let Some(twin) = twin {
@@ -4518,13 +4645,7 @@ pub(crate) fn matmul_dram_prefetching_into(
         plan.push_jobs(&mut jobs, [ra, rb, rc], [a_transposed, b_transposed])
             .map(|tile| vec![tile])
     };
-    let tiles = match pushed {
-        Ok(tiles) => tiles,
-        Err(e) => {
-            alloc.free(&c.placement);
-            return Err(e);
-        }
-    };
+    let tiles = pushed?;
     // A packed `A` is read from its packed row, and `A` itself not at all
     // (`record::GATHER_A_RESIDENT`).
     let a_read = reads.packed_a.unwrap_or(a);
@@ -5034,18 +5155,10 @@ pub(crate) fn matmul_routed(
         &c,
         0,
     );
-    match jobs {
-        // `A` is read from its packed row, and itself not at all; each job reads its index tile.
-        Ok((jobs, tile)) => {
-            let desc =
-                crate::graph::OpDesc::new("routed matmul", [packed, b, ids], [&c]).with_tile(tile);
-            Ok(Work { out: c, jobs, desc })
-        }
-        Err(e) => {
-            alloc.free(&c.placement);
-            Err(e)
-        }
-    }
+    // `A` is read from its packed row, and itself not at all; each job reads its index tile.
+    let (jobs, tile) = jobs?;
+    let desc = crate::graph::OpDesc::new("routed matmul", [packed, b, ids], [&c]).with_tile(tile);
+    Ok(Work { out: c, jobs, desc })
 }
 
 /// The most rows [`matmul_routed_rows`] takes: one tile row of `A` and of the result.
@@ -5190,19 +5303,8 @@ pub(crate) fn matmul_routed_joined(
     let n = routed_n(first_b, k, block, mode);
     let elem = crate::tile_op::matmul::result_elem(out);
     let mut outs: Vec<DramTensor> = Vec::with_capacity(bs.len());
-    let free_all = |alloc: &mut DramAlloc, outs: &[DramTensor]| {
-        for c in outs {
-            alloc.free(&c.placement);
-        }
-    };
     for _ in bs {
-        match DramTensor::alloc_elem(alloc, t, n, elem) {
-            Ok(c) => outs.push(c),
-            Err(e) => {
-                free_all(alloc, &outs);
-                return Err(e);
-            }
-        }
+        outs.push(DramTensor::alloc_elem(alloc, t, n, elem)?);
     }
     let swapped = ROWS_SWAPPED.load(std::sync::atomic::Ordering::Relaxed);
     let aliased = PARTS_ALIASED.load(std::sync::atomic::Ordering::Relaxed);
@@ -5210,7 +5312,7 @@ pub(crate) fn matmul_routed_joined(
     // The row of `A` each job reads.
     let mut rows = Vec::new();
     let mut parts = Vec::with_capacity(bs.len());
-    let built = bs
+    let built: Result<()> = bs
         .iter()
         .zip(&outs)
         .enumerate()
@@ -5258,10 +5360,7 @@ pub(crate) fn matmul_routed_joined(
             parts.push(part);
             Ok(())
         });
-    if let Err(e) = built {
-        free_all(alloc, &outs);
-        return Err(e);
-    }
+    built?;
     // Job `g` runs on unit `g % units` after job `g - units`. A job holding its row's `A` in one
     // slot for all its blocks (a streamed product's `GATHER_A_RESIDENT`) first reads it there,
     // while the job before on the unit may still be computing from that slot (the run's slot-reuse
@@ -5507,13 +5606,8 @@ fn grouped_runs(
                 per_unit[page_unit(p, pages, units)].extend(page.into_iter().map(|job| (p, job)));
                 Ok(tile)
             });
-        match built {
-            Ok(tile) => desc = desc.with_tile(tile),
-            Err(e) => {
-                alloc.free(&c.placement);
-                return Err(e);
-            }
-        }
+        let tile = built?;
+        desc = desc.with_tile(tile)
     }
     let rounds = per_unit.iter().map(Vec::len).max().unwrap_or(0);
     let mut jobs: Vec<Job> = vec![Vec::new(); rounds * units];
@@ -7622,16 +7716,9 @@ pub(crate) fn matmul_dram_batched_limited(
                     op.results[0].layout = crate::tile_op::Layout::Tiles(rc);
                     op.jobs_described(per_item, Overlap::Off, 0)
                 });
-                match built {
-                    Ok((j, tile)) => {
-                        jobs.extend(j);
-                        tiles.push(tile);
-                    }
-                    Err(e) => {
-                        alloc.free(&c.placement);
-                        return Err(e);
-                    }
-                }
+                let (j, tile) = built?;
+                jobs.extend(j);
+                tiles.push(tile);
             }
             let mut desc = tiles.into_iter().fold(
                 crate::graph::OpDesc::new("batched matmul", [a, b], [&c]),
@@ -7696,13 +7783,8 @@ pub(crate) fn matmul_dram_batched_limited(
     for (i, (ra, rb, t)) in refs.into_iter().enumerate() {
         let mut rc = c.tensor_ref();
         rc.first += (i * mt * nt) as u32;
-        match plan.push_jobs(&mut jobs, [ra, rb, rc], t) {
-            Ok(tile) => desc = desc.with_tile(tile),
-            Err(e) => {
-                alloc.free(&c.placement);
-                return Err(e);
-            }
-        }
+        let tile = plan.push_jobs(&mut jobs, [ra, rb, rc], t)?;
+        desc = desc.with_tile(tile)
     }
     Ok(Work { out: c, jobs, desc })
 }
@@ -8263,10 +8345,7 @@ impl<'a> BlockOperand<'a> {
             rows: self.dims[0],
             cols: self.dims[1],
             elem: self.tensor.elem,
-            placement: Placement {
-                owned: false,
-                ..self.tensor.placement.clone()
-            },
+            placement: self.tensor.placement.view(),
             pad: std::cell::Cell::new(self.tensor.pad()),
         };
         t.set_pad(self.tensor.pad());
@@ -11217,16 +11296,9 @@ pub fn pick_normalize_rows(
 ) -> Result<Work> {
     pick_normalize_check(x, ids)?;
     let out = DramTensor::alloc_elem(alloc, x.rows, ids.cols, Elem::F32)?;
-    match pick_normalize_jobs(x, ids, &out, eps, scale, None, crate::l1::arena()) {
-        Ok(jobs) => {
-            let desc = crate::graph::OpDesc::new("pick_normalize_rows", [x, ids], [&out]);
-            Ok(Work { out, jobs, desc })
-        }
-        Err(e) => {
-            alloc.free(&out.placement);
-            Err(e)
-        }
-    }
+    let jobs = pick_normalize_jobs(x, ids, &out, eps, scale, None, crate::l1::arena())?;
+    let desc = crate::graph::OpDesc::new("pick_normalize_rows", [x, ids], [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 fn pick_normalize_check(x: &DramTensor, ids: &DramTensor) -> Result<()> {
@@ -11762,7 +11834,6 @@ pub fn argmax_partials_from(
         let layout = match reduce::plan_layout(1, len) {
             Ok(l) => l,
             Err(e) => {
-                alloc.free(&out.placement);
                 return Err(TensorError::Shape(e.to_string()));
             }
         };
@@ -11993,18 +12064,12 @@ pub fn argmax_fold(alloc: &mut DramAlloc, partials: &DramTensor) -> Result<Work>
         .into_iter()
         .enumerate()
         .map(|(j, run)| argmax_combine_job(partials, run, &out, j, &finish))
-        .collect::<Result<Vec<_>>>();
-    match jobs {
-        Ok(jobs) => Ok(Work {
-            desc: crate::graph::OpDesc::new("argmax_fold", [partials], [&out]),
-            out,
-            jobs,
-        }),
-        Err(e) => {
-            alloc.free(&out.placement);
-            Err(e)
-        }
-    }
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Work {
+        desc: crate::graph::OpDesc::new("argmax_fold", [partials], [&out]),
+        out,
+        jobs,
+    })
 }
 
 /// A row's partials (at most [`ARGMAX_FAN_IN`]) chosen among as one partial again, written to
@@ -12055,17 +12120,12 @@ pub fn argmax_choose(alloc: &mut DramAlloc, partials: &DramTensor) -> Result<Wor
         1 => crate::sfpu::select::index_out(),
         _ => crate::sfpu::select::index_out_rows(rows),
     };
-    match argmax_combine_job(partials, 0..pt, &out, 0, &finish) {
-        Ok(job) => Ok(Work {
-            desc: crate::graph::OpDesc::new("argmax_choose", [partials], [&out]),
-            out,
-            jobs: vec![job],
-        }),
-        Err(e) => {
-            alloc.free(&out.placement);
-            Err(e)
-        }
-    }
+    let job = argmax_combine_job(partials, 0..pt, &out, 0, &finish)?;
+    Ok(Work {
+        desc: crate::graph::OpDesc::new("argmax_choose", [partials], [&out]),
+        out,
+        jobs: vec![job],
+    })
 }
 
 /// [`top_k_ids`]' padding rules. It reads only each row's first `cols` columns (a column past the
@@ -12259,16 +12319,9 @@ pub fn top_k_ids(alloc: &mut DramAlloc, a: &DramTensor, k: usize) -> Result<Work
             )
         })
         .collect::<Result<Vec<_>>>();
-    match jobs {
-        Ok(jobs) => {
-            let desc = crate::graph::OpDesc::new("top-k ids", [a], [&out]);
-            Ok(Work { out, jobs, desc })
-        }
-        Err(e) => {
-            alloc.free(&out.placement);
-            Err(e)
-        }
-    }
+    let jobs = jobs?;
+    let desc = crate::graph::OpDesc::new("top-k ids", [a], [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 /// The columns each row leaves out when it keeps its `k` best ([`crate::sfpu::choose`]): `dense` is
@@ -12407,14 +12460,8 @@ pub fn top_k_pick_normalize(
     }
     let ct = select.grid()[1];
     let ids = DramTensor::alloc_elem(alloc, select.rows, k, Elem::I32)?;
-    let out = match DramTensor::alloc_elem(alloc, select.rows, k, Elem::F32) {
-        Ok(o) => o,
-        Err(e) => {
-            alloc.free(&ids.placement);
-            return Err(e);
-        }
-    };
-    let job = (|| {
+    let out = DramTensor::alloc_elem(alloc, select.rows, k, Elem::F32)?;
+    let job = {
         let arena = crate::l1::arena();
         let parts = [
             topk::prologue(0, k),
@@ -12478,27 +12525,17 @@ pub fn top_k_pick_normalize(
         )?;
         job.append(&mut pick[0]);
         share_semaphore_init(&mut job);
-        Ok(job)
-    })();
-    match job {
-        Ok(job) => {
-            let desc =
-                crate::graph::OpDesc::new("top-k pick normalize", [select, source], [&ids, &out]);
-            Ok((
-                Work {
-                    out,
-                    jobs: vec![job],
-                    desc,
-                },
-                ids,
-            ))
-        }
-        Err(e) => {
-            alloc.free(&out.placement);
-            alloc.free(&ids.placement);
-            Err(e)
-        }
-    }
+        job
+    };
+    let desc = crate::graph::OpDesc::new("top-k pick normalize", [select, source], [&ids, &out]);
+    Ok((
+        Work {
+            out,
+            jobs: vec![job],
+            desc,
+        },
+        ids,
+    ))
 }
 
 /// A wide row's top-k, its first phase: each row's runs of tiles dealt over `units`
@@ -12538,16 +12575,9 @@ pub fn top_k_partials(
             )
         })
         .collect::<Result<Vec<_>>>();
-    match jobs {
-        Ok(jobs) => {
-            let desc = crate::graph::OpDesc::new("top-k partials", [a], [&out]);
-            Ok(Work { out, jobs, desc })
-        }
-        Err(e) => {
-            alloc.free(&out.placement);
-            Err(e)
-        }
-    }
+    let jobs = jobs?;
+    let desc = crate::graph::OpDesc::new("top-k partials", [a], [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 /// A middle level of a wide row's top-k, for more partials than one choice takes
@@ -12586,16 +12616,9 @@ pub fn top_k_fold(alloc: &mut DramAlloc, partials: &DramTensor, k: usize) -> Res
             )
         })
         .collect::<Result<Vec<_>>>();
-    match jobs {
-        Ok(jobs) => {
-            let desc = crate::graph::OpDesc::new("top-k fold", [partials], [&out]);
-            Ok(Work { out, jobs, desc })
-        }
-        Err(e) => {
-            alloc.free(&out.placement);
-            Err(e)
-        }
-    }
+    let jobs = jobs?;
+    let desc = crate::graph::OpDesc::new("top-k fold", [partials], [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 /// A wide row's top-k, its choice: each row's partials (at most [`TOP_K_FAN_IN`];
@@ -12624,16 +12647,9 @@ pub fn top_k_choose(alloc: &mut DramAlloc, partials: &DramTensor, k: usize) -> R
             )
         })
         .collect::<Result<Vec<_>>>();
-    match jobs {
-        Ok(jobs) => {
-            let desc = crate::graph::OpDesc::new("top-k choose", [partials], [&out]);
-            Ok(Work { out, jobs, desc })
-        }
-        Err(e) => {
-            alloc.free(&out.placement);
-            Err(e)
-        }
-    }
+    let jobs = jobs?;
+    let desc = crate::graph::OpDesc::new("top-k choose", [partials], [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 /// Inclusive scan down matrix rows. Each column tile is a job, so its
@@ -12947,7 +12963,6 @@ pub fn sum_rows(
         let c = match plan_chunk_layout(len) {
             Ok(c) => c,
             Err(e) => {
-                alloc.free(&out.placement);
                 return Err(TensorError::Shape(e.to_string()));
             }
         };
@@ -13876,7 +13891,7 @@ pub fn copy_blocks_with(
         }
         None => DramTensor::alloc_elem(alloc, rows, cols, t.elem)?,
     };
-    let checked = (|| {
+    let refs = {
         let [ort, oct] = out.grid();
         let mut covered = vec![false; ort * oct];
         let mut refs = Vec::with_capacity(moves.len());
@@ -13907,14 +13922,7 @@ pub fn copy_blocks_with(
                 n % oct
             )));
         }
-        Ok(refs)
-    })();
-    let refs = match checked {
-        Ok(r) => r,
-        Err(e) => {
-            alloc.free(&out.placement);
-            return Err(e);
-        }
+        refs
     };
     let stage = staging("copy slots", group)?;
     let per = units.div_ceil(moves.len().max(1)).max(1);
@@ -15491,6 +15499,25 @@ mod tests {
     };
     use crate::kind;
 
+    /// What is given back is known to be, a tensor still held is not.
+    #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "what is gone is kept in a debug build only"
+    )]
+    fn a_tensor_given_back_is_known_to_be_gone() {
+        let mut alloc = DramAlloc::new(&Dram::FULL);
+        let (kept, dropped) = (alloc.alloc(4).unwrap(), alloc.alloc(4).unwrap());
+        let serials = [kept.serial(), dropped.serial()];
+        let view = dropped.clone();
+        drop(dropped);
+        alloc.reclaim();
+        assert_eq!(alloc.first_gone(serials.into_iter()), None);
+        drop(view);
+        alloc.reclaim();
+        assert_eq!(alloc.first_gone(serials.into_iter()), Some(serials[1]));
+    }
+
     /// A placement allocated after a snapshot was free then, though its slots were in use at the
     /// snapshot: what held them was freed and reused since. Before that rule, a slot in use at a
     /// trace's end was the trace's for good, and an eager op's buffer landing on it could not be
@@ -15854,7 +15881,8 @@ mod tests {
                     first / ct
                 );
             }
-            alloc.free(&work.out.placement);
+            drop(work.out);
+            alloc.reclaim();
         }
         let _held = super::SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
         let was = set_col_once(false);
@@ -15879,7 +15907,8 @@ mod tests {
                 "off: B's tile beside every tile of A"
             );
         }
-        alloc.free(&work.out.placement);
+        drop(work.out);
+        alloc.reclaim();
     }
 
     /// A [`Broadcast::Block`] op reads, beside each of `A`'s tiles `(i, j)`, `B`'s tile
@@ -15951,7 +15980,8 @@ mod tests {
                         checked += 1;
                     }
                 }
-                alloc.free(&work.out.placement);
+                drop(work.out);
+                alloc.reclaim();
             }
         }
         assert!(checked > 100, "{checked}");
@@ -16781,7 +16811,8 @@ mod tests {
                         }
                     }
                 }
-                alloc.free(&dense.out.placement);
+                drop(dense.out);
+                alloc.reclaim();
             }
         }
     }
@@ -18345,7 +18376,8 @@ mod reference {
                 } = match matmul::plan_layout_in(tiles, in_fmt, Staging::Slots) {
                     Ok(l) => l,
                     Err(e) => {
-                        alloc.free(&c.placement);
+                        drop(c);
+                        alloc.reclaim();
                         return Err(e.into());
                     }
                 };

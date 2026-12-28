@@ -48,7 +48,7 @@ use tt_isa::dm::{self, op, record};
 
 use tt_isa::mailbox::{self, role::Mailbox, DESCRIPTOR_WORDS};
 
-use crate::tensor::{FreeSnapshot, Placement};
+use crate::tensor::{FreeSnapshot, Slots};
 
 mod sections;
 pub(crate) use sections::{lay_sections, KeptSection, LaidSections, SectionAt, SectionKey};
@@ -595,7 +595,7 @@ pub(crate) struct Capture {
     pub(crate) barrier_ops: u32,
     pub(crate) units: Vec<UnitCapture>,
     /// Frees during the capture, deferred to the trace's release.
-    pub(crate) freed: Vec<Placement>,
+    pub(crate) freed: Vec<Slots>,
     pub(crate) ops: Vec<OpRecord>,
     /// An op failed part-way through being captured: the first, named, with its error.
     pub(crate) failed: Option<String>,
@@ -620,7 +620,7 @@ pub(crate) struct Capture {
     pub(crate) unit_anchors: Vec<Option<(u32, usize)>>,
     /// Tensors the capture wrote in place (`Session::drop_twin`'s writers): a product whose `B`
     /// is one of them, or was allocated in the capture, reads no `B` ahead of its own op.
-    pub(crate) written: Vec<crate::tensor::Placement>,
+    pub(crate) written: Vec<crate::tensor::Slots>,
     /// Where the persistent region begins, if the capture keeps one (`Session::set_l1_region`):
     /// every op it holds planned below it ([`crate::l1::arena`]).
     pub(crate) region_base: Option<u64>,
@@ -646,7 +646,7 @@ pub(crate) struct Capture {
     pub(crate) reuse: bool,
     /// The tensors it freed into its pool, in order: its own, never given back by the trace (their
     /// slots are in `pool`, or another of its tensors').
-    pub(crate) pooled: Vec<Placement>,
+    pub(crate) pooled: Vec<Slots>,
     /// What its pool held when it ended (`DramAlloc::take_pool`): the trace's to give back.
     pub(crate) pool: crate::tensor::Pooled,
     /// Whether it began while another was paused (`Session::paused`): it shares nothing.
@@ -754,14 +754,14 @@ pub(crate) struct UnitTrace {
     /// a section never cut). And each piece of the stream as a replay's `CALL` names it: the chip's
     /// channel index, the offset, the entry count. One `CALL` a list (B runs a `CALL` only as its
     /// list's one entry), each with the same generation and barrier bases.
-    pub(crate) stream: Vec<Placement>,
+    pub(crate) stream: Vec<Slots>,
     pub(crate) calls: Vec<[u32; 3]>,
     /// The long sections its replays read, each once, in [`UnitTrace::stream`] or
     /// [`UnitTrace::borrowed`]: where a later trace of the unit finds an equal one of its own.
     pub(crate) kept_sections: Vec<KeptSection>,
     /// The regions of other traces that hold sections of this one's. A region goes back with the last
     /// trace that has it here or in [`UnitTrace::stream`] ([`UnitTrace::reads`]).
-    pub(crate) borrowed: Vec<Placement>,
+    pub(crate) borrowed: Vec<Slots>,
     /// Generations a replay takes on the unit.
     pub(crate) generations: u32,
     /// As [`UnitCapture::held_programs`].
@@ -773,7 +773,7 @@ pub(crate) struct UnitTrace {
     /// address's (a `READ` keeps the two equal), and for each of [`UnitTrace::programs`] the `READ`
     /// with which the B mover puts it back (`Session::restore_programs`). `None` and empty with
     /// mover restores off (`TT_MOVER_RESTORE=0`): the host writes them back instead.
-    pub(crate) program_store: Vec<Placement>,
+    pub(crate) program_store: Vec<Slots>,
     pub(crate) restore_reads: Vec<[u32; 8]>,
     /// [`UnitTrace::restore_reads`] in GDDR as well, beside the store, as [`UnitTrace::calls`] names
     /// the stream: a segmented trace's, whose replays put most of them back every time, so that the
@@ -818,7 +818,7 @@ pub(crate) struct UnitTrace {
 
 impl UnitTrace {
     /// Does a replay read its stream or a section from `region`?
-    pub(crate) fn reads(&self, region: &Placement) -> bool {
+    pub(crate) fn reads(&self, region: &Slots) -> bool {
         self.stream.contains(region) || self.borrowed.contains(region)
     }
 }
@@ -859,7 +859,7 @@ pub(crate) struct Trace {
     /// trace holds.
     pub(crate) free_at_end: FreeSnapshot,
     /// Frees of what it holds, deferred to its release.
-    pub(crate) freed: Vec<Placement>,
+    pub(crate) freed: Vec<Slots>,
     /// Slots its capture's own tensors gave back and no tensor took again (`Capture::pool`), and those it
     /// took of other traces': its replays write them before reading them. Its release gives back what no
     /// other trace's scratch covers.
@@ -884,7 +884,7 @@ pub(crate) struct Trace {
 
 impl Trace {
     /// Must a free of `p` wait for this trace's release?
-    pub(crate) fn holds(&self, p: &Placement) -> bool {
+    pub(crate) fn holds(&self, p: &Slots) -> bool {
         !self.free_at_end.was_free(p)
     }
 }

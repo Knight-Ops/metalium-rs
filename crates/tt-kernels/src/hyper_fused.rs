@@ -881,21 +881,7 @@ fn stream_norm(
     let least = items / all;
     let units = all.min(items);
 
-    let mut made: Vec<DramTensor> = Vec::new();
-    let mut make = |rows: usize, cols: usize| -> Result<DramTensor> {
-        match DramTensor::alloc_elem(alloc, rows, cols, Elem::F32) {
-            Ok(t) => {
-                made.push(t.clone());
-                Ok(t)
-            }
-            Err(e) => {
-                for t in &made {
-                    alloc.free(&t.placement);
-                }
-                Err(e)
-            }
-        }
-    };
+    let mut make = |rows: usize, cols: usize| DramTensor::alloc_elem(alloc, rows, cols, Elem::F32);
     let x_next = match write {
         Some(_) => Some(make(t_rows, width)?),
         None => None,
@@ -1085,15 +1071,7 @@ fn stream_norm(
         }
         Ok((jobs, tail))
     })();
-    let (jobs, tail) = match result {
-        Ok(v) => v,
-        Err(e) => {
-            for t in x_next.iter().chain([&xn]).chain(&stats) {
-                alloc.free(&t.placement);
-            }
-            return Err(e);
-        }
-    };
+    let (jobs, tail) = result?;
 
     let name = match write {
         Some(_) => "hyper_write_norm",

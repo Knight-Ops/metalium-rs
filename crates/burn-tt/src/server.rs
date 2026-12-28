@@ -1601,7 +1601,7 @@ struct Tables {
 }
 
 impl Tables {
-    fn read(r: &mut Reader, of: &[tt_isa::dram::DramChannel]) -> Option<Tables> {
+    fn read(r: &mut Reader, of: &tt_kernels::lease::Restored) -> Option<Tables> {
         use tt_kernels::{bf16::Bf16Tensor, route::RoutePlan, tensor::DramTensor, trace::TraceId};
         Some(Tables {
             next: r.u64()?,
@@ -1951,6 +1951,18 @@ impl DramBuffers {
         Ok(w.0)
     }
 
+    /// The owners of the tensors of a snapshot about to be read (`Session::restoring`): what is held
+    /// here keeps the one it has.
+    fn restoring<T: tt_device::Transport>(
+        &self,
+        s: &mut Session<T>,
+    ) -> Result<tt_kernels::lease::Restored, TtError> {
+        let plans = self.route_plans.values();
+        let plans = plans.flat_map(|p| p.tensors()).map(|t| &t.placement);
+        let held: Vec<_> = self.held().into_iter().chain(plans).collect();
+        Ok(s.restoring(&held)?)
+    }
+
     /// Every buffer's place, in the order of their numbers.
     fn held(&self) -> Vec<&tt_kernels::tensor::Placement> {
         let live = self.live.iter().map(|(id, t)| (id, &t.placement));
@@ -1972,7 +1984,7 @@ impl DramBuffers {
     ) -> Result<EngineSnapshot, TtError> {
         let mut r = Reader(start);
         let whole = || TtError::Device("a snapshot's start that is not whole".into());
-        let of = s.dram_channels()?;
+        let of = self.restoring(s)?;
         let session = r.bytes().ok_or_else(whole)?;
         let before = Tables::read(&mut r, &of).ok_or_else(whole)?;
         let same = before
@@ -2023,13 +2035,13 @@ impl DramBuffers {
             ));
         }
         let whole = || TtError::Device("a snapshot that is not whole".into());
-        let of = s.dram_channels()?;
+        let of = self.restoring(s)?;
         let session = Reader(start).bytes().ok_or_else(whole)?;
         let mut r = Reader(state);
         let after = r.bytes().ok_or_else(whole)?;
         let tables = Tables::read(&mut r, &of).filter(|_| r.0.is_empty());
         let tables = tables.ok_or_else(whole)?;
-        let session = s.read_snapshot(session, &self.held(), after, bytes, meshed)?;
+        let session = s.read_snapshot(session, &self.held(), after, bytes, meshed, &of)?;
         Ok(ReadEngine { session, tables })
     }
 
@@ -2587,6 +2599,23 @@ impl DramBuffers {
         }
         if let Some(t) = self.bf16.remove(&id) {
             let _ = s.free_bf16(t);
+        }
+    }
+
+    /// The newest buffer's number: what is made from here on has a greater one
+    /// ([`DramBuffers::free_since`]).
+    pub(crate) fn newest(&self) -> BufferId {
+        self.next
+    }
+
+    /// Free every buffer made after `newest` was the newest: what an op that failed had made.
+    pub(crate) fn free_since<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        newest: BufferId,
+    ) {
+        for id in newest + 1..=self.next {
+            self.free(s, id);
         }
     }
 

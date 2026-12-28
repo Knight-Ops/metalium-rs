@@ -134,6 +134,9 @@ Burn routing is `OVERRIDDEN` in `xtask/src/gen_burn.rs`; an unsupported method n
 - **Declare buffers and semaphores through `tt_kernels::l1::Requirements`;** fixed regions are in `tt_isa::l1`. Preserve
   concurrent lifetimes, cache pins, trace holds and deferred frees. Establish program state explicitly and write whole
   mailbox descriptors: silicon retains state between programs and processes.
+- **A tensor's handles own its GDDR** ([ADR 0010](docs/adr/0010-a-tensor-holds-its-gddr-until-its-last-handle-drops.md)).
+  Only `Session::reclaim`'s path gives slots back. Session tables keep `Slots` or `WeakTensor`, never a handle that
+  would keep another tensor alive.
 - **Declare padding through `Pad`/`OpPadding`;** test ragged producers followed by reductions and matmul. Repairing a view
   must not alter its parent's padding claims.
 - **Two numeric contracts.** The bit-exact *reference* contract ([ADR 0006](docs/adr/0006-two-numeric-contracts-reference-and-performance.md))

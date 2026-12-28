@@ -131,7 +131,7 @@ fn chain(s: &mut S<'_>, x: &DramTensor) -> DramTensor {
     t
 }
 
-fn free_total(s: &S<'_>) -> u64 {
+fn free_total(s: &mut S<'_>) -> u64 {
     s.dram_free_bytes_by_channel().unwrap().1
 }
 
@@ -298,7 +298,7 @@ fn hold_back_to_back(s: &mut S<'_>, traces: &mut [Traced]) -> bool {
     held
 }
 
-fn scratch(s: &S<'_>, traces: &[Traced]) -> Vec<(u64, u64)> {
+fn scratch(s: &mut S<'_>, traces: &[Traced]) -> Vec<(u64, u64)> {
     traces
         .iter()
         .map(|t| s.trace_scratch_bytes(t.id).unwrap())
