@@ -103,7 +103,6 @@ unwraps = 843
 "src/barriers.rs" = 4527
 "src/channel.rs" = 1293
 "src/datapath.rs" = 1987
-"src/delta_blocks.rs" = 2236
 "src/dm.rs" = 1840
 "src/hyper_fused.rs" = 1751
 "src/l1.rs" = 1294
