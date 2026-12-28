@@ -127,7 +127,8 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
   - Add `error.rs` (`TaskError` via `thiserror`) replacing `Result<T, String>`.
   - Add `cmd.rs` (new) unifying all 27 `Command::new` sites onto `env!("CARGO")`.
   - Consolidate 3 JSON parsers (fixing the UTF-8 slice panic at `json.rs:195`) onto `serde_json`.
-  - Split `silicon.rs` (1,955L) → `silicon/{mod,tables,lock,bench,reset,runner}.rs` and `plan.rs` (1,869L) → `plan/{mod,budget,nnls,align,report}.rs`.
+  - Split, code only moved: `silicon.rs`, `plan.rs`, `conformance.rs`, `pipeline_report.rs`, `gen_burn.rs` and `profile/views.rs`, each beside a folder of
+    its name; `gen_isa/measured.rs` keeps its tables and rules, its tests are in `measured/tests.rs`. Still whole: the functions over 120 lines among them.
   - Add card lock guard to `conformance --silicon` (`roadmap.md` item).
   - Deduplicate `PEAK_GBPS = 512.0` (3 copies); replace `Results`/`OpKey`/`Cell` raw tuples with named structs.
   - In `gen_isa/render.rs`, emit `pub const` instead of `pub static` for `InstructionDef` where compatible with `ALL` (avoids RV32 L1 static bloat).
