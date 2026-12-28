@@ -1,4 +1,5 @@
-//! A Llama layer's products on a card: what [`crate::refine`] spends its time on.
+//! A layer's products on a card: what [`crate::refine`] spends its time on ([`Card`], a Llama's
+//! layers), and what calibrating any model does ([`Calibrator`]).
 //!
 //! Each site's second moments, and the step to the next layer, are one trace each, captured once.
 //! The layers have the same shapes, so the next one's weights are written over the last one's where
@@ -22,14 +23,15 @@ use burn_tt::{
 use burn_tt::{TtBackend, TtDevice, TtError, TtTensor};
 use tt_models::llama::{Llama, LlamaConfig};
 
+use crate::calibrate::{self, Activations};
 use crate::refine::{Moment, Products};
-use crate::stages::{site_of, Stages, Values};
+use crate::stages::{site_of, Values, Whole};
 
 type Hidden = Tensor<Flex, 3>;
 
 /// One layer's weights on the card, which the traces read.
-struct Weights {
-    model: Llama<TtBackend>,
+struct Weights<M> {
+    model: M,
     names: Vec<String>,
     held: Vec<TtTensor>,
 }
@@ -50,10 +52,11 @@ fn primitive<const D: usize>(t: Tensor<TtBackend, D>) -> TtTensor {
     t.into_primitive().tensor()
 }
 
-impl Weights {
-    fn new(cfg: &LlamaConfig, device: &TtDevice) -> Self {
-        /// Every parameter of layer 0 replaced by a buffer of its own.
+impl<M: Module<TtBackend>> Weights<M> {
+    /// The parameters of `model` under `prefix`, each replaced by a buffer of its own.
+    fn of(model: M, prefix: &str, device: &TtDevice) -> Self {
         struct Take<'a> {
+            prefix: &'a str,
             path: Vec<String>,
             device: &'a TtDevice,
             names: Vec<String>,
@@ -71,7 +74,7 @@ impl Weights {
                 param: Param<Tensor<TtBackend, D>>,
             ) -> Param<Tensor<TtBackend, D>> {
                 let name = self.path.join(".");
-                let Some(name) = name.strip_prefix("layers.0.") else {
+                let Some(name) = name.strip_prefix(self.prefix) else {
                     return param;
                 };
                 param.map(|t| {
@@ -84,20 +87,14 @@ impl Weights {
                 })
             }
         }
-        // The table is no part of a layer.
-        let one = LlamaConfig {
-            layers: 1,
-            vocab: 32,
-            tied_head: true,
-            ..*cfg
-        };
         let mut take = Take {
+            prefix,
             path: Vec::new(),
             device,
             names: Vec::new(),
             held: Vec::new(),
         };
-        let model = Llama::<TtBackend>::new(&one, device).map(&mut take);
+        let model = model.map(&mut take);
         Self {
             model,
             names: take.names,
@@ -105,14 +102,32 @@ impl Weights {
         }
     }
 
-    /// Layer `index` of `from` written over what is held.
-    fn load(&self, from: &Llama<Flex>, index: usize, device: &TtDevice) -> Result<(), TtError> {
-        let new: Vec<TtTensor> = self
-            .names
-            .iter()
-            .map(|n| on_card(device, from.values(&format!("layers.{index}.{n}"))))
-            .collect();
-        overwrite(&self.held, &new)
+    /// What `values` gives each parameter written over what is held.
+    fn load(&self, device: &TtDevice, values: impl Fn(&str) -> Values) -> Result<(), TtError> {
+        let new = self.names.iter().map(|n| on_card(device, values(n)));
+        overwrite(&self.held, &new.collect::<Vec<_>>())
+    }
+}
+
+impl Weights<Llama<TtBackend>> {
+    fn llama(cfg: &LlamaConfig, device: &TtDevice) -> Self {
+        // The table is no part of a layer.
+        let one = LlamaConfig {
+            layers: 1,
+            vocab: 32,
+            tied_head: true,
+            ..*cfg
+        };
+        Self::of(Llama::new(&one, device), "layers.0.", device)
+    }
+
+    fn load_layer(
+        &self,
+        from: &Llama<Flex>,
+        index: usize,
+        device: &TtDevice,
+    ) -> Result<(), TtError> {
+        self.load(device, |n| from.values(&format!("layers.{index}.{n}")))
     }
 }
 
@@ -135,10 +150,28 @@ pub struct Card {
     align: bool,
     /// Sequences a replay takes.
     batch: usize,
-    original: Weights,
-    refined: Weights,
+    original: Weights<Llama<TtBackend>>,
+    refined: Weights<Llama<TtBackend>>,
     sites: BTreeMap<String, Site>,
     step: Option<TracedInference>,
+}
+
+/// The sequences of `set` side by side.
+fn side_by_side(set: &[Hidden]) -> (Vec<f32>, [usize; 3]) {
+    let [_, t, hidden] = set[0].dims();
+    let mut out = Vec::with_capacity(set.len() * t * hidden);
+    for x in set {
+        assert_eq!(x.dims(), [1, t, hidden], "sequences of one length");
+        out.extend(x.to_data().to_vec::<f32>().expect("F32 activations"));
+    }
+    (out, [set.len(), t, hidden])
+}
+
+fn floats(o: OutputPayload) -> Result<Vec<f32>, String> {
+    match o {
+        OutputPayload::F32(v) => Ok(v),
+        other => Err(format!("an output as {other:?}")),
+    }
 }
 
 fn fail(what: &str) -> impl Fn(TtError) -> String + '_ {
@@ -160,28 +193,17 @@ impl Card {
             device,
             align,
             batch,
-            original: Weights::new(cfg, &device),
-            refined: Weights::new(cfg, &device),
+            original: Weights::llama(cfg, &device),
+            refined: Weights::llama(cfg, &device),
             sites: BTreeMap::new(),
             step: None,
         })
     }
 
-    /// The sequences `at` of a set side by side.
-    fn batch(set: &[Hidden]) -> (Vec<f32>, [usize; 3]) {
-        let [_, t, hidden] = set[0].dims();
-        let mut out = Vec::with_capacity(set.len() * t * hidden);
-        for x in set {
-            assert_eq!(x.dims(), [1, t, hidden], "sequences of one length");
-            out.extend(x.to_data().to_vec::<f32>().expect("F32 activations"));
-        }
-        (out, [set.len(), t, hidden])
-    }
-
     /// Both models' hidden states as the inputs of a trace to be captured.
     fn inputs(&self, original: &[Hidden], entering: &[Hidden]) -> [Tensor<TtBackend, 3>; 2] {
         [original, entering].map(|set| {
-            let (v, dims) = Self::batch(set);
+            let (v, dims) = side_by_side(set);
             let t = Tensor::from_data(TensorData::new(v, dims), &self.device);
             primitive::<3>(t.clone()).ensure_resident();
             t
@@ -202,7 +224,7 @@ impl Card {
         let (sums, zeros) = (zeros(), zeros());
         let given = x.clone().map(primitive);
         let (trace, _) = TracedInference::capture_training(&[&given[0], &given[1]], || {
-            let flat = |m: &Weights, x: &Tensor<TtBackend, 3>| {
+            let flat = |m: &Weights<Llama<TtBackend>>, x: &Tensor<TtBackend, 3>| {
                 let t = site_of(&m.model, 0, x.clone(), site);
                 let [n, t_, k] = t.dims();
                 t.reshape([n * t_, k])
@@ -242,16 +264,10 @@ impl Card {
         entering: &[Hidden],
         outputs: &[usize],
     ) -> Result<Vec<Vec<f32>>, String> {
-        let inputs = [original, entering].map(|s| InputPayload::F32(Self::batch(s).0));
+        let inputs = [original, entering].map(|s| InputPayload::F32(side_by_side(s).0));
         let done = trace.run_outputs(inputs.into(), outputs);
         let done = done.map_err(fail("a replay"))?;
-        done.outputs
-            .into_iter()
-            .map(|o| match o {
-                OutputPayload::F32(v) => Ok(v),
-                other => Err(format!("an output as {other:?}")),
-            })
-            .collect()
+        done.outputs.into_iter().map(floats).collect()
     }
 }
 
@@ -263,10 +279,10 @@ impl Products<Llama<Flex>> for Card {
         refined: &Llama<Flex>,
     ) -> Result<(), String> {
         if let Some(m) = original {
-            let done = self.original.load(m, index, &self.device);
+            let done = self.original.load_layer(m, index, &self.device);
             done.map_err(fail("the original's weights"))?;
         }
-        let done = self.refined.load(refined, index, &self.device);
+        let done = self.refined.load_layer(refined, index, &self.device);
         done.map_err(fail("the quantized weights"))
     }
 
@@ -310,7 +326,7 @@ impl Products<Llama<Flex>> for Card {
             let given = x.clone().map(primitive);
             let (trace, _) = TracedInference::capture_training(&[&given[0], &given[1]], || {
                 let [o, e] = x.clone();
-                let run = |m: &Weights, x| {
+                let run = |m: &Weights<Llama<TtBackend>>, x| {
                     let y = m.model.whole_layer(0, x, None);
                     let [n, t, hidden] = y.dims();
                     primitive(y.reshape([n * t, hidden]))
@@ -343,4 +359,231 @@ impl Products<Llama<Flex>> for Card {
 /// The most sequences a replay can take of `n`, all of one length: a divisor of `n`, up to 8.
 pub fn batch_of(n: usize) -> usize {
     (1..=8).rev().find(|b| n % b == 0).unwrap_or(1)
+}
+
+/// A parameter of a layer of the model being calibrated, by index and path within the layer.
+type Parameter<'a> = Box<dyn Fn(usize, &str) -> Values + 'a>;
+/// Runs a held layer as layer `index` over whole sequences, showing what its matrices read.
+type Run<M> = Box<
+    dyn Fn(
+        &M,
+        usize,
+        Tensor<TtBackend, 3>,
+        &mut dyn FnMut(&'static str, &Tensor<TtBackend, 3>),
+    ) -> Tensor<TtBackend, 3>,
+>;
+
+/// The second moment of one site, summed on the card in square blocks of its lower triangle: a block's
+/// intermediates are many times its size, and whole they would not fit for a wide site.
+struct Summed {
+    trace: TracedInference,
+    width: usize,
+    /// Rows and columns of each block's first input, and their counts.
+    blocks: Vec<([usize; 2], [usize; 2])>,
+}
+
+/// [`Activations`] on a card that is attached for as long as this lives, of a model whose layers are
+/// alike but for a few kinds (`kind`), each a trace of its own.
+///
+/// A layer's trace leaves what every site saw on the card, where the sites' own traces add it to their
+/// sums: so nothing but hidden states and the finished sums crosses to the host.
+pub struct Calibrator<'a, M> {
+    device: TtDevice,
+    batch: usize,
+    side: usize,
+    weights: Weights<M>,
+    parameter: Parameter<'a>,
+    kind: Box<dyn Fn(usize) -> usize + 'a>,
+    run: Run<M>,
+    /// What each site saw in the last batch, `[n t, width]`, which every trace reads and writes.
+    seen: Option<BTreeMap<&'static str, TtTensor>>,
+    layers: BTreeMap<usize, TracedInference>,
+    sums: BTreeMap<&'static str, Summed>,
+}
+
+/// Inputs a side of a [`Calibrator`]'s blocks: an accurate product of two operands of 5,000 by 4,096
+/// makes about 5 GB of intermediates.
+pub const SIDE: usize = 4992;
+
+/// `width` in pieces of whole tiles, at most `side` each and as even as tiles allow.
+fn pieces(width: usize, side: usize) -> Vec<[usize; 2]> {
+    let step = width.div_ceil(width.div_ceil(side)).next_multiple_of(32);
+    let at = (0..width).step_by(step);
+    at.map(|i| [i, step.min(width - i)]).collect()
+}
+
+impl<'a, M: Module<TtBackend>> Calibrator<'a, M> {
+    /// For layers shaped as `layer`, `batch` sequences at a time, on the attached `device`.
+    pub fn new(
+        layer: M,
+        device: TtDevice,
+        batch: usize,
+        side: usize,
+        parameter: Parameter<'a>,
+        kind: Box<dyn Fn(usize) -> usize + 'a>,
+        run: Run<M>,
+    ) -> Result<Self, String> {
+        let reused = burn_tt::set_capture_reuse(device, true);
+        reused.map_err(fail("reusing a capture's memory"))?;
+        Ok(Self {
+            device,
+            batch,
+            side,
+            weights: Weights::of(layer, "", &device),
+            parameter,
+            kind,
+            run,
+            seen: None,
+            layers: BTreeMap::new(),
+            sums: BTreeMap::new(),
+        })
+    }
+
+    fn capture_layer(&mut self, index: usize, set: &[Hidden]) -> Result<TracedInference, String> {
+        let (v, dims) = side_by_side(set);
+        let [n, t, hidden] = dims;
+        let x = Tensor::<TtBackend, 3>::from_data(TensorData::new(v, dims), &self.device);
+        let given = primitive(x.clone());
+        given.ensure_resident();
+        let flat = |t: &Tensor<TtBackend, 3>| {
+            let [n, t_, width] = t.dims();
+            t.clone().reshape([n * t_, width])
+        };
+        if self.seen.is_none() {
+            let mut widths = Vec::new();
+            (self.run)(&self.weights.model, index, x.clone(), &mut |site, t| {
+                widths.push((site, t.dims()[2]));
+            });
+            let empty =
+                |width| on_card(&self.device, (vec![n * t, width], vec![0.0; n * t * width]));
+            let seen = widths.into_iter().map(|(site, w)| (site, empty(w)));
+            self.seen = Some(seen.collect());
+        }
+        let held = self.seen.as_ref().expect("just made");
+        let (trace, _) = TracedInference::capture_training(&[&given], || {
+            let mut state = Vec::new();
+            let y = (self.run)(&self.weights.model, index, x.clone(), &mut |site, t| {
+                state.push((primitive(flat(t)), held[site].clone()));
+            });
+            (vec![primitive(y.reshape([n * t, hidden]))], state)
+        })
+        .map_err(fail("a layer"))?;
+        trace.set_name("layer");
+        Ok(trace)
+    }
+
+    fn capture_sum(&self, site: &'static str) -> Result<Summed, String> {
+        let seen = self.seen.as_ref().expect("a layer has run")[site].clone();
+        let seen = Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(seen));
+        let [rows, width] = seen.dims();
+        let pieces = pieces(width, self.side);
+        let blocks: Vec<_> = (0..pieces.len())
+            .flat_map(|i| (0..=i).map(move |j| (i, j)))
+            .collect();
+        let zeros = |(i, j): &(usize, usize)| {
+            let (r, c) = (pieces[*i][1], pieces[*j][1]);
+            on_card(&self.device, (vec![r, c], vec![0.0; r * c]))
+        };
+        let sums: Vec<TtTensor> = blocks.iter().map(zeros).collect();
+        // 0 starts the sums, 1 goes on with them.
+        let keep = on_card(&self.device, (vec![1, 1], vec![0.0]));
+        let (trace, _) = TracedInference::capture_training(&[&keep], || {
+            let of = |t: &TtTensor| {
+                Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(t.clone()))
+            };
+            let cut = |[at, n]: [usize; 2]| seen.clone().slice([0..rows, at..at + n]);
+            let new: Vec<TtTensor> = blocks
+                .iter()
+                .zip(&sums)
+                .map(|(&(i, j), sum)| {
+                    let (a, b) = (cut(pieces[i]).transpose(), cut(pieces[j]));
+                    let part = with_matmul_mode(MatmulMode::Accurate, || a.matmul(b));
+                    primitive(of(sum) * of(&keep) + part)
+                })
+                .collect();
+            (new.clone(), new.into_iter().zip(sums.clone()).collect())
+        })
+        .map_err(fail(site))?;
+        trace.set_name(site);
+        let blocks = blocks.iter().map(|&(i, j)| (pieces[i], pieces[j]));
+        Ok(Summed {
+            trace,
+            width,
+            blocks: blocks.collect(),
+        })
+    }
+}
+
+impl Summed {
+    fn add(&self, start: bool, read: bool) -> Result<Vec<Vec<f32>>, String> {
+        let keep = InputPayload::F32(vec![f32::from(u8::from(!start))]);
+        let wanted: Vec<usize> = (0..self.blocks.len()).filter(|_| read).collect();
+        let done = self.trace.run_outputs(vec![keep], &wanted);
+        let done = done.map_err(fail("a sum's replay"))?;
+        done.outputs.into_iter().map(floats).collect()
+    }
+
+    /// The whole matrix, its lower triangle written, from its blocks.
+    fn whole(&self, blocks: &[Vec<f32>]) -> Vec<f32> {
+        let mut out = vec![0f32; self.width * self.width];
+        for (&([top, _], [left, n]), block) in self.blocks.iter().zip(blocks) {
+            for (r, row) in block.chunks(n).enumerate() {
+                out[(top + r) * self.width + left..][..n].copy_from_slice(row);
+            }
+        }
+        out
+    }
+}
+
+impl<M: Module<TtBackend>> Activations for Calibrator<'_, M> {
+    fn layer(
+        &mut self,
+        index: usize,
+        hidden: &mut [Hidden],
+    ) -> Result<BTreeMap<String, calibrate::Moment>, String> {
+        let n = self.batch;
+        if hidden.len() % n != 0 {
+            return Err(format!("{} sequences, {n} at a time", hidden.len()));
+        }
+        let parameter = |name: &str| (self.parameter)(index, name);
+        let loaded = self.weights.load(&self.device, parameter);
+        loaded.map_err(fail("a layer's weights"))?;
+        let kind = (self.kind)(index);
+        if !self.layers.contains_key(&kind) {
+            let trace = self.capture_layer(index, &hidden[..n])?;
+            self.layers.insert(kind, trace);
+        }
+        if self.sums.is_empty() {
+            let sites = self.seen.as_ref().expect("a layer was captured").keys();
+            for site in sites.copied().collect::<Vec<_>>() {
+                let summed = self.capture_sum(site)?;
+                self.sums.insert(site, summed);
+            }
+        }
+        let batches = hidden.len() / n;
+        let tokens = hidden.iter().map(|x| x.dims()[1]).sum();
+        let mut moments = BTreeMap::new();
+        for (i, some) in hidden.chunks_mut(n).enumerate() {
+            let (v, dims) = side_by_side(some);
+            let done = self.layers[&kind].run_outputs(vec![InputPayload::F32(v)], &[0]);
+            let done = done.map_err(fail("a layer's replay"))?;
+            let out = done.outputs.into_iter().next().ok_or("no output")?;
+            for (x, y) in some.iter_mut().zip(floats(out)?.chunks(dims[1] * dims[2])) {
+                *x = Hidden::from_data(TensorData::new(y.to_vec(), x.dims()), &FlexDevice);
+            }
+            for (site, summed) in &self.sums {
+                let last = i + 1 == batches;
+                let blocks = summed.add(i == 0, last)?;
+                if last {
+                    let moment = calibrate::Moment {
+                        width: summed.width,
+                        tokens,
+                        sum: summed.whole(&blocks),
+                    };
+                    moments.insert(site.to_string(), moment);
+                }
+            }
+        }
+        Ok(moments)
+    }
 }

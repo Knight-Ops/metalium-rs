@@ -1773,7 +1773,7 @@ pub struct RoleTotals {
     pub words: [u64; 3],
     /// Waiting on the stream before a batch: T0's input wait, T2's output reserve; T1's is 0.
     pub wait: [u64; 3],
-    /// Retiring each batch in lockstep with the other roles (`retire_batch`).
+    /// Retiring each batch in lockstep with the other roles (the firmware's `Turns::meet`).
     pub retire: [u64; 3],
 }
 

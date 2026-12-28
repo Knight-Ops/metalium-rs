@@ -26,8 +26,8 @@ uv run crates/tt-quant/reference/calibration_set.py \
 D=target/quant/smollm2-1.7b
 cargo run --release -p tt-quant -- quantize --data $D            # every matrix in every format: the bank
 cargo run --release -p tt-quant -- bench --data $D               # each format and method, by kind of matrix
-cargo run --release -p tt-quant -- solve --data $D               # each matrix's cost, and mixes from BFP8 to BFP2
-cargo run --release -p tt-quant -- export --data $D --target-gb 1.565 --out <dir>       # the mix of at most that size
+cargo run --release -p tt-quant -- solve --data $D --min-pcc 0.99                       # each matrix's cost, and the smallest mix within the goal
+cargo run --release -p tt-quant -- export --data $D --min-pcc 0.99 --out <dir>          # that mix
 cargo run --release -p tt-quant -- bench --data $D --held-out 128 --checkpoint <dir>   # the result, by source of text
 TT_QUANT_CHECKPOINT=<absolute dir> cargo xtask silicon --release --device 0 \
     --filter step475_quantized_checkpoint --include-ignored                            # its agreement, on a card
@@ -35,16 +35,69 @@ TT_GEN_MODEL=smollm2-1.7b-instruct TT_GEN_CHECKPOINT=<absolute dir> cargo xtask 
     --filter silicon_bench_models::traced_generation_stream_ceiling                    # its speed; BFP8 without the dir
 ```
 
-`tt-quant` without arguments lists every option. The model is SmolLM2-1.7B-Instruct; another needs `Stages`
-(`src/stages.rs`): its layers one at a time, the activation each matrix reads, and which matrices inference fuses.
+`tt-quant` without arguments lists every option. The model is SmolLM2-1.7B-Instruct unless `--model` says otherwise.
+
+**Muse Glimmer 1.5** (`--model muse-glimmer-1.5`, `src/glimmer.rs`) fits neither a host in F32 nor one card, so its commands
+differ, and `bench` and `refine` do not take it:
+
+```bash
+D=target/quant/muse-glimmer-1.5; M="--model muse-glimmer-1.5 --data $D"
+/mnt/nvme/tt-lock.sh 0 cargo run --release -p tt-quant -- moments $M --card 0   # a layer at a time, on one card
+cargo run --release -p tt-quant -- quantize $M --formats bfp4,bfp2              # on the host, about 3 minutes a layer
+cargo run --release -p tt-quant -- original $M                                  # the original's answers, on the host
+/mnt/nvme/tt-lock.sh all cargo run --release -p tt-quant -- solve $M --min-pcc 0.99    # on both cards
+cargo run --release -p tt-quant -- original $M --prompts                        # and to the prompt set
+/mnt/nvme/tt-lock.sh all cargo run --release -p tt-quant -- solve $M --prompts --min-top1 0.98    # what passes there
+cargo run --release -p tt-quant -- export $M --min-pcc 0.99 --out <dir>         # the BFP4 and BFP2 matrices alone
+/mnt/nvme/tt-lock.sh all env TT_QUANT_CHECKPOINT=<absolute dir> cargo xtask silicon --release --device all \
+    --filter step398_glimmer::four_sequences                                    # its agreement
+tt-serve --model muse-glimmer-1.5 --quantized <dir>                             # served
+```
+
+- **`solve`** holds the model in BFP8 on both cards and reads the texts as one trace. A matrix in BFP4 or BFP2 is written over
+  the BFP8 one the trace reads (`burn_tt::overwrite`): BFP8 has every value of both, so one trace measures every mix. Logits
+  are compared on the cards. A matrix's own cost is taken from the BFP8 model; a whole mix is held to the original in F32,
+  whose answers `original` works out once. `step398_glimmer::a_matrix_in_fewer` holds a layer's costs to the host's.
+- **`--prompts`** scores the mixes on the prompt set of the model's own gate (`step398_glimmer::four_sequences`), at the
+  positions the gate scores. A mix that fails there needs no export and no gate run. `export` still chooses by the held-out
+  texts, which have many more positions.
+- **`export`** writes only the matrices that change. `Checkpoint::muse_glimmer_1_5_quantized` reads them over the model's own
+  files, and the manifest gives each matrix's format to the loader (`Weights::format`).
+- **Which mix is served** is `tt-serve`'s `--quantized`; without it the server keeps BFP8. The goal is chosen here, when a mix
+  is exported, and the server says at its start what the manifest holds of it. Whether the answers are still right is for
+  [`tt-serve-answers`](../tt-serve/README.md#whether-its-answers-are-right): agreement does not say it.
+- Its layers norm what they add to the stream, so an error in a matrix's overall size costs nothing.
+
+Another model needs `Stages` (`src/stages.rs`): its layers one at a time, the activation each matrix reads, and which matrices
+inference fuses. A model a host can hold whole also gets `bench`, `refine` and the host's `solve` and `export` from `Whole`.
 
 | Command | What it does |
 |---|---|
-| `quantize` | Rounds each matrix to all three formats against the original model's activations. Any mix can then be put together without quantizing again. A run that stopped goes on from its first missing layer |
+| `moments` | What each matrix reads over the calibration set, as second moments: a file a layer in `DIR/moments`, about 1 GB for Glimmer. Goes on from the first layer missing |
+| `quantize` | Computes the moments that are missing, on the host. Rounds each matrix to all three formats (or `--formats`) against the original model's activations. Any mix can then be put together without quantizing again. A run that stopped goes on from its first missing layer |
 | `bench` | Holds one kind of matrix in one format, the rest as the performance contract does (BFP8 from the packer), and scores it against the F32 model. Compares `packer` (what storing a weight does by itself), `nearest` and `gptq` |
-| `solve` | Takes each stored matrix alone to BFP4 and BFP2, then steps down in order of KL divergence added per byte saved |
+| `solve` | Takes each stored matrix alone to BFP4 and BFP2, then steps down in order of KL divergence added per byte saved, to the smallest mix within the [goal](#setting-a-goal) |
 | `export` | Writes one of those mixes as a checkpoint |
 | `refine` | Quantizes one chosen mix again, with the options below, scores it and writes it |
+
+## Setting a goal
+
+`solve` and `export` take the accuracy a mix must keep, and give the smallest mix that keeps it. Every limit named must hold:
+
+| Option | Limit |
+|---|---|
+| `--min-pcc X` | Mean correlation of a position's logits with the original model's. **0.995 unless given**, the performance contract's floor |
+| `--min-top1 X` | Share of positions whose likeliest token is the original's |
+| `--max-kl X` | Mean KL divergence from the original's next-token distribution, in nats |
+
+- **It is measured, not predicted.** Each mix is run whole on held-out text. The costs of matrices alone only order the mixes.
+- **The search** halves the stretch between the last mix that passes and the first that fails, and never takes one past a failure.
+  Scores are kept in `BANK/scores.json`, so a second goal measures only what is missing.
+- **Name more than one limit below 0.995.** The correlation is a mean over every logit and hides a moved first choice; the first
+  choice says nothing about the rest of the distribution, which sampling draws on.
+- **The checkpoint records it:** `quant_manifest.json` has the goal and what was measured (`goal`, `kept`).
+- `--target-gb X` instead takes the best mix of a size, whatever it keeps.
+- No limit here says whether an answer is right.
 
 ## How a matrix is rounded
 
@@ -67,6 +120,10 @@ BFP4 (1.560 GB of matrices against 1.812), on the host and on card 0, where a de
 and so does any mix with BFP2:
 [performance-log.md](../../docs/learnings/performance-log.md#smollm2-17b-which-matrices-can-take-bfp4-or-bfp2-2026-12-26-host-and-card-0).
 
+Muse Glimmer 1.5 passes them with 20 of its 208 matrices in BFP4 (26.2 GB against 28.3). A mix of 18.0 GB, chosen for a PCC of
+0.99 on held-out text, misses them, takes 18% off a decode step and leaves 5 GB more free on each card:
+[performance-log.md](../../docs/learnings/performance-log.md#muse-glimmer-15-in-fewer-bits-its-mixes-and-what-one-gains-2026-12-27-cards-0-and-1).
+
 None of the options is worth using on SmolLM2-1.7B. With every matrix in BFP4, plain GPTQ from the bank and in-order calibration
 score alike (KL 0.074); `--equalize` agrees on slightly more top-1 tokens (91.1% against 90.4%) at a higher KL (0.080), and
 unsettles each text's first position; `--align` is worse or level from one fold to the next; `--equalize --align` is far
@@ -77,6 +134,12 @@ The per-layer error `refine` prints does not rank options: `--align` has half th
 the first layers, and in the last, and a worse score.
 
 ## On a card
+
+`moments --model muse-glimmer-1.5 --card 0`, run under `/mnt/nvme/tt-lock.sh 0`, runs a layer and sums its moments on a Blackhole:
+about 80 s a layer against 290 on the host, after some 10 minutes the first time, while the card times block choices. What the
+matrices read stays on the card, and a moment is summed in square blocks of its lower triangle, so its width is not bounded by the
+card's memory (`Calibrator` in `src/card.rs`, for any model whose layers are alike). The moments are kept, so the rounding needs no
+card and can be done again. `--layers N` in steps lets the card go between them.
 
 `refine --card 0`, run under `/mnt/nvme/tt-lock.sh 0`, computes the large products on a Blackhole and leaves the rounding,
 which is sequential and small, on the host. `src/card.rs` captures one trace a site and one for the step to the next

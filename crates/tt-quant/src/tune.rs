@@ -18,7 +18,7 @@ use tt_layout::bfp::BfpFormat;
 
 use crate::gptq::Rounded;
 use crate::grid::{magnitude_bits, GROUP};
-use crate::stages::{strayed, Stages, Values};
+use crate::stages::{strayed, Values, Whole};
 
 /// Sequences a step sees, and those the result is chosen on.
 const BATCH: usize = 4;
@@ -116,7 +116,7 @@ impl Latent {
 /// Layer `index` of `model` with its matrices' rounding and its norms' gains tuned over `steps`
 /// steps to give `outputs` for `inputs`; and [`strayed`] over the checked sequences before and
 /// after. `rounded` holds each matrix (its name, shape and format) as `model` has it.
-pub fn tune<M: Stages>(
+pub fn tune<M: Whole>(
     model: M,
     index: usize,
     rounded: &[(String, [usize; 2], BfpFormat, Rounded)],

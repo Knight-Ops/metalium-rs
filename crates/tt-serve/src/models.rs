@@ -16,7 +16,7 @@ use tt_models::inkling::{Inkling, InklingConfig, INKLING_2_MINI};
 use tt_models::llama::{Llama, Precision, SMOLLM2_1_7B_INSTRUCT};
 use tt_models::parallel::{partition_layers, RingLink};
 use tt_models::pipeline::TracedPipeline;
-use tt_models::quant::Format;
+use tt_models::quant::{Format, QuantManifest};
 use tt_models::qwen35::{Qwen35, QWEN3_5_4B};
 use tt_models::qwen4::model::Qwen4;
 use tt_models::qwen4::mtp::Mtp;
@@ -264,6 +264,9 @@ pub struct EngineConfig {
     pub chunks: Option<Vec<usize>>,
     /// Inkling's experts' format.
     pub experts: Format,
+    /// What `tt-quant export` wrote for Muse Glimmer: its matrices in fewer bits, each in the format its
+    /// manifest names. `None` for BFP8 throughout.
+    pub quantized: Option<PathBuf>,
     /// Requests decoded at once, each with a cache of `max_len` positions.
     pub slots: usize,
     /// How prompts and replies share the cards where there are several slots.
@@ -321,6 +324,30 @@ fn keep_on_host(
 }
 
 impl EngineConfig {
+    /// The manifest of the weights in fewer bits it is served with, if any; an error where they are not
+    /// this model's.
+    pub fn quantized(&self) -> Result<Option<QuantManifest>, String> {
+        let Some(dir) = &self.quantized else {
+            return Ok(None);
+        };
+        let name = self.model.name();
+        if self.model != Model::MuseGlimmer1_5 {
+            return Err(format!(
+                "quantized weights: {} is served with them, not {name}",
+                Model::MuseGlimmer1_5.name()
+            ));
+        }
+        let manifest = QuantManifest::read(dir).map_err(|e| format!("quantized weights: {e}"))?;
+        if manifest.base_model != name {
+            return Err(format!(
+                "quantized weights: {} has {}'s, not {name}'s",
+                dir.display(),
+                manifest.base_model
+            ));
+        }
+        Ok(Some(manifest))
+    }
+
     fn shapes(&self) -> Shapes {
         let shapes = match &self.chunks {
             Some(c) => Shapes::new(self.max_len, c),
@@ -390,6 +417,7 @@ impl EngineConfig {
                 return Err(format!("{name} in passes of {rows} tokens: of {blocks:?}"));
             }
         }
+        self.quantized()?;
         if self.model == Model::Inkling2Mini
             && self.layout.cards.len() == 1
             && self.experts == Format::Bfp8
@@ -758,8 +786,11 @@ pub fn with_slots<R>(
         burn_tt::set_capture_reuse(d, true).map_err(|e| e.to_string())?;
     }
     let t0 = Instant::now();
-    let weights = Checkpoint::muse_glimmer_1_5(MUSE_GLIMMER_1_5.layers)
-        .map_err(|e| format!("loading {}: {e}", config.model.name()))?;
+    let weights = match &config.quantized {
+        Some(dir) => Checkpoint::muse_glimmer_1_5_quantized(dir, MUSE_GLIMMER_1_5.layers),
+        None => Checkpoint::muse_glimmer_1_5(MUSE_GLIMMER_1_5.layers),
+    };
+    let weights = weights.map_err(|e| format!("loading {}: {e}", config.model.name()))?;
     let model = ShardedGlimmer::<burn_tt::Tt>::new(
         &MUSE_GLIMMER_1_5,
         MUSE_GLIMMER_1_5.layers,
@@ -908,6 +939,7 @@ mod tests {
             max_len: 512,
             chunks: None,
             experts: Format::Bfp8,
+            quantized: None,
             slots: 1,
             policy: Policy::default(),
             keep: None,
@@ -989,6 +1021,7 @@ mod tests {
             max_len: 512,
             chunks: None,
             experts: Format::Bfp8,
+            quantized: None,
             slots: 1,
             policy: Policy::default(),
             keep: None,
@@ -1004,6 +1037,44 @@ mod tests {
     }
 
     #[test]
+    fn quantized_weights_are_refused_where_they_are_not_the_model_s() {
+        let dir = std::env::temp_dir().join(format!("tt-serve-quantized-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = |model: Model| EngineConfig {
+            model,
+            layout: model.default_layout(),
+            max_len: model.default_max_len(),
+            chunks: None,
+            experts: Format::Bfp8,
+            quantized: Some(dir.clone()),
+            slots: model.default_slots(),
+            policy: Policy::default(),
+            keep: None,
+            keep_host: None,
+            guess: None,
+        };
+        let glimmer = config(Model::MuseGlimmer1_5);
+        assert!(glimmer.check().unwrap_err().contains(QuantManifest::FILE));
+        let mut manifest = QuantManifest {
+            format_version: QuantManifest::VERSION,
+            base_model: "smollm2-1.7b-instruct".into(),
+            calibration: String::new(),
+            formats: Default::default(),
+            goal: None,
+            kept: None,
+        };
+        manifest.write(&dir).unwrap();
+        assert!(glimmer.check().unwrap_err().contains("smollm2"));
+        manifest.base_model = Model::MuseGlimmer1_5.name().into();
+        manifest.write(&dir).unwrap();
+        assert_eq!(glimmer.quantized().unwrap(), Some(manifest));
+        glimmer.check().unwrap();
+        let other = config(Model::Qwen4_35bA3b).check().unwrap_err();
+        assert!(other.contains("not qwen4-35b-a3b"), "{other}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_context_is_whole_chunks_and_within_the_model_s() {
         let config = |model: Model, max_len, chunks: Option<Vec<usize>>| {
             EngineConfig {
@@ -1012,6 +1083,7 @@ mod tests {
                 max_len,
                 chunks,
                 experts: Format::Bfp4,
+                quantized: None,
                 slots: model.default_slots(),
                 policy: Policy::default(),
                 keep: None,
@@ -1060,6 +1132,7 @@ mod tests {
                 layout,
                 max_len: model.default_max_len(),
                 experts: Format::Bfp4,
+                quantized: None,
                 slots: model.default_slots(),
                 policy: Policy::default(),
                 keep: None,

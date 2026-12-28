@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use burn_tt::storage::RowSource;
@@ -12,6 +12,7 @@ use super::dflash::{DFlashConfig, MUSE_GLIMMER_1_5_DFLASH};
 use super::sharded::Weights;
 use super::{GlimmerConfig, MUSE_GLIMMER_1_5, MUSE_GLIMMER_1_5_FILES};
 use crate::load::{weights_files, weights_path, LoadError};
+use crate::quant::{Format, QuantManifest};
 
 #[derive(Clone)]
 struct Entry {
@@ -34,9 +35,40 @@ pub struct Checkpoint {
     entries: HashMap<String, Entry>,
     /// [`Weights::files`].
     files: String,
+    /// [`Weights::format`], by a held matrix's name.
+    formats: HashMap<String, Format>,
 }
 
 impl Checkpoint {
+    /// [`Self::open`] with the matrices `dir` holds in place of theirs: what `tt-quant export` wrote,
+    /// the matrices it rounded for a coarser format than the cards' own packer makes, and the format
+    /// of every one ([`QuantManifest`]).
+    pub fn open_quantized<P: AsRef<Path>>(
+        files: &[P],
+        dir: &Path,
+        config: &GlimmerConfig,
+        depth: usize,
+    ) -> Result<Self, LoadError> {
+        let manifest = QuantManifest::read(dir).map_err(LoadError::Store)?;
+        // A later file's tensor takes the place of an earlier one's.
+        let mut files: Vec<PathBuf> = files.iter().map(|p| p.as_ref().to_path_buf()).collect();
+        files.push(dir.join("model.safetensors"));
+        let mut opened = Self::open(&files, config, depth)?;
+        // Its formats are part of what a snapshot is of.
+        files.push(dir.join(QuantManifest::FILE));
+        opened.files = burn_tt::snapshot::files(&files).unwrap_or_default();
+        opened.formats = (manifest.formats.into_iter())
+            .map(|(name, f)| (name.trim_end_matches(".weight").to_string(), f))
+            .collect();
+        Ok(opened)
+    }
+
+    /// Muse Glimmer 1.5's as `tt-quant export` left it in `dir`, over the fetched files.
+    pub fn muse_glimmer_1_5_quantized(dir: &Path, depth: usize) -> Result<Self, LoadError> {
+        let files = weights_files("muse-glimmer-1.5", &MUSE_GLIMMER_1_5_FILES);
+        Self::open_quantized(&files, dir, &MUSE_GLIMMER_1_5, depth)
+    }
+
     /// Every tensor of `files` the first `depth` layers of `config` need, each BF16 and of the shape
     /// `config` gives it.
     pub fn open<P: AsRef<Path>>(
@@ -164,6 +196,7 @@ impl Checkpoint {
                 maps: Arc::new(maps),
                 entries,
                 files: burn_tt::snapshot::files(&paths).unwrap_or_default(),
+                formats: HashMap::new(),
             })
         } else {
             Err(LoadError::Mismatch(problems))
@@ -240,6 +273,10 @@ impl Weights for Checkpoint {
         self.files.clone()
     }
 
+    fn format(&self, name: &str) -> Option<Format> {
+        self.formats.get(name).copied()
+    }
+
     fn joined(&self, parts: &[(&str, Range<usize>)], inputs: Range<usize>) -> Arc<dyn RowSource> {
         let part = |(name, outputs): &(&str, Range<usize>)| Part {
             entry: self.entries[*name].clone(),
@@ -297,6 +334,7 @@ mod tests {
         let checkpoint = Checkpoint {
             maps: Arc::new(vec![map]),
             files: String::new(),
+            formats: HashMap::new(),
             entries: entries.into_iter().collect(),
         };
         let value = |t: usize, i: usize| f32::from_bits((word(t, i) as u32) << 16);

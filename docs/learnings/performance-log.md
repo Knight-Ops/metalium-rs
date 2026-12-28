@@ -16,8 +16,10 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [Muse Glimmer 1.5 in fewer bits](#muse-glimmer-15-in-fewer-bits-its-mixes-and-what-one-gains-2026-12-27-cards-0-and-1) | 2026-12-27 | 26.2 GB of 28.3 is the smallest within the floors; 18.0 GB (PCC 0.99 on held-out text) misses them and takes a step of four 52.9 -> 43.5 ms; BFP4 and BFP2 weights streamed |
 | [Equal lists are stored once, and Muse Glimmer attends to half its cache](#equal-lists-are-stored-once-and-muse-glimmer-attends-to-half-its-cache-2026-12-27-cards-0-and-1) | 2026-12-27 | a prompt that fills 262,144 positions 142.3 -> 132.3 s; 0.76 GB a card free with five attended lengths, 0.38 before with four; sharing short lists too made a round 0.9% slower |
 | [Where a Qwen4 round goes: 3,015 ops, held by requests and one unit](#where-a-qwen4-round-goes-3015-ops-held-by-requests-and-one-unit-2026-12-27-cards-0-and-1) | 2026-12-27 | 40 layers over two cards, profiled whole: hyper-connections 35 of 102 ms, 16 ms a card issuing requests, units idle 62%; each op's best sums to 25.8 ms |
+| [A cheaper handoff between a stream's batches](#a-cheaper-handoff-between-a-streams-batches-2026-12-27-card-1) | 2026-12-27 | a wait that finds its result checks nothing else: Glimmer's `gate\|up` 1,275 -> 1,226 us, `down` 732 -> 702, bit for bit; a Qwen4 step of four layers 7.39 -> 7.13 ms |
 | [Room in the profiling images, and the movers' own `memcpy`](#room-in-the-profiling-images-and-the-movers-own-memcpy-2026-12-27-cards-0-and-1) | 2026-12-27 | `profile` `dm_b` 2,552 -> 6,400 bytes free, `dm_nc` 160 -> 2,204; decode steps level to 0.9% faster; a stamped entry 11-14 cycles dearer, a profiled step's times unchanged |
 | [Checking every record's number on a link costs Muse Glimmer nothing](#checking-every-records-number-on-a-link-costs-muse-glimmer-nothing-2026-12-27-cards-0-and-1) | 2026-12-27 | Muse Glimmer's chunk and rounds level; a chained exchange level at 4 KiB and from 64 KiB up, 16 and 32 KiB slower by the benchmark's rhythm |
 | [The mover without its opt-in fast read path](#the-mover-without-its-opt-in-fast-read-path-2026-12-27-card-0) | 2026-12-27 | gathers' reads 0.2-0.8% cheaper, row selects the same; a list of plain one-request reads 7-10 cycles an entry dearer |
@@ -369,6 +371,73 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
 
+## Muse Glimmer 1.5 in fewer bits: its mixes, and what one gains (2026-12-27, cards 0 and 1)
+
+Performance contract, branch `quant/glimmer`. Plain GPTQ to BFP4 and BFP2 (`tt-quant quantize`), 208 stored matrices, 28.309 GB
+in BFP8; every mix measured by one trace on both cards (`tt-quant solve`). GB is the matrices alone.
+
+**On held-out text** (32 texts by 64 positions, 2,048), against the original in F32:
+
+| Goal | GB | BFP8 / BFP4 / BFP2 | PCC | Top-1 | KL |
+|---|--:|---|--:|--:|--:|
+| all BFP8 | 28.309 | 208 / 0 / 0 | 0.99907 | 98.58% | 0.0012 |
+| PCC 0.995 | 24.906 | 176 / 32 / 0 | 0.99501 | 96.24% | 0.0106 |
+| PCC 0.99 | 18.045 | 69 / 138 / 1 | 0.99030 | 93.65% | 0.0255 |
+| PCC 0.98 | 16.408 | 50 / 147 / 11 | 0.98033 | 90.97% | 0.0557 |
+| all BFP2 | 9.436 | 0 / 0 / 208 | 0.88999 | 63.96% | 0.8058 |
+
+**On the prompt set** (`solve --prompts`, the 116 positions of `step398_glimmer::four_sequences`, one position 0.86% of top-1; 22
+mixes in 9 minutes on the cards):
+
+| GB | BFP8 / BFP4 / BFP2 | PCC | Top-1 | KL |
+|--:|---|--:|--:|--:|
+| 28.309 | 208 / 0 / 0 | 0.99982 | 99.14% | 0.0003 |
+| 27.047 | 196 / 12 / 0 | 0.99683 | 99.14% | |
+| **26.183** | **188 / 20 / 0** | **0.99517** | **98.28%** | **0.0027** |
+| 26.050 | 187 / 21 / 0 | 0.99494 | 98.28% | |
+| 25.585 | 183 / 25 / 0 | 0.99419 | 96.55% | |
+| 23.594 | 158 / 50 / 0 | 0.99072 | 97.41% | 0.0083 |
+| 21.192 | 108 / 100 / 0 | 0.98741 | 95.69% | |
+| 19.283 | 83 / 124 / 1 | 0.98607 | 94.83% | 0.0224 |
+| 17.205 | 60 / 143 / 5 | 0.98364 | 94.83% | 0.0248 |
+| 15.914 | 47 / 142 / 19 | 0.95701 | 93.97% | 0.0366 |
+| all BFP2 | 0 / 0 / 208 | 0.83766 | 69.83% | |
+
+- **26.183 GB (-7.5%) is the smallest mix within the contract's floors** (top-1 and top-5 98%, PCC 0.995).
+- **The prompt set is the stricter one here**, the other way round from SmolLM2: the mix that has PCC 0.99501 on held-out text fails
+  the gate itself with 0.99298 and top-1 96.55% (`1798377544`). The PCC 0.99 mix was not scored on it; it lies between the rows of
+  19.283 and 17.205 GB. Its run of the gate was cut off by the runner's limit, since raised (`1798378890`).
+- Below about 17 GB, where BFP2 comes in, PCC falls quickly.
+
+**What the 0.99 mix gains** (`silicon_bench_glimmer::glimmer_on_cards`, `TT_GEN_SLOTS=4`, 8,192 positions, medians of the job's two
+passes, one job an arm; the same twelve greedy tokens as the reference in all):
+
+| | BFP8, `1798386578` | mix, `1798387168` | mix, streamed, `1798390891` |
+|---|--:|--:|--:|
+| a step of four | 52.93, 52.98 ms | 43.26, 43.18 | 43.70, 43.48 (**-18%**) |
+| the same, every slot sampled | 54.42, 54.35 | 44.72, 44.55 | 44.91, 44.91 |
+| a chunk of 960 | 309.5, 310.8 | 337.3, 337.2 | **307.1, 300.6** |
+| GDDR free a card | 15.86 GB | 21.02 | 20.94 |
+
+**A narrower weight is streamed too.** `weight_stream::choose` took a BFP8 weight only, so 139 of the mix's matrices went back to
+the blocked product and the chunk took 9% longer. The kernel needed no change. One card, traced, F32 result, each bit for bit
+(`silicon_probe_weight_stream`, `TT_WS_B`), us, blocked -> streamed:
+
+| product, tiles `[M, K, N]` | BFP8 (`1798390256`) | BFP4 (`1798390355`) | BFP2 (`1798390450`) |
+|---|--:|--:|--:|
+| `[30, 208, 624]` | 2,321 -> 1,376 | 1,722 -> 1,282 | 1,703 -> 1,288 |
+| `[30, 312, 208]` | 1,122 -> 826 | 1,062 -> 801 | 979 -> 690 |
+| `[30, 208, 136]` | 567 -> 418 | 463 -> 395 | 432 -> 390 |
+| `[30, 64, 208]` | 290 -> 218 | 276 -> 201 | 265 -> 198 |
+| a layer | 4,300 -> 2,837 | 3,523 -> 2,678 | 3,379 -> 2,567 |
+
+`step445_weight_stream` passes on card 0 (`1798390194`; BFP4 and BFP2, eight small cuts and three captured products over 20 replays)
+and on ttsim, which has no BFP2 product. An earlier run of it was cut off at 120 s with too many cases in one test (`1798389993`).
+
+**Served.** `tt-serve --quantized` with the mix of 18.0 GB, four slots of 17,280 positions, no saved traces: ready 816 s after its
+start on a busy host, 170 to 220 s of it 22 products whose blocks were timed for the first time and kept. It then answered 21 short
+tasks (`tt-serve-answers`, `--effort medium`, `--each 3`) in 43 s, 20 of them right; too few to compare it with BFP8.
+
 ## Equal lists are stored once, and Muse Glimmer attends to half its cache (2026-12-27, cards 0 and 1)
 
 Performance contract, 52 layers, four slots of 263,040 positions, chunks of 128 and 960, rounds of 8. A pass attends to the shortest length
@@ -427,6 +496,50 @@ tables, the settings and a cut of the profile are in the [model's folder](../../
   (20 ops, 1.41 against 0.11) are always held by unit 0.
 - **Arithmetic** (`1798395019`, `1798397683`): FPU busy 2%, all arithmetic 7%, packer 1% of the time units have a share of an op.
 - **Not measured:** the fused `hyper_write_norm` and `hyper_read_mix` on three rows; they run only from 32.
+
+## A cheaper handoff between a stream's batches (2026-12-27, card 1)
+
+Three quarters of a chunk boundary was the [batch handoff](#a-chunk-boundary-taken-apart-2026-12-27-card-0): each role waited for its slot, handed it on and met
+the other two, and every one of those waits began with the full peer check. Now a wait looks for its result first and checks its peers only while it has
+none, and the poll that meets the other roles also reads whether the next slot is there (`dataflow::Turns`). A run checks its peers once, before its
+first kernel ([why](streaming-dataflow-architecture.md#failure)).
+
+Release, safe images, one binary a firmware on one tree (main `a10ab4b4`), traced, the performance contract's formats. **Steps:** the first poll reads only the abort word;
+the same with the roles' meeting as above; the whole change.
+
+`silicon_probe_weight_stream::what_bounds_a_stream`, medians of 7, there and back, two processes a firmware (`1798407595` to `1798407684`, order A 3 1 2 2 1 3 A), means in us:
+
+| | main | 1: abort word | 2: and the meeting | 3: the change |
+|---|--:|--:|--:|--:|
+| `gate\|up`, `[960, 6656] @ [6656, 19968]`, as built | 1,278.9 | 1,243.7 | 1,233.9 | **1,221.8** (-4.5%) |
+| the same, each unit with its own `B` | 1,178.8 | 1,136.7 | 1,076.3, one of four 934 | 1,117.8 |
+| `down`, `[960, 9984] @ [9984, 6656]`, as built | 732.6 | 705.9 | 705.5 | **695.5** (-5.1%) |
+| the same, each unit with its own `B` | 653.9 | 632.9 | 626.6 | 622.3 |
+| a boundary of `gate\|up` alone (cut) | 1.28 | 1.01 | not used | **0.89** |
+| an empty batch in it | 0.95 | 0.78 | not used | **0.75** |
+
+- As built and cut the products are the blocked ones' bit for bit. The as-built runs of main and of the change agree within 1%.
+- 200 -> 209 TFLOPS for `gate|up`, 174 -> 184 for `down`.
+- More than half of the gain is the first step's: 35 of 57 us, and 27 of 37.
+
+**Qwen4, four layers**, cache 9,216, one pinned set of block choices, A B B A A B B A, host clock, medians of 124 steps:
+
+| | main (`1798407726`, `1798408092`, `1798408190`, `1798408487`) | the change (`1798407863`, `1798407997`, `1798408289`, `1798408388`) |
+|---|--:|--:|
+| a decode step, ms | 7.420, 7.374, 7.392, 7.362 | **7.204, 7.117, 7.094, 7.115** (-3.4%) |
+| a prefill of 8,192 tokens, ms | 821, 848, 851, 832 | 786, 797, 847, 829 |
+
+The tokens are the same in all eight. The prefills overlap, so nothing is claimed for them.
+
+**The merged build is a little behind the measured one.** The code was tidied after these runs. Nine of its ten images are the same bytes; `role_t0`'s normal image has other
+register allocation (8 bytes more). Against main again, A B B A (`1798411334`, `1798411351`; `1798411340`, `1798411346`): `gate|up` 1,274.8 -> **1,225.6** us (-3.9%),
+`down` 732.2 -> **701.8** (-4.2%). Qwen4 was not run again with it.
+
+**Gates of the merged build:** 116 on ttsim with the normal images and the same with the `profile` ones; on cards 15 and the profile mode's 9 on card 1 (`1798411357`,
+`1798411467`), 14 with both cards held (`1798412423`), `step60_streaming`'s 17, failures included, on card 0 (`1798412495`).
+
+**The check before the first kernel must stay.** Without it two of `step60_streaming`'s failure gates left tiles wedged on ttsim: a role started a kernel whose
+peers had refused, and nothing cancels a kernel.
 
 ## Room in the profiling images, and the movers' own `memcpy` (2026-12-27, cards 0 and 1)
 
@@ -673,6 +786,22 @@ prompt set of 232 positions, and 16 held-out texts without their first position.
   | prefill of 256 | 44.64, 43.64 | 43.85, 42.83 | within the runs' spread |
 
   The matrices are 14% smaller, so only part of a step follows their bytes; the rest is small ops and barriers.
+
+## SmolLM2-1.7B: the smallest mix for an accuracy goal (2026-12-27, host)
+
+`tt-quant solve --min-pcc X` over the bank and costs above, scored on the host in F32 on the same 16 held-out texts (4,064
+positions). The next mix down, one step past each, misses its goal.
+
+| Goal | GB | BFP8 / BFP4 | PCC | Text top-1 | KL |
+|---|--:|---|--:|--:|--:|
+| all BFP8 | 1.812 | 96 / 0 | 0.99986 | 99.51% | 0.0003 |
+| PCC >= 0.995 | 1.569 (-13%) | 73 / 23 | 0.99522 | 96.75% | 0.0136 |
+| PCC >= 0.99 | 1.376 (-24%) | 56 / 40 | 0.99012 | 94.88% | 0.0264 |
+| PCC >= 0.98 | 1.126 (-38%) | 18 / 78 | 0.98011 | 93.55% | 0.0474 |
+
+- **The held-out texts are the stricter set:** the mix of 72 / 24 that passes the prompt set at 0.99609 has 0.99475 on them.
+- **BFP2 enters below 0.970,** the PCC with every matrix in BFP4.
+- Neither of the two lower mixes has been run on a card or timed.
 
 ## SmolLM2-1.7B quantized offline to BFP4: what `refine`'s options add (2026-12-26, cards 0 and 1)
 

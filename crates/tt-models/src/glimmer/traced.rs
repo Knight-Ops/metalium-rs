@@ -9,12 +9,13 @@ use burn_tt::snapshot::Point;
 use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, TtBackend, TtDevice, TtTensor};
 use rayon::prelude::*;
 
-use super::sharded::{ShardedCache, ShardedGlimmer, STEP_ROWS};
+use super::sharded::{Reads, ShardedCache, ShardedGlimmer, Weights, STEP_ROWS};
 use crate::generate::{
     check_sampler, choose_allowed, chunk_inputs, clear_unprotected_programs, float, greedy, input,
     try_read, Choices, Chunk, Draws, GenerateError, Key, Sampler, TracedBackend,
 };
 use crate::parallel::{with_reuse_on, StateTraces};
+use crate::quant::Format;
 use crate::saved::{Host, PageShapes};
 use crate::speculative::{accept, Rounds};
 
@@ -1182,12 +1183,107 @@ fn outputs(picks: &[Option<Pick<'_>>]) -> &'static [usize] {
     }
 }
 
-/// How a card holds the model: BFP8 matrices, a BF16 token table, BF16 activations into the
-/// products and BF16 keys and values; a chunk's parts cross between the cards in BFP8.
+/// [`Reads`] as one trace: texts of one length, and matrices changed in the buffers it reads. Each is
+/// held in BFP8, whatever it was rounded for: BFP8 has every value of BFP4 and of BFP2, and one buffer
+/// takes them all.
+pub struct TracedTexts<'m, B: TracedBackend> {
+    model: &'m ShardedGlimmer<B>,
+    _cache: ShardedCache<B>,
+    set: Set,
+    key: Key,
+    rows: Vec<u32>,
+}
+
+impl<'m, B: TracedBackend> TracedTexts<'m, B> {
+    /// For texts of `tokens` tokens and the logits after `rows` of each. Every matrix of `model` is in
+    /// BFP8.
+    pub fn new(
+        model: &'m ShardedGlimmer<B>,
+        tokens: usize,
+        rows: &[usize],
+    ) -> Result<Self, GenerateError> {
+        let devices = model.devices();
+        let key = Key::Chunk {
+            c: tokens,
+            len: tokens,
+        };
+        let on = |values: Vec<usize>| {
+            let n = values.len();
+            on_each::<B, 1>(values.iter().map(|&v| v as i32).collect(), [n], &devices)
+        };
+        burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
+            let (ids, t) = on_each::<B, 2>(vec![0; tokens], [1, tokens], &devices);
+            let (start, s) = on(vec![0]);
+            let (last, l) = on(rows.to_vec());
+            // Once untraced first, as `Traced::build` does and why.
+            let warm = model.cache(tokens, 1, tokens);
+            for y in model.chunk(&ids, &start, &last, tokens, &warm).0 {
+                let _ = y.into_data();
+            }
+            drop(warm);
+            let cache = model.cache(tokens, 1, tokens);
+            cache.upload_tables();
+            let mut set = Set::new(&devices, native_state(cache.state().to_vec()))?;
+            devices.iter().try_for_each(clear_unprotected_programs)?;
+            set.capture(key, &by_card([t, s, l]), || {
+                let (y, state) = model.chunk(&ids, &start, &last, tokens, &cache);
+                let outs = y.into_iter().map(|y| vec![float(y)]);
+                (outs.collect(), native_state(state))
+            })?;
+            Ok(Self {
+                model,
+                _cache: cache,
+                set,
+                key,
+                rows: rows.iter().map(|&r| r as u32).collect(),
+            })
+        })
+    }
+}
+
+impl<B: TracedBackend> Reads<B> for TracedTexts<'_, B> {
+    fn model(&self) -> &ShardedGlimmer<B> {
+        self.model
+    }
+
+    fn read(&mut self, text: &[i32]) -> Result<Vec<Tensor<B, 2>>, GenerateError> {
+        let inputs = [
+            text.iter().map(|&t| t as u32).collect(),
+            vec![0],
+            self.rows.clone(),
+        ];
+        self.set
+            .replay(self.key, inputs.map(InputPayload::Bits).into(), &[])?;
+        let left = self.set.output_tensors(self.key, LOGITS)?.into_iter();
+        let logits =
+            left.map(|t| Tensor::from_primitive(TensorPrimitive::Float(B::from_native(t))));
+        Ok(logits.collect())
+    }
+
+    fn hold(&mut self, l: usize, name: &str, weights: &dyn Weights) -> Result<(), GenerateError> {
+        let storage = super::sharded::Storage {
+            matrix: &|s, _, d| {
+                burn_tt::storage::from_source(s, burn_tt::storage::StorageFormat::Bfp8, d)
+            },
+            ..card_storage()
+        };
+        let new = self.model.matrix(l, name, weights, &storage);
+        for (held, new) in self.model.held(l, name).into_iter().zip(new) {
+            burn_tt::overwrite(&float(held), &float(new))?;
+        }
+        Ok(())
+    }
+}
+
+/// How a card holds the model: matrices in the format they were rounded for, BFP8 where they were
+/// for none, a BF16 token table, BF16 activations into the products and BF16 keys and values; a chunk's
+/// parts cross between the cards in BFP8.
 pub fn card_storage<B: TracedBackend>() -> super::sharded::Storage<'static, B> {
     use burn_tt::storage::{from_source, BfpFormat, StorageFormat};
     super::sharded::Storage {
-        matrix: &|s, d| from_source(s, StorageFormat::Bfp8, d),
+        matrix: &|s, format, d| {
+            from_source(s, format.map_or(StorageFormat::Bfp8, Format::storage), d)
+        },
         table: &|s, d| super::sharded::f32s(&*s, d).cast(DType::BF16),
         operand: DType::BF16,
         parts: Some(BfpFormat::Bfp8),

@@ -1036,6 +1036,40 @@ impl Drop for TracedInference {
     }
 }
 
+/// Overwrite `held`'s buffer with `with`'s, bit for bit, on the card: every trace that reads `held`, a
+/// weight say, reads the new values from its next replay on. Both on one card, of one shape, dtype and
+/// storage, each its own buffer.
+pub fn overwrite(held: &TtTensor, with: &TtTensor) -> Result<(), TtError> {
+    let alike = with.device == held.device
+        && with.shape() == held.shape()
+        && with.dtype() == held.dtype()
+        && with.storage_format() == held.storage_format();
+    if !alike {
+        return Err(TtError::Device(format!(
+            "{:?} {:?} {:?} on {} over {:?} {:?} {:?} on {}",
+            with.shape(),
+            with.dtype(),
+            with.storage_format(),
+            with.device,
+            held.shape(),
+            held.dtype(),
+            held.storage_format(),
+            held.device
+        )));
+    }
+    with.ensure_resident();
+    let (to, from) = (held.to_dram(), with.to_dram());
+    if [to, from]
+        .iter()
+        .any(|d| d.transposed || d.buffer.parent.is_some())
+    {
+        return Err(TtError::Device(
+            "an overwritten tensor and its new values own their buffers: no view of another".into(),
+        ));
+    }
+    server::copy_into(held.device, from.buffer.id, to.buffer.id)
+}
+
 /// Traces of one step at several shapes that carry the same state: a decoder's
 /// prefill chunks of several sizes and its one-token step, all reading and writing
 /// one key/value cache. Each trace has a key (a chunk length, say) of the caller's

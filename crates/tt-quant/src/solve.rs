@@ -17,7 +17,7 @@ use tt_layout::bfp::BfpFormat;
 use crate::bank::{Bank, Method};
 use crate::bench::{divergence, hold};
 use crate::calibrate::Sequence;
-use crate::stages::{Matrix, Stages};
+use crate::stages::{Matrix, Whole};
 
 /// GDDR bytes of a `[k, n]` matrix in `format`.
 pub fn bytes([k, n]: [usize; 2], format: BfpFormat) -> u64 {
@@ -40,7 +40,7 @@ pub struct Unit {
     pub cost: [f64; 3],
 }
 
-const ORDER: [BfpFormat; 3] = [BfpFormat::Bfp8, BfpFormat::Bfp4, BfpFormat::Bfp2];
+pub(crate) const ORDER: [BfpFormat; 3] = [BfpFormat::Bfp8, BfpFormat::Bfp4, BfpFormat::Bfp2];
 
 /// The matrices of `matrices` by the stored matrix they are part of, in model order.
 pub fn stored(matrices: &[Matrix]) -> Vec<(String, Vec<&Matrix>)> {
@@ -55,7 +55,7 @@ pub fn stored(matrices: &[Matrix]) -> Vec<(String, Vec<&Matrix>)> {
 }
 
 /// Every stored matrix's cost over `text`.
-pub fn sensitivity<M: Stages>(
+pub fn sensitivity<M: Whole>(
     model: &M,
     bank: &Bank,
     text: &[Sequence],

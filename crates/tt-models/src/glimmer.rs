@@ -195,9 +195,22 @@ pub struct LayerCache<B: Backend> {
     threads: usize,
 }
 
+/// Sees a named activation of a layer ([`Layer::forward_seen`]).
+pub type Seen<'a, B> = dyn FnMut(&'static str, &Tensor<B, 3>) + 'a;
+
 impl<B: Backend> LayerCache<B> {
     fn new(cfg: &GlimmerConfig, max_len: usize, dtype: DType, device: &B::Device) -> Self {
-        let shape = [1, cfg.kv_heads, max_len, cfg.head_dim];
+        Self::for_sequences(1, cfg, max_len, dtype, device)
+    }
+
+    fn for_sequences(
+        n: usize,
+        cfg: &GlimmerConfig,
+        max_len: usize,
+        dtype: DType,
+        device: &B::Device,
+    ) -> Self {
+        let shape = [n, cfg.kv_heads, max_len, cfg.head_dim];
         Self {
             k: Tensor::zeros(shape, (device, dtype)),
             v: Tensor::zeros(shape, (device, dtype)),
@@ -315,6 +328,7 @@ impl<B: Backend> Attention<B> {
 
     /// The attention's output for the normed `x` (`[1, t, hidden]`) at positions `start..`, this
     /// step's keys and values written into `cache` there. `rope` is `None` for an unrotated layer.
+    #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
         cfg: &GlimmerConfig,
@@ -323,7 +337,9 @@ impl<B: Backend> Attention<B> {
         rope: Option<&Rope<B>>,
         start: usize,
         cache: &mut LayerCache<B>,
+        see: &mut Seen<'_, B>,
     ) -> Tensor<B, 3> {
+        see("attn_in", &x);
         let [n, t, _] = x.dims();
         let (heads, kv_heads, d) = (cfg.heads, cfg.kv_heads, cfg.head_dim);
         let total = start + t;
@@ -351,13 +367,15 @@ impl<B: Backend> Attention<B> {
             cache.threads,
         );
         let context = out.swap_dims(1, 2).reshape([n, t, heads * d]);
-        let gate = sigmoid(project(x, &self.gate_proj));
-        project(context * gate, &self.o_proj)
+        let context = context * sigmoid(project(x, &self.gate_proj));
+        see("attn_ctx", &context);
+        project(context, &self.o_proj)
     }
 }
 
 impl<B: Backend> Layer<B> {
-    fn new(cfg: &GlimmerConfig, device: &B::Device) -> Self {
+    /// A layer with its initialiser's weights.
+    pub fn new(cfg: &GlimmerConfig, device: &B::Device) -> Self {
         Self {
             input_layernorm: CenteredNorm::new(cfg.hidden, cfg.eps, device),
             self_attn: Attention::new(cfg, device),
@@ -415,13 +433,52 @@ impl<B: Backend> Layer<B> {
         start: usize,
         cache: &mut LayerCache<B>,
     ) -> Tensor<B, 3> {
+        self.forward_seen(cfg, index, x, rope, start, cache, &mut |_, _| {})
+    }
+
+    /// Layer `index`'s output for whole sequences `x` (`[n, t, hidden]`) from position 0, `see` as in
+    /// [`Layer::forward_seen`]: a run a layer at a time, many sequences through one before the next.
+    pub fn whole(
+        &self,
+        cfg: &GlimmerConfig,
+        index: usize,
+        x: Tensor<B, 3>,
+        see: &mut Seen<'_, B>,
+    ) -> Tensor<B, 3> {
+        let [n, t, _] = x.dims();
+        let (dtype, device) = (x.dtype(), x.device());
+        let rope = cfg
+            .rope_theta_of(index)
+            .map(|theta| Rope::new(0, t, cfg.head_dim, theta, dtype, &device));
+        let mut cache = LayerCache::for_sequences(n, cfg, t, dtype, &device);
+        self.forward_seen(cfg, index, x, rope.as_ref(), 0, &mut cache, see)
+    }
+
+    /// [`Layer::forward`], handing `see` what each of the layer's matrices reads (`attn_in` for the
+    /// query, key, value and gate projections, `attn_ctx` for the output's, `mlp_in` for the MLP's
+    /// gate and up, `mlp_hidden` for down): what a quantizer calibrates on.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_seen(
+        &self,
+        cfg: &GlimmerConfig,
+        index: usize,
+        x: Tensor<B, 3>,
+        rope: Option<&Rope<B>>,
+        start: usize,
+        cache: &mut LayerCache<B>,
+        see: &mut Seen<'_, B>,
+    ) -> Tensor<B, 3> {
         let h = self.input_layernorm.forward(x.clone());
-        let h = self.self_attn.forward(cfg, index, h, rope, start, cache);
+        let h = self
+            .self_attn
+            .forward(cfg, index, h, rope, start, cache, see);
         let x = x + self.post_attention_layernorm.forward(h);
 
         let h = self.pre_feedforward_layernorm.forward(x.clone());
         let m = &self.mlp;
+        see("mlp_in", &h);
         let h = silu(project(h.clone(), &m.gate_proj)) * project(h, &m.up_proj);
+        see("mlp_hidden", &h);
         x + self
             .post_feedforward_layernorm
             .forward(project(h, &m.down_proj))

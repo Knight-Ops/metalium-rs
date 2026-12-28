@@ -891,9 +891,6 @@ where
         trace(last_traced, Thread::INDEX, mailbox::trace::PUSHED);
         return Ok(());
     }
-    if !dataflow::program(address, length) {
-        return Err(dm::error::PROGRAM);
-    }
     let fused_code = length & tt_isa::ttinsn::FUSED != 0;
     let paramed = length & mailbox::params::PARAMED != 0;
     let args = if fused_code || paramed {
@@ -909,7 +906,7 @@ where
         }
         let since = totals.now();
         // SAFETY: the host validated the code and ran it against the program's expansion
-        // (`tt_isa::ttinsn`); `dataflow::program` checked it lies in the program cache, aligned.
+        // (`tt_isa::ttinsn`); `run_stream` checked it lies in the program cache, aligned.
         unsafe { crate::fused::call(address as u64, args) };
         let since = totals.pushed(since);
         trace(last_traced, Thread::INDEX, mailbox::trace::PUSHED);
@@ -956,7 +953,6 @@ where
     Thread: TensixThread,
     Riscv: PushesTo<Thread>,
 {
-    use dataflow::{Action, Endpoint, Stream};
     use tt_isa::{dataflow, dm};
     let read = |index| unsafe { l1_read32(program + index * 4) };
     if words < 4 || read(0) != dataflow::VERSION || read(3) != Thread::INDEX {
@@ -972,6 +968,8 @@ where
     {
         return Err(dm::error::PROGRAM);
     }
+    // Every batch before any runs: a program refused once a peer pushes its kernel would leave that
+    // peer in it.
     let mut fused = 0;
     for index in 0..count {
         let offset = 4 + index as u64 * dataflow::STEP_WORDS as u64;
@@ -996,17 +994,16 @@ where
         unsafe { crate::fused::invalidate_icache(fused as u64, 1 << (1 + Thread::INDEX)) };
     }
     let capacity = capacity as u16;
+    // A role that starts a kernel its peers have refused waits in the coprocessor, where nothing
+    // cancels it, and only a board reset frees the tile. So the peers are looked at once before the
+    // first; [`Turns::meet`](crate::dataflow::Turns::meet) reads the abort word before each other.
+    crate::dataflow::check()?;
+    let mut turns = crate::dataflow::Turns::new(Thread::INDEX, capacity);
     for index in 0..count {
-        crate::dataflow::check()?;
         batches.record(index, 0);
-        if Thread::INDEX == 0 {
-            let since = totals.now();
-            crate::dataflow::buffer(Stream::Input, Action::Wait, capacity, Endpoint::Unpack, 1)?;
-            totals.waited(since);
-        }
-        if Thread::INDEX == 2 {
-            let since = totals.now();
-            crate::dataflow::buffer(Stream::Output, Action::Reserve, capacity, Endpoint::Pack, 3)?;
+        let since = totals.now();
+        turns.begin()?;
+        if Thread::INDEX != 1 {
             totals.waited(since);
         }
         batches.record(index, 1);
@@ -1019,22 +1016,14 @@ where
             tracing && index + 1 == count,
             totals,
         )?;
-        if Thread::INDEX == 0 {
-            crate::dataflow::buffer(Stream::Input, Action::Pop, capacity, Endpoint::Unpack, 1)?;
-        }
-        if Thread::INDEX == 2 {
-            crate::dataflow::buffer(Stream::Output, Action::Push, capacity, Endpoint::Pack, 3)?;
-        }
+        turns.end();
         batches.record(index, 2);
-        // The roles share configuration and semaphores, so each batch starts
-        // only once all three have retired the one before. After the last,
-        // nothing follows in this region: the mover's `KERNEL_WAIT` joins.
         if index + 1 < count {
             let since = totals.now();
-            crate::dataflow::retire_batch(Thread::INDEX, index + 1)?;
+            turns.meet(index + 1)?;
             totals.retired(since);
         } else {
-            crate::dataflow::record_batch(Thread::INDEX, count);
+            turns.leave(count);
         }
     }
     batches.publish(count);

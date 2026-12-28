@@ -79,7 +79,7 @@ fn rows_over((dims, mut w): Values, by: &[f32]) -> Values {
     (dims, w)
 }
 
-/// [`crate::stages::Stages::equalized`] for the Llama architecture.
+/// [`crate::stages::Whole::equalized`] for the Llama architecture.
 pub fn llama(model: Llama<Flex>) -> Llama<Flex> {
     let cfg = *model.config();
     let mut changed: HashMap<String, Values> = HashMap::new();
@@ -180,7 +180,7 @@ pub fn llama(model: Llama<Flex>) -> Llama<Flex> {
 mod tests {
     use super::*;
     use crate::grid::nearest_matrix;
-    use crate::stages::Stages;
+    use crate::stages::{Stages, Whole};
     use burn_flex::FlexDevice;
     use tt_layout::bfp::BfpFormat;
     use tt_models::llama::LlamaConfig;
