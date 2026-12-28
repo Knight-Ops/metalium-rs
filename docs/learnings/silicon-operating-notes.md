@@ -530,7 +530,7 @@ Much published material about these cores describes Wormhole. On Blackhole:
 - **No core has instruction RAM.** All five fetch from L1 only.
 - The ISA is RV32IM with Zicsr, Zaamo, Zba, Zbb and partial F, Zfh and Zicntr; T2 has a partial V. There is no `fdiv`
   or `fsqrt`, and denormals flush. `misa` misreports and `mhartid` is 0 on every core, so a core's identity is fixed
-  at build time. Do not emit compressed instructions, `fence.i`, `pause` (`spin_loop()`) or `ebreak`: the build's
+  at build time. Do not emit compressed instructions, `fence.i`, `pause` (`spin_loop()`), `ebreak`, `ecall` or `unimp`: the build's
   instruction gate refuses them.
 - **The L0 data cache is 64 bytes and not coherent** with NoC writes or other cores. `fence` and atomics flush it. It
   also drops about 0.8% of hits at random, so a missing fence shows up only sometimes.
