@@ -94,12 +94,12 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
 ### `W1.B` — `tt-firmware` & `tt-firmware-images` modularization, `LocalCell` & `SAFETY:` hygiene
 - **Owned files:** `crates/tt-firmware/src/**`, `crates/tt-firmware-images/src/**`, `crates/tt-firmware-images/build.rs`.
 - **Scope:**
-  - Convert `include!("../mover.rs")` (3,809L) into a proper generic/`const`-generic library module `mover/{mod,prefetch,barrier,exec,loop_op,telemetry,nc}.rs` (new); call `Mover::permits` inside `exec` (removing duplicated 24/5-op `matches!` tables) and unify `run_loop` with `run_entries_based`.
-  - Split `bin/eth_e1.rs` (1,884L) → `bin/eth_e1/{main,link,legacy,ring,window}.rs`; unify `txq_*` helpers and duplicate quiesce loops (`L1203`, `L1824`); replace raw `(u8, u8, u32)` with `Endpoint` (removing `type_complexity` allow); eliminate both runtime `unreachable!()` calls (`L84`, `L591`).
-  - Split `corpus.rs` (1,313L) → `corpus/{mod,guard,stream}.rs` and extract `lib.rs` inline `tensix`, `cfg`, and `noc` modules into files (unifying 5 NIU request writers and 5 `rd`/`wr` copies).
-  - Migrate the remaining 39 `static mut` globals (31 in `mover.rs`, 5 in `lib.rs`, 3 in `corpus.rs`) to `LocalCell<T>` (`lib.rs`), one cell a field where fields are set apart (silicon-operating-notes, "RISCV B's image budget").
+  - Turn `mover.rs` and the 15 files of `mover/` it takes in with `include!` into a proper generic/`const`-generic library module: each file becomes a `mod` with its own `use`s, and `M` and `GATHER_PROBE`, which the binaries define, become its parameters. A module path moves the code (silicon-operating-notes, "RISCV B's code placement"), so this needs timing on silicon. Call `Mover::permits` inside `exec` (removing duplicated 24/5-op `matches!` tables) and unify `run_loop` with `run_entries_based`.
+  - `bin/eth_e1/`: unify the `txq_*` helpers (`link.rs`) and the duplicate quiesce loops (in `ring_main` and `firmware_main`); replace raw `(u8, u8, u32)` with `Endpoint` (removing the `type_complexity` allow in `transfer.rs`); eliminate both runtime `unreachable!()` calls (`link.rs`).
+  - Unify the 5 NIU request writers (`noc.rs`) and the 5 `rd`/`wr` copies; a `stream.rs` for `run_stream` and `push_body` beside `corpus.rs`'s other parts moves the role images' code.
+  - Migrate the remaining 39 `static mut` globals (31 in `mover/`, 5 in `noc.rs`, 3 in `corpus.rs`) to `LocalCell<T>` (`cell.rs`), one cell a field where fields are set apart (silicon-operating-notes, "RISCV B's image budget").
   - Add `// SAFETY:` comments to all ~65 undocumented `unsafe` blocks, fix `fused.rs:43` `asm!("nop")` options, and flip `undocumented_unsafe_blocks = "deny"` in firmware.
-  - Add `TxnId::from_const<const N: u8>()` to remove all 9 `const` panics; remove stale `too_many_arguments` on `issue_host` (`lib.rs:952`) and the remaining 8.
+  - Add `TxnId::from_const<const N: u8>()` to remove all 9 `const` panics; remove stale `too_many_arguments` on `issue_host` (`noc.rs`) and the remaining 8.
   - Deduplicate `tt-firmware-images` `BINARIES`/`ENTRIES` lists and gate ~15 dev/probe images behind a feature so shipped builds do not embed them.
 - **Gate:** Firmware clippy (default + `--features profile`), `cargo xtask fw-size` (**>= 4 KiB** free `profile dm_b`, **>= 2 KiB** free `profile dm_nc`), `step172_encoded_reads`, `step173_mover_differential`, `step12_mnist`.
 
