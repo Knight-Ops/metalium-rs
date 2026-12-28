@@ -18,7 +18,10 @@ unwraps = 41
 "src/fusion/mod.rs" = 1022
 "src/mesh_group.rs" = 2012
 "src/ops.rs" = 10448
-"src/server.rs" = 11055
+# The three `engine.rs` are one item each: they go under 1,000 when `Engine` is cut into sub-traits.
+"src/server/card/engine.rs" = 1363
+"src/server/engine.rs" = 1471
+"src/server/mesh/engine.rs" = 1043
 "src/tensor.rs" = 1101
 "src/tp.rs" = 6053
 "src/trace.rs" = 1878

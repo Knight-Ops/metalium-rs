@@ -32,7 +32,7 @@ Baseline measured across **591,276 LOC** (18 workspace crates + excluded `tt-fir
 |---|---|
 | **God files (`> 2,500` LOC)** | [session.rs](../../crates/tt-kernels/src/session.rs) (22,243; 118 struct fields, 17,095-LOC impl), [tensor.rs](../../crates/tt-kernels/src/tensor.rs) (19,352), [server.rs](../../crates/burn-tt/src/server.rs) (10,903), [ops.rs](../../crates/burn-tt/src/ops.rs) (10,445), [profile_mode.rs](../../crates/tt-kernels/src/profile_mode.rs) (8,919), [sfpu/ops.rs](../../crates/tt-kernels/src/sfpu/ops.rs) (6,763), [residency.rs](../../crates/tt-kernels/src/residency.rs) (6,291), [tp.rs](../../crates/burn-tt/src/tp.rs) (5,998), [matmul.rs](../../crates/tt-kernels/src/matmul.rs) (5,778), [dm/record.rs](../../crates/tt-isa/src/dm/record.rs) (4,878), [barriers.rs](../../crates/tt-kernels/src/barriers.rs) (4,288), [dm.rs](../../crates/tt-isa/src/dm.rs) (4,193), [inkling.rs](../../crates/tt-models/src/inkling.rs) (4,146), [generate.rs](../../crates/tt-models/src/generate.rs) (3,857), [mover.rs](../../crates/tt-firmware/src/mover.rs) (3,809 via `include!`), [qwen35.rs](../../crates/tt-models/src/qwen35.rs) (3,411), [mesh.rs](../../crates/tt-kernels/src/mesh.rs) (3,107), [pipeline.rs](../../crates/tt-models/src/pipeline.rs) (2,950). |
 | **Soundness & safety (P0)** | Two gaps: `HostMemory`'s safe methods hold only while no DMA is under way (`W1.C`), and a mesh group's `CardBuffers` points into engines that are also used through `&mut` (`W3.D`). 39 `static mut`s in the firmware (`W1.B`). Undocumented `unsafe`: 53 in the firmware, 25 on the host. |
-| **Structural perf debt** | `Session::replay_inner` clones ~120 `Vec`s (~123 heap allocs/replay) to fight borrow-checker conflicts on the 118-field struct; `burn-tt/src/server.rs::submit` allocates 2 `Box<dyn FnOnce>` closures, locks 5–6 global `Mutex`es, and calls `Instant::now()` 3× per op; `tt-device/src/device.rs::plan()` allocates `Vec<Chunk>` on every MMIO read/write (`write32_fenced` pays 3 allocs for 4 bytes). |
+| **Structural perf debt** | `Session::replay_inner` clones ~120 `Vec`s (~123 heap allocs/replay) to fight borrow-checker conflicts on the 118-field struct; `burn-tt/src/server/queue.rs::submit` allocates 2 `Box<dyn FnOnce>` closures, locks 5–6 global `Mutex`es, and calls `Instant::now()` 3× per op; `tt-device/src/device.rs::plan()` allocates `Vec<Chunk>` on every MMIO read/write (`write32_fenced` pays 3 allocs for 4 bytes). |
 | **Trait deficit & duplication** | `tt-kernels` has **2 traits in 157.5k LOC** (`OpPadding`, `Microkernel`); `burn-tt` repeats 6× per-op `Engine` boilerplate and **35× `fn cast` (`Box<dyn Any>`)**; `tt-models` has 4 parallel traced runners (~8.6k LOC) with no shared trait, 6–7× duplicated `Mlp`/`RmsNorm`/`ToF32`/mmap-loader/KV-cache blocks, and two 400+ LOC copies of `ExpertBank`; `tt-serve` has 13+ `enum Model` switch tables. |
 | **Lints & CI gaps** | Three lints of `[workspace.lints]` still at `allow`, by sites on the host and in the firmware: `elided_lifetimes_in_paths` (90 and 1), `undocumented_unsafe_blocks` (25 and 51), `unsafe_op_in_unsafe_fn` (24, all in `tt-kmd/src/mapping.rs`, and 39); **325 allowed Clippy lints** (252 `too_many_arguments` up to 18 params, 37 `type_complexity`); 245 functions over the 120 lines of `clippy.toml` (`too_many_lines`, off). |
 | **Panics, config & globals** | 1,208 non-test `.unwrap()`s, 716 non-test `.expect()`s, and 327 non-test `panic!()`s and their kin (`cargo xtask check-quality --list`); **429 `env::var` reads** (273 `tt-tests`, all but 15 in its `tests/`; 70 `tt-kernels`, 36 `burn-tt`, 17 `xtask`, 33 in the other eight crates that have any); ~240+ non-test statics/thread-locals across `tt-kernels` (~185) and `burn-tt` (~57+); 132 unconditional `pub fn probe_*` hooks in `tt-kernels`. |
@@ -221,14 +221,16 @@ release silicon bench non-regression.
 
 ## Wave 3 — `burn-tt` architecture, dispatch perf & trait consolidation (5 parallel agents)
 
-### `W3.A` — `server.rs` (10.9k LOC) split, `SessionBacked` trait, fast-path dispatch & `BurnTtConfig`
-- **Owned files:** `crates/burn-tt/src/{config.rs (new),error.rs,numerics.rs,matmul_mode.rs,registry.rs,topology.rs,report.rs,traffic.rs,profile.rs,probe.rs}` and `crates/burn-tt/src/server.rs` → `server/{mod,engine,session_engine,buffers,runtime,client,card,mesh,donation}.rs`.
+### `W3.A` — `Engine` sub-traits, `SessionBacked` trait, fast-path dispatch & `BurnTtConfig`
+- **Owned files:** `crates/burn-tt/src/{config.rs (new),error.rs,numerics.rs,matmul_mode.rs,registry.rs,topology.rs,report.rs,traffic.rs,profile.rs,probe.rs}`, `crates/burn-tt/src/server.rs` and `crates/burn-tt/src/server/**`.
 - **Scope:**
   - Introduce newtypes `BufferId(u64)`, `TraceId(u64)`, `AttachSerial(u64)`, `WriteGen(u64)`.
   - Create `BurnTtConfig` consolidating all 31 `env::var` reads (and unifying `TT_PROFILE` directory naming across `server`, `tp`, and `mesh_group`).
   - Fix `with_numerics` and `with_matmul_mode` so settings propagate across `Fusion<TtBackend>`'s worker thread (closes `roadmap.md` item).
   - Split ~160-method `Engine` into focused sub-traits + `trait SessionBacked` collapsing `CardEngine` (1,330L) and `MeshEngine` (1,018L, differing on only ~5 ops) forwarding boilerplate.
-  - **Perf fix:** collapse double-boxed `Box<dyn FnOnce>` in `server::submit` to a single allocation / compact `Command` enum and guard `report`/`traffic` global `Mutex` locks + 3× `Instant::now()` behind a relaxed `AtomicBool` fast path.
+    `server/engine.rs`, `server/card/engine.rs` and `server/mesh/engine.rs` hold one item each, and leave the ratchet's
+    table of long files with this split.
+  - **Perf fix:** collapse double-boxed `Box<dyn FnOnce>` in `server/queue.rs`'s `submit` to a single allocation / compact `Command` enum and guard `report`/`traffic` global `Mutex` locks + 3× `Instant::now()` behind a relaxed `AtomicBool` fast path.
   - Replace 31 `too_many_arguments` and `bf16`/`store`/`mean` `bool` soup with `*Params`/enums; encapsulate `CardEngine`/`MeshEngine` fields; remove `Box::leak` interner in `profile.rs`, `u64::MAX` sentinel in `HOST_INPUTS_NS`, and `DramBuffers::matrix_eltwise` unwraps.
 - **Gate:** `cargo test -p burn-tt` + `cargo xtask conformance --release` + host dispatch overhead micro-check.
 
@@ -257,7 +259,7 @@ release silicon bench non-regression.
 - **Scope:**
   - Split both files; extract a shared capture/retry orchestrator unifying `TracedInference`/`SharedStateTraces` with `GroupTrace`/`GroupStateTraces`.
   - Replace raw `EngineSend` tuple, `out: bool`/`write: bool`, and 5 `type_complexity` allows; move `TT_SCRATCH_SHARING` to `BurnTtConfig`.
-  - `mesh_group::CardBuffers` points into `CardEngine::buffers` (`server.rs`) while the engines are also reached by `&mut`: let the group own the cards' buffers, or share them, so that no pointer into an engine is kept.
+  - `mesh_group::CardBuffers` points into `CardEngine::buffers` (`server/card.rs`) while the engines are also reached by `&mut`: let the group own the cards' buffers, or share them, so that no pointer into an engine is kept.
 - **Gate:** `cargo test -p burn-tt` + trace/mesh-group sim tests.
 
 ### `W3.E` — `fusion/`, `tensor.rs`, `views.rs`, `storage.rs` & `generated/ops.rs` cleanup
@@ -385,7 +387,7 @@ Merge `W5.A`–`W5.E3`; tighten `xtask/quality-ratchet.toml` to final steady-sta
 - [ ] Workspace-wide `#[allow(clippy::...)]` count drops from **325 → `<= 10`**, every survivor justified inline.
 - [ ] **0** non-test `.unwrap()` / `panic!()` in `tt-serve`, `tt-kmd`, `tt-device`, `tt-layout`, and `tt-isa`; typed `core::error::Error` enums everywhere (`thiserror` in host crates, dep-free in `tt-isa`/`tt-firmware`/`tt-layout`).
 - [ ] One validated `Config` struct per layer (`KernelConfig`, `BurnTtConfig`, `ModelsConfig`) with zero hot-loop `std::env::var` reads; `with_numerics`/`with_matmul_mode` reach `Fusion<TtBackend>` worker threads.
-- [ ] `Session::replay_inner` eliminates ~123 per-replay `Vec` clones; `burn-tt/src/server.rs::submit` avoids double-boxed closures and unconditional telemetry locks/syscalls; `tt-device` MMIO is zero-allocation.
+- [ ] `Session::replay_inner` eliminates ~123 per-replay `Vec` clones; `burn-tt/src/server/queue.rs::submit` avoids double-boxed closures and unconditional telemetry locks/syscalls; `tt-device` MMIO is zero-allocation.
 - [ ] Shared abstractions in place: `SessionBacked`, `TtBackendExt` (0 `Box<dyn Any>` `cast` helpers), `TracedDecoder`, `ModelSpec`, `nn::{Mlp, RmsNorm, ToF32, EagerKvCache}`, generic `ExpertBank<F>`, unified `load.rs`, `SfpuOp`, `MemoCache`, `IntervalFreeList`, and `LocalCell`.
 - [ ] `tt-tests` consolidated from **459 → `<= 25`** integration test binaries with `gen-isa --check` provenance green and CI's runner-SDK deletion hack removed.
 - [ ] `cargo xtask check-quality`, `tt-firmware --features profile` clippy, and `cargo xtask fw-size` enforced in both `prek.toml` and `.github/workflows/ci.yml`.
