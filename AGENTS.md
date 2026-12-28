@@ -172,9 +172,9 @@ A bad access can hang the NoC and reboot the host. Read the
 - **Reset both cards in one call** (`cargo xtask card-reset`): cards reset apart leave their link's ends out of step.
 - **Preserve** posted-write readback fences, NoC endpoint ownership, checked alignment and in-flight limits. Firmware L1
   polls need fences.
-- **Preserve the build-time instruction gate:** no compressed instructions, `fence.i`, `pause` via `spin_loop()`, or `ebreak`
-  for panic, and no data directives in code. The opt-in `ttinsn_t1` image (feature `ttinsn-experiment`, never shippable) is
-  the one exception.
+- **Preserve the build-time instruction gate:** no compressed instructions, `fence.i`, `pause` via `spin_loop()`, `ebreak`,
+  `ecall` or `unimp`, and no data directives in code. The opt-in `ttinsn_t1` image (feature `ttinsn-experiment`, never
+  shippable) is the one exception.
 - **Fused `.ttinsn` code** (T1 only, on by default, `TT_TTINSN=0` off) is written to the program cache by the host, out of the
   build-time gate's sight; `tt_isa::ttinsn::validate` is its gate. Only `code::Code::fused` makes it. Never write code to
   the program cache any other way, never flag `FUSED` for T0 or T2, and change the skeleton only with `validate`'s mutation

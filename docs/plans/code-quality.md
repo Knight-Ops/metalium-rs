@@ -83,7 +83,7 @@ flowchart TD
   - `tt-kmd/src/mapping.rs:60,79,108,142`: replace wrapping `offset + dst.len() <= self.len` with `checked_add`; replace unchecked `offset as libc::off_t` (`L36`) with `try_from`.
   - `tt-kmd/src/ioctl.rs:88–118`: replace align-1 `Vec<u8>` buffer written with `u64` `abi::Mapping` fields with `Vec<u64>` / `#[repr(C, align(8))]`, and replace hardcoded slice offsets `(0,4)`, `(8,8)`, `(16,8)` with `std::mem::offset_of!`.
   - `tt-kmd/src/host.rs:116–136`: mark DMA-pinned `as_slice`/`as_mut_slice` `unsafe` (documenting no concurrent card DMA) and stop silently discarding `ioctl::unpin_pages` errors in `Drop`.
-  - `tt-firmware/src/lib.rs:1147,684–690`: introduce zero-cost `LocalCell<T>` (`UnsafeCell` with `get`/`set`/`with`), eliminate safe `pub fn noc::register(txn) -> &'static mut u32` aliasing UB, and stop holding `&'static mut Stalls` across `st.clock` in `make_room`.
+  - `tt-firmware/src/lib.rs:1147,684–690`: introduce zero-cost `LocalCell<T>` (`UnsafeCell` with safe `get`/`set` and an `unsafe` `with`, whose closure must not re-enter the cell), eliminate safe `pub fn noc::register(txn) -> &'static mut u32` aliasing UB, and stop holding `&'static mut Stalls` across `st.clock` in `make_room`.
   - `tt-device/src/dram.rs:76`: fence `<4`-byte GDDR writes (do not skip the multi-port readback fence).
   - `tt-device/src/trace.rs:43,94`: enforce `bytes % ts::EVENT_BYTES == 0` and `buffer + bytes <= L1_SIZE`; add timeout / `tick()` to `wall_clock`.
   - `tt-device/src/ethernet.rs:248`: stop passing TXQ `STATUS` as `panic_code_addr`.
@@ -145,7 +145,7 @@ Merge `W0.1`–`W0.3`, wire `cargo xtask check-quality` into `prek.toml` and `.g
   - Convert `include!("../mover.rs")` (3,809L) into a proper generic/`const`-generic library module `mover/{mod,prefetch,barrier,exec,loop_op,telemetry,nc}.rs`; call `Mover::permits` inside `exec` (removing duplicated 24/5-op `matches!` tables) and unify `run_loop` with `run_entries_based`.
   - Split `bin/eth_e1.rs` (1,884L) → `bin/eth_e1/{main,link,legacy,ring,window}.rs`; unify `txq_*` helpers and duplicate quiesce loops (`L1203`, `L1824`); replace raw `(u8, u8, u32)` with `Endpoint` (removing `type_complexity` allow); eliminate both runtime `unreachable!()` calls (`L84`, `L591`).
   - Split `corpus.rs` (1,313L) → `corpus/{mod,guard,stream}.rs` and extract `lib.rs` inline `tensix`, `cfg`, and `noc` modules into files (unifying 5 NIU request writers and 5 `rd`/`wr` copies).
-  - Migrate all 43 `static mut` globals to `LocalCell<T>`.
+  - Migrate the remaining 39 `static mut` globals (31 in `mover.rs`, 5 in `lib.rs`, 3 in `corpus.rs`) to `LocalCell<T>` (`lib.rs`), one cell a field where fields are set apart (silicon-operating-notes, "RISCV B's image budget").
   - Add `// SAFETY:` comments to all ~65 undocumented `unsafe` blocks, fix `fused.rs:43` `asm!("nop")` options, and flip `undocumented_unsafe_blocks = "deny"` in firmware.
   - Add `TxnId::from_const<const N: u8>()` to remove all 9 `const` panics; remove stale `too_many_arguments` on `issue_host` (`lib.rs:952`) and the remaining 8.
   - Deduplicate `tt-firmware-images` `BINARIES`/`ENTRIES` lists and gate ~15 dev/probe images behind a feature so shipped builds do not embed them.
