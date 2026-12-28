@@ -51,7 +51,7 @@ If ttsim refuses an instruction the operation needs, the simulator line is waive
 | An element-wise SFPU operation | a number in `crates/tt-kernels/src/sfpu/ops/kind_sfpu.rs`, its element types and operands in `sfpu/ops.rs`, its program in the module of `sfpu/ops/` for its family (`exact.rs`, `trig.rs`, ...) and its arm in `sfpu/ops/dispatch.rs`; it then runs through the shared element-wise builder |
 | Another kernel | a module of `crates/tt-kernels/src/`: the role programs, the jobs (B's reads, T0/T1/T2, NC's writes), and a `Session` method |
 | L1 buffers and semaphores | declared through `tt_kernels::l1::Requirements`; fixed regions are `tt_isa::l1` |
-| Padding rules | `impl OpPadding` beside the kernel (`crates/tt-kernels/src/tensor.rs`) |
+| Padding rules | `impl OpPadding` beside the kernel; the trait and the common rules are in `crates/tt-kernels/src/tensor/padding.rs` |
 | The engine call | the `Engine` trait in `crates/burn-tt/src/server.rs`, implemented by `CardEngine` |
 | The Burn method | `crates/burn-tt/src/ops.rs` or a module of `ops/` |
 | Routing | `OVERRIDDEN` in `xtask/src/gen_burn.rs`, then `cargo xtask gen-burn-ops` and `cargo xtask burn-coverage` |
