@@ -321,7 +321,7 @@ requests, each with a reservation of its own. Half of the model on that card, ch
   registers. No other unit's multicast passes its rectangle in that op, and the second run already kept barriers between
   ops whose multicasts meet, so the holder was the sender's own previous request.
 - **The mover** (`multicast_l1`) links an entry's requests (`NOC_CMD_VC_LINKED`: one reservation for all) and waits for their
-  acknowledgements before the next entry. A barrier's release waits between its rectangles. **Between ops**, `barriers.rs`
+  acknowledgements before the next entry. A barrier's release waits between its rectangles. **Between ops**, `barriers/access.rs`
   keeps a barrier where two units' trees share a router (`noc::multicast::Tree`).
 - **Within one op nothing orders different units' multicasts.** The rule covers them too, but they did not hang here.
   The one default op whose units multicast at once is the stream's sum and norms (`sandwich::linked`, Muse Glimmer's),
