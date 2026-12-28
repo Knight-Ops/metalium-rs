@@ -17,6 +17,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
 | [Muse Glimmer 1.5 in fewer bits](#muse-glimmer-15-in-fewer-bits-its-mixes-and-what-one-gains-2026-12-27-cards-0-and-1) | 2026-12-27 | 26.2 GB of 28.3 is the smallest within the floors; 18.0 GB (PCC 0.99 on held-out text) misses them (top-1 94.8%), takes 18% off a step of four, and answers tool calls and Python as well as BFP8 but Rust probably worse; BFP4 and BFP2 weights streamed |
+| [A draft's filter as one op, and where a Muse Glimmer round's time goes](#a-drafts-filter-as-one-op-and-where-a-muse-glimmer-rounds-time-goes-2026-12-28-cards-0-and-1) | 2026-12-28 | four layers, a round of 8 for four users 23.27 -> 21.03 ms; the whole model 73.6; the round is at about 2.2 times its memory floor: not converged, a structural change is needed |
 | [Equal lists are stored once, and Muse Glimmer attends to half its cache](#equal-lists-are-stored-once-and-muse-glimmer-attends-to-half-its-cache-2026-12-27-cards-0-and-1) | 2026-12-27 | a prompt that fills 262,144 positions 142.3 -> 132.3 s; 0.76 GB a card free with five attended lengths, 0.38 before with four; sharing short lists too made a round 0.9% slower |
 | [Where a Qwen4 round goes: 3,015 ops, held by requests and one unit](#where-a-qwen4-round-goes-3015-ops-held-by-requests-and-one-unit-2026-12-27-cards-0-and-1) | 2026-12-27 | 40 layers over two cards, profiled whole: hyper-connections 35 of 102 ms, 16 ms a card issuing requests, units idle 62%; each op's best sums to 25.8 ms |
 | [A cheaper handoff between a stream's batches](#a-cheaper-handoff-between-a-streams-batches-2026-12-27-card-1) | 2026-12-27 | a wait that finds its result checks nothing else: Glimmer's `gate\|up` 1,275 -> 1,226 us, `down` 732 -> 702, bit for bit; a Qwen4 step of four layers 7.39 -> 7.13 ms |
@@ -464,6 +465,47 @@ job an arm, medians of its two passes:
 | the same, every slot sampled | 53.74, 53.77 | 44.34, 44.39 |
 | a chunk of 960 | 268.5, 263.3 | 262.1, 254.0 (-3%) |
 | GDDR free a card | 16.07 GB | 21.18 |
+
+## A draft's filter as one op, and where a Muse Glimmer round's time goes (2026-12-28, cards 0 and 1)
+
+Performance contract, HiFi2, BFP8 weights, release, tensor parallel over two cards, four users, rounds of 8 greedy tokens unless said; medians, host clock.
+
+**The draft's filter.** Around every sublayer the draft filters its rows by two taps, a coefficient a column and one a group of 16 columns. Composed, that was a product
+to repeat each coefficient over its group, a selection of rows and three element-wise ops. `burn_tt::grouped_filter` is all of it, with the two shards' parts summed before
+and the residual added after. It is not bit for bit the ops composed; `step483_grouped_filter` holds it to its programs bit for bit and to a derived bound in f64.
+
+**A norm's hub in two halves.** `sum_norm_add`'s hub added up all 35 parts of a wide stream while the other units waited. Two hubs now take half the rows each: the same bits.
+
+| | before | after |
+|---|--:|--:|
+| four layers, the filter (A B B A) | 23.235, 23.306 ms (`1798417926`, `1798418348`) | **21.033, 21.026** (`1798417551`, `1798418304`) |
+| the same, every user sampled | 28.17, 28.11 | 25.96, 25.60 |
+| `sum_norm_add` alone, 1 / 4 / 8 / 16 / 32 / 128 / 960 rows, us (card 1) | 57.1 / 61.3 / 62.4 / 59.9 / 64.1 / 76.1 / 267.0 (`1798413441`) | 51.6 / 55.2 / 55.9 / 54.0 / 60.2 / 74.5 / 267.9 (`1798414330`) |
+| whole model, eight replies: hubs in two halves and the filter composed, then the filter as one op and the hubs whole | 75.89 ms (`1798424064`) | 73.97 (`1798423588`) |
+| whole model, both, merged with main | | **73.64** (`1798438419`) |
+
+The whole model was timed once a build, and main without either change was not. A chunk of a prompt is unchanged. All eight replies part from the ones written a token at a time where they did before.
+
+**Where a round's time goes,** four layers, the filter still composed, the hubs in halves:
+
+| | ms |
+|---|--:|
+| as built, ten runs | 22.71-23.04 |
+| its reads, 5.71 GB a card at 487 GB/s | 11.7 |
+| the products' reads free (`probe_skip_block_gathers`; timing only) | 13.94, 14.21 (`1798429906`, `1798429970`) |
+| the check's head norm and rotation free | 22.63 (`1798426293`) |
+| its casts and cache writes free too | 22.55 (`1798426331`); with the reads free as well 13.89 (`1798429941`) |
+| no read-ahead of weights | 23.18 (`1798426369`) |
+
+- 281 of the 423 ops read under 2 MB each and take 6.2 of the 23.2 ms the ops add up to, 26.5% (profile `1798419711`).
+- **Twelve layers:** 31.85 ms as built, 18.58 with the products' reads free (`1798437170`, `1798437224`). A layer more is 1.13 ms, and 0.56 with its reads free. Its reads
+  need 0.66 (322 MB), so reads and the rest run almost one after the other: about 0.1 ms is hidden.
+- By the same slopes the whole model is 76.9 ms as built (75.9 measured) and about 41 with every read free: the ceiling of any better overlap.
+- **Not converged.** The round is at 2.0 times its floor here and about 2.2 for the whole model, and small ops take over a quarter. No single op's tuning closes that.
+  The next step is structural and is bounded before it is built: [plan](../plans/glimmer-read-overlap.md).
+
+**Products on units of their own gain nothing** ([row](failed-approaches.md#decode-products-of-a-few-rows)). The first runs showed a loss of 3-4% that was not the idea's: their block did
+not fit in L1, and the product took the single-tile path (305 us, not 90). The run's output says so (`no such blocked product`).
 
 ## Equal lists are stored once, and Muse Glimmer attends to half its cache (2026-12-27, cards 0 and 1)
 

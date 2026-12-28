@@ -10,20 +10,22 @@ The model: [README](../../crates/tt-models/src/glimmer/README.md). Products and 
 
 ## Where it stands
 
-| | Four layers | Whole model, 52 layers |
-|---|--:|--:|
-| A round, as built | 22.7-23.0 ms (`1798427097`, `1798427193`) | 73.97 ms (`1798423588`) |
-| Its reads at 487 GB/s | 11.7 ms (5.71 GB a card) | ~33 ms (16.2 GB a card) |
-| Its reads free | 13.9-14.2 ms (`1798429906`, `1798429970`) | not measured |
-| Ratio to the floor | 2.0 | 2.2 |
+| | Four layers | A layer more | Whole model, 52 layers |
+|---|--:|--:|--:|
+| A round, as built | 22.7-23.0 ms (`1798427097`, `1798427193`) | 1.13 ms (12 layers: 31.85, `1798437170`) | 73.64 ms (`1798438419`) |
+| Its reads at 487 GB/s | 11.7 ms (5.71 GB a card) | 0.66 ms (322 MB) | ~33 ms (16.2 GB a card) |
+| Its reads free | 13.9-14.2 ms (`1798429906`, `1798429970`) | 0.56 ms (12 layers: 18.58, `1798437224`) | ~41 ms, from the slope |
+| Ratio to the floor | 2.0 | 1.7 | 2.2 |
 
 - **Verdict: not converged; it needs a structural change.** The ratio is over 1.8, and 281 small ops take 26.5% of the
   four layers' op time (profile `1798419711`). Tuning one op at a time will not close the gap.
-- Reads need 11.7 ms and the rest 14.1. Fully overlapped, four layers would take about 14 ms; one after the other, 26.
-  At 22.9 most of the reads are not hidden behind other work.
-- In a check layer the products read 322 MB, 0.66 ms at the sustained rate, in 1.11 ms.
-- The four-layer runs have the norm hubs split and the draft's filter composed; the whole model's has the filter as one
-  op and the hubs whole.
+- **A layer's reads and its other work run almost one after the other.** They need 0.66 and 0.56 ms, 1.22 together, and
+  the layer takes 1.13: about 0.1 ms of the reads is hidden.
+- **So the ceiling of this plan is ~41 ms a round,** the whole model with every read hidden, against 74. No schedule
+  reaches it; it says the lead is large, not how much of it can be had. The slope puts the whole model as built at
+  76.9 ms, and it measured 75.9 (`1798424064`).
+- The runs of four and twelve layers have the draft's filter composed, which costs about 2 ms a round; the whole
+  model's has it as one op.
 
 **What holds the reads back is not proven.** A product reads at most its first two chunks ahead (`BUSY_PREFETCH`), and
 those must fit its ring in L1. But a round with no weights read ahead was only about 0.4 ms slower than 22.8
@@ -32,8 +34,6 @@ those must fit its ring in L1. But a round with no weights read ahead was only a
 
 ## Work, in order
 
-- [ ] **The cost of a layer.** Four and twelve layers, as built and with reads free, give the slope a layer. Restate
-  the whole model's bound from it.
 - [ ] **Bound the idea before building it.** Time a round four ways: read-ahead off (`TT_BUSY_PREFETCH=0`), as built,
   every product's first two chunks free, every read free. The third is the most the present ring can give, and the
   fourth the most any ring can. Explain why read-ahead buys only 0.4 ms today.

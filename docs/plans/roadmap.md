@@ -96,7 +96,7 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
 - [ ] Global attention over 263,040 keys: 20.3 ms an op alone (`1798212639`), about 3x its arithmetic's floor; 15.5 of it
   are unpacks and products.
 - [ ] Attention's merge as one op (three now); masks and indices made once a step (~0.5 ms).
-- [ ] A round's exchanges in BFP8, as a chunk's are: at most ~1 of 78 ms, and products of one tile row do not pack BFP8.
+- [ ] A round's exchanges in BFP8, as a chunk's are: at most ~1 of 74 ms, and products of one tile row do not pack BFP8.
 - [ ] Agreement with the base model past 8,192 positions.
 
 **Inkling 2 Mini, on hold** ([README](../../crates/tt-models/src/inkling/README.md))
