@@ -2,9 +2,9 @@
 //! generating anything (`crates/tt-models/src/glimmer/README.md`):
 //!
 //! ```text
-//! cargo run --release -p tt-models --bin glimmer-acceptance -- \
+//! cargo run --release -p tt-models --features oracle --bin glimmer-acceptance -- \
 //!     --transcripts FILE.json --keep DIR [--blocks 4,8,12,16] [--rounds FILE.jsonl] [--controls]
-//! cargo run --release -p tt-models --bin glimmer-acceptance -- --prompt-set --keep DIR
+//! cargo run --release -p tt-models --features oracle --bin glimmer-acceptance -- --prompt-set --keep DIR
 //! ```
 //!
 //! `FILE.json` is `[{"name": "..", "prompt": [ids], "continuation": [ids], "sampled": false}]`. A
