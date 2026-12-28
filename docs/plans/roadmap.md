@@ -246,7 +246,8 @@ are scheduled in [code-quality.md](code-quality.md).
 - [ ] `l1::Requirements::fuse` has no production caller. `tt-mnist` ships and depends on burn-flex: decide whether it
   may.
 - [ ] Typed errors for `session.rs`' `unwrap`s.
-- [ ] Doc comments attached to the wrong item in `inkling.rs`, `moe.rs` and `qwen4/model.rs`.
+- [ ] Doc comments attached to the wrong item in `inkling.rs`, `inkling/{moe,tests}.rs`, `generate/tests.rs`,
+  `moe.rs` and `qwen4/model.rs`.
 
 ## Tooling and tests
 

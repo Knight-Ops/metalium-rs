@@ -26,10 +26,13 @@ The module documentation of [`inkling.rs`](../inkling.rs) says how each part com
 
 | Where | What |
 |---|---|
-| `inkling::INKLING_2_MINI`, `InklingConfig::prelude(n)` | The checkpoint's shape; its first `n` layers (at most 6, before the loop) |
-| `inkling::TOY` | Every mechanism at toy widths with random weights. It routes to every expert: a random router's near-ties would otherwise choose differently on two backends |
-| `inkling::ExpertBank` | The packed experts, memory-mapped, each dequantised when asked for |
-| `inkling::Inkling` | The model: eager (`forward`, `State`) and fixed-shape (`FixedShapeDecoder`, `InklingCache`), which `generate::TracedGenerator` traces |
+| `inkling::INKLING_2_MINI`, `InklingConfig::prelude(n)` ([`config.rs`](config.rs)) | The checkpoint's shape; its first `n` layers (at most 6, before the loop) |
+| `inkling::TOY` ([`config.rs`](config.rs)) | Every mechanism at toy widths with random weights. It routes to every expert: a random router's near-ties would otherwise choose differently on two backends |
+| `inkling::ExpertBank` ([`expert_bank.rs`](expert_bank.rs)) | The packed experts, memory-mapped, each dequantised when asked for |
+| `inkling::Inkling` ([`inkling.rs`](../inkling.rs)) | The model: eager (`forward`, `State`: [`eager.rs`](eager.rs)) and fixed-shape (`FixedShapeDecoder`, `InklingCache`: [`fixed.rs`](fixed.rs)), which `generate::TracedGenerator` traces |
+| [`forward.rs`](forward.rs) | The pass over the layer visits that both share |
+| [`attention.rs`](attention.rs), [`conv.rs`](conv.rs), [`residual.rs`](residual.rs), [`moe.rs`](moe.rs), [`primitives.rs`](primitives.rs) | The parts of a layer: attention and its position bias; short convolutions; attention residuals and message gates; the MoE; norms and clips |
+| [`load.rs`](load.rs), [`formats.rs`](formats.rs) | The checkpoint onto the module; the format each weight is stored in |
 | [`moe.rs`](../moe.rs) | Routing and experts, shared with Qwen4 ([guide](../../../../docs/guide/mixture-of-experts.md)) |
 | [`attention_sinks.rs`](../attention_sinks.rs) | Attention with a bias and sinks ([guide](../../../../docs/guide/attention.md)) |
 | [`short_conv.rs`](../short_conv.rs) | The short convolutions and the state they carry |
