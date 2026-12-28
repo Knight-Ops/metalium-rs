@@ -856,8 +856,13 @@ fn inject_at(mesh: &mut Mesh<LibTtsim<'_>>, l: usize, card: usize, to: u64, word
     d.free_window(w);
 }
 
-/// One exchange of `x` (card `c`'s row each), synced and checked bit for bit: the mesh works.
-fn exchange_ok(mesh: &mut Mesh<LibTtsim<'_>>, t: &[DramTensor], x: &[Vec<f32>; 2]) {
+/// One exchange of a row a card, synced and checked bit for bit: the mesh works.
+fn exchange_ok(mesh: &mut Mesh<LibTtsim<'_>>) {
+    // Rows of its own: a later exchange may land where these did, over what they left.
+    let x = [fractions(70, 1024), fractions(71, 1024)];
+    let t: Vec<DramTensor> = (0..2)
+        .map(|c| mesh.card(c).upload(&x[c], 1, 1024).unwrap())
+        .collect();
     let got = mesh.exchange([&t[0], &t[1]]).unwrap();
     mesh.sync().unwrap();
     for c in 0..2 {
@@ -878,7 +883,7 @@ fn an_abort_cleared_by_a_later_packet_still_ends_the_exchange_named() {
         let t: Vec<DramTensor> = (0..2)
             .map(|c| mesh.card(c).upload(&x[c], 1, 1024).unwrap())
             .collect();
-        exchange_ok(mesh, &t, &x);
+        exchange_ok(mesh);
         let received = end_state(mesh, 0, 1).received;
         let skip = received + 2;
         inject_at(mesh, 0, 0, record_at(received + 1), &window_record(skip));
@@ -949,7 +954,7 @@ fn an_ack_anomaly_the_partner_is_not_told_of_still_ends_its_exchange_named() {
         let t: Vec<DramTensor> = (0..2)
             .map(|c| mesh.card(c).upload(&x[c], 1, 1024).unwrap())
             .collect();
-        exchange_ok(mesh, &t, &x);
+        exchange_ok(mesh);
         // Link 1 carries card 1's sends: its sender is link 1's end on card 1.
         let sender = end_state(mesh, 1, 1);
         let ahead = all_ends_clean(mesh)[1] + 1;

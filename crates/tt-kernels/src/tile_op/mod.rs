@@ -535,7 +535,8 @@ impl TileOp {
                 Ok(Work { out, jobs, desc })
             }
             Err(e) => {
-                alloc.free(&out.placement);
+                drop(out);
+                alloc.reclaim();
                 Err(e)
             }
         }

@@ -365,7 +365,7 @@ fn over(alloc: &mut DramAlloc, x: &Over<'_>) -> Result<Work> {
     // A program a length of run and rows held: four at most.
     let mut made: std::collections::BTreeMap<(usize, u32), (Made, sk::Layout)> = Default::default();
     let out = DramTensor::alloc_elem(alloc, rows, cols, elem)?;
-    let result = (|| {
+    let result: Result<Vec<Job>> = (|| {
         let mut jobs: Vec<Job> = Vec::with_capacity(runs.len());
         for (j, &[row, first, tiles]) in runs.iter().enumerate() {
             let live = (rows - 32 * row).min(32) as u32;
@@ -447,13 +447,7 @@ fn over(alloc: &mut DramAlloc, x: &Over<'_>) -> Result<Work> {
         }
         Ok(jobs)
     })();
-    let jobs = match result {
-        Ok(jobs) => jobs,
-        Err(e) => {
-            alloc.free(&out.placement);
-            return Err(e);
-        }
-    };
+    let jobs = result?;
     let reads = [Some(x.a), Some(x.b), x.c, x.held].into_iter().flatten();
     let writes = [Some(&out), x.squares, x.stack].into_iter().flatten();
     let desc = crate::graph::OpDesc::new(x.what, reads, writes);
@@ -547,14 +541,7 @@ pub fn inverse(alloc: &mut DramAlloc, squares: &DramTensor, cols: usize, eps: f3
     let runs: Vec<[usize; 3]> = (0..rt).map(|row| [row, row * parts, parts]).collect();
     let jobs = tensor::statistic_jobs(squares, &out, &runs, |tiles, rows| {
         inverse_code(tiles, cols, eps, rows)
-    });
-    let jobs = match jobs {
-        Ok(jobs) => jobs,
-        Err(e) => {
-            alloc.free(&out.placement);
-            return Err(e);
-        }
-    };
+    })?;
     let desc = crate::graph::OpDesc::new("stream inverse rms", [squares], [&out]);
     Ok(Work { out, jobs, desc })
 }
@@ -853,7 +840,6 @@ pub(crate) fn linked(
     let y = DramTensor::alloc_elem(alloc, rows, cols, Elem::F32)?;
     let normed = match then.map(|_| DramTensor::alloc_elem(alloc, rows, cols, normed_elem)) {
         Some(Err(e)) => {
-            alloc.free(&y.placement);
             return Err(e);
         }
         Some(Ok(n)) => Some(n),
@@ -1026,9 +1012,6 @@ pub(crate) fn linked(
     let jobs = match jobs {
         Ok(jobs) if jobs.iter().all(one_list) => jobs,
         made => {
-            for t in [Some(&y), normed.as_ref()].into_iter().flatten() {
-                alloc.free(&t.placement);
-            }
             return made.map(|_| None);
         }
     };
