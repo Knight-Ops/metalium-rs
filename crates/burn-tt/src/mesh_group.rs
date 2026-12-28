@@ -26,6 +26,7 @@
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
+use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex};
 
 use burn_backend::{DType, TensorMetadata};
@@ -299,7 +300,7 @@ impl Drop for Turn<'_> {
 /// The mesh and its engines' buffers.
 struct Group<T: Bus> {
     mesh: Mesh<T>,
-    buffers: Vec<*mut Option<DramBuffers>>,
+    buffers: CardBuffers,
     traces: HashMap<u64, MeshTrace>,
     next: u64,
 }
@@ -321,24 +322,66 @@ impl<T: Bus> Drop for All<'_, T> {
     }
 }
 
-/// The engines' buffers, handed to `Mesh::each_card`'s threads: each touches only its own card's.
-struct Buffers<'a>(&'a [*mut Option<DramBuffers>]);
+/// The engines' buffers, by card. A borrow of these is a borrow of the cards' buffers: whoever
+/// holds the group holds every card ([`MeshCard::all`]), so what reads them needs `&self`, and what
+/// changes them `&mut self`.
+#[derive(Default)]
+struct CardBuffers(Vec<NonNull<Option<DramBuffers>>>);
 
-// SAFETY: card `c`'s call reaches only `self.0[c]`, and the calls are the only users while
-// the group's thread waits for them (`Mesh::each_card`).
-unsafe impl Send for Buffers<'_> {}
-unsafe impl Sync for Buffers<'_> {}
-
-impl Buffers<'_> {
+impl CardBuffers {
     /// # Safety
     ///
-    /// No other reference to card `c`'s buffers may be live.
-    #[allow(clippy::mut_from_ref)]
-    unsafe fn card(&self, c: usize) -> Result<&mut DramBuffers, TtError> {
-        let of: *mut Option<DramBuffers> = self.0[c];
-        unsafe { (*of).as_mut() }
-            .ok_or_else(|| TtError::unsupported("a mesh card without resident buffers"))
+    /// Each of `cards` points to another engine's buffers, which stay where they are until this is
+    /// dropped, and which nothing else reaches while this, or what it gave, is borrowed.
+    unsafe fn new(cards: Vec<NonNull<Option<DramBuffers>>>) -> Self {
+        Self(cards)
     }
+
+    /// Card `c`'s.
+    fn card(&self, c: usize) -> Result<&DramBuffers, TtError> {
+        let of = self.0.get(c);
+        // SAFETY: valid and not changed elsewhere (`new`), and what changes them here takes
+        // `&mut self`.
+        let of = of.and_then(|of| unsafe { of.as_ref() }.as_ref());
+        of.ok_or_else(no_buffers)
+    }
+
+    /// Card `c`'s, to change.
+    fn card_mut(&mut self, c: usize) -> Result<&mut DramBuffers, TtError> {
+        let of = self.0.get_mut(c);
+        // SAFETY: valid and reached by nothing else (`new`), and `&mut self` is the only borrow
+        // here.
+        let of = of.and_then(|of| unsafe { of.as_mut() }.as_mut());
+        of.ok_or_else(no_buffers)
+    }
+
+    /// Every card's at once, for the threads of `Mesh::each_card`: each locks its own card's.
+    fn split(&mut self) -> SplitBuffers<'_> {
+        // SAFETY: as `card_mut`, and no two point to the same engine's (`new`).
+        let cards = self.0.iter_mut().map(|of| unsafe { of.as_mut() });
+        SplitBuffers(cards.map(Mutex::new).collect())
+    }
+}
+
+/// [`CardBuffers`], each card's behind a lock of its own. The locks are never waited for: a card is
+/// one thread's.
+struct SplitBuffers<'a>(Vec<Mutex<&'a mut Option<DramBuffers>>>);
+
+impl SplitBuffers<'_> {
+    /// `f` on card `c`'s.
+    fn with<R>(
+        &self,
+        c: usize,
+        f: impl FnOnce(&mut DramBuffers) -> Result<R, TtError>,
+    ) -> Result<R, TtError> {
+        let of = self.0.get(c).ok_or_else(no_buffers)?;
+        let mut of = of.lock().unwrap_or_else(|p| p.into_inner());
+        f(of.as_mut().ok_or_else(no_buffers)?)
+    }
+}
+
+fn no_buffers() -> TtError {
+    TtError::unsupported("a mesh card without resident buffers")
 }
 
 /// One card of a group: what a [`CardEngine`] holds as its session.
@@ -401,16 +444,6 @@ pub(crate) fn mesh_err(e: tt_kernels::mesh::MeshError) -> TtError {
     TtError::Device(format!("mesh: {e}"))
 }
 
-impl<T: Bus> Group<T> {
-    #[allow(clippy::mut_from_ref)]
-    fn buffers<'b>(&self, c: usize) -> Result<&'b mut DramBuffers, TtError> {
-        let of: *mut Option<DramBuffers> = self.buffers[c];
-        // SAFETY: as `MeshCard::all`: the engines live as long as the group serves them.
-        unsafe { (*of).as_mut() }
-            .ok_or_else(|| TtError::unsupported("a mesh card without resident buffers"))
-    }
-}
-
 /// Every card's result, or the first card's failure.
 fn each<R>(of: Vec<Result<R, TtError>>) -> Result<Vec<R>, TtError> {
     of.into_iter().collect()
@@ -446,7 +479,7 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         let mut halves = Vec::with_capacity(parts.len());
         let mut held = Vec::with_capacity(parts.len());
         for (&c, ids) in members.iter().zip(&parts) {
-            let b = group.buffers(c)?;
+            let b = group.buffers.card(c)?;
             halves.push(ids.iter().map(|&i| b.is_bf16(i)).collect::<Vec<_>>());
             let of = ids.iter().map(|&i| b.operand(i));
             held.push(of.collect::<Result<Vec<_>, _>>()?);
@@ -459,7 +492,7 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         group.mesh.settle().map_err(mesh_err)?;
         let mut out = Vec::with_capacity(got.len());
         for (&c, of) in members.iter().zip(got) {
-            let b = group.buffers(c)?;
+            let b = group.buffers.card_mut(c)?;
             let named = of.into_iter().zip(&halves).map(|(ts, halves)| {
                 let each = ts.into_iter().zip(halves);
                 each.map(|(t, &half)| received(b, t, half)).collect()
@@ -474,7 +507,7 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         let group = &mut *all.group;
         let mut held = Vec::with_capacity(sends.len());
         for (from, to, sent, into) in &sends {
-            let (src, dst) = (group.buffers(*from)?, group.buffers(*to)?);
+            let (src, dst) = (group.buffers.card(*from)?, group.buffers.card(*to)?);
             let src = sent.iter().map(|&i| src.get(i));
             let dst = into.iter().map(|&i| dst.get(i));
             held.push((
@@ -501,15 +534,15 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         let all = self.all();
         let group = &mut *all.group;
         group.mesh.sync().map_err(mesh_err)?;
-        let buffers = Buffers(&group.buffers);
+        let buffers = group.buffers.split();
         each(group.mesh.each_card(|c, s| {
             let Some(job) = jobs.get(c).and_then(Option::as_ref) else {
                 return Ok(None);
             };
-            // SAFETY: card `c`'s buffers only, while the group's thread waits in `each_card`.
-            let b = unsafe { buffers.card(c) }?;
-            b.run_generic_trace(s, job.trace, &job.inputs, &job.outputs)
-                .map(Some)
+            buffers.with(c, |b| {
+                b.run_generic_trace(s, job.trace, &job.inputs, &job.outputs)
+                    .map(Some)
+            })
         }))
     }
 
@@ -581,13 +614,11 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         // Each card's inputs written and outputs read on its own thread where the transports
         // allow it (`Mesh::each_card`): the cards' host work at once. Each call touches
         // only its own card's buffers.
-        let buffers = Buffers(&group.buffers);
+        let buffers = group.buffers.split();
         let writes = group.mesh.each_card(|c, s| {
             let w = Instant::now();
             if let Some((j, i)) = at[c] {
-                // SAFETY: card `c`'s buffers only, while the group's thread waits in `each_card`.
-                let b = unsafe { buffers.card(c) }?;
-                b.write_trace_inputs(s, &jobs[j].inputs[i])?;
+                buffers.with(c, |b| b.write_trace_inputs(s, &jobs[j].inputs[i]))?;
             }
             Ok::<_, TtError>(w.elapsed())
         });
@@ -604,9 +635,7 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
                 return Ok(None);
             };
             let r = Instant::now();
-            // SAFETY: as above.
-            let b = unsafe { buffers.card(c) }?;
-            let out = b.read_trace_outputs(s, &jobs[j].outputs[i])?;
+            let out = buffers.with(c, |b| b.read_trace_outputs(s, &jobs[j].outputs[i]))?;
             Ok::<_, TtError>(Some(GenericTraceRun {
                 outputs: out,
                 write: write[c],
@@ -641,7 +670,7 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         w.text(&group.mesh.joined());
         w.u64(group.next);
         for &c in cards {
-            let b = group.buffers(c)?;
+            let b = group.buffers.card(c)?;
             w.bytes(&b.snapshot_state(group.mesh.card(c))?);
         }
         Ok(w.0)
@@ -674,14 +703,12 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         }
         let of = |c: usize| group.traces.values().filter_map(move |t| t.on(c));
         let meshed: Vec<Vec<_>> = on.iter().map(|&c| of(c).collect()).collect();
-        let buffers = Buffers(&group.buffers);
+        let buffers = group.buffers.split();
         let cards = group.mesh.each_card(|c, s| {
             let Some(i) = on.iter().position(|&of| of == c) else {
                 return Ok(None);
             };
-            // SAFETY: card `c`'s buffers only, while the group's thread waits in `each_card`.
-            let b = unsafe { buffers.card(c) }?;
-            b.take_snapshot(s, start[i], &meshed[i]).map(Some)
+            buffers.with(c, |b| b.take_snapshot(s, start[i], &meshed[i]).map(Some))
         });
         let mut cards = each(cards)?;
         Ok(GroupSnapshot {
@@ -723,20 +750,19 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         let mut ready = Vec::new();
         for (i, &c) in on.iter().enumerate() {
             let meshed: Vec<_> = read.iter().filter_map(|(_, t)| t.on(c)).collect();
-            let (b, s) = (group.buffers(c)?, group.mesh.card(c));
+            let (b, s) = (group.buffers.card(c)?, group.mesh.card(c));
             let bytes = contents[i].len();
             let card = b.read_snapshot(s, start[i], state[i], bytes, &meshed)?;
             ready.push(Mutex::new(Some(card)));
         }
-        let buffers = Buffers(&group.buffers);
+        let buffers = group.buffers.split();
         let put = group.mesh.each_card(|c, s| {
             let Some(i) = on.iter().position(|&of| of == c) else {
                 return Ok(());
             };
-            // SAFETY: as above.
-            let b = unsafe { buffers.card(c) }?;
             let read = ready[i].lock().unwrap_or_else(|p| p.into_inner()).take();
-            b.put_read(s, read.expect("read above, taken once"), contents[i])
+            let read = read.expect("read above, taken once");
+            buffers.with(c, |b| b.put_read(s, read, contents[i]))
         });
         each(put)?;
         group.next = read.iter().map(|t| t.0).max().unwrap_or(0).max(group.next);
@@ -805,7 +831,7 @@ pub fn serve<T: Bus + Send>(
     let devices: Arc<[TtDevice]> = serves.iter().map(Serve::device).collect();
     let mut group = Box::new(Group {
         mesh,
-        buffers: Vec::new(),
+        buffers: CardBuffers::default(),
         traces: HashMap::new(),
         next: 0,
     });
@@ -835,10 +861,11 @@ pub fn serve<T: Bus + Send>(
             .with_elementwise_mode(config.elementwise)?,
         );
     }
-    group.buffers = engines
-        .iter_mut()
-        .map(|e| &mut e.buffers as *mut _)
-        .collect();
+    let buffers = engines.iter_mut().map(|e| NonNull::from(&mut e.buffers));
+    // SAFETY: an engine each, in a `Vec` that no longer grows and outlives the group's last job
+    // (both are dropped below); a borrow of the group is a job's that holds every card
+    // (`MeshCard::all`), so no engine reaches its own meanwhile.
+    group.buffers = unsafe { CardBuffers::new(buffers.collect()) };
     // `TT_PROFILE=<dir>`: the profile mode on every card (as a card on its own,
     // `crate::profile`), written to `<dir>/card<N>/` (N the mesh's card) when the group detaches.
     let profile_dir = std::env::var_os("TT_PROFILE").map(std::path::PathBuf::from);
@@ -1927,6 +1954,45 @@ mod tests {
             assert_eq!(heard.recv().unwrap(), "both done");
             assert_eq!(heard.recv().unwrap(), "alone");
         });
+    }
+
+    /// Each card's thread changes its own card's buffers and no other's, and a card without any is
+    /// refused by name.
+    #[test]
+    fn split_buffers_are_each_cards_own() {
+        let mut engines = [
+            Some(DramBuffers::default()),
+            Some(DramBuffers::default()),
+            None,
+        ];
+        let at = engines.iter_mut().map(NonNull::from).collect();
+        // SAFETY: three places, which outlive `cards` and are read again only after it.
+        let mut cards = unsafe { CardBuffers::new(at) };
+        let modes = [Fidelity::HiFi2, Fidelity::HiFi4].map(|fidelity| ElementwiseMode::Matrix {
+            precision: tt_kernels::matrix_eltwise::SrcPrecision::Tf32,
+            fidelity,
+        });
+        let split = cards.split();
+        std::thread::scope(|s| {
+            for (c, mode) in modes.into_iter().enumerate() {
+                let split = &split;
+                s.spawn(move || {
+                    let set = split.with(c, |b| {
+                        *b = std::mem::take(b).with_elementwise_mode(mode);
+                        Ok(())
+                    });
+                    set.unwrap();
+                });
+            }
+        });
+        for c in [2, 3] {
+            assert!(split.with(c, |_| Ok(())).is_err(), "card {c} has none");
+        }
+        drop(split);
+        for (c, mode) in modes.into_iter().enumerate() {
+            assert_eq!(cards.card(c).unwrap().elementwise_mode(), mode);
+        }
+        assert!(cards.card(2).is_err() && cards.card_mut(3).is_err());
     }
 
     /// A job that panics gives its turn back.
