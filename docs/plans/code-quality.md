@@ -39,7 +39,7 @@ Baseline measured across **591,276 LOC** (18 workspace crates + excluded `tt-fir
 |---|---|
 | **God files** | Files that do several jobs: `cargo xtask check-quality --list` names every file over 1,000 lines, and `xtask/quality-ratchet.toml` holds those over 2,500 with a reason each. |
 | **Soundness & safety (P0)** | Two gaps: `HostMemory`'s safe methods hold only while no DMA is under way (`W1.C`), and a mesh group's `CardBuffers` points into engines that are also used through `&mut` (`W3.D`). 39 `static mut`s in the firmware (`W1.B`). Undocumented `unsafe`: 53 in the firmware, 25 on the host. |
-| **Structural perf debt** | `Session::replay_inner` clones ~120 `Vec`s (~123 heap allocs/replay) to fight borrow-checker conflicts on the 118-field struct; `burn-tt/src/server.rs::submit` allocates 2 `Box<dyn FnOnce>` closures, locks 5–6 global `Mutex`es, and calls `Instant::now()` 3× per op; `tt-device/src/device.rs::plan()` allocates `Vec<Chunk>` on every MMIO read/write (`write32_fenced` pays 3 allocs for 4 bytes). |
+| **Structural perf debt** | `Session::replay_inner` clones ~120 `Vec`s (~123 heap allocs/replay) to fight borrow-checker conflicts on the 145-field struct; `burn-tt/src/server.rs::submit` allocates 2 `Box<dyn FnOnce>` closures, locks 5–6 global `Mutex`es, and calls `Instant::now()` 3× per op; `tt-device/src/device.rs::plan()` allocates `Vec<Chunk>` on every MMIO read/write (`write32_fenced` pays 3 allocs for 4 bytes). |
 | **Trait deficit & duplication** | `tt-kernels` has **2 traits in 157.5k LOC** (`OpPadding`, `Microkernel`); `burn-tt` repeats 6× per-op `Engine` boilerplate and **35× `fn cast` (`Box<dyn Any>`)**; `tt-models` has 4 parallel traced runners (~8.6k LOC) with no shared trait, 6–7× duplicated `Mlp`/`RmsNorm`/`ToF32`/mmap-loader/KV-cache blocks, and two 400+ LOC copies of `ExpertBank`; `tt-serve` has 13+ `enum Model` switch tables. |
 | **Lints & CI gaps** | Three lints of `[workspace.lints]` still at `allow`, by sites on the host and in the firmware: `elided_lifetimes_in_paths` (90 and 1), `undocumented_unsafe_blocks` (25 and 51), `unsafe_op_in_unsafe_fn` (24, all in `tt-kmd/src/mapping.rs`, and 39); **330 allowed Clippy lints** (252 `too_many_arguments` up to 18 params, which the ratchet counts by themselves outside tests; 37 `type_complexity`); 245 functions over the 120 lines of `clippy.toml` (`too_many_lines`, off). |
 | **Panics, config & globals** | 1,208 non-test `.unwrap()`s, 25 non-test `.expect()`s and 5 `panic!()`s and their kin where outside input is read (`cargo xtask check-quality --list`); **151 non-test `env::var` reads** (56 `tt-kernels`, 36 `burn-tt`, 16 `xtask`, 43 in the other crates that have any); ~240+ non-test statics/thread-locals across `tt-kernels` (~185) and `burn-tt` (~57+); 132 unconditional `pub fn probe_*` hooks in `tt-kernels`. |
@@ -109,7 +109,7 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
   - `tt-device`: replace `Device::plan() -> Result<Vec<Chunk>>` with zero-alloc `ChunkIter`; replace `FencedWrite`'s `Vec<(u64, Vec<u8>)>` with stack/slice backing (cutting 3 allocs per `write32_fenced`); unify `read_memory`/`read_unchecked` into `transfer()`; fold `TransportError` into `WaitError::Transport` (eliminating 5 nested `Result<Result<_, _>, _>`); add typed `TransportError` variants replacing `io::Error::other(format!(...))`; adopt typed `TelemetryTag`/`ArcMsg`/`ts::CNTL`; yield in `arc_message` spin loop; split off `device/window.rs` (new); remove stale Phase/date comments.
   - `tt-kmd`: introduce typed enums for `mapping_id`, `lock`, `pin`, `Niu`, and `Ordering`; unify `bar_read`/`bar_write` onto `check_bounds()`; eliminate remaining `.unwrap()` via `chunks_exact`/`first_chunk`; add typed `TransportError` variants; remove 1 `too_many_arguments` and stale Phase 9 comment.
   - `tt-layout`: implement `core::error::Error` for `LayoutError`; factor `to_fp32`/`from_fp32` in `convert.rs` (unifying `host_to_l1`/`l1_to_host`); unify checked strided indexing in `view.rs` (returning `Result` instead of silently dropping OOB writes in `set_element`); unify the two BFP encoders in `bfp.rs` and return `Result<_, LayoutError>` instead of panicking; clean stale Phase comments.
-  - `tt_device::HostMemory` (`transport.rs`): `read`, `write` and `with_bytes` are safe, though they are sound only while the card has no DMA under way in the buffer. Its implementation for `tt_kmd::host::HostBuffer` therefore still relies on callers in `tt-kernels`' `session.rs`: make the three `unsafe`, or tie the bytes to a token that the DMA's completion gives back.
+  - `tt_device::HostMemory` (`transport.rs`): `read`, `write` and `with_bytes` are safe, though they are sound only while the card has no DMA under way in the buffer. Its implementation for `tt_kmd::host::HostBuffer` therefore still relies on callers in `tt-kernels` (`crates/tt-kernels/src/session/{host_dma,packed_io,program_store,stream_store,snapshot}.rs`): make the three `unsafe`, or tie the bytes to a token that the DMA's completion gives back.
 - **Gate:** `cargo test -p tt-device -p tt-kmd -p tt-layout`, clippy clean, zero heap allocs on `read32`/`write32`/`write32_fenced`.
 
 ### `W1.D` — `tt-kernels` additive primitives (config, errors, `SfpuOp`, `MemoCache`, `IntervalFreeList`)
@@ -117,7 +117,7 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
 - **Scope:**
   - `KernelConfig`: parse and validate all 49 `TT_*` env vars once at startup without panicking (replacing inconsistent `!= "0"` / `== "1"` / panicking parsers).
   - `MemoCache<K, V>`: one type for the 25+ `OnceLock<Mutex<HashMap<K, V>>>` caches, which counts its entries and is unbounded unless given a bound. Log the counts of a long serving run first: only a cache that keeps growing gets one.
-  - `IntervalFreeList`: coalescing `BTreeMap<u64, u64>` allocator replacing 3 copies (`tensor.rs`, `program_cache.rs`, `scratch.rs`).
+  - `IntervalFreeList`: coalescing `BTreeMap<u64, u64>` allocator replacing 3 copies (`tensor/alloc.rs`, `program_cache/allocator.rs`, `scratch.rs`).
   - Errors: a common `KernelError` only for what several modules return alike. An enum of one subject stays with its module; of the 26+ `Result<_, String>`, type those a caller matches on.
   - `parallel::par_map`: shared scoped thread mapper replacing 4 ad-hoc `thread::scope` helpers.
   - `sfpu/op_kind.rs`: closed `enum SfpuOp` with temporary `TryFrom<u32>` bridge for incremental migration in Wave 2.
@@ -152,52 +152,51 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 
 ## Wave 2 — `tt-kernels` god-file decomposition, borrow splitting & trait convergence (7 parallel agents)
 
-### `W2.A` — `session.rs` (22.2k LOC) split + `replay_inner` borrow-split alloc fix
-- **Owned files:** `crates/tt-kernels/src/session.rs` → `crates/tt-kernels/src/session/{mod,config,probes,bringup,packetize,host_io,scheduler,trace,residency_plan,twins,autotune,profile,ops/{mod,eltwise,movement,reduce,matmul,attention,moe_hyper}}.rs`.
+### `W2.A` — `Session`'s fields by use + `replay_inner` borrow-split alloc fix
+- **Owned files:** `crates/tt-kernels/src/session.rs` (the struct, its modules and re-exports) and `crates/tt-kernels/src/session/**`.
 - **Scope:**
-  - Split 118-field `Session<T>` into owned sub-structs: `SessionConfig`, `TraceStore`, `HostIo`, `ResidencyState`, `TwinCache`, `AutotuneState`, `ProfileState`, `Units`.
-  - **Perf fix:** refactor `replay_inner` (`L10690–10700`) to borrow `&self.traces` disjointly from `&mut self.units`/`&mut self.dev`, eliminating **~123 heap allocations per token replay** (`ut.calls.clone()` loop); direct-index `HostTimes::add` by `stage as usize`.
+  - Split 145-field `Session<T>` into owned sub-structs: `SessionConfig`, `TraceStore`, `HostIo`, `ResidencyState`, `TwinCache`, `AutotuneState`, `ProfileState`, `Units`.
+  - **Perf fix:** refactor `replay_inner` (`session/replay.rs`) to borrow `&self.traces` disjointly from `&mut self.units`/`&mut self.dev`, eliminating **~123 heap allocations per token replay** (`ut.calls.clone()` loop); direct-index `HostTimes::add` by `stage as usize`.
   - Introduce active-unit typestate replacing ~100+ `resident`/`mover`/`capture`/`staging` `.unwrap()`/`.expect()` calls; replace nested `Result<Result<f64, String>, TensorError>` with `MeasurementOutcome`; fix poison-panicking `PROGRAM_METER`/`OP_PROGRAMS` locks.
-  - Move stranded `PowExponent<'a>` (`L22172`) out of `mod tests`.
   - Migrate 24 `env::var` reads to `KernelConfig`; gate 52 `probe_*` fault injectors behind `#[cfg(any(test, feature = "test-probes"))]`.
-  - Replace 43 `too_many_arguments` with `*Params` structs; break up `matmul_dram_holding` (548L), `store_trace` (358L), `end_trace_inner` (354L), `enqueue_work_inner` (335L), and `Session::open` (314L).
+  - Replace 43 `too_many_arguments` with `*Params` structs; break up `matmul_dram_inner` (530L), `store_trace` (357L), `end_trace_inner` (353L), `enqueue_work_inner` (344L), and `Session::open` (320L).
 - **Gate:** Byte-identical `TT_PROBE_TRACE_DIGEST=1`, `cargo test -p tt-kernels`, silicon decode bench confirming reduced replay host time.
 
-### `W2.B` — `tensor.rs` (19.3k LOC) split, `DramTensor` encapsulation & cache cleanup
-- **Owned files:** `crates/tt-kernels/src/tensor.rs` → `crates/tt-kernels/src/tensor/{mod,error,layout,alloc,padding,dma,matmul_work,block_cache,eltwise_work,reduce_work,movement_work,tests}.rs`.
+### `W2.B` — `tensor/`: `DramTensor` encapsulation & cache cleanup
+- **Owned files:** `crates/tt-kernels/src/tensor.rs`, `crates/tt-kernels/src/tensor/**` (split; the products are in `tensor/matmul_dram/`).
 - **Scope:**
   - Encapsulate `DramTensor` fields (`rows`, `cols`, `elem`, `placement`) behind accessors + validated constructors and add RAII `ScopedDramTensor` guard.
   - Adopt `free_list::IntervalFreeList`, `memo::MemoCache` (replacing 5 unbounded caches), and `KernelConfig` (removing panics on `TT_OPERAND_REUSE`/`TT_MATMUL_BLOCK`).
   - Introduce `MatmulPrefetchSpec`/`RowStatSpec` removing 22 `too_many_arguments` (including 18-param `matmul_dram_prefetching_into` and its 4-`bool` soup).
-  - Split `softmax_short_rows` (376L), `row_statistic_apply_from` (374L), and `gather_rows` (338L).
-  - Gate 18 `PROBE_*` statics behind `test-probes`; wrap global `MEASURED`/`DISK` condvar state in `BlockChoiceStore`.
+  - Split `softmax_short_rows` (`softmax_short.rs`, 369L), `row_statistic_apply_from` (`row_normalize.rs`, 364L), `gather_rows` (`gather.rs`, 336L), and `matmul_dram_prefetching_into` (`matmul_dram.rs`, 330L).
+  - Gate 18 `PROBE_*` statics behind `test-probes`; wrap global `MEASURED`/`DISK` condvar state (`matmul_dram/{measured,thin,choices_file}.rs`) in `BlockChoiceStore`.
 - **Gate:** `cargo test -p tt-kernels` + byte-identical `TT_PROBE_TRACE_DIGEST=1`.
 
-### `W2.C` — `sfpu/` (`sfpu/ops.rs` 6.8k LOC + `SfpuOp` exhaustiveness)
+### `W2.C` — `sfpu/` (`SfpuOp` exhaustiveness, builder context)
 - **Owned files:** `crates/tt-kernels/src/sfpu/**` (consuming `sfpu/op_kind.rs` from `W1.D`).
 - **Scope:**
-  - Replace ~110 raw `u32` `kind_sfpu` constants and 16+ wildcard `match kind` blocks with exhaustive `SfpuOp`.
-  - Split `sfpu/ops.rs` (6,763L) → `sfpu/ops/{mod,unary_math,transcendental,dispatch,reference,tests}.rs`, breaking up 506-LOC `code2`.
+  - Replace the 122 raw `u32` constants of `sfpu/ops/kind_sfpu.rs` and 16+ wildcard `match kind` blocks with exhaustive `SfpuOp`.
+  - Break up the 499-line `code2` of `sfpu/ops/dispatch.rs`.
   - Replace boolean pair flags (`inverse`, `cosh`, `acosh`, `cos`, `acos`) with 2-variant enums.
-  - Adopt `MemoCache` in `chain.rs` and `sort.rs`; remove `#[allow(unused_mut)]`.
-  - Replace `thread_local!` builder state in `sfpu/{mod,ops,reduce,solve}.rs` with explicit builder context; replace library `panic!` in `sfpu/{softmax,kernel,reduce}.rs` with `KernelError`.
+  - Adopt `MemoCache` in `chain.rs` and `sort.rs`; remove `#[allow(unused_mut)]` from `sfpu/sort/network.rs`.
+  - Replace `thread_local!` builder state in `sfpu/{mod,solve}.rs`, `sfpu/ops/exp_log.rs` and `sfpu/reduce/math.rs` with explicit builder context; replace library `panic!` in `sfpu/{softmax,kernel}.rs` and `sfpu/reduce/products.rs` with `KernelError`.
 - **Gate:** `cargo test -p tt-kernels` + SFPU simulator gates.
 
-### `W2.D` — `matmul.rs` (5.8k LOC) + `tile_op/` convergence + encoder hygiene
-- **Owned files:** `crates/tt-kernels/src/{matmul.rs,matmul_order.rs,matmul/**,tile_op/**,datapath.rs,fpu.rs,source_banks.rs}`.
+### `W2.D` — `matmul/` + `tile_op/` convergence + encoder hygiene
+- **Owned files:** `crates/tt-kernels/src/{matmul.rs,matmul_order.rs,matmul/**,tile_op/**,datapath.rs,datapath/**,fpu.rs,source_banks.rs}`.
 - **Scope:**
-  - Split `matmul.rs` (5,778L) → `matmul/{mod,prelude,kernels,block_stream,pair_order,host_tilize,cache,tests}.rs`, breaking up `block_stream_kernel_subblocked` (469L) and `whole_pair_code` (283L); deduplicate host tilize/detilize onto `tt-layout`.
+  - Break up `block_stream_kernel_subblocked` (`matmul/subblocked.rs`), `jobs` (`matmul/weight_stream/jobs.rs`) and `whole_pair_code` (`matmul/pair_order.rs`); deduplicate host tilize/detilize (`matmul/host_tilize.rs`) onto `tt-layout`.
   - Adopt `MemoCache` (5 caches) and `KernelConfig` (removing `TT_PAIR_ORDER` panic and raw `u8` `PairOrder`/`DstMutation`/`DST_SUBBLOCKS`).
   - Remove 13 `too_many_arguments` + `type_complexity` allows; replace `tile_op/reuse.rs` raw `u32` credit indices with `CreditSlot` enum.
-  - Replace ~330 repetitive encoder `.unwrap()` chains in `datapath.rs`/`fpu.rs`/`source_banks.rs` with a single infallible internal emit helper.
+  - Replace ~330 repetitive encoder `.unwrap()` chains in `datapath/`, `fpu.rs` and `source_banks.rs` with a single infallible internal emit helper.
   - Converge matmul entry onto `TileOp`/`Microkernel` (retiring `matmul_on`'s host-staged path per `roadmap.md`).
 - **Gate:** `cargo test -p tt-kernels` + matmul simulator/silicon gates.
 
 ### `W2.E` — Attention & fused-op family
-- **Owned files:** `crates/tt-kernels/src/{attention.rs,attention_bounded.rs,chosen_attention.rs,moe_fused.rs,hyper_fused.rs,delta_rule.rs,delta_blocks.rs,causal_conv.rs,softmax.rs,index.rs,sandwich.rs,block_cache.rs,matrix_eltwise.rs}`.
+- **Owned files:** `crates/tt-kernels/src/{attention.rs,attention_bounded.rs,chosen_attention.rs,moe_fused.rs,hyper_fused.rs,delta_rule.rs,delta_blocks.rs,causal_conv.rs,softmax.rs,index.rs,sandwich.rs,block_cache.rs,matrix_eltwise.rs}` and the folders of the same names.
 - **Scope:**
-  - Extract `attention/common.rs` unifying duplicated `Slots`/`plan_slots`/`fits`/`deal`/`kv_route`/6× `shape_error` across the 3 attention modules.
-  - Split `attention.rs` (2,923L) → `attention/{mod,common,rows,partials,online}.rs`.
+  - Unify the duplicated `Slots`/`plan_slots`/`fits`/`deal`/`kv_route` of `attention/plan.rs`, `attention_bounded.rs`, `attention_bounded/shape.rs` and `chosen_attention.rs`, and the 8 `shape_error`/`error`, which differ in their prefix.
+  - The split is in: `attention/{probe,plan,kernels,rows,partials,online}.rs`, `attention_bounded/{exp,shape,roles,share,merge,reference}.rs`, `delta_blocks/{raw,raw_kernels,split}.rs`, `hyper_fused/{norm_kernels,stream_norm,read_mix}.rs`, `index/{pick,select,dense,scatter}.rs`, `sandwich/{programs,boundary,reference}.rs`. The other owned files do one job each and stay whole.
   - Decompose `moe_grouped_fused` (704L, 18 params), `build_kernels` (613L), `block_roles` (461L), `attention_rows_into` (456L, 16 params), `attention_partials` (393L, 14 params), `stream_norm` (334L), `hyper_read_mix` (328L), `attention_bounded` (286L, 14 params), `attention_online` (284L), and `delta_blocks_split` (261L).
   - Replace all `too_many_arguments`/`type_complexity` allows and 3-`bool` `mix_accum_roles` with typed `*Spec` structs; replace raw `u8`/`u32` probe bitmasks and 6 global caches with typed probes and `MemoCache`.
 - **Gate:** `cargo test -p tt-kernels` + attention/MoE/delta simulator gates.
@@ -205,19 +204,20 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 ### `W2.F` — Compiler, graph, residency, barriers & program cache
 - **Owned files:** `crates/tt-kernels/src/{residency.rs,barriers.rs,program_cache.rs,graph.rs,plan_store.rs,trace.rs,trace_snapshot.rs,startup.rs}`.
 - **Scope:**
-  - Split `residency.rs` (6,291L) → `residency/{mod,graph,period,index,plan,verify,reference_tests}.rs`; replace `mod access` raw `u16` + `NAMES` with `bitflags!`.
-  - Split `barriers.rs` (4,288L) → `barriers/{mod,access,analysis,prune,reference_tests}.rs`; replace `NONE = u32::MAX` sentinel, 6 `BTreeMap::get_mut().unwrap()`, thread `join().expect()`, and `Box::leak` interner (also in `plan_store.rs`).
-  - Split `program_cache.rs` (2,888L) → `program_cache/{mod,allocator,transitions,log}.rs`, adopting `IntervalFreeList`.
+  - `residency.rs` (split into `residency/{from_capture,index,repeats,planner,fit,check,applied,verify,delivery,report,text,reference}.rs`): replace `mod access` raw `u16` + `NAMES` with `bitflags!`.
+  - `barriers.rs` (split into `barriers/{access,footprint,memory,analysis,checks,prune,reference}.rs`): replace `NONE = u32::MAX` sentinel (`barriers.rs`), 6 `BTreeMap::get_mut().unwrap()` (`barriers/memory.rs`), thread `join().expect()` (`barriers/analysis.rs`, `barriers/footprint.rs`), and `Box::leak` interner (`barriers/prune.rs`, also in `plan_store.rs`).
+  - `program_cache.rs` (split into `program_cache/{allocator,restore,transitions,log}.rs`): adopt `IntervalFreeList` in `program_cache/allocator.rs`.
+  - `trace.rs` is split into `trace/{capture,op_record,compress,encode,error,sections}.rs`.
   - Unify parallel mappers onto `parallel::par_map`; migrate 20 `env::var` reads to `KernelConfig`; replace `Result<_, String>` with `KernelError`.
 - **Gate:** `cargo test -p tt-kernels` + residency/barrier/trace-snapshot simulator gates.
 
-### `W2.G` — `profile_mode.rs` (8.9k LOC), `mesh.rs` (3.1k LOC) & `dm`/`link`/`shard`/`runtime`
-- **Owned files:** `crates/tt-kernels/src/{profile_mode.rs,profile_mode/**,mesh.rs,mesh/**,mesh_trace.rs,dm.rs,link.rs,shard.rs,channel.rs,runtime.rs}`.
+### `W2.G` — `profile_mode`, `mesh` & `dm`/`link`/`channel`/`shard`/`runtime`
+- **Owned files:** `crates/tt-kernels/src/{profile_mode.rs,profile_mode/**,mesh.rs,mesh/**,mesh_trace.rs,dm.rs,dm/**,link.rs,link/**,shard.rs,channel.rs,channel/**,runtime.rs,runtime/**}`.
 - **Scope:**
-  - Move `CounterTable`, `OpBytes`/`Touched`, stamp attribution, NC/pipe splicing (`unit_pipes` 298L), `Profiler`, and 2,374-LOC `impl ProfileReport` into `profile_mode/` submodules; encapsulate ~90 raw `pub` fields on `ProfileReport`/`TraceSamples`/`OpInfo`; replace stringly `CounterTable::named(&str)` with an enum.
-  - Split `mesh.rs` (3,107L) → `mesh/{mod,card,links,workers,collectives,trace,ranges}.rs`; fix `len_without_is_empty` and `mesh/meter.rs` `#![allow(clippy::needless_range_loop)]`.
+  - `profile_mode.rs` is split by subject into `profile_mode/` (`attribute`, `barriers`, `reads`, `pipes`, `samples`, `profiler`, `report`, ...): encapsulate ~90 raw `pub` fields on `ProfileReport`/`TraceSamples`/`OpInfo` (`profile_mode.rs`, `profile_mode/samples.rs`); replace stringly `CounterTable::named(&str)` (`profile_mode/counters.rs`) with an enum; cut `unit_pipes` (`profile_mode/pipes.rs`, 298L).
+  - `mesh.rs` is split into `mesh/{diagnose,error,exchange,lane,proof,stream,trace,transfers,workers}.rs`: fix `len_without_is_empty` (`mesh.rs`) and `mesh/meter.rs` `#![allow(clippy::needless_range_loop)]`.
   - Box `Session<T>` inside `shard::Owner<T>` to eliminate `#[allow(clippy::large_enum_variant)]`.
-  - Remove 14 `too_many_arguments` (`link.rs` 11, `shard.rs` 3); migrate `dm.rs`/`mesh.rs` `env::var` reads to `KernelConfig`; replace `channel.rs`/`shard.rs` library `panic!` with `KernelError`.
+  - Remove 14 `too_many_arguments` (`link/{start,ring,queue}.rs` 11, `shard.rs` 3); migrate the `env::var` reads of `dm/{start,check,stall}.rs` and `mesh/stream.rs` to `KernelConfig`; replace `channel.rs`/`shard.rs` library `panic!` with `KernelError`.
 - **Gate:** `cargo test -p tt-kernels`, `cargo xtask profile` smoke test on existing profile capture.
 
 ### Wave 2 Barrier

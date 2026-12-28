@@ -8,6 +8,7 @@ affected_paths:
   - "crates/tt-isa/src/dm.rs"
   - "crates/tt-isa/src/dm/record/gather.rs"
   - "crates/tt-kernels/src/matmul.rs"
+  - "crates/tt-kernels/src/matmul/src_route.rs"
   - "crates/tt-kernels/src/bfp.rs"
   - "crates/tt-kernels/src/bf16.rs"
   - "crates/burn-tt/src/storage.rs"

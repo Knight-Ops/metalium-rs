@@ -111,7 +111,7 @@ No card time or feature work while the owner hold remains in effect. When un-hel
 
 ### Step 5: Code hygiene (superseded)
 
-Superseded by [code-quality.md](code-quality.md): `session.rs` decomposition is Wave `W2.A`, and the misattached doc
+Superseded by [code-quality.md](code-quality.md): `Session`'s decomposition is Wave `W2.A`, and the misattached doc
 comments (9 total across `tt-models` and `tt-mnist`) are fixed in Waves 4–5.
 
 ## Done when
