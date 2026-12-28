@@ -151,7 +151,7 @@ another digest).
 | First layers on one card; four layers on two, and draws from short lists; a prompt past the window: burn-flex's | `step398_glimmer` (the first is in the smoke run) |
 | The whole model against `transformers`, four sequences at once | `step398_glimmer::four_sequences_on_two_cards_agree_with_transformers` |
 | The draft against the authors' code: its drafts, candidates and rounds | `tests/glimmer_dflash_host.rs` |
-| Rounds against steps, and what they keep, over eight replies | `silicon_glimmer_transcripts` (a benchmark); `glimmer-acceptance` on a host |
+| Rounds against steps, and what they keep, over eight replies | `silicon_glimmer_transcripts` (a benchmark); `glimmer-acceptance` on a host (`--features oracle`) |
 | Chunks and rounds in turn, for minutes | `stress_glimmer` |
 | Four users through the server | `silicon_serve::glimmer_serves_four_users_on_two_cards` |
 | A prompt that fills the caches, three facts in it recalled | `silicon_glimmer_long` (a benchmark, about 40 minutes) |

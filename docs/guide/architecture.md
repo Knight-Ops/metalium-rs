@@ -54,8 +54,9 @@ tt-mnist   tt-models   tt-serve          applications
 | `tt-tests`, `burn-tt-conformance` | The gates; Burn's own backend tests | Reach a shipped crate |
 
 `xtask/src/ship.rs` lists every workspace crate as `SHIPPABLE` or `DEV_ONLY`, and CI enforces two boundaries:
-`cargo xtask check-no-sim-in-ship` (no shipped crate depends on the simulator) and `check-no-flex-in-backend` (`burn-tt`
-never depends on burn-flex, the CPU backend the gates compare against).
+`cargo xtask check-no-sim-in-ship` (no shipped crate depends on the simulator, on a dev-only feature or, `tt-mnist` apart,
+on burn-flex, the CPU backend the gates compare against) and `check-no-flex-in-backend` (`burn-tt` never depends on
+burn-flex, its tests included).
 
 ## One tile, five cores
 

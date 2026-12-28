@@ -262,7 +262,7 @@ are scheduled by parallel wave in [code-quality.md](code-quality.md).
 - [ ] SFPI as a pinned oracle ([recipe](../guide/adding-an-op.md#cross-check-against-sfpi-development-only)).
 - [ ] `silicon_link_bringup` run on the cards in its `fresh` and `stale` forms, if no run is on record.
 - [ ] Silicon gates on a nightly runner: CI has only the simulator.
-- [ ] For a published crate: a LICENSE file (and the documentation's CC BY-ND question), a pinned toolchain, firmware
+- [ ] For a published crate: a LICENSE file (and the documentation's CC BY-ND question), firmware
   embedded for crates.io, an API review, Burn's dispatch upstream.
 
 ## Not planned
