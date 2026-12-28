@@ -13,7 +13,7 @@ pub trait Reads<B: Backend> {
     fn model(&self) -> &ShardedGlimmer<B>;
     /// The logits after the rows asked for of `text`, each shard's columns ([`ShardedGlimmer::chunk`]).
     fn read(&mut self, text: &[i32]) -> Result<Vec<Tensor<B, 2>>, GenerateError>;
-    /// Layer `l`'s matrix `name` ([`super::HELD`]) from here on as `weights` has it.
+    /// Layer `l`'s matrix `name` ([`super::weights::HELD`]) from here on as `weights` has it.
     fn hold(&mut self, l: usize, name: &str, weights: &dyn Weights) -> Result<(), GenerateError>;
 }
 
@@ -245,7 +245,7 @@ impl<B: Backend> ShardedGlimmer<B> {
         Likeness::new(parts.collect())
     }
 
-    /// Layer `l`'s matrix `name` ([`super::HELD`]) as `weights` has it, each shard's part on it.
+    /// Layer `l`'s matrix `name` ([`super::weights::HELD`]) as `weights` has it, each shard's part on it.
     pub fn matrix(
         &self,
         l: usize,
@@ -257,7 +257,7 @@ impl<B: Backend> ShardedGlimmer<B> {
         shards
             .map(|(i, s)| {
                 let at = self.spec(i);
-                super::projection(&self.config, at, l, name, weights, storage, &s.device)
+                super::weights::projection(&self.config, at, l, name, weights, storage, &s.device)
             })
             .collect()
     }
@@ -282,7 +282,7 @@ impl<B: Backend> ShardedGlimmer<B> {
 mod tests {
     use super::super::super::tests::{model, TINY};
     use super::super::tests::{sharded, InMemory};
-    use super::super::{f32s, HELD};
+    use super::super::weights::{f32s, HELD};
     use super::*;
     use crate::prompt_sets::pearson;
     use burn::tensor::DType;

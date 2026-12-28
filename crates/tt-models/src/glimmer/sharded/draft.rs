@@ -21,10 +21,11 @@ use burn_tt::storage::Rows;
 use burn_tt::{BoundedBias, BoundedKeys};
 
 use super::super::dflash::DFlashConfig;
-use super::{
-    bounded, cast, product, product_as, split, swiglu, Index, Part, Pass, ScaledNorm, ShardedCache,
-    ShardedGlimmer, Storage, Weights, STEP_ROWS, TILE_ROWS,
-};
+use super::cache::{Index, Pass};
+use super::layer::bounded;
+use super::norm::{ScaledNorm, TILE_ROWS};
+use super::product::{cast, product, product_as, split, swiglu, Part};
+use super::{ShardedCache, ShardedGlimmer, Storage, Weights, STEP_ROWS};
 use crate::generate::{float_input, input, TracedBackend};
 use crate::parallel::ShardSpec;
 use crate::rope::Rope;
