@@ -482,7 +482,8 @@ fn manifest(texts: &Texts, path: &str) -> Result<toml::Document, String> {
     toml::parse(text).map_err(|e| format!("{path}: {e}"))
 }
 
-/// The lines of a manifest's `[lints]` tables that allow a Clippy lint.
+/// The lines of a manifest's `[lints]` tables that allow a Clippy lint, `undocumented_unsafe_blocks` aside: Clippy has it
+/// off by default, and [`Metric::UndocumentedUnsafe`] counts what it would find.
 fn allowed_lints(manifest: &toml::Document) -> Vec<usize> {
     manifest
         .entries
@@ -490,10 +491,12 @@ fn allowed_lints(manifest: &toml::Document) -> Vec<usize> {
         .filter(|e| {
             let path = e.path();
             let lint = path.strip_prefix(&["workspace"]).unwrap_or(&path);
-            matches!(
-                lint,
-                ["lints", "clippy", ..] | ["lints", "rust", "warnings", ..]
-            ) && e.value.contains("\"allow\"")
+            let is_clippy = match lint {
+                ["lints", "clippy", name, ..] => *name != "undocumented_unsafe_blocks",
+                ["lints", "rust", "warnings", ..] => true,
+                _ => false,
+            };
+            is_clippy && e.value.contains("\"allow\"")
         })
         .map(|e| e.line)
         .collect()

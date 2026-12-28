@@ -412,7 +412,7 @@ fn length_counts_inline_tests_and_exempts_only_test_files_and_generated_ones() {
 fn manifests_and_files_outside_the_count_are_problems() {
     let found = survey(
         &workspace(&[
-            ("crates/a/Cargo.toml", "[lints.clippy]\nall = { level = \"allow\", priority = -1 }\npedantic = \"warn\"\n"),
+            ("crates/a/Cargo.toml", "[lints.clippy]\nall = { level = \"allow\", priority = -1 }\npedantic = \"warn\"\nundocumented_unsafe_blocks = \"allow\"\n"),
             ("crates/a/src/lib.rs", "include!(\"code.inc\");"),
             ("stray.rs", ""),
             ("crates/tt-isa/Cargo.toml", "[dev-dependencies]\nlibc = \"0.2\"\n[target.'cfg(unix)'.dependencies.b]\nversion = \"1\"\n"),
