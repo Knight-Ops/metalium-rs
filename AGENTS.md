@@ -63,7 +63,7 @@ For Blackhole itself use `vendor/tt-isa-documentation/`, `vendor/cfg_defines.h` 
 
 ## Build and check
 
-Run from the repository root. Toolchain and targets are in `rust-toolchain.toml`. Pinned inputs live in `vendor/`; fetch
+Run from the repository root. `rust-toolchain.toml` pins toolchain and targets. Pinned inputs live in `vendor/`; fetch
 missing ones with `cargo xtask fetch-ttsim`, `fetch-spec`, `fetch-mnist`, `fetch-burn-tests`, `fetch-weights`,
 `fetch-kmd` ([xtask/README.md](xtask/README.md)). `PINS.toml` owns revisions and hashes; do not bypass digest checks.
 

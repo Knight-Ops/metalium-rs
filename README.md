@@ -30,7 +30,7 @@ cargo test                # builds the riscv32im firmware and runs the simulator
 
 Optional: `fetch-kmd` (the driver's `ioctl.h`, for its ABI test), `fetch-weights` (3.8 GB of pretrained weights;
 `--model <name>` for one, and for the large checkpoints) and `fetch-burn-tests` (for `cargo xtask conformance`).
-`rust-toolchain.toml` requests the firmware's target and `llvm-tools`; any build that needs the firmware builds it. On
+`rust-toolchain.toml` pins the Rust version and requests the firmware's target and `llvm-tools`; any build that needs the firmware builds it. On
 aarch64 add `RUSTFLAGS="-C target-feature=+fp16"`, which a Burn dependency needs.
 
 With a card (and the `tt-kmd` driver loaded):
