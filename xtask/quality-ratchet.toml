@@ -82,7 +82,6 @@ unwraps = 1
 
 [crates.tt-isa.lines]
 "src/backend.rs" = 1080
-"src/dm.rs" = 4244
 "src/dm/record.rs" = 4878
 "src/eth.rs" = 1175
 "src/matrix.rs" = 1021
