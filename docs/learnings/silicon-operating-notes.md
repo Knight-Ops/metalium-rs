@@ -509,6 +509,8 @@ change.
   `sections.x`). Keep `run_entries_based` one function (splitting it cost 3.5% of a decode step), keep cold paths
   (`run_loop`, the roles' `push_parsed`) `#[cold] #[inline(never)]`, and leave the `GATHER` arm once, at its top, for
   a rare case: a test inside its loops cost every model 1.5-3%.
+- An image's functions lie in the order of their mangled names (module path, then name, a method by the number of its
+  `impl` in the crate), not of the source: a function renamed or put in a module moves, and others with it.
 - Compare a product across two images only at the same chosen block (`BlockStream::Measured` may pick another in
   another process). `TT_FIRMWARE_OVERRIDE` builds with another tree's images.
 - Placing B's per-chunk code by hand gained 1.5-2.1% for 3.1 KiB and was reverted

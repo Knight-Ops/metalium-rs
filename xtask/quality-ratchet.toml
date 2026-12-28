@@ -60,7 +60,6 @@ unwraps = 2
 
 [crates.tt-firmware.lines]
 "src/bin/eth_e1.rs" = 1884
-"src/mover.rs" = 4126
 
 [crates.tt-firmware-images]
 clippy_allows = 0
