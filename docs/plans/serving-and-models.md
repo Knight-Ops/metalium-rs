@@ -70,7 +70,8 @@ Files: [switch.rs](../../crates/tt-serve/src/switch.rs), [service.rs](../../crat
 
 ### Step 3: Serving API parity and interruptible Glimmer load
 
-Files: `crates/tt-serve/src/{api.rs, api/responses.rs, api/messages.rs, engine.rs, models.rs}`,
+Files: `crates/tt-serve/src/{api/request.rs, api/completions.rs, api/responses.rs, api/messages.rs, engine.rs,
+models/load.rs}`,
 [checkpoint.rs](../../crates/tt-models/src/glimmer/checkpoint.rs).
 
 1. **`presence_penalty`.** Apply the standard penalty over tokens already emitted in the sequence (host logits path
