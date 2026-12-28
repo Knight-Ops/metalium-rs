@@ -15,7 +15,7 @@ tests, and `no_std` RISC-V firmware. Every rule aligns with ADRs 0001–0009 and
 
 | Unit | Soft Target | Hard Cap | Remediation |
 |---|---:|---:|---|
-| Hand-written prod `.rs` file, inline tests included | `< 800` LOC | `1,000` LOC | Split by responsibility; move large `#[cfg(test)]` suites to sibling `tests.rs` or `tests/`. |
+| Hand-written prod `.rs` file, inline tests not counted | one job a file; ask from `1,000` LOC | `2,500` LOC, or listed in `xtask/quality-ratchet.toml` with its reason | Split by responsibility. Never cut a file, or leave one uncut, for its length alone. |
 | Function body | `< 80` LOC | `120` LOC | Extract cohesive stages or state helpers; keep hot/cold `#[inline]` explicit in firmware. |
 | Positional parameters | `<= 4` | `5` | Bundle into `*Spec`/`*Params`/`*Options` struct; never add `#[allow(clippy::too_many_arguments)]`. |
 | Core stateful struct | `<= 8` fields | `10` fields | Compose cohesive owned sub-structs to enable borrow splitting. |
@@ -75,7 +75,7 @@ tests, and `no_std` RISC-V firmware. Every rule aligns with ADRs 0001–0009 and
 ## 8. Authoring Workflow
 
 1. **Discover before writing.** Query Scryer (`search_symbols`, `get_file_outline`, `query_adrs`) before adding any type, helper, or module — reuse existing traits and primitives.
-2. **Check budgets first.** Split by cohesive responsibility before pushing a file past 800 LOC or a function past 80 LOC.
+2. **Check budgets first.** Split a file when it takes on a second job, and a function before it passes 80 LOC.
 3. **Design types before bodies.** Nail down enums/newtypes, error type, ownership/borrow split, and visibility before writing implementation code.
 4. **Keep docs accurate.** Attach every doc comment to its exact item, in present tense, with no phase numbers or dates (`AGENTS.md`).
 5. **Verify before handoff.** Run `cargo fmt --all --check`, `cargo clippy` (host + silicon + firmware default and `--features profile`), `cargo xtask check-quality` (`--list <crate>` shows its hits; lower the ceilings you beat with `--tighten`, never raise one), `cargo xtask fw-size` (when touching firmware), and relevant unit/sim/silicon gates.

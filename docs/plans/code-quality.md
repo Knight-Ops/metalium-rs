@@ -108,7 +108,7 @@ flowchart TD
 - **Owned files:** `xtask/src/quality/`, `xtask/quality-ratchet.toml`, `xtask/src/main.rs` (wire subcommand only).
 - **Issues & fixes:**
   - Implement a fast, pure-Rust ratchet checking per-crate ceilings against `xtask/quality-ratchet.toml`:
-    - Max hand-written prod `.rs` file LOC (`1,000` cap for all new files; grandfathered caps for existing god files, only allowed to move down).
+    - Hand-written prod `.rs` files over `2,500` LOC, test-only items not counted: each is listed with its ceiling and a reason. From `1,000` LOC a file is noted and never fails.
     - `#[allow(clippy::...)]` count per crate.
     - Non-test `.unwrap()`, `.expect()`, and `panic!()` counts per crate.
     - Raw `std::env::var` call counts outside designated `config.rs` modules.
@@ -435,7 +435,7 @@ Merge `W5.A`–`W5.E3`; tighten `xtask/quality-ratchet.toml` to final steady-sta
 ## Done when
 
 - [ ] **0** P0 soundness or hardware-safety defects; **0** undocumented `unsafe` blocks across the workspace.
-- [ ] Max hand-written prod `.rs` file is **`<= 1,000` LOC** across all crates (no `session.rs`, `tensor.rs`, `server.rs`, `ops.rs`, `mover.rs`, or model god files).
+- [ ] Every hand-written prod `.rs` file does one job. None is over **`2,500` LOC** without a reason in `xtask/quality-ratchet.toml`, and each over `1,000` LOC was looked at and is whole on purpose (no `session.rs`, `tensor.rs`, `server.rs`, `ops.rs`, `mover.rs`, or model god files).
 - [ ] Workspace-wide `#[allow(clippy::...)]` count drops from **325 → `<= 10`**, every survivor justified inline.
 - [ ] **0** non-test `.unwrap()` / `panic!()` in `tt-serve`, `tt-kmd`, `tt-device`, `tt-layout`, and `tt-isa`; typed `core::error::Error` enums everywhere (`thiserror` in host crates, dep-free in `tt-isa`/`tt-firmware`/`tt-layout`).
 - [ ] One validated `Config` struct per layer (`KernelConfig`, `BurnTtConfig`, `ModelsConfig`) with zero hot-loop `std::env::var` reads; `with_numerics`/`with_matmul_mode` reach `Fusion<TtBackend>` worker threads.

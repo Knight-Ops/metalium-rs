@@ -9,6 +9,8 @@ pub struct Entry {
     pub value: String,
     /// The 1-based line of the key.
     pub line: usize,
+    /// The comment after a value of one line, without its `#`.
+    pub comment: String,
 }
 
 impl Entry {
@@ -69,6 +71,7 @@ pub fn parse(text: &str) -> Result<Document, String> {
         let (key, value) = assignment(content)
             .and_then(|(k, v)| Some((keys(k)?, v)))
             .ok_or_else(|| format!("line {line}: not `key = value`: {content}"))?;
+        let comment = raw[uncommented(raw).len()..].trim_start_matches('#').trim();
         let mut value = value.trim().to_string();
         while depth(&value) > 0 {
             let Some((_, more)) = lines.next() else {
@@ -78,7 +81,12 @@ pub fn parse(text: &str) -> Result<Document, String> {
             value.push_str(uncommented(more).trim());
         }
         let path = table.iter().cloned().chain(key).collect();
-        doc.entries.push(Entry { path, value, line });
+        doc.entries.push(Entry {
+            path,
+            value,
+            line,
+            comment: comment.to_string(),
+        });
     }
     Ok(doc)
 }
@@ -164,6 +172,10 @@ mod tests {
         assert_eq!(paths[2], ["target", "cfg(unix)", "dependencies", "libc"]);
         assert_eq!(doc.entries[1].string(), Some("x # y"));
         assert_eq!(doc.entries[1].line, 3);
+        assert_eq!(
+            (&*doc.entries[0].comment, &*doc.entries[1].comment),
+            ("one", "")
+        );
         assert_eq!(doc.tables[0].line, 2);
     }
 
