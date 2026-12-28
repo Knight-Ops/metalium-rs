@@ -21,7 +21,6 @@ unwraps = 41
 "src/tensor.rs" = 1101
 # One item: goes under 1,000 when `Engine` is cut into sub-traits.
 "src/tp/engine.rs" = 2260
-"src/trace.rs" = 1878
 
 [crates.burn-tt-conformance]
 clippy_allows = 26
