@@ -196,7 +196,7 @@ mod tests {
     fn unit(name: &str, cost: [f64; 3]) -> Unit {
         Unit {
             name: name.into(),
-            bytes: [1152, 640, 384],
+            bytes: [1088, 576, 320],
             cost,
         }
     }
@@ -213,12 +213,12 @@ mod tests {
         let mixes = frontier(&units);
         let first = &mixes[0];
         assert!(first.formats.values().all(|f| *f == BfpFormat::Bfp8));
-        assert_eq!(first.bytes, 4 * 1152);
+        assert_eq!(first.bytes, 4 * 1088);
         assert_eq!(mixes[1].formats["noisy"], BfpFormat::Bfp4);
         assert_eq!(mixes[2].formats["robust"], BfpFormat::Bfp4);
         assert!(mixes.iter().all(|m| m.formats["flat"] != BfpFormat::Bfp4));
         let last = mixes.last().unwrap();
-        assert_eq!(last.bytes, 4 * 384);
+        assert_eq!(last.bytes, 4 * 320);
         assert!((last.predicted - (0.004 + 9.0 + 0.01 + 0.3)).abs() < 1e-12);
         for w in mixes.windows(2) {
             assert!(w[1].bytes < w[0].bytes && w[1].predicted >= w[0].predicted);
@@ -230,7 +230,7 @@ mod tests {
 
     #[test]
     fn a_matrix_takes_whole_slots() {
-        assert_eq!(bytes([33, 64], BfpFormat::Bfp4), 4 * 640);
-        assert_eq!(bytes([32, 32], BfpFormat::Bfp2), 384);
+        assert_eq!(bytes([33, 64], BfpFormat::Bfp4), 4 * 576);
+        assert_eq!(bytes([32, 32], BfpFormat::Bfp2), 320);
     }
 }

@@ -91,7 +91,7 @@ fn parts_input(elem: Elem) -> Result<Input> {
 
 /// The reads of a part's tiles `at..at + n` into slots from `to` on. A BFP tensor's slots are none
 /// a record names (`TensorRef::slot`): its tiles are read an entry each.
-fn part_reads(t: &DramTensor, at: usize, n: usize, to: u64) -> Entries {
+pub(crate) fn part_reads(t: &DramTensor, at: usize, n: usize, to: u64) -> Entries {
     if t.elem != Elem::BFP8 {
         let r = t.tensor_ref().encode();
         let ct = t.grid()[1] as u32;
@@ -217,7 +217,12 @@ fn inverse_code(
     eps: f32,
     rows: u32,
 ) -> (Vec<Vec<Instruction>>, Vec<Instruction>) {
-    let (sums, mut fin) = norm::math_of_parts(parts, cols, Statistic::Rms { eps }, rows);
+    let (sums, fin) = norm::math_of_parts(parts, cols, Statistic::Rms { eps }, rows);
+    (sums, with_reciprocal(fin, rows))
+}
+
+/// `fin`, a statistic's last program, then the statistic's reciprocal in its place.
+fn with_reciprocal(mut fin: Vec<Instruction>, rows: u32) -> Vec<Instruction> {
     let mut p = Program::with_policy(LoopPolicy::Unrolled);
     p.loadi_bits(LReg::L6, f32::MAX.to_bits());
     // A group's four stores of a statistic hold the same lanes: one is read.
@@ -229,7 +234,41 @@ fn inverse_code(
         }
     }
     fin.extend(p.finish());
-    (sums, fin)
+    fin
+}
+
+/// Tensor rows of half a tile, its two faces side by side, and their bytes.
+const HALF_ROWS: u32 = 16;
+const HALF_BYTES: u64 = 2048;
+
+/// [`inverse_code`] of `rows` rows, [`HALF_ROWS`] at most, whose parts' sums lie two a tile, the
+/// second part's in the tile's lower half: the same additions in the same order, so its bits.
+fn inverse_code_halves(
+    parts: usize,
+    cols: usize,
+    eps: f32,
+    rows: u32,
+) -> (Vec<Vec<Instruction>>, Vec<Instruction>) {
+    assert!(rows <= HALF_ROWS, "{rows} rows of half a tile");
+    let add = |tile: usize| {
+        let both = 2 * tile + 1 < parts;
+        let code = program(rows, |p, o| {
+            p.load(LReg::L1, Format::Fp32, A_ROW + o);
+            if tile > 0 {
+                p.load(LReg::L0, Format::Fp32, OUT_ROW + o);
+                p.add(LReg::L1, LReg::L0, LReg::L1);
+            }
+            if both {
+                p.load(LReg::L0, Format::Fp32, A_ROW + 32 + o);
+                p.add(LReg::L0, LReg::L1, LReg::L1);
+            }
+            p.store(LReg::L1, Format::Fp32, OUT_ROW + o);
+        });
+        code.expand()
+    };
+    let sums = (0..parts.div_ceil(2)).map(add).collect();
+    let (_, fin) = norm::math_of_parts(0, cols, Statistic::Rms { eps }, rows);
+    (sums, with_reciprocal(fin, rows))
 }
 
 /// What a pass makes of a run's tiles.
@@ -555,8 +594,15 @@ fn ready_word(i: usize) -> u32 {
     credit_word([READY, FREED[0], FREED[1], READY_B][i])
 }
 
-/// The credit word a unit of one row learns in that its hub has started the op.
-const OPEN: u32 = credit_word(crate::tile_op::reuse::FREED[0]);
+/// Hubs a norm has where the sums are sent to them: each half of a tile's rows ([`HALF_ROWS`]) its
+/// own.
+const HALVES: usize = 2;
+
+/// The credit word a unit of one row learns in that the first norm's hub of `half` has started the
+/// op, and the one it counts that half's inverses in: [`ready_word`]s of rows it has not.
+fn half_words(half: usize) -> [u32; 2] {
+    [ready_word(2 * half + 1), ready_word(2 * half)]
+}
 
 /// A rectangle of tiles by its corners ([`crate::residency::rectangles`]).
 type Rect = ((u8, u8), (u8, u8));
@@ -629,6 +675,12 @@ pub(crate) struct Stream<'a> {
 ///   unit it writes to has started the op and is done with that slot, having sent the sum the
 ///   inverse is of.
 ///
+/// **Where every group has one row** (a step's, up to two tile rows of a wide stream), a norm has two
+/// hubs, one for each half of the tile's rows ([`half_words`]). A part sends each its half of the sum
+/// of squares, two parts' halves a tile there, once the hub has told that it has started the op; the
+/// hub makes half the inverse in a slot of its own and multicasts that. What a hub adds up is then
+/// half as many tiles of half as many rows, in the same order, so the same bits.
+///
 /// A sum waits for nothing, a row's inverse for its sums, and its next pass for that inverse, in the
 /// order each unit runs them, so the waits cannot cycle. Each unit leaves its words at zero.
 ///
@@ -679,8 +731,10 @@ pub(crate) fn linked(
     // after it reads its weights ahead (Muse Glimmer's step, card 0, `1798053059`: `gate|up` 351 us,
     // its units under this op reading nothing ahead).
     let hub = |norm: usize, i: usize| (norm * most + i) % parts;
-    let sent = most == 1;
+    let sent = most == 1 && parts >= HALVES * norms;
     let hub_strips = if norms * most > parts { norms } else { 1 };
+    // The slots of a hub's sums: two parts' halves a tile where they are sent.
+    let gathered = if sent { parts.div_ceil(2) } else { parts };
 
     let strip = widest + 2;
     let align = tt_isa::dram::ALIGN;
@@ -701,7 +755,10 @@ pub(crate) fn linked(
     if apart {
         scratch("stream second part", strip);
     }
-    scratch("stream squares", hub_strips * parts);
+    scratch("stream squares", hub_strips * gathered);
+    if sent {
+        scratch("stream inverse", 1);
+    }
     req.semaphore("stream unpacked", 0, 0..1);
     req.semaphore("stream free", 1, 0..1);
     req.semaphore("stream computed", 0, 0..1);
@@ -728,7 +785,7 @@ pub(crate) fn linked(
     let squares_at = |norm: usize| {
         slot(
             l1.addr("stream squares"),
-            if hub_strips > 1 { norm * parts } else { 0 },
+            if hub_strips > 1 { norm * gathered } else { 0 },
         )
     };
 
@@ -808,9 +865,12 @@ pub(crate) fn linked(
         let make = || {
             let layout = reduce::Layout {
                 outputs: 1,
-                per: parts,
+                per: gathered,
                 in_at: squares_at(norm),
-                out_at: [sums_at(i), results_at(i)][norm],
+                out_at: match sent {
+                    true => l1.addr("stream inverse"),
+                    false => [sums_at(i), results_at(i)][norm],
+                },
                 sems: reduce::ReduceSemaphores {
                     unpacked: sems.unpacked,
                     consumed: sems.free,
@@ -820,7 +880,10 @@ pub(crate) fn linked(
                 init: init.clone(),
             };
             let of = |rows: u32| {
-                let (sums, fin) = inverse_code(parts, cols, eps, rows);
+                let (sums, fin) = match sent {
+                    true => inverse_code_halves(parts, cols, eps, rows),
+                    false => inverse_code(parts, cols, eps, rows),
+                };
                 reduce::roles_code(&layout, &sums, &fin)
             };
             // Written out over a few rows' groups, a program can outgrow its slot
@@ -829,6 +892,7 @@ pub(crate) fn linked(
             let limited = of(live);
             let (roles, loops) = match limited.0.iter().all(|p| p.len() <= max) {
                 true => limited,
+                false if sent => of(HALF_ROWS),
                 false => of(32),
             };
             (Arc::new(roles), Arc::new(loops))
@@ -861,6 +925,15 @@ pub(crate) fn linked(
         for (g, group) in groups.iter().enumerate() {
             let unit = |p: usize| g * parts + p;
             let live = |i: usize| (rows - 32 * (group.start + i)).min(32) as u32;
+            // The rows of each half of a group's one row of tiles, a hub each.
+            let halves: Vec<u32> = match sent {
+                true => (0..live(0))
+                    .step_by(HALF_ROWS as usize)
+                    .map(|at| (live(0) - at).min(HALF_ROWS))
+                    .collect(),
+                false => Vec::new(),
+            };
+            let half_hub = |norm: usize, half: usize| HALVES * norm + half;
             // Tiles of part `p`.
             let long = |p: usize| widest.min(ct - p * widest);
             for p in 0..parts {
@@ -897,11 +970,31 @@ pub(crate) fn linked(
                     |norm: usize,
                      ahead: &mut Entries,
                      chunk: &mut dyn FnMut(Entries, Made, Entries)| {
-                        for i in (0..group.len()).filter(|&i| hub(norm, i) == p) {
+                        // Half a tile of the inverse, to its place on every unit of the group.
+                        for (half, &rows) in halves.iter().enumerate() {
+                            if half_hub(norm, half) != p {
+                                continue;
+                            }
+                            let mut reads = std::mem::take(ahead);
+                            reads.push(wait(squares_word(norm), parts));
+                            let from = (l1.addr("stream inverse") + dm::TILE_DATA) as u32;
+                            let to = [sums_at(0), results_at(0)][norm] + dm::TILE_DATA;
+                            let to = (to + half as u64 * HALF_BYTES) as u32;
+                            let (others, len) = (others(), HALF_BYTES as u32);
+                            let [_, ready] = half_words(half);
+                            let mut writes =
+                                multicast(&others, to + skew(), from, len, dm::MCAST_RUN_ACKS);
+                            let (x, y) = tiles[u];
+                            writes.push([op::WRITE_L1, x as u32, y as u32, to, from, len, 0, 0]);
+                            writes.push(credit(u, ready, 1));
+                            writes.extend(multicast(&others, ready, ready, 16, 0));
+                            chunk(reads, inverse(norm, 0, rows), writes);
+                        }
+                        for i in (0..group.len()).filter(|&i| !sent && hub(norm, i) == p) {
                             let from = [sums_at(i), results_at(i)][norm];
                             let mut reads = std::mem::take(ahead);
                             reads.push(wait(squares_word(norm), parts));
-                            reads.extend((0..parts).filter(|_| !sent).map(|q| {
+                            reads.extend((0..parts).map(|q| {
                                 let (x, y) = tiles[unit(q)];
                                 let from = slot(from, 1 + long(q)) as u32;
                                 let to = slot(squares_at(norm), q) as u32;
@@ -920,18 +1013,25 @@ pub(crate) fn linked(
                 let at = |i: usize| (group.start + i) * ct + first;
                 // Row `i`'s sum of squares to its hub, before a credit of it.
                 let send = |norm: usize, i: usize| -> Entries {
-                    let to = unit(hub(norm, i));
-                    let mut writes = Vec::new();
-                    if sent {
-                        if norm == 0 && u != to {
-                            writes.push(wait(OPEN, 1));
-                        }
-                        let from = slot([sums_at(i), results_at(i)][norm], 1 + n) as u32;
-                        let at = slot(squares_at(norm), p) as u32;
-                        let ((x, y), len) = (tiles[to], TILE_SLOT as u32);
-                        writes.push([op::WRITE_L1, x as u32, y as u32, at, from, len, 0, 0]);
+                    if !sent {
+                        return vec![credit(unit(hub(norm, i)), squares_word(norm), 1)];
                     }
-                    writes.push(credit(to, squares_word(norm), 1));
+                    let own = slot([sums_at(i), results_at(i)][norm], 1 + n) + dm::TILE_DATA;
+                    let at = slot(squares_at(norm), p / 2) + dm::TILE_DATA;
+                    let at = (at + (p % 2) as u64 * HALF_BYTES) as u32;
+                    // Every half's write before the credits, each of which waits for them all.
+                    let (mut writes, mut credits) = (Vec::new(), Vec::new());
+                    for half in 0..halves.len() {
+                        let to = unit(half_hub(norm, half));
+                        if norm == 0 && u != to {
+                            writes.push(wait(half_words(half)[0], 1));
+                        }
+                        let from = (own + half as u64 * HALF_BYTES) as u32;
+                        let ((x, y), len) = (tiles[to], HALF_BYTES as u32);
+                        writes.push([op::WRITE_L1, x as u32, y as u32, at, from, len, 0, 0]);
+                        credits.push(credit(to, squares_word(norm), 1));
+                    }
+                    writes.extend(credits);
                     writes
                 };
                 for i in 0..group.len() {
@@ -939,17 +1039,27 @@ pub(crate) fn linked(
                     reads.extend(part_reads(a, at(i), n, slot(sums_at(i), 1)));
                     reads.extend(part_reads(b, at(i), n, slot(second_at(i), 1)));
                     let mut writes = send(0, i);
-                    if sent && hub(0, i) == p {
+                    if let Some(half) = (0..halves.len()).find(|&h| half_hub(0, h) == p) {
                         // The group told that this unit's slots are the op's, ahead of the
                         // chunk's results (`multicast::writer_list`).
                         reads.splice(0..0, [Action::Reserve, Action::Push].map(transfer));
-                        let mut open = vec![transfer(Action::Wait), credit(u, OPEN, 1)];
-                        open.extend(multicast(&others(), OPEN, OPEN, 16, 0));
+                        let [word, _] = half_words(half);
+                        let mut open = vec![transfer(Action::Wait), credit(u, word, 1)];
+                        open.extend(multicast(&others(), word, word, 16, 0));
                         open.push(transfer(Action::Pop));
                         writes.splice(0..0, open);
                     }
                     chunk(reads, pass(0, i, n, live(i))?, writes);
                 }
+                // Waits for row `i`'s first `count` norms' inverses, whole.
+                let inverses_ready = |i: usize, count: usize| -> Entries {
+                    match sent {
+                        true => (0..halves.len())
+                            .map(|half| wait(half_words(half)[1], count))
+                            .collect(),
+                        false => vec![wait(ready_word(i), count)],
+                    }
+                };
                 // The first row's stream and the scale, read before this unit waits for anything.
                 let mut ahead = Vec::new();
                 ahead.extend(run(x, record::READ_RUN, at(0), n, slot(results_at(0), 1)));
@@ -960,7 +1070,7 @@ pub(crate) fn linked(
                     if i > 0 {
                         reads.extend(run(x, record::READ_RUN, at(i), n, slot(results_at(i), 1)));
                     }
-                    reads.push(wait(ready_word(i), 1));
+                    reads.extend(inverses_ready(i, 1));
                     let mut writes = Vec::new();
                     if then.is_some() {
                         writes = send(1, i);
@@ -974,7 +1084,7 @@ pub(crate) fn linked(
                     invert(1, &mut ahead, &mut chunk);
                     for i in 0..group.len() {
                         let mut reads = std::mem::take(&mut ahead);
-                        reads.push(wait(ready_word(i), 2));
+                        reads.extend(inverses_ready(i, 2));
                         let from = slot(sums_at(i), 1);
                         let mut writes = run(normed, record::WRITE_RUN, at(i), n, from).to_vec();
                         if let (Some(stack), Some(height)) = (stack, tensor::stack_height(rows)) {
@@ -988,17 +1098,24 @@ pub(crate) fn linked(
                     }
                 }
                 // Its words back at zero, each after its last wait on it.
-                let mut restore: Vec<[u32; 8]> = (0..group.len())
-                    .map(|i| credit(u, ready_word(i), (norms as u32).wrapping_neg()))
-                    .collect();
-                for norm in 0..norms {
-                    if (0..group.len()).any(|i| hub(norm, i) == p) {
-                        let counted = (parts as u32).wrapping_neg();
-                        restore.push(credit(u, squares_word(norm), counted));
-                    }
-                }
+                let back = |by: usize| (by as u32).wrapping_neg();
+                let mut restore: Vec<[u32; 8]> = Vec::new();
                 if sent {
-                    restore.push(credit(u, OPEN, 1u32.wrapping_neg()));
+                    for half in 0..halves.len() {
+                        let [open, ready] = half_words(half);
+                        restore.extend([credit(u, ready, back(norms)), credit(u, open, back(1))]);
+                    }
+                } else {
+                    restore.extend((0..group.len()).map(|i| credit(u, ready_word(i), back(norms))));
+                }
+                for norm in 0..norms {
+                    let hub = match sent {
+                        true => (0..halves.len()).any(|half| half_hub(norm, half) == p),
+                        false => (0..group.len()).any(|i| hub(norm, i) == p),
+                    };
+                    if hub {
+                        restore.push(credit(u, squares_word(norm), back(parts)));
+                    }
                 }
                 let Some(Step::List { entries, .. }) = job.last_mut() else {
                     unreachable!("a chunk ends with its writes")
@@ -1258,13 +1375,14 @@ mod tests {
 
     #[test]
     fn a_linked_op_s_credit_words_are_distinct() {
-        let mut words: Vec<u32> = (0..ROWS_A_UNIT).map(ready_word).collect();
-        words.extend([0, 1].map(squares_word));
-        words.sort();
-        words.dedup();
-        assert_eq!(words.len(), ROWS_A_UNIT + 2);
-        // A unit of one row counts its inverses in the first alone.
-        assert_ne!(OPEN, ready_word(0));
-        assert!([0, 1].iter().all(|&n| squares_word(n) != OPEN));
+        let distinct = |mut words: Vec<u32>| {
+            let n = words.len();
+            words.sort_unstable();
+            words.dedup();
+            assert_eq!(words.len(), n, "{words:?}");
+        };
+        let sums = [0, 1].map(squares_word);
+        distinct((0..ROWS_A_UNIT).map(ready_word).chain(sums).collect());
+        distinct((0..HALVES).flat_map(half_words).chain(sums).collect());
     }
 }

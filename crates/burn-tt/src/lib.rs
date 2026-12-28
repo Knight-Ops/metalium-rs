@@ -76,6 +76,7 @@ pub use ops::chosen::{
 pub use ops::delta_rule::{delta_rule, delta_wy, delta_wy_raw, delta_wy_raw_from};
 #[doc(hidden)]
 pub use ops::delta_rule::{delta_rule_one_op, set_delta_rule_one_op};
+pub use ops::grouped_filter::{grouped_filter, grouped_filter_on, FILTER_GROUP};
 pub use ops::index::write_rows;
 #[doc(hidden)]
 pub use ops::norm::{
@@ -122,7 +123,7 @@ pub use server::{
     SessionSlot, SortedBuffers, TraceRun,
 };
 #[doc(hidden)]
-pub use server::{one_card_unused, Zeros};
+pub use server::{one_card_unused, GroupedFilter, Zeros};
 pub use tensor::kept_made;
 #[cfg(feature = "fusion")]
 pub use tensor::TtHandle;

@@ -2250,7 +2250,7 @@ pub fn host_dma_jobs(
         .collect()
 }
 
-/// Packed tiles (`slot` bytes a tile, its data from [`TILE_DATA`] in, `data` bytes long) moved
+/// Packed tiles (`slot` bytes a tile, its values from `values` in, `data` bytes long) moved
 /// from host memory to their slots in `placement`, by the card: in host memory tile `k` is at
 /// `host + (k - tiles.start) * slot`, the same stride as its batch in L1. One job a unit, each a
 /// contiguous run of the tiles, in batches of [`HOST_DMA_BATCH`] alternating halves of its
@@ -2261,14 +2261,14 @@ pub fn host_dma_jobs(
 pub fn host_packed_upload_jobs(
     placement: &Placement,
     slot: u64,
-    data: u64,
+    [values, data]: [u64; 2],
     tiles: std::ops::Range<usize>,
     host: u64,
     units: usize,
 ) -> Vec<Job> {
     use tt_isa::dm::op;
     assert!(
-        slot % 64 == 0 && TILE_DATA + data <= slot,
+        slot % 64 == 0 && values + data <= slot,
         "a packed tile fits its slot"
     );
     let len = tiles.len();
@@ -2304,8 +2304,8 @@ pub fn host_packed_upload_jobs(
                                     op::WRITE,
                                     to.channel().index() as u32,
                                     0,
-                                    (to.offset() + TILE_DATA) as u32,
-                                    (l1 + k as u64 * slot + TILE_DATA) as u32,
+                                    (to.offset() + values) as u32,
+                                    (l1 + k as u64 * slot + values) as u32,
                                     data as u32,
                                     0,
                                     0,
@@ -17892,20 +17892,28 @@ mod tests {
             }
             assert_eq!(p[4..], q[5..], "the later chunks");
             // Both halves end at the arena's end.
-            let half = u64::from(early[5][3] - early[0][3]);
-            assert_eq!(u64::from(early[5][3]) + half, data.end);
+            let half = u64::from(early[0][3] - early[5][3]);
+            assert_eq!(u64::from(early[0][3]) + half, data.end);
         }
-        // An op before that planned into the ring, into its lower half alone, or one not known: neither
-        // chunk is read ahead, the records what they were.
-        let lower = u64::from(records(&plain[0])[0][0][3]);
+        // An op before that planned into the ring's lower half alone: the first chunk, in the upper, is
+        // read ahead. One that planned over both halves, or one not known: neither is, the
+        // records what they were.
+        let lower = u64::from(records(&plain[0])[2][0][3]);
         let mut some = vec![Some(data.end); units];
         some[1] = Some(lower + 64);
         some[2] = Some(lower);
         some[3] = None;
         for (j, (p, q)) in plain.iter().zip(&jobs(&some)).enumerate() {
             let (p, q) = (records(p), records(q));
-            if j == 2 {
+            if j == 1 {
                 assert_eq!(q.len(), p.len() + 1, "job {j}");
+                assert_eq!(q[0].len(), 5, "one record");
+                assert!(u64::from(q[0][0][3]) >= lower + 64, "the upper half's");
+                assert_eq!(q[1].last().unwrap()[..2], [op::WAIT, WAIT_PREFETCH]);
+                assert_eq!(p[1..], q[2..], "the second chunk and later");
+            } else if j == 2 {
+                assert_eq!(q.len(), p.len() + 1, "job {j}");
+                assert_eq!(q[0].len(), 10, "two records");
             } else {
                 assert_eq!(p, q, "job {j}");
             }

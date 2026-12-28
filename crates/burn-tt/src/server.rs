@@ -1049,6 +1049,16 @@ pub trait Engine {
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         Err(unsupported())
     }
+    /// A filter of two taps over blocks of rows, its coefficients a group of columns'
+    /// (`Session::grouped_filter`): `ids` the projected coefficients, the fixed ones of each tap, the
+    /// stream added where `shape` has one, and the one or two parts filtered.
+    fn grouped_filter(
+        &mut self,
+        _ids: &[BufferId],
+        _shape: GroupedFilter,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// Fused L1-resident hyper-connection read mix (`Session::hyper_read_mix`).
     fn hyper_read_mix(
         &mut self,
@@ -4146,6 +4156,38 @@ impl DramBuffers {
         Ok(made.map(|t| self.insert_any(t)).collect())
     }
 
+    pub fn grouped_filter<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        ids: &[BufferId],
+        shape: GroupedFilter,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let t: Vec<_> = ids
+            .iter()
+            .map(|&id| self.operand(id))
+            .collect::<Result<_, _>>()?;
+        let parts = 3 + usize::from(shape.add);
+        if t.len() <= parts {
+            return Err(TtError::Device(format!(
+                "a grouped filter of {} buffers",
+                t.len()
+            )));
+        }
+        let out = s
+            .grouped_filter(tt_kernels::grouped_filter::Filter {
+                parts: &t[parts..].iter().collect::<Vec<_>>(),
+                projected: &t[0],
+                taps: shape.taps,
+                fixed: [&t[1], &t[2]],
+                add: shape.add.then(|| &t[3]),
+                block: shape.block,
+                out: shape.out,
+                stack: None,
+            })
+            .map_err(TtError::from)?;
+        Ok(self.insert_any(out))
+    }
+
     pub fn hyper_read_mix<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -5574,11 +5616,7 @@ pub(crate) fn store_experts(
 ) -> BufferId {
     let tiles = rows.div_ceil(32) * cols.div_ceil(32);
     let bytes = match format {
-        Some(f) => {
-            tiles
-                * (tt_isa::format::TileFormat::new(f.l1_format()).tile_bytes()
-                    - tt_isa::dm::TILE_DATA as usize)
-        }
+        Some(f) => tiles * tt_isa::format::TileFormat::new(f.l1_format()).data_bytes(),
         None => rows * cols * 4,
     };
     crate::traffic::uploaded_bytes(rows, cols, bytes as u64);
@@ -5608,7 +5646,7 @@ pub(crate) fn upload_bfp(
 ) -> BufferId {
     let packed = tt_isa::format::TileFormat::new(format.l1_format());
     let tiles = rows.div_ceil(32) * cols.div_ceil(32);
-    let bytes = tiles * (packed.tile_bytes() - tt_isa::dm::TILE_DATA as usize);
+    let bytes = tiles * packed.data_bytes();
     crate::traffic::uploaded_bytes(rows, cols, bytes as u64);
     crate::report::uploaded_bytes(bytes as u64);
     submit(
@@ -5635,7 +5673,7 @@ pub(crate) fn upload_bfp_source(
     let [rows, cols] = dims;
     let packed = tt_isa::format::TileFormat::new(format.l1_format());
     let tiles = rows.div_ceil(32) * cols.div_ceil(32);
-    let bytes = tiles * (packed.tile_bytes() - tt_isa::dm::TILE_DATA as usize);
+    let bytes = tiles * packed.data_bytes();
     crate::traffic::uploaded_bytes(rows, cols, bytes as u64);
     crate::report::uploaded_bytes(bytes as u64);
     submit(
@@ -6426,6 +6464,36 @@ pub(crate) fn sum_norm_add(
         move |engine, map| {
             let ids: Vec<_> = ids.iter().map(|&i| map.get(i)).collect::<Result<_, _>>()?;
             engine.sum_norm_add(&ids, eps, then)
+        },
+    )
+}
+
+/// What a grouped filter is besides its tensors (`Engine::grouped_filter`).
+#[derive(Clone, Copy, Debug)]
+pub struct GroupedFilter {
+    /// The first column of each tap's projected coefficients.
+    pub taps: [usize; 2],
+    pub add: bool,
+    /// Rows of a block.
+    pub block: usize,
+    pub out: Elem,
+}
+
+/// A filter of two taps over blocks of rows (`Engine::grouped_filter`), without waiting: `dims`.
+pub(crate) fn grouped_filter(
+    device: TtDevice,
+    ids: Vec<BufferId>,
+    shape: GroupedFilter,
+    dims: [usize; 2],
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "grouped_filter",
+        device,
+        dims,
+        || "a grouped filter".into(),
+        move |engine, map| {
+            let ids: Vec<_> = ids.iter().map(|&i| map.get(i)).collect::<Result<_, _>>()?;
+            engine.grouped_filter(&ids, shape)
         },
     )
 }
@@ -8370,6 +8438,14 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.sum_norm_add(&mut *self.session, ids, eps, then)
     }
+    fn grouped_filter(
+        &mut self,
+        ids: &[BufferId],
+        shape: GroupedFilter,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.grouped_filter(&mut *self.session, ids, shape)
+    }
     fn hyper_read_mix(
         &mut self,
         m_low: BufferId,
@@ -10263,6 +10339,14 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         self.buffers
             .sum_norm_add(self.fabric.chips[0].session(), ids, eps, then)
+    }
+    fn grouped_filter(
+        &mut self,
+        ids: &[BufferId],
+        shape: GroupedFilter,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.buffers
+            .grouped_filter(self.fabric.chips[0].session(), ids, shape)
     }
     fn hyper_read_mix(
         &mut self,

@@ -181,7 +181,8 @@ fn chunk_roles(
     use crate::datapath::{pack_dest_units, tile_base_units as units};
     let slots = route.slots();
     let live = LiveRows::All;
-    let pair = pair_code((c.a_at, c.b_at), route.src_formats(), fidelity, false, live);
+    let fmts = route.src_formats();
+    let pair = pair_code((c.a_at, c.b_at), fmts, fidelity, false, live);
     let by = |u: u32| {
         *pair
             .ub
@@ -217,7 +218,7 @@ fn chunk_roles(
     let mut unpack = crate::code::Code::plain(setup(pair.prelude));
     let p = &mut unpack.ins;
     for (r, &gpr) in A_GPR[..c.rows].iter().enumerate() {
-        set(p, gpr, units(c.a_at + (r * c.laid) as u64 * slots.a));
+        set(p, gpr, fmts.a_base(c.a_at + (r * c.laid) as u64 * slots.a));
     }
     let (across, down) = if c.b_by_column {
         (c.laid, 1)
@@ -225,7 +226,7 @@ fn chunk_roles(
         (1, c.cols)
     };
     for (t, &gpr) in B_GPR[..c.cols].iter().enumerate() {
-        set(p, gpr, units(c.b_at + (t * across) as u64 * slots.b));
+        set(p, gpr, fmts.b_base(c.b_at + (t * across) as u64 * slots.b));
     }
     set(p, A_STEP, units(slots.a));
     set(p, B_STEP, units(down as u64 * slots.b));
@@ -361,7 +362,7 @@ fn chunk_roles(
     // Pack.
     let mut pack = Vec::new();
     if let Some((out, at)) = c.last {
-        let out0 = at + TILE_DATA;
+        let out0 = at + out_tile(out).data_offset();
         let mut pw = ConfigWords::new();
         crate::datapath::pack_config(&mut pw, out0);
         pw.set(thcon::THCON_SEC0_REG1_Out_data_format, out_format(out))
@@ -1002,9 +1003,12 @@ pub(crate) fn jobs(
                                         op::WRITE,
                                         to.channel().index() as u32,
                                         0,
-                                        (to.offset() + TILE_DATA) as u32,
-                                        (out_at + TILE_DATA + t as u64 * TILE_SLOT) as u32,
-                                        (TileFormat::BFP8.tile_bytes() as u64 - TILE_DATA) as u32,
+                                        (to.offset() + out_tile(out).data_offset()) as u32,
+                                        (out_at
+                                            + out_tile(out).data_offset()
+                                            + t as u64 * TILE_SLOT)
+                                            as u32,
+                                        out_tile(out).data_bytes() as u32,
                                         0,
                                         0,
                                     ]

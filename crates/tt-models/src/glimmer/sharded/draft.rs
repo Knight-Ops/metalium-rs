@@ -35,10 +35,13 @@ type Matrices<'a, B> = &'a dyn Fn(&[(&str, Range<usize>)], Range<usize>) -> Tens
 /// The two-tap filters around a sublayer.
 #[derive(Clone, Debug)]
 struct Conv<B: Backend> {
-    /// `[side][tap]`, `[1, 1, hidden]`.
-    fixed: [[Tensor<B, 3>; 2]; 2],
+    /// `[side][tap]`, `[_, hidden]`: one row, or a tile row of equal rows where the card's op for a
+    /// filter reads them (`burn_tt::grouped_filter`).
+    fixed: [[Tensor<B, 2>; 2]; 2],
     /// `[hidden, 2 sides x 2 taps x groups]`.
     projection: Tensor<B, 2>,
+    /// Columns of a group.
+    group: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -201,38 +204,65 @@ impl<B: Backend> Conv<B> {
     ) -> Self {
         let h = cfg.hidden;
         let base = weights.vector(&format!("{name}.base_kernel"));
+        let rows = match burn_tt::grouped_filter_on::<B>(device, h, cfg.block) {
+            true => TILE_ROWS,
+            false => 1,
+        };
         let fixed = |side: usize, tap: usize| {
             let at = (2 * side + tap) * h;
-            let row = TensorData::new(base[at..at + h].to_vec(), [1, 1, h]);
+            let row = TensorData::new(base[at..at + h].repeat(rows), [rows, h]);
             Tensor::from_data(row, (device, DType::F32))
         };
         let projection = format!("{name}.kernel_projection");
         Self {
             fixed: [0, 1].map(|side| [0, 1].map(|tap| fixed(side, tap))),
             projection: matrix(&[(&projection, 0..4 * (h / cfg.conv_group))], 0..h),
+            group: cfg.conv_group,
         }
     }
 
-    /// Filter `side` over the block's rows `x` (`[1, m, hidden]`), by the projected `coefficients`.
+    /// Filter `side` over the block's rows, the sum of `parts` (`[1, m, hidden]`), by the projected
+    /// `coefficients`, and the stream `add` added: the card's one op, or its composition, which is
+    /// not bit for bit the same. The result is rounded once to `dtype`.
+    #[allow(clippy::too_many_arguments)]
     fn filter(
         &self,
         spread: &Tensor<B, 2>,
         block: &Block<B>,
-        x: Tensor<B, 3>,
+        parts: Vec<Tensor<B, 3>>,
         coefficients: &Tensor<B, 3>,
         side: usize,
+        add: Option<&Tensor<B, 3>>,
+        dtype: DType,
     ) -> Tensor<B, 3> {
-        let [one, m, h] = x.dims();
+        let [one, m, h] = parts[0].dims();
         let groups = spread.dims()[0];
+        let taps = [0, 1].map(|tap| (2 * side + tap) * groups);
+        let fixed = &self.fixed[side];
+        let rows = coefficients.clone().reshape([m, 4 * groups]);
+        let one_op = (self.group == burn_tt::FILTER_GROUP).then(|| {
+            let parts: Vec<_> = parts.iter().collect();
+            let fixed = [&fixed[0], &fixed[1]];
+            burn_tt::grouped_filter(&parts, &rows, taps, fixed, add, block.r, dtype)
+        });
+        if let Some(y) = one_op.flatten() {
+            return y;
+        }
+        let x = parts.into_iter().map(|p| cast(p, DType::F32));
+        let x = x.reduce(|a, b| a + b).expect("a part a shard");
         let at = |tap: usize| {
-            let own = coefficients
-                .clone()
-                .narrow(2, (2 * side + tap) * groups, groups);
-            self.fixed[side][tap].clone() + product(own, spread)
+            let own = coefficients.clone().narrow(2, taps[tap], groups);
+            let fixed = fixed[tap].clone().narrow(0, 0, 1).reshape([1, 1, h]);
+            fixed + product(own, spread)
         };
         let before = x.clone().reshape([m, h]).select(0, block.before.clone());
         let before = before.reshape([one, m, h]) * block.follows.clone();
-        at(0) * x + at(1) * before
+        let y = at(0) * x + at(1) * before;
+        let y = match add {
+            Some(add) => add.clone() + y,
+            None => y,
+        };
+        cast(y, dtype)
     }
 }
 
@@ -549,16 +579,12 @@ impl<B: Backend> ShardedGlimmer<B> {
             })
             .collect();
         let mut state = cache.state.clone();
-        let summed = |parts: Vec<Tensor<B, 3>>| -> Vec<Tensor<B, 3>> {
-            let all = match self.of {
+        // Every shard's parts of a row-parallel product, on each.
+        let crossed = |parts: Vec<Tensor<B, 3>>| -> Vec<Vec<Tensor<B, 3>>> {
+            match self.of {
                 1 => parts.into_iter().map(|p| vec![p]).collect(),
                 _ => self.link.all(parts),
-            };
-            let sum = |parts: Vec<Tensor<B, 3>>| {
-                let parts = parts.into_iter().map(|p| cast(p, DType::F32));
-                parts.reduce(|a, b| a + b).expect("a part a shard")
-            };
-            all.into_iter().map(sum).collect()
+            }
         };
         for l in 0..cfg.layers {
             let (mut parts, mut coefficients) = (Vec::new(), Vec::new());
@@ -567,8 +593,8 @@ impl<B: Backend> ShardedGlimmer<B> {
                 let x = layer.input_norm.forward(xs[s].clone(), DType::F32);
                 let conv = &layer.attention_conv;
                 let c = product(cast(x.clone(), self.operand), &conv.projection);
-                let x = conv.filter(&shard.spread, blocks[s], x, &c, 0);
-                let x = cast(x, self.operand);
+                let (spread, block) = (&shard.spread, blocks[s]);
+                let x = conv.filter(spread, block, vec![x], &c, 0, None, self.operand);
                 let rope = &passes[s].own_rope;
                 let (rows, bias) = &at[s];
                 let new = draft.keys_values(layer, x.clone(), n, rope, self.kv);
@@ -595,11 +621,11 @@ impl<B: Backend> ShardedGlimmer<B> {
                 parts.push(product_as(y, &layer.o, self.operand));
                 coefficients.push(c);
             }
-            for (s, y) in summed(parts).into_iter().enumerate() {
+            for (s, parts) in crossed(parts).into_iter().enumerate() {
                 let shard = &draft.shards[s];
                 let conv = &shard.layers[l].attention_conv;
-                let y = conv.filter(&shard.spread, blocks[s], y, &coefficients[s], 1);
-                xs[s] = xs[s].clone() + y;
+                let (c, x) = (&coefficients[s], Some(&xs[s]));
+                xs[s] = conv.filter(&shard.spread, blocks[s], parts, c, 1, x, DType::F32);
             }
             let (mut parts, mut coefficients) = (Vec::new(), Vec::new());
             for (s, shard) in draft.shards.iter().enumerate() {
@@ -607,8 +633,8 @@ impl<B: Backend> ShardedGlimmer<B> {
                 let x = layer.mlp_norm.forward(xs[s].clone(), DType::F32);
                 let conv = &layer.mlp_conv;
                 let c = product(cast(x.clone(), self.operand), &conv.projection);
-                let x = conv.filter(&shard.spread, blocks[s], x, &c, 0);
-                let x = cast(x, self.operand);
+                let (spread, block) = (&shard.spread, blocks[s]);
+                let x = conv.filter(spread, block, vec![x], &c, 0, None, self.operand);
                 let part = Part {
                     operand: self.operand,
                     stored: None,
@@ -616,11 +642,11 @@ impl<B: Backend> ShardedGlimmer<B> {
                 parts.push(swiglu(x, &layer.gate_up, &layer.down, part));
                 coefficients.push(c);
             }
-            for (s, y) in summed(parts).into_iter().enumerate() {
+            for (s, parts) in crossed(parts).into_iter().enumerate() {
                 let shard = &draft.shards[s];
                 let conv = &shard.layers[l].mlp_conv;
-                let y = conv.filter(&shard.spread, blocks[s], y, &coefficients[s], 1);
-                xs[s] = xs[s].clone() + y;
+                let (c, x) = (&coefficients[s], Some(&xs[s]));
+                xs[s] = conv.filter(&shard.spread, blocks[s], parts, c, 1, x, DType::F32);
             }
         }
         // Each shard's likeliest tokens of its share of the vocabulary, then of all of them.

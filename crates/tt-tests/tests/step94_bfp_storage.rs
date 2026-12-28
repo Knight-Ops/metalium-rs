@@ -411,8 +411,9 @@ fn special_groups_and_physical_mutants_follow_measured_conversion() {
         let input = s.upload(&values, 32, 32).unwrap();
         for format in [BfpFormat::Bfp8, BfpFormat::Bfp4, BfpFormat::Bfp2] {
             let packed = s.bfp_from_f32(&input, format).unwrap();
-            let mut original = s.download_bfp_raw(&packed).unwrap().remove(0);
-            original.resize(format.slot_bytes() as usize, 0);
+            let original = s.download_bfp_raw(&packed).unwrap().remove(0);
+            let header = format.tile_image().header_bytes();
+            assert_eq!(original.len() - header, format.slot_bytes() as usize);
             let window = s
                 .device()
                 .alloc_window(tt_device::tlb::WindowKind::FourGib)
@@ -422,7 +423,7 @@ fn special_groups_and_physical_mutants_follow_measured_conversion() {
                 .iter_mut()
                 .for_each(|e| *e = e.wrapping_add(1));
             s.device()
-                .dram_write(&window, packed.slot(0), &wrong)
+                .dram_write(&window, packed.slot(0), &wrong[header..])
                 .unwrap();
             assert_ne!(
                 s.download_bfp(&packed).unwrap(),
@@ -449,7 +450,7 @@ fn special_groups_and_physical_mutants_follow_measured_conversion() {
                 }
             }
             s.device()
-                .dram_write(&window, packed.slot(0), &wrong)
+                .dram_write(&window, packed.slot(0), &wrong[header..])
                 .unwrap();
             assert_ne!(
                 s.download_bfp(&packed).unwrap(),

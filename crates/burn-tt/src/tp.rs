@@ -83,8 +83,8 @@ use tt_kernels::tensor::{Block, BlockMove, BlockOperand, DramTensor, Elem, Layou
 
 use crate::error::TtError;
 use crate::server::{
-    BlockArg, BufferId, DramBuffers, Engine, GenericTraceRun, InputPayload, OutputKind,
-    OutputPayload, PowArg, SortedBuffers, TraceRun,
+    BlockArg, BufferId, DramBuffers, Engine, GenericTraceRun, GroupedFilter, InputPayload,
+    OutputKind, OutputPayload, PowArg, SortedBuffers, TraceRun,
 };
 use crate::{ElementwiseMode, MatmulMode};
 
@@ -4235,6 +4235,23 @@ where
             out.push((id, a.1));
         }
         Ok(out)
+    }
+    fn grouped_filter(
+        &mut self,
+        ids: &[BufferId],
+        shape: GroupedFilter,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let local = self.any_local(&ids.iter().map(|&i| Some(i)).collect::<Vec<_>>());
+        if local {
+            return self.local_op("grouped_filter", |bf, s, m| {
+                let ids: Vec<_> = ids.iter().map(|&i| m.id(i)).collect::<Result<_, _>>()?;
+                bf.grouped_filter(s, &ids, shape)
+            });
+        }
+        self.rep_op("grouped_filter", |bf, s, m| {
+            let ids: Vec<_> = ids.iter().map(|&i| m.id(i)).collect::<Result<_, _>>()?;
+            bf.grouped_filter(s, &ids, shape)
+        })
     }
     fn hyper_read_mix(
         &mut self,

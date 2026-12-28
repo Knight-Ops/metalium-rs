@@ -813,6 +813,8 @@ pub const SMOKE: &[&str] = &[
     // Its traced chunk with the products streaming their weights and without: the same logits.
     "step398_glimmer::a_chunk_s_streamed",
     "step399_sum_norm_add::",
+    // A filter of a draft's over blocks of rows, bit for bit its programs, eager and replayed.
+    "step483_grouped_filter::",
     // A product of a few rows reading them stacked, bit for bit the product of `A`'s own tiles.
     "step406_stacked_rows::",
     "step34_batching::several_lists_per_unit_queued",
