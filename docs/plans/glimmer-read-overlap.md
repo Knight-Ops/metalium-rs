@@ -10,11 +10,12 @@ The model: [README](../../crates/tt-models/src/glimmer/README.md). Products and 
 
 ## Where it stands
 
-The whole model takes **69.6 ms** a round (`1798454818`); its reads, 16.2 GB a card at 487 GB/s, take 33. The measurements:
+The whole model takes **68.0 ms** a round (`1798462886`); its reads, 15.3 GB a card at 487 GB/s, take 31.4. A round with sampled
+tokens costs 5-10 ms more. The measurements: [tiles without padding](../learnings/performance-log.md#block-float-tiles-without-header-or-padding-2026-12-28-cards-0-and-1),
 [what read-ahead can give](../learnings/performance-log.md#a-first-chunk-of-weights-read-under-attention-and-what-read-ahead-can-give-2026-12-28-cards-0-and-1),
 [what holds the products' reads](../learnings/performance-log.md#a-second-read-ahead-queued-behind-the-first-and-what-holds-the-products-reads-2026-12-28-cards-0-and-1).
 
-- **Not converged; it needs a structural change.** The ratio to the floor is 2.1, over 1.8.
+- **Not converged; it needs a structural change.** The ratio to the floor is 2.2, over 1.8.
 - **The products' reads are not slow by themselves.** Alone they run at 467-500 GB/s, whatever the reads in flight or their order. `gate|up` gets ~400 in the
   model: nothing for its first ~28 us, then a little less than alone.
 - **The rest is time in which nothing is read.** A layer reads at 306 GB/s on average. From `q|k|v`'s end to `o`'s start, ~210 us of ~1,035, at 100 GB/s.
@@ -28,10 +29,9 @@ The whole model takes **69.6 ms** a round (`1798454818`); its reads, 16.2 GB a c
 
 ## Work, in order
 
-- [ ] **BFP8 tiles without padding.** 1,088 bytes a tile, not 1,152: 5.6% fewer bytes in every weight read (floor 33 -> 31.4 ms), 5.6% more tiles in the same ring, and
-  about 5.6% less GDDR for the weights. The unpacker reads from `(address + 1) * 16` and never the header itself (`UNPACR_Regular.md`), so an address one step lower
-  reads a tile that has none. It helps every model with BFP8 weights. Screen it first on one product on one card; go on if that product gains at least 3%.
-  To change: `TileFormat::slot_bytes`, the host's packer (`tt_layout::bfp`), the unpack addresses, the card's own conversions, saved traces.
+- [ ] **Sampled rounds without the whole vocabulary.** A client that samples as the authors advise (temperature 1, top-k 64, top-p 0.95) makes the host read 32 rows of
+  202,048 logits a round and sort them. The card should give each row's largest values and their ids instead; only a sampler that needs more (no top-k, or a larger one) reads all.
+  A draw must be the one the full logits give. Measure a sampled round of the whole model first, and find why a process that takes its block choices from the cache samples 5-6 ms slower.
 - [ ] **Decide on overlap.** `gate|up`'s read-ahead under attention, behind `o`'s, on more units than its own 90 or in a
   larger ring. An upper bound first, from the L1 that attention and the ops around it leave free. Go on only if it could gain at least 3 ms of the round; otherwise record the bound in `failed-approaches.md`.
 - [ ] **A short design, signed off by the owner before code:** under which ops a product's later chunks may be read, where they

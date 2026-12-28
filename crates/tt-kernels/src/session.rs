@@ -5332,9 +5332,8 @@ impl<T: Transport> Session<T> {
         pack: PackTiles<'_>,
     ) -> Result<crate::bfp::BfpTensor, TensorError> {
         let span = crate::startup::span(crate::startup::Stage::Upload);
-        let image = format.host().image();
-        let data = (image.total_bytes() - image.header_bytes()) as u64;
-        debug_assert_eq!(image.header_bytes() as u64, tt_isa::dm::TILE_DATA);
+        let stored = tt_isa::format::TileFormat::new(format.l1_format());
+        let data = stored.data_bytes() as u64;
         let grid = [rows.div_ceil(32), cols.div_ceil(32)];
         let tiles = grid[0] * grid[1];
         let slot = format.slot_bytes();
@@ -5365,6 +5364,7 @@ impl<T: Transport> Session<T> {
         data: u64,
     ) -> Result<(), TensorError> {
         let tiles = t.tile_count();
+        let values = tt_isa::format::TileFormat::new(t.format().l1_format()).data_offset();
         if self.staging().is_some() && self.capture.is_none() {
             let per = HOST_DMA_STAGING / slot;
             for first in (0..tiles).step_by(per) {
@@ -5375,11 +5375,7 @@ impl<T: Transport> Session<T> {
                     let span = crate::startup::span(crate::startup::Stage::Tilize);
                     span.bytes(n as u64 * data);
                     host.with_bytes(&mut |buf| {
-                        pack(
-                            first..first + n,
-                            &mut buf[at + tt_isa::dm::TILE_DATA as usize..],
-                            slot,
-                        )
+                        pack(first..first + n, &mut buf[at + values as usize..], slot)
                     });
                 }
                 let base = host.noc_address() + at as u64;
@@ -5387,7 +5383,7 @@ impl<T: Transport> Session<T> {
                 let jobs = tensor::host_packed_upload_jobs(
                     &t.placement,
                     slot as u64,
-                    data,
+                    [values, data],
                     first..first + n,
                     base,
                     units,
@@ -5399,11 +5395,7 @@ impl<T: Transport> Session<T> {
             return Ok(());
         }
         let mut images = vec![0u8; tiles * slot];
-        pack(
-            0..tiles,
-            &mut images[tt_isa::dm::TILE_DATA as usize..],
-            slot,
-        );
+        pack(0..tiles, &mut images[values as usize..], slot);
         let Session { dev, dram, .. } = self;
         let d = dram
             .as_mut()
@@ -5412,9 +5404,9 @@ impl<T: Transport> Session<T> {
             let to = t.slot(tile);
             let range = to
                 .channel()
-                .range(to.offset() + tt_isa::dm::TILE_DATA, data)
+                .range(to.offset() + values, data)
                 .ok_or_else(|| TensorError::Shape("packed upload range overflow".into()))?;
-            let from = tile * slot + tt_isa::dm::TILE_DATA as usize;
+            let from = tile * slot + values as usize;
             dev.dram_write(&d.w4, range, &images[from..from + data as usize])?;
         }
         Ok(())
@@ -5528,8 +5520,7 @@ impl<T: Transport> Session<T> {
         result.and_then(|values| free.map(|()| values))
     }
 
-    /// Diagnostic physical TileImage bytes per tile. The unused header bytes
-    /// have no semantic value. Slot alignment bytes are excluded.
+    /// Diagnostic physical TileImage bytes per tile, a zero header before the stored values.
     pub fn download_bfp_raw(
         &mut self,
         input: &crate::bfp::BfpTensor,
@@ -5543,12 +5534,17 @@ impl<T: Transport> Session<T> {
         (0..input.tile_count())
             .map(|tile| {
                 let slot = input.slot(tile);
-                let mut bytes = vec![0; input.format().tile_image().total_bytes()];
+                let image = input.format().tile_image();
+                let stored = tt_isa::format::TileFormat::new(input.format().l1_format());
+                let mut bytes = vec![0; image.total_bytes()];
                 let range = slot
                     .channel()
-                    .range(slot.offset(), bytes.len() as u64)
+                    .range(
+                        slot.offset() + stored.data_offset(),
+                        stored.data_bytes() as u64,
+                    )
                     .ok_or_else(|| TensorError::Shape("BFP diagnostic range overflow".into()))?;
-                dev.dram_read(&d.w4, range, &mut bytes)?;
+                dev.dram_read(&d.w4, range, &mut bytes[image.header_bytes()..])?;
                 Ok(bytes)
             })
             .collect()

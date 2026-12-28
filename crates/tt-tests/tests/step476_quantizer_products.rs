@@ -27,6 +27,10 @@ use tt_tests::burn_device::{with_device, Config};
 
 type Hidden = Tensor<Flex, 3>;
 
+/// Held from a seed to the last draw it is for: every thread draws from Flex's one generator, so tests
+/// side by side would take each other's numbers, and their models would be other ones each run.
+static DRAWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// `|a - b| / |b|`.
 fn off(a: &[f32], b: &[f32]) -> f64 {
     let sum = |f: &dyn Fn(f64, f64) -> f64| -> f64 {
@@ -110,11 +114,13 @@ fn a_layers_moments_and_outputs_are_the_hosts() {
         eps: 1e-5,
         tied_head: true,
     };
+    let draws = DRAWS.lock().unwrap();
     Flex::seed(&FlexDevice, 473);
     let model = Llama::<Flex>::new(&cfg, &FlexDevice);
     let parameters = model.parameters();
     // Read once, so every clone has the same draw.
     let mut drawn: Vec<_> = parameters.iter().map(|n| model.values(n)).collect();
+    drop(draws);
     // Token 0 is the first channel alone, which every neuron reads strongly.
     for (name, (dims, v)) in parameters.iter().zip(&mut drawn) {
         let n = dims[dims.len() - 1];
@@ -250,12 +256,14 @@ fn a_glimmer_layers_moments_are_the_hosts() {
         output_multiplier: 0.5,
         logit_cap: 20.0,
     };
+    let draws = DRAWS.lock().unwrap();
     Flex::seed(&FlexDevice, 476);
     // Moved to its device a parameter is drawn; a clone of an undrawn one draws its own.
     let held: Vec<Layer<Flex>> = (0..cfg.layers)
         .map(|_| Layer::new(&cfg, &FlexDevice).to_device(&FlexDevice))
         .collect();
     let table = Glimmer::<Flex>::new(&cfg, 0, &FlexDevice).to_device(&FlexDevice);
+    drop(draws);
     let model = Streamed::new(table, cfg.layers, move |i| Ok(held[i].clone()));
     let set: Vec<Hidden> = (0..4)
         .map(|s: i32| {

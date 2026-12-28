@@ -17,6 +17,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
 | [Muse Glimmer 1.5 in fewer bits](#muse-glimmer-15-in-fewer-bits-its-mixes-and-what-one-gains-2026-12-27-cards-0-and-1) | 2026-12-27 | 26.2 GB of 28.3 is the smallest within the floors; 18.0 GB (PCC 0.99 on held-out text) misses them (top-1 94.8%), takes 18% off a step of four, and answers tool calls and Python as well as BFP8 but Rust probably worse; BFP4 and BFP2 weights streamed |
+| [Block-float tiles without header or padding](#block-float-tiles-without-header-or-padding-2026-12-28-cards-0-and-1) | 2026-12-28 | BFP8 1,152 -> 1,088 bytes a tile: Muse Glimmer's round for four users 69.76 -> **68.01 ms** (-2.5%), 0.94 GB a card freed; Qwen4's greedy round -1%, its step level |
 | [A second read-ahead queued behind the first, and what holds the products' reads](#a-second-read-ahead-queued-behind-the-first-and-what-holds-the-products-reads-2026-12-28-cards-0-and-1) | 2026-12-28 | Muse Glimmer's round for four users 72.50 -> **69.63 ms** (-4.0%), twelve layers 29.20 -> 28.53; Qwen4's step +0.2%; alone, the products' reads run at 485 GB/s |
 | [A first chunk of weights read under attention, and what read-ahead can give](#a-first-chunk-of-weights-read-under-attention-and-what-read-ahead-can-give-2026-12-28-cards-0-and-1) | 2026-12-28 | Muse Glimmer's round for four users 73.64 -> **72.52 ms**, twelve layers 29.69 -> 29.10; read-ahead is worth ~5 ms of a round, the present ring at most ~7 more; Qwen4 unchanged |
 | [A draft's filter as one op, and where a Muse Glimmer round's time goes](#a-drafts-filter-as-one-op-and-where-a-muse-glimmer-rounds-time-goes-2026-12-28-cards-0-and-1) | 2026-12-28 | four layers, a round of 8 for four users 23.27 -> 21.03 ms; the whole model 73.6; the round is at about 2.2 times its memory floor: not converged, a structural change is needed |
@@ -467,6 +468,31 @@ job an arm, medians of its two passes:
 | the same, every slot sampled | 53.74, 53.77 | 44.34, 44.39 |
 | a chunk of 960 | 268.5, 263.3 | 262.1, 254.0 (-3%) |
 | GDDR free a card | 16.07 GB | 21.18 |
+
+## Block-float tiles without header or padding (2026-12-28, cards 0 and 1)
+
+Performance contract, HiFi2, BFP8 weights, release; Glimmer tensor parallel over two cards, four users, rounds of 8 greedy tokens; medians, host clock.
+
+**The change.** A block-float tile kept a 16-byte header, which no unpacker reads, and 48 bytes of padding after it. Its slot is now its exponents and datums alone: BFP8 1,152 -> 1,088
+bytes, BFP4 640 -> 576, BFP2 384 -> 320. The unpacker's base is 16 bytes before the slot (`TileFormat::image_at`). A read of weights is 5.6% shorter, and a ring holds as many more tiles.
+
+| | before (`91aa8c89`) | after |
+|---|--:|--:|
+| 12 layers, a round (A B B A) | 28.652, 28.456 ms (`1798462440`, `1798462843`) | **27.987, 27.570** (`1798462485`, `1798462802`) |
+| the same, a chunk of 128 (60 runs) | 29.338, 29.265 | 29.121, 29.133 |
+| whole model, eight replies | 69.763 (`1798463340`) | **68.009** (`1798462886`) |
+| GDDR free, a card | 13.714 GB | 14.657 |
+| Qwen4, a decode step (A B B A) | 50.786, 50.905 (`1798463660`, `1798464322`) | 50.712, 50.777 (`1798463797`, `1798464187`) |
+| Qwen4, a greedy round | 92.03, 91.73 | 90.86, 91.12 |
+
+- The replies and the tokens a round (3.78) are the same. Agreement with the F32 model after 7,776 tokens (`1798463503`): top-1 98.96%, top-5 100%, mean PCC 0.99947 over 96 steps.
+- An earlier screen of 1,088-byte slots gave a chunk of 128 -3.0% (`1798458345`, `1798458737`); this pair gives -0.6%.
+- **Gates.** Simulator: every test file that names a block-float format (50), and `step172`, `step173`, `step205`, `step215`, `step216`, `step219`, `step397`, `step49`. Cards: 19 files,
+  103 tests (`1798461733`-`1798461974`), and `step398` on two cards (`1798461981`). `step92` now also checks that a pack leaves the 16 bytes before a tile alone.
+
+**A sampled round is much slower than a greedy one, and has two speeds.** Twelve layers, every slot sampled: ~33 ms in a process that measured its products' blocks itself, 38-39 in one that
+took them from its cache, whichever build. (`1798462485` 32.7 and `1798462802` 38.0 are one build; so are `1798457711` 33.2 and `1798458029` 38.9.) Greedy rounds do not differ. A sampled round
+reads every logit back, 32 rows of 202,048, and draws on the host. What sets the two speeds apart is not known.
 
 ## A second read-ahead queued behind the first, and what holds the products' reads (2026-12-28, cards 0 and 1)
 

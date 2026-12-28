@@ -756,8 +756,9 @@ it; exact integers with a wide spread do: one 1024 and seven 0.5s give 1031, not
 Codes 6, 7 and 15 are BFP8, BFP4 and BFP2 (`step92_bfp_formats`; the host's packer `tt_layout::bfp` is bit for bit the
 card's).
 
-- A tile is a 16-byte header, 64 exponent bytes (one per 16 consecutive datums), then the datums, sub-byte ones low
-  bits first: 1,104, 592 and 336 bytes in slots of 1,152, 640 and 384.
+- A tile is 64 exponent bytes (one per 16 consecutive datums), then the datums, sub-byte ones low bits first: 1,088,
+  576 and 320 bytes, each its whole slot. The unpacker steps over a 16-byte header before them and never reads it
+  (`UNPACR_Regular.md`), so its base is 16 bytes before the slot and those bytes may be another tile's.
 - Packing truncates to BF16, takes the group's largest raw exponent, rounds BFP8 magnitudes half away from zero and
   clamps, then truncates to BFP4 or BFP2. A zero magnitude loses its sign; input subnormals pack to zero; exponent-255
   significands are kept.
