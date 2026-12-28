@@ -6,6 +6,7 @@ affected_paths:
   - "crates/tt-kernels/src/lease.rs"
   - "crates/tt-kernels/src/tensor.rs"
   - "crates/tt-kernels/src/session.rs"
+  - "crates/tt-kernels/src/session/memory.rs"
   - "crates/tt-kernels/src/mesh.rs"
   - "crates/burn-tt/src/tp.rs"
 ---

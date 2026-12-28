@@ -122,7 +122,6 @@ unwraps = 843
 "src/residency.rs" = 6286
 "src/runtime.rs" = 1392
 "src/sandwich.rs" = 1388
-"src/session.rs" = 22120
 "src/sfpu/approx.rs" = 1215
 "src/sfpu/chain.rs" = 1121
 "src/sfpu/interp.rs" = 1044
