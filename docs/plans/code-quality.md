@@ -183,13 +183,13 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
   - Replace `thread_local!` builder state in `sfpu/{mod,solve}.rs`, `sfpu/ops/exp_log.rs` and `sfpu/reduce/math.rs` with explicit builder context; replace library `panic!` in `sfpu/{softmax,kernel}.rs` and `sfpu/reduce/products.rs` with `KernelError`.
 - **Gate:** `cargo test -p tt-kernels` + SFPU simulator gates.
 
-### `W2.D` — `matmul.rs` (5.8k LOC) + `tile_op/` convergence + encoder hygiene
-- **Owned files:** `crates/tt-kernels/src/{matmul.rs,matmul_order.rs,matmul/**,tile_op/**,datapath.rs,fpu.rs,source_banks.rs}`.
+### `W2.D` — `matmul/` + `tile_op/` convergence + encoder hygiene
+- **Owned files:** `crates/tt-kernels/src/{matmul.rs,matmul_order.rs,matmul/**,tile_op/**,datapath.rs,datapath/**,fpu.rs,source_banks.rs}`.
 - **Scope:**
-  - Split `matmul.rs` (5,778L) → `matmul/{mod,prelude,kernels,block_stream,pair_order,host_tilize,cache,tests}.rs`, breaking up `block_stream_kernel_subblocked` (469L) and `whole_pair_code` (283L); deduplicate host tilize/detilize onto `tt-layout`.
+  - Break up `block_stream_kernel_subblocked` (`matmul/subblocked.rs`), `jobs` (`matmul/weight_stream/jobs.rs`) and `whole_pair_code` (`matmul/pair_order.rs`); deduplicate host tilize/detilize (`matmul/host_tilize.rs`) onto `tt-layout`.
   - Adopt `MemoCache` (5 caches) and `KernelConfig` (removing `TT_PAIR_ORDER` panic and raw `u8` `PairOrder`/`DstMutation`/`DST_SUBBLOCKS`).
   - Remove 13 `too_many_arguments` + `type_complexity` allows; replace `tile_op/reuse.rs` raw `u32` credit indices with `CreditSlot` enum.
-  - Replace ~330 repetitive encoder `.unwrap()` chains in `datapath.rs`/`fpu.rs`/`source_banks.rs` with a single infallible internal emit helper.
+  - Replace ~330 repetitive encoder `.unwrap()` chains in `datapath/`, `fpu.rs` and `source_banks.rs` with a single infallible internal emit helper.
   - Converge matmul entry onto `TileOp`/`Microkernel` (retiring `matmul_on`'s host-staged path per `roadmap.md`).
 - **Gate:** `cargo test -p tt-kernels` + matmul simulator/silicon gates.
 
