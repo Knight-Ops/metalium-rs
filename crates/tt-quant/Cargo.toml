@@ -16,10 +16,10 @@ tt-layout.workspace = true
 tt-models.workspace = true
 # The Hessians' and the error feedback's products: burn-flex's own kernel, already in the tree.
 gemm = "0.19"
-memmap2 = "0.9"
-rayon = "1.12"
-safetensors = "0.7"
+memmap2.workspace = true
+rayon.workspace = true
+safetensors.workspace = true
 serde = { workspace = true, features = ["std"] }
 # Costs read back must be those written, to the last bit: scores are kept by their digest.
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2 = "0.10"
