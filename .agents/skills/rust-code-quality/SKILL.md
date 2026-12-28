@@ -20,7 +20,7 @@ once, makes the code worse. `cargo xtask check-quality` holds what is mechanical
 |---|---:|---|
 | Hand-written prod `.rs` file, inline tests not counted | `1,000` LOC | Does it do one job? Split by responsibility, never at a line. Over `2,500` LOC `check-quality` fails it unless `xtask/quality-ratchet.toml` lists it with a reason. |
 | Function body | `120` LOC | Does it have stages with names? Extract those; keep hot/cold `#[inline]` explicit in firmware. A flat `match` or table may be long. |
-| Positional parameters | `5` | Do some belong together, travel together or get swapped by mistake? Bundle those into a type with a meaning. Else keep them, and past Clippy's 7 write the `allow`. |
+| Positional parameters | `5` | Do some belong together, travel together or get swapped by mistake? Bundle those into a type with a meaning. Else keep them, and past Clippy's 7 write the `allow` with its reason: `check-quality` counts those, and the count only goes down. |
 | Core stateful struct | `10` fields | Do groups of fields change together, or does the borrow checker force clones? Compose those into owned sub-structs. |
 | `#[allow(clippy::...)]` | `1` | Is the lint wrong here? Say why in a comment; never module/crate-wide `#![allow(...)]`. |
 

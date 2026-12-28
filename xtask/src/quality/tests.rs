@@ -221,6 +221,13 @@ mod tests { #[allow(clippy::a)] fn g() {} }
 #[cfg_attr(clippy, deny(clippy::a))]
 fn h() { x.allow(clippy::a); }";
     assert_eq!(lines(src, Metric::ClippyAllows), [1, 1, 2, 2, 3, 3, 5, 9]);
+    // Counted by itself, and not in tests.
+    let src = "#[allow(clippy::too_many_arguments, clippy::a)]
+fn f() {}
+#[cfg(test)]
+mod tests { #[allow(clippy::too_many_arguments)] fn g() {} }";
+    assert_eq!(lines(src, Metric::ManyArguments), [1]);
+    assert_eq!(lines(src, Metric::ClippyAllows), [1]);
 }
 
 #[test]

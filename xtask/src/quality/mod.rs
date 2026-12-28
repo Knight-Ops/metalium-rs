@@ -48,6 +48,7 @@ usage: cargo xtask check-quality [--tighten | --list [<crate>]...]
                        hardware can be at fault: tt-serve, tt-device, tt-kmd, and the loaders of any
                        crate (load.rs, loader.rs, checkpoint.rs and folders of those names).
                        Elsewhere one that states what holds is good code, and is not counted
+  many_arguments       functions let off clippy::too_many_arguments, not in test code
   panics               panic!, unreachable!, todo!, unimplemented! and panic_any, in the same places
   undocumented_unsafe  unsafe blocks and impls without a `// SAFETY:` comment right above them
                        or above their statement
@@ -101,6 +102,7 @@ enum Metric {
     ClippyAllows,
     EnvReads,
     Expects,
+    ManyArguments,
     Panics,
     UndocumentedUnsafe,
     Unwraps,
@@ -110,6 +112,7 @@ const METRICS: &[Metric] = &[
     Metric::ClippyAllows,
     Metric::EnvReads,
     Metric::Expects,
+    Metric::ManyArguments,
     Metric::Panics,
     Metric::UndocumentedUnsafe,
     Metric::Unwraps,
@@ -121,6 +124,7 @@ impl Metric {
             Self::ClippyAllows => "clippy_allows",
             Self::EnvReads => "env_reads",
             Self::Expects => "expects",
+            Self::ManyArguments => "many_arguments",
             Self::Panics => "panics",
             Self::UndocumentedUnsafe => "undocumented_unsafe",
             Self::Unwraps => "unwraps",
@@ -131,7 +135,7 @@ impl Metric {
     fn is_for_shipped_code(self) -> bool {
         matches!(
             self,
-            Self::EnvReads | Self::Expects | Self::Panics | Self::Unwraps
+            Self::EnvReads | Self::Expects | Self::ManyArguments | Self::Panics | Self::Unwraps
         )
     }
 
