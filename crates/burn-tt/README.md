@@ -114,7 +114,7 @@ instead; the doc comment is the contract.
 | Attention over long caches ([guide](../../docs/guide/attention.md)) | `attention_online`, `attention_bounded`, `attention_sinks`, `attention_partials`, `attention_chosen`, `select_blocks`, `write_block_cache` |
 | Mixture of experts ([guide](../../docs/guide/mixture-of-experts.md)) | `matmul_routed`, `matmul_grouped`, `route_pages`, `top_k_pick_normalize`, `moe_grouped_fused` |
 | Linear attention, short convolutions | `delta_rule`, `delta_wy`, `causal_conv` |
-| Selection, sampling | `top_k_ids`, `wide_top_k_ids`, `fold_row` |
+| Selection, sampling | `top_k_ids`, `wide_top_k_ids`, `top_k_candidates`, `fold_row` |
 
 ## Seeing what ran
 

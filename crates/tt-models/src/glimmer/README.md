@@ -80,9 +80,11 @@ the two are one cache.
   the global layers' keys and values, copied there a chunk at a time as the prompt is read, about 6.4 MB a card each, and
   the rings whole at its end, about 61 MB a card. It can be gone on from where rings were kept, and only there.
 
-**Sampling.** A greedy token is the larger of the two halves' largest. Once any slot draws, every slot's logits are
-read back and the host draws (`choose_on_host`). A reply held to a grammar has its token chosen again from the last
-pass's logits (`choose_again`).
+**Sampling.** A greedy token is the larger of the two halves' largest. Where a slot draws, the host draws from short
+lists of each row's largest logits (`burn_tt::top_k_candidates`, 51 KB a row for 0.8 MB of logits), which say whether they
+hold the `top_k` largest: the token is the one every logit gives. Where they may not, the pass's logits are read back too,
+and at once where a slot has no `top_k` or one over 128. A reply held to a grammar has its token chosen again from the
+last pass's logits (`choose_again`).
 
 **Its own operations:** `burn_tt::attention_bounded` (scores that are bounded need no running maximum, so blocks of
 keys are summed in any number of units), `burn_tt::sum_norm_add` (the parts' sum, the norm, the residual add and the
@@ -146,7 +148,7 @@ another digest).
 |---|---|
 | The preset; four layers past the window; the whole model streamed, against the reference | `tests/glimmer_host.rs` |
 | What a matrix costs in BFP4 and BFP2, a layer on one card: burn-flex's | `step398_glimmer::a_matrix_in_fewer` |
-| First layers on one card; four layers on two; a prompt past the window: burn-flex's | `step398_glimmer` (the first is in the smoke run) |
+| First layers on one card; four layers on two, and draws from short lists; a prompt past the window: burn-flex's | `step398_glimmer` (the first is in the smoke run) |
 | The whole model against `transformers`, four sequences at once | `step398_glimmer::four_sequences_on_two_cards_agree_with_transformers` |
 | The draft against the authors' code: its drafts, candidates and rounds | `tests/glimmer_dflash_host.rs` |
 | Rounds against steps, and what they keep, over eight replies | `silicon_glimmer_transcripts` (a benchmark); `glimmer-acceptance` on a host |

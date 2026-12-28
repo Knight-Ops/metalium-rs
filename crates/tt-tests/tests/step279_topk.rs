@@ -26,6 +26,12 @@
 //!   best first and their places in that order, with no gather (`topk/pairs` alone is charged), and
 //!   `burn_tt::top_k_of_pairs` over the two parts of a row split in two the whole row's pairs.
 //!
+//! - **As short lists for a sampler on the host** (`burn_tt::top_k_candidates`): each row's lists are
+//!   bit for bit the host's (`sfpu::candidates::host`), over one tile row and two, and where they say
+//!   they hold the `k` largest those are burn-flex's by value and place, ties of the last with them.
+//!   Its control: a row whose largest are too many for one list says that it needs the row, and lists
+//!   of another row differ.
+//!
 //! Negative control: the `k`-th best of a row lowered below the `(k + 1)`-th gives the other set.
 
 use burn::tensor::{Int, Tensor, TensorData};
@@ -319,5 +325,82 @@ fn the_k_th_best_lowered_is_the_other_set() {
         assert_ne!(first, second);
         let (got, _) = on_card(&d, &[v], k);
         assert_eq!(got[0], second);
+    });
+}
+
+/// Rows of `n` values, `most` of whose largest lie 512 columns apart, a run's own way apart where it
+/// takes every sixty-fifth tile.
+fn crowded(n: usize, most: usize) -> Vec<f32> {
+    let mut row = row(17, n);
+    for i in 0..most {
+        row[(i * 65 * 32) % n] = 50.0 + i as f32;
+    }
+    row
+}
+
+#[test]
+fn a_row_s_short_lists_hold_its_largest_or_say_they_may_not() {
+    use tt_kernels::sfpu::candidates;
+    with_device(config(), |d| {
+        let widths: &[usize] = match cfg!(feature = "silicon") {
+            true => &[20, 1000, 4096, 16_640, 101_024],
+            false => &[20, 1000, 4096, 16_640],
+        };
+        let (mut held, mut short) = (0, 0);
+        for &n in widths {
+            let mut all: Vec<Vec<f32>> = cases(n).into_iter().map(|(_, v)| v).collect();
+            all.push(crowded(n, 3));
+            all.push(crowded(n, 8));
+            // Into a second tile row.
+            all.extend((all.len()..37).map(|r| row(r as u64, n)));
+            let rows = all.len();
+            let x = Tensor::<TtBackend, 2>::from_data(TensorData::new(all.concat(), [rows, n]), &d);
+            let (got, report) = burn_tt::with_report(|| {
+                let lists = burn_tt::top_k_candidates(&x).expect("native candidates");
+                lists.into_data().to_vec::<f32>().unwrap()
+            });
+            assert_native_model(&report);
+            assert!(report.op("topk/candidates").map_or(0, |s| s.jobs) > 0);
+            let runs = candidates::runs(n.div_ceil(32), tt_kernels::tensor::TOP_K_RUN_MAX);
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            let lists: Vec<&[f32]> = got.chunks_exact(runs * candidates::WIDTH).collect();
+            assert_eq!(lists.len(), rows);
+            for (r, (v, lists)) in all.iter().zip(&lists).enumerate() {
+                assert_eq!(
+                    bits(lists),
+                    bits(&candidates::host(v, runs)),
+                    "[{rows}, {n}]: row {r}"
+                );
+                let parts = [(0, *lists)];
+                assert_eq!(burn_tt::first_of_candidates(&parts), topk::host(v, 1)[0]);
+                for k in [1, 16, 64].into_iter().filter(|&k| k <= n) {
+                    let Some(kept) = burn_tt::largest_of_candidates(&parts, k) else {
+                        short += 1;
+                        continue;
+                    };
+                    held += 1;
+                    let x = Tensor::<Flex, 2>::from_data(
+                        TensorData::new(v.clone(), [1, n]),
+                        &FlexDevice,
+                    );
+                    let edge = x.sort_descending(1).into_data().to_vec::<f32>().unwrap()[k - 1];
+                    let of = v.iter().copied().enumerate().filter(|&(_, x)| x >= edge);
+                    // Equal as numbers: a list's zero has no sign.
+                    assert_eq!(
+                        kept,
+                        of.collect::<Vec<_>>(),
+                        "[{rows}, {n}]: row {r}, top {k}"
+                    );
+                }
+            }
+            // The controls: eight of the largest in one lane's list, and another row's lists.
+            if n == 16_640 {
+                let crowd = cases(n).len() + 1;
+                assert!(burn_tt::largest_of_candidates(&[(0, lists[crowd - 1])], 3).is_some());
+                assert!(burn_tt::largest_of_candidates(&[(0, lists[crowd])], 8).is_none());
+                assert_ne!(bits(lists[rows - 1]), bits(lists[rows - 2]));
+            }
+        }
+        assert!(held > 100 && short > 0, "{held} rows held, {short} short");
     });
 }

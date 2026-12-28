@@ -4640,6 +4640,9 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.rep_op("top_k", |bf, s, m| bf.top_k_pairs(s, m.id(a)?, of_pairs))
     }
+    fn top_k_candidates(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("top_k", |bf, s, m| bf.top_k_candidates(s, m.id(a)?))
+    }
     fn leave_out(
         &mut self,
         a: BufferId,

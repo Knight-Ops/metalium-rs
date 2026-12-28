@@ -70,8 +70,11 @@ pub use ops::block_cache::{
     attention_chosen, attention_chosen_runs, block_cache_shape, blocks_fit, take_blocks,
     write_block_cache, ChosenShape,
 };
+#[doc(hidden)]
+pub use ops::chosen::candidates_on_host;
 pub use ops::chosen::{
-    block_rows, select_blocks, top_k_of_pairs, top_k_pairs, wide_top_k_ids, TOP_PAIRS,
+    block_rows, select_blocks, top_k_candidates, top_k_of_pairs, top_k_pairs, wide_top_k_ids,
+    TOP_PAIRS,
 };
 pub use ops::delta_rule::{delta_rule, delta_wy, delta_wy_raw, delta_wy_raw_from};
 #[doc(hidden)]
@@ -140,6 +143,9 @@ pub use trace::{
 };
 /// Where a model's startup goes, stage by stage: [`tt_kernels::startup`].
 pub use tt_kernels::cache::available_memory;
+pub use tt_kernels::sfpu::candidates::{
+    first_largest as first_of_candidates, largest as largest_of_candidates,
+};
 pub use tt_kernels::startup;
 pub use tt_kernels::tensor::Routed;
 #[doc(hidden)]

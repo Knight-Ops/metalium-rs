@@ -68,6 +68,14 @@ const PROMPTS: [(&str, &str, &str); 8] = [
     ),
 ];
 
+/// As the model's authors advise, and `tt-serve` draws by default.
+const ADVISED: Sampler = Sampler::Sample {
+    temperature: 1.0,
+    top_k: Some(64),
+    top_p: Some(0.95),
+    seed: 0,
+};
+
 /// Replies to `prompts`, a slot each, until every one has ended or has `new` tokens.
 fn replies(
     g: &dyn SlotDecoder,
@@ -153,15 +161,9 @@ fn glimmer_writes_transcripts() {
             let mut all = Vec::new();
             for sampled in [false, true] {
                 for (names, prompts) in PROMPTS.chunks(g.slots()).zip(prompts.chunks(g.slots())) {
-                    let sampler = |i: usize| match sampled {
+                    let sampler = |_: usize| match sampled {
                         false => Sampler::Greedy,
-                        // As the model's authors advise, and `tt-serve` draws by default.
-                        true => Sampler::Sample {
-                            temperature: 1.0,
-                            top_k: Some(64),
-                            top_p: Some(0.95),
-                            seed: i as u64,
-                        },
+                        true => ADVISED,
                     };
                     let out = replies(g, prompts, sampler, new, text.stops());
                     for (((name, ..), prompt), reply) in names.iter().zip(prompts).zip(out) {
@@ -206,7 +208,8 @@ fn first_two(logits: &[f32]) -> [(i32, f32); 2] {
 /// drafted and checked on the cards, `TT_GEN_SLOTS` (4) at a time: how many tokens a round keeps, what
 /// it costs, and where a reply first differs from the one in the file. By rounds of 0 tokens a step
 /// writes each token, and `TT_TRANSCRIPTS_OUT` gets the replies with each token's runner-up and how
-/// far its logit is behind, which a later run prints where it differs.
+/// far its logit is behind, which a later run prints where it differs. With `TT_GEN_SAMPLED` 1 the rounds
+/// draw their tokens as `tt-serve` does by default, for what that costs: other replies, as long.
 #[test]
 #[ignore = "a benchmark; run with cargo xtask bench"]
 fn glimmer_drafts_its_transcripts() {
@@ -233,6 +236,10 @@ fn glimmer_drafts_its_transcripts() {
         })
         .collect();
     let (rows, slots) = (env("TT_GEN_ROUNDS", 8), env("TT_GEN_SLOTS", 4));
+    let sampler = match env("TT_GEN_SAMPLED", 0) {
+        0 => Sampler::Greedy,
+        _ => ADVISED,
+    };
     let config = Config {
         tiles: Some(burn_tt::TileChoice::All),
         fidelity: FIDELITY,
@@ -273,13 +280,13 @@ fn glimmer_drafts_its_transcripts() {
         let mut fresh = Vec::new();
         for (group, seconds) in all.chunks(slots).zip(seconds.chunks(slots)) {
             let mut behind: Vec<Vec<(i32, f32)>> = vec![vec![(-1, 0.0)]; group.len()];
-            let mut draws = Draws::new(0);
+            let mut each: Vec<Draws> = (0..slots).map(|s| Draws::new(s as u64)).collect();
             let mut out: Vec<Vec<i32>> = Vec::new();
             for (slot, (_, prompt, _)) in group.iter().enumerate() {
                 let mut first = None;
                 for (i, part) in prompt.chunks(960).enumerate() {
                     let last = (i * 960 + part.len() == prompt.len())
-                        .then_some((&Sampler::Greedy, &mut draws));
+                        .then_some((&sampler, &mut each[slot]));
                     first = g.chunk(part, i * 960, last).unwrap();
                 }
                 g.commit(slot, prompt.len()).unwrap();
@@ -298,11 +305,10 @@ fn glimmer_drafts_its_transcripts() {
                     last[s] = *o.last().unwrap();
                     positions[s] = group[s].1.len() + o.len() - 1;
                 }
-                let mut each = vec![draws.clone(); slots];
                 let mut picks: Vec<_> = each
                     .iter_mut()
                     .zip(&live)
-                    .map(|(d, live)| live.then_some((&Sampler::Greedy, d)))
+                    .map(|(d, live)| live.then_some((&sampler, d)))
                     .collect();
                 let t = Instant::now();
                 let kept = if rows > 0 {

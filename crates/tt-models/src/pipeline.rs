@@ -1302,8 +1302,12 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
             greedy,
             logits,
             rows: t,
+            ..Default::default()
         };
-        let next = accept(&tokens[1..], |row| of.choose(row, sampler, draws));
+        let next = accept(&tokens[1..], |row| {
+            let token = of.choose(row, sampler, draws);
+            token.expect("a round that draws reads its logits")
+        });
         let mut history = self.sequences[lane].history.lock().unwrap();
         history.extend(&tokens[..next.len()]);
         if t > 1 {
