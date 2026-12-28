@@ -59,6 +59,9 @@ For Blackhole itself use `vendor/tt-isa-documentation/`, `vendor/cfg_defines.h` 
   plan is deleted, not archived. No PR for a spec alone: a short design ships with its code.
 - A decision that binds future work is an ADR in `docs/adr/`.
 - A killed hypothesis or a losing knob gets a row in `failed-approaches.md`, and its code is deleted in the same change.
+- `cargo xtask check-quality` fails on a link, an anchor or a file name in backticks that leads nowhere. A plan names a
+  file that is yet to come as `` `a.rs` → `a/b.rs` ``, `` NEW `a.rs` `` or `` `a.rs` (new) ``; a file of another project goes under
+  `[external]` in `xtask/quality-ratchet.toml`.
 - Cite documents from code by path and section name, never by a plan's step number.
 
 ## Build and check
@@ -78,7 +81,11 @@ cargo test --workspace --features tt-tests/silicon --no-run
 cargo clippy --workspace --all-targets --features tt-tests/silicon -- -D warnings
 cargo xtask check-no-sim-in-ship
 cargo xtask check-no-flex-in-backend
+cargo xtask check-quality
 ```
+
+`check-quality` holds each crate to its ceilings in `xtask/quality-ratchet.toml` (`--help` defines the counts) and finds
+dead references in the Markdown. A change that lowers a count lowers its ceiling too, with `--tighten`; never raise one.
 
 | Change | Also run |
 |---|---|
