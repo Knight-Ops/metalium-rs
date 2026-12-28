@@ -104,7 +104,6 @@ unwraps = 843
 "src/channel.rs" = 1293
 "src/datapath.rs" = 1987
 "src/dm.rs" = 1840
-"src/hyper_fused.rs" = 1751
 "src/l1.rs" = 1294
 "src/link.rs" = 1984
 "src/matmul.rs" = 5800
