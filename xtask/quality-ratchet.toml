@@ -82,12 +82,9 @@ unwraps = 1
 
 [crates.tt-isa.lines]
 "src/backend.rs" = 1080
-"src/eth.rs" = 1175
 "src/matrix.rs" = 1021
 "src/matrix/debug.rs" = 1262
-"src/noc.rs" = 1690
 "src/sfpu/load_macro.rs" = 1516
-"src/tile.rs" = 1373
 
 [crates.tt-kernels]
 clippy_allows = 146
