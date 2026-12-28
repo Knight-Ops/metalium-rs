@@ -722,3 +722,56 @@ fn conversion_sweeps_significand_ties_clamping_and_exponent_boundaries() {
         }
     });
 }
+
+/// A trace reads what `burn_tt::overwrite` puts in its weight's buffer, bit for bit as a product of a
+/// tensor made with those values, and the first values again once they are put back.
+#[test]
+fn a_trace_reads_the_weight_written_over_its_own() {
+    use burn::tensor::{Tensor, TensorData, TensorPrimitive};
+    use burn_tt::storage::{from_source, Rows, StorageFormat};
+    use burn_tt::{InputPayload, OutputPayload, TracedInference, TtBackend, TtTensor};
+    let native = |t: &Tensor<TtBackend, 2>| -> TtTensor {
+        match t.clone().into_primitive() {
+            TensorPrimitive::Float(t) => t,
+            _ => unreachable!("a float tensor"),
+        }
+    };
+    tt_tests::burn_device::with_device(Default::default(), |d| {
+        let values = |seed: usize, n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| ((i * seed + 7) % 31) as f32 / 16.0 - 0.9)
+                .collect()
+        };
+        let weight = |seed: usize, format| {
+            let rows = Rows::new(values(seed, 64 * 96), [64, 96]);
+            from_source::<TtBackend>(std::sync::Arc::new(rows), format, &d)
+        };
+        let x =
+            Tensor::<TtBackend, 2>::from_data(TensorData::new(values(5, 32 * 64), [32, 64]), &d);
+        native(&x).ensure_resident();
+        let held = weight(11, StorageFormat::Bfp8);
+        let product = |w: &Tensor<TtBackend, 2>| x.clone().matmul(w.clone());
+        let fresh = |w: &Tensor<TtBackend, 2>| product(w).into_data().to_vec::<f32>().unwrap();
+        let (first, second) = (fresh(&held), fresh(&weight(13, StorageFormat::Bfp8)));
+        assert_ne!(first, second);
+        let (trace, _) =
+            TracedInference::capture(&[&native(&x)], || vec![native(&product(&held))]).unwrap();
+        let run = || match &trace
+            .run(vec![InputPayload::F32(values(5, 32 * 64))])
+            .unwrap()[..]
+        {
+            [OutputPayload::F32(y)] => y.clone(),
+            _ => panic!("one F32 output"),
+        };
+        assert_eq!(run(), first);
+        for (seed, want) in [(13, &second), (11, &first)] {
+            burn_tt::overwrite(&native(&held), &native(&weight(seed, StorageFormat::Bfp8)))
+                .unwrap();
+            assert_eq!(&run(), want, "{seed}");
+        }
+        // Another format's slots are not the trace's.
+        let other = native(&weight(13, StorageFormat::Bfp4));
+        assert!(burn_tt::overwrite(&native(&held), &other).is_err());
+        assert_eq!(run(), first);
+    });
+}

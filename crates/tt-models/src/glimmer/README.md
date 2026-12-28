@@ -29,8 +29,9 @@ state. What sets it apart:
 | File | What |
 |---|---|
 | [`../glimmer.rs`](../glimmer.rs) | The configuration and the plain model, whole or its first layers, or streamed a layer at a time (`streamed_logits`) on a host that cannot hold it |
-| [`checkpoint.rs`](checkpoint.rs) | `Checkpoint`: the mapped shards, from which a card's part of a matrix is read |
+| [`checkpoint.rs`](checkpoint.rs) | `Checkpoint`: the mapped shards, from which a card's part of a matrix is read; or with the matrices `tt-quant` wrote read over them |
 | [`sharded.rs`](sharded.rs) | `ShardedGlimmer`: the model in shards that run in lockstep, its caches, its chunk and step |
+| [`sharded/reading.rs`](sharded/reading.rs) | Whole texts read while matrices are changed under them (on the cards, `TracedTexts` in `traced.rs`), and how their logits are compared: how `tt-quant` finds what a matrix costs in fewer bits |
 | [`dflash.rs`](dflash.rs), [`sharded/draft.rs`](sharded/draft.rs) | The draft model on a host, and its halves on two cards with the round it takes part in |
 | [`traced.rs`](traced.rs) | `Plan` (shapes) and `Traced` (the traces, slots, resuming), `card_storage` (formats) |
 
@@ -45,8 +46,9 @@ parts cross over Ethernet and are summed in F32 in shard order on both cards, so
 `tt_models::parallel::RingLink` is that exchange. `Echo`, beside it, stands in for the other card, to time one card's
 work alone; its results are not the model's.
 
-**Formats** (`card_storage`): BFP8 matrices, a BF16 table, BF16 activations into the products, BF16 keys and values,
-the stream and all sums in F32. The parts that cross between the cards are BFP8 in a chunk of 960 (`Storage::parts`; `None`
+**Formats** (`card_storage`): BFP8 matrices (or each in the format a quantized checkpoint names, `tt-serve --quantized`), a BF16 table, BF16 activations
+into the products, BF16 keys and values, the stream and all sums in F32. The parts that cross between the cards are BFP8 in a
+chunk of 960 (`Storage::parts`; `None`
 sends them as the activations are), whose products pack them so as they are made (`burn_tt::packs_bfp8`), and BF16 in a chunk of 128,
 a step, a round and the draft. The products run at **HiFi2** (`traced::FIDELITY`), which takes all of a BFP8 weight
 and all but the last bit of a BF16 activation. There is no reference-contract form on the cards: in F32 the model fits
@@ -143,6 +145,7 @@ another digest).
 | What | Where |
 |---|---|
 | The preset; four layers past the window; the whole model streamed, against the reference | `tests/glimmer_host.rs` |
+| What a matrix costs in BFP4 and BFP2, a layer on one card: burn-flex's | `step398_glimmer::a_matrix_in_fewer` |
 | First layers on one card; four layers on two; a prompt past the window: burn-flex's | `step398_glimmer` (the first is in the smoke run) |
 | The whole model against `transformers`, four sequences at once | `step398_glimmer::four_sequences_on_two_cards_agree_with_transformers` |
 | The draft against the authors' code: its drafts, candidates and rounds | `tests/glimmer_dflash_host.rs` |

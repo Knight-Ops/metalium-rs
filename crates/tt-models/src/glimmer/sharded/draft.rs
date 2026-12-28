@@ -276,7 +276,7 @@ impl<B: Backend> DraftShard<B> {
     ) -> Self {
         let (h, d) = (cfg.hidden, cfg.head_dim);
         let matrix = |parts: &[(&str, Range<usize>)], inputs: Range<usize>| {
-            (storage.matrix)(weights.joined(parts, inputs), device)
+            (storage.matrix)(weights.joined(parts, inputs), None, device)
         };
         let norm = |name: &str| ScaledNorm::new(weights.vector(name), cfg.eps, device);
         // The scores' `1 / sqrt(d)` lies in the queries' gains: attention then scales by 1, as the
@@ -331,7 +331,7 @@ impl<B: Backend> DraftShard<B> {
             context_norm: norm("hidden_norm"),
             layers: layers.collect(),
             norm: norm("norm"),
-            spread: (storage.matrix)(Arc::new(spread), device),
+            spread: (storage.matrix)(Arc::new(spread), None, device),
             selector: matrix(
                 &[("candidate_selector.hidden_projection", 0..cfg.rank)],
                 0..h,
@@ -786,11 +786,9 @@ mod tests {
         let (target, draft) = toy();
         for shards in [1, 2] {
             let plain = sharded(&target, shards);
-            let same =
-                |s: Arc<dyn burn_tt::storage::RowSource>, d: &_| super::super::f32s::<Flex>(&*s, d);
             let storage = Storage {
-                matrix: &same,
-                table: &same,
+                matrix: &|s, _, d| super::super::f32s::<Flex>(&*s, d),
+                table: &|s, d| super::super::f32s::<Flex>(&*s, d),
                 operand: DType::F32,
                 parts: None,
                 kv: DType::F32,

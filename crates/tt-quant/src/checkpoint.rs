@@ -4,18 +4,22 @@
 //! The matrices' values are on their formats' grids and BF16 holds them, so the file loads as the
 //! base model does and stores without loss.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use safetensors::tensor::{Dtype, TensorView};
+use safetensors::tensor::{Dtype, TensorView, View};
 use tt_layout::bfp::BfpFormat;
-use tt_models::quant::{Format, QuantManifest};
+use tt_models::quant::{Format, Kept, QuantManifest};
 
-use crate::bank::{bf16, plan_format};
-use crate::stages::Stages;
+use crate::bank::{bf16, plan_format, Bank, Held};
+use crate::stages::{Matrix, Whole};
 
 /// A tensor of the file that is not the base's: its type, shape and bytes.
 type Replaced = (Dtype, Vec<usize>, Vec<u8>);
+
+/// The goal a mix was chosen for and what it kept, where it was.
+pub type Chosen = Option<(String, Kept)>;
 
 /// What the model was made from.
 pub struct Origin<'a> {
@@ -29,12 +33,13 @@ pub struct Origin<'a> {
 /// Writes `model`, its matrices held as `formats` says (by stored matrix), into the directory
 /// `out`, which is then one like the base's. `file_name` is a parameter path's name in the file,
 /// and whether the file has it the other way around: `[outputs, inputs]`.
-pub fn write<M: Stages>(
+pub fn write<M: Whole>(
     out: &Path,
     origin: Origin,
     file_name: impl Fn(&str) -> (String, bool),
     model: &M,
     formats: &BTreeMap<String, BfpFormat>,
+    chosen: Chosen,
 ) -> Result<(), String> {
     let at = |p: &Path, e: String| format!("{}: {e}", p.display());
     let replaced: BTreeMap<String, Replaced> = model
@@ -61,6 +66,15 @@ pub fn write<M: Stages>(
         .collect();
     std::fs::create_dir_all(out).map_err(|e| at(out, e.to_string()))?;
     splice(origin.source, &out.join("model.safetensors"), &replaced)?;
+    manifest(origin.model, origin.calibration, formats, chosen).write(out)
+}
+
+fn manifest(
+    base_model: String,
+    calibration: String,
+    formats: &BTreeMap<String, BfpFormat>,
+    chosen: Chosen,
+) -> QuantManifest {
     let mut named: BTreeMap<String, Format> = formats
         .iter()
         .map(|(name, f)| (name.clone(), plan_format(*f)))
@@ -69,11 +83,70 @@ pub fn write<M: Stages>(
     named.insert("embed_tokens.weight".into(), Format::Bf16);
     QuantManifest {
         format_version: QuantManifest::VERSION,
-        base_model: origin.model,
-        calibration: origin.calibration,
+        base_model,
+        calibration,
         formats: named,
+        goal: chosen.as_ref().map(|c| c.0.clone()),
+        kept: chosen.map(|c| c.1),
     }
-    .write(out)
+}
+
+/// A bank's matrix as a checkpoint's file has a projection, `[outputs, inputs]`, turned as it is
+/// written.
+struct Turned(Held);
+
+impl View for Turned {
+    fn dtype(&self) -> Dtype {
+        Dtype::BF16
+    }
+
+    fn shape(&self) -> &[usize] {
+        &self.0.turned
+    }
+
+    fn data(&self) -> Cow<'_, [u8]> {
+        let [n, k] = self.0.turned;
+        let mut out = vec![0f32; n * k];
+        let mut row = vec![0f32; n];
+        for i in 0..k {
+            self.0.read(i, 0, &mut row);
+            for (o, v) in row.iter().enumerate() {
+                out[o * k + i] = *v;
+            }
+        }
+        Cow::Owned(bf16(&out))
+    }
+
+    fn data_len(&self) -> usize {
+        2 * self.0.turned.iter().product::<usize>()
+    }
+}
+
+/// Writes into the directory `out` the matrices of `bank` that `formats` (by stored matrix) holds in
+/// BFP4 or BFP2, and the manifest of them all: beside the base model's files a quantized checkpoint,
+/// without a copy of what a card's packer makes of those by itself
+/// (`tt_models::glimmer::checkpoint::Checkpoint::open_quantized`). `file_name` is a matrix's name in
+/// the base's files.
+pub fn write_changed(
+    out: &Path,
+    bank: &Bank,
+    matrices: &[Matrix],
+    file_name: impl Fn(&str) -> String,
+    formats: &BTreeMap<String, BfpFormat>,
+    chosen: Chosen,
+) -> Result<(), String> {
+    let at = |p: &Path, e: String| format!("{}: {e}", p.display());
+    let coarse = matrices.iter().filter_map(|m| {
+        let format = *formats.get(&m.stored)?;
+        (format != BfpFormat::Bfp8).then(|| Ok((file_name(&m.name), Turned(bank.held(m, format)?))))
+    });
+    let coarse = coarse.collect::<Result<Vec<_>, String>>()?;
+    std::fs::create_dir_all(out).map_err(|e| at(out, e.to_string()))?;
+    let path = out.join("model.safetensors");
+    safetensors::serialize_to_file(coarse, None, &path).map_err(|e| at(&path, e.to_string()))?;
+    let index = &bank.index;
+    let (name, calibration) = (index.model.clone(), index.calibration.clone());
+    manifest(name, calibration, formats, chosen).write(out)
 }
 
 /// `source` copied to `path` with the tensors `replaced` names held as these instead.

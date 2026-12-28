@@ -134,6 +134,7 @@ fn glimmer_writes_transcripts() {
             max_len: 8640,
             chunks: Some(vec![128, 960]),
             experts: tt_models::quant::Format::Bfp8,
+            quantized: None,
             slots: m.default_slots(),
             keep: None,
             keep_host: None,

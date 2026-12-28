@@ -42,6 +42,8 @@ let outputs = traced.run(vec![InputPayload::Bits(next_tokens), InputPayload::Bit
   output: read it before the next replay, and never write it.
 - **State:** `capture_with_state` takes `(new, state)` pairs. A `copy_into` of each `new` over its `state` is recorded
   before the capture ends, so the next replay reads what this one wrote.
+- **A weight** the closure reads is read where it lies. `burn_tt::overwrite(held, with)` puts another's bits in its buffer
+  (same shape, dtype and storage): every later replay reads them.
 - The numeric contract in force at capture is frozen into the trace (`numerics()`); the closure may not switch it.
 - Dropping the value releases the trace.
 
@@ -280,7 +282,7 @@ that is fast enough for the weights is fast enough for a snapshot, which the hom
 `snapshots/` under the cache root where `TT_CACHE_DIR` is set, where the weights' directory cannot be written, and for
 other programs. Deleting the directory is always safe.
 
-**How much.** One file a setup and card or pair, so a rebuilt program replaces its own. When one is written, and once a
+**How much.** One file a setup, checkpoint (its files' paths) and card or pair, so a rebuilt program replaces its own. When one is written, and once a
 server is ready:
 
 - a snapshot not used for 14 days is removed;

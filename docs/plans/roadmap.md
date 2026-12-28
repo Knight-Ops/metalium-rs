@@ -25,7 +25,7 @@ never holds a weight twice, and takes no GDDR that grows with the model.
 In execution order:
 
 1. [blackhole-native-ptq.md](blackhole-native-ptq.md) — BFP4 and BFP2 weights by offline quantization
-   ([`tt-quant`](../../crates/tt-quant/README.md)), on SmolLM2, then Glimmer and Qwen4.
+   ([`tt-quant`](../../crates/tt-quant/README.md)), done for SmolLM2 and Muse Glimmer; Qwen4 is next.
 2. [serving-and-models.md](serving-and-models.md) — paged KV cache, card-pool `tt-serve-switch`, Qwen4/Glimmer polish,
    and `session.rs` cleanup (Inkling 2 Mini stays on hold).
 3. [prefill.md](prefill.md) — the 8,192-token prompt in 3 s or less.

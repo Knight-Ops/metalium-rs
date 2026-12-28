@@ -72,6 +72,7 @@ fn config(
         max_len,
         chunks: Some(chunks.to_vec()),
         experts: Format::Bfp8,
+        quantized: None,
         slots: 1,
         policy: Default::default(),
         keep: None,

@@ -1,5 +1,6 @@
 //! What a weight-stream product (`tt_kernels::matmul::weight_stream`) costs beside the blocked
-//! one the session chooses, at Muse Glimmer 1.5's chunk products: BF16 x BFP8 at HiFi2 under the
+//! one the session chooses, at Muse Glimmer 1.5's chunk products: BF16 x BFP8 (`TT_WS_B`: `bfp4` or
+//! `bfp2` for another weight) at HiFi2 under the
 //! performance contract, release, traced, a card. Every timed product is checked bit for bit
 //! against the session's own, eager and replayed.
 //!
@@ -11,6 +12,7 @@
 //! (`weight_stream::Probe`), a sender's reads and its multicasts, and with chunk boundaries added.
 #![cfg(feature = "silicon")]
 
+use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::weight_stream::{self, Feed, Probe, Shape};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
@@ -46,6 +48,12 @@ fn feed(name: &str) -> Feed {
 fn weight_stream_products() {
     let cases =
         std::env::var("TT_WS").unwrap_or_else(|_| "960,6656,19968:2,26,2,4,3:stream".into());
+    let stored = match std::env::var("TT_WS_B").as_deref() {
+        Err(_) | Ok("bfp8") => TileFormat::BFP8,
+        Ok("bfp4") => TileFormat::BFP4,
+        Ok("bfp2") => TileFormat::BFP2,
+        Ok(other) => panic!("TT_WS_B: bfp8, bfp4 or bfp2, not {other}"),
+    };
     let base = std::env::var("TT_WS_BASE").as_deref() != Ok("0");
     fork_scope(|| {
         let mut s = Session::open_card(
@@ -62,7 +70,7 @@ fn weight_stream_products() {
         s.set_barrier_prune(std::env::var("TT_WS_PRUNE").as_deref() == Ok("1"));
         // The session's own is the blocked product, not its choice of a stream.
         s.set_weight_stream(false);
-        println!("MEASURE tiles {:?}", s.tiles());
+        println!("MEASURE a {stored:?} weight, tiles {:?}", s.tiles());
         let mut held: Option<([usize; 3], DramTensor, DramTensor, Vec<f32>)> = None;
         for case in cases.split(';') {
             let parts: Vec<&str> = case.trim().split(':').collect();
@@ -87,7 +95,7 @@ fn weight_stream_products() {
                     .collect();
                 let a = DramTensor::from_bf16(s.upload_bf16(&bits, m, k).unwrap(), Pad::Zero);
                 let w = s.upload(&floats(13, k * n), k, n).unwrap();
-                let b = s.store_bfp(&w, BfpFormat::of(tt_isa::format::TileFormat::BFP8).unwrap()).unwrap();
+                let b = s.store_bfp(&w, BfpFormat::of(stored).unwrap()).unwrap();
                 s.free(w).unwrap();
                 let product = |s: &mut Session<tt_kmd::Kmd>| {
                     s.matmul_dram_as(&a, false, &b, false, SrcRoute::Tf32FromFp32, Fidelity::HiFi2, BUDGET, Elem::F32)

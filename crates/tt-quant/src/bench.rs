@@ -18,11 +18,12 @@ use burn_flex::Flex;
 use rayon::prelude::*;
 use serde::Serialize;
 use tt_layout::bfp::BfpFormat;
-use tt_models::prompt_sets::{agreement, Agreement, Case};
+use tt_models::prompt_sets::{agreement, pearson, Agreement, Case};
+use tt_models::quant::Kept;
 
 use crate::bank::{format_name, rounded, tensor, Bank, Method};
 use crate::calibrate::Sequence;
-use crate::stages::{Matrix, Stages};
+use crate::stages::{Matrix, Whole};
 
 /// How one matrix is held: `None` as the checkpoint has it (BF16).
 pub type Held = Option<(BfpFormat, Method)>;
@@ -41,6 +42,8 @@ pub struct Drift {
     pub kl: f64,
     /// The share of positions whose top-1 is the F32 model's.
     pub top1: f64,
+    /// Mean correlation of a position's logits with the F32 model's.
+    pub pcc: f64,
     /// The rise in the text's own cross entropy, in nats a token.
     pub loss: f64,
 }
@@ -59,6 +62,19 @@ pub struct Score {
     pub sources: BTreeMap<String, Drift>,
 }
 
+impl Score {
+    /// What a goal is asked of.
+    pub fn kept(&self) -> Kept {
+        let d = &self.held_out;
+        Kept {
+            positions: d.positions,
+            pcc: d.pcc,
+            top1: d.top1,
+            kl: d.kl,
+        }
+    }
+}
+
 type Logits = Vec<Vec<Vec<f32>>>;
 
 /// The two sets and the F32 model's logits over them.
@@ -75,7 +91,7 @@ fn rows(t: Tensor<Flex, 2>) -> (Vec<f32>, usize) {
 }
 
 /// The logits that predict each continuation token, the continuation fed (one causal pass).
-fn forced<M: Stages>(model: &M, case: &Case) -> Vec<Vec<f32>> {
+fn forced<M: Whole>(model: &M, case: &Case) -> Vec<Vec<f32>> {
     let fed = &case.continuation[..case.continuation.len() - 1];
     let tokens: Vec<i32> = case.prompt.iter().chain(fed).copied().collect();
     let (v, vocab) = rows(model.run(&tokens));
@@ -104,7 +120,7 @@ pub fn divergence(p: &[f32], q: &[f32], next: usize) -> (f64, f64, f64) {
 }
 
 impl<'a> Judge<'a> {
-    pub fn new<M: Stages>(model: &M, cases: &'a [Case], held_out: &'a [Sequence]) -> Self {
+    pub fn new<M: Whole>(model: &M, cases: &'a [Case], held_out: &'a [Sequence]) -> Self {
         Self {
             cases,
             held_out,
@@ -116,7 +132,7 @@ impl<'a> Judge<'a> {
         }
     }
 
-    pub fn score<M: Stages>(&self, model: &M) -> Score {
+    pub fn score<M: Whole>(&self, model: &M) -> Score {
         let got: Logits = self.cases.par_iter().map(|c| forced(model, c)).collect();
         let Agreement {
             top1,
@@ -134,7 +150,7 @@ impl<'a> Judge<'a> {
             .collect();
         for ((s, want), (got, vocab)) in self.held_out.iter().zip(&self.texts).zip(texts) {
             // The last position predicts a token the text does not have.
-            let each: Vec<(f64, f64, f64, bool)> = s.tokens[1..]
+            let each: Vec<([f64; 4], bool)> = s.tokens[1..]
                 .par_iter()
                 .enumerate()
                 .map(|(i, &next)| {
@@ -142,14 +158,15 @@ impl<'a> Judge<'a> {
                     let (kl, a, b) = divergence(p, q, next as usize);
                     let most =
                         |v: &[f32]| (0..vocab).fold(0, |m, i| if v[i] > v[m] { i } else { m });
-                    (kl, a, b, most(p) == most(q))
+                    ([kl, a, b, pearson(p, q)], most(p) == most(q))
                 })
                 .collect();
             let rest = sums.entry(s.source.clone()).or_default();
-            for (at, (kl, before, after, same)) in each.into_iter().enumerate() {
+            for (at, ([kl, before, after, pcc], same)) in each.into_iter().enumerate() {
                 let d = if at == 0 { &mut first } else { &mut *rest };
                 d.positions += 1;
                 d.kl += kl;
+                d.pcc += pcc;
                 d.top1 += f64::from(u8::from(same));
                 d.loss += after - before;
             }
@@ -158,6 +175,7 @@ impl<'a> Judge<'a> {
             let n = d.positions.max(1) as f64;
             Drift {
                 kl: d.kl / n,
+                pcc: d.pcc / n,
                 top1: d.top1 / n,
                 loss: d.loss / n,
                 ..d
@@ -166,6 +184,7 @@ impl<'a> Judge<'a> {
         let all = sums.values().fold(Drift::default(), |a, d| Drift {
             positions: a.positions + d.positions,
             kl: a.kl + d.kl,
+            pcc: a.pcc + d.pcc,
             top1: a.top1 + d.top1,
             loss: a.loss + d.loss,
         });
@@ -182,7 +201,7 @@ impl<'a> Judge<'a> {
 }
 
 /// `model` with every matrix held as `held` says.
-pub fn hold<M: Stages>(
+pub fn hold<M: Whole>(
     model: &M,
     matrices: &[Matrix],
     bank: &Bank,

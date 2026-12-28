@@ -35,11 +35,14 @@ use burn_tt::storage::{BfpFormat, RowSource};
 use burn_tt::{BoundedBias, BoundedKeys, BOUNDED_MASKED};
 
 pub use draft::Round;
+mod reading;
 use draft::{DraftIndex, ShardedDraft};
+pub use reading::{Eager, Like, Likeness, Reads};
 
 use super::GlimmerConfig;
 use crate::generate::{float_input, input, TracedBackend};
 use crate::parallel::{Echo, Link, ShardSpec};
+use crate::quant::Format;
 use crate::qwen35::rms;
 use crate::rope::{LongRope, Rope};
 
@@ -62,6 +65,11 @@ pub trait Weights {
     /// `[inputs, sum of the outputs]`.
     fn joined(&self, parts: &[(&str, Range<usize>)], inputs: Range<usize>) -> Arc<dyn RowSource>;
     fn vector(&self, name: &str) -> Vec<f32>;
+    /// The format the matrix a shard holds as `name` was rounded for, if it was for one: a projection
+    /// of its own by its name, joined ones as `layers.3.self_attn.qkvg` and `layers.3.mlp.gate_up`.
+    fn format(&self, _name: &str) -> Option<Format> {
+        None
+    }
     /// The files they are read from ([`burn_tt::snapshot::files`]), if they are.
     fn files(&self) -> String {
         String::new()
@@ -71,10 +79,13 @@ pub trait Weights {
 /// Puts the matrix a source gives on a device, in the format it is held in.
 pub type Stored<B, D> = dyn Fn(Arc<dyn RowSource>, &D) -> Tensor<B, 2>;
 
+/// Likewise, given the format the matrix was rounded for ([`Weights::format`]).
+pub type Projected<B, D> = dyn Fn(Arc<dyn RowSource>, Option<Format>, &D) -> Tensor<B, 2>;
+
 /// How a shard holds its values.
 pub struct Storage<'a, B: Backend> {
     /// A projection's matrix on a device.
-    pub matrix: &'a Stored<B, B::Device>,
+    pub matrix: &'a Projected<B, B::Device>,
     /// The token table on one.
     pub table: &'a Stored<B, B::Device>,
     /// The dtype the products read their activations in; the stream is F32 either way.
@@ -667,6 +678,59 @@ pub(super) fn f32s<B: Backend>(source: &dyn RowSource, device: &B::Device) -> Te
     Tensor::from_data(data, (device, DType::F32))
 }
 
+/// The matrices a shard holds of a layer, and the checkpoint's side by side in each.
+const HELD: [(&str, &[&str]); 4] = [
+    (
+        "self_attn.qkvg",
+        &[
+            "self_attn.q_proj",
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "self_attn.gate_proj",
+        ],
+    ),
+    ("self_attn.o_proj", &["self_attn.o_proj"]),
+    ("mlp.gate_up", &["mlp.gate_proj", "mlp.up_proj"]),
+    ("mlp.down_proj", &["mlp.down_proj"]),
+];
+
+/// `shard`'s part of layer `l`'s matrix `name` of [`HELD`], on its device. A shard has its
+/// own heads and its own rows of the MLP: a projection to them is cut by its outputs, one from them by
+/// its inputs.
+fn projection<B: Backend>(
+    cfg: &GlimmerConfig,
+    shard: ShardSpec,
+    l: usize,
+    name: &str,
+    weights: &dyn Weights,
+    storage: &Storage<'_, B>,
+    device: &B::Device,
+) -> Tensor<B, 2> {
+    let d = cfg.head_dim;
+    let q = shard.share(cfg.heads * d);
+    let kv = shard.share(cfg.kv_heads * d);
+    let ff = shard.share(cfg.ff);
+    let (_, parts) = HELD.iter().find(|h| h.0 == name).expect("a layer's matrix");
+    let parts = parts.iter().map(|part| {
+        let outputs = match *part {
+            "self_attn.q_proj" | "self_attn.gate_proj" => q.clone(),
+            "self_attn.k_proj" | "self_attn.v_proj" => kv.clone(),
+            "mlp.gate_proj" | "mlp.up_proj" => ff.clone(),
+            _ => 0..cfg.hidden,
+        };
+        (format!("layers.{l}.{part}"), outputs)
+    });
+    let parts: Vec<_> = parts.collect();
+    let parts: Vec<_> = parts.iter().map(|(p, o)| (p.as_str(), o.clone())).collect();
+    let inputs = match name {
+        "self_attn.o_proj" => q,
+        "mlp.down_proj" => ff,
+        _ => 0..cfg.hidden,
+    };
+    let format = weights.format(&format!("layers.{l}.{name}"));
+    (storage.matrix)(weights.joined(&parts, inputs), format, device)
+}
+
 impl<B: Backend> Shard<B> {
     fn new(
         cfg: &GlimmerConfig,
@@ -678,9 +742,6 @@ impl<B: Backend> Shard<B> {
     ) -> Self {
         let h = cfg.hidden;
         let d = cfg.head_dim;
-        let matrix = |parts: &[(&str, Range<usize>)], inputs: Range<usize>| {
-            (storage.matrix)(weights.joined(parts, inputs), device)
-        };
         let centred = |name: String, eps: f64| {
             let scale = weights.vector(&name).into_iter().map(|w| 1.0 + w).collect();
             match shard.world {
@@ -689,32 +750,18 @@ impl<B: Backend> Shard<B> {
             }
         };
         let (q, kv) = (shard.share(cfg.heads * d), shard.share(cfg.kv_heads * d));
-        let ff = shard.share(cfg.ff);
+        let held = |l: usize, name: &str| projection(cfg, shard, l, name, weights, storage, device);
         let layers = (0..depth)
             .map(|l| {
                 let at = |name: &str| format!("layers.{l}.{name}");
                 ShardLayer {
                     input_norm: centred(at("input_layernorm"), cfg.eps),
-                    qkvg: matrix(
-                        &[
-                            (&at("self_attn.q_proj"), q.clone()),
-                            (&at("self_attn.k_proj"), kv.clone()),
-                            (&at("self_attn.v_proj"), kv.clone()),
-                            (&at("self_attn.gate_proj"), q.clone()),
-                        ],
-                        0..h,
-                    ),
-                    o: matrix(&[(&at("self_attn.o_proj"), 0..h)], q.clone()),
+                    qkvg: held(l, "self_attn.qkvg"),
+                    o: held(l, "self_attn.o_proj"),
                     attention_norm: centred(at("post_attention_layernorm"), cfg.post_norm_eps),
                     mlp_norm: centred(at("pre_feedforward_layernorm"), cfg.eps),
-                    gate_up: matrix(
-                        &[
-                            (&at("mlp.gate_proj"), ff.clone()),
-                            (&at("mlp.up_proj"), ff.clone()),
-                        ],
-                        0..h,
-                    ),
-                    down: matrix(&[(&at("mlp.down_proj"), 0..h)], ff.clone()),
+                    gate_up: held(l, "mlp.gate_up"),
+                    down: held(l, "mlp.down_proj"),
                     output_norm: centred(at("post_feedforward_layernorm"), cfg.post_norm_eps),
                 }
             })
@@ -733,7 +780,11 @@ impl<B: Backend> Shard<B> {
             head_norm: ScaledNorm::new(vec![1.0; d], cfg.eps, device),
             q_scale,
             norm: ScaledNorm::new(weights.vector("norm"), cfg.eps, device),
-            head: matrix(&[("lm_head", shard.share(cfg.vocab))], 0..h),
+            head: (storage.matrix)(
+                weights.joined(&[("lm_head", shard.share(cfg.vocab))], 0..h),
+                weights.format("lm_head"),
+                device,
+            ),
             device: device.clone(),
         }
     }
@@ -1345,7 +1396,8 @@ impl<B: Backend> ShardedGlimmer<B> {
     /// (`start + c <= len`): each shard's logits after row `last` ([`Self::logits`]), `[1, vocab /
     /// of]`, and the new state. Each
     /// argument is the same value on each shard (`[1, c]`, `[1]`, `[1]`). Rows past `last` are
-    /// padding: what they write is overwritten or masked before anything reads it.
+    /// padding: what they write is overwritten or masked before anything reads it. `last` may name
+    /// `n` rows, whose logits are then `[n, vocab / of]`.
     pub fn chunk(
         &self,
         tokens: &[Tensor<B, 2, Int>],
@@ -1378,7 +1430,7 @@ impl<B: Backend> ShardedGlimmer<B> {
             .map(|(x, last)| {
                 x.reshape([c, hidden])
                     .select(0, last.clone())
-                    .reshape([1, 1, hidden])
+                    .reshape([1, last.dims()[0], hidden])
             })
             .collect();
         (self.logits(rows), state)
@@ -1460,7 +1512,7 @@ pub(crate) mod tests {
     use burn_tt::storage::Rows;
 
     /// A model in memory as a source of weights.
-    struct InMemory<'a>(&'a Glimmer<Flex>);
+    pub(crate) struct InMemory<'a>(pub &'a Glimmer<Flex>);
 
     impl InMemory<'_> {
         fn matrix(&self, name: &str) -> Tensor<Flex, 2> {
@@ -1512,10 +1564,9 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn sharded(model: &Glimmer<Flex>, shards: usize) -> ShardedGlimmer<Flex> {
-        let same = |s: Arc<dyn RowSource>, d: &FlexDevice| f32s(&*s, d);
         let storage = Storage {
-            matrix: &same,
-            table: &same,
+            matrix: &|s, _, d| f32s(&*s, d),
+            table: &|s, d| f32s(&*s, d),
             operand: DType::F32,
             parts: None,
             kv: DType::F32,
