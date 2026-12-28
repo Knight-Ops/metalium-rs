@@ -1823,7 +1823,7 @@ Before: `1798124581` (the kernel of main `4754d1c7`). After: `1798126777`. Three
 on four of the eight channels, starting where the last allocation ended. The first baseline read 49.11 ms at 263,040 keys (`1798081462`) and
 three later runs 40.65, only because one more length was timed before it. The slope itself (four copies in a trace less one) is sound: 1, 2, 4 and 6 copies
 replay in 40.9, 81.6, 163 and 244 ms (`1798104688`). The bench now times an op at three starts and requires the same bits at each
-([silicon-operating-notes.md](silicon-operating-notes.md#a-tensor-of-few-columns-lies-on-few-channels-and-which-moves-its-readers-2026-12-24-card-0)).
+([silicon-operating-notes.md](silicon-operating-notes.md#a-tensor-of-few-columns-lies-on-few-channels)).
 
 **Not explained:** over a series of replays at 263,040 keys the new kernel slows by 1-3% (four copies: 109.8 to 111.8 ms over 12, `1798109988`);
 the old one does not.
