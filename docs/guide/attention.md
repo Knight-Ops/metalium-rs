@@ -52,6 +52,8 @@ composition's, hence the performance contract.
 maximum is needed: blocks add up in any order. There is no running maximum, so it splits freely over units. **The
 caller answers for the bound**, and for every row seeing at least one key. A masked key is a bias of `BOUNDED_MASKED`
 before the scale, which needs a scale of at least 1/4. Ask `attention_bounded_on` before making the biases.
+Where every block of keys has a unit to itself, blocks are no longer than leaves the next product room to read its first
+chunk of weights ([matmul.md](matmul.md), "Prefetch").
 
 **Biases and sinks** (`tt_models::attention_sinks`). `attention_sinks_by_length` attends up to 512 positions as one
 softmax and cuts longer keys in blocks of 256 (`FLASH_BLOCK`), or the largest power of two that divides the length. A
