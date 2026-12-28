@@ -106,7 +106,6 @@ unwraps = 843
 "src/delta_blocks.rs" = 2236
 "src/dm.rs" = 1840
 "src/hyper_fused.rs" = 1751
-"src/index.rs" = 2349
 "src/l1.rs" = 1294
 "src/link.rs" = 1984
 "src/matmul.rs" = 5800
