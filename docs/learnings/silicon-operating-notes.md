@@ -479,6 +479,9 @@ change.
     `[u32; 8]` by value is copied at each call.
   - A flag that the first turn of a loop sets can make LLVM give that turn its own copy of the body (708 bytes in
     `pump_reads`). A count does not.
+  - A global struct copied whole hides from LLVM that one of its fields is never set. With the in-flight caps' clock in
+    one struct with their counts, the images that set no clock (`eth_e1`, `nc_probe`, `read_loop_b`) kept the code that
+    times a wait, 140-172 bytes each. A `LocalCell` for each field drops it.
 - The images have their own `memcpy` and `memset` (`tt-firmware/src/lib.rs`): 484 bytes smaller than the compiler's, and
   without the ~20 instructions those run before the first word of a small copy.
 - Guarded runs (blocking atomics with a deadline) are only in the probe images `guarded_t0..2`; `atomics::start`
@@ -527,7 +530,7 @@ Much published material about these cores describes Wormhole. On Blackhole:
 - **No core has instruction RAM.** All five fetch from L1 only.
 - The ISA is RV32IM with Zicsr, Zaamo, Zba, Zbb and partial F, Zfh and Zicntr; T2 has a partial V. There is no `fdiv`
   or `fsqrt`, and denormals flush. `misa` misreports and `mhartid` is 0 on every core, so a core's identity is fixed
-  at build time. Do not emit compressed instructions, `fence.i`, `pause` (`spin_loop()`) or `ebreak`: the build's
+  at build time. Do not emit compressed instructions, `fence.i`, `pause` (`spin_loop()`), `ebreak`, `ecall` or `unimp`: the build's
   instruction gate refuses them.
 - **The L0 data cache is 64 bytes and not coherent** with NoC writes or other cores. `fence` and atomics flush it. It
   also drops about 0.8% of hits at random, so a missing fence shows up only sometimes.
