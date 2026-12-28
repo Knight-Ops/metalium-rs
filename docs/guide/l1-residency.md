@@ -4,7 +4,7 @@ Each Tensix tile has 1.5 MB of L1. This page says how that memory is divided, ho
 a trace keeps small tensors in L1 between ops instead of writing them to GDDR and reading them back.
 
 Code: `tt-isa/src/l1.rs` (the map), `tt-kernels/src/l1.rs` (planning one op), `residency.rs` (planning a trace),
-`plan_store.rs` (plans on disk), `session.rs` (capture). Traces are in [traced-execution.md](traced-execution.md); the
+`plan_store.rs` (plans on disk), `session/{plan,capture}.rs` (planned captures). Traces are in [traced-execution.md](traced-execution.md); the
 memory a product takes is in [matmul.md](matmul.md).
 
 ## The map
