@@ -250,6 +250,12 @@ fn var(x: u8) {}";
         lines("pub use std::env::var as read;", Metric::EnvReads),
         [1]
     );
+    // A test's own reads do not count, inline or in a file of its own.
+    let tests = "use std::env::var;
+fn f() { var(\"A\"); }
+#[cfg(test)]
+mod tests { pub use std::env::vars as all; fn g() { std::env::var(\"A\"); } }";
+    assert_eq!(lines(tests, Metric::EnvReads), [2]);
     // Without the import, `var` is any function.
     assert_eq!(lines("fn f() { var(1); }", Metric::EnvReads), [0usize; 0]);
 }

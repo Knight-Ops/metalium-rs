@@ -6,7 +6,7 @@ tensor's storage, and conversion happens only where a kernel unpacks or packs.
 
 Code: `burn-tt/src/storage.rs` (storage of a Burn tensor), `burn-tt/src/numerics.rs` (contracts),
 `tt-models/src/{quant,fp8}.rs` (a model's formats), `tt-kernels/src/{bfp,tensor,matmul}.rs` (images, layouts, routes),
-`tt-kernels/src/index.rs` (dense rows).
+`tt-kernels/src/index/dense.rs` (dense rows).
 
 ## Dtype and storage
 
