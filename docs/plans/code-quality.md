@@ -84,12 +84,11 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
 - **Owned files:** `crates/tt-isa/src/**` (excluding generated `isa/generated.rs` and `cfg/generated.rs`; retain additive compatibility aliases for symbols consumed by `tt-firmware` until Barrier 1).
 - **Scope:**
   - Implement `core::error::Error` (stable in `no_std` since 1.81; MSRV 1.85) on all 20 error enums; unify duplicate `EncodeError` (`isa`, `sfpu`, `backend`) and `RequestError` (`noc::niu`, `noc::atomic`).
-  - Introduce zero-cost `#[repr(u32)] DmError` & `EthMoverError` (eliminating `Result<(), u32>` smuggling like `IS_CALL`), `#[repr(transparent)] L1Addr(u32)` with `From<L1Addr> for u64`, `MoverEntry([u32; 8])`, typed `dm::Op`/`mailbox::Status`/`eth::mover::Event`, and named flag newtypes for `dm/record.rs` (`GATHER`, `READ_RUN`, `WRITE_RUN`, `FILL_PAD` — naming missing bits `0..4`).
+  - Introduce zero-cost `#[repr(u32)] DmError` & `EthMoverError` (eliminating `Result<(), u32>` smuggling like `IS_CALL`), `#[repr(transparent)] L1Addr(u32)` with `From<L1Addr> for u64`, `MoverEntry([u32; 8])`, typed `dm::Op`/`mailbox::Status`/`eth::mover::Event`, and named flag newtypes for `dm/record/{gather,runs}.rs` (`GATHER`, `READ_RUN`, `WRITE_RUN`, `FILL_PAD` — naming missing bits `0..4`).
   - Wire existing `sfpu::LReg` and mode enums into `sfpu.rs` encoders (`loadi`, `mul`, `mad`, `store`, `load`, `add`, `sub`, `load_f32`).
-  - Split `dm.rs` (4,193L) → `dm/{mod,mailbox,op,error,entry,read_plan,loops,telemetry}.rs` (convert 471-LOC `Entry::decode` `if`-chain to `match` and check `w[6] == 0 && w[7] == 0` on `READ | WRITE`).
-  - Split `dm/record.rs` (4,878L) → `dm/record/{mod,tensor_ref,gather,scatter,rows,run,pad}.rs` (preserve hot/cold `#[inline]` placement for RV32 `fw-size`).
-  - Split `noc.rs` (1,690L) → `noc/{mod,niu,grid}.rs`, `eth.rs` (1,175L) → `eth/{mod,mover}.rs`, and `tile.rs` (1,373L) → `tile/{mod,float}.rs`.
-  - Remove 4 `too_many_arguments`, duplicated doc comment at `dm.rs:1666–1669`, and unused empty `profile` feature if dead.
+  - `dm/entry.rs`: convert the 471-LOC `Entry::decode` `if`-chain to `match` and check `w[6] == 0 && w[7] == 0` on `READ | WRITE`.
+  - `dm/record/expand.rs`: break up the 452-LOC `expand_for` (preserve hot/cold `#[inline]` placement for RV32 `fw-size`).
+  - Remove 4 `too_many_arguments`, the doc comment written twice on `Entry::decode` (`dm/entry.rs`), and unused empty `profile` feature if dead.
 - **Gate:** `cargo test -p tt-isa`, `cargo clippy -p tt-isa --all-targets -- -D warnings`, `cargo xtask gen-isa --check`, `cargo xtask gen-cfg --check`.
 
 ### `W1.B` — `tt-firmware` & `tt-firmware-images` modularization, `LocalCell` & `SAFETY:` hygiene
