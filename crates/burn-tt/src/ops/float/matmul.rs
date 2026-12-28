@@ -34,7 +34,7 @@ pub fn float_matmul(
     }
     // Phase 9: two matrices on an engine that keeps tensors on the device
     // stay there -- operands uploaded once, the result never downloaded
-    // unless a host op asks for it (`tensor.rs`).
+    // unless a host op asks for it (`tensor/transfer.rs`).
     if lhs.is_matrix_f32() && rhs.is_matrix_f32() && crate::server::supports_dram(device) {
         let a = lhs.to_dram().clone();
         let b = rhs.to_dram().plain_for_matmul(|| plain_dram(&rhs));
