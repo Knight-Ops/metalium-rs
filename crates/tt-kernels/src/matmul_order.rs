@@ -734,10 +734,19 @@ pub fn canonical(
 
 #[cfg(test)]
 mod tests {
-    use super::super::*;
     use super::*;
-    use crate::loops::{frontend_stream, lower_with};
+    use crate::loops::{frontend_stream, lower_with, Item};
+    use crate::matmul::block_stream::{
+        block_stream_kernel_looped, block_stream_layout, BlockStreamLayout,
+    };
+    use crate::matmul::items::matmul_items_continuing;
+    use crate::matmul::pair_order::ORDER_HERE;
+    use crate::matmul::subblocked::{block_stream_kernel_subblocked, subblock_init, MUTATION_HERE};
+    use crate::matmul::{
+        DstMutation, Fidelity, LiveRows, MatmulSemaphores, OutputTile, PairOrder, SrcRoute,
+    };
     use tt_isa::cfg::generated::thread;
+    use tt_isa::isa::Instruction;
 
     const FIDELITIES: [Fidelity; 4] = [
         Fidelity::Lo,
