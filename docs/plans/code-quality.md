@@ -173,14 +173,14 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
   - Gate 18 `PROBE_*` statics behind `test-probes`; wrap global `MEASURED`/`DISK` condvar state in `BlockChoiceStore`.
 - **Gate:** `cargo test -p tt-kernels` + byte-identical `TT_PROBE_TRACE_DIGEST=1`.
 
-### `W2.C` — `sfpu/` (`sfpu/ops.rs` 6.8k LOC + `SfpuOp` exhaustiveness)
+### `W2.C` — `sfpu/` (`SfpuOp` exhaustiveness, builder context)
 - **Owned files:** `crates/tt-kernels/src/sfpu/**` (consuming `sfpu/op_kind.rs` from `W1.D`).
 - **Scope:**
-  - Replace ~110 raw `u32` `kind_sfpu` constants and 16+ wildcard `match kind` blocks with exhaustive `SfpuOp`.
-  - Split `sfpu/ops.rs` (6,763L) → `sfpu/ops/{mod,unary_math,transcendental,dispatch,reference,tests}.rs`, breaking up 506-LOC `code2`.
+  - Replace the 122 raw `u32` constants of `sfpu/ops/kind_sfpu.rs` and 16+ wildcard `match kind` blocks with exhaustive `SfpuOp`.
+  - Break up the 499-line `code2` of `sfpu/ops/dispatch.rs`.
   - Replace boolean pair flags (`inverse`, `cosh`, `acosh`, `cos`, `acos`) with 2-variant enums.
-  - Adopt `MemoCache` in `chain.rs` and `sort.rs`; remove `#[allow(unused_mut)]`.
-  - Replace `thread_local!` builder state in `sfpu/{mod,ops,reduce,solve}.rs` with explicit builder context; replace library `panic!` in `sfpu/{softmax,kernel,reduce}.rs` with `KernelError`.
+  - Adopt `MemoCache` in `chain.rs` and `sort.rs`; remove `#[allow(unused_mut)]` from `sfpu/sort/network.rs`.
+  - Replace `thread_local!` builder state in `sfpu/{mod,solve}.rs`, `sfpu/ops/exp_log.rs` and `sfpu/reduce/math.rs` with explicit builder context; replace library `panic!` in `sfpu/{softmax,kernel}.rs` and `sfpu/reduce/products.rs` with `KernelError`.
 - **Gate:** `cargo test -p tt-kernels` + SFPU simulator gates.
 
 ### `W2.D` — `matmul.rs` (5.8k LOC) + `tile_op/` convergence + encoder hygiene
