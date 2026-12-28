@@ -12064,8 +12064,7 @@ pub fn argmax_fold(alloc: &mut DramAlloc, partials: &DramTensor) -> Result<Work>
         .into_iter()
         .enumerate()
         .map(|(j, run)| argmax_combine_job(partials, run, &out, j, &finish))
-        .collect::<Result<Vec<_>>>();
-    let jobs = jobs?;
+        .collect::<Result<Vec<_>>>()?;
     Ok(Work {
         desc: crate::graph::OpDesc::new("argmax_fold", [partials], [&out]),
         out,

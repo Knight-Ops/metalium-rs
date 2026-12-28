@@ -541,8 +541,7 @@ pub fn inverse(alloc: &mut DramAlloc, squares: &DramTensor, cols: usize, eps: f3
     let runs: Vec<[usize; 3]> = (0..rt).map(|row| [row, row * parts, parts]).collect();
     let jobs = tensor::statistic_jobs(squares, &out, &runs, |tiles, rows| {
         inverse_code(tiles, cols, eps, rows)
-    });
-    let jobs = jobs?;
+    })?;
     let desc = crate::graph::OpDesc::new("stream inverse rms", [squares], [&out]);
     Ok(Work { out, jobs, desc })
 }

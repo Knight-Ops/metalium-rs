@@ -12367,8 +12367,7 @@ impl<T: Transport> Session<T> {
                     )));
                 }
             };
-        let out = self.execute_on(work, units, RESET_BUDGET);
-        let out = out?;
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
         self.keep_twin(&out, twin);
         out.set_pad(match tensor::eltwise_rows(kind, a.rows) {
             // A row sum's result is its row 0; the links after it compute the others too.
@@ -12435,8 +12434,7 @@ impl<T: Transport> Session<T> {
                 )));
             }
         };
-        let out = self.execute_on(work, units, RESET_BUDGET);
-        let out = out?;
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
         self.keep_twin(&out, twin);
         let shapes: Vec<DramTensor> = [Some(a), b, c]
             .into_iter()
@@ -12945,8 +12943,7 @@ impl<T: Transport> Session<T> {
                 }
             };
         let units = work.jobs.len().clamp(1, self.units.len().max(1));
-        let out = self.execute_on(work, units, RESET_BUDGET);
-        let out = out?;
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
         self.keep_twin(&out, twin);
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
@@ -13022,8 +13019,7 @@ impl<T: Transport> Session<T> {
                 )));
             }
         };
-        let out = self.execute_on(work, units, RESET_BUDGET);
-        let out = out?;
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
         self.keep_twin(&out, twin);
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
@@ -13058,8 +13054,7 @@ impl<T: Transport> Session<T> {
                 return Err(e);
             }
         };
-        let out = self.execute(work, RESET_BUDGET);
-        let out = out?;
+        let out = self.execute(work, RESET_BUDGET)?;
         self.keep_twin(&out, twin);
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
@@ -16971,8 +16966,7 @@ impl<T: Transport> Session<T> {
                 units,
                 sinks,
             )
-        });
-        let work = work?;
+        })?;
         // The units its jobs were built for: each unit's first job reads the mask.
         let units = crate::attention::job_units(units, work.jobs.len());
         self.note_flops(flops, Some(fidelity));
