@@ -28,12 +28,17 @@ state. What sets it apart:
 
 | File | What |
 |---|---|
-| [`../glimmer.rs`](../glimmer.rs) | The configuration and the plain model, whole or its first layers, or streamed a layer at a time (`streamed_logits`) on a host that cannot hold it |
+| [`../glimmer.rs`](../glimmer.rs), [`config.rs`](config.rs), [`layer.rs`](layer.rs) | The plain model (its configuration, its layer), whole or its first layers, or streamed a layer at a time (`streamed_logits`) on a host that cannot hold it |
 | [`checkpoint.rs`](checkpoint.rs) | `Checkpoint`: the mapped shards, from which a card's part of a matrix is read; or with the matrices `tt-quant` wrote read over them |
-| [`sharded.rs`](sharded.rs) | `ShardedGlimmer`: the model in shards that run in lockstep, its caches, its chunk and step |
-| [`sharded/reading.rs`](sharded/reading.rs) | Whole texts read while matrices are changed under them (on the cards, `TracedTexts` in `traced.rs`), and how their logits are compared: how `tt-quant` finds what a matrix costs in fewer bits |
-| [`dflash.rs`](dflash.rs), [`sharded/draft.rs`](sharded/draft.rs) | The draft model on a host, and its halves on two cards with the round it takes part in |
-| [`traced.rs`](traced.rs) | `Plan` (shapes) and `Traced` (the traces, slots, resuming), `card_storage` (formats) |
+| [`sharded.rs`](sharded.rs) | `ShardedGlimmer`: the model in shards that run in lockstep, its chunk and step |
+| [`sharded/weights.rs`](sharded/weights.rs) | `Weights` and `Storage`: where a shard's matrices come from and how they are held |
+| [`sharded/layer.rs`](sharded/layer.rs), [`sharded/norm.rs`](sharded/norm.rs), [`sharded/product.rs`](sharded/product.rs) | A shard's part of a layer: its attention and MLP, the norms, the products |
+| [`sharded/cache.rs`](sharded/cache.rs), [`sharded/masks.rs`](sharded/masks.rs) | `ShardedCache`, and which of its positions a query sees |
+| [`sharded/reading.rs`](sharded/reading.rs) | Whole texts read while matrices are changed under them (on the cards, `TracedTexts` in [`traced/texts.rs`](traced/texts.rs)), and how their logits are compared: how `tt-quant` finds what a matrix costs in fewer bits |
+| [`dflash.rs`](dflash.rs), [`dflash/drafter.rs`](dflash/drafter.rs), [`sharded/draft.rs`](sharded/draft.rs) | The draft model on a host, it at work beside its target, and its halves on two cards with the round it takes part in |
+| [`traced.rs`](traced.rs) | `Traced`: the traces, its chunks and what they choose; `card_storage` (formats) |
+| [`traced/plan.rs`](traced/plan.rs), [`traced/build.rs`](traced/build.rs) | `Plan` (shapes); capturing its passes or putting them back from a snapshot |
+| [`traced/slots.rs`](traced/slots.rs), [`traced/steps.rs`](traced/steps.rs) | Slots, resuming, prompts kept on the host; steps, checks and rounds |
 
 The sharded form does not go through `TracedGenerator`: its steps take a token of each slot at the slot's own
 position, and its caches are rings.

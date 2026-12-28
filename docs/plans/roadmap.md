@@ -247,7 +247,7 @@ are scheduled in [code-quality.md](code-quality.md).
   may.
 - [ ] Typed errors for `session.rs`' `unwrap`s.
 - [ ] Doc comments attached to the wrong item in `inkling.rs`, `inkling/{moe,tests}.rs`, `generate/tests.rs`,
-  `moe.rs` and `qwen4/model.rs`.
+  `moe.rs`, `qwen35/norm.rs` and `qwen4/model/loader.rs`.
 
 ## Tooling and tests
 

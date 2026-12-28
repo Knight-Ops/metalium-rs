@@ -43,7 +43,8 @@ of 256 rows. SmolLM2 and Glimmer read a BF16 `A` under the performance contract,
 
 - [ ] Port commit `f5035222` (branch `perf/qwen4-bf16-operand`, on the development host only: not pushed). It rounds `A` once where it is
   made, for the DeltaNet's projections, the gated attention's and the hyper-connection's, and leaves the experts alone. It
-  is older than the pipeline and rounds, and conflicts with main in `qwen35.rs`, `qwen4/hyper.rs` and `qwen4/model.rs`:
+  is older than the pipeline and rounds, and conflicts with main in `qwen35/{attention,delta_net,layer}.rs`,
+  `qwen4/hyper.rs`, `qwen4/model.rs` and `qwen4/model/{loader,eager,fixed}.rs`:
   write it again from the diff rather than merge it.
 - [ ] Screen it with `qwen4_traced_generation` and `TT_QWEN4_LAYERS=4` on one card, then the whole model's agreement
   (`silicon_tp_qwen4::the_whole_model_as_two_stages_agrees_with_transformers`) and speed (`qwen4_pipeline_generation_on_cards`), both

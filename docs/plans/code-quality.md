@@ -338,13 +338,13 @@ Merge `W4.A`–`W4.E`; update `xtask/quality-ratchet.toml`; verify workspace bui
 - **Gate:** `cargo test -p tt-models --lib` + model unit checks.
 
 ### `W5.B` — `tt-models` (`qwen35`, `qwen4`)
-- **Owned files:** `crates/tt-models/src/qwen35.rs` → `qwen35/{mod,config,attention,delta_net,cache,loader}.rs`, `crates/tt-models/src/qwen4/**`.
-- **Scope:** Split `qwen35.rs` (3,411L) and `qwen4/model.rs` (2,754L → `qwen4/{model,moe,cache,mtp,staged}.rs`, breaking up `layers_pass` 359L and `GatedDeltaNet::pass` 193L); adopt `nn` primitives and `ExpertBank`; replace 35 `expect()`/`panic!()` on `Option`-field stage state with stage typestate enum (`FirstStage`/`MiddleStage`/`LastStage`); fix misattached doc comment at `qwen4/model.rs:2049–2060`; remove `static SAID` and 4 `too_many_arguments`.
+- **Owned files:** `crates/tt-models/src/qwen35.rs`, `crates/tt-models/src/qwen35/**`, `crates/tt-models/src/qwen4/**`.
+- **Scope:** Break up `layers_pass` (359L, `qwen4/model/fixed.rs`) and `GatedDeltaNet::pass` (193L, `qwen35/delta_net.rs`); adopt `nn` primitives and `ExpertBank`; replace 35 `expect()`/`panic!()` on `Option`-field stage state with stage typestate enum (`FirstStage`/`MiddleStage`/`LastStage`); fix the misattached doc comments on `section` (`qwen4/model/loader.rs`: it begins with `dense_layer`'s) and on `GatedNorm::forward_heads` (`qwen35/norm.rs`: it begins with `forward_grouped`'s); remove `static SAID` and 4 `too_many_arguments`.
 - **Gate:** `cargo test -p tt-models --lib` + Qwen3.5/Qwen4 unit checks.
 
 ### `W5.C` — `tt-models` (`glimmer`)
 - **Owned files:** `crates/tt-models/src/glimmer.rs`, `crates/tt-models/src/glimmer/**`, `crates/tt-models/src/bin/glimmer_acceptance.rs`.
-- **Scope:** Split `glimmer/sharded.rs` (1,810L → `glimmer/sharded/{mod,weights,layers,cache,masks,draft}.rs`); adopt `nn` primitives, `load.rs` (interruptible shard reads), and `W4.B` `TracedDecoder` (deduplicating snapshot/prefix/sampling logic in `glimmer/traced.rs`); replace 17 prod `unwrap()`/`expect()` in `glimmer.rs` and 6 `too_many_arguments`/`type_complexity`.
+- **Scope:** Adopt `nn` primitives, `load.rs` (interruptible shard reads), and `W4.B` `TracedDecoder` (deduplicating snapshot/prefix/sampling logic in `glimmer/traced.rs` and `glimmer/traced/{build,slots,steps}.rs`); replace 17 prod `unwrap()`/`expect()` in `glimmer.rs` and 6 `too_many_arguments`/`type_complexity`.
 - **Gate:** `cargo test -p tt-models --lib` + Glimmer unit checks.
 
 ### `W5.D` — `tt-serve` `ModelSpec` trait, typed errors & unified protocol envelopes
