@@ -58,9 +58,6 @@ panics = 12
 undocumented_unsafe = 53
 unwraps = 2
 
-[crates.tt-firmware.lines]
-"src/bin/eth_e1.rs" = 1884
-
 [crates.tt-firmware-images]
 clippy_allows = 0
 env_reads = 10
