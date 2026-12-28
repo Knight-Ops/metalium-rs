@@ -26,14 +26,18 @@ with them made free ([log](../learnings/performance-log.md#a-first-chunk-of-weig
   `gate|up`'s eight, `down`'s six and the head's 26.
 - **The present ring is nearly used up.** It could give ~7 ms if its two chunks cost nothing, and `o`, the one product whose read-ahead was
   refused, has had its share (1.1 ms).
-- **The rest, ~22 ms, is in later chunks.** A product reads them itself, `gate|up` and the head near the card's full rate already, so only
-  reading them under other ops can hide them, and they need a place in L1 until then.
+- **The rest, ~22 ms, is in later chunks, and the products read those slowly.** With all 90 of its units at work `gate|up` reads at
+  305-329 GB/s, and `down` at 286-303 on 52 units; the head, on 96, holds over 450. `gate|up` takes 330-355 us where its bytes need 224, and
+  about 90 with its weights free (profiles `1798446132`, `1798441358`). GDDR is idle for ~180 us a layer inside these two, about 9 ms of a round.
+- **A larger ring has little idle time to use.** Before `gate|up`, which has ~115 MB of a layer left to read, GDDR is idle for ~32 us, 16 MB. The long
+  idle stretch, ~160 us, is before `o`, which has 7 MB left. `down` has none before it.
 
 ## Work, in order
 
-- [ ] **Size the gain a larger ring could have.** For each product: how long GDDR is idle before it, how much L1 the ops there leave free on
-  its units and on others, and so how many more chunks could be read. Take the times from a profile, not from a model of them.
-- [ ] **Decide.** Go on only if that is at least 3 ms of the round. Otherwise record the bound in `failed-approaches.md` and delete this plan.
+- [ ] **Find what holds the layer products' reads at ~310 GB/s:** reads in flight a unit, the copies of `A` from its holders, the
+  size and order of the reads, or the ring's two halves. One at a time, on twelve layers. This needs no more L1, and is the larger lead.
+- [ ] **Decide on overlap.** Go on only if, after that, reading later chunks under other ops could still gain at least 3 ms of the round.
+  Otherwise record the bound in `failed-approaches.md`.
 - [ ] **A short design, signed off by the owner before code:** under which ops a product's later chunks may be read, where they
   land in L1, and what proves that nothing in use is overwritten.
 - [ ] **Build it in `tt-kernels`** (`Session`'s `busy_start` and `early_start`, `PrefetchAnchor`), with a simulator gate
