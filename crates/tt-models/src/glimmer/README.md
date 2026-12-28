@@ -113,7 +113,7 @@ draw a token, as far as it is the row's guess. A plan with rounds has no steps.
   row, so a reply can part from a step's where two tokens are almost equally likely. Both agree with the base model alike.
 - **Nothing is undone for a refused guess.** The next pass writes over its rows. In a ring the few refused rows have
   replaced positions out of every window; the draft's own ring has room for a block past its window (2,080 rows).
-- **Memory:** 1.52 GB a card for the draft, and 21 MB a card a slot.
+- **Memory:** 1.44 GB a card for the draft, and 21 MB a card a slot.
 - **It gains by what a text repeats:** a round keeps 2.3 to 2.8 tokens of prose or code, 5 to 6 of a repair, a count or
   an extraction ([log](../../../../docs/learnings/performance-log.md#muse-glimmer-15-guesses-its-tokens-2026-12-26-cards-0-and-1)).
 - **Do not judge a card's features by a repetitive text.** Over one sentence 200 times, one unit in the last place of the
@@ -167,14 +167,14 @@ TT_GEN_SLOTS=4 cargo xtask bench --release --filter silicon_bench_glimmer::glimm
 `TT_GEN_MAX_LEN` (8,192), `TT_GEN_SLOTS` (1), `TT_GEN_CHUNKS` (960), `TT_GEN_LENS` and `TT_GEN_NEW` (64).
 `TT_GEN_CHUNK_RUNS` replays the chunk that many more times, so that a profile times all its ops (45 does).
 
-**Performance:** a round for four users takes 72.5 ms and gives each 3.5-3.8 tokens over eight replies (2.3 in prose);
+**Performance:** a round for four users takes 68.0 ms and gives each 3.5-3.8 tokens over eight replies (2.3 in prose);
 a step without guesses takes 57.1. A chunk of 960 takes 278 ms at 8,192 positions; a prompt that fills 262,144 positions
 is read in 132 s, and a round there takes 98.7 ms (`1798403523`). Two cards, performance contract
 ([scoreboard](../../../../docs/learnings/performance-scoreboard.md)).
 
 ## Limits
 
-- Two cards only. The weights are 30.9 GB in BFP8.
+- Two cards only. The weights are 29.2 GB in BFP8.
 - 0.76 GB of GDDR a card is left at 262,144 positions and four slots, 23 MB on the fullest channel. A longer context means
   fewer slots.
 - Agreement with the base model is measured up to 32,736 tokens: over the last 96, a step each, top-1 97.9%, top-5 100%,

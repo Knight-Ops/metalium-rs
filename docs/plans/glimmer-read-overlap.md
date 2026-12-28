@@ -10,34 +10,31 @@ The model: [README](../../crates/tt-models/src/glimmer/README.md). Products and 
 
 ## Where it stands
 
-The whole model takes **72.5 ms** a round (`1798447842`); its reads, 16.2 GB a card at 487 GB/s, take ~33. What the weights' reads cost, measured
-with them made free ([log](../learnings/performance-log.md#a-first-chunk-of-weights-read-under-attention-and-what-read-ahead-can-give-2026-12-28-cards-0-and-1)):
+The whole model takes **68.0 ms** a round (`1798462886`); its reads, 15.3 GB a card at 487 GB/s, take 31.4. A round with sampled
+tokens costs 5-10 ms more. The measurements: [tiles without padding](../learnings/performance-log.md#block-float-tiles-without-header-or-padding-2026-12-28-cards-0-and-1),
+[what read-ahead can give](../learnings/performance-log.md#a-first-chunk-of-weights-read-under-attention-and-what-read-ahead-can-give-2026-12-28-cards-0-and-1),
+[what holds the products' reads](../learnings/performance-log.md#a-second-read-ahead-queued-behind-the-first-and-what-holds-the-products-reads-2026-12-28-cards-0-and-1).
 
-| A round | 4 layers | 12 layers | A layer more | 52 layers, by the slope |
-|---|--:|--:|--:|--:|
-| No read-ahead | 21.1 ms | 30.8 | 1.21 | ~79 |
-| Two chunks read ahead | 20.8 | 29.7 | 1.12 | ~74 |
-| Those two chunks free | 18.8 | 26.7 | 1.00 | ~67 |
-| Every chunk free | 13.7 | 18.9 | 0.65 | ~45 |
+- **Not converged; it needs a structural change.** The ratio to the floor is 2.2, over 1.8.
+- **The products' reads are not slow by themselves.** Alone they run at 467-500 GB/s, whatever the reads in flight or their order. `gate|up` gets ~400 in the
+  model: nothing for its first ~28 us, then a little less than alone.
+- **The rest is time in which nothing is read.** A layer reads at 306 GB/s on average. From `q|k|v`'s end to `o`'s start, ~210 us of ~1,035, at 100 GB/s.
+- **Read-ahead is short of room in L1.** A product reads at most two chunks ahead, what its ring holds. Those two free would give at most ~7 ms more a round, every chunk free ~29.
 
-- **Verdict: not converged; it needs a structural change.** The ratio to the floor is 2.2, over 1.8, and 281 small ops take 26.5% of the
-  four layers' op time (profile `1798419711`).
-- **Read-ahead works, and is short of room.** It is worth ~5 ms. A product reads at most two chunks ahead, what its ring in L1 holds: of
-  `gate|up`'s eight, `down`'s six and the head's 26.
-- **The present ring is nearly used up.** It could give ~7 ms if its two chunks cost nothing, and `o`, the one product whose read-ahead was
-  refused, has had its share (1.1 ms).
-- **The rest, ~22 ms, is in later chunks, and the products read those slowly.** With all 90 of its units at work `gate|up` reads at
-  305-329 GB/s, and `down` at 286-303 on 52 units; the head, on 96, holds over 450. `gate|up` takes 330-355 us where its bytes need 224, and
-  about 90 with its weights free (profiles `1798446132`, `1798441358`). GDDR is idle for ~180 us a layer inside these two, about 9 ms of a round.
-- **A larger ring has little idle time to use.** Before `gate|up`, which has ~115 MB of a layer left to read, GDDR is idle for ~32 us, 16 MB. The long
-  idle stretch, ~160 us, is before `o`, which has 7 MB left. `down` has none before it.
+| GDDR idle, a layer | us | What could use it |
+|---|--:|---|
+| `q\|k\|v`'s end to `o`'s start | ~165 | `gate\|up`'s chunks, behind `o`'s |
+| in `gate\|up` | ~85 | its third chunk asked for sooner; a larger ring |
+| in `down` | ~60 | the same |
 
 ## Work, in order
 
-- [ ] **Find what holds the layer products' reads at ~310 GB/s:** reads in flight a unit, the copies of `A` from its holders, the
-  size and order of the reads, or the ring's two halves. One at a time, on twelve layers. This needs no more L1, and is the larger lead.
-- [ ] **Decide on overlap.** Go on only if, after that, reading later chunks under other ops could still gain at least 3 ms of the round.
-  Otherwise record the bound in `failed-approaches.md`.
+- [ ] **Sampled rounds without the whole vocabulary.** A client that samples as the authors advise (temperature 1, top-k 64, top-p 0.95) makes the host read 32 rows of
+  202,048 logits a round and sort them. The card should give each row's largest values and their ids instead; only a sampler that needs more (no top-k, or a larger one) reads all.
+  A draw must be the one the full logits give.
+  A process that loads saved traces, as a server does, pays ~10 ms a round for them today, one that builds its own ~5 ([measured](../learnings/performance-log.md#block-float-tiles-without-header-or-padding-2026-12-28-cards-0-and-1)).
+- [ ] **Decide on overlap.** `gate|up`'s read-ahead under attention, behind `o`'s, on more units than its own 90 or in a
+  larger ring. An upper bound first, from the L1 that attention and the ops around it leave free. Go on only if it could gain at least 3 ms of the round; otherwise record the bound in `failed-approaches.md`.
 - [ ] **A short design, signed off by the owner before code:** under which ops a product's later chunks may be read, where they
   land in L1, and what proves that nothing in use is overwritten.
 - [ ] **Build it in `tt-kernels`** (`Session`'s `busy_start` and `early_start`, `PrefetchAnchor`), with a simulator gate
@@ -53,6 +50,8 @@ with them made free ([log](../learnings/performance-log.md#a-first-chunk-of-weig
 - Reads free: `tt_kernels::tensor::probe_skip_block_gathers`. `probe_skip_weight_reads` does not reach a round's blocked
   products; it only turns their read-ahead off. The tokens are then garbage and the cards draft apart, so the check in
   `glimmer::traced` must let them.
+- A product's reads alone: `BLOCKS=90:7:32:208 cargo xtask bench --feature profile --release --device 0 --filter
+  silicon_bench_memory::gddr_block_reads`.
 - Name the test file in a filter (`silicon_bench_glimmer::...`). A test's name alone builds every test program while the
   cards are held.
 

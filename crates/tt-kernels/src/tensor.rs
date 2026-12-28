@@ -2116,7 +2116,7 @@ pub fn host_dma_jobs(
         .collect()
 }
 
-/// Packed tiles (`slot` bytes a tile, its data from [`TILE_DATA`] in, `data` bytes long) moved
+/// Packed tiles (`slot` bytes a tile, its values from `values` in, `data` bytes long) moved
 /// from host memory to their slots in `placement`, by the card: in host memory tile `k` is at
 /// `host + (k - tiles.start) * slot`, the same stride as its batch in L1. One job a unit, each a
 /// contiguous run of the tiles, in batches of [`HOST_DMA_BATCH`] alternating halves of its
@@ -2127,14 +2127,14 @@ pub fn host_dma_jobs(
 pub fn host_packed_upload_jobs(
     placement: &Placement,
     slot: u64,
-    data: u64,
+    [values, data]: [u64; 2],
     tiles: std::ops::Range<usize>,
     host: u64,
     units: usize,
 ) -> Vec<Job> {
     use tt_isa::dm::op;
     assert!(
-        slot % 64 == 0 && TILE_DATA + data <= slot,
+        slot % 64 == 0 && values + data <= slot,
         "a packed tile fits its slot"
     );
     let len = tiles.len();
@@ -2170,8 +2170,8 @@ pub fn host_packed_upload_jobs(
                                     op::WRITE,
                                     to.channel().index() as u32,
                                     0,
-                                    (to.offset() + TILE_DATA) as u32,
-                                    (l1 + k as u64 * slot + TILE_DATA) as u32,
+                                    (to.offset() + values) as u32,
+                                    (l1 + k as u64 * slot + values) as u32,
                                     data as u32,
                                     0,
                                     0,

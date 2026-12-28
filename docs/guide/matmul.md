@@ -128,7 +128,8 @@ A stale or different choice costs speed, never bits: every schedule keeps the sa
   reads does not wait for them.
   A one-row blocked product reads up to two chunks ahead, one a half of `B`'s ring. The first chunk's half is the upper
   one, at the arena's end: an op that plans below it lets the first chunk be read, and that is the one the product waits
-  for.
+  for. The mover holds two prefetches, so queueing both holds up nothing after them: their reads go out while the unit
+  waits. A third one issues what is left of the first two.
 - **Fewer units for one-row products.** From 32 tiles of `K`, a one-row product runs on 64 units with an F32 `B` and
   96 with a packed one. Every unit reads all of `A`, and more units queue on the channels.
 - **Even deal.** The columns of a one-row product are dealt evenly over all of its units, those that read ahead

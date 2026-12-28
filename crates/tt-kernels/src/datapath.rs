@@ -15,6 +15,7 @@
 use tt_isa::backend::ConfigWords;
 use tt_isa::backend::ThreadConfigEntry;
 use tt_isa::cfg::generated::{alu, global, pack0, thcon, thread, unpack1};
+use tt_isa::format::TileFormat;
 use tt_isa::isa::generated::{defs, encode};
 use tt_isa::isa::Instruction;
 use tt_isa::tile::{L1Format, TileDescriptor, TileImage};
@@ -91,6 +92,11 @@ pub fn thread_config() -> Vec<Instruction> {
 /// the error was here.
 pub fn tile_base_units(l1_base: u64) -> u32 {
     (l1_base / TileImage::ALIGNMENT as u64) as u32
+}
+
+/// [`tile_base_units`] of a tile of `format` in the slot at `slot` ([`TileFormat::image_at`]).
+pub fn slot_base_units(format: L1Format, slot: u64) -> u32 {
+    tile_base_units(TileFormat::new(format).image_at(slot))
 }
 
 /// Unpacker configuration, as established by `probe_unpack.rs`.
@@ -1084,7 +1090,7 @@ pub fn bf16_chunk_config(words: &mut ConfigWords, l1: u64) {
         .unwrap();
 }
 
-/// [`bf16_chunk_config`] for whole BFP8 tiles, the first at `l1`: `SrcA` holds a tile's 64 rows, and
+/// [`bf16_chunk_config`] for whole BFP8 tiles, the first in the slot at `l1`: `SrcA` holds a tile's 64 rows, and
 /// takes the datums in the format they have, as `bfp::expand` does.
 pub fn bfp8_tile_config(words: &mut ConfigWords, l1: u64) {
     let code = L1Format::Bfp8.code().expect("BFP8's code is measured");
@@ -1092,7 +1098,7 @@ pub fn bfp8_tile_config(words: &mut ConfigWords, l1: u64) {
         words,
         Unpacker::SrcA,
         flat_descriptor(TILE_DATUMS).with_in_data_format_raw(code),
-        l1,
+        TileFormat::BFP8.image_at(l1),
         code,
     );
     words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
@@ -1102,7 +1108,7 @@ pub fn bfp8_tile_config(words: &mut ConfigWords, l1: u64) {
 }
 
 /// Unpack `datums` of a packed tile image at `l1`: a chunk of a BF16 one ([`bf16_chunk_config`]) or a
-/// whole BFP8 one ([`bfp8_tile_config`]); `l1` is the slot's start
+/// whole BFP8 one ([`bfp8_tile_config`]); `l1` is the image's start ([`TileFormat::image_at`])
 /// plus 256 bytes a chunk, the header stepped over as for a whole tile) into `SrcA`, handing the
 /// bank to the Matrix Unit: `unpack` is the `UNPACR` [`tt_isa::matrix::Banks::unpack_a`] gave.
 pub fn unpack_src_chunk(l1: u64, datums: u32, unpack: Instruction) -> Vec<Instruction> {

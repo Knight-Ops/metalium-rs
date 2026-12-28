@@ -78,6 +78,12 @@ fn read_txn() -> TxnId {
 /// roles, the writer -- under `PREFETCH_TXN`'s cap. In local data RAM, set before the first list.
 #[link_section = ".local"]
 static mut PUMP: Option<record::PrefetchCursor> = None;
+/// The prefetch after [`PUMP`]'s, taken up when that one's last read is issued. A decode product
+/// reads two chunks ahead, a record each, in a list that lies before the unit's arrival at a
+/// barrier: with room for one record alone, the second held the arrival until the first's reads
+/// were out, two in flight. In local data RAM, set before the first list.
+#[link_section = ".local"]
+static mut PUMP_NEXT: Option<record::PrefetchCursor> = None;
 /// The first refusal a queued prefetch met, reported when it is drained ([`pump_finish`]).
 #[link_section = ".local"]
 static mut PUMP_ERROR: u32 = 0;
@@ -90,6 +96,12 @@ fn pump_slot() -> &'static mut Option<record::PrefetchCursor> {
     unsafe { &mut *core::ptr::addr_of_mut!(PUMP) }
 }
 
+fn pump_next() -> &'static mut Option<record::PrefetchCursor> {
+    // SAFETY: as `pump_slot`.
+    unsafe { &mut *core::ptr::addr_of_mut!(PUMP_NEXT) }
+}
+
+/// Stop the queued prefetches at the first refusal, `code`.
 fn pump_fail(code: u32) {
     // SAFETY: as `pump_slot`.
     unsafe {
@@ -98,6 +110,7 @@ fn pump_fail(code: u32) {
         }
     }
     *pump_slot() = None;
+    *pump_next() = None;
 }
 
 /// The most reads one wait-loop turn issues: one, so a wait that ends goes on at once; a long wait
@@ -154,9 +167,13 @@ fn pump_reads(c: &mut record::PrefetchCursor, most: u32, all: bool) -> u32 {
         }
         let e = match c.next() {
             None => {
-                *pump_slot() = None;
                 read_mark(in_window());
-                return reads;
+                let Some(next) = pump_next().take() else {
+                    *pump_slot() = None;
+                    return reads;
+                };
+                *c = next;
+                continue;
             }
             Some(Ok(e)) => e,
             Some(Err(code)) => {
@@ -3253,8 +3270,12 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
         }
         let prefetch = rec[0][0] == record::GATHER && rec[0][1] & record::GATHER_PREFETCH != 0;
         if prefetch {
-            // `B` alone: queued for the waits ahead, one prefetch at a time.
+            // `B` alone: queued for the waits ahead, behind one prefetch at most.
             if let Some(c) = record::PrefetchCursor::new(&rec[..n])? {
+                if pump_slot().is_some() && pump_next().is_none() {
+                    *pump_next() = Some(c);
+                    return Ok(());
+                }
                 pump_finish()?;
                 read_mark(in_window());
                 *pump_slot() = Some(c);
@@ -3937,6 +3958,7 @@ fn nc_sample(kind: u32, n: u32) {
 #[inline(always)]
 fn empty_pump_slot() {
     *pump_slot() = None;
+    *pump_next() = None;
     if STAMPS && IS_NC {
         unsafe { COUNTERS = (0, 0, [0; dm::nc_counters::MAX_READS as usize], false) };
     }
