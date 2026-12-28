@@ -30,7 +30,7 @@ output.
 | `gen-burn-ops` | `crates/burn-tt/src/generated/ops.rs`: native dispatch for `OVERRIDDEN` in `src/gen_burn.rs`, a refusal for the rest, Burn's composing defaults left alone. |
 | `burn-coverage` | [`docs/guide/burn-op-coverage.md`](../docs/guide/burn-op-coverage.md). `--check` also fails on an unsupported method without a reason in `src/burn_coverage.rs`, or a stale one. |
 | `check-isa-sources` | Parses `Bits32.py` and reports what it holds. |
-| `check-no-sim-in-ship` | No `SHIPPABLE` crate (`src/ship.rs`) reaches the simulator, and every workspace crate is classified. |
+| `check-no-sim-in-ship` | No `SHIPPABLE` crate (`src/ship.rs`) reaches the simulator, burn-flex (`tt-mnist` is exempt) or a dev-only feature (`dev-lock`, `ttinsn-experiment`), and every workspace crate is classified. |
 | `check-quality` | Each crate's Clippy allowances, environment reads, `unwrap`, `expect` and panics outside tests, undocumented `unsafe` and files over 1,000 lines against the ceilings in `quality-ratchet.toml`; that `tt-isa` and `tt-firmware` have no external dependency; and that every relative link, anchor and file name in backticks in the tracked Markdown leads somewhere. `--list [CRATE]` prints every hit, `--tighten` lowers the ceilings to the present counts and never raises one. `--help` defines each count. |
 | `check-no-flex-in-backend` | `burn-tt` has no Flex dependency, its tests included. |
 

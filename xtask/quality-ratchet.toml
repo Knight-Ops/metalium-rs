@@ -61,14 +61,14 @@ unwraps = 2
 [crates.tt-firmware.lines]
 "src/bin/eth_e1.rs" = 1884
 "src/corpus.rs" = 1302
-"src/lib.rs" = 1233
+"src/lib.rs" = 1289
 "src/mover.rs" = 4126
 
 [crates.tt-firmware-images]
 clippy_allows = 0
 env_reads = 10
-expects = 14
-panics = 3
+expects = 16
+panics = 2
 undocumented_unsafe = 0
 unwraps = 10
 

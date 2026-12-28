@@ -20,7 +20,7 @@ New here? Read [architecture.md](docs/guide/architecture.md), then the README of
   `tt-ttsim`, `tt-ttsim-sys`, `xtask`. `tt-mnist` (training) ships.
 
 Crates live under `crates/`; each has a README. Classify a new host crate in `xtask/src/ship.rs` as `SHIPPABLE` or
-`DEV_ONLY`.
+`DEV_ONLY`, and give it `[lints] workspace = true`. Versions two crates share are in `[workspace.dependencies]`.
 
 ## Read on demand
 
@@ -66,11 +66,12 @@ For Blackhole itself use `vendor/tt-isa-documentation/`, `vendor/cfg_defines.h` 
 
 ## Build and check
 
-Run from the repository root. Toolchain and targets are in `rust-toolchain.toml`. Pinned inputs live in `vendor/`; fetch
+Run from the repository root. `rust-toolchain.toml` pins toolchain and targets. Pinned inputs live in `vendor/`; fetch
 missing ones with `cargo xtask fetch-ttsim`, `fetch-spec`, `fetch-mnist`, `fetch-burn-tests`, `fetch-weights`,
 `fetch-kmd` ([xtask/README.md](xtask/README.md)). `PINS.toml` owns revisions and hashes; do not bypass digest checks.
 
-Choose checks for the changed layer; CI and `prek.toml` define the full set:
+Choose checks for the changed layer; CI and `prek.toml` define the full set. Lints are `[workspace.lints]` in `Cargo.toml`
+(`crates/tt-firmware/Cargo.toml` keeps a copy: change both), their thresholds `clippy.toml`:
 
 ```bash
 cargo fmt --all --check
@@ -91,7 +92,7 @@ dead references in the Markdown. A change that lowers a count lowers its ceiling
 | Firmware | `cargo clippy --manifest-path crates/tt-firmware/Cargo.toml --target riscv32im-unknown-none-elf --bins --lib -- -D warnings`, with and without `--features profile`; `cargo xtask fw-size` |
 | `mover.rs` | `cargo test -p tt-tests --test step172_encoded_reads --test step173_mover_differential` |
 | Arithmetic, routing, execution order | `cargo xtask silicon --release --device 0 --filter step12_mnist` |
-| `burn-tt` operations or routing | `cargo xtask conformance --release`; the result must match `crates/burn-tt-conformance/expected-failures.toml` (a fixed test leaves the list) |
+| `burn-tt` operations or routing | `cargo xtask conformance --release`; the result must match `crates/burn-tt-conformance/expected-failures.toml` (a fixed test leaves the list); `cargo clippy -p burn-tt-conformance --all-targets --features run -- -D warnings` |
 
 **Test tiers** ([test-tiers.md](docs/learnings/test-tiers.md)). ttsim validates encodings, single kernels and ops, firmware
 records, and risky instructions before silicon. Model workloads (MNIST, decoders, training loops, multi-layer stacks) never
@@ -179,9 +180,9 @@ A bad access can hang the NoC and reboot the host. Read the
 - **Reset both cards in one call** (`cargo xtask card-reset`): cards reset apart leave their link's ends out of step.
 - **Preserve** posted-write readback fences, NoC endpoint ownership, checked alignment and in-flight limits. Firmware L1
   polls need fences.
-- **Preserve the build-time instruction gate:** no compressed instructions, `fence.i`, `pause` via `spin_loop()`, or `ebreak`
-  for panic, and no data directives in code. The opt-in `ttinsn_t1` image (feature `ttinsn-experiment`, never shippable) is
-  the one exception.
+- **Preserve the build-time instruction gate:** no compressed instructions, `fence.i`, `pause` via `spin_loop()`, `ebreak`,
+  `ecall` or `unimp`, and no data directives in code. The opt-in `ttinsn_t1` image (feature `ttinsn-experiment`, never
+  shippable) is the one exception.
 - **Fused `.ttinsn` code** (T1 only, on by default, `TT_TTINSN=0` off) is written to the program cache by the host, out of the
   build-time gate's sight; `tt_isa::ttinsn::validate` is its gate. Only `code::Code::fused` makes it. Never write code to
   the program cache any other way, never flag `FUSED` for T0 or T2, and change the skeleton only with `validate`'s mutation
