@@ -451,7 +451,7 @@ impl Scan<'_> {
                     }
                     ["std", "env", f] if ENV_READS.contains(&f) => {
                         // Exported again, its calls elsewhere no longer show where they read.
-                        if public {
+                        if public && !self.test[i] {
                             self.hit(Metric::EnvReads, i);
                         }
                         functions.push(import.name);
@@ -465,7 +465,7 @@ impl Scan<'_> {
         }
         for (i, in_use) in in_use.into_iter().enumerate() {
             let name = lx.ident(i);
-            if name.is_empty() || in_use {
+            if name.is_empty() || in_use || self.test[i] {
                 continue;
             }
             let by_path = ENV_READS.contains(&name)
