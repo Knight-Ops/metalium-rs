@@ -34,7 +34,7 @@ In execution order:
 5. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful optimizers, LLM
    `Autodiff` ops, and LoRA fine-tuning.
 6. [code-quality.md](code-quality.md) — P0 soundness fixes, workspace lints and quality ratchets, parallel
-   decomposition of god files (`session.rs`, `tensor.rs`, `server.rs`, `ops.rs`, `mover.rs`, models), trait
+   decomposition of god files (`tensor.rs`, `server.rs`, `ops.rs`, `mover.rs`, models), trait
    consolidation, typed configuration, and `tt-tests` binary consolidation.
 
 ## Prefill
@@ -239,13 +239,13 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
 All items below — plus P0 soundness fixes, lint/CI ratchets, trait consolidation, and `tt-tests` binary consolidation —
 are scheduled in [code-quality.md](code-quality.md).
 
-- [ ] `Session` (over 21,000 lines) split into program cache, residency, product planning, traces and transfers.
+- [ ] `Session`'s fields (over 100, `session.rs`) grouped as its modules under `session/` use them.
 - [ ] One matmul entry through `TileOp`: retire `matmul_on`'s host-staged path. Port `rms_norm`, `rope`, `argmax` and
   `gather_rows` as they are touched.
 - [ ] One typed configuration: every `TT_*` value validated the same way, process-wide switches moved into the session.
 - [ ] `l1::Requirements::fuse` has no production caller. `tt-mnist` ships and depends on burn-flex: decide whether it
   may.
-- [ ] Typed errors for `session.rs`' `unwrap`s.
+- [ ] Typed errors for the `unwrap`s under `crates/tt-kernels/src/session/`.
 - [ ] Doc comments attached to the wrong item in `inkling.rs`, `inkling/{moe,tests}.rs`, `generate/tests.rs`,
   `moe.rs`, `qwen35/norm.rs` and `qwen4/model/loader.rs`.
 

@@ -108,7 +108,7 @@ settings to ship with, and one whose question is closed is deleted
 | `TT_EVEN_DEAL` | on | A one-row product deals its columns evenly over the units that read ahead too. |
 | `TT_COL_ONCE` | on | A column broadcast runs by tile rows. |
 
-**Reading ahead** ([architecture.md](architecture.md)); `crates/tt-kernels/src/{session,dm}.rs`
+**Reading ahead** ([architecture.md](architecture.md)); `crates/tt-kernels/src/{session/bringup,session/tuning,dm}.rs`
 
 | Variable | Default | Values |
 |---|---|---|
@@ -120,7 +120,7 @@ settings to ship with, and one whose question is closed is deleted
 | `TT_PREFETCH_CAP` | 2; 1 with column weights | Read-ahead reads in flight; `0` is the tile's cap. |
 | `TT_STREAM_CAP`, `TT_STREAM_CAP_BF16` | 2, 3 | A weight stream's reads in flight; `0` is the tile's cap. |
 
-**Captures** ([l1-residency.md](l1-residency.md), [traced-execution.md](traced-execution.md)); `session.rs`
+**Captures** ([l1-residency.md](l1-residency.md), [traced-execution.md](traced-execution.md)); `session/{bringup,tuning}.rs`
 
 | Variable | Default | Values |
 |---|---|---|
@@ -142,7 +142,7 @@ settings to ship with, and one whose question is closed is deleted
 | `TT_RMS_NORM_SCALED`, `TT_ROW_PRODUCTS` | on | `rms_norm` and `row_products` as native ops, not the module's composition. |
 | `TT_SOFTMAX_ROWS` | long rows | `1` every row, `0` never: softmax of whole rows as one op. |
 
-**Tensor parallel** ([multi-card.md](multi-card.md)); `crates/burn-tt/src/tp.rs`
+**Tensor parallel** ([multi-card.md](multi-card.md)); `crates/burn-tt/src/tp.rs`, `crates/burn-tt/src/tp/layout.rs`
 
 | Variable | Default | Values |
 |---|---|---|
