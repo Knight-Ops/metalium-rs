@@ -331,8 +331,8 @@ struct CardBuffers(Vec<NonNull<Option<DramBuffers>>>);
 impl CardBuffers {
     /// # Safety
     ///
-    /// Each of `cards` points to another engine's buffers, which stay where they are until this is
-    /// dropped, and which nothing else reaches while this, or what it gave, is borrowed.
+    /// Each of `cards` points to another engine's buffers, which stay where they are until this was
+    /// last borrowed, and which nothing else reaches while this, or what it gave, is borrowed.
     unsafe fn new(cards: Vec<NonNull<Option<DramBuffers>>>) -> Self {
         Self(cards)
     }
