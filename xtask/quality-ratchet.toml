@@ -108,7 +108,6 @@ unwraps = 843
 "src/hyper_fused.rs" = 1751
 "src/index.rs" = 2349
 "src/l1.rs" = 1294
-"src/link.rs" = 1984
 "src/matmul.rs" = 5800
 "src/matmul/weight_stream.rs" = 1621
 "src/mesh.rs" = 3108
