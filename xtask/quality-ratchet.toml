@@ -201,7 +201,6 @@ unwraps = 10
 
 [crates.tt-serve.lines]
 "src/slots.rs" = 1107
-"src/text.rs" = 1342
 
 [crates.tt-tests]
 clippy_allows = 43
