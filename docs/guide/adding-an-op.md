@@ -93,7 +93,7 @@ A `DramTensor` holds its slots until its last handle is dropped, so an op may fa
 ([ADR 0010](../adr/0010-a-tensor-holds-its-gddr-until-its-last-handle-drops.md)). Drop a temporary, or `Session::free`
 it, once the ops that use it are queued: its slots wait for them and for any trace. Do not store a `DramTensor` in the
 session on behalf of another tensor: a `WeakTensor` or `Slots` does not keep that one alive. An op over two cards undoes
-both where one refuses (`TpEngine::each`). Add an op of several allocations to `step480_failed_ops_keep_nothing`, which
+both where one refuses (`TpEngine::each`, `crates/burn-tt/src/tp/run.rs`). Add an op of several allocations to `step480_failed_ops_keep_nothing`, which
 refuses each of them in turn.
 
 ### Padding declared

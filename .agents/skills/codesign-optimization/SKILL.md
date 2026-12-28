@@ -56,7 +56,7 @@ Pick the **single highest-leverage structural bottleneck** exposed by the Stall 
 
 Before editing code across crates, write an **L0–L3 Contract Spec** of about one page (using the template in `references/codesign-templates-and-gates.md`) covering:
 
-- **L0 (`burn-tt`, `tt-models`):** Op fusion building and cluster/flush rules (`fusion/{mod,dag,chain,eltwise,custom}.rs`), view/residency preservation across cluster boundaries (`views.rs`, `resident.rs`), graph capture/trace span (`trace.rs`, `server/buffers/trace.rs`), op routing, multi-card topology (`tp.rs`), and elimination of host-device readbacks.
+- **L0 (`burn-tt`, `tt-models`):** Op fusion building and cluster/flush rules (`fusion/{mod,execute,dag,chain,eltwise,custom}.rs`), view/residency preservation across cluster boundaries (`views.rs`, `resident.rs`), graph capture/trace span (`trace/inference.rs`, `server/buffers/trace.rs`), op routing, multi-card topology (`tp.rs`, `tp/`), and elimination of host-device readbacks.
 - **L1 (`tt-kernels::tile_op`):** Tile-generic op description, indexing maps, iterator kinds, numeric contract, and `TileFormat` edge attributes (never model- or shape-hardcoded).
 - **L2 (`tt-kernels` graph/residency/barriers/channels):** Cross-op L1 lifetimes (`l1::Requirements`), sharding/multicast agreements, credit or local semaphore handoffs, fusion boundaries.
 - **L3 (`tt-kernels::session`, `tt-isa`, `tt-firmware`):** Mover records (`mover.rs`), `code::Code`/fused `.ttinsn`, program-cache budget, `dm_b`/`dm_nc`/`role_t0..2`/`eth_e1` dispatch and code-size budget.
@@ -84,7 +84,7 @@ Never refactor global allocators, IR passes, or every model op up front.
    - **Firmware code-size & icache:** `cargo xtask fw-size` passes with margin; no unexpected icache stall spike in `TT_PROFILE_DETAIL=pipeline`.
    - **Program-cache budget:** No combinatorial variant explosion (`program_cache.rs`).
    - **L1 fragmentation & spills:** `TT_SPACE_REPORT=1` confirms no unintended DRAM spills or allocator fragmentation.
-   - **Multi-card determinism & sync:** If touching `eth_e1` or `tp.rs`, verify no hang/deadlock and measure collective tail latency in isolation (`mesh/meter.rs`).
+   - **Multi-card determinism & sync:** If touching `eth_e1` or `tp.rs`, `tp/`, verify no hang/deadlock and measure collective tail latency in isolation (`mesh/meter.rs`).
 4. **Slice Kill Line:** If the isolated slice fails to hit its Structural Gates or hits an unresolvable secondary cliff, **diagnose or kill the design now**—before paying the generalization cost. Log to `docs/learnings/failed-approaches.md` and delete the branch/knobs cleanly.
 
 ---

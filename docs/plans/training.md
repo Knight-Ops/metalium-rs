@@ -23,7 +23,7 @@ Current numbers: [performance-scoreboard.md](../learnings/performance-scoreboard
   backwards, `avg_pool2d`/`adaptive_avg_pool2d`/`max_pool2d_with_indices` backwards,
   `relu`/`sigmoid`/`gelu`/`log_sigmoid` backwards, `interpolate_backward`, `deform_conv2d_backward`, and
   `ctc_loss_backward`.
-- **Traced single-card training.** `TracedTrainingStep` ([trace.rs](../../crates/burn-tt/src/trace.rs)) captures
+- **Traced single-card training.** `TracedTrainingStep` ([training.rs](../../crates/burn-tt/src/trace/training.rs)) captures
   forward, loss, backward, SGD update, and in-place parameter writebacks (`copy_into`) into one replayable stream,
   suppressing derived-tensor caches via `capturing_training()` so replays never read stale transposed or relaid weights.
 - **Resident datasets.** `ResidentSet` ([resident.rs](../../crates/burn-tt/src/resident.rs)) keeps training columns in
@@ -91,12 +91,12 @@ are updated and exchanged.
 
 ### Phase 2: Modernize `TracedTrainingStep` and `GroupTrace` to `TracedInference` parity
 
-- [ ] **Share `TracedInference`'s capture plumbing** in [trace.rs](../../crates/burn-tt/src/trace.rs). Route
+- [ ] **Share `TracedInference`'s capture plumbing** in [inference.rs](../../crates/burn-tt/src/trace/inference.rs). Route
   `TracedTrainingStep::capture` through `may_build()`, `numerics::Capture`, and the
   `ProgramsScattered` / `ProgramsCrowded` retry loop. Support `set_capture_reuse` for training captures so freed
   forward/backward intermediates do not stay pinned for the trace's lifetime.
 - [ ] **Batch state write-backs.** Replace the per-parameter `server::copy_into` loop in `TracedTrainingStep::capture`
-  and `GroupTrace` ([mesh_group.rs](../../crates/burn-tt/src/mesh_group.rs)) with `server::copy_all_into` (measure the
+  and `GroupTrace` ([trace.rs](../../crates/burn-tt/src/mesh_group/trace.rs)) with `server::copy_all_into` (measure the
   copy cost before considering in-place parameter updates; drop in-place updates if under 3%).
 - [ ] **Expose trace inspection APIs** on `TracedTrainingStep`: `ops()`, `footprint()`, `set_name()`,
   `run_profiled()`, and `numerics()`.

@@ -8,6 +8,8 @@ affected_paths:
   - "crates/tt-models/src/rope.rs"
   - "crates/tt-models/src/llama.rs"
   - "crates/burn-tt/src/trace.rs"
+  - "crates/burn-tt/src/trace/inference.rs"
+  - "crates/burn-tt/src/trace/shared_state.rs"
   - "crates/tt-tests/tests/step187_traced_generation.rs"
 ---
 
