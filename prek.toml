@@ -56,6 +56,9 @@ hooks = [
     # and a disposition for a method that now works is stale.
     { id = "cargo-xtask-burn-coverage", name = "Burn operation coverage is current", entry = "cargo xtask burn-coverage --check", language = "system", files = "^(crates/burn-tt/src/|xtask/src/|docs/guide/burn-op-coverage\\.md|Cargo\\.(toml|lock)|PINS\\.toml)", pass_filenames = false },
     { id = "cargo-xtask-no-sim", name = "shipped crates carry nothing dev-only", entry = "cargo xtask check-no-sim-in-ship", language = "system", files = "((^|/)Cargo\\.(toml|lock)|^xtask/src/ship\\.rs)$", pass_filenames = false },
+    # Counts that only go down, and Markdown whose links and file names lead somewhere: a moved file fails here until
+    # the documents that name it follow. No `files` filter, since any path can be named by a document.
+    { id = "cargo-xtask-check-quality", name = "quality ceilings and document references", entry = "cargo xtask check-quality", language = "system", always_run = true, pass_filenames = false },
     { id = "cargo-xtask-no-flex", name = "Burn backend is independent of Flex", entry = "cargo xtask check-no-flex-in-backend", language = "system", files = "^(crates/burn-tt/|xtask/src/|Cargo\\.(toml|lock)|PINS\\.toml)", pass_filenames = false },
 
     { id = "cargo-xtask-gen-isa", name = "generated instruction table is current", entry = "cargo xtask gen-isa --check", language = "system", files = "^(crates/tt-isa/src/isa/|crates/tt-tests/tests/|xtask/src/|PINS\\.toml)", pass_filenames = false },

@@ -40,7 +40,7 @@ Crates live under `crates/`; each has a README. Classify a new host crate in `xt
 | Hardware access, any low-level change | [silicon operating notes](docs/learnings/silicon-operating-notes.md), [isa-coverage.md](docs/learnings/isa-coverage.md) |
 | A simulator refusal or mismatch | [ttsim-divergence.md](docs/learnings/ttsim-divergence.md) |
 | Performance work | The `optimization` skill, then [failed-approaches.md](docs/learnings/failed-approaches.md) and [dataflow-compiler.md](docs/learnings/dataflow-compiler.md) (design reference below Burn) |
-| Writing, refactoring, or reviewing Rust | The `rust-code-quality` skill; open cleanup waves in [code-quality.md](docs/plans/code-quality.md) |
+| Writing, refactoring, or reviewing Rust | The `rust-code-quality` skill; the open cleanup in [code-quality.md](docs/plans/code-quality.md) |
 | Where the time goes | [profiling.md](docs/learnings/profiling.md), `cargo xtask profile` |
 | Current numbers, history | [performance-scoreboard.md](docs/learnings/performance-scoreboard.md), [performance-log.md](docs/learnings/performance-log.md) |
 | A model | `crates/tt-models/src/<model>/README.md`; serving: [crates/tt-serve](crates/tt-serve/README.md) |

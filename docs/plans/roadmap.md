@@ -237,7 +237,7 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
 ## Code
 
 All items below — plus P0 soundness fixes, lint/CI ratchets, trait consolidation, and `tt-tests` binary consolidation —
-are scheduled by parallel wave in [code-quality.md](code-quality.md).
+are scheduled in [code-quality.md](code-quality.md).
 
 - [ ] `Session` (over 21,000 lines) split into program cache, residency, product planning, traces and transfers.
 - [ ] One matmul entry through `TileOp`: retire `matmul_on`'s host-staged path. Port `rms_norm`, `rope`, `argmax` and
