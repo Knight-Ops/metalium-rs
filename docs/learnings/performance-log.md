@@ -16,7 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
-| [Muse Glimmer 1.5 in fewer bits](#muse-glimmer-15-in-fewer-bits-its-mixes-and-what-one-gains-2026-12-27-cards-0-and-1) | 2026-12-27 | 26.2 GB of 28.3 is the smallest within the floors; 18.0 GB (PCC 0.99 on held-out text) misses them and takes a step of four 52.9 -> 43.5 ms; BFP4 and BFP2 weights streamed |
+| [Muse Glimmer 1.5 in fewer bits](#muse-glimmer-15-in-fewer-bits-its-mixes-and-what-one-gains-2026-12-27-cards-0-and-1) | 2026-12-27 | 26.2 GB of 28.3 is the smallest within the floors; 18.0 GB (PCC 0.99 on held-out text) misses them (top-1 94.8%), takes 18% off a step of four, and answers tool calls and Python as well as BFP8 but Rust probably worse; BFP4 and BFP2 weights streamed |
 | [Equal lists are stored once, and Muse Glimmer attends to half its cache](#equal-lists-are-stored-once-and-muse-glimmer-attends-to-half-its-cache-2026-12-27-cards-0-and-1) | 2026-12-27 | a prompt that fills 262,144 positions 142.3 -> 132.3 s; 0.76 GB a card free with five attended lengths, 0.38 before with four; sharing short lists too made a round 0.9% slower |
 | [Where a Qwen4 round goes: 3,015 ops, held by requests and one unit](#where-a-qwen4-round-goes-3015-ops-held-by-requests-and-one-unit-2026-12-27-cards-0-and-1) | 2026-12-27 | 40 layers over two cards, profiled whole: hyper-connections 35 of 102 ms, 16 ms a card issuing requests, units idle 62%; each op's best sums to 25.8 ms |
 | [A cheaper handoff between a stream's batches](#a-cheaper-handoff-between-a-streams-batches-2026-12-27-card-1) | 2026-12-27 | a wait that finds its result checks nothing else: Glimmer's `gate\|up` 1,275 -> 1,226 us, `down` 732 -> 702, bit for bit; a Qwen4 step of four layers 7.39 -> 7.13 ms |
@@ -405,8 +405,7 @@ mixes in 9 minutes on the cards):
 
 - **26.183 GB (-7.5%) is the smallest mix within the contract's floors** (top-1 and top-5 98%, PCC 0.995).
 - **The prompt set is the stricter one here**, the other way round from SmolLM2: the mix that has PCC 0.99501 on held-out text fails
-  the gate itself with 0.99298 and top-1 96.55% (`1798377544`). The PCC 0.99 mix was not scored on it; it lies between the rows of
-  19.283 and 17.205 GB. Its run of the gate was cut off by the runner's limit, since raised (`1798378890`).
+  the gate itself with 0.99298 and top-1 96.55% (`1798377544`). The PCC 0.99 mix lies between the rows of 19.283 and 17.205 GB.
 - Below about 17 GB, where BFP2 comes in, PCC falls quickly.
 
 **What the 0.99 mix gains** (`silicon_bench_glimmer::glimmer_on_cards`, `TT_GEN_SLOTS=4`, 8,192 positions, medians of the job's two
@@ -434,9 +433,37 @@ the blocked product and the chunk took 9% longer. The kernel needed no change. O
 `step445_weight_stream` passes on card 0 (`1798390194`; BFP4 and BFP2, eight small cuts and three captured products over 20 replays)
 and on ttsim, which has no BFP2 product. An earlier run of it was cut off at 120 s with too many cases in one test (`1798389993`).
 
-**Served.** `tt-serve --quantized` with the mix of 18.0 GB, four slots of 17,280 positions, no saved traces: ready 816 s after its
-start on a busy host, 170 to 220 s of it 22 products whose blocks were timed for the first time and kept. It then answered 21 short
-tasks (`tt-serve-answers`, `--effort medium`, `--each 3`) in 43 s, 20 of them right; too few to compare it with BFP8.
+**Its agreement** (`step398_glimmer::four_sequences`, two cards, a token a step, 116 positions, `1798416102`): top-1 94.83%, top-5 100%, PCC
+0.985204, against floors of 98%, 98% and 0.995. It fails, by about as much as the rows of 19.283 and 17.205 GB said.
+
+**Its answers against BFP8's** (`tt-serve-answers`, one build and one setup for both: four slots of 17,280 positions, guessing on, greedy;
+"only" counts the tasks both were asked and one alone got right; p is McNemar's exact test):
+
+| Tasks, `--effort` | BFP8 right | mix right | only BFP8 | only the mix | p |
+|---|--:|--:|--:|--:|--:|
+| 250 tool calls, medium | 223 | 222 | 4 | 3 | 1.00 |
+| 164 Python functions, medium | 161 | 162 | 0 | 1 | 1.00 |
+| 156 Rust functions, medium | 149 | 142 | 8 | 1 | 0.04 |
+| the same, low | 149 | 143 | 8 | 2 | 0.11 |
+| the first 54 of them, high | 46 | 47 | 2 | 3 | 1.00 |
+
+- **Tool calls and Python are level; Rust probably is not.** Over the three efforts 14 of the Rust tasks go worse with the mix and 4 better
+  (sign test over tasks, p 0.03). The low and high runs were added because of the medium one's result, so the p of all
+  three together is flattering.
+- What the mix gets wrong is mostly a type: 8 of the 16 answers it lost at low and medium effort do not compile for a mismatch.
+- **A start** without saved traces took 11 to 14 minutes on a busy host, up to 220 s of it products whose blocks were timed for the
+  first time; from saved traces 64 s, or 2 minutes with the reset of the cards. BFP8 and the mix used to replace each other's
+  saved traces; each checkpoint now has its own.
+
+**With main merged in** (`4cc82a01`: parts between the cards in BFP8, five lengths; this branch adds only the snapshots' names), both arms again, one
+job an arm, medians of its two passes:
+
+| | BFP8, `1798427225` | mix, `1798426439` |
+|---|--:|--:|
+| a step of four | 52.25, 52.20 ms | 42.94, 42.73 (**-18%**) |
+| the same, every slot sampled | 53.74, 53.77 | 44.34, 44.39 |
+| a chunk of 960 | 268.5, 263.3 | 262.1, 254.0 (-3%) |
+| GDDR free a card | 16.07 GB | 21.18 |
 
 ## Equal lists are stored once, and Muse Glimmer attends to half its cache (2026-12-27, cards 0 and 1)
 

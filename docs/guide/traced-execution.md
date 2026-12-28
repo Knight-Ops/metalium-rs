@@ -282,7 +282,7 @@ that is fast enough for the weights is fast enough for a snapshot, which the hom
 `snapshots/` under the cache root where `TT_CACHE_DIR` is set, where the weights' directory cannot be written, and for
 other programs. Deleting the directory is always safe.
 
-**How much.** One file a setup and card or pair, so a rebuilt program replaces its own. When one is written, and once a
+**How much.** One file a setup, checkpoint (its files' paths) and card or pair, so a rebuilt program replaces its own. When one is written, and once a
 server is ready:
 
 - a snapshot not used for 14 days is removed;

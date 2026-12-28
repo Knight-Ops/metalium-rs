@@ -121,7 +121,8 @@ and so does any mix with BFP2:
 [performance-log.md](../../docs/learnings/performance-log.md#smollm2-17b-which-matrices-can-take-bfp4-or-bfp2-2026-12-26-host-and-card-0).
 
 Muse Glimmer 1.5 passes them with 20 of its 208 matrices in BFP4 (26.2 GB against 28.3). A mix of 18.0 GB, chosen for a PCC of
-0.99 on held-out text, misses them, takes 18% off a decode step and leaves 5 GB more free on each card:
+0.99 on held-out text, misses them (top-1 94.8%, PCC 0.985). It takes 18% off a decode step, leaves 5 GB more free on each card,
+and answers tool calls and Python as well as BFP8 does, but Rust probably worse (142 of 156 tasks against 149):
 [performance-log.md](../../docs/learnings/performance-log.md#muse-glimmer-15-in-fewer-bits-its-mixes-and-what-one-gains-2026-12-27-cards-0-and-1).
 
 None of the options is worth using on SmolLM2-1.7B. With every matrix in BFP4, plain GPTQ from the bank and in-order calibration

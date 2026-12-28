@@ -34,7 +34,8 @@ use crate::{Numerics, TracedInference, TtDevice, TtError};
 /// What a model's snapshots are of.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
-    /// The model and how it was set up, the same in every process: one snapshot is kept for each.
+    /// The model and how it was set up, the same in every process: one snapshot is kept for each, and for
+    /// each set of files by their paths.
     pub model: String,
     /// What it was loaded from: a snapshot made of other files' weights is not used, since the build
     /// packs and derives tensors from them ([`files`]).
@@ -52,6 +53,12 @@ pub fn files(paths: &[std::path::PathBuf]) -> std::io::Result<String> {
         out += &format!("{} {} {}\n", path.display(), meta.len(), at.as_nanos());
     }
     Ok(out)
+}
+
+/// The paths [`files`] listed, without what tells that one changed: a changed file's snapshot takes the old
+/// one's place, and another checkpoint of the model has its own.
+fn paths(files: &str) -> impl Iterator<Item = &str> {
+    files.lines().filter_map(|l| l.rsplitn(3, ' ').nth(2))
 }
 
 /// Where a build begins on a device, or on the cards of a group whose traces exchange.
@@ -131,7 +138,11 @@ impl Point {
             trace_snapshot::program(),
             crate::numerics(*devices.first()?).ok()?,
         );
-        let name = format!("{program} {devices:?} {numerics:?} {} {build}", of.model);
+        let from: Vec<&str> = paths(&of.files).collect();
+        let name = format!(
+            "{program} {devices:?} {numerics:?} {} {from:?} {build}",
+            of.model
+        );
         let file = SnapshotFile::of(&name)?;
         let key = format!("{}\n{name}\n{}", trace_snapshot::key()?, of.files);
         let start = || -> Result<Vec<u8>, TtError> {
@@ -637,5 +648,28 @@ impl KeptTrace {
                 Some((inputs, outputs))
             })?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_changed_file_keeps_its_path_and_another_checkpoint_has_its_own() {
+        let dir = std::env::temp_dir().join(format!("burn-tt snapshot {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let [a, b] = ["a.safetensors", "b.safetensors"].map(|n| dir.join(n));
+        std::fs::write(&a, "1").unwrap();
+        std::fs::write(&b, "1").unwrap();
+        let base = files(std::slice::from_ref(&a)).unwrap();
+        let mix = files(&[a.clone(), b]).unwrap();
+        std::fs::write(&a, "longer").unwrap();
+        let changed = files(&[a]).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_ne!(base, changed);
+        assert!(paths(&base).eq(paths(&changed)));
+        assert!(paths(&base).next().unwrap().ends_with("a.safetensors"));
+        assert_eq!((paths(&base).count(), paths(&mix).count()), (1, 2));
     }
 }
