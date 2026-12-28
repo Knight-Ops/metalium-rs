@@ -28,6 +28,20 @@ pub enum OutputKind {
     Bits,
 }
 
+impl OutputKind {
+    /// How a trace reads `out` back. A BF16 output is read widened to F32, exactly (each value one it
+    /// was): its buffer is a BF16 one, which the raw-bits download does not read.
+    pub(crate) fn of(out: &crate::TtTensor) -> Self {
+        if out.is_stored_f32()
+            || burn_backend::TensorMetadata::dtype(out) == burn_backend::DType::BF16
+        {
+            Self::F32
+        } else {
+            Self::Bits
+        }
+    }
+}
+
 /// Output payload downloaded from a trace's output buffer after replay.
 #[derive(Clone, Debug)]
 pub enum OutputPayload {

@@ -9,6 +9,7 @@
 //!   `LayoutSpec` numbers them;
 //! * a step of all four cards that gathers and updates each card's state replays, its inputs new
 //!   and any card held back, as the same step run on one card;
+//! * a capture whose step is refused leaves no card capturing;
 //! * traces of single cards run together, on some of the cards or all;
 //! * two stages of two shards each, a set of traces over a stage's cards, step at once on inputs of
 //!   their own and apart, as the same steps run on one card;
@@ -226,6 +227,63 @@ fn replays(unordered: bool) {
                 let got = bits(run.outputs[0].as_f32().unwrap());
                 assert_eq!(got, want, "round {round}, card {c}, behind {behind:?}");
             }
+        }
+    });
+}
+
+/// Each refusal of what a capture's step returned ends the capture on every card: the cards' state
+/// is read back, which a capturing card refuses, and the same traces then capture a good step.
+#[test]
+fn a_refused_capture_leaves_no_card_capturing() {
+    four(|d| {
+        let shape = [32, 64];
+        let zeros = |d: &TtDevice| native(&on(vec![0.0; 32 * 64], shape, d));
+        let x: Vec<[TtTensor; 1]> = d.iter().map(|d| [zeros(d)]).collect();
+        let state: Vec<Vec<TtTensor>> = d.iter().map(|d| vec![zeros(d)]).collect();
+        let mut set = GroupStateTraces::new(d, state.clone()).unwrap();
+        let plus = |t: &TtTensor, by: f32| native(&of(t).add_scalar(by));
+        let each = |f: &dyn Fn(usize) -> TtTensor| -> Vec<Vec<TtTensor>> {
+            (0..N).map(|c| vec![f(c)]).collect()
+        };
+        let on_the_host = |c: usize| {
+            let data = TensorData::new(vec![0.0f32; 32 * 64], shape);
+            T::from_data(data, &d[c]).into_primitive().tensor()
+        };
+        let good = || {
+            (
+                each(&|c| plus(&x[c][0], 1.0)),
+                each(&|c| plus(&state[c][0], 2.0)),
+            )
+        };
+        type Made = (Vec<Vec<TtTensor>>, Vec<Vec<TtTensor>>);
+        let refused: [(&str, &dyn Fn() -> Made); 3] = [
+            ("computed on the device", &|| (each(&on_the_host), good().1)),
+            ("on their own card", &|| {
+                (each(&|c| plus(&x[(c + 1) % N][0], 1.0)), good().1)
+            }),
+            // Another shape than the state's: the copy into it is refused.
+            ("", &|| {
+                (
+                    good().0,
+                    each(&|c| native(&of(&state[c][0]).slice([0..32, 0..32]).add_scalar(1.0))),
+                )
+            }),
+        ];
+        for (key, (why, step)) in refused.into_iter().enumerate() {
+            let e = set.capture(key, &x, step).unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+            assert!(!e.contains("capturing"), "{e}");
+            for (c, s) in state.iter().enumerate() {
+                assert_eq!(read(&s[0]).len(), 32 * 64, "card {c} after {why:?}");
+            }
+            assert!(set.get(key).is_none());
+        }
+        set.capture(9, &x, good).unwrap();
+        let inputs = (0..N).map(|c| vec![InputPayload::F32(vec![c as f32; 32 * 64])]);
+        let run = set.get(9).unwrap().run(inputs).unwrap();
+        for (c, run) in run.runs.iter().enumerate() {
+            let got = run.outputs[0].as_f32().unwrap();
+            assert!(got.iter().all(|&v| v == c as f32 + 1.0), "card {c}");
         }
     });
 }
