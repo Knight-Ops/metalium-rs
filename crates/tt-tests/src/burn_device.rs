@@ -1011,6 +1011,13 @@ fn sim_chips_factory(
         ) -> Result<Vec<(burn_tt::BufferId, [usize; 2])>, TtError> {
             self.buffers.sum_norm_add(&mut self.session, ids, eps, then)
         }
+        fn grouped_filter(
+            &mut self,
+            ids: &[burn_tt::BufferId],
+            shape: burn_tt::GroupedFilter,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.grouped_filter(&mut self.session, ids, shape)
+        }
         fn hyper_read_mix(
             &mut self,
             m_low: burn_tt::BufferId,

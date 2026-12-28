@@ -29,9 +29,11 @@ In execution order:
 2. [serving-and-models.md](serving-and-models.md) — paged KV cache, card-pool `tt-serve-switch`, Qwen4/Glimmer polish,
    and `session.rs` cleanup (Inkling 2 Mini stays on hold).
 3. [prefill.md](prefill.md) — the 8,192-token prompt in 3 s or less.
-4. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful optimizers, LLM
+4. [glimmer-read-overlap.md](glimmer-read-overlap.md) — Muse Glimmer's round is at 2.2 times its memory floor: weight
+   reads under the work before them, bounded before anything is built.
+5. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful optimizers, LLM
    `Autodiff` ops, and LoRA fine-tuning.
-5. [code-quality.md](code-quality.md) — P0 soundness fixes, workspace lints and quality ratchets, parallel
+6. [code-quality.md](code-quality.md) — P0 soundness fixes, workspace lints and quality ratchets, parallel
    decomposition of god files (`session.rs`, `tensor.rs`, `server.rs`, `ops.rs`, `mover.rs`, models), trait
    consolidation, typed configuration, and `tt-tests` binary consolidation.
 

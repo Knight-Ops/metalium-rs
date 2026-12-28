@@ -91,7 +91,7 @@ fn parts_input(elem: Elem) -> Result<Input> {
 
 /// The reads of a part's tiles `at..at + n` into slots from `to` on. A BFP tensor's slots are none
 /// a record names (`TensorRef::slot`): its tiles are read an entry each.
-fn part_reads(t: &DramTensor, at: usize, n: usize, to: u64) -> Entries {
+pub(crate) fn part_reads(t: &DramTensor, at: usize, n: usize, to: u64) -> Entries {
     if t.elem != Elem::BFP8 {
         let r = t.tensor_ref().encode();
         let ct = t.grid()[1] as u32;

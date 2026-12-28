@@ -40,6 +40,7 @@ pub mod dm;
 pub mod fp16;
 pub mod fpu;
 pub mod graph;
+pub mod grouped_filter;
 pub mod hyper_fused;
 pub mod index;
 pub mod kind;

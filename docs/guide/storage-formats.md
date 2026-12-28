@@ -55,7 +55,7 @@ whole matrix.
   product streamed over its weight packs it as it is made (`packs_bfp8` says from how many rows); any other makes F32
   and converts it.
 - **Everywhere else, widened first.** An op that is not a product reads a packed tensor through a widened copy. The
-  exception is `sum_norm_add`, which reads two BFP8 parts where they lie.
+  exceptions are `sum_norm_add` and `grouped_filter`, which read two BFP8 parts where they lie.
 
 A packed weight is read in place only where it is a plain matrix: not a transposed view, not a slice, no batch
 dimension. Otherwise it is widened at every call, which is slow and says nothing. So store the transpose

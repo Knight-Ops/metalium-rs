@@ -14448,6 +14448,40 @@ impl<T: Transport> Session<T> {
         }
     }
 
+    /// A dynamic causal filter of two taps over blocks of rows, its coefficients one a group of
+    /// [`crate::grouped_filter::GROUP`] columns, over the sum of one or two parts, and a stream added
+    /// (`crate::grouped_filter`, which states the contract: not bit for bit those ops composed).
+    pub fn grouped_filter(
+        &mut self,
+        filter: crate::grouped_filter::Filter<'_>,
+    ) -> Result<DramTensor, TensorError> {
+        let Some(x) = filter.parts.first() else {
+            return Err(TensorError::Shape("a grouped filter of no rows".into()));
+        };
+        let (rows, cols) = (x.rows, x.cols);
+        let units = self.spread_for(tiles_of(x));
+        // The result's stack, one the packed result is laid for (`tensor::bf16_result`).
+        let stacks = rows > 1
+            && filter.out == tensor::Elem::BF16
+            && tensor::bf16_result() != crate::sfpu::kernel::Out::Bf16AsFp32;
+        let stack = match stacks {
+            true => self.new_twin(rows, cols, filter.out)?,
+            false => None,
+        };
+        let filter = crate::grouped_filter::Filter {
+            stack: stack.as_ref(),
+            ..filter
+        };
+        let out = self
+            .dram_state()
+            .and_then(|d| crate::grouped_filter::work(&mut d.alloc, &filter, units))
+            .and_then(|work| self.execute_on(work, units, RESET_BUDGET));
+        self.keep_twin(&out, stack)?;
+        let out = out?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
     /// Each row's L2 clip factor, `min(scale / (sqrt(sum(a a)) + eps), cap)` over its columns,
     /// `[rows, 1]` (`sfpu::norm::Statistic::L2Clip`): one op, bit for bit the eight `Tt` composes
     /// it from (`MUL`, the sum over columns, `SQRT`, `ADD_SCALAR`, `RECIP`, `MUL_SCALAR`, `GT_S`,

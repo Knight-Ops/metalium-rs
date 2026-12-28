@@ -84,7 +84,8 @@ pass's logits (`choose_again`).
 
 **Its own operations:** `burn_tt::attention_bounded` (scores that are bounded need no running maximum, so blocks of
 keys are summed in any number of units), `burn_tt::sum_norm_add` (the parts' sum, the norm, the residual add and the
-next norm as one op).
+next norm as one op), and `burn_tt::grouped_filter` (a filter of the draft's, with the parts' sum before it and the
+residual add after it, as one op).
 
 ## Guessed tokens
 
@@ -178,4 +179,4 @@ is read in 132 s, and a round there takes 98.7 ms (`1798403523`). Two cards, per
   the drafter and the later speed work), and to 7,776 tokens as the model now runs: 99.0%, 100%, 0.9995 (`1798374110`).
   Past the window, four layers are held to burn-flex; at 262,028 tokens only recalled facts are checked. The reference is the F32 model on the host, some 5 hours for those tokens.
 - The weights are read to their end even when the server is stopped while loading them.
-- Open work: [roadmap](../../../../docs/plans/roadmap.md).
+- Open work: [roadmap](../../../../docs/plans/roadmap.md), and [its round against the memory floor](../../../../docs/plans/glimmer-read-overlap.md).
