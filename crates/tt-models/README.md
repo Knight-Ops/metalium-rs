@@ -6,6 +6,7 @@ model's own reference code. The crate also holds what the language models share:
 generation, sampling, batching, pipelines.
 
 Development-only (`DEV_ONLY` in `xtask/src/ship.rs`, because `burn-flex` is its oracle).
+The library does not depend on `burn-flex`: its tests do, and so does `glimmer-acceptance`, through the feature `oracle`.
 [`tt-serve`](../tt-serve/README.md) serves its language models.
 
 ## Models

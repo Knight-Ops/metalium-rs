@@ -73,7 +73,8 @@ burn.workspace = true
 # The general-model gate trains the model `tt-mnist --model transformer` times.
 tt-mnist.workspace = true
 # The model ladder (step165 onward): pretrained models and their loader.
-tt-models.workspace = true
+# `oracle`: a workspace build, and so its clippy, covers `glimmer-acceptance` too.
+tt-models = { workspace = true, features = ["oracle"] }
 tt-quant.workspace = true
 # silicon_serve: the OpenAI-compatible server end to end on the card, driven over its router.
 tt-serve.workspace = true

@@ -30,7 +30,7 @@ tt-isa.workspace = true
 # Whether another process holds a card, before one is opened.
 tt-kmd.workspace = true
 # The models and their traced generator. tt-models is dev-only (`xtask/src/ship.rs`), so this crate
-# is too, though nothing here or in tt-models' library reaches Flex.
+# is too, though neither it nor tt-models without its `oracle` feature depends on Flex.
 tt-models.workspace = true
 
 # Text: Hugging Face's tokenizer (`tokenizer.json`), pure-Rust regexes; chat templates are Jinja.
