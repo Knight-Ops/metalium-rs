@@ -123,7 +123,7 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
 ### `W1.E` — `xtask` structural refactoring & unified CLI/JSON/subprocess core
 - **Owned files:** `xtask/src/**` (excluding `quality/` and `ship.rs`).
 - **Scope:**
-  - Promote `profile/mod.rs`'s declarative `Command`/`Args` parser to `xtask/src/cli.rs` and migrate all 8 manual CLI parsers (making `--help` exit `0` consistently).
+  - Promote `profile/mod.rs`'s declarative `Command`/`Args` parser to `xtask/src/cli.rs` (new) and migrate all 8 manual CLI parsers (making `--help` exit `0` consistently).
   - Add `error.rs` (`TaskError` via `thiserror`) replacing `Result<T, String>`.
   - Add `cmd.rs` (new) unifying all 27 `Command::new` sites onto `env!("CARGO")`.
   - Consolidate 3 JSON parsers (fixing the UTF-8 slice panic at `json.rs:195`) onto `serde_json`.
@@ -302,7 +302,7 @@ Merge `W3.A`–`W3.E`; update `xtask/quality-ratchet.toml`; run `gen-burn-ops --
 
 ### `W4.D` — `tt-mnist` decomposition, typed CLI & doc fixes
 - **Owned files:** `crates/tt-mnist/src/**`.
-- **Scope:** Split `main.rs` (1,899L) → `{main,cli,dataset,model,train_eager,train_traced,train_dp}.rs` (breaking up `main` 240L, `train_dp_traced` 194L, `train_traced` 168L, `args` 155L); replace `Args`'s 10 booleans and `usize::MAX` sentinel with typed enums + `Option<usize>`; eliminate 4 `too_many_arguments` and prod panics; fix 2 misattached doc comments (`main.rs:743–747`, `transformer.rs:98–101`).
+- **Scope:** Break up `main` (`main.rs`, 237L), `train_dp_traced` (`train_dp.rs`, 194L), `args` (`cli.rs`, 153L), `train_traced` (`train_traced.rs`, 143L); replace `Args`'s 10 booleans and `usize::MAX` sentinel with typed enums + `Option<usize>`; eliminate 4 `too_many_arguments` and prod panics; fix 2 misattached doc comments (on `open_cards` in `train_dp.rs`, `transformer.rs:98–101`).
 - **Gate:** `cargo test -p tt-mnist` + `cargo clippy -p tt-mnist --all-targets -- -D warnings`.
 
 ### `W4.E` — `tt-dummy` typed errors & config hygiene
@@ -349,15 +349,15 @@ Merge `W4.A`–`W4.E`; update `xtask/quality-ratchet.toml`; verify workspace bui
 
 ### `W5.E1` — `tt-tests` ISA, firmware, NoC & SFPU simulator gates
 - **Owned files:** `crates/tt-tests/tests/{isa_fw,sfpu,noc_dm}/**` + migrated `step*`/`probe_*` files in that domain.
-- **Scope:** Consolidate standalone binaries into `tests/{isa_fw,sfpu,noc_dm}/main.rs` submodules and replace local `with_session` copies with `tt_tests::backend::with_session`.
+- **Scope:** Consolidate standalone binaries into `tests/{isa_fw,sfpu,noc_dm}/main.rs` (new) submodules and replace local `with_session` copies with `tt_tests::backend::with_session`.
 
 ### `W5.E2` — `tt-tests` kernels, Burn ops & TP/mesh simulator gates
 - **Owned files:** `crates/tt-tests/src/**`, `crates/tt-tests/tests/{kernels,burn_ops,tp_mesh}/**` + migrated `step*` files in that domain.
-- **Scope:** Consolidate standalone binaries into `tests/{kernels,burn_ops,tp_mesh}/main.rs` submodules and replace local `with_session` copies with `tt_tests::backend::with_session`.
+- **Scope:** Consolidate standalone binaries into `tests/{kernels,burn_ops,tp_mesh}/main.rs` (new) submodules and replace local `with_session` copies with `tt_tests::backend::with_session`.
 
 ### `W5.E3` — `tt-tests` silicon ops/models/bench gates & runner provenance sync
 - **Owned files:** `crates/tt-tests/tests/{silicon_ops,silicon_models,silicon_bench}/**`, `xtask/src/silicon/**`, `xtask/src/gen_isa/measured.rs`.
-- **Scope:** Consolidate silicon binaries into `tests/{silicon_ops,silicon_models,silicon_bench}/main.rs`; update `SMOKE`, `LONG`, `TWO_CARD_BINARIES`, `targets()`, and **measured ISA gate provenance in `xtask/src/gen_isa/measured.rs`** (`cargo xtask gen-isa --check` enforces this); retire CI's ~20 GB runner-SDK deletion workaround once `target/debug` shrinks.
+- **Scope:** Consolidate silicon binaries into `tests/{silicon_ops,silicon_models,silicon_bench}/main.rs` (new); update `SMOKE`, `LONG`, `TWO_CARD_BINARIES`, `targets()`, and **measured ISA gate provenance in `xtask/src/gen_isa/measured.rs`** (`cargo xtask gen-isa --check` enforces this); retire CI's ~20 GB runner-SDK deletion workaround once `target/debug` shrinks.
 
 ### Wave 5 Final Barrier
 Merge `W5.A`–`W5.E3`; tighten `xtask/quality-ratchet.toml` to final steady-state caps; run full suite:
