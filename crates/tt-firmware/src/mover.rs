@@ -2041,7 +2041,7 @@ fn room() -> u32 {
 #[inline(always)]
 fn register() -> u32 {
     #[cfg(feature = "profile")]
-    return *noc::register(TXN);
+    return noc::register(TXN);
     #[cfg(not(feature = "profile"))]
     0
 }
@@ -3733,7 +3733,7 @@ fn split_clocks() -> &'static mut [u32; 2] {
 #[cfg(feature = "profile")]
 #[inline(always)]
 fn totals_restart() {
-    *noc::register(TXN) = 0;
+    noc::clear_register(TXN);
     *split_clocks() = [0; 2];
 }
 

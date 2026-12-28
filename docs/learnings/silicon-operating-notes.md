@@ -479,6 +479,9 @@ change.
     `[u32; 8]` by value is copied at each call.
   - A flag that the first turn of a loop sets can make LLVM give that turn its own copy of the body (708 bytes in
     `pump_reads`). A count does not.
+  - A global struct copied whole hides from LLVM that one of its fields is never set. With the in-flight caps' clock in
+    one struct with their counts, the images that set no clock (`eth_e1`, `nc_probe`, `read_loop_b`) kept the code that
+    times a wait, 140-172 bytes each. A `LocalCell` for each field drops it.
 - The images have their own `memcpy` and `memset` (`tt-firmware/src/lib.rs`): 484 bytes smaller than the compiler's, and
   without the ~20 instructions those run before the first word of a small copy.
 - Guarded runs (blocking atomics with a deadline) are only in the probe images `guarded_t0..2`; `atomics::start`

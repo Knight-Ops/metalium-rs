@@ -17,6 +17,7 @@
 
 #![no_std]
 
+use core::cell::UnsafeCell;
 use core::panic::PanicInfo;
 use core::ptr::{read_volatile, write_volatile};
 
@@ -69,6 +70,59 @@ _reset:
     main = sym crate::main_trampoline,
     reset_nops = const tt_isa::l1::ARC_COUNTER.end / 4 - 1,
 );
+
+/// A global of an image: what a `static mut` is, with the accesses that cannot alias safe to write.
+/// It is `T` itself in memory, so `sym` and `#[link_section]` see the plain value.
+///
+/// [`get`](Self::get) and [`set`](Self::set) copy the value whole and run no other code meanwhile,
+/// so no reference to it ever leaves them. [`with`](Self::with) lends a reference, and is `unsafe`
+/// because nothing checks that its closure stays away from the cell: a flag that did would cost
+/// every access a load and a branch.
+#[repr(transparent)]
+pub struct LocalCell<T>(UnsafeCell<T>);
+
+// SAFETY: `Sync` promises that sharing `&LocalCell` between threads is sound, and an image has one
+// thread: it runs on one baby core, its statics are in its own `.bss` or that core's own local data
+// RAM, which no other image names, and no image installs an interrupt handler, so nothing runs
+// between two instructions of an access. An image that enabled interrupts would break this. `T`
+// needs no `Send`: there is no second thread for a value to move to. Being alone does not stop code
+// from re-entering a cell it is already using; `get` and `set` leave no room for it, and `with`
+// makes it the caller's to rule out.
+unsafe impl<T> Sync for LocalCell<T> {}
+
+impl<T> LocalCell<T> {
+    pub const fn new(value: T) -> Self {
+        Self(UnsafeCell::new(value))
+    }
+
+    /// Run `f` on the value in place, for one too large to copy out and back.
+    ///
+    /// # Safety
+    ///
+    /// Until `f` returns, nothing may reach this cell but through `f`'s argument: no `get`, `set`
+    /// or `with` on it in `f` or in anything `f` calls, function pointers included.
+    #[inline(always)]
+    pub unsafe fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        // SAFETY: valid and aligned, being the cell's own; unaliased, as the caller promises and
+        // `Sync` above argues.
+        f(unsafe { &mut *self.0.get() })
+    }
+}
+
+impl<T: Copy> LocalCell<T> {
+    #[inline(always)]
+    pub fn get(&self) -> T {
+        // SAFETY: valid, aligned and initialized, being the cell's own. A `&mut` to it exists only
+        // inside `with`, whose caller promised not to come here.
+        unsafe { *self.0.get() }
+    }
+
+    #[inline(always)]
+    pub fn set(&self, value: T) {
+        // SAFETY: as `get`; `T: Copy` has no destructor to run on the old value.
+        unsafe { *self.0.get() = value }
+    }
+}
 
 extern "Rust" {
     /// Provided by the binary. Diverging: there is nothing to return to.
@@ -362,7 +416,7 @@ pub mod tensix {
     /// instruction caches fuse up to four adjacent pushes into a single cycle.
     /// That is a throughput optimisation, and it costs something here: the fused
     /// words live in the compressed-instruction encoding space, so they disassemble
-    /// as garbage, and the instruction-set gate in `crates/tt-tests/build.rs` would
+    /// as garbage, and the instruction-set gate in `tt-firmware-images/build.rs` would
     /// have to stop rejecting undecodable instructions to let them through. The
     /// encoding is implemented and tested in `tt_isa::sfpu`; using it belongs with
     /// the rest of the performance work, when there is a measurement to justify it.
@@ -602,6 +656,7 @@ pub mod cfg {
 /// Issuing NoC requests from this core, through request initiator 0 of either
 /// NIU: NoC #0's or NoC #1's, named per request.
 pub mod noc {
+    use crate::LocalCell;
     use core::ptr::{read_volatile, write_volatile};
     use tt_isa::noc::niu::{self, initiator, Command, InFlight, Niu, RequestError, TxnId};
 
@@ -621,11 +676,13 @@ pub mod noc {
     #[link_section = ".local"]
     static mut IN_FLIGHT: [[InFlight; 16]; 2] = [[InFlight::new(); 16]; 2];
     #[link_section = ".local"]
-    static mut STALLS: Stalls = Stalls {
-        count: 0,
-        cycles: 0,
-        clock: None,
-    };
+    static STALL_COUNT: LocalCell<u32> = LocalCell::new(0);
+    #[link_section = ".local"]
+    static STALL_CYCLES: LocalCell<u32> = LocalCell::new(0);
+    /// What [`set_clock`] was given. A cell of its own, so that an image that never sets it has the
+    /// timing compiled out of [`make_room`].
+    #[link_section = ".local"]
+    static CLOCK: LocalCell<Option<fn() -> u32>> = LocalCell::new(None);
     /// Whether anything has been issued through NoC #1, so `wait` reads its
     /// counters too.
     #[link_section = ".local"]
@@ -643,7 +700,6 @@ pub mod noc {
     pub struct Stalls {
         pub count: u32,
         pub cycles: u32,
-        clock: Option<fn() -> u32>,
     }
 
     fn in_flight(niu: Niu, txn: TxnId) -> &'static mut InFlight {
@@ -651,11 +707,6 @@ pub mod noc {
         // reference made here is dropped before the next is made; the indices
         // are `< 2` by `Niu` and `< 16` by `TxnId`'s construction.
         unsafe { &mut *core::ptr::addr_of_mut!(IN_FLIGHT[niu.index()][txn.index()]) }
-    }
-
-    fn stalls_mut() -> &'static mut Stalls {
-        // SAFETY: as `in_flight`.
-        unsafe { &mut *core::ptr::addr_of_mut!(STALLS) }
     }
 
     fn noc1_used() -> &'static mut bool {
@@ -684,11 +735,9 @@ pub mod noc {
     pub(crate) fn reset() {
         // SAFETY: as `in_flight`; nothing else runs yet.
         unsafe { core::ptr::addr_of_mut!(IN_FLIGHT).write([[InFlight::new(); 16]; 2]) };
-        *stalls_mut() = Stalls {
-            count: 0,
-            cycles: 0,
-            clock: None,
-        };
+        STALL_COUNT.set(0);
+        STALL_CYCLES.set(0);
+        CLOCK.set(None);
         *noc1_used() = false;
         // SAFETY: as `in_flight`; nothing else runs yet.
         unsafe { READ_BYTES = 0 };
@@ -712,12 +761,15 @@ pub mod noc {
     /// counter (RISCV B: the tile's `WALL_CLOCK_L`). Without one, waits are
     /// counted but not timed.
     pub fn set_clock(clock: fn() -> u32) {
-        stalls_mut().clock = Some(clock);
+        CLOCK.set(Some(clock));
     }
 
     /// What the in-flight caps have cost since `reset`, over every ID.
     pub fn stalls() -> Stalls {
-        *stalls_mut()
+        Stalls {
+            count: STALL_COUNT.get(),
+            cycles: STALL_CYCLES.get(),
+        }
     }
 
     /// The part of [`Stalls::cycles`] under each ID, in a `profile` image ([`room`]).
@@ -778,16 +830,15 @@ pub mod noc {
     #[cold]
     #[inline(never)]
     fn make_room(niu: Niu, txn: TxnId) {
-        let st = stalls_mut();
-        let t0 = st.clock.map_or(0, |c| c());
-        #[cfg(feature = "profile")]
-        let cycles = st.cycles;
+        let clock = CLOCK.get();
+        let t0 = clock.map_or(0, |c| c());
         if in_flight(niu, txn).before_issue(|| outstanding(niu, txn)) != 0 {
-            st.count = st.count.wrapping_add(1);
-            if let Some(c) = st.clock {
-                st.cycles = st.cycles.wrapping_add(c().wrapping_sub(t0));
+            STALL_COUNT.set(STALL_COUNT.get().wrapping_add(1));
+            if let Some(c) = clock {
+                let waited = c().wrapping_sub(t0);
+                STALL_CYCLES.set(STALL_CYCLES.get().wrapping_add(waited));
                 #[cfg(feature = "profile")]
-                count_room(txn, st.cycles.wrapping_sub(cycles));
+                count_room(txn, waited);
             }
         }
     }
@@ -1220,14 +1271,19 @@ pub mod noc {
     /// The cycles reads of each transaction ID waited for a busy command register.
     #[cfg(feature = "profile")]
     #[link_section = ".local"]
-    static mut REGISTER: [u32; 16] = [0; 16];
+    static REGISTER: [LocalCell<u32>; 16] = [const { LocalCell::new(0) }; 16];
 
-    /// The cycles `txn`'s reads have waited for a busy command register since the caller last set
-    /// this to 0.
+    /// The cycles `txn`'s reads have waited for a busy command register since [`clear_register`].
     #[cfg(feature = "profile")]
     #[inline(always)]
-    pub fn register(txn: TxnId) -> &'static mut u32 {
-        // SAFETY: as `in_flight`.
-        unsafe { &mut *core::ptr::addr_of_mut!(REGISTER[txn.index()]) }
+    pub fn register(txn: TxnId) -> u32 {
+        REGISTER[txn.index()].get()
+    }
+
+    /// [`register`] counts `txn`'s waits from 0 again.
+    #[cfg(feature = "profile")]
+    #[inline(always)]
+    pub fn clear_register(txn: TxnId) {
+        REGISTER[txn.index()].set(0);
     }
 }
