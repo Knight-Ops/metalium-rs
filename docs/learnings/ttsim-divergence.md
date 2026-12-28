@@ -174,7 +174,7 @@ Facts no Blackhole document states, or that disagree with one.
 | M | Host MMIO is uncached under this KVM passthrough: about 210 ns a store of any width, at best 226 MB/s into GDDR and 38 MB/s reading. The card's own DMA does about 20 GB/s up and 27 down | `silicon_perf::{pcie_l1, pcie_dram}`; `dm::op::HOST_READ` |
 | N | The Tensix clock is 1,350 MHz on both cards | `step23_profile` |
 | P | `LReg[8]` holds `0x3f56594b`; NaN payloads cross `Dst`, `SFPLOAD`, `SFPSTORE` and the packer intact | `step26_sfpu_isa` |
-| T | **A host write to GDDR is not visible through another port of the channel until read back through that port** | Stale batches in training; `Device::dram_write` reads back through all three. `step34_batching` guards the path and does not reproduce the race. |
+| T | **A host write to GDDR is not visible through another port of the channel until read back through that port** | Stale batches in training; `Device::dram_write` reads back, whatever its length, through every one NoC #0 owns. `step34_batching` guards the path and does not reproduce the race. |
 | AA | **A host write to a tile's L1 is posted and unordered against other writers**; only a read back through the same path says it landed | `silicon_eth_link`: 6 failures in 60 with one end fenced, 0 with both |
 | AB | The role runner pushes a word in 2.8-3.5 cycles in batches, 7.6 one at a time; the busiest role's words set a kernel's pace until the backend binds | `silicon_perf::role_push_rate` |
 | AE | A matmul gains nothing from the `MOP`: it is bound by the backend | [failed-approaches.md](failed-approaches.md) |

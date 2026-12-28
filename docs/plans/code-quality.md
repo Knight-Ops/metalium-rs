@@ -158,6 +158,7 @@ Merge `W0.1`–`W0.3`, wire `cargo xtask check-quality` into `prek.toml` and `.g
   - `tt-device`: replace `Device::plan() -> Result<Vec<Chunk>>` with zero-alloc `ChunkIter`; replace `FencedWrite`'s `Vec<(u64, Vec<u8>)>` with stack/slice backing (cutting 3 allocs per `write32_fenced`); unify `read_memory`/`read_unchecked` into `transfer()`; fold `TransportError` into `WaitError::Transport` (eliminating 5 nested `Result<Result<_, _>, _>`); add typed `TransportError` variants replacing `io::Error::other(format!(...))`; adopt typed `TelemetryTag`/`ArcMsg`/`ts::CNTL`; yield in `arc_message` spin loop; split off `device/window.rs` (new); remove stale Phase/date comments.
   - `tt-kmd`: introduce typed enums for `mapping_id`, `lock`, `pin`, `Niu`, and `Ordering`; unify `bar_read`/`bar_write` onto `check_bounds()`; eliminate remaining `.unwrap()` via `chunks_exact`/`first_chunk`; add typed `TransportError` variants; remove 1 `too_many_arguments` and stale Phase 9 comment.
   - `tt-layout`: implement `core::error::Error` for `LayoutError`; factor `to_fp32`/`from_fp32` in `convert.rs` (unifying `host_to_l1`/`l1_to_host`); unify checked strided indexing in `view.rs` (returning `Result` instead of silently dropping OOB writes in `set_element`); unify the two BFP encoders in `bfp.rs` and return `Result<_, LayoutError>` instead of panicking; clean stale Phase comments.
+  - `tt_device::HostMemory` (`transport.rs`): `read`, `write` and `with_bytes` are safe, though they are sound only while the card has no DMA under way in the buffer. Its implementation for `tt_kmd::host::HostBuffer` therefore still relies on callers in `tt-kernels`' `session.rs`: make the three `unsafe`, or tie the bytes to a token that the DMA's completion gives back.
 - **Gate:** `cargo test -p tt-device -p tt-kmd -p tt-layout`, clippy clean, zero heap allocs on `read32`/`write32`/`write32_fenced`.
 
 ### `W1.D` — `tt-kernels` additive primitives (config, errors, `SfpuOp`, `MemoCache`, `IntervalFreeList`)
@@ -311,6 +312,7 @@ release silicon bench non-regression.
 - **Scope:**
   - Split both files; extract a shared capture/retry orchestrator unifying `TracedInference`/`SharedStateTraces` with `GroupTrace`/`GroupStateTraces`.
   - Replace raw `EngineSend` tuple, `out: bool`/`write: bool`, and 5 `type_complexity` allows; move `TT_SCRATCH_SHARING` to `BurnTtConfig`.
+  - `mesh_group::CardBuffers` points into `CardEngine::buffers` (`server.rs`) while the engines are also reached by `&mut`: let the group own the cards' buffers, or share them, so that no pointer into an engine is kept.
 - **Gate:** `cargo test -p burn-tt` + trace/mesh-group sim tests.
 
 ### `W3.E` — `fusion/`, `tensor.rs`, `views.rs`, `storage.rs` & `generated/ops.rs` cleanup
