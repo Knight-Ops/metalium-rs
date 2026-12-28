@@ -242,11 +242,8 @@ undocumented_unsafe = 0
 unwraps = 79
 
 [crates.xtask.lines]
-"src/conformance.rs" = 1026
 "src/gen_burn.rs" = 1276
 "src/gen_isa/measured.rs" = 1265
-"src/pipeline_report.rs" = 1046
-"src/profile/views.rs" = 1083
 
 # Names in backticks in the documentation that are no files of this repository, and where the files are. A name ends a
 # path; one that ends in `/` starts it.
