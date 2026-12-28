@@ -8,6 +8,9 @@ affected_paths:
   - "crates/tt-kernels/src/session.rs"
   - "crates/tt-kernels/src/mesh.rs"
   - "crates/burn-tt/src/tp.rs"
+  - "crates/burn-tt/src/tp/run.rs"
+  - "crates/burn-tt/src/tp/gather.rs"
+  - "crates/burn-tt/src/tp/reserve.rs"
 ---
 
 # 10. A tensor holds its GDDR until its last handle drops

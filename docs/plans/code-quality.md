@@ -242,29 +242,29 @@ release silicon bench non-regression.
   - Clear `ops/nhwc.rs::GEOMETRY` on `detach()`; remove `#![allow(clippy::manual_async_fn)]` and all `too_many_arguments`/`type_complexity` allows.
 - **Gate:** `cargo test -p burn-tt` + `cargo xtask conformance --release`.
 
-### `W3.C` — `tp.rs` (6.0k LOC) split, compact `Placed` enum & feature-gated probes
-- **Owned files:** `crates/burn-tt/src/tp.rs` → `tp/{mod,probes,layout,reserve,engine,engine_impl,placement}.rs`.
+### `W3.C` — `tp.rs`: compact `Placed` enum & feature-gated probes
+- **Owned files:** `crates/burn-tt/src/tp.rs`, `crates/burn-tt/src/tp/{engine,experts,gather,heads,layout,place,probes,product,reserve,run,split_ops}.rs`.
 - **Scope:**
-  - Split `tp.rs` into 6 submodules (breaking up 184-LOC `row_product`).
-  - Leverage `W3.A` `Engine` sub-traits/delegation to shrink 2,210-LOC `impl Engine for TpEngine<T>`.
+  - Break up 184-LOC `row_product` (`crates/burn-tt/src/tp/product.rs`).
+  - `crates/burn-tt/src/tp/engine.rs` is one item, the 2,235-line `impl Engine for TpEngine<T>`, which no move can cut: it becomes one impl a sub-trait when `W3.A` cuts `Engine` into them.
   - Box cold variants of `tp::Placed` (shrinking 95%-case `Rep` from ~80B to 24B).
   - Gate 15+ fault-injection `probe_*` hooks/statics behind `#[cfg(any(test, feature = "test-probes"))]`.
   - Replace `ROW_PARALLEL: AtomicU8`, `dim: usize`, `PartDims` tuple, 4× `try_into().map_err(|_| unreachable!()).unwrap()`, `Box::leak` interner, `#![allow(clippy::needless_range_loop)]`, and 5 `too_many_arguments`.
 - **Gate:** `cargo test -p burn-tt` + `step292_tp_engine` (sim).
 
-### `W3.D` — `trace.rs` (1.8k LOC) + `mesh_group.rs` (1.9k LOC) unified trace orchestration
-- **Owned files:** `crates/burn-tt/src/trace.rs` → `trace/{mod,capture,inference,shared_state,training,probes}.rs`, `crates/burn-tt/src/mesh_group.rs` → `mesh_group/{mod,ops,runtime,collectives,trace}.rs`, `crates/burn-tt/src/snapshot.rs`.
+### `W3.D` — `trace.rs` + `mesh_group.rs`: unified trace orchestration
+- **Owned files:** `crates/burn-tt/src/trace.rs`, `crates/burn-tt/src/trace/{device,inference,shared_state,training}.rs`, `crates/burn-tt/src/mesh_group.rs`, `crates/burn-tt/src/mesh_group/{card,collectives,state_traces,trace}.rs`, `crates/burn-tt/src/snapshot.rs`.
 - **Scope:**
-  - Split both files; extract a shared capture/retry orchestrator unifying `TracedInference`/`SharedStateTraces` with `GroupTrace`/`GroupStateTraces`.
+  - Extract a shared capture/retry orchestrator unifying `TracedInference`/`SharedStateTraces` with `GroupTrace`/`GroupStateTraces`.
   - Replace raw `EngineSend` tuple, `out: bool`/`write: bool`, and 5 `type_complexity` allows; move `TT_SCRATCH_SHARING` to `BurnTtConfig`.
-  - `mesh_group::CardBuffers` points into `CardEngine::buffers` (`server.rs`) while the engines are also reached by `&mut`: let the group own the cards' buffers, or share them, so that no pointer into an engine is kept.
+  - `CardBuffers` (`crates/burn-tt/src/mesh_group/card.rs`) points into `CardEngine::buffers` (`server.rs`) while the engines are also reached by `&mut`: let the group own the cards' buffers, or share them, so that no pointer into an engine is kept.
 - **Gate:** `cargo test -p burn-tt` + trace/mesh-group sim tests.
 
 ### `W3.E` — `fusion/`, `tensor.rs`, `views.rs`, `storage.rs` & `generated/ops.rs` cleanup
-- **Owned files:** `crates/burn-tt/src/{fusion/**,tensor.rs,views.rs,storage.rs,random.rs,unsupported.rs,lib.rs}`, `xtask/src/gen_burn.rs`, `crates/burn-tt/src/generated/ops.rs` (regenerated via `cargo xtask gen-burn-ops`).
+- **Owned files:** `crates/burn-tt/src/{fusion/**,tensor.rs,tensor/**,views.rs,storage.rs,random.rs,unsupported.rs,lib.rs}`, `xtask/src/gen_burn.rs`, `crates/burn-tt/src/generated/ops.rs` (regenerated via `cargo xtask gen-burn-ops`).
 - **Scope:**
-  - Box `Dag(Box<DagMatch>)` and `Chain(Box<ChainMatch>)` in `TtOptimization`/`TtOptimizationState`; break up `execute_dag` (206L), `execute_chain` (171L), and `ChainFuser::step` (201L); adopt `SfpuOp` in `DagLink`.
-  - Deduplicate 2× `fn transposed<T>` in `tensor.rs`; replace stringly `Cell::derived` `String` keys with `enum DerivedKey`; remove unused `_v` param and `#[allow(dead_code)]` on `Buffer::_parent`; move `TT_TRACE_FALLBACK` to `BurnTtConfig`.
+  - Box `Dag(Box<DagMatch>)` and `Chain(Box<ChainMatch>)` in `TtOptimization`/`TtOptimizationState`; break up `execute_dag` (206L) and `execute_chain` (171L) (both in `crates/burn-tt/src/fusion/execute.rs`), and `ChainFuser::step` (201L); adopt `SfpuOp` in `DagLink`.
+  - Deduplicate 2× `fn transposed<T>` in `crates/burn-tt/src/tensor/transfer.rs`; replace stringly `Cell::derived` `String` keys with `enum DerivedKey`; remove unused `_v` param and `#[allow(dead_code)]` on `Buffer::parent` (`crates/burn-tt/src/tensor/buffer.rs`); move `TT_TRACE_FALLBACK` to `BurnTtConfig`.
   - Replace `storage.rs` bare `assert!` with `unsupported::fail`.
   - Update `xtask/src/gen_burn.rs` to eliminate all 30 `#[allow(unused_imports)]` in `generated/ops.rs`.
 - **Gate:** `cargo xtask gen-burn-ops --check`, `cargo xtask burn-coverage --check`, `cargo test -p burn-tt`.

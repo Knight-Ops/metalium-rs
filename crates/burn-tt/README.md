@@ -136,12 +136,12 @@ A few things that surprise:
 |---|---|
 | `lib.rs` | `TtBackend`, `TtDevice`, the public names |
 | `ops.rs`, `ops/` | native operations; `generated/ops.rs` routes to them. Never edit it: change `OVERRIDDEN` in `xtask/src/gen_burn.rs` and run `cargo xtask gen-burn-ops` |
-| `fusion/` | the fusers, and the custom operations in `Tt`'s stream |
+| `fusion/` | the fusers, how a match runs (`execute.rs`), and the custom operations in `Tt`'s stream |
 | `server.rs`, `registry.rs`, `opener.rs`, `topology.rs` | the thread that owns a device, its `Engine`s, and how a device is opened |
-| `tensor.rs`, `views.rs`, `storage.rs`, `traffic.rs` | tensors on the host and the card, strided views, physical formats, transfer accounting |
+| `tensor.rs`, `tensor/`, `views.rs`, `storage.rs`, `traffic.rs` | tensors on the host and the card, strided views, physical formats, transfer accounting |
 | `matmul_mode.rs`, `numerics.rs` | the precision scopes |
-| `trace.rs`, `resident.rs` | traces; a data set kept on the card |
-| `tp.rs`, `mesh_group.rs`, `mesh_pair.rs`, `distributed.rs` | tensor parallelism, joined devices, the same for two, the all-reduce |
+| `trace.rs`, `trace/`, `resident.rs` | traces; a data set kept on the card |
+| `tp.rs`, `tp/`, `mesh_group.rs`, `mesh_group/`, `mesh_pair.rs`, `distributed.rs` | tensor parallelism, joined devices, the same for two, the all-reduce |
 | `report.rs`, `profile.rs` | what ran where, and for how long |
 
 To add an operation, read [adding-an-op.md](../../docs/guide/adding-an-op.md).
