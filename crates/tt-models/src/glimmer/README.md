@@ -167,7 +167,7 @@ TT_GEN_SLOTS=4 cargo xtask bench --release --filter silicon_bench_glimmer::glimm
 `TT_GEN_MAX_LEN` (8,192), `TT_GEN_SLOTS` (1), `TT_GEN_CHUNKS` (960), `TT_GEN_LENS` and `TT_GEN_NEW` (64).
 `TT_GEN_CHUNK_RUNS` replays the chunk that many more times, so that a profile times all its ops (45 does).
 
-**Performance:** a round for four users takes 72.5 ms and gives each 3.5-3.8 tokens over eight replies (2.3 in prose);
+**Performance:** a round for four users takes 69.6 ms and gives each 3.5-3.8 tokens over eight replies (2.3 in prose);
 a step without guesses takes 57.1. A chunk of 960 takes 278 ms at 8,192 positions; a prompt that fills 262,144 positions
 is read in 132 s, and a round there takes 98.7 ms (`1798403523`). Two cards, performance contract
 ([scoreboard](../../../../docs/learnings/performance-scoreboard.md)).

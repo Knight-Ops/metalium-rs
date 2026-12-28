@@ -17,6 +17,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
 | [Muse Glimmer 1.5 in fewer bits](#muse-glimmer-15-in-fewer-bits-its-mixes-and-what-one-gains-2026-12-27-cards-0-and-1) | 2026-12-27 | 26.2 GB of 28.3 is the smallest within the floors; 18.0 GB (PCC 0.99 on held-out text) misses them (top-1 94.8%), takes 18% off a step of four, and answers tool calls and Python as well as BFP8 but Rust probably worse; BFP4 and BFP2 weights streamed |
+| [A second read-ahead queued behind the first, and what holds the products' reads](#a-second-read-ahead-queued-behind-the-first-and-what-holds-the-products-reads-2026-12-28-cards-0-and-1) | 2026-12-28 | Muse Glimmer's round for four users 72.50 -> **69.63 ms** (-4.0%), twelve layers 29.20 -> 28.53; Qwen4's step +0.2%; alone, the products' reads run at 485 GB/s |
 | [A first chunk of weights read under attention, and what read-ahead can give](#a-first-chunk-of-weights-read-under-attention-and-what-read-ahead-can-give-2026-12-28-cards-0-and-1) | 2026-12-28 | Muse Glimmer's round for four users 73.64 -> **72.52 ms**, twelve layers 29.69 -> 29.10; read-ahead is worth ~5 ms of a round, the present ring at most ~7 more; Qwen4 unchanged |
 | [A draft's filter as one op, and where a Muse Glimmer round's time goes](#a-drafts-filter-as-one-op-and-where-a-muse-glimmer-rounds-time-goes-2026-12-28-cards-0-and-1) | 2026-12-28 | four layers, a round of 8 for four users 23.27 -> 21.03 ms; the whole model 73.6; the round is at about 2.2 times its memory floor: not converged, a structural change is needed |
 | [Equal lists are stored once, and Muse Glimmer attends to half its cache](#equal-lists-are-stored-once-and-muse-glimmer-attends-to-half-its-cache-2026-12-27-cards-0-and-1) | 2026-12-27 | a prompt that fills 262,144 positions 142.3 -> 132.3 s; 0.76 GB a card free with five attended lengths, 0.38 before with four; sharing short lists too made a round 0.9% slower |
@@ -466,6 +467,54 @@ job an arm, medians of its two passes:
 | the same, every slot sampled | 53.74, 53.77 | 44.34, 44.39 |
 | a chunk of 960 | 268.5, 263.3 | 262.1, 254.0 (-3%) |
 | GDDR free a card | 16.07 GB | 21.18 |
+
+## A second read-ahead queued behind the first, and what holds the products' reads (2026-12-28, cards 0 and 1)
+
+Performance contract, HiFi2, BFP8 weights, release, tensor parallel over two cards, four users, rounds of 8 greedy tokens; medians, host clock.
+
+**The change.** A unit of a one-row blocked product reads two chunks of the next product's weights ahead, a record each, just before it arrives at a barrier. RISCV B held one
+such record: the second made it issue all of the first's reads, two in flight, before the unit arrived. `gate|up` and `o` ended ~31 us late in each layer, `down` ~26. B now
+holds two (`mover.rs`, `PUMP_NEXT`); only a third record waits. Its image grows by 296 bytes.
+
+| | before (`febe8f8e`) | after |
+|---|--:|--:|
+| 12 layers (A B B A) | 29.297, 29.101 ms (`1798454116`, `1798454776`) | **28.530, 28.536** (`1798454425`, `1798454734`) |
+| the same, a chunk of 128 (60 runs) | 29.161, 29.103 | 29.056, 29.327 |
+| whole model, eight replies | 72.504 (`1798455290`) | **69.633** (`1798454818`) |
+| Qwen4, a decode step (A B B A) | 50.905, 50.849 (`1798455749`, `1798456652`) | 51.043, 50.911 (`1798456133`, `1798456518`) |
+| Qwen4, a greedy round | 92.43, 92.14 | 91.46, 91.96 |
+
+- The replies and the tokens a round (3.78) are the same: no arithmetic changed.
+- **Gates.** Simulator: `step215` (the new `a_second_prefetch_waits_behind_the_first` fails on the old firmware), `step216`, `step205`, `step172`, `step173`, `step219`, `step397`,
+  `step268`, `step49`. Cards: `step215` (`1798453618`), `step216` (`1798453621`), `step205` (`1798453628`), `step172` (`1798453638`), `step397` (`1798453643`), `step12_mnist` reduced
+  (`1798453662`), `step398` on two cards (`1798453663`).
+
+**What holds the products' reads.** Not the memory, nor the order of the reads. `silicon_bench_memory::gddr_block_reads` issues a product's reads of its weights with nothing else on the
+card, timed from the last unit's start (card 1; `1798457076`; slots of 1,152 bytes):
+
+| units, columns a unit, tiles a chunk, column | 3 reads in flight | 8 |
+|---|--:|--:|
+| `gate\|up`: 90, 7, 32, 208 | 487 GB/s | 485 |
+| the same, only the first 64 tiles of a column | 481 | 485 |
+| `down`: 52, 4, 64, 208 | 469 | 467 |
+| the same, no wait between chunks, each unit from its own chunk | 472 | 474 |
+| the head: 96, 33, 8, 104 | 500 | 498 |
+
+On `gate|up`, no wait between chunks, other chunk sizes (8, 16, 30 tiles), smaller pieces (4,352 bytes) and other starting chunks all gave 479-499 (`1798456790`, its times
+counted from the last arrival; `1798456951`; slots of 1,088). Until this change the bench counted from the first unit's arrival, which since barriers are split is not when reads start.
+
+In the model `gate|up` reads at ~400 GB/s (profiles `1798451727` with pipeline detail, `1798452740`; four layers):
+
+- **For its first ~28 us it reads nothing.** Its ring holds the two chunks read ahead, and the third is asked for only once `A` has reached the unit for both.
+- After that B is never short of room: a chunk's reads start as soon as the last chunk has landed, ~47 us a chunk. With `A` free the product takes ~30 us less, most of it at the start.
+- **`A`'s delivery is left alone.** Free, it took twelve layers from 29.17 to 25.67 ms (`1798451460`), but that probe also let the reads start before earlier ops had ended. In the op itself it is worth
+  ~30 us a layer, in line with the hand-out's row in [failed-approaches.md](failed-approaches.md).
+
+**Where a layer's time goes** (profile `1798452740`, one layer, 1,035 us with stamps): the card reads 317 MB, 306 GB/s on average. `gate|up` 308 us, `down` 224, `q|k|v` 77, `o` 44; the other ops ~380. From
+`q|k|v`'s end to `o`'s start, ~210 us, it reads 21 MB, 100 GB/s.
+
+**A BFP8 tile is 5.6% padding.** It holds 1,088 bytes of data in a slot of 1,152: a 16-byte header, which the unpacker steps over and does not read, and 48 bytes to the next multiple of 64. Every
+weight read carries it: 0.9 of the 16.2 GB a round.
 
 ## A first chunk of weights read under attention, and what read-ahead can give (2026-12-28, cards 0 and 1)
 
