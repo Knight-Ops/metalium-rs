@@ -56,7 +56,7 @@ If ttsim refuses an instruction the operation needs, the simulator line is waive
 | The Burn method | `crates/burn-tt/src/ops.rs` or a module of `ops/` |
 | Routing | `OVERRIDDEN` in `xtask/src/gen_burn.rs`, then `cargo xtask gen-burn-ops` and `cargo xtask burn-coverage` |
 | Status of a method that always refuses | a `[-]` reason in `xtask/src/burn_coverage.rs` |
-| Smoke entry | `SMOKE` in `xtask/src/silicon.rs` |
+| Smoke entry | `SMOKE` in `xtask/src/silicon/smoke.rs` |
 
 An operation no Burn trait names is a function of `burn-tt` that takes `Tensor<B, D>` and returns `None` for what it
 does not take, so that a model can compose instead (`burn_tt::rms_norm`, `top_k_ids`). On `Fusion<TtBackend>` it is a

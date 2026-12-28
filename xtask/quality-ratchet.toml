@@ -248,7 +248,6 @@ unwraps = 79
 "src/pipeline_report.rs" = 1046
 "src/plan.rs" = 1869
 "src/profile/views.rs" = 1083
-"src/silicon.rs" = 1971
 
 # Names in backticks in the documentation that are no files of this repository, and where the files are. A name ends a
 # path; one that ends in `/` starts it.
