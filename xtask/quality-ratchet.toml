@@ -3,15 +3,17 @@
 # They only go down: `cargo xtask check-quality --tighten` lowers each to the present count and never raises one. Raising
 # one by hand needs a reason in the pull request.
 #
+# `expects` and `panics` count only where a request, a file or the hardware can be at fault, so a 0 elsewhere says nothing.
+#
 # `[crates.<name>.lines]` lists the files over 2,500 lines, tests not counted, each with the reason in a comment.
 #
 # On a merge conflict keep either side, then run `--tighten` on the merged tree.
 
 [crates.burn-tt]
-clippy_allows = 57
+clippy_allows = 11
 env_reads = 36
-expects = 196
-panics = 85
+expects = 0
+panics = 0
 undocumented_unsafe = 2
 unwraps = 41
 
@@ -45,10 +47,10 @@ undocumented_unsafe = 0
 unwraps = 4
 
 [crates.tt-firmware]
-clippy_allows = 10
+clippy_allows = 1
 env_reads = 4
-expects = 1
-panics = 12
+expects = 0
+panics = 0
 undocumented_unsafe = 53
 unwraps = 2
 
@@ -58,16 +60,16 @@ unwraps = 2
 [crates.tt-firmware-images]
 clippy_allows = 0
 env_reads = 10
-expects = 16
-panics = 2
+expects = 0
+panics = 0
 undocumented_unsafe = 0
 unwraps = 10
 
 [crates.tt-isa]
-clippy_allows = 6
+clippy_allows = 2
 env_reads = 0
-expects = 18
-panics = 8
+expects = 0
+panics = 0
 undocumented_unsafe = 0
 unwraps = 1
 
@@ -75,10 +77,10 @@ unwraps = 1
 "src/dm.rs" = 2696 # to be split: `W1.A` of docs/plans/code-quality.md
 
 [crates.tt-kernels]
-clippy_allows = 146
-env_reads = 70
-expects = 256
-panics = 90
+clippy_allows = 19
+env_reads = 67
+expects = 0
+panics = 0
 undocumented_unsafe = 1
 unwraps = 843
 
@@ -94,8 +96,8 @@ unwraps = 843
 "src/tensor.rs" = 15490 # to be split: `W2.B` of docs/plans/code-quality.md
 
 [crates.tt-kmd]
-clippy_allows = 1
-env_reads = 2
+clippy_allows = 0
+env_reads = 1
 expects = 0
 panics = 0
 undocumented_unsafe = 2
@@ -104,24 +106,24 @@ unwraps = 4
 [crates.tt-layout]
 clippy_allows = 0
 env_reads = 0
-expects = 1
+expects = 0
 panics = 0
 undocumented_unsafe = 0
 unwraps = 0
 
 [crates.tt-mnist]
-clippy_allows = 4
-env_reads = 3
-expects = 23
-panics = 21
+clippy_allows = 0
+env_reads = 2
+expects = 0
+panics = 0
 undocumented_unsafe = 0
 unwraps = 5
 
 [crates.tt-models]
-clippy_allows = 30
-env_reads = 6
-expects = 140
-panics = 47
+clippy_allows = 4
+env_reads = 5
+expects = 0
+panics = 0
 undocumented_unsafe = 0
 unwraps = 53
 
@@ -131,10 +133,10 @@ unwraps = 53
 "src/qwen35.rs" = 2760 # to be split: `W5.B` of docs/plans/code-quality.md
 
 [crates.tt-quant]
-clippy_allows = 1
+clippy_allows = 0
 env_reads = 0
-expects = 24
-panics = 7
+expects = 1
+panics = 0
 undocumented_unsafe = 0
 unwraps = 6
 
@@ -147,18 +149,18 @@ undocumented_unsafe = 0
 unwraps = 10
 
 [crates.tt-tests]
-clippy_allows = 43
-env_reads = 273
-expects = 8
-panics = 43
+clippy_allows = 14
+env_reads = 15
+expects = 0
+panics = 0
 undocumented_unsafe = 6
 unwraps = 150
 
 [crates.tt-ttsim]
 clippy_allows = 0
-env_reads = 5
-expects = 3
-panics = 1
+env_reads = 4
+expects = 0
+panics = 0
 undocumented_unsafe = 12
 unwraps = 0
 
@@ -172,9 +174,9 @@ unwraps = 0
 
 [crates.xtask]
 clippy_allows = 0
-env_reads = 17
-expects = 8
-panics = 5
+env_reads = 16
+expects = 0
+panics = 0
 undocumented_unsafe = 0
 unwraps = 79
 

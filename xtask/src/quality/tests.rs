@@ -217,6 +217,7 @@ fn f() {}
 #[cfg(test)]
 mod tests { #[allow(clippy::a)] fn g() {} }
 #[warn(clippy::a)]
+#[allow(clippy::too_many_arguments)]
 #[cfg_attr(clippy, deny(clippy::a))]
 fn h() { x.allow(clippy::a); }";
     assert_eq!(lines(src, Metric::ClippyAllows), [1, 1, 2, 2, 3, 3, 5, 9]);
@@ -418,6 +419,35 @@ fn length_leaves_out_tests_and_generated_files_and_only_notes_a_middling_one() {
     ]);
     assert_eq!(found.crates["a"].noted_files, noted);
     assert!(found.crates["tt-isa"].long_files.is_empty());
+}
+
+#[test]
+fn an_invariant_counts_only_where_something_outside_can_break_it() {
+    let says = "fn f() { x.expect(\"made above\"); panic!(); y.unwrap(); std::env::var(z); }";
+    let found = survey(
+        &workspace(&[
+            ("crates/a/src/lib.rs", says),
+            ("crates/a/src/load.rs", says),
+            ("crates/a/src/model/loader/shard.rs", says),
+            ("crates/a/src/reload.rs", says),
+            ("crates/a/tests/x.rs", says),
+        ]),
+        |_| false,
+    )
+    .unwrap();
+    let paths = |metric: Metric| -> Vec<&str> {
+        let hits = found.crates["a"].found.iter();
+        hits.filter(|f| f.metric == metric)
+            .map(|f| f.path.as_str())
+            .collect()
+    };
+    let loaders = ["crates/a/src/load.rs", "crates/a/src/model/loader/shard.rs"];
+    assert_eq!(paths(Metric::Expects), loaders);
+    assert_eq!(paths(Metric::Panics), loaders);
+    // Not in the integration test, and in every other file.
+    assert_eq!(paths(Metric::Unwraps).len(), 4);
+    assert_eq!(paths(Metric::EnvReads).len(), 4);
+    assert!(Metric::Expects.counts_in("crates/tt-serve/src/api.rs"));
 }
 
 #[test]

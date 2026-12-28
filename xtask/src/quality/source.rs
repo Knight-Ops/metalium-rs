@@ -350,7 +350,11 @@ impl Scan<'_> {
             "allow" | "expect" => {
                 for (a, b) in parts {
                     // `warnings` is every lint that warns, Clippy's included.
-                    if lx.ident(a) == "clippy" || (lx.ident(a) == "warnings" && a + 1 == b) {
+                    // How many arguments are too many is a judgement, and an `allow` is how one is recorded.
+                    let judged = lx.text(b - 1) == "too_many_arguments";
+                    if (lx.ident(a) == "clippy" && !judged)
+                        || (lx.ident(a) == "warnings" && a + 1 == b)
+                    {
                         self.hit(Metric::ClippyAllows, a);
                     }
                 }

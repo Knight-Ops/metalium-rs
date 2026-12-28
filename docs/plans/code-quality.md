@@ -13,8 +13,14 @@ Standards enforced by every workstream live in
 
 - **Mechanical enforcement:** Add `[workspace.lints]`, `clippy.toml`, `rustfmt.toml`, CI/`prek.toml` parity, and an
   automated `cargo xtask check-quality` ratchet (`xtask/quality-ratchet.toml`) covering max file LOC,
-  `#[allow(clippy::...)]`, non-test `unwrap`/`expect`/`panic!`, raw `env::var`, undocumented `unsafe`, and dep-free
+  `#[allow(clippy::...)]`, non-test `unwrap`, `expect`/`panic!` where outside input is read, raw `env::var`, undocumented `unsafe`, and dep-free
   boundaries.
+- **Judgement stays judgement.** The items below name many `too_many_arguments`, caches, panics and `String` errors. Each
+  is a place to look, not a count to clear:
+  - group arguments only where they belong together; else the `allow` stays, with its reason;
+  - bound a cache only where its keys were seen to grow without end, with a measurement of what eviction costs;
+  - remove an `expect` or `panic!` where a request, a file or the hardware can cause it; one that states an invariant stays;
+  - a typed error where a caller acts on it, one a subject; text where it is only printed.
 - **Full workspace scope:** Cover all runtime/library crates (`tt-isa`, `tt-firmware`, `tt-firmware-images`,
   `tt-device`, `tt-kmd`, `tt-layout`, `tt-kernels`, `burn-tt`, `tt-models`, `tt-serve`, `tt-quant`, `tt-mnist`,
   `tt-dummy`), plus `xtask` and `tt-tests` binary consolidation.
@@ -34,8 +40,8 @@ Baseline measured across **591,276 LOC** (18 workspace crates + excluded `tt-fir
 | **Soundness & safety (P0)** | 6 concrete defects (`tt-kmd/src/mapping.rs` unchecked `offset + dst.len()`, `tt-kmd/src/ioctl.rs` align-1 `Vec<u8>` for `u64` ioctl, `tt-kmd/src/host.rs` safe DMA slice borrows, `tt-firmware/src/lib.rs:1147` safe `noc::register() -> &'static mut u32` + 43 `static mut`s, `burn-tt/src/mesh_group.rs:405` safe unbounded `&'b mut` via `mut_from_ref`, `tt-device/src/dram.rs` unfenced `<4`-byte GDDR writes + `trace.rs` missing `% 16` check + `tt-firmware-images/build.rs` missing `ebreak`/`ecall`/`unimp` bans), plus **78 undocumented `unsafe` blocks** (53 of them in `tt-firmware`). |
 | **Structural perf debt** | `Session::replay_inner` clones ~120 `Vec`s (~123 heap allocs/replay) to fight borrow-checker conflicts on the 118-field struct; `burn-tt/src/server.rs::submit` allocates 2 `Box<dyn FnOnce>` closures, locks 5–6 global `Mutex`es, and calls `Instant::now()` 3× per op; `tt-device/src/device.rs::plan()` allocates `Vec<Chunk>` on every MMIO read/write (`write32_fenced` pays 3 allocs for 4 bytes). |
 | **Trait deficit & duplication** | `tt-kernels` has **2 traits in 157.5k LOC** (`OpPadding`, `Microkernel`); `burn-tt` repeats 6× per-op `Engine` boilerplate and **35× `fn cast` (`Box<dyn Any>`)**; `tt-models` has 4 parallel traced runners (~8.6k LOC) with no shared trait, 6–7× duplicated `Mlp`/`RmsNorm`/`ToF32`/mmap-loader/KV-cache blocks, and two 400+ LOC copies of `ExpertBank`; `tt-serve` has 13+ `enum Model` switch tables. |
-| **Lints & CI gaps** | Three lints of `[workspace.lints]` still at `allow`, by sites on the host and in the firmware: `elided_lifetimes_in_paths` (90 and 1), `undocumented_unsafe_blocks` (25 and 51), `unsafe_op_in_unsafe_fn` (24, all in `tt-kmd/src/mapping.rs`, and 39); **325 allowed Clippy lints** (252 `too_many_arguments` up to 18 params, 37 `type_complexity`); 245 functions over the 120 lines of `clippy.toml` (`too_many_lines`, off). |
-| **Panics, config & globals** | 1,208 non-test `.unwrap()`s, 716 non-test `.expect()`s, and 327 non-test `panic!()`s and their kin (`cargo xtask check-quality --list`); **429 `env::var` reads** (273 `tt-tests`, all but 15 in its `tests/`; 70 `tt-kernels`, 36 `burn-tt`, 17 `xtask`, 33 in the other eight crates that have any); ~240+ non-test statics/thread-locals across `tt-kernels` (~185) and `burn-tt` (~57+); 132 unconditional `pub fn probe_*` hooks in `tt-kernels`. |
+| **Lints & CI gaps** | Three lints of `[workspace.lints]` still at `allow`, by sites on the host and in the firmware: `elided_lifetimes_in_paths` (90 and 1), `undocumented_unsafe_blocks` (25 and 51), `unsafe_op_in_unsafe_fn` (24, all in `tt-kmd/src/mapping.rs`, and 39); **330 allowed Clippy lints** (252 `too_many_arguments` up to 18 params, not counted by the ratchet; 37 `type_complexity`); 245 functions over the 120 lines of `clippy.toml` (`too_many_lines`, off). |
+| **Panics, config & globals** | 1,208 non-test `.unwrap()`s, 25 non-test `.expect()`s and 5 `panic!()`s and their kin where outside input is read (`cargo xtask check-quality --list`); **163 non-test `env::var` reads** (67 `tt-kernels`, 36 `burn-tt`, 16 `xtask`, 44 in the other crates that have any); ~240+ non-test statics/thread-locals across `tt-kernels` (~185) and `burn-tt` (~57+); 132 unconditional `pub fn probe_*` hooks in `tt-kernels`. |
 | **Tests & tooling drag** | `tt-tests` builds **459 standalone integration test binaries** (208k LOC; 41–107 GB `target/debug`, forcing CI to delete ~20 GB of runner SDKs) with **169 copy-pasted `with_session` helpers**; `xtask` (19.9k LOC) has 8 manual CLI parsers, 3 JSON parsers (one with a UTF-8 slice panic), 27 `Command::new` sites, and missing card lock in `conformance --silicon`. |
 
 ## Multi-agent parallel execution protocol
@@ -110,7 +116,7 @@ flowchart TD
   - Implement a fast, pure-Rust ratchet checking per-crate ceilings against `xtask/quality-ratchet.toml`:
     - Hand-written prod `.rs` files over `2,500` LOC, test-only items not counted: each is listed with its ceiling and a reason. From `1,000` LOC a file is noted and never fails.
     - `#[allow(clippy::...)]` count per crate.
-    - Non-test `.unwrap()`, `.expect()`, and `panic!()` counts per crate.
+    - Non-test `.unwrap()` counts per crate; non-test `.expect()` and `panic!()` in `tt-serve`, `tt-device`, `tt-kmd` and the loaders.
     - Raw `std::env::var` call counts outside designated `config.rs` modules.
     - Undocumented `unsafe` block / `unsafe impl` count.
     - Zero external dependencies in `crates/tt-isa/Cargo.toml` and `crates/tt-firmware/Cargo.toml`.
@@ -164,21 +170,20 @@ Merge `W0.1`–`W0.3`, wire `cargo xtask check-quality` into `prek.toml` and `.g
 - **Owned files:** NEW `crates/tt-kernels/src/{config.rs,memo.rs,free_list.rs,error.rs,parallel.rs,sfpu/op_kind.rs}` plus standalone `crates/tt-kernels/src/{kind.rs,prng.rs,scratch.rs,l1.rs}` (`lib.rs` exports wired at Barrier 1).
 - **Scope:**
   - `KernelConfig`: parse and validate all 49 `TT_*` env vars once at startup without panicking (replacing inconsistent `!= "0"` / `== "1"` / panicking parsers).
-  - Bounded `MemoCache<K, V>`: drop-in replacement for 25+ unbounded `OnceLock<Mutex<HashMap<K, V>>>` caches.
+  - `MemoCache<K, V>`: one type for the 25+ `OnceLock<Mutex<HashMap<K, V>>>` caches, which counts its entries and is unbounded unless given a bound. Log the counts of a long serving run first: only a cache that keeps growing gets one.
   - `IntervalFreeList`: coalescing `BTreeMap<u64, u64>` allocator replacing 3 copies (`tensor.rs`, `program_cache.rs`, `scratch.rs`).
-  - `KernelError` (`thiserror`): foundation consolidating 22 fragmented `*Error` enums and 26+ `Result<_, String>` returns.
+  - Errors: a common `KernelError` only for what several modules return alike. An enum of one subject stays with its module; of the 26+ `Result<_, String>`, type those a caller matches on.
   - `parallel::par_map`: shared scoped thread mapper replacing 4 ad-hoc `thread::scope` helpers.
   - `sfpu/op_kind.rs`: closed `enum SfpuOp` with temporary `TryFrom<u32>` bridge for incremental migration in Wave 2.
   - `prng.rs`: `PrngMode` enum replacing 7 raw `u32` constants.
   - `scratch.rs`: delegate to `IntervalFreeList`.
   - `l1.rs`: document/audit `thread_local!` state, retire or gate unused `Requirements::fuse`, and replace library `panic!` calls (`L411,423,811`) with `Result`.
-- **Gate:** Unit tests for `KernelConfig`, `MemoCache` eviction, `IntervalFreeList` coalescing, `SfpuOp` round-trip, and `l1`.
+- **Gate:** Unit tests for `KernelConfig`, `MemoCache` counting and its optional bound, `IntervalFreeList` coalescing, `SfpuOp` round-trip, and `l1`.
 
 ### `W1.E` — `xtask` structural refactoring & unified CLI/JSON/subprocess core
 - **Owned files:** `xtask/src/**` (excluding `quality/` and `ship.rs`).
 - **Scope:**
   - Promote `profile/mod.rs`'s declarative `Command`/`Args` parser to `xtask/src/cli.rs` and migrate all 8 manual CLI parsers (making `--help` exit `0` consistently).
-  - Add `error.rs` (`TaskError` via `thiserror`) replacing `Result<T, String>`.
   - Add `cmd.rs` (new) unifying all 27 `Command::new` sites onto `env!("CARGO")`.
   - Consolidate 3 JSON parsers (fixing the UTF-8 slice panic at `json.rs:195`) onto `serde_json`.
   - Split `silicon.rs` (1,955L) → `silicon/{mod,tables,lock,bench,reset,runner}.rs` and `plan.rs` (1,869L) → `plan/{mod,budget,nnls,align,report}.rs`.
@@ -402,6 +407,11 @@ Merge `W4.A`–`W4.E`; update `xtask/quality-ratchet.toml`; verify workspace bui
 
 ### `W5.E1` — `tt-tests` ISA, firmware, NoC & SFPU simulator gates
 - **Owned files:** `crates/tt-tests/tests/{isa_fw,sfpu,noc_dm}/**` + migrated `step*`/`probe_*` files in that domain.
+- **Which binaries merge (for `W5.E1`–`W5.E3`):** tests of one binary share a process, and `tt-kernels` and `burn-tt` keep
+  some 115 process-wide switches, probes and caches. Merge only files whose tests run in `fork_scope` children or touch no
+  such state. One that sets an environment variable, a switch or a probe keeps its own binary. There is no target number:
+  prove each merge by the same tests passing in either order, and measure `target/debug` and link time after the first
+  domain before doing the rest.
 - **Scope:** Consolidate standalone binaries into `tests/{isa_fw,sfpu,noc_dm}/main.rs` submodules and replace local `with_session` copies with `tt_tests::backend::with_session`.
 
 ### `W5.E2` — `tt-tests` kernels, Burn ops & TP/mesh simulator gates
@@ -410,7 +420,7 @@ Merge `W4.A`–`W4.E`; update `xtask/quality-ratchet.toml`; verify workspace bui
 
 ### `W5.E3` — `tt-tests` silicon ops/models/bench gates & runner provenance sync
 - **Owned files:** `crates/tt-tests/tests/{silicon_ops,silicon_models,silicon_bench}/**`, `xtask/src/silicon/**`, `xtask/src/gen_isa/measured.rs`.
-- **Scope:** Consolidate silicon binaries into `tests/{silicon_ops,silicon_models,silicon_bench}/main.rs`; update `SMOKE`, `LONG`, `TWO_CARD_BINARIES`, `targets()`, and **measured ISA gate provenance in `xtask/src/gen_isa/measured.rs`** (`cargo xtask gen-isa --check` enforces this); retire CI's ~20 GB runner-SDK deletion workaround once `target/debug` shrinks.
+- **Scope:** Consolidate silicon binaries into `tests/{silicon_ops,silicon_models,silicon_bench}/main.rs`; update `SMOKE`, `LONG`, `TWO_CARD_BINARIES`, `targets()`, and **measured ISA gate provenance in `xtask/src/gen_isa/measured.rs`** (`cargo xtask gen-isa --check` enforces this); retire CI's ~20 GB runner-SDK deletion workaround if `target/debug` shrinks enough.
 
 ### Wave 5 Final Barrier
 Merge `W5.A`–`W5.E3`; tighten `xtask/quality-ratchet.toml` to final steady-state caps; run full suite:
@@ -436,11 +446,11 @@ Merge `W5.A`–`W5.E3`; tighten `xtask/quality-ratchet.toml` to final steady-sta
 
 - [ ] **0** P0 soundness or hardware-safety defects; **0** undocumented `unsafe` blocks across the workspace.
 - [ ] Every hand-written prod `.rs` file does one job. None is over **`2,500` LOC** without a reason in `xtask/quality-ratchet.toml`, and each over `1,000` LOC was looked at and is whole on purpose (no `session.rs`, `tensor.rs`, `server.rs`, `ops.rs`, `mover.rs`, or model god files).
-- [ ] Workspace-wide `#[allow(clippy::...)]` count drops from **325 → `<= 10`**, every survivor justified inline.
-- [ ] **0** non-test `.unwrap()` / `panic!()` in `tt-serve`, `tt-kmd`, `tt-device`, `tt-layout`, and `tt-isa`; typed `core::error::Error` enums everywhere (`thiserror` in host crates, dep-free in `tt-isa`/`tt-firmware`/`tt-layout`).
+- [ ] Every `#[allow(clippy::...)]` that is left says why.
+- [ ] No request, file or hardware error can panic: **0** counted `.expect()` and `panic!()`, and no bare `.unwrap()` in `tt-serve`, `tt-kmd` and `tt-device`; a typed `core::error::Error` wherever a caller acts on the error (`thiserror` in host crates, dep-free in `tt-isa`/`tt-firmware`/`tt-layout`).
 - [ ] One validated `Config` struct per layer (`KernelConfig`, `BurnTtConfig`, `ModelsConfig`) with zero hot-loop `std::env::var` reads; `with_numerics`/`with_matmul_mode` reach `Fusion<TtBackend>` worker threads.
 - [ ] `Session::replay_inner` eliminates ~123 per-replay `Vec` clones; `burn-tt/src/server.rs::submit` avoids double-boxed closures and unconditional telemetry locks/syscalls; `tt-device` MMIO is zero-allocation.
 - [ ] Shared abstractions in place: `SessionBacked`, `TtBackendExt` (0 `Box<dyn Any>` `cast` helpers), `TracedDecoder`, `ModelSpec`, `nn::{Mlp, RmsNorm, ToF32, EagerKvCache}`, generic `ExpertBank<F>`, unified `load.rs`, `SfpuOp`, `MemoCache`, `IntervalFreeList`, and `LocalCell`.
-- [ ] `tt-tests` consolidated from **459 → `<= 25`** integration test binaries with `gen-isa --check` provenance green and CI's runner-SDK deletion hack removed.
+- [ ] `tt-tests` binaries merged where that is safe (see `W5.E1`), with every test still run and `gen-isa --check` provenance green.
 - [ ] `cargo xtask check-quality`, `tt-firmware --features profile` clippy, and `cargo xtask fw-size` enforced in both `prek.toml` and `.github/workflows/ci.yml`.
 - [ ] All conformance and silicon smoke gates pass with **`<= 0.5%`** regression on release silicon benchmarks.
