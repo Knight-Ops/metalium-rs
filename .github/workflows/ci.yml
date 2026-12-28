@@ -43,7 +43,7 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
-      - name: Simulator binding stays out of shippable crates
+      - name: Dev-only dependencies and features stay out of shippable crates
         run: cargo xtask check-no-sim-in-ship
 
       - name: Burn backend is independent of Flex
@@ -76,10 +76,17 @@ jobs:
       - name: Clippy (firmware)
         run: cargo clippy --manifest-path crates/tt-firmware/Cargo.toml --target riscv32im-unknown-none-elf --bins --lib -- -D warnings
 
+      - name: Clippy (firmware, profile build)
+        run: cargo clippy --manifest-path crates/tt-firmware/Cargo.toml --target riscv32im-unknown-none-elf --bins --lib --features profile -- -D warnings
+
       # Building tt-firmware-images runs its build.rs, which verifies that all
       # compiled firmware binaries obey the Blackhole instruction blacklist.
       - name: Instruction set blacklist gate
         run: cargo check -p tt-firmware-images
+
+      # Links every shipped feature set: an image that outgrows its slot fails here.
+      - name: Firmware sizes
+        run: cargo xtask fw-size
 
   lint-and-silicon:
     name: Lints & Silicon compilation
