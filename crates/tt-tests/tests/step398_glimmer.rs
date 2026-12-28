@@ -8,6 +8,7 @@ use burn::tensor::{DType, Int, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::storage::{RowSource, Rows};
 use burn_tt::Tt;
+use tt_models::generate::{Draws, Sampler};
 use tt_models::glimmer::checkpoint::Checkpoint;
 use tt_models::glimmer::sharded::{Eager, Like, Likeness, Reads, ShardedGlimmer, Storage, Weights};
 use tt_models::glimmer::traced::{card_storage, Plan, Traced, TracedTexts, FIDELITY};
@@ -528,6 +529,37 @@ fn checks_drafted_tokens(model: &ShardedGlimmer<Tt>, prompt: &[i32], want: &[Vec
     let refused = pearson(&refused, &want[3]);
     println!("after a refused token: {refused:.6}");
     assert!(least >= PCC && refused < least, "{least} {refused}");
+    draws_from_short_lists_as_from_every_logit(&g, prompt);
+}
+
+/// A pass whose rows are drawn reads back short lists of each: the tokens are those drawn from every
+/// logit, which the pass left on the cards ([`Traced::choose_again`]). The control draws with another
+/// number.
+fn draws_from_short_lists_as_from_every_logit(g: &Traced<'_, Tt>, prompt: &[i32]) {
+    let sampler = Sampler::Sample {
+        temperature: 1.0,
+        top_k: Some(64),
+        top_p: Some(0.95),
+        seed: 0,
+    };
+    let again = |slot, position, draws: &mut Draws| {
+        g.choose_again(slot, position, &|_| true, &sampler, draws)
+            .unwrap()
+    };
+    let last = prompt.len() - 1;
+    let (mut drawn, mut apart) = (Vec::new(), 0);
+    for seed in 0..24 {
+        let [mut draws, mut same, mut other] = [seed, seed, seed + 1000].map(Draws::new);
+        let token = g.chunk(prompt, 0, Some((&sampler, &mut draws))).unwrap();
+        let token = token.expect("a token drawn");
+        assert_eq!(token, again(0, last, &mut same), "seed {seed}");
+        apart += usize::from(token != again(0, last, &mut other));
+        drawn.push(token);
+    }
+    drawn.sort_unstable();
+    drawn.dedup();
+    println!("{} tokens drawn, {apart} of 24 apart", drawn.len());
+    assert!(drawn.len() > 1 && apart > 0, "every draw is one token");
 }
 
 /// A prompt of 4,797 tokens through the first four layers on both cards, by their traces: past the

@@ -625,6 +625,31 @@ fn a_planned_trace_shares_and_replays_the_eager_bits() {
     }
 }
 
+/// Blocks cut for the whole arena, in a capture that leaves less of it: cut again to what fits, so the
+/// replay's bits are those of the op whose caller cut them so, and not those of the longer ones.
+#[test]
+fn blocks_too_long_for_a_captures_arena_are_cut_shorter() {
+    /// What a chain of three heads needs with blocks of 128 keys, and not with 160.
+    const LEFT: u64 = 250_000;
+    on(6, |s| {
+        let x = operands();
+        let [short, long] = [128, 256].map(|lb| bits(&run(s, &x, Elem::BF16, lb)));
+        assert_ne!(short, long, "blocks of either length give other bits");
+        s.set_l1_region(tt_isa::l1::DATA.len() - LEFT);
+        let got = with_op(s, &x, Elem::BF16, [HEADS, 256], |s, q, op| {
+            s.begin_trace().unwrap();
+            let y = op(s, q);
+            let id = s.end_trace().unwrap();
+            s.replay(id).unwrap();
+            let got = bits(&s.download(&y).unwrap());
+            s.free(y).unwrap();
+            s.release_trace(id).unwrap();
+            got
+        });
+        assert!(got == short, "a replay of blocks cut shorter");
+    });
+}
+
 /// `[n, l, kv d]` as each key/value head's rows, `[n, kv, l, d]`.
 fn by_head(x: Tensor<Tt, 3>, kv: usize) -> Tensor<Tt, 4> {
     let [n, l, w] = x.dims();

@@ -87,7 +87,9 @@ bounds (`step145`, `step146`).
 | `sort*`, `argsort`, `argtopk`, `topk` | F32 in `total_cmp` order, or I32. Stable, any rank. **An axis of at most 1,024**; a longer one is refused. Empty inputs are refused (`step135`, `step136`). |
 | I32 `sum`, `prod`, `max`, `min` | Wrapping, signed (`step80`, `step132`). |
 
-For the `k` largest of a longer row (`k` up to 16) use `burn_tt::top_k_ids`; for larger `k`, `wide_top_k_ids`.
+For the `k` largest of a longer row (`k` up to 16) use `burn_tt::top_k_ids`; for larger `k`, `wide_top_k_ids`. A sampler on
+the host reads back `top_k_candidates` instead of a vocabulary: short lists that prove whether they hold a row's `k`
+largest (`step279`).
 
 ## Integers and booleans
 

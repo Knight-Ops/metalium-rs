@@ -203,10 +203,15 @@ fn kth_of_parts(parts: &[&[f32]], k: usize) -> f32 {
 
 /// What a pass of several rows (several sequences', a round's) brought back to choose each row's token
 /// from, on the host.
+#[derive(Default)]
 pub(crate) struct Choices {
     /// Every row's greedy token; empty where only the logits came.
     pub greedy: Vec<i32>,
-    /// Every row's logits, end to end: a part of the vocabulary from each card. Empty where no row draws.
+    /// Every row's short lists (`burn_tt::top_k_candidates`), end to end: of a part of the vocabulary from
+    /// each card, with the part's first token. Empty where none came.
+    pub lists: Vec<(usize, Vec<f32>)>,
+    /// Every row's logits, end to end: a part of the vocabulary from each card. Empty where they were
+    /// not read back.
     pub logits: Vec<Vec<f32>>,
     /// How many rows.
     pub rows: usize,
@@ -214,17 +219,36 @@ pub(crate) struct Choices {
 
 impl Choices {
     /// `sampler`'s token after `row`: a draw where it draws ([`choose_on_host`]), none where it is
-    /// greedy.
-    pub fn choose(&self, row: usize, sampler: &Sampler, draws: &mut Draws) -> i32 {
-        if !sampler.draws() {
-            return self.greedy[row];
-        }
-        let of = |card: &'_ Vec<f32>| {
+    /// greedy. `None`, with nothing drawn, where the logits are needed and are not here: the short lists
+    /// may not hold the row's `top_k` largest.
+    pub fn choose(&self, row: usize, sampler: &Sampler, draws: &mut Draws) -> Option<i32> {
+        let Sampler::Sample { top_k, .. } = *sampler else {
+            return Some(self.greedy[row]);
+        };
+        let of = |card: &[f32]| {
             let part = card.len() / self.rows;
             row * part..(row + 1) * part
         };
-        let parts: Vec<&[f32]> = self.logits.iter().map(|card| &card[of(card)]).collect();
-        choose_on_host(&parts, sampler, draws.uniform()) as i32
+        if !self.logits.is_empty() {
+            let parts: Vec<&[f32]> = self.logits.iter().map(|c| &c[of(c)]).collect();
+            return Some(choose_on_host(&parts, sampler, draws.uniform()) as i32);
+        }
+        let lists: Vec<(usize, &[f32])> =
+            (self.lists.iter().map(|(at, c)| (*at, &c[of(c)]))).collect();
+        let kept = burn_tt::largest_of_candidates(&lists, top_k?.max(1))?;
+        Some(draw_of(kept, sampler, draws.uniform()) as i32)
+    }
+}
+
+/// The `top_k` up to which a sampler's choice is looked for in the short lists first
+/// (`burn_tt::top_k_candidates`): of 200 rows of a 202,048-token vocabulary they held the 100 largest of
+/// every one and the 200 largest of 195.
+const LISTED: usize = 128;
+
+impl Sampler {
+    /// Whether it draws from every logit, or from more of them than the short lists mostly hold.
+    pub(crate) fn needs_logits(&self) -> bool {
+        matches!(self, Sampler::Sample { top_k, .. } if top_k.is_none_or(|k| k > LISTED))
     }
 }
 
@@ -240,25 +264,17 @@ pub fn choose_on_host(parts: &[&[f32]], sampler: &Sampler, u: f64) -> usize {
     use rayon::prelude::*;
     let best = argmax_of(parts);
     let Sampler::Sample {
-        temperature,
-        top_k,
-        top_p,
-        ..
+        temperature, top_k, ..
     } = *sampler
     else {
         return best;
     };
-    let score = |x: f32| f64::from(x) / f64::from(temperature);
     let from = |i: usize| parts[..i].iter().map(|p| p.len()).sum::<usize>();
     let parts_at: Vec<(usize, &[f32])> = (parts.iter().enumerate())
         .map(|(i, &p)| (from(i), p))
         .collect();
     let largest = parts_at.iter().rev().find(|(at, _)| *at <= best);
-    let top = score(largest.map_or(f32::NAN, |(at, p)| p[best - at]));
-    let weigh = |(i, x): (usize, f32)| {
-        (score(x) >= top - f64::from(REACH)).then(|| (i, (score(x) - top).exp()))
-    };
-    // `(token, its weight)`, the largest's 1.
+    let largest = largest.map_or(f32::NAN, |(at, p)| p[best - at]);
     let mut kept: Vec<(usize, f64)> = Vec::new();
     match top_k {
         Some(k) => {
@@ -267,7 +283,10 @@ pub fn choose_on_host(parts: &[&[f32]], sampler: &Sampler, u: f64) -> usize {
                 for (b, block) in part.chunks(BLOCK).enumerate() {
                     if block_max(block) >= edge {
                         let of = block.iter().enumerate().filter(|(_, &x)| x >= edge);
-                        kept.extend(of.filter_map(|(i, &x)| weigh((at + b * BLOCK + i, x))));
+                        let at = at + b * BLOCK;
+                        kept.extend(
+                            of.filter_map(|(i, &x)| weigh(at + i, x, largest, temperature)),
+                        );
                     }
                 }
             }
@@ -275,10 +294,42 @@ pub fn choose_on_host(parts: &[&[f32]], sampler: &Sampler, u: f64) -> usize {
         None => {
             for (at, part) in parts_at {
                 let of = part.par_iter().enumerate().with_min_len(8192);
-                kept.par_extend(of.filter_map(|(i, &x)| weigh((at + i, x))));
+                kept.par_extend(of.filter_map(|(i, &x)| weigh(at + i, x, largest, temperature)));
             }
         }
     }
+    draw(kept, sampler, u).unwrap_or(best)
+}
+
+/// [`choose_on_host`]'s token where `kept` are the logits it would weigh, by token: a row's `top_k`
+/// largest and those equal to the last, no NaN among them.
+fn draw_of(kept: Vec<(usize, f32)>, sampler: &Sampler, u: f64) -> usize {
+    let mut best = (0, f32::NEG_INFINITY);
+    for &(token, x) in &kept {
+        if x > best.1 {
+            best = (token, x);
+        }
+    }
+    let Sampler::Sample { temperature, .. } = *sampler else {
+        return best.0;
+    };
+    let kept = kept.into_iter();
+    let kept = kept.filter_map(|(token, x)| weigh(token, x, best.1, temperature));
+    draw(kept.collect(), sampler, u).unwrap_or(best.0)
+}
+
+/// `(token, its weight)`, the `largest` logit's 1: none for one past [`REACH`] of it.
+fn weigh(token: usize, x: f32, largest: f32, temperature: f32) -> Option<(usize, f64)> {
+    let score = |x: f32| f64::from(x) / f64::from(temperature);
+    let (of, top) = (score(x), score(largest));
+    (of >= top - f64::from(REACH)).then(|| (token, (of - top).exp()))
+}
+
+/// `u`'s token among the weights `kept`, by token, after `sampler`'s cut-offs.
+fn draw(mut kept: Vec<(usize, f64)>, sampler: &Sampler, u: f64) -> Option<usize> {
+    let Sampler::Sample { top_k, top_p, .. } = *sampler else {
+        return None;
+    };
     if let Some(k) = top_k.filter(|&k| k < kept.len()) {
         let mut weights: Vec<f64> = kept.iter().map(|w| w.1).collect();
         let (_, &mut edge, _) = weights.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
@@ -312,7 +363,7 @@ pub fn choose_on_host(parts: &[&[f32]], sampler: &Sampler, u: f64) -> usize {
         left -= w.1;
         left < 0.0
     });
-    drawn.or(kept.last()).map_or(best, |w| w.0)
+    drawn.or(kept.last()).map(|w| w.0)
 }
 
 /// How far below the largest logit (after temperature) a token can still be drawn: a Gumbel draw
@@ -3487,6 +3538,70 @@ mod tests {
             assert_eq!(greedy, super::argmax(&v), "case {case}, greedy");
         }
         assert!(differ > 400, "{differ} draws off the largest");
+    }
+
+    /// Two rows of a vocabulary cut in two: from their short lists each draws the token it draws from
+    /// all its logits, with as many draws read, or says that it needs them and has read none.
+    #[test]
+    fn a_choice_from_short_lists_is_the_one_from_every_logit() {
+        use super::{Choices, Draws, Sampler};
+        let (n, rows) = (2 * 32 * 300, 2);
+        let mut d = Draws::new(5);
+        let (mut listed, mut short, mut differ) = (0, 0, 0);
+        for case in 0..60 {
+            // Few values at times, so that many are equal at a cut-off.
+            let levels = [1e6, 3000.0, 40.0][case % 3];
+            let mut v: Vec<f32> = (0..rows * n)
+                .map(|_| (d.draw() * levels).floor() / levels * 30.0)
+                .collect();
+            if case % 10 == 9 {
+                v[case] = f32::NAN;
+            }
+            let cards = [0, n / 2].map(|at| {
+                let part = |r: usize| &v[r * n + at..][..n / 2];
+                let lists = (0..rows).flat_map(|r| burn_tt::candidates_on_host(part(r)));
+                let logits: Vec<f32> = (0..rows).flat_map(|r| part(r).to_vec()).collect();
+                ((at, lists.collect::<Vec<f32>>()), logits)
+            });
+            let (lists, logits) = cards.into_iter().unzip();
+            let all = Choices {
+                logits,
+                rows,
+                ..Default::default()
+            };
+            let few = Choices {
+                lists,
+                rows,
+                ..Default::default()
+            };
+            for (top_k, top_p) in [(1, None), (20, Some(0.8)), (64, Some(0.95)), (64, None)] {
+                let sampler = Sampler::Sample {
+                    temperature: [1.0, 0.6][case % 2],
+                    top_k: Some(top_k),
+                    top_p,
+                    seed: 0,
+                };
+                assert!(!sampler.needs_logits());
+                for row in 0..rows {
+                    let (mut a, mut b) = (d.clone(), d.clone());
+                    let want = all.choose(row, &sampler, &mut a);
+                    let Some(got) = few.choose(row, &sampler, &mut b) else {
+                        assert_eq!(b.uniform(), d.clone().uniform(), "a draw was read");
+                        short += 1;
+                        continue;
+                    };
+                    assert_eq!(Some(got), want, "case {case}, row {row}, {sampler:?}");
+                    assert_eq!(a.uniform(), b.uniform(), "draws read");
+                    listed += 1;
+                    differ += usize::from(got as usize != super::argmax(&v[row * n..][..n]));
+                    d.uniform();
+                }
+            }
+        }
+        assert!(
+            listed > 200 && short > 0 && differ > 50,
+            "{listed} {short} {differ}"
+        );
     }
 
     #[test]

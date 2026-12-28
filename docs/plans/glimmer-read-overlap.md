@@ -11,7 +11,7 @@ The model: [README](../../crates/tt-models/src/glimmer/README.md). Products and 
 ## Where it stands
 
 The whole model takes **68.0 ms** a round (`1798462886`); its reads, 15.3 GB a card at 487 GB/s, take 31.4. A round with sampled
-tokens costs 5-10 ms more. The measurements: [tiles without padding](../learnings/performance-log.md#block-float-tiles-without-header-or-padding-2026-12-28-cards-0-and-1),
+tokens takes 69.3 (`1798473536`). The measurements: [tiles without padding](../learnings/performance-log.md#block-float-tiles-without-header-or-padding-2026-12-28-cards-0-and-1),
 [what read-ahead can give](../learnings/performance-log.md#a-first-chunk-of-weights-read-under-attention-and-what-read-ahead-can-give-2026-12-28-cards-0-and-1),
 [what holds the products' reads](../learnings/performance-log.md#a-second-read-ahead-queued-behind-the-first-and-what-holds-the-products-reads-2026-12-28-cards-0-and-1).
 
@@ -29,10 +29,6 @@ tokens costs 5-10 ms more. The measurements: [tiles without padding](../learning
 
 ## Work, in order
 
-- [ ] **Sampled rounds without the whole vocabulary.** A client that samples as the authors advise (temperature 1, top-k 64, top-p 0.95) makes the host read 32 rows of
-  202,048 logits a round and sort them. The card should give each row's largest values and their ids instead; only a sampler that needs more (no top-k, or a larger one) reads all.
-  A draw must be the one the full logits give.
-  A process that loads saved traces, as a server does, pays ~10 ms a round for them today, one that builds its own ~5 ([measured](../learnings/performance-log.md#block-float-tiles-without-header-or-padding-2026-12-28-cards-0-and-1)).
 - [ ] **Decide on overlap.** `gate|up`'s read-ahead under attention, behind `o`'s, on more units than its own 90 or in a
   larger ring. An upper bound first, from the L1 that attention and the ops around it leave free. Go on only if it could gain at least 3 ms of the round; otherwise record the bound in `failed-approaches.md`.
 - [ ] **A short design, signed off by the owner before code:** under which ops a product's later chunks may be read, where they
@@ -42,6 +38,9 @@ tokens costs 5-10 ms more. The measurements: [tiles without padding](../learning
 
 ## How to measure
 
+- The whole model on real text: `TT_TRANSCRIPTS=<replies.json> cargo xtask bench --release --filter
+  silicon_glimmer_transcripts::glimmer_drafts_its_transcripts`, both cards held; `TT_GEN_SAMPLED=1` draws as `tt-serve` does by default. The
+  tokens a round are the check that a change kept the replies: 3.78 greedy, 3.36 sampled. `glimmer_writes_transcripts` makes the file.
 - `TT_GEN_LAYERS=4 TT_GEN_MAX_LEN=8192 TT_GEN_CHUNKS=128 TT_GEN_ROUNDS=8 TT_GEN_SLOTS=4 cargo xtask bench --release
   --filter silicon_bench_glimmer::glimmer_on_cards`, both cards held. Runs of one build differ by up to 0.3 ms, so
   bracket the arms with the base.
@@ -56,11 +55,26 @@ tokens costs 5-10 ms more. The measurements: [tiles without padding](../learning
   cards are held.
 
 The probes and the arms' scripts are on the development host, `target/glimmer-long/` of the main checkout
-(`probe-free-reads-and-heads.patch`, `probe-first-chunks-free.patch` for the first chunks alone, `arms/`). They are not for merging.
+(`probe-free-reads-and-heads.patch`, `probe-first-chunks-free.patch` for the first chunks alone, `arms/`), beside the replies
+the numbers above were measured on (`replies.json`) and a host reference 7,776 tokens long (`reference-7776.safetensors`). They are not for merging.
 
 ## Smaller leads
 
-- Head preparation as one op: its norm, rotation, casts and cache writes free give 0.24 ms over four layers
+Each is measured or bounded as stated, and none is started. Times are of a round of 68 ms; the line for keeping a change is 1%.
+
+- **The draft's 16 candidates a row** (`topk/pairs`): 550 us, because its jobs read the logits eight times over. The form
+  of `tt_kernels::sfpu::candidates`, all 32 rows of a tile row in one job, reads them once, in 98 us with no merge (`1798469863`).
+- **Head preparation as one op:** its norm, rotation, casts and cache writes free give 0.24 ms over four layers
   (`1798426331`), about 3 ms of a whole round at most. A real op keeps part of that.
-- The BF16 casts before the cache's writes, made where the values are packed: about 1 ms, at the 1% line.
+- **The BF16 casts before the cache's writes,** made where the values are packed: about 1 ms.
+- **The draft's products read their `A` again** for each of them: about 0.5 ms.
+- **The start of `gate|up`:** nothing is read for its first ~28 us, until `A` has reached a unit for the two chunks read ahead.
+- **The head's units finish unevenly,** ~110 us apart.
+- **Large downloads on the host.** Every logit of a pass (a sampler with no top-k, a grammar's `choose_again`, Qwen4's sampled
+  rounds) is laid out on one thread, since `matmul::detilize_from` deals whole tile rows to its threads and logits are
+  one, ~2.5 ms for 12.9 MB; and a process that loaded its traces takes a page fault every 4 KiB of the new buffer, ~5 ms. A buffer
+  kept between rounds, and tiles dealt within a row, would help both models. Qwen4 could also read short lists, as Glimmer
+  does (`generate::Choices`).
+- **Not measured:** agreement with the base model past 8,192 positions, and hours of serving. The long run waits for the
+  owner's word.
 - The rest is in the [roadmap](roadmap.md#prefill), under Muse Glimmer 1.5.

@@ -18,6 +18,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
 | [Leases on GDDR cost no time](#leases-on-gddr-cost-no-time-2026-12-28-cards-0-and-1) | 2026-12-28 | trace replay and host time an op level with freeing by hand; a Qwen4 step of four layers 7.17 -> 7.16 ms, the same tokens |
 | [Muse Glimmer 1.5 in fewer bits](#muse-glimmer-15-in-fewer-bits-its-mixes-and-what-one-gains-2026-12-27-cards-0-and-1) | 2026-12-27 | 26.2 GB of 28.3 is the smallest within the floors; 18.0 GB (PCC 0.99 on held-out text) misses them (top-1 94.8%), takes 18% off a step of four, and answers tool calls and Python as well as BFP8 but Rust probably worse; BFP4 and BFP2 weights streamed |
+| [A sampled round reads short lists, not every logit](#a-sampled-round-reads-short-lists-not-every-logit-2026-12-28-cards-0-and-1) | 2026-12-28 | Muse Glimmer's round with every slot sampled 73.92 -> **69.28 ms**, greedy ones level; the same tokens a round |
 | [Block-float tiles without header or padding](#block-float-tiles-without-header-or-padding-2026-12-28-cards-0-and-1) | 2026-12-28 | BFP8 1,152 -> 1,088 bytes a tile: Muse Glimmer's round for four users 69.76 -> **68.01 ms** (-2.5%), 0.94 GB a card freed; Qwen4's greedy round -1%, its step level |
 | [A second read-ahead queued behind the first, and what holds the products' reads](#a-second-read-ahead-queued-behind-the-first-and-what-holds-the-products-reads-2026-12-28-cards-0-and-1) | 2026-12-28 | Muse Glimmer's round for four users 72.50 -> **69.63 ms** (-4.0%), twelve layers 29.20 -> 28.53; Qwen4's step +0.2%; alone, the products' reads run at 485 GB/s |
 | [A first chunk of weights read under attention, and what read-ahead can give](#a-first-chunk-of-weights-read-under-attention-and-what-read-ahead-can-give-2026-12-28-cards-0-and-1) | 2026-12-28 | Muse Glimmer's round for four users 73.64 -> **72.52 ms**, twelve layers 29.69 -> 29.10; read-ahead is worth ~5 ms of a round, the present ring at most ~7 more; Qwen4 unchanged |
@@ -491,6 +492,34 @@ job an arm, medians of its two passes:
 | the same, every slot sampled | 53.74, 53.77 | 44.34, 44.39 |
 | a chunk of 960 | 268.5, 263.3 | 262.1, 254.0 (-3%) |
 | GDDR free a card | 16.07 GB | 21.18 |
+
+## A sampled round reads short lists, not every logit (2026-12-28, cards 0 and 1)
+
+Performance contract, HiFi2, BFP8 weights, release; Glimmer tensor parallel over two cards, four users, rounds of 8; temperature 1, top-k 64, top-p 0.95; medians, host clock. The bench's runs loaded
+saved traces; those over replies built theirs.
+
+**The change.** The host drew from every logit, 32 rows of 202,048. The card now makes short lists of each row's largest (`tt_kernels::sfpu::candidates`): 99 runs a card's half, four keys and their columns
+for each of a row's eight SFPU lanes, and the largest key each lane left out. Where every key left out is below the k-th largest candidate the lists hold the top k, and the draw is the one every logit gives;
+else the logits are read as before. 0.8 MB a card is read back instead of 12.9.
+
+| | every logit (`eb982ba7`) | short lists |
+|---|--:|--:|
+| whole model, eight replies, sampled | 73.918 ms (`1798473069`) | **69.282** (`1798473536`) |
+| the same, greedy | 68.196 (`1798474448`) | 68.190 (`1798473992`) |
+| whole model, a bench's rounds, sampled (A B B A) | 73.949, 73.743 (`1798472692`, `1798472975`) | 69.837, 69.621 (`1798472787`, `1798472881`) |
+| the same, greedy | 68.410, 68.277 | 68.585, 68.583 |
+| 12 layers, sampled (A B B A) | 38.628, 38.057 (`1798472370`, `1798472490`) | 28.685, 28.855 (`1798472411`, `1798472450`) |
+| the same, greedy | 27.704, 27.915 | 28.075, 27.839 |
+
+- The sampled replies have the same rounds and tokens a round (3.36, 1.95 to 5.35 by text) in both arms.
+- The lists' op is made in every round, drawn or not: 98 us on 99 units (`1798469863`, the version before the key left out was kept). Read back only where a slot draws: read back always, a greedy round was 0.8 ms slower
+  (69.165, 69.338 ms against 68.488, 68.450; `1798468143`, `1798468524`, `1798467743`, `1798468619`).
+- **How often the lists are enough.** Over 200 rows of the F32 model's logits: the top 100 in all, the top 200 in 195. Runs of neighbouring tiles, not every 99th: the top 100 in 79. Without the key left
+  out, a lane with exactly four of the top 64 proved nothing: 4 of 212 rounds of real replies read every logit (`1798470238`), 35 of 64 of the bench's.
+- **A block of keys that no longer fitted.** Attention's blocks are cut on a thread that does not know what a planned capture keeps of L1, and one capture was refused: 256 keys did not fit under `0xe8000`.
+  The session now cuts such blocks shorter (`attention_bounded::shortened`; `step397`'s `blocks_too_long_for_a_captures_arena_are_cut_shorter`).
+- **Gates.** Simulator: `step279`, `step397`'s new test, Burn conformance (nothing unexpected). Cards: `step279` (`1798474905`), `step397` (`1798474915`), `step12_mnist` reduced (`1798474935`), and on two cards
+  `step398`'s four layers (`1798475253`: 24 draws from the lists are those from every logit, all others with another number), long prompt (`1798475393`) and prompt set aside (`1798476050`).
 
 ## Block-float tiles without header or padding (2026-12-28, cards 0 and 1)
 

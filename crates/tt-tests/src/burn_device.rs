@@ -872,6 +872,12 @@ fn sim_chips_factory(
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             self.buffers.top_k_pairs(&mut self.session, a, of_pairs)
         }
+        fn top_k_candidates(
+            &mut self,
+            a: burn_tt::BufferId,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.top_k_candidates(&mut self.session, a)
+        }
         fn leave_out(
             &mut self,
             a: burn_tt::BufferId,

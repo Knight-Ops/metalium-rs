@@ -12190,7 +12190,14 @@ fn top_k_job_in(
     use tt_isa::dm::{op, TILE_DATA};
     let layout = reduce::plan_layout_in(1, tiles.len(), arena)
         .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let (roles, loops) = topk::roles(&layout, tiles.len(), &prologue, &body, finish);
+    let (roles, loops) = topk::roles(
+        &layout,
+        tiles.len(),
+        &prologue,
+        &body,
+        finish,
+        &[crate::sfpu::kernel::OUT_ROW],
+    );
     let ict = input.grid()[1];
     let ri = input.tensor_ref().encode();
     let gather = vec![
@@ -12649,6 +12656,81 @@ pub fn top_k_choose(alloc: &mut DramAlloc, partials: &DramTensor, k: usize) -> R
         .collect::<Result<Vec<_>>>();
     let jobs = jobs?;
     let desc = crate::graph::OpDesc::new("top-k choose", [partials], [&out]);
+    Ok(Work { out, jobs, desc })
+}
+
+/// Each row of the F32 `a` as short lists that mostly hold its largest elements and tell when they do
+/// ([`crate::sfpu::candidates`]): an F32 `[rows, WIDTH runs]`, a job a run of a tile row, each
+/// reading its tiles once. The result's padding is undefined.
+pub fn top_k_candidates(alloc: &mut DramAlloc, a: &DramTensor) -> Result<Work> {
+    use crate::sfpu::{candidates, reduce, topk};
+    use tt_isa::dm::{op, TILE_SLOT};
+    // An entry's place in its run is eight bits of a word.
+    const { assert!(TOP_K_RUN_MAX * candidates::KEEP <= 256) };
+    a.expect("a row's candidates", Elem::F32)?;
+    let [rt, ct] = a.grid();
+    let runs = candidates::runs(ct, TOP_K_RUN_MAX);
+    let last = (a.cols % 32 != 0).then_some(a.cols - 1);
+    let body = candidates::accumulate(last, runs);
+    let finish = crate::code::Code::plain(candidates::finish());
+    let out = DramTensor::alloc(alloc, a.rows, candidates::WIDTH * runs)?;
+    let job = |tr: usize, j: usize| -> Result<Job> {
+        let mine: Vec<usize> = (0..)
+            .map(|n| candidates::tile_of(j, n, runs))
+            .take_while(|&t| t < ct)
+            .collect();
+        let outs = candidates::OUT_ROWS.len();
+        let layout = reduce::plan_layout(outs, mine.len().div_ceil(outs))
+            .map_err(|e| TensorError::Shape(e.to_string()))?;
+        let prologue = candidates::prologue(j);
+        let outs = &candidates::OUT_ROWS;
+        let (roles, loops) = topk::roles(&layout, mine.len(), &prologue, &body, &finish, outs);
+        let gather = mine.iter().enumerate().map(|(n, &t)| {
+            let from = a.tile(tr, t);
+            [
+                op::READ,
+                from.channel().index() as u32,
+                n as u32 % tt_isa::dram::PORTS as u32,
+                from.offset() as u32,
+                (layout.in_at + n as u64 * TILE_SLOT) as u32,
+                TILE_SLOT as u32,
+                0,
+                0,
+            ]
+        });
+        let at = tr * out.grid()[1] + 2 * j;
+        let to = out.tensor_ref().encode();
+        let write = [
+            record::WRITE_RUN,
+            at as u32,
+            2,
+            layout.out_at as u32,
+            0,
+            0,
+            0,
+            0,
+        ];
+        Ok(vec![
+            Step::List {
+                what: "candidates gather",
+                entries: gather.collect(),
+            },
+            Step::Kernel {
+                roles: Arc::new(roles),
+                init: layout.init.clone(),
+                mop: Box::new([None; 3]),
+                loops: Arc::new(loops),
+                half: None,
+            },
+            Step::List {
+                what: "candidates write",
+                entries: vec![write, to[0], to[1]],
+            },
+        ])
+    };
+    let all = (0..rt).flat_map(|tr| (0..runs).map(move |j| (tr, j)));
+    let jobs = all.map(|(tr, j)| job(tr, j)).collect::<Result<_>>()?;
+    let desc = crate::graph::OpDesc::new("top-k candidates", [a], [&out]);
     Ok(Work { out, jobs, desc })
 }
 

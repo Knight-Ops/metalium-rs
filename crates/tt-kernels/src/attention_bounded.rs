@@ -397,6 +397,39 @@ pub fn fits([d, lb, dv]: [usize; 3], g: usize, kv: Elem) -> bool {
         && kv_route(kv).is_some_and(|r| plan([d / 32, lb / 32, dv / 32], g, r.b_slot()).is_some())
 }
 
+/// `chains` over blocks short enough for the arena as it is, and their length: each block that is longer
+/// cut into some that are not, its keys in the same order. `None` where `lb` fits, or nothing does.
+///
+/// Whoever cut the chains may have done so for the whole arena, on a thread that does not know what of
+/// it the capture on the card's own keeps for its plan ([`crate::l1::arena`]).
+pub fn shortened(
+    chains: &[Chain],
+    [d, lb, dv]: [usize; 3],
+    kv: Elem,
+) -> Option<(Vec<Chain>, usize)> {
+    let g = chains.first()?.q.len();
+    if fits([d, lb, dv], g, kv) {
+        return None;
+    }
+    let mut shorter = BLOCKS.into_iter().filter(|&shorter| shorter < lb);
+    let most = shorter.find(|&shorter| fits([d, shorter, dv], g, kv))?;
+    let cut = |b: &Block| {
+        let b = *b;
+        (0..b.keys).step_by(most).map(move |at| Block {
+            segment: b.segment,
+            keys: most.min(b.keys - at),
+            k: [b.k[0] + at, b.k[1]],
+            v: [b.v[0] + at, b.v[1]],
+            bias: [b.bias[0] + at, b.bias[1]],
+        })
+    };
+    let chains = chains.iter().map(|c| Chain {
+        blocks: c.blocks.iter().flat_map(cut).collect(),
+        ..c.clone()
+    });
+    Some((chains.collect(), most))
+}
+
 /// Whether such a block lies in the arena's first two thirds, clear of the ring's half that the next
 /// product's first chunk of weights is read into (`matmul::BlockStreamLayout::placed`): its units
 /// then read those weights under this op.
@@ -1471,8 +1504,10 @@ pub fn attention_bounded(
     let g = chains.first().map_or(0, |c| c.q.len());
     if !fits([d, lb, dv], g, kv) || !(scale.is_normal() && scale > 0.0) {
         return Err(error(format!(
-            "{} chains of {g} items of {d} over blocks of {lb} keys, values of {dv}, scale {scale}",
-            chains.len()
+            "{} chains of {g} items of {d} over blocks of {lb} keys, values of {dv}, scale {scale}, \
+             in an arena that ends at {:#x}",
+            chains.len(),
+            crate::l1::arena().end,
         )));
     }
     let [kt, nt, dvt] = [d / 32, lb / 32, dv / 32];

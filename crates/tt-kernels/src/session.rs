@@ -15164,6 +15164,17 @@ impl<T: Transport> Session<T> {
         Ok(best)
     }
 
+    /// Each row of the F32 `a` as short lists that mostly hold its largest elements, and tell when they
+    /// do ([`crate::sfpu::candidates`], whose [`largest`](crate::sfpu::candidates::largest) reads
+    /// them): what a sampler on the host downloads instead of a vocabulary's logits.
+    pub fn top_k_candidates(&mut self, a: &DramTensor) -> Result<DramTensor, TensorError> {
+        let work = tensor::top_k_candidates(&mut self.dram_state()?.alloc, a)?;
+        let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
     /// Run a decode row's RMSNorm as one op ([`Session::rms_norm`]); on by default. Off, it is
     /// the statistic op then `DIV`, for gates' and benches' comparisons.
     pub fn set_rms_divide(&mut self, on: bool) {
@@ -17478,7 +17489,8 @@ impl<T: Transport> Session<T> {
     /// Attention whose scores are bounded (`attention_bounded::attention_bounded`): `chains`, each
     /// whole, dealt over the units; where the units are at least twice the chains, each chain's
     /// blocks cut into as many pieces as that leaves units for
-    /// (`attention_bounded::cut`) and the pieces added up by a second op.
+    /// (`attention_bounded::cut`) and the pieces added up by a second op. Blocks longer than the arena
+    /// holds now are cut first (`attention_bounded::shortened`).
     #[allow(clippy::too_many_arguments)]
     pub fn attention_bounded(
         &mut self,
@@ -17492,7 +17504,15 @@ impl<T: Transport> Session<T> {
         budget: u64,
     ) -> Result<DramTensor, TensorError> {
         use crate::attention_bounded as bounded;
-        let [d, lb, dv] = dims;
+        let [d, _, dv] = dims;
+        let shorter = segments
+            .first()
+            .and_then(|s| bounded::shortened(chains, dims, s.k.elem));
+        let (chains, lb) = match &shorter {
+            Some((chains, lb)) => (&chains[..], *lb),
+            None => (chains, dims[1]),
+        };
+        let dims = [d, lb, dv];
         let g = chains.first().map_or(0, |c| c.q.len());
         let blocks: usize = chains.iter().map(|c| c.blocks.len() * g).sum();
         let units = self.spread_for(blocks * (d / 32 + dv / 32) * lb.div_ceil(32));
