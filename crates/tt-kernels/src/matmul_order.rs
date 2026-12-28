@@ -947,7 +947,7 @@ mod tests {
     }
 
     /// What `silicon_probe_pair_cost`'s products' math roles push and whether they take the fused
-    /// form (`session::fused_form`: a fused form, `tt_isa::ttinsn::validate`, and at least
+    /// form (`session::programs::fused_form`: a fused form, `tt_isa::ttinsn::validate`, and at least
     /// `FUSE_MIN_WORDS` pushed), for each order, `B` format and fidelity: printed (`--nocapture`).
     #[test]
     #[ignore = "a report: cargo test -p tt-kernels --lib fused_forms_of_the_pair_cost_products -- --ignored --nocapture"]
