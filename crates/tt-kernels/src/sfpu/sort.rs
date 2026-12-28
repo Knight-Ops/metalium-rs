@@ -746,13 +746,8 @@ impl<T: Transport> Session<T> {
         let alloc = self.dram_alloc()?;
         let keys = DramTensor::alloc_elem(alloc, planes.rows, planes.cols, spec.elem)?;
         let indices = if spec.indices {
-            match DramTensor::alloc_elem(alloc, planes.rows, planes.cols, Elem::I32) {
-                Ok(t) => Some(t),
-                Err(e) => {
-                    alloc.free(&keys.placement);
-                    return Err(e);
-                }
-            }
+            let t = DramTensor::alloc_elem(alloc, planes.rows, planes.cols, Elem::I32)?;
+            Some(t)
         } else {
             None
         };
@@ -858,18 +853,7 @@ impl<T: Transport> Session<T> {
             } else {
                 crate::graph::OpDesc::new("sort", results.iter().copied(), results.iter().copied())
             };
-            if let Err(e) = self.submit_jobs(jobs, desc, crate::session::RESET_BUDGET) {
-                // Only before any stage is queued are the results nobody's: a queued stage still
-                // names them.
-                if n == 0 {
-                    let alloc = self.dram_alloc()?;
-                    alloc.free(&keys.placement);
-                    if let Some(i) = &indices {
-                        alloc.free(&i.placement);
-                    }
-                }
-                return Err(e);
-            }
+            self.submit_jobs(jobs, desc, crate::session::RESET_BUDGET)?;
         }
         Ok(Sorted { keys, indices })
     }

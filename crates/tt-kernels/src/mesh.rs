@@ -211,6 +211,11 @@ struct Lane {
     /// What its sender's stream saw in the last replay that streamed its
     /// list ([`Mesh::stream_stats`]).
     streamed: Option<StreamStats>,
+    /// The tensors its sender's transfers read and write, held until it is known idle
+    /// ([`Mesh::settle_sender`]): a card's own queue says nothing of what the other end of its link
+    /// still reads or writes, so a caller may drop them at any time. Empty for a capture's
+    /// transfers, whose tensors its trace holds.
+    in_flight: Vec<DramTensor>,
 }
 
 impl Lane {
@@ -296,6 +301,8 @@ impl Captured {
 /// order, and its exchanged tensors (its op's description, joined).
 struct Fold {
     lists: Vec<Vec<Entry>>,
+    /// By lane, for [`Lane::in_flight`].
+    tensors: Vec<Vec<DramTensor>>,
     entries: Vec<Vec<Vec<[u32; 8]>>>,
     descs: Vec<Option<OpDesc>>,
 }
@@ -738,6 +745,7 @@ impl<T: Transport> Mesh<T> {
                 rung: 0,
                 loaded: None,
                 streamed: None,
+                in_flight: Vec::new(),
             });
         }
         mesh.prove_links()?;
@@ -1113,6 +1121,7 @@ impl<T: Transport> Mesh<T> {
             tt_isa::eth::mover::queue::ISSUED,
             lane.rung,
         )?;
+        self.lanes[l].in_flight.clear();
         Ok(())
     }
 
@@ -1125,8 +1134,8 @@ impl<T: Transport> Mesh<T> {
         }
     }
 
-    /// Wait until every sender has sent everything rung so far: then every
-    /// tensor an exchange sent may be freed. ([`Session::sync`] on a card
+    /// Wait until every sender has sent everything rung so far: then the mesh holds no tensor of
+    /// an exchange any more. ([`Session::sync`] on a card
     /// waits for its ops, which wait for what it receives, not for what it
     /// sent.)
     pub fn settle(&mut self) -> Result<()> {
@@ -1138,11 +1147,13 @@ impl<T: Transport> Mesh<T> {
     /// asynchronous: the ops that follow on each card run after the data is there. A lane's tensors
     /// go in as few vectored transfers as fit, and each card runs one op for the lot, so the
     /// exchange's fixed cost is paid once, not once a tensor (the data-parallel lane's gradient
-    /// exchanges). A sent tensor may be freed only after [`Mesh::settle`] (or a later exchange on
-    /// its lane, which settles first). No op but the exchange's own runs on any card.
+    /// exchanges). The mesh holds the tensors until they are across ([`Mesh::settle`], or a later
+    /// exchange on their lane, which settles first): a caller may drop its own at once, but not
+    /// write to a sent one before that. No op but the exchange's own runs on any card.
     pub fn move_into(&mut self, moves: &[Move]) -> Result<()> {
         let mut lists: Vec<Vec<Entry>> = vec![Vec::new(); self.lanes.len()];
         let mut bytes = vec![0; self.lanes.len()];
+        let mut tensors = vec![Vec::new(); self.lanes.len()];
         for (i, m) in moves.iter().enumerate() {
             let (from, to) = (m.from, m.to);
             if let Some(c) = &self.capture {
@@ -1184,6 +1195,9 @@ impl<T: Transport> Mesh<T> {
             let pairs: Vec<_> = m.sent.iter().copied().zip(m.into.iter().copied()).collect();
             lists[l] = transfers_many(&pairs, self.lanes[l].arrived, self.max_transfer(), from);
             bytes[l] = slot_bytes(m.sent.iter().copied());
+            if self.capture.is_none() {
+                tensors[l] = m.sent.iter().chain(m.into).map(|&t| t.clone()).collect();
+            }
         }
         for m in moves {
             for o in m.into {
@@ -1197,7 +1211,7 @@ impl<T: Transport> Mesh<T> {
             // not its own movers.
             OpDesc::new("mesh exchange", sent.copied(), into.copied()).moved_by("E1")
         });
-        self.run_exchange(&lists, descs.collect())?;
+        self.run_exchange(&lists, tensors, descs.collect())?;
         for (n, c) in self.cards.iter_mut().enumerate() {
             let sends = moves.iter().filter(|m| m.from == n).map(|m| {
                 // Where each sends the other something, the exchange's end says where both are.
@@ -1226,44 +1240,26 @@ impl<T: Transport> Mesh<T> {
         moves: &[(usize, usize, &[&DramTensor])],
     ) -> Result<Vec<Vec<DramTensor>>> {
         let mut out: Vec<Vec<DramTensor>> = Vec::with_capacity(moves.len());
-        let mut landed = Ok(());
-        'moves: for &(from, to, sent) in moves {
-            out.push(Vec::with_capacity(sent.len()));
-            // A move with no lane is `move_into`'s to refuse.
+        for &(from, to, sent) in moves {
             let Some(side) = self.lane(from, to).map(|_| self.cards[to].side(from)) else {
-                break;
+                // `move_into`'s to refuse.
+                out.push(sent.iter().map(|&t| t.clone()).collect());
+                continue;
             };
-            for t in sent {
-                let c = &mut self.cards[to].session;
-                match c.landing(side, t.rows, t.cols, t.elem) {
-                    Ok(o) => out.last_mut().expect("pushed above").push(o),
-                    Err(e) => {
-                        landed = Err(on(to)(e));
-                        break 'moves;
-                    }
-                }
-            }
+            let session = &mut self.cards[to].session;
+            let landing =
+                |t: &&DramTensor| (session.landing(side, t.rows, t.cols, t.elem)).map_err(on(to));
+            out.push(sent.iter().map(landing).collect::<Result<_>>()?);
         }
-        out.resize_with(moves.len(), Vec::new);
-        let made = landed.and_then(|()| {
-            let into: Vec<Vec<&DramTensor>> = out.iter().map(|os| os.iter().collect()).collect();
-            let each = moves.iter().zip(&into);
-            let each = each.map(|(&(from, to, sent), into)| Move {
-                from,
-                to,
-                sent,
-                into,
-            });
-            self.move_into(&each.collect::<Vec<_>>())
+        let into: Vec<Vec<&DramTensor>> = out.iter().map(|os| os.iter().collect()).collect();
+        let each = moves.iter().zip(&into);
+        let each = each.map(|(&(from, to, sent), into)| Move {
+            from,
+            to,
+            sent,
+            into,
         });
-        if let Err(e) = made {
-            for (&(_, to, _), os) in moves.iter().zip(out) {
-                for o in os {
-                    let _ = self.cards[to].session.free(o);
-                }
-            }
-            return Err(e);
-        }
+        self.move_into(&each.collect::<Vec<_>>())?;
         Ok(out)
     }
 
@@ -1275,8 +1271,7 @@ impl<T: Transport> Mesh<T> {
     /// once, each card passing on what the last exchange brought it: `len / 2` exchanges where the
     /// group is a whole ring, `len - 1` along a line (part of a ring, or a pair: one).
     ///
-    /// A part may be freed only after [`Mesh::settle`], and so may a returned tensor, which its
-    /// card may have passed on.
+    /// The mesh holds every tensor until it is across, as [`Mesh::move_into`] says.
     pub fn all_gather(
         &mut self,
         group: &[usize],
@@ -1311,22 +1306,9 @@ impl<T: Transport> Mesh<T> {
             let moves: Vec<_> = (hops.iter().zip(&sent))
                 .map(|(h, sent)| (group[h.from], group[h.to], sent.as_slice()))
                 .collect();
-            match self.moved(&moves) {
-                Ok(got) => {
-                    for (h, ts) in hops.iter().zip(got) {
-                        out[h.to][h.part] = ts;
-                    }
-                }
-                Err(e) => {
-                    // What was passed on may be sent from still.
-                    let _ = self.settle();
-                    for (&c, of) in group.iter().zip(out) {
-                        for t in of.into_iter().flatten() {
-                            let _ = self.cards[c].session.free(t);
-                        }
-                    }
-                    return Err(e);
-                }
+            let got = self.moved(&moves)?;
+            for (h, ts) in hops.iter().zip(got) {
+                out[h.to][h.part] = ts;
             }
         }
         Ok(out)
@@ -1413,7 +1395,13 @@ impl<T: Transport> Mesh<T> {
     /// Load each sender's list (once it is idle) and enqueue each card's
     /// ring-and-wait op for `lists` (lane `l`'s sends in `lists[l]`), card
     /// `c`'s op described by `descs[c]`.
-    fn run_exchange(&mut self, lists: &[Vec<Entry>], descs: Vec<OpDesc>) -> Result<()> {
+    /// `tensors[l]` is what lane `l`'s sends read and write.
+    fn run_exchange(
+        &mut self,
+        lists: &[Vec<Entry>],
+        tensors: Vec<Vec<DramTensor>>,
+        descs: Vec<OpDesc>,
+    ) -> Result<()> {
         self.usable()?;
         let entries: Vec<_> = (0..self.len()).map(|c| self.entries_of(c, lists)).collect();
         // A planned capture whose plan stopped queues no op more (`Session::plan_stopped`), and
@@ -1468,6 +1456,9 @@ impl<T: Transport> Mesh<T> {
             for (to, list) in f.lists.iter_mut().zip(lists) {
                 to.extend_from_slice(list);
             }
+            for (to, new) in f.tensors.iter_mut().zip(tensors) {
+                to.extend(new);
+            }
             for (c, (desc, new)) in descs.into_iter().zip(entries).enumerate() {
                 for (to, new) in f.entries[c].iter_mut().zip(new) {
                     to.extend(new);
@@ -1484,11 +1475,19 @@ impl<T: Transport> Mesh<T> {
                 self.load(l, list)?;
             }
         }
+        self.hold(tensors);
         let mut parts: Vec<_> = descs.into_iter().zip(entries).map(Some).collect();
         self.on_every(|m, c| {
             let (desc, entries) = parts[c].take().expect("each card's op once");
             m.ring_and_wait(c, "mesh exchange", entries, lists, desc)
         })
+    }
+
+    /// Each lane's `tensors`, which the ops about to be queued send, held until its sender is idle.
+    fn hold(&mut self, tensors: Vec<Vec<DramTensor>>) {
+        for (lane, new) in self.lanes.iter_mut().zip(tensors) {
+            lane.in_flight.extend(new);
+        }
     }
 
     /// Run `f` for each card in turn, with any sync a card's session
@@ -1712,6 +1711,7 @@ impl<T: Transport> Mesh<T> {
         }
         self.fold = Some(Fold {
             lists: vec![Vec::new(); self.lanes.len()],
+            tensors: vec![Vec::new(); self.lanes.len()],
             entries: (self.cards.iter())
                 .map(|c| vec![Vec::new(); c.peers.len()])
                 .collect(),
@@ -1732,6 +1732,7 @@ impl<T: Transport> Mesh<T> {
                 self.load(l, list)?;
             }
         }
+        self.hold(f.tensors);
         let (what, lists) = ("mesh exchanges, folded", f.lists);
         let mut parts: Vec<_> = f.descs.into_iter().zip(f.entries).map(Some).collect();
         self.on_every(|m, c| {

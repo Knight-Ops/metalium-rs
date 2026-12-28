@@ -44,12 +44,12 @@ impl Bf16Tensor {
     #[doc(hidden)]
     pub fn read_from(
         r: &mut crate::codec::Reader,
-        of: &[tt_isa::dram::DramChannel],
+        of: &crate::lease::Restored,
     ) -> Option<Bf16Tensor> {
         Some(Bf16Tensor {
             rows: r.size()?,
             cols: r.size()?,
-            placement: Placement::read_from(r, of)?,
+            placement: of.placement(r)?,
         })
     }
 
@@ -354,13 +354,8 @@ pub(crate) fn repack_padded(
         cols,
         placement: alloc.alloc_slots(rows.div_ceil(32) * cols.div_ceil(32), TILE_SLOT)?,
     };
-    match repack_padded_into(input, sources, &output, padding) {
-        Ok((jobs, desc)) => Ok((output, jobs, desc)),
-        Err(error) => {
-            alloc.free(&output.placement);
-            Err(error)
-        }
-    }
+    let (jobs, desc) = repack_padded_into(input, sources, &output, padding)?;
+    Ok((output, jobs, desc))
 }
 
 /// Reuse a bounded staging allocation. Every output tile is initialized before
@@ -391,13 +386,8 @@ pub(crate) fn repack_many(
         placement: alloc.alloc_slots(rows.div_ceil(32) * cols.div_ceil(32), TILE_SLOT)?,
     };
     let mapping: Vec<_> = sources.iter().copied().map(Some).collect();
-    match repack_many_into(inputs, &mapping, &output, 0) {
-        Ok((jobs, desc)) => Ok((output, jobs, desc)),
-        Err(error) => {
-            alloc.free(&output.placement);
-            Err(error)
-        }
-    }
+    let (jobs, desc) = repack_many_into(inputs, &mapping, &output, 0)?;
+    Ok((output, jobs, desc))
 }
 
 pub(crate) fn zeros(
@@ -413,13 +403,8 @@ pub(crate) fn zeros(
         cols,
         placement: alloc.alloc_slots(rows.div_ceil(32) * cols.div_ceil(32), TILE_SLOT)?,
     };
-    match repack_many_into(&[], &vec![None; count], &output, 0) {
-        Ok((jobs, desc)) => Ok((output, jobs, desc)),
-        Err(error) => {
-            alloc.free(&output.placement);
-            Err(error)
-        }
-    }
+    let (jobs, desc) = repack_many_into(&[], &vec![None; count], &output, 0)?;
+    Ok((output, jobs, desc))
 }
 
 /// `src`'s bits copied into `dst`, an existing allocation of the same shape (whose identity a

@@ -507,16 +507,10 @@ pub fn delta_blocks(
     let out = DramTensor::alloc(alloc, out_rows, out_cols)?;
     let fresh = match s_out {
         Some(_) => None,
-        None => match DramTensor::alloc(alloc, s.rows, s.cols) {
-            Ok(t) => Some(t),
-            Err(e) => {
-                alloc.free(&out.placement);
-                return Err(e);
-            }
-        },
+        None => Some(DramTensor::alloc(alloc, s.rows, s.cols)?),
     };
     let s_out = s_out.or(fresh.as_ref()).expect("a state to write");
-    let result = (|| {
+    let jobs = {
         let steps = kernels([kt, vt], route, fidelity)?;
         let mut jobs = Vec::with_capacity(items.len());
         for it in items {
@@ -602,25 +596,11 @@ pub fn delta_blocks(
             crate::tensor::share_semaphore_init(&mut job);
             jobs.push(job);
         }
-        Ok(jobs)
-    })();
-    match result {
-        Ok(jobs) => {
-            let desc = crate::graph::OpDesc::new(
-                "delta_wy",
-                [s, w, u, qg, p, kdt, gamma, a],
-                [&out, s_out],
-            );
-            Ok((Work { desc, out, jobs }, fresh))
-        }
-        Err(e) => {
-            alloc.free(&out.placement);
-            if let Some(t) = &fresh {
-                alloc.free(&t.placement);
-            }
-            Err(e)
-        }
-    }
+        jobs
+    };
+    let desc =
+        crate::graph::OpDesc::new("delta_wy", [s, w, u, qg, p, kdt, gamma, a], [&out, s_out]);
+    Ok((Work { desc, out, jobs }, fresh))
 }
 
 // ============================================================================================
@@ -1513,17 +1493,11 @@ pub fn delta_blocks_raw(
     let out = DramTensor::alloc(alloc, t_rows, vh * vd_full)?;
     let fresh = match s_out {
         Some(_) => None,
-        None => match DramTensor::alloc(alloc, s.rows, s.cols) {
-            Ok(t) => Some(t),
-            Err(e) => {
-                alloc.free(&out.placement);
-                return Err(e);
-            }
-        },
+        None => Some(DramTensor::alloc(alloc, s.rows, s.cols)?),
     };
     let s_out = s_out.or(fresh.as_ref()).expect("a state to write");
 
-    let result = (|| {
+    let jobs = {
         let mut jobs = Vec::with_capacity(vh * split);
         for h in 0..vh {
             let k_head = h / groups;
@@ -1630,22 +1604,10 @@ pub fn delta_blocks_raw(
                 jobs.push(job);
             }
         }
-        Ok(jobs)
-    })();
-    match result {
-        Ok(jobs) => {
-            let desc =
-                crate::graph::OpDesc::new("delta_wy_raw", [s, q, k, v, g, beta], [&out, s_out]);
-            Ok((Work { desc, out, jobs }, fresh))
-        }
-        Err(e) => {
-            alloc.free(&out.placement);
-            if let Some(t) = &fresh {
-                alloc.free(&t.placement);
-            }
-            Err(e)
-        }
-    }
+        jobs
+    };
+    let desc = crate::graph::OpDesc::new("delta_wy_raw", [s, q, k, v, g, beta], [&out, s_out]);
+    Ok((Work { desc, out, jobs }, fresh))
 }
 
 // ============================================================================================
@@ -1923,21 +1885,7 @@ pub fn delta_blocks_split(
     let groups = vh / kh;
     let z = Wide { kt, vt: vt_full };
 
-    let mut made: Vec<DramTensor> = Vec::new();
-    let mut make = |rows: usize, cols: usize| -> Result<DramTensor> {
-        match DramTensor::alloc(alloc, rows, cols) {
-            Ok(t) => {
-                made.push(t.clone());
-                Ok(t)
-            }
-            Err(e) => {
-                for t in &made {
-                    alloc.free(&t.placement);
-                }
-                Err(e)
-            }
-        }
-    };
+    let mut make = |rows: usize, cols: usize| DramTensor::alloc(alloc, rows, cols);
     let out = make(q.rows, vh * vd_full)?;
     let fresh = match s_out {
         Some(_) => None,
@@ -1947,7 +1895,7 @@ pub fn delta_blocks_split(
     let s_to = s_out.or(fresh.as_ref()).expect("a state to write");
 
     type Jobs = Vec<crate::tensor::Job>;
-    let result = (|| -> Result<(Jobs, Jobs, crate::l1::Planned)> {
+    let (wide, jobs, recurrence_planned) = {
         // A head's block's tiles `from..from + n` of `between`, read to or written from `slot`.
         let row = |h: usize, b: usize| (h * nb + b) * BLOCK;
         let push = |job: &mut crate::tensor::Job,
@@ -2134,30 +2082,18 @@ pub fn delta_blocks_split(
             crate::tensor::share_semaphore_init(&mut job);
             jobs.push(job);
         }
-        Ok((wide, jobs, planned))
-    })();
-    match result {
-        Ok((wide, jobs, recurrence_planned)) => {
-            let wide_desc =
-                crate::graph::OpDesc::new("delta_wy_wide", [q, k, v, g, beta], [&between]);
-            let desc =
-                crate::graph::OpDesc::new("delta_wy_recurrence", [s, &between], [&out, s_to]);
-            Ok(SplitWork {
-                wide,
-                wide_desc,
-                recurrence: Work { desc, out, jobs },
-                recurrence_planned,
-                fresh,
-                between,
-            })
-        }
-        Err(e) => {
-            for t in [&out, &between].into_iter().chain(&fresh) {
-                alloc.free(&t.placement);
-            }
-            Err(e)
-        }
-    }
+        (wide, jobs, planned)
+    };
+    let wide_desc = crate::graph::OpDesc::new("delta_wy_wide", [q, k, v, g, beta], [&between]);
+    let desc = crate::graph::OpDesc::new("delta_wy_recurrence", [s, &between], [&out, s_to]);
+    Ok(SplitWork {
+        wide,
+        wide_desc,
+        recurrence: Work { desc, out, jobs },
+        recurrence_planned,
+        fresh,
+        between,
+    })
 }
 
 #[cfg(test)]

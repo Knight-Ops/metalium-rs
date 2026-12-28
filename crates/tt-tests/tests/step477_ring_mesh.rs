@@ -147,6 +147,40 @@ fn a_gather_brings_every_part_to_every_card_bit_for_bit() {
     });
 }
 
+/// A sent tensor dropped as soon as its exchange is queued: its slots are nobody's until the sender
+/// is known idle, whatever its own card has finished, and free after.
+#[test]
+fn a_sent_tensor_dropped_at_once_is_held_until_it_is_across() {
+    with_ring(2, |mesh| {
+        let (rows, cols) = (256, 256);
+        let values = fractions(3, rows * cols);
+        let free = |mesh: M<'_, '_>| {
+            [0, 1].map(|c| {
+                mesh.card(c).sync().unwrap();
+                mesh.card(c).dram_free_bytes_by_channel().unwrap().1
+            })
+        };
+        let before = free(mesh);
+        let sent = mesh.card(0).upload(&values, rows, cols).unwrap();
+        let [holding, _] = free(mesh);
+        assert!(holding < before[0]);
+        let got = mesh.moved(&[(0, 1, &[&sent])]).unwrap();
+        drop(sent);
+        assert_eq!(
+            free(mesh)[0],
+            holding,
+            "given back while it may still be read"
+        );
+        // What card 0 allocates next lies elsewhere.
+        let over = mesh.card(0).upload(&vec![7.0; rows * cols], rows, cols);
+        let back = mesh.card(1).download(&got[0][0]).unwrap();
+        assert_eq!(bits(&back), bits(&values));
+        drop((over.unwrap(), got));
+        mesh.settle().unwrap();
+        assert_eq!(free(mesh), before);
+    });
+}
+
 #[test]
 fn what_a_ring_cannot_do_is_refused_by_name() {
     with_ring(2, |mesh| {

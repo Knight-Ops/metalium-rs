@@ -1164,21 +1164,21 @@ pub struct Session<T: Transport> {
     release_rects: Option<Vec<(u32, u32)>>,
     /// One-row element-wise results and their packed twins ([`Session::set_packed_twins`]), by
     /// the result's placement: dropped when the result is freed or written in place.
-    twins: Vec<(tensor::Placement, DramTensor)>,
+    twins: Vec<(tensor::Slots, DramTensor)>,
     /// Constants' packed twins (`tensor::row_twins`): a product's one-row `A` that a capture
     /// neither made nor wrote, packed once outside it ([`Session::constant_twin`]); each also in
     /// `twins`. By the operand, then its twin.
-    constant_twins: Vec<(DramTensor, DramTensor)>,
+    constant_twins: Vec<(tensor::WeakTensor, DramTensor)>,
     /// Constants' twins whose operand was written in place while a trace holds the twin: no
     /// operand's twin until [`Session::refresh_twins`] packs the new row into it again, before
     /// the next replay or capture (a replay reads it as the capture did).
-    stale_twins: Vec<(DramTensor, DramTensor)>,
+    stale_twins: Vec<(tensor::WeakTensor, DramTensor)>,
     /// Constants' twins whose operand a later capture writes in place (a training step's update):
     /// packed again before every replay, while a trace holds them, and no operand's twin again.
-    volatile_twins: Vec<(DramTensor, DramTensor)>,
+    volatile_twins: Vec<(tensor::WeakTensor, DramTensor)>,
     /// The constants' twins the capture in progress made or read: an in-place write of their
     /// operand in it fails it ([`Session::drop_twin`]).
-    capture_twins: Vec<tensor::Placement>,
+    capture_twins: Vec<tensor::Slots>,
     /// [`Session::set_streamed_k`].
     streamed_k: bool,
     /// [`Session::set_weight_prefetch`].
@@ -1442,7 +1442,10 @@ pub struct Session<T: Transport> {
     barriers: u32,
     /// Placements freed while lists that may read them are queued: given back
     /// at the next sync.
-    pending_frees: Vec<tensor::Placement>,
+    pending_frees: Vec<tensor::Slots>,
+    /// For each paused capture ([`Session::paused`]): the serial the next tensor had when it
+    /// paused, and the older ones dropped since, given back when it goes on.
+    paused_at: Vec<(u64, Vec<tensor::Slots>)>,
     /// What `pending_frees` hold on a channel.
     pending_bytes: u64,
     /// The trace being captured ([`Session::begin_trace`]).
@@ -1471,20 +1474,6 @@ pub struct Session<T: Transport> {
     /// first (on silicon, one driver file descriptor per tile: the driver keeps
     /// one cleanup write per descriptor).
     _cleanup: Vec<Box<dyn std::any::Any + Send>>,
-}
-
-/// The tensors a product makes for itself ([`Session::matmul_dram_inner`]), freed on every way out of it:
-/// a [`DramTensor`] gives nothing back when it is dropped, so a `?` past one held in a local leaks its GDDR.
-#[derive(Default)]
-struct ProductTemps {
-    /// `A` and `B` with their padding repaired, where they are copies ([`Session::meet`]).
-    a: Option<DramTensor>,
-    b: Option<DramTensor>,
-    /// One-row `A` packed (`tensor::pack_row`), or a few rows' stack of it (`tensor::stack_rows`).
-    packed: Option<DramTensor>,
-    stacked: Option<DramTensor>,
-    /// The result's packed twin until the result keeps it ([`Session::keep_twin`]).
-    twin: Option<DramTensor>,
 }
 
 /// One tile a session computes on.
@@ -1616,7 +1605,7 @@ enum StagedEncode {
 #[derive(Default)]
 struct PendingStore {
     runs: Vec<tensor::HostBytes>,
-    placements: Vec<tensor::Placement>,
+    placements: Vec<tensor::Slots>,
     encodes: Vec<StagedEncode>,
 }
 
@@ -4407,6 +4396,7 @@ impl<T: Transport> Session<T> {
             math,
             barriers: 0,
             pending_frees: Vec::new(),
+            paused_at: Vec::new(),
             pending_bytes: 0,
             capture: None,
             traces: Default::default(),
@@ -5033,7 +5023,9 @@ impl<T: Transport> Session<T> {
         Ok(result)
     }
 
+    /// The GDDR allocator and what goes with it, after what was dropped since is given back.
     fn dram_state(&mut self) -> Result<&mut DramState, TensorError> {
+        self.reclaim()?;
         self.dram
             .as_mut()
             .ok_or_else(|| TensorError::Shape("GDDR is not enabled on this session".into()))
@@ -5100,7 +5092,7 @@ impl<T: Transport> Session<T> {
     ) -> Result<(), TensorError> {
         let sends: Vec<_> = sends
             .iter()
-            .map(|(side, sent, both)| (*side, sent.iter().map(|t| &t.placement).collect(), *both))
+            .map(|(side, sent, both)| (*side, sent.iter().map(|t| &*t.placement).collect(), *both))
             .collect();
         self.dram_state()?.alloc.note_exchange(&sends);
         Ok(())
@@ -5131,10 +5123,7 @@ impl<T: Transport> Session<T> {
         let (out, jobs) = crate::bf16::compress(&mut self.dram_state()?.alloc, input, layout)?;
         let desc =
             crate::graph::OpDesc::placed("bf16 compress", [&input.placement], [&out.placement]);
-        if let Err(error) = self.submit_jobs(jobs, desc, RESET_BUDGET) {
-            self.dram_state()?.alloc.free(&out.placement);
-            return Err(error);
-        }
+        self.submit_jobs(jobs, desc, RESET_BUDGET)?;
         Ok(out)
     }
 
@@ -5460,7 +5449,8 @@ impl<T: Transport> Session<T> {
     }
 
     pub fn free_bf16(&mut self, tensor: crate::bf16::Bf16Tensor) -> Result<(), TensorError> {
-        self.free_placement(tensor.placement)
+        drop(tensor);
+        self.reclaim()
     }
 
     /// Cast logical F32 to deterministic resident BFP storage. Zero padding
@@ -5488,10 +5478,7 @@ impl<T: Transport> Session<T> {
                 crate::bfp::compress(&mut self.dram_state()?.alloc, source, format, layout)?;
             let desc =
                 crate::graph::OpDesc::placed("bfp compress", [&source.placement], [&out.placement]);
-            if let Err(error) = self.submit_jobs(jobs, desc, RESET_BUDGET) {
-                self.dram_state()?.alloc.free(&out.placement);
-                return Err(error);
-            }
+            self.submit_jobs(jobs, desc, RESET_BUDGET)?;
             Ok(out)
         })();
         if let Some(repaired) = repaired {
@@ -5508,7 +5495,8 @@ impl<T: Transport> Session<T> {
     }
 
     pub fn free_bfp(&mut self, tensor: crate::bfp::BfpTensor) -> Result<(), TensorError> {
-        self.free_placement(tensor.placement)
+        drop(tensor);
+        self.reclaim()
     }
 
     /// Ordinary readback returns decoded logical F32, never packed numerics.
@@ -5558,10 +5546,7 @@ impl<T: Transport> Session<T> {
     ) -> Result<crate::bf16::Bf16Tensor, TensorError> {
         let (out, jobs, desc) =
             crate::bf16::repack(&mut self.dram_state()?.alloc, input, sources, dims)?;
-        if let Err(error) = self.submit_jobs(jobs, desc, RESET_BUDGET) {
-            self.dram_state()?.alloc.free(&out.placement);
-            return Err(error);
-        }
+        self.submit_jobs(jobs, desc, RESET_BUDGET)?;
         Ok(out)
     }
 
@@ -5579,10 +5564,7 @@ impl<T: Transport> Session<T> {
             dims,
             padding,
         )?;
-        if let Err(error) = self.submit_jobs(jobs, desc, RESET_BUDGET) {
-            self.dram_state()?.alloc.free(&out.placement);
-            return Err(error);
-        }
+        self.submit_jobs(jobs, desc, RESET_BUDGET)?;
         Ok(out)
     }
 
@@ -5644,7 +5626,7 @@ impl<T: Transport> Session<T> {
                 layout,
             )?,
         };
-        let result = (|| {
+        {
             let d = self.dram.as_ref().expect("enabled above");
             for t in 0..tiles {
                 let mut image = vec![0u8; crate::bf16::TILE_SLOT as usize];
@@ -5662,11 +5644,6 @@ impl<T: Transport> Session<T> {
                 }
                 self.dev.dram_write(&d.w4, output.slot(t), &image)?;
             }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            self.dram_state()?.alloc.free(&output.placement);
-            return Err(error);
         }
         Ok(output)
     }
@@ -6811,33 +6788,79 @@ impl<T: Transport> Session<T> {
         t.download_padded(dev, &d.w4)
     }
 
-    /// Give a tensor's slots back.
+    /// Give a tensor's slots back now, not at the session's next allocation: a drop, and
+    /// [`Session::reclaim`]. Another handle of the allocation (a view, a copy) still keeps it.
     pub fn free(&mut self, t: DramTensor) -> Result<(), TensorError> {
-        self.free_placement(t.placement)
+        drop(t);
+        self.reclaim()
     }
 
-    fn free_placement(&mut self, p: tensor::Placement) -> Result<(), TensorError> {
-        if !p.owned() {
+    /// Give back the slots of every tensor whose last handle was dropped ([`crate::lease`]), each
+    /// once nothing may name them: the one way a tensor's slots become free. Before the session
+    /// allocates, and where a capture begins, pauses, goes on or ends, so that what was dropped on
+    /// one side of that is given back on the same side.
+    pub(crate) fn reclaim(&mut self) -> Result<(), TensorError> {
+        // What the session derived from a tensor goes with it, which may be the last of others.
+        loop {
+            let returned = match self.dram.as_ref() {
+                Some(d) => d.alloc.take_returned(),
+                None => return Ok(()),
+            };
+            if returned.is_empty() {
+                return Ok(());
+            }
+            let mut failed = None;
+            for p in returned {
+                // One that failed (the wait for the queue) was put aside all the same.
+                if let Err(e) = self.free_slots(p) {
+                    failed.get_or_insert(e);
+                }
+            }
+            if let Some(e) = failed {
+                return Err(e);
+            }
+        }
+    }
+
+    /// Panics, in a debug build, where an op about to be queued names GDDR it may not: a move in no
+    /// tensor it declares, or a tensor whose last handle was dropped while the op was being built.
+    fn check_tensors(&self, jobs: &[tensor::Job], desc: &crate::graph::OpDesc) {
+        if tensor::probing_unnamed_slot() {
+            return;
+        }
+        let name = desc.name;
+        let units: Vec<_> = (self.units.iter().map(|u| (u.tile.x(), u.tile.y()))).collect();
+        if let Some((write, ch, lo, hi)) = crate::barriers::undeclared_move(jobs, desc, &units) {
+            let does = if write { "writes" } else { "reads" };
+            panic!("{name} {does} channel {ch} {lo:#x}..{hi:#x}, in no tensor it declares");
+        }
+        let serials = (desc.reads.iter().chain(&desc.writes)).map(|d| d.id.serial());
+        if let Some(s) = (self.dram.as_ref()).and_then(|d| d.alloc.first_gone(serials)) {
+            panic!("{name} names tensor {s}, whose GDDR was given back: hold it until the op is queued");
+        }
+    }
+
+    /// `p`, which no handle names, given back: now, or put aside for what may still name it, an
+    /// open capture, a trace or the queue.
+    fn free_slots(&mut self, p: tensor::Slots) -> Result<(), TensorError> {
+        // A paused capture's ops may name whatever was there when it paused: its to give back.
+        if let Some((_, meanwhile)) = self
+            .paused_at
+            .last_mut()
+            .filter(|(made, _)| p.serial() < *made)
+        {
+            meanwhile.push(p);
             return Ok(());
         }
-        while let Some(i) = self.twins.iter().position(|(q, _)| *q == p) {
+        let gone = |q: &tensor::Slots| q.same_serial(&p);
+        while let Some(i) = self.twins.iter().position(|(q, _)| gone(q)) {
             let (_, twin) = self.twins.swap_remove(i);
             self.constant_twins
                 .retain(|(_, c)| c.placement != twin.placement);
-            self.free_placement(twin.placement)?;
         }
-        while let Some(i) = self.stale_twins.iter().position(|(q, _)| q.placement == p) {
-            let (_, twin) = self.stale_twins.swap_remove(i);
-            self.free_placement(twin.placement)?;
-        }
-        while let Some(i) = self
-            .volatile_twins
-            .iter()
-            .position(|(q, _)| q.placement == p)
-        {
-            let (_, twin) = self.volatile_twins.swap_remove(i);
-            self.free_placement(twin.placement)?;
-        }
+        self.stale_twins.retain(|(q, _)| !gone(&q.placement.slots));
+        self.volatile_twins
+            .retain(|(q, _)| !gone(&q.placement.slots));
         if self.left_in_scratch.remove(&p.serial()) {
             // The last of them: what waited for it. An open capture that shares waits for its own end.
             if !self.lent {
@@ -6868,12 +6891,15 @@ impl<T: Transport> Session<T> {
             // More waiting to be freed than is free: wait for the queue and take it back, rather
             // than let a long chain of queued ops run GDDR out (an eager 32K prefill's 255
             // chunks, each a new copy of the cache, filled 31 GB; `docs/learnings/performance-log.md`).
-            if self.pending_bytes > self.dram_state()?.alloc.free_bytes() {
+            let free = self.dram.as_ref().map_or(0, |d| d.alloc.free_bytes());
+            if self.pending_bytes > free {
                 self.sync()?;
             }
             return Ok(());
         }
-        self.dram_state()?.alloc.free(&p);
+        if let Some(d) = self.dram.as_mut() {
+            d.alloc.free(&p);
+        }
         Ok(())
     }
 
@@ -7175,7 +7201,7 @@ impl<T: Transport> Session<T> {
     fn apply_pending_frees(&mut self) {
         let frees = std::mem::take(&mut self.pending_frees);
         self.pending_bytes = 0;
-        if let Ok(d) = self.dram_state() {
+        if let Some(d) = self.dram.as_mut() {
             for p in &frees {
                 d.alloc.free(p);
             }
@@ -7612,6 +7638,9 @@ impl<T: Transport> Session<T> {
             .capture
             .as_ref()
             .map(|c| c.units.iter().map(|u| u.stream.len()).collect());
+        if cfg!(debug_assertions) {
+            self.check_tensors(&jobs, &desc);
+        }
         let mut what = "";
         let first = self.deal_start(&jobs, &desc, units);
         let start = self.mark();
@@ -9288,6 +9317,8 @@ impl<T: Transport> Session<T> {
     fn end_trace_inner(&mut self) -> Result<TraceId, TensorError> {
         self.claim_thread();
         crate::graph::leave_planned();
+        // What was dropped in the capture is given back in it.
+        self.reclaim()?;
         let Some(mut capture) = self.capture.take() else {
             return Err(TraceError::NotCapturing.into());
         };
@@ -9738,9 +9769,9 @@ impl<T: Transport> Session<T> {
         let mut scratch = pool.own.clone();
         pool.used.iter().for_each(|r| scratch.add(r));
         // What the capture deferred is the session's to give back now.
-        let give_back = |s: &mut Self, freed: Vec<tensor::Placement>| {
+        let give_back = |s: &mut Self, freed: Vec<tensor::Slots>| {
             for p in freed {
-                let _ = s.free_placement(p);
+                let _ = s.free_slots(p);
             }
             if let Ok(d) = s.dram_state() {
                 let pool = pool.own.iter().chain(pool.exchanged.iter().copied());
@@ -10077,7 +10108,7 @@ impl<T: Transport> Session<T> {
         u: usize,
         end: u64,
         cuts: &[u64],
-    ) -> Result<Vec<(tensor::Placement, u64, u64)>, TensorError> {
+    ) -> Result<Vec<(tensor::Slots, u64, u64)>, TensorError> {
         let most = self.trace_piece_bytes;
         let d = self.dram_state()?;
         let n = d.alloc.channel_count();
@@ -10090,7 +10121,7 @@ impl<T: Transport> Session<T> {
             },
         };
         let most = most.unwrap_or(TRACE_PIECE_BYTES).max(1);
-        let mut pieces: Vec<(tensor::Placement, u64, u64)> = Vec::new();
+        let mut pieces: Vec<(tensor::Slots, u64, u64)> = Vec::new();
         let (mut start, mut next) = (0u64, 0usize);
         while start < end {
             // The longest piece a cut allows within `most`, then shorter ones by halves, down to
@@ -10139,7 +10170,7 @@ impl<T: Transport> Session<T> {
 
     /// The live traces' regions on unit `u` that the held sections of `at` lie in, each once. A trace gone
     /// stale keeps its regions until it is released, so no two of these overlap.
-    fn regions_of(&self, u: usize, at: &[trace::SectionAt]) -> Vec<tensor::Placement> {
+    fn regions_of(&self, u: usize, at: &[trace::SectionAt]) -> Vec<tensor::Slots> {
         let mut regions = std::collections::BTreeMap::new();
         for t in self.traces.values().filter_map(|t| t.units[u].as_ref()) {
             for p in t.stream.iter().chain(&t.borrowed) {
@@ -10304,7 +10335,7 @@ impl<T: Transport> Session<T> {
         mut uc: trace::UnitCapture,
         generations: u32,
         pending: &mut PendingStore,
-        pieces: Vec<(tensor::Placement, u64, u64)>,
+        pieces: Vec<(tensor::Slots, u64, u64)>,
         laid: trace::LaidSections,
         top: usize,
     ) -> Result<trace::UnitTrace, TensorError> {
@@ -10650,7 +10681,8 @@ impl<T: Transport> Session<T> {
         let jobs = tensor::host_bytes_upload_jobs(&runs, units);
         self.staging_busy = true;
         // From host memory, which is no tensor: the regions are only written.
-        let desc = crate::graph::OpDesc::placed("store trace", [], placements.iter());
+        let mut desc = crate::graph::OpDesc::placed("store trace", [], []);
+        desc.writes = (placements.iter().map(crate::graph::Declared::of)).collect();
         self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)
     }
 
@@ -11157,7 +11189,7 @@ impl<T: Transport> Session<T> {
         u: usize,
         programs: &[(u64, Arc<[u32]>, u64)],
         pending: &mut PendingStore,
-    ) -> Result<(Vec<tensor::Placement>, Vec<[u32; 8]>), TensorError> {
+    ) -> Result<(Vec<tensor::Slots>, Vec<[u32; 8]>), TensorError> {
         let align = tt_isa::dram::ALIGN;
         let mut offsets = Vec::with_capacity(programs.len());
         let mut end = 0u64;
@@ -11795,7 +11827,7 @@ impl<T: Transport> Session<T> {
         }
         for p in t.freed {
             // Another trace may hold it too.
-            self.free_placement(p)?;
+            self.free_slots(p)?;
         }
         if let Some(d) = self.dram.as_mut() {
             d.alloc.free_ranges(t.exchanged);
@@ -12147,7 +12179,9 @@ impl<T: Transport> Session<T> {
     }
 
     /// Free GDDR bytes on the fullest channel.
-    pub fn dram_free_bytes(&self) -> u64 {
+    pub fn dram_free_bytes(&mut self) -> u64 {
+        // An error is the queue's, which the next op reports.
+        let _ = self.reclaim();
         self.dram.as_ref().map_or(0, |d| d.alloc.free_bytes())
     }
 
@@ -12329,9 +12363,8 @@ impl<T: Transport> Session<T> {
                     )));
                 }
             };
-        let out = self.execute_on(work, units, RESET_BUDGET);
-        self.keep_twin(&out, twin)?;
-        let out = out?;
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        self.keep_twin(&out, twin);
         out.set_pad(match tensor::eltwise_rows(kind, a.rows) {
             // A row sum's result is its row 0; the links after it compute the others too.
             _ if reduces => tensor::Pad::Undefined,
@@ -12397,9 +12430,8 @@ impl<T: Transport> Session<T> {
                 )));
             }
         };
-        let out = self.execute_on(work, units, RESET_BUDGET);
-        self.keep_twin(&out, twin)?;
-        let out = out?;
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        self.keep_twin(&out, twin);
         let shapes: Vec<DramTensor> = [Some(a), b, c]
             .into_iter()
             .flatten()
@@ -12638,18 +12670,8 @@ impl<T: Transport> Session<T> {
     ) -> Result<DramTensor, TensorError> {
         crate::local_movement::geometry(dims, 4)?;
         let out = DramTensor::alloc_elem(&mut self.dram_state()?.alloc, dims[0], dims[1], elem)?;
-        let jobs = match crate::local_movement::jobs(
-            source.map(|s| &s.placement),
-            &out.placement,
-            dims,
-            4,
-        ) {
-            Ok(jobs) => jobs,
-            Err(error) => {
-                self.dram_state()?.alloc.free(&out.placement);
-                return Err(error);
-            }
-        };
+        let jobs =
+            crate::local_movement::jobs(source.map(|s| &s.placement), &out.placement, dims, 4)?;
         out.set_pad(tensor::Pad::Zero);
         let desc =
             crate::graph::OpDesc::placed("xmov", source.map(|s| &s.placement), [&out.placement]);
@@ -12694,10 +12716,7 @@ impl<T: Transport> Session<T> {
         let result =
             crate::local_movement::jobs(source.map(|s| &s.placement), &out.placement, dims, 2)
                 .and_then(|jobs| self.submit_jobs(jobs, desc, RESET_BUDGET));
-        if let Err(error) = result {
-            self.dram_state()?.alloc.free(&out.placement);
-            return Err(error);
-        }
+        result?;
         Ok(out)
     }
 
@@ -12920,9 +12939,8 @@ impl<T: Transport> Session<T> {
                 }
             };
         let units = work.jobs.len().clamp(1, self.units.len().max(1));
-        let out = self.execute_on(work, units, RESET_BUDGET);
-        self.keep_twin(&out, twin)?;
-        let out = out?;
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        self.keep_twin(&out, twin);
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }
@@ -12997,9 +13015,8 @@ impl<T: Transport> Session<T> {
                 )));
             }
         };
-        let out = self.execute_on(work, units, RESET_BUDGET);
-        self.keep_twin(&out, twin)?;
-        let out = out?;
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        self.keep_twin(&out, twin);
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }
@@ -13033,9 +13050,8 @@ impl<T: Transport> Session<T> {
                 return Err(e);
             }
         };
-        let out = self.execute(work, RESET_BUDGET);
-        self.keep_twin(&out, twin)?;
-        let out = out?;
+        let out = self.execute(work, RESET_BUDGET)?;
+        self.keep_twin(&out, twin);
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }
@@ -13043,10 +13059,7 @@ impl<T: Transport> Session<T> {
     /// Initialize physically packed BF16 zeros using replayable native fills.
     pub fn zeros_bf16(&mut self, dims: [usize; 2]) -> Result<crate::bf16::Bf16Tensor, TensorError> {
         let (out, jobs, desc) = crate::bf16::zeros(&mut self.dram_state()?.alloc, dims)?;
-        if let Err(error) = self.submit_jobs(jobs, desc, RESET_BUDGET) {
-            self.dram_state()?.alloc.free(&out.placement);
-            return Err(error);
-        }
+        self.submit_jobs(jobs, desc, RESET_BUDGET)?;
         Ok(out)
     }
 
@@ -13097,11 +13110,7 @@ impl<T: Transport> Session<T> {
             // before wrote. Several (`index::pick_many_jobs`) write each output tile once.
             desc = desc.reading(&out);
         }
-        if let Err(error) = made.and_then(|()| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET))
-        {
-            self.dram_state()?.alloc.free(&out.placement);
-            return Err(error);
-        }
+        made.and_then(|()| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET))?;
         out.set_pad(tensor::Pad::Zero);
         Ok(out)
     }
@@ -13126,10 +13135,7 @@ impl<T: Transport> Session<T> {
             4,
         )
         .and_then(|jobs| self.submit_jobs(jobs, desc, RESET_BUDGET));
-        if let Err(error) = result {
-            self.dram_state()?.alloc.free(&out.placement);
-            return Err(error);
-        }
+        result?;
         out.set_pad(tensor::Pad::Zero);
         Ok(out)
     }
@@ -13219,12 +13225,7 @@ impl<T: Transport> Session<T> {
         let units = self.spread_for(out.grid()[0] * out.grid()[1]);
         let desc = crate::graph::OpDesc::new("select_dense", [slots, indices], [&out]);
         let jobs = crate::index::select_dense_jobs(slots, table.rows, indices, &out, units);
-        if let Err(error) =
-            jobs.and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET))
-        {
-            self.dram_state()?.alloc.free(&out.placement);
-            return Err(error);
-        }
+        self.submit_jobs_on(jobs?, desc, units, RESET_BUDGET)?;
         out.set_pad(match table.pad {
             tensor::Pad::Zero => tensor::Pad::Zero,
             _ => tensor::Pad::Undefined,
@@ -13267,12 +13268,7 @@ impl<T: Transport> Session<T> {
             [&out],
         );
         let jobs = tensor::combine_dense_jobs(slots, table.rows, picks, zero.as_ref(), &out, units);
-        if let Err(error) =
-            jobs.and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET))
-        {
-            self.dram_state()?.alloc.free(&out.placement);
-            return Err(error);
-        }
+        self.submit_jobs_on(jobs?, desc, units, RESET_BUDGET)?;
         out.set_pad(match table.pad {
             tensor::Pad::Zero => tensor::Pad::Zero,
             _ => tensor::Pad::Undefined,
@@ -13312,10 +13308,7 @@ impl<T: Transport> Session<T> {
         let desc = crate::graph::OpDesc::new("select_rows", [table, indices], [&out]);
         let result = crate::index::select_rows_jobs(table, indices, block, &out, units)
             .and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET));
-        if let Err(error) = result {
-            self.dram_state()?.alloc.free(&out.placement);
-            return Err(error);
-        }
+        result?;
         out.set_pad(if table.pad() == tensor::Pad::Zero {
             tensor::Pad::Zero
         } else {
@@ -13391,10 +13384,7 @@ impl<T: Transport> Session<T> {
                 let desc = crate::graph::OpDesc::new("select_taps", [used, indices], [&out]);
                 let result = crate::index::select_taps_jobs(used, indices, bound, 1, &out, units)
                     .and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET));
-                if let Err(error) = result {
-                    self.dram_state()?.alloc.free(&out.placement);
-                    return Err(error);
-                }
+                result?;
                 out.set_pad(if used.pad() == tensor::Pad::Zero {
                     tensor::Pad::Zero
                 } else {
@@ -13443,10 +13433,7 @@ impl<T: Transport> Session<T> {
             2,
         )
         .and_then(|jobs| self.submit_jobs(jobs, desc, RESET_BUDGET));
-        if let Err(error) = result {
-            self.dram_state()?.alloc.free(&out.placement);
-            return Err(error);
-        }
+        result?;
         Ok(out)
     }
 
@@ -13458,10 +13445,7 @@ impl<T: Transport> Session<T> {
     ) -> Result<crate::bf16::Bf16Tensor, TensorError> {
         let (out, jobs, desc) =
             crate::bf16::repack_many(&mut self.dram_state()?.alloc, inputs, sources, dims)?;
-        if let Err(error) = self.submit_jobs(jobs, desc, RESET_BUDGET) {
-            self.dram_state()?.alloc.free(&out.placement);
-            return Err(error);
-        }
+        self.submit_jobs(jobs, desc, RESET_BUDGET)?;
         Ok(out)
     }
 
@@ -14290,23 +14274,6 @@ impl<T: Transport> Session<T> {
         x: &DramTensor,
         then: Option<(&DramTensor, f32, tensor::Elem)>,
     ) -> Result<(DramTensor, Option<DramTensor>), TensorError> {
-        let mut spent = Vec::new();
-        let made = self.sum_norm_add_in([a, b], (scale, eps), x, then, &mut spent);
-        for t in spent {
-            self.free(t)?;
-        }
-        made
-    }
-
-    /// [`Session::sum_norm_add`], leaving in `spent` what is freed after it, made or not.
-    fn sum_norm_add_in(
-        &mut self,
-        parts: [&DramTensor; 2],
-        (scale, eps): (&DramTensor, f32),
-        x: &DramTensor,
-        then: Option<(&DramTensor, f32, tensor::Elem)>,
-        spent: &mut Vec<DramTensor>,
-    ) -> Result<(DramTensor, Option<DramTensor>), TensorError> {
         use crate::sandwich;
         let (rows, cols) = (x.rows, x.cols);
         if rows == 0 || !sandwich::takes(cols) {
@@ -14324,124 +14291,93 @@ impl<T: Transport> Session<T> {
             Some((.., elem)) if stacks(elem) => self.new_twin(rows, cols, elem)?,
             _ => None,
         };
-        let made = self.sum_norm_add_on(parts, (scale, eps), x, then, stack.as_ref(), spent);
-        let (y, normed) = match made {
-            Ok((y, Some(n))) => (y, Ok(n)),
-            Ok((y, None)) => return Ok((y, None)),
-            Err(e) => {
-                if let Some(stack) = stack {
-                    self.free(stack)?;
-                }
-                return Err(e);
-            }
+        let stream = sandwich::Stream {
+            parts: [a, b],
+            scale: (scale, eps),
+            x,
+            then,
+            stack: stack.as_ref(),
         };
-        self.keep_twin(&normed, stack)?;
-        Ok((y, Some(normed?)))
+        let (y, normed) = self.sum_norm_add_on(&stream)?;
+        for t in std::iter::once(&y).chain(&normed) {
+            t.set_pad(tensor::Pad::Undefined);
+        }
+        if let Some(n) = &normed {
+            self.keep_twin(n, stack);
+        }
+        Ok((y, normed))
     }
 
-    /// [`Session::sum_norm_add_in`], its second result written again in `stack` where given.
+    /// [`Session::sum_norm_add`]'s ops: its two results, their padding not yet said.
     fn sum_norm_add_on(
         &mut self,
-        parts: [&DramTensor; 2],
-        (scale, eps): (&DramTensor, f32),
-        x: &DramTensor,
-        then: Option<(&DramTensor, f32, tensor::Elem)>,
-        stack: Option<&DramTensor>,
-        spent: &mut Vec<DramTensor>,
+        stream: &crate::sandwich::Stream,
     ) -> Result<(DramTensor, Option<DramTensor>), TensorError> {
         use crate::sandwich;
-        let (rows, cols) = (x.rows, x.cols);
-        let wide = self.spread_for(tiles_of(x));
-        // One op, its units handing each other the rows' sums, where they may read and write each
-        // other's L1 and enough of them run it.
-        let stream = sandwich::Stream {
+        let &sandwich::Stream {
             parts,
             scale: (scale, eps),
             x,
             then,
             stack,
-        };
+        } = stream;
+        let (rows, cols) = (x.rows, x.cols);
+        let wide = self.spread_for(tiles_of(x));
+        // One op, its units handing each other the rows' sums, where they may read and write each
+        // other's L1 and enough of them run it.
         let tiles = self.reuse_tiles(wide);
         if !tiles.is_empty() {
-            let made = sandwich::linked(&mut self.dram_state()?.alloc, &stream, &tiles)?;
+            let made = sandwich::linked(&mut self.dram_state()?.alloc, stream, &tiles)?;
             if let Some(sandwich::Linked {
                 work,
                 normed,
                 units,
             }) = made
             {
-                return match self.writing_arena(|s| s.execute_on(work, units, RESET_BUDGET)) {
-                    Ok(y) => {
-                        for t in std::iter::once(&y).chain(&normed) {
-                            t.set_pad(tensor::Pad::Undefined);
-                        }
-                        Ok((y, normed))
-                    }
-                    Err(e) => {
-                        if let Some(n) = normed {
-                            self.free(n)?;
-                        }
-                        Err(e)
-                    }
-                };
+                let y = self.writing_arena(|s| s.execute_on(work, units, RESET_BUDGET))?;
+                return Ok((y, normed));
             }
         }
         let few = self.spread_for(rows.div_ceil(32));
         let squares_cols = sandwich::squares_cols(rows, cols);
-        let mut squares = |s: &mut Self| -> Result<usize, TensorError> {
+        let squares = |s: &mut Self| -> Result<DramTensor, TensorError> {
             let alloc = &mut s.dram_state()?.alloc;
             let t = DramTensor::alloc_elem(alloc, rows, squares_cols, tensor::Elem::F32)?;
             t.set_pad(tensor::Pad::Undefined);
-            spent.push(t);
-            Ok(spent.len() - 1)
+            Ok(t)
+        };
+        let inverse = |s: &mut Self, squares: &DramTensor, eps| {
+            let work = sandwich::inverse(&mut s.dram_state()?.alloc, squares, cols, eps)?;
+            let t = s.execute_on(work, few, RESET_BUDGET)?;
+            t.set_pad(tensor::Pad::Undefined);
+            Ok::<_, TensorError>(t)
         };
         let first = squares(self)?;
         let second = match then {
             Some(_) => Some(squares(self)?),
             None => None,
         };
-        let work = sandwich::sum(&mut self.dram_state()?.alloc, parts, &spent[first])?;
+        let work = sandwich::sum(&mut self.dram_state()?.alloc, parts, &first)?;
         let sum = self.execute_on(work, wide, RESET_BUDGET)?;
         sum.set_pad(tensor::Pad::Undefined);
-        spent.push(sum);
-        let sum = spent.len() - 1;
-        let work = sandwich::inverse(&mut self.dram_state()?.alloc, &spent[first], cols, eps)?;
-        let inverse = self.execute_on(work, few, RESET_BUDGET)?;
-        inverse.set_pad(tensor::Pad::Undefined);
-        spent.push(inverse);
+        let by = inverse(self, &first, eps)?;
         let work = sandwich::scaled_add(
             &mut self.dram_state()?.alloc,
-            &spent[sum],
-            &spent[sum + 1],
+            &sum,
+            &by,
             scale,
             x,
-            second.map(|i| &spent[i]),
+            second.as_ref(),
         )?;
         let y = self.execute_on(work, wide, RESET_BUDGET)?;
-        y.set_pad(tensor::Pad::Undefined);
         let (Some((scale, eps, elem)), Some(second)) = (then, second) else {
             return Ok((y, None));
         };
-        let normed = (|| {
-            let work = sandwich::inverse(&mut self.dram_state()?.alloc, &spent[second], cols, eps)?;
-            let inverse = self.execute_on(work, few, RESET_BUDGET)?;
-            inverse.set_pad(tensor::Pad::Undefined);
-            spent.push(inverse);
-            let inverse = &spent[spent.len() - 1];
-            let alloc = &mut self.dram_state()?.alloc;
-            let work = sandwich::scaled(alloc, &y, inverse, scale, elem, stack)?;
-            self.execute_on(work, wide, RESET_BUDGET)
-        })();
-        match normed {
-            Ok(n) => {
-                n.set_pad(tensor::Pad::Undefined);
-                Ok((y, Some(n)))
-            }
-            Err(e) => {
-                self.free(y)?;
-                Err(e)
-            }
-        }
+        y.set_pad(tensor::Pad::Undefined);
+        let by = inverse(self, &second, eps)?;
+        let work = sandwich::scaled(&mut self.dram_state()?.alloc, &y, &by, scale, elem, stack)?;
+        let normed = self.execute_on(work, wide, RESET_BUDGET)?;
+        Ok((y, Some(normed)))
     }
 
     /// A dynamic causal filter of two taps over blocks of rows, its coefficients one a group of
@@ -14471,9 +14407,8 @@ impl<T: Transport> Session<T> {
         let out = self
             .dram_state()
             .and_then(|d| crate::grouped_filter::work(&mut d.alloc, &filter, units))
-            .and_then(|work| self.execute_on(work, units, RESET_BUDGET));
-        self.keep_twin(&out, stack)?;
-        let out = out?;
+            .and_then(|work| self.execute_on(work, units, RESET_BUDGET))?;
+        self.keep_twin(&out, stack);
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }
@@ -14838,15 +14773,8 @@ impl<T: Transport> Session<T> {
                 out,
             )
         });
-        let out = match work {
-            Ok(work) => self.execute_on(work, units, RESET_BUDGET),
-            Err(e) => Err(e),
-        };
-        self.keep_twin(&out, twin)?;
-        if made {
-            self.free(packed)?;
-        }
-        let out = out?;
+        let out = self.execute_on(work?, units, RESET_BUDGET)?;
+        self.keep_twin(&out, twin);
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }
@@ -15803,59 +15731,6 @@ impl<T: Transport> Session<T> {
         runs: Option<(&DramTensor, &[(usize, usize)])>,
         dense: Option<&DramTensor>,
     ) -> Result<DramTensor, TensorError> {
-        let mut temps = ProductTemps::default();
-        let out = self.matmul_dram_holding(
-            a,
-            a_transposed,
-            b,
-            b_transposed,
-            route,
-            fidelity,
-            budget,
-            out_elem,
-            into,
-            runs,
-            dense,
-            &mut temps,
-        );
-        let ProductTemps {
-            a,
-            b,
-            packed,
-            stacked,
-            twin,
-        } = temps;
-        // The twin first, as an allocation the result did not keep.
-        let mut freed = Ok(());
-        for t in [twin, a, b, packed, stacked].into_iter().flatten() {
-            freed = freed.and(self.free(t));
-        }
-        let out = out?;
-        if let Err(e) = freed {
-            let _ = self.free(out);
-            return Err(e);
-        }
-        Ok(out)
-    }
-
-    /// [`Session::matmul_dram_inner`]'s work. What it makes for itself it puts in `temps`, which the
-    /// caller frees however this returns: a `?` here leaks nothing held there.
-    #[allow(clippy::too_many_arguments)]
-    fn matmul_dram_holding(
-        &mut self,
-        a: &DramTensor,
-        a_transposed: bool,
-        b: &DramTensor,
-        b_transposed: bool,
-        route: SrcRoute,
-        fidelity: Fidelity,
-        budget: u64,
-        out_elem: tensor::Elem,
-        into: Option<&DramTensor>,
-        runs: Option<(&DramTensor, &[(usize, usize)])>,
-        dense: Option<&DramTensor>,
-        temps: &mut ProductTemps,
-    ) -> Result<DramTensor, TensorError> {
         use tensor::OpPadding;
         use tt_isa::format::TileFormat;
         let out = match out_elem {
@@ -15942,9 +15817,8 @@ impl<T: Transport> Session<T> {
             true => tensor::PadNeed::Any,
             false => need.requires(i),
         };
-        temps.a = self.meet(a, needs(0))?;
-        temps.b = self.meet(b, needs(1))?;
-        let (ca, cb) = (&temps.a, &temps.b);
+        let ca = self.meet(a, needs(0))?;
+        let cb = self.meet(b, needs(1))?;
         let [ar, ac] = a.grid();
         let [br, bc] = b.grid();
         let (mt, kt) = if a_transposed { (ac, ar) } else { (ar, ac) };
@@ -16069,9 +15943,10 @@ impl<T: Transport> Session<T> {
                 .iter()
                 .any(|(_, c)| c.placement == t.placement)
             {
-                self.capture_twins.push(t.placement.clone());
+                self.capture_twins.push((*t.placement).clone());
             }
         }
+        let mut packed = None;
         if packs && twin.is_none() {
             // On the product's own units: the rest stay out of the op (a unit that sits out ops
             // is free for other work, `docs/guide/matmul.md`).
@@ -16080,21 +15955,22 @@ impl<T: Transport> Session<T> {
                 ca.as_ref().unwrap_or(a),
                 units,
             )?;
-            temps.packed = Some(self.execute_on(work, units, budget)?);
+            packed = Some(self.execute_on(work, units, budget)?);
         }
         let n = if b_transposed { b.rows } else { b.cols };
         let mkn = [m, if a_transposed { a.rows } else { a.cols }, n];
         let stacks = self.stack_for(a, a_transposed, mkn, b_transposed, (route, fidelity), units);
         let stack = self.stacked_twin(a).filter(|_| stacks).cloned();
+        let mut stacked = None;
         if stacks && stack.is_none() {
             let work = tensor::stack_rows(
                 &mut self.dram_state()?.alloc,
                 ca.as_ref().unwrap_or(a),
                 units,
             )?;
-            temps.stacked = Some(self.execute_on(work, units, budget)?);
+            stacked = Some(self.execute_on(work, units, budget)?);
         }
-        let packed_a = temps.packed.as_ref().or(twin.as_ref());
+        let packed_a = packed.as_ref().or(twin.as_ref());
         let packed_row = packed_a.is_some();
         // A product of few rows over a long `K`, a batched step's: its units read their first
         // blocks' `B` ahead as a one-row product's do (`tile_op::lower`), under the ops since the last.
@@ -16210,8 +16086,9 @@ impl<T: Transport> Session<T> {
         // A one-row output over a long `n` also writes its row packed, as an element-wise op's
         // does ([`Session::set_packed_twins`]): the norm after a residual sum reads it.
         let n = if b_transposed { b.rows } else { b.cols };
+        let mut twin = None;
         if m == 1 && n % 32 == 0 && into.is_none() {
-            temps.twin = self.new_twin(1, n, crate::tile_op::matmul::result_elem(out))?;
+            twin = self.new_twin(1, n, crate::tile_op::matmul::result_elem(out))?;
         }
         let mut twinned = false;
         // X10: the in-span columns over the prefetching units too, evenly ([`Session::set_even_deal`])
@@ -16262,7 +16139,7 @@ impl<T: Transport> Session<T> {
                             resident_a,
                             unpack_b,
                             packed_a,
-                            stacked_a: stack.as_ref().or(temps.stacked.as_ref()),
+                            stacked_a: stack.as_ref().or(stacked.as_ref()),
                             stream_k,
                             stream_prefetch,
                             prefetch_units,
@@ -16292,7 +16169,7 @@ impl<T: Transport> Session<T> {
                             return Err(e);
                         }
                     }
-                    if let Some(twin) = &temps.twin {
+                    if let Some(twin) = &twin {
                         twinned = tensor::twin_one_row_scatters(&mut work.jobs, &work.out, twin);
                         if twinned {
                             work.desc = work.desc.writing(twin);
@@ -16353,11 +16230,7 @@ impl<T: Transport> Session<T> {
             }
         }
         let out = out?;
-        if twinned {
-            if let Some(twin) = temps.twin.take() {
-                self.twins.push((out.placement.clone(), twin));
-            }
-        }
+        self.keep_twin(&out, twin.filter(|_| twinned));
         // An operand used with its padding off `K` as it was leaves that padding's
         // image in the output's; a thin read of `A` leaves whatever its L1 slots
         // held past the rows it read.
@@ -16469,18 +16342,9 @@ impl<T: Transport> Session<T> {
             2 * a.rows as u64 * a.cols as u64 * c.cols as u64,
             Some(fidelity),
         );
-        match self.submit_jobs_on(jobs, desc, units, RESET_BUDGET) {
-            Ok(()) => {
-                c.set_pad(tensor::Pad::Undefined);
-                Ok(c)
-            }
-            Err(e) => {
-                if let Ok(d) = self.dram_state() {
-                    d.alloc.free(&c.placement);
-                }
-                Err(e)
-            }
-        }
+        self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
+        c.set_pad(tensor::Pad::Undefined);
+        Ok(c)
     }
 
     /// What [`Session::matmul_grouped_skipping`] would read and write, unit by unit, were the pages'
@@ -16512,7 +16376,6 @@ impl<T: Transport> Session<T> {
             None,
         )?;
         let bytes = tensor::grouped_bytes(&work.jobs, units, pid_values, slot);
-        self.dram_state()?.alloc.free(&work.out.placement);
         Ok(bytes)
     }
 
@@ -16555,12 +16418,7 @@ impl<T: Transport> Session<T> {
             2 * a.rows as u64 * a.cols as u64 * cols as u64,
             Some(fidelity),
         );
-        if let Err(e) = self.submit_jobs_on(jobs, desc, units, RESET_BUDGET) {
-            if let Ok(d) = self.dram_state() {
-                d.alloc.free(&c.placement);
-            }
-            return Err(e);
-        }
+        self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
         c.set_pad(tensor::Pad::Undefined);
         // Whole tile columns: a row has no datums past `cols` for a select's padding to take.
         crate::index::DenseRows::new(c, rows, cols, tensor::Pad::Zero)
@@ -16693,12 +16551,7 @@ impl<T: Transport> Session<T> {
             2 * rows as u64 * (block * 32) as u64 * cols as u64,
             Some(fidelity_down),
         );
-        if let Err(e) = self.submit_jobs_on(jobs, desc, units.min(pages), RESET_BUDGET) {
-            if let Ok(d) = self.dram_state() {
-                d.alloc.free(&c.placement);
-            }
-            return Err(e);
-        }
+        self.submit_jobs_on(jobs, desc, units.min(pages), RESET_BUDGET)?;
         c.set_pad(tensor::Pad::Undefined);
         crate::index::DenseRows::new(c, rows, cols, tensor::Pad::Zero)
     }
@@ -16746,14 +16599,7 @@ impl<T: Transport> Session<T> {
             }
             queued = queued.and(self.free(tail.stats));
         }
-        if let Err(e) = queued {
-            if let Ok(d) = self.dram_state() {
-                for t in x_next.iter().chain([&xn]) {
-                    d.alloc.free(&t.placement);
-                }
-            }
-            return Err(e);
-        }
+        queued?;
         for t in x_next.iter().chain([&xn]) {
             t.set_pad(tensor::Pad::Undefined);
         }
@@ -16803,12 +16649,7 @@ impl<T: Transport> Session<T> {
             2 * rows as u64 * m_low.cols as u64 * xn.cols as u64,
             Some(fidelity),
         );
-        if let Err(e) = self.submit_jobs_on(jobs, desc, active, RESET_BUDGET) {
-            if let Ok(d) = self.dram_state() {
-                d.alloc.free(&out.placement);
-            }
-            return Err(e);
-        }
+        self.submit_jobs_on(jobs, desc, active, RESET_BUDGET)?;
         let _ = h_cols;
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
@@ -17033,17 +16874,8 @@ impl<T: Transport> Session<T> {
         });
         let result = work.and_then(|work| {
             let tensor::JoinedWork { outs, jobs, desc } = work;
-            match self.submit_jobs_on(jobs, desc, units, RESET_BUDGET) {
-                Ok(()) => Ok(outs),
-                Err(e) => {
-                    if let Ok(d) = self.dram_state() {
-                        for c in &outs {
-                            d.alloc.free(&c.placement);
-                        }
-                    }
-                    Err(e)
-                }
-            }
+            self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
+            Ok(outs)
         });
         self.free(packed)?;
         let outs = result?;
@@ -17174,18 +17006,12 @@ impl<T: Transport> Session<T> {
                 units,
                 sinks,
             )
-        });
-        let out = match work {
-            Ok(work) => {
-                // The units its jobs were built for: each unit's first job reads the mask.
-                let units = crate::attention::job_units(units, work.jobs.len());
-                self.note_flops(flops, Some(fidelity));
-                self.execute_on(work, units, budget)
-            }
-            Err(e) => Err(e),
-        };
-        self.keep_twin(&out, twin)?;
-        let out = out?;
+        })?;
+        // The units its jobs were built for: each unit's first job reads the mask.
+        let units = crate::attention::job_units(units, work.jobs.len());
+        self.note_flops(flops, Some(fidelity));
+        let out = self.execute_on(work, units, budget)?;
+        self.keep_twin(&out, twin);
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }
@@ -17226,21 +17052,12 @@ impl<T: Transport> Session<T> {
         // Three products a token and head, `k S`, `q S` and `k^T d`: `2 kd vd` each.
         let tokens: usize = items.iter().map(|it| it.tokens.len()).sum();
         self.note_flops(6 * tokens as u64 * kd as u64 * vd as u64, Some(fidelity));
-        match self.execute_on(work, units, budget) {
-            Ok(out) => {
-                out.set_pad(tensor::Pad::Undefined);
-                if let Some(t) = &fresh {
-                    t.set_pad(tensor::Pad::Undefined);
-                }
-                Ok((out, fresh))
-            }
-            Err(e) => {
-                if let (Some(t), Ok(s)) = (&fresh, self.dram_state()) {
-                    s.alloc.free(&t.placement);
-                }
-                Err(e)
-            }
+        let out = self.execute_on(work, units, budget)?;
+        out.set_pad(tensor::Pad::Undefined);
+        if let Some(t) = &fresh {
+            t.set_pad(tensor::Pad::Undefined);
         }
+        Ok((out, fresh))
     }
 
     /// The chunkwise delta rule's in-order part over `items`' value heads and blocks, as one op
@@ -17291,21 +17108,12 @@ impl<T: Transport> Session<T> {
         let (kd, jvd) = (kd as u64, dims[1] as u64);
         self.note_flops(blocks as u64 * 2 * b * jvd * (3 * kd + b), Some(fidelity));
         self.note_flops(blocks as u64 * b * (b - 1) * (kd + jvd), None);
-        match self.execute_on(work, units, budget) {
-            Ok(out) => {
-                out.set_pad(tensor::Pad::Undefined);
-                if let Some(t) = &fresh {
-                    t.set_pad(tensor::Pad::Undefined);
-                }
-                Ok((out, fresh))
-            }
-            Err(e) => {
-                if let (Some(t), Ok(s)) = (&fresh, self.dram_state()) {
-                    s.alloc.free(&t.placement);
-                }
-                Err(e)
-            }
+        let out = self.execute_on(work, units, budget)?;
+        out.set_pad(tensor::Pad::Undefined);
+        if let Some(t) = &fresh {
+            t.set_pad(tensor::Pad::Undefined);
         }
+        Ok((out, fresh))
     }
 
     /// The fused L1-resident chunkwise delta rule starting directly from token-major
@@ -17394,21 +17202,12 @@ impl<T: Transport> Session<T> {
             Some(fidelity),
         );
         self.note_flops(jobs * nb as u64 * b * (b - 1) * (kd_u + jvd), None);
-        match self.execute_on(work, units, budget) {
-            Ok(out) => {
-                out.set_pad(tensor::Pad::Undefined);
-                if let Some(t) = &fresh {
-                    t.set_pad(tensor::Pad::Undefined);
-                }
-                Ok((out, fresh))
-            }
-            Err(e) => {
-                if let (Some(t), Ok(s)) = (&fresh, self.dram_state()) {
-                    s.alloc.free(&t.placement);
-                }
-                Err(e)
-            }
+        let out = self.execute_on(work, units, budget)?;
+        out.set_pad(tensor::Pad::Undefined);
+        if let Some(t) = &fresh {
+            t.set_pad(tensor::Pad::Undefined);
         }
+        Ok((out, fresh))
     }
 
     /// [`Session::delta_blocks_raw_with`] as two ops, bit for bit
@@ -17452,33 +17251,14 @@ impl<T: Transport> Session<T> {
         let first = self.submit_jobs_on(wide, wide_desc, units, budget);
         self.note_flops(blocks * 2 * b * vd * (3 * kd + b), Some(fidelity));
         let units = spread.min(recurrence.jobs.len()).max(1);
-        let done = match first {
-            Ok(()) => {
-                crate::l1::note_planned(recurrence_planned);
-                self.execute_on(recurrence, units, budget)
-            }
-            Err(e) => {
-                if let Ok(s) = self.dram_state() {
-                    s.alloc.free(&recurrence.out.placement);
-                }
-                Err(e)
-            }
-        };
-        let freed = self.free(between);
-        match done.and_then(|out| freed.map(|()| out)) {
-            Ok(out) => {
-                for t in [Some(&out), fresh.as_ref()].into_iter().flatten() {
-                    t.set_pad(tensor::Pad::Undefined);
-                }
-                Ok((out, fresh))
-            }
-            Err(e) => {
-                if let (Some(t), Ok(s)) = (&fresh, self.dram_state()) {
-                    s.alloc.free(&t.placement);
-                }
-                Err(e)
-            }
+        first?;
+        crate::l1::note_planned(recurrence_planned);
+        let out = self.execute_on(recurrence, units, budget)?;
+        self.free(between)?;
+        for t in [Some(&out), fresh.as_ref()].into_iter().flatten() {
+            t.set_pad(tensor::Pad::Undefined);
         }
+        Ok((out, fresh))
     }
 
     /// A flash-style attention's block part (`attention::attention_partials`): each item a key/value
@@ -18329,12 +18109,7 @@ impl<T: Transport> Session<T> {
         budget: u64,
     ) -> Result<DramTensor, TensorError> {
         let tensor::Work { out, jobs, desc } = work;
-        if let Err(error) = self.submit_jobs_on(jobs, desc, units, budget) {
-            if let Ok(dram) = self.dram_state() {
-                dram.alloc.free(&out.placement);
-            }
-            return Err(error);
-        }
+        self.submit_jobs_on(jobs, desc, units, budget)?;
         Ok(out)
     }
 
@@ -18666,15 +18441,15 @@ impl<T: Transport> Session<T> {
         }
         self.twins
             .iter()
-            .find(|(p, _)| *p == t.placement && t.rows == 1)
+            .find(|(p, _)| *p == *t.placement && t.rows == 1)
             .map(|(_, twin)| twin)
     }
 
     /// `t`'s stack ([`tensor::stack_rows`]), if the op that made it wrote one.
     fn stacked_twin(&self, t: &DramTensor) -> Option<&DramTensor> {
         let on = self.packed_twins_on && self.stacked_a && t.rows > 1;
-        let own = |(p, twin): &&(tensor::Placement, DramTensor)| {
-            on && *p == t.placement && tensor::twin_stacks(twin)
+        let own = |(p, twin): &&(tensor::Slots, DramTensor)| {
+            on && *p == *t.placement && tensor::twin_stacks(twin)
         };
         self.twins.iter().find(own).map(|(_, twin)| twin)
     }
@@ -18711,18 +18486,10 @@ impl<T: Transport> Session<T> {
         Ok(Some(twin))
     }
 
-    /// Keep `twin` as `out`'s, or give it back when the op made no `out`.
-    fn keep_twin(
-        &mut self,
-        out: &Result<DramTensor, TensorError>,
-        twin: Option<DramTensor>,
-    ) -> Result<(), TensorError> {
-        match (out, twin) {
-            (Ok(out), Some(twin)) => self.twins.push((out.placement.clone(), twin)),
-            (Err(_), Some(twin)) => self.free(twin)?,
-            _ => {}
-        }
-        Ok(())
+    /// Keep `twin`, if one was made, as `out`'s.
+    fn keep_twin(&mut self, out: &DramTensor, twin: Option<DramTensor>) {
+        self.twins
+            .extend(twin.map(|twin| ((*out.placement).clone(), twin)));
     }
 
     /// In a capture, `a`'s packed row (a product's one-row `A`, F32 or BF16,
@@ -18762,8 +18529,8 @@ impl<T: Transport> Session<T> {
             let work = tensor::pack_row(&mut s.dram_state()?.alloc, a, units)?;
             s.execute_on(work, units, budget)
         })??;
-        self.twins.push((a.placement.clone(), packed.clone()));
-        self.constant_twins.push((a.clone(), packed.clone()));
+        self.twins.push(((*a.placement).clone(), packed.clone()));
+        self.constant_twins.push((a.downgrade(), packed.clone()));
         Ok(Some(packed))
     }
 
@@ -18775,6 +18542,9 @@ impl<T: Transport> Session<T> {
         let mut volatile = std::mem::take(&mut self.volatile_twins);
         volatile.retain(|(_, twin)| self.traces.values().any(|tr| tr.holds(&twin.placement)));
         for (src, twin) in &volatile {
+            // Its operand dropped, and not given back yet: nothing reads the twin.
+            let Some(src) = src.upgrade() else { continue };
+            let src = &src;
             let units = self.spread_for(src.cols / 32).max(1);
             let work = tensor::pack_row_into(src, twin, units)?;
             let refreshed = self.submit_jobs_on(work.jobs, work.desc, units, RESET_BUDGET);
@@ -18784,16 +18554,17 @@ impl<T: Transport> Session<T> {
             }
         }
         self.volatile_twins.append(&mut volatile);
-        while let Some((src, twin)) = self.stale_twins.pop() {
+        while let Some((weak, twin)) = self.stale_twins.pop() {
+            let Some(src) = weak.upgrade() else { continue };
             let units = self.spread_for(src.cols / 32).max(1);
             let work = tensor::pack_row_into(&src, &twin, units)?;
             let refreshed = self.submit_jobs_on(work.jobs, work.desc, units, RESET_BUDGET);
             if let Err(e) = refreshed {
-                self.stale_twins.push((src, twin));
+                self.stale_twins.push((weak, twin));
                 return Err(e);
             }
-            self.twins.push((src.placement.clone(), twin.clone()));
-            self.constant_twins.push((src, twin));
+            self.twins.push(((*src.placement).clone(), twin.clone()));
+            self.constant_twins.push((weak, twin));
         }
         Ok(())
     }
@@ -18808,7 +18579,7 @@ impl<T: Transport> Session<T> {
         self.note_written(t);
         // A write through a view ([`DramTensor::cols_view`]) changes its parent's row too.
         while let Some(i) = self.twins.iter().position(|(p, _)| {
-            *p == t.placement || (p.same_allocation(&t.placement) && p.same_serial(&t.placement))
+            *p == *t.placement || (p.same_allocation(&t.placement) && p.same_serial(&t.placement))
         }) {
             let (_, twin) = self.twins.swap_remove(i);
             if let Some(k) = self
@@ -18817,7 +18588,7 @@ impl<T: Transport> Session<T> {
                 .position(|(_, c)| c.placement == twin.placement)
             {
                 let (src, twin) = self.constant_twins.swap_remove(k);
-                let read_here = self.capture_twins.contains(&twin.placement);
+                let read_here = self.capture_twins.contains(&*twin.placement);
                 if self.capture.is_some() && !read_here {
                     // An earlier trace's constant that this capture writes: each replay may write
                     // it, so the twin is packed again before every replay.
@@ -18830,7 +18601,7 @@ impl<T: Transport> Session<T> {
                             "a [{}, {}] operand whose packed twin was made once as a constant's \
                              is written in place in the capture (the old path packs it at \
                              each product)",
-                            src.rows, src.cols
+                            t.rows, t.cols
                         )
                     });
                 } else if self.traces.values().any(|tr| tr.holds(&twin.placement)) {
@@ -18849,7 +18620,7 @@ impl<T: Transport> Session<T> {
     fn note_written(&mut self, t: &DramTensor) {
         if let Some(c) = self.capture.as_mut() {
             if !c.written.iter().any(|p| p.same_allocation(&t.placement)) {
-                c.written.push(t.placement.clone());
+                c.written.push((*t.placement).clone());
             }
         }
     }
@@ -19817,6 +19588,8 @@ impl<T: Transport> Session<T> {
         }
         let planned = crate::graph::suspend_planned();
         let suspended = self.dram.as_mut().map(|d| d.alloc.suspend());
+        let made = self.dram.as_ref().map_or(0, |d| d.alloc.next_serial());
+        self.paused_at.push((made, Vec::new()));
         let arena_end = crate::l1::arena().end;
         let ring_end = crate::l1::set_ring_end(None);
         let mover_arena = self.mover_arena;
@@ -19847,6 +19620,9 @@ impl<T: Transport> Session<T> {
         self.paused_protected.push(protected);
         let restored = self.set_mover_arena(tt_isa::l1::DATA);
         let out = restored.map(|()| crate::l1::unnoted(|| f(self)));
+        // What `f` made and dropped is not the capture's.
+        let reclaimed = self.reclaim();
+        let (_, meanwhile) = self.paused_at.pop().expect("pushed above");
         self.paused_protected.pop();
         (self.cleared, self.uncleared) = (cleared, uncleared);
         self.scattered = scattered;
@@ -19876,7 +19652,11 @@ impl<T: Transport> Session<T> {
         }
         crate::graph::resume_planned(planned);
         self.capture = Some(c);
+        for p in meanwhile {
+            self.free_slots(p)?;
+        }
         restored?;
+        reclaimed?;
         out
     }
 
@@ -20436,7 +20216,7 @@ impl<T: Transport> Session<T> {
     fn plan_of(
         &self,
         c: &trace::Capture,
-        allocs: &[tensor::Placement],
+        allocs: &[tensor::Slots],
     ) -> Option<std::sync::Arc<crate::residency::Applied>> {
         use crate::residency::{Applied, Graph, Plan};
         let end = tt_isa::l1::DATA.end;
@@ -20881,7 +20661,9 @@ impl<T: Transport> Session<T> {
     /// GDDR bytes free on the fullest channel, and in all, if the session has GDDR: what a
     /// long-context run leaves (`docs/guide/attention.md`). Dev-facing.
     #[doc(hidden)]
-    pub fn dram_free_bytes_by_channel(&self) -> Option<(u64, u64)> {
+    pub fn dram_free_bytes_by_channel(&mut self) -> Option<(u64, u64)> {
+        // An error is the queue's, which the next op reports.
+        let _ = self.reclaim();
         self.dram
             .as_ref()
             .map(|d| (d.alloc.free_bytes(), d.alloc.free_bytes_total()))

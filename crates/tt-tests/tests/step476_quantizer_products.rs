@@ -27,10 +27,6 @@ use tt_tests::burn_device::{with_device, Config};
 
 type Hidden = Tensor<Flex, 3>;
 
-/// Held from a seed to the last draw it is for: every thread draws from Flex's one generator, so tests
-/// side by side would take each other's numbers, and their models would be other ones each run.
-static DRAWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// `|a - b| / |b|`.
 fn off(a: &[f32], b: &[f32]) -> f64 {
     let sum = |f: &dyn Fn(f64, f64) -> f64| -> f64 {
@@ -100,6 +96,15 @@ fn values(set: &[Hidden]) -> Vec<f32> {
     each.collect::<Vec<_>>().concat()
 }
 
+/// Flex's random generator, seeded for one test's draws at a time: it is the process's, and tests drawing
+/// from it side by side each draw something else every run.
+fn seeded(seed: u64) -> std::sync::MutexGuard<'static, ()> {
+    static DRAWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let turn = DRAWS.lock().unwrap_or_else(|e| e.into_inner());
+    Flex::seed(&FlexDevice, seed);
+    turn
+}
+
 #[test]
 fn a_layers_moments_and_outputs_are_the_hosts() {
     let cfg = LlamaConfig {
@@ -114,8 +119,7 @@ fn a_layers_moments_and_outputs_are_the_hosts() {
         eps: 1e-5,
         tied_head: true,
     };
-    let draws = DRAWS.lock().unwrap();
-    Flex::seed(&FlexDevice, 473);
+    let draws = seeded(473);
     let model = Llama::<Flex>::new(&cfg, &FlexDevice);
     let parameters = model.parameters();
     // Read once, so every clone has the same draw.
@@ -256,8 +260,7 @@ fn a_glimmer_layers_moments_are_the_hosts() {
         output_multiplier: 0.5,
         logit_cap: 20.0,
     };
-    let draws = DRAWS.lock().unwrap();
-    Flex::seed(&FlexDevice, 476);
+    let draws = seeded(476);
     // Moved to its device a parameter is drawn; a clone of an undrawn one draws its own.
     let held: Vec<Layer<Flex>> = (0..cfg.layers)
         .map(|_| Layer::new(&cfg, &FlexDevice).to_device(&FlexDevice))

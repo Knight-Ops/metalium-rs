@@ -45,6 +45,7 @@ pub mod hyper_fused;
 pub mod index;
 pub mod kind;
 pub mod l1;
+pub mod lease;
 pub mod link;
 pub mod loops;
 pub mod matmul;

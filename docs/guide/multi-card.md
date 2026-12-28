@@ -323,7 +323,9 @@ uses the ring.
   `TpEngine`'s reserve implement this. Breaking it gives wrong bits that depend on timing. A card with two neighbours
   counts each one's exchanges apart, and a part it passed on is the first neighbour's to write again only once the
   second has it.
-- **`Mesh::settle` before freeing a tensor sent eagerly.**
+- **The mesh holds what an eager exchange moves** until the lane's sender is idle (`Mesh::settle`, or the next exchange
+  on the lane): a caller may drop it at once, but may not write to a sent tensor before that. In a capture the trace
+  holds it.
 - **The exchange op is a dependency on every unit.** The trace's barrier pruning keeps the barriers around it
   (`tt_kernels::barriers`, credit words `BELL` and `ARRIVED`): the bell must follow all writers, and readers must
   follow the arrival.

@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [Leases on GDDR cost no time](#leases-on-gddr-cost-no-time-2026-12-28-cards-0-and-1) | 2026-12-28 | trace replay and host time an op level with freeing by hand; a Qwen4 step of four layers 7.17 -> 7.16 ms, the same tokens |
 | [Muse Glimmer 1.5 in fewer bits](#muse-glimmer-15-in-fewer-bits-its-mixes-and-what-one-gains-2026-12-27-cards-0-and-1) | 2026-12-27 | 26.2 GB of 28.3 is the smallest within the floors; 18.0 GB (PCC 0.99 on held-out text) misses them (top-1 94.8%), takes 18% off a step of four, and answers tool calls and Python as well as BFP8 but Rust probably worse; BFP4 and BFP2 weights streamed |
 | [A sampled round reads short lists, not every logit](#a-sampled-round-reads-short-lists-not-every-logit-2026-12-28-cards-0-and-1) | 2026-12-28 | Muse Glimmer's round with every slot sampled 73.92 -> **69.28 ms**, greedy ones level; the same tokens a round |
 | [Block-float tiles without header or padding](#block-float-tiles-without-header-or-padding-2026-12-28-cards-0-and-1) | 2026-12-28 | BFP8 1,152 -> 1,088 bytes a tile: Muse Glimmer's round for four users 69.76 -> **68.01 ms** (-2.5%), 0.94 GB a card freed; Qwen4's greedy round -1%, its step level |
@@ -375,6 +376,28 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## Leases on GDDR cost no time (2026-12-28, cards 0 and 1)
+
+A tensor's handles own its GDDR ([ADR 0010](../adr/0010-a-tensor-holds-its-gddr-until-its-last-handle-drops.md)): what
+that costs against main, where slots were freed by hand. Main `4cc82a01` (A) against the branch at `0479e991` (B),
+card 1, release, AICLK 1,350 MHz, nothing else timed on the host.
+
+| | A | B | Runs |
+|---|---|---|---|
+| `silicon_bench_path::trace_replay_vs_fresh`, replayed, six cases | 7.1-494.8 us of host time an op | each within 0.1 us | A B B A, `1798419605`-`1798419638` |
+| `silicon_bench_path::host_time_per_op`, 18 cases | 25-373 us an op | median +0.04 us; -1.8% to +2.0% a case | A B B A, `1798419586`-`1798419600` |
+| of it, building the op's jobs | | median +0.3 us (+2.6%), made up in queueing them | the same |
+| Qwen4, four layers, a decode step (*P*) | 7.126-7.195 ms | 7.126-7.188 ms (-0.2%) | A B B A A B B A, `1798420930`-`1798421681` |
+| Qwen4, four layers, a prompt of 8,192 tokens | 788-795 ms | 791-804 ms (+0.6%) | the same |
+
+Every Qwen4 run gave the same tokens. Its runs had `TT_QWEN4_LAYERS=4 TT_GEN_MAX_LEN=9216 TT_GEN_CHUNKS=1024
+TT_GEN_PREFILLS=5 TT_GEN_PREFILL_LEN=8192 TT_GEN_SAMPLES=4` and the block choices pinned (`TT_BLOCK_CHOICES`).
+
+**Muse Glimmer still fits its full context** (both cards, *P*, `glimmer_reads_a_prompt_that_fills_its_caches`, one run at `ea978b86`,
+`1798438903`): 0.759 GB free a card and 23 MB on the fullest channel, as before leases (`1798403523`, 0.760 GB and 23 MB). A prompt of
+261,932 tokens took 129.9 s (132.3 s for 261,866) and a round of 8, every slot full, 97.45 ms (98.67 ms). The two runs are a day of
+merges apart, so the times show no loss, not a gain of leases.
 
 ## Muse Glimmer 1.5 in fewer bits: its mixes, and what one gains (2026-12-27, cards 0 and 1)
 
