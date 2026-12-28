@@ -8,6 +8,7 @@ affected_paths:
   - "crates/tt-kernels/src/session.rs"
   - "crates/tt-kernels/src/l1.rs"
   - "crates/tt-kernels/src/residency.rs"
+  - "crates/tt-kernels/src/residency/**"
   - "crates/burn-tt/src/fusion/mod.rs"
 ---
 

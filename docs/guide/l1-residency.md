@@ -3,7 +3,7 @@
 Each Tensix tile has 1.5 MB of L1. This page says how that memory is divided, how a kernel asks for its share, and how
 a trace keeps small tensors in L1 between ops instead of writing them to GDDR and reading them back.
 
-Code: `tt-isa/src/l1.rs` (the map), `tt-kernels/src/l1.rs` (planning one op), `residency.rs` (planning a trace),
+Code: `tt-isa/src/l1.rs` (the map), `tt-kernels/src/l1.rs` (planning one op), `residency.rs` and `residency/` (planning a trace),
 `plan_store.rs` (plans on disk), `session.rs` (capture). Traces are in [traced-execution.md](traced-execution.md); the
 memory a product takes is in [matmul.md](matmul.md).
 
@@ -155,7 +155,7 @@ barrier. Tensors made before the capture, or uploaded during it, keep their slot
   `TT_PROBE_RESIDENCY_STATS` and `TraceError::IntoRegion` say which.
 
 Run the gates `step217_residency_plan`, `step218_l1_write_records`, `step219_residency_decode`,
-`step220_row_delivery`, `step221_l1_map` and `step222_programs_for_traces`. After a change to `residency.rs`, also run
+`step220_row_delivery`, `step221_l1_map` and `step222_programs_for_traces`. After a change to `residency.rs` or `residency/`, also run
 the host gate `plan_models`, which replans recorded models and holds the put-back to costing no plan anything.
 
 ## Rules that must hold

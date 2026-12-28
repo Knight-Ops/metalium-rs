@@ -119,7 +119,6 @@ unwraps = 843
 "src/profile_mode/limits.rs" = 1070
 "src/profile_mode/waits.rs" = 1296
 "src/program_cache.rs" = 2888
-"src/residency.rs" = 6286
 "src/runtime.rs" = 1392
 "src/sandwich.rs" = 1388
 "src/session.rs" = 22120
