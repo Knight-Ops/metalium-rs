@@ -20,7 +20,7 @@ New here? Read [architecture.md](docs/guide/architecture.md), then the README of
   `tt-ttsim`, `tt-ttsim-sys`, `xtask`. `tt-mnist` (training) ships.
 
 Crates live under `crates/`; each has a README. Classify a new host crate in `xtask/src/ship.rs` as `SHIPPABLE` or
-`DEV_ONLY`.
+`DEV_ONLY`, and give it `[lints] workspace = true`. Versions two crates share are in `[workspace.dependencies]`.
 
 ## Read on demand
 
@@ -67,7 +67,8 @@ Run from the repository root. `rust-toolchain.toml` pins toolchain and targets. 
 missing ones with `cargo xtask fetch-ttsim`, `fetch-spec`, `fetch-mnist`, `fetch-burn-tests`, `fetch-weights`,
 `fetch-kmd` ([xtask/README.md](xtask/README.md)). `PINS.toml` owns revisions and hashes; do not bypass digest checks.
 
-Choose checks for the changed layer; CI and `prek.toml` define the full set:
+Choose checks for the changed layer; CI and `prek.toml` define the full set. Lints are `[workspace.lints]` in `Cargo.toml`
+(`crates/tt-firmware/Cargo.toml` keeps a copy: change both), their thresholds `clippy.toml`:
 
 ```bash
 cargo fmt --all --check
@@ -84,7 +85,7 @@ cargo xtask check-no-flex-in-backend
 | Firmware | `cargo clippy --manifest-path crates/tt-firmware/Cargo.toml --target riscv32im-unknown-none-elf --bins --lib -- -D warnings`, with and without `--features profile`; `cargo xtask fw-size` |
 | `mover.rs` | `cargo test -p tt-tests --test step172_encoded_reads --test step173_mover_differential` |
 | Arithmetic, routing, execution order | `cargo xtask silicon --release --device 0 --filter step12_mnist` |
-| `burn-tt` operations or routing | `cargo xtask conformance --release`; the result must match `crates/burn-tt-conformance/expected-failures.toml` (a fixed test leaves the list) |
+| `burn-tt` operations or routing | `cargo xtask conformance --release`; the result must match `crates/burn-tt-conformance/expected-failures.toml` (a fixed test leaves the list); `cargo clippy -p burn-tt-conformance --all-targets --features run -- -D warnings` |
 
 **Test tiers** ([test-tiers.md](docs/learnings/test-tiers.md)). ttsim validates encodings, single kernels and ops, firmware
 records, and risky instructions before silicon. Model workloads (MNIST, decoders, training loops, multi-layer stacks) never

@@ -86,3 +86,6 @@ http-body-util.workspace = true
 safetensors.workspace = true
 # step145: the f64 oracle for `gelu` (`erfc`), independent of the programs.
 libm.workspace = true
+
+[lints]
+workspace = true

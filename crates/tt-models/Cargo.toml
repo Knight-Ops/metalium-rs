@@ -55,3 +55,6 @@ features = ["jpeg"]
 [dev-dependencies]
 # The host reference every model is checked against.
 burn-flex.workspace = true
+
+[lints]
+workspace = true

@@ -45,3 +45,6 @@ distributed = [
     "burn-tensor/distributed",
     "burn-fusion?/distributed",
 ]
+
+[lints]
+workspace = true

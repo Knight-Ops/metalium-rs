@@ -100,3 +100,6 @@ required-features = ["run"]
 name = "autodiff_bf16"
 path = "tests/autodiff_bf16.rs"
 required-features = ["run"]
+
+[lints]
+workspace = true
