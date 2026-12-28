@@ -3,28 +3,26 @@
 # They only go down: `cargo xtask check-quality --tighten` lowers each to the present count and never raises one. Raising
 # one by hand needs a reason in the pull request.
 #
+# `expects` and `panics` count only where a request, a file or the hardware can be at fault, so a 0 elsewhere says nothing.
+#
+# `[crates.<name>.lines]` lists the files over 2,500 lines, tests not counted, each with the reason in a comment.
+#
 # On a merge conflict keep either side, then run `--tighten` on the merged tree.
 
 [crates.burn-tt]
-clippy_allows = 55
+clippy_allows = 9
 env_reads = 36
-expects = 196
-panics = 85
+expects = 0
+many_arguments = 46
+panics = 0
 undocumented_unsafe = 0
 unwraps = 41
-
-[crates.burn-tt.lines]
-# The three `engine.rs` are one item each: they go under 1,000 when `Engine` is cut into sub-traits.
-"src/server/card/engine.rs" = 1363
-"src/server/engine.rs" = 1471
-"src/server/mesh/engine.rs" = 1043
-# One item: goes under 1,000 when `Engine` is cut into sub-traits.
-"src/tp/engine.rs" = 2260
 
 [crates.burn-tt-conformance]
 clippy_allows = 26
 env_reads = 0
 expects = 0
+many_arguments = 0
 panics = 0
 undocumented_unsafe = 0
 unwraps = 0
@@ -33,112 +31,78 @@ unwraps = 0
 clippy_allows = 0
 env_reads = 0
 expects = 8
+many_arguments = 0
 panics = 0
 undocumented_unsafe = 0
 unwraps = 0
-
-[crates.tt-device.lines]
-"src/device.rs" = 1262
 
 [crates.tt-dummy]
 clippy_allows = 0
 env_reads = 2
 expects = 0
+many_arguments = 0
 panics = 0
 undocumented_unsafe = 0
 unwraps = 4
 
 [crates.tt-firmware]
-clippy_allows = 10
+clippy_allows = 1
 env_reads = 4
-expects = 1
-panics = 12
+expects = 0
+many_arguments = 9
+panics = 0
 undocumented_unsafe = 53
 unwraps = 2
 
 [crates.tt-firmware.lines]
-"src/bin/eth_e1.rs" = 1884
-"src/corpus.rs" = 1302
-"src/lib.rs" = 1289
-"src/mover.rs" = 4126
+"src/mover.rs" = 4126 # to be split: `W1.B` of docs/plans/code-quality.md
 
 [crates.tt-firmware-images]
 clippy_allows = 0
 env_reads = 10
-expects = 16
-panics = 2
+expects = 0
+many_arguments = 0
+panics = 0
 undocumented_unsafe = 0
 unwraps = 10
 
 [crates.tt-isa]
-clippy_allows = 6
+clippy_allows = 2
 env_reads = 0
-expects = 18
-panics = 8
+expects = 0
+many_arguments = 4
+panics = 0
 undocumented_unsafe = 0
 unwraps = 1
 
 [crates.tt-isa.lines]
-"src/backend.rs" = 1080
-"src/dm.rs" = 4244
-"src/dm/record.rs" = 4878
-"src/eth.rs" = 1175
-"src/matrix.rs" = 1021
-"src/matrix/debug.rs" = 1262
-"src/noc.rs" = 1690
-"src/sfpu/load_macro.rs" = 1516
-"src/tile.rs" = 1373
+"src/dm.rs" = 2696 # to be split: `W1.A` of docs/plans/code-quality.md
 
 [crates.tt-kernels]
-clippy_allows = 146
-env_reads = 70
-expects = 256
-panics = 90
+clippy_allows = 19
+env_reads = 67
+expects = 0
+many_arguments = 126
+panics = 0
 undocumented_unsafe = 1
 unwraps = 843
 
 [crates.tt-kernels.lines]
-"src/attention.rs" = 2904
-"src/attention_bounded.rs" = 2222
-"src/barriers.rs" = 4527
-"src/channel.rs" = 1293
-"src/datapath.rs" = 1987
-"src/delta_blocks.rs" = 2236
-"src/dm.rs" = 1840
-"src/hyper_fused.rs" = 1751
-"src/index.rs" = 2349
-"src/l1.rs" = 1294
-"src/link.rs" = 1984
-"src/matmul.rs" = 5800
-"src/matmul/weight_stream.rs" = 1621
-"src/mesh.rs" = 3108
-"src/moe_fused.rs" = 1290
-"src/profile_mode.rs" = 8929
-"src/profile_mode/limits.rs" = 1070
-"src/profile_mode/waits.rs" = 1296
-"src/program_cache.rs" = 2888
-"src/residency.rs" = 6286
-"src/runtime.rs" = 1392
-"src/sandwich.rs" = 1388
-"src/session.rs" = 22120
-"src/sfpu/approx.rs" = 1215
-"src/sfpu/chain.rs" = 1121
-"src/sfpu/interp.rs" = 1044
-"src/sfpu/kernel.rs" = 1139
-"src/sfpu/mod.rs" = 1245
-"src/sfpu/ops.rs" = 6763
-"src/sfpu/reduce.rs" = 2058
-"src/sfpu/sort.rs" = 1368
-"src/tensor.rs" = 19474
-"src/tile_op/matmul.rs" = 1001
-"src/tile_op/multicast.rs" = 1048
-"src/tile_op/reuse.rs" = 1162
-"src/trace.rs" = 2033
+"src/attention.rs" = 2766 # to be split: `W2.E` of docs/plans/code-quality.md
+"src/barriers.rs" = 2634 # to be split: `W2.F` of docs/plans/code-quality.md
+"src/matmul.rs" = 5065 # to be split: `W2.D` of docs/plans/code-quality.md
+"src/mesh.rs" = 2911 # to be split: `W2.G` of docs/plans/code-quality.md
+"src/profile_mode.rs" = 6587 # to be split: `W2.G` of docs/plans/code-quality.md
+"src/residency.rs" = 3362 # to be split: `W2.F` of docs/plans/code-quality.md
+"src/session.rs" = 21188 # to be split: `W2.A` of docs/plans/code-quality.md
+"src/sfpu/ops.rs" = 3989 # to be split: `W2.C` of docs/plans/code-quality.md
+"src/tensor.rs" = 15490 # to be split: `W2.B` of docs/plans/code-quality.md
 
 [crates.tt-kmd]
-clippy_allows = 1
-env_reads = 2
+clippy_allows = 0
+env_reads = 1
 expects = 0
+many_arguments = 1
 panics = 0
 undocumented_unsafe = 0
 unwraps = 1
@@ -146,49 +110,41 @@ unwraps = 1
 [crates.tt-layout]
 clippy_allows = 0
 env_reads = 0
-expects = 1
+expects = 0
+many_arguments = 0
 panics = 0
 undocumented_unsafe = 0
 unwraps = 0
 
 [crates.tt-mnist]
-clippy_allows = 4
-env_reads = 3
-expects = 23
-panics = 21
+clippy_allows = 0
+env_reads = 2
+expects = 0
+many_arguments = 4
+panics = 0
 undocumented_unsafe = 0
 unwraps = 5
 
-[crates.tt-mnist.lines]
-"src/main.rs" = 1899
-
 [crates.tt-models]
-clippy_allows = 30
-env_reads = 6
-expects = 140
-panics = 47
+clippy_allows = 4
+env_reads = 5
+expects = 0
+many_arguments = 25
+panics = 0
 undocumented_unsafe = 0
 unwraps = 53
 
 [crates.tt-models.lines]
-"src/delta_bound.rs" = 1021
-"src/generate.rs" = 3972
-"src/glimmer.rs" = 1255
-"src/glimmer/dflash.rs" = 1163
-"src/glimmer/sharded.rs" = 1861
-"src/glimmer/traced.rs" = 1415
-"src/inkling.rs" = 4146
-"src/llama.rs" = 1505
-"src/pipeline.rs" = 2954
-"src/qwen35.rs" = 3411
-"src/qwen4/model.rs" = 2754
-"src/qwen4/ple.rs" = 1421
+"src/generate.rs" = 3402 # to be split: `W4.B` of docs/plans/code-quality.md
+"src/inkling.rs" = 3509 # to be split: `W5.A` of docs/plans/code-quality.md
+"src/qwen35.rs" = 2760 # to be split: `W5.B` of docs/plans/code-quality.md
 
 [crates.tt-quant]
-clippy_allows = 1
+clippy_allows = 0
 env_reads = 0
-expects = 24
-panics = 7
+expects = 1
+many_arguments = 1
+panics = 0
 undocumented_unsafe = 0
 unwraps = 6
 
@@ -196,33 +152,26 @@ unwraps = 6
 clippy_allows = 1
 env_reads = 1
 expects = 16
+many_arguments = 0
 panics = 5
 undocumented_unsafe = 0
 unwraps = 10
 
-[crates.tt-serve.lines]
-"src/api.rs" = 1395
-"src/models.rs" = 1199
-"src/slots.rs" = 1107
-"src/text.rs" = 1342
-
 [crates.tt-tests]
-clippy_allows = 43
-env_reads = 273
-expects = 8
-panics = 43
+clippy_allows = 14
+env_reads = 15
+expects = 0
+many_arguments = 0
+panics = 0
 undocumented_unsafe = 6
 unwraps = 150
 
-[crates.tt-tests.lines]
-"src/burn_device.rs" = 1742
-"src/plan.rs" = 1237
-
 [crates.tt-ttsim]
 clippy_allows = 0
-env_reads = 5
-expects = 3
-panics = 1
+env_reads = 4
+expects = 0
+many_arguments = 0
+panics = 0
 undocumented_unsafe = 12
 unwraps = 0
 
@@ -230,26 +179,19 @@ unwraps = 0
 clippy_allows = 0
 env_reads = 0
 expects = 0
+many_arguments = 0
 panics = 0
 undocumented_unsafe = 2
 unwraps = 0
 
 [crates.xtask]
 clippy_allows = 0
-env_reads = 17
-expects = 8
-panics = 5
+env_reads = 16
+expects = 0
+many_arguments = 0
+panics = 0
 undocumented_unsafe = 0
 unwraps = 79
-
-[crates.xtask.lines]
-"src/conformance.rs" = 1026
-"src/gen_burn.rs" = 1276
-"src/gen_isa/measured.rs" = 1265
-"src/pipeline_report.rs" = 1046
-"src/plan.rs" = 1869
-"src/profile/views.rs" = 1083
-"src/silicon.rs" = 1971
 
 # Names in backticks in the documentation that are no files of this repository, and where the files are. A name ends a
 # path; one that ends in `/` starts it.

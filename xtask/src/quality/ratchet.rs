@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use super::docs::External;
 use super::toml::{self, Entry};
-use super::{Counts, Metric, LINE_CAP, METRICS};
+use super::{Counts, Metric, LONG_FILE, METRICS, RATCHET};
 
 /// A number in the file, and the line it is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,8 +19,10 @@ pub struct Ceiling {
 #[derive(Debug, Default)]
 pub struct CrateCeilings {
     pub counts: BTreeMap<Metric, Ceiling>,
-    /// Each file over [`LINE_CAP`], from the crate's folder.
+    /// Each file over [`LONG_FILE`], from the crate's folder.
     pub lines: BTreeMap<String, Ceiling>,
+    /// Those of `lines` that do not say why.
+    pub unexplained: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -117,6 +119,9 @@ impl Ratchet {
                     .get_mut(*name)
                     .ok_or("a crate without its table")?;
                 ceilings.lines.insert((*file).to_string(), number()?);
+                if entry.comment.is_empty() {
+                    ceilings.unexplained.push((*file).to_string());
+                }
             }
             ["crates", name, key] => {
                 let metric = METRICS
@@ -163,10 +168,17 @@ impl Ratchet {
                     Some(&lines) if lines > ceiling.value => out.problems.push(Problem::Other(
                         format!("{name}: {file}: {lines} lines, its ceiling is {}", ceiling.value),
                     )),
-                    Some(&lines) => out.lower(format!("{name}: {file}: lines"), ceiling, lines),
+                    Some(&lines) => {
+                        if ceilings.unexplained.contains(file) {
+                            out.problems.push(Problem::Other(format!(
+                                "{name}: {file}: say why it is over {LONG_FILE} lines: `\"{file}\" = {lines} # why`"
+                            )));
+                        }
+                        out.lower(format!("{name}: {file}: lines"), ceiling, lines);
+                    }
                     None => out.stale(
                         format!(
-                            "[crates.{name}.lines] \"{file}\": the file is gone, or within {LINE_CAP} \
+                            "[crates.{name}.lines] \"{file}\": the file is gone, or within {LONG_FILE} \
                              lines: delete the entry"
                         ),
                         vec![ceiling.line],
@@ -185,7 +197,8 @@ impl Ratchet {
             for (file, lines) in &counts.long_files {
                 if !ceilings.lines.contains_key(file) {
                     out.problems.push(Problem::Other(format!(
-                        "{name}: {file}: {lines} lines, over the cap of {LINE_CAP}: split it"
+                        "{name}: {file}: {lines} lines, over {LONG_FILE}: split it by responsibility, or list \
+                         it in {RATCHET} under [crates.{name}.lines] with the reason in a comment"
                     )));
                 }
             }
@@ -193,7 +206,7 @@ impl Ratchet {
         out
     }
 
-    /// The ceilings that are higher here than in `old`, and the files newly let over the cap.
+    /// The ceilings that are higher here than in `old`, and the files newly let over [`LONG_FILE`].
     pub fn raised_since(&self, old: &Self) -> Vec<String> {
         let mut out = Vec::new();
         for (name, ceilings) in &self.crates {
@@ -212,7 +225,7 @@ impl Ratchet {
                 }
             }
             for (file, now) in &ceilings.lines {
-                let was = old.lines.get(file).map_or(LINE_CAP, |c| c.value);
+                let was = old.lines.get(file).map_or(LONG_FILE, |c| c.value);
                 if was < now.value {
                     out.push(format!("{name}: {file}: lines {was} -> {}", now.value));
                 }
@@ -249,9 +262,14 @@ impl Ratchet {
             }
             match (
                 comparison.lower.iter().find(|l| l.line == line),
-                raw.rsplit_once('='),
+                raw.split_once(" = ")
+                    .map(|(key, value)| (format!("{key} "), value)),
             ) {
-                (Some(lower), Some((key, _))) => out.push(format!("{key}= {}", lower.to)),
+                (Some(lower), Some((key, value))) => {
+                    let why = value.find('#').map_or("", |at| &value[at..]);
+                    let gap = if why.is_empty() { "" } else { " " };
+                    out.push(format!("{key}= {}{gap}{why}", lower.to));
+                }
                 _ => out.push(raw.to_string()),
             }
         }

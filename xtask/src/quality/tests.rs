@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::docs::{self, External, Files};
 use super::ratchet::{render, Problem, Ratchet};
 use super::source::{scan, Source};
-use super::{survey, Counts, Found, Metric, Texts, LINE_CAP, METRICS};
+use super::{survey, Counts, Found, Metric, Texts, LONG_FILE, METRICS, NOTED_FILE};
 
 fn lines(src: &str, metric: Metric) -> Vec<usize> {
     let source = scan(src, false).unwrap();
@@ -217,9 +217,17 @@ fn f() {}
 #[cfg(test)]
 mod tests { #[allow(clippy::a)] fn g() {} }
 #[warn(clippy::a)]
+#[allow(clippy::too_many_arguments)]
 #[cfg_attr(clippy, deny(clippy::a))]
 fn h() { x.allow(clippy::a); }";
     assert_eq!(lines(src, Metric::ClippyAllows), [1, 1, 2, 2, 3, 3, 5, 9]);
+    // Counted by itself, and not in tests.
+    let src = "#[allow(clippy::too_many_arguments, clippy::a)]
+fn f() {}
+#[cfg(test)]
+mod tests { #[allow(clippy::too_many_arguments)] fn g() {} }";
+    assert_eq!(lines(src, Metric::ManyArguments), [1]);
+    assert_eq!(lines(src, Metric::ClippyAllows), [1]);
 }
 
 #[test]
@@ -327,7 +335,7 @@ fn workspace(files: &[(&str, &str)]) -> Texts {
     .map(|(path, text)| ((*path).to_string(), (*text).to_string()))
     .collect();
     for path in super::GENERATED {
-        texts.insert((*path).to_string(), "x!();\n".repeat(LINE_CAP + 1));
+        texts.insert((*path).to_string(), "x!();\n".repeat(LONG_FILE + 1));
     }
     texts
 }
@@ -380,21 +388,27 @@ fn a_file_is_a_test_only_if_every_way_to_it_is() {
 }
 
 #[test]
-fn length_counts_inline_tests_and_exempts_only_test_files_and_generated_ones() {
-    let long = "// x\n".repeat(LINE_CAP + 1);
-    let with_tests = format!(
-        "#[cfg(test)]\nmod tests {{\n{}}}\n",
-        "// x\n".repeat(LINE_CAP)
-    );
+fn length_leaves_out_tests_and_generated_files_and_only_notes_a_middling_one() {
+    let long = "// x\n".repeat(LONG_FILE + 1);
+    // `n` lines that ship, around and after test-only items of any length.
+    let with_tests = |n: usize| {
+        format!(
+            "fn a() {{}}\n#[cfg(test)]\nmod tests {{\n{}}}\n#[test]\nfn t() {{\n}}\n{}",
+            "// x\n".repeat(LONG_FILE),
+            "fn b() {}\n".repeat(n - 1)
+        )
+    };
     let found = survey(
         &workspace(&[
             ("crates/a/src/lib.rs", "#[cfg(test)] mod t;"),
             ("crates/a/src/t.rs", &long),
             ("crates/a/tests/x.rs", &long),
             ("crates/a/src/long.rs", &long),
-            ("crates/a/src/inline.rs", &with_tests),
+            ("crates/a/src/inline.rs", &with_tests(LONG_FILE + 1)),
+            ("crates/a/src/noted.rs", &with_tests(NOTED_FILE + 1)),
+            ("crates/a/src/short.rs", &with_tests(NOTED_FILE)),
             ("crates/a/src/hidden.in", &long),
-            ("crates/a/src/cap.rs", &"// x\n".repeat(LINE_CAP)),
+            ("crates/a/src/cap.rs", &"// x\n".repeat(LONG_FILE)),
         ]),
         |_| false,
     )
@@ -405,7 +419,42 @@ fn length_counts_inline_tests_and_exempts_only_test_files_and_generated_ones() {
         .map(String::as_str)
         .collect();
     assert_eq!(files, ["src/hidden.in", "src/inline.rs", "src/long.rs"]);
+    assert_eq!(found.crates["a"].long_files["src/inline.rs"], LONG_FILE + 1);
+    let noted = BTreeMap::from([
+        ("src/cap.rs".to_string(), LONG_FILE),
+        ("src/noted.rs".to_string(), NOTED_FILE + 1),
+    ]);
+    assert_eq!(found.crates["a"].noted_files, noted);
     assert!(found.crates["tt-isa"].long_files.is_empty());
+}
+
+#[test]
+fn an_invariant_counts_only_where_something_outside_can_break_it() {
+    let says = "fn f() { x.expect(\"made above\"); panic!(); y.unwrap(); std::env::var(z); }";
+    let found = survey(
+        &workspace(&[
+            ("crates/a/src/lib.rs", says),
+            ("crates/a/src/load.rs", says),
+            ("crates/a/src/model/loader/shard.rs", says),
+            ("crates/a/src/reload.rs", says),
+            ("crates/a/tests/x.rs", says),
+        ]),
+        |_| false,
+    )
+    .unwrap();
+    let paths = |metric: Metric| -> Vec<&str> {
+        let hits = found.crates["a"].found.iter();
+        hits.filter(|f| f.metric == metric)
+            .map(|f| f.path.as_str())
+            .collect()
+    };
+    let loaders = ["crates/a/src/load.rs", "crates/a/src/model/loader/shard.rs"];
+    assert_eq!(paths(Metric::Expects), loaders);
+    assert_eq!(paths(Metric::Panics), loaders);
+    // Not in the integration test, and in every other file.
+    assert_eq!(paths(Metric::Unwraps).len(), 4);
+    assert_eq!(paths(Metric::EnvReads).len(), 4);
+    assert!(Metric::Expects.counts_in("crates/tt-serve/src/api.rs"));
 }
 
 #[test]
@@ -452,6 +501,7 @@ fn counts(unwraps: usize, long: &[(&str, usize)]) -> Counts {
     Counts {
         found: vec![found; unwraps],
         long_files: long.iter().map(|(f, n)| ((*f).to_string(), *n)).collect(),
+        ..Counts::default()
     }
 }
 
@@ -462,19 +512,43 @@ fn found(crates: &[(&str, Counts)]) -> BTreeMap<String, Counts> {
 
 fn ratchet_of(crates: &[(&str, Counts)]) -> String {
     let tables: Vec<String> = crates.iter().map(|(n, c)| render(n, c)).collect();
-    format!("# A note.\n\n{}", tables.join("\n"))
+    let text = format!("# A note.\n\n{}", tables.join("\n"));
+    // A person writes why a file is long.
+    let lines = text.lines().map(|l| match l.starts_with('"') {
+        true => format!("{l} # one = table\n"),
+        false => format!("{l}\n"),
+    });
+    lines.collect()
+}
+
+#[test]
+fn a_long_file_is_listed_with_its_reason() {
+    let text = ratchet_of(&[("a", counts(0, &[("src/x.rs", 3200)]))]);
+    let bare = Ratchet::parse(&text.replace(" # one = table", "")).unwrap();
+    let now = found(&[("a", counts(0, &[("src/x.rs", 3100)]))]);
+    let comparison = bare.compare(&now);
+    match &comparison.problems[..] {
+        [Problem::Other(why)] => assert!(why.contains("say why"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    // Lowering a ceiling keeps the reason.
+    let ratchet = Ratchet::parse(&text).unwrap();
+    let comparison = ratchet.compare(&now);
+    assert!(comparison.problems.is_empty());
+    let tight = ratchet.tighten(&text, &comparison);
+    assert_eq!(tight, text.replace("3200", "3100"));
 }
 
 #[test]
 fn a_count_at_its_ceiling_passes_and_one_over_it_fails() {
-    let text = ratchet_of(&[("a", counts(2, &[("src/x.rs", 1200)]))]);
+    let text = ratchet_of(&[("a", counts(2, &[("src/x.rs", 3200)]))]);
     let ratchet = Ratchet::parse(&text).unwrap();
-    let at = ratchet.compare(&found(&[("a", counts(2, &[("src/x.rs", 1200)]))]));
+    let at = ratchet.compare(&found(&[("a", counts(2, &[("src/x.rs", 3200)]))]));
     assert!(at.problems.is_empty() && at.lower.is_empty() && at.delete.is_empty());
 
     let over = ratchet.compare(&found(&[(
         "a",
-        counts(3, &[("src/x.rs", 1201), ("src/y.rs", 1001)]),
+        counts(3, &[("src/x.rs", 3201), ("src/y.rs", 2501)]),
     )]));
     assert_eq!(over.problems.len(), 3);
     assert_eq!(
@@ -493,13 +567,13 @@ fn a_count_at_its_ceiling_passes_and_one_over_it_fails() {
 #[test]
 fn tighten_lowers_deletes_and_never_raises() {
     let old = [
-        ("a", counts(5, &[("src/gone.rs", 1500), ("src/x.rs", 1200)])),
+        ("a", counts(5, &[("src/gone.rs", 3500), ("src/x.rs", 3200)])),
         ("b", counts(1, &[("src/split.rs", 9000)])),
         ("c", counts(7, &[])),
     ];
     let text = ratchet_of(&old);
     let now = found(&[
-        ("a", counts(3, &[("src/x.rs", 1300)])),
+        ("a", counts(3, &[("src/x.rs", 3300)])),
         ("b", counts(4, &[])),
     ]);
     let ratchet = Ratchet::parse(&text).unwrap();
@@ -508,7 +582,7 @@ fn tighten_lowers_deletes_and_never_raises() {
     assert_eq!(comparison.problems.len(), 5);
     let tight = ratchet.tighten(&text, &comparison);
     let expected = ratchet_of(&[
-        ("a", counts(3, &[("src/x.rs", 1200)])),
+        ("a", counts(3, &[("src/x.rs", 3200)])),
         ("b", counts(1, &[])),
     ]);
     assert_eq!(tight, expected);
@@ -524,7 +598,7 @@ fn tighten_lowers_deletes_and_never_raises() {
 #[test]
 fn a_crate_without_ceilings_is_a_problem_with_its_table_in_it() {
     let ratchet = Ratchet::parse(&ratchet_of(&[("a", counts(0, &[]))])).unwrap();
-    let new = counts(2, &[("src/x.rs", 1200)]);
+    let new = counts(2, &[("src/x.rs", 3200)]);
     let comparison = ratchet.compare(&found(&[("a", counts(0, &[])), ("b", new.clone())]));
     assert!(comparison.lower.is_empty() && comparison.delete.is_empty());
     match &comparison.problems[..] {
@@ -536,10 +610,10 @@ fn a_crate_without_ceilings_is_a_problem_with_its_table_in_it() {
 #[test]
 fn a_raise_by_hand_is_told() {
     let old = Ratchet::parse(&ratchet_of(&[("a", counts(1, &[]))])).unwrap();
-    let new = ratchet_of(&[("a", counts(2, &[("src/x.rs", 1200)]))]);
+    let new = ratchet_of(&[("a", counts(2, &[("src/x.rs", 3200)]))]);
     assert_eq!(
         Ratchet::parse(&new).unwrap().raised_since(&old),
-        ["a: unwraps 1 -> 2", "a: src/x.rs: lines 1000 -> 1200"]
+        ["a: unwraps 1 -> 2", "a: src/x.rs: lines 2500 -> 3200"]
     );
 }
 

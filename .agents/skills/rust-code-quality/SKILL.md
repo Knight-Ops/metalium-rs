@@ -11,15 +11,18 @@ description: >-
 Enforceable rules for authoring and reviewing Rust across host crates, `burn-tt`, `tt-models`, `tt-serve`, `xtask`,
 tests, and `no_std` RISC-V firmware. Every rule aligns with ADRs 0001–0009 and `AGENTS.md`.
 
-## 1. Structural Budgets
+## 1. Structural Guidance
 
-| Unit | Soft Target | Hard Cap | Remediation |
-|---|---:|---:|---|
-| Hand-written prod `.rs` file, inline tests included | `< 800` LOC | `1,000` LOC | Split by responsibility; move large `#[cfg(test)]` suites to sibling `tests.rs` or `tests/`. |
-| Function body | `< 80` LOC | `120` LOC | Extract cohesive stages or state helpers; keep hot/cold `#[inline]` explicit in firmware. |
-| Positional parameters | `<= 4` | `5` | Bundle into `*Spec`/`*Params`/`*Options` struct; never add `#[allow(clippy::too_many_arguments)]`. |
-| Core stateful struct | `<= 8` fields | `10` fields | Compose cohesive owned sub-structs to enable borrow splitting. |
-| `#[allow(clippy::...)]` | `0` | `0` unjustified | Inline comment explaining the false positive is mandatory; never module/crate-wide `#![allow(...)]`. |
+Numbers here are where to stop and ask, not limits to code against. Meeting one by cutting at a line, or by a struct used
+once, makes the code worse. `cargo xtask check-quality` holds what is mechanical (its `--help` lists it).
+
+| Unit | Ask from | What to ask |
+|---|---:|---|
+| Hand-written prod `.rs` file, inline tests not counted | `1,000` LOC | Does it do one job? Split by responsibility, never at a line. Over `2,500` LOC `check-quality` fails it unless `xtask/quality-ratchet.toml` lists it with a reason. |
+| Function body | `120` LOC | Does it have stages with names? Extract those; keep hot/cold `#[inline]` explicit in firmware. A flat `match` or table may be long. |
+| Positional parameters | `5` | Do some belong together, travel together or get swapped by mistake? Bundle those into a type with a meaning. Else keep them, and past Clippy's 7 write the `allow` with its reason: `check-quality` counts those, and the count only goes down. |
+| Core stateful struct | `10` fields | Do groups of fields change together, or does the borrow checker force clones? Compose those into owned sub-structs. |
+| `#[allow(clippy::...)]` | `1` | Is the lint wrong here? Say why in a comment; never module/crate-wide `#![allow(...)]`. |
 
 ## 2. Type-Driven Design (Make Illegal States Unrepresentable)
 
@@ -48,7 +51,7 @@ tests, and `no_std` RISC-V firmware. Every rule aligns with ADRs 0001–0009 and
 
 - **Zero avoidable hot-path allocations.** Return iterators over `Vec`, use stack arrays/slices for bounded payloads, borrow (`&str`, `&[T]`) instead of `.clone()`/`.to_vec()`, and prefer compact command enums over nested `Box<dyn FnOnce>`.
 - **Keep enums compact.** Box cold or oversized variants (`clippy::large_enum_variant`) so common variants in maps/slices do not pay worst-case padding.
-- **Zero telemetry tax when disabled (ADR 0002).** Guard `Mutex` locks and `Instant::now()` behind a relaxed `AtomicBool` fast path. Never use `Box::leak` string interners. Bound every memo cache (`MemoCache<K, V>`).
+- **Zero telemetry tax when disabled (ADR 0002).** Guard `Mutex` locks and `Instant::now()` behind a relaxed `AtomicBool` fast path. Never use `Box::leak` string interners. Bound a memo cache only where its keys were seen to grow without end: evicting a compiled program means building it again in the middle of a run.
 - **Direct indexing over scans.** Index fixed tables by enum discriminant instead of `.iter().position(...)` or `HashMap<String, _>`.
 - **Bare-metal / `no_std` (`tt-isa`, `tt-firmware`):**
   - Strictly zero external dependencies; zero `core::fmt` or panic formatting strings.
@@ -58,8 +61,8 @@ tests, and `no_std` RISC-V firmware. Every rule aligns with ADRs 0001–0009 and
 
 ## 6. Errors, Panics & Resource Safety
 
-- **Typed errors everywhere.** Implement `core::error::Error` on every error enum (`thiserror` allowed in host crates; manual impls in dep-free `tt-isa`/`tt-firmware`/`tt-layout`). Never return `Result<_, String>` from library or server APIs. Collapse nested `Result<Result<T, E1>, E2>` into one enum.
-- **Zero non-test panics.** No `.unwrap()`, `.expect()`, or `panic!()` in non-test library or server code (unit tests and provable `const` checks excepted). Never panic on invalid env vars, malformed requests, or allocation/hardware errors.
+- **Typed errors where a caller acts on them.** A caller that matches on, maps or retries an error gets an enum with `core::error::Error` (`thiserror` allowed in host crates; manual impls in dep-free `tt-isa`/`tt-firmware`/`tt-layout`), one a subject: never one enum for a whole crate. Text is enough where it is only printed, as in `xtask`. Collapse nested `Result<Result<T, E1>, E2>` into one enum.
+- **No panic that something outside can cause.** A malformed request, a bad file or environment variable, a failed allocation and a hardware error are returned, never `.expect()`ed. `check-quality` holds this in `tt-serve`, `tt-device`, `tt-kmd` and the loaders. An invariant the code itself keeps is stated with `.expect("why it holds")`: never hide a broken one behind a default or an error nobody can act on. Prefer that to a bare `.unwrap()`.
 - **Checked boundary math.** Use `checked_add`, `checked_mul`, `checked_sub`, and `try_from` at every FFI, MMIO, DMA, stride, and slice-index boundary. Never let wrapping `+` guard raw pointer arithmetic or use unchecked narrowing `as` casts.
 - **RAII for hardware resources.** Release GDDR tensors, DMA buffers, and device handles via `Drop` rather than manual `.free()` on every error path. Never silently discard cleanup errors affecting hardware safety (`let _ = unpin_pages(...)`).
 
@@ -75,7 +78,7 @@ tests, and `no_std` RISC-V firmware. Every rule aligns with ADRs 0001–0009 and
 ## 8. Authoring Workflow
 
 1. **Discover before writing.** Query Scryer (`search_symbols`, `get_file_outline`, `query_adrs`) before adding any type, helper, or module — reuse existing traits and primitives.
-2. **Check budgets first.** Split by cohesive responsibility before pushing a file past 800 LOC or a function past 80 LOC.
+2. **Ask before it grows.** Split a file when it takes on a second job, and a function when a stage of it has a name.
 3. **Design types before bodies.** Nail down enums/newtypes, error type, ownership/borrow split, and visibility before writing implementation code.
 4. **Keep docs accurate.** Attach every doc comment to its exact item, in present tense, with no phase numbers or dates (`AGENTS.md`).
 5. **Verify before handoff.** Run `cargo fmt --all --check`, `cargo clippy` (host + silicon + firmware default and `--features profile`), `cargo xtask check-quality` (`--list <crate>` shows its hits; lower the ceilings you beat with `--tighten`, never raise one), `cargo xtask fw-size` (when touching firmware), and relevant unit/sim/silicon gates.
@@ -87,7 +90,7 @@ Classify every finding strictly by severity:
 | Severity | Definition | Action |
 |---|---|---|
 | **P0 (Blocker)** | Soundness/UB, missing `// SAFETY:`, unchecked overflow/alignment at FFI/DMA/MMIO, hardware safety/fence bug, safe API exposing mutable aliasing or DMA race, panic/unwrap on untrusted or runtime-recoverable path, broken ADR or `no-sim`/`no-flex` boundary. | Must fix; `REQUEST_CHANGES`. |
-| **P1 (Major)** | God-file/god-function growth past cap, unjustified `#[allow(clippy::...)]`, copy-pasted abstraction violating Rule of Three (or `Box<dyn Any>`/`TypeId` hack), hot-path alloc/clone/lock/syscall regression, new `Result<_, String>` or raw `env::var` outside config, release-exposed `probe_*` fault injector. | Must fix before merge; `REQUEST_CHANGES`. |
+| **P1 (Major)** | A second job added to a file or function that already has one, unjustified `#[allow(clippy::...)]`, copy-pasted abstraction violating Rule of Three (or `Box<dyn Any>`/`TypeId` hack), hot-path alloc/clone/lock/syscall regression, new `Result<_, String>` or raw `env::var` outside config, release-exposed `probe_*` fault injector. | Must fix before merge; `REQUEST_CHANGES`. |
 | **P2 (Minor)** | Primitive obsession where enum/newtype fits, overly wide visibility (`pub` vs `pub(crate)`), misattached or stale doc comments, minor style/naming drift. | Fix or file follow-up. |
 
 Output **only verified findings grounded in read code**, ordered `P0 → P2`, using this exact format, followed by `APPROVE` or `REQUEST_CHANGES`:

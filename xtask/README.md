@@ -31,7 +31,7 @@ output.
 | `burn-coverage` | [`docs/guide/burn-op-coverage.md`](../docs/guide/burn-op-coverage.md). `--check` also fails on an unsupported method without a reason in `src/burn_coverage.rs`, or a stale one. |
 | `check-isa-sources` | Parses `Bits32.py` and reports what it holds. |
 | `check-no-sim-in-ship` | No `SHIPPABLE` crate (`src/ship.rs`) reaches the simulator, burn-flex (`tt-mnist` is exempt) or a dev-only feature (`dev-lock`, `ttinsn-experiment`), and every workspace crate is classified. |
-| `check-quality` | Each crate's Clippy allowances, environment reads, `unwrap`, `expect` and panics outside tests, undocumented `unsafe` and files over 1,000 lines against the ceilings in `quality-ratchet.toml`; that `tt-isa` and `tt-firmware` have no external dependency; and that every relative link, anchor and file name in backticks in the tracked Markdown leads somewhere. `--list [CRATE]` prints every hit, `--tighten` lowers the ceilings to the present counts and never raises one. `--help` defines each count. |
+| `check-quality` | Each crate's Clippy allowances, functions with too many arguments, environment reads and `unwrap` outside tests, `expect` and panics where a request, a file or the hardware can be at fault, undocumented `unsafe` and files over 2,500 lines against the ceilings in `quality-ratchet.toml`; that `tt-isa` and `tt-firmware` have no external dependency; and that every relative link, anchor and file name in backticks in the tracked Markdown leads somewhere. `--list [CRATE]` prints every hit, `--tighten` lowers the ceilings to the present counts and never raises one. `--help` defines each count. |
 | `check-no-flex-in-backend` | `burn-tt` has no Flex dependency, its tests included. |
 
 ## Running on cards
