@@ -172,7 +172,8 @@ pub fn with_device(config: Config, f: impl FnOnce(TtDevice)) {
 }
 
 /// [`with_device`] with the on-disk caches off (`TT_CACHE=0`): for a gate that counts captures or
-/// their ops, which a plan kept by an earlier process on the same card halves.
+/// reads the plans they make. Under a plan kept by an earlier process on the card a trace is
+/// captured once, with no plan pass.
 #[track_caller]
 pub fn with_device_uncached(config: Config, f: impl FnOnce(TtDevice)) {
     // In the forked child, before its session reads the caches: the test's process keeps its own.

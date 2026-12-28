@@ -1572,7 +1572,7 @@ fn a_decoder_s_attention_operands_stay_in_l1_bit_for_bit() {
     use tt_kernels::residency::{Place, Reason};
     use tt_models::generate::{Shapes, TracedGenerator};
     use tt_models::llama::{Llama, LlamaConfig};
-    use tt_tests::burn_device::{with_device, Config};
+    use tt_tests::burn_device::{with_device_uncached, Config};
     let config = LlamaConfig {
         // `o`'s `K` of 1,024 reads its `A` as a packed row (`PACKED_A_K_TILES`), the 1.7B's path;
         // a narrower product gathers the context, which has no L1 path.
@@ -1599,7 +1599,7 @@ fn a_decoder_s_attention_operands_stay_in_l1_bit_for_bit() {
         tiles: Some(burn_tt::TileChoice::All),
         ..Config::default()
     };
-    with_device(every, |d: TtDevice| {
+    with_device_uncached(every, |d: TtDevice| {
         burn_tt::set_count_trace_bytes(d, true).unwrap();
         let model = Llama::<Tt>::new(&config, &d).fused();
         // A step attends whole tiles of positions to run attention as one op (`attention::fits`).
