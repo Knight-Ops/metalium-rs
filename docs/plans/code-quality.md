@@ -202,13 +202,13 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
   - Unify parallel mappers onto `parallel::par_map`; migrate 20 `env::var` reads to `KernelConfig`; replace `Result<_, String>` with `KernelError`.
 - **Gate:** `cargo test -p tt-kernels` + residency/barrier/trace-snapshot simulator gates.
 
-### `W2.G` — `profile_mode.rs` (8.9k LOC), `mesh.rs` (3.1k LOC) & `dm`/`link`/`shard`/`runtime`
-- **Owned files:** `crates/tt-kernels/src/{profile_mode.rs,profile_mode/**,mesh.rs,mesh/**,mesh_trace.rs,dm.rs,link.rs,shard.rs,channel.rs,runtime.rs}`.
+### `W2.G` — `profile_mode`, `mesh` & `dm`/`link`/`channel`/`shard`/`runtime`
+- **Owned files:** `crates/tt-kernels/src/{profile_mode.rs,profile_mode/**,mesh.rs,mesh/**,mesh_trace.rs,dm.rs,dm/**,link.rs,link/**,shard.rs,channel.rs,channel/**,runtime.rs,runtime/**}`.
 - **Scope:**
-  - Move `CounterTable`, `OpBytes`/`Touched`, stamp attribution, NC/pipe splicing (`unit_pipes` 298L), `Profiler`, and 2,374-LOC `impl ProfileReport` into `profile_mode/` submodules; encapsulate ~90 raw `pub` fields on `ProfileReport`/`TraceSamples`/`OpInfo`; replace stringly `CounterTable::named(&str)` with an enum.
-  - Split `mesh.rs` (3,107L) → `mesh/{mod,card,links,workers,collectives,trace,ranges}.rs`; fix `len_without_is_empty` and `mesh/meter.rs` `#![allow(clippy::needless_range_loop)]`.
+  - `profile_mode.rs` is split by subject into `profile_mode/` (`attribute`, `barriers`, `reads`, `pipes`, `samples`, `profiler`, `report`, ...): encapsulate ~90 raw `pub` fields on `ProfileReport`/`TraceSamples`/`OpInfo` (`profile_mode.rs`, `profile_mode/samples.rs`); replace stringly `CounterTable::named(&str)` (`profile_mode/counters.rs`) with an enum; cut `unit_pipes` (`profile_mode/pipes.rs`, 298L).
+  - `mesh.rs` is split into `mesh/{diagnose,error,exchange,lane,proof,stream,trace,transfers,workers}.rs`: fix `len_without_is_empty` (`mesh.rs`) and `mesh/meter.rs` `#![allow(clippy::needless_range_loop)]`.
   - Box `Session<T>` inside `shard::Owner<T>` to eliminate `#[allow(clippy::large_enum_variant)]`.
-  - Remove 14 `too_many_arguments` (`link.rs` 11, `shard.rs` 3); migrate `dm.rs`/`mesh.rs` `env::var` reads to `KernelConfig`; replace `channel.rs`/`shard.rs` library `panic!` with `KernelError`.
+  - Remove 14 `too_many_arguments` (`link/{start,ring,queue}.rs` 11, `shard.rs` 3); migrate the `env::var` reads of `dm/{start,check,stall}.rs` and `mesh/stream.rs` to `KernelConfig`; replace `channel.rs`/`shard.rs` library `panic!` with `KernelError`.
 - **Gate:** `cargo test -p tt-kernels`, `cargo xtask profile` smoke test on existing profile capture.
 
 ### Wave 2 Barrier

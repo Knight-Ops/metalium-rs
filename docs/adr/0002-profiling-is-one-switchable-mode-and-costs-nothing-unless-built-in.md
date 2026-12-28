@@ -4,6 +4,8 @@ title: "Profiling is one switchable mode, and costs nothing unless built in"
 status: "accepted"
 affected_paths:
   - "crates/tt-kernels/src/profile_mode.rs"
+  - "crates/tt-kernels/src/profile_mode/options.rs"
+  - "crates/tt-kernels/src/profile_mode/profiler.rs"
   - "crates/tt-kernels/src/session.rs"
   - "crates/burn-tt/src/profile.rs"
   - "crates/tt-firmware/src/mover.rs"
