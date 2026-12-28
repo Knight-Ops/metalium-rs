@@ -10,36 +10,31 @@ The model: [README](../../crates/tt-models/src/glimmer/README.md). Products and 
 
 ## Where it stands
 
-| | Four layers | A layer more | Whole model, 52 layers |
-|---|--:|--:|--:|
-| A round, as built | 22.7-23.0 ms (`1798427097`, `1798427193`) | 1.13 ms (12 layers: 31.85, `1798437170`) | 73.64 ms (`1798438419`) |
-| Its reads at 487 GB/s | 11.7 ms (5.71 GB a card) | 0.66 ms (322 MB) | ~33 ms (16.2 GB a card) |
-| Its reads free | 13.9-14.2 ms (`1798429906`, `1798429970`) | 0.56 ms (12 layers: 18.58, `1798437224`) | ~41 ms, from the slope |
-| Ratio to the floor | 2.0 | 1.7 | 2.2 |
+The whole model takes **72.5 ms** a round (`1798447842`); its reads, 16.2 GB a card at 487 GB/s, take ~33. What the weights' reads cost, measured
+with them made free ([log](../learnings/performance-log.md#a-first-chunk-of-weights-read-under-attention-and-what-read-ahead-can-give-2026-12-28-cards-0-and-1)):
 
-- **Verdict: not converged; it needs a structural change.** The ratio is over 1.8, and 281 small ops take 26.5% of the
-  four layers' op time (profile `1798419711`). Tuning one op at a time will not close the gap.
-- **A layer's reads and its other work run almost one after the other.** They need 0.66 and 0.56 ms, 1.22 together, and
-  the layer takes 1.13: about 0.1 ms of the reads is hidden.
-- **So the ceiling of this plan is ~41 ms a round,** the whole model with every read hidden, against 74. No schedule
-  reaches it; it says the lead is large, not how much of it can be had. The slope puts the whole model as built at
-  76.9 ms, and it measured 75.9 (`1798424064`).
-- The runs of four and twelve layers have the draft's filter composed, which costs about 2 ms a round; the whole
-  model's has it as one op.
+| A round | 4 layers | 12 layers | A layer more | 52 layers, by the slope |
+|---|--:|--:|--:|--:|
+| No read-ahead | 21.1 ms | 30.8 | 1.21 | ~79 |
+| Two chunks read ahead | 20.8 | 29.7 | 1.12 | ~74 |
+| Those two chunks free | 18.8 | 26.7 | 1.00 | ~67 |
+| Every chunk free | 13.7 | 18.9 | 0.65 | ~45 |
 
-**What holds the reads back is not proven.** A product reads at most its first two chunks ahead (`BUSY_PREFETCH`), and
-those must fit its ring in L1. But a round with no weights read ahead was only about 0.4 ms slower than 22.8
-(`1798426369`), so today's read-ahead buys little, and on another model more room for `B` did not help
-([failed-approaches.md](../learnings/failed-approaches.md#prefetch-streams-credits-and-overlap)).
+- **Verdict: not converged; it needs a structural change.** The ratio to the floor is 2.2, over 1.8, and 281 small ops take 26.5% of the
+  four layers' op time (profile `1798419711`).
+- **Read-ahead works, and is short of room.** It is worth ~5 ms. A product reads at most two chunks ahead, what its ring in L1 holds: of
+  `gate|up`'s eight, `down`'s six and the head's 26.
+- **The present ring is nearly used up.** It could give ~7 ms if its two chunks cost nothing, and `o`, the one product whose read-ahead was
+  refused, has had its share (1.1 ms).
+- **The rest, ~22 ms, is in later chunks.** A product reads them itself, `gate|up` and the head near the card's full rate already, so only
+  reading them under other ops can hide them, and they need a place in L1 until then.
 
 ## Work, in order
 
-- [ ] **Bound the idea before building it.** Time a round four ways: read-ahead off (`TT_BUSY_PREFETCH=0`), as built,
-  every product's first two chunks free, every read free. The third is the most the present ring can give, and the
-  fourth the most any ring can. Explain why read-ahead buys only 0.4 ms today.
-- [ ] **Decide.** Go on only if a schedule that could be built would gain at least 3 ms of the round. Otherwise record
-  the bound in `failed-approaches.md` and delete this plan.
-- [ ] **A short design, signed off by the owner before code:** under which ops a product's reads may start, where they
+- [ ] **Size the gain a larger ring could have.** For each product: how long GDDR is idle before it, how much L1 the ops there leave free on
+  its units and on others, and so how many more chunks could be read. Take the times from a profile, not from a model of them.
+- [ ] **Decide.** Go on only if that is at least 3 ms of the round. Otherwise record the bound in `failed-approaches.md` and delete this plan.
+- [ ] **A short design, signed off by the owner before code:** under which ops a product's later chunks may be read, where they
   land in L1, and what proves that nothing in use is overwritten.
 - [ ] **Build it in `tt-kernels`** (`Session`'s `busy_start` and `early_start`, `PrefetchAnchor`), with a simulator gate
   whose control overwrites a live buffer. Screen on four layers, then the whole model, then a Qwen4 step.
@@ -58,7 +53,7 @@ those must fit its ring in L1. But a round with no weights read ahead was only a
   cards are held.
 
 The probes and the arms' scripts are on the development host, `target/glimmer-long/` of the main checkout
-(`probe-free-reads-and-heads.patch`, `arms/`). They are not for merging.
+(`probe-free-reads-and-heads.patch`, `probe-first-chunks-free.patch` for the first chunks alone, `arms/`). They are not for merging.
 
 ## Smaller leads
 

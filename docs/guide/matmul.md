@@ -126,6 +126,9 @@ A stale or different choice costs speed, never bits: every schedule keeps the sa
   once their own reads are out. The cap is 2 reads, or 1 with weights laid by column, whose requests are larger: more
   would slow the small op they run beside. Prefetched reads have their own transaction id, so an op that drains its
   reads does not wait for them.
+  A one-row blocked product reads up to two chunks ahead, one a half of `B`'s ring. The first chunk's half is the upper
+  one, at the arena's end: an op that plans below it lets the first chunk be read, and that is the one the product waits
+  for.
 - **Fewer units for one-row products.** From 32 tiles of `K`, a one-row product runs on 64 units with an F32 `B` and
   96 with a packed one. Every unit reads all of `A`, and more units queue on the channels.
 - **Even deal.** The columns of a one-row product are dealt evenly over all of its units, those that read ahead
