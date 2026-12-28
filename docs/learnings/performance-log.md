@@ -490,9 +490,20 @@ bytes, BFP4 640 -> 576, BFP2 384 -> 320. The unpacker's base is 16 bytes before 
 - **Gates.** Simulator: every test file that names a block-float format (50), and `step172`, `step173`, `step205`, `step215`, `step216`, `step219`, `step397`, `step49`. Cards: 19 files,
   103 tests (`1798461733`-`1798461974`), and `step398` on two cards (`1798461981`). `step92` now also checks that a pack leaves the 16 bytes before a tile alone.
 
-**A sampled round is much slower than a greedy one, and has two speeds.** Twelve layers, every slot sampled: ~33 ms in a process that measured its products' blocks itself, 38-39 in one that
-took them from its cache, whichever build. (`1798462485` 32.7 and `1798462802` 38.0 are one build; so are `1798457711` 33.2 and `1798458029` 38.9.) Greedy rounds do not differ. A sampled round
-reads every logit back, 32 rows of 202,048, and draws on the host. What sets the two speeds apart is not known.
+**A sampled round is much slower than a greedy one, and slowest in a server.** It reads every logit back, 32 rows of 202,048 (12.9 MB a card), and draws on the host. Twelve layers, every
+slot sampled, timed inside one build (`1798464887` and `1798465203` build their traces, `1798465526` loads saved ones):
+
+| | builds its traces | loads saved ones |
+|---|--:|--:|
+| a greedy round | 27.8, 28.1 ms | 28.0 |
+| a sampled round | **32.8, 32.8** | **38.7** |
+| page faults in the slower card's download | 0 | 3,158 |
+| that download | 4.3-4.6 ms | 9.3-9.5 |
+| the draws | 0.4-0.5 | 0.3-0.4 |
+
+- A download's 12.9 MB are allocated anew each round. In a process that loaded its traces the allocator gives them back to the kernel each time, so every 4 KiB page faults again; the
+  advice to use 2 MiB pages (`huge_zeroed`) does not help there. A server starts from saved traces.
+- About 2.5 ms of a download is the host laying out tiles, on one thread: it deals tile rows to its threads, and the logits are one tile row.
 
 ## A second read-ahead queued behind the first, and what holds the products' reads (2026-12-28, cards 0 and 1)
 

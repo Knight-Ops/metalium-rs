@@ -31,7 +31,8 @@ tokens costs 5-10 ms more. The measurements: [tiles without padding](../learning
 
 - [ ] **Sampled rounds without the whole vocabulary.** A client that samples as the authors advise (temperature 1, top-k 64, top-p 0.95) makes the host read 32 rows of
   202,048 logits a round and sort them. The card should give each row's largest values and their ids instead; only a sampler that needs more (no top-k, or a larger one) reads all.
-  A draw must be the one the full logits give. Measure a sampled round of the whole model first, and find why a process that takes its block choices from the cache samples 5-6 ms slower.
+  A draw must be the one the full logits give.
+  A process that loads saved traces, as a server does, pays ~10 ms a round for them today, one that builds its own ~5 ([measured](../learnings/performance-log.md#block-float-tiles-without-header-or-padding-2026-12-28-cards-0-and-1)).
 - [ ] **Decide on overlap.** `gate|up`'s read-ahead under attention, behind `o`'s, on more units than its own 90 or in a
   larger ring. An upper bound first, from the L1 that attention and the ops around it leave free. Go on only if it could gain at least 3 ms of the round; otherwise record the bound in `failed-approaches.md`.
 - [ ] **A short design, signed off by the owner before code:** under which ops a product's later chunks may be read, where they
