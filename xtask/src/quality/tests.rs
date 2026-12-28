@@ -217,9 +217,17 @@ fn f() {}
 #[cfg(test)]
 mod tests { #[allow(clippy::a)] fn g() {} }
 #[warn(clippy::a)]
+#[allow(clippy::too_many_arguments)]
 #[cfg_attr(clippy, deny(clippy::a))]
 fn h() { x.allow(clippy::a); }";
     assert_eq!(lines(src, Metric::ClippyAllows), [1, 1, 2, 2, 3, 3, 5, 9]);
+    // Counted by itself, and not in tests.
+    let src = "#[allow(clippy::too_many_arguments, clippy::a)]
+fn f() {}
+#[cfg(test)]
+mod tests { #[allow(clippy::too_many_arguments)] fn g() {} }";
+    assert_eq!(lines(src, Metric::ManyArguments), [1]);
+    assert_eq!(lines(src, Metric::ClippyAllows), [1]);
 }
 
 #[test]
@@ -242,6 +250,12 @@ fn var(x: u8) {}";
         lines("pub use std::env::var as read;", Metric::EnvReads),
         [1]
     );
+    // A test's own reads do not count, inline or in a file of its own.
+    let tests = "use std::env::var;
+fn f() { var(\"A\"); }
+#[cfg(test)]
+mod tests { pub use std::env::vars as all; fn g() { std::env::var(\"A\"); } }";
+    assert_eq!(lines(tests, Metric::EnvReads), [2]);
     // Without the import, `var` is any function.
     assert_eq!(lines("fn f() { var(1); }", Metric::EnvReads), [0usize; 0]);
 }
@@ -418,6 +432,35 @@ fn length_leaves_out_tests_and_generated_files_and_only_notes_a_middling_one() {
     ]);
     assert_eq!(found.crates["a"].noted_files, noted);
     assert!(found.crates["tt-isa"].long_files.is_empty());
+}
+
+#[test]
+fn an_invariant_counts_only_where_something_outside_can_break_it() {
+    let says = "fn f() { x.expect(\"made above\"); panic!(); y.unwrap(); std::env::var(z); }";
+    let found = survey(
+        &workspace(&[
+            ("crates/a/src/lib.rs", says),
+            ("crates/a/src/load.rs", says),
+            ("crates/a/src/model/loader/shard.rs", says),
+            ("crates/a/src/reload.rs", says),
+            ("crates/a/tests/x.rs", says),
+        ]),
+        |_| false,
+    )
+    .unwrap();
+    let paths = |metric: Metric| -> Vec<&str> {
+        let hits = found.crates["a"].found.iter();
+        hits.filter(|f| f.metric == metric)
+            .map(|f| f.path.as_str())
+            .collect()
+    };
+    let loaders = ["crates/a/src/load.rs", "crates/a/src/model/loader/shard.rs"];
+    assert_eq!(paths(Metric::Expects), loaders);
+    assert_eq!(paths(Metric::Panics), loaders);
+    // Not in the integration test, and in every other file.
+    assert_eq!(paths(Metric::Unwraps).len(), 4);
+    assert_eq!(paths(Metric::EnvReads).len(), 4);
+    assert!(Metric::Expects.counts_in("crates/tt-serve/src/api.rs"));
 }
 
 #[test]

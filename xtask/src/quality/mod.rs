@@ -40,10 +40,16 @@ usage: cargo xtask check-quality [--tighten | --list [<crate>]...]
   Holds each crate to its ceilings in xtask/quality-ratchet.toml:
 
   clippy_allows        lints named by `allow` or `expect` attributes (through cfg_attr too)
-                       and by the crate's [lints] table: clippy::* and `warnings`
-  env_reads            std::env::var, var_os, vars and vars_os outside config.rs and config/
-  expects              .expect() and .expect_err(), not in test code
-  panics               panic!, unreachable!, todo!, unimplemented! and panic_any, not in test code
+                       and by the crate's [lints] table: clippy::* but too_many_arguments, and
+                       `warnings`
+  env_reads            std::env::var, var_os, vars and vars_os outside config.rs and config/, not in
+                       test code
+  expects              .expect() and .expect_err(), not in test code, where a request, a file or the
+                       hardware can be at fault: tt-serve, tt-device, tt-kmd, and the loaders of any
+                       crate (load.rs, loader.rs, checkpoint.rs and folders of those names).
+                       Elsewhere one that states what holds is good code, and is not counted
+  many_arguments       functions let off clippy::too_many_arguments, not in test code
+  panics               panic!, unreachable!, todo!, unimplemented! and panic_any, in the same places
   undocumented_unsafe  unsafe blocks and impls without a `// SAFETY:` comment right above them
                        or above their statement
   unwraps              .unwrap() and .unwrap_err(), not in test code
@@ -82,6 +88,12 @@ const DEPENDENCY_FREE: &[(&str, &[&str])] = &[
     ("crates/tt-firmware/Cargo.toml", &["tt-isa"]),
 ];
 
+/// The crates whose input comes from outside: requests, the driver and the card.
+const OUTSIDE_INPUT_CRATES: &[&str] = &["crates/tt-device/", "crates/tt-kmd/", "crates/tt-serve/"];
+
+/// The files and folders that read a model's files, in any crate.
+const LOADERS: &[&str] = &["load", "loader", "checkpoint"];
+
 /// Documents whose file names are history and stay as they were. Their links are checked.
 const HISTORY: &[&str] = &["docs/learnings/performance-log.md"];
 
@@ -90,6 +102,7 @@ enum Metric {
     ClippyAllows,
     EnvReads,
     Expects,
+    ManyArguments,
     Panics,
     UndocumentedUnsafe,
     Unwraps,
@@ -99,6 +112,7 @@ const METRICS: &[Metric] = &[
     Metric::ClippyAllows,
     Metric::EnvReads,
     Metric::Expects,
+    Metric::ManyArguments,
     Metric::Panics,
     Metric::UndocumentedUnsafe,
     Metric::Unwraps,
@@ -110,6 +124,7 @@ impl Metric {
             Self::ClippyAllows => "clippy_allows",
             Self::EnvReads => "env_reads",
             Self::Expects => "expects",
+            Self::ManyArguments => "many_arguments",
             Self::Panics => "panics",
             Self::UndocumentedUnsafe => "undocumented_unsafe",
             Self::Unwraps => "unwraps",
@@ -118,8 +133,24 @@ impl Metric {
 
     /// Whether test code may do it freely.
     fn is_for_shipped_code(self) -> bool {
-        matches!(self, Self::Expects | Self::Panics | Self::Unwraps)
+        matches!(
+            self,
+            Self::EnvReads | Self::Expects | Self::ManyArguments | Self::Panics | Self::Unwraps
+        )
     }
+
+    /// Whether it counts in the file at `path`: a stated invariant is a defect only where something outside the program
+    /// can break it.
+    fn counts_in(self, path: &str) -> bool {
+        !matches!(self, Self::Expects | Self::Panics) || takes_outside_input(path)
+    }
+}
+
+fn takes_outside_input(path: &str) -> bool {
+    OUTSIDE_INPUT_CRATES.iter().any(|c| path.starts_with(c))
+        || path
+            .split('/')
+            .any(|part| LOADERS.contains(&part.trim_end_matches(".rs")))
 }
 
 /// One counted hit, by its path from the root.
@@ -442,7 +473,7 @@ fn survey(texts: &Texts, exists: impl Fn(&str) -> bool) -> Result<Survey, String
         let counts = out.crates.entry(name(folder)).or_default();
         let is_test = tests.contains(path.as_str());
         for hit in &source.hits {
-            if !(is_test && hit.metric.is_for_shipped_code()) {
+            if hit.metric.counts_in(path) && !(is_test && hit.metric.is_for_shipped_code()) {
                 counts.found.push(Found {
                     metric: hit.metric,
                     path: path.clone(),

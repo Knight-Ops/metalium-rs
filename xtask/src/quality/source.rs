@@ -350,7 +350,12 @@ impl Scan<'_> {
             "allow" | "expect" => {
                 for (a, b) in parts {
                     // `warnings` is every lint that warns, Clippy's included.
-                    if lx.ident(a) == "clippy" || (lx.ident(a) == "warnings" && a + 1 == b) {
+                    if lx.ident(a) == "clippy" && lx.text(b - 1) == "too_many_arguments" {
+                        // Test code may do it freely, unlike the other lints.
+                        if !self.test[a] {
+                            self.hit(Metric::ManyArguments, a);
+                        }
+                    } else if lx.ident(a) == "clippy" || (lx.ident(a) == "warnings" && a + 1 == b) {
                         self.hit(Metric::ClippyAllows, a);
                     }
                 }
@@ -446,7 +451,7 @@ impl Scan<'_> {
                     }
                     ["std", "env", f] if ENV_READS.contains(&f) => {
                         // Exported again, its calls elsewhere no longer show where they read.
-                        if public {
+                        if public && !self.test[i] {
                             self.hit(Metric::EnvReads, i);
                         }
                         functions.push(import.name);
@@ -460,7 +465,7 @@ impl Scan<'_> {
         }
         for (i, in_use) in in_use.into_iter().enumerate() {
             let name = lx.ident(i);
-            if name.is_empty() || in_use {
+            if name.is_empty() || in_use || self.test[i] {
                 continue;
             }
             let by_path = ENV_READS.contains(&name)
