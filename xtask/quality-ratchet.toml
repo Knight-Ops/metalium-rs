@@ -85,7 +85,7 @@ unwraps = 1
 
 [crates.tt-kernels]
 clippy_allows = 19
-env_reads = 57
+env_reads = 56
 expects = 0
 many_arguments = 126
 panics = 0
@@ -148,7 +148,7 @@ unwraps = 6
 
 [crates.tt-serve]
 clippy_allows = 1
-env_reads = 1
+env_reads = 0
 expects = 16
 many_arguments = 0
 panics = 5
