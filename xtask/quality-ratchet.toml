@@ -182,7 +182,6 @@ unwraps = 53
 "src/inkling.rs" = 4146
 "src/llama.rs" = 1505
 "src/pipeline.rs" = 2954
-"src/qwen35.rs" = 3411
 "src/qwen4/model.rs" = 2754
 "src/qwen4/ple.rs" = 1421
 
