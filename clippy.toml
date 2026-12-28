@@ -1,0 +1,6 @@
+# The thresholds of `.agents/skills/rust-code-quality/SKILL.md`, "Structural Budgets". The firmware workspace reads this
+# file too.
+too-many-arguments-threshold = 7
+enum-variant-size-threshold = 200
+# Takes effect where `clippy::too_many_lines` is turned on, which no build does yet.
+too-many-lines-threshold = 120
