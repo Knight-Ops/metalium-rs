@@ -128,7 +128,6 @@ unwraps = 843
 "src/sfpu/interp.rs" = 1044
 "src/sfpu/kernel.rs" = 1139
 "src/sfpu/mod.rs" = 1245
-"src/sfpu/ops.rs" = 6763
 "src/sfpu/reduce.rs" = 2058
 "src/sfpu/sort.rs" = 1368
 "src/tensor.rs" = 19474
