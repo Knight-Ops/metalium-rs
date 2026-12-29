@@ -9,7 +9,7 @@ use super::decoder::ShardedDecoder;
 use super::stage::Pass;
 use super::{Entered, SlotTime, TracedPipeline};
 use crate::generate::{
-    check_sampler, choose_among, Draws, GenerateError, Key, Sampler, TracedBackend,
+    check_room, check_sampler, choose_among, Draws, GenerateError, Key, Sampler, TracedBackend,
 };
 use crate::parallel::StateTraces;
 
@@ -62,12 +62,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
         let mut first = None;
         let mut entered = None;
         if let Some((slot, (token, position))) = begins {
-            if position >= self.shapes.max_len {
-                return Err(GenerateError::Capacity {
-                    needed: position + 1,
-                    max_len: self.shapes.max_len,
-                });
-            }
+            check_room(position + 1, self.shapes.max_len)?;
             let guessed = self.guess(slot, token, position)?;
             let tokens = guessed.unwrap_or_else(|| vec![token]);
             let (e, pass) = self.enter(slot, tokens, position)?;
@@ -145,12 +140,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
         position: usize,
         which: &[usize],
     ) -> Result<Vec<OutputPayload>, GenerateError> {
-        if position >= self.shapes.max_len {
-            return Err(GenerateError::Capacity {
-                needed: position + 1,
-                max_len: self.shapes.max_len,
-            });
-        }
+        check_room(position + 1, self.shapes.max_len)?;
         let t0 = Instant::now();
         let (entered, first) = self.enter(0, vec![token], position)?;
         let out = self.through(&entered, first, which, t0)?;

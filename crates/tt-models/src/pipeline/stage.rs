@@ -533,14 +533,11 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> Stage<'m, M, B> {
         else {
             return Ok(());
         };
-        if lane.catch_up.borrow_mut().before(len) {
+        lane.catch_up.borrow_mut().ready(len, || {
             let start = vec![InputPayload::Bits(vec![0])];
-            if let Err(e) = lane.set.replay(Key::CatchUp, start, &[]) {
-                lane.catch_up.borrow_mut().forget();
-                return Err(e.into());
-            }
-        }
-        Ok(())
+            lane.set.replay(Key::CatchUp, start, &[])?;
+            Ok(())
+        })
     }
 
     pub(super) fn footprint(&self) -> Result<burn_tt::SetFootprint<String>, GenerateError> {

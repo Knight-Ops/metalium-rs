@@ -4,7 +4,13 @@ use burn::tensor::backend::Backend;
 use burn::tensor::{Int, Tensor, TensorData, TensorPrimitive};
 use burn_tt::{InputPayload, OutputPayload, Tt, TtBackend, TtDevice, TtError, TtTensor};
 
+use super::config::{config, ChunkReuse};
+#[cfg(doc)]
+use super::decoder::FixedShapeDecoder;
+use super::sampler::greedy;
 use super::shapes::Chunk;
+#[cfg(doc)]
+use super::traced::TracedGenerator;
 use super::GenerateError;
 
 pub(crate) fn ids<B: Backend>(tokens: &[i32], device: &B::Device) -> Tensor<B, 2, Int> {
@@ -14,10 +20,6 @@ pub(crate) fn ids<B: Backend>(tokens: &[i32], device: &B::Device) -> Tensor<B, 2
 pub(crate) fn index<B: Backend>(i: usize, device: &B::Device) -> Tensor<B, 1, Int> {
     Tensor::from_data(TensorData::new(vec![i as i32], [1]), device)
 }
-#[cfg(doc)]
-use super::decoder::FixedShapeDecoder;
-#[cfg(doc)]
-use super::traced::TracedGenerator;
 
 /// A backend whose steps a [`TracedGenerator`] captures: `TtBackend`, and `burn_tt::Tt` (burn-fusion
 /// over it), whose tensors resolve to the device's own. Resolving inside a capture runs what the
@@ -62,6 +64,20 @@ pub(crate) fn float<B: TracedBackend, const D: usize>(t: Tensor<B, D>) -> TtTens
     }
 }
 
+/// A cache's state as the device tensors a trace reads and writes.
+pub(crate) fn native_state<B: TracedBackend>(state: Vec<Tensor<B, 4>>) -> Vec<TtTensor> {
+    state.into_iter().map(float).collect()
+}
+
+/// A trace's outputs where the greedy token is chosen on the card: its logits, then each row's token.
+/// A sampler draws on the card too, from the logits where the trace left them
+/// ([`TracedGenerator::decode_token`]): its sort's programs, all held by a capture, would not fit the
+/// program cache beside a model's traces.
+pub(crate) fn chosen_on_card<B: TracedBackend>(y: Tensor<B, 2>) -> Vec<TtTensor> {
+    let next = greedy(y.clone());
+    vec![float(y), B::int_native(next.into_primitive())]
+}
+
 /// A float trace input made on `B`, resident, as the device tensor the trace reads.
 pub(crate) fn float_input<B: TracedBackend, const D: usize>(t: &Tensor<B, D>) -> TtTensor {
     let t = float(t.clone());
@@ -97,12 +113,11 @@ pub(crate) fn with_chunk_reuse<T>(
     device: &TtDevice,
     capture: impl FnOnce() -> Result<T, GenerateError>,
 ) -> Result<T, GenerateError> {
-    let reuse = std::env::var("TT_CHUNK_REUSE").ok();
-    let was = match reuse.as_deref() {
-        Some("0") => None,
+    let was = match config().chunk_reuse {
+        ChunkReuse::Off => None,
         asked => match burn_tt::set_capture_reuse(*device, true) {
             Ok(was) => Some(was),
-            Err(TtError::Unsupported { .. }) if asked != Some("1") => None,
+            Err(TtError::Unsupported { .. }) if asked != ChunkReuse::Required => None,
             Err(e) => return Err(e.into()),
         },
     };

@@ -215,10 +215,10 @@ impl Shapes {
             sorted(&self.prefixes),
         );
         let max_len = self.max_len;
-        if chunks.is_empty() {
+        let Some(&largest) = chunks.last() else {
             return Err(GenerateError::Refused("no chunk sizes".into()));
-        }
-        let fits = |v: &[usize]| v[0] > 0 && *v.last().unwrap() <= max_len;
+        };
+        let fits = |v: &[usize]| v.iter().all(|&len| len > 0 && len <= max_len);
         if !fits(&chunks) {
             return Err(GenerateError::Refused(format!(
                 "chunk sizes {chunks:?} for a cache of {max_len} positions"
@@ -227,7 +227,6 @@ impl Shapes {
         // A chunk writes its rows only (`FixedCache::chunk_write`), so none may fall past the
         // cache: [`schedule`] starts every chunk but the last on a multiple of the largest, and
         // the last at most the largest long, so a cache a multiple of the largest holds them all.
-        let largest = *chunks.last().unwrap();
         if max_len % largest != 0 {
             return Err(GenerateError::Refused(format!(
                 "a cache of {max_len} positions for chunks of up to {largest}: it must be a \
@@ -302,11 +301,15 @@ pub(crate) fn check_request(
             prompt.len()
         )));
     }
-    let needed = prompt.len() + steps - 1;
-    if needed > max_len {
-        return Err(GenerateError::Capacity { needed, max_len });
+    check_room(prompt.len() + steps - 1, max_len)
+}
+
+/// Refuses what needs more positions than the cache's `max_len`.
+pub(crate) fn check_room(needed: usize, max_len: usize) -> Result<(), GenerateError> {
+    match needed <= max_len {
+        true => Ok(()),
+        false => Err(GenerateError::Capacity { needed, max_len }),
     }
-    Ok(())
 }
 
 /// A chunk's tokens, padded with id 0.

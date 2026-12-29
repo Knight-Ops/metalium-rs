@@ -40,6 +40,19 @@ impl CatchUp {
         run
     }
 
+    /// Before a pass attending to `len` positions: `run` the catch-up where it needs one
+    /// ([`Self::before`]). After an error the next such pass runs it again.
+    pub(crate) fn ready(
+        &mut self,
+        len: usize,
+        run: impl FnOnce() -> Result<(), GenerateError>,
+    ) -> Result<(), GenerateError> {
+        if self.before(len) {
+            run().inspect_err(|_| self.forget())?;
+        }
+        Ok(())
+    }
+
     /// The state changed other than by passes: the next longer pass catches up.
     pub(crate) fn forget(&mut self) {
         self.current = false;

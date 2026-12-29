@@ -410,16 +410,12 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     /// Before a pass of `set` attending to `len` positions: replay [`Key::CatchUp`] where the
     /// pass is the first longer one ([`FixedShapeDecoder::catch_up_past`]) since a shorter one.
     fn catch_up(&self, set: usize, len: usize) -> Result<(), GenerateError> {
-        if self.catch_up[set].borrow_mut().before(len) {
-            let run = self.sets[set]
+        self.catch_up[set].borrow_mut().ready(len, || {
+            self.sets[set]
                 .get(Key::CatchUp)
                 .expect("a model that catches up has its trace")
-                .run_outputs(vec![InputPayload::Bits(vec![0])], &[]);
-            if let Err(e) = run {
-                self.catch_up[set].borrow_mut().forget();
-                return Err(e.into());
-            }
-        }
-        Ok(())
+                .run_outputs(vec![InputPayload::Bits(vec![0])], &[])?;
+            Ok(())
+        })
     }
 }

@@ -28,6 +28,7 @@ use burn::tensor::backend::Backend;
 use burn::tensor::Tensor;
 use burn_tt::TtError;
 
+mod config;
 mod decoder;
 mod fixed;
 mod host_rows;
@@ -58,14 +59,14 @@ pub use sampler::{
     DENSE, REACH,
 };
 pub(crate) use sequence::{Earlier, History};
-pub(crate) use shapes::{check_request, padded, schedule_from};
+pub(crate) use shapes::{check_request, check_room, padded, schedule_from};
 pub use shapes::{
     probe_refuse_chunks_from, schedule, score_cap, Chunk, Shapes, LARGEST_DEFAULT_CHUNK, LONG_CACHE,
 };
 pub use trace_io::TracedBackend;
 pub(crate) use trace_io::{
-    chunk_inputs, clear_unprotected_programs, float, float_input, ids, index, input, landed,
-    logits, snapshot_point, token, with_chunk_reuse,
+    chosen_on_card, chunk_inputs, clear_unprotected_programs, float, float_input, ids, index,
+    input, landed, logits, native_state, snapshot_point, token, with_chunk_reuse,
 };
 pub(crate) use traced::Key;
 pub use traced::TracedGenerator;
@@ -103,7 +104,7 @@ impl Generation {
         let t0 = Instant::now();
         self.logits.push(forward()?);
         self.times.push(t0.elapsed());
-        if std::env::var_os("TT_MODELS_TRACE").is_some() {
+        if config::config().trace {
             eprintln!("forward {}: {:.2?}", self.times.len() - 1, t0.elapsed());
         }
         Ok(())

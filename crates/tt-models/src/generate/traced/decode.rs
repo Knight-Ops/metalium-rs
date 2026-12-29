@@ -10,9 +10,9 @@ use super::super::fixed::generate_fixed;
 #[cfg(doc)]
 use super::super::sampler::choose;
 use super::super::sampler::{check_sampler, choose_among, Draws, Sampler};
-use super::super::shapes::check_request;
 #[cfg(doc)]
 use super::super::shapes::Shapes;
+use super::super::shapes::{check_request, check_room};
 use super::super::trace_io::{logits, token, TracedBackend};
 use super::super::{GenerateError, Generation, Tokens};
 use super::{Key, TracedGenerator};
@@ -79,12 +79,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         draws: &mut Draws,
     ) -> Result<i32, GenerateError> {
         check_sampler(sampler)?;
-        if position >= self.shapes.max_len {
-            return Err(GenerateError::Capacity {
-                needed: position + 1,
-                max_len: self.shapes.max_len,
-            });
-        }
+        check_room(position + 1, self.shapes.max_len)?;
         let len = self.shapes.step_len(position);
         let trace = self.step_trace(len)?;
         let fixed = self.step_payloads(token_in, position)?;
@@ -162,12 +157,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                 tokens.len()
             )));
         }
-        if position + t > self.shapes.max_len {
-            return Err(GenerateError::Capacity {
-                needed: position + t,
-                max_len: self.shapes.max_len,
-            });
-        }
+        check_room(position + t, self.shapes.max_len)?;
         let len = self.shapes.step_len(position + t - 1);
         let trace = self.sets[0]
             .get(Key::Round(len))
@@ -224,12 +214,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     /// One token at `position` (every earlier position already fed): the logits after it, from
     /// the step attending to the fewest positions that include it ([`Shapes::step_len`]).
     pub fn decode(&self, token: i32, position: usize) -> Result<Vec<f32>, GenerateError> {
-        if position >= self.shapes.max_len {
-            return Err(GenerateError::Capacity {
-                needed: position + 1,
-                max_len: self.shapes.max_len,
-            });
-        }
+        check_room(position + 1, self.shapes.max_len)?;
         self.decode_within(token, position, self.shapes.step_len(position))
     }
 

@@ -10,8 +10,8 @@ use super::decoder::StagedDecoder;
 use super::stage::{one, Pass};
 use super::{Entered, TracedPipeline};
 use crate::generate::{
-    check_request, check_sampler, choose_on_host, logits, token, Choices, Draws, GenerateError,
-    Generation, Key, Sampler, Tokens, TracedBackend,
+    check_request, check_room, check_sampler, choose_on_host, logits, token, Choices, Draws,
+    GenerateError, Generation, Key, Sampler, Tokens, TracedBackend,
 };
 use crate::speculative::accept;
 
@@ -180,12 +180,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
                 fed.len()
             )));
         }
-        if position + t > self.shapes.max_len {
-            return Err(GenerateError::Capacity {
-                needed: position + t,
-                max_len: self.shapes.max_len,
-            });
-        }
+        check_room(position + t, self.shapes.max_len)?;
         drop(fed.before(position)?);
         let all = logits(self.pass(tokens, position, 0)?)?;
         fed.extend(tokens);

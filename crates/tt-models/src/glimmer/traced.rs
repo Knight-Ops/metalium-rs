@@ -15,7 +15,7 @@ use rayon::prelude::*;
 
 use super::sharded::{ShardedCache, ShardedGlimmer};
 use crate::generate::{
-    check_sampler, choose_allowed, chunk_inputs, float, input, try_read, Choices, Chunk, Draws,
+    self, check_sampler, choose_allowed, chunk_inputs, input, try_read, Choices, Chunk, Draws,
     GenerateError, Key, Sampler, TracedBackend,
 };
 use crate::parallel::StateTraces;
@@ -126,8 +126,7 @@ fn by_card<const N: usize>(args: [Vec<TtTensor>; N]) -> Vec<Vec<TtTensor>> {
 }
 
 fn native_state<B: TracedBackend>(state: Vec<Vec<Tensor<B, 4>>>) -> Vec<Vec<TtTensor>> {
-    let native = |s: Vec<Tensor<B, 4>>| s.into_iter().map(float).collect();
-    state.into_iter().map(native).collect()
+    state.into_iter().map(generate::native_state).collect()
 }
 
 impl<'m, B: TracedBackend> Traced<'m, B> {

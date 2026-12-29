@@ -10,8 +10,8 @@ use super::super::sharded::ShardedGlimmer;
 use super::plan::Plan;
 use super::{by_card, native_state, on_each, Passed, Set, Traced};
 use crate::generate::{
-    clear_unprotected_programs, float, greedy, landed, names, snapshot_point, GenerateError, Key,
-    TracedBackend,
+    clear_unprotected_programs, float, greedy, landed, names, snapshot_point, try_read,
+    GenerateError, Key, TracedBackend,
 };
 use crate::parallel::with_reuse_on;
 
@@ -157,20 +157,20 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             let positions = on_each::<B, 1>(vec![0; slots], [slots], &devices).0;
             let (stepped, _) = model.step(&tokens, &positions, c, &model.cache(c, slots, c));
             for y in y.into_iter().chain(stepped) {
-                let _ = y.into_data();
+                try_read(y)?;
             }
             for &rows in &plan.checks {
                 let tokens = on_each::<B, 2>(vec![0; slots * rows], [slots, rows], &devices).0;
                 let (y, _) = model.step(&tokens, &positions, c, &model.cache(c, slots, c));
                 for y in y {
-                    let _ = y.into_data();
+                    try_read(y)?;
                 }
             }
             for &rows in &plan.rounds {
                 let last = on_each::<B, 1>(vec![0; slots], [slots], &devices).0;
                 let cache = model.cache(c, slots, c);
                 for y in model.round(&last, &positions, rows, c, &cache).logits {
-                    let _ = y.into_data();
+                    try_read(y)?;
                 }
             }
         }

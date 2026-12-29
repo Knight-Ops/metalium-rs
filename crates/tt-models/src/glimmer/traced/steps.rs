@@ -3,7 +3,7 @@
 use burn_tt::{InputPayload, OutputPayload};
 
 use super::{Chose, Traced, BEST, DRAFTED, LISTS, LOGITS};
-use crate::generate::{Draws, GenerateError, Key, Sampler, TracedBackend};
+use crate::generate::{check_room, Draws, GenerateError, Key, Sampler, TracedBackend};
 use crate::speculative::accept;
 
 impl<'m, B: TracedBackend> Traced<'m, B> {
@@ -203,16 +203,8 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             )));
         }
         // An idle slot's position too must be a row of its own cache.
-        if let Some(p) = positions
-            .iter()
-            .map(|p| p + rows - 1)
-            .find(|&p| p >= self.plan.max_len)
-        {
-            return Err(GenerateError::Capacity {
-                needed: p + 1,
-                max_len: self.plan.max_len,
-            });
-        }
+        let mut needed = positions.iter().map(|p| p + rows);
+        needed.try_for_each(|needed| check_room(needed, self.plan.max_len))?;
         let len = self.plan.len_for(furthest + 1)?;
         let bits = |v: Vec<u32>| InputPayload::Bits(v);
         let inputs = vec![
