@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use super::{command, parse, run_opts, Results, BENCH};
+use super::{command, parse, run_opts, Finished, BENCH};
 use crate::cli::{Args, Command};
 use crate::json::Fields;
 use crate::testrun::Verdict;
@@ -51,7 +51,7 @@ pub fn bench(args: &Args) -> Result<(), String> {
         jsonl_path.display(),
         md_path.display()
     );
-    if results.iter().all(|r| r.2 == Verdict::Pass) {
+    if results.iter().all(|r| r.verdict == Verdict::Pass) {
         Ok(())
     } else {
         Err("a benchmark failed; what the others reported was still collected".into())
@@ -60,14 +60,20 @@ pub fn bench(args: &Args) -> Result<(), String> {
 
 /// Every `BENCH` record the tests printed, a line each with its test, and the results among them as a table under the
 /// first conditions reported.
-fn collect(results: &Results) -> (String, String) {
+fn collect(results: &[Finished]) -> (String, String) {
     let mut jsonl = String::new();
     let mut md = String::from(
         "| test | dev | result | timed | median | unit | p10 | p90 | GB/s | % of peak | peak |\n\
          |---|--:|---|---|--:|---|--:|--:|--:|--:|---|\n",
     );
     let mut conditions = String::new();
-    for (dev, full, verdict, out) in results {
+    for Finished {
+        dev,
+        test: full,
+        verdict,
+        out,
+    } in results
+    {
         let text = std::fs::read_to_string(out).unwrap_or_default();
         for rec in text.lines().filter_map(|l| l.strip_prefix("BENCH ")) {
             let fields = match Fields::parse(rec) {
@@ -125,7 +131,12 @@ mod tests {
         let printed =
             format!("MEASURE x\nBENCH {conditions}\nBENCH {result}\nBENCH {{\"kind\":\"resu\nok\n");
         std::fs::write(&out, printed).unwrap();
-        let results = vec![(1, "bin::path::test".to_string(), Verdict::Pass, out)];
+        let results = [Finished {
+            dev: 1,
+            test: "bin::path::test".to_string(),
+            verdict: Verdict::Pass,
+            out,
+        }];
         let (jsonl, md) = collect(&results);
         std::fs::remove_dir_all(&dir).unwrap();
         let line = |record: &str| {

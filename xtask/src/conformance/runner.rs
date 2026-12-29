@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::{Matmul, Opts};
 use crate::silicon::Log;
-use crate::testrun::{run_one, Built, Verdict};
+use crate::testrun::{run_one, Selected, Verdict};
 use crate::util::unix_secs;
 
 pub(super) struct Ran {
@@ -45,13 +45,10 @@ pub(super) fn write_times(path: &Path, ran: &[Ran]) {
 
 /// The order to start the selection in: longest last time first, a test with none
 /// after them in suite order. Results and outputs keep suite order regardless.
-pub(super) fn slowest_first(
-    selection: &[(String, Built, String)],
-    times: &BTreeMap<String, f64>,
-) -> Vec<usize> {
+pub(super) fn slowest_first(selection: &[Selected], times: &BTreeMap<String, f64>) -> Vec<usize> {
     let mut order: Vec<usize> = (0..selection.len()).collect();
     order.sort_by(|&a, &b| {
-        let t = |i: usize| times.get(&selection[i].0).copied().unwrap_or(0.0);
+        let t = |i: usize| times.get(&selection[i].full).copied().unwrap_or(0.0);
         t(b).total_cmp(&t(a))
     });
     order
@@ -61,7 +58,7 @@ pub(super) fn slowest_first(
 /// them in `order`.
 pub(super) fn run_all(
     o: &Opts,
-    selection: &[(String, Built, String)],
+    selection: &[Selected],
     order: &[usize],
     limits: &BTreeMap<String, Duration>,
     out_dir: &Path,
@@ -90,7 +87,7 @@ pub(super) fn run_all(
                 let Some(&i) = order.get(next.fetch_add(1, Ordering::SeqCst)) else {
                     return;
                 };
-                let (full, bin, test) = &selection[i];
+                let Selected { full, bin, test } = &selection[i];
                 // Long names are cut, and the index keeps them distinct.
                 let stem: String = full.replace("::", "__").chars().take(150).collect();
                 let out = out_dir.join(format!("{i:04}-{stem}.txt"));

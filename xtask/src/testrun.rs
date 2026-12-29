@@ -27,6 +27,26 @@ pub struct Built {
     pub dir: PathBuf,
 }
 
+/// One test to run.
+#[derive(Clone)]
+pub struct Selected {
+    /// `binary::path::name`, as it is filtered and reported.
+    pub full: String,
+    pub bin: Built,
+    /// Its name in the binary.
+    pub test: String,
+}
+
+impl Selected {
+    pub fn new(bin: &Built, test: String) -> Self {
+        Selected {
+            full: format!("{}::{test}", bin.name),
+            bin: bin.clone(),
+            test,
+        }
+    }
+}
+
 /// Build test binaries and return what cargo reports.
 ///
 /// `select` is the package and feature selection, as `cargo test` arguments

@@ -18,6 +18,10 @@ use crate::cli::{self, print, Args, Command};
 use load::{find, find_one, Profile};
 use views::{Answer, By, Filter, Query, Shape};
 
+/// The rate a card's GDDR is held against, GB/s: `tt_kernels::profile_mode`'s `CARD_READ_GBPS` (8 channels of GDDR6 at
+/// 16 Gb/s a pin on a p150).
+pub(crate) const CARD_READ_GBPS: f64 = 512.0;
+
 /// How many rows are printed unless asked otherwise.
 const ROWS: usize = 20;
 

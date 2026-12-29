@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crate::cli::{Args, Command};
 use crate::profile::tsv::{holding, median, summary_ops, Names, Tsv};
+use crate::profile::CARD_READ_GBPS;
 
 pub const COMMAND: Command = Command {
     name: "profile-diff",
@@ -26,9 +27,6 @@ usage: cargo xtask profile-diff <A dir> <B dir>
   Two profiles (a TT_PROFILE directory, or one chip's below it) against each other, B less A:
   each trace's time a replay with the time before it, the programs put back, where the difference
   sits, and the ops that were replaced or changed. Markdown on stdout.";
-
-/// The rate a card's GDDR is held against (`tt_kernels::profile_mode::CARD_READ_GBPS`), bytes a us.
-const CARD_BYTES_A_US: f64 = 512e3;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Op {
@@ -393,7 +391,7 @@ fn mb(bytes: f64) -> f64 {
 /// Why `new` takes longer than `old`, from their bytes alone; empty where bytes do not say.
 fn because(old: &Side, new: &Side) -> String {
     let moved = |s: &Side| s.read + s.write;
-    let floor = moved(new) / CARD_BYTES_A_US;
+    let floor = moved(new) / (CARD_READ_GBPS * 1e3);
     if new.us <= old.us || moved(new) < 1.5 * moved(old) || floor < 0.3 * new.us {
         return String::new();
     }

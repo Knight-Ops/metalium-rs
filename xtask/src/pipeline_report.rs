@@ -42,6 +42,7 @@ use std::path::{Path, PathBuf};
 
 use crate::cli::{Args, Command};
 use crate::profile::tsv::holding;
+use crate::profile::CARD_READ_GBPS;
 
 mod compare;
 mod fit;
@@ -99,10 +100,6 @@ struct Model {
     columns: BTreeMap<String, f64>,
 }
 
-/// The card's GDDR read rate the ideal may not beat, GB/s: `tt_kernels::profile_mode`'s
-/// `CARD_READ_GBPS` (8 channels of GDDR6 at 16 Gb/s a pin on a p150).
-const PEAK_GBPS: f64 = 512.0;
-
 pub fn run(args: &Args) -> Result<(), String> {
     let dir = Path::new(&args.own[0]);
     let source = args.get("--source").unwrap_or("Step(64)");
@@ -121,7 +118,7 @@ pub fn run(args: &Args) -> Result<(), String> {
         columns.insert(class.to_string(), mb);
     }
     let model = Model {
-        peak_gbps: args.number("--peak-gbps")?.unwrap_or(PEAK_GBPS),
+        peak_gbps: args.number("--peak-gbps")?.unwrap_or(CARD_READ_GBPS),
         columns,
     };
     if let Some(other) = args.get("--against") {

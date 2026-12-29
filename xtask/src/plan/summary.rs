@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::json::{Json, Reading};
+use crate::profile::CARD_READ_GBPS;
 
 /// Each trace's totals, as a Markdown table, and what its ops say (`whole`: the trace files, by
 /// name, which alone hold the ops).
@@ -75,9 +76,6 @@ pub(super) fn summary(plan: &Json, whole: &BTreeMap<String, Json>) -> String {
     );
     s
 }
-
-/// `tt_kernels::profile_mode::CARD_READ_GBPS`.
-const CARD_GBPS: f64 = 512.0;
 
 /// A chunk trace's rows, from its name (`Chunk { c: 256, len: 8704 }`, the generation drivers').
 fn chunk_rows(name: &str) -> Option<f64> {
@@ -163,7 +161,7 @@ fn layers(t: &Json) -> String {
     for r in rows {
         let (here, of) = (r["here"].num(), r["of"].num());
         let est = r["est_us"].num() / 1e3;
-        let moved = r["gddr"].num() / CARD_GBPS / 1e6;
+        let moved = r["gddr"].num() / CARD_READ_GBPS / 1e6;
         let row = [est, est * of / here, moved, moved * of / here];
         for (a, x) in all.iter_mut().zip(row) {
             *a += x;
@@ -315,7 +313,7 @@ fn traffic(t: &Json) -> String {
     if bytes == 0.0 || t["traffic"]["read"].arr().is_empty() {
         return String::new();
     }
-    let ms = |b: f64| b / CARD_GBPS / 1e6;
+    let ms = |b: f64| b / CARD_READ_GBPS / 1e6;
     let w = &t["traffic"];
     let parts: Vec<String> = w["summary"]
         .arr()
@@ -325,7 +323,7 @@ fn traffic(t: &Json) -> String {
         .map(|(what, b)| format!("{what} {:.2} GB ({:.0}%)", b / 1e9, 100.0 * b / bytes))
         .collect();
     let mut s = format!(
-        "\n{}: traffic at full speed {:.1} ms ({:.1} MB read, {:.1} MB written, at {CARD_GBPS} GB/s, counted \
+        "\n{}: traffic at full speed {:.1} ms ({:.1} MB read, {:.1} MB written, at {CARD_READ_GBPS} GB/s, counted \
          and not measured): {}.\n\n| bytes | MB | read again, MB | ms at full speed |\n\
          |---|--:|--:|--:|\n",
         t["trace"].str(),

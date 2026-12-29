@@ -31,7 +31,7 @@ usage: cargo xtask bench-diff <before.jsonl> <after.jsonl>
 
 /// One result record: its median and spread, in `unit`.
 #[derive(Clone, Debug, PartialEq)]
-struct Result_ {
+struct Measured {
     unit: String,
     median: f64,
     p10: f64,
@@ -40,7 +40,8 @@ struct Result_ {
     choices: Option<String>,
 }
 
-type Results = BTreeMap<(String, String), Result_>;
+/// By test and key.
+type Results = BTreeMap<(String, String), Measured>;
 
 pub fn run(args: &Args) -> Result<(), String> {
     let [before, after] = [&args.own[0], &args.own[1]];
@@ -70,7 +71,7 @@ fn parse(text: &str) -> Result<Results, String> {
             field(k)?.parse().map_err(|e| at(&format!("{k}: {e}")))
         };
         let key = field("key")?;
-        let r = Result_ {
+        let r = Measured {
             unit: field("unit")?,
             median: number("median")?,
             p10: number("p10")?,
@@ -104,7 +105,7 @@ fn higher_is_better(unit: &str) -> Option<bool> {
     }
 }
 
-fn verdict(b: &Result_, a: &Result_) -> &'static str {
+fn verdict(b: &Measured, a: &Measured) -> &'static str {
     if a.p10 <= b.p90 && b.p10 <= a.p90 {
         return "noise";
     }
@@ -123,8 +124,9 @@ fn table(before_name: &str, after_name: &str, before: &Results, after: &Results)
          |---|---|---|--:|--:|--:|---|\n"
     );
     let mut only = Vec::new();
-    for ((test, key), b) in before {
-        match after.get(&(test.clone(), key.clone())) {
+    for (name, b) in before {
+        let (test, key) = name;
+        match after.get(name) {
             Some(a) => {
                 if let (Some(x), Some(y)) = (&b.choices, &a.choices) {
                     if x != y {

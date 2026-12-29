@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::cli::{Args, Command};
-use crate::testrun::{build, list_all, run_one, Built, Verdict};
+use crate::testrun::{build, list_all, run_one, Built, Selected, Verdict};
 use crate::util::{unix_secs, workspace_root};
 
 mod bench;
@@ -170,7 +170,7 @@ fn all_devices() -> Result<Vec<u16>, String> {
 pub fn run(args: &Args) -> Result<(), String> {
     let o = parse(args)?;
     let (_, results) = run_opts(&o)?;
-    if results.iter().all(|r| r.2 == Verdict::Pass) {
+    if results.iter().all(|r| r.verdict == Verdict::Pass) {
         Ok(())
     } else {
         Err("silicon suite failed".into())
@@ -195,9 +195,17 @@ pub const BENCH: &[&str] = &[
     "bench_training::",
 ];
 
-type Results = Vec<(u16, String, Verdict, PathBuf)>;
+/// A test that was run.
+struct Finished {
+    dev: u16,
+    /// `binary::path::name`.
+    test: String,
+    verdict: Verdict,
+    /// What it printed.
+    out: PathBuf,
+}
 
-fn run_opts(o: &Opts) -> Result<(u64, Results), String> {
+fn run_opts(o: &Opts) -> Result<(u64, Vec<Finished>), String> {
     let root = workspace_root();
     // Refuse a job its card lock does not cover before building anything (a listing needs no lock).
     let lock = CardLock::from_env();
@@ -213,8 +221,7 @@ fn run_opts(o: &Opts) -> Result<(u64, Results), String> {
     let mut selection = Vec::new();
     for (b, tests) in binaries.iter().zip(list_all(&binaries, o.include_ignored)?) {
         for test in tests {
-            let full = format!("{}::{test}", b.name);
-            selection.push((full, b.clone(), test));
+            selection.push(Selected::new(b, test));
         }
     }
     if !o.filters.is_empty() {
@@ -225,16 +232,15 @@ fn run_opts(o: &Opts) -> Result<(u64, Results), String> {
         let unmatched: Vec<&String> = o
             .filters
             .iter()
-            .filter(|f| !selection.iter().any(|s| s.0.contains(f.as_str())))
+            .filter(|f| !selection.iter().any(|s| s.full.contains(f.as_str())))
             .collect();
         if !unmatched.is_empty() {
             return Err(format!("no test matches the filter(s) {unmatched:?}"));
         }
-        let mut ordered = Vec::new();
+        let mut ordered: Vec<Selected> = Vec::new();
         for f in &o.filters {
             for s in &selection {
-                if s.0.contains(f.as_str()) && !ordered.iter().any(|o: &(String, _, _)| o.0 == s.0)
-                {
+                if s.full.contains(f.as_str()) && !ordered.iter().any(|o| o.full == s.full) {
                     ordered.push(s.clone());
                 }
             }
@@ -245,13 +251,13 @@ fn run_opts(o: &Opts) -> Result<(u64, Results), String> {
         return Err("no tests selected".into());
     }
     if o.list_only {
-        for (full, _, _) in &selection {
-            println!("{full}");
+        for s in &selection {
+            println!("{}", s.full);
         }
         return Ok((0, Vec::new()));
     }
 
-    let names: Vec<String> = selection.iter().map(|s| s.0.clone()).collect();
+    let names: Vec<String> = selection.iter().map(|s| s.full.clone()).collect();
     lock.covers_tests(&names)?;
     if o.dry_run {
         for full in &names {
@@ -278,7 +284,7 @@ fn run_opts(o: &Opts) -> Result<(u64, Results), String> {
 
     let mut results = Vec::new();
     'cards: for &dev in &o.devices {
-        for (full, bin, test) in &selection {
+        for Selected { full, bin, test } in &selection {
             if dev != 0 && card0_only(bin) {
                 println!("dev{dev} SKIP    {full}: runs on card 0 only");
                 continue;
@@ -313,22 +319,36 @@ fn run_opts(o: &Opts) -> Result<(u64, Results), String> {
             ))?;
             println!("dev{dev} {verdict:<7} {secs:>7.2}s  {full}");
             let failed = verdict != Verdict::Pass;
-            results.push((dev, full.clone(), verdict, out_path));
+            results.push(Finished {
+                dev,
+                test: full.clone(),
+                verdict,
+                out: out_path,
+            });
             if failed && !o.keep_going {
                 break 'cards;
             }
         }
     }
 
-    let failures: Vec<_> = results.iter().filter(|r| r.2 != Verdict::Pass).collect();
+    let failures: Vec<_> = results
+        .iter()
+        .filter(|r| r.verdict != Verdict::Pass)
+        .collect();
     println!(
         "\n{} run, {} passed, {} failed",
         results.len(),
         results.len() - failures.len(),
         failures.len()
     );
-    for (dev, full, verdict, out) in &failures {
-        println!("  dev{dev} {verdict} {full}\n    output: {}", out.display());
+    for r in &failures {
+        println!(
+            "  dev{} {} {}\n    output: {}",
+            r.dev,
+            r.verdict,
+            r.test,
+            r.out.display()
+        );
     }
     Ok((stamp, results))
 }

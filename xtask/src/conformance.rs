@@ -23,7 +23,7 @@ use crate::burn_tests;
 use crate::cli::{Args, Command};
 use crate::pin;
 use crate::silicon::{boot_id, preflight, CardLock, Log};
-use crate::testrun::{build, list, Built, Verdict};
+use crate::testrun::{build, list, Built, Selected, Verdict};
 use crate::util::{unix_secs, workspace_root};
 
 mod expected;
@@ -268,16 +268,16 @@ pub fn run(args: &Args) -> Result<(), String> {
         return Err(format!("no test binary named `{unknown}`"));
     }
 
-    let mut selection: Vec<(String, Built, String)> = Vec::new();
+    let mut selection: Vec<Selected> = Vec::new();
     // Every test of the binaries built, selected or not, to tell an entry whose
     // test is gone from one a filter left out.
     let mut every: BTreeSet<String> = BTreeSet::new();
     for b in &binaries {
         for test in list(&b.exe, false)? {
-            let full = format!("{}::{test}", b.name);
-            every.insert(full.clone());
-            if o.filters.is_empty() || o.filters.iter().any(|f| full.contains(f.as_str())) {
-                selection.push((full, b.clone(), test));
+            let s = Selected::new(b, test);
+            every.insert(s.full.clone());
+            if o.filters.is_empty() || o.filters.iter().any(|f| s.full.contains(f.as_str())) {
+                selection.push(s);
             }
         }
     }
@@ -285,8 +285,8 @@ pub fn run(args: &Args) -> Result<(), String> {
         return Err("no tests selected".into());
     }
     if o.list_only {
-        for (full, _, _) in &selection {
-            println!("{full}");
+        for s in &selection {
+            println!("{}", s.full);
         }
         return Ok(());
     }

@@ -52,15 +52,23 @@ pub(crate) fn cost_classes(text: &str) -> Result<BTreeMap<String, [f64; FEATURES
     Ok(out)
 }
 
+/// One trace of one plan.
+#[derive(Clone)]
+struct Estimate {
+    us: f64,
+    ops: usize,
+    /// Its ops of classes the fit did not see.
+    unseen: usize,
+}
+
 /// `cargo xtask plan-estimate`.
 pub fn estimate(args: &Args) -> Result<(), String> {
     let cost = args.need("--cost")?;
     let classes = cost_classes(&std::fs::read_to_string(cost).map_err(|e| format!("{cost}: {e}"))?)
         .map_err(|e| format!("{cost}: {e}"))?;
     let dirs = &args.own;
-    // Each trace's cell a plan: (us, ops, ops of classes the fit did not see).
-    type Cell = Option<(f64, usize, usize)>;
-    let mut table: BTreeMap<String, Vec<Cell>> = BTreeMap::new();
+    // Each trace's estimate a plan, where the plan has the trace.
+    let mut table: BTreeMap<String, Vec<Option<Estimate>>> = BTreeMap::new();
     for (k, d) in dirs.iter().enumerate() {
         for (name, t) in traces(Path::new(d))? {
             let (mut us, mut unseen) = (0.0, 0);
@@ -79,8 +87,11 @@ pub fn estimate(args: &Args) -> Result<(), String> {
                     .map(|(f, c)| f * c)
                     .sum::<f64>();
             }
-            table.entry(name).or_insert_with(|| vec![None; dirs.len()])[k] =
-                Some((us, ops.len(), unseen));
+            table.entry(name).or_insert_with(|| vec![None; dirs.len()])[k] = Some(Estimate {
+                us,
+                ops: ops.len(),
+                unseen,
+            });
         }
     }
     let mut out = format!("cost: {cost}\n\n| trace |");
@@ -93,17 +104,15 @@ pub fn estimate(args: &Args) -> Result<(), String> {
     for (name, cells) in &table {
         out += &format!("| {name} |");
         for (k, c) in cells.iter().enumerate() {
-            out += &match (c, cells[0]) {
-                (Some((us, n, unseen)), Some((base, ..))) if k > 0 => format!(
-                    " {:.3} ms ({:+.1}%), {n} ops, {unseen} unseen |",
-                    us / 1e3,
-                    (us - base) / base * 100.0
-                ),
-                (Some((us, n, unseen)), _) => {
-                    format!(" {:.3} ms, {n} ops, {unseen} unseen |", us / 1e3)
-                }
-                (None, _) => " - |".into(),
+            let Some(Estimate { us, ops, unseen }) = c else {
+                out += " - |";
+                continue;
             };
+            out += &format!(" {:.3} ms", us / 1e3);
+            if let (Some(base), true) = (&cells[0], k > 0) {
+                out += &format!(" ({:+.1}%)", (us - base.us) / base.us * 100.0);
+            }
+            out += &format!(", {ops} ops, {unseen} unseen |");
         }
         out += "\n";
     }
