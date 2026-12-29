@@ -55,14 +55,12 @@
 //! Nothing goes through `f32`. The intermediate is bounded by
 //! [`INT_MATMUL_BUDGET`] elements; above it the op fails naming the shapes.
 
-use super::block_cache::{cast, float, is};
+use super::card_op::{card_op_always, float, int, on_card};
 use super::*;
 use burn_backend::tensor::IndexingUpdateOp;
 use burn_backend::Backend;
-use burn_tensor::{Int, Tensor, TensorPrimitive};
+use burn_tensor::{Int, Tensor};
 use tt_kernels::index::Repeats;
-
-use crate::TtBackend;
 
 /// The most elements `int_matmul` materializes: the broadcast product
 /// `batch * M * K * N` (each operand copy and the product are that large, in
@@ -97,44 +95,22 @@ pub fn write_rows<B: Backend, const D: usize>(
     rows: &Tensor<B, 2, Int>,
     values: Tensor<B, D>,
 ) -> Tensor<B, D> {
-    #[cfg(feature = "fusion")]
-    if is::<B, crate::Tt>() {
-        let (shape, dtype) = (table.shape(), table.dtype());
-        let t = cast::<_, Tensor<crate::Tt, D>>(table).expect("Tt");
-        let v = cast::<_, Tensor<crate::Tt, D>>(values).expect("Tt");
-        let r = cast::<_, Tensor<crate::Tt, 2, Int>>(rows.clone()).expect("Tt");
-        let out = crate::fusion::custom::register(
-            "burn-tt:write_rows",
-            vec![
-                float(t).expect("a float table"),
-                float(v).expect("float values"),
-                r.into_primitive(),
-            ],
-            &[(shape, dtype)],
-            std::sync::Arc::new(move |desc, h| {
-                let ([t, v, r], [out]) = desc.as_fixed::<3, 1>();
-                let t = h.get_float_tensor::<TtBackend>(t);
-                let v = h.get_float_tensor::<TtBackend>(v);
-                let r = h.get_int_tensor::<TtBackend>(r);
-                h.register_float_tensor::<TtBackend>(&out.id, write_rows_tt(t, r, v));
-            }),
-        );
-        let out = TensorPrimitive::Float(out.into_iter().next().expect("one output"));
-        return cast(Tensor::<crate::Tt, D>::from_primitive(out)).expect("Tt");
+    if !on_card::<B>() {
+        return table.scatter_nd(rows.clone(), values, IndexingUpdateOp::Assign);
     }
-    if is::<B, TtBackend>() {
-        let t = cast::<_, Tensor<TtBackend, D>>(table).expect("TtBackend");
-        let v = cast::<_, Tensor<TtBackend, D>>(values).expect("TtBackend");
-        let r = cast::<_, Tensor<TtBackend, 2, Int>>(rows.clone()).expect("TtBackend");
-        let y = write_rows_tt(
-            float(t).expect("a float table"),
-            r.into_primitive(),
-            float(v).expect("float values"),
-        );
-        let y = Tensor::<TtBackend, D>::from_primitive(TensorPrimitive::Float(y));
-        return cast(y).expect("TtBackend");
-    }
-    table.scatter_nd(rows.clone(), values, IndexingUpdateOp::Assign)
+    let (dims, dtype) = (table.dims(), table.dtype());
+    let made = card_op_always(
+        "burn-tt:write_rows",
+        [
+            float(table).expect("a table is a float tensor"),
+            float(values).expect("a table's values are a float tensor"),
+            int(rows.clone()),
+        ],
+        [(&dims, dtype)],
+        |[table, values, rows]| [write_rows_tt(table, rows, values)],
+    );
+    let [y] = made.expect("on a card's backend: asked above");
+    y.float()
 }
 
 fn write_rows_tt(table: TtTensor, rows: TtTensor, values: TtTensor) -> TtTensor {

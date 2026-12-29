@@ -1,5 +1,5 @@
-//! Ops whose result's dtype is named, each one op on the card (roadmap W1, native BF16
-//! arithmetic; the performance contract's BF16 activations, ADR 0006): a model keeps its residual
+//! Ops whose result's dtype is named, each one op on the card (the performance
+//! contract's BF16 activations, ADR 0006): a model keeps its residual
 //! stream and its arithmetic in F32 and hands its products BF16 `A` operands, rounded once where
 //! they are made, the way Tenstorrent's own stack computes in FP32 in the registers and narrows
 //! only at the pack.
@@ -23,7 +23,9 @@
 //! a backend other than `TtBackend` and `Tt`: the caller runs the composition.
 
 use burn_backend::{DType, TensorMetadata};
+use burn_tensor::Tensor;
 
+use super::card_op::{card_op_always, float as operand, on_card};
 use super::*;
 use crate::storage::{BfpFormat, StorageFormat};
 use crate::TtTensor;
@@ -147,7 +149,7 @@ pub(crate) fn matmul_tt_wide(x: TtTensor, w: TtTensor) -> TtTensor {
     made
 }
 
-/// What a [`fused::RoundedOp`] computes.
+/// What an op here computes.
 #[derive(Clone, Copy, Debug)]
 enum Kind {
     /// `rms_norm(x, gamma)` with this `eps`.
@@ -170,122 +172,39 @@ fn run(kind: Kind, a: TtTensor, b: TtTensor, out: DType) -> TtTensor {
     }
 }
 
-/// The custom operation's id on `Tt`: the kind, `eps`'s bits and the result's dtype ride in it
-/// (a custom operation's IR holds only tensors).
-#[cfg(feature = "fusion")]
-const ID: &str = "tt_rounded";
-
-#[cfg(feature = "fusion")]
-pub(crate) mod fused {
-    use burn_backend::DType;
-    use burn_fusion::stream::{Operation, OperationStreams};
-    use burn_fusion::FusionTensor;
-    use burn_ir::{CustomOpIr, HandleContainer, OperationIr, TensorIr};
-
-    use super::Kind;
-    use crate::fusion::TtFusionRuntime;
-    use crate::{TtBackend, TtHandle};
-
-    #[derive(Debug)]
-    struct RoundedOp {
-        desc: CustomOpIr,
-        kind: Kind,
-        out: DType,
-    }
-
-    impl Operation<TtFusionRuntime> for RoundedOp {
-        fn execute(&self, handles: &mut HandleContainer<TtHandle>) {
-            let ([a, b], [out]) = self.desc.as_fixed::<2, 1>();
-            let a = handles.get_float_tensor::<TtBackend>(a);
-            let b = handles.get_float_tensor::<TtBackend>(b);
-            handles
-                .register_float_tensor::<TtBackend>(&out.id, super::run(self.kind, a, b, self.out));
-        }
-    }
-
-    /// The op in `Tt`'s fusion stream as one custom operation of result `shape` and `out`, run in
-    /// order with the rest.
-    pub(super) fn register(
-        kind: Kind,
-        a: FusionTensor<TtFusionRuntime>,
-        b: FusionTensor<TtFusionRuntime>,
-        shape: burn_backend::Shape,
-        out: DType,
-    ) -> FusionTensor<TtFusionRuntime> {
-        let client = a.client.clone();
-        let streams = OperationStreams::with_inputs([&a, &b]);
-        let result = TensorIr::uninit(client.create_empty_handle(), shape, out);
-        let mut desc = CustomOpIr::new(super::ID, &[a.into_ir(), b.into_ir()], &[result]);
-        let eps = match kind {
-            Kind::Norm(eps) => eps.to_bits(),
-            _ => 0,
-        };
-        desc.id = format!("{}:{kind:?}:{eps:08x}:{out:?}", super::ID);
-        client
-            .register(
-                streams,
-                OperationIr::Custom(desc.clone()),
-                RoundedOp { desc, kind, out },
-            )
-            .into_iter()
-            .next()
-            .expect("one output")
-    }
+/// `kind` on `a` and `b` as one op on `TtBackend` or `Tt`, its result of `dims` and `out`; `None`
+/// on any other backend.
+fn rounded<B: burn_backend::Backend, const D: usize, const E: usize>(
+    kind: Kind,
+    a: &Tensor<B, D>,
+    b: &Tensor<B, E>,
+    dims: [usize; D],
+    out: DType,
+) -> Option<Tensor<B, D>> {
+    let eps = match kind {
+        Kind::Norm(eps) => eps.to_bits(),
+        _ => 0,
+    };
+    let made = card_op_always(
+        format_args!("tt_rounded:{kind:?}:{eps:08x}:{out:?}"),
+        [operand(a.clone())?, operand(b.clone())?],
+        [(&dims, out)],
+        move |[a, b]| [run(kind, a, b, out)],
+    );
+    made.map(|[y]| y.float())
 }
 
-/// `kind` on `a` and `b` as one op on `TtBackend` or `Tt`, its result `shape` and `out`; `None`
-/// on any other backend.
-fn dispatch<B: burn_backend::Backend, const D: usize, const E: usize>(
-    kind: Kind,
-    a: &burn_tensor::Tensor<B, D>,
-    b: &burn_tensor::Tensor<B, E>,
-    shape: burn_backend::Shape,
-    out: DType,
-) -> Option<burn_tensor::Tensor<B, D>> {
-    use burn_tensor::{Tensor, TensorPrimitive};
-    use std::any::{Any, TypeId};
-    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
-        (Box::new(x) as Box<dyn Any>)
-            .downcast::<T>()
-            .ok()
-            .map(|b| *b)
+/// The dims of `x @ w`, `w` a matrix; `None` where their extents do not meet.
+fn product_dims<B: burn_backend::Backend, const D: usize>(
+    x: &Tensor<B, D>,
+    w: &Tensor<B, 2>,
+) -> Option<[usize; D]> {
+    let ([k, n], mut dims) = (w.dims(), x.dims());
+    if D < 2 || dims[D - 1] != k {
+        return None;
     }
-    fn float<X: burn_backend::Backend>(t: TensorPrimitive<X>) -> Option<X::FloatTensorPrimitive> {
-        match t {
-            TensorPrimitive::Float(t) => Some(t),
-            TensorPrimitive::QFloat(_) => None,
-        }
-    }
-    if TypeId::of::<B>() == TypeId::of::<crate::TtBackend>() {
-        let a: Tensor<crate::TtBackend, D> = cast(a.clone())?;
-        let b: Tensor<crate::TtBackend, E> = cast(b.clone())?;
-        let y = run(
-            kind,
-            float(a.into_primitive())?,
-            float(b.into_primitive())?,
-            out,
-        );
-        return cast(Tensor::<crate::TtBackend, D>::from_primitive(
-            TensorPrimitive::Float(y),
-        ));
-    }
-    #[cfg(feature = "fusion")]
-    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
-        let a: Tensor<crate::Tt, D> = cast(a.clone())?;
-        let b: Tensor<crate::Tt, E> = cast(b.clone())?;
-        let y = fused::register(
-            kind,
-            float(a.into_primitive())?,
-            float(b.into_primitive())?,
-            shape,
-            out,
-        );
-        return cast(Tensor::<crate::Tt, D>::from_primitive(
-            TensorPrimitive::Float(y),
-        ));
-    }
-    let _ = shape;
-    None
+    dims[D - 1] = n;
+    Some(dims)
 }
 
 /// Burn's `RmsNorm` with its scale over the last dimension (`burn_tt::rms_norm`), its F32 result
@@ -293,16 +212,15 @@ fn dispatch<B: burn_backend::Backend, const D: usize, const E: usize>(
 /// `TtBackend` and `Tt` (a decode row's one op; more rows the statistic, the division and the
 /// scale, the last rounding). For F32 `x` and `gamma`; `None` for others, and on any other backend.
 pub fn rms_norm_as<B: burn_backend::Backend, const D: usize>(
-    x: &burn_tensor::Tensor<B, D>,
-    gamma: &burn_tensor::Tensor<B, 1>,
+    x: &Tensor<B, D>,
+    gamma: &Tensor<B, 1>,
     eps: f64,
     dtype: DType,
-) -> Option<burn_tensor::Tensor<B, D>> {
+) -> Option<Tensor<B, D>> {
     if (x.dtype(), gamma.dtype()) != (DType::F32, DType::F32) {
         return None;
     }
-    let shape = x.shape();
-    dispatch(Kind::Norm(eps as f32), x, gamma, shape, dtype)
+    rounded(Kind::Norm(eps as f32), x, gamma, x.dims(), dtype)
 }
 
 /// `silu(gate) * up` on F32 operands of one shape, its F32 result rounded once to `dtype`: bit
@@ -311,15 +229,14 @@ pub fn rms_norm_as<B: burn_backend::Backend, const D: usize>(
 /// the rounding). `None` for other
 /// operands, and on any other backend.
 pub fn silu_mul_as<B: burn_backend::Backend, const D: usize>(
-    gate: &burn_tensor::Tensor<B, D>,
-    up: &burn_tensor::Tensor<B, D>,
+    gate: &Tensor<B, D>,
+    up: &Tensor<B, D>,
     dtype: DType,
-) -> Option<burn_tensor::Tensor<B, D>> {
+) -> Option<Tensor<B, D>> {
     if (gate.dtype(), up.dtype()) != (DType::F32, DType::F32) || gate.shape() != up.shape() {
         return None;
     }
-    let shape = gate.shape();
-    dispatch(Kind::SiluMul, gate, up, shape, dtype)
+    rounded(Kind::SiluMul, gate, up, gate.dims(), dtype)
 }
 
 /// `x @ w` (`x` `[.., m, k]`, `w` `[k, n]`, a linear layer's weight) as the product of `x`'s values
@@ -327,17 +244,11 @@ pub fn silu_mul_as<B: burn_backend::Backend, const D: usize>(
 /// BF16 `x` against a logical F32 weight stored packed, with an F32 result, is one product that
 /// reads `x` as it lies. `None` on any other backend, and for a `w` of another rank or `k`.
 pub fn matmul_as<B: burn_backend::Backend, const D: usize>(
-    x: &burn_tensor::Tensor<B, D>,
-    w: &burn_tensor::Tensor<B, 2>,
+    x: &Tensor<B, D>,
+    w: &Tensor<B, 2>,
     dtype: DType,
-) -> Option<burn_tensor::Tensor<B, D>> {
-    let mut shape = x.shape().to_vec();
-    let [k, n] = w.dims();
-    if D < 2 || shape[D - 1] != k {
-        return None;
-    }
-    shape[D - 1] = n;
-    dispatch(Kind::Matmul, x, w, shape.into(), dtype)
+) -> Option<Tensor<B, D>> {
+    rounded(Kind::Matmul, x, w, product_dims(x, w)?, dtype)
 }
 
 /// `x @ w` as [`matmul_as`] makes it in F32, held as `format` ([`crate::storage`]): bit for bit
@@ -347,18 +258,12 @@ pub fn matmul_as<B: burn_backend::Backend, const D: usize>(
 /// An op that reads storage widens it, and one of two operands so held makes its result so
 /// ([`crate::storage`]): [`crate::sum_norm_add`] reads two such parts as they lie, with an F32 result.
 pub fn matmul_stored<B: burn_backend::Backend, const D: usize>(
-    x: &burn_tensor::Tensor<B, D>,
-    w: &burn_tensor::Tensor<B, 2>,
+    x: &Tensor<B, D>,
+    w: &Tensor<B, 2>,
     format: BfpFormat,
-) -> Option<burn_tensor::Tensor<B, D>> {
-    let mut shape = x.shape().to_vec();
-    let [k, n] = w.dims();
-    if D < 2 || shape[D - 1] != k {
-        return None;
-    }
-    shape[D - 1] = n;
+) -> Option<Tensor<B, D>> {
     let kind = Kind::MatmulStored(format);
-    dispatch(kind, x, w, shape.into(), DType::F32)
+    rounded(kind, x, w, product_dims(x, w)?, DType::F32)
 }
 
 /// Whether a product of `rows` rows packs a BFP8 result as it is made, given a weight it streams
@@ -371,19 +276,16 @@ pub fn packs_bfp8(rows: usize) -> bool {
 /// with an F32 result: bit for bit `x.cast(F32).matmul(w.cast(F32))`, as one product on
 /// `TtBackend` and `Tt` that reads `w` where it lies, a transposed view included. What a tied
 /// table's head is (`last @ table^T`) when the table is stored once, BF16, for its lookup and its
-/// head (roadmap W1). `None` for other dtypes, a `w` of another `k`, and on any other backend.
+/// head. `None` for other dtypes, a `w` of another `k`, and on any other backend.
 pub fn matmul_wide<B: burn_backend::Backend, const D: usize>(
-    x: &burn_tensor::Tensor<B, D>,
-    w: &burn_tensor::Tensor<B, 2>,
-) -> Option<burn_tensor::Tensor<B, D>> {
+    x: &Tensor<B, D>,
+    w: &Tensor<B, 2>,
+) -> Option<Tensor<B, D>> {
     let exact = |d: DType| matches!(d, DType::F32 | DType::BF16);
-    let mut shape = x.shape().to_vec();
-    let [k, n] = w.dims();
-    if D < 2 || shape[D - 1] != k || !exact(x.dtype()) || !exact(w.dtype()) {
+    if !exact(x.dtype()) || !exact(w.dtype()) {
         return None;
     }
-    shape[D - 1] = n;
-    dispatch(Kind::MatmulWide, x, w, shape.into(), DType::F32)
+    rounded(Kind::MatmulWide, x, w, product_dims(x, w)?, DType::F32)
 }
 
 /// Whether `B`'s attention takes an F32 query over BF16 keys and values (a BF16 KV cache) with an
@@ -391,11 +293,5 @@ pub fn matmul_wide<B: burn_backend::Backend, const D: usize>(
 /// lie (`TtBackend` and `Tt`: `burn_tt::ops::module::attention`). Elsewhere a caller widens them
 /// first: Burn's attention takes operands of one dtype.
 pub fn attention_wide<B: burn_backend::Backend>() -> bool {
-    use std::any::TypeId;
-    let b = TypeId::of::<B>();
-    #[cfg(feature = "fusion")]
-    if b == TypeId::of::<crate::Tt>() {
-        return true;
-    }
-    b == TypeId::of::<crate::TtBackend>()
+    on_card::<B>()
 }

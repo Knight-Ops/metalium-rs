@@ -2,11 +2,11 @@
 //! the card's (`Session::grouped_filter`, `tt_kernels::grouped_filter`).
 
 use burn_backend::{Backend, Shape};
-use burn_tensor::{DType, Tensor, TensorPrimitive};
-use std::any::{Any, TypeId};
+use burn_tensor::{DType, Tensor};
 use tt_kernels::grouped_filter::GROUP;
 use tt_kernels::tensor::Elem;
 
+use super::card_op::{card_op_always, float, tt_device};
 use super::{bfp_compute_input, device_result_shaped, plain_dram};
 use crate::server::GroupedFilter;
 use crate::storage::StorageFormat;
@@ -18,11 +18,8 @@ pub const FILTER_GROUP: usize = GROUP;
 /// Whether `device` has [`grouped_filter`] over `cols` columns in blocks of `block` rows: a `burn-tt`
 /// device with GDDR execution. What a caller asks before it lays the fixed coefficients as tile rows.
 pub fn grouped_filter_on<B: Backend>(device: &B::Device, cols: usize, block: usize) -> bool {
-    let device: &dyn Any = device;
     tt_kernels::grouped_filter::takes(cols, block)
-        && device
-            .downcast_ref::<crate::TtDevice>()
-            .is_some_and(|&d| crate::server::supports_dram(d))
+        && tt_device::<B>(device).is_some_and(crate::server::supports_dram)
 }
 
 /// `y[i] = add[i] + (fixed0 + k0[i]) x[i] + (fixed1 + k1[i]) x[i - 1]` over the rows of `x`, the sum of
@@ -45,10 +42,8 @@ pub fn grouped_filter<B: Backend>(
 ) -> Option<Tensor<B, 3>> {
     let first = parts.first()?;
     let dims @ [one, t, cols] = first.dims();
-    let device: Box<dyn Any> = Box::new(first.device());
-    let reorders = device
-        .downcast_ref::<crate::TtDevice>()
-        .is_some_and(|&d| crate::numerics::reorders(d));
+    let device = first.device();
+    let reorders = tt_device::<B>(&device).is_some_and(crate::numerics::reorders);
     let [rows, width] = projected.dims();
     let takes = reorders
         && one == 1
@@ -72,7 +67,7 @@ pub fn grouped_filter<B: Backend>(
             .all(|f| f.dims() == [32, cols] && f.dtype() == DType::F32)
         && add.is_none_or(|z| z.dims() == dims && z.dtype() == DType::F32)
         && matches!(out, DType::F32 | DType::BF16)
-        && grouped_filter_on::<B>(&first.device(), cols, block);
+        && grouped_filter_on::<B>(&device, cols, block);
     if !takes {
         return None;
     }
@@ -85,80 +80,18 @@ pub fn grouped_filter<B: Backend>(
             _ => Elem::F32,
         },
     };
-    let mut inputs: Vec<Box<dyn Any>> = vec![Box::new(projected.clone())];
-    inputs.extend(fixed.map(|f| Box::new(f.clone()) as Box<dyn Any>));
-    inputs.extend(
-        add.into_iter()
-            .chain(parts.iter().copied())
-            .map(|t| Box::new(t.clone()) as Box<dyn Any>),
-    );
-    let made: Box<dyn Any> = if TypeId::of::<B>() == TypeId::of::<TtBackend>() {
-        let inputs = inputs.into_iter().map(primitive::<TtBackend>);
-        boxed::<TtBackend>(native(
-            inputs.collect::<Option<_>>()?,
-            shape,
-            dims,
-            width,
-            out,
-        ))
-    } else {
-        fused(inputs, shape, dims, width, out)?
-    };
-    made.downcast::<Tensor<B, 3>>().ok().map(|t| *t)
-}
-
-/// The float primitive of rows or coefficients on `B`.
-fn primitive<B: Backend>(t: Box<dyn Any>) -> Option<B::FloatTensorPrimitive> {
-    let t = match t.downcast::<Tensor<B, 3>>() {
-        Ok(t) => t.into_primitive(),
-        Err(t) => t.downcast::<Tensor<B, 2>>().ok()?.into_primitive(),
-    };
-    match t {
-        TensorPrimitive::Float(t) => Some(t),
-        _ => None,
+    let mut inputs = Vec::with_capacity(6);
+    inputs.push(float(projected.clone())?);
+    for f in fixed {
+        inputs.push(float(f.clone())?);
     }
-}
-
-fn boxed<B: Backend>(t: B::FloatTensorPrimitive) -> Box<dyn Any> {
-    Box::new(Tensor::<B, 3>::from_primitive(TensorPrimitive::Float(t)))
-}
-
-#[cfg(feature = "fusion")]
-fn fused(
-    inputs: Vec<Box<dyn Any>>,
-    shape: GroupedFilter,
-    dims: [usize; 3],
-    width: usize,
-    out: DType,
-) -> Option<Box<dyn Any>> {
-    use crate::Tt;
-    let inputs: Vec<_> = inputs
-        .into_iter()
-        .map(primitive::<Tt>)
-        .collect::<Option<_>>()?;
-    let made = crate::fusion::custom::register(
-        "burn-tt:grouped_filter",
-        inputs,
-        &[(Shape::new(dims), out)],
-        std::sync::Arc::new(move |desc, h| {
-            let inputs = desc.inputs.iter();
-            let inputs = inputs.map(|t| h.get_float_tensor::<TtBackend>(t)).collect();
-            let made = native(inputs, shape, dims, width, out);
-            h.register_float_tensor::<TtBackend>(&desc.outputs[0].id, made);
-        }),
-    );
-    made.into_iter().next().map(boxed::<Tt>)
-}
-
-#[cfg(not(feature = "fusion"))]
-fn fused(
-    _: Vec<Box<dyn Any>>,
-    _: GroupedFilter,
-    _: [usize; 3],
-    _: usize,
-    _: DType,
-) -> Option<Box<dyn Any>> {
-    None
+    for x in add.into_iter().chain(parts.iter().copied()) {
+        inputs.push(float(x.clone())?);
+    }
+    let made = card_op_always("burn-tt:grouped_filter", inputs, [(&dims, out)], move |x| {
+        [native(x, shape, dims, width, out)]
+    });
+    made.map(|[y]| y.float())
 }
 
 /// The op on the device: `inputs` the projected coefficients, the fixed ones, the stream added and the

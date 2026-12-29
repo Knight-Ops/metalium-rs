@@ -1,13 +1,18 @@
 //! Attention over many positions for a head whose scores are bounded, one kernel a block of keys.
 
+use burn_tensor::Tensor;
+
+use super::card_op::{
+    burn_float, callers_numerics, card_op_or, device_float, float, tt_device, under,
+};
 use super::*;
 
 /// Keys and values an [`attention_bounded`] reads: a cache's, or a chunk's own.
 #[derive(Clone, Debug)]
 pub struct BoundedKeys<B: burn_backend::Backend> {
     /// `[b, kv, l, d]` and `[b, kv, l, dv]`, F32 or BF16.
-    pub k: burn_tensor::Tensor<B, 4>,
-    pub v: burn_tensor::Tensor<B, 4>,
+    pub k: Tensor<B, 4>,
+    pub v: Tensor<B, 4>,
     /// Added to the scores before the scale, of the keys' dtype: zero for a key seen and
     /// [`BOUNDED_MASKED`] for one that is not. `None`: every key is seen.
     pub bias: Option<BoundedBias<B>>,
@@ -17,17 +22,17 @@ pub struct BoundedKeys<B: burn_backend::Backend> {
 #[derive(Clone, Debug)]
 pub enum BoundedBias<B: burn_backend::Backend> {
     /// `[l, 1]`: every query alike.
-    Shared(burn_tensor::Tensor<B, 2>),
+    Shared(Tensor<B, 2>),
     /// `[l, t]`: column `r` each head's row `r`.
-    Position(burn_tensor::Tensor<B, 2>),
+    Position(Tensor<B, 2>),
     /// `[l, b]`: column `s` every query of sequence `s`.
-    Sequence(burn_tensor::Tensor<B, 2>),
+    Sequence(Tensor<B, 2>),
     /// `[l, 32 b]`: column `32 s + r` row `r` of every tile of sequence `s`'s queries.
-    Tile(burn_tensor::Tensor<B, 2>),
+    Tile(Tensor<B, 2>),
 }
 
 impl<B: burn_backend::Backend> BoundedBias<B> {
-    fn tensor(&self) -> &burn_tensor::Tensor<B, 2> {
+    fn tensor(&self) -> &Tensor<B, 2> {
         match self {
             Self::Shared(x) | Self::Position(x) | Self::Sequence(x) | Self::Tile(x) => x,
         }
@@ -53,8 +58,7 @@ impl BiasKind {
         }
     }
 
-    #[cfg(feature = "fusion")]
-    fn over<B: burn_backend::Backend>(self, x: burn_tensor::Tensor<B, 2>) -> BoundedBias<B> {
+    fn over<B: burn_backend::Backend>(self, x: Tensor<B, 2>) -> BoundedBias<B> {
         match self {
             Self::Shared => BoundedBias::Shared(x),
             Self::Position => BoundedBias::Position(x),
@@ -90,138 +94,96 @@ pub const BOUNDED_MASKED: f32 = tt_kernels::attention_bounded::MASKED;
 /// does not take the shapes (named, `attention_fallbacks_named`): the caller composes. In `Tt`'s
 /// fusion stream one custom op.
 pub fn attention_bounded<B: burn_backend::Backend>(
-    q: &burn_tensor::Tensor<B, 4>,
+    q: &Tensor<B, 4>,
     segments: &[BoundedKeys<B>],
     scale: f64,
-) -> Option<burn_tensor::Tensor<B, 4>> {
-    use burn_tensor::{Tensor, TensorPrimitive};
-    use std::any::{Any, TypeId};
-    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
-        (Box::new(x) as Box<dyn Any>)
-            .downcast::<T>()
-            .ok()
-            .map(|b| *b)
-    }
+) -> Option<Tensor<B, 4>> {
     if !ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed) || segments.is_empty() {
         return None;
     }
-    #[cfg(feature = "fusion")]
-    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
-        type Fused = burn_fusion::FusionTensor<crate::fusion::TtFusionRuntime>;
-        fn fused<B: burn_backend::Backend, const D: usize>(x: &Tensor<B, D>) -> Option<Fused> {
-            let x: Tensor<crate::Tt, D> = cast(x.clone())?;
-            match x.into_primitive() {
-                TensorPrimitive::Float(x) => Some(x),
-                _ => None,
-            }
+    let numerics = callers_numerics::<B>(&q.device());
+    if numerics.is_some_and(|numerics| numerics != crate::Numerics::Performance) {
+        return None;
+    }
+    let ([b, h, t, _], [_, _, _, dv]) = (q.dims(), segments[0].v.dims());
+    let mut inputs = vec![float(q.clone())?];
+    for s in segments {
+        inputs.extend([float(s.k.clone())?, float(s.v.clone())?]);
+        if let Some(bias) = &s.bias {
+            inputs.push(float(bias.tensor().clone())?);
         }
-        let dev: &dyn Any = &q.device();
-        let numerics = dev
-            .downcast_ref::<crate::TtDevice>()
-            .and_then(|&d| crate::numerics::numerics(d).ok())
-            .unwrap_or(crate::Numerics::Reference);
-        if numerics != crate::Numerics::Performance {
-            return None;
-        }
-        let [b, h, t, _] = q.dims();
-        let dv = segments[0].v.dims()[3];
-        let mut inputs = vec![fused(q)?];
-        for s in segments {
-            inputs.extend([fused(&s.k)?, fused(&s.v)?]);
-            if let Some(bias) = &s.bias {
-                inputs.push(fused(bias.tensor())?);
-            }
-        }
-        let kinds: Vec<Option<BiasKind>> = segments
-            .iter()
-            .map(|s| s.bias.as_ref().map(BiasKind::of))
-            .collect();
-        let outs = crate::fusion::custom::register(
-            "burn-tt:attention_bounded",
-            inputs,
-            &[(burn_backend::Shape::new([b, h, t, dv]), DType::F32)],
-            std::sync::Arc::new(move |desc, handles| {
-                let mut ins = desc.inputs.iter();
-                let mut next = || {
-                    let x = ins.next().expect("an operand a declared input");
-                    TensorPrimitive::Float(handles.get_float_tensor::<crate::TtBackend>(x))
-                };
-                let q = Tensor::from_primitive(next());
-                let segments: Vec<BoundedKeys<crate::TtBackend>> = kinds
-                    .iter()
-                    .map(|kind| BoundedKeys {
-                        k: Tensor::from_primitive(next()),
-                        v: Tensor::from_primitive(next()),
-                        bias: kind.map(|kind| kind.over(Tensor::from_primitive(next()))),
+    }
+    let kinds: std::sync::Arc<[Option<BiasKind>]> = segments
+        .iter()
+        .map(|s| s.bias.as_ref().map(BiasKind::of))
+        .collect();
+    let also = kinds.clone();
+    let made = card_op_or(
+        "burn-tt:attention_bounded",
+        inputs,
+        [(&[b, h, t, dv], DType::F32)],
+        move |x| under(numerics, || bounded_native(x, &kinds, scale)),
+        move |x| {
+            under(numerics, || {
+                let _charged = crate::report::charge(ATTENTION_COMPOSED);
+                let mut x = x.into_iter();
+                let q = burn_float(x.next().expect("the queries"));
+                let segments: Vec<_> = keys(x, &also)
+                    .map(|(k, v, bias)| BoundedKeys {
+                        k: burn_float(k),
+                        v: burn_float(v),
+                        bias: bias.map(|(x, kind)| kind.over(burn_float(x))),
                     })
                     .collect();
-                let y = crate::numerics::with_numerics(numerics, || {
-                    attention_bounded(&q, &segments, scale).unwrap_or_else(|| {
-                        let _charged = crate::report::charge(ATTENTION_COMPOSED);
-                        attention_bounded_folded(q, &segments, scale)
-                    })
-                });
-                let TensorPrimitive::Float(y) = y.into_primitive() else {
-                    unreachable!("a float attention")
-                };
-                handles.register_float_tensor::<crate::TtBackend>(&desc.outputs[0].id, y);
-            }),
-        );
-        return cast::<_, Tensor<B, 4>>(Tensor::<crate::Tt, 4>::from_primitive(
-            TensorPrimitive::Float(outs.into_iter().next()?),
-        ));
-    }
-    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
-        return None;
-    }
-    fn native<B: burn_backend::Backend, const D: usize>(x: &Tensor<B, D>) -> Option<TtTensor> {
-        let x: Tensor<crate::TtBackend, D> = cast(x.clone())?;
-        match x.into_primitive() {
-            TensorPrimitive::Float(x) => Some(x),
-            _ => None,
-        }
-    }
-    let tq = native(q)?;
-    if !crate::server::supports_dram(tq.device) {
-        return None;
-    }
-    let segments = segments
+                [device_float(attention_bounded_folded(q, &segments, scale))]
+            })
+        },
+    );
+    made.map(|[y]| y.float())
+}
+
+/// The segments of an [`attention_bounded`]'s operands after its queries, `kinds` their biases'.
+fn keys<'a>(
+    mut x: impl Iterator<Item = TtTensor> + 'a,
+    kinds: &'a [Option<BiasKind>],
+) -> impl Iterator<Item = module::BoundedTensors> + 'a {
+    let mut next = move || x.next().expect("an operand for each the segments declare");
+    kinds
         .iter()
-        .map(|s| {
-            let bias = match &s.bias {
-                Some(b) => Some((native(b.tensor())?, BiasKind::of(b))),
-                None => None,
-            };
-            Some((native(&s.k)?, native(&s.v)?, bias))
-        })
-        .collect::<Option<Vec<_>>>()?;
+        .map(move |kind| (next(), next(), kind.map(|kind| (next(), kind))))
+}
+
+/// [`attention_bounded`] as the card's op: `x` the queries, then each segment's keys, values and
+/// bias. `None` where it does not take them.
+fn bounded_native(x: &[TtTensor], kinds: &[Option<BiasKind>], scale: f64) -> Option<[TtTensor; 1]> {
+    let (q, rest) = x.split_first()?;
+    let on = ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+    if !on || !crate::server::supports_dram(q.device) {
+        return None;
+    }
+    let segments: Vec<module::BoundedTensors> = keys(rest.iter().cloned(), kinds).collect();
     let _op = crate::report::enter("attention/bounded", true);
-    let y = module::attention_bounded_rows(&tq, &segments, scale)?;
+    let y = module::attention_bounded_rows(q, &segments, scale)?;
     crate::report::made(true);
-    cast::<_, Tensor<B, 4>>(Tensor::<crate::TtBackend, 4>::from_primitive(
-        TensorPrimitive::Float(y),
-    ))
+    Some([y])
 }
 
 /// Whether [`attention_bounded`] is an op of `device`'s: a `burn-tt` device with GDDR execution
 /// under the performance contract (a trace's capture included). What a caller asks before it makes
 /// the biases.
 pub fn attention_bounded_on<B: burn_backend::Backend>(device: &B::Device) -> bool {
-    let device: &dyn std::any::Any = device;
     ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed)
-        && device
-            .downcast_ref::<crate::TtDevice>()
-            .is_some_and(|&d| crate::server::supports_dram(d) && crate::numerics::reorders(d))
+        && tt_device::<B>(device)
+            .is_some_and(|d| crate::server::supports_dram(d) && crate::numerics::reorders(d))
 }
 
 /// [`attention_bounded`]'s composition, whose rounding is not the op's: the segments' keys end to
 /// end, a softmax over the biased scores, the product with the values (all widened to F32).
 pub fn attention_bounded_folded<B: burn_backend::Backend>(
-    q: burn_tensor::Tensor<B, 4>,
+    q: Tensor<B, 4>,
     segments: &[BoundedKeys<B>],
     scale: f64,
-) -> burn_tensor::Tensor<B, 4> {
-    use burn_tensor::Tensor;
+) -> Tensor<B, 4> {
     let [b, h, t, d] = q.dims();
     let kv = segments[0].k.dims()[1];
     let m = h / kv * t;

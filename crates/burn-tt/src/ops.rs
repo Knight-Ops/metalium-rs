@@ -29,6 +29,7 @@ pub mod activation;
 pub(crate) mod block_cache;
 pub mod bool;
 mod bounded_attention;
+pub(crate) mod card_op;
 pub(crate) mod chosen;
 mod conv;
 mod ctc;
