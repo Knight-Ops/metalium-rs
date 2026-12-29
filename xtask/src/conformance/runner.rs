@@ -15,7 +15,7 @@ use crate::util::unix_secs;
 pub(super) struct Ran {
     pub(super) full: String,
     pub(super) verdict: Verdict,
-    secs: f64,
+    pub(super) secs: f64,
     pub(super) out: PathBuf,
 }
 

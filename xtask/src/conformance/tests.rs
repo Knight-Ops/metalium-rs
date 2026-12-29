@@ -1,6 +1,6 @@
 //! Outcomes against the list, the list as read and written, and the flags.
 
-use super::expected::{CATEGORIES, SLOW};
+use super::expected::{outcome, Outcome, CATEGORIES, SLOW};
 use super::*;
 
 fn parse_args(args: &[&str]) -> Result<Opts, String> {
@@ -141,4 +141,93 @@ fn a_run_on_the_card_needs_its_lock() {
     assert!(check(&["--silicon", "--list"], None, None).is_ok());
     assert!(check(&[], None, None).is_ok());
     assert!(check(&["--reference-flex"], None, None).is_ok());
+}
+
+/// Each way a run can differ from the list is said, fails the run, and is put right by `--update`.
+#[test]
+fn a_run_is_held_against_the_list() {
+    let group = |category: &str, reason: &str, tests: &[&str]| Group {
+        category: category.into(),
+        reason: reason.into(),
+        timeout_secs: None,
+        tests: tests.iter().map(|t| t.to_string()).collect(),
+    };
+    let ran = |full: &str, verdict: Verdict| Ran {
+        full: full.into(),
+        verdict,
+        secs: 1.0,
+        out: "out.txt".into(),
+    };
+    let bin = Built {
+        name: "tensor".into(),
+        exe: PathBuf::new(),
+        dir: PathBuf::new(),
+    };
+    let every = ["a", "b", "c", "d", "s", "left_out"].map(|t| format!("tensor::{t}"));
+    let compare = |groups: &[Group], ran: &[Ran]| {
+        let c = Compared::of(
+            groups,
+            ran,
+            std::slice::from_ref(&bin),
+            &every.clone().into(),
+        );
+        (
+            c.matches(),
+            c.summary(Duration::from_secs(3)),
+            c.updated(groups),
+        )
+    };
+    let groups = [
+        group(
+            "bug",
+            "it is wrong",
+            &["tensor::a", "tensor::b", "tensor::gone"],
+        ),
+        // Not run: a filter left the one out, and the other's binary was not built.
+        group("precision", "it is near", &["tensor::left_out", "other::x"]),
+        group(SLOW, "it is slow", &["tensor::s"]),
+    ];
+    let differs = [
+        ran("tensor::a", Verdict::Fail),
+        ran("tensor::b", Verdict::Pass),
+        ran("tensor::c", Verdict::Timeout),
+        ran("tensor::d", Verdict::Pass),
+        ran("tensor::s", Verdict::Timeout),
+    ];
+    let (matches, summary, updated) = compare(&groups, &differs);
+    assert!(!matches);
+    assert_eq!(
+        summary,
+        "\n5 run in 3s: 1 passed, 1 failed as expected, 2 unexpected failures, 1 unexpected passes\n  \
+         expected failures, bug: 1\n\
+         UNEXPECTED PASS tensor::b (listed as: it is wrong); remove it from the expected-failures file\n\
+         UNEXPECTED TIMEOUT tensor::c\n    output: out.txt\n\
+         UNEXPECTED TIMEOUT tensor::s\n    output: out.txt\n\
+         STALE ENTRY tensor::gone: no such test any more\n"
+    );
+    assert_eq!(
+        updated,
+        [
+            group("bug", "it is wrong", &["tensor::a"]),
+            groups[1].clone(),
+            groups[2].clone(),
+            group("todo", "TODO: not triaged yet", &["tensor::c"]),
+        ]
+    );
+    // The new list fits the run but for its untriaged entry and the slow test.
+    let fits = [
+        ran("tensor::a", Verdict::Fail),
+        ran("tensor::c", Verdict::Fail),
+        ran("tensor::s", Verdict::Pass),
+    ];
+    let (matches, summary, _) = compare(&updated, &fits);
+    assert!(
+        !matches
+            && summary.ends_with(
+                "1 untriaged entries (category `todo`): give each a category and a reason\n"
+            )
+    );
+    let mut triaged = updated;
+    triaged[3].category = "timeout".into();
+    assert!(compare(&triaged, &fits).0);
 }
