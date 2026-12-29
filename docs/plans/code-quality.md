@@ -231,13 +231,14 @@ release silicon bench non-regression.
 
 ## Wave 3 — `burn-tt` architecture, dispatch perf & trait consolidation (5 parallel agents)
 
-### `W3.A` — `BurnTtConfig`, id newtypes & argument groups
-- **Owned files:** `crates/burn-tt/src/{config.rs (new),error.rs,numerics.rs,matmul_mode.rs,registry.rs,topology.rs,report.rs,traffic.rs,profile.rs,probe.rs}`, `crates/burn-tt/src/server.rs` and `crates/burn-tt/src/server/**`.
+### `W3.A` — ids & argument groups of the device server
+- **Owned files:** `crates/burn-tt/src/{config.rs,error.rs,numerics.rs,matmul_mode.rs,scope.rs,registry.rs,topology.rs,report.rs,traffic.rs,profile.rs,probe.rs}`, `crates/burn-tt/src/server.rs` and `crates/burn-tt/src/server/**`.
 - **Scope:**
-  - Introduce newtypes `BufferId(u64)`, `TraceId(u64)`, `AttachSerial(u64)`, `WriteGen(u64)`.
+  - `BufferId` is a `u64` with two meanings: the caller's process-wide number, and the engine's own that `server::Ids` turns it into. A type for the caller's would make a missed translation a compile error. The arguments both sides use (`BlockArg`, `RowGroup`, `BoundedSegment` in `server/args.rs`) must first say whose numbers they hold.
   - `crates/burn-tt/src/config.rs` has the variables a device is opened, served and reported with. Ten more are read where they are used: `TT_CHAIN_REACH` and `TT_CHAIN_FUSION` (`fusion/mod.rs`), `TT_TRACE_FALLBACK` (`tensor/transfer.rs`), `TT_SCRATCH_SHARING` (`trace/inference.rs`), `TT_ROW_PRODUCTS`, `TT_RMS_NORM_SCALED` and `TT_SOFTMAX_ROWS` (`ops/`), `TT_ROW_PARALLEL`, `TT_TP_EXCHANGES` and `TT_TP_RESERVE_TILES` (`tp.rs`, `tp/layout.rs`): each moves there with its owner's workstream.
-  - Replace 31 `too_many_arguments` and `bf16`/`store`/`mean` `bool` soup with `*Params`/enums; encapsulate `CardEngine`/`MeshEngine` fields; remove `Box::leak` interner in `profile.rs`, `u64::MAX` sentinel in `HOST_INPUTS_NS`, and `DramBuffers::matrix_eltwise` unwraps.
-- **Gate:** `cargo test -p burn-tt` + `cargo xtask conformance --release` + host dispatch overhead micro-check.
+  - Take the shared types of `tt-kernels` for how a product runs and for attention's operands, once they are there: `server/buffers/{matmul,moe,attention}.rs` and the same methods of `server/engine/{matmul,moe,attention}.rs`, `server/client/` and the three engines. They hold 26 of the 31 `too_many_arguments` left here, and the `a_transposed`/`b_transposed` flags.
+  - With `W3.B`, whose calls pass them: an element type for the `bf16`, `h_bf16` and `to_f16` flags, and named choices for `store`, `column` and `in_place`.
+- **Gate:** `cargo test -p burn-tt` + `cargo xtask conformance --release` + the queue's cost (`queue_cost_medians`, `crates/burn-tt/src/server/queue/tests.rs`).
 
 ### `W3.B` — `ops/` after its split: `TtBackendExt` (killing 35× `Box<dyn Any>` `cast`) & `ops/*` cleanup
 - **Owned files:** `crates/burn-tt/src/ops.rs` (the root: device results, module list, re-exports) and `crates/burn-tt/src/ops/**`.
