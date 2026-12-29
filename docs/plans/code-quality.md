@@ -80,16 +80,13 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
 
 ## Wave 1 — Low-level foundations, `tt-kernels` primitives & `xtask` (5 parallel agents)
 
-### `W1.A` — `tt-isa` typed protocols, enums, `core::error::Error` & module splits
-- **Owned files:** `crates/tt-isa/src/**` (excluding generated `isa/generated.rs` and `cfg/generated.rs`; retain additive compatibility aliases for symbols consumed by `tt-firmware` until Barrier 1).
-- **Scope:**
-  - Implement `core::error::Error` (stable in `no_std` since 1.81; MSRV 1.85) on all 20 error enums; unify duplicate `EncodeError` (`isa`, `sfpu`, `backend`) and `RequestError` (`noc::niu`, `noc::atomic`).
-  - Introduce zero-cost `#[repr(u32)] DmError` & `EthMoverError` (eliminating `Result<(), u32>` smuggling like `IS_CALL`), `#[repr(transparent)] L1Addr(u32)` with `From<L1Addr> for u64`, `MoverEntry([u32; 8])`, typed `dm::Op`/`mailbox::Status`/`eth::mover::Event`, and named flag newtypes for `dm/record/{gather,runs}.rs` (`GATHER`, `READ_RUN`, `WRITE_RUN`, `FILL_PAD` — naming missing bits `0..4`).
-  - Wire existing `sfpu::LReg` and mode enums into `sfpu.rs` encoders (`loadi`, `mul`, `mad`, `store`, `load`, `add`, `sub`, `load_f32`).
-  - `dm/entry.rs`: convert the 471-LOC `Entry::decode` `if`-chain to `match` and check `w[6] == 0 && w[7] == 0` on `READ | WRITE`.
-  - `dm/record/expand.rs`: break up the 452-LOC `expand_for` (preserve hot/cold `#[inline]` placement for RV32 `fw-size`).
-  - Remove 4 `too_many_arguments`, the doc comment written twice on `Entry::decode` (`dm/entry.rs`), and unused empty `profile` feature if dead.
-- **Gate:** `cargo test -p tt-isa`, `cargo clippy -p tt-isa --all-targets -- -D warnings`, `cargo xtask gen-isa --check`, `cargo xtask gen-cfg --check`.
+### `W1.A` — `tt-isa`: what waits for `tt-firmware`
+- **Owned files:** `crates/tt-isa/src/**` (excluding generated `isa/generated.rs` and `cfg/generated.rs`).
+- **Scope**, each once `tt-firmware` takes the type:
+  - `Descriptor::decode`, `record::Sink`, `record::expand*` and `PrefetchCursor`'s items refuse with a bare `u32`; give them `MoverError`, which is one word and compiles to the same code. The bare-word constants `dm::error::*` and `eth::mover::error::*` then go.
+  - Remove the empty `profile` feature, which `tt-firmware` and `tt-firmware-images` still pass on.
+- **Left on purpose:** `expand_for` (`dm/record/expand.rs`) stays one function: a function a record, all `#[inline(always)]`, made both movers' images larger and moved their hot code. `L1Addr`, `MoverEntry` and enums for op and status words have no user that they would make safer: the words are matched beside raw list and L1 words. The `u32` encoders of `sfpu.rs` stay beside the typed layer in `tt-kernels/src/sfpu`. A `READ` or `WRITE` with words 6 or 7 set is not refused: the check would sit on the movers' hottest path.
+- **Gate:** `cargo test -p tt-isa`, `cargo clippy -p tt-isa --all-targets -- -D warnings`, `cargo xtask gen-isa --check`, `cargo xtask gen-cfg --check`, `cargo xtask fw-size`.
 
 ### `W1.B` — `tt-firmware` & `tt-firmware-images` modularization, `LocalCell` & `SAFETY:` hygiene
 - **Owned files:** `crates/tt-firmware/src/**`, `crates/tt-firmware-images/src/**`, `crates/tt-firmware-images/build.rs`.
