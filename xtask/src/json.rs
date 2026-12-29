@@ -1,210 +1,59 @@
-//! A small JSON reader for the plans `cargo xtask plan` collects: xtask has no dependencies, and
-//! the plan files are nested (a trace's ops), which `silicon::json_field` cannot read.
+//! JSON as the tasks read it: a plan as a tree ([`Reading`]), a benchmark's record as text by field ([`Fields`]).
 
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Json {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Json>),
-    Obj(BTreeMap<String, Json>),
-}
-
-impl Json {
-    pub fn get(&self, key: &str) -> &Json {
-        match self {
-            Json::Obj(m) => m.get(key).unwrap_or(&Json::Null),
-            _ => &Json::Null,
-        }
-    }
-
-    pub fn num(&self) -> f64 {
-        match self {
-            Json::Num(n) => *n,
-            Json::Bool(b) => f64::from(u8::from(*b)),
-            _ => 0.0,
-        }
-    }
-
-    pub fn str(&self) -> &str {
-        match self {
-            Json::Str(s) => s,
-            _ => "",
-        }
-    }
-
-    pub fn arr(&self) -> &[Json] {
-        match self {
-            Json::Arr(v) => v,
-            _ => &[],
-        }
-    }
-}
+pub use serde_json::Value as Json;
 
 /// Parse `text` as one JSON value.
 pub fn parse(text: &str) -> Result<Json, String> {
-    let mut p = Parser {
-        s: text.as_bytes(),
-        i: 0,
-    };
-    let v = p.value()?;
-    p.ws();
-    if p.i != p.s.len() {
-        return Err(format!("trailing text at byte {}", p.i));
-    }
-    Ok(v)
+    serde_json::from_str(text).map_err(|e| e.to_string())
 }
 
-struct Parser<'a> {
-    s: &'a [u8],
-    i: usize,
+/// Reading a plan written by any version: what it does not record is nothing, not an error. A missing key is already
+/// `Null` (`plan["key"]`); `Null` is 0, "" and no elements.
+pub trait Reading {
+    /// A number, or a flag as 0 or 1.
+    fn num(&self) -> f64;
+    fn str(&self) -> &str;
+    fn arr(&self) -> &[Json];
 }
 
-impl Parser<'_> {
-    fn ws(&mut self) {
-        while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
-            self.i += 1;
+impl Reading for Json {
+    fn num(&self) -> f64 {
+        match self {
+            Json::Bool(b) => f64::from(u8::from(*b)),
+            v => v.as_f64().unwrap_or(0.0),
         }
     }
 
-    fn err<T>(&self, what: &str) -> Result<T, String> {
-        Err(format!("{what} at byte {}", self.i))
+    fn str(&self) -> &str {
+        self.as_str().unwrap_or("")
     }
 
-    fn eat(&mut self, lit: &str) -> bool {
-        if self.s[self.i..].starts_with(lit.as_bytes()) {
-            self.i += lit.len();
-            true
-        } else {
-            false
-        }
+    fn arr(&self) -> &[Json] {
+        self.as_array().map_or(&[], Vec::as_slice)
+    }
+}
+
+/// One object's fields, each still the text it was written as: a table repeats a benchmark's figures digit for digit.
+pub struct Fields<'a>(BTreeMap<String, &'a serde_json::value::RawValue>);
+
+impl<'a> Fields<'a> {
+    pub fn parse(text: &'a str) -> Result<Self, String> {
+        serde_json::from_str(text)
+            .map(Fields)
+            .map_err(|e| e.to_string())
     }
 
-    fn value(&mut self) -> Result<Json, String> {
-        self.ws();
-        match self.s.get(self.i) {
-            None => self.err("end of input"),
-            Some(b'{') => {
-                self.i += 1;
-                let mut m = BTreeMap::new();
-                self.ws();
-                if self.eat("}") {
-                    return Ok(Json::Obj(m));
-                }
-                loop {
-                    self.ws();
-                    let Json::Str(k) = self.string()? else {
-                        unreachable!()
-                    };
-                    self.ws();
-                    if !self.eat(":") {
-                        return self.err("expected `:`");
-                    }
-                    let v = self.value()?;
-                    m.insert(k, v);
-                    self.ws();
-                    if self.eat(",") {
-                        continue;
-                    }
-                    if self.eat("}") {
-                        return Ok(Json::Obj(m));
-                    }
-                    return self.err("expected `,` or `}`");
-                }
-            }
-            Some(b'[') => {
-                self.i += 1;
-                let mut v = Vec::new();
-                self.ws();
-                if self.eat("]") {
-                    return Ok(Json::Arr(v));
-                }
-                loop {
-                    v.push(self.value()?);
-                    self.ws();
-                    if self.eat(",") {
-                        continue;
-                    }
-                    if self.eat("]") {
-                        return Ok(Json::Arr(v));
-                    }
-                    return self.err("expected `,` or `]`");
-                }
-            }
-            Some(b'"') => self.string(),
-            Some(_) if self.eat("null") => Ok(Json::Null),
-            Some(_) if self.eat("true") => Ok(Json::Bool(true)),
-            Some(_) if self.eat("false") => Ok(Json::Bool(false)),
-            Some(_) => {
-                let start = self.i;
-                while self.i < self.s.len()
-                    && matches!(
-                        self.s[self.i],
-                        b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'
-                    )
-                {
-                    self.i += 1;
-                }
-                let t = std::str::from_utf8(&self.s[start..self.i]).unwrap_or("");
-                t.parse()
-                    .map(Json::Num)
-                    .or_else(|_| self.err("expected a value"))
-            }
-        }
+    /// The field's value as it was written, or what a string says.
+    pub fn text(&self, key: &str) -> Option<String> {
+        let raw = self.0.get(key)?.get();
+        Some(serde_json::from_str(raw).unwrap_or_else(|_| raw.to_string()))
     }
 
-    fn string(&mut self) -> Result<Json, String> {
-        if !self.eat("\"") {
-            return self.err("expected a string");
-        }
-        let mut out = String::new();
-        loop {
-            let Some(&c) = self.s.get(self.i) else {
-                return self.err("unterminated string");
-            };
-            self.i += 1;
-            match c {
-                b'"' => return Ok(Json::Str(out)),
-                b'\\' => {
-                    let Some(&e) = self.s.get(self.i) else {
-                        return self.err("unterminated escape");
-                    };
-                    self.i += 1;
-                    match e {
-                        b'n' => out.push('\n'),
-                        b't' => out.push('\t'),
-                        b'r' => out.push('\r'),
-                        b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'),
-                        b'u' => {
-                            let hex =
-                                std::str::from_utf8(self.s.get(self.i..self.i + 4).unwrap_or(&[]))
-                                    .unwrap_or("");
-                            let code =
-                                u32::from_str_radix(hex, 16).or_else(|_| self.err("bad \\u"))?;
-                            self.i += 4;
-                            out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
-                        }
-                        other => out.push(other as char),
-                    }
-                }
-                _ => {
-                    // Copy one UTF-8 sequence whole.
-                    let start = self.i - 1;
-                    let len = match c {
-                        0xC0..=0xDF => 2,
-                        0xE0..=0xEF => 3,
-                        0xF0..=0xF7 => 4,
-                        _ => 1,
-                    };
-                    self.i = start + len;
-                    out.push_str(std::str::from_utf8(&self.s[start..self.i]).unwrap_or("\u{fffd}"));
-                }
-            }
-        }
+    /// The field as JSON.
+    pub fn raw(&self, key: &str) -> Option<&'a str> {
+        self.0.get(key).map(|v| v.get())
     }
 }
 
@@ -213,14 +62,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_plan_shaped_document_parses() {
-        let v = parse(r#"{"trace":"Step(64)","ops":[{"index":0,"est_us":1.5e0,"barrier":true}],"digest":null,"s":"a\"bé"}"#)
-            .unwrap();
-        assert_eq!(v.get("trace").str(), "Step(64)");
-        assert_eq!(v.get("ops").arr()[0].get("est_us").num(), 1.5);
-        assert_eq!(v.get("ops").arr()[0].get("barrier").num(), 1.0);
-        assert_eq!(v.get("digest"), &Json::Null);
-        assert_eq!(v.get("s").str(), "a\"bé");
+    fn what_a_plan_does_not_record_is_nothing() {
+        let v = parse(
+            r#"{"trace":"Step(64)","ops":[{"index":0,"est_us":1.5e0,"barrier":true}],"digest":null}"#,
+        )
+        .unwrap();
+        assert_eq!(v["trace"].str(), "Step(64)");
+        assert_eq!(v["ops"].arr()[0]["est_us"].num(), 1.5);
+        assert_eq!(v["ops"].arr()[0]["barrier"].num(), 1.0);
+        assert_eq!(v["digest"].str(), "");
+        assert_eq!(v["no"]["such"]["key"].num(), 0.0);
+        assert_eq!(v["trace"]["key"].arr(), &[] as &[Json]);
         assert!(parse("{\"a\":}").is_err());
+    }
+
+    #[test]
+    fn a_field_is_the_text_it_was_written_as() {
+        let line = r#"{"key":"a \"b\", é","gbps":487.1200,"block":{"n":[1, 2]},"none":null}"#;
+        let f = Fields::parse(line).unwrap();
+        assert_eq!(f.text("key").unwrap(), "a \"b\", é");
+        assert_eq!(f.text("gbps").unwrap(), "487.1200");
+        assert_eq!(f.text("none").unwrap(), "null");
+        assert_eq!(f.raw("block").unwrap(), r#"{"n":[1, 2]}"#);
+        assert_eq!(f.text("n"), None, "a field of another object");
+        assert!(Fields::parse(r#"{"key":"cut sho"#).is_err());
     }
 }

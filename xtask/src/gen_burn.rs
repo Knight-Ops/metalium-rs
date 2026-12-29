@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::cmd;
+use crate::json::{self, Reading};
 use crate::util::{rustfmt, workspace_root};
 
 mod parse;
@@ -425,12 +426,14 @@ fn crate_source(root: &Path, krate: &str) -> Result<PathBuf, String> {
     metadata
         .args(["metadata", "--format-version", "1", "--locked"])
         .current_dir(root);
-    let json = cmd::text(&mut metadata).map_err(|e| format!("cargo metadata: {e}"))?;
+    let graph = cmd::text(&mut metadata)
+        .and_then(|text| json::parse(&text))
+        .map_err(|e| format!("cargo metadata: {e}"))?;
     let needle = format!("{krate}-{BURN_VERSION}/Cargo.toml");
-    let hit = json
-        .split("\"manifest_path\":\"")
-        .skip(1)
-        .map(|rest| &rest[..rest.find('"').unwrap_or(0)])
+    let hit = graph["packages"]
+        .arr()
+        .iter()
+        .map(|package| package["manifest_path"].str())
         .find(|p| p.ends_with(&needle))
         .ok_or_else(|| format!("{krate} {BURN_VERSION} is not in the dependency graph"))?;
     Ok(Path::new(hit)

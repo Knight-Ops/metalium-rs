@@ -10,6 +10,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::json::Fields;
+
 pub const USAGE: &str = "\
 usage: cargo xtask bench-diff <before.jsonl> <after.jsonl>
 
@@ -52,13 +54,14 @@ fn parse(text: &str) -> Result<Results, String> {
         .filter(|(_, l)| !l.trim().is_empty())
     {
         let at = |what: &str| format!("line {}: {what}", n + 1);
-        let test = crate::silicon::json_field(line, "test").ok_or_else(|| at("no test"))?;
-        let rec_at = line.find("\"record\":").ok_or_else(|| at("no record"))?;
-        let rec = &line[rec_at + "\"record\":".len()..];
-        if crate::silicon::json_field(rec, "kind").as_deref() != Some("result") {
+        let line = Fields::parse(line).map_err(|e| at(&e))?;
+        let test = line.text("test").ok_or_else(|| at("no test"))?;
+        let record = line.raw("record").ok_or_else(|| at("no record"))?;
+        let record = Fields::parse(record).map_err(|e| at(&e))?;
+        if record.text("kind").as_deref() != Some("result") {
             continue;
         }
-        let field = |k: &str| crate::silicon::json_field(rec, k).ok_or_else(|| at(k));
+        let field = |k: &str| record.text(k).ok_or_else(|| at(k));
         let number = |k: &str| -> Result<f64, String> {
             field(k)?.parse().map_err(|e| at(&format!("{k}: {e}")))
         };
@@ -68,7 +71,7 @@ fn parse(text: &str) -> Result<Results, String> {
             median: number("median")?,
             p10: number("p10")?,
             p90: number("p90")?,
-            choices: crate::silicon::json_field(rec, "block_cache"),
+            choices: record.text("block_cache"),
         };
         // A key a test reports twice (a repeated configuration) is told apart by occurrence.
         let mut k = (test.clone(), key.clone());

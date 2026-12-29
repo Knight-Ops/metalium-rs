@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::json::Json;
+use crate::json::{Json, Reading};
 use crate::plan::{
     align, arg, class_features, cost_classes, op_class, profile_ops, traces, FEATURES,
 };
@@ -106,7 +106,7 @@ impl Model {
         let made = other
             .as_ref()
             .or(plan)
-            .map_or("", |p| p.get("cost_model").str());
+            .map_or("", |p| p["cost_model"].str());
         if !made.starts_with("prior") && arg(args, "--set").is_none() {
             let file = made.split(": ").next().unwrap_or("");
             return Model::fitted(Path::new(file));
@@ -157,41 +157,36 @@ impl Model {
 
     /// An op's estimate, us: as `tt_tests::plan::CostModel::op_us`.
     pub fn op_us(&self, op: &Json) -> f64 {
-        let n = |k: &str| op.get(k).num();
+        let n = |k: &str| op[k].num();
         match self {
             Model::Fitted(_, classes) => {
                 let c = classes
-                    .get(op_class(op.get("what").str()))
+                    .get(op_class(op["what"].str()))
                     .unwrap_or(&classes["*"]);
                 class_features(op).iter().zip(c).map(|(f, c)| f * c).sum()
             }
             Model::Prior(c) if !c.contains_key("entry_us") => {
                 // Each entry slot on the busiest unit by its core and kind, and each step a core
                 // takes beyond them; the longest of those, the bytes and the arithmetic.
-                let load = op.get("load");
-                let kinds = load.get("kinds_busiest");
+                let load = &op["load"];
+                let kinds = &load["kinds_busiest"];
                 let mut entries = 0.0;
                 for core in ["b", "nc"] {
                     let mut slots = 0.0;
-                    if let Json::Obj(k) = kinds.get(core) {
+                    if let Some(k) = kinds[core].as_object() {
                         for (kind, n) in k {
                             slots += n.num();
                             entries += n.num() * c.get(&format!("{core}.{kind}")).unwrap_or(&0.0);
                         }
                     }
-                    let run = load.get(&format!("{core}_run")).arr();
+                    let run = load[format!("{core}_run")].arr();
                     let beyond = (run.get(1).map_or(0.0, Json::num) - slots).max(0.0);
                     entries += beyond * c.get(&format!("{core}.steps")).unwrap_or(&0.0);
                 }
                 // Core B's work value by value, on the unit with the most of each (a plan before
                 // 2026-12-22 counted none).
                 for kind in SOFT_KINDS {
-                    let most = load
-                        .get("soft")
-                        .get(kind)
-                        .arr()
-                        .get(1)
-                        .map_or(0.0, Json::num);
+                    let most = load["soft"][kind].arr().get(1).map_or(0.0, Json::num);
                     entries += most * c.get(&format!("soft.{kind}")).unwrap_or(&0.0);
                 }
                 let bytes = c["card_kb_us"] * (n("gddr_read") + n("gddr_write")) / 1e3
@@ -210,7 +205,7 @@ impl Model {
                     + n("gddr_write") / (c["card_write_gbps"] * 1e3);
                 c["op_us"]
                     + c["entry_us"] * n("entries_busiest")
-                    + if op.get("barrier") == &Json::Bool(true) {
+                    + if op["barrier"] == true {
                         c["barrier_us"]
                     } else {
                         0.0
@@ -320,7 +315,7 @@ fn known(checks: &[Check], model: &str, trace: &str) -> String {
 
 /// For a plan's summary: which model made its estimates and what each was checked at.
 pub fn trust(plan: &Json) -> String {
-    let made = plan.get("cost_model").str();
+    let made = plan["cost_model"].str();
     let (model, file) = if made.starts_with("prior") {
         let Ok(m) = Model::prior(made) else {
             return String::new();
@@ -335,8 +330,8 @@ pub fn trust(plan: &Json) -> String {
     };
     let kept = checks(&std::fs::read_to_string(file).unwrap_or_default());
     let mut s = format!("\nEstimates (`est us`) by the {model}.\n\n");
-    for t in plan.get("traces").arr() {
-        let trace = t.get("trace").str();
+    for t in plan["traces"].arr() {
+        let trace = t["trace"].str();
         s += &format!("- {trace}: {}.\n", known(&kept, &model, trace));
     }
     s
@@ -353,12 +348,12 @@ fn score(
     let mut unseen: BTreeMap<&str, usize> = BTreeMap::new();
     let mut by_trace = String::new();
     for (name, t) in plan {
-        let mut ops: Vec<&Json> = t.get("op_rows").arr().iter().collect();
-        ops.sort_by_key(|o| o.get("index").num() as u64);
+        let mut ops: Vec<&Json> = t["op_rows"].arr().iter().collect();
+        ops.sort_by_key(|o| o["index"].num() as u64);
         let prof = profile.get(name).map_or(&[][..], Vec::as_slice);
         let a: Vec<(&str, &str)> = ops
             .iter()
-            .map(|o| (o.get("label").str(), o.get("what").str()))
+            .map(|o| (o["label"].str(), o["what"].str()))
             .collect();
         let b: Vec<(&str, &str)> = prof
             .iter()
@@ -497,7 +492,7 @@ fn change(a: &Path, b: &Path, model: &Model, miss: &Miss) -> Result<f64, String>
         traces(dir)?
             .iter()
             .find(|(n, _)| n.starts_with(kind))
-            .map(|(_, t)| t.get("op_rows").arr().iter().map(|o| model.op_us(o)).sum())
+            .map(|(_, t)| t["op_rows"].arr().iter().map(|o| model.op_us(o)).sum())
             .ok_or_else(|| format!("{}: no {kind} trace", dir.display()))
     };
     let (x, y) = (of(a)?, of(b)?);
@@ -637,12 +632,7 @@ mod tests {
         assert!(Model::of(&args("b.nothing=1"), Some(&doc)).is_err());
         // 40 tiles transposed as they are read on the unit with the most, at 7.5 us each.
         let mut transposed = o.clone();
-        if let Json::Obj(top) = &mut transposed {
-            if let Some(Json::Obj(load)) = top.get_mut("load") {
-                let soft = crate::json::parse("{\"rearranged\": [80, 40, 20]}").unwrap();
-                load.insert("soft".into(), soft);
-            }
-        }
+        transposed["load"]["soft"] = serde_json::json!({"rearranged": [80, 40, 20]});
         let soft = Model::of(&args("soft.rearranged=7.5"), Some(&doc)).unwrap();
         assert!((soft.op_us(&transposed) - m.op_us(&o) - 300.0).abs() < 1e-9);
         assert!(Model::of(&args("soft.nothing=1"), Some(&doc)).is_err());

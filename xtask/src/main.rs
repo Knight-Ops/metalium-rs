@@ -1,9 +1,8 @@
 //! Build orchestration: fetching pinned specification inputs, generating the
 //! tables `tt-isa` is built from, and the checks that keep those pins honest.
 //!
-//! Deliberately dependency-free — it shells out to `curl`, `sha256sum` and
-//! `rustfmt` rather than pulling an HTTP stack, a hash crate and a formatter into
-//! the workspace for a handful of calls.
+//! `serde_json` is the one dependency. For a handful of calls it runs `curl`, `sha256sum` and `rustfmt` rather
+//! than pulling an HTTP stack, a hash crate and a formatter into the workspace.
 
 use std::process::ExitCode;
 

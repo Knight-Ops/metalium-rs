@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::cmd;
-use crate::json::{self, Json};
+use crate::json::{self, Fields, Json, Reading};
 use crate::util::workspace_root;
 
 mod budget;
@@ -82,13 +82,14 @@ fn last_card_blocks(dir: &Path, test: &str) -> Option<(PathBuf, String)> {
     for f in files.iter().rev() {
         let text = std::fs::read_to_string(f).ok()?;
         for line in text.lines().rev() {
-            let Some(t) = crate::silicon::json_field(line, "test") else {
+            let Ok(line) = Fields::parse(line) else {
                 continue;
             };
-            if !t.ends_with(test) {
+            if !line.text("test").is_some_and(|t| t.ends_with(test)) {
                 continue;
             }
-            if let Some(fp) = crate::silicon::json_field(line, "block_cache") {
+            let record = line.raw("record").and_then(|r| Fields::parse(r).ok());
+            if let Some(fp) = record.and_then(|r| r.text("block_cache")) {
                 return Some((f.clone(), fp));
             }
         }
@@ -244,7 +245,7 @@ pub(crate) fn traces(dir: &Path) -> Result<BTreeMap<String, Json>, String> {
         }
         let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         let v = json::parse(&text).map_err(|e| format!("{}: {e}", p.display()))?;
-        out.insert(v.get("trace").str().to_string(), v);
+        out.insert(v["trace"].str().to_string(), v);
     }
     Ok(out)
 }

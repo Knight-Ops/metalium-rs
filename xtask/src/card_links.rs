@@ -9,8 +9,8 @@
 //! cards are therefore reset in one `tt-smi -r <bdf> <bdf>` call (a retry: card 0, then card 1,
 //! a call each, [`reset_calls`]), and then every end of the first two links must expect sequence
 //! number 0 (RX queue 2's `LOCAL_RX_SEQ_NUM`), read with a minimal,
-//! write-free open (`crates/tt-kmd/examples/link_seq.rs`, which xtask runs: xtask itself stays
-//! dependency-free). A reset that leaves an end elsewhere is repeated, at most twice more, and then
+//! write-free open (`crates/tt-kmd/examples/link_seq.rs`, which xtask runs: it does not link the
+//! driver itself). A reset that leaves an end elsewhere is repeated, at most twice more, and then
 //! refused by name.
 
 /// The resets tried in all: one, and up to two more while an end is not fresh.

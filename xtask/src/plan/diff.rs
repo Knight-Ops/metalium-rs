@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::traces;
-use crate::json::Json;
+use crate::json::{Json, Reading};
 
 pub const DIFF_USAGE: &str = "\
 usage: cargo xtask plan-diff <before-dir> <after-dir>
@@ -18,9 +18,9 @@ type OpKey = (u64, String, String);
 
 fn op_key(op: &Json) -> OpKey {
     (
-        op.get("index").num() as u64,
-        op.get("label").str().to_string(),
-        op.get("what").str().to_string(),
+        op["index"].num() as u64,
+        op["label"].str().to_string(),
+        op["what"].str().to_string(),
     )
 }
 
@@ -76,25 +76,17 @@ fn diff_text(a: &BTreeMap<String, Json>, b: &BTreeMap<String, Json>) -> String {
             continue;
         };
         out += &format!("## {name}\n\n");
-        let ops_a: BTreeMap<OpKey, &Json> = ta
-            .get("op_rows")
-            .arr()
-            .iter()
-            .map(|o| (op_key(o), o))
-            .collect();
-        let ops_b: BTreeMap<OpKey, &Json> = tb
-            .get("op_rows")
-            .arr()
-            .iter()
-            .map(|o| (op_key(o), o))
-            .collect();
+        let ops_a: BTreeMap<OpKey, &Json> =
+            ta["op_rows"].arr().iter().map(|o| (op_key(o), o)).collect();
+        let ops_b: BTreeMap<OpKey, &Json> =
+            tb["op_rows"].arr().iter().map(|o| (op_key(o), o)).collect();
         let mut rows = String::new();
         for (k, oa) in &ops_a {
             let Some(ob) = ops_b.get(k) else { continue };
             let changed: Vec<String> = OP_FIELDS
                 .iter()
-                .filter(|f| oa.get(f).num() != ob.get(f).num())
-                .map(|f| format!("{f} {} -> {}", oa.get(f).num(), ob.get(f).num()))
+                .filter(|f| oa[*f].num() != ob[*f].num())
+                .map(|f| format!("{f} {} -> {}", oa[*f].num(), ob[*f].num()))
                 .collect();
             if !changed.is_empty() {
                 rows += &format!("| {} | {} | {} | {} |\n", k.0, k.1, k.2, changed.join("; "));
@@ -125,15 +117,15 @@ fn diff_text(a: &BTreeMap<String, Json>, b: &BTreeMap<String, Json>) -> String {
                         k.0,
                         k.1,
                         k.2,
-                        o.get("entries").num(),
-                        o.get("programs").num()
+                        o["entries"].num(),
+                        o["programs"].num()
                     );
                 }
             }
         }
         out += "\n| total | before | after | change |\n|---|--:|--:|--:|\n";
         for f in TRACE_FIELDS {
-            let (x, y) = (ta.get(f).num(), tb.get(f).num());
+            let (x, y) = (ta[f].num(), tb[f].num());
             let pct = if x != 0.0 {
                 format!("{:+.2}%", (y - x) / x * 100.0)
             } else {
@@ -143,9 +135,9 @@ fn diff_text(a: &BTreeMap<String, Json>, b: &BTreeMap<String, Json>) -> String {
         }
         out += &format!(
             "| digest | {} | {} | {} |\n\n",
-            ta.get("digest").str(),
-            tb.get("digest").str(),
-            if ta.get("digest") == tb.get("digest") {
+            ta["digest"].str(),
+            tb["digest"].str(),
+            if ta["digest"] == tb["digest"] {
                 "same"
             } else {
                 "differs"

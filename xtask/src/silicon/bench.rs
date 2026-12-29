@@ -2,7 +2,8 @@
 
 use std::time::Duration;
 
-use super::{parse, run_opts, BENCH};
+use super::{parse, run_opts, Results, BENCH};
+use crate::json::Fields;
 use crate::testrun::Verdict;
 use crate::util::workspace_root;
 
@@ -41,23 +42,52 @@ pub fn bench(args: impl Iterator<Item = String>) -> Result<(), String> {
     }
     let dir = workspace_root().join("target/silicon/bench");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let (jsonl, md) = collect(&results);
+    let jsonl_path = dir.join(format!("{stamp}.jsonl"));
+    let md_path = dir.join(format!("{stamp}.md"));
+    std::fs::write(&jsonl_path, jsonl).map_err(|e| format!("{}: {e}", jsonl_path.display()))?;
+    std::fs::write(&md_path, md).map_err(|e| format!("{}: {e}", md_path.display()))?;
+    println!(
+        "benchmarks collected into {} and {}",
+        jsonl_path.display(),
+        md_path.display()
+    );
+    if results.iter().all(|r| r.2 == Verdict::Pass) {
+        Ok(())
+    } else {
+        Err("a benchmark failed; what the others reported was still collected".into())
+    }
+}
+
+/// Every `BENCH` record the tests printed, a line each with its test, and the results among them as a table under the
+/// first conditions reported.
+fn collect(results: &Results) -> (String, String) {
     let mut jsonl = String::new();
     let mut md = String::from(
         "| test | dev | result | timed | median | unit | p10 | p90 | GB/s | % of peak | peak |\n\
          |---|--:|---|---|--:|---|--:|--:|--:|--:|---|\n",
     );
     let mut conditions = String::new();
-    for (dev, full, verdict, out) in &results {
+    for (dev, full, verdict, out) in results {
         let text = std::fs::read_to_string(out).unwrap_or_default();
         for rec in text.lines().filter_map(|l| l.strip_prefix("BENCH ")) {
+            let fields = match Fields::parse(rec) {
+                Ok(fields) => fields,
+                Err(e) => {
+                    eprintln!(
+                        "{full} printed a BENCH record that is no JSON ({e}), left out: {rec}"
+                    );
+                    continue;
+                }
+            };
             jsonl += &format!("{{\"test\":\"{full}\",\"dev\":{dev},\"verdict\":\"{verdict}\",\"record\":{rec}}}\n");
-            if rec.contains("\"kind\":\"conditions\"") {
+            if fields.text("kind").as_deref() == Some("conditions") {
                 if conditions.is_empty() {
                     conditions = rec.to_string();
                 }
                 continue;
             }
-            let f = |k: &str| json_field(rec, k).unwrap_or_default();
+            let f = |k: &str| fields.text(k).unwrap_or_default();
             md += &format!(
                 "| {} | {dev} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
                 full.split("::").last().unwrap_or(full),
@@ -73,36 +103,46 @@ pub fn bench(args: impl Iterator<Item = String>) -> Result<(), String> {
             );
         }
     }
-    let jsonl_path = dir.join(format!("{stamp}.jsonl"));
-    let md_path = dir.join(format!("{stamp}.md"));
-    std::fs::write(&jsonl_path, jsonl).map_err(|e| format!("{}: {e}", jsonl_path.display()))?;
-    std::fs::write(&md_path, format!("conditions: `{conditions}`\n\n{md}"))
-        .map_err(|e| format!("{}: {e}", md_path.display()))?;
-    println!(
-        "benchmarks collected into {} and {}",
-        jsonl_path.display(),
-        md_path.display()
-    );
-    if results.iter().all(|r| r.2 == Verdict::Pass) {
-        Ok(())
-    } else {
-        Err("a benchmark failed; what the others reported was still collected".into())
-    }
-}
-
-/// A value from one flat JSON object, as its text, quotes removed.
-pub(crate) fn json_field(obj: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\":");
-    let start = obj.find(&pat)? + pat.len();
-    let rest = &obj[start..];
-    if let Some(r) = rest.strip_prefix('"') {
-        return Some(r[..r.find('"')?].to_string());
-    }
-    let end = rest.find([',', '}']).unwrap_or(rest.len());
-    Some(rest[..end].to_string())
+    (jsonl, format!("conditions: `{conditions}`\n\n{md}"))
 }
 
 fn num(s: &str) -> String {
     s.parse::<f64>()
         .map_or(s.to_string(), |v| format!("{v:.3}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The table repeats a record's figures as written, and a record cut short costs only itself.
+    #[test]
+    fn records_are_collected_with_their_test() {
+        let dir = std::env::temp_dir().join(format!("xtask-bench-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out.txt");
+        let conditions = r#"{"kind":"conditions","card":0,"sha":"abc"}"#;
+        let result = r#"{"kind":"result","key":"read \"a\"","unit":"us","timed":"host","median":1.25,"p10":1,"p90":2,"n":7,"gbps":487.1200}"#;
+        let printed =
+            format!("MEASURE x\nBENCH {conditions}\nBENCH {result}\nBENCH {{\"kind\":\"resu\nok\n");
+        std::fs::write(&out, printed).unwrap();
+        let results = vec![(1, "bin::path::test".to_string(), Verdict::Pass, out)];
+        let (jsonl, md) = collect(&results);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let line = |record: &str| {
+            format!(
+                "{{\"test\":\"bin::path::test\",\"dev\":1,\"verdict\":\"PASS\",\"record\":{record}}}"
+            )
+        };
+        assert_eq!(
+            jsonl.lines().collect::<Vec<_>>(),
+            [line(conditions), line(result)]
+        );
+        assert!(
+            md.starts_with(&format!("conditions: `{conditions}`\n\n| test |")),
+            "{md}"
+        );
+        let row = r#"| test | 1 | read "a" | host | 1.250 | us | 1.000 | 2.000 | 487.1200 |  |  |"#;
+        assert_eq!(md.lines().last().unwrap(), row);
+    }
 }

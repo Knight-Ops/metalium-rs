@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::json::Reading;
+
 use super::{arg, class_features, op_class, traces, FEATURES};
 
 pub const ESTIMATE_USAGE: &str = "\
@@ -66,9 +68,9 @@ pub fn estimate(args: impl Iterator<Item = String>) -> Result<(), String> {
     for (k, d) in dirs.iter().enumerate() {
         for (name, t) in traces(Path::new(d))? {
             let (mut us, mut unseen) = (0.0, 0);
-            let ops = t.get("op_rows").arr();
+            let ops = t["op_rows"].arr();
             for op in ops {
-                let c = match classes.get(op_class(op.get("what").str())) {
+                let c = match classes.get(op_class(op["what"].str())) {
                     Some(c) => c,
                     None => {
                         unseen += 1;

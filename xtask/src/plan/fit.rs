@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use super::nnls::{nnls, nnls_at_most};
 use super::profiled::{align, class_features, op_class, profile_ops, profile_walls, FEATURES};
 use super::{arg, traces};
-use crate::json::Json;
+use crate::json::{Json, Reading};
 
 pub const FIT_USAGE: &str = "\
 usage: cargo xtask plan-fit --plan <dir> --profile <dir> [--out <file>]
@@ -57,12 +57,12 @@ pub fn fit(args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut report =
         String::from("| trace | plan ops | profiled ops | joined |\n|---|--:|--:|--:|\n");
     for (name, t) in &plan_traces {
-        let mut ops: Vec<&Json> = t.get("op_rows").arr().iter().collect();
-        ops.sort_by_key(|o| o.get("index").num() as u64);
+        let mut ops: Vec<&Json> = t["op_rows"].arr().iter().collect();
+        ops.sort_by_key(|o| o["index"].num() as u64);
         let prof = profiled.get(name).map_or(&[][..], Vec::as_slice);
         let a: Vec<(&str, &str)> = ops
             .iter()
-            .map(|o| (o.get("label").str(), o.get("what").str()))
+            .map(|o| (o["label"].str(), o["what"].str()))
             .collect();
         let b: Vec<(&str, &str)> = prof
             .iter()
@@ -90,7 +90,7 @@ pub fn fit(args: impl Iterator<Item = String>) -> Result<(), String> {
         for (i, j) in pairs {
             joined.push(Joined {
                 trace: name,
-                class: op_class(ops[i].get("what").str()),
+                class: op_class(ops[i]["what"].str()),
                 op: ops[i],
                 span_us: prof[j].span_us,
             });
@@ -172,7 +172,7 @@ pub fn fit(args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut unseen: Vec<&str> = unmeasured
         .values()
         .flatten()
-        .map(|o| op_class(o.get("what").str()))
+        .map(|o| op_class(o["what"].str()))
         .filter(|c| !fitted.contains_key(c))
         .collect();
     unseen.sort_unstable();
@@ -192,7 +192,7 @@ pub fn fit(args: impl Iterator<Item = String>) -> Result<(), String> {
             let mut rest = wall - spans;
             let mut row = vec![0.0; unseen.len()];
             for o in ops {
-                let c = op_class(o.get("what").str());
+                let c = op_class(o["what"].str());
                 match fitted.get(c) {
                     Some(x) => rest -= predict(x, o),
                     None => row[unseen.binary_search(&c).unwrap()] += 1.0,
@@ -218,7 +218,7 @@ pub fn fit(args: impl Iterator<Item = String>) -> Result<(), String> {
         let t = by_trace.entry(j.trace).or_default();
         t[0] += j.span_us;
         t[1] += p;
-        t[2] += j.op.get("est_us").num();
+        t[2] += j.op["est_us"].num();
     }
     report += "\n| trace (joined ops) | card us | fit us | plan est_us |\n|---|--:|--:|--:|\n";
     for (t, [c, f, e]) in &by_trace {

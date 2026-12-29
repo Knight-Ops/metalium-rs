@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::{arg, read_plan, run_with};
-use crate::json::Json;
+use crate::json::{Json, Reading};
 use crate::util::workspace_root;
 
 pub const BUDGET_USAGE: &str = "\
@@ -97,19 +97,17 @@ fn parse_budgets(text: &str) -> Result<Vec<BudgetLine>, String> {
 /// Trace `trace`'s `metric` in `plan`: a field of its totals, or `refusals`, the notes that
 /// refuse a capture.
 fn trace_metric(plan: &Json, trace: &str, metric: &str) -> Option<f64> {
-    let t = plan
-        .get("traces")
+    let t = plan["traces"]
         .arr()
         .iter()
-        .find(|t| t.get("trace").str() == trace)?;
+        .find(|t| t["trace"].str() == trace)?;
     Some(match metric {
-        "refusals" => t
-            .get("notes")
+        "refusals" => t["notes"]
             .arr()
             .iter()
-            .filter(|n| n.get("kind").str().contains("refused"))
+            .filter(|n| n["kind"].str().contains("refused"))
             .count() as f64,
-        field => match t.get(field) {
+        field => match &t[field] {
             Json::Null => return None,
             v => v.num(),
         },

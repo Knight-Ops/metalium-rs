@@ -34,7 +34,6 @@ mod reset;
 mod smoke;
 
 pub use bench::bench;
-pub(crate) use bench::json_field;
 use lock::{lock_guard, lock_guard_tests};
 use log::claim_stamp;
 pub(crate) use log::{boot_id, unix_secs, Log};

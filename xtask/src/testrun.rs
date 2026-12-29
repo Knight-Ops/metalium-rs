@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::cmd;
+use crate::json::{self, Reading};
 
 /// A test binary `cargo test --no-run` produced.
 #[derive(Clone)]
@@ -29,9 +30,7 @@ pub struct Built {
 /// Build test binaries and return what cargo reports.
 ///
 /// `select` is the package and feature selection, as `cargo test` arguments
-/// (`-p tt-tests --features tt-tests/silicon`). Parses cargo's JSON messages by
-/// hand, which is enough here: the fields wanted are simple strings, and `xtask`
-/// stays dependency-free.
+/// (`-p tt-tests --features tt-tests/silicon`).
 pub fn build(root: &Path, release: bool, select: &[String]) -> Result<Vec<Built>, String> {
     let mut cargo = cmd::cargo();
     cargo
@@ -43,38 +42,25 @@ pub fn build(root: &Path, release: bool, select: &[String]) -> Result<Vec<Built>
         .stderr(Stdio::inherit());
     let messages = cmd::text(&mut cargo).map_err(|e| format!("building the test binaries: {e}"))?;
     let mut v = Vec::new();
-    for line in messages.lines() {
-        if !line.contains("\"reason\":\"compiler-artifact\"") {
-            continue;
+    // What a build script or a macro prints can stand among cargo's own messages, which are objects.
+    for line in messages.lines().filter(|l| l.starts_with('{')) {
+        let message = json::parse(line).map_err(|e| format!("cargo printed {line:?}: {e}"))?;
+        // A library, or a build script's output, is not run.
+        if let (Some("compiler-artifact"), Some(exe)) =
+            (message["reason"].as_str(), message["executable"].as_str())
+        {
+            v.push(Built {
+                name: message["target"]["name"].str().to_string(),
+                exe: PathBuf::from(exe),
+                dir: Path::new(message["manifest_path"].str())
+                    .parent()
+                    .ok_or_else(|| format!("cargo names no manifest: {line}"))?
+                    .to_path_buf(),
+            });
         }
-        let Some(exe) = json_str(line, "\"executable\":\"") else {
-            continue;
-        };
-        let Some(name) = line
-            .find("\"target\":{")
-            .and_then(|i| json_str(&line[i..], "\"name\":\""))
-        else {
-            continue;
-        };
-        let Some(dir) = json_str(line, "\"manifest_path\":\"")
-            .and_then(|m| Path::new(&m).parent().map(Path::to_path_buf))
-        else {
-            continue;
-        };
-        v.push(Built {
-            name,
-            exe: PathBuf::from(exe),
-            dir,
-        });
     }
     v.sort_by(|a, b| (&a.name, &a.exe).cmp(&(&b.name, &b.exe)));
     Ok(v)
-}
-
-fn json_str(s: &str, key: &str) -> Option<String> {
-    let start = s.find(key)? + key.len();
-    let end = s[start..].find('"')?;
-    Some(s[start..start + end].to_string())
 }
 
 /// The tests in a binary, without the `#[ignore]` ones unless `include_ignored`.
