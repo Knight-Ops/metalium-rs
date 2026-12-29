@@ -40,6 +40,34 @@ pub(super) fn engine_ids(device: TtDevice, ts: &[TtTensor]) -> Result<Vec<Buffer
     })?
 }
 
+/// A group's open capture. Unless [`OpenCapture::end`] is reached, it is ended on every card and
+/// what it captured released: a card left capturing refuses every later read.
+struct OpenCapture<'a>(Option<&'a Members>);
+
+impl OpenCapture<'_> {
+    fn end(mut self) -> Result<u64, TtError> {
+        let on = self.0.take().expect("a capture is ended once");
+        on.run(|g, _| g.end_trace())
+    }
+}
+
+impl Drop for OpenCapture<'_> {
+    fn drop(&mut self) {
+        let Some(on) = self.0 else { return };
+        // The other cards' queues drained first, as `Members::run` does, whatever state they are in.
+        for d in &on.mesh {
+            let _ = server::try_run(*d, |_, _| ());
+        }
+        let _ = server::try_run(on.mesh[0], |e, _| {
+            if let Some(g) = e.mesh_group() {
+                if let Ok(t) = g.end_trace() {
+                    g.release(t);
+                }
+            }
+        });
+    }
+}
+
 impl GroupTrace {
     /// Capture `f` on `devices`, cards of one mesh, all of them or some: `inputs[c]` are card `c`'s trace
     /// inputs (each owning its buffer: every replay writes it), and `f` returns each card's
@@ -124,46 +152,22 @@ impl GroupTrace {
             guard
         });
         let guards: Vec<_> = guards.collect();
-        let end = || on.run(|g, _| g.end_trace());
-        // If `f` panics (an op or an exchange failed inside the capture), the capture is ended
-        // and released on the way out, so no card is left capturing: a later read (the
-        // profile mode's at detach, any download) is refused while a session captures.
-        struct Unwind<'a>(&'a Members);
-        impl Drop for Unwind<'_> {
-            fn drop(&mut self) {
-                if std::thread::panicking() {
-                    for d in &self.0.mesh {
-                        let _ = server::try_run(*d, |_, _| ());
-                    }
-                    let _ = server::try_run(self.0.mesh[0], |e, _| {
-                        if let Some(g) = e.mesh_group() {
-                            if let Ok(t) = g.end_trace() {
-                                g.release(t);
-                            }
-                        }
-                    });
-                }
-            }
-        }
-        let unwind = Unwind(&on);
+        let capture = OpenCapture(Some(&on));
         let open = |(&d, &n): (&TtDevice, _)| crate::numerics::Capture::open(d, n);
         let mut contracts: Vec<_> = devices.iter().zip(&numerics).map(open).collect();
         let (outs, updates) = f();
         // In the reverse order: each restores the thread's contract the one before it left.
         while contracts.pop().is_some() {}
-        drop(unwind);
         drop(donation);
         let mut held = Vec::new();
         for (new, state) in updates {
             if new.device != state.device {
-                let _ = end();
                 return Err(TtError::Device(
                     "a state update must stay on its card".into(),
                 ));
             }
             let (n, s) = (new.to_dram(), state.to_dram());
             if n.transposed || s.transposed || s.buffer.parent.is_some() {
-                let _ = end();
                 return Err(TtError::Device(
                     "state must own its buffer, and neither side be a transposed view".into(),
                 ));
@@ -177,7 +181,6 @@ impl GroupTrace {
             held.push(state);
         }
         if outs.len() != devices.len() {
-            let _ = end();
             return Err(TtError::Device(format!(
                 "outputs of {} cards from a trace of {}",
                 outs.len(),
@@ -190,14 +193,13 @@ impl GroupTrace {
                     TtError::Device("a trace output must be computed on the device".into())
                 })?;
                 if o.device != devices[c] || d.transposed {
-                    let _ = end();
                     return Err(TtError::Device(
                         "a group's trace's outputs are plain tensors on their own card".into(),
                     ));
                 }
             }
         }
-        let id = end()?;
+        let id = capture.end()?;
         drop(guards);
         let (mut out_ids, mut first) = (Vec::new(), Vec::new());
         for (&device, outs) in devices.iter().zip(&outs) {
@@ -205,14 +207,7 @@ impl GroupTrace {
             let ids: Vec<(BufferId, OutputKind)> = ids
                 .into_iter()
                 .zip(outs)
-                .map(|(i, o)| {
-                    let kind = if o.is_stored_f32() {
-                        OutputKind::F32
-                    } else {
-                        OutputKind::Bits
-                    };
-                    (i, kind)
-                })
+                .map(|(i, o)| (i, OutputKind::of(o)))
                 .collect();
             let wanted = ids.clone();
             out_ids.push(ids);

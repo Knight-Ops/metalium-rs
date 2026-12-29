@@ -480,13 +480,7 @@ impl TracedInference {
                     "a trace output cannot be a transposed view".into(),
                 ));
             }
-            // A BF16 output is read widened to F32, exactly (each value one it was): its buffer is
-            // a BF16 one, which the raw-bits download does not read.
-            let kind = if out.is_stored_f32() || out.dtype() == burn_backend::DType::BF16 {
-                server::OutputKind::F32
-            } else {
-                server::OutputKind::Bits
-            };
+            let kind = server::OutputKind::of(out);
             out_info.push((d.buffer.id, kind, [d.buffer.rows, d.buffer.cols]));
         }
         // The state written back in place, last, as `TracedTrainingStep` writes its parameters.
