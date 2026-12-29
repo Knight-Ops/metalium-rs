@@ -8,7 +8,8 @@ mod reduce;
 mod shape;
 mod unary;
 
-pub use super::index::{float_cross, float_gather_nd, float_scatter_nd};
+pub use super::cross::float_cross;
+pub use super::index::{float_gather_nd, float_scatter_nd};
 pub use super::scan::{float_cummax, float_cummin, float_cumprod, float_cumsum};
 pub use super::sort::{
     float_argsort, float_argtopk, float_sort, float_sort_with_indices, float_topk,

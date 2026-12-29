@@ -1,6 +1,7 @@
 //! Burn's integer tensor ops.
 
-pub use super::index::{int_gather_nd, int_matmul, int_scatter_nd};
+pub use super::index::{int_gather_nd, int_scatter_nd};
+pub use super::int_matmul::int_matmul;
 pub use super::scan::{int_cummax, int_cummin, int_cumprod, int_cumsum};
 pub use super::sort::{int_argsort, int_argtopk, int_sort, int_sort_with_indices, int_topk};
 use super::*;
