@@ -180,7 +180,10 @@ fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, String> {
             "--layers" => a.layers = Some(count()?),
             "--only" => a.only = Some(value),
             "--held-out" => a.held_out = Some(count()?),
-            "--text" => a.text = count()?,
+            "--text" => match count()? {
+                0 => return Err(bad("costs are measured over at least one".into())),
+                n => a.text = n,
+            },
             "--fold" => a.fold = Some(count()?),
             "--card" => a.card = Some(value.parse().map_err(|_| bad("no such card".into()))?),
             "--tune" => a.tune = count()?,
@@ -428,7 +431,7 @@ fn solve(a: &Args) -> Result<(), String> {
             units
         }
     };
-    let set = spread(&held_out, a.held_out());
+    let set = scored(&held_out, a)?;
     let matrices = model.matrices();
     let judge = Judge::new(&model, cases, &set);
     let mixes = frontier(&units);
@@ -533,7 +536,15 @@ fn original_file(a: &Args) -> PathBuf {
 
 fn held_out(a: &Args, cases: &[Case]) -> Result<Vec<Sequence>, String> {
     let (set, _) = sequences(&a.data.join("held-out.jsonl"), cases)?;
-    Ok(spread(&set, a.held_out()))
+    scored(&set, a)
+}
+
+/// The held-out texts a mix is chosen by.
+fn scored(set: &[Sequence], a: &Args) -> Result<Vec<Sequence>, String> {
+    match a.held_out() {
+        0 => Err("--held-out 0: a mix is chosen by at least one text".into()),
+        n => Ok(spread(set, n)),
+    }
 }
 
 /// [`solve`] for Glimmer, on the two cards that hold it.
@@ -904,6 +915,18 @@ mod tests {
 
     fn of(line: &str) -> Result<Args, String> {
         args(line.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn a_mix_is_not_chosen_by_no_text() {
+        assert!(of("--data d --text 0").is_err());
+        let set = [Sequence {
+            source: "prose".into(),
+            tokens: vec![1, 2],
+        }];
+        let texts = |line: &str| scored(&set, &of(line).unwrap()).map(|s| s.len());
+        assert!(texts("--data d --held-out 0").is_err());
+        assert_eq!(texts("--data d"), Ok(1));
     }
 
     #[test]
