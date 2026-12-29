@@ -91,10 +91,8 @@ fn pair(f: impl FnOnce(&mut Pair<'_>)) {
 impl Pair<'_> {
     fn start(&mut self, l: Link) -> Mover {
         Mover::start(
-            self.a,
-            &self.wa,
-            self.b,
-            &self.wb,
+            (self.a, &self.wa),
+            (self.b, &self.wb),
             l,
             tt_firmware_images::ETH_E1,
         )

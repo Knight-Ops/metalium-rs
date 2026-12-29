@@ -233,10 +233,8 @@ impl<T: Transport> Mesh<T> {
         for &(from, to, link) in lanes {
             let (a, b) = two(&mut mesh.cards, from.min(to), from.max(to));
             let mover = Mover::start_one_way(
-                a.session.device(),
-                &a.window,
-                b.session.device(),
-                &b.window,
+                (a.session.device(), &a.window),
+                (b.session.device(), &b.window),
                 link,
                 e1_image,
                 niu,

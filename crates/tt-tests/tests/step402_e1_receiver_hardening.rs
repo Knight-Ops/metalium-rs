@@ -150,7 +150,7 @@ fn an_old_sessions_record_is_stopped_and_the_unchecked_image_forwards_it() {
             b.write_fenced(wb, dst, u64::from(DST.2), &[0xEE; 64])
                 .unwrap();
             b.write32(wb, abort_at, tt_isa::dataflow::ABORT, 0).unwrap();
-            let _m = Mover::start(a, wa, b, wb, l, tt_firmware_images::ETH_E1).unwrap();
+            let _m = Mover::start((a, wa), (b, wb), l, tt_firmware_images::ETH_E1).unwrap();
             b.eth_write_fenced(wb, l.b, mover::RX_LAND, &landed)
                 .unwrap();
             Mover::set_abort_tile(b, wb, l.b, Some(abort_at)).unwrap();
@@ -202,7 +202,7 @@ fn a_duplicate_record_is_idle_and_the_link_runs_on() {
     in_two_chips(None, |a, wa, b, wb| {
         let l = link(0);
         let dst = tensix(DST.0, DST.1);
-        let mut m = Mover::start(a, wa, b, wb, l, tt_firmware_images::ETH_E1).unwrap();
+        let mut m = Mover::start((a, wa), (b, wb), l, tt_firmware_images::ETH_E1).unwrap();
         let data = pattern(256, 7);
         m.stage(a, wa, Dir::AToB, &data).unwrap();
         let s = m
@@ -262,7 +262,7 @@ fn a_record_that_skips_one_is_an_anomaly() {
     const START: u32 = 0x0000_0FFE;
     in_two_chips(Some([START, 9]), |a, wa, b, wb| {
         let l = link(0);
-        let _m = Mover::start(a, wa, b, wb, l, tt_firmware_images::ETH_E1).unwrap();
+        let _m = Mover::start((a, wa), (b, wb), l, tt_firmware_images::ETH_E1).unwrap();
         let skip = mover::seq_advance(START, 2);
         inject(
             a,
@@ -293,7 +293,7 @@ fn an_ack_of_zero_is_ignored_and_stale_or_future_ones_are_anomalies() {
     const START: u32 = 0x00AB_C000;
     in_two_chips(Some([START, 5]), |a, wa, b, wb| {
         let l = link(0);
-        let mut m = Mover::start(a, wa, b, wb, l, tt_firmware_images::ETH_E1).unwrap();
+        let mut m = Mover::start((a, wa), (b, wb), l, tt_firmware_images::ETH_E1).unwrap();
         m.stage(a, wa, Dir::AToB, &pattern(64, 1)).unwrap();
         for _ in 0..2 {
             m.send(a, wa, Dir::AToB, Source::Staged, Dest::Landed, 64)
@@ -325,7 +325,7 @@ fn an_ack_of_zero_is_ignored_and_stale_or_future_ones_are_anomalies() {
     });
     in_two_chips(Some([START, 5]), |a, wa, b, wb| {
         let l = link(0);
-        let mut m = Mover::start(a, wa, b, wb, l, tt_firmware_images::ETH_E1).unwrap();
+        let mut m = Mover::start((a, wa), (b, wb), l, tt_firmware_images::ETH_E1).unwrap();
         m.stage(a, wa, Dir::AToB, &pattern(64, 1)).unwrap();
         m.send(a, wa, Dir::AToB, Source::Staged, Dest::Landed, 64)
             .unwrap();
@@ -346,7 +346,7 @@ fn an_ack_of_zero_is_ignored_and_stale_or_future_ones_are_anomalies() {
 fn a_second_post_before_its_acknowledgement_is_refused() {
     in_two_chips(None, |a, wa, b, wb| {
         let l = link(0);
-        let mut m = Mover::start(a, wa, b, wb, l, tt_firmware_images::ETH_E1).unwrap();
+        let mut m = Mover::start((a, wa), (b, wb), l, tt_firmware_images::ETH_E1).unwrap();
         m.stage(a, wa, Dir::AToB, &pattern(64, 2)).unwrap();
         b.park_e1(wb, l.b).unwrap();
         let s = m
@@ -366,7 +366,7 @@ fn a_second_post_before_its_acknowledgement_is_refused() {
         assert_eq!(a.read32(wa, l.a.coord(), mover::SEND_LEN).unwrap(), 64);
     });
     in_two_chips(None, |a, wa, b, wb| {
-        let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+        let mut m = Mover::start((a, wa), (b, wb), link(0), tt_firmware_images::ETH_E1).unwrap();
         m.stage(a, wa, Dir::AToB, &pattern(64, 2)).unwrap();
         let s = m
             .post(a, wa, Dir::AToB, Source::Staged, Dest::Landed, 64)
@@ -390,7 +390,7 @@ fn numbers_cross_the_wrap_posted_and_queued() {
         let l = link(0);
         let (ta, tb, sink) = (tensix(3, 4), tensix(6, 7), tensix(2, 3));
         const LEN: u32 = 256;
-        let mut m = Mover::start(a, wa, b, wb, l, tt_firmware_images::ETH_E1).unwrap();
+        let mut m = Mover::start((a, wa), (b, wb), l, tt_firmware_images::ETH_E1).unwrap();
         assert_eq!((m.start_seq(Dir::AToB), m.start_seq(Dir::BToA)), (AB, BA));
         // Posted, b -> a.
         let mut seqs = Vec::new();
@@ -693,7 +693,8 @@ fn window_after(
 ) -> Mover {
     let l = link(0);
     let image = tt_firmware_images::ETH_E1;
-    let mut m = Mover::start_one_way(a, wa, b, wb, l, image, Niu::Noc1, Dir::AToB, DEPTH).unwrap();
+    let mut m =
+        Mover::start_one_way((a, wa), (b, wb), l, image, Niu::Noc1, Dir::AToB, DEPTH).unwrap();
     let t = tensix(ABORT_AT.0, ABORT_AT.1);
     for at in [tt_isa::dataflow::ABORT & !15, tt_isa::dm::CREDITS] {
         a.write_fenced(wa, t, at, &[0; 16]).unwrap();

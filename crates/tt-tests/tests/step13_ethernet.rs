@@ -214,7 +214,8 @@ mod mover {
         in_two_chips(|a, b| {
             let wa = a.alloc_window(WindowKind::TwoMib).unwrap();
             let wb = b.alloc_window(WindowKind::TwoMib).unwrap();
-            let mut m = Mover::start(a, &wa, b, &wb, link(), tt_firmware_images::ETH_E1).unwrap();
+            let mut m =
+                Mover::start((a, &wa), (b, &wb), link(), tt_firmware_images::ETH_E1).unwrap();
             for (dir, seed) in [(Dir::AToB, 1u8), (Dir::BToA, 2), (Dir::AToB, 3)] {
                 let data = pattern(8192, seed);
                 let got = match dir {
@@ -254,7 +255,8 @@ mod mover {
             a.write_fenced(&wa, src, 0x8_0000, &data).unwrap();
             b.write_fenced(&wb, dst, 0x9_0000, &vec![0xEE; LEN + 256])
                 .unwrap();
-            let mut m = Mover::start(a, &wa, b, &wb, link(), tt_firmware_images::ETH_E1).unwrap();
+            let mut m =
+                Mover::start((a, &wa), (b, &wb), link(), tt_firmware_images::ETH_E1).unwrap();
             // From here to the read-back, only chip 0 is accessed.
             m.send(
                 a,
@@ -278,7 +280,7 @@ mod mover {
             let wa = a.alloc_window(WindowKind::TwoMib).unwrap();
             let wb = b.alloc_window(WindowKind::TwoMib).unwrap();
             let l = link();
-            let mut m = Mover::start(a, &wa, b, &wb, l, tt_firmware_images::ETH_E1).unwrap();
+            let mut m = Mover::start((a, &wa), (b, &wb), l, tt_firmware_images::ETH_E1).unwrap();
             b.park_e1(&wb, l.b).unwrap();
             m.stage(a, &wa, Dir::AToB, &pattern(256, 5)).unwrap();
             match m.send(a, &wa, Dir::AToB, Source::Staged, Dest::Landed, 256) {
@@ -293,7 +295,8 @@ mod mover {
         in_two_chips(|a, b| {
             let wa = a.alloc_window(WindowKind::TwoMib).unwrap();
             let wb = b.alloc_window(WindowKind::TwoMib).unwrap();
-            let mut m = Mover::start(a, &wa, b, &wb, link(), tt_firmware_images::ETH_E1).unwrap();
+            let mut m =
+                Mover::start((a, &wa), (b, &wb), link(), tt_firmware_images::ETH_E1).unwrap();
             let t = tensix(3, 4);
             for (src, len) in [
                 (Source::Staged, 24),

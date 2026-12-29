@@ -187,7 +187,7 @@ impl<T: Transport> Fabric<T> {
             let (a, b) = two_mut(&mut chips, p, q);
             let (ad, aw) = a.parts();
             let (bd, bw) = b.parts();
-            let mover = Mover::start(ad, aw, bd, bw, link, e1_image)?;
+            let mover = Mover::start((ad, aw), (bd, bw), link, e1_image)?;
             hops.push(Hop {
                 ends: (p, q),
                 mover,
