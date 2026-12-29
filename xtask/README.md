@@ -2,7 +2,7 @@
 
 Build and test tooling, run as `cargo xtask <task>` (an alias in `.cargo/config.toml`). Development only, with
 `serde_json` as its one dependency: it runs `curl`, `sha256sum`, `rustfmt` and `cargo`. `cargo xtask` with no task lists them, and
-`--help` after a task that takes options describes them.
+`--help` after a task describes it. An option a task does not take is refused.
 
 ## Pinned inputs
 

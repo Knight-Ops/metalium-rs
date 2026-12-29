@@ -3,8 +3,27 @@
 use std::path::Path;
 use std::process::Command;
 
+use crate::cli;
 use crate::cmd;
 use crate::util::workspace_root;
+
+pub const COMMAND: cli::Command = cli::Command {
+    name: "card-reset",
+    takes: 0..=0,
+    valued: &[],
+    bare: &["--dry-run"],
+    help: Some(USAGE),
+};
+
+const USAGE: &str = "\
+usage: cargo xtask card-reset [--dry-run]
+
+  Resets the cards the job's card lock holds (TT_LOCK_PCI, set by tt-lock.sh
+  0|1|all), and no other, in one tt-smi call; under tt-lock.sh all it then checks
+  that every end of the two cards' links expects TT-link sequence 0, resetting
+  again at most twice more (card 0, then card 1, a call each).
+
+  --dry-run  print the calls and stop";
 
 /// `cargo xtask card-reset [--dry-run]` (also `reset-cards`): reset the cards the job's lock holds
 /// (`TT_LOCK_PCI`, set by tt-lock.sh) and no other, in ONE call of tt-smi (`TT_SMI`, else
@@ -17,18 +36,7 @@ use crate::util::workspace_root;
 /// not, the reset is repeated at most twice more as card 0, then card 1, a call each
 /// ([`crate::card_links::reset_calls`]), then refused by name. Under one card's lock the card is reset
 /// alone and its links are not read (the other card belongs to another job).
-pub fn card_reset(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let args: Vec<String> = args.collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") || args.iter().any(|a| a != "--dry-run") {
-        return Err(
-            "usage: cargo xtask card-reset [--dry-run]\n\n  Resets the cards the \
-                    job's card lock holds (TT_LOCK_PCI, set by tt-lock.sh 0|1|all), and no other, \
-                    in one tt-smi call;\n  under tt-lock.sh all it then checks that every end of \
-                    the two cards' links expects TT-link sequence 0,\n  resetting again at most \
-                    twice more (card 0, then card 1, a call each)."
-                .into(),
-        );
-    }
+pub fn card_reset(args: &cli::Args) -> Result<(), String> {
     let lock = std::env::var("TT_LOCK_CARD").ok();
     let pci = std::env::var("TT_LOCK_PCI").ok();
     let smi_args = reset_command(lock.as_deref(), pci.as_deref())?;
@@ -83,7 +91,7 @@ pub fn card_reset(args: impl Iterator<Item = String>) -> Result<(), String> {
              expect this card's old TT-link sequence numbers, and Mesh::new refuses the links"
         );
     }
-    if args.iter().any(|a| a == "--dry-run") {
+    if args.has("--dry-run") {
         return Ok(());
     }
     let root = workspace_root();

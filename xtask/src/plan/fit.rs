@@ -5,11 +5,20 @@ use std::path::PathBuf;
 
 use super::nnls::{nnls, nnls_at_most};
 use super::profiled::{align, class_features, op_class, profile_ops, profile_walls, FEATURES};
-use super::{arg, traces};
+use super::traces;
+use crate::cli::{Args, Command};
 use crate::json::{Json, Reading};
 
-pub const FIT_USAGE: &str = "\
-usage: cargo xtask plan-fit --plan <dir> --profile <dir> [--out <file>]
+pub const COMMAND: Command = Command {
+    name: "plan-fit",
+    takes: 0..=0,
+    valued: &["--plan", "--profile", "--out", "--terms"],
+    bare: &[],
+    help: Some(USAGE),
+};
+
+const USAGE: &str = "\
+usage: cargo xtask plan-fit --plan <dir> --profile <dir> [--out <file>] [--terms <n>]
 
   Fits the plan's cost estimate to a card profile. Each trace's ops in the plan
   (target/plan/<run>/<trace>.json) are joined with the profile's (target/silicon/
@@ -20,8 +29,8 @@ usage: cargo xtask plan-fit --plan <dir> --profile <dir> [--out <file>]
   busiest unit's stream, its KB through GDDR and L1 to L1 on the busiest unit,
   its MFLOPs, and its mover entries (PAIR reads and writes), entry slots and
   in-L1 copy entries on the busiest unit,
-  by non-negative least squares; every op pooled is the fallback (class
-  `*`). Writes the classes as TT_PLAN_COST reads them (default <plan>/cost.txt)
+  by non-negative least squares, of at most --terms of them (default all);
+  every op pooled is the fallback (class `*`). Writes the classes as TT_PLAN_COST reads them (default <plan>/cost.txt)
   and prints the joins, each trace's sums (card, fit, the plan's estimate) and the
   classes the fit misses most. The plan must be of the profiled build (commit,
   knobs, topology). Reads the profile only.";
@@ -35,18 +44,13 @@ struct Joined<'a> {
 }
 
 /// `cargo xtask plan-fit`.
-pub fn fit(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let args: Vec<String> = args.collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        return Err(FIT_USAGE.into());
-    }
-    let plan = PathBuf::from(arg(&args, "--plan").ok_or_else(|| FIT_USAGE.to_string())?);
-    let profile = PathBuf::from(arg(&args, "--profile").ok_or_else(|| FIT_USAGE.to_string())?);
-    let out = arg(&args, "--out").map_or_else(|| plan.join("cost.txt"), PathBuf::from);
-    let terms: usize = match arg(&args, "--terms") {
-        Some(t) => t.parse().map_err(|_| format!("--terms {t}: a count"))?,
-        None => FEATURES,
-    };
+pub fn fit(args: &Args) -> Result<(), String> {
+    let plan = PathBuf::from(args.need("--plan")?);
+    let profile = PathBuf::from(args.need("--profile")?);
+    let out = args
+        .get("--out")
+        .map_or_else(|| plan.join("cost.txt"), PathBuf::from);
+    let terms: usize = args.number("--terms")?.unwrap_or(FEATURES);
     let profiled = profile_ops(&profile)?;
     let plan_traces = traces(&plan)?;
     let walls = profile_walls(&profile)?;

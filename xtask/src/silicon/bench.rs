@@ -2,12 +2,15 @@
 
 use std::time::Duration;
 
-use super::{parse, run_opts, Results, BENCH};
+use super::{command, parse, run_opts, Results, BENCH};
+use crate::cli::{Args, Command};
 use crate::json::Fields;
 use crate::testrun::Verdict;
 use crate::util::workspace_root;
 
-pub const BENCH_USAGE: &str = "\
+pub const COMMAND: Command = command("bench", USAGE);
+
+const USAGE: &str = "\
 usage: cargo xtask bench [silicon options]
 
   Runs the firmware benchmarks (`BENCH` in xtask/src/silicon.rs, or the
@@ -22,15 +25,11 @@ usage: cargo xtask bench [silicon options]
 
 /// `cargo xtask bench`: the benchmark preset of the silicon runner, plus the
 /// collection of what the benchmarks reported.
-pub fn bench(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let args: Vec<String> = args.collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        return Err(BENCH_USAGE.into());
-    }
-    let mut o = parse(args.iter().cloned())?;
+pub fn bench(args: &Args) -> Result<(), String> {
+    let mut o = parse(args)?;
     o.release = true;
     o.include_ignored = true;
-    if !args.iter().any(|a| a == "--timeout-secs") {
+    if !o.timeout_given {
         o.timeout = Duration::from_secs(900);
     }
     if o.filters.is_empty() {

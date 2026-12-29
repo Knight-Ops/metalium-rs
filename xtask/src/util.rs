@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cmd;
 
@@ -42,6 +43,13 @@ pub fn rustfmt(source: &str, root: &Path) -> Result<String, String> {
         .args(["--edition", "2021", "--emit", "stdout", "--quiet"])
         .current_dir(root);
     cmd::filter(&mut rustfmt, source.as_bytes()).map_err(|e| format!("the generated source: {e}"))
+}
+
+/// Seconds since 1970: what a run is named by.
+pub fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Download `url` to `dest` in at most `max_seconds`, under another name until it is whole, so that an interrupted fetch cannot leave

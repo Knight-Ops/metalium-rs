@@ -4,12 +4,26 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::cli::{Args, Command};
 use crate::json::{Json, Reading};
-use crate::plan::{
-    align, arg, class_features, cost_classes, op_class, profile_ops, traces, FEATURES,
+use crate::plan::{align, class_features, cost_classes, op_class, profile_ops, traces, FEATURES};
+
+pub const COMMAND: Command = Command {
+    name: "plan-score",
+    takes: 0..=0,
+    valued: &[
+        "--plan",
+        "--profile",
+        "--pair",
+        "--model-of",
+        "--cost",
+        "--set",
+    ],
+    bare: &["--misses", "--record"],
+    help: Some(USAGE),
 };
 
-pub const USAGE: &str = "\
+const USAGE: &str = "\
 usage: cargo xtask plan-score --plan <dir> --profile <dir> [model] [--record]
        cargo xtask plan-score --misses [--pair <name>=<plan before>,<plan after>]... [model]
 
@@ -95,24 +109,24 @@ impl Model {
     }
 
     /// The model the options name, or the one `plan` was made with.
-    fn of(args: &[String], plan: Option<&Json>) -> Result<Model, String> {
-        if let Some(file) = arg(args, "--cost") {
-            return Model::fitted(Path::new(&file));
+    fn of(args: &Args, plan: Option<&Json>) -> Result<Model, String> {
+        if let Some(file) = args.get("--cost") {
+            return Model::fitted(Path::new(file));
         }
-        let other = match arg(args, "--model-of") {
-            Some(dir) => Some(crate::plan::read_plan(Path::new(&dir))?),
+        let other = match args.get("--model-of") {
+            Some(dir) => Some(crate::plan::read_plan(Path::new(dir))?),
             None => None,
         };
         let made = other
             .as_ref()
             .or(plan)
             .map_or("", |p| p["cost_model"].str());
-        if !made.starts_with("prior") && arg(args, "--set").is_none() {
+        if !made.starts_with("prior") && !args.has("--set") {
             let file = made.split(": ").next().unwrap_or("");
             return Model::fitted(Path::new(file));
         }
         let mut m = Model::prior(made)?;
-        if let (Some(set), Model::Prior(c)) = (arg(args, "--set"), &mut m) {
+        if let (Some(set), Model::Prior(c)) = (args.get("--set"), &mut m) {
             for pair in set.split(',') {
                 let (name, v) = pair
                     .split_once('=')
@@ -503,26 +517,24 @@ fn change(a: &Path, b: &Path, model: &Model, miss: &Miss) -> Result<f64, String>
 }
 
 /// `cargo xtask plan-score`.
-pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let args: Vec<String> = args.collect();
-    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
-        return Err(USAGE.into());
-    }
-    let has = |name: &str| args.iter().any(|a| a == name);
-    if has("--misses") {
+pub fn run(args: &Args) -> Result<(), String> {
+    if args.has("--misses") {
         let text = std::fs::read_to_string(MISSES).map_err(|e| format!("{MISSES}: {e}"))?;
         let misses = misses(&text).map_err(|e| format!("{MISSES}: {e}"))?;
         let mut now = BTreeMap::new();
-        for (i, _) in args.iter().enumerate().filter(|(_, a)| *a == "--pair") {
-            let pair = args.get(i + 1).ok_or(USAGE)?;
-            let (name, plans) = pair.split_once('=').ok_or(USAGE)?;
-            let (a, b) = plans.split_once(',').ok_or(USAGE)?;
+        for pair in args.all("--pair") {
+            let (name, (a, b)) = pair
+                .split_once('=')
+                .and_then(|(name, plans)| Some((name, plans.split_once(',')?)))
+                .ok_or_else(|| {
+                    args.wrong(&format!("--pair {pair}: <name>=<plan before>,<plan after>"))
+                })?;
             let miss = misses
                 .iter()
                 .find(|m| m.name == name)
                 .ok_or_else(|| format!("{MISSES} has no change `{name}`"))?;
             let made = crate::plan::read_plan(Path::new(a))?;
-            let model = Model::of(&args, Some(&made))?;
+            let model = Model::of(args, Some(&made))?;
             println!("{name}: by the {}", model.name());
             now.insert(
                 name.to_string(),
@@ -532,15 +544,15 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         print!("{}", misses_table(&misses, &now));
         return Ok(());
     }
-    let plan = PathBuf::from(arg(&args, "--plan").ok_or(USAGE)?);
-    let profile = PathBuf::from(arg(&args, "--profile").ok_or(USAGE)?);
-    let model = Model::of(&args, Some(&crate::plan::read_plan(&plan)?))?;
+    let plan = PathBuf::from(args.need("--plan")?);
+    let profile = PathBuf::from(args.need("--profile")?);
+    let model = Model::of(args, Some(&crate::plan::read_plan(&plan)?))?;
     let (out, kept) = score(&traces(&plan)?, &profile_ops(&profile)?, &model);
     print!("{out}");
     if kept.is_empty() {
         return Err("no op of the plan is in the profile: is it of the same build?".into());
     }
-    if has("--record") {
+    if args.has("--record") {
         let (file, mark) = match &model {
             Model::Prior(_) => (PathBuf::from(CHECKS), ""),
             Model::Fitted(f, _) => (f.clone(), "# "),
@@ -591,7 +603,7 @@ mod tests {
         let o = crate::json::parse(&op(0, "x", 100)).unwrap();
         assert!((m.op_us(&o) - (23.5 + 33.0 + 1.5)).abs() < 1e-9);
         let doc = crate::json::parse(&format!("{{\"cost_model\": \"{PRIOR}\"}}")).unwrap();
-        let args = |s: &str| ["--set", s].map(String::from).to_vec();
+        let args = |s: &str| COMMAND.parse(["--set", s].map(String::from)).unwrap();
         let less = Model::of(&args("op_us=4.67"), Some(&doc)).unwrap();
         assert!((less.op_us(&o) - (4.67 + 33.0 + 1.5)).abs() < 1e-9);
         assert_ne!(less.name(), m.name());
@@ -621,7 +633,7 @@ mod tests {
             m.op_us(&o)
         );
         let doc = crate::json::parse(&format!("{{\"cost_model\": \"{prior}\"}}")).unwrap();
-        let args = |s: &str| ["--set", s].map(String::from).to_vec();
+        let args = |s: &str| COMMAND.parse(["--set", s].map(String::from)).unwrap();
         let bytes = Model::of(
             &args("b.read=0,b.credit=0,b.steps=0,nc.write=0"),
             Some(&doc),

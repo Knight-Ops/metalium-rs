@@ -8,8 +8,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::{Matmul, Opts};
-use crate::silicon::{unix_secs, Log};
+use crate::silicon::Log;
 use crate::testrun::{run_one, Built, Verdict};
+use crate::util::unix_secs;
 
 pub(super) struct Ran {
     pub(super) full: String,

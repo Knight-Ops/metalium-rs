@@ -3,7 +3,8 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::util::unix_secs;
 
 pub(crate) struct Log(File);
 
@@ -45,11 +46,4 @@ pub(super) fn claim_stamp(dir: &Path) -> Result<u64, String> {
             Err(e) => return Err(format!("{}: {e}", path.display())),
         }
     }
-}
-
-pub(crate) fn unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }

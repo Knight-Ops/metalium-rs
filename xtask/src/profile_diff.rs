@@ -9,9 +9,18 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::cli::{Args, Command};
 use crate::profile::tsv::{holding, median, summary_ops, Names, Tsv};
 
-pub const USAGE: &str = "\
+pub const COMMAND: Command = Command {
+    name: "profile-diff",
+    takes: 2..=2,
+    valued: &[],
+    bare: &[],
+    help: Some(USAGE),
+};
+
+const USAGE: &str = "\
 usage: cargo xtask profile-diff <A dir> <B dir>
 
   Two profiles (a TT_PROFILE directory, or one chip's below it) against each other, B less A:
@@ -632,12 +641,11 @@ fn report(name: &str, a: &Trace, b: &Trace) -> String {
 }
 
 /// `cargo xtask profile-diff`.
-pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let args: Vec<String> = args.collect();
-    if args.len() != 2 || args.iter().any(|a| a == "--help" || a == "-h") {
-        return Err(USAGE.into());
-    }
-    let (a, b) = (chips(Path::new(&args[0]))?, chips(Path::new(&args[1]))?);
+pub fn run(args: &Args) -> Result<(), String> {
+    let (a, b) = (
+        chips(Path::new(&args.own[0]))?,
+        chips(Path::new(&args.own[1]))?,
+    );
     // One chip a side is compared whatever its directory is called.
     let pairs: Vec<(&str, &PathBuf, &PathBuf)> = match (a.len(), b.len()) {
         (1, 1) => vec![("", a.values().next().unwrap(), b.values().next().unwrap())],

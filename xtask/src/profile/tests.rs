@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::super::{answer, Args, COMMANDS};
+use super::super::{answer, COMMANDS};
 use super::ls::date;
 use super::top::adds_up;
 use super::*;
@@ -32,8 +32,11 @@ fn split(line: &str) -> Vec<String> {
 fn ask(line: &str) -> Result<Answer, String> {
     let mut words = split(line);
     let name = words.remove(0);
-    let c = COMMANDS.iter().find(|c| c.name == name).expect("a command");
-    answer(&here("fixtures"), c.name, &Args::parse(c, words)?)
+    let c = COMMANDS
+        .iter()
+        .find(|c| c.name == format!("profile {name}"))
+        .expect("a command");
+    answer(&here("fixtures"), c.name, &c.parse(words)?)
 }
 
 fn text(line: &str) -> String {

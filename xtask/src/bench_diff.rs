@@ -10,9 +10,18 @@
 
 use std::collections::BTreeMap;
 
+use crate::cli::{self, Args, Command};
 use crate::json::Fields;
 
-pub const USAGE: &str = "\
+pub const COMMAND: Command = Command {
+    name: "bench-diff",
+    takes: 2..=2,
+    valued: &[],
+    bare: &[],
+    help: Some(USAGE),
+};
+
+const USAGE: &str = "\
 usage: cargo xtask bench-diff <before.jsonl> <after.jsonl>
 
   Joins two `cargo xtask bench` collections (target/silicon/bench/<stamp>.jsonl)
@@ -33,16 +42,11 @@ struct Result_ {
 
 type Results = BTreeMap<(String, String), Result_>;
 
-pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let args: Vec<String> = args.collect();
-    if args.len() != 2 || args.iter().any(|a| a == "--help" || a == "-h") {
-        return Err(USAGE.into());
-    }
+pub fn run(args: &Args) -> Result<(), String> {
+    let [before, after] = [&args.own[0], &args.own[1]];
     let read = |p: &str| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
-    let before = parse(&read(&args[0])?)?;
-    let after = parse(&read(&args[1])?)?;
-    print!("{}", table(&args[0], &args[1], &before, &after));
-    Ok(())
+    let results = [parse(&read(before)?)?, parse(&read(after)?)?];
+    cli::print(&table(before, after, &results[0], &results[1]))
 }
 
 /// Every `result` record of a collection, keyed by (test, key).

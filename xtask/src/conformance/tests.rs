@@ -4,7 +4,7 @@ use super::expected::{CATEGORIES, SLOW};
 use super::*;
 
 fn parse_args(args: &[&str]) -> Result<Opts, String> {
-    parse(args.iter().map(|s| s.to_string()))
+    parse(&COMMAND.parse(args.iter().map(|s| s.to_string()))?)
 }
 
 /// A `slow` entry must pass (within its own limit): a timeout, a hang, fails the run as any

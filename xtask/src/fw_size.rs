@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::cli;
 use crate::cmd;
 use crate::util::workspace_root;
 
@@ -62,36 +63,21 @@ usage: cargo xtask fw-size [--set <name>]... [--symbols] [--top <n>]
   --symbols      also list the largest functions of dm_b and of role_t1
   --top <n>      how many functions --symbols lists (default 30)";
 
-pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
+pub const COMMAND: cli::Command = cli::Command {
+    name: "fw-size",
+    takes: 0..=0,
+    valued: &["--set", "--top"],
+    bare: &["--symbols"],
+    help: Some(USAGE),
+};
+
+pub fn run(args: &cli::Args) -> Result<(), String> {
     let mut sets: Vec<&(&str, &str)> = Vec::new();
-    let mut symbols = false;
-    let mut top = 30usize;
-    let mut args = args.peekable();
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "--set" => {
-                let name = args.next().ok_or("--set needs a name")?;
-                let set = SETS
-                    .iter()
-                    .find(|(n, _)| *n == name)
-                    .ok_or_else(|| format!("unknown set `{name}`\n\n{USAGE}"))?;
-                sets.push(set);
-            }
-            "--symbols" => symbols = true,
-            "--top" => {
-                top = args
-                    .next()
-                    .ok_or("--top needs a number")?
-                    .parse()
-                    .map_err(|e| format!("--top: {e}"))?;
-            }
-            "-h" | "--help" => {
-                println!("{USAGE}");
-                return Ok(());
-            }
-            other => return Err(format!("unknown option `{other}`\n\n{USAGE}")),
-        }
+    for name in args.all("--set") {
+        let set = SETS.iter().find(|(n, _)| *n == name);
+        sets.push(set.ok_or_else(|| args.wrong(&format!("unknown set `{name}`")))?);
     }
+    let top = args.number("--top")?.unwrap_or(30usize);
     if sets.is_empty() {
         sets = SETS.iter().collect();
     }
@@ -137,7 +123,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         println!("{:>#10x} {:>7}  {}", f.addr, f.size, f.name);
     }
 
-    if symbols {
+    if args.has("--symbols") {
         for image in ["dm_b", "role_t1"] {
             let mut funcs = functions(&nm, &built[first].join(image))?;
             funcs.sort_by_key(|f| std::cmp::Reverse(f.size));

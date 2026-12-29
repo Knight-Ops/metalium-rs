@@ -20,10 +20,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::burn_tests;
+use crate::cli::{Args, Command};
 use crate::pin;
-use crate::silicon::{boot_id, preflight, unix_secs, Log};
+use crate::silicon::{boot_id, preflight, Log};
 use crate::testrun::{build, list, Built, Verdict};
-use crate::util::workspace_root;
+use crate::util::{unix_secs, workspace_root};
 
 mod expected;
 mod runner;
@@ -31,7 +32,25 @@ mod runner;
 use expected::{expected_path, outcome, read_expected, write_expected, Group, Outcome};
 use runner::{read_times, run_all, slowest_first, write_times, Ran};
 
-pub const USAGE: &str = "\
+pub const COMMAND: Command = Command {
+    name: "conformance",
+    takes: 0..=0,
+    valued: &["--suite", "--filter", "--jobs", "--timeout-secs"],
+    bare: &[
+        "--fusion",
+        "--exact",
+        "--accurate",
+        "--silicon",
+        "--reference-flex",
+        "--strict",
+        "--release",
+        "--update",
+        "--list",
+    ],
+    help: Some(USAGE),
+};
+
+const USAGE: &str = "\
 usage: cargo xtask conformance [options]
 
   Builds crates/burn-tt-conformance and runs Burn's own backend tests against
@@ -114,106 +133,67 @@ struct Opts {
 /// silicon only; burn-flex runs them anywhere.
 const SILICON_ONLY_SUITES: &[&str] = &["tensor_bf16", "autodiff_bf16"];
 
-fn parse(args: impl Iterator<Item = String>) -> Result<Opts, String> {
-    let mut o = Opts {
-        suites: Vec::new(),
-        filters: Vec::new(),
-        fusion: false,
-        matmul: Matmul::Default,
-        jobs: std::thread::available_parallelism().map_or(4, |n| n.get()),
-        timeout: Duration::from_secs(120),
-        strict: false,
-        release: false,
-        update: false,
-        list_only: false,
-        lane: Lane::Sim,
+fn parse(args: &Args) -> Result<Opts, String> {
+    let positive = |name: &str| {
+        args.number::<usize>(name).and_then(|n| match n {
+            Some(0) => Err(args.wrong(&format!("{name} 0: expected a positive number"))),
+            n => Ok(n),
+        })
     };
-    let (mut jobs_given, mut timeout_given) = (false, false);
-    // Kept as raw flags until the checks below, so an invalid pair is refused
-    // with the same message and in the same order as before.
-    let (mut silicon, mut reference_flex) = (false, false);
-    let (mut exact, mut accurate) = (false, false);
-    let mut args = args;
-    while let Some(a) = args.next() {
-        let mut value = |name: &str| {
-            args.next()
-                .ok_or_else(|| format!("`{name}` needs a value\n\n{USAGE}"))
+    let (jobs, timeout) = (positive("--jobs")?, positive("--timeout-secs")?);
+    let (fusion, update) = (args.has("--fusion"), args.has("--update"));
+    let matmul = match (args.has("--exact"), args.has("--accurate")) {
+        (true, true) => {
+            return Err(args.wrong("--exact and --accurate are two matmul modes: choose one"))
+        }
+        (true, false) => Matmul::Exact,
+        (false, true) => Matmul::Accurate,
+        (false, false) => Matmul::Default,
+    };
+    let lane =
+        match (args.has("--silicon"), args.has("--reference-flex")) {
+            (true, true) => return Err(args.wrong(
+                "--silicon runs burn-tt on the card and --reference-flex runs burn-flex on the \
+                 host: choose one",
+            )),
+            (true, false) => Lane::Silicon,
+            (false, true) => Lane::ReferenceFlex,
+            (false, false) => Lane::Sim,
         };
-        let number = |name: &str, v: String| {
-            v.parse::<usize>()
-                .ok()
-                .filter(|n| *n > 0)
-                .ok_or_else(|| format!("`{name} {v}`: expected a positive number"))
-        };
-        match a.as_str() {
-            "--suite" => o.suites.push(value("--suite")?),
-            "--filter" => o.filters.push(value("--filter")?),
-            "--jobs" => {
-                o.jobs = number("--jobs", value("--jobs")?)?;
-                jobs_given = true;
-            }
-            "--timeout-secs" => {
-                o.timeout =
-                    Duration::from_secs(number("--timeout-secs", value("--timeout-secs")?)? as u64);
-                timeout_given = true;
-            }
-            "--silicon" => silicon = true,
-            "--reference-flex" => reference_flex = true,
-            "--fusion" => o.fusion = true,
-            "--exact" => exact = true,
-            "--accurate" => accurate = true,
-            "--strict" => o.strict = true,
-            "--release" => o.release = true,
-            "--update" => o.update = true,
-            "--list" => o.list_only = true,
-            "--help" | "-h" => return Err(USAGE.to_string()),
-            other => return Err(format!("unknown option `{other}`\n\n{USAGE}")),
-        }
-    }
-    if exact && accurate {
-        return Err(format!(
-            "`--exact` and `--accurate` are two matmul modes: choose one\n\n{USAGE}"
+    if lane == Lane::ReferenceFlex && (fusion || matmul != Matmul::Default || update) {
+        return Err(args.wrong(
+            "--reference-flex takes no burn-tt profile and keeps no list: not with --fusion, \
+             --exact, --accurate or --update",
         ));
     }
-    if silicon && reference_flex {
-        return Err(format!(
-            "`--silicon` runs burn-tt on the card and `--reference-flex` runs burn-flex on the host: choose one\n\n{USAGE}"
-        ));
+    if lane == Lane::Silicon && jobs.is_some_and(|n| n != 1) {
+        return Err(
+            args.wrong("--silicon runs one test at a time: the card lock refuses a second process")
+        );
     }
-    if reference_flex && (o.fusion || exact || accurate || o.update) {
-        return Err(format!(
-            "`--reference-flex` takes no burn-tt profile and keeps no list: not with `--fusion`, `--exact`, `--accurate` or `--update`\n\n{USAGE}"
-        ));
-    }
-    if silicon {
-        if jobs_given && o.jobs != 1 {
-            return Err(format!(
-                "`--silicon` runs one test at a time: the card lock refuses a second process\n\n{USAGE}"
-            ));
-        }
-        o.jobs = 1;
-        if !timeout_given {
-            o.timeout = Duration::from_secs(600);
-        }
-    }
-    o.matmul = if exact {
-        Matmul::Exact
-    } else if accurate {
-        Matmul::Accurate
-    } else {
-        Matmul::Default
+    let (default_jobs, default_secs) = match lane {
+        Lane::Silicon => (1, 600),
+        _ => (
+            std::thread::available_parallelism().map_or(4, |n| n.get()),
+            120,
+        ),
     };
-    o.lane = if silicon {
-        Lane::Silicon
-    } else if reference_flex {
-        Lane::ReferenceFlex
-    } else {
-        Lane::Sim
-    };
-    Ok(o)
+    Ok(Opts {
+        suites: args.all("--suite").map(String::from).collect(),
+        filters: args.all("--filter").map(String::from).collect(),
+        fusion,
+        matmul,
+        jobs: jobs.unwrap_or(default_jobs),
+        timeout: Duration::from_secs(timeout.unwrap_or(default_secs) as u64),
+        strict: args.has("--strict"),
+        release: args.has("--release"),
+        update,
+        list_only: args.has("--list"),
+        lane,
+    })
 }
 
-pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
+pub fn run(args: &Args) -> Result<(), String> {
     let o = parse(args)?;
     let root = workspace_root();
 

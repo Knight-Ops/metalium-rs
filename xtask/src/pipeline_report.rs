@@ -40,6 +40,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::cli::{Args, Command};
 use crate::profile::tsv::holding;
 
 mod compare;
@@ -51,7 +52,22 @@ use compare::compare;
 use read::parse;
 use report::report;
 
-pub const USAGE: &str = "\
+pub const COMMAND: Command = Command {
+    name: "pipeline-report",
+    takes: 1..=1,
+    valued: &[
+        "--source",
+        "--names",
+        "--units",
+        "--peak-gbps",
+        "--column",
+        "--against",
+    ],
+    bare: &[],
+    help: Some(USAGE),
+};
+
+const USAGE: &str = "\
 usage: cargo xtask pipeline-report <profile dir> [options]
 
   A decode step's products, unit against unit, from a TT_PROFILE_DETAIL=pipeline
@@ -87,53 +103,28 @@ struct Model {
 /// `CARD_READ_GBPS` (8 channels of GDDR6 at 16 Gb/s a pin on a p150).
 const PEAK_GBPS: f64 = 512.0;
 
-pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let args: Vec<String> = args.collect();
-    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
-        return Err(USAGE.into());
+pub fn run(args: &Args) -> Result<(), String> {
+    let dir = Path::new(&args.own[0]);
+    let source = args.get("--source").unwrap_or("Step(64)");
+    let names: Vec<String> = args
+        .get("--names")
+        .iter()
+        .flat_map(|names| names.split(','))
+        .map(|name| name.trim().to_string())
+        .collect();
+    let mut columns = BTreeMap::new();
+    for v in args.all("--column") {
+        let (class, mb) = v
+            .rsplit_once('=')
+            .ok_or_else(|| args.wrong(&format!("--column {v}: not <class>=<MB>")))?;
+        let mb: f64 = mb.parse().map_err(|e| format!("--column {v}: {e}"))?;
+        columns.insert(class.to_string(), mb);
     }
-    let mut dir = None;
-    let mut source = "Step(64)".to_string();
-    let mut names = Vec::new();
-    let mut units = None;
-    let mut against = None;
-    let mut model = Model {
-        peak_gbps: PEAK_GBPS,
-        columns: BTreeMap::new(),
+    let model = Model {
+        peak_gbps: args.number("--peak-gbps")?.unwrap_or(PEAK_GBPS),
+        columns,
     };
-    let mut it = args.into_iter();
-    while let Some(a) = it.next() {
-        let mut value = |flag: &str| it.next().ok_or_else(|| format!("{flag} needs a value"));
-        match a.as_str() {
-            "--source" => source = value("--source")?,
-            "--names" => {
-                names = value("--names")?
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .collect()
-            }
-            "--units" => units = Some(value("--units")?),
-            "--against" => against = Some(PathBuf::from(value("--against")?)),
-            "--column" => {
-                let v = value("--column")?;
-                let (class, mb) = v
-                    .rsplit_once('=')
-                    .ok_or_else(|| format!("--column {v}: not <class>=<MB>"))?;
-                let mb: f64 = mb.parse().map_err(|e| format!("--column {v}: {e}"))?;
-                model.columns.insert(class.to_string(), mb);
-            }
-            "--peak-gbps" => {
-                model.peak_gbps = value("--peak-gbps")?
-                    .parse()
-                    .map_err(|e| format!("--peak-gbps: {e}"))?
-            }
-            s if s.starts_with("--") => return Err(format!("unknown option {s}\n\n{USAGE}")),
-            _ if dir.is_none() => dir = Some(PathBuf::from(a)),
-            _ => return Err(format!("one directory only\n\n{USAGE}")),
-        }
-    }
-    let dir = dir.ok_or(USAGE)?;
-    if let Some(other) = against {
+    if let Some(other) = args.get("--against") {
         let one = |d: &Path| -> Result<PathBuf, String> {
             let mut found = holding(d, "skew.tsv", 4);
             match found.len() {
@@ -144,7 +135,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                 )),
             }
         };
-        let (a, b) = (one(&dir)?, one(&other)?);
+        let (a, b) = (one(dir)?, one(Path::new(other))?);
         let read = |d: &Path, f: &str| {
             std::fs::read_to_string(d.join(f)).map_err(|e| format!("{}: {e}", d.join(f).display()))
         };
@@ -154,13 +145,13 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             compare(
                 [&read(&a, "ops.tsv")?, &read(&b, "ops.tsv")?],
                 [&read(&a, "skew.tsv")?, &read(&b, "skew.tsv")?],
-                &source,
+                source,
                 &names,
             )?
         );
         return Ok(());
     }
-    let found = holding(&dir, "skew.tsv", 4);
+    let found = holding(dir, "skew.tsv", 4);
     if found.is_empty() {
         return Err(format!("no skew.tsv in or below {}", dir.display()));
     }
@@ -168,9 +159,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         let read = |f: &str| std::fs::read_to_string(d.join(f));
         let skew = read("skew.tsv").map_err(|e| format!("{}: {e}", d.display()))?;
         let pipeline = read("pipeline.tsv").ok();
-        let ops = parse(&skew, pipeline.as_deref(), &source)?;
+        let ops = parse(&skew, pipeline.as_deref(), source)?;
         println!("## {}\n", d.display());
-        print!("{}", report(&ops, &names, units.as_deref(), &model));
+        print!("{}", report(&ops, &names, args.get("--units"), &model));
     }
     Ok(())
 }

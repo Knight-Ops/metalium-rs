@@ -23,8 +23,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::cli::{Args, Command};
 use crate::testrun::{build, list_all, run_one, Built, Verdict};
-use crate::util::workspace_root;
+use crate::util::{unix_secs, workspace_root};
 
 mod bench;
 mod lock;
@@ -33,12 +34,12 @@ mod long;
 mod reset;
 mod smoke;
 
-pub use bench::bench;
+pub use bench::{bench, COMMAND as BENCH_COMMAND};
 use lock::{lock_guard, lock_guard_tests};
 use log::claim_stamp;
-pub(crate) use log::{boot_id, unix_secs, Log};
+pub(crate) use log::{boot_id, Log};
 use long::LONG;
-pub use reset::card_reset;
+pub use reset::{card_reset, COMMAND as RESET_COMMAND};
 pub use smoke::SMOKE;
 
 struct Opts {
@@ -61,72 +62,64 @@ struct Opts {
     dry_run: bool,
 }
 
-fn parse(args: impl Iterator<Item = String>) -> Result<Opts, String> {
-    let mut o = Opts {
-        devices: vec![0],
-        filters: Vec::new(),
-        include_ignored: false,
-        keep_going: false,
-        list_only: false,
-        release: false,
-        features: Vec::new(),
-        timeout: Duration::from_secs(120),
-        timeout_given: false,
-        profile: false,
-        device_all: false,
-        dry_run: false,
-    };
-    let mut smoke = false;
-    let mut args = args.peekable();
-    while let Some(a) = args.next() {
-        let mut value = |name: &str| {
-            args.next()
-                .ok_or_else(|| format!("`{name}` needs a value\n\n{USAGE}"))
-        };
-        match a.as_str() {
-            "--device" => {
-                let v = value("--device")?;
-                o.device_all = v == "all";
-                o.devices = if v == "all" {
-                    all_devices()?
-                } else {
-                    vec![v
-                        .parse()
-                        .map_err(|_| format!("`--device {v}`: expected a number or `all`"))?]
-                };
-            }
-            "--filter" => o.filters.push(value("--filter")?),
-            "--feature" => o.features.push(value("--feature")?),
-            "--timeout-secs" => {
-                let v = value("--timeout-secs")?;
-                o.timeout = Duration::from_secs(
-                    v.parse()
-                        .map_err(|_| format!("`--timeout-secs {v}`: expected a number"))?,
-                );
-                o.timeout_given = true;
-            }
-            "--smoke" => smoke = true,
-            "--include-ignored" => o.include_ignored = true,
-            "--keep-going" => o.keep_going = true,
-            "--list" => o.list_only = true,
-            "--dry-run" => o.dry_run = true,
-            "--release" => o.release = true,
-            "--profile" => {
-                // The profile mode needs firmware that can stamp (`tt-tests`'s `profile`).
-                o.profile = true;
-                o.features.push("profile".to_string());
-            }
-            "--help" | "-h" => return Err(USAGE.to_string()),
-            other => return Err(format!("unknown option `{other}`\n\n{USAGE}")),
-        }
+/// What the runner takes, as `silicon` or with [`bench`]'s preset.
+const fn command(name: &'static str, help: &'static str) -> Command {
+    Command {
+        name,
+        takes: 0..=0,
+        valued: &["--device", "--filter", "--timeout-secs", "--feature"],
+        bare: &[
+            "--smoke",
+            "--include-ignored",
+            "--keep-going",
+            "--release",
+            "--profile",
+            "--dry-run",
+            "--list",
+        ],
+        help: Some(help),
     }
-    if smoke {
-        o.filters.extend(SMOKE.iter().map(|s| s.to_string()));
-    }
-    Ok(o)
 }
 
-pub const USAGE: &str = "\
+pub const COMMAND: Command = command("silicon", USAGE);
+
+fn parse(args: &Args) -> Result<Opts, String> {
+    let device = args.get("--device").unwrap_or("0");
+    let device_all = device == "all";
+    let timeout = args.number("--timeout-secs")?;
+    let profile = args.has("--profile");
+    let mut filters: Vec<String> = args.all("--filter").map(String::from).collect();
+    if args.has("--smoke") {
+        filters.extend(SMOKE.iter().map(|s| s.to_string()));
+    }
+    let mut features: Vec<String> = args.all("--feature").map(String::from).collect();
+    if profile {
+        // The profile mode needs firmware that can stamp (`tt-tests`'s `profile`).
+        features.push("profile".to_string());
+    }
+    Ok(Opts {
+        devices: if device_all {
+            all_devices()?
+        } else {
+            vec![device.parse().map_err(|_| {
+                args.wrong(&format!("--device {device}: expected a number or `all`"))
+            })?]
+        },
+        filters,
+        include_ignored: args.has("--include-ignored"),
+        keep_going: args.has("--keep-going"),
+        list_only: args.has("--list"),
+        release: args.has("--release"),
+        features,
+        timeout: Duration::from_secs(timeout.unwrap_or(120)),
+        timeout_given: timeout.is_some(),
+        profile,
+        device_all,
+        dry_run: args.has("--dry-run"),
+    })
+}
+
+const USAGE: &str = "\
 usage: cargo xtask silicon [options]
 
   Runs only under the shared hosts' card lock (tt-lock.sh 0|1|all, which sets
@@ -174,7 +167,7 @@ fn all_devices() -> Result<Vec<u16>, String> {
     Ok(v)
 }
 
-pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
+pub fn run(args: &Args) -> Result<(), String> {
     let o = parse(args)?;
     let (_, results) = run_opts(&o)?;
     if results.iter().all(|r| r.2 == Verdict::Pass) {

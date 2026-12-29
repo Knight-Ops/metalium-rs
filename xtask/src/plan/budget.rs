@@ -3,11 +3,20 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::{arg, read_plan, run_with};
+use super::{make, read_plan, Request};
+use crate::cli::{Args, Command};
 use crate::json::{Json, Reading};
 use crate::util::workspace_root;
 
-pub const BUDGET_USAGE: &str = "\
+pub const COMMAND: Command = Command {
+    name: "plan-budget",
+    takes: 0..=0,
+    valued: &["--config", "--plan", "--budgets"],
+    bare: &[],
+    help: Some(USAGE),
+};
+
+const USAGE: &str = "\
 usage: cargo xtask plan-budget [--config <name>]... [--plan <dir> --config <name>]
                                [--budgets <file>]
 
@@ -176,27 +185,20 @@ fn check_budgets(lines: &[BudgetLine], plans: &BTreeMap<String, Json>) -> (Strin
 }
 
 /// `cargo xtask plan-budget`.
-pub fn budget(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let args: Vec<String> = args.collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        return Err(BUDGET_USAGE.into());
-    }
+pub fn budget(args: &Args) -> Result<(), String> {
     let root = workspace_root();
-    let file =
-        arg(&args, "--budgets").map_or_else(|| root.join("xtask/trace-budgets.tsv"), PathBuf::from);
+    let file = args
+        .get("--budgets")
+        .map_or_else(|| root.join("xtask/trace-budgets.tsv"), PathBuf::from);
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let lines = parse_budgets(&text).map_err(|e| format!("{}: {e}", file.display()))?;
-    let picked: Vec<String> = args
-        .windows(2)
-        .filter(|w| w[0] == "--config")
-        .map(|w| w[1].clone())
-        .collect();
+    let picked: Vec<&str> = args.all("--config").collect();
     let mut plans = BTreeMap::new();
-    if let Some(dir) = arg(&args, "--plan") {
+    if let Some(dir) = args.get("--plan") {
         let [config] = picked.as_slice() else {
             return Err("--plan checks one configuration: name it with --config".into());
         };
-        plans.insert(config.clone(), read_plan(Path::new(&dir))?);
+        plans.insert(config.to_string(), read_plan(Path::new(dir))?);
     } else {
         for line in &lines {
             let BudgetLine::Config {
@@ -208,22 +210,20 @@ pub fn budget(args: impl Iterator<Item = String>) -> Result<(), String> {
             else {
                 continue;
             };
-            if !picked.is_empty() && !picked.contains(name) {
+            if !picked.is_empty() && !picked.contains(&name.as_str()) {
                 continue;
             }
             let run = format!("budget-{name}");
-            let blocks = match blocks.as_str() {
-                "none" => "none".to_string(),
-                f => root.join(f).display().to_string(),
-            };
-            let args = ["--filter", test, "--run", &run, "--blocks", &blocks]
-                .map(String::from)
-                .to_vec();
-            run_with(args, env)?;
-            plans.insert(
-                name.clone(),
-                read_plan(&root.join("target/plan").join(&run))?,
-            );
+            let made = root.join("target/plan").join(&run);
+            make(&Request {
+                test,
+                run,
+                blocks: (blocks != "none").then(|| root.join(blocks)),
+                fixture: None,
+                debug: false,
+                env,
+            })?;
+            plans.insert(name.clone(), read_plan(&made)?);
         }
     }
     if plans.is_empty() {

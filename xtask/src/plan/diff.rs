@@ -4,9 +4,18 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::traces;
+use crate::cli::{Args, Command};
 use crate::json::{Json, Reading};
 
-pub const DIFF_USAGE: &str = "\
+pub const COMMAND: Command = Command {
+    name: "plan-diff",
+    takes: 2..=2,
+    valued: &[],
+    bare: &[],
+    help: Some(USAGE),
+};
+
+const USAGE: &str = "\
 usage: cargo xtask plan-diff <before-dir> <after-dir>
 
   Compares two plans (target/plan/<run>) op by op: each trace's ops joined by
@@ -50,12 +59,11 @@ const TRACE_FIELDS: [&str; 10] = [
 ];
 
 /// `cargo xtask plan-diff`.
-pub fn diff(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let args: Vec<String> = args.collect();
-    if args.len() != 2 || args.iter().any(|a| a == "--help" || a == "-h") {
-        return Err(DIFF_USAGE.into());
-    }
-    let (a, b) = (traces(Path::new(&args[0]))?, traces(Path::new(&args[1]))?);
+pub fn diff(args: &Args) -> Result<(), String> {
+    let (a, b) = (
+        traces(Path::new(&args.own[0]))?,
+        traces(Path::new(&args.own[1]))?,
+    );
     print!("{}", diff_text(&a, &b));
     Ok(())
 }
