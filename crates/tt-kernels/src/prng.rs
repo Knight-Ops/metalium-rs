@@ -34,8 +34,8 @@
 //! `step140_prng_model`, which the statistical gate watches fail). So:
 //!
 //! 1. one tile is one program run seeded by the host: `seed32 =
-//!    splitmix64(splitmix64(base ^ role) + tile * golden)` (high half), so a
-//!    tile's bits depend on `(base, role, tile)` only -- not on which core runs
+//!    splitmix64(splitmix64(base ^ stream) + tile * golden)` (high half), so a
+//!    tile's bits depend on `(base, stream, tile)` only -- not on which core runs
 //!    it, how many cores there are, the run decomposition or the card;
 //! 2. each of the 32 store slots reads the PRNG [`READS_PER_GROUP`] = 33 times
 //!    and keeps the last (33 is odd, so no two of the 1024 words of a tile come
@@ -116,11 +116,11 @@ pub const fn splitmix64(x: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// The PRNG seed of tile `tile` of the draw `(base, role)`. Never the
+/// The PRNG seed of tile `tile` of the draw `(base, stream)`. Never the
 /// absorbing all-ones state.
-pub const fn tile_seed(base: u64, tile: u64, role: u32) -> u32 {
-    let stream = splitmix64(base ^ ((role as u64) << 32 | 0x5EED));
-    let mixed = splitmix64(stream.wrapping_add(tile.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+pub const fn tile_seed(base: u64, tile: u64, stream: Stream) -> u32 {
+    let of_stream = splitmix64(base ^ ((stream as u64) << 32 | 0x5EED));
+    let mixed = splitmix64(of_stream.wrapping_add(tile.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
     let seed = (mixed >> 32) as u32;
     if seed == u32::MAX {
         mixed as u32 ^ 0x5EED_5EED
@@ -309,15 +309,22 @@ pub fn seed_program(seed: u32) -> [Instruction; 2] {
     seed_directive(seed).map(|w| Instruction::new(w, nop.def()))
 }
 
-/// Distinct draws of one `(base)`: each role is an independent tile stream.
+/// What a tile is drawn for. Each is a stream of its own ([`tile_seed`]), so that two draws of one
+/// `base` share no bits.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Stream {
+    Unit = 0,
+    Uniform = 1,
+    Bernoulli = 2,
+    NormalRadius = 3,
+    NormalAngle = 4,
+    IntRange = 5,
+    IntWord = 6,
+}
+
+/// [`Stream::Unit`] by the name `burn-tt`'s `server/buffers/transfer.rs` has for it.
 pub mod role {
-    pub const UNIT: u32 = 0;
-    pub const UNIFORM: u32 = 1;
-    pub const BERNOULLI: u32 = 2;
-    pub const NORMAL_RADIUS: u32 = 3;
-    pub const NORMAL_ANGLE: u32 = 4;
-    pub const INT_RANGE: u32 = 5;
-    pub const INT_WORD: u32 = 6;
+    pub const UNIT: super::Stream = super::Stream::Unit;
 }
 
 /// The largest range an integer `Uniform(lo, hi)` takes: the multiply-shift is
@@ -340,14 +347,14 @@ impl<T: Transport> Session<T> {
     }
 
     /// A `[rows, cols]` tensor of tile kernel output: tile `t` (row-major tile
-    /// order) is seeded `tile_seed(base, t, role)`. Edge-tile padding holds
+    /// order) is seeded `tile_seed(base, t, stream)`. Edge-tile padding holds
     /// random words ([`Pad::Undefined`]).
     pub fn random_tiles(
         &mut self,
         dims: [usize; 2],
         output: Output,
         base: u64,
-        role: u32,
+        stream: Stream,
     ) -> Result<DramTensor, TensorError> {
         if dims[0] == 0 || dims[1] == 0 {
             return Err(TensorError::Shape(format!(
@@ -376,7 +383,7 @@ impl<T: Transport> Session<T> {
         let layout = &kernel.layout;
         let mut jobs = Vec::with_capacity(rt * ct);
         for tile in 0..rt * ct {
-            let (roles, loops) = kernel.seeded(tile_seed(base, tile as u64, role));
+            let (roles, loops) = kernel.seeded(tile_seed(base, tile as u64, stream));
             // The kernel unpacks an A tile it does not use: gather the (still
             // unwritten) output tile, so the streaming credits stay balanced.
             let gather = vec![
@@ -469,7 +476,7 @@ impl<T: Transport> Session<T> {
                 "uniform [{lo}, {hi}) is not a finite, nonempty interval"
             )));
         }
-        let u = self.random_tiles(dims, Output::Unit, base, role::UNIFORM)?;
+        let u = self.random_tiles(dims, Output::Unit, base, Stream::Uniform)?;
         let t = self.random_step(kind::MUL_SCALAR, scale, u, None)?;
         let w = self.random_step(kind::ADD_SCALAR, lo, t, None)?;
         self.random_step(kind_sfpu::CLAMP_MAX, next_down(hi), w, None)
@@ -491,7 +498,7 @@ impl<T: Transport> Session<T> {
                 "Bernoulli probability {p} is not in [0, 1]"
             )));
         }
-        let u = self.random_tiles(dims, Output::Unit, base, role::BERNOULLI)?;
+        let u = self.random_tiles(dims, Output::Unit, base, Stream::Bernoulli)?;
         let mask = self.random_step(kind_sfpu::LT_S, p, u, None)?;
         self.random_step(
             if as_int {
@@ -523,13 +530,13 @@ impl<T: Transport> Session<T> {
                 "normal(mean {mean}, std {std}) needs finite mean and std >= 0"
             )));
         }
-        let u1 = self.random_tiles(dims, Output::Unit, base, role::NORMAL_RADIUS)?;
+        let u1 = self.random_tiles(dims, Output::Unit, base, Stream::NormalRadius)?;
         let neg = self.random_step(kind::MUL_SCALAR, -1.0, u1, None)?;
         let x = self.random_step(kind::ADD_SCALAR, 1.0, neg, None)?;
         let l = self.random_step(kind_sfpu::LOG, 0.0, x, None)?;
         let r2 = self.random_step(kind::MUL_SCALAR, -2.0, l, None)?;
         let radius = self.random_step(kind_sfpu::SQRT, 0.0, r2, None)?;
-        let u2 = self.random_tiles(dims, Output::Unit, base, role::NORMAL_ANGLE)?;
+        let u2 = self.random_tiles(dims, Output::Unit, base, Stream::NormalAngle)?;
         let theta = self.random_step(kind::MUL_SCALAR, TWO_PI, u2, None)?;
         let c = self.random_step(kind_sfpu::COS, 0.0, theta, None)?;
         let z = self.eltwise(
@@ -580,7 +587,7 @@ impl<T: Transport> Session<T> {
                 "integer uniform [{lo}, {hi}): a range of {range} outside 1..={INT_RANGE_MAX}"
             )));
         }
-        let u = self.random_tiles(dims, Output::Unit, base, role::INT_RANGE)?;
+        let u = self.random_tiles(dims, Output::Unit, base, Stream::IntRange)?;
         let scaled = self.random_step(crate::kind::MUL_SCALAR, range as f32, u, None)?;
         let floor = self.random_step(kind_sfpu::F32_TO_I32, 0.0, scaled, None)?;
         self.random_step(kind_sfpu::INT_ADD_S, f32::from_bits(lo as u32), floor, None)
@@ -593,7 +600,7 @@ impl<T: Transport> Session<T> {
         dims: [usize; 2],
         base: u64,
     ) -> Result<DramTensor, TensorError> {
-        self.random_tiles(dims, Output::Word, base, role::INT_WORD)
+        self.random_tiles(dims, Output::Word, base, Stream::IntWord)
     }
 }
 
@@ -698,11 +705,11 @@ mod tests {
             .collect();
         assert_eq!(all.len(), 1024);
         assert!(all.iter().all(|&i| i < 1024));
-        let s = tile_seed(1, 2, 3);
-        assert_ne!(s, tile_seed(2, 2, 3));
-        assert_ne!(s, tile_seed(1, 3, 3));
-        assert_ne!(s, tile_seed(1, 2, 4));
-        assert_ne!(tile_seed(0, 0, 0), u32::MAX);
+        let s = tile_seed(1, 2, Stream::NormalRadius);
+        assert_ne!(s, tile_seed(2, 2, Stream::NormalRadius));
+        assert_ne!(s, tile_seed(1, 3, Stream::NormalRadius));
+        assert_ne!(s, tile_seed(1, 2, Stream::NormalAngle));
+        assert_ne!(tile_seed(0, 0, Stream::Unit), u32::MAX);
         // splitmix64's published first output for seed 0.
         assert_eq!(splitmix64(0), 0xe220_a839_7b1d_cdaf);
     }
