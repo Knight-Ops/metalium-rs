@@ -1,9 +1,9 @@
 /* Everything but the MEMORY block, shared by every image's link script.
  *
- * The images differ only in where their code lives in L1 -- see link.x (T0's
- * default reset PC, used by every single-core image) and link_t1.x/link_t2.x
- * (the role images, each at its own core's default reset PC, so three cores can
- * hold three different images at once). */
+ * The images differ only in where their code lives in L1: link.x is T0's
+ * default reset PC, link_t1.x and link_t2.x the other two roles', and each
+ * link_role_t*.x, which build.rs writes, a role's slot, so three cores can hold
+ * three different images at once beside the mover's. */
 ENTRY(_start)
 
 SECTIONS
@@ -11,17 +11,17 @@ SECTIONS
   .text :
   {
     KEEP(*(.text.start))
-    /* A mover's per-entry path (`#[link_section = ".text.hot"]` in mover.rs),
+    /* A mover's per-entry path (`#[link_section = ".text.hot"]` in src/mover/),
      * together and first, then the NoC issue it calls (by its v0-mangled
      * function section; one copy per NIU): RISCV B's and NC's instruction
-     * caches are about 4 KiB each (measured, `probe_icache`; a miss costs
-     * ~5.5 cycles per 32 bytes), and with the cold paths out of line this
+     * caches are 4 KiB each (measured, `probe_icache`; a miss costs about 6.9
+     * cycles a 16-byte line), and with the cold paths out of line this
      * takes a WAIT entry from 0.31 to 0.29 us. */
     *(.text.hot .text.hot.*)
     *(.text.*11tt_firmware3noc13issue_dram_on*)
     *(.text.*11tt_firmware3noc10write_read*)
     *(.text.*11tt_firmware3noc8issue_on*)
-    /* The write path's NIU choice (`issue_write` in mover.rs): taken by every
+    /* The write path's NIU choice (`issue_write` in src/mover/writes.rs): taken by every
      * write, kept off the reads' stretch above. */
     *(.text.warm .text.warm.*)
     *(.text .text.*)
@@ -78,7 +78,7 @@ SECTIONS
    * not loaded (objcopy leaves it out of the flat binary), but discarding it
    * makes every disassembler fall back to base RV32I, where an `m`-extension
    * instruction decodes as `<unknown>` -- which would quietly blind the
-   * instruction-set gate in crates/tt-tests/build.rs. Keep it. */
+   * instruction-set gate in crates/tt-firmware-images/build.rs. Keep it. */
   .riscv.attributes 0 : { *(.riscv.attributes) }
 
   /DISCARD/ :

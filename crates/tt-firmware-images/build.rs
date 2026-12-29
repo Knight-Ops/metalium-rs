@@ -1,8 +1,7 @@
 //! Builds the device firmware and checks its instruction encoding.
 //!
 //! Runs as part of any build that depends on this crate, so a fresh clone needs
-//! no separate step. Moved here from `tt-tests/build.rs` so that the role images a
-//! backend runs are owned by a shippable crate rather than by the test harness.
+//! no separate step.
 //!
 //! The firmware is a separate workspace targeting `riscv32im-unknown-none-elf`.
 //! It is built into `OUT_DIR` with its own `--target-dir`, and the host's
@@ -122,6 +121,8 @@ fn main() {
     // tree's protocol; nothing here checks that.
     println!("cargo:rerun-if-env-changed=TT_FIRMWARE_OVERRIDE");
     let over = std::env::var_os("TT_FIRMWARE_OVERRIDE").map(PathBuf::from);
+    // Each image's name and the entry point it was linked with, which `entry` looks up.
+    let mut entries = String::from("[\n");
     for name in binaries {
         let mut elf = target_dir.join(TARGET).join("release").join(name);
         if let Some(dir) = &over {
@@ -152,20 +153,15 @@ fn main() {
 
         check_instruction_set(&objdump, &elf, name);
 
-        // The entry point, so the crate can check each image against the core
-        // it is loaded for instead of trusting a literal next to it.
-        println!(
-            "cargo:rustc-env=FIRMWARE_{}_ENTRY={}",
-            name.to_uppercase(),
-            elf_entry(&elf)
-        );
-
+        entries += &format!("    ({name:?}, {:#x}),\n", elf_entry(&elf));
         println!(
             "cargo:rustc-env=FIRMWARE_{}={}",
             name.to_uppercase(),
             bin.display()
         );
     }
+    entries += "]\n";
+    std::fs::write(out_dir.join("entries.rs"), entries).expect("could not write entries.rs");
 }
 
 /// Emit `rerun-if-changed` for every source file under `dir`, skipping build
