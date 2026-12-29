@@ -13,7 +13,7 @@ use burn_tt::storage::RowSource;
 
 use super::Qwen4Config;
 use crate::fp8::{dequantize_blocks, dequantize_blocks_transposed, whole};
-use crate::load::LoadError;
+use crate::load::{LoadError, MappedFile};
 use crate::moe::ExpertWeights;
 use crate::quant::{bfp_round_trip, Format};
 
@@ -39,8 +39,7 @@ struct Packed {
 /// The routed experts of every layer, packed in the memory-mapped checkpoint, each dequantised
 /// when asked for; the most recently used are kept.
 pub struct ExpertBank {
-    paths: Vec<PathBuf>,
-    maps: Vec<memmap2::Mmap>,
+    maps: Arc<Vec<MappedFile>>,
     /// The layer `experts` begin with.
     first: usize,
     /// `[layer][expert]`: gate, up, down.
@@ -136,17 +135,8 @@ impl ExpertBank {
             HashMap::new();
         let mut scales: HashMap<String, (Vec<usize>, Vec<f32>)> = HashMap::new();
         for (fi, path) in files.iter().enumerate() {
-            if !path.exists() {
-                return Err(LoadError::NotFetched(path.clone()));
-            }
-            let f = std::fs::File::open(path).map_err(|e| LoadError::Store(e.to_string()))?;
-            // SAFETY: the pinned checkpoint is read-only and verified; nothing writes it while mapped.
-            let map =
-                unsafe { memmap2::Mmap::map(&f) }.map_err(|e| LoadError::Store(e.to_string()))?;
-            let tensors = safetensors::SafeTensors::deserialize(&map)
-                .map_err(|e| LoadError::Store(format!("{}: {e}", path.display())))?;
-            let base = map.as_ptr() as usize;
-            for (name, t) in tensors.tensors() {
+            let map = MappedFile::open(path)?;
+            for (name, t) in map.tensors()?.tensors() {
                 if !name.contains(".mlp.experts.") || !stems.iter().any(|s| name.starts_with(s)) {
                     continue;
                 }
@@ -162,8 +152,10 @@ impl ExpertBank {
                         scales.insert(stem.to_string(), (vec![], vec![]));
                     }
                 } else {
-                    let offset = t.data().as_ptr() as usize - base;
-                    values.insert(name.clone(), (fi, offset, t.shape().to_vec(), t.dtype()));
+                    values.insert(
+                        name.clone(),
+                        (fi, map.offset(&t), t.shape().to_vec(), t.dtype()),
+                    );
                 }
             }
             maps.push(map);
@@ -214,8 +206,7 @@ impl ExpertBank {
             return Err(LoadError::Mismatch(problems));
         }
         Ok(Self {
-            paths: files.to_vec(),
-            maps,
+            maps: Arc::new(maps),
             first: layers.start,
             experts,
             hidden: h,
@@ -236,18 +227,8 @@ impl ExpertBank {
             matches!(format, Format::Bfp8 | Format::Bfp4 | Format::Bfp2),
             "{format:?} is not a block format"
         );
-        let maps = self
-            .paths
-            .iter()
-            .map(|path| {
-                let f = std::fs::File::open(path).map_err(|e| LoadError::Store(e.to_string()))?;
-                // SAFETY: as in `open`.
-                unsafe { memmap2::Mmap::map(&f) }.map_err(|e| LoadError::Store(e.to_string()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
-            paths: self.paths.clone(),
-            maps,
+            maps: self.maps.clone(),
             first: self.first,
             experts: self.experts.clone(),
             hidden: self.hidden,

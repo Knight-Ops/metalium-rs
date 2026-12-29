@@ -10,7 +10,7 @@ use burn::tensor::{DType, Tensor, TensorData};
 use super::config::InklingConfig;
 use super::expert_bank::ExpertBank;
 use super::Inkling;
-use crate::load::{weights_files, LoadError, Loaded};
+use crate::load::{weights_files, LoadError, Loaded, MappedFile};
 
 /// The checkpoint: its directory under `vendor/weights/` and its file.
 pub(super) const INKLING_FILES: (&str, &str) =
@@ -341,11 +341,8 @@ fn load_checkpoint<B: Backend>(
     bf16_tables: bool,
     stash_tables: bool,
 ) -> Result<(Inkling<B>, Loaded, Vec<(String, Vec<u32>, Vec<usize>)>), LoadError> {
-    let f = std::fs::File::open(path).map_err(|e| LoadError::Store(e.to_string()))?;
-    // SAFETY: the pinned checkpoint is read-only and verified; nothing writes it while mapped.
-    let file = unsafe { memmap2::Mmap::map(&f) }.map_err(|e| LoadError::Store(e.to_string()))?;
-    let tensors = safetensors::SafeTensors::deserialize(&file)
-        .map_err(|e| LoadError::Store(e.to_string()))?;
+    let file = MappedFile::open(path)?;
+    let tensors = file.tensors()?;
     let mut mapper = FromCheckpoint {
         tensors: &tensors,
         bf16_tables,

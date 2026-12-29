@@ -11,7 +11,7 @@ use super::config::InklingConfig;
 #[cfg(doc)]
 use super::moe::DenseChunk;
 use crate::fp8::e4m3;
-use crate::load::LoadError;
+use crate::load::{LoadError, MappedFile};
 use crate::quant::{bfp_round_trip, Format};
 
 // ---------------------------------------------------------------------------------------------
@@ -64,8 +64,7 @@ pub(super) fn e8m0(s: u8) -> f32 {
 /// a block floating-point format as the card would hold it ([`bfp_round_trip`]): the host
 /// reference of a performance-contract model.
 pub struct ExpertBank {
-    pub(super) path: std::path::PathBuf,
-    pub(super) file: memmap2::Mmap,
+    pub(super) file: Arc<MappedFile>,
     pub(super) layers: Vec<PackedLayer>,
     pub(super) hidden: usize,
     pub(super) ff: usize,
@@ -88,7 +87,7 @@ impl std::fmt::Debug for ExpertBank {
 /// Finds the packed experts' tensors in the file, recording what does not match.
 struct Lookup<'a> {
     tensors: &'a safetensors::SafeTensors<'a>,
-    base: usize,
+    file: &'a MappedFile,
     problems: Vec<String>,
 }
 
@@ -96,9 +95,7 @@ impl Lookup<'_> {
     /// The offset of `name` in the file, if it is a `dtype` tensor of `shape`.
     fn at(&mut self, name: &str, dtype: safetensors::Dtype, shape: &[usize]) -> Option<usize> {
         match self.tensors.tensor(name) {
-            Ok(t) if t.dtype() == dtype && t.shape() == shape => {
-                Some(t.data().as_ptr() as usize - self.base)
-            }
+            Ok(t) if t.dtype() == dtype && t.shape() == shape => Some(self.file.offset(&t)),
             Ok(t) => {
                 self.problems.push(format!(
                     "'{name}' is {:?} {:?}, not {dtype:?} {shape:?}",
@@ -176,19 +173,12 @@ type ExpertCache = (
 impl ExpertBank {
     /// The experts of `cfg.layers` layers in the checkpoint at `path`, every shape checked.
     pub fn open(path: &Path, cfg: &InklingConfig) -> Result<Self, LoadError> {
-        if !path.exists() {
-            return Err(LoadError::NotFetched(path.to_path_buf()));
-        }
-        let f = std::fs::File::open(path).map_err(|e| LoadError::Store(e.to_string()))?;
-        // SAFETY: the pinned checkpoint is read-only and verified; nothing writes it while mapped.
-        let file =
-            unsafe { memmap2::Mmap::map(&f) }.map_err(|e| LoadError::Store(e.to_string()))?;
-        let tensors = safetensors::SafeTensors::deserialize(&file)
-            .map_err(|e| LoadError::Store(e.to_string()))?;
+        let file = MappedFile::open(path)?;
+        let tensors = file.tensors()?;
         let (e, h, ff) = (cfg.experts, cfg.hidden, cfg.expert_ff);
         let mut find = Lookup {
             tensors: &tensors,
-            base: file.as_ptr() as usize,
+            file: &file,
             problems: Vec::new(),
         };
         let mut layers = Vec::new();
@@ -209,8 +199,7 @@ impl ExpertBank {
             return Err(LoadError::Mismatch(problems));
         }
         Ok(Self {
-            path: path.to_path_buf(),
-            file,
+            file: Arc::new(file),
             layers,
             hidden: h,
             ff,
@@ -225,13 +214,8 @@ impl ExpertBank {
     /// The same experts put through `format` (a block floating-point format) as they are read, as
     /// the card holds them: the host reference of a model whose experts the card stores so.
     pub fn rounded(&self, format: Format) -> Self {
-        // A second mapping of the same file: each bank owns its map.
-        let f = std::fs::File::open(&self.path).expect("the checkpoint");
-        // SAFETY: as in `open`.
-        let file = unsafe { memmap2::Mmap::map(&f) }.expect("mapping the checkpoint");
         Self {
-            path: self.path.clone(),
-            file,
+            file: self.file.clone(),
             layers: self.layers.clone(),
             hidden: self.hidden,
             ff: self.ff,

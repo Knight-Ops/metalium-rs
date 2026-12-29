@@ -8,13 +8,13 @@ use super::super::Qwen4Config;
 use super::hash::{splitmix64, NgramHash};
 use super::keep_awake::KeepAwake;
 use crate::fp8::scaled_bf16;
-use crate::load::LoadError;
+use crate::load::{LoadError, MappedFile};
 
 /// The n-gram table, memory-mapped from the checkpoint's shards. It is stored as parts of equal
 /// rows (`ngram_embedding.shard_{i}.weight`, F8_E4M3 `[rows, dim]`), which concatenate on rows,
 /// plus one per-tensor BF16 `ngram_embedding.weight_scale`.
 pub struct NgramTable {
-    maps: Vec<memmap2::Mmap>,
+    maps: Vec<MappedFile>,
     /// The mapped files, for [`NgramRows::probe_evict`].
     files: Vec<PathBuf>,
     /// Each part's file and byte offset in it.
@@ -99,11 +99,8 @@ impl NgramTable {
         let mut scale = None;
         let mut problems = Vec::new();
         for (fi, path) in files.iter().enumerate() {
-            let map = map(path)?;
-            let tensors = safetensors::SafeTensors::deserialize(&map)
-                .map_err(|e| LoadError::Store(format!("{}: {e}", path.display())))?;
-            let base = map.as_ptr() as usize;
-            for (name, t) in tensors.tensors() {
+            let map = MappedFile::open(path)?;
+            for (name, t) in map.tensors()?.tensors() {
                 let Some(rest) = name.strip_prefix(&prefix) else {
                     continue;
                 };
@@ -129,7 +126,7 @@ impl NgramTable {
                             && t.shape().len() == 2
                             && t.shape()[1] == dim =>
                     {
-                        found.push((i, fi, t.data().as_ptr() as usize - base, t.shape()[0]));
+                        found.push((i, fi, map.offset(&t), t.shape()[0]));
                     }
                     Some(_) => problems.push(format!(
                         "'{name}' is {:?} {:?}, not F8_E4M3 [rows, {dim}]",
@@ -522,15 +519,6 @@ impl NgramRows for SyntheticTable {
         }
         out
     }
-}
-
-fn map(path: &Path) -> Result<memmap2::Mmap, LoadError> {
-    if !path.exists() {
-        return Err(LoadError::NotFetched(path.to_path_buf()));
-    }
-    let f = std::fs::File::open(path).map_err(|e| LoadError::Store(e.to_string()))?;
-    // SAFETY: the pinned checkpoint is read-only and verified; nothing writes it while mapped.
-    unsafe { memmap2::Mmap::map(&f) }.map_err(|e| LoadError::Store(e.to_string()))
 }
 
 /// Every E4M3 byte's BF16 value at `scale` ([`scaled_bf16`]), indexed by the byte.

@@ -22,6 +22,8 @@ use burn::module::{Module, ModuleMapper, Param};
 use burn::tensor::backend::Backend;
 use burn::tensor::{Tensor, TensorData};
 use burn_store::{ModuleSnapshot, PyTorchToBurnAdapter, SafetensorsStore};
+use safetensors::tensor::TensorView;
+use safetensors::SafeTensors;
 
 static WEIGHTS: OnceLock<PathBuf> = OnceLock::new();
 
@@ -74,7 +76,7 @@ pub struct Loaded {
 pub enum LoadError {
     /// The weights are not there; `cargo xtask fetch-weights` puts them in place.
     NotFetched(PathBuf),
-    /// `burn-store` could not read or apply the file.
+    /// The file could not be read; the text names it.
     Store(String),
     /// The file and the module disagree; each entry names the tensor and the disagreement.
     Mismatch(Vec<String>),
@@ -88,7 +90,7 @@ impl fmt::Display for LoadError {
                 "{} does not exist: run `cargo xtask fetch-weights` first",
                 p.display()
             ),
-            LoadError::Store(e) => write!(f, "burn-store: {e}"),
+            LoadError::Store(e) => write!(f, "the checkpoint could not be read: {e}"),
             LoadError::Mismatch(m) => {
                 write!(
                     f,
@@ -108,6 +110,47 @@ impl fmt::Display for LoadError {
 }
 
 impl std::error::Error for LoadError {}
+
+/// A file of a checkpoint mapped into memory. An error to open or to read it names the file.
+#[derive(Debug)]
+pub(crate) struct MappedFile {
+    path: PathBuf,
+    map: memmap2::Mmap,
+}
+
+impl MappedFile {
+    pub(crate) fn open(path: &Path) -> Result<Self, LoadError> {
+        if !path.exists() {
+            return Err(LoadError::NotFetched(path.to_path_buf()));
+        }
+        let at = |e: std::io::Error| LoadError::Store(format!("{}: {e}", path.display()));
+        let file = std::fs::File::open(path).map_err(at)?;
+        // SAFETY: the pinned checkpoint is read-only and verified; nothing writes it while mapped.
+        let map = unsafe { memmap2::Mmap::map(&file) }.map_err(at)?;
+        let path = path.to_path_buf();
+        Ok(Self { path, map })
+    }
+
+    /// The tensors the file's header lists.
+    pub(crate) fn tensors(&self) -> Result<SafeTensors<'_>, LoadError> {
+        SafeTensors::deserialize(&self.map)
+            .map_err(|e| LoadError::Store(format!("{}: {e}", self.path.display())))
+    }
+
+    /// Where `tensor`, one of [`Self::tensors`], begins in the file: its bytes are found there
+    /// without the header, so that what holds the file need not borrow from it.
+    pub(crate) fn offset(&self, tensor: &TensorView<'_>) -> usize {
+        tensor.data().as_ptr() as usize - self.map.as_ptr() as usize
+    }
+}
+
+impl std::ops::Deref for MappedFile {
+    type Target = memmap2::Mmap;
+
+    fn deref(&self) -> &memmap2::Mmap {
+        &self.map
+    }
+}
 
 /// Load `path` into `model`, refusing anything short of an exact match (see the module docs).
 pub fn load_safetensors<B: Backend, M: Module<B>>(
@@ -148,7 +191,7 @@ pub fn load_safetensors_shards<B: Backend, M: Module<B>>(
 
         let result = model
             .load_from(&mut store)
-            .map_err(|e| LoadError::Store(e.to_string()))?;
+            .map_err(|e| LoadError::Store(format!("{}: {e}", path.display())))?;
         problems.extend(result.errors.iter().map(|e| e.to_string()));
         applied.extend(result.applied);
         missing.extend(result.missing);
@@ -210,24 +253,13 @@ pub fn load_mapped_shards<B: Backend, M: Module<B>>(
     name: &dyn Fn(&str) -> String,
     ignore: &dyn Fn(&str) -> bool,
 ) -> Result<(M, Loaded), LoadError> {
-    if let Some(absent) = paths.iter().find(|p| !p.exists()) {
-        return Err(LoadError::NotFetched(absent.clone()));
-    }
-    let maps = paths
+    let files = paths
         .iter()
-        .map(|path| {
-            let f = std::fs::File::open(path).map_err(|e| LoadError::Store(e.to_string()))?;
-            // SAFETY: the pinned checkpoint is read-only and verified; nothing writes it while mapped.
-            unsafe { memmap2::Mmap::map(&f) }.map_err(|e| LoadError::Store(e.to_string()))
-        })
+        .map(|path| MappedFile::open(path))
         .collect::<Result<Vec<_>, _>>()?;
-    let shards = maps
+    let shards = files
         .iter()
-        .zip(paths)
-        .map(|(map, path)| {
-            safetensors::SafeTensors::deserialize(map)
-                .map_err(|e| LoadError::Store(format!("{}: {e}", path.display())))
-        })
+        .map(MappedFile::tensors)
         .collect::<Result<Vec<_>, _>>()?;
     let mut mapper = FromShards {
         shards: &shards,
@@ -269,7 +301,7 @@ pub fn load_mapped_shards<B: Backend, M: Module<B>>(
 
 /// [`load_mapped_shards`]'s reader: fills each float parameter from the shard that has its name.
 struct FromShards<'a> {
-    shards: &'a [safetensors::SafeTensors<'a>],
+    shards: &'a [SafeTensors<'a>],
     name: &'a dyn Fn(&str) -> String,
     path: Vec<String>,
     containers: Vec<String>,
@@ -577,6 +609,36 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("fetch-weights"), "{err}");
+    }
+
+    /// Every reader names the file it could not open or read, whichever of several it is.
+    #[test]
+    fn a_file_that_is_no_checkpoint_is_refused_by_name() {
+        let (good, bad) = (scratch("whole"), scratch("cut-short"));
+        write_raw(
+            &good,
+            &[(
+                "net.scale",
+                safetensors::Dtype::F32,
+                vec![2],
+                f32_bytes(&[0.5; 2]),
+            )],
+        );
+        std::fs::write(&bad, &std::fs::read(&good).unwrap()[..20]).unwrap();
+        let files = [good.clone(), bad.clone()];
+        let name = |p: &str| format!("net.{p}");
+        let mapped = load_mapped_shards(mapped(), &files, &name, NONE).map(|_| ());
+        let stored = load_safetensors_shards(&mut small(), &files, &torch()).map(|_| ());
+        for refused in [mapped, stored] {
+            let e = refused.unwrap_err();
+            assert!(matches!(e, LoadError::Store(_)), "{e}");
+            assert!(e.to_string().contains(bad.to_str().unwrap()), "{e}");
+        }
+        // Not one that is absent, which says how to get it.
+        std::fs::remove_file(&bad).unwrap();
+        let e = MappedFile::open(&bad).unwrap_err();
+        assert!(matches!(&e, LoadError::NotFetched(p) if *p == bad), "{e}");
+        std::fs::remove_file(good).unwrap();
     }
 
     #[test]

@@ -13,6 +13,7 @@ use super::residual::attention_residual_rows;
 use crate::fp8::e4m3;
 use crate::generate::EagerDecoder;
 use crate::llama::Precision;
+use crate::load::MappedFile;
 
 /// A bank over a file of arbitrary bytes (E8M0 scales kept normal): NVFP4 in layer 0, MXFP8 in
 /// layer 1, as the checkpoint packs them.
@@ -49,12 +50,8 @@ fn synthetic_bank(hidden: usize, ff: usize, experts: usize) -> (ExpertBank, std:
     };
     let path = std::env::temp_dir().join(format!("inkling-bank-test-{}.bin", std::process::id()));
     std::fs::write(&path, &bytes).unwrap();
-    let f = std::fs::File::open(&path).unwrap();
-    // SAFETY: the test's own file, not written while mapped.
-    let file = unsafe { memmap2::Mmap::map(&f) }.unwrap();
     let bank = ExpertBank {
-        path: path.clone(),
-        file,
+        file: Arc::new(MappedFile::open(&path).unwrap()),
         layers: vec![
             PackedLayer { w13: n13, w2: n2 },
             PackedLayer { w13: m13, w2: m2 },
