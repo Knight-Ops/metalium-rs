@@ -312,11 +312,6 @@ Merge `W3.A`–`W3.E`; update `xtask/quality-ratchet.toml`; run `gen-burn-ops --
 - **Scope:** Replace all 33 `Result<_, String>` functions with `QuantError` (`thiserror`); eliminate 22 prod `unwrap`/`expect`/`panic!`; replace hardcoded SmolLM2-1.7B constants in `main.rs` with model-spec selection; reuse shared mmap safetensors helpers from `tt-models::load`.
 - **Gate:** `cargo test -p tt-quant` + `cargo clippy -p tt-quant --all-targets -- -D warnings`.
 
-### `W4.D` — `tt-mnist` decomposition, typed CLI & doc fixes
-- **Owned files:** `crates/tt-mnist/src/**`.
-- **Scope:** Break up `main` (`main.rs`, 237L), `train_dp_traced` (`train_dp.rs`, 194L), `args` (`cli.rs`, 153L), `train_traced` (`train_traced.rs`, 143L); replace `Args`'s 10 booleans and `usize::MAX` sentinel with typed enums + `Option<usize>`; eliminate 4 `too_many_arguments` and prod panics; fix 2 misattached doc comments (on `open_cards` in `train_dp.rs`, `transformer.rs:98–101`).
-- **Gate:** `cargo test -p tt-mnist` + `cargo clippy -p tt-mnist --all-targets -- -D warnings`.
-
 ### Wave 4 Barrier
 Merge `W4.A`–`W4.E`; update `xtask/quality-ratchet.toml`; verify workspace build, clippy, `check-quality`, and
 `cargo test -p tt-models -p tt-quant -p tt-mnist -p tt-dummy`.
