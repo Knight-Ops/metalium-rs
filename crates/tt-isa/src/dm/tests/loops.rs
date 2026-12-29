@@ -77,3 +77,18 @@ fn loop_record_validates_expands_and_refuses_malformed() {
     ];
     assert_eq!(validate_loop(&trunc_rec), Err(MoverError::LENGTH));
 }
+
+/// A header's length is a word of the list: one that no list holds is a malformed header, not a
+/// span that wraps.
+#[test]
+fn a_loop_too_long_for_a_list_has_no_span() {
+    use super::*;
+    for body in [TRACE_CHUNK_ENTRIES, u32::MAX - 1, u32::MAX] {
+        assert_eq!(loop_span(loop_header(2, body, 0, 0)), None, "{body}");
+        assert_eq!(entry_span(loop_header(2, body, 1, 0)), 1, "{body}");
+    }
+    assert_eq!(
+        loop_span(loop_header(2, TRACE_CHUNK_ENTRIES - 1, 0, 0)),
+        Some(TRACE_CHUNK_ENTRIES as usize)
+    );
+}

@@ -33,7 +33,7 @@ pub const fn loop_span(header: [u32; 8]) -> Option<usize> {
     if body_len == 0 || delta_entries > LOOP_DELTA_ENTRIES_MAX {
         return None;
     }
-    let total = 1u32 + delta_entries + body_len;
+    let total = body_len.saturating_add(1 + delta_entries);
     if total > TRACE_CHUNK_ENTRIES {
         return None;
     }
