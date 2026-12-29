@@ -84,6 +84,23 @@ pub const CYCLES_PER_POLL: u32 = 512;
 /// this", not "the host asked too quickly".
 pub const SILICON_MIN_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How long a wait may take: simulated cycles on the simulator, wall-clock time on silicon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitLimit {
+    pub cycles: u64,
+    pub silicon: std::time::Duration,
+}
+
+impl WaitLimit {
+    /// `cycles`, read on silicon as nanoseconds and at least [`SILICON_MIN_WAIT`].
+    pub fn cycles(cycles: u64) -> Self {
+        WaitLimit {
+            cycles,
+            silicon: std::time::Duration::from_nanos(cycles).max(SILICON_MIN_WAIT),
+        }
+    }
+}
+
 /// Wall-clock allowance for the local-data-RAM zeroing after a release.
 ///
 /// [`tensix::LOCAL_RAM_ZEROING_CYCLES`] is 2048 cycles, about 2 µs at the baby
@@ -509,7 +526,27 @@ impl<T: Transport> Device<T> {
             tile,
             status_addr,
             panic_code,
-            budget_cycles,
+            WaitLimit::cycles(budget_cycles),
+            predicate,
+        )
+    }
+
+    /// [`Device::wait_for_mailbox`] on role mailbox `mb`, for as long as `limit` says: a caller
+    /// that has a use for an early answer may ask for less than [`SILICON_MIN_WAIT`].
+    pub fn wait_for_role<N: NocId>(
+        &mut self,
+        window: &Window,
+        tile: NocCoord<N>,
+        mb: mailbox::role::Mailbox,
+        limit: WaitLimit,
+        predicate: impl FnMut(u32) -> bool,
+    ) -> Result<std::result::Result<u32, WaitError>> {
+        self.poll(
+            window,
+            tile,
+            mb.status(),
+            Some(mb.panic_code()),
+            limit,
             predicate,
         )
     }
@@ -524,7 +561,14 @@ impl<T: Transport> Device<T> {
         budget_cycles: u64,
         predicate: impl FnMut(u32) -> bool,
     ) -> Result<std::result::Result<u32, WaitError>> {
-        self.poll(window, tile, address, None, budget_cycles, predicate)
+        self.poll(
+            window,
+            tile,
+            address,
+            None,
+            WaitLimit::cycles(budget_cycles),
+            predicate,
+        )
     }
 
     /// The poll of both: `panic_code` is where firmware says why it panicked,
@@ -535,14 +579,13 @@ impl<T: Transport> Device<T> {
         tile: NocCoord<N>,
         address: u64,
         panic_code: Option<u64>,
-        budget_cycles: u64,
+        limit: WaitLimit,
         mut predicate: impl FnMut(u32) -> bool,
     ) -> Result<std::result::Result<u32, WaitError>> {
         let mut waited = 0u64;
         let deadline = (!self.transport().is_simulated()).then(|| {
             let started = std::time::Instant::now();
-            let limit = std::time::Duration::from_nanos(budget_cycles).max(SILICON_MIN_WAIT);
-            (started, started + limit)
+            (started, started + limit.silicon)
         });
         loop {
             let value = self.read32(window, tile, address)?;
@@ -557,7 +600,7 @@ impl<T: Transport> Device<T> {
             }
             let expired = match deadline {
                 Some((_, end)) => std::time::Instant::now() >= end,
-                None => waited >= budget_cycles,
+                None => waited >= limit.cycles,
             };
             if expired {
                 return Ok(Err(WaitError::TimedOut {

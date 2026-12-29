@@ -8,6 +8,7 @@ use tt_isa::tensix::{self, Core};
 
 use super::barrier_wait::release_rects;
 use super::capture::next_serial;
+use super::recovery::restart_roles_or_wedged;
 use super::submit::std_hash;
 use super::tuning::{
     prefetch_anchor_from_env, residency_region_from_env, residency_rows_from_env, units_from_env,
@@ -479,7 +480,7 @@ impl<T: Transport> Session<T> {
             r.stop(dev, images)?;
         }
         reset_tile(dev, unit.tile)?;
-        let mut r = match restart_roles(dev, unit.tile, images) {
+        let mut r = match restart_roles_or_wedged(dev, unit.tile, images) {
             // ttsim has no backend pulse (divergence row 16), the half of the
             // recovery that takes the fed banks back: there the tile would
             // compute from them, wrongly. It stays an error.
