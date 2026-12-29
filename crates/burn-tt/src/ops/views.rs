@@ -77,9 +77,8 @@ pub(super) fn pack_axis(tensor: &TtTensor, dim: usize) -> Option<TtTensor> {
 
 /// Retile a matrix's logical sequence into another shape without reading its data.
 /// When `shape` is stored as the matrix the tensor already lies in (`[b, m, k]` and `[b m, k]`), a
-/// view of the same slots, with no job: a BF16 Linear over a rank-3 input once repacked its whole
-/// weight on every call through a 16-byte-a-element host map, and on Qwen3.5 that held host
-/// memory without bound (roadmap W1, defect 2).
+/// view of the same slots, with no job: a BF16 Linear over a rank-3 input would otherwise repack its
+/// whole weight on every call, through a host map of 16 bytes an element.
 pub(super) fn repack_shape(tensor: &TtTensor, shape: Vec<usize>) -> TtTensor {
     let dims = crate::tensor::stored_dims(&shape).expect("nonempty output shape");
     let source = plain_dram(tensor);
@@ -240,14 +239,22 @@ pub(crate) fn flip_native(tensor: TtTensor, axes: &[usize], op: &str) -> TtTenso
 /// appended.
 pub(crate) fn unfold_native(tensor: TtTensor, dim: usize, size: usize, step: usize) -> TtTensor {
     let shape = tensor.shape().to_vec();
-    assert!(dim < shape.len() && size > 0 && step > 0 && size <= shape[dim]);
+    let refuse = |why: &str| -> ! {
+        let asked = format_args!(
+            "{why}: {}, dim={dim}, size={size}, step={step}",
+            context(&tensor)
+        );
+        fail("unfold", asked)
+    };
+    if dim >= shape.len() || size == 0 || step == 0 || size > shape[dim] {
+        refuse("no such windows");
+    }
     let mut output = shape.clone();
     output[dim] = (shape[dim] - size) / step + 1;
     output.push(size);
-    let count = output
-        .iter()
-        .try_fold(1usize, |n, &d| n.checked_mul(d))
-        .expect("unfold overflow");
+    let Some(count) = output.iter().try_fold(1usize, |n, &d| n.checked_mul(d)) else {
+        refuse("too many elements");
+    };
     let view = tensor
         .as_strided()
         .unwrap_or_else(|| crate::views::Strided::of(tensor.to_dram(), &shape));
@@ -265,7 +272,7 @@ pub(crate) fn unfold_native(tensor: TtTensor, dim: usize, size: usize, step: usi
             view.at(&shape, flat)
         })
         .collect();
-    let dims = crate::tensor::stored_dims(&output).unwrap();
+    let dims = crate::tensor::stored_dims(&output).expect("the window axis was appended");
     let (id, dims) = crate::server::repack(tensor.device, view.src.buffer.id, sources, dims);
     device_result_shaped(tensor.device, id, dims, output.into(), tensor.dtype())
 }
@@ -439,8 +446,7 @@ pub(crate) fn expanded(tensor: &TtTensor, shape: burn_backend::Shape, op: &str) 
     // A trailing axis of one repeated `cols` times: [rows, 1] -> [1, rows] -> [cols, rows] ->
     // [rows, cols]. The middle two are one tile row `rows / 32` tiles wide, and a record names at
     // most `MAX_EXTENT` column tiles (`tt_isa::dm::record::TensorRef::decode`): past that the
-    // copy was refused (`RANGE`, a nearest upsampling of `[1, 384, 64, 64]`, roadmap W1's
-    // defect 5). So the rows go in chunks of at most `EXPAND_CHUNK_ROWS`, joined by one gather.
+    // copy is refused (`RANGE`; a nearest upsampling of `[1, 384, 64, 64]` is). So the rows go in chunks of at most `EXPAND_CHUNK_ROWS`, joined by one gather.
     let chunks: Vec<_> = indices
         .chunks(EXPAND_CHUNK_ROWS)
         .map(|chunk| {
@@ -492,10 +498,10 @@ pub(crate) fn expanded(tensor: &TtTensor, shape: burn_backend::Shape, op: &str) 
 /// `tt_isa::dm::record::MAX_EXTENT` (65,536) tiles wide; a power of two well inside it.
 const EXPAND_CHUNK_ROWS: usize = 1 << 20;
 
-/// `tensor` broadcast to `shape` as a view that moves nothing (`Strided::broadcast`, read-in-place
-/// R1): an F32, I32 or Bool tensor (four bytes an element) already on the device. A consumer that reads a broadcast where it lies takes
-/// the tensor it repeats (`TtTensor::as_broadcast`); any other makes it a matrix by [`expanded`]'s
-/// copy, as before. `None` where the shapes do not broadcast or the tensor is not such a tensor.
+/// `tensor` broadcast to `shape` as a view that moves nothing (`Strided::broadcast`): an F32,
+/// I32 or Bool tensor (four bytes an element) already on the device. A consumer that reads a
+/// broadcast where it lies takes the tensor it repeats (`TtTensor::as_broadcast`); any other makes
+/// it a matrix by [`expanded`]'s copy. `None` where the shapes do not broadcast or the tensor is not such a tensor.
 pub(super) fn broadcast_view(tensor: &TtTensor, shape: &burn_backend::Shape) -> Option<TtTensor> {
     let from = tensor.shape().to_vec();
     let to = shape.to_vec();
