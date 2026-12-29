@@ -140,6 +140,15 @@ pub(crate) fn logits(out: Vec<OutputPayload>) -> Result<Vec<f32>, GenerateError>
     }
 }
 
+/// Every job queued on `devices` done; `what` they were for, in an error.
+pub(crate) fn landed<B: TracedBackend>(
+    devices: &[TtDevice],
+    what: &str,
+) -> Result<(), GenerateError> {
+    let landed = |d| B::sync(d).map_err(|e| GenerateError::Refused(format!("{what}: {e:?}")));
+    devices.iter().try_for_each(landed)
+}
+
 /// Where the build called `build` of the model `of` ([`FixedShapeDecoder::snapshot_identity`]) begins on
 /// `devices`, every weight there: `None` where the model keeps no snapshot, or none are made
 /// ([`burn_tt::snapshot`]).
@@ -151,8 +160,6 @@ pub(crate) fn snapshot_point<B: TracedBackend>(
     let Some(of) = of.filter(|_| burn_tt::snapshot::enabled()) else {
         return Ok(None);
     };
-    for device in devices {
-        B::sync(device).map_err(|e| GenerateError::Refused(format!("the weights: {e:?}")))?;
-    }
+    landed::<B>(devices, "the weights")?;
     Ok(burn_tt::snapshot::Point::here(devices, &of, build))
 }

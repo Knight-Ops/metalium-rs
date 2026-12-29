@@ -14,8 +14,8 @@ use super::TracedPipeline;
 use crate::generate::FixedShapeDecoder;
 use crate::generate::{
     cache_over, chunk_inputs, clear_unprotected_programs, float, float_input, greedy, ids, index,
-    input, noted, padded, snapshot_point, try_read, CatchUp, Chunk, FixedShapeCache, GenerateError,
-    Kept, Key, Shapes, TracedBackend,
+    input, landed, names, noted, padded, snapshot_point, try_read, CatchUp, Chunk, FixedShapeCache,
+    GenerateError, Kept, Key, Shapes, TracedBackend,
 };
 use crate::parallel::{with_reuse_on, StateTraces};
 
@@ -97,11 +97,6 @@ pub(super) struct Stage<'m, M: ShardedDecoder<B>, B: TracedBackend> {
 /// read.
 pub(super) type Pass = (usize, Key, Vec<Option<InputPayload>>, bool);
 
-/// The name in a snapshot of slot `lane`'s trace of `key`.
-fn snapshot_name(lane: usize, key: Key) -> String {
-    format!("{lane} {key:?}")
-}
-
 /// The stages of a pipeline loaded at once, each on a thread of its own (in turn where two are on one
 /// card): `load(s, device)` is stage `s`. What a card is sent and in which order is as if they were
 /// loaded in turn. The first stage's error if several have one.
@@ -170,10 +165,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> Stage<'m, M, B> {
     ) -> Result<Self, GenerateError> {
         let (stage, point) = Self::build(model, s, shapes, guesses, lanes, devices)?;
         if let Some(point) = point {
-            for device in devices {
-                B::sync(device)
-                    .map_err(|e| GenerateError::Refused(format!("stage {s}, its build: {e:?}")))?;
-            }
+            landed::<B>(devices, &format!("stage {s}, its build"))?;
             stage.keep(point);
         }
         Ok(stage)
@@ -209,7 +201,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> Stage<'m, M, B> {
         // Whether this stage's chunks take the token after each row.
         let follows = last_stage && held > 0;
         // Where a build that is the last one's begins, that one's traces are put back in its place.
-        let build = format!("stage {s}, {lanes} slots of {shapes:?}, {guesses} guesses");
+        let build = names::stage_build(s, lanes, shapes, guesses);
         let point = snapshot_point::<B>(model.snapshot_identity(), &build, devices)?;
         let every: Vec<Key> = (keys.iter().copied())
             .chain((rounds.clone().filter(|_| follows)).map(|&len| Key::Guess(len)))
@@ -220,7 +212,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> Stage<'m, M, B> {
             .map(|&key| rows_of(key, held))
             .collect();
         if let Some(point) = &point {
-            let named = |i: usize| every.iter().map(move |key| snapshot_name(i, *key));
+            let named = |i: usize| every.iter().map(move |key| names::trace_in(i, key));
             let named: Vec<String> = (0..lanes).flat_map(named).collect();
             if let Some(kept) = point.restore(&[named]) {
                 let stage = Self::put_back(model, kept, &every, &sizes, shapes, lanes, devices);
@@ -337,13 +329,8 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> Stage<'m, M, B> {
         for caches in std::iter::once(caches).chain(others) {
             let state: Vec<_> = caches.iter().map(|c| native(c.state())).collect();
             let mut set = StateTraces::new(devices, state)?;
-            set.set_plan_scope({
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                (std::any::type_name::<M>(), model as *const M as usize, s).hash(&mut h);
-                h.finish()
-            });
-            set.set_plan_name(format!("{}, stage {s}", std::any::type_name::<M>()));
+            set.set_plan_scope(names::plan_scope(model, s));
+            set.set_plan_name(names::plans::<M>(format_args!("stage {s}")));
             let kept = caches.iter().zip(devices);
             let kept = kept.map(|(cache, d)| Kept::new::<B, _>(cache, d));
             lanes.push(Lane {
@@ -470,7 +457,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> Stage<'m, M, B> {
         let lanes = self.lanes.iter().enumerate();
         let traces = lanes.flat_map(|(i, lane)| {
             let traces = lane.set.traces().into_iter();
-            traces.map(move |(key, trace)| (snapshot_name(i, key), trace))
+            traces.map(move |(key, trace)| (names::trace_in(i, key), trace))
         });
         point.save(&tensors, &traces.collect::<Vec<_>>());
     }
@@ -502,7 +489,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> Stage<'m, M, B> {
                 states.push(state);
                 own.push(kept);
             }
-            let named = every.iter().map(|&key| (key, snapshot_name(i, key)));
+            let named = every.iter().map(|&key| (key, names::trace_in(i, key)));
             let set = StateTraces::new(devices, states)?.with_traces(named, &mut kept)?;
             if set.traces().len() != every.len() {
                 return Ok(None);

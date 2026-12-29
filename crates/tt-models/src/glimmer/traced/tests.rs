@@ -62,3 +62,16 @@ fn a_prompt_resumes_only_where_the_ring_still_holds_the_window() {
         "{resumed} resumed, {over} started over"
     );
 }
+
+/// A build's snapshot is kept under its plan's text: a change of that gives up every one that users have.
+#[test]
+fn a_plan_keeps_its_name_on_disk() {
+    let plan = Plan {
+        rounds: vec![8],
+        ..Plan::for_context(1024, 2, &[128, 960])
+    };
+    assert_eq!(
+        format!("{plan:?}"),
+        "Plan { max_len: 1920, slots: 2, chunks: [128, 960], lens: [1920], checks: [], rounds: [8] }"
+    );
+}

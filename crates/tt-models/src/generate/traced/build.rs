@@ -12,10 +12,10 @@ use super::super::sampler::{greedy, Sampler};
 use super::super::shapes::schedule;
 use super::super::shapes::{Shapes, PROBE_REFUSE_CHUNKS_FROM};
 use super::super::trace_io::{
-    clear_unprotected_programs, float, float_input, ids, index, input, snapshot_point,
+    clear_unprotected_programs, float, float_input, ids, index, input, landed, snapshot_point,
     with_chunk_reuse, TracedBackend,
 };
-use super::super::{noted, try_read, GenerateError};
+use super::super::{names, noted, try_read, GenerateError};
 use super::{Key, TracedGenerator};
 
 impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
@@ -31,8 +31,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             let (built, point) = Self::build_under(model, shapes, device, private, sampler)?;
             // Once what the build made in passing is gone from the card.
             if let Some(point) = point {
-                B::sync(device)
-                    .map_err(|e| GenerateError::Refused(format!("the traces' build: {e:?}")))?;
+                landed::<B>(&[*device], "the traces' build")?;
                 built.keep(point);
             }
             Ok(built)
@@ -68,7 +67,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         let set = &self.sets[0];
         let mut tensors = set.state().to_vec();
         tensors.extend(self.kept.borrow().tensors().cloned());
-        let traces = set.traces().map(|(key, t)| (format!("{key:?}"), t.into()));
+        let traces = set.traces().map(|(key, t)| (names::trace(key), t.into()));
         point.save(&tensors, &traces.collect::<Vec<_>>());
     }
 
@@ -91,7 +90,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             .map(fewer)
             .map(|s| (s.clone(), Self::keys(model, &s)))
             .collect();
-        let named = |keys: &Vec<Key>| keys.iter().map(|key| format!("{key:?}")).collect();
+        let named = |keys: &Vec<Key>| keys.iter().map(names::trace).collect();
         let sets: Vec<Vec<String>> = of.iter().map(|(_, keys)| named(keys)).collect();
         let Some(mut kept) = point.restore(&sets) else {
             return Ok(None);
@@ -110,7 +109,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             return Ok(None);
         }
         let traces = keys.iter().map(|&key| {
-            let trace = kept.traces.remove(&format!("{key:?}"));
+            let trace = kept.traces.remove(&names::trace(key));
             (key, trace.expect("restored by these names"))
         });
         let set = SharedStateTraces::new(state)?.with_traces(traces.collect::<Vec<_>>())?;
@@ -149,7 +148,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             true => None,
             false => snapshot_point::<B>(
                 model.snapshot_identity(),
-                &format!("a card's, {shapes:?}"),
+                &names::card_build(&shapes),
                 &[*device],
             )?,
         };
@@ -254,25 +253,12 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             }
         }
         let mut sets = Vec::with_capacity(caches.len());
-        // Plans kept for this model's steps are this model's: another model's steps have the same
-        // keys and shapes (`SharedStateTraces::set_plan_scope`).
-        let scope = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            (
-                std::any::type_name::<M>(),
-                model as *const M as usize,
-                private,
-            )
-                .hash(&mut h);
-            h.finish()
-        };
         for cache in &caches {
             let mut set = SharedStateTraces::new(cache.state().into_iter().map(float).collect())?;
-            set.set_plan_scope(scope);
+            set.set_plan_scope(names::plan_scope(model, private));
             // Whether a prompt has a cache of its own is part of the name: the two builds' first
             // traces find the arena and the units' program caches as differently.
-            set.set_plan_name(format!("{}, private {private}", std::any::type_name::<M>()));
+            set.set_plan_name(names::plans::<M>(format_args!("private {private}")));
             sets.push(set);
         }
 

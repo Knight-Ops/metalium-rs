@@ -30,7 +30,7 @@ use burn::tensor::{DType, Int, Tensor, TensorData, TensorPrimitive};
 use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, Tt, TtBackend, TtDevice, TtTensor};
 
 use crate::generate::{
-    argmax, check_request, chunk_inputs, float, greedy, index, input, padded, schedule,
+    argmax, check_request, chunk_inputs, float, greedy, index, input, names, padded, schedule,
     with_chunk_reuse, FixedShapeCache, FixedShapeDecoder, GenerateError, Generation, Key, Shapes,
     TracedBackend, TracedGenerator,
 };
@@ -185,18 +185,8 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedBatch<'m, M, B> {
             let _ = l.into_data();
         }
         let mut traces = SharedStateTraces::new(cache.state().into_iter().map(float).collect())?;
-        traces.set_plan_scope({
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            (
-                std::any::type_name::<M>(),
-                model as *const M as usize,
-                batch,
-            )
-                .hash(&mut h);
-            h.finish()
-        });
-        traces.set_plan_name(format!("{}, batch {batch}", std::any::type_name::<M>()));
+        traces.set_plan_scope(names::plan_scope(model, batch));
+        traces.set_plan_name(names::plans::<M>(format_args!("batch {batch}")));
         for &len in &shapes.steps {
             let tokens = column::<B>(&zeros, device);
             let position = index::<B>(0, device);

@@ -32,6 +32,7 @@ mod decoder;
 mod fixed;
 mod host_rows;
 mod kept;
+pub(crate) mod names;
 mod sampled_choices;
 mod sampler;
 mod shapes;
@@ -61,8 +62,8 @@ pub use shapes::{
 };
 pub use trace_io::TracedBackend;
 pub(crate) use trace_io::{
-    chunk_inputs, clear_unprotected_programs, float, float_input, ids, index, input, logits,
-    snapshot_point, token, with_chunk_reuse,
+    chunk_inputs, clear_unprotected_programs, float, float_input, ids, index, input, landed,
+    logits, snapshot_point, token, with_chunk_reuse,
 };
 pub(crate) use traced::Key;
 pub use traced::TracedGenerator;
