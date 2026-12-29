@@ -22,6 +22,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::cache::{Entry, Limit};
 use crate::codec::{sum, Reader, Writer};
+use crate::parallel::par_map;
 
 const MAGIC: &[u8; 8] = b"ttsnap\0\x01";
 /// The bytes read, written and summed at once.
@@ -410,20 +411,13 @@ impl SnapshotFile {
         file.set_len(0)?;
         let written = (|| {
             let every: Vec<&[u8]> = stored.contents.chunks(PIECE).collect();
-            let of = every.len().div_ceil(READERS).max(1);
             // Each piece's sum, and which of its blocks are not all zeros.
             let read = |p: &[u8]| {
                 let held = p.chunks(BLOCK).map(|b| b.iter().any(|&b| b != 0));
                 (sum(p), held.collect::<Vec<bool>>())
             };
-            let (sums, held): (Vec<u64>, Vec<Vec<bool>>) = std::thread::scope(|scope| {
-                let parts: Vec<_> = every
-                    .chunks(of)
-                    .map(|p| scope.spawn(move || p.iter().map(|p| read(p)).collect::<Vec<_>>()))
-                    .collect();
-                let parts = parts.into_iter();
-                parts.flat_map(|p| p.join().expect("a sum")).unzip()
-            });
+            let pieces = par_map(&every, READERS.min(every.len()), |p| read(p));
+            let (sums, held): (Vec<u64>, Vec<Vec<bool>>) = pieces.into_iter().unzip();
             let held = held.concat();
             let blocks = held.iter().filter(|&&h| h).count() * BLOCK;
             let dir = self.path.parent().unwrap_or(Path::new("."));

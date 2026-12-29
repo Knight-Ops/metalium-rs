@@ -4,11 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tt_isa::dm::{op, record};
 
+use crate::parallel::{par_shares, threads_for, OPS_A_THREAD};
 use crate::tensor::Slots;
 use crate::trace::Capture;
 
 use super::applied::Applied;
-use super::from_capture::{freed_inside, op_alloc_prefixes, walk, worker_threads, UnitUses};
+use super::from_capture::{freed_inside, op_alloc_prefixes, walk, UnitUses};
 use super::index::{Index, TimedIndex};
 use super::{access, Use};
 
@@ -223,7 +224,7 @@ impl Applied {
     /// after the capture, or the other card's E1. A graph alike in every move can differ in those (a
     /// later build's step that also returns a tensor its plan keeps in L1).
     pub(crate) fn verify(&self, c: &Capture, allocs: &[Slots]) -> Result<(), String> {
-        self.verify_threads(c, allocs, worker_threads(c.ops.len()))
+        self.verify_threads(c, allocs, threads_for(c.ops.len(), OPS_A_THREAD))
     }
 
     pub(super) fn verify_threads(
@@ -341,8 +342,8 @@ impl Applied {
             c.units.iter().map(crate::trace::CallIndex::of).collect();
         let n_channels = timed.channels.len();
         let threads = threads.min(c.ops.len()).max(1);
-        let scan_chunk = |lo: usize, hi: usize| -> BTreeMap<usize, usize> {
-            let init_step = op_allocs[lo];
+        let scan_ops = |ops: std::ops::Range<usize>| -> BTreeMap<usize, usize> {
+            let init_step = op_allocs[ops.start];
             let mut live_channels: Vec<BTreeMap<u64, (u64, usize)>> =
                 vec![BTreeMap::new(); n_channels];
             let mut bounds: Vec<(u64, u64)> = vec![(u64::MAX, 0); n_channels];
@@ -364,7 +365,7 @@ impl Applied {
             }
             let mut ev_idx = events.partition_point(|ev| ev.step <= init_step);
             let mut first_hit: BTreeMap<usize, usize> = BTreeMap::new();
-            for k in lo..hi {
+            for k in ops {
                 let cur_step = op_allocs[k];
                 let mut any_dirty = false;
                 while ev_idx < events.len() && events[ev_idx].step <= cur_step {
@@ -454,25 +455,7 @@ impl Applied {
             }
             first_hit
         };
-        let chunk_hits: Vec<BTreeMap<usize, usize>> = if threads == 1 {
-            vec![scan_chunk(0, c.ops.len())]
-        } else {
-            let n = c.ops.len();
-            let scan = &scan_chunk;
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..threads)
-                    .map(|t| {
-                        let lo = t * n / threads;
-                        let hi = (t + 1) * n / threads;
-                        scope.spawn(move || scan(lo, hi))
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("a residency verify thread"))
-                    .collect()
-            })
-        };
+        let chunk_hits = par_shares(c.ops.len(), threads, scan_ops);
         let mut first_hit: BTreeMap<usize, usize> = BTreeMap::new();
         for hits in chunk_hits {
             for (t, k) in hits {

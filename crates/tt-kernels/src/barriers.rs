@@ -56,9 +56,9 @@ pub(crate) mod reference;
 mod tests;
 
 pub use access::{credit_word_owner, CreditWord};
+pub(crate) use analysis::analyse;
 #[cfg(test)]
 use analysis::unread;
-pub(crate) use analysis::{analyse, parallel_map};
 pub(crate) use checks::{
     check_parts, landing, others_touch_l1, read_before_written, undeclared_move,
 };
