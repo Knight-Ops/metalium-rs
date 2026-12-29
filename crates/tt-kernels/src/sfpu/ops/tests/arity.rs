@@ -19,3 +19,17 @@ fn operands_agrees_with_program() {
         assert_eq!(operands(k), got, "kind {k:#x}");
     }
 }
+
+/// `elems` gives an element type an operand, no more: an op of one operand names no second.
+#[test]
+fn every_kind_has_an_element_type_an_operand() {
+    for k in 0..=0x1ff {
+        let arity = match operands(k) {
+            None => continue,
+            Some(Operands::Unary) => 1,
+            Some(Operands::Ternary) => 3,
+            Some(Operands::Binary | Operands::RowBroadcast | Operands::ColBroadcast) => 2,
+        };
+        assert_eq!(elems(k).inputs.len(), arity, "kind {k:#x}");
+    }
+}

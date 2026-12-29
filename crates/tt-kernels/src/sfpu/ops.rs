@@ -151,7 +151,10 @@ pub fn elems(kind: u32) -> Sig {
         kind_sfpu::INDEX_TO_I32 | kind_sfpu::F32_TO_I32 => sig(&[F32], Elem::I32),
         kind_sfpu::ROUND..=kind_sfpu::TRUNC => sig(&[F32], F32),
         kind_sfpu::POW2_FLOOR | kind_sfpu::POW2_FLOOR_INV => sig(&[F32], F32),
-        _ => sig(&[F32, F32], F32),
+        _ => match operands(kind) {
+            Some(Operands::Unary) => sig(&[F32], F32),
+            _ => sig(&[F32, F32], F32),
+        },
     }
 }
 
