@@ -344,6 +344,8 @@ impl FusionRuntime for TtFusionRuntime {
     type FusionDevice = TtDevice;
 
     fn fusers(_device: TtDevice) -> Vec<Box<dyn OperationFuser<Self::Optimization>>> {
+        // Made with a device's first op, on the thread that runs them all.
+        crate::scope::stream::runs_ops();
         let mut fusers: Vec<Box<dyn OperationFuser<Self::Optimization>>> = vec![
             Box::new(ElementWiseFuser::default()),
             Box::new(ChainFuser::new(&chain::SILU_MUL)),

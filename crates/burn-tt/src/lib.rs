@@ -52,6 +52,7 @@ mod random;
 mod registry;
 mod report;
 pub mod resident;
+mod scope;
 mod server;
 pub mod snapshot;
 pub mod storage;
@@ -65,8 +66,8 @@ mod views;
 
 pub use error::TtError;
 pub use host_rows::{rows_from_host, rows_to_host, TileRows};
-pub use matmul_mode::{accurate_matmul, exact_matmul, with_matmul_mode, MatmulMode};
-pub use numerics::{numerics, with_numerics, Numerics};
+pub use matmul_mode::MatmulMode;
+pub use numerics::{numerics, Numerics};
 pub use ops::block_cache::{
     attention_chosen, attention_chosen_runs, block_cache_shape, blocks_fit, take_blocks,
     write_block_cache, ChosenShape,
@@ -120,6 +121,7 @@ pub use report::{
     host_ok, report, report_reset, server_report, server_report_reset, set_strict, strict,
     strictly, with_report, OpStat, Report, ServerStat,
 };
+pub use scope::{accurate_matmul, exact_matmul, with_matmul_mode, with_numerics};
 pub use server::engine;
 pub use server::{
     attach, attach_together, device_traffic, mesh_execution, AttachGuard, BlockArg, BoundedSegment,
@@ -235,6 +237,8 @@ impl core::fmt::Display for TtDevice {
 /// Burn's device identity: type 0, index = chip.
 impl burn_backend::Device for TtDevice {
     fn to_id(&self) -> DeviceId {
+        #[cfg(feature = "fusion")]
+        scope::stream::name(*self);
         DeviceId::new(0, self.chip)
     }
     fn from_id(id: DeviceId) -> Self {

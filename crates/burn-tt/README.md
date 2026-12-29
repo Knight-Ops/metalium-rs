@@ -79,8 +79,9 @@ gradients.
 - `Accurate` gives a much tighter bound, for tens of times the cost. `Exact` sums F32 products in `k` order, for
   thousands of times. Both are for validation, and refuse a mesh.
 
-A scope holds on the calling thread. It does not reach `Tt`, whose operations run later on another thread: set the
-mode in `TtConfig` there. A trace keeps the mode it was captured under.
+A scope holds for the operations its thread calls, on `TtBackend` and on `Tt`. On `Tt`, whose operations are queued, a
+scope that changes the mode first runs what the thread has queued, as it opens and as it closes, so no fusion crosses
+its edge. A trace keeps the mode it was captured under.
 
 **The numeric contract** (`TtConfig::numerics`, `with_numerics`) is `Reference` by default and `Performance` for
 inference with packed weights and faster orders of addition
@@ -141,7 +142,7 @@ A few things that surprise:
 | `fusion/` | the fusers, how a match runs (`execute.rs`), and the custom operations in `Tt`'s stream |
 | `server.rs`, `server/`, `registry.rs`, `opener.rs`, `topology.rs` | the thread that owns a device, its `Engine`s, and how a device is opened. In `server/`: `engine.rs` and `engine/` the trait, a part a file, with what a card and a mesh share (`SessionBacked`), `card/engine.rs` and `mesh/engine.rs` the rest of those two engines, `buffers/` the ops over an engine's tensors, `client/` the same ops as the backend queues them |
 | `tensor.rs`, `tensor/`, `views.rs`, `storage.rs`, `traffic.rs` | tensors on the host and the card, strided views, physical formats, transfer accounting |
-| `matmul_mode.rs`, `numerics.rs` | the precision scopes |
+| `matmul_mode.rs`, `numerics.rs`, `scope.rs` | the matmul modes, the numeric contracts, the scopes that choose them |
 | `trace.rs`, `trace/`, `resident.rs` | traces; a data set kept on the card |
 | `tp.rs`, `tp/`, `mesh_group.rs`, `mesh_group/`, `mesh_pair.rs`, `distributed.rs` | tensor parallelism, joined devices, the same for two, the all-reduce |
 | `report.rs`, `profile.rs` | what ran where, and for how long |
