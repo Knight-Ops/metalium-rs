@@ -206,9 +206,9 @@ mod tests {
             assert_eq!(l1::take_planned().top, base + 0x2000);
         }
         let end = l1::arena().end - 0x4000;
-        let was = l1::set_arena_end(end);
+        let narrowed = l1::narrowed(end);
         assert_eq!(ask(), Ok(end));
-        l1::set_arena_end(was);
+        drop(narrowed);
         l1::take_planned();
     }
 }

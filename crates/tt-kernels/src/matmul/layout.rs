@@ -225,50 +225,15 @@ pub(crate) fn matmul_requirements_placed(
     top_b: bool,
     slots: Slots,
 ) -> MatmulBuffers {
-    use crate::l1::{Endpoint, Requirements};
+    use crate::l1::{Requirements, Ring};
     use tt_isa::dm::TILE_SLOT;
     let mut req = Requirements::new(1);
-    let ring = |req: &mut Requirements, name, page: u64, pages: usize, from, to| {
-        // C64: a slot is read from GDDR under the 64-byte congruence rule
-        // (divergence row 64), and a slot is a whole number of 64-byte units.
-        req.cb(
-            name,
-            page,
-            pages as u32,
-            tt_isa::dram::ALIGN,
-            from,
-            to,
-            0..1,
-        )
-    };
-    let a = ring(
-        &mut req,
-        "matmul A",
-        slots.a,
-        a_slots,
-        Endpoint::Mover,
-        Endpoint::Unpack,
-    );
-    let b_ring = |req: &mut Requirements| {
-        ring(
-            req,
-            "matmul B",
-            slots.b,
-            kt * nt,
-            Endpoint::Mover,
-            Endpoint::Unpack,
-        )
-    };
-    let out_ring = |req: &mut Requirements| {
-        ring(
-            req,
-            "matmul out",
-            TILE_SLOT,
-            mt * nt,
-            Endpoint::Pack,
-            Endpoint::Mover,
-        )
-    };
+    // C64: a slot is read from GDDR under the 64-byte congruence rule
+    // (divergence row 64), and a slot is a whole number of 64-byte units.
+    let a = req.cb("matmul A", Ring::input(slots.a, a_slots), 0..1);
+    let b_ring = |req: &mut Requirements| req.cb("matmul B", Ring::input(slots.b, kt * nt), 0..1);
+    let out_ring =
+        |req: &mut Requirements| req.cb("matmul out", Ring::output(TILE_SLOT, mt * nt), 0..1);
     let (b, out) = match top_b {
         false => {
             let b = b_ring(&mut req);

@@ -354,10 +354,8 @@ fn a_plan_stands_down_to_its_floor_and_narrows_below_it() {
     use tt_isa::{dm::TILE_SLOT, l1::DATA};
     let (route, fid) = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
     let at = |end: u64, mkn: [usize; 3], st: Staging| {
-        let was = crate::l1::set_arena_end(end);
-        let p = plan_floor(mkn, route, fid, st).0;
-        crate::l1::set_arena_end(was);
-        p
+        let _arena = crate::l1::narrowed(end);
+        plan_floor(mkn, route, fid, st).0
     };
     // 1.7B `qkv`, `gate|up`, head; Qwen2.5-1.5B's `gate|up`.
     for (k, n, nc, left) in [

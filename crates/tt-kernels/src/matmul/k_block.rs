@@ -223,30 +223,15 @@ pub(crate) fn k_stream_requirements(
     a_slots: usize,
     b_slot: u64,
 ) -> crate::l1::Requirements {
-    use crate::l1::{Endpoint, Requirements};
+    use crate::l1::{Requirements, Ring};
     use tt_isa::dm::TILE_SLOT;
     let mut req = Requirements::new(1);
-    let mut ring = |name, page: u64, pages: usize, from, to| {
-        req.cb(
-            name,
-            page,
-            pages as u32,
-            tt_isa::dram::ALIGN,
-            from,
-            to,
-            0..1,
-        )
-    };
-    let (input, output) = (
-        (Endpoint::Mover, Endpoint::Unpack),
-        (Endpoint::Pack, Endpoint::Mover),
-    );
-    ring("matmul A", TILE_SLOT, a_slots, input.0, input.1);
+    req.cb("matmul A", Ring::input(TILE_SLOT, a_slots), 0..1);
     for name in STREAM_B {
-        ring(name, b_slot, kq, input.0, input.1);
+        req.cb(name, Ring::input(b_slot, kq), 0..1);
     }
     for name in STREAM_OUT {
-        ring(name, TILE_SLOT, 1, output.0, output.1);
+        req.cb(name, Ring::output(TILE_SLOT, 1), 0..1);
     }
     MatmulSemaphores::declare(&mut req, 0..1);
     req.semaphore("matmul cleared", 0, 0..1);

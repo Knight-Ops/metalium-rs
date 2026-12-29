@@ -165,37 +165,22 @@ pub(crate) fn block_stream_requirements(
     slots: Slots,
     b_top: bool,
 ) -> crate::l1::Requirements {
-    use crate::l1::{Endpoint, Requirements};
+    use crate::l1::{Requirements, Ring};
     use tt_isa::dm::TILE_SLOT;
     let mut req = Requirements::new(1);
-    let mut ring = |name, page: u64, pages: usize, from, to| {
-        req.cb(
-            name,
-            page,
-            pages as u32,
-            tt_isa::dram::ALIGN,
-            from,
-            to,
-            0..1,
-        )
-    };
-    let (input, output) = (
-        (Endpoint::Mover, Endpoint::Unpack),
-        (Endpoint::Pack, Endpoint::Mover),
-    );
     for name in BLOCK_A {
-        ring(name, slots.a, mb * kq, input.0, input.1);
+        req.cb(name, Ring::input(slots.a, mb * kq), 0..1);
     }
     if !b_top {
         for name in BLOCK_B {
-            ring(name, slots.b, kq * nb, input.0, input.1);
+            req.cb(name, Ring::input(slots.b, kq * nb), 0..1);
         }
     }
     for name in BLOCK_OUT {
-        ring(name, TILE_SLOT, mb * nb, output.0, output.1);
+        req.cb(name, Ring::output(TILE_SLOT, mb * nb), 0..1);
     }
     if b_top {
-        let b = ring(BLOCK_B_TOP, slots.b, 2 * kq * nb, input.0, input.1);
+        let b = req.cb(BLOCK_B_TOP, Ring::input(slots.b, 2 * kq * nb), 0..1);
         req.against_end(b);
     }
     MatmulSemaphores::declare(&mut req, 0..1);
