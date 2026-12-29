@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use crate::burn_tests;
 use crate::cli::{Args, Command};
 use crate::pin;
-use crate::silicon::{boot_id, preflight, CardLock, Log};
+use crate::silicon::{boot_id, claim_stamp, preflight, CardLock, Log};
 use crate::testrun::{build, list, Built, Selected, Verdict};
 use crate::util::{unix_secs, workspace_root};
 
@@ -306,7 +306,14 @@ pub fn run(args: &Args) -> Result<(), String> {
         })
         .collect();
 
-    let stamp = unix_secs();
+    // On a card the stamp is the run ID the docs cite, and names the runner's log: it is claimed there.
+    let silicon_dir = root.join("target/silicon");
+    let stamp = if o.lane == Lane::Silicon {
+        fs::create_dir_all(&silicon_dir).map_err(|e| format!("{}: {e}", silicon_dir.display()))?;
+        claim_stamp(&silicon_dir)?
+    } else {
+        unix_secs()
+    };
     let dir = root.join("target/conformance").join(stamp.to_string());
     fs::create_dir_all(dir.join("out")).map_err(|e| format!("{}: {e}", dir.display()))?;
     println!(
@@ -317,10 +324,8 @@ pub fn run(args: &Args) -> Result<(), String> {
     );
 
     // The silicon lane keeps the runner's log, fsync'd per line: a line not on disk when
-    // the host dies was never written. Its stamp is the run ID the docs cite.
+    // the host dies was never written.
     let log = if o.lane == Lane::Silicon {
-        let silicon_dir = root.join("target/silicon");
-        fs::create_dir_all(&silicon_dir).map_err(|e| format!("{}: {e}", silicon_dir.display()))?;
         let path = silicon_dir.join(format!("{stamp}.log"));
         let mut log = Log::open(&path)?;
         println!("silicon run {stamp}, logging to {}", path.display());

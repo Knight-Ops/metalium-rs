@@ -36,8 +36,7 @@ mod smoke;
 
 pub use bench::{bench, COMMAND as BENCH_COMMAND};
 pub(crate) use lock::CardLock;
-use log::claim_stamp;
-pub(crate) use log::{boot_id, Log};
+pub(crate) use log::{boot_id, claim_stamp, Log};
 use long::LONG;
 pub use reset::{card_reset, COMMAND as RESET_COMMAND};
 pub use smoke::SMOKE;
