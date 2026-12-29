@@ -25,17 +25,17 @@ pub(crate) fn combine(p: &mut Program, op: ReduceOp, other: LReg, into: LReg) {
             p.mov(into, LReg::L7);
             p.loadi_bits(LReg::L6, (-16i32) as u32);
             p.shr_by(LReg::L6, LReg::L7);
-            p.mul24(LReg::L4, LReg::L7, false, LReg::L7);
+            p.mul24_low(LReg::L4, LReg::L7, LReg::L7);
             p.shl(LReg::L7, 16, LReg::L7);
-            p.mul24(LReg::L4, LReg::L5, false, into);
-            p.mul24(LReg::L4, LReg::L5, true, LReg::L6);
+            p.mul24_low(LReg::L4, LReg::L5, into);
+            p.mul24_high(LReg::L4, LReg::L5, LReg::L6);
             p.shl(LReg::L6, 23, LReg::L6);
             p.or(LReg::L6, into, into);
             p.iadd(LReg::L7, into);
             p.mov(other, LReg::L4);
             p.loadi_bits(LReg::L6, (-16i32) as u32);
             p.shr_by(LReg::L6, LReg::L4);
-            p.mul24(LReg::L4, LReg::L5, false, LReg::L7);
+            p.mul24_low(LReg::L4, LReg::L5, LReg::L7);
             p.shl(LReg::L7, 16, LReg::L7);
             p.iadd(LReg::L7, into);
         }

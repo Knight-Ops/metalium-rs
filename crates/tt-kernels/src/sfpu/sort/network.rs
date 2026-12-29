@@ -250,12 +250,10 @@ pub(super) fn build(
             p.store(KA, Format::Int32, r);
         }
     };
-    #[allow(unused_mut)]
-    let mut tie_break = true;
+    #[cfg(not(test))]
+    let tie_break = true;
     #[cfg(test)]
-    if mutation == Some(Mutation::NoTieBreak) {
-        tie_break = false;
-    }
+    let tie_break = mutation != Some(Mutation::NoTieBreak);
     let mut pairs: Vec<(usize, usize, bool)> = Vec::new();
     match kernel {
         Kernel::Local { tile, last } => {
@@ -316,15 +314,10 @@ pub(super) fn build(
             }
         }
         Kernel::Cross { ascending } => {
-            #[allow(unused_mut)]
-            let mut all: Vec<usize> = (0..SLOTS).collect();
+            let slots = 0..SLOTS;
             #[cfg(test)]
-            if let Some(Mutation::DropExchange(i)) = mutation {
-                if i < all.len() {
-                    all.remove(i);
-                }
-            }
-            for s in all {
+            let slots = slots.filter(|&s| mutation != Some(Mutation::DropExchange(s)));
+            for s in slots {
                 let w = Wires {
                     ka: key(0, s),
                     kb: key(1, s),

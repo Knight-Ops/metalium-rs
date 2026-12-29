@@ -8,7 +8,9 @@
 //! integer tests of `RELU` are the same predicate in `SFPGT`'s total order.
 //! `step19_eltwise` holds every kind to `burn-flex`.
 
+mod arith;
 mod binary;
+mod cast;
 mod dispatch;
 mod erf;
 mod exact;
@@ -25,10 +27,7 @@ use crate::tensor::Elem;
 
 use super::kernel::Operands;
 use super::op_kind::{BinaryOp, ExactOp, SfpuOp};
-use super::{
-    approx, chain, col0, integer, interp, kernel, round, row_limit, with_rows, ConfigLReg,
-    LoopPolicy,
-};
+use super::{col0, interp, kernel, row_limit, with_rows};
 
 pub use binary::is_staged;
 pub(crate) use binary::{binary_constants, chain_link, divide, scale_large_divisor, staged_at};
@@ -53,7 +52,7 @@ pub use hyperbolic::{
     tanh_program, ACOSH_BOUND, ASINH_BOUND, ATANH_BOUND, COSH_BOUND, LOG_SIGMOID_BOUND,
     SIGMOID_BOUND, SINH_BOUND, TANH_BOUND,
 };
-pub use power::{pow_bound, pow_fix, sqrt_program, RSQRT_BOUND};
+pub use power::{pow_bound, pow_fix, sqrt_program, Root, RSQRT_BOUND};
 pub use reference::{gelu_reference, pow_reference, reference, reference_for, reference_op};
 pub use trig::{
     asin_acos_program, atan2_program, atan_program, sin_cos_program, tan_program, trig_reduce,
@@ -63,16 +62,6 @@ pub use trig::{
 
 /// `+inf`'s bits plus one: the first positive NaN.
 const FIRST_NAN: u32 = 0x7f80_0001;
-
-/// `kind`'s tensor-with-tensor comparison, if it is one of either form.
-fn compare_of(kind: u32) -> Option<u32> {
-    match SfpuOp::try_from(kind) {
-        Ok(SfpuOp::Binary(BinaryOp::Compare(c)) | SfpuOp::Exact(ExactOp::Compare(c))) => {
-            Some(SfpuOp::Binary(BinaryOp::Compare(c)).number())
-        }
-        _ => None,
-    }
-}
 
 /// What `x (cmp) y` is for two FP32 values by IEEE, as Flex compares; `cmp` one of `kind_sfpu`'s `F32` comparisons, of
 /// either form.

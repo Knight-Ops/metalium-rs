@@ -172,13 +172,11 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
   - Gate 18 `PROBE_*` statics behind `test-probes`; wrap global `MEASURED`/`DISK` condvar state (`matmul_dram/{measured,thin,choices_file}.rs`) in `BlockChoiceStore`.
 - **Gate:** `cargo test -p tt-kernels` + byte-identical `TT_PROBE_TRACE_DIGEST=1`.
 
-### `W2.C` — `sfpu/` (`SfpuOp` exhaustiveness, builder context)
-- **Owned files:** `crates/tt-kernels/src/sfpu/**` (consuming `sfpu/op_kind.rs` from `W1.D`).
+### `W2.C` — `sfpu/` (`SfpuOp` outside it, builder context)
+- **Owned files:** `crates/tt-kernels/src/sfpu/**`.
 - **Scope:**
-  - Replace the 122 raw `u32` constants of `sfpu/ops/kind_sfpu.rs` and 16+ wildcard `match kind` blocks with exhaustive `SfpuOp`.
-  - Break up the 499-line `code2` of `sfpu/ops/dispatch.rs`.
-  - Replace boolean pair flags (`inverse`, `cosh`, `acosh`, `cos`, `acos`) with 2-variant enums.
-  - Adopt `MemoCache` in `chain.rs` and `sort.rs`; remove `#[allow(unused_mut)]` from `sfpu/sort/network.rs`.
+  - Outside `sfpu/` an operation is still a `u32`: `tensor::Eltwise`, `tensor/padding.rs` (`zero_at_zero` and `produces`, both with a wildcard) and burn-tt. Move them to `sfpu::op_kind::SfpuOp`, then drop the `u32` functions of `sfpu/ops.rs` and `sfpu/ops/dispatch.rs`, which only convert.
+  - Adopt `MemoCache` in `chain.rs` and `sort.rs`.
   - Replace `thread_local!` builder state in `sfpu/{mod,solve}.rs`, `sfpu/ops/exp_log.rs` and `sfpu/reduce/math.rs` with explicit builder context; replace library `panic!` in `sfpu/{softmax,kernel}.rs` and `sfpu/reduce/products.rs` with `KernelError`.
 - **Gate:** `cargo test -p tt-kernels` + SFPU simulator gates.
 

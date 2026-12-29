@@ -16,7 +16,7 @@ fn every_op_s_longest_run_fits_a_program_slot() {
         kind_sfpu::SUB_EXP,
         kind_sfpu::SILU,
         kind_sfpu::SILU_MUL,
-        super::super::approx::kind::SILU_MUL,
+        crate::sfpu::approx::kind::SILU_MUL,
         kind::SUB,
         kind::MUL,
         kind::MUL_SCALAR,

@@ -534,8 +534,7 @@ impl Program {
         self.push(encode::sfpshft2(0, s.index(), Self::dst(d), 3).unwrap());
     }
 
-    /// `Dst`'s tile at `at` with its column 0 in every column, as raw bits: datum `(r, c)`
-    /// Broadcast column `col` (`0..32`) across every column of `at` — in the row groups this
+    /// `Dst`'s tile at `at` with its column `col` (`0..32`) in every column, as raw bits, in the row groups this
     /// program computes ([`with_rows`]). Uses `L0..L4` and `L7`.
     pub fn broadcast_col(&mut self, at: u32, col: u32) {
         assert!(!self.in_loop, "a broadcast inside a row loop");
@@ -623,17 +622,25 @@ impl Program {
         self.push(encode::sfplz(s.index(), Self::dst(d), mod1).unwrap());
     }
 
-    /// `d` = the product of `a` and `b`'s low 23 bits: its low 23 bits, or if
-    /// `upper` the 23 above them (`SFPMUL24`, Blackhole only). `VC` is always
-    /// the zero constant -- any other value adds the page's
+    /// `d` = the low 23 bits of the product of `a`'s and `b`'s low 23 bits (`SFPMUL24`, Blackhole only).
+    pub fn mul24_low(&mut self, a: LReg, b: LReg, d: LReg) {
+        self.mul24(a, b, 0, d);
+    }
+
+    /// `d` = the 23 bits above [`Program::mul24_low`]'s.
+    pub fn mul24_high(&mut self, a: LReg, b: LReg, d: LReg) {
+        self.mul24(a, b, 1, d);
+    }
+
+    /// `VC` is always the zero constant: any other value adds the page's
     /// `NonContractualBehavior` shift-add, so it is not offered.
-    pub fn mul24(&mut self, a: LReg, b: LReg, upper: bool, d: LReg) {
+    fn mul24(&mut self, a: LReg, b: LReg, mod1: u32, d: LReg) {
         let i = encode::Sfpmul24::ZERO
             .va(a.index())
             .vb(b.index())
             .vc(LReg::ZERO.index())
             .vd(Self::dst(d))
-            .mod1(u32::from(upper))
+            .mod1(mod1)
             .encode()
             .unwrap();
         self.push(i);

@@ -23,6 +23,7 @@
 use tt_isa::isa::Instruction;
 
 use super::kernel::{A_ROW, B_ROW, C_ROW, OUT_ROW};
+use super::op_kind::BinaryOp;
 use super::ops::{chain_link, exact_in_place, kind_sfpu};
 use super::reduce::{combine, finish_rows, Axis, ReduceOp};
 use super::{LReg, LoopPolicy, Program};
@@ -63,7 +64,7 @@ pub fn scale_mask_max(scale: f32, first: bool) -> crate::code::Code {
     p.for_each_row_group(64, |p, o| {
         chain_link(
             p,
-            kind_sfpu::SCALE_MASK_FILL,
+            BinaryOp::ScaleMaskFill,
             [scale, f32::NEG_INFINITY],
             A_ROW + o,
             B_ROW + o,
@@ -81,7 +82,7 @@ pub fn sub_exp_sum(first: bool) -> crate::code::Code {
     p.for_each_row_group(64, |p, o| {
         chain_link(
             p,
-            kind_sfpu::SUB_EXP,
+            BinaryOp::SubExp,
             [0.0; 2],
             A_ROW + o,
             MAX_ROW + o,
@@ -99,7 +100,7 @@ pub fn sub_exp_div() -> crate::code::Code {
     p.for_each_row_group(64, |p, o| {
         chain_link(
             p,
-            kind_sfpu::SUB_EXP,
+            BinaryOp::SubExp,
             [0.0; 2],
             A_ROW + o,
             MAX_ROW + o,
@@ -107,7 +108,7 @@ pub fn sub_exp_div() -> crate::code::Code {
         );
         chain_link(
             p,
-            kind_sfpu::DIV,
+            BinaryOp::Div,
             [0.0; 2],
             C_ROW + o,
             SUM_ROW + o,
@@ -122,13 +123,13 @@ pub fn sub_exp_div() -> crate::code::Code {
 /// [`SUM_ROW`] (the default stage rows' third is [`MAX_ROW`]'s).
 const STAGES: [u32; 3] = [C_ROW, super::kernel::SPILL_ROW, 448];
 
-/// `kind`'s staged program (`ops::staged_at`: row loops short enough to replay, bit for bit its
+/// `op`'s staged program (`ops::staged_at`: row loops short enough to replay, bit for bit its
 /// body) over `a_at` and `b_at` into `out_at`, or its one-loop link where it has no staged form.
-fn link(kind: u32, [a_at, b_at, out_at]: [u32; 3]) -> crate::code::Code {
-    super::ops::staged_at(kind, [a_at, b_at, out_at], STAGES).unwrap_or_else(|| {
+fn link(op: BinaryOp, [a_at, b_at, out_at]: [u32; 3]) -> crate::code::Code {
+    super::ops::staged_at(op, [a_at, b_at, out_at], STAGES).unwrap_or_else(|| {
         let mut p = Program::new();
         p.for_each_row_group(64, |p, o| {
-            chain_link(p, kind, [0.0; 2], a_at + o, b_at + o, out_at + o)
+            chain_link(p, op, [0.0; 2], a_at + o, b_at + o, out_at + o)
         });
         p.finish_code()
     })
@@ -141,13 +142,13 @@ fn link(kind: u32, [a_at, b_at, out_at]: [u32; 3]) -> crate::code::Code {
 pub fn sub_exp_sum_out(first: bool) -> crate::code::Code {
     let mut p = Program::new();
     p.for_each_row_group(64, |p, o| accumulate(p, ReduceOp::Sum, first, B_ROW, o));
-    link(kind_sfpu::SUB_EXP, [A_ROW, MAX_ROW, B_ROW]).then(p.finish_code())
+    link(BinaryOp::SubExp, [A_ROW, MAX_ROW, B_ROW]).then(p.finish_code())
 }
 
 /// Pass 3 when `e` is written, one tile: `e` at `A_ROW`; `DIV(e, sum)` at `OUT_ROW`, staged. The
 /// sum is at [`SUM_ROW`], broadcast.
 pub fn div_by_sum() -> crate::code::Code {
-    link(kind_sfpu::DIV, [A_ROW, SUM_ROW, OUT_ROW])
+    link(BinaryOp::Div, [A_ROW, SUM_ROW, OUT_ROW])
 }
 
 /// A kernel's first math: each statistic tile, as unpacked at its row, with its column 0
@@ -441,16 +442,12 @@ mod tests {
     /// the one-loop bodies the recomputing passes run.
     #[test]
     fn the_written_passes_are_staged() {
-        let staged = |kind, rows| {
-            super::super::ops::staged_at(kind, rows, STAGES)
-                .unwrap()
-                .ins
-        };
-        let sub_exp = staged(kind_sfpu::SUB_EXP, [A_ROW, MAX_ROW, B_ROW]);
+        let staged = |op, rows| super::super::ops::staged_at(op, rows, STAGES).unwrap().ins;
+        let sub_exp = staged(BinaryOp::SubExp, [A_ROW, MAX_ROW, B_ROW]);
         assert_eq!(sub_exp_sum_out(true).ins[..sub_exp.len()], sub_exp[..]);
         assert_eq!(
             div_by_sum().ins,
-            staged(kind_sfpu::DIV, [A_ROW, SUM_ROW, OUT_ROW])
+            staged(BinaryOp::Div, [A_ROW, SUM_ROW, OUT_ROW])
         );
         // Clear of what the pass keeps: the statistics and the accumulator.
         for r in STAGES {

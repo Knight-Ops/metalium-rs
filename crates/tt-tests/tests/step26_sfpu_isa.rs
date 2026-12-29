@@ -491,13 +491,13 @@ fn cases_10_2a() -> Vec<Case> {
         c(
             "a 23-bit product, low",
             none,
-            |p| p.mul24(LReg::L0, LReg::L1, false, LReg::L2),
+            |p| p.mul24_low(LReg::L0, LReg::L1, LReg::L2),
             Format::Int32,
         ),
         c(
             "a 23-bit product, high",
             none,
-            |p| p.mul24(LReg::L0, LReg::L1, true, LReg::L2),
+            |p| p.mul24_high(LReg::L0, LReg::L1, LReg::L2),
             Format::Int32,
         ),
         c(

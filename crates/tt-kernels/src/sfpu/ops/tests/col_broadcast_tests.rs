@@ -72,7 +72,7 @@ fn the_broadcast_is_the_mover_s_tile() {
         let b = tile(seed);
         for rows in [1u32, 3, 4, 5, 15, 16, 17, 31, 32] {
             let prologue = super::super::with_rows(rows, || {
-                let mut p = Program::with_policy(super::super::LoopPolicy::Unrolled);
+                let mut p = Program::with_policy(crate::sfpu::LoopPolicy::Unrolled);
                 p.broadcast_col0(B_ROW);
                 p.finish()
             });

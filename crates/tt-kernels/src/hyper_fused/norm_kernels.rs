@@ -14,7 +14,7 @@ use crate::datapath::{
 };
 use crate::sfpu::kernel::{bias_row, SfpuSemaphores, A_ROW, B_ROW, C_ROW, OUT_ROW};
 use crate::sfpu::norm::{self, Statistic};
-use crate::sfpu::ops::kind_sfpu;
+use crate::sfpu::op_kind::BinaryOp;
 use crate::sfpu::reduce::{self, Axis, ReduceOp};
 use crate::sfpu::{self, Format, LReg, LoopPolicy, Program};
 use crate::tensor::{Result, TensorError};
@@ -66,7 +66,7 @@ pub(crate) fn finish_rms_math(h_cols: usize, eps: f32, live_rows: u32) -> crate:
 /// `ops::code_for(DIV, Broadcast::Col)` followed by `ops::code_for(MUL, Broadcast::Row)` bit for bit.
 pub(crate) fn norm_scale_math(skip_scale: bool) -> crate::code::Code {
     let mut div_p = Program::new();
-    sfpu::ops::binary_constants(&mut div_p, kind_sfpu::DIV, [0.0; 2]);
+    sfpu::ops::binary_constants(&mut div_p, BinaryOp::Div, [0.0; 2]);
     div_p.for_each_row_group(64, |p, o| {
         p.load(LReg::L0, Format::Fp32, A_ROW + o);
         p.load(LReg::L1, Format::Fp32, C_ROW + o);
