@@ -21,7 +21,7 @@
 //!   is reported as an error within 10 s of the park, not hung.
 //!
 //! Model workloads never run on the simulator (`docs/learnings/test-tiers.md`): ignored there, and
-//! its routine run is `SMOKE`'s (`xtask/src/silicon.rs`).
+//! its routine run is `SMOKE`'s (`xtask/src/silicon/smoke.rs`).
 //!
 //! `cargo xtask silicon --release --device 0 --filter silicon_tp_decode` (opens cards 0 and 1)
 

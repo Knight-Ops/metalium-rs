@@ -45,7 +45,7 @@ pub fn ttsim_single_chip_filename() -> &'static str {
 /// The simulator builds this repository fetches, all from [`TTSIM_TAG`].
 ///
 /// One tag covers every build, so the single-chip and dual-chip simulators
-/// cannot drift apart. `bh_x4` joined for Phase 8's sharding gate; `bh_x32`
+/// cannot drift apart. `bh_x4` is for the sharding gate; `bh_x32`
 /// exists in the same release and is deliberately not pinned until something
 /// needs it. Each entry pins one x86-64 and one aarch64 asset; the fetcher and
 /// `tt_ttsim`'s default paths select the same one.
@@ -907,7 +907,7 @@ pub const IMAGE_FILES: &[ImageFile] = &[
     },
 ];
 
-/// MNIST, for the Phase 7 training gate. Fetched by `cargo xtask fetch-mnist`
+/// MNIST, for the training gate. Fetched by `cargo xtask fetch-mnist`
 /// from the Google CVDF mirror (the original host is unreliable), verified
 /// against both the published `.gz` hash and the decompressed IDX file's.
 pub struct MnistFile {

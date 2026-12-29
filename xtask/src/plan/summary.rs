@@ -490,8 +490,6 @@ mod tests {
         assert!(!summary(&plan, &BTreeMap::new()).contains("only move data"));
     }
 
-    /// The budget file parses; a limit holds or names what is over; a missing metric fails; the
-    /// notes that refuse a capture are counted; a growth rule compares two configurations.
     /// A pair is named by its part of the layer, whatever the kind of layer, and scaled by the
     /// reader's. **Control:** ops that read nobody's values give no table.
     #[test]

@@ -18,7 +18,7 @@ pub const ATTEMPTS: u32 = 3;
 
 /// tt-smi's calls for reset `attempt` (1-based) of the cards `pci` names (card 0 first): the first
 /// resets them all in one call; a retry resets them one call each, card 0 first, with nothing
-/// between. Measured on cards 0 and 1 (fx-step3, 2026-12-20): one call ended with every end at 0
+/// between. Measured on cards 0 and 1: one call ended with every end at 0
 /// in 8 of 8 tries, the card that had been behind dropping 6-77 resends during it; two sequential
 /// pairs (0, 1, 0, 1) ended at 0 with no drops in 2 of 2; a single sequential pair stalled the next
 /// exchange in 3 of 3 tries in each order. So a retry after the one call is the second pair.

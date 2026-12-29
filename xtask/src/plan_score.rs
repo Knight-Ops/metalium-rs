@@ -39,8 +39,8 @@ usage: cargo xtask plan-score --plan <dir> --profile <dir> [model] [--record]
   --set <name>=<value>,... (the prior with coefficients changed: op_us, <core>.<kind> and
   <core>.steps (b.read, nc.write, b.steps, ...), soft.<kind> (rearranged, copied, picked, laid,
   filled), card_kb_us, unit_kb_us, l1_kb_us, peak_tflops,
-  sfpu_tflops; a
-  plan made before 2026-12-22 priced entries alike: op_us, move_us, entry_us, barrier_us,
+  sfpu_tflops; an
+  older plan prices all entries alike: op_us, move_us, entry_us, barrier_us,
   unit_gbps, card_read_gbps, card_write_gbps, peak_tflops).";
 
 /// The kinds of entry slot a plan counts (`tt_kernels::profile_mode::entries::Kind`'s names).
@@ -66,8 +66,8 @@ pub enum Model {
 }
 
 impl Model {
-    /// The prior from a plan's `cost_model` line (`prior: op_us 1.07, b.read 0.213, ..`, or before
-    /// 2026-12-22 one price an entry, `prior: op_us 23.5, move_us 0.19, entry_us 0.33, ..`).
+    /// The prior from a plan's `cost_model` line (`prior: op_us 1.07, b.read 0.213, ..`, or in
+    /// an older plan one price an entry, `prior: op_us 23.5, move_us 0.19, entry_us 0.33, ..`).
     fn prior(text: &str) -> Result<Model, String> {
         let mut c = BTreeMap::new();
         for pair in text.strip_prefix("prior: ").unwrap_or("").split(", ") {
@@ -197,8 +197,8 @@ impl Model {
                     let beyond = (run.get(1).map_or(0.0, Json::num) - slots).max(0.0);
                     entries += beyond * c.get(&format!("{core}.steps")).unwrap_or(&0.0);
                 }
-                // Core B's work value by value, on the unit with the most of each (a plan before
-                // 2026-12-22 counted none).
+                // Core B's work value by value, on the unit with the most of each (an older
+                // plan counts none).
                 for kind in SOFT_KINDS {
                     let most = load["soft"][kind].arr().get(1).map_or(0.0, Json::num);
                     entries += most * c.get(&format!("soft.{kind}")).unwrap_or(&0.0);
@@ -206,7 +206,7 @@ impl Model {
                 let bytes = c["card_kb_us"] * (n("gddr_read") + n("gddr_write")) / 1e3
                     + c["unit_kb_us"] * n("unit_bytes_busiest") / 1e3
                     + c["l1_kb_us"] * n("l1_bytes_busiest") / 1e3;
-                // A plan before 2026-12-22 counted no SFPU FLOPs apart: all at the peak.
+                // A plan that counts no SFPU FLOPs apart has them all at the peak.
                 let sfpu = n("sfpu_flops").min(n("flops"));
                 let compute = (n("flops") - sfpu) / (c["peak_tflops"] * 1e6)
                     + c.get("sfpu_tflops").map_or(0.0, |r| sfpu / (r * 1e6));

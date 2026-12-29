@@ -475,7 +475,7 @@ pub fn render(
     ))
 }
 
-/// The `burn-tt/src/ops.rs` module holding a trait's hand-written methods.
+/// The module of `burn-tt/src/ops/` holding a trait's hand-written methods.
 fn module_of(tr: &str) -> &'static str {
     match tr {
         "FloatTensorOps" => "float",

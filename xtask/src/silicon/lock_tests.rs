@@ -167,8 +167,7 @@ fn multi_card_tests(src: &str) -> Vec<String> {
 
 /// Every test of tt-tests that opens more than one card is classified two-card ([`two_card`]),
 /// found from its source: a test that calls a multi-card helper, a mesh, or card 1, itself or
-/// through a function of its file. A new two-card test cannot run under `tt-lock.sh 0|1` unseen
-/// (`step12_mnist`'s sharded test did, 2026-12-18).
+/// through a function of its file. A new two-card test cannot run under `tt-lock.sh 0|1` unseen.
 #[test]
 fn every_test_that_opens_two_cards_is_classified_so() {
     let dir = workspace_root().join("crates/tt-tests/tests");

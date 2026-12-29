@@ -30,7 +30,7 @@ const TRAITS: &[(&str, &str)] = &[
     ("TransactionOps", "ops/transaction.rs"),
 ];
 
-/// The override list: every method implemented by hand in `burn-tt/src/ops.rs`.
+/// The override list: every method implemented by hand in `burn-tt/src/ops/`.
 pub fn overridden() -> &'static [(&'static str, &'static [&'static str])] {
     OVERRIDDEN
 }
@@ -44,7 +44,7 @@ pub(crate) fn hand_methods<'a>(overridden: &[(&str, &'a [&'a str])], tr: &str) -
         .collect()
 }
 
-/// Methods implemented by hand in `burn-tt/src/ops.rs`, by trait: the ones that
+/// Methods implemented by hand in `burn-tt/src/ops/`, by trait: the ones that
 /// run on the device, the ones that say which device a tensor is on or move it,
 /// and the ones returning futures.
 pub const OVERRIDDEN: &[(&str, &[&str])] = &[

@@ -180,12 +180,12 @@ pub const SMOKE: &[&str] = &[
     // `burn_tt::sigmoid`: the native sigmoid on `Tt` where the stream strands Burn's composition
     // after a block no fuser takes (Qwen4's hyper injection weights).
     "step425_tt_native_sigmoid::",
-    // Fused L1-resident grouped MoE expert-page stage (Slice 1 of prefill co-design).
+    // Fused L1-resident grouped MoE expert-page stage.
     "step426_moe_fused::",
-    // Fused L1-resident hyper-connection residual boundaries (Slice 2 of prefill co-design).
+    // Fused L1-resident hyper-connection residual boundaries.
     "step427_hyper_fused::",
     "step428_delta_wy_raw::",
-    // Slice 4 firmware primitives: 2-D repeated copies, chunk-local LOOP, role runtime args.
+    // Firmware primitives: 2-D repeated copies, chunk-local LOOP, role runtime args.
     "step429_repeated_copies::",
     "step430_loop_record::",
     "step431_role_runtime_args::",
@@ -298,11 +298,11 @@ pub const SMOKE: &[&str] = &[
     // products read by column and blocks a tile at a time, bit for bit against interleaved,
     // eager and replayed; the weight holds what was stored; its channels rotated give other bits.
     "step268_column_weights::",
-    // Roadmap W1, native BF16 arithmetic: a BF16 edge is its widened edge over every pattern;
+    // Native BF16 arithmetic: a BF16 edge is its widened edge over every pattern;
     // BF16 tensors in their own slots; element-wise ops on BF16 operands are their widened op
     // rounded once, bit for bit, and without the quantize differ.
     "step270_native_bf16::",
-    // Roadmap W1, defect 5: `expand` of a trailing axis of one past the 65,536 column tiles a
+    // `expand` of a trailing axis of one past the 65,536 column tiles a
     // record names (3.1M rows) goes in chunks, every element its source's.
     "step271_wide_expand::",
     // A row's top-k indices as one native op, a MoE router's choice (mixture-of-experts.md).
@@ -334,7 +334,7 @@ pub const SMOKE: &[&str] = &[
     // Batched decode: a batch of sequences decoded together, each bit for bit its own batch-1 run
     // (`crates/tt-models/README.md`).
     "step277_batched_decode::",
-    // ADR 0006, roadmap W1: the performance contract's model gate on its first two prompts
+    // The performance contract's model gate (ADR 0006) on its first two prompts
     // (the 1.7B traced under each contract, teacher-forced against HuggingFace).
     "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",
     // Serving (`crates/tt-serve/README.md`): OpenAI's chat API on the 1.7B, card 0, each streamed
