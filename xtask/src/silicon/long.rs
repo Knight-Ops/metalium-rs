@@ -281,4 +281,15 @@ pub(super) const LONG: &[(&str, u64)] = &[
     ),
     ("step260_qwen35::qwen35_in_f32_on_the_device_agrees_with_flex", 500),
     ("step260_qwen35::qwen35_with_bf16_weights_on_the_device_agrees_with_flex", 500),
+    // Pretrained gates that the default 120 s ended while still at work (`1798499806`), then measured with a higher
+    // limit: 260 s and 262 s (`1798511131`, `1798511648`), 235 s and 238 s (the same runs).
+    ("step261_gemma4::gemma4_in_f32_on_the_device_agrees_with_flex", 450),
+    (
+        "step262_moss_image::a_transformer_step_and_a_decode_on_the_device_agree_with_flex",
+        450,
+    ),
+    // 21 s with the checkpoint in the page cache (`1798511131`), 390 s without (`1798511648`).
+    ("step263_qwen35_traced::the_first_layers_trace_as_they_run_eagerly", 700),
+    // 390 s and 407 s (`1798528834`, `1798529457`).
+    ("step362_logit_bits::inkling_2_mini", 700),
 ];
