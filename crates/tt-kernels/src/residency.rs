@@ -83,9 +83,7 @@ pub fn probe_put_back(on: bool) {
 }
 
 fn putting_back() -> bool {
-    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENV.get_or_init(|| std::env::var("TT_PROBE_PUT_BACK").map_or(true, |v| v != "0"))
-        && PUT_BACK.load(std::sync::atomic::Ordering::Relaxed)
+    crate::config::process().put_back && PUT_BACK.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) fn probing() -> bool {

@@ -30,6 +30,12 @@ pub enum SessionError {
     },
     /// `TT_MATH` named no math mode (`sfpu::approx::MathMode`).
     Math(String),
+    /// A variable's value is outside its grammar (`crate::config`).
+    Setting {
+        name: &'static str,
+        value: String,
+        why: String,
+    },
     /// Another descriptor -- another process, or another session in this one
     /// -- holds the card ([`tt_kmd::Kmd::lock_card`]).
     CardBusy {
@@ -67,6 +73,7 @@ impl std::fmt::Display for SessionError {
                 "card {card} is in use by another process, or another session in this one"
             ),
             SessionError::Reset(e) => write!(f, "resetting the tile: {e}"),
+            SessionError::Setting { name, value, why } => write!(f, "{name}={value}: {why}"),
             SessionError::Retired(why) => write!(f, "{why}"),
             SessionError::TooFewHealthy {
                 asked,

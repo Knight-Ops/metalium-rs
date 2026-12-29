@@ -666,7 +666,7 @@ pub fn dst_subblocks() -> bool {
         0 => false,
         1 => true,
         _ => {
-            let on = !matches!(std::env::var("TT_DST_SUBBLOCKS").as_deref(), Ok("0"));
+            let on = crate::config::process().dst_subblocks;
             DST_SUBBLOCKS.store(u8::from(on), Relaxed);
             on
         }

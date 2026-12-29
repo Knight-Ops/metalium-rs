@@ -67,21 +67,8 @@ pub enum Reuse {
     Multicast { a: bool, b: bool },
 }
 
-impl Reuse {
-    /// `TT_OPERAND_REUSE`: `off`, `auto`, `pull`, `pull:<holders>` (one by default) or
-    /// `pull:<holders>,<b_holders>` (`B` shared too), or `mcast` / `mcast:a|b|ab`
-    /// ([`Reuse::Multicast`], both operands by default); [`Reuse::Auto`] when unset, the session's
-    /// default since F4b.2 (a measured choice pulls `A` where it gains; nothing else shares).
-    pub fn from_env() -> Self {
-        match std::env::var("TT_OPERAND_REUSE") {
-            Err(_) => Reuse::Auto,
-            Ok(v) => v
-                .parse()
-                .unwrap_or_else(|e| panic!("TT_OPERAND_REUSE={v}: {e}")),
-        }
-    }
-}
-
+/// `off`, `auto`, `pull`, `pull:<holders>` (one by default) or `pull:<holders>,<b_holders>` (`B`
+/// shared too), or `mcast` / `mcast:a|b|ab` ([`Reuse::Multicast`], both operands by default).
 impl std::str::FromStr for Reuse {
     type Err = String;
 
@@ -148,19 +135,7 @@ pub enum BlockStream {
     Measured,
 }
 
-impl BlockStream {
-    /// `TT_MATMUL_BLOCK`: `off`, `auto`, `measured` or `mb,kq,nb`; [`BlockStream::Measured`] when
-    /// unset, the session's default since F4b.2 (on ttsim and in eager products, `Auto`'s block).
-    pub fn from_env() -> Self {
-        match std::env::var("TT_MATMUL_BLOCK") {
-            Err(_) => BlockStream::Measured,
-            Ok(v) => v
-                .parse()
-                .unwrap_or_else(|e| panic!("TT_MATMUL_BLOCK={v}: {e}")),
-        }
-    }
-}
-
+/// `off`, `auto`, `measured` or `mb,kq,nb`.
 impl std::str::FromStr for BlockStream {
     type Err = String;
 

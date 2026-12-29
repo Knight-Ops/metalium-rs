@@ -1,35 +1,13 @@
 //! What the host refuses before a list reaches a mover: an entry outside its arena, a write to a tile
 //! that is not the session's, a packet that breaks its ownership rules.
 
+use crate::config::{self, Containment};
 use tt_isa::dataflow::{Channel, Endpoint};
 use tt_isa::dm::{self, op, record, Entry, Mover, Transform};
 use tt_isa::noc::NocId;
 
 use super::error::{DmError, Result};
 use super::{DataMover, WriteNoc};
-
-/// What the host does about a list that reads or writes L1 outside the data arena
-/// (`tt_isa::l1::DATA`): the mover's own regions, the images and the mailboxes are not a list's to name.
-/// Enforced unless `TT_CONTAIN` is `report` (print each violation and carry on, the survey that found
-/// the whole simulator suite names none) or `off`. Both modes' hosts; a list that was checked cannot
-/// aim a read at the mover's key, ring or image.
-#[derive(Copy, Clone, Eq, PartialEq)]
-enum Containment {
-    Off,
-    /// Print each violation to stderr (the survey of which lists name other regions).
-    Report,
-    Enforce,
-}
-
-fn containment() -> Containment {
-    use std::sync::OnceLock;
-    static MODE: OnceLock<Containment> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("TT_CONTAIN").as_deref() {
-        Ok("report") => Containment::Report,
-        Ok("off") => Containment::Off,
-        _ => Containment::Enforce,
-    })
-}
 
 /// A program-restore list's check ([`DataMover::enqueue_program_restore`]): on B, at most
 /// `dm::LIST_MAX` entries, each a plain `READ` (no transform) whose whole L1 range lies in
@@ -60,7 +38,7 @@ pub fn check_program_restore(mover: Mover, usable: u32, reads: &[[u32; 8]]) -> R
 /// `op`'s access of `len` bytes at L1 address `l1` lies in `arena`: the data arena, or the trace
 /// arena while a capture plans into it ([`DataMover::set_arena`]).
 fn contained(arena: tt_isa::l1::Region, op: u32, l1: u32, len: u64) -> Result<()> {
-    let mode = containment();
+    let mode = config::process().containment;
     if mode == Containment::Off || arena.contains(l1 as u64, len) {
         return Ok(());
     }

@@ -122,12 +122,9 @@ fn of_source(kind: &str, version: u32, source: &str) -> Fingerprint {
         })
 }
 
-/// Whether caches are on: `TT_CACHE` unset or anything but `0`/`off`.
+/// Whether caches are on: `TT_CACHE` unset or anything but `0`, `off` or `false`.
 pub fn enabled() -> bool {
-    !matches!(
-        std::env::var("TT_CACHE").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    crate::config::caches_on()
 }
 
 /// The cache root, or `None` when caches are off or no directory is known.
@@ -135,14 +132,8 @@ pub fn root() -> Option<PathBuf> {
     if !enabled() {
         return None;
     }
-    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
-    if let Some(dir) = var("TT_CACHE_DIR") {
-        return Some(PathBuf::from(dir));
-    }
-    if let Some(dir) = var("XDG_CACHE_HOME") {
-        return Some(PathBuf::from(dir).join("metalium-rs"));
-    }
-    var("HOME").map(|home| PathBuf::from(home).join(".cache").join("metalium-rs"))
+    crate::config::cache_dir()
+        .or_else(|| Some(crate::config::user_cache_dir()?.join("metalium-rs")))
 }
 
 /// The host's available memory (`MemAvailable`), if `/proc/meminfo` says.

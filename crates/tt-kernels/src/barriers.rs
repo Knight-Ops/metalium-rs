@@ -201,14 +201,10 @@ pub fn probe_unchecked_parts(on: bool) {
     UNCHECKED_PARTS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-static PROBE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-
 /// A development probe: `TT_PROBE_BARRIERS=<dir>` analyses every stored trace's capture as it ends
 /// and writes `<dir>/barriers-<trace>.tsv` ([`Analysis::tsv`]), printing a `BARRIERS` line.
 pub(crate) fn probe_dir() -> Option<&'static std::path::Path> {
-    PROBE
-        .get_or_init(|| std::env::var_os("TT_PROBE_BARRIERS").map(Into::into))
-        .as_deref()
+    crate::config::process().barriers.as_deref()
 }
 
 /// Write `a` for trace `id` into the probe's directory.

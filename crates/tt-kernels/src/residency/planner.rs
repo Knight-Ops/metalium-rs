@@ -379,7 +379,7 @@ impl Plan {
             }
         }
         classes.retain(|m| reason[m[0]].is_none());
-        let stats = std::env::var_os("TT_PROBE_RESIDENCY_STATS").is_some();
+        let stats = crate::config::process().residency_stats;
         let (started, mut fits) = (std::time::Instant::now(), 0usize);
         // Each class's lifetimes and bytes, once (`class_bytes` reads every use of its members).
         let unit: Vec<u64> = g.tensors.iter().map(Tensor::bytes_a_unit).collect();

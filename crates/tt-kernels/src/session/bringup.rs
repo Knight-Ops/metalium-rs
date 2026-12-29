@@ -10,14 +10,11 @@ use super::barrier_wait::release_rects;
 use super::capture::next_serial;
 use super::recovery::restart_roles_or_wedged;
 use super::submit::std_hash;
-use super::tuning::{
-    prefetch_anchor_from_env, residency_region_from_env, residency_rows_from_env, units_from_env,
-};
 use super::{
-    refuse_retired_settings, reset_tile, restart_roles, unwedge_tile, DataflowStats, DramState,
-    HostTimes, Session, SessionError, Spread, Tilize, Unit, PREFETCH_UNITS, RESIDENCY_REGION,
-    THIN_STREAM_UNITS, THIN_STREAM_UNITS_BF16,
+    reset_tile, restart_roles, unwedge_tile, DataflowStats, DramState, HostTimes, Session,
+    SessionError, Spread, Tilize, Unit, RESIDENCY_REGION,
 };
+use crate::config::KernelConfig;
 use crate::program_cache::ProgramCache;
 use crate::runtime::{self, RoleImages, RunError};
 use crate::tensor::{self, DramAlloc, TensorError};
@@ -148,7 +145,7 @@ impl<T: Transport> Session<T> {
             TransportError,
         >,
     ) -> Result<Self, SessionError> {
-        refuse_retired_settings(|variable| std::env::var(variable).ok())?;
+        let config = KernelConfig::from_env()?;
         let grid = tensix_grid(&mut dev)?;
         let have = grid.tile_count();
         // The tiles to try, in order, how many to keep, and whether a wedged
@@ -225,85 +222,52 @@ impl<T: Transport> Session<T> {
             stale_twins: Vec::new(),
             volatile_twins: Vec::new(),
             capture_twins: Vec::new(),
-            // `TT_BARRIER_RELEASE=0`: every unit polls unit 0's counter, as before.
-            barrier_release: std::env::var("TT_BARRIER_RELEASE").map_or(true, |v| v != "0"),
-            weight_stream: std::env::var("TT_WEIGHT_STREAM").map_or(true, |v| v != "0"),
+            barrier_release: config.barrier_release,
+            weight_stream: config.weight_stream,
             // B arrives at once and waits later (docs/learnings/streaming-dataflow-architecture.md).
             split_barriers: crate::dm::SPLIT_BARRIERS_DEFAULT,
-            // `TT_BARRIER_PRUNE=0`: a capture keeps every barrier.
-            barrier_prune: std::env::var("TT_BARRIER_PRUNE").map_or(true, |v| v != "0"),
+            barrier_prune: config.barrier_prune,
             last_prune: None,
             release_rects: None,
             streamed_k: true,
             weight_prefetch: true,
-            // `TT_PREFETCH_UNITS=<n>`: a development knob for the sweep of
-            // `docs/guide/matmul.md`.
-            prefetch_units: units_from_env("TT_PREFETCH_UNITS", PREFETCH_UNITS),
-            // `TT_STREAM_PREFETCH=0` turns it off.
-            stream_prefetch: std::env::var("TT_STREAM_PREFETCH").map_or(true, |v| v != "0"),
+            prefetch_units: config.prefetch_units,
+            stream_prefetch: config.stream_prefetch,
             softmax_mode: crate::softmax::Mode::default(),
-            // `TT_MATMUL_BLOCK=off|auto|measured|mb,kq,nb`, `measured` when unset
-            // (`docs/guide/matmul.md`, `docs/learnings/dataflow-compiler.md`).
-            block_stream: tensor::BlockStream::from_env(),
+            block_stream: config.block_stream,
             reuse: tensor::Reuse::Off,
             block_scores: None,
             measurement: true,
             pending_flops: 0,
             pending_flop_phases: 0,
             pending_sfpu_flops: 0,
-            // `TT_STREAM_PREFETCH_UNITS=<n>`: as `TT_PREFETCH_UNITS`.
-            stream_prefetch_units: units_from_env("TT_STREAM_PREFETCH_UNITS", PREFETCH_UNITS),
-            // `TT_PREFETCH_ANCHOR=last|own-oldest`: a development knob for
-            // `docs/guide/matmul.md`.
-            anchor_mode: prefetch_anchor_from_env(),
+            stream_prefetch_units: config.stream_prefetch_units,
+            anchor_mode: config.prefetch_anchor,
             prefetch_anchor: Vec::new(),
-            // The product's own units read their first job's `B` ahead too; `TT_BUSY_PREFETCH=0`
-            // turns it off. On by default since NC stopped draining B's prefetch ID at a list's end
-            // (`docs/learnings/performance-log.md`): a 1.7B step 19.51 -> 18.40 ms at the
-            // prefetch cap of 2 (`dm::PREFETCH_CAP_DEFAULT`), nothing measured slower.
-            busy_prefetch: std::env::var("TT_BUSY_PREFETCH").map_or(true, |v| v != "0"),
-            // On by default since 2026-11-04 (`docs/guide/storage-formats.md`): a
-            // 1.7B decode step ~10% faster on card 1, bit for bit, with prefill, eager blocks and
-            // GDDR unchanged (the weight held once). `TT_WEIGHT_COLUMNS=0` turns it off.
-            column_weights: std::env::var("TT_WEIGHT_COLUMNS").map_or(true, |v| v != "0"),
-            // On by default since 2026-11-07 (`docs/guide/matmul.md`; the
-            // owner's call over its narrow kill): a 1.7B decode step 10.04 / 11.20 ->
-            // 9.82 / 10.98 ms on card 1, bit for bit. `TT_EVEN_DEAL=0` turns it off.
-            even_deal: std::env::var("TT_EVEN_DEAL").map_or(true, |v| v != "0"),
-            // On by default since 2026-10-29 (`docs/learnings/performance-log.md`): a 1.7B step
-            // 11.32 / 12.69 -> 10.95 / 12.16 ms at 32 / 256 tokens on card 1, bit for bit;
-            // `TT_READ_AHEAD_EARLY=0` turns it off.
-            read_ahead_early: std::env::var("TT_READ_AHEAD_EARLY").map_or(true, |v| v != "0"),
+            busy_prefetch: config.busy_prefetch,
+            column_weights: config.column_weights,
+            even_deal: config.even_deal,
+            read_ahead_early: config.read_ahead_early,
             busy_anchor: None,
             busy_moves: Vec::new(),
             prefetch_lists: Vec::new(),
             prefetch_waits: Vec::new(),
-            // `TT_L1_REGION=<bytes>`: captures keep that much of each unit's `DATA` arena, at its
-            // top, for a persistent region (`docs/guide/l1-residency.md`).
-            l1_region: std::env::var("TT_L1_REGION")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0),
+            l1_region: config.l1_region,
             // Captures that can run twice are planned (`docs/guide/l1-residency.md`), each
-            // region what its plan uses, at most 96 KiB, unless `TT_RESIDENCY=0`;
-            // `TT_RESIDENCY_REGION=<bytes>` keeps that many in both passes instead,
-            // for measurement.
-            residency_region: match (
-                std::env::var("TT_RESIDENCY").is_ok_and(|v| v == "0"),
-                residency_region_from_env(),
-            ) {
-                (true, _) => 0,
-                (false, fixed) => fixed.unwrap_or(RESIDENCY_REGION),
+            // region what its plan uses, up to this.
+            residency_region: match config.residency {
+                true => config.residency_region.unwrap_or(RESIDENCY_REGION),
+                false => 0,
             },
-            residency_fixed: residency_region_from_env().is_some(),
-            capture_reuse: std::env::var("TT_CAPTURE_REUSE").is_ok_and(|v| v == "1"),
+            residency_fixed: config.residency_region.is_some(),
+            capture_reuse: config.capture_reuse,
             scratch_sharing: false,
             lend: None,
             outlived: Default::default(),
             left_in_scratch: Default::default(),
             lent: false,
             scratch_due: Default::default(),
-            mover_restore: !std::env::var("TT_MOVER_RESTORE").is_ok_and(|v| v == "0"),
+            mover_restore: config.mover_restore,
             trace_piece_bytes: None,
             program_segments: true,
             cleared: Default::default(),
@@ -318,8 +282,8 @@ impl<T: Transport> Session<T> {
             planned_base: None,
             serial: next_serial(),
             claimed_by: None,
-            residency_rows: residency_rows_from_env(),
-            residency_drop: std::env::var("TT_RESIDENCY_DROP").map_or(true, |v| v != "0"),
+            residency_rows: config.residency_rows,
+            residency_drop: config.residency_drop,
             last_plan: None,
             last_graph: None,
             plans: Default::default(),
@@ -328,26 +292,19 @@ impl<T: Transport> Session<T> {
             spread_by_plan: false,
             captures: 0,
             l1_writes: Default::default(),
-            // A region with too little room at `DATA`'s top goes above it, unless
-            // `TT_TRACE_ARENA=0` (`docs/guide/l1-residency.md`).
-            trace_arena: std::env::var("TT_TRACE_ARENA").map_or(true, |v| v != "0"),
-            ttinsn: std::env::var("TT_TTINSN").map_or(true, |v| v != "0"),
+            trace_arena: config.trace_arena,
+            ttinsn: config.ttinsn,
             mover_arena: tt_isa::l1::DATA,
             pending_shape: 0,
             pending_allocs: 0,
             resident_matmul_a: true,
             unpack_transposed_b: true,
-            derived_fidelity: std::env::var("TT_DERIVED_FIDELITY").is_ok_and(|v| v == "1"),
+            derived_fidelity: config.derived_fidelity,
             rows_write: None,
             dense_build: None,
             thin_stream_units: true,
-            // `TT_THIN_STREAM_UNITS=<n>`: as `TT_PREFETCH_UNITS`.
-            thin_stream_count: units_from_env("TT_THIN_STREAM_UNITS", THIN_STREAM_UNITS),
-            // `TT_THIN_STREAM_UNITS_BF16=<n>`: as `TT_THIN_STREAM_UNITS`, for a stored BF16 `B`.
-            thin_stream_count_bf16: units_from_env(
-                "TT_THIN_STREAM_UNITS_BF16",
-                THIN_STREAM_UNITS_BF16,
-            ),
+            thin_stream_count: config.thin_stream_units,
+            thin_stream_count_bf16: config.thin_stream_units_bf16,
             host: HostTimes::new(),
             staging: None,
             host_dma: true,
@@ -382,7 +339,7 @@ impl<T: Transport> Session<T> {
                 tt_isa::mailbox::TRACE_BUFFER,
                 tt_isa::mailbox::TRACE_BUFFER_BYTES,
             ),
-            batching: std::env::var("TT_BATCH").map_or(true, |v| v != "0"),
+            batching: config.batching,
             math,
             barriers: 0,
             pending_frees: Vec::new(),
@@ -440,10 +397,9 @@ impl<T: Transport> Session<T> {
             });
         }
         // Host state only until a mover starts (`ensure_unit` hands it the window).
-        let reuse = tensor::Reuse::from_env();
-        if reuse != tensor::Reuse::Off {
+        if config.reuse != tensor::Reuse::Off {
             session
-                .set_operand_reuse(reuse)
+                .set_operand_reuse(config.reuse)
                 .expect("no mover has started, so the window is the host's alone");
         }
         Ok(session)
@@ -616,7 +572,7 @@ impl<T: Transport> Session<T> {
                 crate::cache::build("plans", crate::plan_store::PLANS_VERSION)
                     .with_str(&fp.hex())
                     // What a dummy card planned is never a card's.
-                    .with_str(if std::env::var_os("TT_DUMMY").is_some() {
+                    .with_str(if crate::config::dummy().is_some() {
                         "dummy"
                     } else {
                         "card"

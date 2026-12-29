@@ -344,8 +344,7 @@ pub fn note(label: impl Into<String>, time: Duration, detail: impl Into<String>)
 /// Whether stored traces are digested ([`TraceRecord::digest`]): `TT_PROBE_TRACE_DIGEST=1`, a
 /// development probe (it reads every stored word once more).
 pub fn digesting() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TT_PROBE_TRACE_DIGEST").is_ok_and(|v| v == "1"))
+    crate::config::process().trace_digest
 }
 
 /// FNV-1a a 32-bit word at a time: a trace's digest, the same in every process.

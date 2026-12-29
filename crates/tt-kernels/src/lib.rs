@@ -33,6 +33,7 @@ pub mod chosen_attention;
 pub mod code;
 #[doc(hidden)]
 pub mod codec;
+mod config;
 pub mod datapath;
 pub mod delta_blocks;
 pub mod delta_rule;

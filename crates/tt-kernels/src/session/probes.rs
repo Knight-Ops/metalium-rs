@@ -192,12 +192,10 @@ pub fn probe_busy_ignore_tops(on: bool) {
     PROBE_BUSY_TOPS.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
-static REPLAY_WALK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
 /// `TT_PROBE_REPLAY_WALK=1`: every replay of a segmented trace walks its programs' records, as
 /// before they were kept ([`crate::program_cache::ProgramCache::settle`]): an A/B's other arm.
 pub(super) fn replay_walk() -> bool {
-    *REPLAY_WALK.get_or_init(|| std::env::var("TT_PROBE_REPLAY_WALK").is_ok_and(|v| v == "1"))
+    crate::config::process().replay_walk
 }
 
 static CHECK_REPLAY_RECORDS: std::sync::atomic::AtomicBool =
@@ -212,9 +210,8 @@ pub fn check_replay_records(on: bool) {
 }
 
 pub(super) fn checking_replay_records() -> bool {
-    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     CHECK_REPLAY_RECORDS.load(std::sync::atomic::Ordering::Relaxed)
-        || *ENV.get_or_init(|| std::env::var("TT_CHECK_REPLAY_RECORDS").is_ok_and(|v| v == "1"))
+        || crate::config::process().check_replay_records
 }
 
 pub(super) static PROBE_WRONG_RECORDS: std::sync::atomic::AtomicBool =
