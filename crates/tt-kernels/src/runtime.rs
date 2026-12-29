@@ -25,7 +25,7 @@
 //!   once (divergence row 53).
 
 use std::time::{Duration, Instant};
-use tt_device::core_control::WaitError;
+use tt_device::core_control::{WaitError, WaitLimit};
 use tt_device::tlb::WindowKind;
 use tt_device::trace::TraceEvent;
 
@@ -95,6 +95,10 @@ pub struct Kernel<'a> {
     /// Have each role release blocked semaphores before pushing
     /// (`mailbox::UNWEDGE`): a tile reset on silicon.
     pub unwedge: bool,
+    /// On silicon, wait this long for a role instead of
+    /// `tt_device::core_control::SILICON_MIN_WAIT`: for a run whose failure is an answer the
+    /// caller acts on (a tile's first reset, `session::recovery`).
+    pub patience: Option<Duration>,
     /// Each role's MOP Expander configuration for this run, loaded by its
     /// runner before the program is pushed (`tt_isa::frontend::mop`,
     /// `mailbox::MOP_CFG`). `None` leaves the expander as it is.
@@ -118,6 +122,7 @@ impl<'a> Kernel<'a> {
             trace: false,
             restores_semaphores: false,
             unwedge: false,
+            patience: None,
             mop: [None; 3],
             loops: [&[]; 3],
         }
@@ -494,10 +499,12 @@ pub fn run<T: Transport, N: NocId>(
     };
     let wait = |dev: &mut Device<T>, thread: usize| -> Result<Result<(), WaitError>, RunError> {
         let mb = Mailbox::of(thread as u32);
+        let mut limit = WaitLimit::cycles(budget);
+        if let Some(patience) = kernel.patience {
+            limit.silicon = patience;
+        }
         Ok(dev
-            .wait_for_mailbox(&w, tile, mb.status(), mb.panic_code(), budget, |s| {
-                s == status::DONE
-            })?
+            .wait_for_role(&w, tile, mb, limit, |s| s == status::DONE)?
             .map(|_| ()))
     };
     let hold_all = |dev: &mut Device<T>| -> Result<(), RunError> {

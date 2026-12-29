@@ -17,6 +17,12 @@ use crate::tensor::TensorError;
 /// runner's one-second floor applies.
 pub(crate) const RESET_BUDGET: u64 = 400_000;
 
+/// How long a tile's first reset is given on silicon before the tile is taken for wedged and
+/// freed ([`unwedge_tile`]). The reset is a few hundred instructions, microseconds on a tile that
+/// answers. A tile that was only slow loses nothing: freeing a healthy one is harmless
+/// (`step41_unwedge`), and the reset after it has the full second.
+const FIRST_RESET: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// Hold every core on `tile` and pulse its Tensix backend, leaving the backend
 /// released and the cores held.
 ///
@@ -55,6 +61,16 @@ pub fn reset_thread_state<T: Transport>(
     tile: NocCoord<Noc0>,
     images: &RoleImages<'_>,
 ) -> Result<(), RunError> {
+    reset_thread_state_within(dev, tile, images, None)
+}
+
+/// [`reset_thread_state`], waiting `patience` for each role if given.
+fn reset_thread_state_within<T: Transport>(
+    dev: &mut Device<T>,
+    tile: NocCoord<Noc0>,
+    images: &RoleImages<'_>,
+    patience: Option<std::time::Duration>,
+) -> Result<(), RunError> {
     if dev.transport().is_simulated() {
         return Ok(());
     }
@@ -78,6 +94,7 @@ pub fn reset_thread_state<T: Transport>(
     let kernel = Kernel {
         dump_rows: 0,
         unwedge: true,
+        patience,
         ..Kernel::new([&first, &second, &program], Schedule::InOrder)
     };
     // The reset program is a few hundred instructions on an idle tile: a role
@@ -114,6 +131,19 @@ pub fn restart_roles<T: Transport>(
     images: &RoleImages<'_>,
 ) -> Result<Resident<Noc0>, RunError> {
     reset_thread_state(dev, tile, images)?;
+    Resident::start(dev, tile, images, RESET_BUDGET).map_err(|e| wedged_if_stuck(e, tile))
+}
+
+/// [`restart_roles`], taking the tile for wedged after [`FIRST_RESET`]: for a caller that frees a
+/// wedged tile and tries again. A failure stops every unit of a product, so a whole card's units
+/// are restarted one after another, and a second spent finding each one wedged was a minute and a
+/// half before the failure was reported.
+pub(super) fn restart_roles_or_wedged<T: Transport>(
+    dev: &mut Device<T>,
+    tile: NocCoord<Noc0>,
+    images: &RoleImages<'_>,
+) -> Result<Resident<Noc0>, RunError> {
+    reset_thread_state_within(dev, tile, images, Some(FIRST_RESET))?;
     Resident::start(dev, tile, images, RESET_BUDGET).map_err(|e| wedged_if_stuck(e, tile))
 }
 
