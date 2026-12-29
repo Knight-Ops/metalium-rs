@@ -283,18 +283,22 @@ impl ExpertBank {
 
     /// Layer `layer`'s experts as three dense matrices, row-major: `gate` and `up` `[hidden,
     /// experts ff]` (expert `e`'s columns `e ff..`), `down` `[experts ff, hidden]`. Dequantised
-    /// in parallel, past the cache.
+    /// in parallel, past the cache, and rounded where the bank rounds ([`Self::rounded`]).
     pub fn dense(&self, layer: usize) -> [Vec<f32>; 3] {
         let (h, ff) = (self.hidden, self.ff);
         let e = self.experts[layer - self.first].len();
         let span = burn_tt::startup::span(burn_tt::startup::Stage::Decode);
         span.bytes((3 * h * e * ff * 4) as u64);
-        [0, 1, 2].map(|which| {
-            whole(&Projection {
+        [(0, e * ff), (1, e * ff), (2, h)].map(|(which, cols)| {
+            let values = whole(&Projection {
                 bank: self,
                 layer,
                 which,
-            })
+            });
+            match self.format {
+                Some(format) => bfp_round_trip(&values, cols, format),
+                None => values,
+            }
         })
     }
 
@@ -323,6 +327,11 @@ impl ExpertBank {
         [gate, up, down]
     }
 
+    /// The block format each expert is put through, for a bank that rounds.
+    pub fn format(&self) -> Option<Format> {
+        self.format
+    }
+
     /// Layers held.
     pub fn layers(&self) -> usize {
         self.experts.len()
@@ -333,9 +342,15 @@ impl ExpertBank {
 mod tests {
     use super::*;
 
-    /// A checkpoint of `layers` layers' FP8 experts (every byte value, scales with low bits set)
-    /// written to a temporary file, and a bank over it.
-    fn bank(hidden: usize, ff: usize, experts: usize, layers: usize) -> (ExpertBank, PathBuf) {
+    /// A checkpoint of `layers` layers' FP8 experts (every byte value, or every `finite` one, scales
+    /// with low bits set) written to a temporary file, and a bank over it.
+    fn bank(
+        hidden: usize,
+        ff: usize,
+        experts: usize,
+        layers: usize,
+        finite: bool,
+    ) -> (ExpertBank, PathBuf) {
         let mut cfg = super::super::QWEN4_TOY;
         (
             cfg.mixer.hidden,
@@ -356,6 +371,7 @@ mod tests {
                         format!("model.language_model.layers.{l}.mlp.experts.{x}.{proj}.weight");
                     let values = (0..rows * cols)
                         .map(|i| (i as u32 * 31 + k * 7 + i as u32 / 5) as u8)
+                        .map(|b| if finite && b & 0x7f == 0x7f { b ^ 1 } else { b })
                         .collect();
                     let grid = [rows.div_ceil(BLOCK[0]), cols.div_ceil(BLOCK[1])];
                     let scales: Vec<u8> = (0..grid[0] * grid[1])
@@ -389,7 +405,7 @@ mod tests {
             })
             .collect();
         let path = std::env::temp_dir().join(format!(
-            "qwen4-experts-test-{}-{hidden}-{ff}.safetensors",
+            "qwen4-experts-test-{}-{hidden}-{ff}-{layers}.safetensors",
             std::process::id()
         ));
         safetensors::serialize_to_file(views, None, &path).unwrap();
@@ -399,10 +415,34 @@ mod tests {
         )
     }
 
+    /// A bank that rounds gives a layer's dense matrices of the experts it gives one at a time.
+    #[test]
+    fn a_rounding_banks_dense_layer_is_its_rounded_experts() {
+        let (h, ff, e) = (300, 96, 4);
+        let (bank, path) = bank(h, ff, e, 1, true);
+        let rounded = bank.rounded(Format::Bfp4).unwrap();
+        let [gate, up, down] = rounded.dense(0);
+        for x in 0..e {
+            let one = rounded.expert(0, x);
+            for r in 0..h {
+                let at = r * e * ff + x * ff;
+                assert_eq!(
+                    gate[at..][..ff],
+                    one.gate[r * ff..][..ff],
+                    "gate {x}, row {r}"
+                );
+                assert_eq!(up[at..][..ff], one.up[r * ff..][..ff], "up {x}, row {r}");
+            }
+            assert_eq!(down[x * ff * h..][..ff * h], one.down[..], "down {x}");
+        }
+        assert_ne!(gate, bank.dense(0)[0], "control: the format rounds");
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn the_fused_dense_layer_is_the_per_expert_one_bit_for_bit() {
         // Ragged blocks both ways (hidden 300 = 2 blocks + 44, ff 96), two layers of 4 experts.
-        let (bank, path) = bank(300, 96, 4, 2);
+        let (bank, path) = bank(300, 96, 4, 2, false);
         for layer in 0..2 {
             let (fused, by_expert) = (bank.dense(layer), bank.dense_by_expert(layer));
             for (m, (a, b)) in fused.iter().zip(&by_expert).enumerate() {

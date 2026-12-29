@@ -434,8 +434,11 @@ pub(in crate::qwen4) fn dense_layer<B: burn_tt::storage::StorageBackend>(
     use burn_tt::storage::TensorStorageExt;
     let (h, ff, e) = (hidden, layout.ff, layout.experts);
     let blocks = layout.blocks();
-    // To a block format on one card each goes straight from the file, packed as it is read.
-    if layout.zeros != Zeros::Halves && matches!(format, Format::Bfp8 | Format::Bfp4 | Format::Bfp2)
+    // To a block format on one card each goes straight from the file, packed as it is read; not from a
+    // bank that rounds, whose values are not the file's.
+    if layout.zeros != Zeros::Halves
+        && bank.format().is_none()
+        && matches!(format, Format::Bfp8 | Format::Bfp4 | Format::Bfp2)
     {
         let [gate, up, down] = [(0, 1), (1, 1), (2, 0)].map(|(which, dim)| {
             let inner = Projection {
