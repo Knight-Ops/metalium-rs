@@ -27,8 +27,7 @@ fn run_list_at(me: (u8, u8), usable: u32, first: u32, count: u32) -> Result<(), 
     if count > dm::LIST_MAX || first + count > dm::LIST_MAX {
         return Err(dm::error::LENGTH);
     }
-    // SAFETY: one core, no interrupts.
-    unsafe { DEAD = false };
+    DEAD.set(false);
     let base = M.list + first as u64 * dm::ENTRY_BYTES;
     // A `CALL` is a list of its own (a replay's), run here rather than from
     // the list loop: there it makes the loop recursive. `exec` checks it, as
@@ -67,7 +66,7 @@ fn run_list_at(me: (u8, u8), usable: u32, first: u32, count: u32) -> Result<(), 
 /// B: an `op::SKIP_IF` read dead, and the batch's data entries are stepped over until its `CB`
 /// ([`run_entries_based`]). Cleared at a pair's and a list's start.
 #[link_section = ".local"]
-static mut DEAD: bool = false;
+static DEAD: LocalCell<bool> = LocalCell::new(false);
 
 /// The `count` entries at `base` in L1, in order: a list's, or a trace chunk's
 /// ([`call`]).
@@ -106,7 +105,7 @@ fn run_entries_based(
     let result = (|| {
         let base32 = base as u32;
         let at = |i: u32| entry_at((base32 + i * dm::ENTRY_BYTES as u32) as u64);
-        let mut dead = !IS_NC && unsafe { DEAD };
+        let mut dead = !IS_NC && DEAD.get();
         let mut i = 0u32;
         while i < count {
             let mut begun = if every { entry_begin() } else { (0, 0) };
@@ -181,7 +180,7 @@ fn run_entries_based(
                     return Err(code);
                 }
                 if !IS_NC && head[0] == op::SKIP_IF {
-                    dead = unsafe { DEAD };
+                    dead = DEAD.get();
                 }
             } else {
                 if i + n > count {
@@ -232,8 +231,7 @@ fn run_entries_based(
 #[inline(never)]
 fn under_skip(op: u32, past_end: bool) -> Result<bool, u32> {
     if op == op::CB {
-        // SAFETY: one core, no interrupts.
-        unsafe { DEAD = false };
+        DEAD.set(false);
         return Ok(false);
     }
     if !skippable(op) {

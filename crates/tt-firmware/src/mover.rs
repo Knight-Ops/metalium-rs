@@ -3,7 +3,7 @@
 // mailbox, list ring, scratch and trace chunk it uses -- and includes this.
 // Protocol and layout are `tt_isa::dm`, which the host shares.
 
-use tt_firmware::{l1_read32, l1_write32, mailbox_word, noc, publish};
+use tt_firmware::{l1_read32, l1_write32, mailbox_word, noc, publish, LocalCell};
 use tt_isa::dm::{self, op, record, Descriptor, Entry, Transform};
 use tt_isa::mailbox::role::Mailbox;
 use tt_isa::mailbox::{offset, status};
@@ -106,18 +106,20 @@ fn list_settings() {
     if !IS_NC {
         // Nothing is in flight on it: the last list's end drained it.
         noc::set_cap(PREFETCH_TXN, prefetch_cap());
-        // SAFETY: one core, no interrupts; no barrier is pending between lists.
-        unsafe { SPLIT = SPLIT_BUILT && rd(M.at(dm::SPLIT_BARRIERS)) == 1 };
+        // No barrier is pending between lists.
+        SPLIT.set(SPLIT_BUILT && rd(M.at(dm::SPLIT_BARRIERS)) == 1);
         return;
     }
     let mode = rd(M.at(dm::WRITE_NOC));
-    let w = writes();
-    w.niu = if mode == dm::write_noc::NOC1 {
-        Niu::Noc1
-    } else {
-        Niu::Noc0
-    };
-    w.alternate = mode == dm::write_noc::ALTERNATE;
+    WRITES.set(Writes {
+        niu: if mode == dm::write_noc::NOC1 {
+            Niu::Noc1
+        } else {
+            Niu::Noc0
+        },
+        alternate: mode == dm::write_noc::ALTERNATE,
+        ..WRITES.get()
+    });
 }
 
 /// The tile counter's low word, which ttsim models (divergence row 54). The
@@ -138,14 +140,14 @@ pub extern "Rust" fn firmware_main() -> ! {
     wr(M.at(dm::CAPS), CAPS);
     let me = (rd(M.at(dm::MY_X)) as u8, rd(M.at(dm::MY_Y)) as u8);
     // Local data RAM is not zeroed on the simulator (divergence row 25).
-    *launched() = 0;
-    *last_release() = (0, 0);
+    LAUNCHED.set(0);
+    LAST_RELEASE.set((0, 0));
     if IS_NC {
-        *writes() = Writes {
+        WRITES.set(Writes {
             niu: Niu::Noc0,
             alternate: false,
             me1: noc::me(Niu::Noc1),
-        };
+        });
     }
     let usable = rd(M.at(dm::USABLE));
     let mut beat: u32 = 0;
@@ -153,37 +155,24 @@ pub extern "Rust" fn firmware_main() -> ! {
     // Nothing is in flight yet: the prefetch ID's cap, once (`set_cap` resets its room).
     noc::set_cap(PREFETCH_TXN, dm::TILE_IN_FLIGHT_CAP);
     noc::set_cap(FETCH_TXN, dm::TILE_IN_FLIGHT_CAP);
-    // SAFETY: as `pump_slot`.
-    unsafe {
-        AHEAD = None;
-        OUTER = None;
-        METER = false;
-    }
+    AHEAD.set(None);
+    OUTER.set(None);
+    METER.set(false);
     if SPLIT_BUILT {
-        // SAFETY: as above.
-        unsafe {
-            SPLIT = false;
-            PENDING = None;
-            NC_SEQ = 0;
-        }
+        SPLIT.set(false);
+        PENDING.set(None);
+        NC_SEQ.set(0);
     }
-    set_read_txn(TXN);
-    // SAFETY: as `pump_slot`; before the first list.
-    unsafe { READ_TABLE = dm::ReadTable::new(usable) };
-    empty_pump_slot();
-    // SAFETY: as `pump_slot`.
-    unsafe {
-        PUMP_ERROR = 0;
-        READ_MARKED = noc::read_bytes();
-    }
+    READ_TXN.set(TXN);
+    READ_TABLE.set(dm::ReadTable::new(usable));
+    empty_pump();
+    PUMP_ERROR.set(0);
+    READ_MARKED.set(noc::read_bytes());
     if STAMPS {
-        // SAFETY: as `pump_slot`; before the first list.
-        unsafe {
-            TRACE_DEPTH = 0;
-            TRACE_BARRIERS = 0;
-            TRACE_WINDOW = (0, 0);
-            IN_CALL = false;
-        }
+        TRACE_DEPTH.set(0);
+        TRACE_BARRIERS.set(0);
+        TRACE_WINDOW.set((0, 0));
+        IN_CALL.set(false);
     }
     let mut stalls = noc::stalls();
     loop {

@@ -5,12 +5,7 @@
 /// release's multicasts are in flight. In local data RAM, which `firmware_main` zeroes since
 /// ttsim does not.
 #[link_section = ".local"]
-static mut LAST_RELEASE: (u32, u32) = (0, 0);
-
-fn last_release() -> &'static mut (u32, u32) {
-    // SAFETY: one core runs this firmware, with no interrupts; no reference outlives its use.
-    unsafe { &mut *core::ptr::addr_of_mut!(LAST_RELEASE) }
-}
+static LAST_RELEASE: LocalCell<(u32, u32)> = LocalCell::new((0, 0));
 
 /// `dm::op::BARRIER`: one NoC atomic increment of the coordinator's counter
 /// (unless `arrive` is false, the wait-only form), then a wait until it reaches
@@ -63,12 +58,12 @@ fn barrier(
         release_mark(at::LANDED, 0);
     }
     if phase == ARRIVE && !(coordinator && reached(publish_rd(dm::BARRIER_COUNTER))) {
-        *pending_slot() = Some(Pending {
+        PENDING.set(Some(Pending {
             target,
             at: (x, y),
             arrive,
             release,
-        });
+        }));
         return Ok(());
     }
     if coordinator {
@@ -149,7 +144,7 @@ fn reached(v: u32, target: u32) -> bool {
 #[inline(never)]
 fn release(me: (u8, u8), target: u32) -> Result<(), u32> {
     use tt_isa::mailbox::trace::release as at;
-    let (before, expected) = *last_release();
+    let (before, expected) = LAST_RELEASE.get();
     if noc::wr_acks().wrapping_sub(before) < expected {
         wait_acks(Niu::Noc0, before, expected)?;
     }
@@ -183,7 +178,7 @@ fn release(me: (u8, u8), target: u32) -> Result<(), u32> {
         noc::issue_multicast(&regs);
     }
     release_mark(at::RELEASED, 0);
-    *last_release() = (start, acks);
+    LAST_RELEASE.set((start, acks));
     Ok(())
 }
 
@@ -194,7 +189,7 @@ const SPLIT_BUILT: bool = !IS_NC && !GATHER_PROBE;
 
 /// Split barriers, this list's setting. In local data RAM, set before the first list.
 #[link_section = ".local"]
-static mut SPLIT: bool = false;
+static SPLIT: LocalCell<bool> = LocalCell::new(false);
 
 /// A barrier RISCV B has arrived at and not yet waited for ([`barrier`], [`settle`]).
 #[derive(Clone, Copy)]
@@ -209,28 +204,25 @@ struct Pending {
 
 /// The barrier pending on B, if any. In local data RAM, set before the first list.
 #[link_section = ".local"]
-static mut PENDING: Option<Pending> = None;
+static PENDING: LocalCell<Option<Pending>> = LocalCell::new(None);
 
 /// The `SEQ` of a pair B started while a barrier was pending: NC is told only once B has waited
 /// ([`settle`]), 0 for none. In local data RAM, set before the first list.
 #[link_section = ".local"]
-static mut NC_SEQ: u32 = 0;
-
-fn pending_slot() -> &'static mut Option<Pending> {
-    // SAFETY: one core, no interrupts; no reference outlives its use.
-    unsafe { &mut *core::ptr::addr_of_mut!(PENDING) }
-}
+static NC_SEQ: LocalCell<u32> = LocalCell::new(0);
 
 /// Whether a barrier is pending on B. Never in an image without split barriers, where all of
 /// this compiles out.
 #[inline(always)]
 fn is_pending() -> bool {
-    SPLIT_BUILT && pending_slot().is_some()
+    // SAFETY: read and let go here.
+    SPLIT_BUILT && unsafe { PENDING.borrow() }.is_some()
 }
 
 /// The pending barrier's target, if this unit is the coordinator that releases it.
 fn coordinating(me: (u8, u8)) -> Option<u32> {
-    match *pending_slot() {
+    // SAFETY: read and let go here.
+    match *unsafe { PENDING.borrow() } {
         Some(p) if SPLIT_BUILT && p.release && p.at == me => Some(p.target),
         _ => None,
     }
@@ -243,7 +235,7 @@ fn settle(me: (u8, u8)) -> Result<(), u32> {
     if !SPLIT_BUILT {
         return Ok(());
     }
-    let Some(p) = pending_slot().take() else {
+    let Some(p) = PENDING.replace(None) else {
         return Ok(());
     };
     split_wait_begin();
@@ -251,8 +243,7 @@ fn settle(me: (u8, u8)) -> Result<(), u32> {
     // The sums go on through the wait: its clocks are the row's (`dm::b_totals::WAITED`), each
     // read before its stamp, so the host finds them from the stamps (`waits::Clocks`) and what
     // ran before the wait is the row's op's, under the barrier.
-    // SAFETY: one core, no interrupts.
-    let seq = unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(NC_SEQ), 0) };
+    let seq = NC_SEQ.replace(0);
     if seq != 0 {
         wr(dm::Mover::NC.at(dm::SEQ), seq);
         publish();
@@ -309,9 +300,8 @@ fn settle_end(me: (u8, u8), result: Result<(), u32>) -> Result<(), u32> {
 #[inline(never)]
 fn settle_end_split(me: (u8, u8), result: Result<(), u32>) -> Result<(), u32> {
     if result.is_err() {
-        *pending_slot() = None;
-        // SAFETY: one core, no interrupts.
-        unsafe { NC_SEQ = 0 };
+        PENDING.set(None);
+        NC_SEQ.set(0);
         return result;
     }
     settle(me)

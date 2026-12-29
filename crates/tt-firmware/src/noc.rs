@@ -19,7 +19,8 @@ fn reg(niu: Niu, off: u64) -> *mut u32 {
 /// (`BabyRISCV/README.md:147`). Written by `reset` before `firmware_main`,
 /// since ttsim does not zero the RAM on reset release (divergence row 25).
 #[link_section = ".local"]
-static mut IN_FLIGHT: [[InFlight; 16]; 2] = [[InFlight::new(); 16]; 2];
+static IN_FLIGHT: [[LocalCell<InFlight>; 16]; 2] =
+    [const { [const { LocalCell::new(InFlight::new()) }; 16] }; 2];
 #[link_section = ".local"]
 static STALL_COUNT: LocalCell<u32> = LocalCell::new(0);
 #[link_section = ".local"]
@@ -31,13 +32,13 @@ static CLOCK: LocalCell<Option<fn() -> u32>> = LocalCell::new(None);
 /// Whether anything has been issued through NoC #1, so `wait` reads its
 /// counters too.
 #[link_section = ".local"]
-static mut NOC1_USED: bool = false;
+static NOC1_USED: LocalCell<bool> = LocalCell::new(false);
 /// Bytes of the GDDR requests issued through NoC #0 since `reset` (wrapping), in a `profile`
 /// image; never counted otherwise. On RISCV B, which writes no GDDR, its reads: what its
 /// `READ_BYTES` marks count (`tt_isa::mailbox::trace::READ_BYTES`). Counted here rather than
 /// read from the NIU's read-data counter, which also counts reads of other tiles' L1.
 #[link_section = ".local"]
-static mut READ_BYTES: u32 = 0;
+static READ_BYTES: LocalCell<u32> = LocalCell::new(0);
 
 /// Requests that waited for room under their ID's cap, and the cycles
 /// they waited by the image's clock (`set_clock`; 0 without one).
@@ -47,50 +48,50 @@ pub struct Stalls {
     pub cycles: u32,
 }
 
-fn in_flight(niu: Niu, txn: TxnId) -> &'static mut InFlight {
-    // SAFETY: one core runs this firmware, with no interrupts, and every
-    // reference made here is dropped before the next is made; the indices
-    // are `< 2` by `Niu` and `< 16` by `TxnId`'s construction.
-    unsafe { &mut *core::ptr::addr_of_mut!(IN_FLIGHT[niu.index()][txn.index()]) }
+fn in_flight(niu: Niu, txn: TxnId) -> &'static LocalCell<InFlight> {
+    &IN_FLIGHT[niu.index()][txn.index()]
 }
 
-fn noc1_used() -> &'static mut bool {
-    // SAFETY: as `in_flight`.
-    unsafe { &mut *core::ptr::addr_of_mut!(NOC1_USED) }
+/// Run `f` on `txn`'s requests in flight on `niu`.
+#[inline(always)]
+fn count<R>(niu: Niu, txn: TxnId, f: impl FnOnce(&mut InFlight) -> R) -> R {
+    let cell = in_flight(niu, txn);
+    let mut held = cell.get();
+    let r = f(&mut held);
+    cell.set(held);
+    r
 }
 
 /// Count `len` bytes issued through NoC #0's GDDR paths ([`read_bytes`]), in a `profile` image.
 #[inline(always)]
 fn count_read(len: u32) {
     if cfg!(feature = "profile") {
-        // SAFETY: as `in_flight`.
-        unsafe { READ_BYTES = READ_BYTES.wrapping_add(len) };
+        READ_BYTES.set(READ_BYTES.get().wrapping_add(len));
     }
 }
 
 /// The GDDR bytes issued through NoC #0 since `reset`, wrapping: 0 without the `profile`
 /// feature.
 pub fn read_bytes() -> u32 {
-    // SAFETY: as `in_flight`.
-    unsafe { READ_BYTES }
+    READ_BYTES.get()
 }
 
 /// Every ID at no requests in flight and the default cap; nothing issued
 /// on NoC #1; no stalls, no clock. Called once, before `firmware_main`.
+#[inline(always)]
 pub(crate) fn reset() {
-    // SAFETY: as `in_flight`; nothing else runs yet.
-    unsafe { core::ptr::addr_of_mut!(IN_FLIGHT).write([[InFlight::new(); 16]; 2]) };
+    for cell in IN_FLIGHT.as_flattened() {
+        cell.set(InFlight::new());
+    }
     STALL_COUNT.set(0);
     STALL_CYCLES.set(0);
     CLOCK.set(None);
-    *noc1_used() = false;
-    // SAFETY: as `in_flight`; nothing else runs yet.
-    unsafe { READ_BYTES = 0 };
+    NOC1_USED.set(false);
+    READ_BYTES.set(0);
     #[cfg(feature = "profile")]
-    // SAFETY: as above.
-    unsafe {
-        ROOM = [0; 16]
-    };
+    for cycles in &ROOM {
+        cycles.set(0);
+    }
 }
 
 /// This tile's own coordinate as `niu` names it (`NOC_ID_LOGICAL`,
@@ -120,20 +121,19 @@ pub fn stalls() -> Stalls {
 /// The part of [`Stalls::cycles`] under each ID, in a `profile` image ([`room`]).
 #[cfg(feature = "profile")]
 #[link_section = ".local"]
-static mut ROOM: [u32; 16] = [0; 16];
+static ROOM: [LocalCell<u32>; 16] = [const { LocalCell::new(0) }; 16];
 
 /// Add `cycles` of waiting for room under `txn`'s cap ([`room`]).
 #[cfg(feature = "profile")]
 fn count_room(txn: TxnId, cycles: u32) {
-    // SAFETY: as `in_flight`.
-    unsafe { ROOM[txn.index()] = ROOM[txn.index()].wrapping_add(cycles) };
+    let room = &ROOM[txn.index()];
+    room.set(room.get().wrapping_add(cycles));
 }
 
 /// The cycles `txn`'s requests have waited for room since `reset`, wrapping.
 #[cfg(feature = "profile")]
 pub fn room(txn: TxnId) -> u32 {
-    // SAFETY: as `in_flight`.
-    unsafe { ROOM[txn.index()] }
+    ROOM[txn.index()].get()
 }
 
 /// `txn`'s requests in flight on `niu` (the low 8 bits of its counter).
@@ -145,27 +145,30 @@ pub fn outstanding(niu: Niu, txn: TxnId) -> u8 {
 /// Use in-flight cap `cap` for `txn` on both NIUs from now on, with requests possibly in
 /// flight ([`InFlight::set_cap_in_flight`]).
 pub fn set_cap_in_flight(txn: TxnId, cap: u32) {
-    in_flight(Niu::Noc0, txn).set_cap_in_flight(cap);
-    in_flight(Niu::Noc1, txn).set_cap_in_flight(cap);
+    for niu in [Niu::Noc0, Niu::Noc1] {
+        count(niu, txn, |f| f.set_cap_in_flight(cap));
+    }
 }
 
 /// `txn`'s in-flight cap on NoC #0.
 pub fn cap(txn: TxnId) -> u32 {
-    in_flight(Niu::Noc0, txn).cap() as u32
+    in_flight(Niu::Noc0, txn).get().cap() as u32
 }
 
 /// Whether `txn` has room under its cap on NoC #0 for one more request now: what a caller
 /// that would rather do something else than wait asks before [`issue_dram_on`].
 #[inline(always)]
 pub fn has_room(txn: TxnId) -> bool {
-    in_flight(Niu::Noc0, txn).try_room(|| outstanding(Niu::Noc0, txn))
+    // SAFETY: the closure reads an NIU counter and no cell.
+    unsafe { in_flight(Niu::Noc0, txn).with(|f| f.try_room(|| outstanding(Niu::Noc0, txn))) }
 }
 
 /// Use in-flight cap `cap` for `txn` on both NIUs from now on: 0 for
 /// `niu::MAX_IN_FLIGHT`, otherwise clamped to `1..=MAX_IN_FLIGHT`.
 pub fn set_cap(txn: TxnId, cap: u32) {
-    in_flight(Niu::Noc0, txn).set_cap(cap);
-    in_flight(Niu::Noc1, txn).set_cap(cap);
+    for niu in [Niu::Noc0, Niu::Noc1] {
+        count(niu, txn, |f| f.set_cap(cap));
+    }
 }
 
 /// `issue` at `txn`'s cap on `niu`: poll its counter until there is
@@ -177,7 +180,9 @@ pub fn set_cap(txn: TxnId, cap: u32) {
 fn make_room(niu: Niu, txn: TxnId) {
     let clock = CLOCK.get();
     let t0 = clock.map_or(0, |c| c());
-    if in_flight(niu, txn).before_issue(|| outstanding(niu, txn)) != 0 {
+    // SAFETY: the closure reads an NIU counter and no cell.
+    let waits = unsafe { in_flight(niu, txn).with(|f| f.before_issue(|| outstanding(niu, txn))) };
+    if waits != 0 {
         STALL_COUNT.set(STALL_COUNT.get().wrapping_add(1));
         if let Some(c) = clock {
             let waited = c().wrapping_sub(t0);
@@ -227,11 +232,11 @@ pub fn issue_dram_on<const NOC1: bool>(
 ) {
     let niu = if NOC1 { Niu::Noc1 } else { Niu::Noc0 };
     if NOC1 {
-        *noc1_used() = true;
+        NOC1_USED.set(true);
     } else {
         count_read(len);
     }
-    if in_flight(niu, txn).at_cap() {
+    if in_flight(niu, txn).get().at_cap() {
         make_room(niu, txn);
     }
     write_request(niu, targ, targ_hi, ret, ret_hi, tag, ctrl, len, txn);
@@ -269,7 +274,7 @@ fn write_request(
         write_volatile(reg(niu, CMD_CTRL), 1);
         let _ = read_volatile(reg(niu, CMD_CTRL));
     }
-    in_flight(niu, txn).after_issue();
+    count(niu, txn, InFlight::after_issue);
 }
 
 /// RISCV B's [`issue_dram_on`] for a GDDR read on NoC #0: the same request, with room under
@@ -331,23 +336,18 @@ fn write_read(
 /// module's state is; [`forget_read_initiator`] writes it before any request reads it, since
 /// ttsim does not zero the RAM (divergence row 25).
 #[link_section = ".local"]
-static mut READ_KEY: u32 = UNKNOWN;
+static READ_KEY: LocalCell<u32> = LocalCell::new(UNKNOWN);
 
 /// An impossible key (`targ_hi` is 12 bits, `len` at most 16 KiB): "not
 /// known", so the next request writes every register of the initiator.
 const UNKNOWN: u32 = u32::MAX;
-
-fn read_key() -> &'static mut u32 {
-    // SAFETY: as `in_flight`.
-    unsafe { &mut *core::ptr::addr_of_mut!(READ_KEY) }
-}
 
 /// The next [`issue_read`] finds the initiator's contents unknown and writes all of it, so
 /// nothing an earlier process or program left there is relied on: silicon keeps NIU state
 /// between programs. Called before the first one, and where the tag changes.
 #[inline(always)]
 pub fn forget_read_initiator() {
-    *read_key() = UNKNOWN;
+    READ_KEY.set(UNKNOWN);
 }
 
 /// Wait for room under `txn`'s in-flight cap on NoC #0, as
@@ -355,7 +355,7 @@ pub fn forget_read_initiator() {
 /// of [`issue_read`] makes before each request.
 #[inline(always)]
 pub fn room_for_read(txn: TxnId) {
-    if in_flight(Niu::Noc0, txn).at_cap() {
+    if in_flight(Niu::Noc0, txn).get().at_cap() {
         make_room(Niu::Noc0, txn);
     }
 }
@@ -396,14 +396,14 @@ pub fn issue_read(
     use initiator::*;
     let niu = Niu::Noc0;
     count_read(len);
-    let held = read_key();
     let key = targ_hi | len << 12;
     // SAFETY: initiator 1's registers, MMIO in every Tensix and Ethernet tile,
     // written once it reads free.
     unsafe {
         until_free(reg(niu, INITIATOR_1 + CMD_CTRL), txn);
-        if *held != key {
-            if *held == UNKNOWN {
+        let held = READ_KEY.get();
+        if held != key {
+            if held == UNKNOWN {
                 write_volatile(reg(niu, INITIATOR_1 + TARG_ADDR_MID), 0);
                 write_volatile(reg(niu, INITIATOR_1 + RET_ADDR_MID), 0);
                 write_volatile(reg(niu, INITIATOR_1 + RET_ADDR_HI), ret_hi);
@@ -412,7 +412,7 @@ pub fn issue_read(
             }
             write_volatile(reg(niu, INITIATOR_1 + TARG_ADDR_HI), targ_hi);
             write_volatile(reg(niu, INITIATOR_1 + AT_LEN_BE), len);
-            *held = key;
+            READ_KEY.set(key);
         }
         write_volatile(reg(niu, INITIATOR_1 + TARG_ADDR_LO), targ);
         write_volatile(reg(niu, INITIATOR_1 + RET_ADDR_LO), ret);
@@ -420,7 +420,7 @@ pub fn issue_read(
         write_volatile(reg(niu, INITIATOR_1 + CMD_CTRL), 1);
         let _ = read_volatile(reg(niu, INITIATOR_1 + CMD_CTRL));
     }
-    in_flight(niu, txn).after_issue();
+    count(niu, txn, InFlight::after_issue);
 }
 
 /// One request of a `tt_isa::noc::niu::HostMove` through NoC #0, under
@@ -431,7 +431,7 @@ pub fn issue_read(
 pub fn issue_host(r: tt_isa::noc::niu::HostRequest, txn: TxnId) {
     use initiator::*;
     let niu = Niu::Noc0;
-    if in_flight(niu, txn).at_cap() {
+    if in_flight(niu, txn).get().at_cap() {
         make_room(niu, txn);
     }
     // SAFETY: as `issue_on`.
@@ -450,7 +450,7 @@ pub fn issue_host(r: tt_isa::noc::niu::HostRequest, txn: TxnId) {
         write_volatile(reg(niu, CMD_CTRL), 1);
         let _ = read_volatile(reg(niu, CMD_CTRL));
     }
-    in_flight(niu, txn).after_issue();
+    count(niu, txn, InFlight::after_issue);
 }
 
 /// Issue one request already encoded -- by `Command::registers`, or by a
@@ -470,9 +470,9 @@ pub fn issue_host(r: tt_isa::noc::niu::HostRequest, txn: TxnId) {
 pub fn issue_on<const NOC1: bool>(regs: &[(u64, u32); 10], txn: TxnId) {
     let niu = if NOC1 { Niu::Noc1 } else { Niu::Noc0 };
     if NOC1 {
-        *noc1_used() = true;
+        NOC1_USED.set(true);
     }
-    if in_flight(niu, txn).at_cap() {
+    if in_flight(niu, txn).get().at_cap() {
         make_room(niu, txn);
     }
     // SAFETY: both NIUs' initiator registers are MMIO in every Tensix and
@@ -485,7 +485,7 @@ pub fn issue_on<const NOC1: bool>(regs: &[(u64, u32); 10], txn: TxnId) {
         write_volatile(reg(niu, initiator::CMD_CTRL), 1);
         let _ = read_volatile(reg(niu, initiator::CMD_CTRL));
     }
-    in_flight(niu, txn).after_issue();
+    count(niu, txn, InFlight::after_issue);
 }
 
 /// Issue a multicast write already encoded (`tt_isa::noc::multicast::registers_to`) through
@@ -536,7 +536,7 @@ pub fn wr_acks_on(niu: Niu) -> u32 {
 #[link_section = ".text.hot"]
 pub fn wait(txn: TxnId) {
     drain(Niu::Noc0, txn);
-    if *noc1_used() {
+    if NOC1_USED.get() {
         drain_noc1(txn);
     }
 }

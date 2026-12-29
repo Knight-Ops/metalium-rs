@@ -13,16 +13,11 @@ struct Writes {
 }
 
 #[link_section = ".local"]
-static mut WRITES: Writes = Writes {
+static WRITES: LocalCell<Writes> = LocalCell::new(Writes {
     niu: Niu::Noc0,
     alternate: false,
     me1: (0, 0),
-};
-
-fn writes() -> &'static mut Writes {
-    // SAFETY: one core, no interrupts, and no reference outlives its use.
-    unsafe { &mut *core::ptr::addr_of_mut!(WRITES) }
-}
+});
 
 /// A run of [`dm::MCAST_RUN_ACKS`] multicasts under way, NC's: NoC #1's write-ack counter when
 /// it began, and the acknowledgements its multicasts so far are owed (none: no run).
@@ -33,21 +28,15 @@ struct McastRun {
 }
 
 #[link_section = ".local"]
-static mut MCAST_RUN: McastRun = McastRun { before: 0, acks: 0 };
-
-fn mcast_run() -> &'static mut McastRun {
-    // SAFETY: one core, no interrupts, and no reference outlives its use.
-    unsafe { &mut *core::ptr::addr_of_mut!(MCAST_RUN) }
-}
+static MCAST_RUN: LocalCell<McastRun> = LocalCell::new(McastRun { before: 0, acks: 0 });
 
 /// Count a run's acknowledgements, if one is under way: before any entry not of it, and at a
 /// list's end, so its writes have landed where a lone multicast's would have ([`wait_acks`]).
 #[inline(always)]
 fn settle_multicasts() -> Result<(), u32> {
-    let r = mcast_run();
-    if IS_NC && r.acks != 0 {
-        let (before, acks) = (r.before, r.acks);
-        r.acks = 0;
+    let McastRun { before, acks } = MCAST_RUN.get();
+    if IS_NC && acks != 0 {
+        MCAST_RUN.set(McastRun { before, acks: 0 });
         if noc::wr_acks_on(Niu::Noc1).wrapping_sub(before) < acks {
             wait_acks(Niu::Noc1, before, acks)?;
         }
@@ -93,7 +82,7 @@ fn wait_acks(niu: Niu, before: u32, expected: u32) -> Result<(), u32> {
 #[link_section = ".text.hot"]
 fn issue(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
     if !IS_NC && d.op == op::READ {
-        return read_move(me, d, read_txn());
+        return read_move(me, d, READ_TXN.get());
     }
     // B only reads and NC only writes (`Mover::permits`): the write path is
     // NC's alone, and NC has no read path.
@@ -109,12 +98,17 @@ fn issue(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
 #[link_section = ".text.warm"]
 #[inline(never)]
 fn issue_write(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
-    let w = *writes();
+    let w = WRITES.get();
     if w.alternate {
-        writes().niu = if w.niu == Niu::Noc0 {
-            Niu::Noc1
-        } else {
-            Niu::Noc0
+        // SAFETY: the closure touches nothing but its argument.
+        unsafe {
+            WRITES.with(|w| {
+                w.niu = if w.niu == Niu::Noc0 {
+                    Niu::Noc1
+                } else {
+                    Niu::Noc0
+                }
+            })
         };
     }
     if w.niu == Niu::Noc1 {
@@ -132,7 +126,7 @@ fn issue_write(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
 fn issue_l1_write(me: (u8, u8), at: (u8, u8), to: u32, from: u32, len: u32) -> Result<(), u32> {
     use tt_isa::noc::niu::Endpoint;
     ethernet_on_noc1(at)?;
-    let w = *writes();
+    let w = WRITES.get();
     let (niu, me) = match w.niu {
         Niu::Noc1 => (Niu::Noc1, w.me1),
         Niu::Noc0 => (Niu::Noc0, me),
@@ -157,7 +151,7 @@ fn issue_l1_write(me: (u8, u8), at: (u8, u8), to: u32, from: u32, len: u32) -> R
 #[inline(always)]
 fn ethernet_on_noc1(at: (u8, u8)) -> Result<(), u32> {
     if tt_isa::noc::grid::is_ethernet_translated(at.0, at.1) {
-        let w = *writes();
+        let w = WRITES.get();
         if !IS_NC || w.niu != Niu::Noc1 || w.alternate {
             return Err(dm::error::DIRECTION);
         }
@@ -179,8 +173,8 @@ fn credit(me: (u8, u8), at: (u8, u8), addr: u32, value: u32) -> Result<(), u32> 
     land();
     publish();
     let since = since_now();
-    let (niu, me) = match (IS_NC, writes().niu) {
-        (true, Niu::Noc1) => (Niu::Noc1, writes().me1),
+    let (niu, me) = match (IS_NC, WRITES.get().niu) {
+        (true, Niu::Noc1) => (Niu::Noc1, WRITES.get().me1),
         _ => (Niu::Noc0, me),
     };
     let cmd = Command::AtomicIncrement {
@@ -224,7 +218,7 @@ fn multicast_l1(
         Some(t) => t,
         None => panic!(),
     };
-    let w = *writes();
+    let w = WRITES.get();
     if w.niu != Niu::Noc1 {
         return Err(dm::error::DIRECTION);
     }
@@ -248,15 +242,17 @@ fn multicast_l1(
     }
     settle_multicasts()?;
     noc::wait(TXN);
-    let r = mcast_run();
-    r.before = noc::wr_acks_on(Niu::Noc1);
+    let McastRun { acks: owed, .. } = MCAST_RUN.get();
+    let before = noc::wr_acks_on(Niu::Noc1);
+    MCAST_RUN.set(McastRun { before, acks: owed });
     let mut off = 0;
     while off < len {
         let piece = (len - off).min(max);
         let more = off + piece < len;
         if let Ok(regs) = registers_to(from + off, to + off, piece, hi, w.me1, MCAST_TXN, more) {
             noc::issue_multicast_on(Niu::Noc1, &regs);
-            r.acks += acks;
+            let so_far = MCAST_RUN.get();
+            MCAST_RUN.set(McastRun { acks: so_far.acks + acks, ..so_far });
         }
         off += piece;
     }
@@ -272,7 +268,7 @@ fn issue_via<const NOC1: bool>(me: (u8, u8), d: Descriptor, port: u8) -> Result<
     let niu = if NOC1 { Niu::Noc1 } else { Niu::Noc0 };
     // The whole descriptor checked once; each request then only encoded.
     let write = d.op != op::READ;
-    let txn = if IS_NC || write { TXN } else { read_txn() };
+    let txn = if IS_NC || write { TXN } else { READ_TXN.get() };
     let mv = DramMove::new(d.range, port, d.l1, write, me, txn, niu)
         .map_err(|_| dm::error::ALIGNMENT)?;
     for r in mv.words() {

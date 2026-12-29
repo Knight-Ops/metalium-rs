@@ -112,7 +112,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             publish();
             spent(dm::b_totals::What::Copy, since);
             if TOTALS_BUILT {
-                totals().sums[dm::b_totals::What::Words as usize] += reps * count;
+                TOTALS.add(dm::b_totals::What::Words as usize, reps * count);
             }
         }
         Entry::Buffer {
@@ -152,7 +152,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             capacity,
         } => {
             reader_only()?;
-            let generation_base = unsafe { CALL_BASE };
+            let generation_base = CALL_BASE.get();
             pair_call(me, usable, reader, writer, capacity, generation_base)?;
         }
         Entry::Move {
@@ -276,7 +276,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             noc::wait(TXN);
             publish();
             // SAFETY: one core, no interrupts.
-            let phase = if SPLIT_BUILT && unsafe { SPLIT } {
+            let phase = if SPLIT_BUILT && SPLIT.get() {
                 ARRIVE
             } else {
                 WHOLE
@@ -297,8 +297,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             reader_only()?;
             // The word landed before its batch's `CB` push, an earlier batch's: nothing to wait for.
             let dead = tt_isa::dataflow::dead(rd(at as u64), bound);
-            // SAFETY: one core, no interrupts.
-            unsafe { DEAD = dead };
+            DEAD.set(dead);
         }
         Entry::CheckFlags { slot, rows, cols } => {
             if !IS_NC { return Err(dm::error::DIRECTION); }

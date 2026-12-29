@@ -4,12 +4,7 @@
 /// `KERNEL_WAIT` must name. In local data RAM; zeroed at start (no
 /// generation is 0).
 #[link_section = ".local"]
-static mut LAUNCHED: u32 = 0;
-
-fn launched() -> &'static mut u32 {
-    // SAFETY: one core, no interrupts, no reference outlives its use.
-    unsafe { &mut *core::ptr::addr_of_mut!(LAUNCHED) }
-}
+static LAUNCHED: LocalCell<u32> = LocalCell::new(0);
 
 /// Post `generation` to the three resident roles and wait for each to
 /// acknowledge it (`dm::op::KERNEL`): [`launch`] then [`await_roles`].
@@ -39,7 +34,7 @@ fn launch(generation: u32, programs: [(u32, u32); 3]) {
         wr(Mailbox::of(t).generation(), generation);
     }
     publish();
-    *launched() = generation;
+    LAUNCHED.set(generation);
     let traced = trace_mode() != 0 && in_window();
     trace(traced, tt_isa::mailbox::trace::KICK, generation);
 }
@@ -54,7 +49,7 @@ fn launch(generation: u32, programs: [(u32, u32); 3]) {
 /// goes through a fence.
 #[inline(never)]
 fn await_roles(generation: u32) -> Result<(), u32> {
-    if generation != *launched() {
+    if generation != LAUNCHED.get() {
         return Err(dm::error::GENERATION);
     }
     for t in 0..3 {

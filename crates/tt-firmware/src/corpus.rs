@@ -30,10 +30,11 @@ use pusher::Pusher;
 use totals::{Batches, Totals};
 
 /// The hooks the `.ttinsn` experiment image (`bin/ttinsn_t1.rs`) installs
-/// (`docs/guide/kernel-fusion.md`). Single-threaded: one core runs
-/// this, and the image sets them before the runner starts.
+/// (`docs/guide/kernel-fusion.md`), set before the runner starts.
 #[cfg(feature = "ttinsn-experiment")]
 pub mod experiment {
+    use crate::LocalCell;
+
     /// Push the staged program by other means, returning whether it did.
     /// Arguments: the program's address, its length in words and its block
     /// repeats, as the runner holds them.
@@ -42,16 +43,15 @@ pub mod experiment {
     /// dump.
     pub type AfterRetire = fn();
 
-    pub static mut TRY_PUSH: Option<TryPush> = None;
-    pub static mut AFTER_RETIRE: Option<AfterRetire> = None;
+    pub static TRY_PUSH: LocalCell<Option<TryPush>> = LocalCell::new(None);
+    pub static AFTER_RETIRE: LocalCell<Option<AfterRetire>> = LocalCell::new(None);
     /// Leave instruction gathering on, as the core boots, instead of turning it
     /// off as every shipped image does (`crate::disable_gathering`): what the
     /// experiment's gathering measurements compare against.
-    pub static mut KEEP_GATHERING: bool = false;
+    pub static KEEP_GATHERING: LocalCell<bool> = LocalCell::new(false);
 
     pub(super) fn try_push(code: u64, code_len: u32, loops: &[(u32, u32, u32)]) -> bool {
-        // SAFETY: written once before the runner starts, by this core.
-        match unsafe { TRY_PUSH } {
+        match TRY_PUSH.get() {
             // SAFETY: the hook's own contract; the arguments are the runner's
             // checked program.
             Some(f) => unsafe { f(code, code_len, loops) },
@@ -60,8 +60,7 @@ pub mod experiment {
     }
 
     pub(super) fn after_retire() {
-        // SAFETY: as above.
-        if let Some(f) = unsafe { AFTER_RETIRE } {
+        if let Some(f) = AFTER_RETIRE.get() {
             f()
         }
     }
@@ -141,9 +140,8 @@ where
 {
     // Gathering off before anything is pushed (`crate::disable_gathering`); the
     // `.ttinsn` experiment may ask to measure with it left on.
-    // SAFETY: written once before the runner starts, by this core.
     #[cfg(feature = "ttinsn-experiment")]
-    let keep_gathering = unsafe { experiment::KEEP_GATHERING };
+    let keep_gathering = experiment::KEEP_GATHERING.get();
     #[cfg(not(feature = "ttinsn-experiment"))]
     let keep_gathering = false;
     if !keep_gathering {

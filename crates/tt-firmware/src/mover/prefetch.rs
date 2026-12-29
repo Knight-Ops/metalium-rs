@@ -5,25 +5,20 @@
 /// first reader chunk, as `[channel, offset, entries]`. RISCV B only. In local data RAM, set
 /// before the first list.
 #[link_section = ".local"]
-static mut AHEAD: Option<[u32; 3]> = None;
+static AHEAD: LocalCell<Option<[u32; 3]>> = LocalCell::new(None);
 /// The outer chunk of the replay B is running, `(at, entries)`, which [`fetch_ahead`] looks
 /// through for the next `PAIR_CALL`. In local data RAM, set before the first list.
 #[link_section = ".local"]
-static mut OUTER: Option<(u64, u32)> = None;
+static OUTER: LocalCell<Option<(u64, u32)>> = LocalCell::new(None);
 /// The entry of [`OUTER`] that [`fetch_ahead`]'s last look stopped past: each look starts there,
 /// so a chunk is read through once, not once a pair. Zeroed with each outer chunk.
 #[link_section = ".local"]
-static mut SCANNED: u32 = 0;
+static SCANNED: LocalCell<u32> = LocalCell::new(0);
 
 /// The ID RISCV B's reads go out on: `TXN`, or `PREFETCH_TXN` while a prefetch record expands
 /// ([`run_record`]). In local data RAM, set before the first list.
 #[link_section = ".local"]
-static mut READ_TXN: TxnId = TXN;
-
-fn read_txn() -> TxnId {
-    // SAFETY: one core runs this firmware, with no interrupts.
-    unsafe { READ_TXN }
-}
+static READ_TXN: LocalCell<TxnId> = LocalCell::new(TXN);
 
 /// The prefetch being issued from the mover's waits (`record::PrefetchCursor`), RISCV B only: a
 /// resident-`A` prefetch `GATHER` queues here instead of issuing all its reads before the next
@@ -39,10 +34,10 @@ static mut PUMP: Option<record::PrefetchCursor> = None;
 static mut PUMP_NEXT: Option<record::PrefetchCursor> = None;
 /// The first refusal a queued prefetch met, reported when it is drained ([`pump_finish`]).
 #[link_section = ".local"]
-static mut PUMP_ERROR: u32 = 0;
+static PUMP_ERROR: LocalCell<u32> = LocalCell::new(0);
 /// The tile's coordinate and usable channels, for the pump's reads.
 #[link_section = ".local"]
-static mut PUMP_AT: ((u8, u8), u32) = ((0, 0), 0);
+static PUMP_AT: LocalCell<((u8, u8), u32)> = LocalCell::new(((0, 0), 0));
 
 fn pump_slot() -> &'static mut Option<record::PrefetchCursor> {
     // SAFETY: one core runs this firmware, with no interrupts; no reference outlives its use.
@@ -56,11 +51,8 @@ fn pump_next() -> &'static mut Option<record::PrefetchCursor> {
 
 /// Stop the queued prefetches at the first refusal, `code`.
 fn pump_fail(code: u32) {
-    // SAFETY: as `pump_slot`.
-    unsafe {
-        if PUMP_ERROR == 0 {
-            PUMP_ERROR = code;
-        }
+    if PUMP_ERROR.get() == 0 {
+        PUMP_ERROR.set(code);
     }
     *pump_slot() = None;
     *pump_next() = None;
@@ -111,8 +103,7 @@ fn pumped(took: u32) {
 /// bytes of a profile image).
 #[inline(always)]
 fn pump_reads(c: &mut record::PrefetchCursor, most: u32, all: bool) -> u32 {
-    // SAFETY: as `pump_slot`.
-    let (me, usable) = unsafe { PUMP_AT };
+    let (me, usable) = PUMP_AT.get();
     let mut reads = 0;
     for _ in 0..most {
         if !all && !noc::has_room(PREFETCH_TXN) {
@@ -159,11 +150,8 @@ fn finish_prefetch() -> Result<(), u32> {
     noc::wait(PREFETCH_TXN);
     // A chunk read ahead and never run (the replay stopped first) lands before the list is done.
     noc::wait(FETCH_TXN);
-    // SAFETY: as `pump_slot`.
-    unsafe {
-        AHEAD = None;
-        OUTER = None;
-    }
+    AHEAD.set(None);
+    OUTER.set(None);
     pumped
 }
 
@@ -175,11 +163,10 @@ fn finish_prefetch() -> Result<(), u32> {
 /// read; the pair checks that the chunk is its own ([`take_ahead`]).
 #[inline(never)]
 fn fetch_ahead(me: (u8, u8), usable: u32, after: Option<u32>) {
-    // SAFETY: as `pump_slot`.
-    let (Some((at, n)), None) = (unsafe { OUTER }, unsafe { AHEAD }) else {
+    let (Some((at, n)), None) = (OUTER.get(), AHEAD.get()) else {
         return;
     };
-    let mut i = unsafe { SCANNED };
+    let mut i = SCANNED.get();
     while i < n {
         let a = at + i as u64 * dm::ENTRY_BYTES;
         let head = rd(a);
@@ -199,7 +186,7 @@ fn fetch_ahead(me: (u8, u8), usable: u32, after: Option<u32>) {
             if after.is_none_or(|after| offset > after) {
                 // The next look starts past this pair: the pairs before it have run, and its own
                 // reader section starts at `offset`, which no later look's `after` lies below.
-                unsafe { SCANNED = i };
+                SCANNED.set(i);
                 let entries = count.min(dm::TRACE_CHUNK_ENTRIES);
                 let e = [
                     op::READ,
@@ -214,22 +201,20 @@ fn fetch_ahead(me: (u8, u8), usable: u32, after: Option<u32>) {
                 let issued = read_general(me, usable, &e, FETCH_TXN);
                 // A read the descriptor refuses is left for the pair's own fetch to refuse.
                 if issued.is_ok() {
-                    unsafe { AHEAD = Some([channel, offset, entries]) };
+                    AHEAD.set(Some([channel, offset, entries]));
                 }
                 return;
             }
         }
     }
     // No pair left in this chunk to read ahead.
-    unsafe { SCANNED = n };
+    SCANNED.set(n);
 }
 
 /// Whether the chunk read ahead is `[channel, offset, entries]`, waiting for it to land; any other
 /// chunk read ahead is drained and dropped, since its buffer is reused.
 fn take_ahead(want: [u32; 3]) -> bool {
-    // SAFETY: as `pump_slot`.
-    let Some(got) = (unsafe { (*core::ptr::addr_of_mut!(AHEAD)).take() })
-    else {
+    let Some(got) = AHEAD.replace(None) else {
         return false;
     };
     noc::wait(FETCH_TXN);
@@ -240,19 +225,12 @@ fn take_ahead(want: [u32; 3]) -> bool {
 /// `WAIT`, a new prefetch, and a list's end.
 fn pump_finish() -> Result<(), u32> {
     pump(u32::MAX);
-    // SAFETY: as `pump_slot`.
-    let code = unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(PUMP_ERROR), 0) };
+    let code = PUMP_ERROR.replace(0);
     if code == 0 {
         Ok(())
     } else {
         Err(code)
     }
-}
-
-/// Send B's reads out on `txn` from now on.
-fn set_read_txn(txn: TxnId) {
-    // SAFETY: as `read_txn`.
-    unsafe { READ_TXN = txn };
 }
 
 /// The prefetch ID's cap the host set (`dm::PREFETCH_CAP`, 0 for `dm::TILE_IN_FLIGHT_CAP`).
@@ -274,10 +252,10 @@ fn read_ahead(me: (u8, u8), usable: u32, from: Option<u32>) {
 /// At start: no prefetch pending, and in NC's profile image no counter table taken up (local data
 /// RAM is not zeroed on the simulator). One line where the slot was emptied, so nothing moves.
 #[inline(always)]
-fn empty_pump_slot() {
+fn empty_pump() {
     *pump_slot() = None;
     *pump_next() = None;
     if STAMPS && IS_NC {
-        unsafe { COUNTERS = (0, 0, [0; dm::nc_counters::MAX_READS as usize], false) };
+        COUNTERS.clear();
     }
 }

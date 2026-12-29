@@ -49,24 +49,25 @@ impl PlannedReads {
 /// copied into each record's sink cost Inkling 2 Mini's decode step 0.4 ms (2026-11-28,
 /// `docs/learnings/performance-log.md`).
 #[link_section = ".local"]
-static mut READ_TABLE: dm::ReadTable = dm::ReadTable::EMPTY;
+static READ_TABLE: LocalCell<dm::ReadTable> = LocalCell::new(dm::ReadTable::EMPTY);
 
 /// The read table for `usable` ([`READ_TABLE`]): one word compared, and remade only for other
 /// channels than it was made for (never, after [`firmware_main`]'s).
 #[inline(always)]
 fn read_table(usable: u32) -> &'static dm::ReadTable {
-    // SAFETY: B's own single-threaded state; nothing else holds it across this call.
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(READ_TABLE) };
-    if table.usable() != usable {
-        remake_read_table(table, usable);
+    // SAFETY: not held past this line.
+    if unsafe { READ_TABLE.borrow() }.usable() != usable {
+        remake_read_table(usable);
     }
-    table
+    // SAFETY: the cell is written only just above and in [`firmware_main`], before the first list. A
+    // record's sink asks for the channels every list runs with, so none is remade while one reads it.
+    unsafe { READ_TABLE.borrow() }
 }
 
 #[cold]
 #[inline(never)]
-fn remake_read_table(table: &mut dm::ReadTable, usable: u32) {
-    *table = dm::ReadTable::new(usable);
+fn remake_read_table(usable: u32) {
+    READ_TABLE.set(dm::ReadTable::new(usable));
 }
 
 /// A gather row's whole tiles ([`record::Sink::row`]) as RISCV B reads them: one small function,
@@ -176,7 +177,7 @@ fn read_l1(me: (u8, u8), w: &[u32; 8]) -> Result<(), u32> {
 #[inline(always)]
 fn read_l1_at(me: (u8, u8), at: (u8, u8), from: u32, to: u32, len: u32) -> Result<(), u32> {
     use tt_isa::noc::niu::{DramRequest, Endpoint};
-    let txn = read_txn();
+    let txn = READ_TXN.get();
     let from = Endpoint {
         x: at.0,
         y: at.1,
@@ -193,7 +194,7 @@ fn read_l1_at(me: (u8, u8), at: (u8, u8), from: u32, to: u32, len: u32) -> Resul
 /// Every refusal is `Entry::decode`'s, code for code (`tt_isa::dm`'s tests hold the two equal).
 #[inline(always)]
 fn read_one(me: (u8, u8), usable: u32, w: &[u32; 8]) -> Result<(), u32> {
-    let txn = read_txn();
+    let txn = READ_TXN.get();
     let plan = dm::ReadPlan::new(usable, me, txn);
     match plan.read_from(read_table(usable), w[1], w[2], w[3], w[4], w[5])? {
         Some(r) => noc::issue_dram_read(r, txn),

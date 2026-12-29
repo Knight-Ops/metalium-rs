@@ -72,7 +72,7 @@ fn stamps_entry(word: u32, op: u32) -> bool {
 /// What [`noc::read_bytes`] had counted at RISCV B's last `READ_BYTES` mark ([`read_mark`]),
 /// less what did not fit the mark's detail. In local data RAM, set before the first list.
 #[link_section = ".local"]
-static mut READ_MARKED: u32 = 0;
+static READ_MARKED: LocalCell<u32> = LocalCell::new(0);
 
 /// RISCV B's `READ_BYTES` mark (`tt_isa::mailbox::trace::READ_BYTES`): the GDDR bytes it issued
 /// since its last mark, stamped when `stamp`. Taken whenever a list is traced, stamped or not, so a
@@ -92,11 +92,9 @@ fn read_mark(stamp: bool) {
 fn read_mark_now(stamp: bool) {
     use tt_isa::mailbox::trace as ev;
     if trace_mode() != 0 {
-        // SAFETY: as `pump_slot`.
-        let marked = unsafe { READ_MARKED };
+        let marked = READ_MARKED.get();
         let units = (noc::read_bytes().wrapping_sub(marked) >> ev::READ_UNIT_SHIFT).min(ev::DETAIL_MAX);
-        // SAFETY: as above.
-        unsafe { READ_MARKED = marked.wrapping_add(units << ev::READ_UNIT_SHIFT) };
+        READ_MARKED.set(marked.wrapping_add(units << ev::READ_UNIT_SHIFT));
         trace(stamp, ev::READ_BYTES, units);
     }
 }
@@ -120,17 +118,17 @@ fn trace_mode() -> u32 {
     trace_word() & dm::trace_mode::MODE
 }
 #[link_section = ".local"]
-static mut TRACE_DEPTH: u32 = 0;
+static TRACE_DEPTH: LocalCell<u32> = LocalCell::new(0);
 // These four are in local data RAM: not in L1, where the profile image has few bytes left, and
 // written at start (`run`), as nothing initialises local data RAM.
 /// `BARRIER` entries the outermost traced list has run (`dm::TRACE_WINDOW`), and that list's window.
 #[link_section = ".local"]
-static mut TRACE_BARRIERS: u32 = 0;
+static TRACE_BARRIERS: LocalCell<u32> = LocalCell::new(0);
 #[link_section = ".local"]
-static mut TRACE_WINDOW: (u32, u32) = (0, 0);
+static TRACE_WINDOW: LocalCell<(u32, u32)> = LocalCell::new((0, 0));
 /// A replay ([`call`]) is running: its chunks are lists of one stamped scope, not each its own.
 #[link_section = ".local"]
-static mut IN_CALL: bool = false;
+static IN_CALL: LocalCell<bool> = LocalCell::new(false);
 
 /// Begin one of B's waits that is no entry of its own, `wait`: a trace's fetch, a pair's start or its
 /// wait for its writer, a prefetch wait (`dm::trace_mode::FETCH`, `PAIR_START`, `WRITER_WAIT`,
@@ -187,8 +185,8 @@ fn window_open(barrier: bool) -> bool {
 /// [`window_open`] on B, once in the image.
 #[cfg_attr(feature = "profile", inline(never))]
 fn b_window_open(barrier: bool) -> bool {
-    let (lo, hi) = unsafe { TRACE_WINDOW };
-    let b = unsafe { TRACE_BARRIERS };
+    let (lo, hi) = TRACE_WINDOW.get();
+    let b = TRACE_BARRIERS.get();
     hi == 0 || (lo <= b && b < hi) && (barrier || !window_bare(lo, b))
 }
 
@@ -197,12 +195,10 @@ fn b_window_open(barrier: bool) -> bool {
 #[cold]
 #[inline(never)]
 fn begin_trace_scope(count: u32) {
-    // SAFETY: one core, no interrupts.
-    unsafe { TRACE_BARRIERS = 0 };
+    TRACE_BARRIERS.set(0);
     if !IS_NC {
         let window = take_window(rd(M.at(dm::TRACE_WINDOW)));
-        // SAFETY: as above.
-        unsafe { TRACE_WINDOW = window };
+        TRACE_WINDOW.set(window);
     }
     if TOTALS_BUILT {
         totals_begin();
@@ -228,8 +224,8 @@ fn end_trace_scope(me: (u8, u8), count: u32, result: Result<(), u32>) -> Result<
 #[cold]
 #[inline(never)]
 fn count_barrier(wait: u32, stands_for: u32) {
-    // SAFETY: one core, no interrupts.
-    unsafe { TRACE_BARRIERS += if wait == 1 { stands_for } else { 1 } };
+    let counted = if wait == 1 { stands_for } else { 1 };
+    TRACE_BARRIERS.set(TRACE_BARRIERS.get() + counted);
 }
 
 /// Begin a traced list ([`run_entries_based`]): whether it is the outermost, a stamped scope of its
@@ -237,14 +233,12 @@ fn count_barrier(wait: u32, stands_for: u32) {
 #[cold]
 #[inline(never)]
 fn list_begin(count: u32) -> bool {
-    // SAFETY: one core, no interrupts.
-    let outer = unsafe { TRACE_DEPTH == 0 && !IN_CALL };
+    let outer = TRACE_DEPTH.get() == 0 && !IN_CALL.get();
     if outer {
         begin_trace_scope(count);
         read_mark(true);
     }
-    // SAFETY: as above.
-    unsafe { TRACE_DEPTH += 1 };
+    TRACE_DEPTH.set(TRACE_DEPTH.get() + 1);
     outer
 }
 
@@ -252,8 +246,7 @@ fn list_begin(count: u32) -> bool {
 #[cold]
 #[inline(never)]
 fn list_end(me: (u8, u8), outer: bool, count: u32, result: Result<(), u32>) -> Result<(), u32> {
-    // SAFETY: one core, no interrupts.
-    unsafe { TRACE_DEPTH -= 1 };
+    TRACE_DEPTH.set(TRACE_DEPTH.get() - 1);
     if outer {
         end_trace_scope(me, count, result)
     } else {
@@ -264,7 +257,7 @@ fn list_end(me: (u8, u8), outer: bool, count: u32, result: Result<(), u32>) -> R
 /// The window's flags (`dm::TRACE_WINDOW_LEAD_BARE`, `dm::TRACE_WINDOW_BARE`), read with it. In
 /// local data RAM; only a `profile` image keeps them.
 #[link_section = ".local"]
-static mut TRACE_BARE: u32 = 0;
+static TRACE_BARE: LocalCell<u32> = LocalCell::new(0);
 
 /// A window word's `(lo, hi)`, its flags kept for [`window_bare`] (a `profile` image's). Without
 /// stamps the word is read as it always was.
@@ -274,8 +267,7 @@ fn take_window(w: u32) -> (u32, u32) {
         return (w & 0xFFFF, w >> 16);
     }
     let (lo, hi, flags) = dm::trace_window(w);
-    // SAFETY: one core, no interrupts.
-    unsafe { TRACE_BARE = flags };
+    TRACE_BARE.set(flags);
     (lo, hi)
 }
 
@@ -286,7 +278,6 @@ fn window_bare(lo: u32, b: u32) -> bool {
     if !STAMPS {
         return false;
     }
-    // SAFETY: one core, no interrupts.
-    let flags = unsafe { TRACE_BARE };
+    let flags = TRACE_BARE.get();
     flags & dm::TRACE_WINDOW_BARE != 0 || flags & dm::TRACE_WINDOW_LEAD_BARE != 0 && b == lo
 }

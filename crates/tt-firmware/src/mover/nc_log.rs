@@ -26,7 +26,7 @@ fn arm_nc_log() {
 /// NC's entry log's state, in local data RAM: the words used and the records lost (each also in
 /// the log's header), and the tag and clock of the last record.
 #[link_section = ".local"]
-static mut NC_LOG: [u32; 4] = [0; 4];
+static NC_LOG: LocalCell<[u32; 4]> = LocalCell::new([0; 4]);
 
 /// Begin a logged list on NC: the header's counts read through a fence (the host zeroes them when
 /// it reads the log, past this core's L0 cache), and an anchor.
@@ -40,10 +40,7 @@ fn nc_log_begin() {
 #[inline(never)]
 fn nc_log_load() {
     publish();
-    // SAFETY: one core, no interrupts.
-    unsafe {
-        NC_LOG = [rd(dm::nc::LOG), rd(dm::nc::LOG + 4), u32::MAX, 0];
-    }
+    NC_LOG.set([rd(dm::nc::LOG), rd(dm::nc::LOG + 4), u32::MAX, 0]);
 }
 
 /// Where the log's next `words` words go, counted as used, or 0 if they do not fit, a record counted
@@ -51,17 +48,14 @@ fn nc_log_load() {
 #[inline(never)]
 fn nc_log_take(words: u32) -> u32 {
     use dm::nc_log as l;
-    // SAFETY: one core, no interrupts.
-    let state = unsafe { &mut *core::ptr::addr_of_mut!(NC_LOG) };
-    let used = state[0];
+    let [used, lost, tag, clock] = NC_LOG.get();
     if l::HEADER_WORDS + used + words > dm::nc::LOG_WORDS {
-        state[1] += 1;
         // The next record is not of this one's run.
-        state[2] = u32::MAX;
-        wr(dm::nc::LOG + 4, state[1]);
+        NC_LOG.set([used, lost + 1, u32::MAX, clock]);
+        wr(dm::nc::LOG + 4, lost + 1);
         return 0;
     }
-    state[0] = used + words;
+    NC_LOG.set([used + words, lost, tag, clock]);
     wr(dm::nc::LOG, used + words);
     dm::nc::LOG as u32 + 4 * (l::HEADER_WORDS + used)
 }
@@ -105,7 +99,7 @@ fn nc_entry_noted(word: u32, op: u32, w1: u32, w2: u32, w3: u32, w6: u32) -> Res
 /// [`settle_multicasts`], logged if NC has a run's acknowledgements to count.
 #[inline(never)]
 fn nc_log_settled() -> Result<(), u32> {
-    if mcast_run().acks != 0 {
+    if MCAST_RUN.get().acks != 0 {
         nc_log(dm::nc_log::tag(dm::nc_log::SETTLE, 0));
     }
     settle_multicasts()
@@ -130,8 +124,7 @@ fn nc_log_end() -> Result<(), u32> {
 fn nc_log(tag: u32) {
     use dm::nc_log as l;
     let now = wall_clock();
-    // SAFETY: one core, no interrupts.
-    let [_, _, last_tag, last] = unsafe { NC_LOG };
+    let [_, _, last_tag, last] = NC_LOG.get();
     let begin = tag == l::tag(l::ANCHOR, 0);
     let late = !begin && now.wrapping_sub(last) >= l::REANCHOR_CYCLES;
     if !begin && !late && tag == last_tag && l::coalesces(tag) {
@@ -148,19 +141,41 @@ fn nc_log(tag: u32) {
     if !begin {
         wr(u64::from(at), l::record(tag, now));
     }
-    // SAFETY: as above.
-    unsafe {
-        NC_LOG[2] = tag;
-        NC_LOG[3] = now;
-    }
+    let [used, lost, ..] = NC_LOG.get();
+    NC_LOG.set([used, lost, tag, now]);
 }
 
-/// The counter table NC took up ([`dm::nc_counters`]), in local data RAM: its generation, the
-/// reads' count (0 under a refused table or none), the reads, and whether the pair being run was
-/// sampled as it was taken.
+/// The counter table NC took up ([`dm::nc_counters`]).
+struct Counters {
+    generation: LocalCell<u32>,
+    /// The reads' count: 0 under a refused table or none.
+    count: LocalCell<u32>,
+    reads: [LocalCell<u32>; dm::nc_counters::MAX_READS as usize],
+    /// Whether the pair being run was sampled as it was taken.
+    sampled: LocalCell<bool>,
+}
+
+/// In local data RAM, emptied before the first list ([`empty_pump`]).
 #[link_section = ".local"]
-static mut COUNTERS: (u32, u32, [u32; dm::nc_counters::MAX_READS as usize], bool) =
-    (0, 0, [0; dm::nc_counters::MAX_READS as usize], false);
+static COUNTERS: Counters = Counters {
+    generation: LocalCell::new(0),
+    count: LocalCell::new(0),
+    reads: [const { LocalCell::new(0) }; dm::nc_counters::MAX_READS as usize],
+    sampled: LocalCell::new(false),
+};
+
+impl Counters {
+    /// No table taken up.
+    #[inline(always)]
+    fn clear(&self) {
+        self.generation.set(0);
+        self.count.set(0);
+        for read in &self.reads {
+            read.set(0);
+        }
+        self.sampled.set(false);
+    }
+}
 
 /// NC, as it takes a pair: the clock [`nc_clock`] gives, and first, in a profile image whose entry
 /// log B armed for the pair, a `BEGIN` sample ([`dm::nc_counters`]). One line where `nc_clock()`
@@ -178,8 +193,7 @@ fn nc_take_pair() -> u32 {
 #[inline(never)]
 fn nc_begin_sample() {
     let n = if nc_log_armed() { nc_counters_ready() } else { 0 };
-    // SAFETY: one core, no interrupts.
-    unsafe { COUNTERS.3 = n != 0 };
+    COUNTERS.sampled.set(n != 0);
     if n != 0 {
         nc_sample(dm::nc_counters::BEGIN, n);
     }
@@ -210,10 +224,9 @@ fn nc_pair_done() {
 #[cold]
 #[inline(never)]
 fn nc_end_sample() {
-    // SAFETY: one core, no interrupts.
-    if unsafe { COUNTERS.3 } {
-        unsafe { COUNTERS.3 = false };
-        nc_sample(dm::nc_counters::END_KIND, unsafe { COUNTERS.1 });
+    if COUNTERS.sampled.get() {
+        COUNTERS.sampled.set(false);
+        nc_sample(dm::nc_counters::END_KIND, COUNTERS.count.get());
     }
 }
 
@@ -231,39 +244,34 @@ fn nc_counters_ready() -> u32 {
     if generation == 0 {
         return 0;
     }
-    // SAFETY: one core, no interrupts; nothing else holds the table while it is taken up.
-    let t = unsafe { &mut *core::ptr::addr_of_mut!(COUNTERS) };
-    if generation == t.0 {
-        return t.1;
+    if generation == COUNTERS.generation.get() {
+        return COUNTERS.count.get();
     }
     let counts = rd(c::COUNTS);
     let (n, m) = (counts & 0xff, counts >> 8);
     let refused = if n == 0 || n > c::MAX_READS || m > c::MAX_WRITES {
         c::BAD_COUNTS
     } else {
-        nc_counters_take(&mut t.2, n, m)
+        nc_counters_take(n, m)
     };
     let n = if refused == 0 { n } else { 0 };
-    t.0 = generation;
-    t.1 = n;
-    t.3 = false;
+    COUNTERS.generation.set(generation);
+    COUNTERS.count.set(n);
+    COUNTERS.sampled.set(false);
     wr(c::REFUSED, refused);
     wr(c::LOADED, generation);
     n
 }
 
-/// Check a table's `n` reads, kept in `reads`, and `m` writes, and only then make the writes: 0, or
+/// Check a table's `n` reads, kept in [`COUNTERS`], and `m` writes, and only then make the writes: 0, or
 /// 1 + the index of the first access refused, the writes' after the reads'.
 #[inline(always)]
-fn nc_counters_take(
-    reads: &mut [u32; dm::nc_counters::MAX_READS as usize],
-    n: u32,
-    m: u32,
-) -> u32 {
+fn nc_counters_take(n: u32, m: u32) -> u32 {
     use dm::nc_counters as c;
-    for (i, slot) in (0..n).zip(reads.iter_mut()) {
-        *slot = nc_address(c::READS as u32 + 4 * i, false);
-        if *slot == 0 {
+    for (i, slot) in (0..n).zip(&COUNTERS.reads) {
+        let a = nc_address(c::READS as u32 + 4 * i, false);
+        slot.set(a);
+        if a == 0 {
             return 1 + i;
         }
     }
@@ -307,11 +315,9 @@ fn nc_sample(kind: u32, n: u32) {
         return;
     }
     nc_log_clock(at, l::tag(kind, n), now);
-    // SAFETY: as `nc_counters_ready`.
-    let reads = unsafe { &*core::ptr::addr_of!(COUNTERS.2) };
     let mut at = at + 8;
-    for &r in reads.iter().take(n as usize) {
-        wr(u64::from(at), rd(u64::from(r)));
+    for read in COUNTERS.reads.iter().take(n as usize) {
+        wr(u64::from(at), rd(u64::from(read.get())));
         at += 4;
     }
 }

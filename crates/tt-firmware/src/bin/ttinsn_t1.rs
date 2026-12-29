@@ -235,17 +235,16 @@ fn enable_gathering() {
 
 #[no_mangle]
 pub extern "Rust" fn firmware_main() -> ! {
-    // SAFETY: fixed aligned scratch words; the hooks are set before the runner
-    // starts and never again.
+    // SAFETY: fixed aligned scratch words.
     unsafe {
         l1_write32(FUSED, 0);
         for band in 0..BANDS {
             l1_write32(CHECKSUMS + 4 * band as u64, 0);
         }
         l1_write32(STAMP, STAMP_VALUE);
-        experiment::TRY_PUSH = Some(try_push);
-        experiment::AFTER_RETIRE = Some(after_retire);
     }
+    experiment::TRY_PUSH.set(Some(try_push));
+    experiment::AFTER_RETIRE.set(Some(after_retire));
     publish();
     // SAFETY: a fixed aligned scratch word.
     if unsafe { l1_read32(MODE) } & FLAG_GATHERING_ON != 0 {
@@ -253,7 +252,7 @@ pub extern "Rust" fn firmware_main() -> ! {
         // run's bits across the core's reset (ttsim does), and a measurement
         // "with gathering on" must not depend on what ran before it.
         enable_gathering();
-        unsafe { experiment::KEEP_GATHERING = true };
+        experiment::KEEP_GATHERING.set(true);
     }
     corpus::run_role::<RiscvT1, Thread1>()
 }

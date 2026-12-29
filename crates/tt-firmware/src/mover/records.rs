@@ -11,7 +11,7 @@
 fn record_entry(me: (u8, u8), usable: u32, e: [u32; 8]) -> Result<(), u32> {
     if !IS_NC {
         return if e[0] == op::READ {
-            read_general(me, usable, &e, read_txn())
+            read_general(me, usable, &e, READ_TXN.get())
         } else {
             exec(me, usable, e)
         };
@@ -73,12 +73,11 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
                 pump_finish()?;
                 read_mark(in_window());
                 *pump_slot() = Some(c);
-                // SAFETY: as `pump_slot`.
-                unsafe { PUMP_AT = (me, usable) };
+                PUMP_AT.set((me, usable));
                 pump(dm::TILE_IN_FLIGHT_CAP);
                 return Ok(());
             }
-            set_read_txn(PREFETCH_TXN);
+            READ_TXN.set(PREFETCH_TXN);
         }
         // A weight stream's reads at the stream cap, B's own cap again after (requests may be in
         // flight either way: the room is counted again).
@@ -98,8 +97,8 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
         let mut sink = PlannedReads {
             me,
             usable,
-            txn: read_txn(),
-            plan: dm::ReadPlan::new(usable, me, read_txn()),
+            txn: READ_TXN.get(),
+            plan: dm::ReadPlan::new(usable, me, READ_TXN.get()),
             table: read_table(usable),
             #[cfg(feature = "profile")]
             probe: if GATHER_PROBE { dm::probe_gather::modes(rd(M.at(dm::PROBE_GATHER))) } else { 0 },
@@ -109,7 +108,7 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
             noc::set_cap_in_flight(TXN, own);
         }
         if prefetch {
-            set_read_txn(TXN);
+            READ_TXN.set(TXN);
         }
         result
     }

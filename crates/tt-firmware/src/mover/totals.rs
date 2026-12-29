@@ -67,29 +67,40 @@ fn stalled(seen: noc::Stalls, now: noc::Stalls, traced: bool) {
 /// the window is open, so a row never holds another op's. In local data RAM, set by [`totals_begin`]
 /// before a row is written.
 struct Totals {
-    sums: [u32; dm::b_totals::COUNT],
+    sums: [LocalCell<u32>; dm::b_totals::COUNT],
     /// `noc::room(TXN)` at the last barrier.
-    room: u32,
-    released: u32,
+    room: LocalCell<u32>,
+    released: LocalCell<u32>,
     /// The cycles of `sums` added since the last barrier, by [`spent`], [`spent_at`] and
     /// [`entry_spent`]: with the room and register waits, what an entry's own time leaves out
     /// ([`inside`]).
-    counted: u32,
+    counted: LocalCell<u32>,
 }
 #[link_section = ".local"]
-static mut TOTALS: Totals = Totals {
-    sums: [0; dm::b_totals::COUNT],
-    room: 0,
-    released: 0,
-    counted: 0,
+static TOTALS: Totals = Totals {
+    sums: [const { LocalCell::new(0) }; dm::b_totals::COUNT],
+    room: LocalCell::new(0),
+    released: LocalCell::new(0),
+    counted: LocalCell::new(0),
 };
 
-const TOTALS_BUILT: bool = STAMPS && !IS_NC && !GATHER_PROBE;
+impl Totals {
+    /// Add `n` to sum `what`.
+    #[inline(always)]
+    fn add(&self, what: usize, n: u32) {
+        let sum = &self.sums[what];
+        sum.set(sum.get().wrapping_add(n));
+    }
 
-fn totals() -> &'static mut Totals {
-    // SAFETY: one core, no interrupts; every reference is dropped before the next is made.
-    unsafe { &mut *core::ptr::addr_of_mut!(TOTALS) }
+    /// Add `cycles` to sum `what`, counted as time an entry's own leaves out.
+    #[inline(always)]
+    fn spend(&self, what: usize, cycles: u32) {
+        self.add(what, cycles);
+        self.counted.set(self.counted.get().wrapping_add(cycles));
+    }
 }
+
+const TOTALS_BUILT: bool = STAMPS && !IS_NC && !GATHER_PROBE;
 
 /// The clock a sum is taken from ([`spent`]); 0 where none is kept.
 #[inline(always)]
@@ -105,10 +116,7 @@ fn since_now() -> u32 {
 #[inline(always)]
 fn spent(what: dm::b_totals::What, since: u32) {
     if TOTALS_BUILT {
-        let t = totals();
-        let cycles = wall_clock().wrapping_sub(since);
-        t.sums[what as usize] = t.sums[what as usize].wrapping_add(cycles);
-        t.counted = t.counted.wrapping_add(cycles);
+        TOTALS.spend(what as usize, wall_clock().wrapping_sub(since));
     }
 }
 
@@ -117,10 +125,7 @@ fn spent(what: dm::b_totals::What, since: u32) {
 #[inline(never)]
 fn spent_at(what: usize, since: u32) {
     if TOTALS_BUILT {
-        let t = totals();
-        let cycles = wall_clock().wrapping_sub(since);
-        t.sums[what] = t.sums[what].wrapping_add(cycles);
-        t.counted = t.counted.wrapping_add(cycles);
+        TOTALS.spend(what, wall_clock().wrapping_sub(since));
     }
 }
 
@@ -167,8 +172,9 @@ fn register() -> u32 {
 /// included: what an entry's own time leaves out ([`entry_spent`]).
 #[inline(always)]
 fn inside() -> u32 {
-    totals()
+    TOTALS
         .counted
+        .get()
         .wrapping_add(room())
         .wrapping_add(register())
 }
@@ -191,10 +197,8 @@ fn entry_spent(op: u32, begun: (u32, u32)) {
         .wrapping_sub(begun.0)
         .wrapping_sub(inside().wrapping_sub(begun.1));
     let sum = usize::from(op_kind(op) & KIND_USE).wrapping_sub(1);
-    let t = totals();
-    if let Some(sum) = t.sums.get_mut(sum) {
-        *sum = sum.wrapping_add(own);
-        t.counted = t.counted.wrapping_add(own);
+    if sum < TOTALS.sums.len() {
+        TOTALS.spend(sum, own);
     }
 }
 
@@ -202,12 +206,13 @@ fn entry_spent(op: u32, begun: (u32, u32)) {
 #[cold]
 #[inline(never)]
 fn totals_begin() {
-    *totals() = Totals {
-        sums: [0; dm::b_totals::COUNT],
-        room: room(),
-        released: wall_clock(),
-        counted: 0,
-    };
+    let (room, released) = (room(), wall_clock());
+    for sum in &TOTALS.sums {
+        sum.set(0);
+    }
+    TOTALS.room.set(room);
+    TOTALS.released.set(released);
+    TOTALS.counted.set(0);
     #[cfg(feature = "profile")]
     {
         totals_restart();
@@ -230,16 +235,15 @@ fn totals_row(head: &[u32; 8]) {
     if used >= bt::ROWS {
         wr(dm::BATCH_LOG + 4, rd(dm::BATCH_LOG + 4) + 1);
     } else {
-        let t = totals();
-        t.sums[bt::What::Room as usize] = room().wrapping_sub(t.room);
-        t.sums[bt::What::Register as usize] = register();
+        TOTALS.sums[bt::What::Room as usize].set(room().wrapping_sub(TOTALS.room.get()));
+        TOTALS.sums[bt::What::Register as usize].set(register());
         let sat_out = if head[4] == 1 { bt::SAT_OUT } else { 0 };
         let at = bt::row(used);
-        wr(at, unsafe { TRACE_BARRIERS } | sat_out);
-        wr(at + 4, t.released);
+        wr(at, TRACE_BARRIERS.get() | sat_out);
+        wr(at + 4, TOTALS.released.get());
         row_arrived(at, arrived);
-        for (k, &v) in t.sums.iter().enumerate() {
-            wr(at + 12 + 4 * k as u64, v);
+        for (k, sum) in TOTALS.sums.iter().enumerate() {
+            wr(at + 12 + 4 * k as u64, sum.get());
         }
         wr(dm::BATCH_LOG, used + 1);
     }
@@ -252,7 +256,8 @@ fn totals_row(head: &[u32; 8]) {
 #[inline(always)]
 fn totals_restart() {
     noc::clear_register(TXN);
-    *split_clocks() = [0; 2];
+    SPLIT_CLOCKS[0].set(0);
+    SPLIT_CLOCKS[1].set(0);
 }
 
 /// [`totals_row`]'s arrival clock, and the deferred wait's clocks after the sums
@@ -261,7 +266,7 @@ fn totals_restart() {
 fn row_arrived(at: u64, arrived: u32) {
     use dm::b_totals as bt;
     wr(at + 8, arrived);
-    let [from, to] = *split_clocks();
-    wr(at + 4 * u64::from(bt::WAITED), from);
-    wr(at + 4 * u64::from(bt::WAITED) + 4, to);
+    let [from, to] = &SPLIT_CLOCKS;
+    wr(at + 4 * u64::from(bt::WAITED), from.get());
+    wr(at + 4 * u64::from(bt::WAITED) + 4, to.get());
 }
