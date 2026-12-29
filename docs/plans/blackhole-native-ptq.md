@@ -128,7 +128,7 @@ SmolLM2's bank and mixes and Glimmer's moments are deleted. The bank can go once
 - **Rank mixes on held-out text and hold them to the gate's own prompts.** The two disagree in both directions: SmolLM2's prompts
   were the easier set, Glimmer's the harder.
 - **Compare arms on one build,** with the same saved setup: a build that differs in anything times other block choices.
-- **A two-card test ended by its time limit breaks the next job on the cards.** Raise its limit in `xtask/src/silicon.rs` first.
+- **A two-card test ended by its time limit breaks the next job on the cards.** Raise its limit in `xtask/src/silicon/long.rs` first.
 - **A narrower weight can fall off a fast path** that was only written for BFP8, as the weight stream was. Compare the chunk as well as the
   decode step, and look for a product whose route changed.
 - **ttsim has no BFP2 product** ([ttsim-divergence.md](../learnings/ttsim-divergence.md) row 121): those run on a card only.

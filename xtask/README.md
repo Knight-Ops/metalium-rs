@@ -53,7 +53,7 @@ cargo xtask silicon --smoke --release --device 0
 |---|---|
 | `--device N\|all` | The card (default 0). `all` runs the selection on each card in turn, which only multi-card work needs. |
 | `--filter S` | Tests whose `binary::test` name contains `S`; repeatable, run in that order. A filter that matches nothing fails the run. |
-| `--smoke` | Adds the `SMOKE` filters of `src/silicon.rs`: the everyday check of burn-tt against burn-flex, and the only routine run of the model workloads. |
+| `--smoke` | Adds the `SMOKE` filters of `src/silicon/smoke.rs`: the everyday check of burn-tt against burn-flex, and the only routine run of the model workloads. |
 | `--include-ignored` | Also runs `#[ignore]` probes. |
 | `--keep-going` | Continues after a failure. The default is to stop, because a failed gate may leave the card in a bad state. |
 | `--timeout-secs N` | The limit of a test (120 s). Without it, the gates in `LONG` have their own. |
@@ -73,7 +73,7 @@ wrapper that takes the lock runs the command with `TT_LOCK_CARD` (`0`, `1` or `a
 addresses, for `card-reset`) set. The wrapper is the host's own (`tt-lock.sh 0|1|all cmd...`), not part of this
 repository. Under `0` or `1` the other card may be busy, so xtask refuses another `--device`, `--device all`, a
 `TT_TOPOLOGY` that names the other card, and tests known to open both (`TWO_CARD_BINARIES` and `TWO_CARD_WORDS` in
-`src/silicon.rs`). A test those names miss is refused when it opens the other card, by `tt-kmd`'s development feature
+`src/silicon/lock.rs`). A test those names miss is refused when it opens the other card, by `tt-kmd`'s development feature
 `dev-lock`.
 
 ## Performance tools
