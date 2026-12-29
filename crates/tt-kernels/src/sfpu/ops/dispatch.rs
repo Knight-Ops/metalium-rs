@@ -5,6 +5,7 @@ use tt_isa::isa::Instruction;
 use crate::kind;
 
 use super::super::kernel::{bias_row, Operands, A_ROW, B_ROW, OUT_ROW};
+use super::super::op_kind::SfpuOp;
 use super::super::{Cond, Format, LReg, Program};
 use super::binary::{binary_body, binary_constants, divide, staged};
 use super::erf::{erf_program, gelu_exp_program, gelu_program};
@@ -103,7 +104,7 @@ pub fn code_for(
         Broadcast::None => code2(kind, scalars),
         _ if !broadcasts(kind) => None,
         // A chain's links are same-shape programs: a column is copied out first, a row is not.
-        Broadcast::Row if super::chain::is_chain(kind) => None,
+        Broadcast::Row if super::chain::interned(kind).is_some() => None,
         Broadcast::Block => code2(kind, scalars),
         Broadcast::Col => {
             let (_, math) = code2(kind, scalars)?;
@@ -144,15 +145,15 @@ pub fn program2(kind: u32, scalars: [f32; 2]) -> Option<(Operands, Vec<Instructi
 
 /// [`program2`] as a role's slot holds it ([`code_for`]).
 pub fn code2(kind: u32, scalars: [f32; 2]) -> Option<(Operands, crate::code::Code)> {
-    if super::chain::is_chain(kind) {
-        return super::chain::code(kind);
+    if let Ok(SfpuOp::Chain(id)) = SfpuOp::try_from(kind) {
+        return Some((operands(kind)?, id.chain().code()?));
     }
     if !fill_kept(kind, scalars) {
         return None;
     }
     // The approximate programs (`approx.rs`).
-    if let Some(code) = super::approx::code(kind) {
-        return Some((operands(kind)?, code));
+    if let Ok(SfpuOp::Approx(op)) = SfpuOp::try_from(kind) {
+        return Some((operands(kind)?, super::approx::code(op)));
     }
     if (kind_sfpu::HARDWARE_ROUND..kind_sfpu::HARDWARE_ROUND + 6).contains(&kind) {
         use tt_isa::numerics::stochastic::{Precision, Rounding};

@@ -40,6 +40,7 @@ pub mod interp;
 pub mod kernel;
 pub mod macro_sched;
 pub mod norm;
+pub mod op_kind;
 pub mod ops;
 pub mod reduce;
 pub mod round;
@@ -192,7 +193,7 @@ std::thread_local! {
 /// computed: each whole-tile row loop (`for_each_row_group(64, ..)`) runs only the row groups
 /// that hold them ([`reduce::row_offsets`]), unrolled, and the other rows of `Dst` are left as
 /// they were. Only for a program that never moves a value between row groups (a lanewise
-/// element-wise kind, `ops::row_limited`): the computed rows then keep their bits.
+/// element-wise kind, `ops::row_limited_at`): the computed rows then keep their bits.
 pub fn with_rows<R>(rows: u32, f: impl FnOnce() -> R) -> R {
     assert!((1..=32).contains(&rows), "{rows} rows of a tile");
     let old = ROWS.with(|r| r.replace(rows));
@@ -209,7 +210,7 @@ pub(crate) fn row_limit() -> u32 {
 /// `f`'s programs, built for tiles of which only column 0 is read: each whole-tile row loop runs only
 /// the row groups that hold it (face 0's and face 2's even-column loads, 8 of 32: the bases
 /// [`Program::broadcast_col0`] reads), unrolled; the other columns of the output are left as `Dst`
-/// held them. Only for a lanewise kind (`ops::row_limited`), whose computed lanes then keep their
+/// held them. Only for a lanewise kind (`ops::row_limited_at`), whose computed lanes then keep their
 /// bits, and whose every reader reads column 0 alone (a column broadcast, a column's state).
 pub fn with_col0<R>(f: impl FnOnce() -> R) -> R {
     let old = COL0.with(|c| c.replace(true));

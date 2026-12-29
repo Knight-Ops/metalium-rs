@@ -1,5 +1,7 @@
 //! Every op's longest run fits a program slot.
 
+use crate::kind;
+
 use super::super::*;
 use crate::sfpu::kernel::{plan_layout, roles_code};
 

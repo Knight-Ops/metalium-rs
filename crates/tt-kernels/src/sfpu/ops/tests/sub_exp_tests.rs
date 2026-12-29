@@ -1,5 +1,7 @@
 //! Kinds that fuse two ops against the ops one by one, and staged programs against their bodies.
 
+use crate::kind;
+
 use super::super::binary::binary_body;
 use super::super::*;
 use crate::sfpu::kernel::{A_ROW, B_ROW, OUT_ROW};

@@ -1,6 +1,8 @@
 //! What the online attention's SFPU steps execute a tile, trimmed and not (`MEASURE` lines for the
 //! trim's prediction; asserts only that each trim executes fewer).
 
+use crate::kind;
+
 use super::super::*;
 use crate::sfpu::kernel::OUT_ROW;
 use crate::sfpu::Program;

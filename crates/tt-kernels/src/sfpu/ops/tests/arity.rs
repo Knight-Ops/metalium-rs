@@ -1,5 +1,7 @@
 //! `operands` against the programs.
 
+use crate::kind;
+
 use super::super::*;
 
 /// `operands` says what `program` builds, for every kind there is: the

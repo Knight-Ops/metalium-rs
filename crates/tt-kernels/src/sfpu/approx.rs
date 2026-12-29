@@ -45,6 +45,7 @@
 //! silicon-only `approx_per_tile_saving` in `silicon_perf` measures the time.
 
 use super::kernel::{A_ROW, B_ROW, OUT_ROW};
+use super::op_kind::{ApproxOp, SfpuOp};
 use super::ops::kind_sfpu;
 use super::{Cond, ConfigLReg, Format, LReg, Program};
 use crate::code::Code;
@@ -80,14 +81,11 @@ pub mod kind {
     /// `a sigmoid(a) b`, [`super::SILU_MUL_APPROX_BOUND`]. No mode picks it (it is not of
     /// [`super::TWINS`]): the caller of an op whose result is rounded to BF16 names it.
     pub const SILU_MUL: u32 = 0x1d6;
-    /// The first and last Approx kind.
-    pub const FIRST: u32 = EXP;
-    pub const LAST: u32 = SILU_MUL;
 }
 
 /// Whether `kind` is one of this module's programs.
-pub const fn is_approx(kind: u32) -> bool {
-    kind >= kind::FIRST && kind <= kind::LAST
+pub fn is_approx(kind: u32) -> bool {
+    matches!(SfpuOp::try_from(kind), Ok(SfpuOp::Approx(_)))
 }
 
 /// `(precise, approx)` for every op with an Approx program.
@@ -614,18 +612,17 @@ fn gelu_code() -> Code {
     )
 }
 
-/// The Approx program for `kind`, if it is one of this module's.
-pub fn code(kind: u32) -> Option<Code> {
-    Some(match kind {
-        kind::EXP => exp_code(),
-        kind::LOG => log_code(),
-        kind::RECIP => recip_code(),
-        kind::SIGMOID => sigmoid_code(),
-        kind::TANH => tanh_code(),
-        kind::GELU => gelu_code(),
-        kind::SILU_MUL => silu_mul_code(),
-        _ => return None,
-    })
+/// `op`'s program.
+pub fn code(op: ApproxOp) -> Code {
+    match op {
+        ApproxOp::Exp => exp_code(),
+        ApproxOp::Log => log_code(),
+        ApproxOp::Recip => recip_code(),
+        ApproxOp::Sigmoid => sigmoid_code(),
+        ApproxOp::Tanh => tanh_code(),
+        ApproxOp::Gelu => gelu_code(),
+        ApproxOp::SiluMul => silu_mul_code(),
+    }
 }
 
 /// How many instructions the math thread executes running `program` over one

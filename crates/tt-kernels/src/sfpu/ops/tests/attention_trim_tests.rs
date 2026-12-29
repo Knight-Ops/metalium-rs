@@ -1,6 +1,8 @@
 //! The online attention's SFPU trim (`attention::OnlineTrim`): its programs against the ones they
 //! replace, on the host's SFPU interpreter.
 
+use crate::kind;
+
 use super::super::*;
 use crate::sfpu::interp::Vector;
 use crate::sfpu::kernel::{A_ROW, B_ROW, OUT_ROW};
