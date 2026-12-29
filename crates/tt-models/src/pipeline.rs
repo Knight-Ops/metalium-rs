@@ -233,7 +233,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
         let numerics: Vec<_> = numerics.collect();
         let stage = |s: usize| {
             let on = &devices[s * shards..][..shards];
-            let build = || Stage::kept(models[s], s, &shapes, guesses, lanes, on);
+            let build = || Stage::new(models[s], s, &shapes, guesses, lanes, on);
             match numerics[s] {
                 Some(n) => burn_tt::with_numerics(n, build),
                 None => build(),

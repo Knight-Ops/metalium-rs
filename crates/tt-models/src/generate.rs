@@ -188,6 +188,13 @@ impl From<TtError> for GenerateError {
     }
 }
 
+/// Before an eager pass that a build runs ahead of its captures: refused where builds were stopped
+/// (`burn_tt::may_build`), else its time counted as a warm-up's until what is returned is dropped.
+pub(crate) fn warming() -> Result<burn_tt::startup::Span, GenerateError> {
+    burn_tt::may_build()?;
+    Ok(burn_tt::startup::span(burn_tt::startup::Stage::WarmUp))
+}
+
 /// `f` timed as a build event named `label` (`burn_tt::startup::note`), with the tensors it made
 /// and kept beside their sources (`burn_tt::kept_made`): what a warm-up is for, and what a capture
 /// should no longer make.
