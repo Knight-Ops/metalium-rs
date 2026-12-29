@@ -23,9 +23,11 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
+
+use crate::config::BurnTtConfig;
 
 /// One op's counts. `on_device` and `on_host` count calls by where their
 /// result was made; a call whose result is neither (a shape, a view of a
@@ -149,7 +151,7 @@ impl fmt::Display for Report {
 /// Whether the process-wide tables are kept; from the start under `TT_REPORT=1`, which also prints
 /// [`report`] at exit.
 static REPORTING: LazyLock<AtomicBool> = LazyLock::new(|| {
-    let on = std::env::var("TT_REPORT").is_ok_and(|v| v == "1");
+    let on = BurnTtConfig::get().report;
     if on {
         extern "C" fn print() {
             eprintln!("burn-tt report (TT_REPORT=1):\n{}", report());
@@ -594,73 +596,21 @@ fn refuses() -> bool {
     (STRICT_HERE.with(Cell::get) > 0 || strict()) && HOST_OK.with(Cell::get) == 0
 }
 
-/// The process-wide strict state, with the same `u8` values the environment
-/// knob and [`set_strict`] have always used.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StrictState {
-    Unset = 0,
-    Off = 1,
-    On = 2,
-}
-
-impl StrictState {
-    fn from_stored(v: u8) -> Self {
-        match v {
-            0 => Self::Unset,
-            1 => Self::Off,
-            2 => Self::On,
-            // Every writer stores one of the three; keep the old `v == 2`
-            // reading for any other value.
-            _ => Self::Off,
-        }
-    }
-}
+static STRICT: LazyLock<AtomicBool> = LazyLock::new(|| AtomicBool::new(BurnTtConfig::get().strict));
 
 /// Turn strict mode on or off for the process (`TT_STRICT=1` sets it on).
 pub fn set_strict(on: bool) {
-    let state = if on {
-        StrictState::On
-    } else {
-        StrictState::Off
-    };
-    STRICT.store(state as u8, Ordering::Relaxed);
+    STRICT.store(on, Ordering::Relaxed);
 }
 
 /// Is strict mode on ([`set_strict`], or `TT_STRICT=1`)?
 pub fn strict() -> bool {
-    match StrictState::from_stored(STRICT.load(Ordering::Relaxed)) {
-        StrictState::Unset => {
-            let on = std::env::var("TT_STRICT").is_ok_and(|v| v == "1");
-            let state = if on {
-                StrictState::On
-            } else {
-                StrictState::Off
-            };
-            STRICT.store(state as u8, Ordering::Relaxed);
-            on
-        }
-        StrictState::On => true,
-        StrictState::Off => false,
-    }
+    STRICT.load(Ordering::Relaxed)
 }
-
-static STRICT: AtomicU8 = AtomicU8::new(StrictState::Unset as u8);
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn strict_stored_values_keep_the_env_contract() {
-        assert_eq!(StrictState::Unset as u8, 0);
-        assert_eq!(StrictState::Off as u8, 1);
-        assert_eq!(StrictState::On as u8, 2);
-        assert_eq!(StrictState::from_stored(0), StrictState::Unset);
-        assert_eq!(StrictState::from_stored(1), StrictState::Off);
-        assert_eq!(StrictState::from_stored(2), StrictState::On);
-        assert_eq!(StrictState::from_stored(u8::MAX), StrictState::Off);
-    }
 
     #[test]
     fn transfers_are_charged_to_the_innermost_op_and_results_to_their_op() {

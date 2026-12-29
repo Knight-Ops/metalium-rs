@@ -145,6 +145,7 @@ A few things that surprise:
 | `trace.rs`, `trace/`, `resident.rs` | traces; a data set kept on the card |
 | `tp.rs`, `tp/`, `mesh_group.rs`, `mesh_group/`, `mesh_pair.rs`, `distributed.rs` | tensor parallelism, joined devices, the same for two, the all-reduce |
 | `report.rs`, `profile.rs` | what ran where, and for how long |
+| `config.rs` | the environment's settings of the process and of an attachment |
 
 To add an operation, read [adding-an-op.md](../../docs/guide/adding-an-op.md).
 

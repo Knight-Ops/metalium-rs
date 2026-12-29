@@ -412,7 +412,7 @@ mod products {
             let profile = std::env::var_os("TT_PROFILE").map(std::path::PathBuf::from);
             #[cfg(feature = "silicon")]
             if profile.is_some() {
-                s.profile_mode(Some(burn_tt::profile::options_from_env()))
+                s.profile_mode(Some(burn_tt::profile::options_from_env().unwrap()))
                     .unwrap();
             }
             let w = s.upload(&values(0, H * EXPERTS, 7), H, EXPERTS).unwrap();
@@ -785,7 +785,7 @@ mod tail {
             let profile = std::env::var_os("TT_PROFILE").map(std::path::PathBuf::from);
             #[cfg(feature = "silicon")]
             if profile.is_some() {
-                s.profile_mode(Some(burn_tt::profile::options_from_env()))
+                s.profile_mode(Some(burn_tt::profile::options_from_env().unwrap()))
                     .unwrap();
             }
             let source = s.upload(&scores(0, 1, 128, 3), 1, 128).unwrap();

@@ -59,7 +59,7 @@ impl Numerics {
 
     /// `TT_NUMERICS`, if set.
     pub fn from_env() -> Option<Result<Self, TtError>> {
-        std::env::var("TT_NUMERICS").ok().map(|v| Self::parse(&v))
+        crate::config::env("TT_NUMERICS").map(|v| Self::parse(&v))
     }
 
     /// Its name, as `TT_NUMERICS` spells it.

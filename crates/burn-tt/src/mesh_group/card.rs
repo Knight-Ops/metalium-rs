@@ -621,12 +621,11 @@ pub fn serve<T: Bus + Send>(
     // (both are dropped below); a borrow of the group is a job's that holds every card
     // (`MeshCard::all`), so no engine reaches its own meanwhile.
     group.buffers = unsafe { CardBuffers::new(buffers.collect()) };
-    // `TT_PROFILE=<dir>`: the profile mode on every card (as a card on its own,
-    // `crate::profile`), written to `<dir>/card<N>/` (N the mesh's card) when the group detaches.
-    let profile_dir = std::env::var_os("TT_PROFILE").map(std::path::PathBuf::from);
-    if profile_dir.is_some() {
+    // `TT_PROFILE=<dir>`: the profile mode on every card, as on a card on its own.
+    let profile = crate::config::ProfileTo::mode_from_env()?;
+    if profile.is_some() {
         for e in &mut engines {
-            e.profile_mode(Some(crate::profile::options_from_env()))
+            e.profile_mode(Some(crate::profile::options_from_env()?))
                 .map_err(|e| TtError::Device(format!("TT_PROFILE: {e}")))?;
         }
     }
@@ -656,17 +655,9 @@ pub fn serve<T: Bus + Send>(
             Ok::<_, TtError>(())
         })?;
     }
-    if let Some(dir) = profile_dir {
-        for (card, e) in engines.iter_mut().enumerate() {
-            let dir = dir.join(format!("card{card}"));
-            match e.profile_mode(None) {
-                Ok(Some(profile)) => match profile.write(&dir) {
-                    Ok(()) => eprintln!("burn-tt: profile written to {}", dir.display()),
-                    Err(e) => eprintln!("burn-tt: TT_PROFILE: {e}"),
-                },
-                Ok(None) => {}
-                Err(e) => eprintln!("burn-tt: TT_PROFILE: {e}"),
-            }
+    if let Some(dir) = profile {
+        for (device, e) in devices.iter().zip(&mut engines) {
+            dir.write(device.chip, e.profile_mode(None));
         }
     }
     // The engines (and their buffers) go before the mesh, which parks its movers.

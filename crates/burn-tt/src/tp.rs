@@ -491,7 +491,7 @@ where
 }
 
 /// The silicon tensor-parallel engine on `cards` (card 0 first): a session on every tile of each,
-/// configured as every silicon engine is (`server::configure_session`), both links found (waiting
+/// configured as every silicon engine is (`config::SessionConfig`), both links found (waiting
 /// up to 10 s for them to come up), the E1 mover started on both ends, and a gather reserve
 /// growing by `TT_TP_RESERVE_TILES` tiles ([`RESERVE_TILES`]) at least. Each card's session is
 /// opened, and their links found, by `opener` (the kernel driver's, [`crate::opener::KmdOpener`],
@@ -503,6 +503,7 @@ pub(crate) fn card_tp_engine<O: crate::opener::CardOpener>(
     fidelity: Fidelity,
 ) -> impl FnOnce(crate::server::Serve) -> Result<(), TtError> + Send + 'static {
     move |serve| {
+        let config = crate::config::SessionConfig::from_env()?;
         let mut sessions = Vec::new();
         for card in cards {
             let mut s = opener
@@ -510,8 +511,8 @@ pub(crate) fn card_tp_engine<O: crate::opener::CardOpener>(
                 .map_err(|e| crate::error::open_error(card, e))?;
             s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
                 .map_err(TtError::from)?;
-            crate::server::configure_session(&mut s)?;
-            s.set_spread(crate::server::EAGER_SPREAD);
+            config.apply(&mut s);
+            s.set_spread(crate::config::EAGER_SPREAD);
             s.set_capture_spread(Some(tt_kernels::session::Spread::All));
             sessions.push(s);
         }
@@ -531,31 +532,19 @@ pub(crate) fn card_tp_engine<O: crate::opener::CardOpener>(
             })?,
         };
         let mut engine = TpEngine::new(mesh, route, fidelity, 400_000, tiles)?;
-        // `TT_PROFILE=<dir>` (`cargo xtask bench --profile`): both cards in the profile mode,
-        // each card's written to `<dir>/chip<N>/` when the device detaches.
-        let profile_dir = std::env::var("TT_PROFILE").ok();
-        if let Some(p) = &profile_dir {
-            if p.ends_with(".json") {
-                return Err(TtError::unsupported(
-                    "TT_PROFILE=<file>.json (the raw timestamps) is a single card's: name a \
-                     directory for a tensor-parallel device",
-                ));
-            }
+        // `TT_PROFILE=<dir>` (`cargo xtask bench --profile`): both cards in the profile mode.
+        let profile = crate::config::ProfileTo::mode_from_env()?;
+        if profile.is_some() {
             engine
-                .profile_mode_cards(Some(crate::profile::options_from_env()))
+                .profile_mode_cards(Some(crate::profile::options_from_env()?))
                 .map_err(|e| TtError::Device(format!("TT_PROFILE: {e}")))?;
         }
         serve.serve(&mut engine);
-        if let Some(p) = profile_dir {
+        if let Some(dir) = profile {
             match engine.profile_mode_cards(None) {
                 Ok(profiles) => {
-                    for (card, profile) in cards.iter().zip(&profiles) {
-                        let dir = std::path::PathBuf::from(p.replace("{chip}", &card.to_string()))
-                            .join(format!("chip{card}"));
-                        match profile.write(&dir) {
-                            Ok(()) => eprintln!("burn-tt: profile written to {}", dir.display()),
-                            Err(e) => eprintln!("burn-tt: TT_PROFILE: {e}"),
-                        }
+                    for (card, profile) in cards.into_iter().zip(profiles) {
+                        dir.write(card, Ok(Some(profile)));
                     }
                 }
                 Err(e) => eprintln!("burn-tt: TT_PROFILE: {e}"),

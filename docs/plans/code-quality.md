@@ -235,7 +235,7 @@ release silicon bench non-regression.
 - **Owned files:** `crates/burn-tt/src/{config.rs (new),error.rs,numerics.rs,matmul_mode.rs,registry.rs,topology.rs,report.rs,traffic.rs,profile.rs,probe.rs}`, `crates/burn-tt/src/server.rs` and `crates/burn-tt/src/server/**`.
 - **Scope:**
   - Introduce newtypes `BufferId(u64)`, `TraceId(u64)`, `AttachSerial(u64)`, `WriteGen(u64)`.
-  - Create `BurnTtConfig` consolidating all 31 `env::var` reads (and unifying `TT_PROFILE` directory naming across `server`, `tp`, and `mesh_group`).
+  - `crates/burn-tt/src/config.rs` has the variables a device is opened, served and reported with. Ten more are read where they are used: `TT_CHAIN_REACH` and `TT_CHAIN_FUSION` (`fusion/mod.rs`), `TT_TRACE_FALLBACK` (`tensor/transfer.rs`), `TT_SCRATCH_SHARING` (`trace/inference.rs`), `TT_ROW_PRODUCTS`, `TT_RMS_NORM_SCALED` and `TT_SOFTMAX_ROWS` (`ops/`), `TT_ROW_PARALLEL`, `TT_TP_EXCHANGES` and `TT_TP_RESERVE_TILES` (`tp.rs`, `tp/layout.rs`): each moves there with its owner's workstream.
   - Fix `with_numerics` and `with_matmul_mode` so settings propagate across `Fusion<TtBackend>`'s worker thread (closes `roadmap.md` item).
   - Replace 31 `too_many_arguments` and `bf16`/`store`/`mean` `bool` soup with `*Params`/enums; encapsulate `CardEngine`/`MeshEngine` fields; remove `Box::leak` interner in `profile.rs`, `u64::MAX` sentinel in `HOST_INPUTS_NS`, and `DramBuffers::matrix_eltwise` unwraps.
 - **Gate:** `cargo test -p burn-tt` + `cargo xtask conformance --release` + host dispatch overhead micro-check.

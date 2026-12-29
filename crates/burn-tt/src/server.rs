@@ -26,7 +26,6 @@ mod mesh;
 mod query;
 mod queue;
 mod serve;
-mod settings;
 
 pub use args::{
     one_card_unused, BlockArg, BoundedSegment, GenericTraceRun, GroupedFilter, InputPayload,
@@ -59,7 +58,6 @@ pub(crate) use query::{
     supports_dram, supports_exact_matmul,
 };
 pub(crate) use queue::{keep_past_capture, run, run_if_attached, try_run, try_sync};
-pub(crate) use settings::{configure_session, EAGER_SPREAD};
 
 use crate::error::TtError;
 

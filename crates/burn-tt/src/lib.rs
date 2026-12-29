@@ -32,6 +32,7 @@
 //! an op on a device nobody attached panic at once. The device path is never
 //! silently replaced by the host one.
 
+mod config;
 pub mod distributed;
 mod error;
 #[cfg(feature = "fusion")]

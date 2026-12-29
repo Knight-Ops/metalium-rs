@@ -67,7 +67,7 @@ impl Topology {
     /// From `TT_TOPOLOGY`: a comma-separated card list, `"0"` or `"0,1"`; one
     /// card is [`Topology::Single`]. `None` when unset.
     pub fn from_env() -> Option<Result<Self, TtError>> {
-        let v = std::env::var("TT_TOPOLOGY").ok()?;
+        let v = crate::config::env("TT_TOPOLOGY")?;
         Some(Self::parse(&v))
     }
 
@@ -288,7 +288,7 @@ impl std::fmt::Display for LayoutSpec {
 /// From `TT_TILES`: how many Tensix tiles one card computes on, a count or
 /// `"all"` ([`parse_tiles`]). `None` when unset.
 pub fn tiles_from_env() -> Option<Result<TileChoice, TtError>> {
-    let v = std::env::var("TT_TILES").ok()?;
+    let v = crate::config::env("TT_TILES")?;
     Some(parse_tiles(&v))
 }
 

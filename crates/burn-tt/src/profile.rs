@@ -75,7 +75,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub use tt_kernels::profile_mode::{
@@ -264,6 +264,32 @@ impl Profile {
     }
 }
 
+/// The directory the profile mode writes into (`TT_PROFILE=<dir>`), a folder a card: `chip<N>`, `N`
+/// the card's number, which also replaces `{chip}` in the directory's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProfileDir(pub(crate) String);
+
+impl ProfileDir {
+    fn of(&self, card: u16) -> PathBuf {
+        PathBuf::from(self.0.replace("{chip}", &card.to_string())).join(format!("chip{card}"))
+    }
+
+    /// Write what `card`'s profile mode recorded, as it is turned off, and say where on stderr: a
+    /// card that detaches has nobody to return an error to.
+    pub(crate) fn write(&self, card: u16, recorded: Result<Option<Profile>, TtError>) {
+        let dir = self.of(card);
+        let written = match recorded {
+            Ok(None) => return,
+            Ok(Some(profile)) => profile.write(&dir).map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        match written {
+            Ok(()) => eprintln!("burn-tt: profile written to {}", dir.display()),
+            Err(e) => eprintln!("burn-tt: TT_PROFILE: {e}"),
+        }
+    }
+}
+
 /// Every host stage after the one it is part of, with how deep it lies.
 fn stage_tree() -> Vec<(tt_kernels::session::HostStage, usize)> {
     use tt_kernels::session::HostStage;
@@ -341,42 +367,9 @@ pub(crate) fn session_text<T: tt_device::Transport>(s: &tt_kernels::session::Ses
 /// for the op each trace's windows start at (an index in `ops.tsv`, or a label or section:
 /// `ProfileOptions::from`).
 ///
-/// # Panics
-///
-/// On a counter set that does not exist, or one asked for beside `full` or `release`.
-pub fn options_from_env() -> ProfileOptions {
-    let counters = std::env::var("TT_PROFILE_COUNTERS").ok().map(|set| {
-        tt_kernels::profile_mode::CounterTable::named(&set)
-            .unwrap_or_else(|e| panic!("TT_PROFILE_COUNTERS: {e}"))
-    });
-    let detail = match std::env::var("TT_PROFILE_DETAIL").as_deref() {
-        Ok("full") => Detail::Full,
-        Ok("pipeline") => Detail::Pipeline,
-        Ok("release") => Detail::Release,
-        _ => Detail::Ops,
-    };
-    if counters.is_some() && !matches!(detail, Detail::Ops | Detail::Pipeline) {
-        panic!(
-            "TT_PROFILE_COUNTERS reads its counters at NC's logged pairs, in the default detail or \
-             the pipeline one: unset TT_PROFILE_DETAIL or make it pipeline"
-        );
-    }
-    ProfileOptions {
-        detail,
-        push: std::env::var("TT_PROFILE_PUSH").as_deref() != Ok("0"),
-        totals: std::env::var("TT_PROFILE_TOTALS").as_deref() != Ok("0"),
-        entries: std::env::var("TT_PROFILE_ENTRIES").as_deref() == Ok("1"),
-        counters,
-        from: std::env::var("TT_PROFILE_FROM")
-            .ok()
-            .map(|v| match v.parse() {
-                Ok(k) => tt_kernels::profile_mode::WindowFrom::Op(k),
-                Err(_) => {
-                    tt_kernels::profile_mode::WindowFrom::Named(Box::leak(v.into_boxed_str()))
-                }
-            }),
-        ..ProfileOptions::default()
-    }
+/// An error on a counter set that does not exist, or one asked for beside `full` or `release`.
+pub fn options_from_env() -> Result<ProfileOptions, TtError> {
+    crate::config::profile_options(crate::config::env)
 }
 
 /// Turn `device`'s profile mode on (`Some`) or off (`None`, returning what it recorded), without
@@ -417,11 +410,10 @@ pub fn profile_reports(device: TtDevice) -> Result<Vec<Profile>, TtError> {
 
 /// Whether [`section`] names anything: `TT_SECTIONS` set (and not `0`), read once.
 pub fn sections_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     match SECTIONS_PROBE.load(std::sync::atomic::Ordering::Relaxed) {
         1 => false,
         2 => true,
-        _ => *ON.get_or_init(|| std::env::var_os("TT_SECTIONS").is_some_and(|v| v != "0")),
+        _ => crate::config::BurnTtConfig::get().sections,
     }
 }
 
@@ -457,8 +449,10 @@ pub(crate) fn current_section() -> &'static str {
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `name`, kept for the process's life (a section's name is a record's label).
-fn intern(name: String) -> &'static str {
+/// `name`, kept for the process's life: what labels a job, an op's record or a stamp window is
+/// `'static`, so that carrying one costs an op nothing. Each name is kept once, and a model has a
+/// few.
+pub(crate) fn intern(name: String) -> &'static str {
     static NAMES: std::sync::Mutex<BTreeMap<String, &'static str>> =
         std::sync::Mutex::new(BTreeMap::new());
     let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
@@ -571,4 +565,17 @@ where
 {
     let _section = section::<B>(device, name);
     f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_card_s_profile_has_its_own_folder() {
+        let of = |dir: &str, card| ProfileDir(dir.into()).of(card);
+        assert_eq!(of("run", 0), Path::new("run/chip0"));
+        assert_eq!(of("run", 3), Path::new("run/chip3"));
+        assert_eq!(of("run-{chip}", 1), Path::new("run-1/chip1"));
+    }
 }
