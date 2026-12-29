@@ -184,62 +184,60 @@ logic!(bool_xor, kind_sfpu::BOOL_XOR);
 ///
 /// The mask's element count is bounded by the device sort's axis limit; a
 /// larger one fails naming the operation and the limit.
-pub fn bool_argwhere(
+pub async fn bool_argwhere(
     tensor: BoolTensor<TtBackend>,
     out_dtype: IntDType,
-) -> impl Future<Output = IntTensor<TtBackend>> + 'static + Send {
-    async move {
-        use burn_backend::{Scalar, Slice};
-        let refuse = |why: &str| -> ! {
-            fail(
-                "bool_argwhere",
-                format_args!("{why}: {}, out_dtype={out_dtype:?}", context(&tensor)),
-            )
-        };
-        let shape = tensor.shape().to_vec();
-        let rank = shape.len();
-        let n: usize = shape.iter().product();
-        let device = tensor.device;
-        if out_dtype != IntDType::I32 {
-            refuse("only an I32 result");
-        }
-        if n == 0 {
-            return int::int_from_data(TensorData::zeros::<i32, _>([0, rank]), &device);
-        }
-        let limit = tt_kernels::sfpu::sort::max_axis(true);
-        if n > limit {
-            refuse(&format!(
-                "{n} elements exceed the device sort's limit of {limit}"
-            ));
-        }
-        if !tensor.is_storable() || !crate::server::supports_dram(device) {
-            refuse("the mask cannot be held on this device");
-        }
-        let flat = int::int_reshape(bool_into_int(tensor.clone(), IntDType::I32), [n].into());
-        let count = crate::report::host_ok(|| int::int_sum(flat.clone()).try_into_host())
-            .unwrap_or_else(|e| panic!("{e}"))
-            .into_data()
-            .to_vec::<i32>()
-            .expect("an I32 count")[0] as usize;
-        if count == 0 {
-            return int::int_from_data(TensorData::zeros::<i32, _>([0, rank]), &device);
-        }
-        let negated = int::int_mul_scalar(flat, Scalar::Int(-1));
-        let order = int::int_argsort(negated, 0, false);
-        let positions = int::int_slice(order, &[Slice::new(0, Some(count as isize), 1)]);
-        // `positions[k]` is the flat index of the k-th `true`; the coordinates are
-        // its mixed-radix digits for `shape`.
-        let strides: Vec<i32> = (0..rank)
-            .map(|j| shape[j + 1..].iter().product::<usize>() as i32)
-            .collect();
-        let row = |v: Vec<i32>| int::int_from_data(TensorData::new(v, [1, rank]), &device);
-        let wide = int::int_expand(
-            int::int_reshape(positions, [count, 1].into()),
-            [count, rank].into(),
-        );
-        let digits = int::int_div(wide, row(strides));
-        int::int_remainder(digits, row(shape.iter().map(|&d| d as i32).collect()))
+) -> IntTensor<TtBackend> {
+    use burn_backend::{Scalar, Slice};
+    let refuse = |why: &str| -> ! {
+        fail(
+            "bool_argwhere",
+            format_args!("{why}: {}, out_dtype={out_dtype:?}", context(&tensor)),
+        )
+    };
+    let shape = tensor.shape().to_vec();
+    let rank = shape.len();
+    let n: usize = shape.iter().product();
+    let device = tensor.device;
+    if out_dtype != IntDType::I32 {
+        refuse("only an I32 result");
     }
+    if n == 0 {
+        return int::int_from_data(TensorData::zeros::<i32, _>([0, rank]), &device);
+    }
+    let limit = tt_kernels::sfpu::sort::max_axis(true);
+    if n > limit {
+        refuse(&format!(
+            "{n} elements exceed the device sort's limit of {limit}"
+        ));
+    }
+    if !tensor.is_storable() || !crate::server::supports_dram(device) {
+        refuse("the mask cannot be held on this device");
+    }
+    let flat = int::int_reshape(bool_into_int(tensor.clone(), IntDType::I32), [n].into());
+    let count = crate::report::host_ok(|| int::int_sum(flat.clone()).try_into_host())
+        .unwrap_or_else(|e| panic!("{e}"))
+        .into_data()
+        .to_vec::<i32>()
+        .expect("an I32 count")[0] as usize;
+    if count == 0 {
+        return int::int_from_data(TensorData::zeros::<i32, _>([0, rank]), &device);
+    }
+    let negated = int::int_mul_scalar(flat, Scalar::Int(-1));
+    let order = int::int_argsort(negated, 0, false);
+    let positions = int::int_slice(order, &[Slice::new(0, Some(count as isize), 1)]);
+    // `positions[k]` is the flat index of the k-th `true`; the coordinates are
+    // its mixed-radix digits for `shape`.
+    let strides: Vec<i32> = (0..rank)
+        .map(|j| shape[j + 1..].iter().product::<usize>() as i32)
+        .collect();
+    let row = |v: Vec<i32>| int::int_from_data(TensorData::new(v, [1, rank]), &device);
+    let wide = int::int_expand(
+        int::int_reshape(positions, [count, 1].into()),
+        [count, rank].into(),
+    );
+    let digits = int::int_div(wide, row(strides));
+    int::int_remainder(digits, row(shape.iter().map(|&d| d as i32).collect()))
 }
 
 /// `mask ? value : tensor` on canonical `0`/`1` words.

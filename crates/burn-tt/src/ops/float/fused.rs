@@ -141,7 +141,7 @@ pub fn float_eltwise_f32_as(
 }
 
 /// An element-wise chain (`tt_kernels::sfpu::chain`) past one shape, its result `out`'s
-/// shape (roadmap G2.2): a chain with a row sum over the rows of one tile row (`[.., r, c]`
+/// shape: a chain with a row sum over the rows of one tile row (`[.., r, c]`
 /// to `[.., 1, c]`, the operands read before the sum `r` rows, those read after it one), or a
 /// two-operand chain whose second operand is a column of the first's matrix
 /// (`tt_kernels::sfpu::ops::Broadcast::Col`). Only on plain F32 operands in

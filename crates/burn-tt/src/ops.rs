@@ -7,9 +7,6 @@
 //! that say or change which device a tensor is on, and the ones returning
 //! futures, which the generated dispatch awaits inside the operation report.
 
-// Keep explicit Send/lifetime bounds aligned with the pinned Burn signatures.
-#![allow(clippy::manual_async_fn)]
-
 use core::future::Future;
 
 use crate::host::HostBuffer;
