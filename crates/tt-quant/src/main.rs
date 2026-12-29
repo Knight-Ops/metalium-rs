@@ -182,7 +182,7 @@ fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, String> {
             "--held-out" => a.held_out = Some(count()?),
             "--text" => a.text = count()?,
             "--fold" => a.fold = Some(count()?),
-            "--card" => a.card = Some(count()? as u16),
+            "--card" => a.card = Some(value.parse().map_err(|_| bad("no such card".into()))?),
             "--tune" => a.tune = count()?,
             "--all" => a.all = Some(named(&value).ok_or(bad("no such format".into()))?),
             "--formats" => {
@@ -896,4 +896,21 @@ fn print_row(name: &str, held: &str, s: &Score) {
         s.held_out.loss,
         s.first.kl,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn of(line: &str) -> Result<Args, String> {
+        args(line.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn a_number_past_every_card_is_not_card_0() {
+        assert_eq!(of("--data d --card 1").unwrap().card, Some(1));
+        for card in ["65536", "-1", "one"] {
+            assert!(of(&format!("--data d --card {card}")).is_err(), "{card}");
+        }
+    }
 }
