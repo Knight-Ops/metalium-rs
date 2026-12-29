@@ -349,11 +349,11 @@ where
             crate::fused::call(program, args);
         }
     } else if !paramed && !looped {
+        trace(tracing, Thread::INDEX, mailbox::trace::START);
         #[cfg(feature = "ttinsn-experiment")]
         let baked = experiment::try_push(program, program_len, &[]);
         #[cfg(not(feature = "ttinsn-experiment"))]
         let baked = false;
-        trace(tracing, Thread::INDEX, mailbox::trace::START);
         if !baked {
             let mut push = Pusher::<Riscv, Thread> {
                 program,
@@ -446,6 +446,10 @@ where
         &mut loops,
         &mut patches,
     )?;
+    #[cfg(feature = "ttinsn-experiment")]
+    if np == 0 && experiment::try_push(code, code_len, &loops[..n]) {
+        return Ok(());
+    }
     let mut push = Pusher::<Riscv, Thread> {
         program: code,
         push_window,

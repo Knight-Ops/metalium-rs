@@ -21,7 +21,7 @@
 //!
 //! Built only with the `ttinsn-experiment` feature, and the one image whose
 //! instruction-set gate admits `.ttinsn` words, and only in the `.ttinsn` section.
-//! Linked at T1's default reset PC like `role_t1`.
+//! Linked at T1's default reset PC: it does not fit a role's slot, and is never loaded beside the mover.
 
 #![no_std]
 #![no_main]
@@ -73,6 +73,8 @@ const CFG0_READBACK: u64 = SCRATCH + 52;
 /// `l1::Requirements`.)
 const CODE_BUFFER: u64 = tt_isa::tensix::L1_SIZE - 0x4000;
 const CODE_WORDS: usize = 0x4000 / 4;
+/// What the code called here gets in `a0..a3`: none of it takes arguments.
+const NO_ARGS: [u32; 4] = [0; 4];
 
 include!("../ttinsn_programs.in");
 
@@ -159,7 +161,7 @@ unsafe fn translated(code: u64, code_len: u32, loops: &[(u32, u32, u32)], word: 
     }
     // SAFETY: valid code ending in a return, translated above; its cache lines
     // were invalidated after it was written.
-    unsafe { ttinsn::call(CODE_BUFFER) };
+    unsafe { ttinsn::call(CODE_BUFFER, NO_ARGS) };
     // SAFETY: a fixed aligned scratch word.
     unsafe { l1_write32(FUSED, 2) };
     true
@@ -174,12 +176,12 @@ unsafe fn selftest() {
     unsafe {
         ttinsn::write_return_value(CODE_BUFFER, 1);
         ttinsn::invalidate_icache(CODE_BUFFER + 4, 4);
-        let first = ttinsn::call(CODE_BUFFER);
+        let first = ttinsn::call(CODE_BUFFER, NO_ARGS);
         ttinsn::write_return_value(CODE_BUFFER, 2);
         tt_firmware::publish();
-        let stale = ttinsn::call(CODE_BUFFER);
+        let stale = ttinsn::call(CODE_BUFFER, NO_ARGS);
         ttinsn::invalidate_icache(CODE_BUFFER + 4, 4);
-        let fresh = ttinsn::call(CODE_BUFFER);
+        let fresh = ttinsn::call(CODE_BUFFER, NO_ARGS);
         l1_write32(SELFTEST, first);
         l1_write32(SELFTEST + 4, stale);
         l1_write32(SELFTEST + 8, fresh);

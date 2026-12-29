@@ -181,13 +181,14 @@ pub const ICACHE_T: [Image; 3] = [
 
 /// The `.ttinsn` push-fusion experiment's T1 image
 /// (`docs/guide/kernel-fusion.md`): [`ROLES`]'s math image with two hooks,
-/// built with fused `.ttinsn` words for a few programs. Only with the
-/// `ttinsn-experiment` feature, which no shippable build turns on.
+/// built with fused `.ttinsn` words for a few programs, at T1's default reset PC: it does not
+/// fit a role's slot, and is never loaded beside the mover. Only with the `ttinsn-experiment`
+/// feature, which no shippable build turns on.
 #[cfg(feature = "ttinsn-experiment")]
 pub const TTINSN_T1: Image = (
     Core::T1,
     include_bytes!(env!("FIRMWARE_TTINSN_T1")),
-    tt_isa::l1::roles::BASE[1],
+    Core::T1.default_reset_pc() as u64,
 );
 
 /// The performance counters' probe for RISCV B (`tt-firmware/src/bin/counter_probe_b.rs`), at L1 0.
@@ -294,15 +295,16 @@ mod tests {
         }
     }
 
-    /// The experiment image is a T1 role image: loaded where `role_t1` is.
+    /// The experiment image is loaded at T1's default reset PC, below the next role's slot.
     #[cfg(feature = "ttinsn-experiment")]
     #[test]
     fn the_experiment_image_is_linked_where_it_is_loaded() {
         assert_eq!(
             entry("ttinsn_t1").map(u64::from),
             Some(TTINSN_T1.2),
-            "ttinsn_t1 is linked away from T1's slot"
+            "ttinsn_t1 is linked away from T1's reset PC"
         );
+        assert!(TTINSN_T1.2 + TTINSN_T1.1.len() as u64 <= tt_isa::l1::roles::BASE[0]);
     }
 
     /// The guarded role runners sit at their cores' default reset PCs, each
