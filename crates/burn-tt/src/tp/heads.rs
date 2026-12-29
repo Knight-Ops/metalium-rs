@@ -224,7 +224,21 @@ where
                 self.mesh
                     .card(c)
                     .attention_rows_into(
-                        &tq, &tk, &tv, &tm, &mine[c], place, dims, scale, route, fidelity, budget,
+                        &tt_kernels::attention::Rows {
+                            of: tt_kernels::attention::Operands {
+                                q: &tq,
+                                k: &tk,
+                                v: &tv,
+                                mask: &tm,
+                            },
+                            items: &mine[c],
+                            place,
+                            dims,
+                            scale,
+                            how: (route, fidelity).into(),
+                            sinks: None,
+                        },
+                        budget,
                         &whole[c],
                     )
                     .map_err(TtError::from)?;

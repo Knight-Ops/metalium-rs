@@ -28,6 +28,7 @@
 //! job of several heads computes each head's bits. The mask, the same row for every head, is
 //! read once a job.
 
+use crate::matmul::Arithmetic;
 use crate::tensor::{DramTensor, TensorError};
 
 mod kernels;
@@ -50,7 +51,55 @@ pub use plan::{fits, fits_as, fits_with, items_per_job, job_units};
 pub use probe::{
     probe_heads_a_job, probe_runs, probe_skip_gathers, probe_skip_mask, probe_split, probe_stages,
 };
-pub use rows::{attention_rows, attention_rows_into};
+pub use rows::{attention_rows, RowsJobs};
+
+/// The tensors an attention reads: the queries, the keys and values of one element, and the
+/// positions not attended (`true`).
+#[derive(Copy, Clone, Debug)]
+pub struct Operands<'a> {
+    pub q: &'a DramTensor,
+    pub k: &'a DramTensor,
+    pub v: &'a DramTensor,
+    pub mask: &'a DramTensor,
+}
+
+/// Attention for a few query rows a head ([`attention_rows`]): what is asked of it.
+#[derive(Copy, Clone)]
+pub struct Rows<'a> {
+    pub of: Operands<'a>,
+    pub items: &'a [Item],
+    pub place: Placement,
+    /// `[m, d, l, dv]`: a head's query rows, their width, its positions and its values' width.
+    pub dims: [usize; 4],
+    /// What the scores are multiplied by before the softmax.
+    pub scale: f32,
+    pub how: Arithmetic,
+    /// An additive bias and sink logits a query row ([`Softmax::BiasSink`]: one head a job, the
+    /// query rows stacked).
+    pub sinks: Option<Sinks<'a>>,
+}
+
+impl Rows<'_> {
+    /// The runs each head's positions are split into: a bias and sinks are the whole row's.
+    pub(crate) fn runs(&self) -> usize {
+        match self.sinks {
+            Some(_) => 1,
+            None => probe_runs(self.dims[2]),
+        }
+    }
+
+    /// The heads' two products, `q k^T` and `p v`: `2 m l (d + dv)` each.
+    pub(crate) fn flops(&self) -> u64 {
+        let [m, d, l, dv] = self.dims;
+        2 * (self.items.len() * m * l * (d + dv)) as u64
+    }
+
+    /// The tile pairs of the heads' two products.
+    pub(crate) fn pairs(&self) -> usize {
+        let [_, d, l, dv] = self.dims;
+        self.items.len() * (d / 32 + dv / 32) * l.div_ceil(32)
+    }
+}
 
 /// One key/value head's operands, each the top-left element of its block: `q` of its first query
 /// row (row `r` at `q + r` [`Placement::q_step`]), `k` of its `[l, d]` keys (read transposed), `v`
