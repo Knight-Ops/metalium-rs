@@ -50,8 +50,16 @@ const fn kind_of(op: u32) -> u16 {
     of | len << KIND_LEN_SHIFT
         | if dm::skippable(op) { KIND_SKIPPABLE } else { 0 }
         | if stamped { KIND_STAMPED } else { 0 }
-        | if !stamped && dm::trace_mode::ops_stamped_with(op, true) { KIND_CREDIT } else { 0 }
-        | if dm::loop_forbidden_in_body(op) { KIND_NOT_LOOPED } else { 0 }
+        | if !stamped && dm::trace_mode::ops_stamped_with(op, true) {
+            KIND_CREDIT
+        } else {
+            0
+        }
+        | if dm::loop_forbidden_in_body(op) {
+            KIND_NOT_LOOPED
+        } else {
+            0
+        }
         | if M.permits(op) { KIND_PERMITTED } else { 0 }
 }
 

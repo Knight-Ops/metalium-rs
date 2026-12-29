@@ -252,7 +252,10 @@ fn multicast_l1(
         if let Ok(regs) = registers_to(from + off, to + off, piece, hi, w.me1, MCAST_TXN, more) {
             noc::issue_multicast_on(Niu::Noc1, &regs);
             let so_far = MCAST_RUN.get();
-            MCAST_RUN.set(McastRun { acks: so_far.acks + acks, ..so_far });
+            MCAST_RUN.set(McastRun {
+                acks: so_far.acks + acks,
+                ..so_far
+            });
         }
         off += piece;
     }

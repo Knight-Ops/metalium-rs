@@ -15,8 +15,8 @@ fn nc_log_armed() -> bool {
 #[inline(never)]
 fn arm_nc_log() {
     let word = trace_word();
-    let on = word & dm::trace_mode::NC_LOG != 0
-        && (word & dm::trace_mode::MODE == 0 || in_window());
+    let on =
+        word & dm::trace_mode::NC_LOG != 0 && (word & dm::trace_mode::MODE == 0 || in_window());
     wr(
         dm::Mover::NC.at(dm::TRACE),
         if on { dm::trace_mode::NC_LOG } else { 0 },
@@ -192,7 +192,11 @@ fn nc_take_pair() -> u32 {
 #[cold]
 #[inline(never)]
 fn nc_begin_sample() {
-    let n = if nc_log_armed() { nc_counters_ready() } else { 0 };
+    let n = if nc_log_armed() {
+        nc_counters_ready()
+    } else {
+        0
+    };
     COUNTERS.sampled.set(n != 0);
     if n != 0 {
         nc_sample(dm::nc_counters::BEGIN, n);

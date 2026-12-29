@@ -57,7 +57,12 @@ fn fill(v: u32, param: u32, dst: u64, halfwords: bool) {
             if r >= rows || c >= cols {
                 if halfwords {
                     // SAFETY: Entry::decode checks the whole slot in L1.
-                    unsafe { core::ptr::write_volatile((dst + dm::face_index(r, c) as u64 * 2) as *mut u16, v as u16); }
+                    unsafe {
+                        core::ptr::write_volatile(
+                            (dst + dm::face_index(r, c) as u64 * 2) as *mut u16,
+                            v as u16,
+                        );
+                    }
                 } else {
                     wr(dst + dm::face_index(r, c) as u64 * 4, v);
                 }

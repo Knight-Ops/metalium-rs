@@ -167,7 +167,15 @@ fn call(
         begin_trace_scope(count);
         IN_CALL.set(true);
     }
-    let result = call_chunks(me, usable, channel, offset, count, generation_base, barrier_base);
+    let result = call_chunks(
+        me,
+        usable,
+        channel,
+        offset,
+        count,
+        generation_base,
+        barrier_base,
+    );
     if scope {
         let result = end_trace_scope(me, count, result);
         IN_CALL.set(false);
@@ -199,10 +207,8 @@ fn call_chunks(
         let since = nc_clock();
         // A pair's first reader chunk may have been read ahead ([`fetch_ahead`]): then only its
         // wait is left, and the `FETCH` stamp is that wait.
-        let ahead = !IS_NC
-            && done == 0
-            && unsafe { PAIR_ACTIVE }
-            && take_ahead([channel, offset, n]);
+        let ahead =
+            !IS_NC && done == 0 && unsafe { PAIR_ACTIVE } && take_ahead([channel, offset, n]);
         let chunk = if ahead {
             tt_isa::dataflow::AHEAD_CHUNK
         } else {
@@ -263,7 +269,10 @@ fn call_chunks(
         CALL_BASE.set(previous);
         result?;
         done += n;
-        wr(M.at(dm::TRACE_PROGRESS), rd(M.at(dm::TRACE_PROGRESS)).wrapping_add(1));
+        wr(
+            M.at(dm::TRACE_PROGRESS),
+            rd(M.at(dm::TRACE_PROGRESS)).wrapping_add(1),
+        );
     }
     Ok(())
 }

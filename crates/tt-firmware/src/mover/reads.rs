@@ -24,7 +24,14 @@ impl PlannedReads {
     /// moves nothing in the path it measures.
     #[cold]
     #[inline(never)]
-    fn probed(&mut self, channel: u32, port: u32, offset: u32, to: u32, len: u32) -> Result<(), u32> {
+    fn probed(
+        &mut self,
+        channel: u32,
+        port: u32,
+        offset: u32,
+        to: u32,
+        len: u32,
+    ) -> Result<(), u32> {
         use dm::probe_gather::{SKIP_CHECKS, SKIP_ISSUE, SKIP_REQUEST};
         if self.probe & SKIP_REQUEST != 0 {
             return Ok(());
@@ -108,9 +115,7 @@ impl record::Sink for PlannedReads {
                 noc::issue_dram_read(r, self.txn);
                 Ok(())
             }
-            None => {
-                record_entry(self.me, self.usable, e)
-            }
+            None => record_entry(self.me, self.usable, e),
         }
     }
 
@@ -120,7 +125,10 @@ impl record::Sink for PlannedReads {
         if GATHER_PROBE && self.probe != 0 {
             return self.probed(channel, port, offset, to, len);
         }
-        match self.plan.read_from(self.table, channel, port, offset, to, len)? {
+        match self
+            .plan
+            .read_from(self.table, channel, port, offset, to, len)?
+        {
             Some(r) => {
                 noc::issue_dram_read(r, self.txn);
                 Ok(())

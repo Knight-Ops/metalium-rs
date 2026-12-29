@@ -52,7 +52,17 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
         return read_l1(me, &w);
     }
     match Entry::decode(usable, w)? {
-        Entry::IndexPick { indices, source, output, bound, first, rows, bytes, columns, tiles } => {
+        Entry::IndexPick {
+            indices,
+            source,
+            output,
+            bound,
+            first,
+            rows,
+            bytes,
+            columns,
+            tiles,
+        } => {
             reader_only()?;
             land();
             publish();
@@ -63,15 +73,23 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
                 for r in 0..rows {
                     let at = dm::face_index(r as usize, c as usize) as u64;
                     let index = rd(indices as u64 + dm::TILE_DATA + at * 4);
-                    if index >= bound { return Err(dm::error::DOMAIN); }
+                    if index >= bound {
+                        return Err(dm::error::DOMAIN);
+                    }
                 }
             }
-            let slot = if bytes == 2 { dm::BF16_TILE_SLOT } else { dm::TILE_SLOT };
+            let slot = if bytes == 2 {
+                dm::BF16_TILE_SLOT
+            } else {
+                dm::TILE_SLOT
+            };
             for c in 0..columns {
                 for r in 0..rows {
                     let dst = dm::face_index(r as usize, c as usize) as u64;
                     let index = rd(indices as u64 + dm::TILE_DATA + dst * 4);
-                    if index < first || index - first >= 32 * tiles { continue; }
+                    if index < first || index - first >= 32 * tiles {
+                        continue;
+                    }
                     let (t, j) = ((index - first) / 32, (index - first) % 32);
                     let src = dm::face_index(r as usize, j as usize) as u64;
                     let from = source as u64 + t as u64 * slot + dm::TILE_DATA + src * bytes as u64;
@@ -81,9 +99,15 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
                     // face indices.
                     unsafe {
                         if bytes == 2 {
-                            core::ptr::write_volatile(to as *mut u16, core::ptr::read_volatile(from as *const u16));
+                            core::ptr::write_volatile(
+                                to as *mut u16,
+                                core::ptr::read_volatile(from as *const u16),
+                            );
                         } else {
-                            core::ptr::write_volatile(to as *mut u32, core::ptr::read_volatile(from as *const u32));
+                            core::ptr::write_volatile(
+                                to as *mut u32,
+                                core::ptr::read_volatile(from as *const u32),
+                            );
                         }
                     }
                 }
@@ -144,7 +168,10 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             tt_firmware::dataflow::released(target, which)?;
             // The slot's next user waits for the compute cores, or for NC.
             let packed = matches!(which, tt_isa::dataflow::Release::Packed);
-            spent_at(dm::b_totals::What::Written as usize + packed as usize, since);
+            spent_at(
+                dm::b_totals::What::Written as usize + packed as usize,
+                since,
+            );
         }
         Entry::PairCall {
             reader,
@@ -300,7 +327,9 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             DEAD.set(dead);
         }
         Entry::CheckFlags { slot, rows, cols } => {
-            if !IS_NC { return Err(dm::error::DIRECTION); }
+            if !IS_NC {
+                return Err(dm::error::DIRECTION);
+            }
             // The packet's ready credit follows pack retirement. Fence the
             // SFPU-generated status tile before validating it; no tensor
             // arithmetic or host intermediate download is involved.
@@ -315,7 +344,9 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             }
         }
         Entry::Compact(c) => {
-            if !IS_NC { return Err(dm::error::DIRECTION); }
+            if !IS_NC {
+                return Err(dm::error::DIRECTION);
+            }
             // As `CHECK_FLAGS`: the packed flags are visible first, and the slid datums before
             // the writes that follow read them.
             publish();
@@ -369,7 +400,12 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             publish();
             spent_at(dm::b_totals::What::Loops as usize, since);
         }
-        Entry::Fill { value, param, dst, halfwords } => {
+        Entry::Fill {
+            value,
+            param,
+            dst,
+            halfwords,
+        } => {
             reader_only()?;
             // The tile it fills may still be arriving.
             land();

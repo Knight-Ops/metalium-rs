@@ -113,13 +113,12 @@ fn stamp_batches() {
         return;
     }
     let n = n0.min(n2).min(BATCH_TIMES_MAX);
-    let header = n
-        | if n0.max(n2) > BATCH_TIMES_MAX {
+    let header =
+        n | if n0.max(n2) > BATCH_TIMES_MAX {
             ev::BATCH_TRUNCATED
         } else {
             0
-        }
-        | if n0 != n2 { ev::BATCH_MISMATCHED } else { 0 };
+        } | if n0 != n2 { ev::BATCH_MISMATCHED } else { 0 };
     // The host zeroes the used count when it reads the log; this core's reads of it go through a
     // fence (above), past whatever its L0 cache held.
     let used = rd(dm::BATCH_LOG);

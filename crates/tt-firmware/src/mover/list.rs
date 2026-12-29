@@ -133,9 +133,7 @@ fn run_entries_based(
                     wr(M.mailbox + offset::RESULT, head[0]);
                     return Err(dm::error::DIRECTION);
                 }
-                match run_loop(
-                    me, usable, base32, i, count, bases, word, metered, every,
-                ) {
+                match run_loop(me, usable, base32, i, count, bases, word, metered, every) {
                     Ok(consumed) => {
                         i += consumed;
                         continue;

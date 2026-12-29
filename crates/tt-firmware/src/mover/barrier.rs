@@ -79,7 +79,11 @@ fn barrier(
             turn.missed();
             pump(PUMP_TURN);
         }
-        return if arrive { self::release(me, target) } else { Ok(()) };
+        return if arrive {
+            self::release(me, target)
+        } else {
+            Ok(())
+        };
     }
     let mut turn = Turn::new();
     if release {
@@ -239,7 +243,9 @@ fn settle(me: (u8, u8)) -> Result<(), u32> {
         return Ok(());
     };
     split_wait_begin();
-    split_wait_end(barrier(me, p.target, p.at.0, p.at.1, p.arrive, p.release, WAIT))?;
+    split_wait_end(barrier(
+        me, p.target, p.at.0, p.at.1, p.arrive, p.release, WAIT,
+    ))?;
     // The sums go on through the wait: its clocks are the row's (`dm::b_totals::WAITED`), each
     // read before its stamp, so the host finds them from the stamps (`waits::Clocks`) and what
     // ran before the wait is the row's op's, under the barrier.
@@ -280,7 +286,10 @@ fn poll_release(me: (u8, u8)) -> Result<(), u32> {
 #[inline(never)]
 fn before_entry(me: (u8, u8), head: &[u32; 8]) -> Result<(), u32> {
     if dm::split_early(head) {
-        wr(M.at(dm::SPLIT_EARLY), rd(M.at(dm::SPLIT_EARLY)).wrapping_add(1));
+        wr(
+            M.at(dm::SPLIT_EARLY),
+            rd(M.at(dm::SPLIT_EARLY)).wrapping_add(1),
+        );
         poll_release(me)
     } else {
         settle(me)

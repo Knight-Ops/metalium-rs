@@ -125,7 +125,11 @@ fn split_wait_mark(begin: bool, refused: bool) {
         SPLIT_CLOCKS[usize::from(!begin)].set(wall_clock());
     }
     if SPLIT_WAIT_STAMPED.get() {
-        let event = if begin { ev::ENTRY_BEGIN } else { ev::ENTRY_END };
+        let event = if begin {
+            ev::ENTRY_BEGIN
+        } else {
+            ev::ENTRY_END
+        };
         trace(true, event, dm::SPLIT_WAIT);
     }
 }

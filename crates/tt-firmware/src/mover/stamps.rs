@@ -93,7 +93,8 @@ fn read_mark_now(stamp: bool) {
     use tt_isa::mailbox::trace as ev;
     if trace_mode() != 0 {
         let marked = READ_MARKED.get();
-        let units = (noc::read_bytes().wrapping_sub(marked) >> ev::READ_UNIT_SHIFT).min(ev::DETAIL_MAX);
+        let units =
+            (noc::read_bytes().wrapping_sub(marked) >> ev::READ_UNIT_SHIFT).min(ev::DETAIL_MAX);
         READ_MARKED.set(marked.wrapping_add(units << ev::READ_UNIT_SHIFT));
         trace(stamp, ev::READ_BYTES, units);
     }

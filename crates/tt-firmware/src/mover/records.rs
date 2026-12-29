@@ -46,7 +46,11 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
             // waited on: make them visible to this core (as `CHECK_FLAGS`).
             publish();
         }
-        record::expand_writes(&rec[..n], |at| rd(at.into()), |e| record_entry(me, usable, e))
+        record::expand_writes(
+            &rec[..n],
+            |at| rd(at.into()),
+            |e| record_entry(me, usable, e),
+        )
     } else {
         let mut n = n;
         if matches!(rec[0][0], record::SELECT_ROWS | record::GATHER_INDEXED) {
@@ -86,10 +90,7 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
         if stream {
             noc::set_cap_in_flight(
                 TXN,
-                dm::stream_cap(
-                    rd(M.at(dm::STREAM_CAP)),
-                    record::gather_b_packed(rec[0][1]),
-                ),
+                dm::stream_cap(rd(M.at(dm::STREAM_CAP)), record::gather_b_packed(rec[0][1])),
             );
         }
         // A plain read of one request (each of a gather's tiles) goes from its entry straight to
@@ -101,7 +102,11 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
             plan: dm::ReadPlan::new(usable, me, READ_TXN.get()),
             table: read_table(usable),
             #[cfg(feature = "profile")]
-            probe: if GATHER_PROBE { dm::probe_gather::modes(rd(M.at(dm::PROBE_GATHER))) } else { 0 },
+            probe: if GATHER_PROBE {
+                dm::probe_gather::modes(rd(M.at(dm::PROBE_GATHER)))
+            } else {
+                0
+            },
         };
         let result = record::expand_reads_into(&rec[..n], |at| rd(at.into()), &mut sink);
         if stream {
@@ -148,7 +153,10 @@ fn poke_run(rec: &[[u32; 8]]) -> Result<(), u32> {
         return Err(dm::error::OP);
     }
     for k in 0..count {
-        wr((first + 4 * k) as u64, record::poke_run_word(rec, k as usize));
+        wr(
+            (first + 4 * k) as u64,
+            record::poke_run_word(rec, k as usize),
+        );
     }
     publish();
     Ok(())
