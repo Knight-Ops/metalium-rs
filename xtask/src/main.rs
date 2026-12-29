@@ -11,6 +11,7 @@ mod bench_diff;
 mod burn_coverage;
 mod burn_tests;
 mod card_links;
+mod cmd;
 mod conformance;
 mod fetch;
 mod fw_size;

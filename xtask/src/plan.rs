@@ -7,8 +7,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
+use crate::cmd;
 use crate::json::{self, Json};
 use crate::util::workspace_root;
 
@@ -160,13 +160,15 @@ fn run_with(args: Vec<String>, env: &[(String, String)]) -> Result<(), String> {
             Some(file)
         }
     };
-    let mut cmd = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-    cmd.current_dir(&root)
+    let mut cargo = cmd::cargo();
+    cargo
+        .current_dir(&root)
         .args(["test", "-p", "tt-tests", "--test", "plan_models"]);
     if !args.iter().any(|a| a == "--debug") {
-        cmd.arg("--release");
+        cargo.arg("--release");
     }
-    cmd.args(["--", "--ignored", "--nocapture", "--exact", &test])
+    cargo
+        .args(["--", "--ignored", "--nocapture", "--exact", &test])
         .env("TT_DUMMY", "1")
         .env("TT_PROBE_TRACE_DIGEST", "1")
         .env("TT_PLAN_DIR", &dir)
@@ -175,14 +177,14 @@ fn run_with(args: Vec<String>, env: &[(String, String)]) -> Result<(), String> {
     if let Some(src) = &blocks {
         let copy = dir.join("blocks.tsv");
         std::fs::copy(src, &copy).map_err(|e| format!("{}: {e}", src.display()))?;
-        cmd.env("TT_BLOCK_CHOICES", &copy);
+        cargo.env("TT_BLOCK_CHOICES", &copy);
     } else {
-        cmd.env_remove("TT_BLOCK_CHOICES");
+        cargo.env_remove("TT_BLOCK_CHOICES");
     }
     if let Some(f) = arg(&args, "--fixture") {
-        cmd.env("TT_DUMMY_FIXTURE", f);
+        cargo.env("TT_DUMMY_FIXTURE", f);
     }
-    cmd.envs(env.iter().map(|(k, v)| (k, v)));
+    cargo.envs(env.iter().map(|(k, v)| (k, v)));
     let log = dir.join(format!("{test}.log"));
     println!(
         "plan: {test} into {} (log {})",
@@ -190,7 +192,7 @@ fn run_with(args: Vec<String>, env: &[(String, String)]) -> Result<(), String> {
         log.display()
     );
     let started = std::time::Instant::now();
-    let out = cmd
+    let out = cargo
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .output()

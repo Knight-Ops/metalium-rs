@@ -14,6 +14,8 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::cmd;
+
 /// A test binary `cargo test --no-run` produced.
 #[derive(Clone)]
 pub struct Built {
@@ -31,20 +33,17 @@ pub struct Built {
 /// hand, which is enough here: the fields wanted are simple strings, and `xtask`
 /// stays dependency-free.
 pub fn build(root: &Path, release: bool, select: &[String]) -> Result<Vec<Built>, String> {
-    let out = Command::new(env!("CARGO"))
+    let mut cargo = cmd::cargo();
+    cargo
         .arg("test")
         .args(select)
         .args(["--no-run", "--message-format=json"])
         .args(release.then_some("--release"))
         .current_dir(root)
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|e| format!("could not run cargo: {e}"))?;
-    if !out.status.success() {
-        return Err("building the test binaries failed".into());
-    }
+        .stderr(Stdio::inherit());
+    let messages = cmd::text(&mut cargo).map_err(|e| format!("building the test binaries: {e}"))?;
     let mut v = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
+    for line in messages.lines() {
         if !line.contains("\"reason\":\"compiler-artifact\"") {
             continue;
         }

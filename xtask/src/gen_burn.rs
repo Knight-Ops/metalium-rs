@@ -4,8 +4,8 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
+use crate::cmd;
 use crate::util::{rustfmt, workspace_root};
 
 mod parse;
@@ -421,19 +421,11 @@ pub fn selected(tr: &str, methods: Vec<Method>) -> Vec<Method> {
 
 /// A pinned crate's source directory, from `cargo metadata`.
 fn crate_source(root: &Path, krate: &str) -> Result<PathBuf, String> {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let out = Command::new(cargo)
+    let mut metadata = cmd::cargo();
+    metadata
         .args(["metadata", "--format-version", "1", "--locked"])
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("could not run cargo metadata: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    let json = String::from_utf8_lossy(&out.stdout);
+        .current_dir(root);
+    let json = cmd::text(&mut metadata).map_err(|e| format!("cargo metadata: {e}"))?;
     let needle = format!("{krate}-{BURN_VERSION}/Cargo.toml");
     let hit = json
         .split("\"manifest_path\":\"")
