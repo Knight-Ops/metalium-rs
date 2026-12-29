@@ -82,6 +82,8 @@ pub const SMOKE: &[&str] = &[
     "step159_exact_matmul::",
     "step160_deform_conv2d::",
     "step161_fusion_scalar_guard::",
+    // Training on `Autodiff<Tt>`: a fused relu keeps what the backward pass reads.
+    "step484_fusion_training::",
     "step162_f16_arithmetic::",
     // What that gate made pass in Burn's own suite.
     // `test_conv3d_complex` and `_groups` are `precision` entries; the rest of the module passes.

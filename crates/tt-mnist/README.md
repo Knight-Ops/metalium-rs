@@ -52,7 +52,7 @@ tt-mnist --data-parallel 0,1 --ethernet --resident-data
 | `--eager` | train op by op instead of from a hardware trace |
 | `--train-trace` | ask for the trace where it is not the default |
 | `--bf16` | parameters, data and activations in BF16; the loss stays F32. MNIST models on one card |
-| `--fusion` | Burn kernel fusion; trains op by op. No gate covers it with training ([roadmap](../../docs/plans/roadmap.md)) |
+| `--fusion` | Burn kernel fusion; trains op by op, with the bits of `--eager`. Gate: `step484_fusion_training`, a smaller network |
 | `--resident-data` | keep the training set on the card and write only row indices each step |
 | `--data-parallel 0,1` | a replica on each card ([below](#two-cards)) |
 | `--ethernet` | with `--data-parallel`, on two cards: exchange gradients over Ethernet |
