@@ -60,7 +60,7 @@ pub use sampler::{
     DENSE, REACH,
 };
 pub(crate) use sequence::{Earlier, History};
-pub(crate) use shapes::{check_request, check_room, padded, schedule_from};
+pub(crate) use shapes::{check_request, check_room, check_slot, padded, schedule_from};
 pub use shapes::{
     probe_refuse_chunks_from, schedule, score_cap, Chunk, Shapes, LARGEST_DEFAULT_CHUNK, LONG_CACHE,
 };

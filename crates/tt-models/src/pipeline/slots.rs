@@ -9,7 +9,8 @@ use super::decoder::ShardedDecoder;
 use super::stage::Pass;
 use super::{Entered, SlotTime, TracedPipeline};
 use crate::generate::{
-    check_room, check_sampler, choose_among, Draws, GenerateError, Key, Sampler, TracedBackend,
+    check_room, check_sampler, check_slot, choose_among, Draws, GenerateError, Key, Sampler,
+    TracedBackend,
 };
 use crate::parallel::StateTraces;
 
@@ -118,6 +119,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
         draws: &mut Draws,
     ) -> Result<i32, GenerateError> {
         check_sampler(sampler)?;
+        check_slot(slot, self.slots())?;
         let sequence = &self.sequences[slot];
         let of = sequence.seen.get().zip(sequence.chose.get());
         let of = of.and_then(|((first, rows), key)| {

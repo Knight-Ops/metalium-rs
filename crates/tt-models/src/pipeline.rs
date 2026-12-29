@@ -12,7 +12,7 @@ use std::time::Duration;
 use burn_tt::{Tt, TtDevice};
 
 use crate::generate::{
-    logits, Earlier, GenerateError, History, Key, SampledChoices, Shapes, TracedBackend,
+    check_slot, logits, Earlier, GenerateError, History, Key, SampledChoices, Shapes, TracedBackend,
 };
 use crate::saved::{Of, PageShapes};
 use crate::speculative::Rounds;
@@ -328,6 +328,9 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
 
     /// [`Self::resumes`] for a prompt read into `slot`, whose last one began with the same `common` tokens.
     pub fn resumes_slot(&self, slot: usize, common: usize) -> usize {
+        if slot >= self.slots() {
+            return 0;
+        }
         let largest = self.shapes.largest_chunk();
         let of = |s: &Stage<'m, M, B>| {
             let kept = s.lanes[slot].kept.borrow();
@@ -399,6 +402,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
         prompt: &[i32],
         common: usize,
     ) -> Result<usize, GenerateError> {
+        check_slot(slot, self.slots())?;
         let fed = &self.sequences[slot].history;
         self.with_caches(slot, |of| self.earlier.recall(prompt, common, fed, of))
     }

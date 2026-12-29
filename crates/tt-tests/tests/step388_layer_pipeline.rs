@@ -894,6 +894,7 @@ fn a_generator_s_conversations_taking_turns_go_on_from_their_own() {
     with_device(Config::default(), |d| {
         let m = Attending(Running::new(None, &d));
         let g = TracedGenerator::<_, TtBackend>::new(&m, &kept_shapes(), &d).unwrap();
+        refuses_what_it_has_not(&g);
         turns_go_on_from_their_own(&g, &|bytes| g.keep_sequences(bytes).unwrap());
     });
 }
@@ -1221,6 +1222,7 @@ fn a_pipeline_s_slots_decode_as_each_alone() {
         }
         let g = TracedPipeline::<_, TtBackend>::with_slots([&m[0], &m[1]], &kept_shapes(), d, 3);
         let g = g.unwrap();
+        refuses_what_it_has_not(&g);
         // Which prompt each slot holds, and its tokens.
         let mut held: [Option<(usize, Vec<i32>, Draws)>; 3] = [None, None, None];
         let take = |slot: usize, i: usize| {
@@ -1316,6 +1318,29 @@ fn a_pipeline_s_slots_decode_as_each_alone() {
             "a slot left with another's prompt: {wrong:?}"
         );
     });
+}
+
+/// A slot that `g` has not, and a prompt, a step and a pass past its cache, are errors: none a panic, and none
+/// changes anything that the caller goes on to find.
+fn refuses_what_it_has_not(g: &dyn TracedDecoder) {
+    let (none, max) = (g.slots(), g.max_len());
+    let read = |slot: usize, tokens: &[i32]| g.read(slot, tokens, 0, None, &|| true);
+    assert!(read(none, &[1, 2]).is_err());
+    assert!(read(0, &vec![1; max + 1]).is_err());
+    assert!(read(0, &[]).is_err());
+    assert_eq!(g.resumes(none, 64, 64), 0);
+    assert!(g.recall(none, &[1, 2], 1).is_err());
+    let mut draws = Draws::new(0);
+    let again = g.choose_again(none, 0, &|_| true, (&Sampler::Greedy, &mut draws));
+    assert!(again.is_err());
+    let mut picks: Vec<_> = (0..none).map(|_| None).collect();
+    picks[0] = Some((&Sampler::Greedy, &mut draws));
+    assert!(g
+        .step(&vec![1; none], &vec![max; none], &mut picks)
+        .is_err());
+    assert!(g
+        .step(&vec![1; none + 1], &vec![0; none + 1], &mut picks)
+        .is_err());
 }
 
 /// What a process of its own decodes over `Attending` made of `seed`, on a pipeline of `slots` or, of none, on

@@ -916,6 +916,17 @@ fn glimmer_on_a_pair() {
         eprintln!("TAKEN {what}: {:.1} MB a card", *bytes as f64 / 1e6);
     }
     free("built");
+    // What names no slot, or no row in one, is refused before it reaches a card.
+    let none = plan.slots;
+    assert!(g.park(none, 0).is_err() && g.commit(none, 0).is_err());
+    assert!(g.reload(none, 0, 0).is_err());
+    assert_eq!(g.resumes(none, 960, 960), 0);
+    let mut picks: Vec<_> = (0..none).map(|_| None).collect();
+    let past = vec![0; none + 1];
+    assert!(g.step(&vec![0; none], &past, &mut picks).is_err());
+    assert!(g.round(0, &vec![0; none], &past[1..], &mut picks).is_err());
+    assert!(g.check(&[], &past[1..], &vec![false; none]).is_err());
+    assert!(g.check_logits(&[], &past[1..]).is_err());
     let left = || devices.map(|d| burn_tt::gddr_free_bytes(d).unwrap());
     let before = left();
     for slot in (0..plan.slots).cycle().take(2 * plan.slots) {

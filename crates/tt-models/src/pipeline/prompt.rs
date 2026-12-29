@@ -10,8 +10,8 @@ use super::schedule::{Schedule, Visit};
 use super::stage::chunk_payloads;
 use super::TracedPipeline;
 use crate::generate::{
-    check_sampler, keeps, logits, schedule_from, token, Draws, GenerateError, Key, Prompted,
-    Sampler, TracedBackend,
+    check_sampler, check_slot, keeps, logits, schedule_from, token, Draws, GenerateError, Key,
+    Prompted, Sampler, TracedBackend,
 };
 
 impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
@@ -143,6 +143,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
         plan: Option<Schedule>,
         go_on: &dyn Fn() -> bool,
     ) -> Result<Prompted<Vec<OutputPayload>>, GenerateError> {
+        check_slot(lane, self.slots())?;
         let mut whole = self.sequences[lane]
             .history
             .begin(tokens, start, &self.shapes)?;
