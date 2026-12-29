@@ -40,9 +40,9 @@ use burn::tensor::ops::AttentionModuleOptions;
 use burn::tensor::{Bool, DType, Int, Tensor, TensorData};
 
 use crate::generate::{eager, EagerDecoder, Generation};
-use crate::llama::{repeat_kv, Precision};
+use crate::llama::Precision;
 use crate::load::{load_safetensors, weights_files, Layout, LoadError, Loaded};
-use crate::nn::{linear, project, Mlp, Norm, ToF32OnHost};
+use crate::nn::{linear, project, read_to, repeat_kv, write_at, KeyValues, Mlp, Norm, ToF32OnHost};
 use crate::rope::{frequencies, Rope};
 
 /// One kind of attention layer's shape.
@@ -197,17 +197,10 @@ pub struct Layer<B: Backend> {
     layer_scalar: Param<Tensor<B, 1>>,
 }
 
-/// One layer's keys and values, `[1, kv_heads, max_len, head_dim]`, filled front to back (none
-/// for a layer that reads another's).
-#[derive(Clone, Debug)]
-pub struct LayerCache<B: Backend> {
-    pub k: Tensor<B, 4>,
-    pub v: Tensor<B, 4>,
-}
-
-/// The keys and values of every position a model has seen.
+/// The keys and values of every position a model has seen, `[1, kv_heads, max_len, head_dim]` a
+/// layer, filled front to back; none for a layer that reads another's.
 pub struct Cache<B: Backend> {
-    layers: Vec<Option<LayerCache<B>>>,
+    layers: Vec<Option<KeyValues<B>>>,
     len: usize,
     max_len: usize,
 }
@@ -242,11 +235,11 @@ pub(crate) fn mask<B: Backend>(
         .then(|| Tensor::from_data(TensorData::new(values, [1, 1, t, total]), device))
 }
 
-/// Where this layer's keys and values come from: it writes its own cache, or
-/// reads a layer it shares with. Exactly one of the two used to be `Some`.
+/// Where this layer's keys and values come from: it writes its own cache, or reads a layer it shares
+/// with.
 enum Kv<'a, B: Backend> {
-    Own(&'a mut LayerCache<B>),
-    Shared(&'a LayerCache<B>),
+    Own(&'a mut KeyValues<B>),
+    Shared(&'a KeyValues<B>),
 }
 
 impl<B: Backend> Attention<B> {
@@ -282,7 +275,7 @@ impl<B: Backend> Attention<B> {
         let total = start + t;
         let q = project(x.clone(), &self.q_proj).reshape([n, t, heads, d]);
         let q = rope.apply(self.q_norm.forward(q).swap_dims(1, 2));
-        let (keys, values) = match kv {
+        let kv = match kv {
             Kv::Own(cache) => {
                 let (k_proj, v_proj, k_norm) = (
                     self.k_proj.as_ref().expect("a layer with its own keys"),
@@ -293,17 +286,15 @@ impl<B: Backend> Attention<B> {
                 let v = project(x, v_proj).reshape([n, t, s.kv_heads, d]);
                 let k = rope.apply(k_norm.forward(k).swap_dims(1, 2));
                 let v = self.v_norm.forward(v).swap_dims(1, 2);
-                let at = [0..n, 0..s.kv_heads, start..total, 0..d];
-                cache.k = cache.k.clone().slice_assign(at.clone(), k);
-                cache.v = cache.v.clone().slice_assign(at, v);
-                (cache.k.clone(), cache.v.clone())
+                cache.k = write_at(&cache.k, start, k);
+                cache.v = write_at(&cache.v, start, v);
+                &*cache
             }
-            Kv::Shared(source) => (source.k.clone(), source.v.clone()),
+            Kv::Shared(source) => source,
         };
-        let seen = [0..n, 0..s.kv_heads, 0..total, 0..d];
         let groups = heads / s.kv_heads;
-        let keys = repeat_kv(keys.slice(seen.clone()), groups);
-        let values = repeat_kv(values.slice(seen), groups);
+        let keys = repeat_kv(read_to(&kv.k, total), groups);
+        let values = repeat_kv(read_to(&kv.v, total), groups);
         let window = (!cfg.is_full(index)).then_some(cfg.sliding_window);
         let out = attention(
             q,
@@ -492,11 +483,7 @@ impl<B: Backend> Gemma4<B> {
             .map(|i| {
                 (cfg.kv_source(i) == i).then(|| {
                     let s = cfg.shape(i);
-                    let shape = [1, s.kv_heads, max_len, s.head_dim];
-                    LayerCache {
-                        k: Tensor::zeros(shape, (device, dtype)),
-                        v: Tensor::zeros(shape, (device, dtype)),
-                    }
+                    KeyValues::zeros([1, s.kv_heads, max_len, s.head_dim], dtype, device)
                 })
             })
             .collect();

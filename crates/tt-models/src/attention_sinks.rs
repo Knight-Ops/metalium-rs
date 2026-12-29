@@ -48,7 +48,7 @@ pub fn attention_sinks<B: Backend>(
             return out.reshape([b, h, t, dv]);
         }
     }
-    let repeat = |x: Tensor<B, 4>| crate::llama::repeat_kv(x.cast(DType::F32), groups);
+    let repeat = |x: Tensor<B, 4>| crate::nn::repeat_kv(x.cast(DType::F32), groups);
     let (k, v) = (repeat(k), repeat(v));
     let scores = q.matmul(k.swap_dims(2, 3)).mul_scalar(scale) + bias;
     let scores = scores.mask_fill(mask.expand([b, h, t, l]), f32::NEG_INFINITY);
@@ -249,7 +249,7 @@ fn flash<B: Backend>(
                 }
                 None => (k, v),
             };
-            let repeat = |x: Tensor<B, 4>| crate::llama::repeat_kv(x.cast(DType::F32), groups);
+            let repeat = |x: Tensor<B, 4>| crate::nn::repeat_kv(x.cast(DType::F32), groups);
             let (k, v) = (repeat(k), repeat(v));
             // The scores masked as they lie, `[b, h, t, l]`, then in blocks: `[b h, nb, t, block]`
             // (each score the same product of a query row and a key whichever way it is cut).

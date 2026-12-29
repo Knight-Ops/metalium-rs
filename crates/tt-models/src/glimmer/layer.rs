@@ -12,7 +12,9 @@ use super::config::GlimmerConfig;
 use crate::gemma4::mask;
 use crate::llama::Precision;
 use crate::load::{load_safetensors_shards, weights_files, Layout, LoadError, Loaded};
-use crate::nn::{linear, project, CenteredNorm, Mlp, Norm, ToF32OnHost};
+use crate::nn::{
+    linear, project, read_to, write_at, CenteredNorm, KeyValues, Mlp, Norm, ToF32OnHost,
+};
 use crate::rope::Rope;
 
 #[derive(Module, Debug)]
@@ -38,8 +40,7 @@ pub struct Layer<B: Backend> {
 /// One layer's keys and values, `[1, kv_heads, max_len, head_dim]`, filled front to back.
 #[derive(Clone, Debug)]
 pub struct LayerCache<B: Backend> {
-    pub k: Tensor<B, 4>,
-    pub v: Tensor<B, 4>,
+    kv: KeyValues<B>,
     /// Threads a call's query rows are parted over ([`parted_attention`]).
     pub(super) threads: usize,
 }
@@ -66,8 +67,7 @@ impl<B: Backend> LayerCache<B> {
     ) -> Self {
         let shape = [n, cfg.kv_heads, max_len, cfg.head_dim];
         Self {
-            k: Tensor::zeros(shape, (device, dtype)),
-            v: Tensor::zeros(shape, (device, dtype)),
+            kv: KeyValues::zeros(shape, dtype, device),
             threads: 1,
         }
     }
@@ -188,15 +188,14 @@ impl<B: Backend> Attention<B> {
             Some(rope) => (rope.apply(q), rope.apply(k)),
             None => (q, k),
         };
-        let at = [0..n, 0..kv_heads, start..total, 0..d];
-        cache.k = cache.k.clone().slice_assign(at.clone(), k);
-        cache.v = cache.v.clone().slice_assign(at, v.swap_dims(1, 2));
-        let seen = [0..n, 0..kv_heads, 0..total, 0..d];
+        let kv = &mut cache.kv;
+        kv.k = write_at(&kv.k, start, k);
+        kv.v = write_at(&kv.v, start, v.swap_dims(1, 2));
         let window = (!cfg.is_global(index)).then_some(cfg.sliding_window);
         let out = parted_attention(
             q,
-            cache.k.clone().slice(seen.clone()),
-            cache.v.clone().slice(seen),
+            read_to(&kv.k, total),
+            read_to(&kv.v, total),
             mask(start, t, window, &x.device()),
             (d as f64).powf(-0.5),
             cache.threads,

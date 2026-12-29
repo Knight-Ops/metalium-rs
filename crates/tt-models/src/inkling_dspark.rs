@@ -35,9 +35,8 @@ use burn::tensor::{DType, Distribution, Int, Tensor, TensorData};
 
 use crate::generate::argmax;
 use crate::inkling::{Inkling, State};
-use crate::llama::repeat_kv;
 use crate::load::{load_safetensors, weights_files, Layout, LoadError, Loaded};
-use crate::nn::{linear, linear_with_bias, Mlp, ToF32};
+use crate::nn::{linear, linear_with_bias, repeat_kv, Mlp, ToF32};
 use crate::rope::Rope;
 use crate::speculative::{Drafter, Extended, Verifier};
 

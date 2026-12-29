@@ -12,8 +12,7 @@ use super::config::Qwen35Config;
 use super::projection::{concat, split_columns};
 use crate::chosen_keys::{ChosenKeys, BY_ROW};
 use crate::kv_cache::FixedWrite;
-use crate::llama::repeat_kv;
-use crate::nn::{linear, project, CenteredNorm};
+use crate::nn::{linear, project, read_to, repeat_kv, write_at, CenteredNorm, KeyValues};
 use crate::rope::Rope;
 
 /// Full attention with q/k norms, partial rotary embeddings and a sigmoid output gate.
@@ -90,18 +89,16 @@ impl<B: Backend> GatedAttention<B> {
     }
 
     /// The mixer's output `[1, t, hidden]` for the normed `x`, the step's keys and values written
-    /// into `k`/`v` at `start..start + t`. With `unselected` (`[t, start + t]`, a sparse attention's
+    /// into `cache` at `start..start + t`. With `unselected` (`[t, start + t]`, a sparse attention's
     /// keys a query leaves out, Qwen4's QSA), each query also skips those, its other keys summed
     /// in position order as the dense attention sums them.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward(
         &self,
         cfg: &Qwen35Config,
         x: Tensor<B, 3>,
         rope: &Rope<B>,
         start: usize,
-        k_cache: &mut Tensor<B, 4>,
-        v_cache: &mut Tensor<B, 4>,
+        cache: &mut KeyValues<B>,
         unselected: Option<Tensor<B, 2, Bool>>,
     ) -> Tensor<B, 3> {
         let [n, t, _] = x.dims();
@@ -119,21 +116,11 @@ impl<B: Backend> GatedAttention<B> {
         let v = v.swap_dims(1, 2);
 
         let total = start + t;
-        *k_cache = k_cache
-            .clone()
-            .slice_assign([0..n, 0..kv_heads, start..total, 0..d], k);
-        *v_cache = v_cache
-            .clone()
-            .slice_assign([0..n, 0..kv_heads, start..total, 0..d], v);
+        cache.k = write_at(&cache.k, start, k);
+        cache.v = write_at(&cache.v, start, v);
         let groups = heads / kv_heads;
-        let keys = repeat_kv(
-            k_cache.clone().slice([0..n, 0..kv_heads, 0..total, 0..d]),
-            groups,
-        );
-        let values = repeat_kv(
-            v_cache.clone().slice([0..n, 0..kv_heads, 0..total, 0..d]),
-            groups,
-        );
+        let keys = repeat_kv(read_to(&cache.k, total), groups);
+        let values = repeat_kv(read_to(&cache.v, total), groups);
         // A prompt attends causally to itself; one new token attends to everything cached.
         let device = q.device();
         let (mask, is_causal) = match unselected {

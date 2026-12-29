@@ -3,11 +3,14 @@
 //! none of them; where two models compute the same thing in another order, or round it elsewhere,
 //! each keeps its own code, since the order is what their traces and their bits are.
 
+mod kv;
 mod linear;
 mod mapper;
 mod mlp;
 mod norm;
 
+pub(crate) use kv::{read_to, write_at};
+pub use kv::{repeat_kv, KeyValues};
 pub(crate) use linear::{linear, linear_with_bias, project};
 pub(crate) use mapper::{ToF32, ToF32OnHost};
 pub use mlp::Mlp;

@@ -93,8 +93,8 @@ impl<B: Backend> Layer<B> {
             (LayerState::Recurrent { conv, s }, Some(net), None) => {
                 net.forward(cfg, h, conv, s, None, false)
             }
-            (LayerState::Attention { k, v }, None, Some(attn)) => {
-                attn.forward(cfg, h, rope, start, k, v, None)
+            (LayerState::Attention(kv), None, Some(attn)) => {
+                attn.forward(cfg, h, rope, start, kv, None)
             }
             _ => unreachable!("a layer's state is of its mixer's kind"),
         };

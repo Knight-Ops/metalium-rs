@@ -10,7 +10,7 @@ use burn::tensor::{DType, Tensor};
 
 use super::cache::Write;
 use super::config::LlamaConfig;
-use crate::nn::{linear, project};
+use crate::nn::{linear, project, read_to, repeat_kv, write_at};
 use crate::rope::Rope;
 
 pub(super) fn rms_norm<B: Backend>(cfg: &LlamaConfig, device: &B::Device) -> RmsNorm<B> {
@@ -133,17 +133,6 @@ pub struct Layer<B: Backend> {
     pub(super) mlp: Mlp<B>,
 }
 
-/// Each key/value head repeated for its group of query heads (`repeat_interleave`).
-pub fn repeat_kv<B: Backend>(x: Tensor<B, 4>, groups: usize) -> Tensor<B, 4> {
-    let [n, kv, l, d] = x.dims();
-    let mut heads = Vec::with_capacity(kv * groups);
-    for h in 0..kv {
-        let one = x.clone().slice([0..n, h..h + 1, 0..l, 0..d]);
-        heads.extend((0..groups).map(|_| one.clone()));
-    }
-    Tensor::cat(heads, 1)
-}
-
 /// A named activation boundary: what each of a layer's products reads passes through it
 /// (`"layers.3.attn_in"`, `attn_ctx`, `mlp_in` and `mlp_hidden`), so a precision plan can hold an
 /// activation in another format ([`crate::quant`]) and a quantizer can see it (`tt-quant`).
@@ -264,24 +253,10 @@ impl<B: Backend> Layer<B> {
         let (q, new_k, new_v, keys, values, mask, is_causal) = match write {
             Write::At(start) => {
                 let total = start + t;
-                let new_k = cache_k
-                    .clone()
-                    .slice_assign([0..n, 0..kv_heads, *start..total, 0..head_dim], k);
-                let new_v = cache_v
-                    .clone()
-                    .slice_assign([0..n, 0..kv_heads, *start..total, 0..head_dim], v);
-                let keys = repeat_kv(
-                    new_k
-                        .clone()
-                        .slice([0..n, 0..kv_heads, 0..total, 0..head_dim]),
-                    groups,
-                );
-                let values = repeat_kv(
-                    new_v
-                        .clone()
-                        .slice([0..n, 0..kv_heads, 0..total, 0..head_dim]),
-                    groups,
-                );
+                let new_k = write_at(cache_k, *start, k);
+                let new_v = write_at(cache_v, *start, v);
+                let keys = repeat_kv(read_to(&new_k, total), groups);
+                let values = repeat_kv(read_to(&new_v, total), groups);
                 // A prompt attends causally to itself; one new token attends to everything cached.
                 (q, new_k, new_v, keys, values, None, t > 1)
             }

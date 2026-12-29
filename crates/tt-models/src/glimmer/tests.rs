@@ -268,7 +268,7 @@ fn reordered_bound(
 /// plausible wrong reshape): it moves the output by units, far past the bound.
 #[test]
 fn a_grouped_fold_is_the_repeated_attention() {
-    use crate::llama::repeat_kv;
+    use crate::nn::repeat_kv;
     let device = FlexDevice;
     <Flex as burn::tensor::backend::Backend>::seed(&device, 11);
     let (t, l, d) = (5, 9, 8);

@@ -50,7 +50,7 @@ use burn::tensor::{DType, Int, Tensor};
 
 use crate::generate::{eager, EagerDecoder, Generation};
 use crate::llama::Precision;
-use crate::nn::{linear, CenteredNorm};
+use crate::nn::{linear, CenteredNorm, KeyValues};
 use crate::rope::Rope;
 
 pub use attention::GatedAttention;
@@ -72,7 +72,7 @@ pub use norm::GatedNorm;
 #[derive(Clone, Debug)]
 pub enum LayerState<B: Backend> {
     /// Full attention: keys and values, `[1, kv_heads, max_len, head_dim]`, filled front to back.
-    Attention { k: Tensor<B, 4>, v: Tensor<B, 4> },
+    Attention(KeyValues<B>),
     /// A DeltaNet: the convolution's last `conv_kernel - 1` inputs, `[1, conv_kernel - 1,
     /// conv_dim]` (zeros before the first token), and the recurrent state, `[1, v_heads, k_dim,
     /// v_dim]`, F32.
@@ -203,10 +203,7 @@ impl<B: Backend> Qwen35<B> {
                 },
                 None => {
                     let shape = [1, cfg.kv_heads, max_len, cfg.head_dim];
-                    LayerState::Attention {
-                        k: Tensor::zeros(shape, (device, dtype)),
-                        v: Tensor::zeros(shape, (device, dtype)),
-                    }
+                    LayerState::Attention(KeyValues::zeros(shape, dtype, device))
                 }
             })
             .collect();
