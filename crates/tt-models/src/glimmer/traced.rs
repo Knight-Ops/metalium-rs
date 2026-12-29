@@ -3,6 +3,7 @@
 
 mod build;
 mod plan;
+mod served;
 mod slots;
 mod steps;
 mod texts;
@@ -24,8 +25,8 @@ use crate::saved::Host;
 use crate::speculative::Rounds;
 use steps::outputs;
 
+pub use crate::generate::Pick;
 pub use plan::Plan;
-pub use steps::Pick;
 pub use texts::TracedTexts;
 
 /// How the model's products run on a card: the two phases that take all of a BFP8 weight and all of a

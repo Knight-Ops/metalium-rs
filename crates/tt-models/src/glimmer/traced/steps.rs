@@ -3,7 +3,7 @@
 use burn_tt::{InputPayload, OutputPayload};
 
 use super::{Chose, Traced, BEST, DRAFTED, LISTS, LOGITS};
-use crate::generate::{check_room, Draws, GenerateError, Key, Sampler, TracedBackend};
+use crate::generate::{check_room, GenerateError, Key, Pick, Sampler, TracedBackend};
 use crate::speculative::accept;
 
 impl<'m, B: TracedBackend> Traced<'m, B> {
@@ -223,9 +223,6 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         Ok(set.replay(key(len), inputs, wanted)?)
     }
 }
-
-/// How a row's next token is chosen: its sampler, and the draws it reads on.
-pub type Pick<'a> = (&'a Sampler, &'a mut Draws);
 
 /// The outputs `picks` choose from: the short lists where one draws, or every logit where one draws from
 /// more than those hold.

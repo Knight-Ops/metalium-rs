@@ -6,9 +6,10 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{mpsc, Arc};
 
 use tokio::sync::mpsc::UnboundedSender;
-use tt_models::generate::TracedGenerator;
-use tt_models::generate::{FixedShapeDecoder, GenerateError, Sampler, TracedBackend};
-use tt_models::pipeline::{Prompted, ShardedDecoder, TracedPipeline};
+use tt_models::generate::{
+    FixedShapeDecoder, GenerateError, Prompted, Sampler, TracedBackend, TracedGenerator,
+};
+use tt_models::pipeline::{ShardedDecoder, TracedPipeline};
 
 use crate::grammar::Rules;
 use crate::slots::{self, IsLost, Pick, Policy, SlotDecoder};

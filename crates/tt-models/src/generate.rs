@@ -42,6 +42,7 @@ mod shapes;
 mod tests;
 mod trace_io;
 mod traced;
+mod traced_decoder;
 
 pub(crate) use decoder::{eager, eager_tokens};
 pub use decoder::{EagerDecoder, FixedShapeCache, FixedShapeDecoder};
@@ -70,6 +71,8 @@ pub(crate) use trace_io::{
 };
 pub(crate) use traced::Key;
 pub use traced::TracedGenerator;
+pub(crate) use traced_decoder::only_slot;
+pub use traced_decoder::{Pick, Prompted, Staging, TracedDecoder};
 
 /// The logits a run of next-token predictions produced.
 #[derive(Debug)]

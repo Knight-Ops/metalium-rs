@@ -18,6 +18,7 @@ use crate::saved::PageShapes;
 
 mod build;
 mod decode;
+mod served;
 
 /// Which trace of a [`TracedGenerator`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

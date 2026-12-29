@@ -312,6 +312,14 @@ pub(crate) fn check_room(needed: usize, max_len: usize) -> Result<(), GenerateEr
     }
 }
 
+/// Refuses a `slot` that a decoder of `slots` does not have.
+pub(crate) fn check_slot(slot: usize, slots: usize) -> Result<(), GenerateError> {
+    match slot < slots {
+        true => Ok(()),
+        false => Err(GenerateError::Refused(format!("slot {slot} of {slots}"))),
+    }
+}
+
 /// A chunk's tokens, padded with id 0.
 pub(crate) fn padded(prompt: &[i32], chunk: Chunk) -> Vec<i32> {
     let mut t = prompt[chunk.start..chunk.start + chunk.n].to_vec();

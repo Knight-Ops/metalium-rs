@@ -21,6 +21,7 @@ mod decode;
 mod decoder;
 mod prompt;
 mod schedule;
+mod served;
 mod slots;
 mod stage;
 #[cfg(test)]
@@ -99,15 +100,6 @@ impl Sequence {
         self.chose.set(None);
         *self.ahead.borrow_mut() = None;
     }
-}
-
-/// What became of a prompt's tokens.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Prompted<T> {
-    /// All were read, and this came of them.
-    All(T),
-    /// The first so many were, whole chunks; nobody waits for the rest.
-    Part(usize),
 }
 
 /// A pass between two stages: what the stages after the first are run with. A round's tokens, or a

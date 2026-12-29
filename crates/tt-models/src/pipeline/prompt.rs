@@ -8,10 +8,10 @@ use super::decode::on_host;
 use super::decoder::ShardedDecoder;
 use super::schedule::{Schedule, Visit};
 use super::stage::chunk_payloads;
-use super::{Prompted, TracedPipeline};
+use super::TracedPipeline;
 use crate::generate::{
-    check_sampler, keeps, logits, schedule_from, token, Draws, GenerateError, Key, Sampler,
-    TracedBackend,
+    check_sampler, keeps, logits, schedule_from, token, Draws, GenerateError, Key, Prompted,
+    Sampler, TracedBackend,
 };
 
 impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {

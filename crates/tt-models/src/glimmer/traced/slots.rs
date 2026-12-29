@@ -84,7 +84,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         Ok(pages * chunk)
     }
 
-    fn largest(&self) -> usize {
+    pub(super) fn largest(&self) -> usize {
         self.plan.chunks.iter().copied().max().unwrap_or(1)
     }
 
@@ -150,7 +150,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
     }
 
     /// The positions a slot's pass writes: a step's one, or a round's.
-    fn step_rows(&self) -> usize {
+    pub(super) fn step_rows(&self) -> usize {
         self.plan.rounds.iter().copied().max().unwrap_or(1)
     }
 

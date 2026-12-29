@@ -29,11 +29,11 @@ use burn_tt::mesh_pair::{run_slot, send_into, Slot};
 use burn_tt::snapshot::{self, Identity};
 use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, TtBackend, TtDevice, TtTensor};
 use tt_models::generate::{
-    choose, gumbel_tensor, Draws, FixedShapeCache, FixedShapeDecoder, GenerateError, Sampler,
-    Shapes, TracedGenerator,
+    choose, gumbel_tensor, Draws, FixedShapeCache, FixedShapeDecoder, GenerateError, Pick,
+    Prompted, Sampler, Shapes, TracedDecoder, TracedGenerator,
 };
 use tt_models::kv_cache::{CacheLayout, FixedCache, FixedWrite};
-use tt_models::pipeline::{Enter, Prompted, Schedule, StagedDecoder, TracedPipeline};
+use tt_models::pipeline::{Enter, Schedule, StagedDecoder, TracedPipeline};
 use tt_tests::burn_device::{with_device, with_mesh_pair, Config};
 
 type T2 = Tensor<TtBackend, 2>;
@@ -563,67 +563,27 @@ impl StagedDecoder<TtBackend> for Running {
     }
 }
 
-/// The two generators, as the test drives them.
-trait Reads {
-    fn keep(&self, bytes: u64) -> usize;
-    fn keep_on_host(&self, bytes: u64) -> usize;
-    fn recalls(&self, prompt: &[i32]) -> usize;
-    fn recall(&self, prompt: &[i32]) -> usize;
+/// The two generators, as a server drives them and for what a gate compares besides.
+trait Reads: TracedDecoder {
+    /// The logits after `prompt`, read from position 0.
     fn whole(&self, prompt: &[i32]) -> Vec<f32>;
-    fn on(&self, tokens: &[i32], start: usize) -> Result<Option<i32>, GenerateError>;
-    fn from(&self, common: usize) -> usize;
+    /// The logits after `token` at `position`.
     fn fed(&self, token: i32, position: usize) -> Vec<f32>;
-    /// Six tokens sampled after `prompt`, by choices captured on the card.
-    fn sampled(&self, prompt: &[i32]) -> Vec<i32>;
+    /// The sampled choices captured on the card after the build.
+    fn choices(&self) -> usize;
 }
 
 macro_rules! reads {
     ($g:ident, $m:ident) => {
         impl Reads for $g<'_, $m, TtBackend> {
-            fn keep(&self, bytes: u64) -> usize {
-                self.keep_sequences(bytes).unwrap()
-            }
-            fn keep_on_host(&self, bytes: u64) -> usize {
-                $g::keep_on_host(self, bytes).unwrap()
-            }
-            fn recalls(&self, prompt: &[i32]) -> usize {
-                $g::recalls(self, prompt, prompt.len() - 1)
-            }
-            fn recall(&self, prompt: &[i32]) -> usize {
-                $g::recall(self, prompt, prompt.len() - 1).unwrap()
-            }
             fn whole(&self, prompt: &[i32]) -> Vec<f32> {
                 self.prefill(prompt).unwrap()
-            }
-            fn on(&self, tokens: &[i32], start: usize) -> Result<Option<i32>, GenerateError> {
-                self.prefill_on(tokens, start, Some((&Sampler::Greedy, &mut Draws::new(0))))
-            }
-            fn from(&self, common: usize) -> usize {
-                self.resumes(common)
             }
             fn fed(&self, token: i32, position: usize) -> Vec<f32> {
                 self.decode(token, position).unwrap()
             }
-            fn sampled(&self, prompt: &[i32]) -> Vec<i32> {
-                let sampler = Sampler::Sample {
-                    temperature: 1.5,
-                    top_k: Some(20),
-                    top_p: Some(0.95),
-                    seed: 0,
-                };
-                let mut draws = Draws::new(11);
-                let mut out = vec![self
-                    .prefill_token_with(prompt, &sampler, &mut draws)
-                    .unwrap()];
-                for at in prompt.len()..prompt.len() + 5 {
-                    let next = self.decode_token_with(out[out.len() - 1], at, &sampler, &mut draws);
-                    out.push(next.unwrap());
-                }
-                assert!(
-                    self.sampler_traces().0 > 0,
-                    "choices captured after the build"
-                );
-                out
+            fn choices(&self) -> usize {
+                self.sampler_traces().0
             }
         }
     };
@@ -632,6 +592,52 @@ reads!(TracedPipeline, Running);
 reads!(TracedGenerator, Running);
 reads!(TracedPipeline, Attending);
 reads!(TracedGenerator, Attending);
+
+impl dyn Reads + '_ {
+    fn chosen(&self, tokens: &[i32], start: usize, pick: Pick) -> Result<i32, GenerateError> {
+        match self.read(0, tokens, start, Some(pick), &|| true)? {
+            Prompted::All(next) => Ok(next.expect("the prompt's last tokens")),
+            Prompted::Part(n) => panic!("{n} tokens read, and none refused"),
+        }
+    }
+    /// The greedy token after `tokens`, read from `start` on.
+    fn on(&self, tokens: &[i32], start: usize) -> Result<i32, GenerateError> {
+        self.chosen(tokens, start, (&Sampler::Greedy, &mut Draws::new(0)))
+    }
+    fn from(&self, common: usize) -> usize {
+        self.resumes(0, common, common)
+    }
+    fn kept(&self, prompt: &[i32]) -> usize {
+        self.recalls(prompt, prompt.len() - 1)
+    }
+    fn put_back(&self, prompt: &[i32]) -> usize {
+        self.recall(0, prompt, prompt.len() - 1).unwrap()
+    }
+    /// Six tokens sampled after `prompt`, by choices captured on the card.
+    fn sampled(&self, prompt: &[i32]) -> Vec<i32> {
+        let sampler = Sampler::Sample {
+            temperature: 1.5,
+            top_k: Some(20),
+            top_p: Some(0.95),
+            seed: 0,
+        };
+        let mut draws = Draws::new(11);
+        let mut out = vec![self.chosen(prompt, 0, (&sampler, &mut draws)).unwrap()];
+        for at in prompt.len()..prompt.len() + 5 {
+            let (token, slots) = (out[out.len() - 1], self.slots());
+            // Of slot 0 alone; none while its pass is between two stages.
+            let next = std::iter::repeat_with(|| {
+                let mut picks: Vec<_> = (0..slots).map(|_| None).collect();
+                picks[0] = Some((&sampler, &mut draws));
+                let next = self.step(&vec![token; slots], &vec![at; slots], &mut picks);
+                next.unwrap().swap_remove(0)
+            });
+            out.extend(next.take(2).find(|next| !next.is_empty()).unwrap());
+        }
+        assert!(self.choices() > 0, "choices captured after the build");
+        out
+    }
+}
 
 /// Chunks of 4 and 8 over 64 positions.
 fn goes_on_as_the_whole_prompt(g: &dyn Reads) {
@@ -665,7 +671,7 @@ fn goes_on_as_the_whole_prompt(g: &dyn Reads) {
         g.fed(t, 19 + i);
     }
     let start = g.from(19);
-    assert_eq!(g.on(&second[start..], start).unwrap(), Some(want[0].0));
+    assert_eq!(g.on(&second[start..], start).unwrap(), want[0].0);
     assert_eq!(word(&g.fed(33, second.len())), want[0].1, "the second turn");
     // Now the boundaries at 16 and 24 are kept, and the one at 8 is not.
     assert_eq!([15, 16, 28].map(|n| g.from(n)), [0, 16, 24]);
@@ -673,7 +679,7 @@ fn goes_on_as_the_whole_prompt(g: &dyn Reads) {
     // In two calls, the second from where the first ended.
     let start = g.from(28);
     g.on(&third[start..32], start).unwrap();
-    assert_eq!(g.on(&third[32..], 32).unwrap(), Some(want[1].0));
+    assert_eq!(g.on(&third[32..], 32).unwrap(), want[1].0);
     assert_eq!(word(&g.fed(33, third.len())), want[1].1, "the third turn");
     // A prompt from 0 forgets them all but its own.
     g.whole(&first[..5]);
@@ -836,7 +842,7 @@ fn turns_go_on_from_their_own(g: &dyn Reads, keep: &dyn Fn(u64) -> usize) {
         .iter()
         .map(|p| (greedy(&g.whole(p)), word(&g.fed(33, p.len()))))
         .collect();
-    assert_eq!(g.recalls(&second[0]), 0, "nothing is kept unasked");
+    assert_eq!(g.kept(&second[0]), 0, "nothing is kept unasked");
     // A page is 32 rows of two tensors in F32, twice that where a head's half tile is padded.
     let page = (2 * 32 * WIDTH * 4) as u64;
     assert_eq!(keep(3 * page), 0, "less than a whole cache");
@@ -846,21 +852,21 @@ fn turns_go_on_from_their_own(g: &dyn Reads, keep: &dyn Fn(u64) -> usize) {
         g.on(p, 0).unwrap();
     }
     assert_eq!(
-        [0, 1, 2].map(|i| g.recalls(&second[i])),
+        [0, 1, 2].map(|i| g.kept(&second[i])),
         [128, 96, 96],
         "each one's last boundary"
     );
     let other = [&shared[..], &ids(40, 50)].concat();
-    assert_eq!(g.recalls(&other), 64, "what the last two share");
+    assert_eq!(g.kept(&other), 64, "what the last two share");
     // The control: the first's new tokens, over what the third left.
     let read = |i: usize, at: usize| {
-        let picked = g.on(&second[i][at..], at).unwrap().unwrap();
+        let picked = g.on(&second[i][at..], at).unwrap();
         (picked, word(&g.fed(33, second[i].len())))
     };
     assert_ne!(read(0, 96).1, want[0].1, "the third's rows and state");
     for turn in 0..2 {
         for i in [0, 2, 1] {
-            let at = g.recall(&second[i]);
+            let at = g.put_back(&second[i]);
             assert_eq!(at, if turn > 0 { 128 } else { [128, 96, 96][i] });
             assert!(
                 read(i, at) == want[i],
@@ -879,7 +885,7 @@ fn a_pipeline_s_conversations_taking_turns_go_on_from_their_own() {
     with_mesh_pair(Config::default(), |d| {
         let m = [0, 1].map(|s| Attending(Running::new(Some(s), &d[s])));
         let g = TracedPipeline::<_, TtBackend>::new([&m[0], &m[1]], &kept_shapes(), d).unwrap();
-        turns_go_on_from_their_own(&g, &|bytes| g.keep(bytes));
+        turns_go_on_from_their_own(&g, &|bytes| g.keep_sequences(bytes).unwrap());
     });
 }
 
@@ -888,7 +894,7 @@ fn a_generator_s_conversations_taking_turns_go_on_from_their_own() {
     with_device(Config::default(), |d| {
         let m = Attending(Running::new(None, &d));
         let g = TracedGenerator::<_, TtBackend>::new(&m, &kept_shapes(), &d).unwrap();
-        turns_go_on_from_their_own(&g, &|bytes| g.keep(bytes));
+        turns_go_on_from_their_own(&g, &|bytes| g.keep_sequences(bytes).unwrap());
     });
 }
 
@@ -898,7 +904,7 @@ fn a_pipeline_s_conversations_go_on_from_the_host_s_memory() {
     with_mesh_pair(Config::default(), |d| {
         let m = [0, 1].map(|s| Attending(Running::new(Some(s), &d[s])));
         let g = TracedPipeline::<_, TtBackend>::new([&m[0], &m[1]], &kept_shapes(), d).unwrap();
-        turns_go_on_from_their_own(&g, &|bytes| Reads::keep_on_host(&g, 2 * bytes));
+        turns_go_on_from_their_own(&g, &|bytes| g.keep_on_host(2 * bytes).unwrap());
     });
 }
 
@@ -907,7 +913,7 @@ fn a_generator_s_conversations_go_on_from_the_host_s_memory() {
     with_device(Config::default(), |d| {
         let m = Attending(Running::new(None, &d));
         let g = TracedGenerator::<_, TtBackend>::new(&m, &kept_shapes(), &d).unwrap();
-        turns_go_on_from_their_own(&g, &|bytes| Reads::keep_on_host(&g, bytes));
+        turns_go_on_from_their_own(&g, &|bytes| g.keep_on_host(bytes).unwrap());
     });
 }
 
@@ -918,6 +924,7 @@ fn what_a_pipeline_s_cards_give_up_comes_back_from_the_host_s_memory() {
     with_mesh_pair(Config::default(), |d| {
         let m = [0, 1].map(|s| Attending(Running::new(Some(s), &d[s])));
         let g = TracedPipeline::<_, TtBackend>::new([&m[0], &m[1]], &kept_shapes(), d).unwrap();
+        let g: &dyn Reads = &g;
         let ids = |n: usize, seed: usize| -> Vec<i32> {
             (0..n)
                 .map(|i| ((i * i * 7 + i * 3 + seed) % VOCAB) as i32)
@@ -926,25 +933,29 @@ fn what_a_pipeline_s_cards_give_up_comes_back_from_the_host_s_memory() {
         let first = [1, 2, 3].map(|seed| ids(140, seed));
         let next = [&first[0][..], &ids(9, 40)].concat();
         let read = |p: &[i32], at: usize| {
-            let picked = g.on(&p[at..], at).unwrap().unwrap();
+            let picked = g.on(&p[at..], at).unwrap();
             (picked, word(&g.fed(33, p.len())))
         };
         let want = read(&next, 0);
         let page = (2 * 32 * WIDTH * 4) as u64;
-        let small = |g: &dyn Reads| (1..64).find(|k| g.keep(k * page) > 0).unwrap();
-        small(&g);
+        let small = || {
+            (1..64)
+                .find(|k| g.keep_sequences(k * page).unwrap() > 0)
+                .unwrap()
+        };
+        small();
         first.iter().for_each(|p| drop(read(p, 0)));
-        assert!(Reads::recalls(&g, &next) < 128, "the card gave it up");
-        small(&g);
-        assert!(Reads::keep_on_host(&g, 256 * page) >= 256);
+        assert!(g.kept(&next) < 128, "the card gave it up");
+        small();
+        assert!(g.keep_on_host(256 * page).unwrap() >= 256);
         first.iter().for_each(|p| drop(read(p, 0)));
-        assert_eq!(Reads::recalls(&g, &next), 128);
-        assert_eq!(Reads::recall(&g, &next), 128);
+        assert_eq!(g.kept(&next), 128);
+        assert_eq!(g.put_back(&next), 128);
         assert_eq!(read(&next, 128), want, "from the host's memory");
         // Without the host's memory: what the card has of it now.
-        Reads::keep_on_host(&g, 0);
+        g.keep_on_host(0).unwrap();
         read(&first[2], 0);
-        assert_eq!(Reads::recall(&g, &next), 128);
+        assert_eq!(g.put_back(&next), 128);
         assert_eq!(read(&next, 128), want, "from the card again");
     });
 }
@@ -1218,15 +1229,17 @@ fn a_pipeline_s_slots_decode_as_each_alone() {
             Some((i, vec![first.unwrap().unwrap()], Draws::new(0)))
         };
         let step = |held: &mut [Option<(usize, Vec<i32>, Draws)>; 3]| {
-            let fed = held.each_ref().map(|h| {
-                let (i, out, _) = h.as_ref()?;
-                Some((out[out.len() - 1], prompts[*i].len() + out.len() - 1))
+            // What is said of a slot without a pick means nothing.
+            let fed = held.each_ref().map(|h| match h {
+                Some((i, out, _)) => (out[out.len() - 1], prompts[*i].len() + out.len() - 1),
+                None => (7, 9),
             });
+            let (tokens, positions) = (fed.map(|f| f.0), fed.map(|f| f.1));
             let mut picks: Vec<_> = held
                 .iter_mut()
                 .map(|h| h.as_mut().map(|(_, _, draws)| (&drawn, draws)))
                 .collect();
-            let next = g.step_slots(&fed, &mut picks).unwrap();
+            let next = g.step(&tokens, &positions, &mut picks).unwrap();
             drop(picks);
             assert!(next.iter().filter(|n| !n.is_empty()).count() <= 1);
             for (h, next) in held.iter_mut().zip(next) {
@@ -1343,7 +1356,7 @@ fn decoded_apart(
         // Goes on from a boundary that was kept.
         let start = g.from(70);
         assert_eq!(start, 64);
-        words.push(g.on(&prompt[start..70], start).unwrap().unwrap() as u32);
+        words.push(g.on(&prompt[start..70], start).unwrap() as u32);
         words.extend(word(&g.fed(9, 70)));
         words.extend(g.sampled(&prompt[..40]).into_iter().map(|t| t as u32));
         snapshot::wait();
