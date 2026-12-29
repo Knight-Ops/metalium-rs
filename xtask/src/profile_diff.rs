@@ -424,46 +424,86 @@ fn because(old: &Side, new: &Side) -> String {
     s
 }
 
+/// What B does to a trace `name` of A: the replay as a whole, then the causes, then op by op.
 fn report(name: &str, a: &Trace, b: &Trace) -> String {
     let mut out = format!("## {name}\n\n");
     if a.replays.is_empty() || b.replays.is_empty() {
         return out + "no measured replay in one of them\n\n";
     }
     let d = difference(a, b);
-    let pair = |f: &dyn Fn(&Replay) -> f64| (a.median(f), b.median(f));
-    let (wall, lead) = (pair(&|r| r.wall_us), pair(&|r| r.lead_us));
-    let back = pair(&|r| r.put_back);
-    let both = (wall.0 + lead.0, wall.1 + lead.1);
-    out += "| a replay (medians) | A | B | B less A |\n|---|--:|--:|--:|\n";
-    for (what, (x, y)) in [
-        ("unit 0 waiting before it, us", lead),
-        ("the replay, us", wall),
-        ("together, us", both),
-        (
-            "programs put back before it, KB",
-            (back.0 / 1e3, back.1 / 1e3),
-        ),
-    ] {
-        out += &format!("| {what} | {x:.1} | {y:.1} | {:+.1} |\n", y - x);
+    let replay = Replays::of(a, b);
+    out += &replay.table(a, b);
+    out += &where_it_sits(a, b, &d, &replay);
+    out += &sampled_in_one(a, b, &d);
+    out += &replaced(&d);
+    out += &most_changed(a, b, &d);
+    out += &phases(a, b);
+    out + "\n"
+}
+
+/// The medians of the two sides' replays, (A, B).
+struct Replays {
+    /// us.
+    wall: (f64, f64),
+    /// Unit 0's wait before the replay, us.
+    lead: (f64, f64),
+    /// Bytes of programs put back before it.
+    back: (f64, f64),
+}
+
+impl Replays {
+    fn of(a: &Trace, b: &Trace) -> Self {
+        let pair = |f: &dyn Fn(&Replay) -> f64| (a.median(f), b.median(f));
+        Replays {
+            wall: pair(&|r| r.wall_us),
+            lead: pair(&|r| r.lead_us),
+            back: pair(&|r| r.put_back),
+        }
     }
-    out += &format!(
-        "| replays measured | {} | {} | |\n| ops sampled | {} of {} | {} of {} | |\n",
-        a.replays.len(),
-        b.replays.len(),
-        a.sampled(),
-        a.ops.len(),
-        b.sampled(),
-        b.ops.len()
-    );
+
+    /// The replay with the time before it.
+    fn both(&self) -> (f64, f64) {
+        (self.wall.0 + self.lead.0, self.wall.1 + self.lead.1)
+    }
+
+    fn table(&self, a: &Trace, b: &Trace) -> String {
+        let back = self.back;
+        let mut out = String::new();
+        out += "| a replay (medians) | A | B | B less A |\n|---|--:|--:|--:|\n";
+        for (what, (x, y)) in [
+            ("unit 0 waiting before it, us", self.lead),
+            ("the replay, us", self.wall),
+            ("together, us", self.both()),
+            (
+                "programs put back before it, KB",
+                (back.0 / 1e3, back.1 / 1e3),
+            ),
+        ] {
+            out += &format!("| {what} | {x:.1} | {y:.1} | {:+.1} |\n", y - x);
+        }
+        out += &format!(
+            "| replays measured | {} | {} | |\n| ops sampled | {} of {} | {} of {} | |\n",
+            a.replays.len(),
+            b.replays.len(),
+            a.sampled(),
+            a.ops.len(),
+            b.sampled(),
+            b.ops.len()
+        );
+        out
+    }
+}
+
+/// How much slower B is and why: each cause in us, the largest first, and what they leave unexplained.
+fn where_it_sits(a: &Trace, b: &Trace, d: &Difference, replay: &Replays) -> String {
+    let Replays { wall, lead, back } = replay;
     let (dl, dw) = (lead.1 - lead.0, wall.1 - wall.0);
     let total = dl + dw;
-    out += "\n### Where the difference sits\n\n";
-    out += &format!(
-        "B takes {total:+.0} us a replay ({:+.1}%): {dl:+.0} us before the replay and {dw:+.0} us in \
+    let mut out = format!(
+        "\n### Where the difference sits\n\nB takes {total:+.0} us a replay ({:+.1}%): {dl:+.0} us before the replay and {dw:+.0} us in \
          it.\n\n",
-        100.0 * total / both.0.max(1e-9)
+        100.0 * total / replay.both().0.max(1e-9)
     );
-    // Each cause in us, the largest first.
     let mut causes: Vec<(f64, String)> = Vec::new();
     if dl.abs() >= 1.0 {
         let grew = back.1 - back.0;
@@ -533,21 +573,33 @@ fn report(name: &str, a: &Trace, b: &Trace) -> String {
             b.ops.len()
         );
     }
-    if !partly.is_empty() {
-        out += "\nReplaced too, but not sampled whole, so in none of the figures above:\n\n";
-        for (old, new) in partly.iter().take(12) {
-            out += &format!(
-                "- {} in B ({:.0} us sampled, {:.1} MB read) in place of {} in A ({:.0} us sampled, \
-                 {:.1} MB read).\n",
-                new.describe(),
-                new.us,
-                mb(new.read),
-                old.describe(),
-                old.us,
-                mb(old.read)
-            );
-        }
+    out + &partly_sampled(&partly)
+}
+
+/// The ops replaced that one side did not sample whole.
+fn partly_sampled(partly: &[(&Side, &Side)]) -> String {
+    if partly.is_empty() {
+        return String::new();
     }
+    let mut out =
+        String::from("\nReplaced too, but not sampled whole, so in none of the figures above:\n\n");
+    for (old, new) in partly.iter().take(12) {
+        out += &format!(
+            "- {} in B ({:.0} us sampled, {:.1} MB read) in place of {} in A ({:.0} us sampled, \
+             {:.1} MB read).\n",
+            new.describe(),
+            new.us,
+            mb(new.read),
+            old.describe(),
+            old.us,
+            mb(old.read)
+        );
+    }
+    out
+}
+
+fn sampled_in_one(a: &Trace, b: &Trace, d: &Difference) -> String {
+    let mut out = String::new();
     let mut alone: Vec<(&str, usize, &Op)> = [("A", a), ("B", b)]
         .into_iter()
         .zip(&d.alone)
@@ -570,35 +622,46 @@ fn report(name: &str, a: &Trace, b: &Trace) -> String {
             );
         }
     }
-    if !d.replaced.is_empty() {
-        out += "\n### Ops replaced\n\n\
-                | in A | in B | A us | B us | B less A | A read MB | B read MB | A times over | B \
-                times over |\n|---|---|--:|--:|--:|--:|--:|--:|--:|\n";
-        let mut by: Vec<&(Side, Side)> = d.replaced.iter().collect();
-        by.sort_by(|x, y| {
-            let of = |(o, n): &(Side, Side)| (o.whole() && n.whole(), (n.us - o.us).abs());
-            let (x, y) = (of(x), of(y));
-            y.0.cmp(&x.0).then(y.1.total_cmp(&x.1))
-        });
-        for (old, new) in by.into_iter().take(25) {
-            let diff = if old.whole() && new.whole() {
-                format!("{:+.1}", new.us - old.us)
-            } else {
-                "partly sampled".into()
-            };
-            out += &format!(
-                "| {} | {} | {:.1} | {:.1} | {diff} | {:.1} | {:.1} | {} | {} |\n",
-                old.describe(),
-                new.describe(),
-                old.us,
-                new.us,
-                mb(old.read),
-                mb(new.read),
-                old.times_over(),
-                new.times_over()
-            );
-        }
+    out
+}
+
+fn replaced(d: &Difference) -> String {
+    if d.replaced.is_empty() {
+        return String::new();
     }
+    let mut out = String::from(
+        "\n### Ops replaced\n\n\
+            | in A | in B | A us | B us | B less A | A read MB | B read MB | A times over | B \
+            times over |\n|---|---|--:|--:|--:|--:|--:|--:|--:|\n",
+    );
+    let mut by: Vec<&(Side, Side)> = d.replaced.iter().collect();
+    by.sort_by(|x, y| {
+        let of = |(o, n): &(Side, Side)| (o.whole() && n.whole(), (n.us - o.us).abs());
+        let (x, y) = (of(x), of(y));
+        y.0.cmp(&x.0).then(y.1.total_cmp(&x.1))
+    });
+    for (old, new) in by.into_iter().take(25) {
+        let diff = if old.whole() && new.whole() {
+            format!("{:+.1}", new.us - old.us)
+        } else {
+            "partly sampled".into()
+        };
+        out += &format!(
+            "| {} | {} | {:.1} | {:.1} | {diff} | {:.1} | {:.1} | {} | {} |\n",
+            old.describe(),
+            new.describe(),
+            old.us,
+            new.us,
+            mb(old.read),
+            mb(new.read),
+            old.times_over(),
+            new.times_over()
+        );
+    }
+    out
+}
+
+fn most_changed(a: &Trace, b: &Trace, d: &Difference) -> String {
     let mut moved: Vec<(&Op, &Op, usize, usize)> = d
         .same
         .iter()
@@ -608,9 +671,11 @@ fn report(name: &str, a: &Trace, b: &Trace) -> String {
         let of = |m: &(&Op, &Op, usize, usize)| (m.1.span_us - m.0.span_us).abs();
         of(y).total_cmp(&of(x))
     });
-    out += "\n### Ops both have, the most changed\n\n\
+    let mut out = String::from(
+        "\n### Ops both have, the most changed\n\n\
             | A op | B op | label | kernels | A us | B us | B less A | A read MB | B read MB |\n\
-            |--:|--:|---|---|--:|--:|--:|--:|--:|\n";
+            |--:|--:|---|---|--:|--:|--:|--:|--:|\n",
+    );
     for (x, y, i, j) in moved.iter().take(15) {
         out += &format!(
             "| {i} | {j} | {} | {} | {:.1} | {:.1} | {:+.1} | {:.1} | {:.1} |\n",
@@ -623,19 +688,25 @@ fn report(name: &str, a: &Trace, b: &Trace) -> String {
             mb(y.read)
         );
     }
-    if !a.phases.is_empty() && !b.phases.is_empty() {
-        out += "\n### The host's time a replay, by phase (means)\n\n\
-                | phase | A us | B us | B less A |\n|---|--:|--:|--:|\n";
-        for ((name, x), (_, y)) in a.phases.iter().zip(&b.phases) {
-            if *x > 0.0 || *y > 0.0 {
-                let name = name.trim_start_matches("host_").trim_end_matches("_us");
-                out += &format!("| {name} | {x:.1} | {y:.1} | {:+.1} |\n", y - x);
-            }
-        }
-    } else {
-        out += "\nThe host's time by phase is not recorded in both profiles.\n";
+    out
+}
+
+/// The host's time.
+fn phases(a: &Trace, b: &Trace) -> String {
+    if a.phases.is_empty() || b.phases.is_empty() {
+        return "\nThe host's time by phase is not recorded in both profiles.\n".into();
     }
-    out + "\n"
+    let mut out = String::from(
+        "\n### The host's time a replay, by phase (means)\n\n\
+            | phase | A us | B us | B less A |\n|---|--:|--:|--:|\n",
+    );
+    for ((name, x), (_, y)) in a.phases.iter().zip(&b.phases) {
+        if *x > 0.0 || *y > 0.0 {
+            let name = name.trim_start_matches("host_").trim_end_matches("_us");
+            out += &format!("| {name} | {x:.1} | {y:.1} | {:+.1} |\n", y - x);
+        }
+    }
+    out
 }
 
 /// `cargo xtask profile-diff`.
