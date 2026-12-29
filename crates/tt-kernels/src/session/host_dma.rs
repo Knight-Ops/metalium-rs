@@ -151,6 +151,16 @@ impl<T: Transport> Session<T> {
         self.staging.as_mut().and_then(|s| s.as_mut().ok())
     }
 
+    /// Never touch or free the staging memory again: a mover that could not be held (`why`) may still
+    /// read and write it. Transfers take the BAR from here on.
+    pub(super) fn abandon_staging(&mut self, why: &str) {
+        let given_up = Err(format!("a mover may still be using it: {why}"));
+        if let Some(Ok(memory)) = self.staging.replace(given_up) {
+            eprintln!("session: the card's host memory is given up ({why})");
+            std::mem::forget(memory);
+        }
+    }
+
     /// [`Session::write_src`] by the card: tilized into the next free part of
     /// the staging ring, then each unit's share queued like an op's -- behind
     /// what is queued on it (whose lists end with their kernels done, so the
