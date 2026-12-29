@@ -7,15 +7,13 @@ use crate::code::Code;
 use crate::sfpu::kernel::{A_ROW, B_ROW, C_ROW, OUT_ROW};
 use crate::sfpu::norm::{self, Statistic};
 use crate::sfpu::reduce::row_offsets;
-use crate::sfpu::{self, Format, LReg, LoopPolicy, Program};
+use crate::sfpu::{Format, LReg, LoopPolicy, Program, Scope};
 
 /// `body` over the row groups of a tile that hold its first `rows` rows.
 fn program(rows: u32, body: impl Fn(&mut Program, u32)) -> Code {
-    sfpu::with_rows(rows, || {
-        let mut p = Program::new();
-        p.for_each_row_group(64, body);
-        p.finish_code()
-    })
+    let mut p = Program::over(Scope::rows(rows));
+    p.for_each_row_group(64, body);
+    p.finish_code()
 }
 
 /// `L` squared and added to the run's sum.

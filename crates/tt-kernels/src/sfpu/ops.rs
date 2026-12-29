@@ -27,13 +27,13 @@ use crate::tensor::Elem;
 
 use super::kernel::Operands;
 use super::op_kind::{BinaryOp, ExactOp, SfpuOp};
-use super::{col0, interp, kernel, row_limit, with_rows};
+use super::{interp, kernel};
 
 pub use binary::is_staged;
 pub(crate) use binary::{binary_constants, chain_link, divide, scale_large_divisor, staged_at};
 pub(crate) use dispatch::add_code_at;
 pub use dispatch::{
-    code2, code_for, code_for_rows, code_for_rows_as, program, program2, program_for,
+    code2, code_for, code_for_rows, code_for_rows_as, code_over, program, program2, program_for,
 };
 pub use erf::{
     erf_program, erfc_mid, erfcx64, erfcx_cheb, erfcx_clenshaw_f32, gelu_backward_bound,
@@ -43,8 +43,8 @@ pub use erf::{
 pub use exact::exact_in_place;
 pub(crate) use exact::greater_fill_in_place;
 pub use exp_log::{
-    exp_program, expm1_program, log1p_program, log_program, with_nonpositive_exp, EXPM1_BOUND,
-    EXP_BOUND, LOG1P_BOUND, LOG_BOUND,
+    exp_program, expm1_program, log1p_program, log_program, EXPM1_BOUND, EXP_BOUND, LOG1P_BOUND,
+    LOG_BOUND,
 };
 pub(crate) use facts::{Facts, RowLimit};
 pub use hyperbolic::{

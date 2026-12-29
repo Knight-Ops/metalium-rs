@@ -4,7 +4,7 @@ use crate::code::Code;
 
 use super::kernel::{A_ROW, B_ROW, C_ROW, OUT_ROW};
 use super::op_kind::{BinaryOp, Comparison, IntOp, SfpuOp};
-use super::{Cond, Format, LReg, Program};
+use super::{Cond, Format, LReg, Program, Scope};
 
 /// Whether `kind` is a division or remainder, which read whole tensors and not blocks of them.
 pub fn divides(kind: u32) -> bool {
@@ -16,18 +16,18 @@ pub fn divides(kind: u32) -> bool {
 }
 
 /// `op`'s program over two tiles.
-pub(super) fn code(op: IntOp) -> Code {
-    each_tile(op, |p, o| p.load(LReg::L1, Format::Int32, B_ROW + o))
+pub(super) fn code(op: IntOp, scope: Scope) -> Code {
+    each_tile(op, scope, |p, o| p.load(LReg::L1, Format::Int32, B_ROW + o))
 }
 
 /// `op`'s program over a tile and `b`.
-pub(super) fn code_with_scalar(op: IntOp, b: u32) -> Code {
-    each_tile(op, |p, _| p.loadi_bits(LReg::L1, b))
+pub(super) fn code_with_scalar(op: IntOp, b: u32, scope: Scope) -> Code {
+    each_tile(op, scope, |p, _| p.loadi_bits(LReg::L1, b))
 }
 
 /// `op` of a tile and what `load_b` leaves in `L1`. A division also stores at `C_ROW` whether its divisor is not zero.
-fn each_tile(op: IntOp, load_b: impl Fn(&mut Program, u32)) -> Code {
-    let mut p = Program::new();
+fn each_tile(op: IntOp, scope: Scope, load_b: impl Fn(&mut Program, u32)) -> Code {
+    let mut p = Program::over(scope);
     p.for_each_row_group(64, |p, o| {
         p.load(LReg::L0, Format::Int32, A_ROW + o);
         load_b(p, o);
@@ -43,8 +43,8 @@ fn each_tile(op: IntOp, load_b: impl Fn(&mut Program, u32)) -> Code {
 }
 
 /// Every bit flipped.
-pub(super) fn not() -> Code {
-    let mut p = Program::new();
+pub(super) fn not(scope: Scope) -> Code {
+    let mut p = Program::over(scope);
     p.for_each_row_group(64, |p, o| {
         p.load(LReg::L0, Format::Int32, A_ROW + o);
         p.not(LReg::L0, LReg::L2);

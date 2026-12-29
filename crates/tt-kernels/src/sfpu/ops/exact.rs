@@ -7,7 +7,7 @@ use crate::code::Code;
 
 use super::super::kernel::{A_ROW, B_ROW, C_ROW, OUT_ROW};
 use super::super::op_kind::{Comparison, ExactOp, SfpuOp};
-use super::super::{Cond, ConfigLReg, Format, LReg, Program};
+use super::super::{Cond, ConfigLReg, Format, LReg, Program, Scope};
 
 /// Every bit of a word but its sign.
 const MAGNITUDE: u32 = 0x7fff_ffff;
@@ -92,23 +92,33 @@ fn canonical(bits: u32) -> u32 {
     }
 }
 
-/// The exact program of `kind`, if it names an [`ExactOp`], in place on the tile at `Dst` row `row`: what a reduction
+/// The exact program of `kind`, if it names an [`ExactOp`], in place on what `scope` holds of the tile at `Dst` row `row`: what a reduction
 /// appends to its finish to apply the operation to its result before the pack, bit for bit the operation run on the
 /// stored result (it moves raw bits, so no store or load between them changes one).
-pub fn exact_in_place(kind: u32, scalars: [f32; 2], row: u32) -> Option<Vec<Instruction>> {
+pub fn exact_in_place(
+    kind: u32,
+    scalars: [f32; 2],
+    row: u32,
+    scope: Scope,
+) -> Option<Vec<Instruction>> {
     match SfpuOp::try_from(kind) {
-        Ok(SfpuOp::Exact(op)) => Some(code_at(op, scalars, row, row)?.expand()),
+        Ok(SfpuOp::Exact(op)) => Some(code_at(op, scalars, [row; 2], scope)?.expand()),
         _ => None,
     }
 }
 
 /// `op`'s program over a tile, or `None` for a `Clamp` whose bounds `f32::clamp` would refuse.
-pub(super) fn code(op: ExactOp, scalars: [f32; 2]) -> Option<Code> {
-    code_at(op, scalars, A_ROW, OUT_ROW)
+pub(super) fn code(op: ExactOp, scalars: [f32; 2], scope: Scope) -> Option<Code> {
+    code_at(op, scalars, [A_ROW, OUT_ROW], scope)
 }
 
 /// [`code`] of the tile at `in_row` into the one at `out_row`.
-fn code_at(op: ExactOp, [s, s2]: [f32; 2], in_row: u32, out_row: u32) -> Option<Code> {
+fn code_at(
+    op: ExactOp,
+    [s, s2]: [f32; 2],
+    [in_row, out_row]: [u32; 2],
+    scope: Scope,
+) -> Option<Code> {
     let (x, out, ax) = (LReg::L0, LReg::L2, LReg::L3);
     let (mask, inf) = (LReg::L4, LReg::L5);
     // `lanes` from `x` to `out`, each datum loaded as `fmt`.
@@ -120,7 +130,7 @@ fn code_at(op: ExactOp, [s, s2]: [f32; 2], in_row: u32, out_row: u32) -> Option<
         })
     };
     let each = |p: &mut Program, lanes: &dyn Fn(&mut Program)| each_as(p, Format::Int32, lanes);
-    let mut p = Program::new();
+    let mut p = Program::over(scope);
     match op {
         // Two's complement `|x|`: negate the negative lanes, wrapping, so
         // `i32::MIN` stays itself (`i32::wrapping_abs`).
@@ -284,8 +294,8 @@ fn code_at(op: ExactOp, [s, s2]: [f32; 2], in_row: u32, out_row: u32) -> Option<
 
 /// `mask ? value : a`, `a` at `A_ROW`, the mask at `B_ROW` and the value at `C_ROW`: a predicated move of raw words,
 /// the same program for each element type.
-pub(super) fn mask_where() -> Code {
-    let mut p = Program::new();
+pub(super) fn mask_where(scope: Scope) -> Code {
+    let mut p = Program::over(scope);
     p.for_each_row_group(64, |p, o| {
         p.load(LReg::L0, Format::Int32, A_ROW + o);
         p.load(LReg::L1, Format::Int32, B_ROW + o);
@@ -298,8 +308,8 @@ pub(super) fn mask_where() -> Code {
 }
 
 /// `0`/`1` either way: `x ^ 1`.
-pub(super) fn bool_not() -> Code {
-    let mut p = Program::new();
+pub(super) fn bool_not(scope: Scope) -> Code {
+    let mut p = Program::over(scope);
     p.loadi_bits(LReg::L3, 1);
     p.for_each_row_group(64, |p, o| {
         p.load(LReg::L2, Format::Int32, A_ROW + o);
@@ -310,8 +320,8 @@ pub(super) fn bool_not() -> Code {
 }
 
 /// Every datum `v`, whatever the operand holds.
-pub(super) fn fill(v: f32) -> Code {
-    let mut p = Program::new();
+pub(super) fn fill(v: f32, scope: Scope) -> Code {
+    let mut p = Program::over(scope);
     p.loadi_bits(LReg::L2, v.to_bits());
     p.for_each_row_group(64, |p, o| p.store(LReg::L2, Format::Int32, OUT_ROW + o));
     p.finish_code()

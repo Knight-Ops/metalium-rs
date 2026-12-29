@@ -5,7 +5,7 @@ use crate::code::Code;
 
 use super::super::kernel::{bias_row, A_ROW, B_ROW, OUT_ROW};
 use super::super::op_kind::{BinaryOp, SfpuOp};
-use super::super::{integer, Cond, Format, LReg, LoopPolicy, Program};
+use super::super::{integer, Cond, Format, LReg, Program, Scope};
 use super::exact::{compare_body, compare_constants, Rhs};
 use super::exp_log::{exp_poly, exp_program, exp_range, exp_reduce, exp_registers, EXP_MAGIC};
 use super::FIRST_NAN;
@@ -54,18 +54,18 @@ pub(crate) fn scale_large_divisor(p: &mut Program, a: LReg, b: LReg, t: LReg, c:
 }
 
 /// `op`'s program, its operands tiles of one shape; `None` where its fill is not [kept](fill_kept).
-pub(super) fn code(op: BinaryOp, scalars: [f32; 2]) -> Option<Code> {
+pub(super) fn code(op: BinaryOp, scalars: [f32; 2], scope: Scope) -> Option<Code> {
     if !fill_kept(op, scalars) {
         return None;
     }
     // Its zero divisors are flagged beside the quotients.
     if let BinaryOp::Int(op) = op {
-        return Some(integer::code(op));
+        return Some(integer::code(op, scope));
     }
-    if let Some(code) = staged_at(op, [A_ROW, B_ROW, OUT_ROW], STAGE_ROWS) {
+    if let Some(code) = staged_at(op, [A_ROW, B_ROW, OUT_ROW], STAGE_ROWS, scope) {
         return Some(code);
     }
-    let mut p = Program::new();
+    let mut p = Program::over(scope);
     binary_constants(&mut p, op, scalars);
     p.for_each_row_group(64, |p, o| {
         binary_body(p, op, A_ROW + o, B_ROW + o, OUT_ROW + o)
@@ -74,11 +74,11 @@ pub(super) fn code(op: BinaryOp, scalars: [f32; 2]) -> Option<Code> {
 }
 
 /// [`code`] with `b` a row, which each row group reads from where the kernel laid its half.
-pub(super) fn code_with_row(op: BinaryOp, scalars: [f32; 2]) -> Option<Code> {
+pub(super) fn code_with_row(op: BinaryOp, scalars: [f32; 2], scope: Scope) -> Option<Code> {
     if !fill_kept(op, scalars) {
         return None;
     }
-    let mut p = Program::with_policy(LoopPolicy::Unrolled);
+    let mut p = Program::over(scope).unrolled();
     binary_constants(&mut p, op, scalars);
     p.for_each_row_group(64, |p, o| {
         binary_body(p, op, A_ROW + o, bias_row(o / 4) + (o & 2), OUT_ROW + o)
@@ -229,10 +229,10 @@ const STAGE_ROWS: [u32; 3] = [
 
 /// Whether `kind`'s whole-tile program is [staged](staged_at) into replayed row loops.
 pub fn is_staged(kind: u32) -> bool {
-    match SfpuOp::try_from(kind) {
-        Ok(SfpuOp::Binary(op)) => staged_at(op, [A_ROW, B_ROW, OUT_ROW], STAGE_ROWS).is_some(),
-        _ => false,
-    }
+    matches!(
+        SfpuOp::try_from(kind),
+        Ok(SfpuOp::Binary(BinaryOp::SubExp | BinaryOp::Div))
+    )
 }
 
 /// `op`'s whole-tile program as row loops short enough to replay, where its body is not
@@ -243,27 +243,32 @@ pub fn is_staged(kind: u32) -> bool {
 /// `stages` and loads raw, so every register holds the bits it held in one loop and the
 /// result is [`binary_body`]'s bit for bit (`staged_programs_are_the_body_bit_for_bit`). A
 /// constant a stage needs that an earlier one loaded is loaded again, the same value. `None` for
-/// an operation with no staged form, and under a row limit ([`super::with_rows`]), where every row loop is
+/// an operation with no staged form, and for less than a whole tile, where every row loop is
 /// unrolled anyway and stages would only add their loads and stores.
 ///
 /// Its operands are at `a_at` and `b_at` and its result at `out_at`; `stages` (each a row group's 64 rows) is clear of
 /// the three: a streamed chain (`super::softmax`) keeps its statistics where [`STAGE_ROWS`] are.
-pub(crate) fn staged_at(op: BinaryOp, at: [u32; 3], stages: [u32; 3]) -> Option<Code> {
-    if super::row_limit() < 32 || super::col0() {
+pub(crate) fn staged_at(
+    op: BinaryOp,
+    at: [u32; 3],
+    stages: [u32; 3],
+    scope: Scope,
+) -> Option<Code> {
+    if !scope.is_whole_tile() {
         return None;
     }
     match op {
-        BinaryOp::SubExp => Some(staged_sub_exp(at, stages)),
-        BinaryOp::Div => Some(staged_div(at, stages)),
+        BinaryOp::SubExp => Some(staged_sub_exp(at, stages, scope)),
+        BinaryOp::Div => Some(staged_div(at, stages, scope)),
         _ => None,
     }
 }
 
 /// `SUB`, then `exp_program(L2 -> L7)`: `k, magic, t, nf, r, c` are `L0, L1, L3, L4, L5, L6`.
-fn staged_sub_exp([a_at, b_at, out_at]: [u32; 3], [rx, ry, rz]: [u32; 3]) -> Code {
+fn staged_sub_exp([a_at, b_at, out_at]: [u32; 3], [rx, ry, rz]: [u32; 3], scope: Scope) -> Code {
     use Format::{Fp32, Int32};
     use LReg as R;
-    let mut p = Program::new();
+    let mut p = Program::over(scope);
     let [k, magic, t, nf, r, c] = exp_registers(R::L2, R::L7);
     p.for_each_row_group(64, |p, o| {
         p.load(R::L0, Fp32, a_at + o);
@@ -293,10 +298,10 @@ fn staged_sub_exp([a_at, b_at, out_at]: [u32; 3], [rx, ry, rz]: [u32; 3]) -> Cod
 /// `scale_large_divisor`, `recip`'s steps, its specials, then `divide`, as
 /// [`binary_body`]'s registers: `a, b, y, t, c, q` in `L0..L5`, `f32::MAX` in `L6` and
 /// `+inf` in `L7` throughout ([`binary_constants`]).
-fn staged_div([a_at, b_at, out_at]: [u32; 3], [rx, ry, rz]: [u32; 3]) -> Code {
+fn staged_div([a_at, b_at, out_at]: [u32; 3], [rx, ry, rz]: [u32; 3], scope: Scope) -> Code {
     use Format::{Fp32, Int32};
     use LReg as R;
-    let mut p = Program::new();
+    let mut p = Program::over(scope);
     binary_constants(&mut p, BinaryOp::Div, [0.0; 2]);
     p.for_each_row_group(64, |p, o| {
         p.load(R::L0, Fp32, a_at + o);

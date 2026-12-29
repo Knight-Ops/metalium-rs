@@ -10,8 +10,10 @@
 use std::fmt::Write as _;
 
 use super::kernel::{self, Formats, Input, Operands, Out};
+use super::op_kind::SfpuOp;
 use super::ops::{self, kind_sfpu, Broadcast};
 use super::reduce::{self, Axis, ReduceOp};
+use super::Scope;
 use super::{chain, choose, choose_ids, norm, scan, select, softmax, solve, sort, topk};
 use crate::code::{Code, Loop, LoopedRoles};
 use crate::kind;
@@ -205,18 +207,17 @@ fn operation(name: &str, kind: u32) -> String {
     let whole = over_scalars(|s, b| ops::code_for(kind, s, b));
     let fewer = hash_of(&[1, 3, 5, 8, 17].map(|r| rows(r, false)));
     let rounded = hash_of(&[1, 32].map(|r| rows(r, true)));
-    let forced = super::with_rows(5, || over_scalars(|s, b| ops::code_for(kind, s, b)));
-    let col0 = super::with_col0(|| hash_of(&[rows(1, false), rows(32, false)]));
-    let nonpositive = ops::with_nonpositive_exp(|| hash_of(&[rows(1, false), rows(32, false)]));
-    let in_place =
-        hash(
-            SCALARS
-                .iter()
-                .flat_map(|&s| match ops::exact_in_place(kind, s, kernel::OUT_ROW) {
-                    None => vec![u32::MAX],
-                    Some(p) => plain_words(&p),
-                }),
-        );
+    let forced = over_scalars(|s, b| SfpuOp::try_from(kind).ok()?.code(s, b, Scope::rows(5)));
+    let over = |scope: Scope| over_scalars(|s, b| ops::code_over(kind, s, b, scope));
+    let col0 = hash_of(&[Scope::rows(1), Scope::TILE].map(|s| over(s.column_zero())));
+    let nonpositive =
+        hash_of(&[Scope::rows(1), Scope::TILE].map(|s| over(s.nonpositive_exponents())));
+    let in_place = hash(SCALARS.iter().flat_map(|&s| {
+        match ops::exact_in_place(kind, s, kernel::OUT_ROW, Scope::TILE) {
+            None => vec![u32::MAX],
+            Some(p) => plain_words(&p),
+        }
+    }));
     let roles = hash(
         BROADCASTS
             .iter()
@@ -602,7 +603,7 @@ fn others(line: &mut impl FnMut(String, Vec<u32>)) {
             ops::rem::Variant::NoCorrection,
             ops::rem::Variant::Swapped,
         ] {
-            words.extend(code_words(&ops::rem::code(variant, divisor)));
+            words.extend(code_words(&ops::rem::code(variant, divisor, Scope::TILE)));
         }
     }
     line("remainder's controls".into(), words);

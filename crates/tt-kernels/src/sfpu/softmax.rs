@@ -26,7 +26,7 @@ use super::kernel::{A_ROW, B_ROW, C_ROW, OUT_ROW};
 use super::op_kind::BinaryOp;
 use super::ops::{chain_link, exact_in_place, kind_sfpu};
 use super::reduce::{combine, finish_rows, Axis, ReduceOp};
-use super::{LReg, LoopPolicy, Program};
+use super::{LReg, LoopPolicy, Program, Scope};
 
 /// Where the row maximum sits in `Dst` while a kernel reads it, its column 0 broadcast: past
 /// `SPILL_ROW`'s 64 rows, inside 32-bit `Dst`'s 512.
@@ -126,7 +126,7 @@ const STAGES: [u32; 3] = [C_ROW, super::kernel::SPILL_ROW, 448];
 /// `op`'s staged program (`ops::staged_at`: row loops short enough to replay, bit for bit its
 /// body) over `a_at` and `b_at` into `out_at`, or its one-loop link where it has no staged form.
 fn link(op: BinaryOp, [a_at, b_at, out_at]: [u32; 3]) -> crate::code::Code {
-    super::ops::staged_at(op, [a_at, b_at, out_at], STAGES).unwrap_or_else(|| {
+    super::ops::staged_at(op, [a_at, b_at, out_at], STAGES, Scope::TILE).unwrap_or_else(|| {
         let mut p = Program::new();
         p.for_each_row_group(64, |p, o| {
             chain_link(p, op, [0.0; 2], a_at + o, b_at + o, out_at + o)
@@ -166,7 +166,7 @@ pub fn statistics(rows: &[u32]) -> Vec<Instruction> {
 pub fn finish(op: ReduceOp) -> Vec<Instruction> {
     let mut fin = finish_rows(op, Axis::Cols, 32);
     fin.extend(
-        exact_in_place(kind_sfpu::CLAMP_MIN, [clamp(op), 0.0], OUT_ROW)
+        exact_in_place(kind_sfpu::CLAMP_MIN, [clamp(op), 0.0], OUT_ROW, Scope::TILE)
             .expect("CLAMP_MIN is an exact unary kind"),
     );
     fin
@@ -442,7 +442,11 @@ mod tests {
     /// the one-loop bodies the recomputing passes run.
     #[test]
     fn the_written_passes_are_staged() {
-        let staged = |op, rows| super::super::ops::staged_at(op, rows, STAGES).unwrap().ins;
+        let staged = |op, rows| {
+            super::super::ops::staged_at(op, rows, STAGES, Scope::TILE)
+                .unwrap()
+                .ins
+        };
         let sub_exp = staged(BinaryOp::SubExp, [A_ROW, MAX_ROW, B_ROW]);
         assert_eq!(sub_exp_sum_out(true).ins[..sub_exp.len()], sub_exp[..]);
         assert_eq!(

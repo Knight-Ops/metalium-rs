@@ -6,6 +6,7 @@ use crate::kind;
 use super::super::*;
 use crate::sfpu::interp::Vector;
 use crate::sfpu::kernel::{A_ROW, B_ROW, OUT_ROW};
+use crate::sfpu::Scope;
 use tt_isa::dm::face_index;
 
 /// Ordinary values over a wide range, with every special value: signed zeros, denormals, the
@@ -66,8 +67,8 @@ const SPECIALS: [f32; 16] = [
 fn nonpositive_exp_is_exp_bit_for_bit() {
     for bcast in [Broadcast::None, Broadcast::Col] {
         let (_, full) = code_for(kind_sfpu::SUB_EXP, [0.0; 2], bcast).unwrap();
-        let (_, trimmed) =
-            with_nonpositive_exp(|| code_for(kind_sfpu::SUB_EXP, [0.0; 2], bcast)).unwrap();
+        let nonpositive = Scope::TILE.nonpositive_exponents();
+        let (_, trimmed) = code_over(kind_sfpu::SUB_EXP, [0.0; 2], bcast, nonpositive).unwrap();
         assert!(
             trimmed.loops.is_empty(),
             "{bcast:?}: a stage did not replay"
@@ -129,13 +130,13 @@ fn column_zero_programs_are_column_zero_bit_for_bit() {
     ];
     for (kind, bcast, rows) in cases {
         for nonpos in [false, true] {
-            let build = || code_for(kind, [0.0; 2], bcast).unwrap().1;
-            let build = || match nonpos {
-                true => with_nonpositive_exp(build),
-                false => build(),
+            let scope = match nonpos {
+                true => Scope::TILE.nonpositive_exponents(),
+                false => Scope::TILE,
             };
-            let full = build().expand();
-            let col0 = crate::sfpu::with_col0(build).expand();
+            let build = |scope| code_over(kind, [0.0; 2], bcast, scope).unwrap().1.expand();
+            let full = build(scope);
+            let col0 = build(scope.column_zero());
             for seed in 0..8u32 {
                 let ts: Vec<Vec<u32>> = (0..rows.len() as u32)
                     .map(|k| tile(seed * 7 + k, &SPECIALS))
