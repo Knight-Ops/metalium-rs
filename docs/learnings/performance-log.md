@@ -394,11 +394,19 @@ other agents' builds on the host throughout. Medians of the runs' medians.
 | `B` by column, a column a read, a tile's bytes | 159.7 | 159.2 |
 | Plain read of 64 B / 4 KiB, all channels | 290.0 / 290.5 | 291.0 / 291.3 |
 | Plain reads, all 42 rows | | +0.32% (-0.03 to +0.35) |
-| `decode_unit_read_rate`, 384 rows of one tile's time | | -0.15% median |
+| `WAIT`, a list of one | 525 | 500 |
+| `decode_unit_read_rate`, 384 rows of one tile's time | | -0.14% median (-0.7 to +0.3 from the 10th to the 90th percentile) |
+| `decode_unit_read_rate`, 384 rows of all tiles together | | -0.19% median (-1.0 to +0.4) |
 
 SmolLM2-135M's traced decode step (performance contract, 120 tiles, host-timed, the same measured blocks from the second
 run on), ms: 5.34 / 5.64 / 6.24 after 32 / 128 / 256 tokens in A, 5.36 / 5.64 / 6.24 in B; each arm's own runs differ by
 1-2%.
+
+The `decode_unit_read_rate` rows leave out B's run `1798567851`: 80 of its rows give a tile a negative time and 94 of its
+spans over all tiles are 1.5 to 40 times the other runs', some longer than the host's time for the whole transfer. Its
+host-timed rows are level with B's other runs (+0.1%), and list ends are about 760 us apart in every row. That is one tile's
+clock offset, which the bench estimates once a run from the host; that a pause of the busy host spoiled the estimate is
+likely and not shown, as the record keeps no tile's own offset.
 
 Runs, in the order timed: decode on card 0, A `1798566388`, B `1798566557` `1798566739`, A `1798566885` `1798567043`, B
 `1798567176` `1798567314`, A `1798567439`; mover rates on card 1, A `1798567163`, B `1798567315` `1798567423`, A
