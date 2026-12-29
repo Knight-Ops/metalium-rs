@@ -33,6 +33,8 @@ pub mod candidates;
 pub mod chain;
 pub mod choose;
 pub mod choose_ids;
+#[cfg(test)]
+mod golden;
 pub mod integer;
 pub mod interp;
 pub mod kernel;
