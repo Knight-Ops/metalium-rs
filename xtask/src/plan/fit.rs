@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use super::nnls::{nnls, nnls_at_most};
+use super::nnls::{nnls, nnls_at_most, MOST_COLUMNS};
 use super::profiled::{
     align, class_features, op_class, profile_ops, profile_walls, ProfiledOp, FEATURES,
 };
@@ -72,7 +72,7 @@ pub fn fit(args: &Args) -> Result<(), String> {
         profile.display(),
         model.text(joined)
     );
-    let (costs, beyond) = beyond_the_fit(&joins, &model, &walls);
+    let (costs, beyond) = beyond_the_fit(&joins, &model, &walls)?;
     text += &costs;
     std::fs::write(&out, &text).map_err(|e| format!("{}: {e}", out.display()))?;
     report += &sums(joined, &model.estimates);
@@ -233,7 +233,11 @@ impl<'a> Model<'a> {
 /// The classes no replay measured an op of: each a cost an op, from what each trace's median replay
 /// took beyond its measured ops' spans and the fit's estimate of its other unmeasured ops
 /// (non-negative least squares over the traces). As class lines, and a table of what each trace left.
-fn beyond_the_fit(joins: &Joins, model: &Model, walls: &BTreeMap<String, f64>) -> (String, String) {
+fn beyond_the_fit(
+    joins: &Joins,
+    model: &Model,
+    walls: &BTreeMap<String, f64>,
+) -> Result<(String, String), String> {
     let Joins { joined, unmeasured } = joins;
     let mut unseen: Vec<&str> = unmeasured
         .values()
@@ -243,6 +247,14 @@ fn beyond_the_fit(joins: &Joins, model: &Model, walls: &BTreeMap<String, f64>) -
         .collect();
     unseen.sort_unstable();
     unseen.dedup();
+    if unseen.len() > MOST_COLUMNS {
+        return Err(format!(
+            "no replay measured an op of {} of the plan's classes, and a fit tells at most {MOST_COLUMNS} apart: the \
+             plan must be of the profiled build ({})",
+            unseen.len(),
+            unseen.join(", ")
+        ));
+    }
     let (mut text, mut beyond) = (String::new(), String::new());
     if !unseen.is_empty() {
         let (mut a, mut b) = (Vec::new(), Vec::new());
@@ -277,7 +289,7 @@ fn beyond_the_fit(joins: &Joins, model: &Model, walls: &BTreeMap<String, f64>) -
             text += &class_line(c, &[*us, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         }
     }
-    (text, beyond)
+    Ok((text, beyond))
 }
 
 /// Each trace's sums (the card's, the fit's, the plan's own estimate), and the classes the fit misses most.
@@ -313,4 +325,43 @@ fn sums(joined: &[Joined], estimates: &[f64]) -> String {
         report += &format!("| {t} | {c} | {n} | {card:.0} | {f:.0} |\n");
     }
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A profile of another build leaves most of the plan's classes unmeasured: that is said, with their names.
+    #[test]
+    fn a_profile_that_measured_too_little_is_refused() {
+        let fit = |unmeasured: usize| {
+            let measured = json!({"what": "add", "entries_busiest": 3});
+            let others: Vec<Json> = (0..unmeasured)
+                .map(|i| json!({"what": format!("other{i}")}))
+                .collect();
+            let joined = |span_us| Joined {
+                trace: "Step",
+                class: "add",
+                op: &measured,
+                span_us,
+            };
+            let joins = Joins {
+                joined: vec![joined(10.0), joined(12.0)],
+                unmeasured: BTreeMap::from([("Step", others.iter().collect())]),
+            };
+            let model = Model::of(&joins.joined, FEATURES);
+            beyond_the_fit(&joins, &model, &BTreeMap::from([("Step".into(), 100.0)]))
+        };
+        let (costs, _) = fit(2).unwrap();
+        assert!(
+            costs.contains(" other0\n") && costs.contains(" other1\n"),
+            "{costs}"
+        );
+        let e = fit(MOST_COLUMNS + 1).unwrap_err();
+        assert!(
+            e.contains("of 13 of the plan's classes") && e.contains("other12"),
+            "{e}"
+        );
+    }
 }
