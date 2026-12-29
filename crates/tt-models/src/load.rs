@@ -164,6 +164,7 @@ pub fn load_safetensors<B: Backend, M: Module<B>>(
 /// [`load_safetensors`] for a checkpoint split over several files (`model-00001-of-00002...`):
 /// each shard is applied in turn, and the checks are made over all of them, so a parameter is
 /// missing only when no shard has it, and a file tensor unused only when nothing consumed it.
+/// [`burn_tt::stop_builds`] ends it before the next shard.
 pub fn load_safetensors_shards<B: Backend, M: Module<B>>(
     model: &mut M,
     paths: &[PathBuf],
@@ -177,6 +178,7 @@ pub fn load_safetensors_shards<B: Backend, M: Module<B>>(
     let mut missing = Vec::new();
     let mut unused = Vec::new();
     for path in paths {
+        burn_tt::may_build().map_err(|e| LoadError::Store(e.to_string()))?;
         let mut store = SafetensorsStore::from_file(path);
         if layout.pytorch {
             store = store.with_from_adapter(PyTorchToBurnAdapter);
