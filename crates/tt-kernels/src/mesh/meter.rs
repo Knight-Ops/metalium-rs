@@ -24,8 +24,17 @@
 // `s` names a sender: it indexes every per-sender array alike.
 #![allow(clippy::needless_range_loop)]
 
-use crate::link::{Entry, EthEvent};
+use tt_device::Transport;
 use tt_isa::eth::mover::event as ev;
+
+use super::error::Result;
+use super::trace::MeshTrace;
+use super::Mesh;
+use crate::link::{Entry, EthEvent, LinkError};
+use crate::session::Session;
+
+#[cfg(doc)]
+use super::meter;
 
 /// One exchange of a capture, as its senders' lists hold it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -207,6 +216,121 @@ impl MeteredReplay {
             }
         }
         out
+    }
+}
+
+impl<T: Transport> Mesh<T>
+where
+    Session<T>: Send,
+{
+    /// [`Mesh::replay`] once with every E1's trace ring on ([`meter`]): every card idle and
+    /// every sender settled before and after, each sender's `SENT` read on either side, and
+    /// the rings taken (a filled ring as its prefix). On the simulator, which does not model
+    /// E1's counter, no ring is recorded: the records and the numbering alone. Slower than a
+    /// replay (the host reads every ring): a meter, not a timing.
+    pub fn replay_metered(&mut self, t: &MeshTrace) -> Result<MeteredReplay> {
+        let simulated = self
+            .cards
+            .iter_mut()
+            .any(|c| c.session.device().transport().is_simulated());
+        self.sync()?;
+        let before = self.senders_sent()?;
+        if !simulated {
+            self.set_e1_trace(true)?;
+        }
+        let replayed = self.replay(t).and_then(|()| self.sync());
+        let rings = match simulated {
+            true => None,
+            false => {
+                let taken = self.take_e1_trace_prefixes();
+                let off = self.set_e1_trace(false);
+                let taken = taken?;
+                off?;
+                Some(taken)
+            }
+        };
+        replayed?;
+        let after = self.senders_sent()?;
+        let (rings, filled) = match rings {
+            Some((r, f)) => (Some(r), f),
+            None => (None, vec![[false; 2]; self.lanes.len()]),
+        };
+        Ok(MeteredReplay {
+            exchanges: t.exchanges().to_vec(),
+            first_seq: (self.lanes.iter().zip(&before))
+                .map(|(l, n)| l.start_seq().wrapping_add(*n).wrapping_add(1))
+                .collect(),
+            sent: (after.iter().zip(&before))
+                .map(|(a, b)| a.wrapping_sub(*b))
+                .collect(),
+            rings,
+            filled,
+        })
+    }
+}
+
+impl<T: Transport> Mesh<T> {
+    /// Start (`on`) or stop recording at every E1 of the mesh (`mover::TRACE`,
+    /// each E1's own cycle counter). Only between exchanges: call
+    /// [`Mesh::settle`] first. Silicon-only (ttsim does not model the counter).
+    pub fn set_e1_trace(&mut self, on: bool) -> Result<()> {
+        for lane in &mut self.lanes {
+            for card in lane.ends() {
+                let end = lane.end_on(card);
+                let c = &mut self.cards[card];
+                lane.mover
+                    .set_trace(c.session.device(), &c.window, end, on)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What every E1 recorded since [`Mesh::set_e1_trace`]: `[l][0]` lane `l`'s
+    /// sending end, `[l][1]` its receiving end.
+    pub fn take_e1_traces(&mut self) -> Result<E1Rings> {
+        let mut out: E1Rings = vec![Default::default(); self.lanes.len()];
+        for (s, lane) in self.lanes.iter_mut().enumerate() {
+            for card in lane.ends() {
+                let end = lane.end_on(card);
+                let c = &mut self.cards[card];
+                let t = lane.mover.take_trace(c.session.device(), &c.window, end)?;
+                out[s][usize::from(card != lane.from)] = t;
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`Mesh::take_e1_traces`], a ring that filled returned as the prefix it holds, flagged
+    /// (`[l][0]` lane `l`'s sending end, `[l][1]` the receiving end).
+    pub fn take_e1_trace_prefixes(&mut self) -> Result<(E1Rings, Vec<[bool; 2]>)> {
+        let mut out: E1Rings = vec![Default::default(); self.lanes.len()];
+        let mut filled = vec![[false; 2]; self.lanes.len()];
+        for (s, lane) in self.lanes.iter_mut().enumerate() {
+            for card in lane.ends() {
+                let end = lane.end_on(card);
+                let c = &mut self.cards[card];
+                let (t, full) =
+                    (lane.mover).take_trace_prefix(c.session.device(), &c.window, end)?;
+                out[s][usize::from(card != lane.from)] = t;
+                filled[s][usize::from(card != lane.from)] = full;
+            }
+        }
+        Ok((out, filled))
+    }
+
+    /// Each sender's `queue::ISSUED`: the number of its last transfer.
+    fn senders_sent(&mut self) -> Result<Vec<u32>> {
+        let mut out = vec![0; self.lanes.len()];
+        for (lane, sent) in self.lanes.iter().zip(&mut out) {
+            let end = lane.end_on(lane.from);
+            let c = &mut self.cards[lane.from];
+            *sent = c
+                .session
+                .device()
+                .read32(&c.window, end.coord(), tt_isa::eth::mover::queue::ISSUED)
+                .map_err(LinkError::from)?;
+        }
+        Ok(out)
     }
 }
 

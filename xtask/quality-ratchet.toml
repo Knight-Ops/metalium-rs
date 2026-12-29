@@ -92,17 +92,6 @@ panics = 0
 undocumented_unsafe = 1
 unwraps = 843
 
-[crates.tt-kernels.lines]
-"src/attention.rs" = 2766 # to be split: `W2.E` of docs/plans/code-quality.md
-"src/barriers.rs" = 2634 # to be split: `W2.F` of docs/plans/code-quality.md
-"src/matmul.rs" = 5065 # to be split: `W2.D` of docs/plans/code-quality.md
-"src/mesh.rs" = 2911 # to be split: `W2.G` of docs/plans/code-quality.md
-"src/profile_mode.rs" = 6587 # to be split: `W2.G` of docs/plans/code-quality.md
-"src/residency.rs" = 3362 # to be split: `W2.F` of docs/plans/code-quality.md
-"src/session.rs" = 21188 # to be split: `W2.A` of docs/plans/code-quality.md
-"src/sfpu/ops.rs" = 3989 # to be split: `W2.C` of docs/plans/code-quality.md
-"src/tensor.rs" = 15490 # to be split: `W2.B` of docs/plans/code-quality.md
-
 [crates.tt-kmd]
 clippy_allows = 0
 env_reads = 1

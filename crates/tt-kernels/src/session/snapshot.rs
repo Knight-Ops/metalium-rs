@@ -20,11 +20,13 @@ use tt_device::Transport;
 use tt_isa::dram::DramRange;
 use tt_isa::format::TileFormat;
 
-use super::{Session, TensorError, HOST_SLOTS_TRIP, RESET_BUDGET};
+use super::host_dma::{advise_huge, HOST_SLOTS_TRIP};
+use super::host_io::copy_rows;
+use super::{Session, RESET_BUDGET};
 use crate::codec::{Reader, Writer};
 use crate::lease::Restored;
 use crate::scratch::Ranges;
-use crate::tensor::{self, DramTensor, FreeSnapshot, Placement, Slots, WeakTensor};
+use crate::tensor::{self, DramTensor, FreeSnapshot, Placement, Slots, TensorError, WeakTensor};
 use crate::trace::{Composition, KeptSection, SectionKey, Trace, UnitTrace};
 
 /// The format of what [`Session::take_snapshot`] gives: raise it whenever its bytes, or what they
@@ -626,7 +628,7 @@ impl<T: Transport> Session<T> {
     /// memory.
     fn slot_bytes_to_host(&mut self, slots: &[DramRange]) -> Result<Vec<u8>, TensorError> {
         let mut out = vec![0u8; slots.iter().map(|s| s.len() as usize).sum()];
-        super::advise_huge(&out);
+        advise_huge(&out);
         if self.staging().is_none() {
             let Session { dev, dram, .. } = self;
             let d = dram.as_mut().expect("asked for above");
@@ -649,9 +651,7 @@ impl<T: Transport> Session<T> {
             self.submit_dma(jobs, desc, units)?;
             let into = &mut out[at..at + bytes];
             let host = self.staging().expect("checked above");
-            host.with_bytes(&mut |b| {
-                super::copy_rows(&b[start..start + bytes], bytes / 64, 64, into, 64)
-            });
+            host.with_bytes(&mut |b| copy_rows(&b[start..start + bytes], bytes / 64, 64, into, 64));
             at += bytes;
         }
         Ok(out)
@@ -678,7 +678,7 @@ impl<T: Transport> Session<T> {
             let host = self.staging().expect("checked above");
             host.with_bytes(&mut |b| {
                 let to = &mut b[start..start + bytes];
-                super::copy_rows(&from[at..at + bytes], bytes / 64, 64, to, 64)
+                copy_rows(&from[at..at + bytes], bytes / 64, 64, to, 64)
             });
             let base = host.noc_address() + start as u64;
             let units = self.spread_for(trip.len());

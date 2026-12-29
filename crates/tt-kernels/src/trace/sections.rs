@@ -140,7 +140,7 @@ pub(crate) fn lay_sections<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trace::{encode_region, put_entries, UnitCapture};
+    use crate::trace::{encode::put_entries, encode_region, UnitCapture};
     use tt_isa::dm::op;
 
     /// Every `PAIR_CALL` of a region laid out beside held sections names bytes that are its section's,
