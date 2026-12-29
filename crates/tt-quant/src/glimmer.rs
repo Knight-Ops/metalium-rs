@@ -24,7 +24,7 @@ use tt_models::quant::{Format, Kept};
 use crate::bank::{plan_format, Bank, Held};
 use crate::card::Calibrator;
 use crate::solve::{bytes, stored, Mix, Unit, ORDER};
-use crate::stages::{find, Matrix, Sites, Stages, Values};
+use crate::stages::{find, in_every_layer, Matrix, Sites, Stages, Values};
 
 /// Reads a layer.
 type Read = dyn Fn(usize) -> Result<Layer<Flex>, String> + Send + Sync;
@@ -450,34 +450,31 @@ pub fn costs<B: Backend>(
     Ok(units)
 }
 
+/// The matrices of a Glimmer's first `depth` layers. Those a card fuses share a `stored` name
+/// (`tt_models::glimmer::sharded`).
+pub fn matrices(depth: usize) -> Vec<Matrix> {
+    in_every_layer(
+        depth,
+        [
+            ("self_attn.q_proj", "self_attn.qkvg", "attn_in"),
+            ("self_attn.k_proj", "self_attn.qkvg", "attn_in"),
+            ("self_attn.v_proj", "self_attn.qkvg", "attn_in"),
+            ("self_attn.gate_proj", "self_attn.qkvg", "attn_in"),
+            ("self_attn.o_proj", "self_attn.o_proj", "attn_ctx"),
+            ("mlp.gate_proj", "mlp.gate_up", "mlp_in"),
+            ("mlp.up_proj", "mlp.gate_up", "mlp_in"),
+            ("mlp.down_proj", "mlp.down_proj", "mlp_hidden"),
+        ],
+    )
+}
+
 impl Stages for Streamed {
     fn depth(&self) -> usize {
         self.depth
     }
 
-    /// The matrices a card fuses share a `stored` name (`tt_models::glimmer::sharded`).
     fn matrices(&self) -> Vec<Matrix> {
-        (0..self.depth)
-            .flat_map(|layer| {
-                [
-                    ("self_attn.q_proj", "self_attn.qkvg", "attn_in"),
-                    ("self_attn.k_proj", "self_attn.qkvg", "attn_in"),
-                    ("self_attn.v_proj", "self_attn.qkvg", "attn_in"),
-                    ("self_attn.gate_proj", "self_attn.qkvg", "attn_in"),
-                    ("self_attn.o_proj", "self_attn.o_proj", "attn_ctx"),
-                    ("mlp.gate_proj", "mlp.gate_up", "mlp_in"),
-                    ("mlp.up_proj", "mlp.gate_up", "mlp_in"),
-                    ("mlp.down_proj", "mlp.down_proj", "mlp_hidden"),
-                ]
-                .map(|(kind, stored, site)| Matrix {
-                    name: format!("layers.{layer}.{kind}.weight"),
-                    kind,
-                    layer,
-                    stored: format!("layers.{layer}.{stored}.weight"),
-                    site,
-                })
-            })
-            .collect()
+        matrices(self.depth)
     }
 
     fn embed(&self, tokens: &[i32]) -> Tensor<Flex, 3> {

@@ -19,12 +19,12 @@ use tt_quant::bench::{held_name, hold, Held, Judge, Score};
 use tt_quant::calibrate::{self, leak, Sequence};
 use tt_quant::card::{batch_of, Card, SIDE};
 use tt_quant::checkpoint;
-use tt_quant::glimmer::{calibrator, costs, every_fourth, Asked, Original, Scorer, Streamed};
+use tt_quant::glimmer::{self, calibrator, costs, every_fourth, Asked, Original, Scorer, Streamed};
 use tt_quant::goal::{Goal, Scores};
 use tt_quant::moments::{Index, Moments};
 use tt_quant::refine::{refine, Host, Options};
-use tt_quant::solve::{frontier, sensitivity, stored, Mix, Unit};
-use tt_quant::stages::{Matrix, Stages, Whole};
+use tt_quant::solve::{frontier, measured, sensitivity, stored, Mix, Unit};
+use tt_quant::stages::{llama_matrices, Matrix, Stages, Whole};
 
 const USAGE: &str = "\
 tt-quant moments --data DIR [--model NAME] [--layers N] [--card N]
@@ -555,7 +555,7 @@ fn solve_on_cards(a: &Args) -> Result<(), String> {
 
     let cases = &muse_glimmer_1_5::CASES;
     let depth = a.layers.unwrap_or(MUSE_GLIMMER_1_5.layers);
-    let matrices = Streamed::muse_glimmer_1_5(depth)?.matrices();
+    let matrices = glimmer::matrices(depth);
     let bank = Bank::open(&a.bank)?;
     if let Some(m) = (matrices.iter()).find(|m| !bank.has(m, &[BfpFormat::Bfp4, BfpFormat::Bfp2])) {
         return Err(format!(
@@ -638,10 +638,12 @@ fn solve_on_cards(a: &Args) -> Result<(), String> {
 }
 
 /// The mix the goal or `--target-gb` asks for, with the goal and what was measured of it.
-fn chosen(a: &Args, cases: &[Case]) -> Result<(Mix, checkpoint::Chosen), String> {
-    let path = sensitivity_file(a);
-    let kept = std::fs::read(&path).map_err(|e| format!("{}: {e}: run solve", path.display()))?;
-    let units: Vec<Unit> = serde_json::from_slice(&kept).map_err(|e| e.to_string())?;
+fn chosen(
+    a: &Args,
+    cases: &[Case],
+    matrices: &[Matrix],
+) -> Result<(Mix, checkpoint::Chosen), String> {
+    let units = measured(&sensitivity_file(a), matrices)?;
     let mut mixes = frontier(&units);
     let scores = scores(a, &units, &tokens(&held_out(a, cases)?))?;
     let limits = [a.min_pcc, a.min_top1, a.max_kl];
@@ -688,7 +690,11 @@ fn write(
 
 fn export(a: &Args) -> Result<(), String> {
     let out = a.out.as_ref().ok_or("--out is needed")?;
-    let (mix, kept) = chosen(a, &smollm2_1_7b::CASES)?;
+    let (mix, kept) = chosen(
+        a,
+        &smollm2_1_7b::CASES,
+        &llama_matrices(SMOLLM2_1_7B_INSTRUCT.layers),
+    )?;
     let bank = Bank::open(&a.bank)?;
     let model = model(bank.index.equalized)?;
     let held = hold(&model, &model.matrices(), &bank, |m| {
@@ -708,10 +714,9 @@ fn export(a: &Args) -> Result<(), String> {
 /// [`export`] for Glimmer: the matrices that change alone, to be read over its own files.
 fn export_changed(a: &Args) -> Result<(), String> {
     let out = a.out.as_ref().ok_or("--out is needed")?;
-    let (mix, kept) = chosen(a, &muse_glimmer_1_5::CASES)?;
+    let matrices = glimmer::matrices(a.layers.unwrap_or(MUSE_GLIMMER_1_5.layers));
+    let (mix, kept) = chosen(a, &muse_glimmer_1_5::CASES, &matrices)?;
     let bank = Bank::open(&a.bank)?;
-    let depth = a.layers.unwrap_or(MUSE_GLIMMER_1_5.layers);
-    let matrices = Streamed::muse_glimmer_1_5(depth)?.matrices();
     let file_name = |name: &str| format!("model.language_model.{name}");
     checkpoint::write_changed(out, &bank, &matrices, file_name, &mix.formats, kept.clone())?;
     describe(out, &mix, &kept);
@@ -766,7 +771,7 @@ fn refined(a: &Args) -> Result<(), String> {
             (all.collect(), format!("all {}", format_name(f)))
         }
         None => {
-            let (mix, _) = chosen(a, cases)?;
+            let (mix, _) = chosen(a, cases, &original.matrices())?;
             (mix.formats, format!("{:.3} GB", mix.bytes as f64 / 1e9))
         }
     };

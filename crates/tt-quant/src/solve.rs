@@ -6,6 +6,7 @@
 //! assumption, so the mixes it proposes are scored whole ([`crate::bench::Judge`]).
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use burn::tensor::Tensor;
 use burn_flex::Flex;
@@ -52,6 +53,25 @@ pub fn stored(matrices: &[Matrix]) -> Vec<(String, Vec<&Matrix>)> {
         }
     }
     out
+}
+
+/// The costs an earlier run kept in `path`, of all of `matrices`: a mix chosen among some would be
+/// silent about the others.
+pub fn measured(path: &Path, matrices: &[Matrix]) -> Result<Vec<Unit>, String> {
+    let at = |e: String| format!("{}: {e}: run solve", path.display());
+    let kept = std::fs::read(path).map_err(|e| at(e.to_string()))?;
+    let units: Vec<Unit> = serde_json::from_slice(&kept).map_err(|e| at(e.to_string()))?;
+    let all = stored(matrices);
+    let lacks = |(name, _): &&(String, _)| !units.iter().any(|u| u.name == *name);
+    let missing: Vec<_> = all.iter().filter(lacks).collect();
+    match missing.first() {
+        Some((name, _)) => Err(at(format!(
+            "lacks {} of {} matrices, {name} the first",
+            missing.len(),
+            all.len()
+        ))),
+        None => Ok(units),
+    }
 }
 
 /// Every stored matrix's cost over `text`.
@@ -226,6 +246,27 @@ mod tests {
                 assert!(bytes([32, 32], *f) <= bytes([32, 32], w[0].formats[name]));
             }
         }
+    }
+
+    #[test]
+    fn costs_of_some_matrices_are_not_those_of_all() {
+        let matrices = ["a", "b", "b"].map(|stored| Matrix {
+            name: String::new(),
+            kind: "",
+            layer: 0,
+            stored: stored.into(),
+            site: "",
+        });
+        let path = std::env::temp_dir().join(format!("tt-quant-costs-{}.json", std::process::id()));
+        let kept = |units: &[Unit]| {
+            std::fs::write(&path, serde_json::to_vec(units).unwrap()).unwrap();
+            measured(&path, &matrices).map(|u| u.len())
+        };
+        let [a, b] = ["a", "b"].map(|name| unit(name, [0.0, 0.1, 0.2]));
+        assert_eq!(kept(&[a.clone(), b]), Ok(2));
+        let refused = kept(&[a]).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(refused.contains("lacks 1 of 2 matrices, b"), "{refused}");
     }
 
     #[test]

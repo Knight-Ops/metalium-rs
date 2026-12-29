@@ -25,6 +25,40 @@ pub struct Matrix {
     pub site: &'static str,
 }
 
+/// The matrices of `depth` layers alike, each given as its kind, the matrix it is stored in and its
+/// site.
+pub(crate) fn in_every_layer<const N: usize>(
+    depth: usize,
+    matrices: [(&'static str, &'static str, &'static str); N],
+) -> Vec<Matrix> {
+    let of = |layer: usize| {
+        matrices.map(|(kind, stored, site)| Matrix {
+            name: format!("layers.{layer}.{kind}.weight"),
+            kind,
+            layer,
+            stored: format!("layers.{layer}.{stored}.weight"),
+            site,
+        })
+    };
+    (0..depth).flat_map(of).collect()
+}
+
+/// The matrices of a Llama of `depth` layers.
+pub fn llama_matrices(depth: usize) -> Vec<Matrix> {
+    in_every_layer(
+        depth,
+        [
+            ("self_attn.q_proj", "self_attn.qkv", "attn_in"),
+            ("self_attn.k_proj", "self_attn.qkv", "attn_in"),
+            ("self_attn.v_proj", "self_attn.qkv", "attn_in"),
+            ("self_attn.o_proj", "self_attn.o_proj", "attn_ctx"),
+            ("mlp.gate_proj", "mlp.gate_up", "mlp_in"),
+            ("mlp.up_proj", "mlp.gate_up", "mlp_in"),
+            ("mlp.down_proj", "mlp.down_proj", "mlp_hidden"),
+        ],
+    )
+}
+
 /// A layer's inputs to its matrices, by site.
 pub type Sites = HashMap<String, Tensor<Flex, 3>>;
 
@@ -161,26 +195,7 @@ impl Stages for Llama<Flex> {
     }
 
     fn matrices(&self) -> Vec<Matrix> {
-        (0..self.depth())
-            .flat_map(|layer| {
-                [
-                    ("self_attn.q_proj", "self_attn.qkv", "attn_in"),
-                    ("self_attn.k_proj", "self_attn.qkv", "attn_in"),
-                    ("self_attn.v_proj", "self_attn.qkv", "attn_in"),
-                    ("self_attn.o_proj", "self_attn.o_proj", "attn_ctx"),
-                    ("mlp.gate_proj", "mlp.gate_up", "mlp_in"),
-                    ("mlp.up_proj", "mlp.gate_up", "mlp_in"),
-                    ("mlp.down_proj", "mlp.down_proj", "mlp_hidden"),
-                ]
-                .map(|(kind, stored, site)| Matrix {
-                    name: format!("layers.{layer}.{kind}.weight"),
-                    kind,
-                    layer,
-                    stored: format!("layers.{layer}.{stored}.weight"),
-                    site,
-                })
-            })
-            .collect()
+        llama_matrices(self.depth())
     }
 
     fn embed(&self, tokens: &[i32]) -> Tensor<Flex, 3> {
