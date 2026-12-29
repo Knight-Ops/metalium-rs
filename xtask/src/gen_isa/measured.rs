@@ -610,15 +610,12 @@ fn compare(measured: &Diagram, wh: &Diagram, m: &Measured) -> Result<(), String>
             m.key, m.supersedes
         ));
     }
-    let named = |d: &Diagram| -> BTreeMap<String, (u8, u8)> {
-        d.fields
-            .iter()
-            .filter_map(|f| match &f.label {
-                Label::Named { name, .. } => Some((name.clone(), (f.first_bit, f.width))),
-                _ => None,
-            })
-            .collect()
-    };
+    compare_fixed(measured, wh, m)?;
+    compare_named(measured, wh, m)
+}
+
+/// The fixed fields are the Wormhole ones, but for those `m` replaces or adds.
+fn compare_fixed(measured: &Diagram, wh: &Diagram, m: &Measured) -> Result<(), String> {
     let fixed = |d: &Diagram| -> Vec<(u8, u8, u32)> {
         d.fields
             .iter()
@@ -677,6 +674,20 @@ fn compare(measured: &Diagram, wh: &Diagram, m: &Measured) -> Result<(), String>
             m.key, m.supersedes
         ));
     }
+    Ok(())
+}
+
+/// The named fields are the Wormhole ones where it has them, but for those `m` drops, moves or widens.
+fn compare_named(measured: &Diagram, wh: &Diagram, m: &Measured) -> Result<(), String> {
+    let named = |d: &Diagram| -> BTreeMap<String, (u8, u8)> {
+        d.fields
+            .iter()
+            .filter_map(|f| match &f.label {
+                Label::Named { name, .. } => Some((name.clone(), (f.first_bit, f.width))),
+                _ => None,
+            })
+            .collect()
+    };
     let (a, mut b) = (named(measured), named(wh));
     for (name, why) in m.dropped {
         if why.trim().is_empty() {
