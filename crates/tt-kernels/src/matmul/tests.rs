@@ -60,12 +60,9 @@ fn block_kernel_census() {
                 &layout,
                 c,
                 tiles,
-                route,
-                fidelity,
-                false,
-                LiveRows::All,
+                Arithmetic { route, fidelity },
+                KernelForm::PLAIN,
                 &plan,
-                Out::Fp32,
             )
             .expect("the subblocked kernel builds");
             let mut line = format!("{what} {tiles:?} chunk {c}:");
@@ -200,9 +197,7 @@ fn the_pack_role_configures_each_output_as_a_whole_rewrite_would() {
             SrcFormats::same(L1Format::Fp32, 0),
             Fidelity::HiFi4,
             None,
-            false,
-            LiveRows::All,
-            Out::Fp32,
+            KernelForm::PLAIN,
         );
         let stream = crate::loops::Item::unrolled(&pack);
         let (seen, _) = crate::code::transfers(&stream);

@@ -198,8 +198,11 @@ fn build(
             route.src_formats(),
             fidelity,
             false,
-            transposed,
-            live,
+            matmul::KernelForm {
+                b_transposed: transposed,
+                live,
+                ..matmul::KernelForm::PLAIN
+            },
         );
         Ok::<_, TensorError>(kernel((roles, Default::default()), layout.init))
     };

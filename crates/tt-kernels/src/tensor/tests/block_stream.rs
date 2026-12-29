@@ -147,11 +147,11 @@ fn looped_block_programs_do_not_grow_with_the_block() {
             &layout,
             c,
             tiles,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            false,
-            matmul::LiveRows::All,
-            crate::matmul::Out::Fp32,
+            matmul::Arithmetic {
+                route: SrcRoute::Tf32FromFp32,
+                fidelity: Fidelity::HiFi4,
+            },
+            matmul::KernelForm::PLAIN,
         )
         .expect("the loops fit");
         std::array::from_fn(|t| {

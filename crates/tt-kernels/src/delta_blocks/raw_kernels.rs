@@ -7,7 +7,7 @@ use tt_isa::tile::L1Format;
 
 use super::raw::{plan_raw_slots, probing_raw, raw_tiles_needed};
 use super::{build_kernels, shape_error, slot};
-use crate::matmul::{self, Fidelity, LiveRows, OutputTile, SrcRoute, Staging};
+use crate::matmul::{self, Fidelity, OutputTile, SrcRoute, Staging};
 use crate::memo::PlannedMemo;
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::Broadcast;
@@ -596,8 +596,10 @@ fn raw_shared_kernels(
             route.src_formats(),
             fidelity,
             false,
-            true,
-            LiveRows::All,
+            matmul::KernelForm {
+                b_transposed: true,
+                ..matmul::KernelForm::PLAIN
+            },
         );
         let ap_mm = Step::Kernel {
             roles: Arc::new(ap_roles),

@@ -1,18 +1,17 @@
 //! A 2-D block streamed over `K` in chunks: its L1, its kernels with every output written out and
 //! looped, and the choice among them, cached.
 
+use super::form::{Arithmetic, KernelForm};
 use super::items::{finish_output, matmul_items_continuing, out_format, Continuation};
 use super::layout::{Layout, Slots};
-use super::live_rows::LiveRows;
 use super::pair_order::{pair_code, pair_order, PairCode, PairOrder};
 use super::prelude::math_prelude;
 use super::probes::{skip_reload, with_throttle_override};
 use super::retarget::{gpr_step, write_bases, A_BASE_GPR, A_STRIDE_GPR, B_BASE_GPR, B_STRIDE_GPR};
-use super::src_route::SrcRoute;
 use super::subblocked::{
     block_stream_kernel_subblocked, dst_mutation, DstMutation, SUBBLOCKED_BUILT,
 };
-use super::{Fidelity, MatmulSemaphores, Out, OutputTile, TILE_DST_ROWS};
+use super::{MatmulSemaphores, OutputTile, TILE_DST_ROWS};
 use crate::datapath::{config_program, src_thread_config};
 use crate::loops::Item;
 use crate::memo::MemoCache;
@@ -240,30 +239,24 @@ pub(crate) fn block_stream_bytes([mb, kq, nb]: [usize; 3], slots: Slots) -> u64 
 
 /// The three role programs of a [`BlockStreamLayout`] chunk: every output tile of the block over
 /// the chunk's pairs, continuing from `priors` when given.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn block_stream_kernel(
     layout: &Layout,
     priors: Option<&[u64]>,
     reload: (Semaphore, Semaphore),
-    route: SrcRoute,
-    fidelity: Fidelity,
-    b_transposed: bool,
-    live: LiveRows,
-    out: Out,
+    how: Arithmetic,
+    form: KernelForm,
 ) -> [Vec<Instruction>; 3] {
     let items = matmul_items_continuing(
         &layout.outputs,
         layout.sems,
-        route.src_formats(),
-        fidelity,
+        how.route.src_formats(),
+        how.fidelity,
         priors.map(|priors| Continuation {
             priors,
             cleared: reload.0,
             loaded: reload.1,
         }),
-        b_transposed,
-        live,
-        out,
+        form,
     );
     items.map(|items| crate::loops::lower_with(&items, false).words)
 }
@@ -288,20 +281,22 @@ pub(super) const B_SLOT_GPR: u32 = 43;
 /// a row; the math and pack roles an output a tile. Every output takes its pairs in the same order
 /// from the same slots, so the products are [`block_stream_kernel`]'s. `None` where the loops do not
 /// fit the runner's header.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn block_stream_kernel_looped(
     layout: &BlockStreamLayout,
     c: usize,
     [rows, count, cols]: [usize; 3],
-    route: SrcRoute,
-    fidelity: Fidelity,
-    b_transposed: bool,
-    live: LiveRows,
-    out: Out,
+    how: Arithmetic,
+    form: KernelForm,
 ) -> Option<crate::code::LoopedRoles> {
     use crate::code::Loop;
     use crate::datapath::{pack_dest_units, tile_base_units as units};
     use tt_isa::dm::{TILE_DATA, TILE_SLOT};
+    let Arithmetic { route, fidelity } = how;
+    let KernelForm {
+        b_transposed,
+        live,
+        out,
+    } = form;
     // A stacked `A`'s tiles are not one step apart.
     if layout.a_stacked.is_some() {
         return None;
@@ -501,17 +496,13 @@ pub(crate) type BlockPrograms = (
 /// `dst`'s row plan where given and built, else [`block_stream_kernel_looped`]'s where
 /// [`set_block_loops`] has them on and they fit, else [`block_stream_kernel`]'s. Built once a
 /// process for each chunk shape, half, layout and arena.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn block_stream_programs(
     layout: &BlockStreamLayout,
     c: usize,
     tiles: [usize; 3],
-    route: SrcRoute,
-    fidelity: Fidelity,
-    b_transposed: bool,
-    live: LiveRows,
+    how: Arithmetic,
+    form: KernelForm,
     dst: Option<&crate::tile_op::dst::RowPlan>,
-    out: Out,
 ) -> BlockPrograms {
     use std::sync::Arc;
     type Key = (
@@ -519,10 +510,8 @@ pub(crate) fn block_stream_programs(
         [usize; 3],
         usize,
         bool,
-        SrcRoute,
-        Fidelity,
-        bool,
-        LiveRows,
+        Arithmetic,
+        KernelForm,
         // Where its rings and output sets are: a shape is laid two ways ([`block_stream_requirements`]).
         [[u64; 2]; 3],
         MatmulSemaphores,
@@ -531,14 +520,13 @@ pub(crate) fn block_stream_programs(
             PairOrder,
             Option<crate::tile_op::dst::RowPlan>,
             DstMutation,
-            Out,
             bool,
             Option<[usize; 2]>,
         ),
     );
     static CACHE: MemoCache<Key, BlockPrograms> = MemoCache::new("blocked matmul programs");
     assert!(
-        !(layout.b_by_column && b_transposed),
+        !(layout.b_by_column && form.b_transposed),
         "a transposed `B` is read a tile at a time, by row"
     );
     #[cfg(test)]
@@ -552,10 +540,8 @@ pub(crate) fn block_stream_programs(
         layout.tiles,
         c % 2,
         c > 0,
-        route,
-        fidelity,
-        b_transposed,
-        live,
+        how,
+        form,
         [layout.a_at, layout.b_at, layout.out],
         layout.sems,
         looped,
@@ -563,43 +549,21 @@ pub(crate) fn block_stream_programs(
             pair_order(),
             dst.cloned(),
             dst_mutation(),
-            out,
             layout.b_by_column,
             layout.a_stacked,
         ),
     );
     let value = CACHE.get_or_build(key, || {
         let subblocked = dst.and_then(|plan| {
-            block_stream_kernel_subblocked(
-                layout,
-                c,
-                tiles,
-                route,
-                fidelity,
-                b_transposed,
-                live,
-                plan,
-                out,
-            )
-            .map(|built| (built, plan.plan))
+            block_stream_kernel_subblocked(layout, c, tiles, how, form, plan)
+                .map(|built| (built, plan.plan))
         });
         let held = subblocked.as_ref().map(|(_, plan)| *plan);
         let built = subblocked
             .map(|(built, _)| built)
             .or_else(|| {
                 looped
-                    .then(|| {
-                        block_stream_kernel_looped(
-                            layout,
-                            c,
-                            tiles,
-                            route,
-                            fidelity,
-                            b_transposed,
-                            live,
-                            out,
-                        )
-                    })
+                    .then(|| block_stream_kernel_looped(layout, c, tiles, how, form))
                     .flatten()
             })
             .unwrap_or_else(|| {
@@ -608,11 +572,8 @@ pub(crate) fn block_stream_programs(
                     &l,
                     priors.as_deref(),
                     (layout.cleared, layout.loaded),
-                    route,
-                    fidelity,
-                    b_transposed,
-                    live,
-                    out,
+                    how,
+                    form,
                 );
                 (roles, Default::default())
             });

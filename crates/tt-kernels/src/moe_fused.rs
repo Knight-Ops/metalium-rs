@@ -32,7 +32,7 @@ use crate::datapath::{
     pack_dest_units, pack_tile_from_dst_gpr_as, state_id, tile_base_units, unpack_datums_to_dst_gpr,
 };
 use crate::l1::{Placed, Requirements};
-use crate::matmul::{self, Fidelity, LiveRows, MatmulSemaphores, Out, PackLayout, SrcRoute};
+use crate::matmul::{self, Fidelity, MatmulSemaphores, Out, PackLayout, SrcRoute};
 use crate::sfpu::kernel::{SfpuSemaphores, A_ROW, B_ROW, C_ROW, OUT_ROW, SPILL_ROW};
 use crate::sfpu::{self, Format, LReg, Program};
 use crate::tensor::{
@@ -347,9 +347,10 @@ fn matmul_block_roles(
         route.src_formats(),
         fidelity,
         false,
-        false,
-        LiveRows::All,
-        out,
+        matmul::KernelForm {
+            out,
+            ..matmul::KernelForm::PLAIN
+        },
         pack,
     )
 }

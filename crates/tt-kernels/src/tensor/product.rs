@@ -1,7 +1,7 @@
 //! What a product is asked for: its operands, and how its arithmetic runs.
 
 use super::DramTensor;
-use crate::matmul::{Fidelity, SrcRoute};
+use crate::matmul::Arithmetic;
 
 /// `op(T)`: a product's operand, a tensor read as it lies or transposed.
 #[derive(Copy, Clone, Debug)]
@@ -32,34 +32,6 @@ impl<'a> Operand<'a> {
 impl<'a> From<&'a DramTensor> for Operand<'a> {
     fn from(tensor: &'a DramTensor) -> Self {
         Operand::new(tensor, false)
-    }
-}
-
-/// How a product's arithmetic runs on the Matrix Unit: the way its operands reach `Src`, and the
-/// fidelity phases each pair of tiles takes.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Arithmetic {
-    pub route: SrcRoute,
-    pub fidelity: Fidelity,
-}
-
-impl Arithmetic {
-    /// All four phases asked for become the ones that take in every mantissa bit of the route's
-    /// formats ([`SrcRoute::full_precision`], `Session::set_derived_fidelity`).
-    pub(crate) fn derived(self) -> Self {
-        match self.fidelity {
-            Fidelity::HiFi4 => Arithmetic {
-                fidelity: self.route.full_precision(),
-                ..self
-            },
-            _ => self,
-        }
-    }
-}
-
-impl From<(SrcRoute, Fidelity)> for Arithmetic {
-    fn from((route, fidelity): (SrcRoute, Fidelity)) -> Self {
-        Arithmetic { route, fidelity }
     }
 }
 

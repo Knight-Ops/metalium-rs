@@ -5,14 +5,13 @@ use super::block_stream::{
     BlockStreamLayout, A_ROW_GPR, A_ROW_STEP_GPR, B_COL_GPR, B_SLOT_GPR, OUT_GPR, PRIOR_GPR,
     SLOT_GPR, ZERO_GPR,
 };
+use super::form::{Arithmetic, KernelForm};
 use super::items::{finish_output, out_format};
-use super::live_rows::LiveRows;
 use super::pair_order::{pair_code, pair_order, PairCode, PairOrder};
 use super::prelude::math_prelude;
 use super::probes::{one_b_column, skip_reload, with_throttle_override};
 use super::retarget::{write_bases, A_BASE_GPR, A_STRIDE_GPR, B_BASE_GPR};
-use super::src_route::SrcRoute;
-use super::{Fidelity, MatmulSemaphores, Out, TILE_DST_ROWS};
+use super::{MatmulSemaphores, TILE_DST_ROWS};
 use crate::datapath::config_program;
 use crate::loops::Item;
 use tt_isa::backend::{self, Before, ConfigWords};
@@ -101,21 +100,23 @@ thread_local! {
 /// (`DEST_TARGET_REG_CFG_PACK_SEC0_Offset`). The roles' programs repeat one period of block rows
 /// ([`crate::tile_op::dst::RowPlan::rows_a_period`]). `None` for a pair order that is not the tiles
 /// order, or where the loops do not fit the runner's header.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn block_stream_kernel_subblocked(
     layout: &BlockStreamLayout,
     c: usize,
     [rows, count, cols]: [usize; 3],
-    route: SrcRoute,
-    fidelity: Fidelity,
-    b_transposed: bool,
-    live: LiveRows,
+    how: Arithmetic,
+    form: KernelForm,
     plan: &crate::tile_op::dst::RowPlan,
-    out: Out,
 ) -> Option<crate::code::LoopedRoles> {
     use crate::code::Loop;
     use crate::datapath::{pack_dest_units, tile_base_units as units};
     use tt_isa::dm::{TILE_DATA, TILE_SLOT};
+    let Arithmetic { route, fidelity } = how;
+    let KernelForm {
+        b_transposed,
+        live,
+        out,
+    } = form;
     assert_eq!(plan.cols(), cols, "a row plan of the block's columns");
     let fmts = route.src_formats();
     if pair_order().resolve(fmts) != PairOrder::Tiles {

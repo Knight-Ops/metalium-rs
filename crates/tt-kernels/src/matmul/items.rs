@@ -1,6 +1,7 @@
 //! A product's three roles as loop items, before lowering: from fresh, or continuing prior partials,
 //! with the outputs packed as tiles or untilized.
 
+use super::form::KernelForm;
 use super::k_block::Reload;
 #[cfg(test)]
 use super::layout::{plan_layout_in, Staging};
@@ -90,29 +91,24 @@ pub fn matmul_items(
         SrcFormats::same(in_fmt, out_fmt),
         fidelity,
         None,
-        false,
-        LiveRows::All,
-        Out::Fp32,
+        KernelForm::PLAIN,
     )
 }
 
 /// [`matmul_items`], continuing a K block's accumulator from `reload`'s prior tile when given,
-/// and with each `B` tile the transpose of the tile in its slot when `b_transposed`: unpacker 0
+/// and with each `B` tile the transpose of the tile in its slot when `form` says so: unpacker 0
 /// transposes within each face (`Haloize_mode`, [`tt_isa::unpacker::stage_transpose`]) and `B`'s
 /// face `(k, fj)` is unpacked from the slot's face `(fj, k)`, so the mover reads the stored tile
 /// as it lies (`record::GATHER_B_UNPACK_TRANSPOSE`). The unpack converts each datum as it does
 /// untransposed, so `SrcA` holds the same values the mover's own transpose would give it. Only
-/// `live`'s rows of each output tile are computed ([`LiveRows`]).
-#[allow(clippy::too_many_arguments)]
+/// `form.live`'s rows of each output tile are computed ([`LiveRows`]).
 pub(crate) fn matmul_items_reloading(
     outputs: &[OutputTile],
     sems: MatmulSemaphores,
     fmts: SrcFormats,
     fidelity: Fidelity,
     reload: Option<Reload>,
-    b_transposed: bool,
-    live: LiveRows,
-    out: Out,
+    form: KernelForm,
 ) -> [Vec<Item>; 3] {
     if reload.is_some() {
         assert_eq!(
@@ -132,9 +128,7 @@ pub(crate) fn matmul_items_reloading(
             cleared: r.cleared,
             loaded: r.loaded,
         }),
-        b_transposed,
-        live,
-        out,
+        form,
     )
 }
 
@@ -151,16 +145,13 @@ pub(crate) struct Continuation<'a> {
 /// `reload` is given: `Dst` is cleared before each output after the first (the first relies on
 /// [`math_prelude`]'s clear, as a K block's one output does), then the output's prior is loaded
 /// and its pairs accumulate onto it. One output in `Dst` at a time, as without a reload.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn matmul_items_continuing(
     outputs: &[OutputTile],
     sems: MatmulSemaphores,
     fmts: SrcFormats,
     fidelity: Fidelity,
     reload: Option<Continuation<'_>>,
-    b_transposed: bool,
-    live: LiveRows,
-    out: Out,
+    form: KernelForm,
 ) -> [Vec<Item>; 3] {
     matmul_items_laid(
         outputs,
@@ -168,9 +159,7 @@ pub(crate) fn matmul_items_continuing(
         fmts,
         fidelity,
         reload,
-        b_transposed,
-        live,
-        out,
+        form,
         PackLayout::Tiles,
     )
 }
@@ -239,18 +228,20 @@ pub(crate) fn untilized_fits(first: u64, n: usize) -> bool {
 }
 
 /// [`matmul_items_continuing`] with its outputs packed as `pack` lays them ([`PackLayout`]).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn matmul_items_laid(
     outputs: &[OutputTile],
     sems: MatmulSemaphores,
     fmts: SrcFormats,
     fidelity: Fidelity,
     reload: Option<Continuation<'_>>,
-    b_transposed: bool,
-    live: LiveRows,
-    out: Out,
+    form: KernelForm,
     pack_layout: PackLayout,
 ) -> [Vec<Item>; 3] {
+    let KernelForm {
+        b_transposed,
+        live,
+        out,
+    } = form;
     if pack_layout == PackLayout::Rows {
         assert!(
             reload.is_none() && out == Out::Fp32 && live == LiveRows::All,
@@ -465,8 +456,7 @@ mod loop_tests {
                     0,
                     f,
                     true,
-                    false,
-                    LiveRows::All,
+                    KernelForm::PLAIN,
                 );
                 for r in 0..3 {
                     let got = crate::loops::frontend_stream(&words[r], mop[r].as_ref()).unwrap();

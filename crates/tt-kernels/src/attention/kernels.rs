@@ -91,8 +91,11 @@ fn build_kernels(
             fmts,
             fidelity,
             false,
-            b_transposed,
-            live,
+            matmul::KernelForm {
+                b_transposed,
+                live,
+                ..matmul::KernelForm::PLAIN
+            },
         );
         Ok::<_, TensorError>(Step::Kernel {
             roles: Arc::new(roles),

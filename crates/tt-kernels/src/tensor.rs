@@ -65,6 +65,7 @@ mod work;
 mod write_rows;
 
 pub use crate::lease::Placement;
+pub use crate::matmul::Arithmetic;
 pub use alloc::DramAlloc;
 pub(crate) use alloc::{FreeSnapshot, Pooled};
 pub use argmax::{
@@ -164,7 +165,7 @@ pub use pick_normalize::{
     pick_normalize_fits, pick_normalize_rows, probe_pick_normalize_scale_first,
     PICK_NORMALIZE_TILES,
 };
-pub use product::{Arithmetic, Operand, Product};
+pub use product::{Operand, Product};
 pub(crate) use programs::{reduce_group, reduce_programs, sfpu_group, sfpu_programs};
 pub use reduce::{
     reduce_split_partials, reduce_splits, reduce_then_fits, sfpu_reduce, sfpu_reduce_then,

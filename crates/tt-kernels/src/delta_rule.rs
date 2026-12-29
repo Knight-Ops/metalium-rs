@@ -164,8 +164,17 @@ fn build_kernels([kt, vt]: [usize; 2], route: SrcRoute, fidelity: Fidelity) -> R
     let matmul_step = |outputs: Vec<OutputTile>, shape: [usize; 3], live: LiveRows| {
         let layout =
             matmul::plan_layout_in(shape, L1Format::Fp32, Staging::Slots).map_err(shape_error)?;
-        let (roles, mop) =
-            matmul::matmul_kernel_with(&outputs, layout.sems, fmts, fidelity, false, false, live);
+        let (roles, mop) = matmul::matmul_kernel_with(
+            &outputs,
+            layout.sems,
+            fmts,
+            fidelity,
+            false,
+            matmul::KernelForm {
+                live,
+                ..matmul::KernelForm::PLAIN
+            },
+        );
         Ok::<_, TensorError>(Step::Kernel {
             roles: Arc::new(roles),
             init: layout.init,

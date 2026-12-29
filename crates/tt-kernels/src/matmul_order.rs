@@ -743,7 +743,8 @@ mod tests {
     use crate::matmul::pair_order::ORDER_HERE;
     use crate::matmul::subblocked::{block_stream_kernel_subblocked, subblock_init, MUTATION_HERE};
     use crate::matmul::{
-        DstMutation, Fidelity, LiveRows, MatmulSemaphores, OutputTile, PairOrder, SrcRoute,
+        Arithmetic, DstMutation, Fidelity, KernelForm, LiveRows, MatmulSemaphores, OutputTile,
+        PairOrder, SrcRoute,
     };
     use tt_isa::cfg::generated::thread;
     use tt_isa::isa::Instruction;
@@ -805,9 +806,11 @@ mod tests {
             route.src_formats(),
             fidelity,
             None,
-            b_transposed,
-            live,
-            crate::matmul::Out::Fp32,
+            KernelForm {
+                b_transposed,
+                live,
+                ..KernelForm::PLAIN
+            },
         )
     }
 
@@ -863,11 +866,11 @@ mod tests {
                         &layout,
                         0,
                         shape,
-                        route,
-                        fidelity,
-                        b_transposed,
-                        LiveRows::All,
-                        crate::matmul::Out::Fp32,
+                        Arithmetic { route, fidelity },
+                        KernelForm {
+                            b_transposed,
+                            ..KernelForm::PLAIN
+                        },
                     )
                     .expect("fits");
                     let stream = |t: usize| {
@@ -924,11 +927,8 @@ mod tests {
                             &layout,
                             c,
                             shape,
-                            route,
-                            fidelity,
-                            false,
-                            LiveRows::All,
-                            crate::matmul::Out::Fp32,
+                            Arithmetic { route, fidelity },
+                            KernelForm::PLAIN,
                         )
                         .expect("fits");
                         let math = crate::code::Code {
@@ -977,11 +977,8 @@ mod tests {
                                 &layout,
                                 c,
                                 shape.tiles,
-                                route,
-                                fidelity,
-                                false,
-                                LiveRows::All,
-                                crate::matmul::Out::Fp32,
+                                Arithmetic { route, fidelity },
+                                KernelForm::PLAIN,
                             )
                             .expect("fits");
                             let math = crate::code::Code {
@@ -1152,23 +1149,23 @@ mod tests {
                 layout,
                 c,
                 tiles,
-                route,
-                fidelity,
-                b_transposed,
-                LiveRows::All,
+                Arithmetic { route, fidelity },
+                KernelForm {
+                    b_transposed,
+                    ..KernelForm::PLAIN
+                },
                 plan,
-                crate::matmul::Out::Fp32,
             )
             .expect("fits"),
             None => block_stream_kernel_looped(
                 layout,
                 c,
                 tiles,
-                route,
-                fidelity,
-                b_transposed,
-                LiveRows::All,
-                crate::matmul::Out::Fp32,
+                Arithmetic { route, fidelity },
+                KernelForm {
+                    b_transposed,
+                    ..KernelForm::PLAIN
+                },
             )
             .expect("fits"),
         };
@@ -1364,12 +1361,12 @@ mod tests {
                         &layout,
                         c,
                         tiles,
-                        route,
-                        Fidelity::HiFi4,
-                        false,
-                        LiveRows::All,
+                        Arithmetic {
+                            route,
+                            fidelity: Fidelity::HiFi4,
+                        },
+                        KernelForm::PLAIN,
                         &plan,
-                        crate::matmul::Out::Fp32,
                     )
                     .unwrap_or_else(|| {
                         panic!("{tiles:?} {route:?} chunk {c}: no subblocked programs")

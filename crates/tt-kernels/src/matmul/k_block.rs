@@ -1,12 +1,11 @@
 //! One tile row streamed over `K`: a packed `A`'s pairs, the L1 of a `K` block and of its two
 //! alternating halves, and the block's kernel.
 
+use super::form::{Arithmetic, KernelForm};
 use super::items::matmul_items_reloading;
 use super::layout::{matmul_requirements_placed, Layout, Slots};
-use super::live_rows::LiveRows;
 use super::probes::PROBE_FP32_ROW_STRIDES;
-use super::src_route::SrcRoute;
-use super::{Fidelity, MatmulSemaphores, Out, OutputTile};
+use super::{MatmulSemaphores, OutputTile};
 use tt_isa::isa::Instruction;
 use tt_isa::sync::Semaphore;
 
@@ -259,25 +258,19 @@ impl StreamLayout {
 }
 
 /// First/continuation programs share the Matrix Unit's original product order.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn k_block_kernel(
     layout: &Layout,
     reload: Option<Reload>,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    b_transposed: bool,
-    live: LiveRows,
-    out: Out,
+    how: Arithmetic,
+    form: KernelForm,
 ) -> [Vec<Instruction>; 3] {
     let items = matmul_items_reloading(
         &layout.outputs,
         layout.sems,
-        route.src_formats(),
-        fidelity,
+        how.route.src_formats(),
+        how.fidelity,
         reload,
-        b_transposed,
-        live,
-        out,
+        form,
     );
     items.map(|items| crate::loops::lower_with(&items, false).words)
 }

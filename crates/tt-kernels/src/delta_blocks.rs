@@ -49,7 +49,7 @@ use std::sync::Arc;
 use tt_isa::dm::{record, TILE_DATA, TILE_SLOT};
 use tt_isa::tile::L1Format;
 
-use crate::matmul::{self, Fidelity, LiveRows, OutputTile, SrcRoute, Staging};
+use crate::matmul::{self, Fidelity, OutputTile, SrcRoute, Staging};
 use crate::memo::PlannedMemo;
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::Broadcast;
@@ -205,8 +205,7 @@ fn build_kernels([kt, vt]: [usize; 2], route: SrcRoute, fidelity: Fidelity) -> R
             fmts,
             fidelity,
             false,
-            false,
-            LiveRows::All,
+            matmul::KernelForm::PLAIN,
         );
         Ok::<_, TensorError>(Step::Kernel {
             roles: Arc::new(roles),

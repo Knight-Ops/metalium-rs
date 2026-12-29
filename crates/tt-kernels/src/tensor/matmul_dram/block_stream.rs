@@ -296,12 +296,9 @@ fn block_stream_programs_fit(
                 layout,
                 c,
                 layout.tiles,
-                route,
-                fidelity,
-                false,
-                matmul::LiveRows::All,
+                matmul::Arithmetic { route, fidelity },
+                matmul::KernelForm::PLAIN,
                 dst.as_ref(),
-                crate::matmul::Out::Fp32,
             );
             roles.iter().zip(loops.iter()).all(|(p, l)| {
                 let code = crate::code::Code {
