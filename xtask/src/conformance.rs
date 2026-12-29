@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use crate::burn_tests;
 use crate::cli::{Args, Command};
 use crate::pin;
-use crate::silicon::{boot_id, preflight, Log};
+use crate::silicon::{boot_id, preflight, CardLock, Log};
 use crate::testrun::{build, list, Built, Verdict};
 use crate::util::{unix_secs, workspace_root};
 
@@ -74,8 +74,9 @@ usage: cargo xtask conformance [options]
                         Matrix Unit at LoFi (TT_ACCURATE_MATMUL=1,
                         `burn_tt::MatmulMode::Accurate`): expected-failures-accurate.toml,
                         and `-fusion-accurate` with --fusion. Not with --exact
-  --silicon             run on card 0 instead of ttsim: one test at a time (the card
-                        lock refuses a second process), with the fsync'd log
+  --silicon             run on card 0 instead of ttsim, under its lock or that of
+                        both cards (tt-lock.sh 0|all): one test at a time (a
+                        card takes one process), with the fsync'd log
                         target/silicon/<stamp>.log, against
                         expected-failures-silicon{-fusion}{-exact}{-accurate}.toml.
                         Does not need ttsim. Includes the bf16 suites
@@ -167,9 +168,7 @@ fn parse(args: &Args) -> Result<Opts, String> {
         ));
     }
     if lane == Lane::Silicon && jobs.is_some_and(|n| n != 1) {
-        return Err(
-            args.wrong("--silicon runs one test at a time: the card lock refuses a second process")
-        );
+        return Err(args.wrong("--silicon runs one test at a time: a card takes one process"));
     }
     let (default_jobs, default_secs) = match lane {
         Lane::Silicon => (1, 600),
@@ -193,8 +192,19 @@ fn parse(args: &Args) -> Result<Opts, String> {
     })
 }
 
+/// Refuse a run on the card that `lock` does not cover: every test runs on card 0, whatever its name
+/// says. The other lanes, and a listing, touch no card.
+fn check_lock(o: &Opts, lock: &CardLock) -> Result<(), String> {
+    if o.lane != Lane::Silicon || o.list_only {
+        return Ok(());
+    }
+    lock.covers(&[0], false)
+        .map_err(|e| format!("conformance --silicon runs on card 0: {e}"))
+}
+
 pub fn run(args: &Args) -> Result<(), String> {
     let o = parse(args)?;
+    check_lock(&o, &CardLock::from_env())?;
     let root = workspace_root();
 
     let vendored = burn_tests::vendored_root();

@@ -138,7 +138,6 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
   - Consolidate 3 JSON parsers (fixing the UTF-8 slice panic at `json.rs:195`) onto `serde_json`.
   - Split, code only moved: `silicon.rs`, `plan.rs`, `conformance.rs`, `pipeline_report.rs`, `gen_burn.rs` and `profile/views.rs`, each beside a folder of
     its name; `gen_isa/measured.rs` keeps its tables and rules, its tests are in `measured/tests.rs`. Still whole: the functions over 120 lines among them.
-  - Add card lock guard to `conformance --silicon` (`roadmap.md` item).
   - Deduplicate `PEAK_GBPS = 512.0` (3 copies); replace `Results`/`OpKey`/`Cell` raw tuples with named structs.
   - In `gen_isa/render.rs`, emit `pub const` instead of `pub static` for `InstructionDef` where compatible with `ALL` (avoids RV32 L1 static bloat).
 - **Gate:** `cargo test -p xtask`, `cargo xtask gen-isa --check`, `cargo xtask gen-cfg --check`, `cargo xtask gen-burn-ops --check`, `cargo xtask burn-coverage --check`.

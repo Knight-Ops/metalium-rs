@@ -5,6 +5,7 @@ use std::process::Command;
 
 use crate::cli;
 use crate::cmd;
+use crate::silicon::CardLock;
 use crate::util::workspace_root;
 
 pub const COMMAND: cli::Command = cli::Command {
@@ -37,7 +38,7 @@ usage: cargo xtask card-reset [--dry-run]
 /// ([`crate::card_links::reset_calls`]), then refused by name. Under one card's lock the card is reset
 /// alone and its links are not read (the other card belongs to another job).
 pub fn card_reset(args: &cli::Args) -> Result<(), String> {
-    let lock = std::env::var("TT_LOCK_CARD").ok();
+    let lock = CardLock::from_env().held;
     let pci = std::env::var("TT_LOCK_PCI").ok();
     let smi_args = reset_command(lock.as_deref(), pci.as_deref())?;
     let smi = std::env::var("TT_SMI").ok().unwrap_or_else(|| {

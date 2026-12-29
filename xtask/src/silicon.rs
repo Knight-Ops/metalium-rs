@@ -35,7 +35,7 @@ mod reset;
 mod smoke;
 
 pub use bench::{bench, COMMAND as BENCH_COMMAND};
-use lock::{lock_guard, lock_guard_tests};
+pub(crate) use lock::CardLock;
 use log::claim_stamp;
 pub(crate) use log::{boot_id, Log};
 use long::LONG;
@@ -200,15 +200,9 @@ type Results = Vec<(u16, String, Verdict, PathBuf)>;
 fn run_opts(o: &Opts) -> Result<(u64, Results), String> {
     let root = workspace_root();
     // Refuse a job its card lock does not cover before building anything (a listing needs no lock).
-    let lock = std::env::var("TT_LOCK_CARD").ok();
-    let topology = std::env::var("TT_TOPOLOGY").ok();
+    let lock = CardLock::from_env();
     if !o.list_only {
-        lock_guard(
-            lock.as_deref(),
-            &o.devices,
-            o.device_all,
-            topology.as_deref(),
-        )?;
+        lock.covers(&o.devices, o.device_all)?;
     }
     let binaries = build(
         &root,
@@ -258,14 +252,14 @@ fn run_opts(o: &Opts) -> Result<(u64, Results), String> {
     }
 
     let names: Vec<String> = selection.iter().map(|s| s.0.clone()).collect();
-    lock_guard_tests(lock.as_deref(), &names)?;
+    lock.covers_tests(&names)?;
     if o.dry_run {
         for full in &names {
             println!("would run on {:?}: {full}", o.devices);
         }
         println!(
             "dry run: the card lock (TT_LOCK_CARD={}) covers the job",
-            lock.as_deref().unwrap_or("-")
+            lock.held.as_deref().unwrap_or("-")
         );
         return Ok((0, Vec::new()));
     }

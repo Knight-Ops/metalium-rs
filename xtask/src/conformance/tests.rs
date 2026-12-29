@@ -117,3 +117,28 @@ fn expected_file_names_keep_every_suffix() {
     assert_eq!(name(&["--exact"]), "expected-failures-exact.toml");
     assert_eq!(name(&["--accurate"]), "expected-failures-accurate.toml");
 }
+
+/// A run on the card needs card 0's lock before anything is built; nothing else needs one.
+#[test]
+fn a_run_on_the_card_needs_its_lock() {
+    let check = |args: &[&str], held: Option<&str>, topology: Option<&str>| {
+        let lock = CardLock {
+            held: held.map(String::from),
+            topology: topology.map(String::from),
+        };
+        check_lock(&parse_args(args).unwrap(), &lock)
+    };
+    let silicon = &["--silicon", "--filter", "meshgrid"];
+    assert!(check(silicon, None, None)
+        .unwrap_err()
+        .contains("no card lock"));
+    assert!(check(silicon, Some("1"), None)
+        .unwrap_err()
+        .contains("runs on card 0"));
+    assert!(check(silicon, Some("0"), Some("tp:0,1")).is_err());
+    assert!(check(silicon, Some("0"), None).is_ok());
+    assert!(check(silicon, Some("all"), None).is_ok());
+    assert!(check(&["--silicon", "--list"], None, None).is_ok());
+    assert!(check(&[], None, None).is_ok());
+    assert!(check(&["--reference-flex"], None, None).is_ok());
+}

@@ -1,6 +1,6 @@
 //! The card lock's refusals, and every two-card test of `tt-tests` found from its source.
 
-use super::lock::two_card;
+use super::lock::{two_card, CardLock};
 use super::reset::reset_command;
 use super::*;
 
@@ -220,37 +220,50 @@ fn the_scan_follows_calls_and_skips_simulator_only_tests() {
     assert_eq!(multi_card_tests(src), ["on_two"]);
 }
 
+fn lock(held: Option<&str>, topology: Option<&str>) -> CardLock {
+    CardLock {
+        held: held.map(String::from),
+        topology: topology.map(String::from),
+    }
+}
+
 /// The card lock refuses what it does not cover, and lets through what it does.
 #[test]
 fn the_card_lock_refuses_what_it_does_not_cover() {
     // No lock: refused.
-    assert!(lock_guard(None, &[0], false, None)
+    assert!(lock(None, None)
+        .covers(&[0], false)
         .unwrap_err()
         .contains("no card lock"));
     // Card 0's lock: card 0 runs, card 1, `--device all` and a two-card topology do not.
-    assert!(lock_guard(Some("0"), &[0], false, None).is_ok());
-    assert!(lock_guard(Some("0"), &[0], false, Some("tp:0")).is_ok());
-    assert!(lock_guard(Some("0"), &[1], false, None)
+    assert!(lock(Some("0"), None).covers(&[0], false).is_ok());
+    assert!(lock(Some("0"), Some("tp:0")).covers(&[0], false).is_ok());
+    assert!(lock(Some("0"), None)
+        .covers(&[1], false)
         .unwrap_err()
         .contains("--device 1"));
-    assert!(lock_guard(Some("1"), &[0], false, None).is_err());
-    assert!(lock_guard(Some("0"), &[0, 1], true, None)
+    assert!(lock(Some("1"), None).covers(&[0], false).is_err());
+    assert!(lock(Some("0"), None)
+        .covers(&[0, 1], true)
         .unwrap_err()
         .contains("--device all"));
-    assert!(lock_guard(Some("0"), &[0], false, Some("tp:0,1"))
+    assert!(lock(Some("0"), Some("tp:0,1"))
+        .covers(&[0], false)
         .unwrap_err()
         .contains("TT_TOPOLOGY"));
-    assert!(lock_guard(Some("1"), &[1], false, Some("tp:1,0")).is_err());
+    assert!(lock(Some("1"), Some("tp:1,0")).covers(&[1], false).is_err());
     assert!(
-        lock_guard(Some("2"), &[0], false, None).is_err()
-            && lock_guard(Some("x"), &[0], false, None).is_err()
+        lock(Some("2"), None).covers(&[0], false).is_err()
+            && lock(Some("x"), None).covers(&[0], false).is_err()
     );
     // Every card's lock: anything.
-    assert!(lock_guard(Some("all"), &[0, 1], true, Some("tp:0,1")).is_ok());
+    assert!(lock(Some("all"), Some("tp:0,1"))
+        .covers(&[0, 1], true)
+        .is_ok());
     // Two-card tests under a single-card lock: refused by binary or by name.
     let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let one = t(&["step324_route::products::a_lost_lane_is_caught"]);
-    assert!(lock_guard_tests(Some("0"), &one).is_ok());
+    assert!(lock(Some("0"), None).covers_tests(&one).is_ok());
     for two in [
         "step324_route::two_cards_run_the_router_as_the_composition",
         "step291_mesh_gather::anything",
@@ -258,9 +271,9 @@ fn the_card_lock_refuses_what_it_does_not_cover() {
         "step147_mesh_trace::x",
         "silicon_bench_eth::y",
     ] {
-        let e = lock_guard_tests(Some("0"), &t(&[two])).unwrap_err();
+        let e = lock(Some("0"), None).covers_tests(&t(&[two])).unwrap_err();
         assert!(e.contains(two), "{e}");
-        assert!(lock_guard_tests(Some("all"), &t(&[two])).is_ok());
+        assert!(lock(Some("all"), None).covers_tests(&t(&[two])).is_ok());
     }
     // A reset names the lock's own cards and nothing else.
     assert_eq!(
