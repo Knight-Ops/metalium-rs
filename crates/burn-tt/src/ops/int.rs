@@ -4,247 +4,90 @@ pub use super::index::{int_gather_nd, int_matmul, int_scatter_nd};
 pub use super::scan::{int_cummax, int_cummin, int_cumprod, int_cumsum};
 pub use super::sort::{int_argsort, int_argtopk, int_sort, int_sort_with_indices, int_topk};
 use super::*;
-use burn_backend::Scalar;
-
-pub fn int_gather(dim: usize, tensor: TtTensor, indices: TtTensor) -> TtTensor {
-    gather_native(dim, tensor, indices)
-}
-pub fn int_select(tensor: TtTensor, dim: usize, indices: TtTensor) -> TtTensor {
-    select_native(tensor, dim, indices)
-}
-pub fn int_scatter_add(
-    dim: usize,
-    tensor: TtTensor,
-    indices: TtTensor,
-    value: TtTensor,
-) -> TtTensor {
-    scatter_add_native(dim, tensor, indices, value)
-}
-pub fn int_select_add(
-    tensor: TtTensor,
-    dim: usize,
-    indices: TtTensor,
-    value: TtTensor,
-) -> TtTensor {
-    select_add_native(tensor, dim, indices, value)
-}
+use burn_backend::{BoolDType, Scalar};
 use num_traits::ToPrimitive;
+use tt_kernels::sfpu::reduce::ReduceOp;
 
-pub fn int_add(lhs: TtTensor, rhs: TtTensor) -> TtTensor {
-    device_eltwise(kind_sfpu::INT_ADD, 0.0, &lhs, Some(&rhs)).unwrap_or_else(|| {
-        fail(
-            "int_add",
-            format_args!("lhs=({}), rhs=({})", context(&lhs), context(&rhs)),
-        )
-    })
+kinds::moves_words! {
+    empty: int_empty, swap_dims: int_swap_dims;
+    int_device, int_to_device, int_into_data, int_expand, int_flip, int_unfold, int_transpose,
+    int_repeat_dim, int_slice, int_slice_assign, int_gather, int_select, int_scatter_add,
+    int_select_add,
 }
-pub fn int_add_scalar(lhs: TtTensor, rhs: burn_backend::Scalar) -> TtTensor {
-    let bits = rhs.to_i64().expect("integer scalar") as i32 as u32;
-    device_eltwise(kind_sfpu::INT_ADD_S, f32::from_bits(bits), &lhs, None)
-        .unwrap_or_else(|| fail("int_add_scalar", context(&lhs)))
-}
-pub fn int_sub(lhs: TtTensor, rhs: TtTensor) -> TtTensor {
-    device_eltwise(kind_sfpu::INT_SUB, 0.0, &lhs, Some(&rhs)).unwrap_or_else(|| {
-        fail(
-            "int_sub",
-            format_args!("lhs=({}), rhs=({})", context(&lhs), context(&rhs)),
-        )
-    })
-}
-pub fn int_sub_scalar(lhs: TtTensor, rhs: burn_backend::Scalar) -> TtTensor {
-    let bits = rhs.to_i64().expect("integer scalar") as i32 as u32;
-    device_eltwise(kind_sfpu::INT_SUB_S, f32::from_bits(bits), &lhs, None)
-        .unwrap_or_else(|| fail("int_sub_scalar", context(&lhs)))
-}
-pub fn int_mul(lhs: TtTensor, rhs: TtTensor) -> TtTensor {
-    device_eltwise(kind_sfpu::INT_MUL, 0.0, &lhs, Some(&rhs)).unwrap_or_else(|| {
-        fail(
-            "int_mul",
-            format_args!("lhs=({}), rhs=({})", context(&lhs), context(&rhs)),
-        )
-    })
-}
-pub fn int_mul_scalar(lhs: TtTensor, rhs: burn_backend::Scalar) -> TtTensor {
-    let bits = rhs.to_i64().expect("integer scalar") as i32 as u32;
-    device_eltwise(kind_sfpu::INT_MUL_S, f32::from_bits(bits), &lhs, None)
-        .unwrap_or_else(|| fail("int_mul_scalar", context(&lhs)))
+kinds::moves_plain_words! {
+    empty: int_empty;
+    int_swap_dims, int_permute, int_reshape, int_cat,
 }
 
-pub fn int_div(lhs: TtTensor, rhs: TtTensor) -> TtTensor {
-    device_eltwise(kind_sfpu::INT_DIV, 0.0, &lhs, Some(&rhs))
-        .unwrap_or_else(|| fail("div(int)", context(&lhs)))
-}
-pub fn int_remainder(lhs: TtTensor, rhs: TtTensor) -> TtTensor {
-    device_eltwise(kind_sfpu::INT_REM, 0.0, &lhs, Some(&rhs))
-        .unwrap_or_else(|| fail("remainder(int)", context(&lhs)))
-}
-pub fn int_div_scalar(lhs: TtTensor, rhs: burn_backend::Scalar) -> TtTensor {
-    let bits = rhs.to_i64().expect("integer scalar") as i32 as u32;
-    device_eltwise(kind_sfpu::INT_DIV_S, f32::from_bits(bits), &lhs, None)
-        .unwrap_or_else(|| fail("div_scalar(int)", context(&lhs)))
-}
-pub fn int_remainder_scalar(lhs: TtTensor, rhs: burn_backend::Scalar) -> TtTensor {
-    let bits = rhs.to_i64().expect("integer scalar") as i32 as u32;
-    device_eltwise(kind_sfpu::INT_REM_S, f32::from_bits(bits), &lhs, None)
-        .unwrap_or_else(|| fail("remainder_scalar(int)", context(&lhs)))
-}
-pub fn bitwise_and(lhs: TtTensor, rhs: TtTensor) -> TtTensor {
-    device_eltwise(kind_sfpu::INT_AND, 0.0, &lhs, Some(&rhs)).unwrap_or_else(|| {
-        fail(
-            "bitwise_and",
-            format_args!("lhs=({}), rhs=({})", context(&lhs), context(&rhs)),
-        )
+/// `kind` of two tensors, one of which may be a row, a column or a block of the other's.
+fn binary(op: &str, kind: u32, lhs: &TtTensor, rhs: &TtTensor) -> TtTensor {
+    device_eltwise(kind, 0.0, lhs, Some(rhs)).unwrap_or_else(|| {
+        let operands = format_args!("lhs=({}), rhs=({})", context(lhs), context(rhs));
+        fail(op, operands)
     })
 }
-pub fn bitwise_and_scalar(lhs: TtTensor, rhs: burn_backend::Scalar) -> TtTensor {
-    let bits = rhs.to_i64().expect("integer scalar") as i32 as u32;
-    device_eltwise(kind_sfpu::INT_AND_S, f32::from_bits(bits), &lhs, None)
-        .unwrap_or_else(|| fail("bitwise_and_scalar", context(&lhs)))
+
+/// `kind` of a tensor and a scalar, which wraps to I32 as Flex's `as i32` does.
+fn with_scalar(op: &str, kind: u32, lhs: &TtTensor, rhs: Scalar) -> TtTensor {
+    let Some(value) = rhs.to_i64() else {
+        let why = format_args!("lhs=({}), rhs={rhs:?} is not an integer", context(lhs));
+        fail(op, why)
+    };
+    let bits = value as i32 as u32;
+    device_eltwise(kind, f32::from_bits(bits), lhs, None).unwrap_or_else(|| fail(op, context(lhs)))
 }
-pub fn bitwise_or(lhs: TtTensor, rhs: TtTensor) -> TtTensor {
-    device_eltwise(kind_sfpu::INT_OR, 0.0, &lhs, Some(&rhs)).unwrap_or_else(|| {
-        fail(
-            "bitwise_or",
-            format_args!("lhs=({}), rhs=({})", context(&lhs), context(&rhs)),
-        )
-    })
+
+/// `name KIND, name_scalar KIND_S;`: an operation of two tensors, and of a tensor and a scalar.
+macro_rules! arithmetic {
+    ($($name:ident $kind:ident, $scalar:ident $scalar_kind:ident;)*) => {$(
+        pub fn $name(lhs: TtTensor, rhs: TtTensor) -> TtTensor {
+            binary(stringify!($name), kind_sfpu::$kind, &lhs, &rhs)
+        }
+        pub fn $scalar(lhs: TtTensor, rhs: Scalar) -> TtTensor {
+            with_scalar(stringify!($scalar), kind_sfpu::$scalar_kind, &lhs, rhs)
+        }
+    )*};
 }
-pub fn bitwise_or_scalar(lhs: TtTensor, rhs: burn_backend::Scalar) -> TtTensor {
-    let bits = rhs.to_i64().expect("integer scalar") as i32 as u32;
-    device_eltwise(kind_sfpu::INT_OR_S, f32::from_bits(bits), &lhs, None)
-        .unwrap_or_else(|| fail("bitwise_or_scalar", context(&lhs)))
+arithmetic! {
+    int_add INT_ADD, int_add_scalar INT_ADD_S;
+    int_sub INT_SUB, int_sub_scalar INT_SUB_S;
+    int_mul INT_MUL, int_mul_scalar INT_MUL_S;
+    int_div INT_DIV, int_div_scalar INT_DIV_S;
+    int_remainder INT_REM, int_remainder_scalar INT_REM_S;
+    bitwise_and INT_AND, bitwise_and_scalar INT_AND_S;
+    bitwise_or INT_OR, bitwise_or_scalar INT_OR_S;
+    bitwise_xor INT_XOR, bitwise_xor_scalar INT_XOR_S;
+    bitwise_left_shift INT_SHL, bitwise_left_shift_scalar INT_SHL_S;
+    bitwise_right_shift INT_SHR, bitwise_right_shift_scalar INT_SHR_S;
 }
-pub fn bitwise_xor(lhs: TtTensor, rhs: TtTensor) -> TtTensor {
-    device_eltwise(kind_sfpu::INT_XOR, 0.0, &lhs, Some(&rhs)).unwrap_or_else(|| {
-        fail(
-            "bitwise_xor",
-            format_args!("lhs=({}), rhs=({})", context(&lhs), context(&rhs)),
-        )
-    })
+
+/// As [`arithmetic`], a comparison: its result a bool tensor.
+macro_rules! comparison {
+    ($($name:ident $kind:ident, $elem:ident $elem_kind:ident;)*) => {$(
+        pub fn $name(lhs: TtTensor, rhs: TtTensor, out_dtype: BoolDType) -> TtTensor {
+            let out = binary(stringify!($name), kind_sfpu::$kind, &lhs, &rhs);
+            retyped(out, out_dtype.into())
+        }
+        pub fn $elem(lhs: TtTensor, rhs: Scalar, out_dtype: BoolDType) -> TtTensor {
+            let out = with_scalar(stringify!($elem), kind_sfpu::$elem_kind, &lhs, rhs);
+            retyped(out, out_dtype.into())
+        }
+    )*};
 }
-pub fn bitwise_xor_scalar(lhs: TtTensor, rhs: burn_backend::Scalar) -> TtTensor {
-    let bits = rhs.to_i64().expect("integer scalar") as i32 as u32;
-    device_eltwise(kind_sfpu::INT_XOR_S, f32::from_bits(bits), &lhs, None)
-        .unwrap_or_else(|| fail("bitwise_xor_scalar", context(&lhs)))
+comparison! {
+    int_equal INT_EQ, int_equal_elem INT_EQ_S;
+    int_greater INT_GT, int_greater_elem INT_GT_S;
+    int_greater_equal INT_GE, int_greater_equal_elem INT_GE_S;
+    int_lower INT_LT, int_lower_elem INT_LT_S;
+    int_lower_equal INT_LE, int_lower_equal_elem INT_LE_S;
 }
-pub fn bitwise_left_shift(lhs: TtTensor, rhs: TtTensor) -> TtTensor {
-    device_eltwise(kind_sfpu::INT_SHL, 0.0, &lhs, Some(&rhs)).unwrap_or_else(|| {
-        fail(
-            "bitwise_left_shift",
-            format_args!("lhs=({}), rhs=({})", context(&lhs), context(&rhs)),
-        )
-    })
-}
-pub fn bitwise_left_shift_scalar(lhs: TtTensor, rhs: burn_backend::Scalar) -> TtTensor {
-    let bits = rhs.to_i64().expect("integer scalar") as i32 as u32;
-    device_eltwise(kind_sfpu::INT_SHL_S, f32::from_bits(bits), &lhs, None)
-        .unwrap_or_else(|| fail("bitwise_left_shift_scalar", context(&lhs)))
-}
-pub fn bitwise_right_shift(lhs: TtTensor, rhs: TtTensor) -> TtTensor {
-    device_eltwise(kind_sfpu::INT_SHR, 0.0, &lhs, Some(&rhs)).unwrap_or_else(|| {
-        fail(
-            "bitwise_right_shift",
-            format_args!("lhs=({}), rhs=({})", context(&lhs), context(&rhs)),
-        )
-    })
-}
-pub fn bitwise_right_shift_scalar(lhs: TtTensor, rhs: burn_backend::Scalar) -> TtTensor {
-    let bits = rhs.to_i64().expect("integer scalar") as i32 as u32;
-    device_eltwise(kind_sfpu::INT_SHR_S, f32::from_bits(bits), &lhs, None)
-        .unwrap_or_else(|| fail("bitwise_right_shift_scalar", context(&lhs)))
-}
+
 pub fn bitwise_not(tensor: TtTensor) -> TtTensor {
     device_eltwise(kind_sfpu::INT_NOT, 0.0, &tensor, None)
         .unwrap_or_else(|| fail("bitwise_not", context(&tensor)))
 }
-pub fn int_equal(lhs: TtTensor, rhs: TtTensor, out_dtype: burn_backend::BoolDType) -> TtTensor {
-    let out = device_eltwise(kind_sfpu::INT_EQ, 0.0, &lhs, Some(&rhs))
-        .unwrap_or_else(|| fail("int_equal", context(&lhs)));
-    retyped(out, out_dtype.into())
-}
-pub fn int_equal_elem(
-    lhs: TtTensor,
-    rhs: burn_backend::Scalar,
-    out_dtype: burn_backend::BoolDType,
-) -> TtTensor {
-    let bits = rhs.to_i64().expect("integer scalar") as i32 as u32;
-    let out = device_eltwise(kind_sfpu::INT_EQ_S, f32::from_bits(bits), &lhs, None)
-        .unwrap_or_else(|| fail("int_equal_elem", context(&lhs)));
-    retyped(out, out_dtype.into())
-}
-pub fn int_greater(lhs: TtTensor, rhs: TtTensor, out_dtype: burn_backend::BoolDType) -> TtTensor {
-    let out = device_eltwise(kind_sfpu::INT_GT, 0.0, &lhs, Some(&rhs))
-        .unwrap_or_else(|| fail("int_greater", context(&lhs)));
-    retyped(out, out_dtype.into())
-}
-pub fn int_greater_elem(
-    lhs: TtTensor,
-    rhs: burn_backend::Scalar,
-    out_dtype: burn_backend::BoolDType,
-) -> TtTensor {
-    let bits = rhs.to_i64().expect("integer scalar") as i32 as u32;
-    let out = device_eltwise(kind_sfpu::INT_GT_S, f32::from_bits(bits), &lhs, None)
-        .unwrap_or_else(|| fail("int_greater_elem", context(&lhs)));
-    retyped(out, out_dtype.into())
-}
-pub fn int_greater_equal(
-    lhs: TtTensor,
-    rhs: TtTensor,
-    out_dtype: burn_backend::BoolDType,
-) -> TtTensor {
-    let out = device_eltwise(kind_sfpu::INT_GE, 0.0, &lhs, Some(&rhs))
-        .unwrap_or_else(|| fail("int_greater_equal", context(&lhs)));
-    retyped(out, out_dtype.into())
-}
-pub fn int_greater_equal_elem(
-    lhs: TtTensor,
-    rhs: burn_backend::Scalar,
-    out_dtype: burn_backend::BoolDType,
-) -> TtTensor {
-    let bits = rhs.to_i64().expect("integer scalar") as i32 as u32;
-    let out = device_eltwise(kind_sfpu::INT_GE_S, f32::from_bits(bits), &lhs, None)
-        .unwrap_or_else(|| fail("int_greater_equal_elem", context(&lhs)));
-    retyped(out, out_dtype.into())
-}
-pub fn int_lower(lhs: TtTensor, rhs: TtTensor, out_dtype: burn_backend::BoolDType) -> TtTensor {
-    let out = device_eltwise(kind_sfpu::INT_LT, 0.0, &lhs, Some(&rhs))
-        .unwrap_or_else(|| fail("int_lower", context(&lhs)));
-    retyped(out, out_dtype.into())
-}
-pub fn int_lower_elem(
-    lhs: TtTensor,
-    rhs: burn_backend::Scalar,
-    out_dtype: burn_backend::BoolDType,
-) -> TtTensor {
-    let bits = rhs.to_i64().expect("integer scalar") as i32 as u32;
-    let out = device_eltwise(kind_sfpu::INT_LT_S, f32::from_bits(bits), &lhs, None)
-        .unwrap_or_else(|| fail("int_lower_elem", context(&lhs)));
-    retyped(out, out_dtype.into())
-}
-pub fn int_lower_equal(
-    lhs: TtTensor,
-    rhs: TtTensor,
-    out_dtype: burn_backend::BoolDType,
-) -> TtTensor {
-    let out = device_eltwise(kind_sfpu::INT_LE, 0.0, &lhs, Some(&rhs))
-        .unwrap_or_else(|| fail("int_lower_equal", context(&lhs)));
-    retyped(out, out_dtype.into())
-}
-pub fn int_lower_equal_elem(
-    lhs: TtTensor,
-    rhs: burn_backend::Scalar,
-    out_dtype: burn_backend::BoolDType,
-) -> TtTensor {
-    let bits = rhs.to_i64().expect("integer scalar") as i32 as u32;
-    let out = device_eltwise(kind_sfpu::INT_LE_S, f32::from_bits(bits), &lhs, None)
-        .unwrap_or_else(|| fail("int_lower_equal_elem", context(&lhs)));
-    retyped(out, out_dtype.into())
-}
-fn reduce_integer(
-    tensor: TtTensor,
-    dim: Option<usize>,
-    op: tt_kernels::sfpu::reduce::ReduceOp,
-) -> TtTensor {
+
+fn reduce_integer(tensor: TtTensor, dim: Option<usize>, op: ReduceOp) -> TtTensor {
     if let Some(dim) = dim {
         return float::device_reduce_ungated(&tensor, op, dim)
             .unwrap_or_else(|| fail("integer reduction", context(&tensor)));
@@ -255,45 +98,40 @@ fn reduce_integer(
         .unwrap_or_else(|| fail("integer reduction", context(&tensor)));
     repack_shape(&out, vec![1])
 }
+
 pub fn int_sum(tensor: TtTensor) -> TtTensor {
-    reduce_integer(tensor, None, tt_kernels::sfpu::reduce::ReduceOp::SumI32)
+    reduce_integer(tensor, None, ReduceOp::SumI32)
 }
+
 pub fn int_sum_dim(tensor: TtTensor, dim: usize) -> TtTensor {
-    reduce_integer(
-        tensor,
-        Some(dim),
-        tt_kernels::sfpu::reduce::ReduceOp::SumI32,
-    )
+    reduce_integer(tensor, Some(dim), ReduceOp::SumI32)
 }
+
 pub fn int_mean_dim(tensor: TtTensor, dim: usize) -> TtTensor {
-    let count = i32::try_from(tensor.shape()[dim]).expect("integer mean count fits I32");
-    assert!(count > 0, "integer mean needs a nonempty axis");
+    let count = i32::try_from(tensor.shape()[dim]).unwrap_or(0);
+    if count == 0 {
+        let why = format_args!("{}, dim={dim}: an axis of 1..=i32::MAX", context(&tensor));
+        fail("int_mean_dim", why);
+    }
     int_div_scalar(int_sum_dim(tensor, dim), count.into())
 }
+
 pub fn int_prod(tensor: TtTensor) -> TtTensor {
-    reduce_integer(tensor, None, tt_kernels::sfpu::reduce::ReduceOp::ProdI32)
+    reduce_integer(tensor, None, ReduceOp::ProdI32)
 }
+
 pub fn int_prod_dim(tensor: TtTensor, dim: usize) -> TtTensor {
-    reduce_integer(
-        tensor,
-        Some(dim),
-        tt_kernels::sfpu::reduce::ReduceOp::ProdI32,
-    )
+    reduce_integer(tensor, Some(dim), ReduceOp::ProdI32)
 }
+
 pub fn int_min_dim(tensor: TtTensor, dim: usize) -> TtTensor {
-    reduce_integer(
-        tensor,
-        Some(dim),
-        tt_kernels::sfpu::reduce::ReduceOp::MinI32,
-    )
+    reduce_integer(tensor, Some(dim), ReduceOp::MinI32)
 }
+
 pub fn int_max_dim(tensor: TtTensor, dim: usize) -> TtTensor {
-    reduce_integer(
-        tensor,
-        Some(dim),
-        tt_kernels::sfpu::reduce::ReduceOp::MaxI32,
-    )
+    reduce_integer(tensor, Some(dim), ReduceOp::MaxI32)
 }
+
 pub fn int_from_data(data: TensorData, device: &TtDevice) -> TtTensor {
     if data.dtype != DType::I32 {
         fail("int_from_data", context(&data));
@@ -335,18 +173,6 @@ pub fn int_random(
     int_from_data(crate::random::int(*device, shape, distribution), device)
 }
 
-pub fn int_device(tensor: &IntTensor<TtBackend>) -> Device<TtBackend> {
-    tensor.device
-}
-
-/// On `device`, and an `I32` tensor resident there (D3).
-pub fn int_to_device(
-    tensor: IntTensor<TtBackend>,
-    device: &Device<TtBackend>,
-) -> IntTensor<TtBackend> {
-    to_device_resident(tensor, device)
-}
-
 /// `as f32` on the device where the data is (`kind_sfpu::I32_TO_F32`,
 /// exact); other float dtypes are unsupported.
 pub fn int_into_float(
@@ -365,104 +191,6 @@ pub fn int_into_float(
         "int_into_float",
         format_args!("tensor=({})", context(&tensor)),
     )
-}
-
-/// Broadcast I32 bytes with the native copier.
-/// A broadcast view ([`super::broadcast_view`]), as `float_expand`'s: an element-wise op reads
-/// it in place; any other consumer makes it a matrix by `expanded`'s copy.
-pub fn int_expand(tensor: TtTensor, shape: burn_backend::Shape) -> TtTensor {
-    super::broadcast_view(&tensor, &shape).unwrap_or_else(|| expanded(&tensor, shape, "int_expand"))
-}
-
-/// As `float_reshape`: a view where the stored matrix is kept or the strides
-/// still express the shape, else a native copy into the new matrix.
-pub fn int_reshape(
-    tensor: IntTensor<TtBackend>,
-    shape: burn_backend::Shape,
-) -> IntTensor<TtBackend> {
-    if let Some(t) = float::reshaped_strided(&tensor, &shape) {
-        return t;
-    }
-    reshaped(tensor, shape)
-}
-
-/// Whole tile rows of a device matrix, a view; as `float_slice`.
-pub fn int_slice_assign(
-    tensor: TtTensor,
-    slices: &[burn_backend::Slice],
-    value: TtTensor,
-) -> TtTensor {
-    slice_assign_native(tensor, slices, value)
-}
-
-/// One device job (`region`), as `float_cat`.
-pub fn int_cat(tensors: Vec<TtTensor>, dim: usize) -> TtTensor {
-    let (device, dtype) = (tensors[0].device, tensors[0].dtype());
-    region::cat(tensors, dim, |shape| {
-        int_empty(shape, &device, dtype.into())
-    })
-}
-
-/// `times` copies along `dim`, as one `cat` (`region`).
-pub fn int_repeat_dim(tensor: TtTensor, dim: usize, times: usize) -> TtTensor {
-    let (device, dtype) = (tensor.device, tensor.dtype());
-    region::repeat_dim(tensor, dim, times, |shape| {
-        int_empty(shape, &device, dtype.into())
-    })
-}
-
-pub fn int_slice(
-    tensor: IntTensor<TtBackend>,
-    slices: &[burn_backend::Slice],
-) -> IntTensor<TtBackend> {
-    if let Some(v) = super::float::row_view(&tensor, slices) {
-        return v;
-    }
-    if let Some(t) = sliced_native(&tensor, slices) {
-        return t;
-    }
-    let device = tensor.device;
-    {
-        if tensor.computed_on_device() {
-            fail("int_slice", context(&tensor));
-        }
-        TtTensor::new(tensor.into_host().slice(slices), device)
-    }
-}
-
-/// A view of a device matrix transposed; as `float_swap_dims`.
-pub fn int_swap_dims(
-    tensor: IntTensor<TtBackend>,
-    dim1: usize,
-    dim2: usize,
-) -> IntTensor<TtBackend> {
-    if let Some(v) = super::float::swapped_strided(&tensor, dim1, dim2) {
-        return v;
-    }
-    if let Some(v) = swapped_view(&tensor, dim1, dim2) {
-        return v;
-    }
-    let device = tensor.device;
-    {
-        if tensor.computed_on_device() {
-            fail("int_swap_dims", context(&tensor));
-        }
-        TtTensor::new(tensor.into_host().swap_dims(dim1, dim2), device)
-    }
-}
-
-pub fn int_transpose(tensor: IntTensor<TtBackend>) -> IntTensor<TtBackend> {
-    let n = tensor.shape().num_dims();
-    if n < 2 {
-        return tensor;
-    }
-    int_swap_dims(tensor, n - 2, n - 1)
-}
-
-pub fn int_into_data(
-    tensor: IntTensor<TtBackend>,
-) -> impl Future<Output = Result<TensorData, ExecutionError>> + Send {
-    super::read_back(tensor)
 }
 
 /// First index of the maximum along `dim`.
@@ -534,24 +262,6 @@ fn int_argextreme(tensor: TtTensor, dim: usize, minimum: bool) -> TtTensor {
     let mut output = shape;
     output[dim] = 1;
     reshaped(index, burn_backend::Shape::from(output))
-}
-
-/// Reorder dimensions as strided views of the device buffer.
-pub fn int_permute(tensor: TtTensor, axes: &[usize]) -> TtTensor {
-    permute_with(tensor, axes, "int_permute", |t, i, j| {
-        resident_for_view(&t);
-        int_swap_dims(t, i, j)
-    })
-}
-
-/// Reverse selected axes through bit-preserving device copies.
-pub fn int_flip(tensor: TtTensor, axes: &[usize]) -> TtTensor {
-    flip_native(tensor, axes, "int_flip")
-}
-
-/// Sliding windows of an `I32` tensor, every word kept.
-pub fn int_unfold(tensor: TtTensor, dim: usize, size: usize, step: usize) -> TtTensor {
-    unfold_native(tensor, dim, size, step)
 }
 
 /// `mask ? value : tensor` as one raw-word predicated move: denormal and NaN bit patterns and

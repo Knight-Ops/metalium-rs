@@ -40,9 +40,10 @@ pub use reduce::{
     float_prod_dim, float_sum, float_sum_dim,
 };
 pub use shape::{
-    float_cat, float_expand, float_flip, float_gather, float_grid_sample_2d, float_permute,
-    float_repeat_dim, float_reshape, float_scatter_add, float_select, float_select_add,
-    float_slice, float_slice_assign, float_swap_dims, float_transpose, float_unfold,
+    float_cat, float_device, float_expand, float_flip, float_gather, float_grid_sample_2d,
+    float_into_data, float_permute, float_repeat_dim, float_reshape, float_scatter_add,
+    float_select, float_select_add, float_slice, float_slice_assign, float_swap_dims,
+    float_to_device, float_transpose, float_unfold,
 };
 pub use unary::{
     float_abs, float_acos, float_acosh, float_asin, float_asinh, float_atan, float_atanh,
@@ -136,6 +137,7 @@ fn op2(kind: u32, scalar: f32, scalar2: f32) -> tt_kernels::tensor::Eltwise {
         scalar2,
     }
 }
+
 pub fn float_into_int(tensor: TtTensor, out_dtype: IntDType) -> TtTensor {
     if out_dtype == IntDType::I32 {
         if let Some(t) = device_eltwise(kind_sfpu::F32_TO_I32, 0.0, &tensor, None) {
@@ -148,29 +150,11 @@ pub fn float_into_int(tensor: TtTensor, out_dtype: IntDType) -> TtTensor {
     )
 }
 
+/// A cast to the tensor's own dtype is the tensor: Burn's compositions cast to `F32` what already is
+/// (`hard_sigmoid`, forward and backward), and a host round trip for nothing would undo residency.
 pub fn float_cast(
     tensor: FloatTensor<TtBackend>,
     dtype: burn_backend::FloatDType,
 ) -> FloatTensor<TtBackend> {
     cast_native(tensor, DType::from(dtype))
-}
-
-pub fn float_device(tensor: &FloatTensor<TtBackend>) -> Device<TtBackend> {
-    tensor.device
-}
-
-/// On `device`, and for an F32 matrix on an engine that keeps tensors,
-/// resident there: `Tensor::to_device` is how a caller says "this lives on
-/// the card" (a dataset, say, uploaded once).
-pub fn float_to_device(
-    tensor: FloatTensor<TtBackend>,
-    device: &Device<TtBackend>,
-) -> FloatTensor<TtBackend> {
-    to_device_resident(tensor, device)
-}
-
-pub fn float_into_data(
-    tensor: FloatTensor<TtBackend>,
-) -> impl Future<Output = Result<TensorData, ExecutionError>> + Send {
-    super::read_back(tensor)
 }

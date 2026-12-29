@@ -247,7 +247,6 @@ release silicon bench non-regression.
 ### `W3.B` — `ops/*` cleanup
 - **Owned files:** `crates/burn-tt/src/ops.rs` (the root: device results, module list, re-exports) and `crates/burn-tt/src/ops/**`.
 - **Scope:**
-  - Deduplicate `ops/{float,int,bool}.rs`' view/slice/swap/reshape/cat/index and `int_*` ops via generics/macros.
   - Split `float_cross` and `int_matmul` out of `ops/index.rs`.
   - Replace 14 bare `.unwrap()` in `ops/conv.rs` and `ops/views.rs` (`unfold_native`) with `unsupported::fail`/`Result`; adopt `SfpuOp` instead of `kind: u32`; remove 3× `.shape().to_vec()` allocs in `matrix_float_op` (`ops/matmul.rs`).
   - Clear `ops/nhwc.rs::GEOMETRY` on `detach()`; remove `#![allow(clippy::manual_async_fn)]` and all `too_many_arguments`/`type_complexity` allows.

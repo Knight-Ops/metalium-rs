@@ -27,7 +27,7 @@ unary_sfpu!(
     "`ln x` on the device where the data is, within `ops::LOG_BOUND` of the exact value, unsupported inputs fail."
 );
 
-// S2 (10.2c): exact native bit operations, at any supported size.
+// Exact bit operations.
 unary_sfpu!(
     float_neg,
     kind_sfpu::NEG,
@@ -92,7 +92,7 @@ pub fn float_clamp_max(tensor: FloatTensor<TtBackend>, max: Scalar) -> FloatTens
     )
 }
 
-// S4 (10.2d): approximations within their derived bounds.
+// Approximations within their derived bounds.
 unary_sfpu!(
     float_sqrt,
     kind_sfpu::SQRT,
@@ -103,7 +103,6 @@ unary_sfpu!(
     kind_sfpu::LOG1P,
     "`ln(1 + x)` on the device where the data is, within `ops::LOG1P_BOUND`, unsupported inputs fail."
 );
-// S4 (10.2e).
 unary_sfpu!(
     float_tanh,
     kind_sfpu::TANH,
@@ -170,26 +169,23 @@ unary_sfpu!(
     "`acos x` on the device where the data is, within `ops::ACOS_BOUND`, unsupported inputs fail."
 );
 
-/// A cast to the tensor's own dtype is the tensor -- Burn's compositions
-/// cast to `F32` what already is (`hard_sigmoid`, forward and backward),
-/// and a host round trip for nothing would undo residency. Other casts are
-/// unsupported (S6).
-pub fn float_round(tensor: TtTensor) -> TtTensor {
-    device_eltwise(kind_sfpu::ROUND, 0.0, &tensor, None)
-        .unwrap_or_else(|| fail("float_round", context(&tensor)))
-}
-
-pub fn float_floor(tensor: TtTensor) -> TtTensor {
-    device_eltwise(kind_sfpu::FLOOR, 0.0, &tensor, None)
-        .unwrap_or_else(|| fail("float_floor", context(&tensor)))
-}
-
-pub fn float_ceil(tensor: TtTensor) -> TtTensor {
-    device_eltwise(kind_sfpu::CEIL, 0.0, &tensor, None)
-        .unwrap_or_else(|| fail("float_ceil", context(&tensor)))
-}
-
-pub fn float_trunc(tensor: TtTensor) -> TtTensor {
-    device_eltwise(kind_sfpu::TRUNC, 0.0, &tensor, None)
-        .unwrap_or_else(|| fail("float_trunc", context(&tensor)))
-}
+unary_sfpu!(
+    float_round,
+    kind_sfpu::ROUND,
+    "`x` to the nearest whole number, ties to even, on the device where the data is."
+);
+unary_sfpu!(
+    float_floor,
+    kind_sfpu::FLOOR,
+    "`x` down to a whole number, on the device where the data is."
+);
+unary_sfpu!(
+    float_ceil,
+    kind_sfpu::CEIL,
+    "`x` up to a whole number, on the device where the data is."
+);
+unary_sfpu!(
+    float_trunc,
+    kind_sfpu::TRUNC,
+    "`x` toward zero to a whole number, on the device where the data is."
+);

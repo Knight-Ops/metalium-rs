@@ -46,6 +46,7 @@ mod hyper_connections;
 pub(crate) mod index;
 pub mod int;
 mod interpolate;
+mod kinds;
 mod matmul;
 pub mod module;
 mod nhwc;
