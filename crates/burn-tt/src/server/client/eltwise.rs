@@ -7,7 +7,6 @@ use crate::server::{BlockArg, BufferId, PowArg};
 use crate::TtDevice;
 
 /// Element-wise on the device -- the whole op, both scalars, and a ternary
-/// Element-wise on the device -- the whole op, both scalars, and a ternary
 /// op's third operand -- without waiting: the result is `a`'s shape.
 pub(crate) fn eltwise_op(
     device: TtDevice,

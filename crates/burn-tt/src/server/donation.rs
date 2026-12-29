@@ -7,8 +7,9 @@ use crate::error::TtError;
 use crate::server::attachments::locked;
 #[cfg(doc)]
 use crate::server::engine::{CacheOps, RowWriteOps, StateOps};
+use crate::server::ids::Ids;
 use crate::server::queue::run;
-use crate::server::{BlockArg, BufferId};
+use crate::server::{BlockArg, BufferId, Engine};
 use crate::TtDevice;
 use tt_kernels::index::Repeats;
 
@@ -128,6 +129,38 @@ pub(crate) fn scatter_row_segments_into(
     write_rows_in_place(device, table, indices, values, None)
 }
 
+/// Refuse `id` unless the open capture owns it as its state ([`donate`]).
+pub(super) fn is_state(id: BufferId) -> Result<(), TtError> {
+    match donated_since(id) {
+        Some(_) => Ok(()),
+        None => Err(TtError::Device(format!(
+            "buffer {id} is not state of the open capture: it is not written in place"
+        ))),
+    }
+}
+
+/// Run `write`, which writes `state` in place, and return the write's generation of it. `state` must
+/// be the open capture's.
+///
+/// Once the capture has failed, or anything before the write has, the write is skipped and nothing
+/// is refused here: the capture's end reports the failure, keeping nothing, and may take the step
+/// again (`TracedInference::capture_pass_packed`). An error of the step's own op would be a panic
+/// in burn-fusion's stream, before the capture's end is reached.
+fn write_state(
+    device: TtDevice,
+    state: BufferId,
+    write: impl FnOnce(&mut dyn Engine, &Ids) -> Result<(), TtError> + Send + 'static,
+) -> Result<u64, TtError> {
+    is_state(state)?;
+    run(device, move |engine, ids| {
+        if engine.capture_failed() || ids.healthy().is_err() {
+            return Ok(());
+        }
+        write(engine, ids)
+    })?;
+    Ok(next_generation(state))
+}
+
 fn write_rows_in_place(
     device: TtDevice,
     table: BufferId,
@@ -135,22 +168,7 @@ fn write_rows_in_place(
     values: BlockArg,
     column: Option<(bool, Repeats)>,
 ) -> Result<u64, TtError> {
-    if donated_since(table).is_none() {
-        return Err(TtError::Device(format!(
-            "buffer {table} is not state of the open capture: it is not written in place"
-        )));
-    }
-    run(device, move |engine, ids| {
-        // An op that failed inside this capture has the capture refused at its end, keeping
-        // nothing; a refusal for scattered programs is taken again
-        // (`TracedInference::capture_pass_packed`). The write is skipped: failing here failed
-        // the step's own op, a panic past that refusal (Inkling's toy, run `1795988740`). So is
-        // any failure already recorded (a mesh exchange refused before either card's capture
-        // failed: 128-row chunks, run `1797427479`), which every later wait reports, the
-        // capture's end among them; failing here panicked burn-fusion's stream.
-        if engine.capture_failed() || ids.healthy().is_err() {
-            return Ok(());
-        }
+    write_state(device, table, move |engine, ids| {
         let values = BlockArg {
             id: ids.get(values.id)?,
             ..values
@@ -162,8 +180,7 @@ fn write_rows_in_place(
             }
             None => engine.scatter_row_segments_into(table, indices, values),
         }
-    })?;
-    Ok(next_generation(table))
+    })
 }
 
 /// [`CacheOps::write_blocks`] into `[cache, positions, values]`'s cache, a state of the open
@@ -174,24 +191,13 @@ pub(crate) fn write_blocks_into(
     heads: Vec<[usize; 2]>,
     d: usize,
 ) -> Result<u64, TtError> {
-    let cache = buffers[0];
-    if donated_since(cache).is_none() {
-        return Err(TtError::Device(format!(
-            "buffer {cache} is not state of the open capture: it is not written in place"
-        )));
-    }
-    run(device, move |engine, ids| {
-        // As `write_rows_in_place`: a failed capture is refused at its end, the write skipped.
-        if engine.capture_failed() || ids.healthy().is_err() {
-            return Ok(());
-        }
+    write_state(device, buffers[0], move |engine, ids| {
         let mut b = buffers;
         for x in &mut b {
             *x = ids.get(*x)?;
         }
         engine.write_blocks(b, &heads, d, true).map(|_| ())
-    })?;
-    Ok(next_generation(cache))
+    })
 }
 
 /// `table`'s write generation after one more write in place.
@@ -215,19 +221,9 @@ pub(crate) fn write_row_runs_into(
     src: BufferId,
     runs: Vec<(usize, usize, usize)>,
 ) -> Result<u64, TtError> {
-    if donated_since(table).is_none() {
-        return Err(TtError::Device(format!(
-            "buffer {table} is not state of the open capture: it is not written in place"
-        )));
-    }
-    run(device, move |engine, ids| {
-        // As `write_rows_in_place`: a failed capture is refused at its end, the write skipped.
-        if engine.capture_failed() || ids.healthy().is_err() {
-            return Ok(());
-        }
+    write_state(device, table, move |engine, ids| {
         engine.write_row_runs(ids.get(table)?, ids.get(src)?, &runs)
-    })?;
-    Ok(next_generation(table))
+    })
 }
 
 pub fn copy_into(device: TtDevice, src: BufferId, dst: BufferId) -> Result<(), TtError> {

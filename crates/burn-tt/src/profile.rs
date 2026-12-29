@@ -76,6 +76,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub use tt_kernels::profile_mode::{
@@ -99,24 +100,21 @@ pub struct Profile {
     pub host: String,
 }
 
-/// The host's time making the next replay's inputs, in nanoseconds; `u64::MAX` when none was noted.
-static HOST_INPUTS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+/// The host's time making the next replay's inputs, in nanoseconds.
+static HOST_INPUTS_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Note how long the host took to make the next replay's inputs before handing them over: the
 /// work a caller does that the replay waits for, such as Qwen4's n-gram lookups (ADR 0007). The
 /// next replay the profile mode records takes it as its `host inputs` column; unprofiled, it is
 /// one atomic store a replay.
 pub fn host_inputs_took(d: Duration) {
-    let ns = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX - 1);
-    HOST_INPUTS_NS.store(ns, std::sync::atomic::Ordering::Relaxed);
+    let ns = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+    HOST_INPUTS_NS.store(ns, Ordering::Relaxed);
 }
 
 /// The time [`host_inputs_took`] noted since the last replay recorded, zero if none; it is cleared.
 pub(crate) fn take_host_inputs() -> Duration {
-    match HOST_INPUTS_NS.swap(u64::MAX, std::sync::atomic::Ordering::Relaxed) {
-        u64::MAX => Duration::ZERO,
-        ns => Duration::from_nanos(ns),
-    }
+    Duration::from_nanos(HOST_INPUTS_NS.swap(0, Ordering::Relaxed))
 }
 
 fn median_ms(mut v: Vec<Duration>) -> f64 {

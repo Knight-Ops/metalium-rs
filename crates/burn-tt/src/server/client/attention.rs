@@ -3,7 +3,7 @@
 use crate::error::TtError;
 #[cfg(doc)]
 use crate::server::donation::{donate, write_row_runs_into};
-use crate::server::donation::{donated_since, next_generation};
+use crate::server::donation::{is_state, next_generation};
 use crate::server::ids::dims_of;
 use crate::server::queue::{submit, submit_many};
 use crate::server::{BoundedSegment, BufferId};
@@ -132,11 +132,7 @@ pub(crate) fn delta_rule_in_place(
     dims: [usize; 2],
 ) -> Result<((BufferId, [usize; 2]), u64), TtError> {
     let s = operands[0];
-    if donated_since(s).is_none() {
-        return Err(TtError::Device(format!(
-            "buffer {s} is not state of the open capture: it is not written in place"
-        )));
-    }
+    is_state(s)?;
     let made = submit(
         "delta_rule",
         device,
@@ -188,11 +184,7 @@ pub(crate) fn delta_blocks_in_place(
     dims: [usize; 2],
 ) -> Result<((BufferId, [usize; 2]), u64), TtError> {
     let s = operands[0];
-    if donated_since(s).is_none() {
-        return Err(TtError::Device(format!(
-            "buffer {s} is not state of the open capture: it is not written in place"
-        )));
-    }
+    is_state(s)?;
     let made = submit(
         "delta_blocks",
         device,
@@ -244,11 +236,7 @@ pub(crate) fn delta_blocks_raw_in_place(
     dims: [usize; 4],
 ) -> Result<((BufferId, [usize; 2]), u64), TtError> {
     let s = operands[0];
-    if donated_since(s).is_none() {
-        return Err(TtError::Device(format!(
-            "buffer {s} is not state of the open capture: it is not written in place"
-        )));
-    }
+    is_state(s)?;
     let out = [dims_of(operands[1])[0], dims[1] * dims[3]];
     let made = submit(
         "delta_blocks_raw",

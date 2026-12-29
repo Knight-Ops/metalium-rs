@@ -24,53 +24,35 @@ impl DramBuffers {
             kind::MUL | kind::MUL_SCALAR => MatrixEltwiseOp::Mul,
             _ => return Err(unsupported()),
         };
-        let error = |e: tt_kernels::tensor::TensorError| TtError::from(e);
-        let packed = self.bf16.contains_key(&a);
-        let scalar = if b.is_none() {
-            Some(
-                s.metadata(&[op.scalar.to_bits()], [1, 1], Elem::F32)
-                    .map_err(error)?,
-            )
-        } else {
-            None
-        };
-        let packed_scalar = if packed {
-            scalar
-                .as_ref()
-                .map(|t| s.bf16_from_f32(t).map_err(error))
-                .transpose()
-        } else {
-            Ok(None)
-        };
-        let result = (|| {
-            let packed_scalar = packed_scalar.as_ref().map_err(Clone::clone)?;
-            if packed {
-                let ta = self.bf16.get(&a).unwrap();
-                let tb = if let Some(b) = b {
-                    self.bf16.get(&b).ok_or_else(unsupported)?
-                } else {
-                    packed_scalar.as_ref().unwrap()
-                };
+        // The scalar, as a tile of its own.
+        let scalar = |s: &mut Session<T>| s.metadata(&[op.scalar.to_bits()], [1, 1], Elem::F32);
+        let made = match (self.bf16.get(&a), b) {
+            (Some(ta), Some(b)) => {
+                let tb = self.bf16.get(&b).ok_or_else(unsupported)?;
                 s.matrix_eltwise_bf16(operation, ta, tb, fidelity)
-                    .map_err(error)
-            } else {
-                let ta = self.get(a)?;
-                let tb = if let Some(b) = b {
-                    self.get(b)?
-                } else {
-                    scalar.as_ref().unwrap()
-                };
-                s.matrix_eltwise(operation, ta, tb, precision, fidelity)
-                    .map_err(error)
             }
-        })();
-        if let Ok(Some(t)) = packed_scalar {
-            let _ = s.free_bf16(t);
-        }
-        if let Some(t) = scalar {
-            let _ = s.free(t);
-        }
-        Ok(self.insert(result?))
+            (Some(ta), None) => {
+                let wide = scalar(s)?;
+                let made = s.bf16_from_f32(&wide).and_then(|tb| {
+                    let made = s.matrix_eltwise_bf16(operation, ta, &tb, fidelity);
+                    let _ = s.free_bf16(tb);
+                    made
+                });
+                let _ = s.free(wide);
+                made
+            }
+            (None, Some(b)) => {
+                s.matrix_eltwise(operation, self.get(a)?, self.get(b)?, precision, fidelity)
+            }
+            (None, None) => {
+                let ta = self.get(a)?;
+                let tb = scalar(s)?;
+                let made = s.matrix_eltwise(operation, ta, &tb, precision, fidelity);
+                let _ = s.free(tb);
+                made
+            }
+        };
+        Ok(self.insert(made?))
     }
 
     pub fn pow<T: tt_device::Transport>(
