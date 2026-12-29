@@ -130,17 +130,11 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
   - `l1.rs`: document/audit `thread_local!` state, retire or gate unused `Requirements::fuse`, and replace library `panic!` calls (`L411,423,811`) with `Result`.
 - **Gate:** Unit tests for `KernelConfig`, `MemoCache` counting and its optional bound, `IntervalFreeList` coalescing, `SfpuOp` round-trip, and `l1`.
 
-### `W1.E` — `xtask` structural refactoring & unified CLI/JSON/subprocess core
-- **Owned files:** `xtask/src/**` (excluding `quality/` and `ship.rs`).
-- **Scope:**
-  - Promote `profile/mod.rs`'s declarative `Command`/`Args` parser to `xtask/src/cli.rs` (new) and migrate all 8 manual CLI parsers (making `--help` exit `0` consistently).
-  - Add `cmd.rs` (new) unifying all 27 `Command::new` sites onto `env!("CARGO")`.
-  - Consolidate 3 JSON parsers (fixing the UTF-8 slice panic at `json.rs:195`) onto `serde_json`.
-  - Split, code only moved: `silicon.rs`, `plan.rs`, `conformance.rs`, `pipeline_report.rs`, `gen_burn.rs` and `profile/views.rs`, each beside a folder of
-    its name; `gen_isa/measured.rs` keeps its tables and rules, its tests are in `measured/tests.rs`. Still whole: the functions over 120 lines among them.
-  - Deduplicate `PEAK_GBPS = 512.0` (3 copies); replace `Results`/`OpKey`/`Cell` raw tuples with named structs.
-  - In `gen_isa/render.rs`, emit `pub const` instead of `pub static` for `InstructionDef` where compatible with `ALL` (avoids RV32 L1 static bloat).
-- **Gate:** `cargo test -p xtask`, `cargo xtask gen-isa --check`, `cargo xtask gen-cfg --check`, `cargo xtask gen-burn-ops --check`, `cargo xtask burn-coverage --check`.
+### `W1.E` — `xtask`: what other work's files still do by themselves
+- **Owned files:** `xtask/src/ship.rs`, `xtask/src/quality/**`.
+- **Scope:** `ship.rs` finds `cargo` on the `PATH` (two sites): onto `cmd.rs`, as is `quality/mod.rs`'s call of `git`. `ship.rs`'s comment that the crate has no
+  dependencies is wrong: it has `serde_json`.
+- **Gate:** `cargo test -p xtask`, `cargo xtask check-no-sim-in-ship`, `cargo xtask check-quality`.
 
 ### Wave 1 Barrier
 Merge `W1.A`–`W1.E`, wire `W1.D` module declarations in `tt-kernels/src/lib.rs`, remove `W1.A` compatibility shims
