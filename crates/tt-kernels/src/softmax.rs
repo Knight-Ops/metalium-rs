@@ -36,8 +36,7 @@ use crate::datapath::{
 use crate::l1::{PlanError, Requirements};
 use crate::runtime::SemaphoreInit;
 use crate::sfpu::kernel::{A_ROW, B_ROW, C_ROW, OUT_ROW};
-use crate::sfpu::reduce::ReduceOp;
-use crate::sfpu::softmax::{self as math, MAX_ROW, SUM_ROW};
+use crate::sfpu::softmax::{self as math, Statistic, MAX_ROW, SUM_ROW};
 use crate::tensor::{DramAlloc, DramTensor, Elem, Result, Step, TensorError, Work};
 
 /// Most tiles a chunk takes: six slots a tile (two halves of `x`, the mask and the output),
@@ -61,10 +60,10 @@ pub enum Pass {
 
 impl Pass {
     /// The statistic the pass accumulates, if any.
-    fn statistic(self) -> Option<ReduceOp> {
+    fn statistic(self) -> Option<Statistic> {
         match self {
-            Pass::Max => Some(ReduceOp::Max),
-            Pass::Sum | Pass::SumOut => Some(ReduceOp::Sum),
+            Pass::Max => Some(Statistic::Max),
+            Pass::Sum | Pass::SumOut => Some(Statistic::Sum),
             Pass::Out | Pass::Div => None,
         }
     }
@@ -307,9 +306,9 @@ pub fn roles(
         repeat(&mut math_loops, block, m.len(), rest);
         math_loops.extend(inner);
     }
-    if let Some(op) = pass.statistic() {
+    if let Some(of) = pass.statistic() {
         if last {
-            m.extend(math::finish(op));
+            m.extend(math::finish(of));
         }
         m.extend(sync::take(s.free, Before::SFPU));
         m.extend(sync::post_after(Unit::Sfpu, s.computed));
@@ -334,11 +333,11 @@ pub fn roles(
         pack.extend(sync::post_after(Unit::Packer, s.free));
         repeat(&mut pack_loops, block, pack.len(), tiles);
     }
-    if let Some(op) = pass.statistic() {
-        let to = match (last, op) {
+    if let Some(of) = pass.statistic() {
+        let to = match (last, of) {
             (false, _) => l.acc,
-            (true, ReduceOp::Max) => l.max,
-            (true, _) => l.sum,
+            (true, Statistic::Max) => l.max,
+            (true, Statistic::Sum) => l.sum,
         };
         pack.extend(sync::take(s.computed, Before::PACKER));
         pack.extend(pack_tile_from_dst(to + TILE_DATA, OUT_ROW));

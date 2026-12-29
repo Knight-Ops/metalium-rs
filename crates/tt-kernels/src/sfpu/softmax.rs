@@ -34,18 +34,36 @@ pub const MAX_ROW: u32 = 320;
 /// Where the row sum sits, as [`MAX_ROW`].
 pub const SUM_ROW: u32 = 384;
 
-/// The clamp each statistic takes after its fold, as burn-tt's attention applies it.
-pub fn clamp(op: ReduceOp) -> f32 {
-    match op {
-        ReduceOp::Max => -f32::MAX,
-        ReduceOp::Sum => f32::MIN_POSITIVE,
-        _ => panic!("softmax has no {op:?} statistic"),
+/// What a pass keeps of a row.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Statistic {
+    /// The scores' maximum.
+    Max,
+    /// The exponentials' sum.
+    Sum,
+}
+
+impl Statistic {
+    fn reduction(self) -> ReduceOp {
+        match self {
+            Statistic::Max => ReduceOp::Max,
+            Statistic::Sum => ReduceOp::Sum,
+        }
+    }
+
+    /// The clamp it takes after its fold, as burn-tt's attention applies it.
+    fn clamp(self) -> f32 {
+        match self {
+            Statistic::Max => -f32::MAX,
+            Statistic::Sum => f32::MIN_POSITIVE,
+        }
     }
 }
 
 /// The reduction's own accumulate for the row group at `o`, its input at `from`: the first tile
 /// copied, a later one combined into `OUT_ROW` (`reduce::accumulate`, no padding columns).
-fn accumulate(p: &mut Program, op: ReduceOp, first: bool, from: u32, o: u32) {
+fn accumulate(p: &mut Program, of: Statistic, first: bool, from: u32, o: u32) {
+    let op = of.reduction();
     let fmt = op.format();
     p.load(LReg::L0, fmt, from + o);
     if first {
@@ -70,7 +88,7 @@ pub fn scale_mask_max(scale: f32, first: bool) -> crate::code::Code {
             B_ROW + o,
             C_ROW + o,
         );
-        accumulate(p, ReduceOp::Max, first, C_ROW, o);
+        accumulate(p, Statistic::Max, first, C_ROW, o);
     });
     p.finish_code()
 }
@@ -88,7 +106,7 @@ pub fn sub_exp_sum(first: bool) -> crate::code::Code {
             MAX_ROW + o,
             A_ROW + o,
         );
-        accumulate(p, ReduceOp::Sum, first, A_ROW, o);
+        accumulate(p, Statistic::Sum, first, A_ROW, o);
     });
     p.finish_code()
 }
@@ -141,7 +159,7 @@ fn link(op: BinaryOp, [a_at, b_at, out_at]: [u32; 3]) -> crate::code::Code {
 /// [`MAX_ROW`], broadcast ([`statistics`]).
 pub fn sub_exp_sum_out(first: bool) -> crate::code::Code {
     let mut p = Program::new();
-    p.for_each_row_group(64, |p, o| accumulate(p, ReduceOp::Sum, first, B_ROW, o));
+    p.for_each_row_group(64, |p, o| accumulate(p, Statistic::Sum, first, B_ROW, o));
     link(BinaryOp::SubExp, [A_ROW, MAX_ROW, B_ROW]).then(p.finish_code())
 }
 
@@ -163,11 +181,16 @@ pub fn statistics(rows: &[u32]) -> Vec<Instruction> {
 
 /// The finishing program of a statistic: the reduction's fold over columns, then its clamp in
 /// place (`reduce_then`'s finish), at `OUT_ROW`.
-pub fn finish(op: ReduceOp) -> Vec<Instruction> {
-    let mut fin = finish_rows(op, Axis::Cols, 32);
+pub fn finish(of: Statistic) -> Vec<Instruction> {
+    let mut fin = finish_rows(of.reduction(), Axis::Cols, 32);
     fin.extend(
-        exact_in_place(kind_sfpu::CLAMP_MIN, [clamp(op), 0.0], OUT_ROW, Scope::TILE)
-            .expect("CLAMP_MIN is an exact unary kind"),
+        exact_in_place(
+            kind_sfpu::CLAMP_MIN,
+            [of.clamp(), 0.0],
+            OUT_ROW,
+            Scope::TILE,
+        )
+        .expect("CLAMP_MIN is an exact unary kind"),
     );
     fin
 }
@@ -280,7 +303,7 @@ fn reference_in(
             },
             &|first| code(scale_mask_max(scale, first)),
             &mut |v, j| put(&mut s, &v.tile(C_ROW as usize), i, j),
-            Some(finish(ReduceOp::Max)),
+            Some(finish(Statistic::Max)),
         );
         column0(&m, i, &mut max);
         let s_tile = |j: usize| tile(&|k| s[k].to_bits(), i, j);
@@ -290,7 +313,7 @@ fn reference_in(
                 &|v, j| v.put_tile(A_ROW as usize, &s_tile(j)),
                 &|first| code(sub_exp_sum_out(first)),
                 &mut |v, j| put(&mut e_out, &v.tile(B_ROW as usize), i, j),
-                Some(finish(ReduceOp::Sum)),
+                Some(finish(Statistic::Sum)),
             );
             column0(&e, i, &mut sum);
             let e_tile = |j: usize| tile(&|k| e_out[k].to_bits(), i, j);
@@ -308,7 +331,7 @@ fn reference_in(
             &|v, j| v.put_tile(A_ROW as usize, &s_tile(j)),
             &|first| code(sub_exp_sum(first)),
             &mut |_, _| {},
-            Some(finish(ReduceOp::Sum)),
+            Some(finish(Statistic::Sum)),
         );
         column0(&e, i, &mut sum);
         pass(
@@ -346,14 +369,21 @@ mod tests {
             rows,
             cols,
         );
-        let stat = |op: ReduceOp, a: &[f32]| {
-            let r = reduce::reference(op, Axis::Cols, a, rows, cols);
-            reference_op(kind_sfpu::CLAMP_MIN, [clamp(op), 0.0], none, &[&r], rows, 1)
+        let stat = |of: Statistic, a: &[f32]| {
+            let r = reduce::reference(of.reduction(), Axis::Cols, a, rows, cols);
+            reference_op(
+                kind_sfpu::CLAMP_MIN,
+                [of.clamp(), 0.0],
+                none,
+                &[&r],
+                rows,
+                1,
+            )
         };
-        let max = stat(ReduceOp::Max, &s);
+        let max = stat(Statistic::Max, &s);
         let col = Broadcast::Col;
         let e = reference_op(kind_sfpu::SUB_EXP, [0.0; 2], col, &[&s, &max], rows, cols);
-        let sum = stat(ReduceOp::Sum, &e);
+        let sum = stat(Statistic::Sum, &e);
         let p = reference_op(kind_sfpu::DIV, [0.0; 2], col, &[&e, &sum], rows, cols);
         (s, max, sum, p)
     }

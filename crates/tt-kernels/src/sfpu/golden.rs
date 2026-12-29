@@ -453,8 +453,8 @@ fn others(line: &mut impl FnMut(String, Vec<u32>)) {
         softmax::MAX_ROW,
         softmax::SUM_ROW,
     ])));
-    for op in [ReduceOp::Max, ReduceOp::Sum] {
-        words.extend(plain_words(&softmax::finish(op)));
+    for of in [softmax::Statistic::Max, softmax::Statistic::Sum] {
+        words.extend(plain_words(&softmax::finish(of)));
     }
     line("softmax".into(), words);
 
