@@ -109,19 +109,12 @@ impl Session<tt_kmd::Kmd> {
         let dev = Device::open(kmd)?;
         let mut first = true;
         Self::open(dev, images, choice, |kmd, tile| {
-            let (x, y) = (tile.x(), tile.y());
             if std::mem::take(&mut first) {
-                kmd.set_cleanup_write(x, y, 0, tensix::SOFT_RESET_0, ALL_BABIES_HELD)?;
+                kmd.set_cleanup_write(tile, tensix::SOFT_RESET_0, ALL_BABIES_HELD)?;
                 return Ok(None);
             }
-            let extra = tt_kmd::CleanupWrite::register(
-                index,
-                x,
-                y,
-                0,
-                tensix::SOFT_RESET_0,
-                ALL_BABIES_HELD,
-            )?;
+            let extra =
+                tt_kmd::CleanupWrite::register(index, tile, tensix::SOFT_RESET_0, ALL_BABIES_HELD)?;
             Ok(Some(Box::new(extra)))
         })
     }

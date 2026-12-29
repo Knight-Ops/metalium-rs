@@ -21,7 +21,7 @@
 
 #![cfg(feature = "silicon")]
 
-use tt_device::tlb::WindowKind;
+use tt_device::tlb::{Ordering, WindowKind};
 use tt_device::transport::{Bar, ConfigOffset, HostMemory, Transport};
 use tt_device::{Device, Window};
 use tt_isa::noc::ChipId;
@@ -69,7 +69,7 @@ fn a_claimed_window_is_never_handed_to_another_process() {
             "the driver gave a held window to another handle"
         );
         other
-            .configure_tlb_via_driver(r.index, 0, b.x() as u16, b.y() as u16, 0, 0)
+            .configure_tlb_via_driver(r.index, 0, b, Ordering::Default)
             .unwrap();
         assert_eq!(d.read32(&w, a, AT).unwrap(), WORD_A, "a held window moved");
     }
@@ -128,7 +128,7 @@ fn an_unclaimed_window_is_retargeted_under_its_shadow() {
         )
     });
     other
-        .configure_tlb_via_driver(index, 0, b.x() as u16, b.y() as u16, 0, 0)
+        .configure_tlb_via_driver(index, 0, b, Ordering::Default)
         .unwrap();
     assert_eq!(
         d.read32(&w, a, AT).unwrap(),

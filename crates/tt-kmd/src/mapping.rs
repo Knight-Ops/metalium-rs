@@ -1,8 +1,8 @@
 //! An mmap'd PCI BAR.
 //!
-//! The only `unsafe` in this crate lives here and in [`crate::ioctl`]. `tt-device`
-//! is `#![forbid(unsafe_code)]`, which is why the driver path is a separate crate
-//! rather than a module inside it.
+//! The `unsafe` of this crate lives here, in [`crate::ioctl`] and in [`crate::host`].
+//! `tt-device` holds none, which is why the driver path is a separate crate rather
+//! than a module inside it.
 
 use std::os::fd::BorrowedFd;
 
@@ -85,15 +85,18 @@ impl Mapping {
         let mut i = 0;
         while i < dst.len() {
             let at = offset + i;
-            if at % 4 == 0 && dst.len() - i >= 4 {
-                // SAFETY: bounds checked above; `at` is 4-aligned within the map.
-                let v = unsafe { std::ptr::read_volatile(self.ptr.add(at).cast::<u32>()) };
-                dst[i..i + 4].copy_from_slice(&v.to_le_bytes());
-                i += 4;
-            } else {
-                // SAFETY: bounds checked above.
-                dst[i] = unsafe { std::ptr::read_volatile(self.ptr.add(at)) };
-                i += 1;
+            match dst[i..].first_chunk_mut::<4>() {
+                Some(word) if at % 4 == 0 => {
+                    // SAFETY: bounds checked above; `at` is 4-aligned within the map.
+                    let v = unsafe { std::ptr::read_volatile(self.ptr.add(at).cast::<u32>()) };
+                    *word = v.to_le_bytes();
+                    i += 4;
+                }
+                _ => {
+                    // SAFETY: bounds checked above.
+                    dst[i] = unsafe { std::ptr::read_volatile(self.ptr.add(at)) };
+                    i += 1;
+                }
             }
         }
     }
@@ -105,15 +108,18 @@ impl Mapping {
         let mut i = 0;
         while i < src.len() {
             let at = offset + i;
-            if at % 4 == 0 && src.len() - i >= 4 {
-                let v = u32::from_le_bytes(src[i..i + 4].try_into().unwrap());
-                // SAFETY: bounds checked above; `at` is 4-aligned within the map.
-                unsafe { std::ptr::write_volatile(self.ptr.add(at).cast::<u32>(), v) };
-                i += 4;
-            } else {
-                // SAFETY: bounds checked above.
-                unsafe { std::ptr::write_volatile(self.ptr.add(at), src[i]) };
-                i += 1;
+            match src[i..].first_chunk::<4>() {
+                Some(word) if at % 4 == 0 => {
+                    let v = u32::from_le_bytes(*word);
+                    // SAFETY: bounds checked above; `at` is 4-aligned within the map.
+                    unsafe { std::ptr::write_volatile(self.ptr.add(at).cast::<u32>(), v) };
+                    i += 4;
+                }
+                _ => {
+                    // SAFETY: bounds checked above.
+                    unsafe { std::ptr::write_volatile(self.ptr.add(at), src[i]) };
+                    i += 1;
+                }
             }
         }
     }
@@ -201,25 +207,30 @@ impl Mapping {
 #[target_feature(enable = "avx2")]
 unsafe fn stream_store_256(dst: *mut u8, src: &[u8]) {
     use std::arch::x86_64::*;
-    let mut i = 0;
-    if (dst as usize) % 32 != 0 && src.len() >= 16 {
-        _mm_stream_si128(dst.cast(), _mm_loadu_si128(src.as_ptr().cast()));
-        i = 16;
+    // SAFETY: every access is `i` bytes in with its whole width before `src.len()`, inside both
+    // ranges. The loads take any alignment; `dst + i` is 16-aligned, and 32-aligned in the loop,
+    // the first store having made it so.
+    unsafe {
+        let mut i = 0;
+        if (dst as usize) % 32 != 0 && src.len() >= 16 {
+            _mm_stream_si128(dst.cast(), _mm_loadu_si128(src.as_ptr().cast()));
+            i = 16;
+        }
+        while i + 32 <= src.len() {
+            _mm256_stream_si256(
+                dst.add(i).cast(),
+                _mm256_loadu_si256(src.as_ptr().add(i).cast()),
+            );
+            i += 32;
+        }
+        if i < src.len() {
+            _mm_stream_si128(
+                dst.add(i).cast(),
+                _mm_loadu_si128(src.as_ptr().add(i).cast()),
+            );
+        }
+        _mm_sfence();
     }
-    while i + 32 <= src.len() {
-        _mm256_stream_si256(
-            dst.add(i).cast(),
-            _mm256_loadu_si256(src.as_ptr().add(i).cast()),
-        );
-        i += 32;
-    }
-    if i < src.len() {
-        _mm_stream_si128(
-            dst.add(i).cast(),
-            _mm_loadu_si128(src.as_ptr().add(i).cast()),
-        );
-    }
-    _mm_sfence();
 }
 
 /// `_mm_stream_load_si128`: the one load that reads a WC line without a round
@@ -232,10 +243,14 @@ unsafe fn stream_store_256(dst: *mut u8, src: &[u8]) {
 #[target_feature(enable = "sse4.1")]
 unsafe fn stream_load(src: *const u8, dst: &mut [u8]) {
     use std::arch::x86_64::{__m128i, _mm_storeu_si128, _mm_stream_load_si128};
-    let src = src.cast::<__m128i>();
-    let out = dst.as_mut_ptr().cast::<__m128i>();
-    for k in 0..dst.len() / 16 {
-        _mm_storeu_si128(out.add(k), _mm_stream_load_si128(src.add(k)));
+    // SAFETY: `k` counts whole 16-byte pieces of `dst`, inside both ranges; `src` is 16-aligned, and
+    // the stores take any alignment.
+    unsafe {
+        let src = src.cast::<__m128i>();
+        let out = dst.as_mut_ptr().cast::<__m128i>();
+        for k in 0..dst.len() / 16 {
+            _mm_storeu_si128(out.add(k), _mm_stream_load_si128(src.add(k)));
+        }
     }
 }
 
@@ -247,21 +262,24 @@ unsafe fn stream_load(src: *const u8, dst: &mut [u8]) {
 #[target_feature(enable = "avx2")]
 unsafe fn stream_load_256(src: *const u8, dst: &mut [u8]) {
     use std::arch::x86_64::*;
-    let mut i = 0;
-    if (src as usize) % 32 != 0 && dst.len() >= 16 {
-        _mm_storeu_si128(dst.as_mut_ptr().cast(), _mm_stream_load_si128(src.cast()));
-        i = 16;
-    }
-    while i + 32 <= dst.len() {
-        let v = _mm256_stream_load_si256(src.add(i).cast());
-        _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), v);
-        i += 32;
-    }
-    if i < dst.len() {
-        _mm_storeu_si128(
-            dst.as_mut_ptr().add(i).cast(),
-            _mm_stream_load_si128(src.add(i).cast()),
-        );
+    // SAFETY: as `stream_store_256`, with the ranges' parts exchanged.
+    unsafe {
+        let mut i = 0;
+        if (src as usize) % 32 != 0 && dst.len() >= 16 {
+            _mm_storeu_si128(dst.as_mut_ptr().cast(), _mm_stream_load_si128(src.cast()));
+            i = 16;
+        }
+        while i + 32 <= dst.len() {
+            let v = _mm256_stream_load_si256(src.add(i).cast());
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), v);
+            i += 32;
+        }
+        if i < dst.len() {
+            _mm_storeu_si128(
+                dst.as_mut_ptr().add(i).cast(),
+                _mm_stream_load_si128(src.add(i).cast()),
+            );
+        }
     }
 }
 
