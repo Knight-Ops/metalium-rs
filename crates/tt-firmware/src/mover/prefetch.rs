@@ -25,13 +25,13 @@ static READ_TXN: LocalCell<TxnId> = LocalCell::new(TXN);
 /// entry, and [`pump`] issues them while the mover would otherwise wait -- for a barrier, the
 /// roles, the writer -- under `PREFETCH_TXN`'s cap. In local data RAM, set before the first list.
 #[link_section = ".local"]
-static mut PUMP: Option<record::PrefetchCursor> = None;
+static PUMP: LocalCell<Option<record::PrefetchCursor>> = LocalCell::new(None);
 /// The prefetch after [`PUMP`]'s, taken up when that one's last read is issued. A decode product
 /// reads two chunks ahead, a record each, in a list that lies before the unit's arrival at a
 /// barrier: with room for one record alone, the second held the arrival until the first's reads
 /// were out, two in flight. In local data RAM, set before the first list.
 #[link_section = ".local"]
-static mut PUMP_NEXT: Option<record::PrefetchCursor> = None;
+static PUMP_NEXT: LocalCell<Option<record::PrefetchCursor>> = LocalCell::new(None);
 /// The first refusal a queued prefetch met, reported when it is drained ([`pump_finish`]).
 #[link_section = ".local"]
 static PUMP_ERROR: LocalCell<u32> = LocalCell::new(0);
@@ -39,23 +39,13 @@ static PUMP_ERROR: LocalCell<u32> = LocalCell::new(0);
 #[link_section = ".local"]
 static PUMP_AT: LocalCell<((u8, u8), u32)> = LocalCell::new(((0, 0), 0));
 
-fn pump_slot() -> &'static mut Option<record::PrefetchCursor> {
-    // SAFETY: one core runs this firmware, with no interrupts; no reference outlives its use.
-    unsafe { &mut *core::ptr::addr_of_mut!(PUMP) }
-}
-
-fn pump_next() -> &'static mut Option<record::PrefetchCursor> {
-    // SAFETY: as `pump_slot`.
-    unsafe { &mut *core::ptr::addr_of_mut!(PUMP_NEXT) }
-}
-
 /// Stop the queued prefetches at the first refusal, `code`.
 fn pump_fail(code: u32) {
     if PUMP_ERROR.get() == 0 {
         PUMP_ERROR.set(code);
     }
-    *pump_slot() = None;
-    *pump_next() = None;
+    PUMP.set(None);
+    PUMP_NEXT.set(None);
 }
 
 /// The most reads one wait-loop turn issues: one, so a wait that ends goes on at once; a long wait
@@ -73,13 +63,13 @@ fn pump(most: u32) {
     if IS_NC {
         return;
     }
-    let Some(c) = pump_slot().as_mut() else {
+    if PUMP.get().is_none() {
         return;
-    };
+    }
     // In a profile image, the time a wait's turn spends here (`tt_isa::dataflow::NcWait::Pump`);
     // not a drain's, which is the prefetch's own owner waiting for it.
     let since = if STAMPS { wall_clock() } else { 0 };
-    let issued = pump_reads(c, most, all);
+    let issued = pump_reads(most, all);
     if STAMPS && !all && issued != 0 {
         pumped(wall_clock().wrapping_sub(since));
     }
@@ -98,25 +88,27 @@ fn pumped(took: u32) {
     }
 }
 
-/// [`pump`]'s reads from `c`: up to `most`, or with `all` every one left. How many it took: a count,
+/// [`pump`]'s reads from [`PUMP`]: up to `most`, or with `all` every one left. How many it took: a count,
 /// not a flag, since the compiler gave the turn that sets a flag its own copy of the loop's body (708
 /// bytes of a profile image).
 #[inline(always)]
-fn pump_reads(c: &mut record::PrefetchCursor, most: u32, all: bool) -> u32 {
+fn pump_reads(most: u32, all: bool) -> u32 {
     let (me, usable) = PUMP_AT.get();
     let mut reads = 0;
     for _ in 0..most {
         if !all && !noc::has_room(PREFETCH_TXN) {
             return reads;
         }
-        let e = match c.next() {
+        // SAFETY: a cursor's step is `tt_isa`'s, which knows of no cell.
+        let step = unsafe { PUMP.with(|c| c.as_mut().and_then(|c| c.next())) };
+        let e = match step {
             None => {
                 read_mark(in_window());
-                let Some(next) = pump_next().take() else {
-                    *pump_slot() = None;
+                let next = PUMP_NEXT.replace(None);
+                PUMP.set(next);
+                if next.is_none() {
                     return reads;
-                };
-                *c = next;
+                }
                 continue;
             }
             Some(Ok(e)) => e,
@@ -253,8 +245,8 @@ fn read_ahead(me: (u8, u8), usable: u32, from: Option<u32>) {
 /// RAM is not zeroed on the simulator). One line where the slot was emptied, so nothing moves.
 #[inline(always)]
 fn empty_pump() {
-    *pump_slot() = None;
-    *pump_next() = None;
+    PUMP.set(None);
+    PUMP_NEXT.set(None);
     if STAMPS && IS_NC {
         COUNTERS.clear();
     }

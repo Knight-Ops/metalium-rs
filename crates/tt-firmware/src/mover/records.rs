@@ -70,13 +70,13 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
         if prefetch {
             // `B` alone: queued for the waits ahead, behind one prefetch at most.
             if let Some(c) = record::PrefetchCursor::new(&rec[..n])? {
-                if pump_slot().is_some() && pump_next().is_none() {
-                    *pump_next() = Some(c);
+                if PUMP.get().is_some() && PUMP_NEXT.get().is_none() {
+                    PUMP_NEXT.set(Some(c));
                     return Ok(());
                 }
                 pump_finish()?;
                 read_mark(in_window());
-                *pump_slot() = Some(c);
+                PUMP.set(Some(c));
                 PUMP_AT.set((me, usable));
                 pump(dm::TILE_IN_FLIGHT_CAP);
                 return Ok(());

@@ -1,27 +1,17 @@
 // A trace's replay from GDDR (`dm::op::CALL`), and the pairs RISCV B runs with NC in it.
 
 static CALL_BASE: LocalCell<u32> = LocalCell::new(0);
-static mut PAIR_ACTIVE: bool = false;
-
-fn pair_active() -> bool {
-    // SAFETY: one core, no interrupts.
-    unsafe { PAIR_ACTIVE }
-}
-
-fn set_pair_active(active: bool) {
-    // SAFETY: as `pair_active`.
-    unsafe { PAIR_ACTIVE = active };
-}
+static PAIR_ACTIVE: LocalCell<bool> = LocalCell::new(false);
 
 fn begin_pair() -> Result<u32, u32> {
-    if pair_active()
+    if PAIR_ACTIVE.get()
         || rd(dm::Mover::NC.mailbox + offset::STATUS) != status::RUNNING
         || rd(dm::Mover::NC.at(dm::SEQ)) != rd(dm::Mover::NC.at(dm::DONE))
         || rd(dm::Mover::NC.at(dm::QUEUE_HEAD)) != rd(dm::Mover::NC.at(dm::QUEUE_DONE))
     {
         return Err(dm::error::PEER);
     }
-    set_pair_active(true);
+    PAIR_ACTIVE.set(true);
     DEAD.set(false);
     if STAMPS {
         arm_nc_log();
@@ -40,7 +30,7 @@ fn never_told(result: Result<(), u32>) -> Result<(), u32> {
     }
     PENDING.set(None);
     NC_SEQ.set(0);
-    set_pair_active(false);
+    PAIR_ACTIVE.set(false);
     result
 }
 
@@ -82,7 +72,7 @@ fn finish_pair(me: (u8, u8), sequence: u32, result: Result<(), u32>) -> Result<(
             spins += 1;
         }
     }
-    set_pair_active(false);
+    PAIR_ACTIVE.set(false);
     result
 }
 
@@ -206,7 +196,7 @@ fn call_chunks(
     barrier_base: u32,
 ) -> Result<(), u32> {
     let mut done = 0u32;
-    let chunk = if M == dm::Mover::B && !pair_active() {
+    let chunk = if M == dm::Mover::B && !PAIR_ACTIVE.get() {
         tt_isa::dataflow::OUTER_CHUNK
     } else {
         M.trace_chunk
@@ -217,7 +207,7 @@ fn call_chunks(
         let since = nc_clock();
         // A pair's first reader chunk may have been read ahead ([`fetch_ahead`]): then only its
         // wait is left, and the `FETCH` stamp is that wait.
-        let ahead = !IS_NC && done == 0 && pair_active() && take_ahead([channel, offset, n]);
+        let ahead = !IS_NC && done == 0 && PAIR_ACTIVE.get() && take_ahead([channel, offset, n]);
         let chunk = if ahead {
             tt_isa::dataflow::AHEAD_CHUNK
         } else {
@@ -263,7 +253,7 @@ fn call_chunks(
             poll_release(me)?;
         }
         // An outer chunk: its first pair's first reader chunk read ahead now.
-        let outer = !IS_NC && !pair_active();
+        let outer = !IS_NC && !PAIR_ACTIVE.get();
         if outer {
             OUTER.set(Some((chunk, n)));
             SCANNED.set(0);
