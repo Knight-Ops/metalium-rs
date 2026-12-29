@@ -9,11 +9,10 @@ use burn::tensor::{Bool, Tensor};
 use super::attention::{GatedAttention, Reads};
 use super::config::Qwen35Config;
 use super::delta_net::GatedDeltaNet;
-use super::norm::CenteredNorm;
 use super::projection::{concat, split_columns};
 use super::LayerState;
 use crate::kv_cache::FixedWrite;
-use crate::nn::{linear, project};
+use crate::nn::{linear, project, CenteredNorm};
 use crate::rope::Rope;
 
 #[derive(Module, Debug)]

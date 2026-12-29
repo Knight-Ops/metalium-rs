@@ -42,8 +42,7 @@ use burn::tensor::{Bool, DType, Int, Tensor, TensorData};
 use crate::generate::{eager, EagerDecoder, Generation};
 use crate::llama::{repeat_kv, Precision};
 use crate::load::{load_safetensors, weights_files, Layout, LoadError, Loaded};
-use crate::nn::{linear, project, ToF32OnHost};
-use crate::qwen35::rms;
+use crate::nn::{linear, project, Norm, ToF32OnHost};
 use crate::rope::{frequencies, Rope};
 
 /// One kind of attention layer's shape.
@@ -159,41 +158,6 @@ impl Gemma4Config {
         for i in self.first_shared()..self.layers {
             self.kv_source(i);
         }
-    }
-}
-
-/// An RMSNorm scaling by `weight` (none when absent), in F32, returned in `x`'s dtype.
-#[derive(Module, Debug)]
-pub struct Norm<B: Backend> {
-    weight: Option<Param<Tensor<B, 1>>>,
-    eps: f64,
-}
-
-impl<B: Backend> Norm<B> {
-    pub(crate) fn new(width: usize, eps: f64, device: &B::Device) -> Self {
-        Self {
-            weight: Some(Param::from_tensor(Tensor::ones([width], device))),
-            eps,
-        }
-    }
-
-    pub(crate) fn unscaled(eps: f64) -> Self {
-        Self { weight: None, eps }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn weight(&self) -> Option<Tensor<B, 1>> {
-        self.weight.as_ref().map(Param::val)
-    }
-
-    pub(crate) fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
-        let dtype = x.dtype();
-        let normed = rms(x, self.eps);
-        match &self.weight {
-            Some(w) => normed * w.val().cast(DType::F32).unsqueeze::<D>(),
-            None => normed,
-        }
-        .cast(dtype)
     }
 }
 

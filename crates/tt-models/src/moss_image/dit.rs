@@ -25,8 +25,7 @@ use burn::tensor::module::attention;
 use burn::tensor::ops::AttentionModuleOptions;
 use burn::tensor::{DType, Tensor, TensorData};
 
-use crate::nn::{linear, linear_with_bias, project};
-use crate::qwen35::rms;
+use crate::nn::{linear, linear_with_bias, project, rms};
 use crate::rope::Rope;
 
 /// The shape of a MOSS-Image transformer (`transformer/config.json`).

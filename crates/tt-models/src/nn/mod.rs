@@ -5,6 +5,9 @@
 
 mod linear;
 mod mapper;
+mod norm;
 
 pub(crate) use linear::{linear, linear_with_bias, project};
 pub(crate) use mapper::{ToF32, ToF32OnHost};
+pub(crate) use norm::rms;
+pub use norm::{CenteredNorm, Norm};

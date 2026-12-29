@@ -4,6 +4,10 @@ use burn::module::{Module, Param};
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Distribution, Tensor};
 
+#[cfg(doc)]
+use super::Inkling;
+use crate::nn::rms;
+
 pub(super) fn param<B: Backend, const D: usize>(
     shape: [usize; D],
     device: &B::Device,
@@ -13,15 +17,6 @@ pub(super) fn param<B: Backend, const D: usize>(
         Distribution::Normal(0.0, 0.2),
         device,
     ))
-}
-#[cfg(doc)]
-use super::Inkling;
-
-/// `x rsqrt(mean(x^2) + eps)` over the last dimension, in F32 (`Inkling2LoopUnweightedRMSNorm`).
-fn rms<B: Backend, const D: usize>(x: Tensor<B, D>, eps: f64) -> Tensor<B, D> {
-    let x = x.cast(DType::F32);
-    let mean_square = (x.clone() * x.clone()).mean_dim(D - 1);
-    x * mean_square.add_scalar(eps).sqrt().recip()
 }
 
 /// [`rms`] as one op on the card (`burn_tt::rms_norm` with a scale of ones, `ones` as wide as `x`'s

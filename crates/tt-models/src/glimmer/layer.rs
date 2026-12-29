@@ -9,11 +9,10 @@ use burn::tensor::ops::AttentionModuleOptions;
 use burn::tensor::{Bool, DType, Tensor};
 
 use super::config::GlimmerConfig;
-use crate::gemma4::{mask, Norm};
+use crate::gemma4::mask;
 use crate::llama::Precision;
 use crate::load::{load_safetensors_shards, weights_files, Layout, LoadError, Loaded};
-use crate::nn::{linear, project, ToF32OnHost};
-use crate::qwen35::CenteredNorm;
+use crate::nn::{linear, project, CenteredNorm, Norm, ToF32OnHost};
 use crate::rope::Rope;
 
 #[derive(Module, Debug)]

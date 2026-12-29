@@ -39,9 +39,8 @@ use burn::tensor::backend::Backend;
 use burn::tensor::{Bool, Distribution, Tensor};
 
 use super::grouped_attention;
-use crate::gemma4::Norm;
 use crate::load::{load_safetensors, weights_path, Layout, LoadError, Loaded};
-use crate::nn::{linear, project, ToF32OnHost};
+use crate::nn::{linear, project, Norm, ToF32OnHost};
 use crate::rope::Rope;
 
 pub use drafter::{Context, DFlashDrafter, GlimmerVerifier, Lattice, Read};

@@ -12,7 +12,7 @@
 //! * The embedding is normed without a scale (`rms(table[token])`, eps `rms_norm_eps`), not scaled
 //!   by `sqrt(hidden)`.
 //! * The four norms of a layer are zero-centred, `rms(x) (1 + weight)` in F32
-//!   ([`CenteredNorm`](crate::qwen35::CenteredNorm)): `input_layernorm` and
+//!   ([`CenteredNorm`](crate::nn::CenteredNorm)): `input_layernorm` and
 //!   `pre_feedforward_layernorm` with `rms_norm_eps`, the two that norm the attention's and the
 //!   MLP's outputs before the residual add with `post_norm_eps` (1e-8). The final norm is not
 //!   centred: its scale is `weight`.
@@ -49,11 +49,10 @@ use burn::nn::{Embedding, EmbeddingConfig, Linear};
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Int, Tensor, TensorData};
 
-use crate::gemma4::Norm;
 use crate::generate::{eager, EagerDecoder, Generation};
 use crate::llama::Precision;
 use crate::load::{load_safetensors_shards, weights_files, Layout, LoadError, Loaded};
-use crate::nn::{linear, project, ToF32OnHost};
+use crate::nn::{linear, project, Norm, ToF32OnHost};
 use crate::rope::Rope;
 
 pub use config::{GlimmerConfig, MUSE_GLIMMER_1_5, MUSE_GLIMMER_1_5_FILES};
