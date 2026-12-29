@@ -494,15 +494,14 @@ fn sim_chips_factory(
                 .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
                 .map_err(|e| TtError::Device(e.to_string()))?;
             // The engine the silicon run has, over the simulator's transport.
-            let engine = burn_tt::CardEngine {
-                session: burn_tt::SessionBox(session),
-                route: config.route,
-                fidelity: config.fidelity,
-                budget: config.budget,
-                buffers: Some(burn_tt::DramBuffers::default()),
-                matmul: config.matmul_mode(),
-            };
-            engines.push(engine.with_elementwise_mode(config.elementwise)?);
+            let engine = burn_tt::CardEngine::new(
+                burn_tt::SessionBox(session),
+                config.route,
+                config.fidelity,
+                config.budget,
+                config.matmul_mode(),
+            );
+            engines.push(engine.with_elementwise_mode(config.elementwise));
         }
         if serves.len() == 1 {
             let serve = serves.pop().expect("one");

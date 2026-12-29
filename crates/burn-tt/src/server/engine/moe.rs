@@ -188,7 +188,7 @@ impl<E: SessionBacked> MoeOps for E {
         fidelity: Option<Fidelity>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let f = fidelity.unwrap_or(self.fidelity());
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.matmul_routed(session, a, b, ids, row_k, block, mode, f)
     }
     fn matmul_routed_many(
@@ -202,7 +202,7 @@ impl<E: SessionBacked> MoeOps for E {
         fidelity: Option<Fidelity>,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         let f = fidelity.unwrap_or(self.fidelity());
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.matmul_routed_many(session, a, bs, ids, row_k, block, mode, f)
     }
     fn matmul_grouped(
@@ -216,7 +216,7 @@ impl<E: SessionBacked> MoeOps for E {
         skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let f = fidelity.unwrap_or(self.fidelity());
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.matmul_grouped(session, a, b, pid, block, mode, f, skip)
     }
     fn matmul_grouped_dense(
@@ -230,7 +230,7 @@ impl<E: SessionBacked> MoeOps for E {
         skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let f = fidelity.unwrap_or(self.fidelity());
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.matmul_grouped_dense(session, a, b, pid, block, mode, f, skip)
     }
     fn select_dense(
@@ -239,7 +239,7 @@ impl<E: SessionBacked> MoeOps for E {
         table: [usize; 2],
         indices: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.select_dense(session, slots, table, indices)
     }
     fn combine_dense(
@@ -248,7 +248,7 @@ impl<E: SessionBacked> MoeOps for E {
         table: [usize; 2],
         picks: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.combine_dense(session, slots, table, picks)
     }
     fn moe_grouped_fused(
@@ -266,7 +266,7 @@ impl<E: SessionBacked> MoeOps for E {
         skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let f = fidelity.unwrap_or(self.fidelity());
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.moe_grouped_fused(
             session, x, page_rows, wp, gate, up, down, pid, block, f, h_bf16, skip,
         )
@@ -280,7 +280,7 @@ impl<E: SessionBacked> MoeOps for E {
         streams: usize,
         eps: f32,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.hyper_write_norm(session, x, y, w, scale, streams, eps)
     }
     fn sum_norm_add(
@@ -289,7 +289,7 @@ impl<E: SessionBacked> MoeOps for E {
         eps: [f32; 2],
         then: Option<Elem>,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.sum_norm_add(session, ids, eps, then)
     }
     fn grouped_filter(
@@ -297,7 +297,7 @@ impl<E: SessionBacked> MoeOps for E {
         ids: &[BufferId],
         shape: GroupedFilter,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.grouped_filter(session, ids, shape)
     }
     fn hyper_read_mix(
@@ -309,7 +309,7 @@ impl<E: SessionBacked> MoeOps for E {
         fidelity: Option<Fidelity>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let f = fidelity.unwrap_or(self.fidelity());
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.hyper_read_mix(session, m_low, w_up, xn, streams, f)
     }
     fn route_pages(
@@ -318,7 +318,7 @@ impl<E: SessionBacked> MoeOps for E {
         experts: usize,
         zeros: Zeros,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         let at = (zeros == Zeros::Halves).then_some(experts / 2);
         bufs.route_pages(session, ids, experts, one_card_unused(zeros), at)
     }

@@ -21,8 +21,8 @@ impl<T: Transport> SessionBacked for MeshEngine<T> {
     type Transport = T;
     /// The first card's: the tensors are there, and the other cards see only the products dealt to
     /// them.
-    fn resident(&mut self) -> Result<(&mut DramBuffers, &mut Session<T>), TtError> {
-        Ok((&mut self.buffers, self.fabric.chips[0].session()))
+    fn resident(&mut self) -> (&mut DramBuffers, &mut Session<T>) {
+        (&mut self.buffers, self.fabric.chips[0].session())
     }
     fn fidelity(&self) -> Fidelity {
         self.fidelity

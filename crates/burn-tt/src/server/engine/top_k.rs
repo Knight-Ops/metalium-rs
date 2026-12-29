@@ -93,7 +93,7 @@ impl<E: SessionBacked> TopKOps for E {
         eps: Option<f32>,
         scale: Option<f32>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.pick_normalize(session, x, ids, eps, scale)
     }
     fn top_k_pick_normalize(
@@ -104,15 +104,15 @@ impl<E: SessionBacked> TopKOps for E {
         eps: Option<f32>,
         scale: Option<f32>,
     ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.top_k_pick_normalize(session, select, source, k, eps, scale)
     }
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.argmax_row(session, a)
     }
     fn top_k_ids(&mut self, a: BufferId, k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.top_k_ids(session, a, k)
     }
     fn top_k_pairs(
@@ -120,11 +120,11 @@ impl<E: SessionBacked> TopKOps for E {
         a: BufferId,
         of_pairs: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.top_k_pairs(session, a, of_pairs)
     }
     fn top_k_candidates(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.top_k_candidates(session, a)
     }
     fn leave_out(
@@ -133,7 +133,7 @@ impl<E: SessionBacked> TopKOps for E {
         limits: BufferId,
         k: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.leave_out(session, a, limits, k)
     }
     fn wide_top_k_ids(
@@ -142,7 +142,7 @@ impl<E: SessionBacked> TopKOps for E {
         limits: BufferId,
         k: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.wide_top_k_ids(session, a, limits, k)
     }
     fn sort_planes(
@@ -150,7 +150,7 @@ impl<E: SessionBacked> TopKOps for E {
         a: BufferId,
         spec: tt_kernels::sfpu::sort::Spec,
     ) -> Result<SortedBuffers, TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.sort_planes(session, a, spec)
     }
 }

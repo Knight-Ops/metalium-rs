@@ -9,8 +9,8 @@ use crate::server::engine::{
 #[cfg(doc)]
 use crate::server::Engine;
 use crate::server::{
-    unsupported, BlockArg, BoundedSegment, BufferId, CardEngine, DramBuffers, EngineSnapshot,
-    GenericTraceRun, InputPayload, OutputKind, RowGroup, SessionSlot, TraceRun,
+    BlockArg, BoundedSegment, BufferId, CardEngine, DramBuffers, EngineSnapshot, GenericTraceRun,
+    InputPayload, OutputKind, RowGroup, SessionSlot, TraceRun,
 };
 use crate::MatmulMode;
 use std::ops::DerefMut;
@@ -26,9 +26,8 @@ where
     S: DerefMut<Target = Session<T>>,
 {
     type Transport = T;
-    fn resident(&mut self) -> Result<(&mut DramBuffers, &mut Session<T>), TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        Ok((bufs, &mut *self.session))
+    fn resident(&mut self) -> (&mut DramBuffers, &mut Session<T>) {
+        (&mut self.buffers, &mut *self.session)
     }
     fn fidelity(&self) -> Fidelity {
         self.fidelity
@@ -47,9 +46,7 @@ where
         self.session.claim_thread();
     }
     fn elementwise_mode(&self) -> ElementwiseMode {
-        self.buffers
-            .as_ref()
-            .map_or(ElementwiseMode::Sfpu, DramBuffers::elementwise_mode)
+        self.buffers.elementwise_mode()
     }
     fn mesh_group(&mut self) -> Option<&mut dyn crate::mesh_group::GroupOps> {
         self.session.mesh_group()
@@ -71,10 +68,10 @@ where
         Ok(())
     }
     fn supports_dram(&self) -> bool {
-        self.buffers.is_some()
+        true
     }
     fn supports_batched_layout(&self) -> bool {
-        self.buffers.is_some()
+        true
     }
     fn device_traffic(&mut self) -> Option<tt_device::Traffic> {
         Some(self.session.device().traffic())
@@ -103,10 +100,7 @@ where
         id: BufferId,
         format: Option<tt_kernels::bfp::BfpFormat>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.buffers
-            .as_mut()
-            .ok_or_else(unsupported)?
-            .cast_bfp(&mut *self.session, id, format)
+        self.buffers.cast_bfp(&mut *self.session, id, format)
     }
     fn cast_bf16_storage(
         &mut self,
@@ -114,8 +108,6 @@ where
         store: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers
-            .as_mut()
-            .ok_or_else(unsupported)?
             .cast_bf16_storage(&mut *self.session, id, store)
     }
     fn place_split(
@@ -124,13 +116,8 @@ where
         dim: usize,
         segments: &[(usize, usize)],
     ) -> Result<(), TtError> {
-        match self.buffers.as_mut() {
-            Some(b) => b.place_split(&mut *self.session, id, dim, segments),
-            None if dim == 0 && crate::tp::row_parallel_halves()? => Err(TtError::unsupported(
-                "TT_ROW_PARALLEL=halves needs resident storage (a weight held as two `K` halves)",
-            )),
-            None => Ok(()),
-        }
+        self.buffers
+            .place_split(&mut *self.session, id, dim, segments)
     }
 }
 
@@ -146,8 +133,7 @@ where
         b: BufferId,
         tb: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.matmul(
+        self.buffers.matmul(
             &mut *self.session,
             a,
             ta,
@@ -166,8 +152,7 @@ where
         tb: bool,
         out: Elem,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.matmul_as(
+        self.buffers.matmul_as(
             &mut *self.session,
             a,
             ta,
@@ -187,8 +172,7 @@ where
         tb: bool,
         fidelity: Fidelity,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.matmul(
+        self.buffers.matmul(
             &mut *self.session,
             a,
             ta,
@@ -207,8 +191,7 @@ where
         mkn: [usize; 3],
         fidelity: Fidelity,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.matmul_batched(
+        self.buffers.matmul_batched(
             &mut *self.session,
             a,
             b,
@@ -227,8 +210,7 @@ where
         items: &[(Block, Block)],
         mkn: [usize; 3],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.matmul_batched(
+        self.buffers.matmul_batched(
             &mut *self.session,
             a,
             b,
@@ -248,8 +230,7 @@ where
         mkn: [usize; 3],
         layout: BatchedLayout,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.matmul_batched(
+        self.buffers.matmul_batched(
             &mut *self.session,
             a,
             b,
@@ -276,8 +257,7 @@ where
         out: [usize; 2],
         dims: [usize; 2],
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.delta_rule(
+        self.buffers.delta_rule(
             &mut *self.session,
             operands,
             in_place,
@@ -297,8 +277,7 @@ where
         out: [usize; 2],
         dims: [usize; 2],
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.delta_blocks(
+        self.buffers.delta_blocks(
             &mut *self.session,
             operands,
             in_place,
@@ -316,8 +295,7 @@ where
         in_place: bool,
         dims: [usize; 4],
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.delta_blocks_raw(
+        self.buffers.delta_blocks_raw(
             &mut *self.session,
             operands,
             in_place,
@@ -336,8 +314,7 @@ where
         scale: f32,
         sinks: Option<[BufferId; 2]>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.attention_rows(
+        self.buffers.attention_rows(
             &mut *self.session,
             buffers,
             items,
@@ -358,8 +335,7 @@ where
         rows: usize,
         scale: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.attention_online(
+        self.buffers.attention_online(
             &mut *self.session,
             buffers,
             chains,
@@ -379,8 +355,7 @@ where
         out: [usize; 2],
         scale: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.attention_bounded(
+        self.buffers.attention_bounded(
             &mut *self.session,
             q,
             segments,
@@ -402,8 +377,7 @@ where
         rows: usize,
         scale: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.attention_partials(
+        self.buffers.attention_partials(
             &mut *self.session,
             buffers,
             items,
@@ -430,7 +404,7 @@ where
         eps: f32,
         bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        let bufs = &mut self.buffers;
         let out = if bf16 { Elem::BF16 } else { Elem::F32 };
         bufs.rms_norm_as(&mut *self.session, a, gamma, eps, out)
     }
@@ -442,8 +416,8 @@ where
         c: Option<BufferId>,
         bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.eltwise_op_as(&mut *self.session, op, a, b, c, bf16.then_some(Elem::BF16))
+        self.buffers
+            .eltwise_op_as(&mut *self.session, op, a, b, c, bf16.then_some(Elem::BF16))
     }
     fn eltwise_blocks_as(
         &mut self,
@@ -453,8 +427,8 @@ where
         c: Option<BlockArg>,
         bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.eltwise_blocks_as(&mut *self.session, op, a, b, c, bf16.then_some(Elem::BF16))
+        self.buffers
+            .eltwise_blocks_as(&mut *self.session, op, a, b, c, bf16.then_some(Elem::BF16))
     }
 }
 
@@ -467,24 +441,20 @@ where
         self.session.capture_failed()
     }
     fn begin_trace(&mut self) -> Result<(), TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.begin_trace(&mut *self.session)
+        self.buffers.begin_trace(&mut *self.session)
     }
     fn end_trace(&mut self) -> Result<u64, TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.end_trace(&mut *self.session)
+        self.buffers.end_trace(&mut *self.session)
     }
     fn begin_trace_planned(&mut self, key: u64) -> Result<bool, TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.begin_trace_planned(&mut *self.session, key)
+        self.buffers.begin_trace_planned(&mut *self.session, key)
     }
     fn keep_plan_as(&mut self, key: u64, name: &str) -> Result<(), TtError> {
         self.session.keep_plan_as(key, name);
         Ok(())
     }
     fn begin_trace_cached(&mut self, key: u64) -> Result<bool, TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.begin_trace_cached(&mut *self.session, key)
+        self.buffers.begin_trace_cached(&mut *self.session, key)
     }
     fn has_pending_plan(&mut self) -> Result<bool, TtError> {
         Ok(self.session.has_pending_plan())
@@ -506,8 +476,7 @@ where
         self.session.keep_past_capture(on);
     }
     fn begin_trace_planning(&mut self) -> Result<(), TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.begin_trace_planning(&mut *self.session)
+        self.buffers.begin_trace_planning(&mut *self.session)
     }
     fn set_op_label(&mut self, label: &'static str) {
         self.session.set_op_label(label);
@@ -529,35 +498,26 @@ where
         values: &[f32],
         output: BufferId,
     ) -> Result<TraceRun, TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.run_trace(&mut *self.session, trace, input, values, output)
+        self.buffers
+            .run_trace(&mut *self.session, trace, input, values, output)
     }
     fn release_trace(&mut self, trace: u64) {
-        if let Some(b) = self.buffers.as_mut() {
-            b.release_trace(&mut *self.session, trace);
-        }
+        self.buffers.release_trace(&mut *self.session, trace);
     }
     fn trace_ops(&mut self, trace: u64) -> Result<Vec<tt_kernels::trace::OpRecord>, TtError> {
-        let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
-        bufs.trace_ops(&*self.session, trace)
+        self.buffers.trace_ops(&*self.session, trace)
     }
     fn trace_record_id(&mut self, trace: u64) -> Result<u64, TtError> {
-        self.buffers
-            .as_ref()
-            .ok_or_else(unsupported)?
-            .trace_record_id(trace)
+        self.buffers.trace_record_id(trace)
     }
     fn set_trace_name(&mut self, trace: u64, name: String) {
-        if let Some(b) = self.buffers.as_mut() {
-            b.set_trace_name(trace, name);
-        }
+        self.buffers.set_trace_name(trace, name);
     }
     fn trace_footprint(
         &mut self,
         trace: u64,
     ) -> Result<Vec<Option<tt_kernels::trace::UnitFootprint>>, TtError> {
-        let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
-        bufs.trace_footprint(&*self.session, trace)
+        self.buffers.trace_footprint(&*self.session, trace)
     }
     fn run_generic_trace(
         &mut self,
@@ -565,8 +525,8 @@ where
         inputs: &[(BufferId, InputPayload)],
         outputs: &[(BufferId, OutputKind)],
     ) -> Result<GenericTraceRun, TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.run_generic_trace(&mut *self.session, trace, inputs, outputs)
+        self.buffers
+            .run_generic_trace(&mut *self.session, trace, inputs, outputs)
     }
 }
 
@@ -576,33 +536,28 @@ where
     S: DerefMut<Target = Session<T>>,
 {
     fn snapshot_state(&mut self) -> Result<Vec<u8>, TtError> {
-        let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
-        bufs.snapshot_state(&mut *self.session)
+        self.buffers.snapshot_state(&mut *self.session)
     }
     fn take_snapshot(&mut self, start: &[u8]) -> Result<EngineSnapshot, TtError> {
-        let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
-        bufs.take_snapshot(&mut *self.session, start, &[])
+        self.buffers.take_snapshot(&mut *self.session, start, &[])
     }
     fn put_snapshot(&mut self, start: &[u8], state: &[u8], contents: &[u8]) -> Result<(), TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        let bufs = &mut self.buffers;
         let read = bufs.read_snapshot(&mut *self.session, start, state, contents.len(), &[])?;
         bufs.put_read(&mut *self.session, read, contents)
     }
     fn copy_into(&mut self, src: BufferId, dst: BufferId) -> Result<(), TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.copy_into(&mut *self.session, src, dst)
+        self.buffers.copy_into(&mut *self.session, src, dst)
     }
     fn copy_all_into(&mut self, pairs: &[(BufferId, BufferId)]) -> Result<(), TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.copy_all_into(&mut *self.session, pairs)
+        self.buffers.copy_all_into(&mut *self.session, pairs)
     }
     fn rows_to_host(&mut self, groups: &[RowGroup]) -> Result<Vec<Vec<u8>>, TtError> {
-        let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
-        bufs.rows_to_host(&mut *self.session, groups)
+        self.buffers.rows_to_host(&mut *self.session, groups)
     }
     fn rows_from_host(&mut self, groups: &[RowGroup], from: &[&[u8]]) -> Result<(), TtError> {
-        let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
-        bufs.rows_from_host(&mut *self.session, groups, from)
+        self.buffers
+            .rows_from_host(&mut *self.session, groups, from)
     }
 }
 
@@ -615,12 +570,10 @@ where
         &mut self,
         options: Option<tt_kernels::profile_mode::ProfileOptions>,
     ) -> Result<Option<crate::profile::Profile>, TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.profile_mode(&mut *self.session, options)
+        self.buffers.profile_mode(&mut *self.session, options)
     }
     fn profile_report(&mut self) -> Result<Option<crate::profile::Profile>, TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.profile_report(&mut *self.session)
+        self.buffers.profile_report(&mut *self.session)
     }
     fn set_profile_buffer(&mut self, bytes: Option<u64>) -> Result<(), TtError> {
         self.session
@@ -633,8 +586,8 @@ where
         inputs: &[(BufferId, InputPayload)],
         outputs: &[(BufferId, OutputKind)],
     ) -> Result<(GenericTraceRun, tt_kernels::profile::DeviceProfile), TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.profile_generic_trace(&mut *self.session, trace, inputs, outputs)
+        self.buffers
+            .profile_generic_trace(&mut *self.session, trace, inputs, outputs)
     }
 }
 

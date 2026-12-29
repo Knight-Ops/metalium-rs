@@ -135,7 +135,7 @@ impl<E: SessionBacked> RowOps for E {
         sources: &[[usize; 2]],
         dims: [usize; 2],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.repack(session, a, sources, dims)
     }
     fn copy_blocks(
@@ -144,7 +144,7 @@ impl<E: SessionBacked> RowOps for E {
         moves: &[BlockMove],
         dims: [usize; 2],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.copy_blocks(session, a, moves, dims)
     }
     fn gather_indexed(
@@ -152,7 +152,7 @@ impl<E: SessionBacked> RowOps for E {
         input: BufferId,
         indices: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.gather_indexed(session, input, indices)
     }
     fn select_rows(
@@ -161,7 +161,7 @@ impl<E: SessionBacked> RowOps for E {
         indices: BufferId,
         block: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.select_rows(session, table, indices, block)
     }
     fn select_taps(
@@ -170,7 +170,7 @@ impl<E: SessionBacked> RowOps for E {
         indices: BufferId,
         zero_row: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.select_taps(session, table, indices, zero_row)
     }
     fn repack_many(
@@ -179,7 +179,7 @@ impl<E: SessionBacked> RowOps for E {
         sources: &[(usize, [usize; 2])],
         dims: [usize; 2],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.repack_many(session, inputs, sources, dims)
     }
     fn fold_row(
@@ -188,11 +188,11 @@ impl<E: SessionBacked> RowOps for E {
         dims: [usize; 2],
         fill: u32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.fold_row(session, a, dims, fill)
     }
     fn spread_cols(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.spread_cols(session, a)
     }
     fn split_row(
@@ -200,7 +200,7 @@ impl<E: SessionBacked> RowOps for E {
         a: BufferId,
         s: tt_kernels::tensor::RowSplit,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.split_row(session, a, s)
     }
     fn read_view(
@@ -210,7 +210,7 @@ impl<E: SessionBacked> RowOps for E {
         rows: usize,
         cols: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, _) = self.resident()?;
+        let (bufs, _) = self.resident();
         bufs.read_view(a, first_col, rows, cols)
     }
     fn gather_rows(
@@ -219,7 +219,7 @@ impl<E: SessionBacked> RowOps for E {
         rows: &[(usize, usize)],
         cols: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.gather_rows(session, sources, rows, cols)
     }
     fn pick_columns(
@@ -227,7 +227,7 @@ impl<E: SessionBacked> RowOps for E {
         input: BufferId,
         indices: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.pick_columns(session, input, indices)
     }
     fn slice_rows(
@@ -236,7 +236,7 @@ impl<E: SessionBacked> RowOps for E {
         first: usize,
         rows: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, _) = self.resident()?;
+        let (bufs, _) = self.resident();
         bufs.slice_rows(a, first, rows)
     }
 }

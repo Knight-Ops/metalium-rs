@@ -1,6 +1,5 @@
 //! [`SessionBacked`]: the engines whose tensors live in one session.
 
-use crate::error::TtError;
 use crate::server::DramBuffers;
 use tt_device::Transport;
 use tt_kernels::matmul::Fidelity;
@@ -18,8 +17,8 @@ use tt_kernels::session::Session;
 /// its first card without a word.
 pub trait SessionBacked {
     type Transport: Transport;
-    /// The tensors and the session that holds them; an error on an engine that keeps none.
-    fn resident(&mut self) -> Result<(&mut DramBuffers, &mut Session<Self::Transport>), TtError>;
+    /// The tensors and the session that holds them.
+    fn resident(&mut self) -> (&mut DramBuffers, &mut Session<Self::Transport>);
     /// The fidelity of a product that names none.
     fn fidelity(&self) -> Fidelity;
     /// Per-role budget of a run (`tt_kernels::runtime::run`).

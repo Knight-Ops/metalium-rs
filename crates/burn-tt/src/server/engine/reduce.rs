@@ -133,11 +133,11 @@ impl<E: SessionBacked> ReduceOps for E {
         divisors: &[usize],
         dims: [usize; 2],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.pool_bf16(session, a, windows, divisors, dims)
     }
     fn sum_rows(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.sum_rows(session, a)
     }
     fn reduce(
@@ -148,7 +148,7 @@ impl<E: SessionBacked> ReduceOps for E {
         then: tt_kernels::tensor::ReduceThen,
         reorder: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.reduce(session, a, op, axis, then, reorder)
     }
     fn scan(
@@ -156,11 +156,11 @@ impl<E: SessionBacked> ReduceOps for E {
         a: BufferId,
         op: tt_kernels::sfpu::scan::ScanOp,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.scan(session, a, op)
     }
     fn rms(&mut self, a: BufferId, eps: f32) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.rms(session, a, eps)
     }
     fn l2_clip(
@@ -170,7 +170,7 @@ impl<E: SessionBacked> ReduceOps for E {
         scale: f32,
         cap: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.l2_clip(session, a, eps, scale, cap)
     }
     fn softmax_rows(
@@ -179,7 +179,7 @@ impl<E: SessionBacked> ReduceOps for E {
         mask: BufferId,
         scale: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.softmax_rows(session, x, mask, scale)
     }
     fn softmax_short(
@@ -187,7 +187,7 @@ impl<E: SessionBacked> ReduceOps for E {
         x: BufferId,
         scale: Option<f32>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.softmax_short(session, x, scale)
     }
     fn sum_products(
@@ -195,7 +195,7 @@ impl<E: SessionBacked> ReduceOps for E {
         w: BufferId,
         x: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.sum_products(session, w, x)
     }
     fn rms_norm(
@@ -204,7 +204,7 @@ impl<E: SessionBacked> ReduceOps for E {
         gamma: Option<BufferId>,
         eps: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.rms_norm(session, a, gamma, eps)
     }
     fn rms_norm_grouped(
@@ -215,7 +215,7 @@ impl<E: SessionBacked> ReduceOps for E {
         eps: f32,
         bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         let out = if bf16 { Elem::BF16 } else { Elem::F32 };
         bufs.rms_norm_grouped(session, a, gamma, group, eps, out)
     }
@@ -228,7 +228,7 @@ impl<E: SessionBacked> ReduceOps for E {
         gamma: Option<BufferId>,
         eps: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.rms_norm_blocks(session, src, rows, width, &at, gamma, eps)
     }
 }

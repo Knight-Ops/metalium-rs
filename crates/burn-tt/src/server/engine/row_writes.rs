@@ -92,7 +92,7 @@ impl<E: SessionBacked> RowWriteOps for E {
         indices: &[usize],
         value: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.rows_add(session, t, indices, value)
     }
     fn select_add_rows(
@@ -101,7 +101,7 @@ impl<E: SessionBacked> RowWriteOps for E {
         indices: BufferId,
         value: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.select_add_rows(session, t, indices, value)
     }
     fn assign_rows(
@@ -110,7 +110,7 @@ impl<E: SessionBacked> RowWriteOps for E {
         value: BufferId,
         rows: &[(usize, usize)],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.assign_rows(session, t, value, rows)
     }
     fn scatter_rows(
@@ -120,7 +120,7 @@ impl<E: SessionBacked> RowWriteOps for E {
         values: BufferId,
         column: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.scatter_rows(session, table, indices, values, column)
     }
     fn scatter_rows_into(
@@ -131,7 +131,7 @@ impl<E: SessionBacked> RowWriteOps for E {
         column: bool,
         repeats: Repeats,
     ) -> Result<(), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.scatter_rows_into(session, table, indices, values, column, repeats)
     }
     fn scatter_row_segments_into(
@@ -140,7 +140,7 @@ impl<E: SessionBacked> RowWriteOps for E {
         indices: BufferId,
         values: BlockArg,
     ) -> Result<(), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.scatter_row_segments_into(session, table, indices, values)
     }
     fn write_row_runs(
@@ -149,7 +149,7 @@ impl<E: SessionBacked> RowWriteOps for E {
         src: BufferId,
         runs: &[(usize, usize, usize)],
     ) -> Result<(), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.write_row_runs(session, table, src, runs)
     }
 }

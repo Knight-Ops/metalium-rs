@@ -83,7 +83,7 @@ impl<E: SessionBacked> EltwiseOps for E {
         c: Option<BufferId>,
         spread: [usize; 2],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.eltwise_spread(session, op, a, b, c, spread)
     }
     fn eltwise(
@@ -93,7 +93,7 @@ impl<E: SessionBacked> EltwiseOps for E {
         a: BufferId,
         b: Option<BufferId>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.eltwise(session, kind, scalar, a, b)
     }
     fn eltwise_op(
@@ -103,7 +103,7 @@ impl<E: SessionBacked> EltwiseOps for E {
         b: Option<BufferId>,
         c: Option<BufferId>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.eltwise_op(session, op, a, b, c)
     }
     fn eltwise_blocks(
@@ -113,7 +113,7 @@ impl<E: SessionBacked> EltwiseOps for E {
         b: Option<BlockArg>,
         c: Option<BlockArg>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.eltwise_blocks(session, op, a, b, c)
     }
     fn rope_blocks(
@@ -124,11 +124,11 @@ impl<E: SessionBacked> EltwiseOps for E {
         head: usize,
         bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.rope_blocks(session, x, cos, sin, head, bf16)
     }
     fn pow(&mut self, x: BufferId, y: PowArg) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.pow(session, x, y)
     }
 }

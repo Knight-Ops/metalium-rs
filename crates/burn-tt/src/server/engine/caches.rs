@@ -74,7 +74,7 @@ impl<E: SessionBacked> CacheOps for E {
         t: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (fidelity, budget) = (self.fidelity(), self.budget());
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.attention_chosen(session, buffers, shape, t, fidelity, budget)
     }
     fn write_blocks(
@@ -84,7 +84,7 @@ impl<E: SessionBacked> CacheOps for E {
         d: usize,
         into: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.write_blocks(session, buffers, heads, d, into)
     }
     fn take_blocks(
@@ -93,7 +93,7 @@ impl<E: SessionBacked> CacheOps for E {
         ids: BufferId,
         d: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.take_blocks(session, cache, ids, d)
     }
     fn causal_conv(
@@ -105,7 +105,7 @@ impl<E: SessionBacked> CacheOps for E {
         dilation: usize,
         epilogue: tt_kernels::causal_conv::Epilogue,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.causal_conv(session, x, x_cols, state, taps, dilation, epilogue)
     }
     fn conv_carry(
@@ -115,7 +115,7 @@ impl<E: SessionBacked> CacheOps for E {
         state: BufferId,
         index: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.conv_carry(session, x, x_cols, state, index)
     }
 }

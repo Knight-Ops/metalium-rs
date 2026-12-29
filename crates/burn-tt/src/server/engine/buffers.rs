@@ -120,7 +120,7 @@ pub trait BufferOps {
 
 impl<E: SessionBacked> BufferOps for E {
     fn upload(&mut self, v: &[f32], rows: usize, cols: usize) -> Result<BufferId, TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.upload(session, v, rows, cols)
     }
     fn upload_bfp(
@@ -130,7 +130,7 @@ impl<E: SessionBacked> BufferOps for E {
         cols: usize,
         format: tt_kernels::bfp::BfpFormat,
     ) -> Result<BufferId, TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.upload_bfp(session, v, rows, cols, format)
     }
     fn upload_bfp_source(
@@ -138,7 +138,7 @@ impl<E: SessionBacked> BufferOps for E {
         source: &dyn tt_kernels::source::RowSource,
         format: tt_kernels::bfp::BfpFormat,
     ) -> Result<BufferId, TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.upload_bfp_source(session, source, format)
     }
     fn metadata(
@@ -147,27 +147,27 @@ impl<E: SessionBacked> BufferOps for E {
         dims: [usize; 2],
         elem: Elem,
     ) -> Result<BufferId, TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.metadata(session, bits, dims, elem)
     }
     fn download(&mut self, id: BufferId) -> Result<Vec<f32>, TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.download(session, id)
     }
     fn upload_bf16(&mut self, bits: &[u16], rows: usize, cols: usize) -> Result<BufferId, TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.upload_bf16(session, bits, rows, cols)
     }
     fn download_bf16(&mut self, id: BufferId) -> Result<Vec<u16>, TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.download_bf16(session, id)
     }
     fn cast_float(&mut self, id: BufferId, bf16: bool) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.cast_float(session, id, bf16)
     }
     fn cast_block(&mut self, a: BlockArg, bf16: bool) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.cast_block(session, a, bf16)
     }
     fn upload_bits(
@@ -177,17 +177,16 @@ impl<E: SessionBacked> BufferOps for E {
         cols: usize,
         elem: Elem,
     ) -> Result<BufferId, TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.upload_bits(session, v, rows, cols, elem)
     }
     fn download_bits(&mut self, id: BufferId) -> Result<Vec<u32>, TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.download_bits(session, id)
     }
     fn free(&mut self, id: BufferId) {
-        if let Ok((bufs, session)) = self.resident() {
-            bufs.free(session, id);
-        }
+        let (bufs, session) = self.resident();
+        bufs.free(session, id);
     }
     fn zeros_dram(
         &mut self,
@@ -195,7 +194,7 @@ impl<E: SessionBacked> BufferOps for E {
         elem: Elem,
         bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.zeros(session, dims, elem, bf16)
     }
     fn random_dram(
@@ -204,11 +203,11 @@ impl<E: SessionBacked> BufferOps for E {
         draw: crate::random::Draw,
         base: u64,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.random(session, dims, draw, base)
     }
     fn cast_f16(&mut self, id: BufferId, to_f16: bool) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (bufs, session) = self.resident()?;
+        let (bufs, session) = self.resident();
         bufs.cast_f16(session, id, to_f16)
     }
 }

@@ -109,14 +109,14 @@ impl<T: Bus> Drop for All<'_, T> {
 /// holds the group holds every card ([`MeshCard::all`]), so what reads them needs `&self`, and what
 /// changes them `&mut self`.
 #[derive(Default)]
-struct CardBuffers(Vec<NonNull<Option<DramBuffers>>>);
+struct CardBuffers(Vec<NonNull<DramBuffers>>);
 
 impl CardBuffers {
     /// # Safety
     ///
     /// Each of `cards` points to another engine's buffers, which stay where they are until this was
     /// last borrowed, and which nothing else reaches while this, or what it gave, is borrowed.
-    unsafe fn new(cards: Vec<NonNull<Option<DramBuffers>>>) -> Self {
+    unsafe fn new(cards: Vec<NonNull<DramBuffers>>) -> Self {
         Self(cards)
     }
 
@@ -125,8 +125,8 @@ impl CardBuffers {
         let of = self.0.get(c);
         // SAFETY: valid and not changed elsewhere (`new`), and what changes them here takes
         // `&mut self`.
-        let of = of.and_then(|of| unsafe { of.as_ref() }.as_ref());
-        of.ok_or_else(no_buffers)
+        let of = of.map(|of| unsafe { of.as_ref() });
+        of.ok_or_else(|| no_card(c))
     }
 
     /// Card `c`'s, to change.
@@ -134,8 +134,8 @@ impl CardBuffers {
         let of = self.0.get_mut(c);
         // SAFETY: valid and reached by nothing else (`new`), and `&mut self` is the only borrow
         // here.
-        let of = of.and_then(|of| unsafe { of.as_mut() }.as_mut());
-        of.ok_or_else(no_buffers)
+        let of = of.map(|of| unsafe { of.as_mut() });
+        of.ok_or_else(|| no_card(c))
     }
 
     /// Every card's at once, for the threads of `Mesh::each_card`: each locks its own card's.
@@ -148,7 +148,7 @@ impl CardBuffers {
 
 /// [`CardBuffers`], each card's behind a lock of its own. The locks are never waited for: a card is
 /// one thread's.
-struct SplitBuffers<'a>(Vec<Mutex<&'a mut Option<DramBuffers>>>);
+struct SplitBuffers<'a>(Vec<Mutex<&'a mut DramBuffers>>);
 
 impl SplitBuffers<'_> {
     /// `f` on card `c`'s.
@@ -157,14 +157,14 @@ impl SplitBuffers<'_> {
         c: usize,
         f: impl FnOnce(&mut DramBuffers) -> Result<R, TtError>,
     ) -> Result<R, TtError> {
-        let of = self.0.get(c).ok_or_else(no_buffers)?;
+        let of = self.0.get(c).ok_or_else(|| no_card(c))?;
         let mut of = of.lock().unwrap_or_else(|p| p.into_inner());
-        f(of.as_mut().ok_or_else(no_buffers)?)
+        f(&mut of)
     }
 }
 
-fn no_buffers() -> TtError {
-    TtError::unsupported("a mesh card without resident buffers")
+fn no_card(c: usize) -> TtError {
+    TtError::Device(format!("the mesh has no card {c}"))
 }
 
 /// One card of a group: what a [`CardEngine`] holds as its session.
@@ -599,21 +599,20 @@ pub fn serve<T: Bus + Send>(
     let mut engines = Vec::with_capacity(sessions.len());
     for (card, session) in sessions.into_iter().enumerate() {
         engines.push(
-            CardEngine {
-                session: MeshCard {
+            CardEngine::new(
+                MeshCard {
                     group: at,
                     session,
                     turns: turns.clone(),
                     card,
                     devices: devices.clone(),
                 },
-                route: config.route,
-                fidelity: config.fidelity,
-                budget: config.budget,
-                buffers: Some(DramBuffers::default()),
-                matmul: config.matmul,
-            }
-            .with_elementwise_mode(config.elementwise)?,
+                config.route,
+                config.fidelity,
+                config.budget,
+                config.matmul,
+            )
+            .with_elementwise_mode(config.elementwise),
         );
     }
     let buffers = engines.iter_mut().map(|e| NonNull::from(&mut e.buffers));
@@ -708,17 +707,13 @@ mod tests {
         });
     }
 
-    /// Each card's thread changes its own card's buffers and no other's, and a card without any is
-    /// refused by name.
+    /// Each card's thread changes its own card's buffers and no other's, and a card the mesh has not
+    /// is refused by name.
     #[test]
     fn split_buffers_are_each_cards_own() {
-        let mut engines = [
-            Some(DramBuffers::default()),
-            Some(DramBuffers::default()),
-            None,
-        ];
+        let mut engines = [DramBuffers::default(), DramBuffers::default()];
         let at = engines.iter_mut().map(NonNull::from).collect();
-        // SAFETY: three places, which outlive `cards` and are read again only after it.
+        // SAFETY: two places, which outlive `cards` and are read again only after it.
         let mut cards = unsafe { CardBuffers::new(at) };
         let modes = [Fidelity::HiFi2, Fidelity::HiFi4].map(|fidelity| ElementwiseMode::Matrix {
             precision: tt_kernels::matrix_eltwise::SrcPrecision::Tf32,
@@ -737,14 +732,12 @@ mod tests {
                 });
             }
         });
-        for c in [2, 3] {
-            assert!(split.with(c, |_| Ok(())).is_err(), "card {c} has none");
-        }
+        assert!(split.with(2, |_| Ok(())).is_err());
         drop(split);
         for (c, mode) in modes.into_iter().enumerate() {
             assert_eq!(cards.card(c).unwrap().elementwise_mode(), mode);
         }
-        assert!(cards.card(2).is_err() && cards.card_mut(3).is_err());
+        assert!(cards.card(2).is_err() && cards.card_mut(2).is_err());
     }
 
     /// A job that panics gives its turn back.

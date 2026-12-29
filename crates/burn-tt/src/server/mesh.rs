@@ -22,10 +22,10 @@ use tt_kernels::session::{Session, TileChoice};
 /// product. Attached as *one* Burn device -- the chips are how it computes, not
 /// something Burn sees.
 pub struct MeshEngine<T: tt_device::Transport> {
-    pub fabric: tt_kernels::shard::Fabric<T>,
-    pub route: SrcRoute,
-    pub fidelity: Fidelity,
-    pub budget: u64,
+    fabric: tt_kernels::shard::Fabric<T>,
+    route: SrcRoute,
+    fidelity: Fidelity,
+    budget: u64,
     buffers: DramBuffers,
     /// The math mode every chip's session runs in ([`EngineInfo::set_math_mode`]).
     mode: tt_kernels::sfpu::approx::MathMode,

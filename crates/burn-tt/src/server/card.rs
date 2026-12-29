@@ -15,20 +15,20 @@ use tt_kernels::session::{Session, TileChoice};
 
 // --- Silicon ------------------------------------------------------------------
 
-/// The silicon engine: a [`Session`] on `/dev/tenstorrent/N`.
+/// The engine of one card: a [`Session`] on it, and the tensors kept in its GDDR.
 pub struct CardEngine<S> {
     /// The card's session: owned ([`SessionBox`], [`KmdEngine`]), or one card of a two-card
     /// mesh shared by several engines served on one thread (`crate::mesh_group`).
-    pub session: S,
-    pub route: SrcRoute,
-    pub fidelity: Fidelity,
+    session: S,
+    route: SrcRoute,
+    fidelity: Fidelity,
     /// Per-role budget for each run; on silicon, a floor of one second applies
     /// (`tt_kernels::runtime::run`).
-    pub budget: u64,
-    /// Tensors kept in GDDR, if the session has it enabled.
-    pub buffers: Option<DramBuffers>,
+    budget: u64,
+    /// Tensors kept in GDDR.
+    pub(crate) buffers: DramBuffers,
     /// How matmuls accumulate, fixed for the attachment.
-    pub matmul: MatmulMode,
+    matmul: MatmulMode,
 }
 
 /// The silicon engine: one card's session, owned.
@@ -66,16 +66,29 @@ pub trait SessionSlot {
 impl<T: tt_device::Transport> SessionSlot for SessionBox<T> {}
 
 impl<S> CardEngine<S> {
-    /// Consuming builder for a factory, before Serve attaches this engine.
-    pub fn with_elementwise_mode(mut self, mode: ElementwiseMode) -> Result<Self, TtError> {
-        if let Some(buffers) = self.buffers.take() {
-            self.buffers = Some(buffers.with_elementwise_mode(mode));
-        } else if mode != ElementwiseMode::Sfpu {
-            return Err(TtError::unsupported(
-                "matrix elementwise requires resident storage",
-            ));
+    /// An engine on `session`, whose GDDR is enabled (`Session::enable_dram`): its products run on
+    /// `route` at `fidelity`, each role within `budget`, and accumulate as `matmul` says.
+    pub fn new(
+        session: S,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        matmul: MatmulMode,
+    ) -> Self {
+        Self {
+            session,
+            route,
+            fidelity,
+            budget,
+            buffers: DramBuffers::default(),
+            matmul,
         }
-        Ok(self)
+    }
+
+    /// The engine with its element-wise arithmetic in `mode`, before it holds any tensor.
+    pub fn with_elementwise_mode(mut self, mode: ElementwiseMode) -> Self {
+        self.buffers = self.buffers.with_elementwise_mode(mode);
+        self
     }
 }
 
@@ -107,15 +120,8 @@ pub(crate) fn card_engine_with_elementwise<O: crate::opener::CardOpener>(
         if let Some(ProfileTo::Timestamps(_)) = &profile {
             session.profile_start().map_err(|e| profile_error(&e))?;
         }
-        let mut engine = CardEngine {
-            session: SessionBox(session),
-            route,
-            fidelity,
-            budget: 400_000,
-            buffers: Some(DramBuffers::default()),
-            matmul,
-        }
-        .with_elementwise_mode(elementwise)?;
+        let mut engine = CardEngine::new(SessionBox(session), route, fidelity, 400_000, matmul)
+            .with_elementwise_mode(elementwise);
         if let Some(ProfileTo::Mode(_)) = &profile {
             engine
                 .profile_mode(Some(crate::profile::options_from_env()?))
