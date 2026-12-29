@@ -35,10 +35,9 @@ pub fn bench(args: &Args) -> Result<(), String> {
     if o.filters.is_empty() {
         o.filters.extend(BENCH.iter().map(|s| s.to_string()));
     }
-    let (stamp, results) = run_opts(&o)?;
-    if o.list_only || o.dry_run {
+    let Some((stamp, results)) = run_opts(&o)? else {
         return Ok(());
-    }
+    };
     let dir = workspace_root().join("target/silicon/bench");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (jsonl, md) = collect(&results);

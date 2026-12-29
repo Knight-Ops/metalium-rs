@@ -141,7 +141,7 @@ fn run_list(exe: &Path, ignored_only: bool) -> Result<Vec<String>, String> {
         .collect())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Pass,
     Fail,
