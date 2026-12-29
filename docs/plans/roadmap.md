@@ -242,7 +242,8 @@ are scheduled in [code-quality.md](code-quality.md).
 - [ ] `Session`'s fields (over 100, `session.rs`) grouped as its modules under `session/` use them.
 - [ ] One matmul entry through `TileOp`: retire `matmul_on`'s host-staged path. Port `rms_norm`, `rope`, `argmax` and
   `gather_rows` as they are touched.
-- [ ] One typed configuration: every `TT_*` value validated the same way, process-wide switches moved into the session.
+- [ ] One typed configuration for every crate, as `tt_kernels::config` is for its own; its process-wide switches moved into
+  the session.
 - [ ] `tt-mnist` ships and depends on burn-flex: decide whether it may.
 - [ ] Typed errors for the `unwrap`s under `crates/tt-kernels/src/session/`.
 - [ ] Doc comments attached to the wrong item in `inkling.rs`, `inkling/{moe,tests}.rs`, `generate/tests.rs`,

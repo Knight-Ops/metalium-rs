@@ -112,23 +112,19 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
   - `tt_device::HostMemory` (`transport.rs`): `read`, `write` and `with_bytes` are safe, though they are sound only while the card has no DMA under way in the buffer. Its implementation for `tt_kmd::host::HostBuffer` therefore still relies on callers in `tt-kernels` (`crates/tt-kernels/src/session/{host_dma,packed_io,program_store,stream_store,snapshot}.rs`): make the three `unsafe`, or tie the bytes to a token that the DMA's completion gives back.
 - **Gate:** `cargo test -p tt-device -p tt-kmd -p tt-layout`, clippy clean, zero heap allocs on `read32`/`write32`/`write32_fenced`.
 
-### `W1.D` — `tt-kernels` additive primitives (config, errors, `SfpuOp`, `MemoCache`, `IntervalFreeList`)
-- **Owned files:** NEW `crates/tt-kernels/src/{config.rs,memo.rs,free_list.rs,error.rs,parallel.rs,sfpu/op_kind.rs}` plus standalone `crates/tt-kernels/src/{kind.rs,prng.rs,scratch.rs,l1.rs}` (`lib.rs` exports wired at Barrier 1).
+### `W1.D` — `tt-kernels` additive primitives (`SfpuOp`, argument types)
+- **Owned files:** NEW `crates/tt-kernels/src/sfpu/op_kind.rs`.
 - **Scope:**
-  - `KernelConfig`: parse and validate all 49 `TT_*` env vars once at startup without panicking (replacing inconsistent `!= "0"` / `== "1"` / panicking parsers).
-  - `MemoCache<K, V>`: one type for the 25+ `OnceLock<Mutex<HashMap<K, V>>>` caches, which counts its entries and is unbounded unless given a bound. Log the counts of a long serving run first: only a cache that keeps growing gets one.
-  - `IntervalFreeList`: coalescing `BTreeMap<u64, u64>` allocator replacing 3 copies (`tensor/alloc.rs`, `program_cache/allocator.rs`, `scratch.rs`).
-  - Errors: a common `KernelError` only for what several modules return alike. An enum of one subject stays with its module; of the 26+ `Result<_, String>`, type those a caller matches on.
-  - `parallel::par_map`: shared scoped thread mapper replacing 4 ad-hoc `thread::scope` helpers.
   - `sfpu/op_kind.rs`: closed `enum SfpuOp` with temporary `TryFrom<u32>` bridge for incremental migration in Wave 2.
-  - Shared argument types, used by every workstream that shortens a signature: how a product runs (`route`, `fidelity`,
-    `budget` or `units`, `block`), an operand with its transpose flag (`a` with `a_transposed`), and attention's operands
-    (`q`, `k`, `v`, `mask`). 34 functions take two or more `bool`s and 40 three or more numbers of one type, which a caller
-    can swap unseen: do those first.
-  - `prng.rs`: `PrngMode` enum replacing 7 raw `u32` constants.
-  - `scratch.rs`: delegate to `IntervalFreeList`.
-  - `l1.rs`: document/audit `thread_local!` state, retire or gate unused `Requirements::fuse`, and replace library `panic!` calls (`L411,423,811`) with `Result`.
-- **Gate:** Unit tests for `KernelConfig`, `MemoCache` counting and its optional bound, `IntervalFreeList` coalescing, `SfpuOp` round-trip, and `l1`.
+  - The shared argument types are there: `tensor::{Operand, Product, ProductJobs}`, `matmul::{Arithmetic, KernelForm}`,
+    `attention::{Operands, Rows}`, `link::LinkEnd`. 81 functions outside `sfpu/` still ask for more than seven
+    arguments. The owner of each file moves them: `route` with `fidelity` becomes an `Arithmetic`, a tensor with its
+    transpose flag an `Operand`, and the routed and grouped products (`tensor/matmul_dram/{routed,grouped}.rs`), which
+    repeat twelve arguments six times, a struct of what is asked.
+  - Two argument lists stay for `burn-tt`'s card server, until it takes the types: `Session::attention_rows_with` and
+    `Session::matmul_dram_as`. `prng::role::UNIT` too.
+  - Print `memo::counts()` with `TT_HOST_TIMES` at the end of a serving run. Only a cache that keeps growing gets a bound.
+- **Gate:** `SfpuOp` round-trip.
 
 ### `W1.E` — `xtask` structural refactoring & unified CLI/JSON/subprocess core
 - **Owned files:** `xtask/src/**` (excluding `quality/` and `ship.rs`).

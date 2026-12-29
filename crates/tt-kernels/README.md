@@ -32,6 +32,7 @@ op](../../docs/guide/adding-an-op.md).
 | `dm` | `DataMover`: lists for the B (reader) and NC (writer) movers, checked before they are written; `check_pair` |
 | `program_cache` | the host's mirror of each tile's resident programs: exact-word keys, holds for traces, LRU |
 | `l1` | `Requirements`: a kernel declares buffers, lifetimes and semaphores, and `plan` places them; `check` verifies a plan independently |
+| `config`, `memo`, `parallel` | the `TT_*` variables and when each is read; what is built once a process; work shared out over host threads |
 | `channel`, `code`, `loops`, `kind` | credits between tiles; a role program with its loops, and its fused form; element-wise op ids |
 
 **Tensors and storage**
