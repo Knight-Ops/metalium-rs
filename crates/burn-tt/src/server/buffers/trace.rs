@@ -269,6 +269,9 @@ impl DramBuffers {
         options: Option<tt_kernels::profile_mode::ProfileOptions>,
     ) -> Result<Option<crate::profile::Profile>, TtError> {
         let on = options.is_some();
+        if on {
+            crate::report::start_reporting();
+        }
         let device = s.profile_mode(options).map_err(TtError::from)?;
         let profile = device.map(|device| self.profile(s, device));
         self.replay_times = on.then(Default::default);

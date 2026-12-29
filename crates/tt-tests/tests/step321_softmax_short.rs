@@ -576,12 +576,14 @@ fn eager_softmax_is_the_knob_off_and_within_flex() {
     let _ = saved("");
     tt_tests::burn_device::with_device(device_config(), |d| {
         burn_tt::set_softmax_short(false);
+        burn_tt::server_report_reset();
         save("eager_off", &eager_cases::<burn_tt::TtBackend>(&d));
         assert_eq!(short_jobs(), 0, "the knob off runs no short-row softmax");
     });
     let off = load("eager_off");
     tt_tests::burn_device::with_device(device_config(), |d| {
         burn_tt::set_softmax_short(true);
+        burn_tt::server_report_reset();
         let on = eager_cases::<burn_tt::TtBackend>(&d);
         assert_eq!(
             on, off,

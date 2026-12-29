@@ -28,6 +28,9 @@ where
         &mut self,
         options: Option<tt_kernels::profile_mode::ProfileOptions>,
     ) -> Result<Vec<crate::profile::Profile>, TtError> {
+        if options.is_some() {
+            crate::report::start_reporting();
+        }
         self.mesh.sync()?;
         let mut reports = Vec::new();
         for c in 0..2 {

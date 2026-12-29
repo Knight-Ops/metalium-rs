@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::error::TtError;
-use crate::server::{BufferId, RowGroup};
+use crate::server::{BufferId, Engine, RowGroup};
+use crate::TtDevice;
 
 /// Each buffer the callers have named, as the engine numbers it -- or why it
 /// was never made. Kept on the server thread, one per attachment: a caller
@@ -42,6 +43,30 @@ impl Ids {
     /// refused after its layers' cache writes: run `1795537901`).
     pub(crate) fn forget_failures_since(&mut self, before: Option<Arc<TtError>>) {
         self.failed = before;
+    }
+
+    /// An op on this attachment failed: the error every buffer it was to make reports, `cause`
+    /// while running `what`. The attachment's first is kept ([`Ids::healthy`]) and printed beside
+    /// what the engine says about its devices.
+    pub(super) fn fail(
+        &mut self,
+        engine: &mut dyn Engine,
+        device: TtDevice,
+        what: String,
+        cause: TtError,
+    ) -> Arc<TtError> {
+        let why = Arc::new(TtError::Op {
+            what,
+            device,
+            cause: Arc::new(cause),
+        });
+        if self.failed.is_none() {
+            if let Some(context) = engine.failure_context() {
+                eprintln!("burn-tt: the first failure ({why}), the devices: {context}");
+            }
+            self.failed = Some(why.clone());
+        }
+        why
     }
 
     /// Record that the caller's `id` is the engine's buffer `engine` (`crate::mesh_group`, whose

@@ -113,8 +113,10 @@ pub(crate) fn downloaded_width(rows: usize, cols: usize, width: usize) {
 }
 
 /// Wall-clock time spent in device calls, by kind: where a training step's
-/// time goes. Measured on the calling thread around each server round trip.
+/// time goes. Measured on the calling thread around each server round trip, from the first call of
+/// this on: call it before the work and after, and take the difference.
 pub fn device_time() -> Vec<(&'static str, u64, std::time::Duration)> {
+    crate::report::start_reporting();
     TIMES
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -127,7 +129,11 @@ static TIMES: std::sync::Mutex<
     std::collections::BTreeMap<&'static str, (u64, std::time::Duration)>,
 > = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// `f`, its time added to `kind`'s in [`device_time`] while `crate::report::reporting`.
 pub(crate) fn timed<R>(kind: &'static str, f: impl FnOnce() -> R) -> R {
+    if !crate::report::reporting() {
+        return f();
+    }
     let t0 = std::time::Instant::now();
     let r = f();
     let d = t0.elapsed();

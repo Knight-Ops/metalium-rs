@@ -8,6 +8,11 @@
 //! device or on the host. [`report`] is the process-wide table; [`with_report`]
 //! is one thread's, for a gate.
 //!
+//! The process-wide tables cost an op a lock and two clock reads, so they are kept only once asked
+//! for: from the first call of [`report`], [`report_reset`], [`server_report`],
+//! [`server_report_reset`] or `crate::traffic::device_time` on, or from the start under
+//! `TT_REPORT=1` and the profile mode. Read or reset one before the work to measure.
+//!
 //! `TT_REPORT=1` prints the table at exit. `TT_STRICT=1` (or [`set_strict`],
 //! or [`strictly`] for one thread's block)
 //! turns a download caused by a host op -- the device had the data and a
@@ -18,8 +23,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 /// One op's counts. `on_device` and `on_host` count calls by where their
@@ -141,7 +146,31 @@ impl fmt::Display for Report {
     }
 }
 
-/// Every thread's counts.
+/// Whether the process-wide tables are kept; from the start under `TT_REPORT=1`, which also prints
+/// [`report`] at exit.
+static REPORTING: LazyLock<AtomicBool> = LazyLock::new(|| {
+    let on = std::env::var("TT_REPORT").is_ok_and(|v| v == "1");
+    if on {
+        extern "C" fn print() {
+            eprintln!("burn-tt report (TT_REPORT=1):\n{}", report());
+        }
+        // SAFETY: registers a plain `extern "C"` function with no arguments, as `atexit` requires.
+        unsafe { libc::atexit(print) };
+    }
+    AtomicBool::new(on)
+});
+
+/// Are the process-wide tables kept? What an op asks before it locks one or reads a clock.
+pub(crate) fn reporting() -> bool {
+    REPORTING.load(Ordering::Relaxed)
+}
+
+/// Keep the process-wide tables from now on.
+pub(crate) fn start_reporting() {
+    REPORTING.store(true, Ordering::Relaxed);
+}
+
+/// Every thread's counts, while [`reporting`].
 static GLOBAL: Mutex<Option<HashMap<&'static str, OpStat>>> = Mutex::new(None);
 
 struct Frame {
@@ -161,7 +190,7 @@ thread_local! {
     static STRICT_HERE: Cell<u32> = const { Cell::new(0) };
 }
 
-/// Apply `f` to `op`'s counts, on this thread's table and the global one.
+/// Apply `f` to `op`'s counts, on this thread's table and, while [`reporting`], the global one.
 fn bump(op: &'static str, hand_written: Option<bool>, f: impl Fn(&mut OpStat)) {
     let apply = |m: &mut HashMap<&'static str, OpStat>| {
         let s = m.entry(op).or_insert_with(|| OpStat {
@@ -174,12 +203,14 @@ fn bump(op: &'static str, hand_written: Option<bool>, f: impl Fn(&mut OpStat)) {
         f(s);
     };
     LOCAL.with(|l| apply(&mut l.borrow_mut()));
-    apply(
-        GLOBAL
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get_or_insert_with(HashMap::new),
-    );
+    if reporting() {
+        apply(
+            GLOBAL
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_or_insert_with(HashMap::new),
+        );
+    }
 }
 
 /// The op running on this thread, innermost first.
@@ -205,17 +236,6 @@ pub struct OpGuard {
 /// Enter op `op` (`hand_written`: `burn-tt` implements it; otherwise it is
 /// explicitly unsupported). Called by generated dispatch.
 pub fn enter(op: &'static str, hand_written: bool) -> OpGuard {
-    static AT_EXIT: Once = Once::new();
-    AT_EXIT.call_once(|| {
-        if std::env::var("TT_REPORT").is_ok_and(|v| v == "1") {
-            extern "C" fn print() {
-                eprintln!("burn-tt report (TT_REPORT=1):\n{}", report());
-            }
-            // SAFETY: registers a plain `extern "C"` function with no
-            // arguments, as `atexit` requires.
-            unsafe { libc::atexit(print) };
-        }
-    });
     STACK.with(|s| {
         s.borrow_mut().push(Frame {
             op,
@@ -389,16 +409,19 @@ pub(crate) fn served(op: &'static str, time: Duration) {
 
 /// Server-thread time by the op that queued each job, most time first. It is
 /// process-wide and asynchronous: a job is counted once it has run, so wait for
-/// the device (a readback, `Backend::sync`) before reading it.
+/// the device (a readback, `Backend::sync`) before reading it. Counted from the first call on, if
+/// nothing asked before (the module's docs).
 pub fn server_report() -> Vec<ServerStat> {
+    start_reporting();
     let m = SERVER.lock().unwrap_or_else(|p| p.into_inner());
     let mut v: Vec<ServerStat> = m.iter().flat_map(|m| m.values().cloned()).collect();
     v.sort_by(|a, b| (b.time, a.op).cmp(&(a.time, b.op)));
     v
 }
 
-/// Forget the server-thread times counted so far.
+/// Forget the server-thread times counted so far, and count from here on.
 pub fn server_report_reset() {
+    start_reporting();
     *SERVER.lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
 
@@ -469,8 +492,10 @@ pub(crate) fn staged(mkn: [usize; 3]) {
     }
 }
 
-/// Everything every thread has done so far.
+/// Everything every thread has done since the first call, if nothing asked before (the module's
+/// docs).
 pub fn report() -> Report {
+    start_reporting();
     Report::from_map(
         GLOBAL
             .lock()
@@ -484,8 +509,9 @@ fn report_of_thread() -> Report {
 }
 
 /// Forget everything counted so far, on every thread's global table and on
-/// this thread's.
+/// this thread's, and count from here on.
 pub fn report_reset() {
+    start_reporting();
     *GLOBAL.lock().unwrap_or_else(|p| p.into_inner()) = None;
     LOCAL.with(|l| l.borrow_mut().clear());
 }

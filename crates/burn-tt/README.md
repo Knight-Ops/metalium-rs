@@ -120,7 +120,9 @@ instead; the doc comment is the contract.
 
 `TT_REPORT=1` prints, at exit, each operation's calls, where its results were made and the bytes it moved over PCIe:
 the worklist for a new model. `with_report` returns the same for a closure, and `strictly` makes a download inside one
-panic. `tensor_traffic()` counts bytes for a gate. `TT_PROFILE=<dir>` records where the time goes.
+panic. `tensor_traffic()` counts bytes for a gate. `TT_PROFILE=<dir>` records where the time goes. `report()`,
+`server_report()` and `device_time()` read the same tables in a program: they are kept from the first call of any of
+them on, so call one before the work to measure.
 
 A few things that surprise:
 

@@ -3,12 +3,10 @@
 use std::sync::Arc;
 
 use crate::error::TtError;
-use crate::server::attachments::with_attached;
 #[cfg(doc)]
 use crate::server::engine::{BufferOps, PlacementOps};
 use crate::server::ids::forget;
-use crate::server::queue::{submit, try_run};
-use crate::server::serve::timed_job;
+use crate::server::queue::{send_free, submit, try_run};
 use crate::server::{BlockArg, BufferId};
 use crate::TtDevice;
 use tt_kernels::tensor::Elem;
@@ -382,21 +380,7 @@ pub(crate) fn download(device: TtDevice, id: BufferId, rows: usize, cols: usize)
 /// Free, without waiting; nothing to do if the device has gone.
 pub(crate) fn free(device: TtDevice, id: BufferId) {
     forget(id);
-    if let Some(sender) =
-        with_attached(|a| a.get(&device).filter(|d| d.live()).map(|d| d.jobs.clone()))
-    {
-        let _ = sender.send(timed_job(
-            crate::report::FREE,
-            crate::profile::current_section(),
-            Box::new(move |engine, ids| {
-                // A buffer this attachment never made (a stale tensor's) is not
-                // anyone's here: nothing to free.
-                if let Some(Ok(e)) = ids.map.remove(&id) {
-                    engine.free(e);
-                }
-            }),
-        ));
-    }
+    send_free(device, id);
 }
 
 pub(crate) fn zeros(

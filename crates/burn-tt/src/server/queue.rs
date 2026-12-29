@@ -1,14 +1,13 @@
 //! The callers' side of the queue: jobs sent to a device's server thread, waited for or not.
 
 use std::sync::mpsc::{self, Sender};
-use std::sync::Arc;
 
 use crate::error::TtError;
 use crate::server::attachments::{ensure_attached, is_attached, with_attached};
 #[cfg(doc)]
 use crate::server::engine::CaptureOps;
 use crate::server::ids::{name, Ids};
-use crate::server::serve::{guarded, tagged, Job, Poison};
+use crate::server::serve::{guarded, Job, Poison};
 use crate::server::{BufferId, Engine};
 use crate::TtDevice;
 
@@ -27,21 +26,22 @@ pub(crate) fn run<R: Send + 'static>(
     try_run(device, job).unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// The queue to `device`'s server and the cell its panic is recorded in,
-/// attaching the device through the registry if nothing serves it yet.
+/// The queue to `device`'s server and the cell its panic is recorded in, if a server runs.
+fn live(device: TtDevice) -> Option<(Sender<Job>, Poison)> {
+    with_attached(|a| {
+        a.get(&device)
+            .filter(|d| d.live())
+            .map(|d| (d.jobs.clone(), d.poison.clone()))
+    })
+}
+
+/// [`live`], attaching the device through the registry if nothing serves it yet.
 fn handle(device: TtDevice) -> Result<(Sender<Job>, Poison), TtError> {
-    let get = || {
-        with_attached(|a| {
-            a.get(&device)
-                .filter(|d| d.live())
-                .map(|d| (d.jobs.clone(), d.poison.clone()))
-        })
-    };
-    if let Some(h) = get() {
+    if let Some(h) = live(device) {
         return Ok(h);
     }
     ensure_attached(device)?;
-    get().ok_or(TtError::NotAttached { device })
+    live(device).ok_or(TtError::NotAttached { device })
 }
 
 /// Why `device`'s server cannot answer: its job panicked, or it is gone.
@@ -61,11 +61,11 @@ pub(crate) fn try_run<R: Send + 'static>(
     let (tx, rx) = mpsc::channel();
     let caught = poison.clone();
     sender
-        .send(tagged(Box::new(move |engine, ids| {
+        .send(Job::new(move |engine, ids| {
             // Caught here, not only by the server loop, so the caller is
             // answered with the panic after it is recorded.
             let _ = tx.send(guarded(&caught, device, || job(engine, ids)));
-        })))
+        }))
         .map_err(|_| stopped(device, &poison))?;
     let _wait = crate::startup::span(crate::startup::Stage::Wait);
     match rx.recv() {
@@ -75,10 +75,10 @@ pub(crate) fn try_run<R: Send + 'static>(
 }
 
 /// Queue `job` on `device`'s server, without waiting.
-pub(super) fn send(device: TtDevice, job: Job) {
+fn send(device: TtDevice, job: impl FnOnce(&mut dyn Engine, &mut Ids) + Send + 'static) {
     let (sender, poison) = handle(device).unwrap_or_else(|e| panic!("{e}"));
     sender
-        .send(tagged(job))
+        .send(Job::new(job))
         .unwrap_or_else(|_| panic!("{}", stopped(device, &poison)));
 }
 
@@ -98,11 +98,22 @@ pub(crate) fn run_if_attached<R: Send + 'static>(
 /// queued after it. Nothing for a device that is not attached or has stopped, whose next op says
 /// so.
 pub(crate) fn keep_past_capture(device: TtDevice, on: bool) {
-    if !is_attached(device) {
-        return;
+    if let Some((sender, _)) = live(device) {
+        let _ = sender.send(Job::new(move |e, _| e.keep_past_capture(on)));
     }
-    if let Ok((sender, _)) = handle(device) {
-        let _ = sender.send(tagged(Box::new(move |e, _| e.keep_past_capture(on))));
+}
+
+/// Queue the free of the caller's buffer `id`, without waiting; nothing to do if the device has
+/// gone.
+pub(super) fn send_free(device: TtDevice, id: BufferId) {
+    if let Some((sender, _)) = live(device) {
+        let _ = sender.send(Job::charged(crate::report::FREE, move |engine, ids| {
+            // A buffer this attachment never made (a stale tensor's) is not anyone's here: nothing
+            // to free.
+            if let Some(Ok(e)) = ids.map.remove(&id) {
+                engine.free(e);
+            }
+        }));
     }
 }
 
@@ -139,40 +150,22 @@ pub(super) fn submit(
     op: impl FnOnce(&mut dyn Engine, &Ids) -> Result<(BufferId, [usize; 2]), TtError> + Send + 'static,
 ) -> (BufferId, [usize; 2]) {
     let id = name(dims);
-    crate::traffic::timed(kind, || {
-        send(
-            device,
-            Box::new(move |engine, ids| {
-                let made = op(engine, ids).and_then(|(e, got)| {
-                    if got == dims {
-                        Ok(e)
-                    } else {
-                        engine.free(e);
-                        Err(TtError::Device(format!(
-                            "made [{}, {}] where [{}, {}] was expected",
-                            got[0], got[1], dims[0], dims[1]
-                        )))
-                    }
-                });
-                let made = made.map_err(|e| {
-                    Arc::new(TtError::Op {
-                        what: what(),
-                        device,
-                        cause: Arc::new(e),
-                    })
-                });
-                if let Err(why) = &made {
-                    if ids.failed.is_none() {
-                        if let Some(context) = engine.failure_context() {
-                            eprintln!("burn-tt: the first failure ({why}), the devices: {context}");
-                        }
-                    }
-                    ids.failed.get_or_insert_with(|| why.clone());
-                }
-                ids.map.insert(id, made);
-            }),
-        )
-    });
+    let job = move |engine: &mut dyn Engine, ids: &mut Ids| {
+        let made = op(engine, ids).and_then(|(e, got)| {
+            if got == dims {
+                Ok(e)
+            } else {
+                engine.free(e);
+                Err(TtError::Device(format!(
+                    "made [{}, {}] where [{}, {}] was expected",
+                    got[0], got[1], dims[0], dims[1]
+                )))
+            }
+        });
+        let made = made.map_err(|e| ids.fail(engine, device, what(), e));
+        ids.map.insert(id, made);
+    };
+    crate::traffic::timed(kind, || send(device, job));
     (id, dims)
 }
 
@@ -188,51 +181,37 @@ pub(super) fn submit_many(
         + 'static,
 ) -> Vec<(BufferId, [usize; 2])> {
     let named: Vec<(BufferId, [usize; 2])> = dims.iter().map(|&d| (name(d), d)).collect();
-    let ids: Vec<BufferId> = named.iter().map(|n| n.0).collect();
-    crate::traffic::timed(kind, || {
-        send(
-            device,
-            Box::new(move |engine, map| {
-                let made = op(engine, map).and_then(|got| {
-                    let shapes: Vec<[usize; 2]> = got.iter().map(|g| g.1).collect();
-                    if shapes == dims {
-                        Ok(got)
-                    } else {
-                        for (e, _) in got {
-                            engine.free(e);
-                        }
-                        Err(TtError::Device(format!(
-                            "made {shapes:?} where {dims:?} was expected"
-                        )))
-                    }
-                });
-                match made {
-                    Ok(got) => {
-                        for (&id, (e, _)) in ids.iter().zip(got) {
-                            map.map.insert(id, Ok(e));
-                        }
-                    }
-                    Err(e) => {
-                        let why = Arc::new(TtError::Op {
-                            what: what(),
-                            device,
-                            cause: Arc::new(e),
-                        });
-                        if map.failed.is_none() {
-                            if let Some(context) = engine.failure_context() {
-                                eprintln!(
-                                    "burn-tt: the first failure ({why}), the devices: {context}"
-                                );
-                            }
-                        }
-                        map.failed.get_or_insert_with(|| why.clone());
-                        for &id in &ids {
-                            map.map.insert(id, Err(why.clone()));
-                        }
-                    }
+    let makes = named.clone();
+    let job = move |engine: &mut dyn Engine, ids: &mut Ids| {
+        let made = op(engine, ids).and_then(|got| {
+            if got.iter().map(|g| g.1).eq(makes.iter().map(|m| m.1)) {
+                return Ok(got);
+            }
+            let shapes: Vec<[usize; 2]> = got.iter().map(|g| g.1).collect();
+            for (e, _) in got {
+                engine.free(e);
+            }
+            Err(TtError::Device(format!(
+                "made {shapes:?} where {dims:?} was expected"
+            )))
+        });
+        match made {
+            Ok(got) => {
+                for (&(id, _), (e, _)) in makes.iter().zip(got) {
+                    ids.map.insert(id, Ok(e));
                 }
-            }),
-        )
-    });
+            }
+            Err(e) => {
+                let why = ids.fail(engine, device, what(), e);
+                for &(id, _) in &makes {
+                    ids.map.insert(id, Err(why.clone()));
+                }
+            }
+        }
+    };
+    crate::traffic::timed(kind, || send(device, job));
     named
 }
+
+#[cfg(test)]
+mod tests;

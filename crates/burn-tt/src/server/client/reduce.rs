@@ -1,10 +1,7 @@
 //! Reductions, norms, softmax, top-k, pooling and sorts.
 
-use std::sync::Arc;
-
-use crate::error::TtError;
-use crate::server::ids::{dims_of, name};
-use crate::server::queue::{send, submit, submit_many, timed_run};
+use crate::server::ids::dims_of;
+use crate::server::queue::{submit, submit_many, timed_run};
 use crate::server::{BufferId, SortedBuffers};
 use crate::TtDevice;
 
@@ -16,59 +13,15 @@ pub(crate) fn sort_planes(
     spec: tt_kernels::sfpu::sort::Spec,
     dims: [usize; 2],
 ) -> SortedBuffers {
-    let keys = name(dims);
-    let indices = spec.indices.then(|| name(dims));
-    crate::traffic::timed("sort", || {
-        send(
-            device,
-            Box::new(move |engine, ids| {
-                let made = ids
-                    .get(a)
-                    .and_then(|a| engine.sort_planes(a, spec))
-                    .and_then(|s| {
-                        if s.keys.1 == dims && s.indices.as_ref().is_none_or(|i| i.1 == dims) {
-                            Ok(s)
-                        } else {
-                            engine.free(s.keys.0);
-                            if let Some(i) = s.indices {
-                                engine.free(i.0);
-                            }
-                            Err(TtError::Device(format!("sorted planes are not {dims:?}")))
-                        }
-                    });
-                match made {
-                    Ok(s) => {
-                        ids.map.insert(keys, Ok(s.keys.0));
-                        if let (Some(id), Some(i)) = (indices, s.indices) {
-                            ids.map.insert(id, Ok(i.0));
-                        }
-                    }
-                    Err(e) => {
-                        let why = Arc::new(TtError::Op {
-                            what: format!("sort {spec:?}"),
-                            device,
-                            cause: Arc::new(e),
-                        });
-                        if ids.failed.is_none() {
-                            if let Some(context) = engine.failure_context() {
-                                eprintln!(
-                                    "burn-tt: the first failure ({why}), the devices: {context}"
-                                );
-                            }
-                        }
-                        ids.failed.get_or_insert_with(|| why.clone());
-                        ids.map.insert(keys, Err(why.clone()));
-                        if let Some(id) = indices {
-                            ids.map.insert(id, Err(why));
-                        }
-                    }
-                }
-            }),
-        )
+    let makes = vec![dims; 1 + usize::from(spec.indices)];
+    let what = move || format!("sort {spec:?}");
+    let made = submit_many("sort", device, makes, what, move |engine, ids| {
+        let sorted = engine.sort_planes(ids.get(a)?, spec)?;
+        Ok(std::iter::once(sorted.keys).chain(sorted.indices).collect())
     });
     SortedBuffers {
-        keys: (keys, dims),
-        indices: indices.map(|i| (i, dims)),
+        keys: made[0],
+        indices: made.get(1).copied(),
     }
 }
 
