@@ -307,9 +307,9 @@ Merge `W3.A`–`W3.E`; update `xtask/quality-ratchet.toml`; run `gen-burn-ops --
   - Replace `SamplerTraces` `(usize, bool, bool)` tuple key with `SamplerKey` struct; replace 56 prod `unwrap`/`expect`/`unreachable` with `GenerateError`; fix the misattached doc comment on `a_host_draw_follows_the_cut_distribution` (`generate/tests.rs`; it is `rows_made_ahead_are_the_rows_made_in_turn`'s); centralize `TT_MODELS_TRACE`/`TT_CHUNK_REUSE` in `ModelsConfig`.
 - **Gate:** `cargo test -p tt-models --lib`.
 
-### `W4.C` — `tt-quant` typed errors & generic model CLI
+### `W4.C` — `tt-quant` on the shared loader
 - **Owned files:** `crates/tt-quant/src/**`.
-- **Scope:** Replace all 33 `Result<_, String>` functions with `QuantError` (`thiserror`); eliminate 22 prod `unwrap`/`expect`/`panic!`; replace hardcoded SmolLM2-1.7B constants in `main.rs` with model-spec selection; reuse shared mmap safetensors helpers from `tt-models::load`.
+- **Scope:** Once `W4.A`'s loader is in `tt-models::load`, use its file mapping in `src/files.rs` (`map`) and its tensor lookup in `src/bank.rs` and `src/checkpoint.rs`.
 - **Gate:** `cargo test -p tt-quant` + `cargo clippy -p tt-quant --all-targets -- -D warnings`.
 
 ### Wave 4 Barrier

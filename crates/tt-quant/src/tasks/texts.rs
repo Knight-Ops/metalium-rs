@@ -10,6 +10,7 @@ use crate::cli::Args;
 /// Tokens shared with the prompt set that count as a leak: more than a chat template's own.
 const LEAK: usize = 24;
 
+/// The texts of a file and its digest; one that shares text with the prompt set is refused.
 pub(super) fn sequences(path: &Path, cases: &[Case]) -> Result<(Vec<Sequence>, String), String> {
     let (set, digest) = calibrate::read(path)?;
     // What every prompt begins with (the template and its system message) is nobody's text.
@@ -39,14 +40,14 @@ pub(super) fn spread(set: &[Sequence], n: usize) -> Vec<Sequence> {
     (0..n).map(|i| set[i * set.len() / n].clone()).collect()
 }
 
-pub(super) fn held_out(a: &Args, cases: &[Case]) -> Result<Vec<Sequence>, String> {
-    let (set, _) = sequences(&a.data.join("held-out.jsonl"), cases)?;
+pub(super) fn held_out(a: &Args) -> Result<Vec<Sequence>, String> {
+    let (set, _) = sequences(&a.data.join("held-out.jsonl"), a.model.cases())?;
     scored(&set, a)
 }
 
 /// The held-out texts a mix is chosen by.
 pub(super) fn scored(set: &[Sequence], a: &Args) -> Result<Vec<Sequence>, String> {
-    match a.held_out() {
+    match a.held_out {
         0 => Err("--held-out 0: a mix is chosen by at least one text".into()),
         n => Ok(spread(set, n)),
     }

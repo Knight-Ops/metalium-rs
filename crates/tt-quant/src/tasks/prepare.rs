@@ -1,8 +1,7 @@
 //! `moments` and `quantize`: what mixes are made of, for a model held whole or a layer at a time.
 
-use burn_tt::TtDevice;
+use tt_layout::bfp::BfpFormat;
 use tt_models::glimmer::MUSE_GLIMMER_1_5;
-use tt_models::prompt_sets::{muse_glimmer_1_5, smollm2_1_7b, Case};
 use tt_quant::bank::{self, format_name, Bank, Method, METHODS};
 use tt_quant::calibrate::{self, Sequence};
 use tt_quant::card::{batch_of, SIDE};
@@ -10,75 +9,78 @@ use tt_quant::glimmer::{calibrator, Streamed};
 use tt_quant::moments::{Index, Moments};
 use tt_quant::stages::{Matrix, Stages};
 
-use super::cards::GLIMMER;
+use super::attach;
 use super::texts::sequences;
-use super::whole::{model, NAME};
-use crate::cli::{Args, USAGE};
+use crate::cli::Args;
+use crate::models::Model;
 
-/// What takes any model, one held whole or not.
+/// What each matrix's inputs look like, kept in DIR/moments.
+pub(crate) fn moments(a: &Args) -> Result<(), String> {
+    on_model(a, Task::Moments)
+}
+
+/// Every matrix in every format, kept in the bank.
+pub(crate) fn quantize(a: &Args) -> Result<(), String> {
+    on_model(a, Task::Quantize)
+}
+
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Task {
+enum Task {
     Moments,
     Quantize,
 }
 
-pub(crate) fn on_model(a: &Args, task: Task) -> Result<(), String> {
-    match a.model.as_str() {
-        NAME => {
-            if a.card.is_some() {
-                return Err("--card: only refine takes it for this model".into());
-            }
-            let model = model(a.equalize)?;
-            let (set, held) = calibration(a, &smollm2_1_7b::CASES)?;
-            run(a, task, &model, &set, &held)
+fn on_model(a: &Args, task: Task) -> Result<(), String> {
+    match (a.model, a.card) {
+        (Model::Host(_), Some(_)) => Err("--card: only refine takes it for this model".into()),
+        (Model::Host(m), None) => on_host(a, task, &m.load(a.equalize)?),
+        (Model::Glimmer, _) if a.equalize => {
+            Err("--equalize does not know Glimmer's layers".into())
         }
-        GLIMMER if a.equalize => Err("--equalize does not know Glimmer's layers".into()),
-        GLIMMER => {
+        (Model::Glimmer, None) => on_host(
+            a,
+            task,
+            &Streamed::muse_glimmer_1_5(MUSE_GLIMMER_1_5.layers)?,
+        ),
+        (Model::Glimmer, Some(_)) if task == Task::Quantize => {
+            Err("--card: moments takes it".into())
+        }
+        (Model::Glimmer, Some(card)) => {
             let model = Streamed::muse_glimmer_1_5(MUSE_GLIMMER_1_5.layers)?;
-            let (set, held) = calibration(a, &muse_glimmer_1_5::CASES)?;
-            match (task, a.card) {
-                (Task::Moments, Some(card)) => {
-                    let device = TtDevice::new(card);
-                    let guard = burn_tt::attach_with(device, burn_tt::TtConfig::default());
-                    let _guard = guard.map_err(|e| e.to_string())?;
-                    let mut on = calibrator(&model, device, batch_of(set.len()), SIDE)?;
-                    let to = a.layers.unwrap_or(model.depth()).min(model.depth());
-                    held.fill(&model, &set, to, &mut on)
-                }
-                (Task::Quantize, Some(_)) => Err("--card: moments takes it".into()),
-                (_, None) => run(a, task, &model, &set, &held),
-            }
+            let (set, held) = calibration(a)?;
+            let (device, _guard) = attach(card)?;
+            let mut on = calibrator(&model, device, batch_of(set.len()), SIDE)?;
+            held.fill(&model, &set, layers(a, &model), &mut on)
         }
-        other => Err(format!("no model {other}\n\n{USAGE}")),
     }
 }
 
+/// Layers asked for, of those there are.
+fn layers<M: Stages>(a: &Args, model: &M) -> usize {
+    a.layers.unwrap_or(model.depth()).min(model.depth())
+}
+
 /// The calibration set and its moments kept so far.
-fn calibration(a: &Args, cases: &[Case]) -> Result<(Vec<Sequence>, Moments), String> {
-    let (set, digest) = sequences(&a.data.join("calibration.jsonl"), cases)?;
+fn calibration(a: &Args) -> Result<(Vec<Sequence>, Moments), String> {
+    let (set, digest) = sequences(&a.data.join("calibration.jsonl"), a.model.cases())?;
     let name = if a.equalize {
         "moments-equalized"
     } else {
         "moments"
     };
     let index = Index {
-        model: a.model.clone(),
+        model: a.model.name().into(),
         calibration: digest,
     };
     Ok((set, Moments::open(&a.data.join(name), index)?))
 }
 
-fn run<M: Stages>(
-    a: &Args,
-    task: Task,
-    model: &M,
-    set: &[Sequence],
-    held: &Moments,
-) -> Result<(), String> {
-    let to = a.layers.unwrap_or(model.depth()).min(model.depth());
+fn on_host<M: Stages>(a: &Args, task: Task, model: &M) -> Result<(), String> {
+    let (set, held) = calibration(a)?;
+    let to = layers(a, model);
     let mut on = calibrate::Host(model);
     if task == Task::Moments {
-        return held.fill(model, set, to, &mut on);
+        return held.fill(model, &set, to, &mut on);
     }
     let of = bank::Index {
         model: held.index.model.clone(),
@@ -88,16 +90,20 @@ fn run<M: Stages>(
         ..Default::default()
     };
     let bank = Bank::build(&a.bank, of, model, to, &a.formats, |layer| {
-        held.fill(model, set, layer + 1, &mut on)?;
+        held.fill(model, &set, layer + 1, &mut on)?;
         held.read(layer)
     })?;
-    let matrices: Vec<Matrix> = model.matrices();
-    let matrices: Vec<&Matrix> = matrices.iter().filter(|m| m.layer < to).collect();
-    // The squared error of a product as a share of its square, by kind (geometric mean).
-    let kinds = kinds(matrices.iter().copied());
+    let mut matrices = model.matrices();
+    matrices.retain(|m| m.layer < to);
+    print_losses(&bank, &matrices, &a.formats);
+    Ok(())
+}
+
+/// The squared error of a product as a share of its square, by kind (geometric mean).
+fn print_losses(bank: &Bank, matrices: &[Matrix], formats: &[BfpFormat]) {
     println!("| matrix | format | packer | nearest | gptq |\n|---|---|--:|--:|--:|");
-    for kind in kinds {
-        for format in a.formats.iter().map(|f| format_name(*f)) {
+    for kind in kinds(matrices) {
+        for format in formats.iter().map(|f| format_name(*f)) {
             let mean = |method: Method| {
                 let key = format!("{format}/{}", method.name());
                 let logs: Vec<f64> = matrices
@@ -111,10 +117,10 @@ fn run<M: Stages>(
             println!("| {kind} | {format} | {p:.2e} | {n:.2e} | {g:.2e} |");
         }
     }
-    Ok(())
 }
 
-pub(super) fn kinds<'a>(matrices: impl IntoIterator<Item = &'a Matrix>) -> Vec<&'static str> {
+/// The kinds of `matrices`, each once.
+pub(super) fn kinds(matrices: &[Matrix]) -> Vec<&'static str> {
     let mut out = Vec::new();
     for m in matrices {
         if !out.contains(&m.kind) {

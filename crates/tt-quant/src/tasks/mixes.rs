@@ -2,7 +2,6 @@
 
 use std::path::{Path, PathBuf};
 
-use tt_models::prompt_sets::Case;
 use tt_models::quant::Kept;
 use tt_quant::bank::FORMATS;
 use tt_quant::calibrate::Sequence;
@@ -52,7 +51,7 @@ pub(super) fn search(
     for p in 0..=POINTS {
         scores.of(p * (mixes.len() - 1) / POINTS, mixes, &mut measure)?;
     }
-    let goal = a.goal();
+    let goal = a.goal.unwrap_or_default();
     let found = scores.search(&goal, mixes, &mut measure)?;
     println!(
         "| GB | BFP8 / 4 / 2 | predicted KL | KL | PCC | top-1 | |\n|--:|---|--:|--:|--:|--:|---|"
@@ -82,24 +81,22 @@ pub(super) fn search(
 }
 
 /// The mix the goal or `--target-gb` asks for, with the goal and what was measured of it.
-pub(super) fn chosen(
-    a: &Args,
-    cases: &[Case],
-    matrices: &[Matrix],
-) -> Result<(Mix, checkpoint::Chosen), String> {
+pub(super) fn chosen(a: &Args, matrices: &[Matrix]) -> Result<(Mix, checkpoint::Chosen), String> {
     let units = measured(&sensitivity_file(a), matrices)?;
     let mut mixes = frontier(&units);
-    let scores = scores(a, &units, &tokens(&held_out(a, cases)?))?;
-    let limits = [a.min_pcc, a.min_top1, a.max_kl];
+    let scores = scores(a, &units, &tokens(&held_out(a)?))?;
     let (at, goal) = match a.target_gb {
-        Some(_) if limits.iter().any(Option::is_some) => {
+        Some(_) if a.goal.is_some() => {
             return Err("--target-gb takes the best mix of that size, whatever it keeps".into())
         }
         Some(x) => {
             let at = mixes.iter().position(|m| m.bytes as f64 <= x * 1e9);
             (at.ok_or("no mix is that small")?, format!("at most {x} GB"))
         }
-        None => (scores.found(&a.goal(), mixes.len())?, a.goal().to_string()),
+        None => {
+            let goal = a.goal.unwrap_or_default();
+            (scores.found(&goal, mixes.len())?, goal.to_string())
+        }
     };
     let kept = scores.kept().get(&at).map(|kept| (goal, *kept));
     Ok((mixes.swap_remove(at), kept))

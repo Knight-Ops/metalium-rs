@@ -9,7 +9,6 @@ use tt_models::glimmer::checkpoint::Checkpoint;
 use tt_models::glimmer::sharded::ShardedGlimmer;
 use tt_models::glimmer::{Glimmer, MUSE_GLIMMER_1_5};
 use tt_models::llama::Precision;
-use tt_models::prompt_sets::muse_glimmer_1_5;
 use tt_quant::bank::Bank;
 use tt_quant::checkpoint;
 use tt_quant::files::{self, write_json};
@@ -20,15 +19,12 @@ use super::mixes::{chosen, describe, scores, search, sensitivity_file};
 use super::texts::{held_out, sequences, spread};
 use crate::cli::Args;
 
-pub(crate) const GLIMMER: &str = "muse-glimmer-1.5";
-
 /// What Glimmer's mixes are scored on: the held-out texts, or its prompt set.
 fn asked(a: &Args) -> Result<Asked, String> {
-    let cases = &muse_glimmer_1_5::CASES;
     if a.prompts {
-        return Ok(Asked::cases(cases));
+        return Ok(Asked::cases(a.model.cases()));
     }
-    let text = held_out(a, cases)?;
+    let text = held_out(a)?;
     Asked::spread(text.into_iter().map(|s| s.tokens).collect())
 }
 
@@ -63,7 +59,6 @@ pub(crate) fn solve_on_cards(a: &Args) -> Result<(), String> {
     use tt_models::glimmer::traced::{card_storage, TracedTexts, FIDELITY};
     use tt_models::parallel::RingLink;
 
-    let cases = &muse_glimmer_1_5::CASES;
     let depth = a.layers.unwrap_or(MUSE_GLIMMER_1_5.layers);
     let matrices = glimmer::matrices(depth);
     let bank = Bank::open(&a.bank)?;
@@ -73,7 +68,7 @@ pub(crate) fn solve_on_cards(a: &Args) -> Result<(), String> {
             m.name
         ));
     }
-    let (text, _) = sequences(&a.data.join("calibration.jsonl"), cases)?;
+    let (text, _) = sequences(&a.data.join("calibration.jsonl"), a.model.cases())?;
     let text = spread(&text, a.text).into_iter().map(|s| s.tokens);
     let text: Vec<Vec<i32>> = text.collect();
     let original = Original::open(&original_file(a), &asked(a)?, depth);
@@ -147,7 +142,7 @@ pub(crate) fn solve_on_cards(a: &Args) -> Result<(), String> {
 pub(crate) fn export_changed(a: &Args) -> Result<(), String> {
     let out = a.out.as_ref().ok_or("--out is needed")?;
     let matrices = glimmer::matrices(a.layers.unwrap_or(MUSE_GLIMMER_1_5.layers));
-    let (mix, kept) = chosen(a, &muse_glimmer_1_5::CASES, &matrices)?;
+    let (mix, kept) = chosen(a, &matrices)?;
     let bank = Bank::open(&a.bank)?;
     let file_name = |name: &str| format!("model.language_model.{name}");
     checkpoint::write_changed(out, &bank, &matrices, file_name, &mix.formats, kept.clone())?;

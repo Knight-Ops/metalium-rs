@@ -1,45 +1,86 @@
 //! `tt-quant`: a model's matrices quantized for the card, and what each format costs it.
 
 mod cli;
+mod models;
 mod tasks;
 
 use cli::{args, Args, USAGE};
-use tasks::cards::{export_changed, original, solve_on_cards, GLIMMER};
-use tasks::prepare::{on_model, Task};
-use tasks::whole::{bench, export, refined, solve, NAME};
+use models::{HostModel, Model};
+use tasks::cards::{export_changed, original, solve_on_cards};
+use tasks::prepare::{moments, quantize};
+use tasks::whole::{bench, export, refined, solve};
 
 fn main() {
-    let mut argv = std::env::args().skip(1);
-    let task = argv.next();
-    let whole = |a: Args| match a.model.as_str() {
-        NAME if a.prompts => Err("--prompts: bench scores this model's".into()),
-        NAME => Ok(a),
-        other => Err(format!(
-            "{other}: only moments, quantize, solve and export take it so far"
-        )),
-    };
-    let done = match task.as_deref() {
-        Some("moments") => args(argv).and_then(|a| on_model(&a, Task::Moments)),
-        Some("quantize") => args(argv).and_then(|a| on_model(&a, Task::Quantize)),
-        Some("bench") => args(argv).and_then(whole).and_then(|a| bench(&a)),
-        Some("original") => args(argv).and_then(|a| match a.model.as_str() {
-            GLIMMER => original(&a),
-            other => Err(format!("{other}: solve works it out by itself")),
-        }),
-        Some("solve") => args(argv).and_then(|a| match a.model.as_str() {
-            GLIMMER => solve_on_cards(&a),
-            _ => whole(a).and_then(|a| solve(&a)),
-        }),
-        Some("refine") => args(argv).and_then(whole).and_then(|a| refined(&a)),
-        Some("export") => args(argv).and_then(|a| match a.model.as_str() {
-            _ if a.prompts => Err("--prompts: a mix is chosen on held-out text".into()),
-            GLIMMER => export_changed(&a),
-            _ => whole(a).and_then(|a| export(&a)),
-        }),
-        _ => Err(USAGE.to_string()),
-    };
-    if let Err(e) = done {
+    if let Err(e) = run(std::env::args().skip(1)) {
         eprintln!("{e}");
         std::process::exit(1);
+    }
+}
+
+fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
+    let task: fn(&Args) -> Result<(), String> = match argv.next().as_deref() {
+        Some("moments") => moments,
+        Some("quantize") => quantize,
+        Some("bench") => |a| bench(a, whole(a)?),
+        Some("original") => |a| match a.model {
+            Model::Glimmer => original(a),
+            Model::Host(m) => Err(format!("{}: solve works it out by itself", m.name)),
+        },
+        Some("solve") => |a| match a.model {
+            Model::Glimmer => solve_on_cards(a),
+            Model::Host(_) => solve(a, whole(a)?),
+        },
+        Some("refine") => |a| refined(a, whole(a)?),
+        Some("export") => |a| match a.model {
+            _ if a.prompts => Err("--prompts: a mix is chosen on held-out text".into()),
+            Model::Glimmer => export_changed(a),
+            Model::Host(m) => export(a, m),
+        },
+        _ => return Err(USAGE.into()),
+    };
+    task(&args(argv)?)
+}
+
+/// The model of a task that scores one held whole, on held-out text.
+fn whole(a: &Args) -> Result<&'static HostModel, String> {
+    match a.model {
+        Model::Host(_) if a.prompts => Err("--prompts: bench scores this model's".into()),
+        Model::Host(m) => Ok(m),
+        Model::Glimmer => Err(format!(
+            "{}: only moments, quantize, solve and export take it so far",
+            a.model.name()
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Before a file is read.
+    #[test]
+    fn a_task_refuses_the_model_it_does_not_take() {
+        let glimmer = "--model muse-glimmer-1.5";
+        for (line, why) in [
+            ("".into(), "tt-quant moments --data"),
+            ("tune --data d".into(), "tt-quant moments --data"),
+            (format!("bench --data d {glimmer}"), "take it so far"),
+            (format!("refine --data d {glimmer}"), "take it so far"),
+            ("original --data d".into(), "solve works it out by itself"),
+            ("solve --data d --prompts".into(), "bench scores"),
+            ("bench --data d --prompts".into(), "bench scores"),
+            ("export --data d --prompts".into(), "on held-out text"),
+            (
+                format!("export --data d --prompts {glimmer}"),
+                "on held-out text",
+            ),
+            (
+                format!("quantize --data d --equalize {glimmer}"),
+                "Glimmer's layers",
+            ),
+        ] {
+            let refused = run(line.split_whitespace().map(String::from)).unwrap_err();
+            assert!(refused.contains(why), "{line}: {refused}");
+        }
     }
 }

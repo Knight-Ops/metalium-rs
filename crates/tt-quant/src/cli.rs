@@ -6,8 +6,7 @@ use tt_layout::bfp::BfpFormat;
 use tt_quant::bank::{format_name, FORMATS};
 use tt_quant::goal::Goal;
 
-use crate::tasks::cards::GLIMMER;
-use crate::tasks::whole::NAME;
+use crate::models::{Model, SMOLLM2};
 
 pub(super) const USAGE: &str = "\
 tt-quant moments --data DIR [--model NAME] [--layers N] [--card N]
@@ -60,11 +59,12 @@ DIR is what crates/tt-quant/reference/calibration_set.py wrote. The bank is DIR/
 The weights are cargo xtask fetch-weights --model NAME's.";
 
 pub(super) struct Args {
-    pub(super) model: String,
+    pub(super) model: Model,
     pub(super) layers: Option<usize>,
     pub(super) data: PathBuf,
     pub(super) bank: PathBuf,
-    pub(super) held_out: Option<usize>,
+    /// The held-out texts to score on, or with `prompts` the model's prompt set.
+    pub(super) held_out: usize,
     pub(super) prompts: bool,
     pub(super) only: Option<String>,
     pub(super) checkpoint: Option<PathBuf>,
@@ -78,40 +78,26 @@ pub(super) struct Args {
     pub(super) out: Option<PathBuf>,
     pub(super) formats: Vec<BfpFormat>,
     pub(super) minutes: Option<f64>,
-    pub(super) min_pcc: Option<f64>,
-    pub(super) min_top1: Option<f64>,
-    pub(super) max_kl: Option<f64>,
+    /// If any of its limits was given; the others are then the usual ones.
+    pub(super) goal: Option<Goal>,
     pub(super) target_gb: Option<f64>,
-}
-
-impl Args {
-    /// Held-out texts scored: some 4,000 positions of SmolLM2's, 2,000 of Glimmer's.
-    pub(super) fn held_out(&self) -> usize {
-        let usual = if self.model == GLIMMER { 32 } else { 16 };
-        self.held_out.unwrap_or(usual)
-    }
-
-    pub(super) fn goal(&self) -> Goal {
-        let usual = Goal::default();
-        Goal {
-            pcc: self.min_pcc.unwrap_or(usual.pcc),
-            top1: self.min_top1.unwrap_or(usual.top1),
-            kl: self.max_kl.unwrap_or(usual.kl),
-        }
-    }
 }
 
 fn named(format: &str) -> Option<BfpFormat> {
     FORMATS.into_iter().find(|f| format_name(*f) == format)
 }
 
+fn goal(a: &mut Args) -> &mut Goal {
+    a.goal.get_or_insert_default()
+}
+
 pub(super) fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut a = Args {
-        model: NAME.into(),
+        model: Model::Host(&SMOLLM2),
         layers: None,
         data: PathBuf::new(),
         bank: PathBuf::new(),
-        held_out: None,
+        held_out: 0,
         prompts: false,
         only: None,
         checkpoint: None,
@@ -125,11 +111,10 @@ pub(super) fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, Strin
         out: None,
         formats: FORMATS.to_vec(),
         minutes: None,
-        min_pcc: None,
-        min_top1: None,
-        max_kl: None,
+        goal: None,
         target_gb: None,
     };
+    let mut held_out = None;
     while let Some(flag) = rest.next() {
         match flag.as_str() {
             "--equalize" => {
@@ -159,16 +144,18 @@ pub(super) fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, Strin
             "--bank" => a.bank = PathBuf::from(value),
             "--out" => a.out = Some(PathBuf::from(value)),
             "--checkpoint" => a.checkpoint = Some(PathBuf::from(value)),
-            "--model" => a.model = value,
+            "--model" => {
+                a.model = Model::named(&value).ok_or(format!("no model {value}\n\n{USAGE}"))?
+            }
             "--layers" => a.layers = Some(count()?),
             "--only" => a.only = Some(value),
-            "--held-out" => a.held_out = Some(count()?),
+            "--held-out" => held_out = Some(count()?),
             "--text" => match count()? {
                 0 => return Err(bad("costs are measured over at least one".into())),
                 n => a.text = n,
             },
             "--fold" => a.fold = Some(count()?),
-            "--card" => a.card = Some(value.parse().map_err(|_| bad("no such card".into()))?),
+            "--card" => a.card = Some(value.parse::<u16>().map_err(|e| bad(e.to_string()))?),
             "--tune" => a.tune = count()?,
             "--all" => a.all = Some(named(&value).ok_or(bad("no such format".into()))?),
             "--formats" => {
@@ -176,9 +163,9 @@ pub(super) fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, Strin
                 a.formats = formats.ok_or(bad("no such format".into()))?;
             }
             "--minutes" => a.minutes = Some(number()?),
-            "--min-pcc" => a.min_pcc = Some(share()?),
-            "--min-top1" => a.min_top1 = Some(share()?),
-            "--max-kl" => a.max_kl = Some(number()?),
+            "--min-pcc" => goal(&mut a).pcc = share()?,
+            "--min-top1" => goal(&mut a).top1 = share()?,
+            "--max-kl" => goal(&mut a).kl = number()?,
             "--target-gb" => a.target_gb = Some(number()?),
             _ => return Err(format!("no option {flag}\n\n{USAGE}")),
         }
@@ -189,9 +176,10 @@ pub(super) fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, Strin
     if a.bank.as_os_str().is_empty() {
         a.bank = a.data.join("bank");
     }
-    if a.prompts && a.held_out.is_some() {
+    if a.prompts && held_out.is_some() {
         return Err("--prompts scores the prompt set, --held-out other texts: one of them".into());
     }
+    a.held_out = held_out.unwrap_or(a.model.held_out());
     Ok(a)
 }
 
@@ -201,6 +189,33 @@ mod tests {
 
     fn of(line: &str) -> Result<Args, String> {
         args(line.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn what_is_not_given_is_the_usual() {
+        let a = of("--data d").unwrap();
+        assert_eq!((a.model.name(), a.held_out), (SMOLLM2.name, 16));
+        assert_eq!((a.bank, a.goal), (PathBuf::from("d/bank"), None));
+        let a = of("--model muse-glimmer-1.5 --data d --bank b --max-kl 0.1").unwrap();
+        assert_eq!((a.held_out, a.bank), (32, PathBuf::from("b")));
+        let goal = a.goal.unwrap();
+        assert_eq!((goal.kl, goal.pcc), (0.1, Goal::default().pcc));
+    }
+
+    #[test]
+    fn what_cannot_be_meant_is_refused() {
+        for (line, why) in [
+            ("", "--data is needed"),
+            ("--data", "--data takes a value"),
+            ("--data d --model gpt", "no model gpt"),
+            ("--data d --prompts --held-out 4", "one of them"),
+            ("--data d --formats bfp4,bf16", "no such format"),
+            ("--data d --min-pcc 99", "a share from 0 to 1"),
+            ("--data d --fast yes", "no option --fast"),
+        ] {
+            let refused = of(line).err().unwrap_or_default();
+            assert!(refused.contains(why), "{line}: {refused}");
+        }
     }
 
     #[test]
