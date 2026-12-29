@@ -95,6 +95,11 @@ fn transformer_data_parallel(
 ) {
     use tt_mnist::transformer as tf;
     let (devices, guards) = open_cards(a, cards);
+    let link = if a.ethernet {
+        tt_mnist::dp::Link::Ethernet
+    } else {
+        tt_mnist::dp::Link::Host
+    };
     let n = cards.len();
     println!(
         "data-parallel over cards {cards:?}: {} sequences a card a step ({} a step), {}:",
@@ -109,7 +114,7 @@ fn transformer_data_parallel(
     );
     let before = burn_tt::tensor_traffic();
     let card = if a.train_trace {
-        tf::train_dp_traced(weights, steps, &devices, a.ethernet)
+        tf::train_dp_traced(weights, steps, &devices, link)
             .unwrap_or_else(|e| panic!("traced data-parallel transformer training failed: {e}"))
     } else if a.ethernet {
         tf::train_dp::<Autodiff<TtBackend>, _>(weights, steps, &devices, &tt_mnist::dp::EthReducer)

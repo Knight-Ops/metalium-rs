@@ -106,7 +106,7 @@ The gates in `tt-tests` share these modules:
 | Module | Contents |
 |---|---|
 | `cnn`, `transformer` | the two models, their fixed initial weights and training loops |
-| `dp` | data-parallel training: `replicate`, `all_reduce_grads`, `step`, and the traced steps `TracedDp` (host) and `TracedDpMesh` (Ethernet) |
+| `dp` | data-parallel training: `replicate`, `all_reduce_grads`, `step`, and the traced steps `TracedDp` (host) and `TracedDpMesh` (Ethernet), `TracedReplicas` being either |
 | `trace` | collects a module's parameters and their updates for a traced step |
 | `precision` | an MLP whose weights and activations take a storage format by name (`burn_tt::storage::NativeStoragePolicy`); see the module's example and [storage formats](../../docs/guide/storage-formats.md) |
 
