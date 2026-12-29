@@ -56,7 +56,8 @@ pub fn build(root: &Path, release: bool, select: &[String]) -> Result<Vec<Built>
     cargo
         .arg("test")
         .args(select)
-        .args(["--no-run", "--message-format=json"])
+        // The artifacts come as JSON on stdout, what the compiler says as text on stderr.
+        .args(["--no-run", "--message-format=json-render-diagnostics"])
         .args(release.then_some("--release"))
         .current_dir(root)
         .stderr(Stdio::inherit());
