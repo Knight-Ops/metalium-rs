@@ -245,15 +245,13 @@ pub(super) fn capture_commands(
     while index < entries.len() {
         let mut entry = entries[index];
         if entry[0] == op::LOOP {
-            let (reps, delta_entries, body_len, gen_step) =
-                tt_isa::dm::validate_loop(&entries[index..])
-                    .map_err(|e| TensorError::Shape(format!("invalid LOOP record ({e})")))?;
-            let total = 1 + delta_entries + body_len;
+            let block = tt_isa::dm::LoopBlock::decode(&entries[index..])
+                .map_err(|e| TensorError::Shape(format!("invalid LOOP record ({e})")))?;
             relative.push(entry);
-            relative.extend_from_slice(&entries[index + 1..index + 1 + delta_entries]);
-            let body = &entries[index + 1 + delta_entries..index + total];
+            relative.extend_from_slice(block.deltas);
+            let body = block.body;
             let mut k = 0;
-            while k < body_len {
+            while k < body.len() {
                 let mut be = body[k];
                 let bn = record::len(be[0]).max(1);
                 if matches!(be[0], op::KERNEL | op::LAUNCH | op::KERNEL_WAIT) {
@@ -271,8 +269,7 @@ pub(super) fn capture_commands(
                 relative.extend_from_slice(&body[k + 1..k + bn]);
                 k += bn;
             }
-            let _ = (reps, gen_step);
-            index += total;
+            index += block.span();
             continue;
         }
         let count = record::len(entry[0]);

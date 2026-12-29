@@ -181,27 +181,10 @@ impl<N: NocId> DataMover<N> {
                     }
                     Ok(())
                 };
-                let (reps, delta_entries, body_len, _gen_step) =
-                    dm::validate_loop(&entries[i..]).map_err(DmError::Invalid)?;
-                let total = 1 + delta_entries + body_len;
-                let mut body = [[0u32; 8]; dm::TRACE_CHUNK_ENTRIES as usize];
-                body[..body_len].copy_from_slice(&entries[i + 1 + delta_entries..i + total]);
-                let deltas = &entries[i + 1..i + 1 + delta_entries];
-                for iter in 0..reps {
-                    if iter > 0 {
-                        for d in deltas {
-                            for pair in d.chunks_exact(2) {
-                                let (pos, step) = (pair[0], pair[1]);
-                                if pos == 0 && step == 0 {
-                                    continue;
-                                }
-                                let (ei, wi) = dm::loop_delta_unpack(pos);
-                                body[ei][wi] = body[ei][wi].wrapping_add(step);
-                            }
-                        }
-                    }
+                let block = dm::LoopBlock::decode(&entries[i..]).map_err(DmError::Invalid)?;
+                block.each(|_, body| {
                     let mut k = 0;
-                    while k < body_len {
+                    while k < body.len() {
                         let n = record::len(body[k][0]).max(1);
                         if n == 1 {
                             check_one(body[k]).map_err(DmError::Invalid)?;
@@ -210,8 +193,9 @@ impl<N: NocId> DataMover<N> {
                         }
                         k += n;
                     }
-                }
-                i += total;
+                    Ok::<_, DmError>(())
+                })?;
+                i += block.span();
                 continue;
             }
             let n = record::len(entries[i][0]);
