@@ -3,7 +3,7 @@
 //!
 //! **What a buffer is.** Every buffer the engine names is either *replicated* -- the same bits on
 //! both cards, each card's copy in its own [`DramBuffers`] -- or a weight's *parts*: the columns of
-//! a `[K, N]` matrix dealt over the cards by [`Engine::place_split`], each segment of a fused
+//! a `[K, N]` matrix dealt over the cards by [`PlacementOps::place_split`], each segment of a fused
 //! matrix (`q | k | v`, `gate | up`) split on its own, so each card holds its share of every
 //! segment and nothing whole: its shares side by side as one tensor (`[q_c | k_c | v_c]`).
 //!
@@ -106,7 +106,10 @@ use tt_kernels::session::Session;
 use tt_kernels::tensor::{DramTensor, Elem};
 
 use crate::error::TtError;
-use crate::server::{BufferId, DramBuffers, Engine};
+use crate::server::engine::ProfileOps;
+#[cfg(doc)]
+use crate::server::engine::{CaptureOps, PlacementOps};
+use crate::server::{BufferId, DramBuffers};
 
 /// Tiles a card's gather reserve grows by at least, of each element (F32, BF16), unless
 /// `TT_TP_RESERVE_TILES` says otherwise: 1,024 F32 tiles are ~4 MB a card. It grows by a gather's
@@ -137,7 +140,7 @@ struct Part {
     cols: usize,
 }
 
-/// A weight dealt over the cards ([`Engine::place_split`]): each card's parts, of one tensor.
+/// A weight dealt over the cards ([`PlacementOps::place_split`]): each card's parts, of one tensor.
 #[derive(Clone, Debug)]
 struct Parts {
     rows: usize,
@@ -206,8 +209,8 @@ struct RowParts {
 }
 
 /// A mixture-of-experts layer's expert matrix dealt over the cards by expert
-/// ([`Engine::place_experts`]): card `c` holds experts `c held..(c + 1) held` and after them one
-/// zero block, `held + 1` blocks along `dim` (1: column blocks, `gate`/`up`; 0: row blocks,
+/// ([`PlacementOps::place_experts`]): card `c` holds experts `c held..(c + 1) held` and after them
+/// one zero block, `held + 1` blocks along `dim` (1: column blocks, `gate`/`up`; 0: row blocks,
 /// `down`), as a tensor of its own `ids[c]`. Read only by a routed product
 /// ([`TpEngine::routed_by_expert`]).
 #[derive(Clone, Debug)]
@@ -292,11 +295,11 @@ pub struct TpEngine<T: Transport> {
     /// columns of them, so they are split again after it.
     split_outputs: HashMap<u64, Vec<(BufferId, Pending)>>,
     /// While a capture is open: other traces' split results its start left split
-    /// ([`Engine::begin_trace`]), joined inside it if an op of it reads them.
+    /// ([`CaptureOps::begin_trace`]), joined inside it if an op of it reads them.
     left_split: Vec<(BufferId, Pending)>,
     /// Each trace's joins of other traces' split results: whole after each replay of it.
     joins: HashMap<u64, Vec<(BufferId, [BufferId; 2])>>,
-    /// Traces' names (`Engine::set_trace_name`), by the engine's number and by each card's
+    /// Traces' names (`ReplayOps::set_trace_name`), by the engine's number and by each card's
     /// session trace (the profile mode's key), kept past a release.
     trace_names: HashMap<u64, String>,
     card_names: [std::collections::BTreeMap<u64, String>; 2],

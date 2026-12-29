@@ -14,7 +14,8 @@ use std::collections::HashMap;
 use burn_backend::ops::FloatTensorOps;
 use burn_tensor::{Tensor, TensorData, TensorPrimitive};
 use burn_tt::distributed::{all_reduce, all_reduce_with, ReduceOp, Transport};
-use burn_tt::{attach, AttachGuard, BufferId, Engine, TtBackend, TtDevice, TtError, TtTensor};
+use burn_tt::engine::{BufferOps, EltwiseOps, EngineInfo, StagedOps};
+use burn_tt::{attach, AttachGuard, BufferId, TtBackend, TtDevice, TtError, TtTensor};
 use tt_kernels::kind;
 
 /// Keeps tensors on the host; models `ADD`, `MUL` and `MUL_SCALAR` in IEEE F32.
@@ -37,13 +38,17 @@ impl HostCard {
     }
 }
 
-impl Engine for HostCard {
-    fn matmul(&mut self, _: &[f32], _: &[f32], _: [usize; 3]) -> Result<Vec<f32>, TtError> {
-        Err(TtError::Device("not used".into()))
-    }
+impl EngineInfo for HostCard {
     fn supports_dram(&self) -> bool {
         true
     }
+}
+impl StagedOps for HostCard {
+    fn matmul(&mut self, _: &[f32], _: &[f32], _: [usize; 3]) -> Result<Vec<f32>, TtError> {
+        Err(TtError::Device("not used".into()))
+    }
+}
+impl BufferOps for HostCard {
     fn upload(&mut self, v: &[f32], r: usize, c: usize) -> Result<BufferId, TtError> {
         Ok(self.insert(v.to_vec(), r, c))
     }
@@ -53,6 +58,8 @@ impl Engine for HostCard {
     fn free(&mut self, id: BufferId) {
         self.live.remove(&id);
     }
+}
+impl EltwiseOps for HostCard {
     fn eltwise(
         &mut self,
         k: u32,
@@ -76,6 +83,10 @@ impl Engine for HostCard {
         Ok((self.insert(out, r, c), [r, c]))
     }
 }
+burn_tt::engine_defaults!(HostCard:
+    PlacementOps, MatmulOps, AttentionOps, CacheOps, RowOps, RowWriteOps, ReduceOps, TopKOps,
+    MoeOps, RoundedOps, CaptureOps, ReplayOps, StateOps, ProfileOps, ProbeOps
+);
 
 fn card(chip: u16) -> (TtDevice, AttachGuard) {
     let device = TtDevice::new(chip);

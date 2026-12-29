@@ -1,0 +1,167 @@
+//! What a mesh of cards does not do, it refuses.
+//!
+//! A `MeshEngine` keeps its tensors on its first card, beside a whole session that could run any op
+//! a card has. An op it does not deal over its cards must be refused, not run there: these are the
+//! 61 methods of `burn_tt::Engine` that only a card's engine has, each called on a mesh of one
+//! dummy card. A call that reached the first card would fail as `Device` (no buffer 0), or succeed.
+
+use burn_tt::engine::*;
+use burn_tt::{
+    BlockArg, Elem, ElementwiseMode, Fidelity, MatmulMode, MeshEngine, SrcRoute, TtError,
+};
+use tt_dummy::{fixture::DEV_FIXTURE, DummyTransport, Fixture};
+use tt_kernels::attention::Placement;
+use tt_kernels::kind;
+use tt_kernels::session::BatchedLayout;
+use tt_kernels::shard::{Chip, Fabric};
+use tt_kernels::tensor::Eltwise;
+use tt_tests::harness::{relay_tile, tensix_tile};
+
+fn mesh() -> MeshEngine<DummyTransport> {
+    let fixture = Fixture::parse(DEV_FIXTURE, None).expect("the dummy's fixture");
+    let card = tt_dummy::open_device(&fixture, 0).expect("dummy card 0");
+    let chip = Chip::new(card, tensix_tile(), relay_tile()).expect("a chip");
+    let fabric = Fabric::new(
+        vec![chip],
+        &[],
+        tt_firmware_images::ROLES,
+        tt_firmware_images::ETH_E1,
+    )
+    .expect("a fabric of one card");
+    MeshEngine::new(fabric, SrcRoute::Tf32FromFp32, Fidelity::HiFi4, 4_000_000)
+        .expect("a mesh of one card")
+}
+
+type Call = fn(&mut dyn Engine) -> Result<(), TtError>;
+
+macro_rules! calls {
+    ($($method:ident($($arg:expr),*);)+) => {
+        [$((stringify!($method), (|e| e.$method($($arg),*).map(drop)) as Call)),+]
+    };
+}
+
+#[test]
+fn a_mesh_refuses_what_only_a_card_does() {
+    let mut mesh = mesh();
+    let refused = calls! {
+        cast_bfp(0, None);
+        cast_bf16_storage(0, true);
+        matmul_dram_at(0, false, 0, false, Fidelity::Lo);
+        matmul_dram_batched_at(0, 0, &[], [32, 32, 32], Fidelity::Lo);
+        matmul_dram_batched_layout(
+            0, 0, &[], [32, 32, 32], BatchedLayout { lhs_padded: false, stacked: true }
+        );
+        delta_rule([0; 6], false, &[], [32, 32], [32, 32]);
+        delta_blocks([0; 8], false, &[], [32, 32], [32, 32]);
+        delta_blocks_raw([0; 6], false, [32; 4]);
+        attention_rows([0; 4], &[], Placement { q_step: [0, 0], o_step: [0, 0], out: [32, 32] }, [32; 4], 1.0, None);
+        attention_online([0; 4], &[], [32; 3], 32, 1.0);
+        attention_bounded(0, &[], &[], [32; 3], [32, 32], 1.0);
+        attention_partials([0; 5], &[], None, [32; 4], [32, 32], 32, 1.0);
+        clear_unprotected_programs();
+        set_spread_capture(true);
+        trace_ops(0);
+        trace_record_id(0);
+        trace_footprint(0);
+        snapshot_state();
+        take_snapshot(&[]);
+        put_snapshot(&[], &[], &[]);
+        copy_into(0, 0);
+        copy_all_into(&[(0, 0)]);
+        rows_to_host(&[]);
+        rows_from_host(&[], &[]);
+        set_profile_buffer(None);
+        profile_generic_trace(0, &[], &[]);
+        set_residency(0);
+        probe_captures();
+        probe_nc_waits();
+        probe_restored_bytes();
+        probe_program_log(true);
+        gddr_free_bytes();
+        host_stage_times();
+        set_count_trace_bytes(true);
+        set_capture_reuse(true);
+        set_l1_region(0);
+    };
+    for (method, call) in refused {
+        let got = call(&mut mesh);
+        assert!(
+            matches!(got, Err(TtError::Unsupported { .. })),
+            "`{method}` on a mesh: {got:?}"
+        );
+    }
+    let profile = mesh.profile_mode(None);
+    assert!(
+        matches!(&profile, Err(TtError::Device(why)) if why.contains("no profile mode")),
+        "`profile_mode` on a mesh"
+    );
+}
+
+/// The rest of the 61 answer that there is nothing, or are composed of the mesh's own ops.
+#[test]
+fn a_mesh_answers_the_rest_without_its_first_card() {
+    let mut mesh = mesh();
+    let e: &mut dyn Engine = &mut mesh;
+    e.claim_thread();
+    e.usable().expect("a mesh reports no broken card");
+    assert_eq!(e.elementwise_mode(), ElementwiseMode::Sfpu);
+    assert_eq!(e.matmul_mode(), MatmulMode::Fast);
+    assert!(e.mesh_group().is_none() && !e.supports_batched_layout());
+    e.place_split(0, 1, &[(0, 0)])
+        .expect("a weight stays whole");
+
+    // Plans, program placement and names are the first card's session's: none is kept or asked.
+    assert!(!e.begin_trace_planned(1).expect("no plan"));
+    e.keep_plan_as(1, "a trace").expect("no plan to keep");
+    assert!(!e.begin_trace_cached(1).expect("no cached plan"));
+    assert!(!e.has_pending_plan().expect("no pending plan"));
+    assert!(!e.clear_scattered_programs().expect("nothing to clear"));
+    assert!(!e.capture_failed());
+    e.set_scratch_sharing(true);
+    e.keep_past_capture(true);
+    e.set_op_label("op");
+    e.set_op_section("section");
+    e.set_trace_name(0, "a trace".into());
+    assert!(e.profile_report().expect("no profile").is_none());
+
+    let a = e.upload(&[1.0; 32 * 32], 32, 32).expect("a matrix");
+    let block = BlockArg {
+        id: a,
+        at: [0, 0],
+        dims: [32, 32],
+    };
+    let double = Eltwise {
+        kind: kind::MUL_SCALAR,
+        scalar: 2.0,
+        scalar2: 0.0,
+    };
+    for bf16 in [false, true] {
+        let made = [
+            e.rms_norm_as(a, None, 1e-6, bf16),
+            e.eltwise_op_as(double, a, None, None, bf16),
+            e.eltwise_blocks_as(double, block, None, None, bf16),
+        ];
+        for made in made {
+            let (made, dims) = made.expect("composed of the op and a cast");
+            assert_eq!(dims, [32, 32]);
+            e.free(made);
+        }
+    }
+    // The products go over the fabric, which counts them.
+    let products = |e: &mut dyn Engine| {
+        let done = e.mesh_execution().expect("a mesh counts its products");
+        done.completed_matmuls.iter().sum::<u64>()
+    };
+    let before = products(e);
+    for out in [Elem::F32, Elem::BF16] {
+        let (made, _) = e
+            .matmul_dram_as(a, false, a, false, out)
+            .expect("the mesh's product, then a cast");
+        e.free(made);
+    }
+    assert_eq!(products(e), before + 2);
+
+    e.begin_trace_planning().expect("the mesh's own capture");
+    let refused = e.begin_trace().expect_err("one capture at a time");
+    assert!(!matches!(refused, TtError::Unsupported { .. }), "{refused}");
+}

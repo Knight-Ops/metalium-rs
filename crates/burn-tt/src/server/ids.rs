@@ -9,7 +9,7 @@ use crate::server::{BufferId, RowGroup};
 
 /// Each buffer the callers have named, as the engine numbers it -- or why it
 /// was never made. Kept on the server thread, one per attachment: a caller
-/// names a result before it exists (B8, asynchronous dispatch), and the
+/// names a result before it exists (asynchronous dispatch), and the
 /// server, running jobs in order, makes it before any job reads it.
 #[derive(Default)]
 pub(crate) struct Ids {

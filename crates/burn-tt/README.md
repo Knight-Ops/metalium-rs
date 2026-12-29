@@ -137,7 +137,7 @@ A few things that surprise:
 | `lib.rs` | `TtBackend`, `TtDevice`, the public names |
 | `ops.rs`, `ops/` | native operations; `generated/ops.rs` routes to them. Never edit it: change `OVERRIDDEN` in `xtask/src/gen_burn.rs` and run `cargo xtask gen-burn-ops` |
 | `fusion/` | the fusers, how a match runs (`execute.rs`), and the custom operations in `Tt`'s stream |
-| `server.rs`, `server/`, `registry.rs`, `opener.rs`, `topology.rs` | the thread that owns a device, its `Engine`s, and how a device is opened. In `server/`: `engine.rs` the trait, `card/engine.rs` and `mesh/engine.rs` its two engines here, `buffers/` the ops over an engine's tensors, `client/` the same ops as the backend queues them |
+| `server.rs`, `server/`, `registry.rs`, `opener.rs`, `topology.rs` | the thread that owns a device, its `Engine`s, and how a device is opened. In `server/`: `engine.rs` and `engine/` the trait, a part a file, with what a card and a mesh share (`SessionBacked`), `card/engine.rs` and `mesh/engine.rs` the rest of those two engines, `buffers/` the ops over an engine's tensors, `client/` the same ops as the backend queues them |
 | `tensor.rs`, `tensor/`, `views.rs`, `storage.rs`, `traffic.rs` | tensors on the host and the card, strided views, physical formats, transfer accounting |
 | `matmul_mode.rs`, `numerics.rs` | the precision scopes |
 | `trace.rs`, `trace/`, `resident.rs` | traces; a data set kept on the card |

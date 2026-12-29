@@ -1,6 +1,6 @@
 //! How much tensor data has crossed between host and device, process-wide.
 //!
-//! The Phase 9 claim is that a steady-state training step moves almost none;
+//! A steady-state training step is to move almost none;
 //! this is what a gate asserts it with. Counted where `burn-tt` moves tensor
 //! data (uploads and downloads), not at the transport, so it says which tensors
 //! fell back to the host rather than how many bytes of descriptors a kernel

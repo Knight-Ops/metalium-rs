@@ -854,7 +854,7 @@ fn with_engine(f: impl FnOnce(&mut Tp<'_>)) {
 
 #[test]
 fn two_cards_run_it_as_the_composition() {
-    use burn_tt::Engine;
+    use burn_tt::engine::{BufferOps, EltwiseOps, ReduceOps};
     with_engine(|e| {
         for (rows, cols, first) in [(1usize, 5usize, 0usize), (1, 17, 2), (3, 70, 5)] {
             let x = e

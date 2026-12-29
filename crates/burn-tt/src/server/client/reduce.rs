@@ -165,7 +165,7 @@ pub(crate) fn top_k_ids(
 }
 
 /// Each row's 16 largest elements with their indices on the device, `[rows, 32]`, or the best of
-/// such pairs, without waiting (`Engine::top_k_pairs`).
+/// such pairs, without waiting (`TopKOps::top_k_pairs`).
 pub(crate) fn top_k_pairs(
     device: TtDevice,
     a: BufferId,
@@ -182,7 +182,7 @@ pub(crate) fn top_k_pairs(
 }
 
 /// Each row's short lists of its largest elements on the device, `dims`, without waiting
-/// (`Engine::top_k_candidates`).
+/// (`TopKOps::top_k_candidates`).
 pub(crate) fn top_k_candidates(
     device: TtDevice,
     a: BufferId,
@@ -198,7 +198,7 @@ pub(crate) fn top_k_candidates(
 }
 
 /// The columns each row of `a` (`[rows, cols]`) leaves out on the device, without waiting
-/// (`Engine::leave_out`).
+/// (`TopKOps::leave_out`).
 pub(crate) fn leave_out(
     device: TtDevice,
     a: BufferId,
@@ -216,7 +216,7 @@ pub(crate) fn leave_out(
 }
 
 /// The ids of each of `rows` rows' `k` largest scores on the device, without waiting
-/// (`Engine::wide_top_k_ids`).
+/// (`TopKOps::wide_top_k_ids`).
 pub(crate) fn wide_top_k_ids(
     device: TtDevice,
     a: BufferId,
@@ -261,7 +261,7 @@ pub(crate) fn rms_norm(
 }
 
 /// [`rms_norm`], its F32 result rounded once to BF16 on the card where `bf16`
-/// (`Engine::rms_norm_as`), without waiting.
+/// (`RoundedOps::rms_norm_as`), without waiting.
 pub(crate) fn rms_norm_as(
     device: TtDevice,
     a: BufferId,
@@ -287,7 +287,7 @@ pub(crate) fn rms_norm_as(
     )
 }
 
-/// A grouped RMSNorm over each group's block of `src` (`Engine::rms_norm_blocks`), without
+/// A grouped RMSNorm over each group's block of `src` (`ReduceOps::rms_norm_blocks`), without
 /// waiting: the result `[rows, at.len() width]`.
 pub(crate) fn rms_norm_blocks(
     device: TtDevice,
@@ -319,7 +319,7 @@ pub(crate) fn rms_norm_blocks(
     )
 }
 
-/// A grouped RMSNorm on the device (`Engine::rms_norm_grouped`), without waiting.
+/// A grouped RMSNorm on the device (`ReduceOps::rms_norm_grouped`), without waiting.
 pub(crate) fn rms_norm_grouped(
     device: TtDevice,
     a: BufferId,
@@ -348,7 +348,7 @@ pub(crate) fn rms_norm_grouped(
     )
 }
 
-/// Each row's `sqrt(mean(a a) + eps)`, `[rows, 1]` F32 (`Engine::rms`, `Session::rms`), without
+/// Each row's `sqrt(mean(a a) + eps)`, `[rows, 1]` F32 (`ReduceOps::rms`, `Session::rms`), without
 /// waiting.
 pub(crate) fn rms_stat(device: TtDevice, a: BufferId, eps: f32) -> (BufferId, [usize; 2]) {
     let [rows, _] = dims_of(a);
@@ -362,7 +362,7 @@ pub(crate) fn rms_stat(device: TtDevice, a: BufferId, eps: f32) -> (BufferId, [u
 }
 
 /// Burn's plain softmax over each row of `x` (of `x * scale`, where given), `x`'s dims, F32, as
-/// one op (`Engine::softmax_short`), without waiting.
+/// one op (`ReduceOps::softmax_short`), without waiting.
 pub(crate) fn softmax_short(
     device: TtDevice,
     x: BufferId,
@@ -380,7 +380,7 @@ pub(crate) fn softmax_short(
     )
 }
 
-/// A router's weights from its picks, `ids`' dims, F32 (`Engine::pick_normalize`), without
+/// A router's weights from its picks, `ids`' dims, F32 (`TopKOps::pick_normalize`), without
 /// waiting.
 pub(crate) fn pick_normalize(
     device: TtDevice,
@@ -398,7 +398,7 @@ pub(crate) fn pick_normalize(
     )
 }
 
-/// A router's choice and weights, `[rows, k]` I32 and F32 (`Engine::top_k_pick_normalize`),
+/// A router's choice and weights, `[rows, k]` I32 and F32 (`TopKOps::top_k_pick_normalize`),
 /// without waiting.
 pub(crate) fn top_k_pick_normalize(
     device: TtDevice,
@@ -423,7 +423,7 @@ pub(crate) fn top_k_pick_normalize(
     [made[0], made[1]]
 }
 
-/// A router's scores, F32 (`Engine::sum_products`), without waiting: `[1, w.cols]` for a column
+/// A router's scores, F32 (`ReduceOps::sum_products`), without waiting: `[1, w.cols]` for a column
 /// `x`, else `[32 n, w.cols]` for `n` columns (column `j`'s in row `32 j`).
 pub(crate) fn sum_products(device: TtDevice, w: BufferId, x: BufferId) -> (BufferId, [usize; 2]) {
     let cols = dims_of(w)[1];
@@ -440,7 +440,7 @@ pub(crate) fn sum_products(device: TtDevice, w: BufferId, x: BufferId) -> (Buffe
     )
 }
 
-/// An L2 clip of each row, `a`'s dims, F32 (`Engine::l2_clip`), without waiting.
+/// An L2 clip of each row, `a`'s dims, F32 (`ReduceOps::l2_clip`), without waiting.
 pub(crate) fn l2_clip(
     device: TtDevice,
     a: BufferId,

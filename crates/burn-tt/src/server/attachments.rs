@@ -31,7 +31,7 @@ pub(super) struct Attached {
     epoch: u32,
     /// Whether the engine keeps tensors on the device, asked once.
     pub(super) supports_dram: Arc<OnceLock<bool>>,
-    /// Whether the engine takes `Engine::matmul_dram_batched_layout`, asked once.
+    /// Whether the engine takes `MatmulOps::matmul_dram_batched_layout`, asked once.
     pub(super) supports_layout: Arc<OnceLock<bool>>,
     pub(super) on_a_mesh: Arc<OnceLock<bool>>,
     /// This attachment's number, unique in the process: what a cache of

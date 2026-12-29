@@ -67,7 +67,7 @@ pub struct Point {
     devices: Vec<TtDevice>,
     file: SnapshotFile,
     key: String,
-    /// The engine's state here (`Engine::snapshot_state`).
+    /// The engine's state here (`StateOps::snapshot_state`).
     start: Vec<u8>,
 }
 

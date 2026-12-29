@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use crate::error::TtError;
 use crate::server::attachments::{ensure_attached, is_attached, with_attached};
+#[cfg(doc)]
+use crate::server::engine::CaptureOps;
 use crate::server::ids::{name, Ids};
 use crate::server::serve::{guarded, tagged, Job, Poison};
 use crate::server::{BufferId, Engine};
@@ -92,8 +94,9 @@ pub(crate) fn run_if_attached<R: Send + 'static>(
     try_run(device, job).ok()
 }
 
-/// [`Engine::keep_past_capture`] in the queue's order, without waiting: `on` holds for what is queued after
-/// it. Nothing for a device that is not attached or has stopped, whose next op says so.
+/// [`CaptureOps::keep_past_capture`] in the queue's order, without waiting: `on` holds for what is
+/// queued after it. Nothing for a device that is not attached or has stopped, whose next op says
+/// so.
 pub(crate) fn keep_past_capture(device: TtDevice, on: bool) {
     if !is_attached(device) {
         return;
@@ -122,7 +125,7 @@ pub(super) fn timed_run<R: Send + 'static>(
     crate::traffic::timed(kind, || run(device, job))
 }
 
-/// An op that makes a buffer, without waiting for it (B8): the result is
+/// An op that makes a buffer, without waiting for it: the result is
 /// named now, `dims` its shape as the caller computes it; the server runs
 /// `op` in order, translating the buffers it reads, and records what it made
 /// -- or, if `op` fails, why, which the first wait on the result reports

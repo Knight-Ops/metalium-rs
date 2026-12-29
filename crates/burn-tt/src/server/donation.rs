@@ -5,9 +5,9 @@ use std::sync::Mutex;
 
 use crate::error::TtError;
 use crate::server::attachments::locked;
-use crate::server::queue::run;
 #[cfg(doc)]
-use crate::server::Engine;
+use crate::server::engine::{CacheOps, RowWriteOps, StateOps};
+use crate::server::queue::run;
 use crate::server::{BlockArg, BufferId};
 use crate::TtDevice;
 use tt_kernels::index::Repeats;
@@ -101,6 +101,10 @@ pub(crate) fn write_state_rows(
     })
 }
 
+/// `table` with `values`' row `i` written at its row `indices[i]`, in place
+/// (`Session::scatter_rows_into`), for a buffer the open capture owns as its state
+/// ([`donate`]). Returns the generation of `table`'s contents after the write: handles made
+/// before it are refused from then on ([`crate::tensor::DramRef::current`]).
 pub(crate) fn scatter_rows_into(
     device: TtDevice,
     table: BufferId,
@@ -113,8 +117,8 @@ pub(crate) fn scatter_rows_into(
     write_rows_in_place(device, table, indices, values, Some((column, repeats)))
 }
 
-/// [`Engine::scatter_row_segments_into`] into `table`, a state of the open capture, in place, as
-/// [`scatter_rows_into`] writes one: the write's generation of `table`.
+/// [`RowWriteOps::scatter_row_segments_into`] into `table`, a state of the open capture, in place,
+/// as [`scatter_rows_into`] writes one: the write's generation of `table`.
 pub(crate) fn scatter_row_segments_into(
     device: TtDevice,
     table: BufferId,
@@ -162,8 +166,8 @@ fn write_rows_in_place(
     Ok(next_generation(table))
 }
 
-/// [`Engine::write_blocks`] into `[cache, positions, values]`'s cache, a state of the open capture,
-/// in place, as [`scatter_rows_into`] writes one: the write's generation of the cache.
+/// [`CacheOps::write_blocks`] into `[cache, positions, values]`'s cache, a state of the open
+/// capture, in place, as [`scatter_rows_into`] writes one: the write's generation of the cache.
 pub(crate) fn write_blocks_into(
     device: TtDevice,
     buffers: [BufferId; 3],
@@ -201,10 +205,10 @@ pub(super) fn next_generation(table: BufferId) -> u64 {
     *n
 }
 
-/// [`Engine::write_row_runs`] into `table`, a state of the open capture ([`donate`]), in place:
-/// a short convolution's state advanced by the step, its window's rows over its own. Returns
-/// the write's generation of `table`, as [`scatter_rows_into`] does. An engine's refusal (a
-/// state placed in parts on two cards) is returned before anything runs.
+/// [`RowWriteOps::write_row_runs`] into `table`, a state of the open capture ([`donate`]), in
+/// place: a short convolution's state advanced by the step, its window's rows over its own. Returns
+/// the write's generation of `table`, as [`scatter_rows_into`] does. An engine's refusal (a state
+/// placed in parts on two cards) is returned before anything runs.
 pub(crate) fn write_row_runs_into(
     device: TtDevice,
     table: BufferId,
@@ -234,7 +238,7 @@ pub fn copy_into(device: TtDevice, src: BufferId, dst: BufferId) -> Result<(), T
     })
 }
 
-/// [`copy_into`] of each `(source, destination)` in one op ([`Engine::copy_all_into`]).
+/// [`copy_into`] of each `(source, destination)` in one op ([`StateOps::copy_all_into`]).
 pub(crate) fn copy_all_into(
     device: TtDevice,
     pairs: Vec<(BufferId, BufferId)>,

@@ -174,7 +174,7 @@ impl DramBuffers {
             }
         }
         // BF16 buffers as they lie: an element-wise op on BF16 operands is its widened op
-        // rounded once (`Session::eltwise3`, roadmap W1), its result BF16.
+        // rounded once (`Session::eltwise3`), its result BF16.
         let ta = self.operand(a)?;
         let tb = b.map(|b| self.operand(b)).transpose()?;
         let tc = c.map(|c| self.operand(c)).transpose()?;
@@ -206,7 +206,7 @@ impl DramBuffers {
         c: Option<BlockArg>,
         out: Option<Elem>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        // BF16 buffers as they lie, as `eltwise_op` reads them (roadmap W1).
+        // BF16 buffers as they lie, as `eltwise_op` reads them.
         let (ta, tb, tc) = (
             self.operand(a.id)?,
             b.map(|b| self.operand(b.id)).transpose()?,

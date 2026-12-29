@@ -9,7 +9,8 @@ use tt_kernels::tensor::{Block, BlockOperand, DramTensor, Elem};
 use super::layout::{covers, meet, merged, rebased};
 use super::{Part, Parts, Pending, Placed, Rows, TpEngine};
 use crate::error::TtError;
-use crate::server::{BlockArg, BufferId, Engine};
+use crate::server::engine::BufferOps;
+use crate::server::{BlockArg, BufferId};
 
 impl<T: Transport> TpEngine<T>
 where

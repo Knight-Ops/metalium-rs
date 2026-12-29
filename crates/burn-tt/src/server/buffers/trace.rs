@@ -2,7 +2,7 @@
 
 use crate::error::TtError;
 #[cfg(doc)]
-use crate::server::Engine;
+use crate::server::engine::StateOps;
 use crate::server::{
     BufferId, DramBuffers, GenericTraceRun, InputPayload, OutputKind, OutputPayload, RowGroup,
     TraceRun,
@@ -137,7 +137,7 @@ impl DramBuffers {
         of.collect()
     }
 
-    /// [`Engine::rows_to_host`].
+    /// [`StateOps::rows_to_host`].
     pub fn rows_to_host<T: tt_device::Transport>(
         &self,
         s: &mut Session<T>,
@@ -146,7 +146,7 @@ impl DramBuffers {
         Ok(s.slots_to_host(&self.row_placements(groups)?)?)
     }
 
-    /// [`Engine::rows_from_host`].
+    /// [`StateOps::rows_from_host`].
     pub fn rows_from_host<T: tt_device::Transport>(
         &self,
         s: &mut Session<T>,
@@ -186,7 +186,8 @@ impl DramBuffers {
         s.copy_into(src_t, dst_t).map_err(TtError::from)
     }
 
-    /// [`Engine::copy_all_into`]: the F32 pairs and the BF16 ones of whole tiles in one op, any other by itself.
+    /// [`StateOps::copy_all_into`]: the F32 pairs and the BF16 ones of whole tiles in one op, any
+    /// other by itself.
     pub fn copy_all_into<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,

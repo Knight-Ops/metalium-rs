@@ -10,7 +10,7 @@ use crate::server::{BoundedSegment, BufferId};
 use crate::TtDevice;
 
 /// The causal depthwise convolution of `x` (`[t, c]`, F32) after `state` with `taps` at
-/// `dilation`, then `epilogue`, `x`'s dims (`Engine::causal_conv`), without waiting.
+/// `dilation`, then `epilogue`, `x`'s dims (`CacheOps::causal_conv`), without waiting.
 pub(crate) fn causal_conv(
     device: TtDevice,
     x: BufferId,
@@ -46,7 +46,7 @@ pub(crate) fn causal_conv(
 }
 
 /// A padded chunk's next convolution state, `[past, c]` (`state`'s dims): the rows of the window
-/// `[state, x]` that `index` names (`Engine::conv_carry`), without waiting.
+/// `[state, x]` that `index` names (`CacheOps::conv_carry`), without waiting.
 pub(crate) fn conv_carry(
     device: TtDevice,
     x: BufferId,
@@ -96,7 +96,7 @@ pub(crate) fn attention_rows(
     )
 }
 
-/// The Gated DeltaNet's delta rule for one token as one op (`Engine::delta_rule`), without
+/// The Gated DeltaNet's delta rule for one token as one op (`AttentionOps::delta_rule`), without
 /// waiting: `[s, q, k, v, decay, beta]`; the heads' output rows `out` and the new state (`s`'s
 /// dims).
 pub(crate) fn delta_rule(
@@ -152,9 +152,9 @@ pub(crate) fn delta_rule_in_place(
     Ok((made, next_generation(s)))
 }
 
-/// The chunkwise delta rule's in-order part as one op (`Engine::delta_blocks`), without waiting:
-/// `[s, w, u, qg, p, kdt, gamma, a]`; the blocks' outputs `out` and the new state
-/// (`s`'s dims).
+/// The chunkwise delta rule's in-order part as one op (`AttentionOps::delta_blocks`), without
+/// waiting: `[s, w, u, qg, p, kdt, gamma, a]`; the blocks' outputs `out` and the new state (`s`'s
+/// dims).
 pub(crate) fn delta_blocks(
     device: TtDevice,
     operands: [BufferId; 8],
@@ -208,8 +208,8 @@ pub(crate) fn delta_blocks_in_place(
     Ok((made, next_generation(s)))
 }
 
-/// The fused raw chunkwise delta rule (`Engine::delta_blocks_raw`), returning token-major output
-/// `[T, vh * vd]` and next state (`s`'s dims).
+/// The fused raw chunkwise delta rule (`AttentionOps::delta_blocks_raw`), returning token-major
+/// output `[T, vh * vd]` and next state (`s`'s dims).
 pub(crate) fn delta_blocks_raw(
     device: TtDevice,
     operands: [BufferId; 6],
@@ -271,7 +271,7 @@ pub(crate) fn delta_blocks_raw_in_place(
     Ok((made, next_generation(s)))
 }
 
-/// Rows that each chose their keys, on the device, without waiting (`Engine::attention_chosen`).
+/// Rows that each chose their keys, on the device, without waiting (`CacheOps::attention_chosen`).
 pub(crate) fn attention_chosen(
     device: TtDevice,
     buffers: [BufferId; 5],
@@ -294,7 +294,7 @@ pub(crate) fn attention_chosen(
 }
 
 /// A copy of a cache laid by block (`dims` as stored) with positions written into it, without
-/// waiting (`Engine::write_blocks`).
+/// waiting (`CacheOps::write_blocks`).
 pub(crate) fn write_blocks(
     device: TtDevice,
     buffers: [BufferId; 3],
@@ -317,7 +317,7 @@ pub(crate) fn write_blocks(
     )
 }
 
-/// Blocks of a cache laid by block, as rows, without waiting (`Engine::take_blocks`).
+/// Blocks of a cache laid by block, as rows, without waiting (`CacheOps::take_blocks`).
 pub(crate) fn take_blocks(
     device: TtDevice,
     cache: BufferId,

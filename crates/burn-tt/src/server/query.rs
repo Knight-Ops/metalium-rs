@@ -2,6 +2,8 @@
 
 use crate::error::TtError;
 use crate::server::attachments::{ensure_attached, with_attached};
+#[cfg(doc)]
+use crate::server::engine::EngineInfo;
 use crate::server::queue::{run, run_if_attached};
 #[cfg(doc)]
 use crate::server::{matmul_dram_batched_layout, Engine};
@@ -58,7 +60,7 @@ pub(crate) fn supports_dram(device: TtDevice) -> bool {
     *known.get_or_init(|| run(device, |engine, _| engine.supports_dram()))
 }
 
-/// How many cards `device`'s engine computes on ([`Engine::cards`]).
+/// How many cards `device`'s engine computes on ([`EngineInfo::cards`]).
 pub(crate) fn cards(device: TtDevice) -> usize {
     run(device, |engine, _| engine.cards())
 }
@@ -100,7 +102,7 @@ pub(crate) fn attachable(device: TtDevice) -> bool {
 }
 
 /// Everything `device`'s engine has moved across its transport so far, if it
-/// can say ([`Engine::device_traffic`]). Queued behind every job already sent,
+/// can say ([`EngineInfo::device_traffic`]). Queued behind every job already sent,
 /// frees included, so it counts all of them.
 ///
 /// `None` for a device with no engine, which this does not attach.
@@ -115,7 +117,8 @@ pub fn mesh_execution(device: TtDevice) -> Option<tt_kernels::shard::FabricExecu
 
 #[cfg(test)]
 mod tests {
-    use crate::server::{attach, unsupported, Engine};
+    use crate::server::engine::{EngineInfo, StagedOps};
+    use crate::server::{attach, unsupported};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
     use tt_kernels::matmul::Fidelity;
@@ -128,11 +131,13 @@ mod tests {
             mode: ElementwiseMode,
             queries: Arc<AtomicU64>,
         }
-        impl Engine for Mock {
+        impl EngineInfo for Mock {
             fn elementwise_mode(&self) -> ElementwiseMode {
                 self.queries.fetch_add(1, Ordering::Relaxed);
                 self.mode
             }
+        }
+        impl StagedOps for Mock {
             fn matmul(
                 &mut self,
                 _a: &[f32],
@@ -142,6 +147,11 @@ mod tests {
                 Err(unsupported())
             }
         }
+        crate::engine_defaults!(Mock:
+            BufferOps, PlacementOps, MatmulOps, AttentionOps, CacheOps, RowOps, RowWriteOps,
+            ReduceOps, TopKOps, MoeOps, EltwiseOps, RoundedOps, CaptureOps, ReplayOps, StateOps,
+            ProfileOps, ProbeOps
+        );
         let device = TtDevice::new(u16::MAX);
         let mode = ElementwiseMode::Matrix {
             precision: SrcPrecision::Tf32,

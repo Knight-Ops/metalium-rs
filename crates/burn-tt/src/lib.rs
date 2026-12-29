@@ -119,6 +119,7 @@ pub use report::{
     host_ok, report, report_reset, server_report, server_report_reset, set_strict, strict,
     strictly, with_report, OpStat, Report, ServerStat,
 };
+pub use server::engine;
 pub use server::{
     attach, attach_together, device_traffic, mesh_execution, AttachGuard, BlockArg, BoundedSegment,
     BufferId, CardEngine, DramBuffers, Elem, Engine, EngineSnapshot, GenericTraceRun, InputPayload,

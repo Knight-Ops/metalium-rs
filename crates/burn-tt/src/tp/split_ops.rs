@@ -11,7 +11,8 @@ use super::layout::{meet, merged};
 use super::probes::{FUSED_ADDS, PICK_LOCAL, SUM_ONE_BLOCK};
 use super::{intern, reduces, CardCols, Part, Pending, Placed, TpEngine, PICK};
 use crate::error::TtError;
-use crate::server::{BlockArg, BufferId, DramBuffers, Engine};
+use crate::server::engine::BufferOps;
+use crate::server::{BlockArg, BufferId, DramBuffers};
 
 impl<T: Transport> TpEngine<T>
 where

@@ -42,7 +42,7 @@ pub(crate) fn matmul_dram(
     })
 }
 
-/// [`matmul_dram`] with a BF16 result (roadmap W1) or a BFP8 one (`Engine::matmul_dram_as`), without
+/// [`matmul_dram`] with a BF16 result or a BFP8 one (`MatmulOps::matmul_dram_as`), without
 /// waiting. At a fidelity override, the product at it narrowed once, which the native one is.
 pub(crate) fn matmul_dram_as(
     device: TtDevice,

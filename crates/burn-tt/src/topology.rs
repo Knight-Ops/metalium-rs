@@ -6,7 +6,7 @@
 //! the `TT_TOPOLOGY` environment variable through [`Topology::from_env`].
 //!
 //! What each gives today:
-//! * [`Topology::Single`]: one card, tensors resident in its GDDR (Phase 9),
+//! * [`Topology::Single`]: one card, tensors resident in its GDDR,
 //!   every supported op on the device, on one Tensix tile or many
 //!   ([`TileChoice`]; `TT_TILES` through [`tiles_from_env`]).
 //! * [`Topology::Cards`]: matmuls split along `N` across the cabled cards over

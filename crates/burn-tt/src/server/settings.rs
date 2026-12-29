@@ -3,10 +3,10 @@
 use crate::error::TtError;
 use tt_kernels::session::Session;
 
-/// The spread of an eager op on a multi-tile session unless `TT_SPREAD` says otherwise: on
-/// every tile, ResNet-18 146 ms against 232 at `all` and ViT-Tiny 116 against 223
-/// (2026-10-27), and the `tt-mnist` transformer's training 9.4 against 12.4 ms a step
-/// (2026-11-09; `docs/learnings/performance-log.md`, "Training on every tile").
+/// The spread of an eager op on a multi-tile session unless `TT_SPREAD` says otherwise: with
+/// every tile open, ResNet-18 takes 146 ms against 232 at `all`, ViT-Tiny 116 against 223, and a
+/// training step of the `tt-mnist` transformer 9.4 against 12.4
+/// (`docs/learnings/performance-log.md`, "Training on every tile").
 pub(crate) const EAGER_SPREAD: tt_kernels::session::Spread =
     tt_kernels::session::Spread::Work { share: 64, min: 4 };
 
@@ -46,8 +46,6 @@ pub(super) fn refuse_retired_settings(get: impl Fn(&str) -> Option<String>) -> R
     Ok(())
 }
 
-/// A factory that opens `/dev/tenstorrent/{device.chip}` as a [`Session`] computing on
-/// `tile` through `route` at `fidelity`, with an immutable arithmetic selection.
 /// A card's session as every engine on silicon runs it: the environment's settings applied
 /// (`TT_PIPELINE`, `TT_SPREAD`, `TT_HOST_DMA`, `TT_TILIZE`; retired ones refused by name).
 pub(crate) fn configure_session<T: tt_device::Transport>(

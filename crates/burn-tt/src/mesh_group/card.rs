@@ -15,6 +15,7 @@ use super::{
     mesh_err, Begin, EngineSend, GroupConfig, GroupJob, GroupOps, GroupRun, GroupSnapshot, SlotJob,
 };
 use crate::error::TtError;
+use crate::server::engine::ProfileOps;
 use crate::server::{
     BufferId, CardEngine, DramBuffers, Engine, GenericTraceRun, Serve, SessionSlot,
 };

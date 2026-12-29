@@ -3,8 +3,11 @@
 mod engine;
 
 use crate::error::TtError;
+#[cfg(doc)]
+use crate::server::engine::EngineInfo;
+use crate::server::engine::ProfileOps;
 use crate::server::settings::configure_session;
-use crate::server::{DramBuffers, Engine, Serve};
+use crate::server::{DramBuffers, Serve};
 use crate::{MatmulMode, TtDevice};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::matrix_eltwise::ElementwiseMode;
@@ -54,7 +57,7 @@ pub trait SessionSlot {
     fn mesh_group(&mut self) -> Option<&mut dyn crate::mesh_group::GroupOps> {
         None
     }
-    /// Whether what the session is part of still works ([`Engine::usable`]).
+    /// Whether what the session is part of still works ([`EngineInfo::usable`]).
     fn usable(&mut self) -> Result<(), TtError> {
         Ok(())
     }
@@ -92,7 +95,7 @@ pub(crate) fn card_engine_with_elementwise<O: crate::opener::CardOpener>(
         let mut session = opener
             .open(device.chip, tile)
             .map_err(|e| crate::error::open_error(device.chip, e))?;
-        // Tensors live in GDDR (Phase 9). Bit-identical to the host-staged path
+        // Tensors live in GDDR. Bit-identical to the host-staged path
         // (`step18_dram_matmul`), so on by default.
         session
             .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)

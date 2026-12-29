@@ -592,7 +592,7 @@ fn the_traced_router_is_joined_bit_for_bit() {
 #[cfg(not(feature = "silicon"))]
 #[test]
 fn two_cards_run_the_router_as_the_composition() {
-    use burn_tt::Engine;
+    use burn_tt::engine::{BufferOps, EltwiseOps, ReduceOps, TopKOps};
     use tt_kernels::matmul::{Fidelity, SrcRoute};
     use tt_kernels::session::Session;
     use tt_kernels::sfpu::reduce::{Axis, ReduceOp};

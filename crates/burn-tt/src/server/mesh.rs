@@ -5,8 +5,11 @@ mod engine;
 use crate::error::TtError;
 #[cfg(doc)]
 use crate::server::attach;
+use crate::server::engine::BufferOps;
+#[cfg(doc)]
+use crate::server::engine::EngineInfo;
 use crate::server::settings::refuse_retired_settings;
-use crate::server::{BufferId, DramBuffers, Engine, Serve};
+use crate::server::{BufferId, DramBuffers, Serve};
 use crate::MatmulMode;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::matrix_eltwise::ElementwiseMode;
@@ -24,7 +27,7 @@ pub struct MeshEngine<T: tt_device::Transport> {
     pub fidelity: Fidelity,
     pub budget: u64,
     buffers: DramBuffers,
-    /// The math mode every chip's session runs in ([`Engine::set_math_mode`]).
+    /// The math mode every chip's session runs in ([`EngineInfo::set_math_mode`]).
     mode: tt_kernels::sfpu::approx::MathMode,
 }
 

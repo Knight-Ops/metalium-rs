@@ -5,12 +5,10 @@ use std::sync::Arc;
 use crate::error::TtError;
 use crate::server::attachments::with_attached;
 #[cfg(doc)]
-use crate::server::donation::donate;
+use crate::server::engine::{BufferOps, PlacementOps};
 use crate::server::ids::forget;
 use crate::server::queue::{submit, try_run};
 use crate::server::serve::timed_job;
-#[cfg(doc)]
-use crate::server::Engine;
 use crate::server::{BlockArg, BufferId};
 use crate::TtDevice;
 use tt_kernels::tensor::Elem;
@@ -91,8 +89,8 @@ pub(crate) fn upload(
     .0
 }
 
-/// A host matrix uploaded dealt by expert ([`Engine::store_experts`]), stored as `format` or F32,
-/// without waiting: `values` is a host tensor's row-major F32 data, shared, not copied.
+/// A host matrix uploaded dealt by expert ([`PlacementOps::store_experts`]), stored as `format` or
+/// F32, without waiting: `values` is a host tensor's row-major F32 data, shared, not copied.
 pub(crate) fn store_experts(
     device: TtDevice,
     values: Arc<burn_backend::TensorData>,
@@ -122,7 +120,7 @@ pub(crate) fn store_experts(
     .0
 }
 
-/// [`upload`] stored as `format`, packed on the host ([`Engine::upload_bfp`]), without waiting:
+/// [`upload`] stored as `format`, packed on the host ([`BufferOps::upload_bfp`]), without waiting:
 /// `values` is a host tensor's row-major F32 data, shared, not copied.
 pub(crate) fn upload_bfp(
     device: TtDevice,
@@ -285,7 +283,7 @@ pub(crate) fn cast_bfp(
     )
 }
 
-/// [`Engine::cast_bf16_storage`]: `id` stored as BF16, or widened back to F32.
+/// [`PlacementOps::cast_bf16_storage`]: `id` stored as BF16, or widened back to F32.
 pub(crate) fn cast_bf16_storage(
     device: TtDevice,
     id: BufferId,
@@ -416,11 +414,7 @@ pub(crate) fn zeros(
     )
 }
 
-/// `table` with `values`' row `i` written at its row `indices[i]`, in place
-/// (`Session::scatter_rows_into`), for a buffer the open capture owns as its state
-/// ([`donate`]). Returns the generation of `table`'s contents after the write: handles made
-/// before it are refused from then on ([`crate::tensor::DramRef::current`]).
-/// [`Engine::place_split`] for buffer `id`, waited for.
+/// [`PlacementOps::place_split`] for buffer `id`, waited for.
 pub(crate) fn place_split(
     device: TtDevice,
     id: BufferId,
@@ -433,7 +427,7 @@ pub(crate) fn place_split(
     })?
 }
 
-/// [`Engine::place_experts`] for buffer `id`, waited for.
+/// [`PlacementOps::place_experts`] for buffer `id`, waited for.
 pub(crate) fn place_experts(
     device: TtDevice,
     id: BufferId,
@@ -446,7 +440,7 @@ pub(crate) fn place_experts(
     })?
 }
 
-/// [`Engine::place_heads`] for buffer `id`, waited for.
+/// [`PlacementOps::place_heads`] for buffer `id`, waited for.
 pub(crate) fn place_heads(device: TtDevice, id: BufferId, unit: usize) -> Result<(), TtError> {
     try_run(device, move |engine, ids| {
         ids.healthy()?;
@@ -456,7 +450,8 @@ pub(crate) fn place_heads(device: TtDevice, id: BufferId, unit: usize) -> Result
 
 #[cfg(test)]
 mod tests {
-    use crate::server::{attach, unsupported, Engine};
+    use crate::server::engine::StagedOps;
+    use crate::server::{attach, unsupported};
 
     /// A BF16 download, like the others, reports the attachment's first failure
     /// even though it reads a buffer that was never touched by it.
@@ -464,11 +459,12 @@ mod tests {
     fn a_bf16_download_reports_the_sticky_failure() {
         use super::*;
         struct Idle;
-        impl Engine for Idle {
+        impl StagedOps for Idle {
             fn matmul(&mut self, _: &[f32], _: &[f32], _: [usize; 3]) -> Result<Vec<f32>, TtError> {
                 Err(unsupported())
             }
         }
+        crate::engine_defaults!(Idle);
         let device = TtDevice::new(u16::MAX - 1);
         let guard = attach(device, |serve| {
             serve.serve(&mut Idle);

@@ -231,15 +231,12 @@ release silicon bench non-regression.
 
 ## Wave 3 — `burn-tt` architecture, dispatch perf & trait consolidation (5 parallel agents)
 
-### `W3.A` — `Engine` sub-traits, `SessionBacked` trait, fast-path dispatch & `BurnTtConfig`
+### `W3.A` — fast-path dispatch & `BurnTtConfig`
 - **Owned files:** `crates/burn-tt/src/{config.rs (new),error.rs,numerics.rs,matmul_mode.rs,registry.rs,topology.rs,report.rs,traffic.rs,profile.rs,probe.rs}`, `crates/burn-tt/src/server.rs` and `crates/burn-tt/src/server/**`.
 - **Scope:**
   - Introduce newtypes `BufferId(u64)`, `TraceId(u64)`, `AttachSerial(u64)`, `WriteGen(u64)`.
   - Create `BurnTtConfig` consolidating all 31 `env::var` reads (and unifying `TT_PROFILE` directory naming across `server`, `tp`, and `mesh_group`).
   - Fix `with_numerics` and `with_matmul_mode` so settings propagate across `Fusion<TtBackend>`'s worker thread (closes `roadmap.md` item).
-  - Split ~160-method `Engine` into focused sub-traits + `trait SessionBacked` collapsing `CardEngine` (1,330L) and `MeshEngine` (1,018L, 78 of their 91 shared methods have the same body) forwarding boilerplate. The 61 methods only `CardEngine` has must keep falling to the trait's defaults on a mesh: a blanket implementation would run them on its first card.
-    `server/engine.rs`, `server/card/engine.rs` and `server/mesh/engine.rs` hold one item each, and are cut with
-    this split.
   - **Perf fix:** collapse double-boxed `Box<dyn FnOnce>` in `server/queue.rs`'s `submit` to a single allocation / compact `Command` enum and guard `report`/`traffic` global `Mutex` locks + 3× `Instant::now()` behind a relaxed `AtomicBool` fast path.
   - Replace 31 `too_many_arguments` and `bf16`/`store`/`mean` `bool` soup with `*Params`/enums; encapsulate `CardEngine`/`MeshEngine` fields; remove `Box::leak` interner in `profile.rs`, `u64::MAX` sentinel in `HOST_INPUTS_NS`, and `DramBuffers::matrix_eltwise` unwraps.
 - **Gate:** `cargo test -p burn-tt` + `cargo xtask conformance --release` + host dispatch overhead micro-check.
@@ -258,7 +255,6 @@ release silicon bench non-regression.
 - **Owned files:** `crates/burn-tt/src/tp.rs`, `crates/burn-tt/src/tp/{engine,experts,gather,heads,layout,place,probes,product,reserve,run,split_ops}.rs`.
 - **Scope:**
   - Break up 184-LOC `row_product` (`crates/burn-tt/src/tp/product.rs`).
-  - `crates/burn-tt/src/tp/engine.rs` is one item, the 2,235-line `impl Engine for TpEngine<T>`, which no move can cut: it becomes one impl a sub-trait when `W3.A` cuts `Engine` into them.
   - Box cold variants of `tp::Placed` (shrinking 95%-case `Rep` from ~80B to 24B).
   - Gate 15+ fault-injection `probe_*` hooks/statics behind `#[cfg(any(test, feature = "test-probes"))]`.
   - Replace `ROW_PARALLEL: AtomicU8`, `dim: usize`, `PartDims` tuple, 4× `try_into().map_err(|_| unreachable!()).unwrap()`, `Box::leak` interner, `#![allow(clippy::needless_range_loop)]`, and 5 `too_many_arguments`.

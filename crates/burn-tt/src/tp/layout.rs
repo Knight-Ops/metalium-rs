@@ -17,12 +17,12 @@ pub(super) fn rebased(c0: usize, col0: usize) -> usize {
 static ROW_PARALLEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// The one-card oracle of the Megatron layout, on any topology: with `on`, a weight
-/// placed along its rows (`Llama::place_split`'s `o` and `down`, `Engine::place_split` with `dim`
-/// 0) is held on one card as two `K` row blocks split where two cards would split it, and every
-/// product over it is the two halves' partials, each from zero in the product's own order, added
-/// in F32 (the first half first) and rounded once at the pack to the product's element
-/// (`Session::matmul_dram_halves_as`): the arithmetic two cards run in the Megatron layout, bit
-/// for bit. Off (the default), one card's products are one `K` chain, as always. Overrides
+/// placed along its rows (`Llama::place_split`'s `o` and `down`, `PlacementOps::place_split` with
+/// `dim` 0) is held on one card as two `K` row blocks split where two cards would split it, and
+/// every product over it is the two halves' partials, each from zero in the product's own order,
+/// added in F32 (the first half first) and rounded once at the pack to the product's element
+/// (`Session::matmul_dram_halves_as`): the arithmetic two cards run in the Megatron layout, bit for
+/// bit. Off (the default), one card's products are one `K` chain, as always. Overrides
 /// `TT_ROW_PARALLEL` (`halves`, or `chain`, the default). Process-wide; read when a weight is
 /// placed (a model's load), so set it before.
 pub fn set_row_parallel_halves(on: bool) {

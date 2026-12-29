@@ -96,7 +96,7 @@ pub trait GroupOps {
     /// ops spread over the units or not (`Session::set_spread_capture`).
     fn repack_programs(&mut self, cards: &[usize], spread: bool) -> Result<(), TtError>;
     fn set_spread_capture(&mut self, cards: &[usize], on: bool);
-    /// [`crate::server::Engine::set_scratch_sharing`], on `cards`.
+    /// [`crate::server::engine::CaptureOps::set_scratch_sharing`], on `cards`.
     fn set_scratch_sharing(&mut self, cards: &[usize], on: bool);
     /// Close it: the trace's number.
     fn end_trace(&mut self) -> Result<u64, TtError>;
@@ -105,8 +105,8 @@ pub trait GroupOps {
     fn replay(&mut self, jobs: &[GroupJob]) -> Result<Vec<GroupRun>, TtError>;
     /// Release a trace.
     fn release(&mut self, trace: u64);
-    /// [`crate::server::Engine::snapshot_state`] of each of `cards`, how the mesh is joined, and the
-    /// number its next trace gets.
+    /// [`crate::server::engine::StateOps::snapshot_state`] of each of `cards`, how the mesh is
+    /// joined, and the number its next trace gets.
     fn snapshot_state(&mut self, cards: &[usize]) -> Result<Vec<u8>, TtError>;
     /// What was made on `cards` since they were `start`, by card in their order. Refused where a trace
     /// is on one of them and on another card.
