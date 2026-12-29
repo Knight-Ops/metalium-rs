@@ -13,6 +13,7 @@ use tt_layout::bfp::BfpFormat;
 use tt_models::quant::{Format, Kept, QuantManifest};
 
 use crate::bank::{bf16, plan_format, Bank, Held};
+use crate::files::{at, map, write_tensors};
 use crate::stages::{Matrix, Whole};
 
 /// A tensor of the file that is not the base's: its type, shape and bytes.
@@ -41,7 +42,6 @@ pub fn write<M: Whole>(
     formats: &BTreeMap<String, BfpFormat>,
     chosen: Chosen,
 ) -> Result<(), String> {
-    let at = |p: &Path, e: String| format!("{}: {e}", p.display());
     let replaced: BTreeMap<String, Replaced> = model
         .parameters()
         .iter()
@@ -64,7 +64,7 @@ pub fn write<M: Whole>(
             }
         })
         .collect();
-    std::fs::create_dir_all(out).map_err(|e| at(out, e.to_string()))?;
+    std::fs::create_dir_all(out).map_err(at(out))?;
     splice(origin.source, &out.join("model.safetensors"), &replaced)?;
     manifest(origin.model, origin.calibration, formats, chosen).write(out)
 }
@@ -135,15 +135,13 @@ pub fn write_changed(
     formats: &BTreeMap<String, BfpFormat>,
     chosen: Chosen,
 ) -> Result<(), String> {
-    let at = |p: &Path, e: String| format!("{}: {e}", p.display());
     let coarse = matrices.iter().filter_map(|m| {
         let format = *formats.get(&m.stored)?;
         (format != BfpFormat::Bfp8).then(|| Ok((file_name(&m.name), Turned(bank.held(m, format)?))))
     });
     let coarse = coarse.collect::<Result<Vec<_>, String>>()?;
-    std::fs::create_dir_all(out).map_err(|e| at(out, e.to_string()))?;
-    let path = out.join("model.safetensors");
-    safetensors::serialize_to_file(coarse, None, &path).map_err(|e| at(&path, e.to_string()))?;
+    std::fs::create_dir_all(out).map_err(at(out))?;
+    write_tensors(&out.join("model.safetensors"), coarse, None)?;
     let index = &bank.index;
     let (name, calibration) = (index.model.clone(), index.calibration.clone());
     manifest(name, calibration, formats, chosen).write(out)
@@ -155,19 +153,13 @@ pub fn write_changed(
 /// An FP8 matrix's scales (`<name>_scale`, `<name>_scale_inv`) are left out with its codes, since a
 /// reader would apply them to the new values. Every other tensor keeps its own type and bytes.
 fn splice(source: &Path, path: &Path, replaced: &BTreeMap<String, Replaced>) -> Result<(), String> {
-    let at = |p: &Path, e: String| format!("{}: {e}", p.display());
-    let file = std::fs::File::open(source).map_err(|e| at(source, e.to_string()))?;
-    // SAFETY: the pinned checkpoint is read-only and verified; nothing writes it while mapped.
-    let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| at(source, e.to_string()))?;
-    let base =
-        safetensors::SafeTensors::deserialize(&map).map_err(|e| at(source, e.to_string()))?;
+    let map = map(source)?;
+    let base = safetensors::SafeTensors::deserialize(&map).map_err(at(source))?;
     for (name, (_, dims, _)) in replaced {
-        let t = base.tensor(name).map_err(|e| at(source, e.to_string()))?;
+        let t = base.tensor(name).map_err(at(source))?;
         if t.shape() != dims {
-            return Err(at(
-                source,
-                format!("'{name}' is {:?}, not {dims:?}", t.shape()),
-            ));
+            let shape = t.shape();
+            return Err(at(source)(format!("'{name}' is {shape:?}, not {dims:?}")));
         }
     }
     let scales = |name: &str| {
@@ -188,7 +180,7 @@ fn splice(source: &Path, path: &Path, replaced: &BTreeMap<String, Replaced>) -> 
                 };
                 (name, view)
             });
-    safetensors::serialize_to_file(views, None, path).map_err(|e| at(path, e.to_string()))
+    write_tensors(path, views, None)
 }
 
 #[cfg(test)]

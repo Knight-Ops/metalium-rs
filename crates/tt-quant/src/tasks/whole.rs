@@ -14,8 +14,9 @@ use tt_quant::bank::{format_name, Bank, Method, METHODS};
 use tt_quant::bench::{held_name, hold, Held, Judge, Score};
 use tt_quant::card::{batch_of, Card};
 use tt_quant::checkpoint;
+use tt_quant::files::{self, write_json};
 use tt_quant::refine::{refine, Host, Options};
-use tt_quant::solve::{frontier, sensitivity, Unit};
+use tt_quant::solve::{frontier, sensitivity, unmeasured, Unit};
 use tt_quant::stages::{llama_matrices, Matrix, Stages, Whole};
 
 use super::mixes::{chosen, describe, scores, search, sensitivity_file, tokens};
@@ -38,17 +39,17 @@ pub(crate) fn solve(a: &Args) -> Result<(), String> {
     let bank = Bank::open(&a.bank)?;
     let model = model(bank.index.equalized)?;
     let path = sensitivity_file(a);
-    let units: Vec<Unit> = match std::fs::read(&path) {
-        Ok(kept) => serde_json::from_slice(&kept).map_err(|e| e.to_string())?,
-        Err(_) => {
+    let matrices = model.matrices();
+    let kept: Option<Vec<Unit>> = files::kept(&path)?;
+    let units = match kept.filter(|u| unmeasured(u, &matrices).is_empty()) {
+        Some(units) => units,
+        None => {
             let units = sensitivity(&model, &bank, &spread(&text, a.text))?;
-            let kept = serde_json::to_vec_pretty(&units).map_err(|e| e.to_string())?;
-            std::fs::write(&path, kept).map_err(|e| e.to_string())?;
+            write_json(&path, &units)?;
             units
         }
     };
     let set = scored(&held_out, a)?;
-    let matrices = model.matrices();
     let judge = Judge::new(&model, cases, &set);
     let mixes = frontier(&units);
     let mut scores = scores(a, &units, &tokens(&set))?;

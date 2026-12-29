@@ -3,7 +3,7 @@
 use burn_tt::TtDevice;
 use tt_models::glimmer::MUSE_GLIMMER_1_5;
 use tt_models::prompt_sets::{muse_glimmer_1_5, smollm2_1_7b, Case};
-use tt_quant::bank::{format_name, Bank, Method, METHODS};
+use tt_quant::bank::{self, format_name, Bank, Method, METHODS};
 use tt_quant::calibrate::{self, Sequence};
 use tt_quant::card::{batch_of, SIDE};
 use tt_quant::glimmer::{calibrator, Streamed};
@@ -80,21 +80,17 @@ fn run<M: Stages>(
     if task == Task::Moments {
         return held.fill(model, set, to, &mut on);
     }
-    let tokens = set.iter().map(|s| s.tokens.len()).sum();
-    let of = (&*held.index.calibration, tokens);
-    let bank = Bank::build(
-        &a.bank,
-        &a.model,
-        model,
-        to,
-        &a.formats,
-        of,
-        a.equalize,
-        |layer| {
-            held.fill(model, set, layer + 1, &mut on)?;
-            held.read(layer)
-        },
-    )?;
+    let of = bank::Index {
+        model: held.index.model.clone(),
+        calibration: held.index.calibration.clone(),
+        calibration_tokens: set.iter().map(|s| s.tokens.len()).sum(),
+        equalized: a.equalize,
+        ..Default::default()
+    };
+    let bank = Bank::build(&a.bank, of, model, to, &a.formats, |layer| {
+        held.fill(model, set, layer + 1, &mut on)?;
+        held.read(layer)
+    })?;
     let matrices: Vec<Matrix> = model.matrices();
     let matrices: Vec<&Matrix> = matrices.iter().filter(|m| m.layer < to).collect();
     // The squared error of a product as a share of its square, by kind (geometric mean).

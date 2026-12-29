@@ -12,6 +12,7 @@ use tt_models::llama::Precision;
 use tt_models::prompt_sets::muse_glimmer_1_5;
 use tt_quant::bank::Bank;
 use tt_quant::checkpoint;
+use tt_quant::files::{self, write_json};
 use tt_quant::glimmer::{self, costs, every_fourth, Asked, Original, Scorer};
 use tt_quant::solve::{frontier, stored, Unit};
 
@@ -28,7 +29,7 @@ fn asked(a: &Args) -> Result<Asked, String> {
         return Ok(Asked::cases(cases));
     }
     let text = held_out(a, cases)?;
-    Ok(Asked::spread(text.into_iter().map(|s| s.tokens).collect()))
+    Asked::spread(text.into_iter().map(|s| s.tokens).collect())
 }
 
 /// The original Glimmer's answers to them, which [`solve_on_cards`] holds mixes to.
@@ -79,10 +80,7 @@ pub(crate) fn solve_on_cards(a: &Args) -> Result<(), String> {
     let original =
         original.ok_or("the original's answers to these texts are missing: run original")?;
     let path = sensitivity_file(a);
-    let kept: Vec<Unit> = match std::fs::read(&path) {
-        Ok(kept) => serde_json::from_slice(&kept).map_err(|e| e.to_string())?,
-        Err(_) => Vec::new(),
-    };
+    let kept: Vec<Unit> = files::kept(&path)?.unwrap_or_default();
     let base = Checkpoint::muse_glimmer_1_5(depth).map_err(|e| e.to_string())?;
     let devices = [0, 1].map(TtDevice::new);
     let config = PairConfig {
@@ -123,8 +121,7 @@ pub(crate) fn solve_on_cards(a: &Args) -> Result<(), String> {
             &text,
             kept,
             |u| {
-                let kept = serde_json::to_vec_pretty(u).map_err(|e| e.to_string())?;
-                std::fs::write(&path, kept).map_err(|e| e.to_string())?;
+                write_json(&path, u)?;
                 if u.len() < all {
                     in_time(&format!("{} of {all} matrices", u.len()))?;
                 }

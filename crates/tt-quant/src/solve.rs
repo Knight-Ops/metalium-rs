@@ -18,6 +18,7 @@ use tt_layout::bfp::BfpFormat;
 use crate::bank::{Bank, Method};
 use crate::bench::{divergence, hold};
 use crate::calibrate::Sequence;
+use crate::files::{at, read_json};
 use crate::stages::{Matrix, Whole};
 
 /// GDDR bytes of a `[k, n]` matrix in `format`.
@@ -58,20 +59,23 @@ pub fn stored(matrices: &[Matrix]) -> Vec<(String, Vec<&Matrix>)> {
 /// The costs an earlier run kept in `path`, of all of `matrices`: a mix chosen among some would be
 /// silent about the others.
 pub fn measured(path: &Path, matrices: &[Matrix]) -> Result<Vec<Unit>, String> {
-    let at = |e: String| format!("{}: {e}: run solve", path.display());
-    let kept = std::fs::read(path).map_err(|e| at(e.to_string()))?;
-    let units: Vec<Unit> = serde_json::from_slice(&kept).map_err(|e| at(e.to_string()))?;
-    let all = stored(matrices);
-    let lacks = |(name, _): &&(String, _)| !units.iter().any(|u| u.name == *name);
-    let missing: Vec<_> = all.iter().filter(lacks).collect();
+    let units: Vec<Unit> = read_json(path).map_err(|e| format!("{e}: run solve"))?;
+    let missing = unmeasured(&units, matrices);
     match missing.first() {
-        Some((name, _)) => Err(at(format!(
-            "lacks {} of {} matrices, {name} the first",
+        Some(name) => Err(at(path)(format!(
+            "lacks {} of {} matrices, {name} the first: run solve",
             missing.len(),
-            all.len()
+            stored(matrices).len()
         ))),
         None => Ok(units),
     }
+}
+
+/// The stored matrices of `matrices` that `units` has no cost of.
+pub fn unmeasured(units: &[Unit], matrices: &[Matrix]) -> Vec<String> {
+    let names = stored(matrices).into_iter().map(|(name, _)| name);
+    let lacks = |name: &String| !units.iter().any(|u| u.name == *name);
+    names.filter(lacks).collect()
 }
 
 /// Every stored matrix's cost over `text`.
