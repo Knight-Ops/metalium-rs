@@ -205,7 +205,8 @@ impl Fixture {
     /// The fixture's JSON: what [`Fixture::parse`] reads back.
     pub fn to_json(&self) -> String {
         let mut out = String::from("{\n");
-        out += &format!("  \"source\": {:?},\n  \"cards\": [\n", self.source);
+        let source = serde_json::Value::from(self.source.as_str());
+        out += &format!("  \"source\": {source},\n  \"cards\": [\n");
         for (i, c) in self.cards.iter().enumerate() {
             let tags: Vec<String> = c
                 .tags
@@ -254,6 +255,15 @@ mod tests {
         let back = Fixture::parse(&f.to_json(), None).unwrap();
         assert_eq!(back.cards, f.cards);
         assert_eq!(back.cables, f.cables);
+    }
+
+    #[test]
+    fn a_source_of_any_characters_round_trips() {
+        let source = "a \"quoted\" \\ path\u{7f}\u{0}\n";
+        let mut f = Fixture::parse(DEV_FIXTURE, None).unwrap();
+        f.source = source.into();
+        let back = Fixture::parse(&f.to_json(), None).unwrap();
+        assert_eq!(back.source, source);
     }
 
     #[test]
