@@ -38,7 +38,9 @@ impl PrefetchCursor {
             return Ok(None);
         }
         let [_, flags, _, b_at, _, rows, j0, cols] = h;
-        let (a_t, b_t, kt) = (flags & 1 != 0, flags & 2 != 0, extent(gather_kt(flags))?);
+        let a_t = flags & GATHER_A_TRANSPOSED != 0;
+        let b_t = flags & GATHER_B_TRANSPOSED != 0;
+        let kt = extent(gather_kt(flags))?;
         if flags & GATHER_B_RESIDENT != 0 {
             return Err(MoverError::RANGE);
         }

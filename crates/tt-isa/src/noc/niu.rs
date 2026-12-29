@@ -618,7 +618,6 @@ impl DramMove {
     }
 
     /// [`Command::registers`] for a move of at most one request.
-    #[allow(clippy::too_many_arguments)]
     fn single(
         range: crate::dram::DramRange,
         port: u8,

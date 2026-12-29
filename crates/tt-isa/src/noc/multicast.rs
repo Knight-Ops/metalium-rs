@@ -243,7 +243,9 @@ pub fn full_grid(grid: &Tensix) -> [Option<Rect>; 2] {
             Some((a, _)) => Some((a, x)),
         };
     }
-    let mk = |c: Option<(u8, u8)>| c.map(|(a, b)| Rect::new(grid, a, y0, b, y1).unwrap());
+    let mk = |c: Option<(u8, u8)>| {
+        c.map(|(a, b)| Rect::new(grid, a, y0, b, y1).expect("the grid's own columns, in order"))
+    };
     [mk(left), mk(right)]
 }
 

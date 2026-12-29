@@ -283,7 +283,8 @@ pub(super) fn gather_by_column(
 ) -> Result<(), u32> {
     // The header and the slots as its arm checked them.
     let [_, f, a_at, b_at, i0, rows, j0, cols] = rec[0];
-    let (a_t, b_t, kt) = (f & 1 != 0, f & 2 != 0, gather_kt(f));
+    let (a_t, b_t) = (f & GATHER_A_TRANSPOSED != 0, f & GATHER_B_TRANSPOSED != 0);
+    let kt = gather_kt(f);
     let span = gather_span(rec, b, f, b_at, kt, j0, cols, b_slot)?;
     if f & GATHER_A_RESIDENT == 0 {
         let walk = ColumnWalk {

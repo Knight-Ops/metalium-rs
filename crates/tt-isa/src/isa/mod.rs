@@ -186,7 +186,8 @@ pub struct InstructionDef {
 }
 
 impl InstructionDef {
-    /// Called by generated code only.
+    /// Called by generated code only, one row of the table a call: the fields are private, so that
+    /// no definition is made by hand.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub const fn new(
