@@ -15,7 +15,7 @@ use super::super::ple::{NgramRows, NgramTable};
 use super::super::{Qwen4Config, QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
 use super::{experts_format, storage_plan, Qwen4};
 use crate::llama::Precision;
-use crate::load::{load_mapped_shards, weights_files, LoadError, Loaded};
+use crate::load::{load_mapped_shards, weights_files, LoadError, Loaded, Source};
 use crate::moe::{DenseExperts, ExpertLayout, LaidOut};
 use crate::nn::ToF32;
 use crate::quant::Format;
@@ -169,21 +169,19 @@ impl<B: Backend> Qwen4<B> {
         };
         // The module's names are the file's but for the text model's prefix, the head's lack of
         // it, and three parameters the module holds as tensors rather than as layers.
-        let name = |path: &str| {
+        let source = |path: &str| {
             if path.starts_with("lm_head.") {
-                return path.to_string();
+                return Source::File(path.to_string());
             }
             // The indexer is the layer's on the module, its attention's in the file.
             let path = path.replacen(".indexer.", ".self_attn.indexer.", 1);
             // The module counts its layers from the stage's first.
             let in_layer = path
                 .strip_prefix("layers.")
-                .and_then(|rest| rest.split_once('.'));
+                .and_then(|rest| rest.split_once('.'))
+                .and_then(|(i, rest)| Some((i.parse::<usize>().ok()?, rest)));
             let path = match in_layer {
-                Some((i, rest)) => {
-                    let i: usize = i.parse().expect("a layer's index");
-                    format!("layers.{}.{rest}", from + i)
-                }
+                Some((i, rest)) => format!("layers.{}.{rest}", from + i),
                 None => path,
             };
             let path = path.as_str();
@@ -194,12 +192,12 @@ impl<B: Backend> Qwen4<B> {
             } else {
                 path.to_string()
             };
-            format!("{TEXT}{path}")
+            Source::File(format!("{TEXT}{path}"))
         };
         let (model, loaded) = load_mapped_shards(
             Self::skeleton(config, span.clone(), false, device),
             paths,
-            &name,
+            &source,
             &ignore,
         )?;
         let mut model = match matrices_f32 {

@@ -26,7 +26,7 @@ use super::hyper::GroupedNorm;
 use super::model::{dense_layer, experts_format, storage_plan, Qwen4, VectorsToF32};
 use super::Qwen4Config;
 use crate::llama::Precision;
-use crate::load::{load_mapped_shards, weights_files, LoadError, Loaded};
+use crate::load::{load_mapped_shards, weights_files, LoadError, Loaded, Source};
 use crate::moe::ExpertLayout;
 use crate::nn::{linear, project, ToF32};
 use crate::quant::Format;
@@ -101,10 +101,10 @@ impl<B: Backend> Mtp<B> {
     }
 }
 
-/// The checkpoint's names for the module's parameters.
-fn name(path: &str) -> String {
+/// The checkpoint's tensor for the module's parameter at `path`.
+fn source(path: &str) -> Source {
     let layer = path.strip_prefix("layer.").unwrap_or(path);
-    match layer {
+    Source::File(match layer {
         _ if layer.starts_with("lm_head.") => layer.to_string(),
         _ if layer.starts_with("embed_tokens.") => format!("model.language_model.{layer}"),
         // The indexer is the layer's on the module, its attention's in the file.
@@ -112,7 +112,7 @@ fn name(path: &str) -> String {
             "mtp.{}",
             layer.replacen(".indexer.", ".self_attn.indexer.", 1)
         ),
-    }
+    })
 }
 
 impl<B: Backend> Mtp<B> {
@@ -155,8 +155,12 @@ impl<B: Backend> Mtp<B> {
                 || head && name.starts_with("lm_head.");
             !mine || name.contains(".mlp.experts.")
         };
-        let (mtp, loaded) =
-            load_mapped_shards(Self::new(cfg, (head, false), device), paths, &name, &ignore)?;
+        let (mtp, loaded) = load_mapped_shards(
+            Self::new(cfg, (head, false), device),
+            paths,
+            &source,
+            &ignore,
+        )?;
         let mut mtp = match matrices_f32 {
             true => mtp.map(&mut ToF32),
             false => mtp.map(&mut VectorsToF32),
