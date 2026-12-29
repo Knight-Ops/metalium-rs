@@ -1,5 +1,8 @@
 //! The shared hosts' card lock against a job: which tests open both cards, and what a lock covers.
 
+use super::card0_only;
+use crate::testrun::Selected;
+
 /// Test binaries every test of which opens both cards: the mesh's, Ethernet's, and the tensor- and
 /// data-parallel engines'.
 const TWO_CARD_BINARIES: &[&str] = &[
@@ -109,13 +112,18 @@ impl CardLock {
         Ok(())
     }
 
-    /// Refuse, under one card's lock, those of the selected `tests` that open both cards.
-    pub(super) fn covers_tests(&self, tests: &[String]) -> Result<(), String> {
+    /// Refuse, under one card's lock, those of the selected `tests` that open both cards. Burn's own
+    /// run on card 0 and are named for what they test (`meshgrid`), so their names say nothing of cards.
+    pub(super) fn covers_tests(&self, tests: &[Selected]) -> Result<(), String> {
         let card = match self.held.as_deref() {
             None | Some("all") => return Ok(()),
             Some(card) => card,
         };
-        let two: Vec<&String> = tests.iter().filter(|t| two_card(t)).collect();
+        let two: Vec<&str> = tests
+            .iter()
+            .filter(|t| !card0_only(&t.bin) && two_card(&t.full))
+            .map(|t| t.full.as_str())
+            .collect();
         if two.is_empty() {
             return Ok(());
         }

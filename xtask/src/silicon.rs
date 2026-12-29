@@ -257,11 +257,10 @@ fn run_opts(o: &Opts) -> Result<(u64, Vec<Finished>), String> {
         return Ok((0, Vec::new()));
     }
 
-    let names: Vec<String> = selection.iter().map(|s| s.full.clone()).collect();
-    lock.covers_tests(&names)?;
+    lock.covers_tests(&selection)?;
     if o.dry_run {
-        for full in &names {
-            println!("would run on {:?}: {full}", o.devices);
+        for s in &selection {
+            println!("would run on {:?}: {}", o.devices, s.full);
         }
         println!(
             "dry run: the card lock (TT_LOCK_CARD={}) covers the job",

@@ -261,9 +261,21 @@ fn the_card_lock_refuses_what_it_does_not_cover() {
         .covers(&[0, 1], true)
         .is_ok());
     // Two-card tests under a single-card lock: refused by binary or by name.
-    let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    let one = t(&["step324_route::products::a_lost_lane_is_caught"]);
-    assert!(lock(Some("0"), None).covers_tests(&one).is_ok());
+    let covers = |held: &str, package: &str, full: &str| {
+        let (name, test) = full.split_once("::").unwrap();
+        let bin = Built {
+            name: name.into(),
+            exe: PathBuf::new(),
+            dir: Path::new("crates").join(package),
+        };
+        lock(Some(held), None).covers_tests(&[Selected::new(&bin, test.into())])
+    };
+    let one = "step324_route::products::a_lost_lane_is_caught";
+    assert!(covers("0", "tt-tests", one).is_ok());
+    // A test of Burn's own runs on card 0, whatever is in its name.
+    let grid = "tensor::tensor::float::grid::meshgrid::test_meshgrid";
+    assert!(covers("0", "burn-tt-conformance", grid).is_ok());
+    assert!(covers("0", "tt-tests", grid).is_err());
     for two in [
         "step324_route::two_cards_run_the_router_as_the_composition",
         "step291_mesh_gather::anything",
@@ -271,9 +283,9 @@ fn the_card_lock_refuses_what_it_does_not_cover() {
         "step147_mesh_trace::x",
         "silicon_bench_eth::y",
     ] {
-        let e = lock(Some("0"), None).covers_tests(&t(&[two])).unwrap_err();
+        let e = covers("0", "tt-tests", two).unwrap_err();
         assert!(e.contains(two), "{e}");
-        assert!(lock(Some("all"), None).covers_tests(&t(&[two])).is_ok());
+        assert!(covers("all", "tt-tests", two).is_ok());
     }
     // A reset names the lock's own cards and nothing else.
     assert_eq!(
