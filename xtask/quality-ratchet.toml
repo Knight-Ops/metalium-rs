@@ -18,11 +18,6 @@ panics = 0
 undocumented_unsafe = 0
 unwraps = 41
 
-[crates.burn-tt.lines]
-"src/ops.rs" = 10433 # to be split: `W3.B` of docs/plans/code-quality.md
-"src/server.rs" = 10899 # to be split: `W3.A` of docs/plans/code-quality.md
-"src/tp.rs" = 5954 # to be split: `W3.C` of docs/plans/code-quality.md
-
 [crates.burn-tt-conformance]
 clippy_allows = 26
 env_reads = 0

@@ -18,12 +18,12 @@ build costs and what it keeps on disk. Related:
 | You have | Use | Where |
 |---|---|---|
 | One F32 input, one F32 output | `burn_tt::Trace` | `crates/burn-tt/src/trace.rs` |
-| Any inputs and outputs, one function | `burn_tt::TracedInference` | same |
-| Several functions over one state (a decoder's prefill chunks and steps over a cache) | `burn_tt::SharedStateTraces<K>` | same |
+| Any inputs and outputs, one function | `burn_tt::TracedInference` | `crates/burn-tt/src/trace/inference.rs` |
+| Several functions over one state (a decoder's prefill chunks and steps over a cache) | `burn_tt::SharedStateTraces<K>` | `crates/burn-tt/src/trace/shared_state.rs` |
 | A decoder with fixed shapes | `tt_models::generate::TracedGenerator` | `crates/tt-models/src/generate.rs` |
-| A training step | `burn_tt::TracedTrainingStep` | `crates/burn-tt/src/trace.rs` |
-| Part of a training step (backward here, update after an all-reduce) | `TracedInference::capture_training` | same |
-| Several cards, a layer pipeline | `burn_tt::mesh_group::{GroupTrace, GroupStateTraces}`, `tt_models::pipeline` | `crates/burn-tt/src/mesh_group.rs` |
+| A training step | `burn_tt::TracedTrainingStep` | `crates/burn-tt/src/trace/training.rs` |
+| Part of a training step (backward here, update after an all-reduce) | `TracedInference::capture_training` | `crates/burn-tt/src/trace/inference.rs` |
+| Several cards, a layer pipeline | `burn_tt::mesh_group::{GroupTrace, GroupStateTraces}`, `tt_models::pipeline` | `crates/burn-tt/src/mesh_group/{trace,state_traces}.rs` |
 | No Burn | `Session::begin_trace`, `end_trace`, `replay` | `crates/tt-kernels/src/{session/capture,session/replay,trace}.rs` |
 
 ### Inference

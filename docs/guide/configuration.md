@@ -142,7 +142,7 @@ settings to ship with, and one whose question is closed is deleted
 | `TT_RMS_NORM_SCALED`, `TT_ROW_PRODUCTS` | on | `rms_norm` and `row_products` as native ops, not the module's composition. |
 | `TT_SOFTMAX_ROWS` | long rows | `1` every row, `0` never: softmax of whole rows as one op. |
 
-**Tensor parallel** ([multi-card.md](multi-card.md)); `crates/burn-tt/src/tp.rs`
+**Tensor parallel** ([multi-card.md](multi-card.md)); `crates/burn-tt/src/tp.rs`, `crates/burn-tt/src/tp/layout.rs`
 
 | Variable | Default | Values |
 |---|---|---|
