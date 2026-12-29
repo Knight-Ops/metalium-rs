@@ -1,4 +1,23 @@
-// One list entry, whatever its op.
+//! One list entry, whatever its op.
+
+use super::barrier::{barrier, ARRIVE, SPLIT, SPLIT_BUILT, WHOLE};
+use super::barrier_stamps::{barrier_done, barrier_met};
+use super::list::DEAD;
+use super::op_kinds::OP_KINDS_LEN;
+use super::prefetch::{prefetch_cap, pump, pump_finish, PUMP_TURN};
+use super::reads::{host_move, read_l1, read_l1_at};
+use super::replay::{pair_call, CALL_BASE};
+use super::roles::{await_roles, kernel, launch};
+use super::stamps::{wait_begin, wait_end, STAMPS};
+use super::tiles::{
+    broadcast_col0_from_scratch, copy_words, fill, tile_layout, transpose_from_scratch,
+};
+use super::totals::{land, nc_clock, nc_waited, since_now, spent, spent_at, TOTALS, TOTALS_BUILT};
+use super::writes::{credit, issue, issue_l1_write, multicast_l1, run};
+use super::{rd, reader_only, wr, IS_NC, PREFETCH_TXN, TXN};
+use crate::M;
+use tt_firmware::{noc, publish};
+use tt_isa::dm::{self, op, Descriptor, Entry, Transform};
 
 /// Whether `op` is one of the other mover's alone. Constant lists, not `Mover::permits`: with them
 /// the compiler drops every branch of `Entry::decode` this mover never runs (it is inlined in
@@ -51,7 +70,7 @@ const _: () = {
 /// read waits for its own tile before rearranging it; a kernel or a wait entry
 /// first waits for everything before it.
 #[link_section = ".text.hot"]
-fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
+pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
     if refused(w[0]) {
         return Err(dm::error::DIRECTION);
     }
@@ -428,4 +447,4 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
 
 /// What [`exec`] returns for a valid `CALL`, which only [`run_list_at`] runs:
 /// no `dm::error` code.
-const IS_CALL: u32 = u32::MAX;
+pub(super) const IS_CALL: u32 = u32::MAX;

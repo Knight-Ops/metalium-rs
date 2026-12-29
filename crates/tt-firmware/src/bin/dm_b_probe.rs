@@ -15,4 +15,5 @@ const M: tt_isa::dm::Mover = tt_isa::dm::Mover::B;
 /// stamps alone.
 const GATHER_PROBE: bool = true;
 
-include!("../mover.rs");
+#[path = "../mover.rs"]
+mod mover;

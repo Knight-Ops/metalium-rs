@@ -1,11 +1,16 @@
-// What RISCV B does to a tile in L1 with its own loads and stores: transposes, broadcasts, fills,
-// copies, and changes of layout.
+//! What RISCV B does to a tile in L1 with its own loads and stores: transposes, broadcasts, fills,
+//! copies, and changes of layout.
+
+use super::{rd, wr};
+use crate::M;
+use tt_firmware::publish;
+use tt_isa::dm;
 
 /// Transpose the tile in the scratch slot into the slot at `dst`: header
 /// copied, datum `(r, c)` from `(c, r)`, both in face order -- face `(fr, fc)`
 /// of the result is face `(fc, fr)` of the source, transposed.
 #[inline(never)]
-fn transpose_from_scratch(dst: u64) {
+pub(super) fn transpose_from_scratch(dst: u64) {
     for w in 0..(dm::TILE_DATA / 4) {
         wr(dst + w * 4, rd(M.scratch + w * 4));
     }
@@ -31,7 +36,7 @@ fn transpose_from_scratch(dst: u64) {
 /// into every column (`dm::op::READ_BROADCAST_COL`): header copied, datum
 /// `(r, c)` from `(r, 0)`.
 #[inline(never)]
-fn broadcast_col0_from_scratch(dst: u64) {
+pub(super) fn broadcast_col0_from_scratch(dst: u64) {
     for w in 0..(dm::TILE_DATA / 4) {
         wr(dst + w * 4, rd(M.scratch + w * 4));
     }
@@ -48,7 +53,7 @@ fn broadcast_col0_from_scratch(dst: u64) {
 /// first `param & 0xff` rows and `param >> 8` columns (`0` meaning 32).
 /// Stores only: the mover moves data and does no arithmetic.
 #[inline(never)]
-fn fill(v: u32, param: u32, dst: u64, halfwords: bool) {
+pub(super) fn fill(v: u32, param: u32, dst: u64, halfwords: bool) {
     let dst = dst + dm::TILE_DATA;
     let rows = dm::fill::extent(param & 0xff) as usize;
     let cols = dm::fill::extent(param >> 8) as usize;
@@ -75,7 +80,7 @@ fn fill(v: u32, param: u32, dst: u64, halfwords: bool) {
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn copy_words(
+pub(super) fn copy_words(
     mut src: u32,
     mut dst: u32,
     count: u32,
@@ -184,7 +189,7 @@ unsafe fn copy16(src: *const u32, dst: *mut u32) {
 /// the rest of the tile, an untilize leaves the rest of the block alone.
 #[cold]
 #[inline(never)]
-fn tile_layout(tilize: bool, block: u64, stride: usize, slot: u64, valid: u32) {
+pub(super) fn tile_layout(tilize: bool, block: u64, stride: usize, slot: u64, valid: u32) {
     let rows = dm::fill::extent(valid & 0xff) as usize;
     let cols = dm::fill::extent(valid >> 8) as usize;
     let tile = slot as *mut u32;

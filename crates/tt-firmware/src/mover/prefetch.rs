@@ -1,43 +1,54 @@
-// RISCV B's reads made ahead of their use: the prefetches queued behind its waits (the pump), and the
-// first reader chunk of a replay's next pair.
+//! RISCV B's reads made ahead of their use: the prefetches queued behind its waits (the pump), and the
+//! first reader chunk of a replay's next pair.
+
+use super::nc_log::COUNTERS;
+use super::op_kinds::record_len;
+use super::reads::read_general;
+use super::stamps::{in_window, read_mark, wait_begin, wait_end, STAMPS};
+use super::totals::add_cycles;
+use super::{rd, wall_clock, wr, FETCH_TXN, IS_NC, PREFETCH_TXN, TXN};
+use crate::M;
+use tt_firmware::{noc, LocalCell};
+use tt_isa::dm::{self, op, record};
+use tt_isa::noc::niu::TxnId;
 
 /// The chunk [`fetch_ahead`] is reading into `dataflow::AHEAD_CHUNK`: the next `PAIR_CALL`'s
 /// first reader chunk, as `[channel, offset, entries]`. RISCV B only. In local data RAM, set
 /// before the first list.
 #[link_section = ".local"]
-static AHEAD: LocalCell<Option<[u32; 3]>> = LocalCell::new(None);
+pub(super) static AHEAD: LocalCell<Option<[u32; 3]>> = LocalCell::new(None);
 /// The outer chunk of the replay B is running, `(at, entries)`, which [`fetch_ahead`] looks
 /// through for the next `PAIR_CALL`. In local data RAM, set before the first list.
 #[link_section = ".local"]
-static OUTER: LocalCell<Option<(u64, u32)>> = LocalCell::new(None);
+pub(super) static OUTER: LocalCell<Option<(u64, u32)>> = LocalCell::new(None);
 /// The entry of [`OUTER`] that [`fetch_ahead`]'s last look stopped past: each look starts there,
 /// so a chunk is read through once, not once a pair. Zeroed with each outer chunk.
 #[link_section = ".local"]
-static SCANNED: LocalCell<u32> = LocalCell::new(0);
+pub(super) static SCANNED: LocalCell<u32> = LocalCell::new(0);
 
 /// The ID RISCV B's reads go out on: `TXN`, or `PREFETCH_TXN` while a prefetch record expands
 /// ([`run_record`]). In local data RAM, set before the first list.
 #[link_section = ".local"]
-static READ_TXN: LocalCell<TxnId> = LocalCell::new(TXN);
+pub(super) static READ_TXN: LocalCell<TxnId> = LocalCell::new(TXN);
 
 /// The prefetch being issued from the mover's waits (`record::PrefetchCursor`), RISCV B only: a
 /// resident-`A` prefetch `GATHER` queues here instead of issuing all its reads before the next
 /// entry, and [`pump`] issues them while the mover would otherwise wait -- for a barrier, the
 /// roles, the writer -- under `PREFETCH_TXN`'s cap. In local data RAM, set before the first list.
 #[link_section = ".local"]
-static PUMP: LocalCell<Option<record::PrefetchCursor>> = LocalCell::new(None);
+pub(super) static PUMP: LocalCell<Option<record::PrefetchCursor>> = LocalCell::new(None);
 /// The prefetch after [`PUMP`]'s, taken up when that one's last read is issued. A decode product
 /// reads two chunks ahead, a record each, in a list that lies before the unit's arrival at a
 /// barrier: with room for one record alone, the second held the arrival until the first's reads
 /// were out, two in flight. In local data RAM, set before the first list.
 #[link_section = ".local"]
-static PUMP_NEXT: LocalCell<Option<record::PrefetchCursor>> = LocalCell::new(None);
+pub(super) static PUMP_NEXT: LocalCell<Option<record::PrefetchCursor>> = LocalCell::new(None);
 /// The first refusal a queued prefetch met, reported when it is drained ([`pump_finish`]).
 #[link_section = ".local"]
-static PUMP_ERROR: LocalCell<u32> = LocalCell::new(0);
+pub(super) static PUMP_ERROR: LocalCell<u32> = LocalCell::new(0);
 /// The tile's coordinate and usable channels, for the pump's reads.
 #[link_section = ".local"]
-static PUMP_AT: LocalCell<((u8, u8), u32)> = LocalCell::new(((0, 0), 0));
+pub(super) static PUMP_AT: LocalCell<((u8, u8), u32)> = LocalCell::new(((0, 0), 0));
 
 /// Stop the queued prefetches at the first refusal, `code`.
 fn pump_fail(code: u32) {
@@ -50,7 +61,7 @@ fn pump_fail(code: u32) {
 
 /// The most reads one wait-loop turn issues: one, so a wait that ends goes on at once; a long wait
 /// turns many times.
-const PUMP_TURN: u32 = 1;
+pub(super) const PUMP_TURN: u32 = 1;
 
 /// Issue up to `most` of the queued prefetch's reads while `PREFETCH_TXN` has room, or, with
 /// `most` `u32::MAX`, every one left (waiting for room). Bounded because a read completes faster
@@ -58,7 +69,7 @@ const PUMP_TURN: u32 = 1;
 /// room alone would issue them all before the next entry. Each is a plain read checked as any
 /// (`Descriptor::decode`).
 #[inline(never)]
-fn pump(most: u32) {
+pub(super) fn pump(most: u32) {
     let all = most == u32::MAX;
     if IS_NC {
         return;
@@ -134,7 +145,7 @@ fn pump_reads(most: u32, all: bool) -> u32 {
 /// to finish a pair, kept the count above zero, and NC's `DONE` came only when the count
 /// happened to reach it: ~46 us a residual add under busy-unit prefetch
 /// (`docs/guide/l1-residency.md`).
-fn finish_prefetch() -> Result<(), u32> {
+pub(super) fn finish_prefetch() -> Result<(), u32> {
     if IS_NC {
         return Ok(());
     }
@@ -205,7 +216,7 @@ fn fetch_ahead(me: (u8, u8), usable: u32, after: Option<u32>) {
 
 /// Whether the chunk read ahead is `[channel, offset, entries]`, waiting for it to land; any other
 /// chunk read ahead is drained and dropped, since its buffer is reused.
-fn take_ahead(want: [u32; 3]) -> bool {
+pub(super) fn take_ahead(want: [u32; 3]) -> bool {
     let Some(got) = AHEAD.replace(None) else {
         return false;
     };
@@ -215,7 +226,7 @@ fn take_ahead(want: [u32; 3]) -> bool {
 
 /// Issue what is left of the queued prefetch and report its first refusal: before a prefetch
 /// `WAIT`, a new prefetch, and a list's end.
-fn pump_finish() -> Result<(), u32> {
+pub(super) fn pump_finish() -> Result<(), u32> {
     pump(u32::MAX);
     let code = PUMP_ERROR.replace(0);
     if code == 0 {
@@ -226,7 +237,7 @@ fn pump_finish() -> Result<(), u32> {
 }
 
 /// The prefetch ID's cap the host set (`dm::PREFETCH_CAP`, 0 for `dm::TILE_IN_FLIGHT_CAP`).
-fn prefetch_cap() -> u32 {
+pub(super) fn prefetch_cap() -> u32 {
     match rd(M.at(dm::PREFETCH_CAP)) {
         0 => dm::TILE_IN_FLIGHT_CAP,
         cap => cap,
@@ -235,16 +246,16 @@ fn prefetch_cap() -> u32 {
 
 /// [`fetch_ahead`], stamped as a wait of B's (`dm::trace_mode::READ_AHEAD`).
 #[inline(always)]
-fn read_ahead(me: (u8, u8), usable: u32, from: Option<u32>) {
+pub(super) fn read_ahead(me: (u8, u8), usable: u32, from: Option<u32>) {
     let stamped = wait_begin(dm::trace_mode::READ_AHEAD);
     fetch_ahead(me, usable, from);
     wait_end(stamped);
 }
 
 /// At start: no prefetch pending, and in NC's profile image no counter table taken up (local data
-/// RAM is not zeroed on the simulator). One line where the slot was emptied, so nothing moves.
+/// RAM is not zeroed on the simulator).
 #[inline(always)]
-fn empty_pump() {
+pub(super) fn empty_pump() {
     PUMP.set(None);
     PUMP_NEXT.set(None);
     if STAMPS && IS_NC {

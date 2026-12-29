@@ -1,19 +1,28 @@
-// A descriptor's requests, whichever way it moves ([`issue`]), and RISCV NC's others: writes and
-// multicasts to other tiles' L1, and credits.
+//! A descriptor's requests, whichever way it moves ([`issue`]), and RISCV NC's others: writes and
+//! multicasts to other tiles' L1, and credits.
+
+use super::prefetch::READ_TXN;
+use super::reads::read_move;
+use super::totals::{land, since_now, spent_at};
+use super::{rd, wr, CREDIT_TXN, IS_NC, TXN};
+use crate::M;
+use tt_firmware::{noc, publish, LocalCell};
+use tt_isa::dm::{self, op, Descriptor};
+use tt_isa::noc::niu::{Command, DramMove, Niu, TxnId};
 
 /// Where writes go out, and this tile's coordinate as NoC #1 names it: set
 /// per list by [`list_settings`], read per write. With `alternate`, `niu`
 /// flips after each write entry (`dm::write_noc::ALTERNATE`). NC's only, as
 /// its writes are. In local data RAM, as the `noc` module's state is.
 #[derive(Copy, Clone)]
-struct Writes {
-    niu: Niu,
-    alternate: bool,
-    me1: (u8, u8),
+pub(super) struct Writes {
+    pub(super) niu: Niu,
+    pub(super) alternate: bool,
+    pub(super) me1: (u8, u8),
 }
 
 #[link_section = ".local"]
-static WRITES: LocalCell<Writes> = LocalCell::new(Writes {
+pub(super) static WRITES: LocalCell<Writes> = LocalCell::new(Writes {
     niu: Niu::Noc0,
     alternate: false,
     me1: (0, 0),
@@ -22,18 +31,18 @@ static WRITES: LocalCell<Writes> = LocalCell::new(Writes {
 /// A run of [`dm::MCAST_RUN_ACKS`] multicasts under way, NC's: NoC #1's write-ack counter when
 /// it began, and the acknowledgements its multicasts so far are owed (none: no run).
 #[derive(Copy, Clone)]
-struct McastRun {
-    before: u32,
-    acks: u32,
+pub(super) struct McastRun {
+    pub(super) before: u32,
+    pub(super) acks: u32,
 }
 
 #[link_section = ".local"]
-static MCAST_RUN: LocalCell<McastRun> = LocalCell::new(McastRun { before: 0, acks: 0 });
+pub(super) static MCAST_RUN: LocalCell<McastRun> = LocalCell::new(McastRun { before: 0, acks: 0 });
 
 /// Count a run's acknowledgements, if one is under way: before any entry not of it, and at a
 /// list's end, so its writes have landed where a lone multicast's would have ([`wait_acks`]).
 #[inline(always)]
-fn settle_multicasts() -> Result<(), u32> {
+pub(super) fn settle_multicasts() -> Result<(), u32> {
     let McastRun { before, acks } = MCAST_RUN.get();
     if IS_NC && acks != 0 {
         MCAST_RUN.set(McastRun { before, acks: 0 });
@@ -55,7 +64,7 @@ fn settle_multicasts() -> Result<(), u32> {
 /// pays only the one read.
 #[cold]
 #[inline(never)]
-fn wait_acks(niu: Niu, before: u32, expected: u32) -> Result<(), u32> {
+pub(super) fn wait_acks(niu: Niu, before: u32, expected: u32) -> Result<(), u32> {
     let reason = tt_isa::dataflow::WAIT_REASON + if IS_NC { 16 } else { 0 };
     wr(M.at(dm::ACK_WAIT), before);
     wr(M.at(dm::ACK_WAIT) + 4, expected);
@@ -80,7 +89,7 @@ fn wait_acks(niu: Niu, before: u32, expected: u32) -> Result<(), u32> {
 /// its channel that NIU owns nearest the one asked for
 /// (`DramChannel::port_for`).
 #[link_section = ".text.hot"]
-fn issue(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
+pub(super) fn issue(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
     if !IS_NC && d.op == op::READ {
         return read_move(me, d, READ_TXN.get());
     }
@@ -123,7 +132,13 @@ fn issue_write(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
 /// alternating NIU), under NC's ID, so the drains that wait for its GDDR writes wait for it too.
 #[link_section = ".text.warm"]
 #[inline(never)]
-fn issue_l1_write(me: (u8, u8), at: (u8, u8), to: u32, from: u32, len: u32) -> Result<(), u32> {
+pub(super) fn issue_l1_write(
+    me: (u8, u8),
+    at: (u8, u8),
+    to: u32,
+    from: u32,
+    len: u32,
+) -> Result<(), u32> {
     use tt_isa::noc::niu::Endpoint;
     ethernet_on_noc1(at)?;
     let w = WRITES.get();
@@ -167,7 +182,7 @@ fn ethernet_on_noc1(at: (u8, u8)) -> Result<(), u32> {
 /// do, as [`issue_l1_write`]'s.
 #[link_section = ".text.warm"]
 #[inline(never)]
-fn credit(me: (u8, u8), at: (u8, u8), addr: u32, value: u32) -> Result<(), u32> {
+pub(super) fn credit(me: (u8, u8), at: (u8, u8), addr: u32, value: u32) -> Result<(), u32> {
     use tt_isa::noc::niu::Endpoint;
     ethernet_on_noc1(at)?;
     land();
@@ -206,7 +221,7 @@ fn credit(me: (u8, u8), at: (u8, u8), addr: u32, value: u32) -> Result<(), u32> 
 /// in flight that are not linked.
 #[link_section = ".text.warm"]
 #[inline(never)]
-fn multicast_l1(
+pub(super) fn multicast_l1(
     me: (u8, u8),
     start: (u8, u8),
     end: (u8, u8),
@@ -264,7 +279,11 @@ fn multicast_l1(
 
 /// One descriptor's requests through NoC #1 (`NOC1`) or NoC #0, on `port`.
 #[inline(always)]
-fn issue_via<const NOC1: bool>(me: (u8, u8), d: Descriptor, port: u8) -> Result<(), u32> {
+pub(super) fn issue_via<const NOC1: bool>(
+    me: (u8, u8),
+    d: Descriptor,
+    port: u8,
+) -> Result<(), u32> {
     let niu = if NOC1 { Niu::Noc1 } else { Niu::Noc0 };
     // The whole descriptor checked once; each request then only encoded.
     let write = d.op != op::READ;
@@ -281,7 +300,7 @@ fn issue_via<const NOC1: bool>(me: (u8, u8), d: Descriptor, port: u8) -> Result<
 
 /// Run one descriptor to completion.
 #[link_section = ".text.hot"]
-fn run(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
+pub(super) fn run(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
     issue(me, d)?;
     noc::wait(TXN);
     Ok(())

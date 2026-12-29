@@ -1,6 +1,26 @@
-// A trace's replay from GDDR (`dm::op::CALL`), and the pairs RISCV B runs with NC in it.
+//! A trace's replay from GDDR (`dm::op::CALL`), and the pairs RISCV B runs with NC in it.
 
-static CALL_BASE: LocalCell<u32> = LocalCell::new(0);
+use super::barrier::{
+    before_fetch, is_pending, poll_release, settle, NC_SEQ, PENDING, SPLIT_BUILT,
+};
+use super::exec::exec;
+use super::list::{run_entries, run_entries_based, DEAD};
+use super::nc_log::arm_nc_log;
+use super::prefetch::{pump, read_ahead, take_ahead, OUTER, PUMP_TURN, SCANNED};
+use super::stamps::{
+    begin_trace_scope, end_trace_scope, trace_mode, wait_begin, wait_end, IN_CALL, STAMPS,
+    TRACE_DEPTH,
+};
+use super::totals::{nc_clock, nc_waited};
+use super::writes::issue_via;
+use super::{rd, wr, IS_NC, TXN};
+use crate::M;
+use tt_firmware::{noc, publish, LocalCell};
+use tt_isa::dm::{self, op, Descriptor};
+use tt_isa::mailbox::{offset, status};
+use tt_isa::noc::niu::Niu;
+
+pub(super) static CALL_BASE: LocalCell<u32> = LocalCell::new(0);
 static PAIR_ACTIVE: LocalCell<bool> = LocalCell::new(false);
 
 fn begin_pair() -> Result<u32, u32> {
@@ -77,7 +97,7 @@ fn finish_pair(me: (u8, u8), sequence: u32, result: Result<(), u32>) -> Result<(
 }
 
 #[cold]
-fn pair_shared(
+pub(super) fn pair_shared(
     me: (u8, u8),
     usable: u32,
     reader: u64,
@@ -100,7 +120,7 @@ fn pair_shared(
 }
 
 #[cold]
-fn pair_call(
+pub(super) fn pair_call(
     me: (u8, u8),
     usable: u32,
     reader: [u32; 3],
@@ -151,7 +171,7 @@ fn pair_call(
 /// the capture let cross a chunk.
 #[cold]
 #[inline(never)]
-fn call(
+pub(super) fn call(
     me: (u8, u8),
     usable: u32,
     channel: u32,

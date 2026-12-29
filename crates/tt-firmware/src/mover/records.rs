@@ -1,4 +1,16 @@
-// Op records (`dm::record`), expanded on the tile into the entries they stand for.
+//! Op records (`dm::record`), expanded on the tile into the entries they stand for.
+
+use super::exec::exec;
+use super::list::entry_at;
+use super::prefetch::{pump, pump_finish, PUMP, PUMP_AT, PUMP_NEXT, READ_TXN};
+use super::reads::{read_general, read_table, PlannedReads};
+use super::stamps::{in_window, read_mark};
+use super::totals::land;
+use super::writes::issue;
+use super::{rd, reader_only, wr, IS_NC, PREFETCH_TXN, TXN};
+use crate::M;
+use tt_firmware::{noc, publish};
+use tt_isa::dm::{self, op, record, Descriptor};
 
 /// One entry of an expanded record: a plain read or write straight to the
 /// issue, decoded as a descriptor (`Descriptor::decode`, every refusal
@@ -8,7 +20,7 @@
 /// (checklist 9.14).
 #[link_section = ".text.hot"]
 #[inline(never)]
-fn record_entry(me: (u8, u8), usable: u32, e: [u32; 8]) -> Result<(), u32> {
+pub(super) fn record_entry(me: (u8, u8), usable: u32, e: [u32; 8]) -> Result<(), u32> {
     if !IS_NC {
         return if e[0] == op::READ {
             read_general(me, usable, &e, READ_TXN.get())
@@ -30,7 +42,7 @@ fn record_entry(me: (u8, u8), usable: u32, e: [u32; 8]) -> Result<(), u32> {
 /// list loop, as the rest of the cold paths are, so the loop and [`exec`]'s
 /// move path sit together in `.text.hot` (`sections.x`).
 #[inline(never)]
-fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
+pub(super) fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
     let mut rec = [[0u32; 8]; 7];
     for (k, e) in rec[..n].iter_mut().enumerate() {
         *e = entry_at(at + k as u64 * dm::ENTRY_BYTES);
@@ -102,7 +114,7 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
             plan: dm::ReadPlan::new(usable, me, READ_TXN.get()),
             table: read_table(usable),
             #[cfg(feature = "profile")]
-            probe: if GATHER_PROBE {
+            probe: if crate::GATHER_PROBE {
                 dm::probe_gather::modes(rd(M.at(dm::PROBE_GATHER)))
             } else {
                 0

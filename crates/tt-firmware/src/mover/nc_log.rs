@@ -1,5 +1,16 @@
-// RISCV NC's entry log (`dm::nc_log`) and the performance counters sampled into it
-// (`dm::nc_counters`), in a profile image.
+//! RISCV NC's entry log (`dm::nc_log`) and the performance counters sampled into it
+//! (`dm::nc_counters`), in a profile image.
+
+use super::op_kinds::{op_kind, KIND_USE};
+use super::stamps::{
+    entry_begun, entry_detail, in_window, stamps_entry, trace_word, STAMPS, UNSTAMPED,
+};
+use super::totals::nc_clock;
+use super::writes::{settle_multicasts, MCAST_RUN};
+use super::{rd, wall_clock, wr, IS_NC, TXN};
+use crate::M;
+use tt_firmware::{noc, publish, LocalCell};
+use tt_isa::dm::{self, op};
 
 /// Whether RISCV NC logs the list it is about to run ([`dm::nc_log`]): B armed the log for the pair
 /// ([`arm_nc_log`]). Never on B, nor in an image that cannot stamp.
@@ -13,7 +24,7 @@ fn nc_log_armed() -> bool {
 /// window: every pair), or disarm it. Cold: a store a pair, in an image that can stamp.
 #[cold]
 #[inline(never)]
-fn arm_nc_log() {
+pub(super) fn arm_nc_log() {
     let word = trace_word();
     let on =
         word & dm::trace_mode::NC_LOG != 0 && (word & dm::trace_mode::MODE == 0 || in_window());
@@ -31,7 +42,7 @@ static NC_LOG: LocalCell<[u32; 4]> = LocalCell::new([0; 4]);
 /// Begin a logged list on NC: the header's counts read through a fence (the host zeroes them when
 /// it reads the log, past this core's L0 cache), and an anchor.
 #[inline(always)]
-fn nc_log_begin() {
+pub(super) fn nc_log_begin() {
     nc_log_load();
     nc_log(dm::nc_log::tag(dm::nc_log::ANCHOR, 0));
 }
@@ -74,7 +85,14 @@ fn nc_log_clock(at: u32, tag: u32, now: u32) {
 /// call, so a list that is neither pays one test an entry.
 #[cold]
 #[inline(never)]
-fn nc_entry_noted(word: u32, op: u32, w1: u32, w2: u32, w3: u32, w6: u32) -> Result<u32, u32> {
+pub(super) fn nc_entry_noted(
+    word: u32,
+    op: u32,
+    w1: u32,
+    w2: u32,
+    w3: u32,
+    w6: u32,
+) -> Result<u32, u32> {
     use dm::nc_log as l;
     let detail = entry_detail(op, w1, w2, w3);
     let mut stamped = UNSTAMPED;
@@ -108,7 +126,7 @@ fn nc_log_settled() -> Result<(), u32> {
 /// End a logged list on NC: once its last multicast run is settled and its writes have landed.
 #[cold]
 #[inline(never)]
-fn nc_log_end() -> Result<(), u32> {
+pub(super) fn nc_log_end() -> Result<(), u32> {
     nc_log_settled()?;
     noc::wait(TXN);
     nc_log(dm::nc_log::tag(dm::nc_log::END, 0));
@@ -146,7 +164,7 @@ fn nc_log(tag: u32) {
 }
 
 /// The counter table NC took up ([`dm::nc_counters`]).
-struct Counters {
+pub(super) struct Counters {
     generation: LocalCell<u32>,
     /// The reads' count: 0 under a refused table or none.
     count: LocalCell<u32>,
@@ -157,7 +175,7 @@ struct Counters {
 
 /// In local data RAM, emptied before the first list ([`empty_pump`]).
 #[link_section = ".local"]
-static COUNTERS: Counters = Counters {
+pub(super) static COUNTERS: Counters = Counters {
     generation: LocalCell::new(0),
     count: LocalCell::new(0),
     reads: [const { LocalCell::new(0) }; dm::nc_counters::MAX_READS as usize],
@@ -167,7 +185,7 @@ static COUNTERS: Counters = Counters {
 impl Counters {
     /// No table taken up.
     #[inline(always)]
-    fn clear(&self) {
+    pub(super) fn clear(&self) {
         self.generation.set(0);
         self.count.set(0);
         for read in &self.reads {
@@ -181,7 +199,7 @@ impl Counters {
 /// log B armed for the pair, a `BEGIN` sample ([`dm::nc_counters`]). One line where `nc_clock()`
 /// was, so no code of B's or of an ordinary image moves.
 #[inline(always)]
-fn nc_take_pair() -> u32 {
+pub(super) fn nc_take_pair() -> u32 {
     if STAMPS && IS_NC {
         nc_begin_sample();
     }
@@ -206,7 +224,7 @@ fn nc_begin_sample() {
 /// Is NC's section a list of entries ([`op::SHARED`])? If so, it is a pair taken, as a [`op::CALL`]
 /// is ([`nc_take_pair`]): both arm NC's log through B's `begin_pair`, so both are sampled.
 #[inline(always)]
-fn nc_shared_taken() -> bool {
+pub(super) fn nc_shared_taken() -> bool {
     let shared = rd(M.at(dm::OP)) == op::SHARED && M == dm::Mover::NC;
     if shared {
         nc_take_pair();
@@ -217,7 +235,7 @@ fn nc_shared_taken() -> bool {
 /// Before DONE is published: [`publish`], and first, if the pair was sampled as it was taken, an
 /// `END` sample, once its writes have landed (the caller's `settle_end` waited for them).
 #[inline(always)]
-fn nc_pair_done() {
+pub(super) fn nc_pair_done() {
     if STAMPS && IS_NC {
         nc_end_sample();
     }

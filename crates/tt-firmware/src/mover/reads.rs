@@ -1,20 +1,27 @@
-// RISCV B's NoC requests: reads of GDDR and of L1, those of an op record planned, and the moves to and
-// from host memory.
+//! RISCV B's NoC requests: reads of GDDR and of L1, those of an op record planned, and the moves to and
+//! from host memory.
+
+use super::prefetch::READ_TXN;
+use super::records::record_entry;
+use super::TXN;
+use tt_firmware::{noc, LocalCell};
+use tt_isa::dm::{self, op, record, Descriptor, Entry};
+use tt_isa::noc::niu::{DramMove, Niu, TxnId};
 
 /// RISCV B's record expansion ([`record::expand_reads_into`]): a plain read of one request (each of
 /// a gather's tiles, which arrive as their words, [`record::Sink::read`]) goes straight to the NoC
 /// ([`dm::ReadPlan`]: the general path's checks and request, made from values the record's reads
 /// share); every other entry runs as an entry.
-struct PlannedReads {
-    me: (u8, u8),
-    usable: u32,
-    txn: TxnId,
-    plan: dm::ReadPlan,
+pub(super) struct PlannedReads {
+    pub(super) me: (u8, u8),
+    pub(super) usable: u32,
+    pub(super) txn: TxnId,
+    pub(super) plan: dm::ReadPlan,
     /// The chip's endpoints, read in place in local data RAM ([`read_table`]).
-    table: &'static dm::ReadTable,
+    pub(super) table: &'static dm::ReadTable,
     /// What a `profile` image's gather probe skips (`dm::PROBE_GATHER`): only there.
     #[cfg(feature = "profile")]
-    probe: u32,
+    pub(super) probe: u32,
 }
 
 #[cfg(feature = "profile")]
@@ -56,12 +63,12 @@ impl PlannedReads {
 /// copied into each record's sink cost Inkling 2 Mini's decode step 0.4 ms (2026-11-28,
 /// `docs/learnings/performance-log.md`).
 #[link_section = ".local"]
-static READ_TABLE: LocalCell<dm::ReadTable> = LocalCell::new(dm::ReadTable::EMPTY);
+pub(super) static READ_TABLE: LocalCell<dm::ReadTable> = LocalCell::new(dm::ReadTable::EMPTY);
 
 /// The read table for `usable` ([`READ_TABLE`]): one word compared, and remade only for other
 /// channels than it was made for (never, after [`firmware_main`]'s).
 #[inline(always)]
-fn read_table(usable: u32) -> &'static dm::ReadTable {
+pub(super) fn read_table(usable: u32) -> &'static dm::ReadTable {
     // SAFETY: not held past this line.
     if unsafe { READ_TABLE.borrow() }.usable() != usable {
         remake_read_table(usable);
@@ -122,7 +129,7 @@ impl record::Sink for PlannedReads {
     #[inline(always)]
     fn read(&mut self, channel: u32, port: u32, offset: u32, to: u32, len: u32) -> Result<(), u32> {
         #[cfg(feature = "profile")]
-        if GATHER_PROBE && self.probe != 0 {
+        if crate::GATHER_PROBE && self.probe != 0 {
             return self.probed(channel, port, offset, to, len);
         }
         match self
@@ -148,7 +155,7 @@ impl record::Sink for PlannedReads {
     ) -> Result<(), u32> {
         // The gather probe takes the tiles one at a time, as before the row's own path.
         #[cfg(feature = "profile")]
-        if GATHER_PROBE && self.probe != 0 {
+        if crate::GATHER_PROBE && self.probe != 0 {
             const PORTS: u32 = tt_isa::dram::PORTS as u32;
             let mut port = port0 % PORTS;
             for k in 0..count {
@@ -166,7 +173,7 @@ impl record::Sink for PlannedReads {
 /// `Entry::decode` (`Entry::decode_l1`, so the two refuse alike), then [`read_l1_at`].
 #[link_section = ".text.hot"]
 #[inline(never)]
-fn read_l1(me: (u8, u8), w: &[u32; 8]) -> Result<(), u32> {
+pub(super) fn read_l1(me: (u8, u8), w: &[u32; 8]) -> Result<(), u32> {
     match Entry::decode_l1(*w)? {
         Entry::L1Read {
             x,
@@ -183,7 +190,13 @@ fn read_l1(me: (u8, u8), w: &[u32; 8]) -> Result<(), u32> {
 /// `to`, encoded with `Command::Read`'s registers and checks (`DramRequest::l1_read`) and issued
 /// from arguments as a GDDR read is ([`noc::issue_l1_read`]), not through a register array.
 #[inline(always)]
-fn read_l1_at(me: (u8, u8), at: (u8, u8), from: u32, to: u32, len: u32) -> Result<(), u32> {
+pub(super) fn read_l1_at(
+    me: (u8, u8),
+    at: (u8, u8),
+    from: u32,
+    to: u32,
+    len: u32,
+) -> Result<(), u32> {
     use tt_isa::noc::niu::{DramRequest, Endpoint};
     let txn = READ_TXN.get();
     let from = Endpoint {
@@ -201,7 +214,7 @@ fn read_l1_at(me: (u8, u8), at: (u8, u8), from: u32, to: u32, len: u32) -> Resul
 /// bytes or of more than one request goes to [`read_general`], which refuses or splits it.
 /// Every refusal is `Entry::decode`'s, code for code (`tt_isa::dm`'s tests hold the two equal).
 #[inline(always)]
-fn read_one(me: (u8, u8), usable: u32, w: &[u32; 8]) -> Result<(), u32> {
+pub(super) fn read_one(me: (u8, u8), usable: u32, w: &[u32; 8]) -> Result<(), u32> {
     let txn = READ_TXN.get();
     let plan = dm::ReadPlan::new(usable, me, txn);
     match plan.read_from(read_table(usable), w[1], w[2], w[3], w[4], w[5])? {
@@ -215,7 +228,7 @@ fn read_one(me: (u8, u8), usable: u32, w: &[u32; 8]) -> Result<(), u32> {
 /// prefetch's reads, and what a record's or a list's plan leaves.
 #[cold]
 #[inline(never)]
-fn read_general(me: (u8, u8), usable: u32, w: &[u32; 8], txn: TxnId) -> Result<(), u32> {
+pub(super) fn read_general(me: (u8, u8), usable: u32, w: &[u32; 8], txn: TxnId) -> Result<(), u32> {
     let d = Descriptor::decode(usable, op::READ, w[1], w[2], w[3], w[4], w[5])?;
     read_move(me, d, txn)
 }
@@ -223,7 +236,7 @@ fn read_general(me: (u8, u8), usable: u32, w: &[u32; 8], txn: TxnId) -> Result<(
 /// A checked descriptor's read on RISCV B, of any length: through the port of its channel that
 /// NoC #0 owns, in requests of at most 16 KiB.
 #[inline(never)]
-fn read_move(me: (u8, u8), d: Descriptor, txn: TxnId) -> Result<(), u32> {
+pub(super) fn read_move(me: (u8, u8), d: Descriptor, txn: TxnId) -> Result<(), u32> {
     let port = d.range.channel().port_for(Niu::Noc0, d.port);
     let mv = DramMove::new(d.range, port, d.l1, false, me, txn, Niu::Noc0)
         .map_err(|_| dm::error::ALIGNMENT)?;
@@ -237,7 +250,7 @@ fn read_move(me: (u8, u8), d: Descriptor, txn: TxnId) -> Result<(), u32> {
 /// in flight like any other move's.
 #[cold]
 #[inline(never)]
-fn host_move(me: (u8, u8), write: bool, host_lo: u32, host_hi: u32, l1: u32, len: u32) {
+pub(super) fn host_move(me: (u8, u8), write: bool, host_lo: u32, host_hi: u32, l1: u32, len: u32) {
     let mv = tt_isa::noc::niu::HostMove {
         host_lo,
         host_hi,

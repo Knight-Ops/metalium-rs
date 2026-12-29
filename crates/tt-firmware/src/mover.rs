@@ -1,34 +1,61 @@
-// The data mover, shared by RISCV B's image (`bin/dm_b.rs`) and RISCV NC's
-// (`bin/dm_nc.rs`): each binary defines `M`, its `tt_isa::dm::Mover` -- the
-// mailbox, list ring, scratch and trace chunk it uses -- and includes this.
-// Protocol and layout are `tt_isa::dm`, which the host shares.
+//! The data mover, shared by RISCV B's image (`bin/dm_b.rs`) and RISCV NC's
+//! (`bin/dm_nc.rs`). Each binary takes this in as its module `mover` and defines what it reads of the
+//! binary: `M`, the `tt_isa::dm::Mover` it is -- the mailbox, list ring, scratch and trace chunk it
+//! uses -- and `GATHER_PROBE`. Protocol and layout are `tt_isa::dm`, which the host shares.
+//!
+//! Each file of `mover/` holds one part. rustc lays functions out by mangled name, module path first,
+//! so a file's or a function's name decides where its code lands, and with it the movers' speed
+//! (silicon-operating-notes, "RISCV B's code placement"): time a rename as any other change.
 
-use tt_firmware::{l1_read32, l1_write32, mailbox_word, noc, publish, LocalCell};
-use tt_isa::dm::{self, op, record, Descriptor, Entry, Transform};
-use tt_isa::mailbox::role::Mailbox;
-use tt_isa::mailbox::{offset, status};
-use tt_isa::noc::niu::{Command, DramMove, Niu, TxnId};
+#[path = "mover/barrier.rs"]
+mod barrier;
+#[path = "mover/barrier_stamps.rs"]
+mod barrier_stamps;
+#[path = "mover/exec.rs"]
+mod exec;
+#[path = "mover/list.rs"]
+mod list;
+#[path = "mover/nc_log.rs"]
+mod nc_log;
+#[path = "mover/op_kinds.rs"]
+mod op_kinds;
+#[path = "mover/prefetch.rs"]
+mod prefetch;
+#[path = "mover/reads.rs"]
+mod reads;
+#[path = "mover/records.rs"]
+mod records;
+#[path = "mover/replay.rs"]
+mod replay;
+#[path = "mover/roles.rs"]
+mod roles;
+#[path = "mover/stamps.rs"]
+mod stamps;
+#[path = "mover/tiles.rs"]
+mod tiles;
+#[path = "mover/totals.rs"]
+mod totals;
+#[path = "mover/writes.rs"]
+mod writes;
 
-// Each file holds one part of the mover. They are included, not modules, so every item is in the binary's
-// root and the `use`s above serve all of them: rustc lays functions out by mangled name, module path
-// first, so a module would move the code, and with it the movers' speed (silicon-operating-notes, "RISCV
-// B's code placement"). A name also holds the number of its `impl` in the crate, so a file with methods
-// of its own (`reads`, `barrier_stamps`) comes before those that derive traits.
-include!("mover/prefetch.rs");
-include!("mover/reads.rs");
-include!("mover/tiles.rs");
-include!("mover/roles.rs");
-include!("mover/op_kinds.rs");
-include!("mover/stamps.rs");
-include!("mover/barrier_stamps.rs");
-include!("mover/writes.rs");
-include!("mover/barrier.rs");
-include!("mover/totals.rs");
-include!("mover/nc_log.rs");
-include!("mover/exec.rs");
-include!("mover/list.rs");
-include!("mover/records.rs");
-include!("mover/replay.rs");
+use crate::M;
+use barrier::{settle_end, LAST_RELEASE, NC_SEQ, PENDING, SPLIT, SPLIT_BUILT};
+use barrier_stamps::METER;
+use list::{run_entries, run_list, run_list_at};
+use nc_log::{nc_pair_done, nc_shared_taken, nc_take_pair};
+use prefetch::{empty_pump, finish_prefetch, prefetch_cap, AHEAD, OUTER, PUMP_ERROR, READ_TXN};
+use reads::READ_TABLE;
+use replay::call;
+use roles::LAUNCHED;
+use stamps::{
+    in_window, trace_mode, IN_CALL, READ_MARKED, STAMPS, TRACE_BARRIERS, TRACE_DEPTH, TRACE_WINDOW,
+};
+use totals::{nc_waited, publish_stalls};
+use tt_firmware::{l1_read32, l1_write32, mailbox_word, noc, publish};
+use tt_isa::dm::{self, op, Descriptor};
+use tt_isa::mailbox::offset;
+use tt_isa::noc::niu::{Niu, TxnId};
+use writes::{run, Writes, WRITES};
 
 const TXN: TxnId = noc::txn(if IS_NC { dm::TXN_NC } else { dm::TXN_B });
 /// The barrier's own requests, apart from the moves'.

@@ -1,11 +1,20 @@
-// Barriers between the units: arrival, release, and the wait that split barriers put off.
+//! Barriers between the units: arrival, release, and the wait that split barriers put off.
+
+use super::barrier_stamps::{release_mark, split_wait_begin, split_wait_end, Turn};
+use super::prefetch::{pump, PUMP_TURN};
+use super::writes::wait_acks;
+use super::{rd, wr, BARRIER_TXN, IS_NC, RELEASE_TXN};
+use crate::{GATHER_PROBE, M};
+use tt_firmware::{noc, publish, LocalCell};
+use tt_isa::dm;
+use tt_isa::noc::niu::{Command, Niu};
 
 /// The coordinator's last release: `NIU_MST_WR_ACK_RECEIVED` before it, and the
 /// acknowledgements it expects. The next release waits for them first, so at most one
 /// release's multicasts are in flight. In local data RAM, which `firmware_main` zeroes since
 /// ttsim does not.
 #[link_section = ".local"]
-static LAST_RELEASE: LocalCell<(u32, u32)> = LocalCell::new((0, 0));
+pub(super) static LAST_RELEASE: LocalCell<(u32, u32)> = LocalCell::new((0, 0));
 
 /// `dm::op::BARRIER`: one NoC atomic increment of the coordinator's counter
 /// (unless `arrive` is false, the wait-only form), then a wait until it reaches
@@ -20,7 +29,7 @@ static LAST_RELEASE: LocalCell<(u32, u32)> = LocalCell::new((0, 0));
 /// ([`before_entry`]), and [`WAIT`] makes it ([`settle`]). The coordinator's own arrival lands
 /// first, and if it was the last it releases at once, as [`WHOLE`] does.
 #[inline(never)]
-fn barrier(
+pub(super) fn barrier(
     me: (u8, u8),
     target: u32,
     x: u8,
@@ -121,9 +130,9 @@ fn barrier(
 }
 
 /// [`barrier`]'s phases: arrive and wait, as every barrier without split barriers.
-const WHOLE: u32 = 0;
+pub(super) const WHOLE: u32 = 0;
 /// Arrive and leave the wait pending (unless the coordinator can release at once).
-const ARRIVE: u32 = 1;
+pub(super) const ARRIVE: u32 = 1;
 /// The pending wait, after a split arrival.
 const WAIT: u32 = 2;
 
@@ -189,15 +198,15 @@ fn release(me: (u8, u8), target: u32) -> Result<(), u32> {
 /// Whether this image has split barriers (`dm::SPLIT_BARRIERS`): RISCV B's, but not the gather
 /// probe's (`dm_b_probe`, whose slot has no room): there the word is ignored. A profiled B stamps
 /// the wait it defers into the next op ([`split_wait_mark`], `dm::SPLIT_WAIT`).
-const SPLIT_BUILT: bool = !IS_NC && !GATHER_PROBE;
+pub(super) const SPLIT_BUILT: bool = !IS_NC && !GATHER_PROBE;
 
 /// Split barriers, this list's setting. In local data RAM, set before the first list.
 #[link_section = ".local"]
-static SPLIT: LocalCell<bool> = LocalCell::new(false);
+pub(super) static SPLIT: LocalCell<bool> = LocalCell::new(false);
 
 /// A barrier RISCV B has arrived at and not yet waited for ([`barrier`], [`settle`]).
 #[derive(Clone, Copy)]
-struct Pending {
+pub(super) struct Pending {
     /// Its target (patched) and its coordinator's tile.
     target: u32,
     at: (u8, u8),
@@ -208,17 +217,17 @@ struct Pending {
 
 /// The barrier pending on B, if any. In local data RAM, set before the first list.
 #[link_section = ".local"]
-static PENDING: LocalCell<Option<Pending>> = LocalCell::new(None);
+pub(super) static PENDING: LocalCell<Option<Pending>> = LocalCell::new(None);
 
 /// The `SEQ` of a pair B started while a barrier was pending: NC is told only once B has waited
 /// ([`settle`]), 0 for none. In local data RAM, set before the first list.
 #[link_section = ".local"]
-static NC_SEQ: LocalCell<u32> = LocalCell::new(0);
+pub(super) static NC_SEQ: LocalCell<u32> = LocalCell::new(0);
 
 /// Whether a barrier is pending on B. Never in an image without split barriers, where all of
 /// this compiles out.
 #[inline(always)]
-fn is_pending() -> bool {
+pub(super) fn is_pending() -> bool {
     // SAFETY: read and let go here.
     SPLIT_BUILT && unsafe { PENDING.borrow() }.is_some()
 }
@@ -235,7 +244,7 @@ fn coordinating(me: (u8, u8)) -> Option<u32> {
 /// Wait for the pending barrier, if any (the coordinator releasing it), then tell NC of the pair
 /// started under it.
 #[inline(never)]
-fn settle(me: (u8, u8)) -> Result<(), u32> {
+pub(super) fn settle(me: (u8, u8)) -> Result<(), u32> {
     if !SPLIT_BUILT {
         return Ok(());
     }
@@ -260,7 +269,7 @@ fn settle(me: (u8, u8)) -> Result<(), u32> {
 /// Before a trace chunk's fetch with a barrier pending: the coordinator releases it first unless
 /// the chunk was read ahead, so its release waits for no GDDR round trip.
 #[inline(never)]
-fn before_fetch(me: (u8, u8), ahead: bool) -> Result<(), u32> {
+pub(super) fn before_fetch(me: (u8, u8), ahead: bool) -> Result<(), u32> {
     if !ahead && coordinating(me).is_some() {
         settle(me)
     } else {
@@ -271,7 +280,7 @@ fn before_fetch(me: (u8, u8), ahead: bool) -> Result<(), u32> {
 /// The coordinator, with a barrier pending: release it now if every unit has arrived. Nothing
 /// on another unit, which waits only in [`settle`].
 #[inline(never)]
-fn poll_release(me: (u8, u8)) -> Result<(), u32> {
+pub(super) fn poll_release(me: (u8, u8)) -> Result<(), u32> {
     if let Some(target) = coordinating(me) {
         publish();
         if reached(rd(dm::BARRIER_COUNTER), target) {
@@ -284,7 +293,7 @@ fn poll_release(me: (u8, u8)) -> Result<(), u32> {
 /// Before entry `head` with a barrier pending ([`dm::split_early`]): run it under the barrier,
 /// counted in `dm::SPLIT_EARLY`, or wait first.
 #[inline(never)]
-fn before_entry(me: (u8, u8), head: &[u32; 8]) -> Result<(), u32> {
+pub(super) fn before_entry(me: (u8, u8), head: &[u32; 8]) -> Result<(), u32> {
     if dm::split_early(head) {
         wr(
             M.at(dm::SPLIT_EARLY),
@@ -299,7 +308,7 @@ fn before_entry(me: (u8, u8), head: &[u32; 8]) -> Result<(), u32> {
 /// At a list's end: a barrier still pending is waited for; after a refusal it is forgotten, with
 /// the pair start it kept from NC (the host resets the tile after a failed region).
 #[inline(always)]
-fn settle_end(me: (u8, u8), result: Result<(), u32>) -> Result<(), u32> {
+pub(super) fn settle_end(me: (u8, u8), result: Result<(), u32>) -> Result<(), u32> {
     if !SPLIT_BUILT {
         return result;
     }
