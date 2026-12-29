@@ -48,6 +48,27 @@ pub enum UnpackModeError {
     Encode(EncodeError),
 }
 
+impl core::fmt::Display for UnpackModeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            UnpackModeError::StrideNotAligned { bytes } => {
+                write!(f, "a row stride of {bytes} bytes is not a multiple of 16")
+            }
+            UnpackModeError::StrideOutOfRange { bytes } => write!(
+                f,
+                "a row stride of {bytes} bytes is not in 1..={MAX_ROW_STRIDE_BYTES}"
+            ),
+            UnpackModeError::DatumTooNarrow { bits } => {
+                write!(f, "tileize cannot address datums of {bits} bits")
+            }
+            UnpackModeError::TransposeToDst => write!(f, "an unpack to Dst cannot transpose"),
+            UnpackModeError::Encode(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl core::error::Error for UnpackModeError {}
+
 impl From<EncodeError> for UnpackModeError {
     fn from(e: EncodeError) -> Self {
         UnpackModeError::Encode(e)

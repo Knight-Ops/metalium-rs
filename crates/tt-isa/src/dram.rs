@@ -72,6 +72,22 @@ pub enum DramError {
     Harvested { enabled: u32 },
 }
 
+impl core::fmt::Display for DramError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            DramError::UnknownChannels { enabled } => {
+                write!(f, "ENABLED_GDDR {enabled:#x} names channels above 7")
+            }
+            DramError::Harvested { enabled } => write!(
+                f,
+                "ENABLED_GDDR {enabled:#x} has a channel fused off, whose numbering is not known"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for DramError {}
+
 /// The DRAM channels of one chip that are present, trained and BIST-clean.
 ///
 /// Built from ARC telemetry: `ENABLED_GDDR` (tag 36, `MEASURED` `0xff` on both

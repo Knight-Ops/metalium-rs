@@ -113,6 +113,8 @@ impl core::fmt::Display for AtomicError {
     }
 }
 
+impl core::error::Error for AtomicError {}
+
 const fn gpr(index: u32) -> Result<u32, AtomicError> {
     if index < backend::GPR_COUNT {
         Ok(index)

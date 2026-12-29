@@ -413,6 +413,8 @@ impl core::fmt::Display for EncodeError {
     }
 }
 
+impl core::error::Error for EncodeError {}
+
 /// An encoded Tensix instruction, and what it is.
 ///
 /// Carrying the definition rather than a small `enum` of kinds means every

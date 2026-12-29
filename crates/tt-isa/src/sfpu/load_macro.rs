@@ -207,6 +207,8 @@ impl core::fmt::Display for MacroError {
     }
 }
 
+impl core::error::Error for MacroError {}
+
 impl From<sfpu::EncodeError> for MacroError {
     fn from(e: sfpu::EncodeError) -> Self {
         MacroError::Encode(e)
@@ -735,20 +737,7 @@ impl ConfigWrites {
         // `SFPCONFIG` reads `LReg[0]`; the page documents no stall for that read, so
         // let the staging load retire first. (A precaution, not a documented need.)
         self.push(sfpu::nop());
-        let c = encode::sfpconfig(0, target, 0).map_err(|e| {
-            MacroError::Encode(match e {
-                crate::isa::EncodeError::FieldTooLarge {
-                    field,
-                    value,
-                    width,
-                    ..
-                } => sfpu::EncodeError::FieldTooLarge {
-                    name: field,
-                    value,
-                    bits: width as u32,
-                },
-            })
-        })?;
+        let c = encode::sfpconfig(0, target, 0).map_err(sfpu::EncodeError::Field)?;
         self.push(c);
         // `SFPCONFIG` has up to two cycles of latency (`VectorUnit.md`).
         self.push(sfpu::nop());

@@ -96,10 +96,12 @@ impl core::fmt::Display for DebugError {
             } => write!(f, "MOVDBGA2D {which} row {value}: {reason}"),
             DebugError::Format(why) => write!(f, "MOVDBGA2D format: {why}"),
             DebugError::Encode(e) => write!(f, "{e}"),
-            DebugError::Config(e) => write!(f, "{e:?}"),
+            DebugError::Config(e) => write!(f, "{e}"),
         }
     }
 }
+
+impl core::error::Error for DebugError {}
 
 /// What `SrcA` holds, by the data-format code the unpacker and the
 /// `ALU_FORMAT_SPEC_REG_SrcA_val` field use.

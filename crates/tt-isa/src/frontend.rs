@@ -47,6 +47,8 @@ impl core::fmt::Display for ReplayError {
     }
 }
 
+impl core::error::Error for ReplayError {}
+
 fn check(index: u32, body_len: usize) -> Result<(), ReplayError> {
     if body_len == 0 || index as usize + body_len > REPLAY_BUFFER as usize {
         return Err(ReplayError::Length {
