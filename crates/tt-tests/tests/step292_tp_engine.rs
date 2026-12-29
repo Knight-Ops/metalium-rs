@@ -86,7 +86,7 @@ use burn_tt::engine::{
     ReplayOps, RoundedOps, RowOps, RowWriteOps, TopKOps,
 };
 use burn_tt::tp::TpEngine;
-use burn_tt::{BufferId, InputPayload, OutputKind, OutputPayload};
+use burn_tt::{BufferId, EngineTrace, InputPayload, OutputKind, OutputPayload};
 use tt_device::Device;
 use tt_isa::eth::Ethernet;
 use tt_kernels::index::Repeats;
@@ -649,7 +649,7 @@ fn a_planned_mesh_capture_keeps_what_the_exchanges_move_in_gddr() {
             }
             last.expect("three passes")
         };
-        let check = |e: &mut E<'_>, trace: u64, o: BufferId, what: &str| {
+        let check = |e: &mut E<'_>, trace: EngineTrace, o: BufferId, what: &str| {
             for round in 0..3u64 {
                 let a = integers(80 + round, m * k0);
                 let run = e
@@ -2205,7 +2205,7 @@ fn the_no_exchange_probe_replays_the_step_without_its_transfers() {
 }
 
 /// Card 0's ops in trace `t`: each op's first list's name and the units it ran on.
-fn card0_ops(e: &mut E<'_>, t: u64) -> Vec<(&'static str, usize)> {
+fn card0_ops(e: &mut E<'_>, t: EngineTrace) -> Vec<(&'static str, usize)> {
     e.trace_ops(t)
         .unwrap()
         .iter()

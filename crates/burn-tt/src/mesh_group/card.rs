@@ -17,7 +17,7 @@ use super::{
 use crate::error::TtError;
 use crate::server::engine::ProfileOps;
 use crate::server::{
-    BufferId, CardEngine, DramBuffers, Engine, GenericTraceRun, Serve, SessionSlot,
+    BufferId, CardEngine, DramBuffers, Engine, EngineTrace, GenericTraceRun, Serve, SessionSlot,
 };
 use crate::TtDevice;
 
@@ -84,8 +84,8 @@ impl Drop for Turn<'_> {
 struct Group<T: Bus> {
     mesh: Mesh<T>,
     buffers: CardBuffers,
-    traces: HashMap<u64, MeshTrace>,
-    next: u64,
+    traces: HashMap<EngineTrace, MeshTrace>,
+    last: EngineTrace,
 }
 
 /// The group, every card held for one of its jobs ([`MeshCard::all`]).
@@ -364,13 +364,13 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         }
     }
 
-    fn end_trace(&mut self) -> Result<u64, TtError> {
+    fn end_trace(&mut self) -> Result<EngineTrace, TtError> {
         let all = self.all();
         let group = &mut *all.group;
         let t = group.mesh.end_trace().map_err(mesh_err)?;
-        group.next += 1;
-        group.traces.insert(group.next, t);
-        Ok(group.next)
+        group.last = group.last.next();
+        group.traces.insert(group.last, t);
+        Ok(group.last)
     }
 
     fn replay(&mut self, jobs: &[GroupJob]) -> Result<Vec<GroupRun>, TtError> {
@@ -433,7 +433,7 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         Ok(runs.collect())
     }
 
-    fn release(&mut self, trace: u64) {
+    fn release(&mut self, trace: EngineTrace) {
         let all = self.all();
         let group = &mut *all.group;
         if let Some(t) = group.traces.remove(&trace) {
@@ -447,7 +447,7 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         group.mesh.sync().map_err(mesh_err)?;
         let mut w = Writer::default();
         w.text(&group.mesh.joined());
-        w.u64(group.next);
+        w.u64(group.last.0);
         for &c in cards {
             let b = group.buffers.card(c)?;
             w.bytes(&b.snapshot_state(group.mesh.card(c))?);
@@ -476,7 +476,7 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         let mut w = Writer::default();
         w.len(numbers.len());
         for n in &numbers {
-            w.u64(*n);
+            w.u64(n.0);
             let written = group.mesh.write_trace(&group.traces[n], &mut w);
             written.map_err(mesh_err)?;
         }
@@ -507,12 +507,12 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         let all = self.all();
         let group = &mut *all.group;
         group.mesh.sync().map_err(mesh_err)?;
-        let (next, start) = group_start(start, &group.mesh.joined(), on.len())?;
+        let (last, start) = group_start(start, &group.mesh.joined(), on.len())?;
         // A trace of the snapshot would take the number of one that lives.
-        if next != group.next {
+        if last != group.last {
             return Err(TtError::Device(format!(
-                "a snapshot begun at trace {next} of a mesh at trace {}",
-                group.next
+                "a snapshot begun at trace {} of a mesh at trace {}",
+                last, group.last
             )));
         }
         let whole = || TtError::Device("a group's snapshot that is not whole".into());
@@ -522,7 +522,7 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         let mut r = Reader(traces);
         let mut read = Vec::new();
         for _ in 0..r.size().ok_or_else(whole)? {
-            let n = r.u64().ok_or_else(whole)?;
+            let n = EngineTrace(r.u64().ok_or_else(whole)?);
             let t = group.mesh.read_trace(&mut r).map_err(mesh_err)?;
             read.push((n, t.ok_or_else(whole)?));
         }
@@ -544,28 +544,29 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
             buffers.with(c, |b| b.put_read(s, read, contents[i]))
         });
         each(put)?;
-        group.next = read.iter().map(|t| t.0).max().unwrap_or(0).max(group.next);
+        let read_last = read.iter().map(|t| t.0).max();
+        group.last = read_last.map_or(group.last, |last| last.max(group.last));
         group.traces.extend(read);
         Ok(())
     }
 }
 
 /// What [`GroupOps::snapshot_state`] gave of `cards` of a mesh joined as `joined` says: the number of its
-/// next trace, and each card's part.
+/// last trace, and each card's part.
 fn group_start<'a>(
     start: &'a [u8],
     joined: &str,
     cards: usize,
-) -> Result<(u64, Vec<&'a [u8]>), TtError> {
+) -> Result<(EngineTrace, Vec<&'a [u8]>), TtError> {
     let mut r = Reader(start);
     if r.text() != Some(joined) {
         return Err(TtError::Device(
             "a snapshot of cards joined by other links".into(),
         ));
     }
-    let next = r.u64();
+    let last = r.u64().map(EngineTrace);
     let parts: Option<Vec<_>> = (0..cards).map(|_| r.bytes()).collect();
-    let whole = next.zip(parts);
+    let whole = last.zip(parts);
     whole.ok_or_else(|| TtError::Device("a group's start that is not whole".into()))
 }
 
@@ -588,7 +589,7 @@ pub fn serve<T: Bus + Send>(
         mesh,
         buffers: CardBuffers::default(),
         traces: HashMap::new(),
-        next: 0,
+        last: EngineTrace::default(),
     });
     let simulated = group.mesh.card(0).device().transport().is_simulated();
     let cards = 0..group.mesh.len();

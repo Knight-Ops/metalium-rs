@@ -2,6 +2,7 @@
 
 use crate::error::TtError;
 use crate::server::no_traces;
+use crate::server::EngineTrace;
 
 /// Capturing traces (`tt_kernels::trace`): beginning and ending one, its residency plan, and the
 /// program cache it needs.
@@ -16,7 +17,7 @@ pub trait CaptureOps {
         Err(no_traces())
     }
     /// End it: the trace's number.
-    fn end_trace(&mut self) -> Result<u64, TtError> {
+    fn end_trace(&mut self) -> Result<EngineTrace, TtError> {
         Err(no_traces())
     }
     /// Start capturing a trace that applies the residency plan the last plan pass made, kept

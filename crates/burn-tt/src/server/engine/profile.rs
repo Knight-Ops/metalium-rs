@@ -3,7 +3,7 @@
 use crate::error::TtError;
 #[cfg(doc)]
 use crate::server::engine::ReplayOps;
-use crate::server::{no_traces, BufferId, GenericTraceRun, InputPayload, OutputKind};
+use crate::server::{no_traces, BufferId, EngineTrace, GenericTraceRun, InputPayload, OutputKind};
 
 /// The profile mode ([`crate::profile`]).
 pub trait ProfileOps {
@@ -48,7 +48,7 @@ pub trait ProfileOps {
     #[doc(hidden)]
     fn profile_generic_trace(
         &mut self,
-        _trace: u64,
+        _trace: EngineTrace,
         _inputs: &[(BufferId, InputPayload)],
         _outputs: &[(BufferId, OutputKind)],
     ) -> Result<(GenericTraceRun, tt_kernels::profile::DeviceProfile), TtError> {

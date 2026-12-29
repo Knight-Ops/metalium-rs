@@ -9,8 +9,8 @@ use crate::server::engine::{
 #[cfg(doc)]
 use crate::server::Engine;
 use crate::server::{
-    BlockArg, BoundedSegment, BufferId, CardEngine, DramBuffers, EngineSnapshot, GenericTraceRun,
-    InputPayload, OutputKind, RowGroup, SessionSlot, TraceRun,
+    BlockArg, BoundedSegment, BufferId, CardEngine, DramBuffers, EngineSnapshot, EngineTrace,
+    GenericTraceRun, InputPayload, OutputKind, RowGroup, SessionSlot, TraceRun,
 };
 use crate::MatmulMode;
 use std::ops::DerefMut;
@@ -443,7 +443,7 @@ where
     fn begin_trace(&mut self) -> Result<(), TtError> {
         self.buffers.begin_trace(&mut *self.session)
     }
-    fn end_trace(&mut self) -> Result<u64, TtError> {
+    fn end_trace(&mut self) -> Result<EngineTrace, TtError> {
         self.buffers.end_trace(&mut *self.session)
     }
     fn begin_trace_planned(&mut self, key: u64) -> Result<bool, TtError> {
@@ -493,7 +493,7 @@ where
 {
     fn run_trace(
         &mut self,
-        trace: u64,
+        trace: EngineTrace,
         input: BufferId,
         values: &[f32],
         output: BufferId,
@@ -501,27 +501,30 @@ where
         self.buffers
             .run_trace(&mut *self.session, trace, input, values, output)
     }
-    fn release_trace(&mut self, trace: u64) {
+    fn release_trace(&mut self, trace: EngineTrace) {
         self.buffers.release_trace(&mut *self.session, trace);
     }
-    fn trace_ops(&mut self, trace: u64) -> Result<Vec<tt_kernels::trace::OpRecord>, TtError> {
+    fn trace_ops(
+        &mut self,
+        trace: EngineTrace,
+    ) -> Result<Vec<tt_kernels::trace::OpRecord>, TtError> {
         self.buffers.trace_ops(&*self.session, trace)
     }
-    fn trace_record_id(&mut self, trace: u64) -> Result<u64, TtError> {
+    fn trace_record_id(&mut self, trace: EngineTrace) -> Result<u64, TtError> {
         self.buffers.trace_record_id(trace)
     }
-    fn set_trace_name(&mut self, trace: u64, name: String) {
+    fn set_trace_name(&mut self, trace: EngineTrace, name: String) {
         self.buffers.set_trace_name(trace, name);
     }
     fn trace_footprint(
         &mut self,
-        trace: u64,
+        trace: EngineTrace,
     ) -> Result<Vec<Option<tt_kernels::trace::UnitFootprint>>, TtError> {
         self.buffers.trace_footprint(&*self.session, trace)
     }
     fn run_generic_trace(
         &mut self,
-        trace: u64,
+        trace: EngineTrace,
         inputs: &[(BufferId, InputPayload)],
         outputs: &[(BufferId, OutputKind)],
     ) -> Result<GenericTraceRun, TtError> {
@@ -582,7 +585,7 @@ where
     }
     fn profile_generic_trace(
         &mut self,
-        trace: u64,
+        trace: EngineTrace,
         inputs: &[(BufferId, InputPayload)],
         outputs: &[(BufferId, OutputKind)],
     ) -> Result<(GenericTraceRun, tt_kernels::profile::DeviceProfile), TtError> {

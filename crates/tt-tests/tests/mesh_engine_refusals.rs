@@ -7,7 +7,8 @@
 
 use burn_tt::engine::*;
 use burn_tt::{
-    BlockArg, Elem, ElementwiseMode, Fidelity, MatmulMode, MeshEngine, SrcRoute, TtError,
+    BlockArg, Elem, ElementwiseMode, EngineTrace, Fidelity, MatmulMode, MeshEngine, SrcRoute,
+    TtError,
 };
 use tt_dummy::{fixture::DEV_FIXTURE, DummyTransport, Fixture};
 use tt_kernels::attention::Placement;
@@ -16,6 +17,9 @@ use tt_kernels::session::BatchedLayout;
 use tt_kernels::shard::{Chip, Fabric};
 use tt_kernels::tensor::Eltwise;
 use tt_tests::harness::{relay_tile, tensix_tile};
+
+/// A trace nothing holds.
+const NO_TRACE: EngineTrace = EngineTrace(0);
 
 fn mesh() -> MeshEngine<DummyTransport> {
     let fixture = Fixture::parse(DEV_FIXTURE, None).expect("the dummy's fixture");
@@ -60,9 +64,9 @@ fn a_mesh_refuses_what_only_a_card_does() {
         attention_partials([0; 5], &[], None, [32; 4], [32, 32], 32, 1.0);
         clear_unprotected_programs();
         set_spread_capture(true);
-        trace_ops(0);
-        trace_record_id(0);
-        trace_footprint(0);
+        trace_ops(NO_TRACE);
+        trace_record_id(NO_TRACE);
+        trace_footprint(NO_TRACE);
         snapshot_state();
         take_snapshot(&[]);
         put_snapshot(&[], &[], &[]);
@@ -71,7 +75,7 @@ fn a_mesh_refuses_what_only_a_card_does() {
         rows_to_host(&[]);
         rows_from_host(&[], &[]);
         set_profile_buffer(None);
-        profile_generic_trace(0, &[], &[]);
+        profile_generic_trace(NO_TRACE, &[], &[]);
         set_residency(0);
         probe_captures();
         probe_nc_waits();
@@ -121,7 +125,7 @@ fn a_mesh_answers_the_rest_without_its_first_card() {
     e.keep_past_capture(true);
     e.set_op_label("op");
     e.set_op_section("section");
-    e.set_trace_name(0, "a trace".into());
+    e.set_trace_name(NO_TRACE, "a trace".into());
     assert!(e.profile_report().expect("no profile").is_none());
 
     let a = e.upload(&[1.0; 32 * 32], 32, 32).expect("a matrix");

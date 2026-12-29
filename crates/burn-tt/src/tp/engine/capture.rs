@@ -3,6 +3,7 @@
 use crate::error::TtError;
 use crate::server::engine::CaptureOps;
 use crate::server::BufferId;
+use crate::server::EngineTrace;
 use crate::tp::{Pending, Placed, TpEngine, BOTH};
 use tt_device::Transport;
 use tt_kernels::mesh::Begin;
@@ -79,7 +80,7 @@ where
     fn has_pending_plan(&mut self) -> Result<bool, TtError> {
         Ok(self.mesh.has_pending_plan(&BOTH))
     }
-    fn end_trace(&mut self) -> Result<u64, TtError> {
+    fn end_trace(&mut self) -> Result<EngineTrace, TtError> {
         let k = self
             .capturing
             .ok_or_else(|| TtError::Device("tensor parallelism: no capture is open".into()))?;
@@ -122,6 +123,6 @@ where
         self.traces.insert(k, t);
         self.split_outputs.insert(k, split);
         self.joins.insert(k, joins);
-        Ok(k)
+        Ok(EngineTrace(k))
     }
 }

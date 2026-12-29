@@ -4,8 +4,8 @@ use crate::error::TtError;
 #[cfg(doc)]
 use crate::server::engine::StateOps;
 use crate::server::{
-    BufferId, DramBuffers, GenericTraceRun, InputPayload, OutputKind, OutputPayload, RowGroup,
-    TraceRun,
+    BufferId, DramBuffers, EngineTrace, GenericTraceRun, InputPayload, OutputKind, OutputPayload,
+    RowGroup, TraceRun,
 };
 use tt_kernels::session::Session;
 
@@ -43,17 +43,17 @@ impl DramBuffers {
     pub fn end_trace<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
-    ) -> Result<u64, TtError> {
+    ) -> Result<EngineTrace, TtError> {
         let id = s.end_trace().map_err(TtError::from)?;
-        self.next_trace += 1;
-        self.traces.insert(self.next_trace, id);
-        Ok(self.next_trace)
+        self.last_trace = self.last_trace.next();
+        self.traces.insert(self.last_trace, id);
+        Ok(self.last_trace)
     }
 
     pub fn run_trace<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
-        trace: u64,
+        trace: EngineTrace,
         input: BufferId,
         values: &[f32],
         output: BufferId,
@@ -82,7 +82,7 @@ impl DramBuffers {
     }
 
     /// `trace`'s number in the session (`tt_kernels::trace::TraceId::raw`).
-    pub fn trace_record_id(&self, trace: u64) -> Result<u64, TtError> {
+    pub fn trace_record_id(&self, trace: EngineTrace) -> Result<u64, TtError> {
         self.traces
             .get(&trace)
             .map(|id| id.raw())
@@ -92,7 +92,7 @@ impl DramBuffers {
     pub fn trace_ops<T: tt_device::Transport>(
         &self,
         s: &Session<T>,
-        trace: u64,
+        trace: EngineTrace,
     ) -> Result<Vec<tt_kernels::trace::OpRecord>, TtError> {
         let id = *self
             .traces
@@ -104,7 +104,7 @@ impl DramBuffers {
     pub fn trace_footprint<T: tt_device::Transport>(
         &self,
         s: &Session<T>,
-        trace: u64,
+        trace: EngineTrace,
     ) -> Result<Vec<Option<tt_kernels::trace::UnitFootprint>>, TtError> {
         let id = *self
             .traces
@@ -113,7 +113,11 @@ impl DramBuffers {
         s.trace_footprint(id).map_err(TtError::from)
     }
 
-    pub fn release_trace<T: tt_device::Transport>(&mut self, s: &mut Session<T>, trace: u64) {
+    pub fn release_trace<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        trace: EngineTrace,
+    ) {
         if let Some(id) = self.traces.remove(&trace) {
             let _ = s.release_trace(id);
         }
@@ -220,7 +224,7 @@ impl DramBuffers {
     pub fn run_generic_trace<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
-        trace: u64,
+        trace: EngineTrace,
         inputs: &[(BufferId, InputPayload)],
         outputs: &[(BufferId, OutputKind)],
     ) -> Result<GenericTraceRun, TtError> {
@@ -255,7 +259,7 @@ impl DramBuffers {
     }
 
     /// Name trace `trace` for the profile mode's report.
-    pub fn set_trace_name(&mut self, trace: u64, name: String) {
+    pub fn set_trace_name(&mut self, trace: EngineTrace, name: String) {
         if let Some(id) = self.traces.get(&trace) {
             self.trace_names.insert(id.raw(), name);
         }
@@ -303,7 +307,7 @@ impl DramBuffers {
     pub fn profile_generic_trace<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
-        trace: u64,
+        trace: EngineTrace,
         inputs: &[(BufferId, InputPayload)],
         outputs: &[(BufferId, OutputKind)],
     ) -> Result<(GenericTraceRun, tt_kernels::profile::DeviceProfile), TtError> {

@@ -165,7 +165,7 @@ mod parallel_build {
     use burn_tt::engine::{
         BufferOps, CaptureOps, EltwiseOps, EngineInfo, ProbeOps, StagedOps, StateOps, TopKOps,
     };
-    use burn_tt::{attach, AttachGuard, BufferId, Elem, Numerics, TtBackend, TtError};
+    use burn_tt::{attach, AttachGuard, BufferId, Elem, EngineTrace, Numerics, TtBackend, TtError};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU16, Ordering};
     use std::sync::{Arc, Condvar};
@@ -275,10 +275,10 @@ mod parallel_build {
             }
             Ok(())
         }
-        fn end_trace(&mut self) -> Result<u64, TtError> {
+        fn end_trace(&mut self) -> Result<EngineTrace, TtError> {
             self.cleared = false;
             self.next_trace += 1;
-            Ok(self.next_trace)
+            Ok(EngineTrace(self.next_trace))
         }
         fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
             match self.clear_mode {

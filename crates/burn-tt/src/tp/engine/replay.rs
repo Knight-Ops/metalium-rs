@@ -2,7 +2,9 @@
 
 use crate::error::TtError;
 use crate::server::engine::ReplayOps;
-use crate::server::{BufferId, GenericTraceRun, InputPayload, OutputKind, OutputPayload, TraceRun};
+use crate::server::{
+    BufferId, EngineTrace, GenericTraceRun, InputPayload, OutputKind, OutputPayload, TraceRun,
+};
 use crate::tp::reserve::Owner;
 use crate::tp::{Pending, Placed, TpEngine};
 use tt_device::Transport;
@@ -14,7 +16,7 @@ where
 {
     fn trace_footprint(
         &mut self,
-        trace: u64,
+        EngineTrace(trace): EngineTrace,
     ) -> Result<Vec<Option<tt_kernels::trace::UnitFootprint>>, TtError> {
         let t = self
             .traces
@@ -25,13 +27,13 @@ where
     }
     fn run_trace(
         &mut self,
-        trace: u64,
+        EngineTrace(trace): EngineTrace,
         input: BufferId,
         values: &[f32],
         output: BufferId,
     ) -> Result<TraceRun, TtError> {
         let run = self.run_generic_trace(
-            trace,
+            EngineTrace(trace),
             &[(input, InputPayload::F32(values.to_vec()))],
             &[(output, OutputKind::F32)],
         )?;
@@ -52,7 +54,7 @@ where
     }
     fn run_generic_trace(
         &mut self,
-        trace: u64,
+        EngineTrace(trace): EngineTrace,
         inputs: &[(BufferId, InputPayload)],
         outputs: &[(BufferId, OutputKind)],
     ) -> Result<GenericTraceRun, TtError> {
@@ -127,7 +129,7 @@ where
             read,
         })
     }
-    fn set_trace_name(&mut self, trace: u64, name: String) {
+    fn set_trace_name(&mut self, EngineTrace(trace): EngineTrace, name: String) {
         if let Some(t) = self.traces.get(&trace) {
             for c in 0..2 {
                 self.card_names[c].insert(t.traces()[c].raw(), name.clone());
@@ -135,7 +137,7 @@ where
         }
         self.trace_names.insert(trace, name);
     }
-    fn release_trace(&mut self, trace: u64) {
+    fn release_trace(&mut self, EngineTrace(trace): EngineTrace) {
         self.split_outputs.remove(&trace);
         self.joins.remove(&trace);
         if let Some(t) = self.traces.remove(&trace) {
@@ -156,7 +158,10 @@ where
             }
         }
     }
-    fn trace_ops(&mut self, trace: u64) -> Result<Vec<tt_kernels::trace::OpRecord>, TtError> {
+    fn trace_ops(
+        &mut self,
+        EngineTrace(trace): EngineTrace,
+    ) -> Result<Vec<tt_kernels::trace::OpRecord>, TtError> {
         let t = self
             .traces
             .get(&trace)
@@ -171,7 +176,7 @@ where
     }
     /// Card 0's: the trace's ops are card 0's too (`trace_ops`); card 1's records are its own
     /// thread's in the startup report.
-    fn trace_record_id(&mut self, trace: u64) -> Result<u64, TtError> {
+    fn trace_record_id(&mut self, EngineTrace(trace): EngineTrace) -> Result<u64, TtError> {
         let t = self
             .traces
             .get(&trace)

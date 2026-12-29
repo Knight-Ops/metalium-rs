@@ -9,8 +9,8 @@ use crate::server::engine::{
 #[cfg(doc)]
 use crate::server::Engine;
 use crate::server::{
-    unsupported, BufferId, DramBuffers, GenericTraceRun, InputPayload, MeshEngine, OutputKind,
-    TraceRun,
+    unsupported, BufferId, DramBuffers, EngineTrace, GenericTraceRun, InputPayload, MeshEngine,
+    OutputKind, TraceRun,
 };
 use tt_device::Transport;
 use tt_kernels::matmul::Fidelity;
@@ -218,15 +218,16 @@ impl<T: Transport> CaptureOps for MeshEngine<T> {
     fn begin_trace(&mut self) -> Result<(), TtError> {
         self.fabric.begin_mesh_trace().map_err(TtError::from)
     }
-    fn end_trace(&mut self) -> Result<u64, TtError> {
-        self.fabric.end_mesh_trace().map_err(TtError::from)
+    fn end_trace(&mut self) -> Result<EngineTrace, TtError> {
+        let trace = self.fabric.end_mesh_trace().map_err(TtError::from)?;
+        Ok(EngineTrace(trace))
     }
 }
 
 impl<T: Transport> ReplayOps for MeshEngine<T> {
     fn run_trace(
         &mut self,
-        trace: u64,
+        trace: EngineTrace,
         input: BufferId,
         values: &[f32],
         output: BufferId,
@@ -245,7 +246,7 @@ impl<T: Transport> ReplayOps for MeshEngine<T> {
             .map_err(TtError::from)?;
         let t1 = Instant::now();
         self.fabric
-            .replay_mesh_trace(trace)
+            .replay_mesh_trace(trace.0)
             .map_err(TtError::from)?;
         let t2 = Instant::now();
         let output = self
@@ -258,12 +259,12 @@ impl<T: Transport> ReplayOps for MeshEngine<T> {
             read: t2.elapsed(),
         })
     }
-    fn release_trace(&mut self, trace: u64) {
-        let _ = self.fabric.release_mesh_trace(trace);
+    fn release_trace(&mut self, trace: EngineTrace) {
+        let _ = self.fabric.release_mesh_trace(trace.0);
     }
     fn run_generic_trace(
         &mut self,
-        trace: u64,
+        trace: EngineTrace,
         inputs: &[(BufferId, InputPayload)],
         outputs: &[(BufferId, OutputKind)],
     ) -> Result<GenericTraceRun, TtError> {
@@ -277,7 +278,7 @@ impl<T: Transport> ReplayOps for MeshEngine<T> {
             .write_trace_inputs(self.fabric.chips[0].session(), inputs)?;
         let t1 = Instant::now();
         self.fabric
-            .replay_mesh_trace(trace)
+            .replay_mesh_trace(trace.0)
             .map_err(TtError::from)?;
         let t2 = Instant::now();
         let out_data = self
