@@ -6,10 +6,6 @@ use super::*;
 /// Expand the record `rec` (exactly [`len`] entries) into list entries, handing
 /// each to `emit` in order, and stop at the first error either returns.
 ///
-/// The entries are what `tt_kernels::tensor`'s list builders produced before
-/// records existed, with an [`op::WAIT`] wherever one of their lists ended
-/// inside a job: exactly the list the session used to send.
-///
 /// The host's expansion, for validation: it has no L1, so a [`SELECT_ROWS`]
 /// or [`SCATTER_ROWS`] index reads as `0` (see there).
 pub fn expand(rec: &[[u32; 8]], emit: impl FnMut([u32; 8]) -> Result<(), u32>) -> Result<(), u32> {

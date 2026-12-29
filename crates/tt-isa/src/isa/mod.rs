@@ -302,9 +302,9 @@ impl InstructionDef {
 
 /// The bit layout of one datum type in `Src` or `Dst`.
 ///
-/// These are not instructions and have no opcode. They are what Phase 4 needs to do
-/// FP32/BF16/FP16 conversion against the documented layouts rather than against
-/// IEEE 754 assumptions, which the coprocessor does not entirely follow.
+/// These are not instructions and have no opcode. They are what FP32/BF16/FP16 conversion
+/// follows, rather than IEEE 754 assumptions, which the coprocessor does not entirely
+/// follow.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct DatumLayout {
     key: &'static str,
@@ -775,7 +775,7 @@ mod tests {
 
     /// Every bit of every `Src`/`Dst` datum is described by something.
     ///
-    /// These layouts exist so that Phase 4 can convert against the documented bit
+    /// These layouts exist so that conversions work against the documented bit
     /// positions rather than against IEEE 754 assumptions. That only works if the
     /// table accounts for the whole datum: a bit no field claims is a bit the
     /// conversion code has to invent a value for, and the table does not say which.

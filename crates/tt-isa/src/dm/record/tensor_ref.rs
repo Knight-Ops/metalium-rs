@@ -23,14 +23,14 @@ pub struct TensorRef {
     pub ct: u32,
     /// `0`: interleaved. Otherwise laid by column, each column this many tiles long.
     pub col_tiles: u32,
-    /// The bytes of each tile's slot in GDDR: `0` for [`TILE_SLOT`] (an FP32 tile, and every
-    /// tensor before slots were named), or [`BF16_TILE_SLOT`] for a tensor of BF16 tiles in
-    /// slots of their own size (roadmap W1, native BF16 arithmetic). [`READ_RUN`], [`WRITE_RUN`],
-    /// [`SCATTER`] and [`GATHER`] step and size their GDDR accesses by it (a BF16 tile is read
-    /// whole, its 2,112 bytes, and written as its 2,048 bytes of data); L1 keeps its
+    /// The bytes of each tile's slot in GDDR: `0` for [`TILE_SLOT`] (an FP32 tile), or
+    /// [`BF16_TILE_SLOT`] for a tensor of BF16 tiles in slots of their own size. [`READ_RUN`],
+    /// [`WRITE_RUN`], [`SCATTER`] and [`GATHER`] step and size their GDDR accesses by it (a BF16
+    /// tile is read whole, its 2,112 bytes, and written as its 2,048 bytes of data); L1 keeps its
     /// [`TILE_SLOT`] stride, so a kernel's slots do not move. [`SELECT_ROWS`] reads one with
-    /// [`SELECT_ROWS_BF16`]. Every other record, and the moves that work on FP32 datums ([`op::READ_TRANSPOSED`], [`op::READ_BROADCAST_COL`]), refuse a
-    /// BF16 slot ([`super::error::RANGE`]).
+    /// [`SELECT_ROWS_BF16`]. Every other record, and the moves that work on FP32 datums
+    /// ([`op::READ_TRANSPOSED`], [`op::READ_BROADCAST_COL`]), refuse a BF16 slot
+    /// ([`super::error::RANGE`]).
     pub slot: u32,
 }
 
@@ -149,12 +149,6 @@ impl TensorRef {
     }
 }
 
-/// [`TensorRef::tile`] for consecutive tiles of a row, from `(i, j)` on:
-/// one division to find the first, then each next is the next channel, its
-/// slot advancing when the channels wrap: a few cycles a tile, against a
-/// divide's 6-33 (`BabyRISCV/README.md`). The mover's gathers and
-/// scatters walk rows. (Before the firmware could divide, the software
-/// division this replaced was most of a gathered tile's cost, checklist 9.14.)
 /// A walk along a tensor's tiles in their storage order ([`TensorRef`]'s channels in turn, a
 /// slot further each round): what a gather's row steps ([`Sink::row`]).
 pub struct Cursor<'a> {
@@ -164,6 +158,10 @@ pub struct Cursor<'a> {
 }
 
 impl TensorRef {
+    /// [`TensorRef::tile`] for consecutive tiles of a row, from `(i, j)` on: one division to find
+    /// the first, then each next is the next channel, its slot advancing when the channels wrap: a
+    /// few cycles a tile, against a divide's 6-33 (`BabyRISCV/README.md`). The mover's gathers and
+    /// scatters walk rows.
     pub(super) fn cursor(&self, i: u32, j: u32) -> Result<Cursor<'_>, MoverError> {
         if self.n == 0 {
             return Err(MoverError::RANGE);
@@ -194,12 +192,11 @@ impl Cursor<'_> {
 pub(super) const PORTS: u32 = crate::dram::PORTS as u32;
 
 /// Word 4 of a tensor reference's first entry ([`TensorRef::encode`] leaves this bit 0, and
-/// [`TensorRef::decode`] does not read it). **Retired 2026-11-06** with the two-copy weight
-/// layout (`docs/learnings/failed-approaches.md`): it marked a one-channel `B` laid out
-/// for its reader, which the mover read in large pieces. Nothing sets it now. An interleaved `B`
-/// carrying it is read a tile at a time, the same bytes into the same slots the pieces moved, so
-/// the hot arm spends nothing on it; beside a `B` laid by column it is refused
-/// ([`super::error::LAYOUT`]), as it always was.
+/// [`TensorRef::decode`] does not read it). Retired: it marked a one-channel `B` laid out for its
+/// reader, in a two-copy weight layout (`docs/learnings/failed-approaches.md`), and nothing sets
+/// it. An interleaved `B` carrying it is read a tile at a time, the same bytes into the same
+/// slots the pieces moved, so the hot arm spends nothing on it; beside a `B` laid by column it is
+/// refused ([`super::error::LAYOUT`]).
 pub const REF_LAID_FOR_READER: u32 = 1;
 
 /// Whether the reference at `rec[at]` carries [`REF_LAID_FOR_READER`].

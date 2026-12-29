@@ -21,7 +21,7 @@ use super::*;
 /// each output tile are left as the slot held them.
 ///
 /// `flags` is `0` for 32-bit datums (F32, I32, Bool), or [`SELECT_ROWS_BF16`] with an aside
-/// region for a table of BF16 slots (roadmap W1, the BF16 embedding lookup). A BF16 face-row is 32
+/// region for a table of BF16 slots. A BF16 face-row is 32
 /// bytes, so a source row and its output row are congruent mod 64 (what a GDDR read needs) only
 /// when their face-rows have the same parity, which the index decides: such a row is read where it
 /// goes, and any other into the aside region, at `aside + ((j * count + r) * 2 + h) * 64 +

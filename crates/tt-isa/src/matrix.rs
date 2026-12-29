@@ -13,11 +13,12 @@
 //!
 //! So the failure modes are not faults. They are a deadlock (waiting on a bank
 //! nobody will hand over) or, worse, the two pointers drifting apart so that the
-//! Matrix Unit reads a bank the unpacker is no longer writing. The Phase 6 probes
-//! hit exactly that by accident: an `UNPACR` with `FlipSrc`, then a `MOVA2D`
-//! (which does not flip), then a second `UNPACR` -- which wrote bank 1 while the
-//! move read bank 0 again, and returned the first run's data with no diagnostic
-//! (`crates/tt-tests/tests/probe_src.rs`, `a_corrupted_datum_moves_exactly_one_src_element`).
+//! Matrix Unit reads a bank the unpacker is no longer writing. It takes no more
+//! than an `UNPACR` with `FlipSrc`, then a `MOVA2D` (which does not flip), then a
+//! second `UNPACR` -- which wrote bank 1 while the move read bank 0 again, and
+//! returned the first run's data with no diagnostic
+//! (`crates/tt-tests/tests/probe_src.rs`,
+//! `a_corrupted_datum_moves_exactly_one_src_element`).
 //!
 //! # The discipline this enforces
 //!
@@ -34,9 +35,9 @@
 //!   `SrcA`), and a flipping one releases it back to [`Empty`].
 //!
 //! This is stricter than the hardware -- double-buffering, where the unpacker fills
-//! bank 1 while the Matrix Unit reads bank 0, is legal and is Phase 9's reason to
-//! exist -- but it is the discipline in which a bank mix-up cannot be written, and
-//! relaxing it later means adding states, not removing checks.
+//! bank 1 while the Matrix Unit reads bank 0, is legal -- but it is the discipline
+//! in which a bank mix-up cannot be written, and relaxing it means adding states,
+//! not removing checks.
 //!
 //! # `UnpackToDst` and `SrcA`
 //!

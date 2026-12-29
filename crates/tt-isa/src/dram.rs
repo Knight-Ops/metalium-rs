@@ -2,10 +2,9 @@
 //! them.
 //!
 //! A p150 exposes 32 GiB as eight 4 GiB channels, each on three NoC endpoints
-//! that alias one memory (`BlackholeA0/README.md`). Phase 9 keeps tensors
-//! there, so this is where the row-35 lesson applies next: a channel that is
-//! fused off or failed training must not be nameable, and nothing here can be
-//! obtained except from the chip's own answer.
+//! that alias one memory (`BlackholeA0/README.md`). Tensors live there. A
+//! channel that is fused off or failed training must not be nameable, so
+//! nothing here can be obtained except from the chip's own answer.
 
 use crate::noc::niu::Niu;
 use crate::noc::{Noc0, NocCoord};
@@ -216,7 +215,7 @@ impl DramChannel {
     /// Each endpoint belongs to one NoC. Blackhole's DRAM endpoint arbiter
     /// drops requests from one NoC when both NoCs issue back to back to the
     /// same endpoint (tt-metal SYS-1419): on card 0 it hung the chip
-    /// (`silicon_bench_memory::gddr_aggregate_nocs`, 2026-10-02, tiles on
+    /// (`silicon_bench_memory::gddr_aggregate_nocs`, tiles on
     /// both NoCs sharing ports). NoC #1 owns [`DramChannel::noc1_port`]; NoC
     /// #0 owns the other two, which include [`DramChannel::cmfw_port`] -- so
     /// CMFW's endpoint never sees NoC #1.

@@ -5,7 +5,7 @@ use crate::dm::record::tests::*;
 extern crate std;
 use std::vec::Vec;
 
-/// The retired mark of X9's two-copy layout ([`REF_LAID_FOR_READER`]) costs the hot arm
+/// The retired mark of the two-copy layout ([`REF_LAID_FOR_READER`]) costs the hot arm
 /// nothing and changes nothing: a one-channel `B` carrying it, interleaved, is read a tile at a
 /// time, exactly the bytes to exactly the slots the record defines (the oracle: tile
 /// `(kk, j0 + j)` of a tensor `ct` wide at `base + (first + kk * ct + j0 + j) * slot`, into

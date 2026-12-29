@@ -103,9 +103,9 @@ pub const PUSH_WINDOW: u64 = MAILBOX_BASE + 0x34;
 /// Non-zero: the runner is **resident**. It runs the staged program, writes
 /// this value to [`ACK`], and then, instead of stopping, waits for the host to
 /// write a different non-zero value here, re-reads its descriptor, and runs
-/// again. Zero at start: one run, then `DONE` and a spin, as before.
+/// again. Zero at start: one run, then `DONE` and a spin.
 ///
-/// Phase 9: loading three images and releasing three cores per run cost more
+/// Loading three images and releasing three cores per run cost more
 /// than most runs. A resident runner is loaded once per session.
 pub const GENERATION: u64 = MAILBOX_BASE + 0x38;
 /// The last [`GENERATION`] the resident runner finished. The host waits on this

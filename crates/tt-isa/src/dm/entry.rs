@@ -2,8 +2,6 @@
 
 use super::*;
 
-/// A decoded list entry: a move ([`Descriptor`], possibly a transposed tile
-/// read), or element-wise compute on tiles in L1.
 /// What the mover does to a tile it reads before anything else sees it.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Transform {
@@ -21,6 +19,8 @@ pub const fn index_pick_flags(bytes: u32, columns: u32, tiles: u32) -> u32 {
     bytes | columns << 8 | tiles << 16
 }
 
+/// A decoded list entry: a move ([`Descriptor`], possibly a transposed tile
+/// read), work on tiles in L1, or a step of the list's control.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Entry {
     /// [`op::SKIP_IF`]: the word at `at` read against `bound`.
@@ -224,8 +224,6 @@ impl Entry {
         })
     }
 
-    /// Decode entry words against the `usable` mask. A transposed read must be
-    /// exactly one slot into a 16-aligned L1 slot inside L1.
     /// Decode entry words against the `usable` mask. A transposed read must be
     /// exactly one slot into a 16-aligned L1 slot inside L1.
     #[inline(always)]

@@ -9,7 +9,7 @@ use super::*;
 /// [`GATHER_A_TRANSPOSED`], bit 1 [`GATHER_B_TRANSPOSED`], bits 8..=21 `kt` ([`gather_kt`]), bits 22-24 `A`'s format
 /// ([`gather_a_format`]), bit 25 [`GATHER_A_RESIDENT`], bit 26 [`GATHER_B_UNPACK_TRANSPOSE`], bit
 /// 27 [`GATHER_PREFETCH`], bit 28 [`GATHER_STREAM`], bits 29-31 `B`'s format ([`gather_b_format`]).
-/// Bit 2 [`GATHER_B_RESIDENT`] (once packed BF16, retired). A packed operand's tiles
+/// Bit 2 [`GATHER_B_RESIDENT`]. A packed operand's tiles
 /// are slots of its format in GDDR and L1 alike: `B`'s ([`gather_b_format`]) at
 /// `b_at + (kk * cols + j) * slot`, `A`'s ([`gather_a_format`]) at `a_at + (i * kt + kk) * slot`.
 /// Bits 3-7 ([`gather_rows`], F32 or BF16, `A` untransposed): `r`, 1..=16, the rows of
@@ -28,8 +28,6 @@ pub const GATHER_B_TRANSPOSED: u32 = 1 << 1;
 /// mirror: only `A` is read, and `B`'s slots keep what they hold (a strip copied there from
 /// another unit's L1 first, `tt_kernels::tile_op::reuse`). With [`GATHER_A_RESIDENT`] the record
 /// reads nothing. Not with [`GATHER_PREFETCH`] or [`GATHER_STREAM`], whose reads are `B`'s.
-/// Bit 2 was packed BF16 with its ragged lanes filled on the card, retired when any pair of edge
-/// formats became one product (`docs/guide/matmul.md`).
 pub const GATHER_B_RESIDENT: u32 = 1 << 2;
 /// [`GATHER`]'s flag for a block whose `A` is already in its slots: the same
 /// unit's previous gather of the op read the same `A` block to the same `a_at`,
@@ -40,7 +38,7 @@ pub const GATHER_A_RESIDENT: u32 = 1 << 25;
 /// tile `(kk, j)` of `op(B)` is `B`'s tile `(j, kk)` read as it lies (`op::READ`, not
 /// `op::READ_TRANSPOSED`), so the mover moves whole tiles and transposes nothing. Refused
 /// without bit 1. With a packed `B` only for BF16, each tile read whole from its own slot
-/// (roadmap W1: a tied table's head `last @ table^T`, a BF16 cache's `q k^T`).
+/// (a tied table's head `last @ table^T`, a BF16 cache's `q k^T`).
 pub const GATHER_B_UNPACK_TRANSPOSE: u32 = 1 << 26;
 /// [`GATHER`]'s flag for a prefetch: RISCV B issues the record's reads on
 /// [`crate::dm::TXN_PREFETCH`], not its own ID, so nothing but an [`super::op::WAIT`] with
@@ -139,7 +137,7 @@ pub const fn gather_a_packed(flags: u32) -> bool {
 }
 /// Whether `flags` name a transposed packed `B` that a [`GATHER`] refuses: one is read only as
 /// BF16, as it lies, for the kernel's unpacker to transpose ([`GATHER_B_UNPACK_TRANSPOSE`]; a BF16
-/// face is moved to `SrcA` as is and transposed there as an FP32 one is, roadmap W1).
+/// face is moved to `SrcA` as is and transposed there as an FP32 one is).
 pub(super) const fn gather_b_transpose_refused(flags: u32) -> bool {
     gather_b_packed(flags)
         && flags & GATHER_B_TRANSPOSED != 0

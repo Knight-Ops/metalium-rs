@@ -367,9 +367,9 @@ pub const fn nop() -> Instruction {
 /// lane *n* lands at `Dst[n / 8][(n & 7) * 2]` — rows 0..=3, even columns.
 ///
 /// This is the Blackhole encoding, with `AddrMod` three bits wide at bit 13 rather
-/// than Wormhole's two at bit 14. That is no longer a fact to remember: the two are
-/// separate entries in the generated table, and the Wormhole one is only reachable
-/// as `isa::generated::defs::wormhole::SFPSTORE`.
+/// than Wormhole's two at bit 14. The two are separate entries in the generated
+/// table, and the Wormhole one is only reachable as
+/// `isa::generated::defs::wormhole::SFPSTORE`.
 pub const fn store(
     vd: u32,
     format: u32,
@@ -676,17 +676,14 @@ mod tests {
         }
     }
 
-    /// This predicate used to return `true` for every instruction the module could
-    /// encode, which made it a comment with a function signature. It can answer the
-    /// real question now, because an [`Instruction`] carries its definition and its
-    /// operands — so the four mode-dependent cases in `SFPMAD.md`'s list can be
-    /// decided rather than assumed.
+    /// An [`Instruction`] carries its definition and its operands, so the four
+    /// mode-dependent cases in `SFPMAD.md`'s list are decided rather than assumed.
     #[test]
     fn the_cases_automatic_stalling_misses_are_the_documented_ones() {
         use crate::isa::generated::encode;
 
         // Nothing this module's own wrappers emit is on the list, which is why the
-        // step 4 firmware pushes SFPMUL straight into SFPSTORE with no SFPNOP.
+        // firmware pushes SFPMUL straight into SFPSTORE with no SFPNOP.
         assert!(store(2, store_format::FP32, 0, 0)
             .unwrap()
             .stalls_automatically_after_mad());

@@ -65,7 +65,7 @@ fn scatter_rows_writes_the_face_rows_of_each_index() {
     }
 }
 
-/// A BF16 tensor's rows (roadmap W1, a BF16 KV cache's write): the expansion's writes, run
+/// A BF16 tensor's rows (a BF16 KV cache's write): the expansion's writes, run
 /// against an L1 and a GDDR of bytes, put every datum of each staged row in its destination
 /// row, bit for bit, where the face layout (`face_index`) says, independently of `expand`'s
 /// arithmetic, and write nothing else. Every write is 32 bytes, congruent mod 16 (what a
@@ -262,7 +262,7 @@ fn check_scatter_bytes(
     }
 }
 
-/// A whole tile row (roadmap W2, a prefill chunk's cache write): 32 consecutive indices
+/// A whole tile row (a prefill chunk's cache write): 32 consecutive indices
 /// from a multiple of 32 are one write of each tile column's data, FP32 or BF16, across a
 /// channel wrap and from a view that starts mid-grid, and leave GDDR exactly as the face-row
 /// writes would. Indices that are not such a row -- misaligned, 31 of them, a gap, out of

@@ -13,8 +13,7 @@ use crate::dram::Dram;
 ///
 /// A matmul block's gather issues one such read a tile; through the path that decodes each into
 /// a [`Descriptor`] and a `DramMove` first it cost ~386 cycles a 2,112-byte tile on card 0,
-/// against ~99 for a host-encoded read in a tight loop (`silicon_bench_memory::mover_gather_rate`,
-/// roadmap W2: a multicast sender's strip).
+/// against ~99 for a host-encoded read in a tight loop (`silicon_bench_memory::mover_gather_rate`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ReadPlan {
     usable: u8,
