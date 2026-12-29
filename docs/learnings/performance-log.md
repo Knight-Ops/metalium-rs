@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [The mover's files as modules cost no time](#the-movers-files-as-modules-cost-no-time-2026-12-29-cards-0-and-1) | 2026-12-29 | B's functions in another order, `dm_b` 108 bytes smaller: gathers and waits level, a plain read of one tile 290.0 -> 291.0 cycles, SmolLM2-135M's decode step level |
 | [Leases on GDDR cost no time](#leases-on-gddr-cost-no-time-2026-12-28-cards-0-and-1) | 2026-12-28 | trace replay and host time an op level with freeing by hand; a Qwen4 step of four layers 7.17 -> 7.16 ms, the same tokens |
 | [Muse Glimmer 1.5 in fewer bits](#muse-glimmer-15-in-fewer-bits-its-mixes-and-what-one-gains-2026-12-27-cards-0-and-1) | 2026-12-27 | 26.2 GB of 28.3 is the smallest within the floors; 18.0 GB (PCC 0.99 on held-out text) misses them (top-1 94.8%), takes 18% off a step of four, and answers tool calls and Python as well as BFP8 but Rust probably worse; BFP4 and BFP2 weights streamed |
 | [A sampled round reads short lists, not every logit](#a-sampled-round-reads-short-lists-not-every-logit-2026-12-28-cards-0-and-1) | 2026-12-28 | Muse Glimmer's round with every slot sampled 73.92 -> **69.28 ms**, greedy ones level; the same tokens a round |
@@ -376,6 +377,33 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## The mover's files as modules cost no time (2026-12-29, cards 0 and 1)
+
+The files of `tt-firmware/src/mover/` became modules, and the prefetch pump and the pair flag became cells. rustc orders
+functions by module path, so `exec` now comes before `run_entries_based` in B's and NC's images and most of what follows
+is elsewhere; `dm_b` is 108 bytes smaller (136 in a profile image), `dm_nc` the same size (28 larger). Images of
+`ec29e60f` (A, through `TT_FIRMWARE_OVERRIDE`) against `fa86bd17` (B), one host build of each, release, AICLK 1,350 MHz,
+other agents' builds on the host throughout. Medians of the runs' medians.
+
+| Device-timed, `profile` images, cycles | A | B |
+|---|--:|--:|
+| `WAIT`, an entry of 256 | 260.1 | 260.1 |
+| Gathered tile read, cap 8 / 64 | 197.3 / 190.2 | 197.3 / 190.2 |
+| Plain `READ` of a tile, cap 8 | 220.8 | 220.8 |
+| `B` by column, a column a read, a tile's bytes | 159.7 | 159.2 |
+| Plain read of 64 B / 4 KiB, all channels | 290.0 / 290.5 | 291.0 / 291.3 |
+| Plain reads, all 42 rows | | +0.32% (-0.03 to +0.35) |
+| `decode_unit_read_rate`, 384 rows of one tile's time | | -0.15% median |
+
+SmolLM2-135M's traced decode step (performance contract, 120 tiles, host-timed, the same measured blocks from the second
+run on), ms: 5.34 / 5.64 / 6.24 after 32 / 128 / 256 tokens in A, 5.36 / 5.64 / 6.24 in B; each arm's own runs differ by
+1-2%.
+
+Runs, in the order timed: decode on card 0, A `1798566388`, B `1798566557` `1798566739`, A `1798566885` `1798567043`, B
+`1798567176` `1798567314`, A `1798567439`; mover rates on card 1, A `1798567163`, B `1798567315` `1798567423`, A
+`1798567542`, and on card 0, A `1798567569`, B `1798567722` `1798567851`, A `1798568018`. `step12_mnist`'s golden on B:
+`1798565710`.
 
 ## Leases on GDDR cost no time (2026-12-28, cards 0 and 1)
 

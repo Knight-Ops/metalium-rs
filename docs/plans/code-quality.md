@@ -91,16 +91,9 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
   - Remove 4 `too_many_arguments`, the doc comment written twice on `Entry::decode` (`dm/entry.rs`), and unused empty `profile` feature if dead.
 - **Gate:** `cargo test -p tt-isa`, `cargo clippy -p tt-isa --all-targets -- -D warnings`, `cargo xtask gen-isa --check`, `cargo xtask gen-cfg --check`.
 
-### `W1.B` — `tt-firmware` & `tt-firmware-images` modularization, `LocalCell` & `SAFETY:` hygiene
+### `W1.B` — `tt-firmware` & `tt-firmware-images`: `tt-isa`'s types in the mover
 - **Owned files:** `crates/tt-firmware/src/**`, `crates/tt-firmware-images/src/**`, `crates/tt-firmware-images/build.rs`.
-- **Scope:**
-  - Turn `mover.rs` and the 15 files of `mover/` it takes in with `include!` into a proper generic/`const`-generic library module: each file becomes a `mod` with its own `use`s, and `M` and `GATHER_PROBE`, which the binaries define, become its parameters. A module path moves the code (silicon-operating-notes, "RISCV B's code placement"), so this needs timing on silicon. Call `Mover::permits` inside `exec` (removing duplicated 24/5-op `matches!` tables) and unify `run_loop` with `run_entries_based`.
-  - `bin/eth_e1/`: unify the `txq_*` helpers (`link.rs`) and the duplicate quiesce loops (in `ring_main` and `firmware_main`); replace raw `(u8, u8, u32)` with `Endpoint` (removing the `type_complexity` allow in `transfer.rs`); eliminate both runtime `unreachable!()` calls (`link.rs`).
-  - Unify the 5 NIU request writers (`noc.rs`) and the 5 `rd`/`wr` copies; a `stream.rs` for `run_stream` and `push_body` beside `corpus.rs`'s other parts moves the role images' code.
-  - Migrate the remaining 39 `static mut` globals (31 in `mover/`, 5 in `noc.rs`, 3 in `corpus.rs`) to `LocalCell<T>` (`cell.rs`), one cell a field where fields are set apart (silicon-operating-notes, "RISCV B's image budget").
-  - Add `// SAFETY:` comments to all ~65 undocumented `unsafe` blocks, fix `fused.rs:43` `asm!("nop")` options, and flip `undocumented_unsafe_blocks = "deny"` in firmware.
-  - Add `TxnId::from_const<const N: u8>()` to remove all 9 `const` panics; remove stale `too_many_arguments` on `issue_host` (`noc.rs`) and the remaining 8.
-  - Deduplicate `tt-firmware-images` `BINARIES`/`ENTRIES` lists and gate ~15 dev/probe images behind a feature so shipped builds do not embed them.
+- **Scope:** once `W1.A` has them, take `DmError` (for the `Result<(), u32>` of every function of `mover/`), `L1Addr`, `dm::Op` and `eth::mover::Event`. The mover's code moves with it: compare the images, and time them on silicon (silicon-operating-notes, "RISCV B's code placement").
 - **Gate:** Firmware clippy (default + `--features profile`), `cargo xtask fw-size` (**>= 4 KiB** free `profile dm_b`, **>= 2 KiB** free `profile dm_nc`), `step172_encoded_reads`, `step173_mover_differential`, `step12_mnist`.
 
 ### `W1.C` — `tt-device`, `tt-kmd` & `tt-layout` zero-alloc MMIO, error ergonomics & deduplication
