@@ -84,23 +84,22 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
 - **Owned files:** `crates/tt-isa/src/**` (excluding generated `isa/generated.rs` and `cfg/generated.rs`; retain additive compatibility aliases for symbols consumed by `tt-firmware` until Barrier 1).
 - **Scope:**
   - Implement `core::error::Error` (stable in `no_std` since 1.81; MSRV 1.85) on all 20 error enums; unify duplicate `EncodeError` (`isa`, `sfpu`, `backend`) and `RequestError` (`noc::niu`, `noc::atomic`).
-  - Introduce zero-cost `#[repr(u32)] DmError` & `EthMoverError` (eliminating `Result<(), u32>` smuggling like `IS_CALL`), `#[repr(transparent)] L1Addr(u32)` with `From<L1Addr> for u64`, `MoverEntry([u32; 8])`, typed `dm::Op`/`mailbox::Status`/`eth::mover::Event`, and named flag newtypes for `dm/record.rs` (`GATHER`, `READ_RUN`, `WRITE_RUN`, `FILL_PAD` — naming missing bits `0..4`).
+  - Introduce zero-cost `#[repr(u32)] DmError` & `EthMoverError` (eliminating `Result<(), u32>` smuggling like `IS_CALL`), `#[repr(transparent)] L1Addr(u32)` with `From<L1Addr> for u64`, `MoverEntry([u32; 8])`, typed `dm::Op`/`mailbox::Status`/`eth::mover::Event`, and named flag newtypes for `dm/record/{gather,runs}.rs` (`GATHER`, `READ_RUN`, `WRITE_RUN`, `FILL_PAD` — naming missing bits `0..4`).
   - Wire existing `sfpu::LReg` and mode enums into `sfpu.rs` encoders (`loadi`, `mul`, `mad`, `store`, `load`, `add`, `sub`, `load_f32`).
-  - Split `dm.rs` (4,193L) → `dm/{mod,mailbox,op,error,entry,read_plan,loops,telemetry}.rs` (convert 471-LOC `Entry::decode` `if`-chain to `match` and check `w[6] == 0 && w[7] == 0` on `READ | WRITE`).
-  - Split `dm/record.rs` (4,878L) → `dm/record/{mod,tensor_ref,gather,scatter,rows,run,pad}.rs` (preserve hot/cold `#[inline]` placement for RV32 `fw-size`).
-  - Split `noc.rs` (1,690L) → `noc/{mod,niu,grid}.rs`, `eth.rs` (1,175L) → `eth/{mod,mover}.rs`, and `tile.rs` (1,373L) → `tile/{mod,float}.rs`.
-  - Remove 4 `too_many_arguments`, duplicated doc comment at `dm.rs:1666–1669`, and unused empty `profile` feature if dead.
+  - `dm/entry.rs`: convert the 471-LOC `Entry::decode` `if`-chain to `match` and check `w[6] == 0 && w[7] == 0` on `READ | WRITE`.
+  - `dm/record/expand.rs`: break up the 452-LOC `expand_for` (preserve hot/cold `#[inline]` placement for RV32 `fw-size`).
+  - Remove 4 `too_many_arguments`, the doc comment written twice on `Entry::decode` (`dm/entry.rs`), and unused empty `profile` feature if dead.
 - **Gate:** `cargo test -p tt-isa`, `cargo clippy -p tt-isa --all-targets -- -D warnings`, `cargo xtask gen-isa --check`, `cargo xtask gen-cfg --check`.
 
 ### `W1.B` — `tt-firmware` & `tt-firmware-images` modularization, `LocalCell` & `SAFETY:` hygiene
 - **Owned files:** `crates/tt-firmware/src/**`, `crates/tt-firmware-images/src/**`, `crates/tt-firmware-images/build.rs`.
 - **Scope:**
-  - Convert `include!("../mover.rs")` (3,809L) into a proper generic/`const`-generic library module `mover/{mod,prefetch,barrier,exec,loop_op,telemetry,nc}.rs` (new); call `Mover::permits` inside `exec` (removing duplicated 24/5-op `matches!` tables) and unify `run_loop` with `run_entries_based`.
-  - Split `bin/eth_e1.rs` (1,884L) → `bin/eth_e1/{main,link,legacy,ring,window}.rs`; unify `txq_*` helpers and duplicate quiesce loops (`L1203`, `L1824`); replace raw `(u8, u8, u32)` with `Endpoint` (removing `type_complexity` allow); eliminate both runtime `unreachable!()` calls (`L84`, `L591`).
-  - Split `corpus.rs` (1,313L) → `corpus/{mod,guard,stream}.rs` and extract `lib.rs` inline `tensix`, `cfg`, and `noc` modules into files (unifying 5 NIU request writers and 5 `rd`/`wr` copies).
-  - Migrate the remaining 39 `static mut` globals (31 in `mover.rs`, 5 in `lib.rs`, 3 in `corpus.rs`) to `LocalCell<T>` (`lib.rs`), one cell a field where fields are set apart (silicon-operating-notes, "RISCV B's image budget").
+  - Turn `mover.rs` and the 15 files of `mover/` it takes in with `include!` into a proper generic/`const`-generic library module: each file becomes a `mod` with its own `use`s, and `M` and `GATHER_PROBE`, which the binaries define, become its parameters. A module path moves the code (silicon-operating-notes, "RISCV B's code placement"), so this needs timing on silicon. Call `Mover::permits` inside `exec` (removing duplicated 24/5-op `matches!` tables) and unify `run_loop` with `run_entries_based`.
+  - `bin/eth_e1/`: unify the `txq_*` helpers (`link.rs`) and the duplicate quiesce loops (in `ring_main` and `firmware_main`); replace raw `(u8, u8, u32)` with `Endpoint` (removing the `type_complexity` allow in `transfer.rs`); eliminate both runtime `unreachable!()` calls (`link.rs`).
+  - Unify the 5 NIU request writers (`noc.rs`) and the 5 `rd`/`wr` copies; a `stream.rs` for `run_stream` and `push_body` beside `corpus.rs`'s other parts moves the role images' code.
+  - Migrate the remaining 39 `static mut` globals (31 in `mover/`, 5 in `noc.rs`, 3 in `corpus.rs`) to `LocalCell<T>` (`cell.rs`), one cell a field where fields are set apart (silicon-operating-notes, "RISCV B's image budget").
   - Add `// SAFETY:` comments to all ~65 undocumented `unsafe` blocks, fix `fused.rs:43` `asm!("nop")` options, and flip `undocumented_unsafe_blocks = "deny"` in firmware.
-  - Add `TxnId::from_const<const N: u8>()` to remove all 9 `const` panics; remove stale `too_many_arguments` on `issue_host` (`lib.rs:952`) and the remaining 8.
+  - Add `TxnId::from_const<const N: u8>()` to remove all 9 `const` panics; remove stale `too_many_arguments` on `issue_host` (`noc.rs`) and the remaining 8.
   - Deduplicate `tt-firmware-images` `BINARIES`/`ENTRIES` lists and gate ~15 dev/probe images behind a feature so shipped builds do not embed them.
 - **Gate:** Firmware clippy (default + `--features profile`), `cargo xtask fw-size` (**>= 4 KiB** free `profile dm_b`, **>= 2 KiB** free `profile dm_nc`), `step172_encoded_reads`, `step173_mover_differential`, `step12_mnist`.
 

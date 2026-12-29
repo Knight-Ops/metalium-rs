@@ -44,7 +44,7 @@ Do **not** enter co-design on intuition. Require a **Stall Dossier** (produced b
 ## Phase 1: Select One Structural Ceiling & Write the L0–L3 Contract Spec
 
 Pick the **single highest-leverage structural bottleneck** exposed by the Stall Dossier. Common ceilings in `metalium-rs` include:
-- **Dynamic dispatch / host-sync walls:** Moving routing or indirect gather address calculation onto DM RISC-V (`mover.rs`) via static device-side descriptor/address tables.
+- **Dynamic dispatch / host-sync walls:** Moving routing or indirect gather address calculation onto DM RISC-V (`mover.rs`, `mover/`) via static device-side descriptor/address tables.
 - **Grid starvation across tiny/batched experts or heads:** Packing independent sub-problems into one grid-wide tile dispatch with fused SFPU epilogues.
 - **Barrier & DRAM-bounce bloat:** Collapsing chains of small ops into L1-piped macro-ops with local producer-consumer semaphores instead of chip-wide barriers (`barriers.rs`, `residency.rs`).
 - **Standalone small-payload collectives:** Overlapping inter-card `eth_e1` reduction/multicast directly inside producer epilogues instead of barriered collective ops.
@@ -59,7 +59,7 @@ Before editing code across crates, write an **L0–L3 Contract Spec** of about o
 - **L0 (`burn-tt`, `tt-models`):** Op fusion building and cluster/flush rules (`fusion/{mod,execute,dag,chain,eltwise,custom}.rs`), view/residency preservation across cluster boundaries (`views.rs`, `resident.rs`), graph capture/trace span (`trace/inference.rs`, `server/buffers/trace.rs`), op routing, multi-card topology (`tp.rs`, `tp/`), and elimination of host-device readbacks.
 - **L1 (`tt-kernels::tile_op`):** Tile-generic op description, indexing maps, iterator kinds, numeric contract, and `TileFormat` edge attributes (never model- or shape-hardcoded).
 - **L2 (`tt-kernels` graph/residency/barriers/channels):** Cross-op L1 lifetimes (`l1::Requirements`), sharding/multicast agreements, credit or local semaphore handoffs, fusion boundaries.
-- **L3 (`tt-kernels::session`, `tt-isa`, `tt-firmware`):** Mover records (`mover.rs`), `code::Code`/fused `.ttinsn`, program-cache budget, `dm_b`/`dm_nc`/`role_t0..2`/`eth_e1` dispatch and code-size budget.
+- **L3 (`tt-kernels::session`, `tt-isa`, `tt-firmware`):** Mover records (`mover/records.rs`), `code::Code`/fused `.ttinsn`, program-cache budget, `dm_b`/`dm_nc`/`role_t0..2`/`eth_e1` dispatch and code-size budget.
 - **Target Structural Gates:** Exact numeric targets the narrow slice must hit *before* full-model cutover (e.g., ops/block, host syncs = 0, sustained DRAM GB/s ≥ 60% peak, collective latency ≤ X µs).
 - **Explicit Rollback & Isolation Plan:** Dedicated branch; temporary suspension of per-commit E2E `bench-diff` gate until Phase 3 cutover.
 

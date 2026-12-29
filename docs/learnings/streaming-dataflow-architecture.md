@@ -4,7 +4,7 @@ How one GDDR op runs on a Tensix tile, fresh or traced. This is the only GDDR co
 `Session::enable_dram(b, nc)` takes both movers' images, and compute that cannot be laid out this way is refused by
 name; there is no fallback.
 
-Read this before changing `crates/tt-firmware/src/{mover,dataflow,corpus}.rs`, `crates/tt-isa/src/{dm,dataflow}.rs`,
+Read this before changing `crates/tt-firmware/src/{mover,dataflow,corpus}.rs` (with `mover/` and `corpus/`), `crates/tt-isa/src/{dm,dataflow}.rs`, `crates/tt-isa/src/dm/`,
 or how `crates/tt-kernels/src/{session/segments,session/linking,dm}.rs` build lists. What traces add for a user is in [traced
 execution](../guide/traced-execution.md).
 

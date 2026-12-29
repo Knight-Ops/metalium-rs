@@ -54,9 +54,6 @@ panics = 0
 undocumented_unsafe = 53
 unwraps = 2
 
-[crates.tt-firmware.lines]
-"src/mover.rs" = 4126 # to be split: `W1.B` of docs/plans/code-quality.md
-
 [crates.tt-firmware-images]
 clippy_allows = 0
 env_reads = 10
@@ -74,9 +71,6 @@ many_arguments = 4
 panics = 0
 undocumented_unsafe = 0
 unwraps = 1
-
-[crates.tt-isa.lines]
-"src/dm.rs" = 2696 # to be split: `W1.A` of docs/plans/code-quality.md
 
 [crates.tt-kernels]
 clippy_allows = 19
