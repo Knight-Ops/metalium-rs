@@ -56,7 +56,7 @@ use crate::nn::{linear, project, Norm, ToF32OnHost};
 use crate::rope::Rope;
 
 pub use config::{GlimmerConfig, MUSE_GLIMMER_1_5, MUSE_GLIMMER_1_5_FILES};
-pub use layer::{grouped_attention, Attention, Layer, LayerCache, Mlp, Seen};
+pub use layer::{grouped_attention, Attention, Layer, LayerCache, Seen};
 
 /// The keys and values of every position a model has seen, for each layer it holds. A sliding
 /// layer keeps every position here too (the host reference's simplicity, not the device's plan: a

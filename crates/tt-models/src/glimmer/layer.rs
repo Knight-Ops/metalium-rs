@@ -12,7 +12,7 @@ use super::config::GlimmerConfig;
 use crate::gemma4::mask;
 use crate::llama::Precision;
 use crate::load::{load_safetensors_shards, weights_files, Layout, LoadError, Loaded};
-use crate::nn::{linear, project, CenteredNorm, Norm, ToF32OnHost};
+use crate::nn::{linear, project, CenteredNorm, Mlp, Norm, ToF32OnHost};
 use crate::rope::Rope;
 
 #[derive(Module, Debug)]
@@ -23,13 +23,6 @@ pub struct Attention<B: Backend> {
     /// The output gate, `[hidden, heads head_dim]`.
     pub(super) gate_proj: Linear<B>,
     pub(super) o_proj: Linear<B>,
-}
-
-#[derive(Module, Debug)]
-pub struct Mlp<B: Backend> {
-    pub(super) gate_proj: Linear<B>,
-    pub(super) up_proj: Linear<B>,
-    pub(super) down_proj: Linear<B>,
 }
 
 #[derive(Module, Debug)]
@@ -223,11 +216,7 @@ impl<B: Backend> Layer<B> {
             self_attn: Attention::new(cfg, device),
             post_attention_layernorm: CenteredNorm::new(cfg.hidden, cfg.post_norm_eps, device),
             pre_feedforward_layernorm: CenteredNorm::new(cfg.hidden, cfg.eps, device),
-            mlp: Mlp {
-                gate_proj: linear(cfg.hidden, cfg.ff, device),
-                up_proj: linear(cfg.hidden, cfg.ff, device),
-                down_proj: linear(cfg.ff, cfg.hidden, device),
-            },
+            mlp: Mlp::new(cfg.hidden, cfg.ff, device),
             post_feedforward_layernorm: CenteredNorm::new(cfg.hidden, cfg.post_norm_eps, device),
         }
     }
@@ -317,12 +306,10 @@ impl<B: Backend> Layer<B> {
         let x = x + self.post_attention_layernorm.forward(h);
 
         let h = self.pre_feedforward_layernorm.forward(x.clone());
-        let m = &self.mlp;
         see("mlp_in", &h);
-        let h = silu(project(h.clone(), &m.gate_proj)) * project(h, &m.up_proj);
+        let h = self.mlp.inner(h, silu);
         see("mlp_hidden", &h);
-        x + self
-            .post_feedforward_layernorm
-            .forward(project(h, &m.down_proj))
+        let h = project(h, &self.mlp.down_proj);
+        x + self.post_feedforward_layernorm.forward(h)
     }
 }

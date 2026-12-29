@@ -42,7 +42,7 @@ use burn::tensor::{Bool, DType, Int, Tensor, TensorData};
 use crate::generate::{eager, EagerDecoder, Generation};
 use crate::llama::{repeat_kv, Precision};
 use crate::load::{load_safetensors, weights_files, Layout, LoadError, Loaded};
-use crate::nn::{linear, project, Norm, ToF32OnHost};
+use crate::nn::{linear, project, Mlp, Norm, ToF32OnHost};
 use crate::rope::{frequencies, Rope};
 
 /// One kind of attention layer's shape.
@@ -180,13 +180,6 @@ pub struct Attention<B: Backend> {
     k_norm: Option<Norm<B>>,
     v_norm: Norm<B>,
     o_proj: Linear<B>,
-}
-
-#[derive(Module, Debug)]
-pub struct Mlp<B: Backend> {
-    gate_proj: Linear<B>,
-    up_proj: Linear<B>,
-    down_proj: Linear<B>,
 }
 
 #[derive(Module, Debug)]
@@ -341,11 +334,7 @@ impl<B: Backend> Layer<B> {
             self_attn: Attention::new(cfg, index, device),
             post_attention_layernorm: norm(),
             pre_feedforward_layernorm: norm(),
-            mlp: Mlp {
-                gate_proj: linear(cfg.hidden, cfg.ff, device),
-                up_proj: linear(cfg.hidden, cfg.ff, device),
-                down_proj: linear(cfg.ff, cfg.hidden, device),
-            },
+            mlp: Mlp::new(cfg.hidden, cfg.ff, device),
             post_feedforward_layernorm: norm(),
             per_layer_input_gate: linear(cfg.hidden, cfg.per_layer, device),
             per_layer_projection: linear(cfg.per_layer, cfg.hidden, device),
@@ -370,11 +359,8 @@ impl<B: Backend> Layer<B> {
         let x = x + self.post_attention_layernorm.forward(h);
 
         let h = self.pre_feedforward_layernorm.forward(x.clone());
-        let m = &self.mlp;
-        let h = gelu_tanh(project(h.clone(), &m.gate_proj)) * project(h, &m.up_proj);
-        let x = x + self
-            .post_feedforward_layernorm
-            .forward(project(h, &m.down_proj));
+        let h = self.mlp.forward(h, gelu_tanh);
+        let x = x + self.post_feedforward_layernorm.forward(h);
 
         let h = gelu_tanh(project(x.clone(), &self.per_layer_input_gate)) * per_layer_input;
         let h = project(h, &self.per_layer_projection);

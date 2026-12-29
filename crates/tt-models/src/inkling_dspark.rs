@@ -37,7 +37,7 @@ use crate::generate::argmax;
 use crate::inkling::{Inkling, State};
 use crate::llama::repeat_kv;
 use crate::load::{load_safetensors, weights_files, Layout, LoadError, Loaded};
-use crate::nn::{linear, linear_with_bias, ToF32};
+use crate::nn::{linear, linear_with_bias, Mlp, ToF32};
 use crate::rope::Rope;
 use crate::speculative::{Drafter, Extended, Verifier};
 
@@ -122,13 +122,6 @@ pub struct Attn<B: Backend> {
 }
 
 #[derive(Module, Debug)]
-pub struct Mlp<B: Backend> {
-    gate_proj: Linear<B>,
-    up_proj: Linear<B>,
-    down_proj: Linear<B>,
-}
-
-#[derive(Module, Debug)]
 pub struct Layer<B: Backend> {
     input_layernorm: RmsNorm<B>,
     post_attention_layernorm: RmsNorm<B>,
@@ -179,11 +172,7 @@ impl<B: Backend> DSpark<B> {
                 v_proj_ctx: linear(h, kv, device),
                 k_norm_ctx: rms(d, cfg.eps, device),
             },
-            mlp: Mlp {
-                gate_proj: linear(h, cfg.intermediate, device),
-                up_proj: linear(h, cfg.intermediate, device),
-                down_proj: linear(cfg.intermediate, h, device),
-            },
+            mlp: Mlp::new(h, cfg.intermediate, device),
         };
         let r = cfg.rank;
         Self {
@@ -404,9 +393,7 @@ impl<'a, B: Backend> DSparkDrafter<'a, B> {
             let o = o.swap_dims(1, 2).reshape([1, b, cfg.heads * d]);
             x = x + a.o_proj.forward(o);
             let xn = layer.post_attention_layernorm.forward(x.clone());
-            let m = &layer.mlp;
-            let y = silu(m.gate_proj.forward(xn.clone())) * m.up_proj.forward(xn);
-            x = x + m.down_proj.forward(y);
+            x = x + layer.mlp.forward(xn, silu);
         }
         self.draft.norm.forward(x).reshape([b, h])
     }

@@ -40,7 +40,7 @@ use burn::tensor::{Bool, Distribution, Tensor};
 
 use super::grouped_attention;
 use crate::load::{load_safetensors, weights_path, Layout, LoadError, Loaded};
-use crate::nn::{linear, project, Norm, ToF32OnHost};
+use crate::nn::{linear, project, Mlp, Norm, ToF32OnHost};
 use crate::rope::Rope;
 
 pub use drafter::{Context, DFlashDrafter, GlimmerVerifier, Lattice, Read};
@@ -122,13 +122,6 @@ pub struct Attention<B: Backend> {
     o_proj: Linear<B>,
     q_norm: Norm<B>,
     k_norm: Norm<B>,
-}
-
-#[derive(Module, Debug)]
-pub struct Mlp<B: Backend> {
-    gate_proj: Linear<B>,
-    up_proj: Linear<B>,
-    down_proj: Linear<B>,
 }
 
 #[derive(Module, Debug)]
@@ -252,11 +245,7 @@ impl<B: Backend> Layer<B> {
             },
             post_attention_layernorm: Norm::new(h, cfg.eps, device),
             mlp_conv: Conv::new(cfg, device),
-            mlp: Mlp {
-                gate_proj: linear(h, cfg.ff, device),
-                up_proj: linear(h, cfg.ff, device),
-                down_proj: linear(cfg.ff, h, device),
-            },
+            mlp: Mlp::new(h, cfg.ff, device),
         }
     }
 
@@ -307,9 +296,7 @@ impl<B: Backend> Layer<B> {
         let h = self.post_attention_layernorm.forward(x.clone());
         let c = self.mlp_conv.coefficients(h.clone());
         let h = self.mlp_conv.filter(h, &c, 0);
-        let m = &self.mlp;
-        let h = silu(project(h.clone(), &m.gate_proj)) * project(h, &m.up_proj);
-        x + self.mlp_conv.filter(project(h, &m.down_proj), &c, 1)
+        x + self.mlp_conv.filter(self.mlp.forward(h, silu), &c, 1)
     }
 }
 
