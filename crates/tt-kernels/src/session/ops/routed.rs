@@ -219,10 +219,7 @@ impl<T: Transport> Session<T> {
                 b.format()
             ))
         })?;
-        let fidelity = match fidelity {
-            Fidelity::HiFi4 if self.derived_fidelity => route.full_precision(),
-            other => other,
-        };
+        let fidelity = self.arithmetic(route, fidelity).fidelity;
         let units = self.units.len().max(1);
         // The indices' slot is the kept one, as a routed product's.
         let (slot, work) = crate::l1::keeping_a_slot(|slot| {
@@ -280,10 +277,7 @@ impl<T: Transport> Session<T> {
                 b.format()
             ))
         })?;
-        let fidelity = match fidelity {
-            Fidelity::HiFi4 if self.derived_fidelity => route.full_precision(),
-            other => other,
-        };
+        let fidelity = self.arithmetic(route, fidelity).fidelity;
         if !matches!(
             route.packed_a(),
             None | Some(tt_isa::format::TileFormat::BF16)

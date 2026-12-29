@@ -93,7 +93,7 @@ fn eager_products_over_a_weight_laid_by_column() {
                 let run = |s: &mut Session<tt_kmd::Kmd>, b: &DramTensor| {
                     let start = Instant::now();
                     let c = s
-                        .matmul_dram(&a, false, b, false, route, Fidelity::HiFi4, BUDGET)
+                        .matmul_dram(&a, b, (route, Fidelity::HiFi4), BUDGET)
                         .unwrap();
                     s.sync().unwrap();
                     let us = start.elapsed().as_secs_f64() * 1e6;

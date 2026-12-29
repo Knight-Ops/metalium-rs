@@ -445,9 +445,10 @@ impl<T: Transport> Fabric<T> {
                     temps.push((peer, pb.clone()));
                     (pa, pb)
                 };
-                let c = self.chips[peer]
-                    .session()
-                    .matmul_dram(&pa, false, &pb, false, route, fidelity, budget)?;
+                let c =
+                    self.chips[peer]
+                        .session()
+                        .matmul_dram(&pa, &pb, (route, fidelity), budget)?;
                 self.execution.completed_matmuls[peer] += 1;
                 self.mesh.note_matmul(peer);
                 temps.push((peer, c.clone()));

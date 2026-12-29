@@ -38,7 +38,7 @@ pub enum HostStage {
     /// Waiting for a unit to drain, for programs or descriptors.
     Drain,
     /// A product's work built before it queues: its plan and its jobs
-    /// (`tensor::matmul_dram_prefetching`).
+    /// (`tensor::matmul_dram`).
     Build,
     /// A replay's programs put back in a unit's cache (`Session::restore_programs`), its drains
     /// included: what paging the traces' programs costs the host, the card idle meanwhile.

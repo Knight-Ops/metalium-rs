@@ -900,11 +900,8 @@ fn an_abort_cleared_by_a_later_packet_still_ends_the_exchange_named() {
         let p = s
             .matmul_dram(
                 &a,
-                false,
                 &b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 400_000 * 40,
             )
             .unwrap();

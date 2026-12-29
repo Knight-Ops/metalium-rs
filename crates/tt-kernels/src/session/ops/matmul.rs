@@ -6,31 +6,58 @@ use tt_device::Transport;
 use crate::matmul::{Fidelity, SrcRoute};
 use crate::session::probes::probing_stale_b;
 use crate::session::{HostStage, PrefetchAnchor, Session, PACKED_A_K_TILES, THIN_STREAM_K_TILES};
-use crate::tensor::{self, DramTensor, TensorError};
+use crate::tensor::{self, Arithmetic, DramTensor, Operand, Product, TensorError};
+
+/// Where a product's result goes ([`Session::product`]).
+#[derive(Clone, Copy)]
+struct Destination<'a> {
+    /// The result's element.
+    elem: tensor::Elem,
+    /// The tensor it is written into, in place of a new one.
+    into: Option<&'a DramTensor>,
+    /// Where the product's tile columns go instead of `into`'s, then a stand-in of its shape
+    /// ([`Session::matmul_dram_into_runs`]): the whole tensor, and its `(first, tiles)` runs.
+    runs: Option<(&'a DramTensor, &'a [(usize, usize)])>,
+    /// Its rows are packed into this too, by the jobs that wrote them.
+    dense: Option<&'a DramTensor>,
+}
+
+impl Destination<'_> {
+    /// A new tensor of `elem`.
+    fn fresh(elem: tensor::Elem) -> Self {
+        Destination {
+            elem,
+            into: None,
+            runs: None,
+            dense: None,
+        }
+    }
+}
 
 impl<T: Transport> Session<T> {
-    /// `op(A) @ op(B)` with every operand and the result in GDDR
-    /// ([`tensor::matmul_dram`]), on the resident roles.
-    #[allow(clippy::too_many_arguments)]
-    pub fn matmul_dram(
+    /// `route` at `fidelity`, or at the fewer phases its formats need
+    /// ([`Session::set_derived_fidelity`]).
+    pub(in crate::session) fn arithmetic(&self, route: SrcRoute, fidelity: Fidelity) -> Arithmetic {
+        let how = Arithmetic { route, fidelity };
+        match self.derived_fidelity {
+            true => how.derived(),
+            false => how,
+        }
+    }
+
+    /// `op(A) @ op(B)` with every operand and the result in GDDR (`tensor::matmul_dram`), on the
+    /// resident roles: an operand is a tensor, or [`Operand::transposed`] one.
+    pub fn matmul_dram<'a>(
         &mut self,
-        a: &DramTensor,
-        a_transposed: bool,
-        b: &DramTensor,
-        b_transposed: bool,
-        route: SrcRoute,
-        fidelity: Fidelity,
+        a: impl Into<Operand<'a>>,
+        b: impl Into<Operand<'a>>,
+        how: impl Into<Arithmetic>,
         budget: u64,
     ) -> Result<DramTensor, TensorError> {
-        self.matmul_dram_as(
-            a,
-            a_transposed,
-            b,
-            b_transposed,
-            route,
-            fidelity,
+        self.product(
+            Product::new(a, b, how),
             budget,
-            tensor::Elem::F32,
+            Destination::fresh(tensor::Elem::F32),
         )
     }
 
@@ -50,19 +77,12 @@ impl<T: Transport> Session<T> {
         budget: u64,
         out_elem: tensor::Elem,
     ) -> Result<DramTensor, TensorError> {
-        self.matmul_dram_inner(
-            a,
-            a_transposed,
-            b,
-            b_transposed,
-            route,
-            fidelity,
-            budget,
-            out_elem,
-            None,
-            None,
-            None,
-        )
+        let product = Product::new(
+            Operand::new(a, a_transposed),
+            Operand::new(b, b_transposed),
+            (route, fidelity),
+        );
+        self.product(product, budget, Destination::fresh(out_elem))
     }
 
     /// A product whose partials stay in `Dst`, its weight streamed past resident strips of `A`
@@ -126,60 +146,33 @@ impl<T: Transport> Session<T> {
     /// (`docs/guide/multi-card.md`). The same jobs as a product into a new tensor,
     /// so the same bits; no packed twin of the result is made (a twin names a whole tensor), and
     /// any twin of `into`'s allocation is dropped. `into`'s padding claim is the product's.
-    #[allow(clippy::too_many_arguments)]
-    pub fn matmul_dram_into(
+    pub fn matmul_dram_into<'a>(
         &mut self,
-        a: &DramTensor,
-        a_transposed: bool,
-        b: &DramTensor,
-        b_transposed: bool,
-        route: SrcRoute,
-        fidelity: Fidelity,
+        a: impl Into<Operand<'a>>,
+        b: impl Into<Operand<'a>>,
+        how: impl Into<Arithmetic>,
         budget: u64,
         into: &DramTensor,
     ) -> Result<(), TensorError> {
-        self.matmul_dram_into_with(
-            a,
-            a_transposed,
-            b,
-            b_transposed,
-            route,
-            fidelity,
-            budget,
-            into,
-            None,
-        )
+        self.product_into(Product::new(a, b, how), budget, into, None)
     }
 
-    /// [`Session::matmul_dram_into`], the result's rows packed into `dense` (if given) by the jobs
-    /// that wrote them.
-    #[allow(clippy::too_many_arguments)]
-    fn matmul_dram_into_with(
+    /// `product` into `into` ([`Session::matmul_dram_into`]), the result's rows packed into `dense`
+    /// (if given) by the jobs that wrote them.
+    fn product_into(
         &mut self,
-        a: &DramTensor,
-        a_transposed: bool,
-        b: &DramTensor,
-        b_transposed: bool,
-        route: SrcRoute,
-        fidelity: Fidelity,
+        product: Product<'_>,
         budget: u64,
         into: &DramTensor,
         dense: Option<&DramTensor>,
     ) -> Result<(), TensorError> {
         self.drop_twin(into)?;
-        let out = self.matmul_dram_inner(
-            a,
-            a_transposed,
-            b,
-            b_transposed,
-            route,
-            fidelity,
-            budget,
-            into.elem,
-            Some(into),
-            None,
+        let to = Destination {
+            into: Some(into),
             dense,
-        )?;
+            ..Destination::fresh(into.elem)
+        };
+        let out = self.product(product, budget, to)?;
         into.set_pad(out.pad());
         Ok(())
     }
@@ -197,20 +190,17 @@ impl<T: Transport> Session<T> {
     /// `into` is one tile row and interleaved; each run starts a tile column and is whole tile
     /// columns, but one ending at `into`'s last column; the runs are disjoint. Anything else is
     /// refused by name. `into`'s padding claim drops to [`tensor::Pad::Undefined`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn matmul_dram_into_runs(
+    pub fn matmul_dram_into_runs<'a>(
         &mut self,
-        a: &DramTensor,
-        a_transposed: bool,
-        b: &DramTensor,
-        b_transposed: bool,
-        route: SrcRoute,
-        fidelity: Fidelity,
+        a: impl Into<Operand<'a>>,
+        b: impl Into<Operand<'a>>,
+        how: impl Into<Arithmetic>,
         budget: u64,
         into: &DramTensor,
         runs: &[(usize, usize)],
     ) -> Result<(), TensorError> {
-        let n = if b_transposed { b.rows } else { b.cols };
+        let product = Product::new(a, b, how);
+        let [_, _, n] = product.mkn();
         let refuse = |why: String| {
             Err(TensorError::Shape(format!(
                 "a product into runs {runs:?} of a [{}, {}] tensor: {why}",
@@ -240,16 +230,7 @@ impl<T: Transport> Session<T> {
         }
         if let [(first, cols)] = *runs {
             let view = into.cols_view(first, cols)?;
-            return self.matmul_dram_into(
-                a,
-                a_transposed,
-                b,
-                b_transposed,
-                route,
-                fidelity,
-                budget,
-                &view,
-            );
+            return self.product_into(product, budget, &view, None);
         }
         // The jobs are built to write a stand-in of the product's shape over `into`'s slots (one
         // allocation, so the graph and the capture see `into` written), then sent to the runs.
@@ -260,19 +241,12 @@ impl<T: Transport> Session<T> {
             .map(|&(first, cols)| (first / 32, cols.div_ceil(32)))
             .collect();
         self.drop_twin(into)?;
-        self.matmul_dram_inner(
-            a,
-            a_transposed,
-            b,
-            b_transposed,
-            route,
-            fidelity,
-            budget,
-            into.elem,
-            Some(&stand_in),
-            Some((into, &tile_runs)),
-            None,
-        )?;
+        let to = Destination {
+            into: Some(&stand_in),
+            runs: Some((into, &tile_runs)),
+            ..Destination::fresh(into.elem)
+        };
+        self.product(product, budget, to)?;
         into.set_pad(tensor::Pad::Undefined);
         Ok(())
     }
@@ -285,30 +259,25 @@ impl<T: Transport> Session<T> {
     /// claim kept) and interleaved; `k0` starts a tile column; neither operand is transposed.
     /// Anything else is refused by name. A packed operand's values are exact in either `Src`
     /// type: its edge picks the route, as every product's does.
-    #[allow(clippy::too_many_arguments)]
     pub fn matmul_dram_half_into(
         &mut self,
         a: &DramTensor,
         k0: usize,
         half: &DramTensor,
-        route: SrcRoute,
-        fidelity: Fidelity,
+        how: impl Into<Arithmetic>,
         budget: u64,
         into: &DramTensor,
     ) -> Result<(), TensorError> {
-        self.matmul_dram_half_with(a, k0, half, route, fidelity, budget, into, None)
+        self.half_product_into((a, k0), half, how.into(), budget, into, None)
     }
 
-    /// [`Session::matmul_dram_half_into`], its result's rows packed into `dense` (if given) by the
-    /// jobs that wrote them ([`Session::matmul_dram_half_dense`]).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn matmul_dram_half_with(
+    /// [`Session::matmul_dram_half_into`] of `A`'s columns from `k0`, its result's rows packed into
+    /// `dense` (if given) by the jobs that wrote them ([`Session::matmul_dram_half_dense`]).
+    pub(super) fn half_product_into(
         &mut self,
-        a: &DramTensor,
-        k0: usize,
+        (a, k0): (&DramTensor, usize),
         half: &DramTensor,
-        route: SrcRoute,
-        fidelity: Fidelity,
+        how: Arithmetic,
         budget: u64,
         into: &DramTensor,
         dense: Option<&DramTensor>,
@@ -340,11 +309,11 @@ impl<T: Transport> Session<T> {
         a.set_pad(claim);
         let route = match (a.elem, half.elem) {
             (tensor::Elem::Packed(_), _) | (_, tensor::Elem::Packed(_)) => SrcRoute::Tf32FromFp32,
-            _ => route,
+            _ => how.route,
         };
-        self.matmul_dram_into_with(
-            &view?, false, half, false, route, fidelity, budget, into, dense,
-        )
+        let view = view?;
+        let product = Product::new(&view, half, (route, how.fidelity));
+        self.product_into(product, budget, into, dense)
     }
 
     /// The two halves of a row-parallel product added: `partials`' columns
@@ -432,7 +401,7 @@ impl<T: Transport> Session<T> {
         let made = (|| {
             for (c, half) in halves.into_iter().enumerate() {
                 let into = partials.run_view(c * np, m, n)?;
-                self.matmul_dram_half_into(a, c * h, half, route, fidelity, budget, &into)?;
+                self.matmul_dram_half_into(a, c * h, half, (route, fidelity), budget, &into)?;
             }
             self.halves_sum_as(&partials, [0, np], n, out)
         })();
@@ -440,25 +409,34 @@ impl<T: Transport> Session<T> {
         made
     }
 
-    /// `runs`: where the product's tile columns go instead of `into`'s, a stand-in of its shape
-    /// ([`Session::matmul_dram_into_runs`]): the whole tensor and its `(first, tiles)` runs.
-    #[allow(clippy::too_many_arguments)]
-    fn matmul_dram_inner(
+    /// `product`, its result where `to` says: what every product of GDDR tensors runs.
+    fn product(
         &mut self,
-        a: &DramTensor,
-        a_transposed: bool,
-        b: &DramTensor,
-        b_transposed: bool,
-        route: SrcRoute,
-        fidelity: Fidelity,
+        product: Product<'_>,
         budget: u64,
-        out_elem: tensor::Elem,
-        into: Option<&DramTensor>,
-        runs: Option<(&DramTensor, &[(usize, usize)])>,
-        dense: Option<&DramTensor>,
+        to: Destination<'_>,
     ) -> Result<DramTensor, TensorError> {
         use tensor::OpPadding;
         use tt_isa::format::TileFormat;
+        let Product {
+            a:
+                Operand {
+                    tensor: a,
+                    transposed: a_transposed,
+                },
+            b:
+                Operand {
+                    tensor: b,
+                    transposed: b_transposed,
+                },
+            how,
+        } = product;
+        let Destination {
+            elem: out_elem,
+            into,
+            runs,
+            dense,
+        } = to;
         let out = match out_elem {
             tensor::Elem::F32 => crate::matmul::Out::Fp32,
             tensor::Elem::BF16 => tensor::bf16_result(),
@@ -481,7 +459,7 @@ impl<T: Transport> Session<T> {
         // unpacked in that format, the product of the values it decodes to in FP32, bit for bit
         // (`SrcRoute::Edges`, gates `step232`, `step239`, `step241`).
         let packed = a.format() != TileFormat::FP32 || b.format() != TileFormat::FP32;
-        let route = match route {
+        let route = match how.route {
             SrcRoute::Tf32FromFp32 | SrcRoute::Edges { .. } => {
                 SrcRoute::edges(a.format(), b.format()).ok_or_else(|| {
                     TensorError::Shape(format!(
@@ -491,14 +469,14 @@ impl<T: Transport> Session<T> {
                     ))
                 })?
             }
-            _ if packed => {
+            other if packed => {
                 return Err(TensorError::Shape(format!(
-                    "packed operands ({:?}, {:?}) multiply through TF32 only, not {route:?}",
+                    "packed operands ({:?}, {:?}) multiply through TF32 only, not {other:?}",
                     a.format(),
                     b.format()
                 )))
             }
-            _ => route,
+            other => other,
         };
         if route.packed_a().is_some() && a_transposed {
             return Err(TensorError::Shape(
@@ -506,28 +484,19 @@ impl<T: Transport> Session<T> {
             ));
         }
         // Every mantissa bit in the phases the edge formats need ([`Session::set_derived_fidelity`]).
-        let fidelity = match fidelity {
-            Fidelity::HiFi4 if self.derived_fidelity => route.full_precision(),
-            other => other,
-        };
+        let how = self.arithmetic(route, how.fidelity);
+        let product = Product { how, ..product };
+        let fidelity = how.fidelity;
         // A single-face TF32 operand has a validated Src transpose route.
         // Conversion is already required by this product; arbitrary storage
         // transpose and physically packed BF16 remain raw-copy operations.
         if b_transposed && [b.rows, b.cols] == [16, 16] && route == SrcRoute::Tf32FromFp32 {
             let prepared = self.transpose_src_block(b, route)?;
-            let result = self.matmul_dram_inner(
-                a,
-                a_transposed,
-                &prepared,
-                false,
-                route,
-                fidelity,
-                budget,
-                out_elem,
-                into,
-                runs,
-                dense,
-            );
+            let straight = Product {
+                b: (&prepared).into(),
+                ..product
+            };
+            let result = self.product(straight, budget, to);
             let _ = self.free(prepared);
             return result;
         }
@@ -538,7 +507,7 @@ impl<T: Transport> Session<T> {
         // (no refill: SmolLM2's projections refilled a `[1, 576]` input's 31
         // padding rows every time), and what it holds past `M` or `N` lands in
         // the output's padding ([`tensor::matmul_padding_off_k`]).
-        let off_k = tensor::matmul_padding_off_k(a, a_transposed, b, b_transposed);
+        let off_k = tensor::matmul_padding_off_k(product.a, product.b);
         let needs = |i: usize| match off_k[i] {
             true => tensor::PadNeed::Any,
             false => need.requires(i),
@@ -562,12 +531,6 @@ impl<T: Transport> Session<T> {
         } else {
             units
         };
-        // No `MOP` in the matmul: with its loops replayed it is backend-bound,
-        // and the math role's `MOP` measured no faster end to end on silicon
-        // (row AE) -- while ttsim's FIFO overflows under one (row 68), so the
-        // default would be a path only silicon runs. `step36_mop` and
-        // `step37_loops` keep the expander gated.
-        let allow_mop = false;
         let pipeline = self.pipeline;
         let max_k_tiles = self.matmul_k_block_limit;
         // A measured choice is a trace's: what is timed is a product inside a trace, which pays
@@ -590,49 +553,17 @@ impl<T: Transport> Session<T> {
                 ));
             }
             let f32 = tensor::Elem::F32;
-            let wide = self.matmul_dram_as(
-                a,
-                a_transposed,
-                b,
-                b_transposed,
-                route,
-                fidelity,
-                budget,
-                f32,
-            )?;
+            let wide = self.product(product, budget, Destination::fresh(f32))?;
             let narrow = self.bfp_from_f32(&wide, crate::bfp::BfpFormat::Bfp8);
             self.free(wide)?;
             return narrow.map(DramTensor::from_bfp);
         }
         if measuring && max_k_tiles.is_none() && streamed.is_none() {
-            let k = if a_transposed { a.rows } else { a.cols };
-            let n = if b_transposed { b.rows } else { b.cols };
-            let m = if a_transposed { a.cols } else { a.rows };
-            self.measure_product(
-                (a, a_transposed),
-                (b, b_transposed),
-                route,
-                fidelity,
-                budget,
-                [m, k, n],
-                units,
-            );
-            self.measure_thin(
-                (a, a_transposed),
-                (b, b_transposed),
-                route,
-                fidelity,
-                budget,
-                [m, k, n],
-                units,
-            );
+            self.measure_product(product, budget, units);
+            self.measure_thin(product, budget, units);
         }
-        let m = if a_transposed { a.cols } else { a.rows };
-        {
-            let k = if a_transposed { a.rows } else { a.cols };
-            let n = if b_transposed { b.rows } else { b.cols };
-            self.note_flops(2 * m as u64 * k as u64 * n as u64, Some(fidelity));
-        }
+        let [m, k, n] = product.mkn();
+        self.note_flops(2 * m as u64 * k as u64 * n as u64, Some(fidelity));
         // A block-float `A` is read as whole tiles: a face row of one is not read alone.
         let thin = self.thin_matmul_reads
             && matches!(route.packed_a(), None | Some(TileFormat::BF16))
@@ -683,9 +614,7 @@ impl<T: Transport> Session<T> {
             )?;
             packed = Some(self.execute_on(work, units, budget)?);
         }
-        let n = if b_transposed { b.rows } else { b.cols };
-        let mkn = [m, if a_transposed { a.rows } else { a.cols }, n];
-        let stacks = self.stack_for(a, a_transposed, mkn, b_transposed, (route, fidelity), units);
+        let stacks = self.stack_for(product, units);
         let stack = self.stacked_twin(a).filter(|_| stacks).cloned();
         let mut stacked = None;
         if stacks && stack.is_none() {
@@ -811,7 +740,6 @@ impl<T: Transport> Session<T> {
         let (reuse, tiles) = (self.reuse, self.reuse_tiles(units));
         // A one-row output over a long `n` also writes its row packed, as an element-wise op's
         // does ([`Session::set_packed_twins`]): the norm after a residual sum reads it.
-        let n = if b_transposed { b.rows } else { b.cols };
         let mut twin = None;
         if m == 1 && n % 32 == 0 && into.is_none() {
             twin = self.new_twin(1, n, crate::tile_op::matmul::result_elem(out))?;
@@ -848,19 +776,16 @@ impl<T: Transport> Session<T> {
             None => self
                 .dram_state()
                 .and_then(|d| {
-                    tensor::matmul_dram_prefetching_into(
-                        &mut d.alloc,
-                        ca.as_ref().unwrap_or(a),
-                        a_transposed,
-                        cb.as_ref().unwrap_or(b),
-                        b_transposed,
-                        route,
-                        fidelity,
+                    let product = Product {
+                        a: Operand::new(ca.as_ref().unwrap_or(a), a_transposed),
+                        b: Operand::new(cb.as_ref().unwrap_or(b), b_transposed),
+                        how,
+                    };
+                    let on = tensor::ProductJobs {
                         units,
-                        allow_mop,
                         pipeline,
                         max_k_tiles,
-                        tensor::Reads {
+                        reads: tensor::Reads {
                             thin,
                             resident_a,
                             unpack_b,
@@ -873,13 +798,14 @@ impl<T: Transport> Session<T> {
                             reuse,
                             out,
                         },
-                        &prefetch,
+                        prefetch: &prefetch,
                         spread,
-                        &busy,
-                        &tiles,
-                        deal.as_deref(),
+                        busy: &busy,
+                        tiles: &tiles,
+                        deal: deal.as_deref(),
                         into,
-                    )
+                    };
+                    tensor::matmul_dram(&mut d.alloc, product, on)
                 })
                 .and_then(|(mut work, dealt)| {
                     self.stage(HostStage::Build, built);

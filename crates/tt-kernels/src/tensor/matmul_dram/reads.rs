@@ -2,7 +2,7 @@
 
 use crate::tensor::DramTensor;
 
-/// How a GDDR matmul reads `A` ([`matmul_dram_limited`]).
+/// How a GDDR matmul reads `A` ([`super::matmul_dram`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Reads<'a> {
     /// `A`'s last tile row is read as only its [`thin_rows`] (off, whole tiles: the output's
@@ -25,7 +25,7 @@ pub(crate) struct Reads<'a> {
     /// With `packed_a`, each output column's `K` in chunks the mover reads while the kernel
     /// computes the chunk before (`tile_op::matmul::Schedule::Stream`).
     pub stream_k: bool,
-    /// A streamed product's columns may be prefetched too ([`matmul_dram_prefetching`]).
+    /// A streamed product's columns may be prefetched too ([`super::ProductJobs::prefetch`]).
     pub stream_prefetch: bool,
     /// The most prefetching units a product takes, its `K` whole and streamed: a streamed
     /// column reads only its first chunks ahead, so the two kinds want different counts.

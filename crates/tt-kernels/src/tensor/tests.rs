@@ -14,10 +14,8 @@ use super::matmul_dram::probes::{contiguous_b_bytes, contiguous_b_reads};
 use super::matmul_dram::reads::{BlockStream, Reads, Reuse};
 use super::matmul_dram::routed::{holds_a, Routed};
 use super::matmul_dram::thin::{dealt_runs, thin_blocks, thin_runs, weighted_counts, THIN_BLOCKS};
-use super::matmul_dram::{
-    matmul_dram, matmul_dram_limited, matmul_dram_prefetching, matmul_dram_prefetching_into,
-    BUSY_PREFETCH, PREFETCH,
-};
+use super::matmul_dram::{matmul_dram, ProductJobs, BUSY_PREFETCH, PREFETCH};
+use super::product::{Operand, Product};
 use super::work::{Job, Step};
 use super::{DramTensor, SWITCHES};
 

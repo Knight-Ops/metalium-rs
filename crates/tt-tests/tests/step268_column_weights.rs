@@ -133,7 +133,7 @@ fn product<T: tt_device::Transport>(
     b: &DramTensor,
     how: Stored,
 ) -> DramTensor {
-    s.matmul_dram(a, false, b, false, how.route(), Fidelity::HiFi4, BUDGET)
+    s.matmul_dram(a, b, (how.route(), Fidelity::HiFi4), BUDGET)
         .unwrap()
 }
 

@@ -557,11 +557,8 @@ fn padding_claims_are_honest_and_reach_no_accumulation() {
                           y: &tt_kernels::tensor::DramTensor| {
                 s.matmul_dram(
                     x,
-                    false,
                     y,
-                    false,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                     tt_tests::harness::BUDGET,
                 )
                 .unwrap()

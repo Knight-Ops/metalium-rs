@@ -129,15 +129,7 @@ fn dense<T: tt_device::Transport>(
     fidelity: Fidelity,
 ) -> Vec<f32> {
     let c = s
-        .matmul_dram(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            fidelity,
-            1 << 30,
-        )
+        .matmul_dram(a, b, (SrcRoute::Tf32FromFp32, fidelity), 1 << 30)
         .unwrap();
     let v = s.download(&c).unwrap();
     s.free(c).unwrap();

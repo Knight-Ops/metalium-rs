@@ -79,16 +79,8 @@ fn product<T: tt_device::Transport>(
 ) -> Result<DramTensor, String> {
     s.set_block_stream(BlockStream::Fixed(block));
     s.set_operand_reuse(reuse).map_err(|e| e.to_string())?;
-    s.matmul_dram(
-        a,
-        false,
-        b,
-        false,
-        SrcRoute::Tf32FromFp32,
-        Fidelity::HiFi4,
-        BUDGET * 40,
-    )
-    .map_err(|e| e.to_string())
+    s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET * 40)
+        .map_err(|e| e.to_string())
 }
 
 /// Programs uploaded again on a unit within one linked op: placed (a hit or an upload) after

@@ -8,6 +8,7 @@
 #![cfg(feature = "silicon")]
 
 use std::time::{Duration, Instant};
+use tt_kernels::tensor::Operand;
 
 use tt_device::tlb::WindowKind;
 use tt_tests::backend::{open_card, scrub};
@@ -219,12 +220,9 @@ fn dram_matmul_breakdown() {
             let b = s.upload(&vec![0.25; br * bc], br, bc).unwrap();
             let c = s
                 .matmul_dram(
-                    &a,
-                    ta,
-                    &b,
-                    tb,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    Operand::new(&a, ta),
+                    Operand::new(&b, tb),
+                    (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                     400_000,
                 )
                 .unwrap();
@@ -234,12 +232,9 @@ fn dram_matmul_breakdown() {
             let t0 = Instant::now();
             let c = s
                 .matmul_dram(
-                    &a,
-                    ta,
-                    &b,
-                    tb,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    Operand::new(&a, ta),
+                    Operand::new(&b, tb),
+                    (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                     400_000,
                 )
                 .unwrap();
@@ -324,15 +319,7 @@ fn many_tiles_sweep() {
             };
             time("matmul 512^3 HiFi4", &mut s, &mut |s| {
                 let c = s
-                    .matmul_dram(
-                        &a,
-                        false,
-                        &b,
-                        false,
-                        SrcRoute::Tf32FromFp32,
-                        Fidelity::HiFi4,
-                        400_000,
-                    )
+                    .matmul_dram(&a, &b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 400_000)
                     .unwrap_or_else(|e| panic!("{e}"));
                 s.free(c).unwrap();
             });

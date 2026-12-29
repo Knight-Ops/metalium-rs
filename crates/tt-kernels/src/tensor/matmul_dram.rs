@@ -5,9 +5,10 @@ use tt_isa::format::TileFormat;
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
 use super::packed_rows::{stack_height, stacks, STACKS};
+use super::product::{Arithmetic, Operand, Product};
 use super::work::{blocks, Work};
 use super::{DramTensor, Elem};
-use crate::matmul::{Fidelity, SrcRoute, Staging};
+use crate::matmul::Staging;
 use crate::tile_op::distribute::Overlap;
 use block_model::{blocked_paths_model, chunk_plan, other_form, planned_product};
 use block_stream::{block_question, block_stream_plan, measured_fits};
@@ -29,94 +30,6 @@ pub(super) mod reads;
 pub(super) mod routed;
 pub(super) mod thin;
 
-/// `op(A) @ op(B)`, where `op` is a transpose when asked, all in GDDR: the
-/// data mover gathers each block's tiles into L1 (transposing where needed),
-/// the resident roles compute it, and the mover writes the output tiles back.
-/// Nothing but descriptors, programs and semaphores crosses PCIe.
-///
-/// Chunked by [`matmul::plan_in`]. When `K` fits, the output blocks are made
-/// small enough for `units` tiles to share ([`blocks`]). Otherwise each output
-/// tile is one [`Job`], continuing its FP32 accumulator across resident K
-/// blocks in the original Matrix Unit traversal order.
-#[allow(clippy::too_many_arguments)]
-pub fn matmul_dram(
-    alloc: &mut DramAlloc,
-    a: &DramTensor,
-    a_transposed: bool,
-    b: &DramTensor,
-    b_transposed: bool,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    units: usize,
-    allow_mop: bool,
-    pipeline: bool,
-) -> Result<Work> {
-    matmul_dram_limited(
-        alloc,
-        a,
-        a_transposed,
-        b,
-        b_transposed,
-        route,
-        fidelity,
-        units,
-        allow_mop,
-        pipeline,
-        None,
-        Reads {
-            thin: true,
-            resident_a: false,
-            unpack_b: false,
-            packed_a: None,
-            stacked_a: None,
-            stream_k: false,
-            stream_prefetch: false,
-            prefetch_units: [usize::MAX; 2],
-            block_stream: BlockStream::Off,
-            reuse: Reuse::Off,
-            out: crate::matmul::Out::Fp32,
-        },
-    )
-}
-
-/// [`matmul_dram`] with `K` blocked to at most `max_k_tiles`, reading `A` as `reads` says.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn matmul_dram_limited(
-    alloc: &mut DramAlloc,
-    a: &DramTensor,
-    a_transposed: bool,
-    b: &DramTensor,
-    b_transposed: bool,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    units: usize,
-    allow_mop: bool,
-    pipeline: bool,
-    max_k_tiles: Option<std::num::NonZeroUsize>,
-    reads: Reads<'_>,
-) -> Result<Work> {
-    matmul_dram_prefetching(
-        alloc,
-        a,
-        a_transposed,
-        b,
-        b_transposed,
-        route,
-        fidelity,
-        units,
-        allow_mop,
-        pipeline,
-        max_k_tiles,
-        reads,
-        &[],
-        units,
-        &[],
-        &[],
-        None,
-    )
-    .map(|(work, ..)| work)
-}
-
 /// What a list that reads a product's `B` ahead of it is called: the session puts it in a unit's
 /// trace stream ahead of the wait that orders the unit after the ops before the product
 /// (`tile_op::matmul::Plan::push_prefetched_jobs`).
@@ -131,41 +44,87 @@ pub const PREFETCH: &str = "weight prefetch";
 /// captured, read it where the job is.
 pub const BUSY_PREFETCH: &str = "busy weight prefetch";
 
-/// [`matmul_dram_limited`], with `prefetch` (units at or past `units`, below `spread`) each
-/// taking one job of the product whose `B` its own list reads ahead ([`PREFETCH`],
-/// `tile_op::matmul::Plan::push_prefetched_jobs`) -- where the product is one row with a packed `A` and
-/// its `K` whole or streamed (a prefetching unit's one job is in the first half when pipelined). Returns the work, `Some(spread)` when its jobs are dealt over
-/// `spread` units (job `j` to unit `j % spread`), else `None` (over `units`, `prefetch` unused).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn matmul_dram_prefetching(
+/// Where a product's jobs run, and how they read its operands ([`matmul_dram`]).
+#[derive(Clone, Copy)]
+pub(crate) struct ProductJobs<'a> {
+    /// The units the product's own jobs are dealt over.
+    pub units: usize,
+    /// A job's compute overlaps its moves, its runs staged in alternating halves.
+    pub pipeline: bool,
+    /// `K` is blocked to at most this many tiles.
+    pub max_k_tiles: Option<std::num::NonZeroUsize>,
+    pub reads: Reads<'a>,
+    /// Units at or past `units`, below `spread`, that each take one job of the product whose `B`
+    /// their own list reads ahead ([`PREFETCH`], `tile_op::matmul::Plan::push_prefetched_jobs`),
+    /// where the product is one row with a packed `A` and its `K` whole or streamed (such a job is
+    /// in the first half when pipelined).
+    pub prefetch: &'a [usize],
+    /// The units the jobs are dealt over where some of `prefetch` take one.
+    pub spread: usize,
+    /// By unit, the highest address the ops before the product plan, for a first job's `B` read
+    /// ahead ([`BUSY_PREFETCH`]).
+    pub busy: &'a [Option<u64>],
+    /// The units' tiles, for the ones that share reads.
+    pub tiles: &'a [(u8, u8)],
+    /// The in-span columns' weights by unit (`tile_op::distribute::dealt_runs`).
+    pub deal: Option<&'a [u32]>,
+    /// The result is written here (a tensor the caller holds, or a column view of one,
+    /// [`DramTensor::cols_view`]), `[m, n]` of the result's element. The work's `out` then names its
+    /// slots and owns none of them.
+    pub into: Option<&'a DramTensor>,
+}
+
+impl<'a> ProductJobs<'a> {
+    /// On `units`, nothing read ahead or shared, into a new tensor.
+    #[cfg(test)]
+    pub(crate) fn on(units: usize, reads: Reads<'a>) -> Self {
+        ProductJobs {
+            units,
+            pipeline: false,
+            max_k_tiles: None,
+            reads,
+            prefetch: &[],
+            spread: units,
+            busy: &[],
+            tiles: &[],
+            deal: None,
+            into: None,
+        }
+    }
+}
+
+/// `op(A) @ op(B)`, all in GDDR: the data mover gathers each block's tiles into L1 (transposing
+/// where needed), the resident roles compute it, and the mover writes the output tiles back.
+/// Nothing but descriptors, programs and semaphores crosses PCIe.
+///
+/// Chunked by [`matmul::plan_in`]. When `K` fits, the output blocks are made
+/// small enough for `units` tiles to share ([`blocks`]). Otherwise each output
+/// tile is one [`Job`], continuing its FP32 accumulator across resident K
+/// blocks in the original Matrix Unit traversal order.
+///
+/// Returns the work, and `Some(spread)` when its jobs are dealt over `spread` units (job `j` to unit
+/// `j % spread`), else `None` (over `units`, `prefetch` unused).
+///
+/// [`matmul::plan_in`]: crate::matmul::plan_in
+/// [`Job`]: super::work::Job
+pub(crate) fn matmul_dram(
     alloc: &mut DramAlloc,
-    a: &DramTensor,
-    a_transposed: bool,
-    b: &DramTensor,
-    b_transposed: bool,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    units: usize,
-    allow_mop: bool,
-    pipeline: bool,
-    max_k_tiles: Option<std::num::NonZeroUsize>,
-    reads: Reads<'_>,
-    prefetch: &[usize],
-    spread: usize,
-    busy: &[Option<u64>],
-    tiles: &[(u8, u8)],
-    deal: Option<&[u32]>,
+    product: Product<'_>,
+    on: ProductJobs<'_>,
 ) -> Result<(Work, Option<usize>)> {
-    matmul_dram_prefetching_into(
-        alloc,
-        a,
-        a_transposed,
-        b,
-        b_transposed,
-        route,
-        fidelity,
+    let Product {
+        a: Operand {
+            tensor: a,
+            transposed: a_transposed,
+        },
+        b: Operand {
+            tensor: b,
+            transposed: b_transposed,
+        },
+        how: Arithmetic { route, fidelity },
+    } = product;
+    let ProductJobs {
         units,
-        allow_mop,
         pipeline,
         max_k_tiles,
         reads,
@@ -174,34 +133,8 @@ pub(crate) fn matmul_dram_prefetching(
         busy,
         tiles,
         deal,
-        None,
-    )
-}
-
-/// [`matmul_dram_prefetching`] with its result written into `into` where given (a tensor the
-/// caller holds, or a column view of one, [`DramTensor::cols_view`]): `[m, n]` of the result's
-/// element. The work's `out` then names `into`'s slots and owns none of them.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn matmul_dram_prefetching_into(
-    alloc: &mut DramAlloc,
-    a: &DramTensor,
-    a_transposed: bool,
-    b: &DramTensor,
-    b_transposed: bool,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    units: usize,
-    allow_mop: bool,
-    pipeline: bool,
-    max_k_tiles: Option<std::num::NonZeroUsize>,
-    reads: Reads,
-    prefetch: &[usize],
-    spread: usize,
-    busy: &[Option<u64>],
-    tiles: &[(u8, u8)],
-    deal: Option<&[u32]>,
-    into: Option<&DramTensor>,
-) -> Result<(Work, Option<usize>)> {
+        into,
+    } = on;
     let edge = |packed: Option<TileFormat>| packed.map_or(Elem::F32, Elem::Packed);
     a.expect("a matmul", edge(route.packed_a()))?;
     b.expect("a matmul", edge(route.packed_b()))?;
@@ -233,16 +166,7 @@ pub(crate) fn matmul_dram_prefetching_into(
             }
         )));
     }
-    let (m, ka) = if a_transposed {
-        (a.cols, a.rows)
-    } else {
-        (a.rows, a.cols)
-    };
-    let (kb, n) = if b_transposed {
-        (b.cols, b.rows)
-    } else {
-        (b.rows, b.cols)
-    };
+    let ([m, ka], [kb, n]) = (product.a.dims(), product.b.dims());
     if ka != kb {
         return Err(TensorError::Shape(format!(
             "[{m}, {ka}] @ [{kb}, {n}]: inner dimensions differ"
@@ -283,13 +207,7 @@ pub(crate) fn matmul_dram_prefetching_into(
         );
         // A one-tile-row product measured to stream `K` in blocks (review D1), `A` unshared.
         let thin = match reads.block_stream {
-            BlockStream::Measured => ThinQuestion::of(
-                [m, k, n],
-                [a_transposed, b_transposed],
-                route,
-                fidelity,
-                units,
-            ),
+            BlockStream::Measured => ThinQuestion::of(product, units),
             _ => None,
         };
         let thin_choice = thin.and_then(|q| thin_measured_choice(&q));
@@ -401,17 +319,7 @@ pub(crate) fn matmul_dram_prefetching_into(
     let col_runs = thin_runs([mt, kt, nt], [kc, nc], staging, units);
     let share = match reads.packed_a {
         Some(_) => None,
-        None => thin_share(
-            ThinQuestion::of(
-                [m, k, n],
-                [a_transposed, b_transposed],
-                route,
-                fidelity,
-                units,
-            ),
-            reads.reuse,
-            tiles,
-        ),
+        None => thin_share(ThinQuestion::of(product, units), reads.reuse, tiles),
     };
     let [mc, nc] = blocks([mt, nt], [mc, nc], units);
     if reads.packed_a.is_some() && (m != 1 || a_transposed) {
@@ -437,7 +345,10 @@ pub(crate) fn matmul_dram_prefetching_into(
         units,
         route,
         fidelity,
-        allow_mop,
+        // No `MOP`: with its loops replayed the math role is backend-bound, and its `MOP`
+        // measured no faster end to end on silicon (divergence row AE), while ttsim's FIFO
+        // overflows under one (row 68). `step36_mop` and `step37_loops` keep the expander gated.
+        allow_mop: false,
         thin: if reads.thin {
             thin_rows(m, a_transposed)
         } else {

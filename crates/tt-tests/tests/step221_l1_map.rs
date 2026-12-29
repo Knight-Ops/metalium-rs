@@ -126,15 +126,7 @@ fn layer<T: tt_device::Transport>(
     let g = s.eltwise(op(kind::MUL), &n, Some(gamma)).unwrap();
     let r = s.eltwise(op(kind::ADD), &g, Some(&h)).unwrap();
     let out = s
-        .matmul_dram(
-            &r,
-            false,
-            w,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            BUDGET,
-        )
+        .matmul_dram(&r, w, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
         .unwrap();
     for t in [h, n, g, r] {
         s.free(t).unwrap();

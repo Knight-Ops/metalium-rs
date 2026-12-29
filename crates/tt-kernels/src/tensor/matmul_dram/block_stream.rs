@@ -55,7 +55,7 @@ pub(super) fn measured_fits(q: &BlockQuestion, block: [usize; 3]) -> bool {
         })
 }
 
-/// The question [`matmul_dram_prefetching`] asks of `op(A) @ op(B)`, `[m, k, n]`, `transposed`
+/// The question [`matmul_dram`] asks of `op(A) @ op(B)`, `[m, k, n]`, `transposed`
 /// saying which operands are, on `units` units, where it may run as 2-D blocks: `None` for one
 /// tile row or one `K` tile.
 pub fn product_question(

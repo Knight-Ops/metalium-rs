@@ -100,16 +100,8 @@ fn store<T: tt_device::Transport>(
 }
 
 fn mm<T: tt_device::Transport>(s: &mut Session<T>, a: &DramTensor, b: &DramTensor) -> DramTensor {
-    s.matmul_dram(
-        a,
-        false,
-        b,
-        false,
-        SrcRoute::Tf32FromFp32,
-        Fidelity::HiFi4,
-        1 << 40,
-    )
-    .unwrap_or_else(|e| panic!("{e}"))
+    s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
+        .unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// One product: `(m, k, n)`, the K-block limit, the block-stream mode, and what it takes.
@@ -224,11 +216,8 @@ fn a_stored_bf16_weight_multiplies_as_its_fp32_values() {
         assert!(s
             .matmul_dram(
                 &a,
-                false,
                 &stored,
-                false,
-                SrcRoute::Bf16FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Bf16FromFp32, Fidelity::HiFi4),
                 1 << 40
             )
             .is_err());

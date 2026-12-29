@@ -5,7 +5,7 @@ use tt_device::Transport;
 use super::probes::unrepaired;
 use super::{Session, UNREPAIRED_SEGMENTS};
 use crate::matmul::{Fidelity, SrcRoute};
-use crate::tensor::{self, DramTensor, TensorError};
+use crate::tensor::{self, Arithmetic, Operand, Product, TensorError};
 
 /// [`Session::probe_block_scores`]: a candidate's block, reuse and measured time, us, to the
 /// score compared. A one-tile-row candidate that is no block has the block `[0, 0, 0]`.
@@ -97,29 +97,31 @@ impl<T: Transport> Session<T> {
     /// The question `op(A) @ op(B)` asks of the block planner here ([`tensor::BlockQuestion`]): its
     /// route from the operands' formats, its units this session's spread for it. `None` where it
     /// cannot run as 2-D blocks. A sweep's (`silicon_probe_block_sweep`).
-    pub fn block_question_of(
+    pub fn block_question_of<'a>(
         &mut self,
-        (a, a_transposed): (&DramTensor, bool),
-        (b, b_transposed): (&DramTensor, bool),
+        a: impl Into<Operand<'a>>,
+        b: impl Into<Operand<'a>>,
         fidelity: Fidelity,
     ) -> Result<Option<tensor::BlockQuestion>, TensorError> {
-        let Some(route) = SrcRoute::edges(a.format(), b.format()) else {
+        let (a, b) = (a.into(), b.into());
+        let Some(route) = SrcRoute::edges(a.tensor.format(), b.tensor.format()) else {
             return Ok(None);
         };
-        let fidelity = match fidelity {
-            Fidelity::HiFi4 if self.derived_fidelity => route.full_precision(),
-            other => other,
-        };
-        let (m, k) = if a_transposed {
-            (a.cols, a.rows)
-        } else {
-            (a.rows, a.cols)
-        };
-        let n = if b_transposed { b.rows } else { b.cols };
-        let units = self.spread_for_product(m.div_ceil(32) * n.div_ceil(32) * k.div_ceil(32));
+        let product = Product::new(a, b, self.arithmetic(route, fidelity));
+        let [mt, kt, nt] = product.mkn().map(|d| d.div_ceil(32));
+        let units = self.spread_for_product(mt * nt * kt);
+        self.block_question(product, units)
+    }
+
+    fn block_question(
+        &self,
+        product: Product<'_>,
+        units: usize,
+    ) -> Result<Option<tensor::BlockQuestion>, TensorError> {
+        let Arithmetic { route, fidelity } = product.how;
         tensor::product_question(
-            [m, k, n],
-            [a_transposed, b_transposed],
+            product.mkn(),
+            product.transposed(),
             route,
             fidelity,
             units,
@@ -135,19 +137,15 @@ impl<T: Transport> Session<T> {
     /// leave units out, which a model's trace does not pay for (ViT-Tiny's products timed alone
     /// chose blocks 2-5x "faster" that ran the model 11% slower, F4b.2). In the arena the product
     /// would plan in now; outside a capture; the session's own block mode and reuse are kept.
-    #[allow(clippy::too_many_arguments)]
     pub fn time_product(
         &mut self,
-        a: (&DramTensor, bool),
-        b: (&DramTensor, bool),
-        route: SrcRoute,
-        fidelity: Fidelity,
+        product: Product<'_>,
         budget: u64,
         block: tensor::BlockStream,
         reuse: tensor::Reuse,
         copies: usize,
     ) -> Result<f64, TensorError> {
-        self.time_candidate(a, b, route, fidelity, budget, block, reuse, copies)?
+        self.time_candidate(product, budget, block, reuse, copies)?
             .map_err(|cause| {
                 TensorError::Shape(format!("a measured candidate did not capture: {cause}"))
             })
@@ -156,13 +154,9 @@ impl<T: Transport> Session<T> {
     /// [`Session::time_product`], with a candidate that does not capture (`Err(cause)` inside:
     /// its programs or buffers do not fit, say) told apart from a failure of the card or the
     /// session (`Err` outside), so a measurement can skip the one and stop for the other.
-    #[allow(clippy::too_many_arguments)]
     fn time_candidate(
         &mut self,
-        a: (&DramTensor, bool),
-        b: (&DramTensor, bool),
-        route: SrcRoute,
-        fidelity: Fidelity,
+        product: Product<'_>,
         budget: u64,
         block: tensor::BlockStream,
         reuse: tensor::Reuse,
@@ -182,11 +176,11 @@ impl<T: Transport> Session<T> {
             let mut last = (0.0, 0.0);
             let mut doubted: Option<f64> = None;
             for _ in 0..3 {
-                let once = match self.replay_time(a, b, route, fidelity, budget, copies)? {
+                let once = match self.replay_time(product, budget, copies)? {
                     Ok(us) => us,
                     Err(cause) => return Ok(Err(cause)),
                 };
-                let twice = match self.replay_time(a, b, route, fidelity, budget, 2 * copies)? {
+                let twice = match self.replay_time(product, budget, 2 * copies)? {
                     Ok(us) => us,
                     Err(cause) => return Ok(Err(cause)),
                 };
@@ -216,10 +210,7 @@ impl<T: Transport> Session<T> {
     /// ([`Session::time_product`]); `Err(cause)` inside when the products did not capture.
     fn replay_time(
         &mut self,
-        (a, a_transposed): (&DramTensor, bool),
-        (b, b_transposed): (&DramTensor, bool),
-        route: SrcRoute,
-        fidelity: Fidelity,
+        product: Product<'_>,
         budget: u64,
         copies: usize,
     ) -> Result<Result<f64, String>, TensorError> {
@@ -234,7 +225,7 @@ impl<T: Transport> Session<T> {
         let mut outs = Vec::with_capacity(copies);
         let mut made = Ok(());
         for _ in 0..copies {
-            match self.matmul_dram(a, a_transposed, b, b_transposed, route, fidelity, budget) {
+            match self.matmul_dram(product.a, product.b, product.how, budget) {
                 Ok(out) => outs.push(out),
                 Err(e) => {
                     made = Err(e);
@@ -288,18 +279,8 @@ impl<T: Transport> Session<T> {
     /// block is paid in the ops before it, and counting it as free chose no faster step
     /// (failed-approaches, 2026-12-23). In a capture only, as [`Session::measure_product`]; not on
     /// ttsim. A measurement that fails keeps it unshared.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn measure_thin(
-        &mut self,
-        a: (&DramTensor, bool),
-        b: (&DramTensor, bool),
-        route: SrcRoute,
-        fidelity: Fidelity,
-        budget: u64,
-        mkn: [usize; 3],
-        units: usize,
-    ) {
-        let Some(q) = tensor::ThinQuestion::of(mkn, [a.1, b.1], route, fidelity, units) else {
+    pub(super) fn measure_thin(&mut self, product: Product<'_>, budget: u64, units: usize) {
+        let Some(q) = tensor::ThinQuestion::of(product, units) else {
             return;
         };
         if self.reuse != tensor::Reuse::Auto
@@ -329,8 +310,8 @@ impl<T: Transport> Session<T> {
                 q.tiles,
                 units,
                 f64::INFINITY,
-                route,
-                fidelity,
+                q.route,
+                q.fidelity,
             )
             .is_some()
         };
@@ -383,7 +364,7 @@ impl<T: Transport> Session<T> {
                 let kept = s.reuse;
                 let single = s
                     .set_operand_reuse(tensor::Reuse::Off)
-                    .and_then(|()| s.replay_time(a, b, route, fidelity, budget, 1));
+                    .and_then(|()| s.replay_time(product, budget, 1));
                 s.set_operand_reuse(kept)?;
                 let copies = match single? {
                     Ok(us) => {
@@ -400,9 +381,7 @@ impl<T: Transport> Session<T> {
                     for _ in 0..MEASURE_ROUNDS {
                         for (c, us) in &mut times {
                             let (block, reuse) = mode_of(*c);
-                            let t = s.time_candidate(
-                                a, b, route, fidelity, budget, block, reuse, copies,
-                            )?;
+                            let t = s.time_candidate(product, budget, block, reuse, copies)?;
                             if s.recoveries != recoveries {
                                 return Err(TensorError::Shape(format!(
                                     "{c:?}: a tile was reset ({t:?})"
@@ -502,21 +481,8 @@ impl<T: Transport> Session<T> {
     /// ([`Session::paused`]), and not in one applying a plan: its plan pass measured what it
     /// plans. An eager product runs `Auto`'s block ([`tensor::BlockStream::Measured`]). Not on ttsim, whose times say nothing (but see
     /// [`Session::probe_block_scores`]). A measurement that fails keeps `Auto`'s block.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn measure_product(
-        &mut self,
-        a: (&DramTensor, bool),
-        b: (&DramTensor, bool),
-        route: SrcRoute,
-        fidelity: Fidelity,
-        budget: u64,
-        mkn: [usize; 3],
-        units: usize,
-    ) {
-        let transposed = [a.1, b.1];
-        let Ok(Some(q)) =
-            tensor::product_question(mkn, transposed, route, fidelity, units, self.pipeline)
-        else {
+    pub(super) fn measure_product(&mut self, product: Product<'_>, budget: u64, units: usize) {
+        let Ok(Some(q)) = self.block_question(product, units) else {
             return;
         };
         if tensor::measured_choice(&q).is_some()
@@ -577,7 +543,7 @@ impl<T: Transport> Session<T> {
                 s.block_stream = tensor::BlockStream::Fixed(first.block);
                 let single = s
                     .set_operand_reuse(first.reuse)
-                    .and_then(|()| s.replay_time(a, b, route, fidelity, budget, 1));
+                    .and_then(|()| s.replay_time(product, budget, 1));
                 s.block_stream = kept.0;
                 s.set_operand_reuse(kept.1)?;
                 let single = single.map_err(|e| named(first, e))?;
@@ -606,7 +572,7 @@ impl<T: Transport> Session<T> {
                     let fixed = tensor::BlockStream::Fixed(c.block);
                     let recoveries = s.recoveries;
                     let us = s
-                        .time_candidate(a, b, route, fidelity, budget, fixed, c.reuse, copies)
+                        .time_candidate(product, budget, fixed, c.reuse, copies)
                         .map_err(|e| named(c, e))?;
                     // A run that failed inside the capture comes back as one that did not
                     // capture, but its recovery reset tiles: a failure of the card, not a skip.

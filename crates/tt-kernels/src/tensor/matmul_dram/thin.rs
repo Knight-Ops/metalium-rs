@@ -6,6 +6,7 @@ use super::measured::from_file;
 use super::reads::Reuse;
 use crate::matmul::{Fidelity, SrcRoute, Staging};
 use crate::tensor::work::runs;
+use crate::tensor::{Arithmetic, Product};
 
 /// What the session measures of a one-tile-row product of several rows (a batch's,
 /// `docs/guide/matmul.md`): whether its units pull `A` from holders, and from how many
@@ -26,13 +27,10 @@ impl ThinQuestion {
     /// `op(A) @ op(B)`, `[m, k, n]`, on `units`: `None` unless it is one tile row of more than
     /// one row (a one-row `A` is packed: batch 1 never shares) over two or more column tiles and
     /// units.
-    pub fn of(
-        [m, k, n]: [usize; 3],
-        transposed: [bool; 2],
-        route: SrcRoute,
-        fidelity: Fidelity,
-        units: usize,
-    ) -> Option<Self> {
+    pub fn of(product: Product<'_>, units: usize) -> Option<Self> {
+        let [m, k, n] = product.mkn();
+        let transposed = product.transposed();
+        let Arithmetic { route, fidelity } = product.how;
         let tiles = [m.div_ceil(32), k.div_ceil(32), n.div_ceil(32)];
         (tiles[0] == 1 && m > 1 && tiles[2] >= 2 && units >= 2).then_some(Self {
             m,

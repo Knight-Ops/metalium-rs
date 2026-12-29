@@ -835,15 +835,7 @@ fn consumer_reads_intact(e: &mut E<'_>) -> bool {
     let la = s.upload(&fractions(53, 16384), 1, 16384).unwrap();
     let lb = s.upload(&fractions(54, 16384 * 384), 16384, 384).unwrap();
     let long = s
-        .matmul_dram(
-            &la,
-            false,
-            &lb,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            1 << 40,
-        )
+        .matmul_dram(&la, &lb, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
         .unwrap();
     // The consumer (`y1 + 0`), then the gather freed and the next one made.
     let (c1, _) = e
@@ -2411,15 +2403,7 @@ fn one_chain(e: &mut E<'_>, a: &[f32], m: usize, k: usize, w: &[f32], n: usize) 
     let s = e.mesh().card(0);
     let (ta, tw) = (s.upload(a, m, k).unwrap(), s.upload(w, k, n).unwrap());
     let c = s
-        .matmul_dram(
-            &ta,
-            false,
-            &tw,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            1 << 40,
-        )
+        .matmul_dram(&ta, &tw, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
         .unwrap();
     let got = s.download_bits(&c).unwrap();
     for t in [ta, tw, c] {
@@ -2500,15 +2484,7 @@ fn row_parallel_products_are_the_one_card_oracle() {
                     let s = e.mesh().card(0);
                     let (t0, tc) = (s.upload(&a0, m, k0).unwrap(), s.upload(&wc, k0, k).unwrap());
                     let ty = s
-                        .matmul_dram(
-                            &t0,
-                            false,
-                            &tc,
-                            false,
-                            SrcRoute::Tf32FromFp32,
-                            Fidelity::HiFi4,
-                            1 << 40,
-                        )
+                        .matmul_dram(&t0, &tc, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
                         .unwrap();
                     let y_one = s.download(&ty).unwrap();
                     for t in [t0, tc, ty] {
@@ -2608,15 +2584,7 @@ fn row_parallel_controls_bite() {
             s.upload(&w1, 64, 64).unwrap(),
         );
         let plain = s
-            .matmul_dram(
-                &t1,
-                false,
-                &tw,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
-                1 << 40,
-            )
+            .matmul_dram(&t1, &tw, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
             .unwrap();
         assert_eq!(bits(&got), s.download_bits(&plain).unwrap(), "one chain");
     });

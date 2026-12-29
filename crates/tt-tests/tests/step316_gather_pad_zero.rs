@@ -38,6 +38,7 @@ use burn::tensor::{Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{self, DramTensor, Pad};
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
@@ -143,12 +144,9 @@ fn product(
     let before = s.dataflow_stats().transfer_packets;
     let y = s
         .matmul_dram(
-            p.unwrap_or(g),
-            p.is_none(),
+            Operand::new(p.unwrap_or(g), p.is_none()),
             g,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
+            (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
             1 << 40,
         )
         .unwrap();

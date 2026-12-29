@@ -254,7 +254,7 @@ are scheduled in [code-quality.md](code-quality.md).
 - [ ] `cargo xtask conformance --silicon` does not check the card lock, as `silicon` and `bench` do.
 - [ ] The profile mode: refused on a mesh; prefill chunks replay too few times to be covered whole; a profile does not
   say which commit, card and settings it was run with.
-- [ ] Plans that predict time better: matrix products beyond `matmul_dram_inner`, and the changes in `plan-misses.tsv`.
+- [ ] Plans that predict time better: matrix products beyond `Session::matmul_dram`, and the changes in `plan-misses.tsv`.
 - [ ] The profile mode's three stamps in a row checked for the timestamper's repeats and drops.
 - [ ] BAR4 mapped lazily (`Kmd::open`): about 0.6 s of every process that opens a card.
 - [ ] A target directory a feature set, so that `--profile` does not rebuild everything; weights loaded once a session.

@@ -81,16 +81,8 @@ impl Layer {
     /// The forward pass on `x`; every intermediate freed.
     fn forward<T: tt_device::Transport>(&self, s: &mut Session<T>, x: &DramTensor) -> DramTensor {
         let mm = |s: &mut Session<T>, a, b| {
-            s.matmul_dram(
-                a,
-                false,
-                b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
-                1 << 40,
-            )
-            .unwrap()
+            s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
+                .unwrap()
         };
         let ew = |s: &mut Session<T>, kind, a, b| {
             s.eltwise(

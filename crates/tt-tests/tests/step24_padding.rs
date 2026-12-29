@@ -24,6 +24,7 @@ use burn_flex::{Flex, FlexDevice};
 use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Eltwise, Pad};
 use tt_tests::backend::GATE_TILE;
 use tt_ttsim::fork_scope;
@@ -135,12 +136,9 @@ fn mm<T: tt_device::Transport>(
     tb: bool,
 ) -> DramTensor {
     s.matmul_dram(
-        a,
-        ta,
-        b,
-        tb,
-        SrcRoute::Tf32FromFp32,
-        Fidelity::HiFi4,
+        Operand::new(a, ta),
+        Operand::new(b, tb),
+        (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
         tt_tests::harness::BUDGET,
     )
     .unwrap()

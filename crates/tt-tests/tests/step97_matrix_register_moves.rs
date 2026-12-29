@@ -612,11 +612,8 @@ fn poisoned_padding_downstream_matmul_and_reduction() {
             let product = s
                 .matmul_dram(
                     &matmul_input,
-                    false,
                     &weights,
-                    false,
-                    tt_kernels::matmul::SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    (tt_kernels::matmul::SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                     20_000_000,
                 )
                 .unwrap();

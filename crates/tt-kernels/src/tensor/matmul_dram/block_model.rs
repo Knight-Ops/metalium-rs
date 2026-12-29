@@ -193,7 +193,7 @@ pub fn block_stream_model(
     })
 }
 
-/// The same model of the product's other paths: `[mc, kc, nc]` as `matmul_dram_prefetching`
+/// The same model of the product's other paths: `[mc, kc, nc]` as `matmul_dram`
 /// runs it (after [`blocks`]), `K` whole (its reads and compute one after another under
 /// [`Staging::Slots`]) or in K blocks of one output tile, the partial through GDDR.
 pub fn blocked_paths_model(
@@ -223,7 +223,7 @@ pub fn blocked_paths_model(
 }
 
 /// A GDDR product's chunk plan before a packed `A`'s `K` blocks, as
-/// [`matmul_dram_prefetching`] makes it: its staging, the arena's floor for it
+/// [`matmul_dram`] makes it: its staging, the arena's floor for it
 /// ([`matmul::plan_floor`]) and its `[mc, kc, nc]` tiles.
 pub(super) fn chunk_plan(
     [m, k, n]: [usize; 3],

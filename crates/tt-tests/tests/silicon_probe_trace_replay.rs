@@ -45,16 +45,8 @@ fn layer(s: &mut Card) -> TraceId {
     let w2 = s.upload(&vec![0.02; hidden * out], hidden, out).unwrap();
     s.begin_trace().unwrap();
     let mm = |s: &mut Card, a: &DramTensor, b: &DramTensor| {
-        s.matmul_dram(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            BUDGET,
-        )
-        .unwrap()
+        s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
+            .unwrap()
     };
     let ew = |s: &mut Card, kind, a: &DramTensor, b: Option<&DramTensor>| {
         s.eltwise(
@@ -467,15 +459,7 @@ fn chain_of(s: &mut Card, n: usize, cols: usize, matmul: bool) -> TraceId {
         let mut t = x;
         for _ in 0..n {
             t = s
-                .matmul_dram(
-                    &t,
-                    false,
-                    &w,
-                    false,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
-                    BUDGET,
-                )
+                .matmul_dram(&t, &w, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
                 .unwrap();
         }
         return s.end_trace().unwrap();

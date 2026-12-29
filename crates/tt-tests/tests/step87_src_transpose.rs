@@ -1,5 +1,6 @@
 //! Explicit Src conversion + transpose; raw copies retain their own contract.
 use tt_isa::tile::{bf16_to_fp32, fp32_to_bf16_truncate, fp32_to_tf32};
+use tt_kernels::tensor::Operand;
 use tt_kernels::{
     matmul::SrcRoute,
     session::{Session, TileChoice},
@@ -96,11 +97,8 @@ fn src_transpose_face_converts_and_replays_changed_values() {
                 let reference = s
                     .matmul_dram(
                         &a,
-                        false,
                         &raw,
-                        false,
-                        route,
-                        tt_kernels::matmul::Fidelity::HiFi4,
+                        (route, tt_kernels::matmul::Fidelity::HiFi4),
                         4_000_000,
                     )
                     .unwrap();
@@ -111,11 +109,8 @@ fn src_transpose_face_converts_and_replays_changed_values() {
                 let product = s
                     .matmul_dram(
                         &a,
-                        false,
-                        &input,
-                        true,
-                        route,
-                        tt_kernels::matmul::Fidelity::HiFi4,
+                        Operand::transposed(&input),
+                        (route, tt_kernels::matmul::Fidelity::HiFi4),
                         4_000_000,
                     )
                     .unwrap();

@@ -291,7 +291,7 @@ fn check_read_mix(
         // Unfused oracle: matmul(m_low, w_up) -> sigmoid -> mul(xn) -> sum_s -> mul(1/S).
         let route = tt_kernels::matmul::SrcRoute::edges(TileFormat::FP32, fmt).unwrap();
         let logits = s
-            .matmul_dram(&m_low, false, &w_up, false, route, Fidelity::HiFi4, 1 << 30)
+            .matmul_dram(&m_low, &w_up, (route, Fidelity::HiFi4), 1 << 30)
             .unwrap();
         let gate = s
             .eltwise(

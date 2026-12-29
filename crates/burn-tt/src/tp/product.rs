@@ -5,6 +5,7 @@
 use tt_device::Transport;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Session;
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Elem, Layout};
 
 use super::layout::{deal, merged};
@@ -89,7 +90,7 @@ where
             let into = into.run_view(c * np, m, n).map_err(TtError::from)?;
             e.mesh
                 .card(c)
-                .matmul_dram_half_into(&a_c, k0, &half, route, fidelity, budget, &into)
+                .matmul_dram_half_into(&a_c, k0, &half, (route, fidelity), budget, &into)
                 .map_err(TtError::from)
         };
         let Some(t) = tt_kernels::tensor::dense_slots(m, n) else {
@@ -156,7 +157,14 @@ where
                 let sent = block(&whole[c], c).map_err(TtError::from)?;
                 self.mesh
                     .card(c)
-                    .matmul_dram_half_dense(&a_c, k0, &half, route, fidelity, budget, &own, &sent)
+                    .matmul_dram_half_dense(
+                        &a_c,
+                        k0,
+                        &half,
+                        (route, fidelity),
+                        budget,
+                        [&own, &sent],
+                    )
                     .map_err(TtError::from)?;
             }
             let ids = self.rep_ids(*id)?;
@@ -343,7 +351,12 @@ where
                 self.mesh
                     .card(c)
                     .matmul_dram_into_runs(
-                        &a_c, ta, bt, tb, route, fidelity, budget, &whole[c], runs,
+                        Operand::new(&a_c, ta),
+                        Operand::new(bt, tb),
+                        (route, fidelity),
+                        budget,
+                        &whole[c],
+                        runs,
                     )
                     .map_err(TtError::from)?;
             }

@@ -174,15 +174,7 @@ fn padding(s: &mut Session<LibTtsim<'_>>, t: &DramTensor) -> Vec<f32> {
 fn product(s: &mut Session<LibTtsim<'_>>, a: &DramTensor, b: &DramTensor) -> (Vec<u32>, u64) {
     let before = s.dataflow_stats().transfer_packets;
     let y = s
-        .matmul_dram(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            1 << 40,
-        )
+        .matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
         .unwrap();
     let packets = s.dataflow_stats().transfer_packets - before;
     let v = s.download(&y).unwrap();

@@ -12,6 +12,7 @@ use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, Spread, TileChoice};
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
@@ -104,12 +105,9 @@ fn run_ops<T: tt_device::Transport>(s: &mut Session<T>) -> Vec<u64> {
 
     let mm = |s: &mut Session<T>, a, at, b, bt| {
         s.matmul_dram(
-            a,
-            at,
-            b,
-            bt,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
+            Operand::new(a, at),
+            Operand::new(b, bt),
+            (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
             BUDGET,
         )
         .unwrap()

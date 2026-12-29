@@ -28,6 +28,7 @@ use tt_isa::dm::{face_index, TILE_DATA, TILE_SLOT};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Pad};
 use tt_tests::backend::GATE_TILE;
 use tt_tests::harness::BUDGET;
@@ -258,7 +259,7 @@ fn thin_reads_equal_whole_tiles_and_skip_the_padding_rows() {
             s.set_matmul_k_block_limit(k_block.and_then(std::num::NonZeroUsize::new));
             let product = |s: &mut Session<_>, x: &DramTensor, thin: bool| {
                 s.set_thin_matmul_reads(thin);
-                let out = s.matmul_dram(x, false, &b, b_t, ROUTE, FIDELITY, BUDGET);
+                let out = s.matmul_dram(x, Operand::new(&b, b_t), (ROUTE, FIDELITY), BUDGET);
                 s.set_thin_matmul_reads(true);
                 out.unwrap_or_else(|e| panic!("{label}: {e}"))
             };
@@ -370,7 +371,7 @@ fn a_bf16_operand_s_thin_reads_equal_whole_tiles_and_skip_the_padding_rows() {
             let product = |s: &mut Session<_>, x: &DramTensor, thin: bool, trim: bool| {
                 s.set_thin_matmul_reads(thin);
                 tt_kernels::matmul::set_trim_rows(trim);
-                let out = s.matmul_dram(x, false, &b, false, route, Fidelity::HiFi2, BUDGET);
+                let out = s.matmul_dram(x, &b, (route, Fidelity::HiFi2), BUDGET);
                 tt_kernels::matmul::set_trim_rows(true);
                 s.set_thin_matmul_reads(true);
                 out.unwrap_or_else(|e| panic!("{label}: {e}"))
@@ -416,10 +417,10 @@ fn ops_after_a_thin_product_ignore_its_padding_rows() {
         poison_padding_rows(s, &w, &other);
         let c = |s: &mut Session<_>, thin: bool| {
             s.set_thin_matmul_reads(false);
-            let primed = s.matmul_dram(&other, false, &b, false, ROUTE, FIDELITY, BUDGET);
+            let primed = s.matmul_dram(&other, &b, (ROUTE, FIDELITY), BUDGET);
             s.free(primed.unwrap()).unwrap();
             s.set_thin_matmul_reads(thin);
-            let out = s.matmul_dram(&a, false, &b, false, ROUTE, FIDELITY, BUDGET);
+            let out = s.matmul_dram(&a, &b, (ROUTE, FIDELITY), BUDGET);
             s.set_thin_matmul_reads(true);
             out.unwrap()
         };
@@ -427,10 +428,9 @@ fn ops_after_a_thin_product_ignore_its_padding_rows() {
             let outs = [
                 s.reduce(c, ReduceOp::Sum, Axis::Rows).unwrap(),
                 s.reduce(c, ReduceOp::Max, Axis::Cols).unwrap(),
-                s.matmul_dram(c, false, &wt, false, ROUTE, FIDELITY, BUDGET)
-                    .unwrap(),
+                s.matmul_dram(c, &wt, (ROUTE, FIDELITY), BUDGET).unwrap(),
                 // Last: its refill rewrites `c`'s padding in place.
-                s.matmul_dram(c, true, c, false, ROUTE, FIDELITY, BUDGET)
+                s.matmul_dram(Operand::transposed(c), c, (ROUTE, FIDELITY), BUDGET)
                     .unwrap(),
             ];
             outs.into_iter()
@@ -457,7 +457,7 @@ fn ops_after_a_thin_product_ignore_its_padding_rows() {
         let lie = c(s, true);
         lie.set_pad(Pad::Zero);
         let bad = s
-            .matmul_dram(&lie, true, &lie, false, ROUTE, FIDELITY, BUDGET)
+            .matmul_dram(Operand::transposed(&lie), &lie, (ROUTE, FIDELITY), BUDGET)
             .unwrap();
         assert!(
             s.download(&bad).unwrap().iter().any(|v| !v.is_finite()),
@@ -515,7 +515,7 @@ fn columns_dealt_evenly_equal_one_units_product() {
                 s.set_spread(spread);
                 s.set_thin_matmul_reads(thin);
                 let c = s
-                    .matmul_dram(&a, false, b, transposed, ROUTE, FIDELITY, BUDGET)
+                    .matmul_dram(&a, Operand::new(b, transposed), (ROUTE, FIDELITY), BUDGET)
                     .unwrap();
                 let v = s.download(&c).unwrap();
                 s.free(c).unwrap();

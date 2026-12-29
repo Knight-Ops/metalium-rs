@@ -1,4 +1,5 @@
 //! Resident block-float conversion, physical allocation and replay lifetimes.
+use tt_kernels::tensor::Operand;
 use tt_kernels::{
     bfp::BfpFormat,
     session::{Session, TileChoice},
@@ -61,12 +62,12 @@ fn bfp_product(
     let (db, owned_b) = operand(s, b, b_transposed);
     let out = s
         .matmul_dram(
-            &da,
-            a_transposed,
-            &db,
-            b_transposed,
-            tt_kernels::matmul::SrcRoute::Tf32FromFp32,
-            tt_kernels::matmul::Fidelity::HiFi4,
+            Operand::new(&da, a_transposed),
+            Operand::new(&db, b_transposed),
+            (
+                tt_kernels::matmul::SrcRoute::Tf32FromFp32,
+                tt_kernels::matmul::Fidelity::HiFi4,
+            ),
             1 << 40,
         )
         .unwrap();

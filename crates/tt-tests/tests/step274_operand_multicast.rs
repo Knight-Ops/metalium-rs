@@ -30,6 +30,7 @@ use tt_device::tlb::WindowKind;
 use tt_isa::dm::{credit_word, CREDIT_WORDS};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{BlockStream, DramTensor, Reuse};
 use tt_kernels::tile_op::multicast;
 use tt_tests::harness::BUDGET;
@@ -116,7 +117,12 @@ fn product<T: tt_device::Transport>(
     s.set_operand_reuse(reuse_).unwrap();
     let before = multicast::strips();
     let out = s
-        .matmul_dram(a, at, b, bt, SrcRoute::Tf32FromFp32, fidelity, BUDGET * 40)
+        .matmul_dram(
+            Operand::new(a, at),
+            Operand::new(b, bt),
+            (SrcRoute::Tf32FromFp32, fidelity),
+            BUDGET * 40,
+        )
         .unwrap();
     let v = s.download(&out).unwrap();
     s.free(out).unwrap();
@@ -262,11 +268,8 @@ fn a_multicast_product_replays_as_its_eager_product() {
         let c = s
             .matmul_dram(
                 &a,
-                false,
                 &b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 BUDGET * 40,
             )
             .unwrap();
@@ -336,11 +339,8 @@ fn a_stalled_multicast_product_leaves_the_session_usable() {
         let stalled = s
             .matmul_dram(
                 &a,
-                false,
                 &b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 BUDGET * 40,
             )
             .and_then(|out| s.sync().map(|_| out));
