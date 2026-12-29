@@ -105,8 +105,16 @@ pub enum TransportError {
     },
     /// The device reported something other than a Blackhole.
     NotBlackhole { vendor: u16, device: u16 },
-    /// An implementation-specific failure (an ioctl, a missing device node).
+    /// The operating system refused (an ioctl, a missing device node).
     Io(std::io::Error),
+    /// The kernel driver, or how this host is set up around it, is not one this
+    /// code can use the card through.
+    Driver(String),
+    /// What the chip or its ARC firmware reports, or fails to, is nothing this
+    /// code can go on from.
+    Chip(String),
+    /// This transport does not do what was asked of it.
+    Unsupported(&'static str),
     /// The access is addressable but is known to hang or corrupt the chip in the
     /// current state, so it was refused before reaching the transport.
     Hazard { address: u64, reason: &'static str },
@@ -135,6 +143,8 @@ impl fmt::Display for TransportError {
                  found {vendor:#06x}:{device:#06x}"
             ),
             TransportError::Io(e) => write!(f, "{e}"),
+            TransportError::Driver(why) | TransportError::Chip(why) => f.write_str(why),
+            TransportError::Unsupported(why) => f.write_str(why),
             TransportError::Hazard { address, reason } => {
                 write!(f, "refused access at {address:#x}: {reason}")
             }
@@ -239,10 +249,9 @@ pub trait Transport {
     /// transport without it says so rather than pretending.
     fn host_memory(&mut self, len: usize) -> Result<Box<dyn HostMemory>> {
         let _ = len;
-        Err(TransportError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
+        Err(TransportError::Unsupported(
             "this transport has no host memory for the card to reach",
-        )))
+        ))
     }
 
     /// Does something outside this process hand out TLB windows -- the driver, on silicon -- so that a
@@ -262,10 +271,9 @@ pub trait Transport {
     /// the transport: its index into the configuration array. Never called where nothing arbitrates.
     fn claim_window(&mut self, kind: crate::tlb::WindowKind) -> Result<u16> {
         let _ = kind;
-        Err(TransportError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
+        Err(TransportError::Unsupported(
             "this transport does not arbitrate TLB windows",
-        )))
+        ))
     }
 
     /// Read a single dword from a BAR.

@@ -11,7 +11,7 @@ use tt_isa::arc;
 use tt_isa::eth::{self, EthCore, EthTile, Ethernet, Mac, PortStatus, TxCommand};
 use tt_isa::mailbox;
 
-use crate::core_control::WaitError;
+use crate::core_control::Waited;
 use crate::device::Window;
 use crate::telemetry::TelemetryTable;
 use crate::{Device, Result, Transport, TransportError};
@@ -106,14 +106,12 @@ impl<T: Transport> Device<T> {
         let mask = table
             .read_tag(self, window, arc::tag::ENABLED_ETH)?
             .ok_or_else(|| {
-                TransportError::Io(std::io::Error::other(
-                    "the chip does not publish ENABLED_ETH (tag 35)",
-                ))
+                TransportError::Chip("the chip does not publish ENABLED_ETH (tag 35)".into())
             })?;
         Ethernet::from_enabled_mask(mask).ok_or_else(|| {
-            TransportError::Io(std::io::Error::other(format!(
+            TransportError::Chip(format!(
                 "ENABLED_ETH = {mask:#x} names endpoints beyond E13"
-            )))
+            ))
         })
     }
 
@@ -218,7 +216,7 @@ impl<T: Transport> Device<T> {
         src: u64,
         dest: u64,
         len: usize,
-    ) -> Result<std::result::Result<(), WaitError>> {
+    ) -> Waited<()> {
         refuse_misaligned(src, "TT-link source must be 16-byte aligned")?;
         refuse_misaligned(dest, "TT-link destination must be 16-byte aligned")?;
         refuse_misaligned(len as u64, "TT-link length must be a multiple of 16")?;
@@ -242,11 +240,7 @@ impl<T: Transport> Device<T> {
         self.wait_for_txq(window, tile)
     }
 
-    fn wait_for_txq(
-        &mut self,
-        window: &Window,
-        tile: EthTile,
-    ) -> Result<std::result::Result<(), WaitError>> {
+    fn wait_for_txq(&mut self, window: &Window, tile: EthTile) -> Waited<()> {
         let status = eth::txq_base(eth::DATA_QUEUE) + eth::txq::STATUS;
         // A register, not a mailbox: no value of it says that firmware panicked.
         let r = self.wait_for_register(window, tile.coord(), status, 100_000, |s| {
@@ -342,7 +336,7 @@ impl<T: Transport> Device<T> {
         tile: EthTile,
         budget_cycles: u64,
         predicate: impl FnMut(u32) -> bool,
-    ) -> Result<std::result::Result<u32, WaitError>> {
+    ) -> Waited<u32> {
         self.wait_for_mailbox(
             window,
             tile.coord(),
@@ -358,6 +352,7 @@ impl<T: Transport> Device<T> {
 mod tests {
     use super::*;
     use crate::core_control::fake::{device, ScriptedTile};
+    use crate::core_control::WaitError;
     use crate::tlb::WindowKind;
 
     /// A busy transmit queue is a timeout whatever its status register reads, the word firmware
