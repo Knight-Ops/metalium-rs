@@ -50,6 +50,7 @@ use tt_isa::dm::{record, TILE_DATA, TILE_SLOT};
 use tt_isa::tile::L1Format;
 
 use crate::matmul::{self, Fidelity, LiveRows, OutputTile, SrcRoute, Staging};
+use crate::memo::PlannedMemo;
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::Broadcast;
 use crate::tensor::{block_ref, DramAlloc, DramTensor, Elem, Result, Step, TensorError, Work};
@@ -179,28 +180,12 @@ pub fn fits([kd, vd]: [usize; 2]) -> bool {
 /// A job's kernels, memoised: they name only L1 addresses, so every head of every call with the
 /// same tiles, route and fidelity shares them.
 fn kernels(tiles: [usize; 2], route: SrcRoute, fidelity: Fidelity) -> Result<Arc<Vec<Step>>> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Key = ([usize; 2], SrcRoute, Fidelity, u64, bool);
-    type Built = (Arc<Vec<Step>>, crate::l1::Planned);
-    static MEMO: OnceLock<Mutex<HashMap<Key, Built>>> = OnceLock::new();
+    type Key = ([usize; 2], SrcRoute, Fidelity, bool);
+    static MEMO: PlannedMemo<Key, Arc<Vec<Step>>> = PlannedMemo::new("delta block kernels");
     let probe = crate::sfpu::solve::probing();
-    let key = (tiles, route, fidelity, crate::l1::arena().end, probe);
-    let memo = MEMO.get_or_init(Default::default);
-    if let Some((k, p)) = memo.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
-        crate::l1::note_planned(*p);
-        return Ok(k.clone());
-    }
-    let before = crate::l1::take_planned();
-    let built = build_kernels(tiles, route, fidelity);
-    let p = crate::l1::take_planned();
-    crate::l1::note_planned(before);
-    crate::l1::note_planned(p);
-    let built = Arc::new(built?);
-    memo.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(key, (built.clone(), p));
-    Ok(built)
+    MEMO.get_or_try_build((tiles, route, fidelity, probe), || {
+        build_kernels(tiles, route, fidelity).map(Arc::new)
+    })
 }
 
 fn build_kernels([kt, vt]: [usize; 2], route: SrcRoute, fidelity: Fidelity) -> Result<Vec<Step>> {

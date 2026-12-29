@@ -9,7 +9,7 @@ use super::{
 use crate::l1::{Placed, Requirements};
 use crate::sfpu::reduce::{continuation_roles, Axis, ChunkLayout, ReduceOp};
 use crate::tensor::{self, DramTensor, ReduceThen, Result, TensorError};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// `a` reduced over `axis` by `op`, then `then`'s exact unary kind on the result before its pack:
 /// bit for bit the kind run on the stored result (a softmax's `clamp_min(max(x))`). Each output
@@ -121,17 +121,17 @@ impl Microkernel for Reduce {
 
     fn needs(&self, at: &At<'_>) -> Result<Arc<Requirements>> {
         type Memo = allocate::Declared<(usize, usize)>;
-        static RUNS: Memo = OnceLock::new();
-        static CHUNKS: Memo = OnceLock::new();
+        static RUNS: Memo = Memo::new("reduction requirements");
+        static CHUNKS: Memo = Memo::new("long sum requirements");
         match *at {
             At::Run { len, .. } => {
                 let per = self.per;
-                Ok(allocate::declared(&RUNS, (len, per), || {
-                    crate::sfpu::reduce::requirements(len, per)
+                Ok(RUNS.get_or_build((len, per), || {
+                    Arc::new(crate::sfpu::reduce::requirements(len, per))
                 }))
             }
-            At::Item { .. } if self.chunked => Ok(allocate::declared(&CHUNKS, (1, 0), || {
-                crate::sfpu::reduce::chunk_requirements(1)
+            At::Item { .. } if self.chunked => Ok(CHUNKS.get_or_build((1, 0), || {
+                Arc::new(crate::sfpu::reduce::chunk_requirements(1))
             })),
             _ => Err(at.refused()),
         }

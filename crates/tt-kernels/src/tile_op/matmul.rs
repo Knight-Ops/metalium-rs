@@ -12,7 +12,7 @@ use tt_isa::dm::{TILE_DATA, TILE_SLOT};
 use tt_isa::format::TileFormat;
 
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use super::{
     allocate, Access, At, Blocks, Chunk, Cols, Combine, Dim, Iter, Layout, Microkernel,
@@ -349,7 +349,7 @@ impl Microkernel for Mma {
     }
 
     fn needs(&self, at: &At<'_>) -> Result<Arc<Requirements>> {
-        static MEMO: allocate::Declared<Shape> = OnceLock::new();
+        static MEMO: allocate::Declared<Shape> = allocate::Declared::new("matmul requirements");
         let At::Block(chunk) = at else {
             return Err(at.refused());
         };
@@ -369,19 +369,21 @@ impl Microkernel for Mma {
                 Shape::Stream(*kq, tensor::packed_a_slots(self.kt), self.route.b_slot())
             }
         };
-        Ok(allocate::declared(&MEMO, shape, || match shape {
-            Shape::BlockStream(tiles, slots, b_top) => {
-                matmul::block_stream_requirements(tiles, slots, b_top)
-            }
-            Shape::Slots(tiles, a_slots, top_b, slots) => {
-                matmul::matmul_requirements_placed(tiles, a_slots, top_b, slots).req
-            }
-            Shape::KBlock(count, a_slots, slots) => {
-                matmul::k_block_requirements(count, a_slots, slots)
-            }
-            Shape::Stream(kq, a_slots, b_slot) => {
-                matmul::k_stream_requirements(kq, a_slots, b_slot)
-            }
+        Ok(MEMO.get_or_build(shape, || {
+            Arc::new(match shape {
+                Shape::BlockStream(tiles, slots, b_top) => {
+                    matmul::block_stream_requirements(tiles, slots, b_top)
+                }
+                Shape::Slots(tiles, a_slots, top_b, slots) => {
+                    matmul::matmul_requirements_placed(tiles, a_slots, top_b, slots).req
+                }
+                Shape::KBlock(count, a_slots, slots) => {
+                    matmul::k_block_requirements(count, a_slots, slots)
+                }
+                Shape::Stream(kq, a_slots, b_slot) => {
+                    matmul::k_stream_requirements(kq, a_slots, b_slot)
+                }
+            })
         }))
     }
 

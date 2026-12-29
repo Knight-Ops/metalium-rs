@@ -161,13 +161,18 @@ pub(crate) fn planned() -> Planned {
     PLANNED.with(|t| t.get())
 }
 
-/// Run `f` and forget what it plans: a measurement's layouts, which no op runs.
-pub(crate) fn unnoted<R>(f: impl FnOnce() -> R) -> R {
+/// Run `f` and say what it planned, which is not noted: the caller does, where the op runs it.
+pub(crate) fn planned_by<R>(f: impl FnOnce() -> R) -> (R, Planned) {
     let before = take_planned();
     let r = f();
-    take_planned();
+    let planned = take_planned();
     note_planned(before);
-    r
+    (r, planned)
+}
+
+/// Run `f` and forget what it plans: a measurement's layouts, which no op runs.
+pub(crate) fn unnoted<R>(f: impl FnOnce() -> R) -> R {
+    planned_by(f).0
 }
 
 /// Who reads or writes a circular buffer.

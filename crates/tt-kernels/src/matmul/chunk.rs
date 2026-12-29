@@ -4,6 +4,7 @@ use super::layout::{plan_layout_route, Slots, Staging};
 use super::live_rows::LiveRows;
 use super::src_route::SrcRoute;
 use super::{matmul_roles_with, programs, Fidelity};
+use crate::memo::MemoCache;
 use tt_isa::tile::L1Format;
 
 /// The shape of every run a large matmul is split into, in 32x32 tiles:
@@ -91,38 +92,33 @@ pub fn plan_floor(
     fidelity: Fidelity,
     staging: Staging,
 ) -> (Option<ChunkShape>, u64) {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
     // By the arena's end too (`crate::l1::arena`): what fits it.
     type Key = ([usize; 3], SrcRoute, Fidelity, Staging, u64);
     type Value = (Option<ChunkShape>, u64);
-    static CACHE: OnceLock<Mutex<HashMap<Key, Value>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
+    static CACHE: MemoCache<Key, Value> = MemoCache::new("matmul chunk shapes");
     let key = (mkn, route, fidelity, staging, crate::l1::arena().end);
-    if let Some(p) = cache.lock().unwrap().get(&key) {
-        return *p;
-    }
-    let p = crate::l1::unnoted(|| {
-        let p = plan_uncached(mkn, route, fidelity, staging);
-        let floor = match (p, staging) {
-            (None, _) | (_, Staging::Host) => 0,
-            (Some(s), _) => {
-                crate::l1::take_planned();
-                let laid =
-                    plan_layout_route(s.tiles, route.formats().0, staging, Slots::FP32).is_ok();
-                let need = crate::l1::take_planned().need;
-                let base = tt_isa::l1::DATA.base;
-                match staging {
-                    _ if !laid || need <= base => 0,
-                    Staging::SlotsHalf => base + 2 * (need - base).next_multiple_of(4096),
-                    _ => need,
+    let measured = || {
+        crate::l1::unnoted(|| {
+            let p = plan_uncached(mkn, route, fidelity, staging);
+            let floor = match (p, staging) {
+                (None, _) | (_, Staging::Host) => 0,
+                (Some(s), _) => {
+                    crate::l1::take_planned();
+                    let laid =
+                        plan_layout_route(s.tiles, route.formats().0, staging, Slots::FP32).is_ok();
+                    let need = crate::l1::take_planned().need;
+                    let base = tt_isa::l1::DATA.base;
+                    match staging {
+                        _ if !laid || need <= base => 0,
+                        Staging::SlotsHalf => base + 2 * (need - base).next_multiple_of(4096),
+                        _ => need,
+                    }
                 }
-            }
-        };
-        (p, floor)
-    });
-    cache.lock().unwrap().insert(key, p);
-    p
+            };
+            (p, floor)
+        })
+    };
+    CACHE.get_or_build(key, measured)
 }
 
 /// [`plan_floor`] in an arena ending at `arena_end`: what a capture keeping a region down to there

@@ -8,6 +8,7 @@ use tt_isa::tile::L1Format;
 use super::raw::{plan_raw_slots, probing_raw, raw_tiles_needed};
 use super::{build_kernels, shape_error, slot};
 use crate::matmul::{self, Fidelity, LiveRows, OutputTile, SrcRoute, Staging};
+use crate::memo::PlannedMemo;
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::Broadcast;
 use crate::tensor::{Result, Step, TensorError};
@@ -486,26 +487,10 @@ fn raw_shared_kernels(
     route: SrcRoute,
     fidelity: Fidelity,
 ) -> Result<Arc<Vec<Step>>> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Key = ([usize; 2], SrcRoute, Fidelity, u64, bool, bool);
-    type Built = (Arc<Vec<Step>>, crate::l1::Planned);
-    static MEMO: OnceLock<Mutex<HashMap<Key, Built>>> = OnceLock::new();
-    let key = (
-        [kt, vt],
-        route,
-        fidelity,
-        crate::l1::arena().end,
-        crate::sfpu::solve::probing(),
-        probing_raw(),
-    );
-    let memo = MEMO.get_or_init(Default::default);
-    if let Some((k, p)) = memo.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
-        crate::l1::note_planned(*p);
-        return Ok(k.clone());
-    }
-    let before = crate::l1::take_planned();
-    let built = (|| -> Result<Vec<Step>> {
+    type Key = ([usize; 2], SrcRoute, Fidelity, bool, bool);
+    static MEMO: PlannedMemo<Key, Arc<Vec<Step>>> = PlannedMemo::new("raw delta block kernels");
+    let probes = (crate::sfpu::solve::probing(), probing_raw());
+    MEMO.get_or_try_build(([kt, vt], route, fidelity, probes.0, probes.1), || {
         let at =
             plan_raw_slots([kt, vt]).ok_or_else(|| shape_error("a raw job does not fit L1"))?;
         crate::l1::note_planned_top(
@@ -650,16 +635,8 @@ fn raw_shared_kernels(
         let inner = build_kernels([kt, vt], route, fidelity)?;
         let mut all = vec![masks, kbeta, rw, ru, qg, kd_tmp, ap_mm, mask_a, mask_p, kdt];
         all.extend(inner);
-        Ok(all)
-    })();
-    let p = crate::l1::take_planned();
-    crate::l1::note_planned(before);
-    crate::l1::note_planned(p);
-    let built = Arc::new(built?);
-    memo.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(key, (built.clone(), p));
-    Ok(built)
+        Ok(Arc::new(all))
+    })
 }
 
 /// Build the full per-block kernel sequence for [`delta_blocks_raw`], sharing the 17
@@ -701,33 +678,12 @@ pub(super) fn raw_kernels(
     route: SrcRoute,
     fidelity: Fidelity,
 ) -> Result<Arc<Vec<Step>>> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Key = ([usize; 2], u32, SrcRoute, Fidelity, u64, bool, bool);
-    type Built = (Arc<Vec<Step>>, crate::l1::Planned);
-    static MEMO: OnceLock<Mutex<HashMap<Key, Built>>> = OnceLock::new();
-    let key = (
-        tiles,
-        col,
-        route,
-        fidelity,
-        crate::l1::arena().end,
-        crate::sfpu::solve::probing(),
-        probing_raw(),
-    );
-    let memo = MEMO.get_or_init(Default::default);
-    if let Some((k, p)) = memo.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
-        crate::l1::note_planned(*p);
-        return Ok(k.clone());
-    }
-    let before = crate::l1::take_planned();
-    let built = build_raw_kernels(tiles, col, route, fidelity);
-    let p = crate::l1::take_planned();
-    crate::l1::note_planned(before);
-    crate::l1::note_planned(p);
-    let built = Arc::new(built?);
-    memo.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(key, (built.clone(), p));
-    Ok(built)
+    type Key = ([usize; 2], u32, SrcRoute, Fidelity, bool, bool);
+    static MEMO: PlannedMemo<Key, Arc<Vec<Step>>> =
+        PlannedMemo::new("raw delta block kernels by column");
+    let probes = (crate::sfpu::solve::probing(), probing_raw());
+    let key = (tiles, col, route, fidelity, probes.0, probes.1);
+    MEMO.get_or_try_build(key, || {
+        build_raw_kernels(tiles, col, route, fidelity).map(Arc::new)
+    })
 }

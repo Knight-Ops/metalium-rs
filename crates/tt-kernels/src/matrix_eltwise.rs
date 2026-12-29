@@ -1,11 +1,12 @@
 //! Opt-in matrix-unit elementwise arithmetic with reduced Src precision.
+use crate::memo::MemoCache;
 use crate::{
     datapath::{self, Unpacker},
     matmul::Fidelity,
     sfpu::kernel,
     tensor::{DramAlloc, DramTensor, Elem, Pad, Placement, Result, Step, TensorError, Work},
 };
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use tt_isa::{
     backend::{self, Before, ConfigWords},
     cfg::generated::{alu, thread},
@@ -99,12 +100,11 @@ fn roles(
         bool,
         Option<MatrixChainTail>,
     );
-    type Cache = std::collections::HashMap<Key, Arc<[Vec<Instruction>; 3]>>;
-    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
-    cache
-        .entry((packed, precision, fidelity, op, broadcast, simulated, tail))
-        .or_insert_with(|| {
+    static CACHE: MemoCache<Key, Arc<[Vec<Instruction>; 3]>> =
+        MemoCache::new("matrix element-wise programs");
+    let key = (packed, precision, fidelity, op, broadcast, simulated, tail);
+    CACHE
+        .get_or_build(key, || {
             let l = kernel::plan_layout(1, kernel::Operands::Binary).unwrap();
             let sems = l.sems;
             let mut up = datapath::src_thread_config();

@@ -34,6 +34,7 @@ use crate::datapath::{
     unpack_datums_to_dst_gpr, unpack_tile_to_dst, TILE_DATUMS,
 };
 use crate::l1::{PlanError, Requirements};
+use crate::memo::MemoCache;
 use crate::runtime::SemaphoreInit;
 use crate::sfpu::kernel::{A_ROW, B_ROW, C_ROW, OUT_ROW};
 use crate::sfpu::reduce::ReduceOp;
@@ -363,10 +364,8 @@ type Kernel = (Arc<[Vec<Instruction>; 3]>, Arc<[Vec<Loop>; 3]>);
 /// shares them.
 #[allow(clippy::too_many_arguments)]
 fn kernel(l: &Layout, pass: Pass, h: usize, tiles: usize, ends: [bool; 2], scale: f32) -> Kernel {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
     type Key = (usize, Pass, usize, usize, [bool; 2], u32, u64);
-    static MEMO: OnceLock<Mutex<HashMap<Key, Kernel>>> = OnceLock::new();
+    static MEMO: MemoCache<Key, Kernel> = MemoCache::new("softmax row kernels");
     let key = (
         l.kq,
         pass,
@@ -376,16 +375,10 @@ fn kernel(l: &Layout, pass: Pass, h: usize, tiles: usize, ends: [bool; 2], scale
         scale.to_bits(),
         crate::l1::arena().end,
     );
-    let memo = MEMO.get_or_init(Default::default);
-    if let Some(k) = memo.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
-        return k.clone();
-    }
-    let (code, loops) = roles(l, pass, h, tiles, ends, scale);
-    let built = (Arc::new(code), Arc::new(loops));
-    memo.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(key, built.clone());
-    built
+    MEMO.get_or_build(key, || {
+        let (code, loops) = roles(l, pass, h, tiles, ends, scale);
+        (Arc::new(code), Arc::new(loops))
+    })
 }
 
 /// Whether [`softmax_rows`] takes `x` (`[rows, cols]`) with `mask` (`[mask_rows, cols]`, repeated

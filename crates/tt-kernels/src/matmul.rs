@@ -23,6 +23,7 @@ mod subblocked;
 pub mod weight_stream;
 
 use crate::loops::Item;
+use crate::memo::MemoCache;
 use items::{matmul_items_laid, matmul_items_reloading};
 use tt_isa::format::{SrcType, TileFormat};
 use tt_isa::frontend::mop::MopConfig;
@@ -418,8 +419,7 @@ pub(crate) fn programs(
     live: LiveRows,
     build: impl FnOnce() -> [Vec<Instruction>; 3],
 ) -> std::sync::Arc<[Vec<Instruction>; 3]> {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::Arc;
     // The semaphores are part of the programs: the same shape planned beside
     // another kernel may be given different ones.
     // The programs name the layout's addresses, planned in the arena (`crate::l1::arena`).
@@ -433,8 +433,7 @@ pub(crate) fn programs(
         PairOrder,
     );
     type Roles = Arc<[Vec<Instruction>; 3]>;
-    static CACHE: OnceLock<Mutex<HashMap<Key, Roles>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
+    static CACHE: MemoCache<Key, Roles> = MemoCache::new("matmul programs");
     let key = (
         tiles,
         route,
@@ -444,12 +443,7 @@ pub(crate) fn programs(
         crate::l1::arena().end,
         pair_order(),
     );
-    if let Some(p) = cache.lock().unwrap().get(&key) {
-        return p.clone();
-    }
-    let built = Arc::new(build());
-    cache.lock().unwrap().insert(key, built.clone());
-    built
+    CACHE.get_or_build(key, || Arc::new(build()))
 }
 
 /// [`programs`] for [`matmul_kernel`]: the programs and their MOP
@@ -470,8 +464,7 @@ pub(crate) fn kernel_programs(
     std::sync::Arc<[Vec<Instruction>; 3]>,
     [Option<MopConfig>; 3],
 ) {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::Arc;
     // `half`: the half of a double-buffered pair (`Staging::SlotsHalf`), whose
     // programs name addresses `half()` apart under the same semaphores -- or any
     // other layout a caller tells apart (a K-streamed chunk's).
@@ -490,8 +483,7 @@ pub(crate) fn kernel_programs(
         PairOrder,
     );
     type Value = (Arc<[Vec<Instruction>; 3]>, [Option<MopConfig>; 3]);
-    static CACHE: OnceLock<Mutex<HashMap<Key, Value>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
+    static CACHE: MemoCache<Key, Value> = MemoCache::new("matmul kernels");
     let key = (
         tiles,
         half,
@@ -508,13 +500,10 @@ pub(crate) fn kernel_programs(
         crate::l1::ring_end(),
         pair_order(),
     );
-    if let Some(p) = cache.lock().unwrap().get(&key) {
-        return p.clone();
-    }
-    let (roles, mop) = build();
-    let built = (Arc::new(roles), mop);
-    cache.lock().unwrap().insert(key, built.clone());
-    built
+    CACHE.get_or_build(key, || {
+        let (roles, mop) = build();
+        (Arc::new(roles), mop)
+    })
 }
 
 #[cfg(test)]

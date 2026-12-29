@@ -14,8 +14,7 @@
 //! ([`Combine::GddrPartials`]). Until an op's units hand each other data (F4), their graphs are
 //! disjoint and alike, so one unit's is checked, once a process for each shape of graph.
 
-use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock};
+use crate::memo::MemoCache;
 
 use tt_isa::dataflow::{Endpoint, Stream};
 
@@ -89,27 +88,18 @@ pub fn unit_graph(unit: usize, depth: u16, chain: Option<Kind>, initial: u16) ->
 /// depth its streams take.
 pub fn check(op: &TileOp, deal: &Deal) -> Result<u16> {
     /// The shapes of graph checked: the streams' depth, and the chain's (`true`: in L1).
-    type Checked = OnceLock<Mutex<HashSet<(u16, Option<bool>)>>>;
-    static CHECKED: Checked = OnceLock::new();
+    static CHECKED: MemoCache<(u16, Option<bool>), ()> = MemoCache::new("checked channel graphs");
     let (depth, chain) = (depth(op, deal), chain(op));
     let key = (depth, chain.map(|k| k == Kind::Roles));
-    let checked = CHECKED.get_or_init(Default::default);
-    if checked
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .contains(&key)
-    {
-        return Ok(depth);
-    }
-    unit_graph(0, depth, chain, 1)
-        .check()
-        .map_err(|e: channel::ChannelError| {
-            TensorError::Shape(format!("the op's channels are refused: {e}"))
-        })?;
-    checked
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(key);
+    CHECKED.get_or_try_build(key, || {
+        let graph = unit_graph(0, depth, chain, 1);
+        graph
+            .check()
+            .map(|_| ())
+            .map_err(|e: channel::ChannelError| {
+                TensorError::Shape(format!("the op's channels are refused: {e}"))
+            })
+    })?;
     Ok(depth)
 }
 

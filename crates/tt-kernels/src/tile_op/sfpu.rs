@@ -1,7 +1,7 @@
 //! The pointwise SFPU family as a [`TileOp`]: every kind of `sfpu::ops` (`Eltwise`), unary,
 //! binary with any broadcast, and ternary, over blocks of resident tensors.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use super::{
     allocate, Access, At, Dim, Iter, Layout, Microkernel, NumericContract, RunCode, TileMap, TileOp,
@@ -311,13 +311,14 @@ impl Microkernel for Sfpu {
     }
 
     fn needs(&self, at: &At<'_>) -> Result<Arc<Requirements>> {
-        static MEMO: allocate::Declared<(usize, Operands)> = OnceLock::new();
+        static MEMO: allocate::Declared<(usize, Operands)> =
+            allocate::Declared::new("SFPU requirements");
         let &At::Run { len, .. } = at else {
             return Err(at.refused());
         };
         let operands = self.operands;
-        Ok(allocate::declared(&MEMO, (len, operands), || {
-            crate::sfpu::kernel::requirements(len, operands)
+        Ok(MEMO.get_or_build((len, operands), || {
+            Arc::new(crate::sfpu::kernel::requirements(len, operands))
         }))
     }
 
@@ -451,12 +452,13 @@ impl Microkernel for Cast {
     }
 
     fn needs(&self, at: &At<'_>) -> Result<Arc<Requirements>> {
-        static MEMO: allocate::Declared<(usize, Operands)> = OnceLock::new();
+        static MEMO: allocate::Declared<(usize, Operands)> =
+            allocate::Declared::new("unary SFPU requirements");
         let &At::Run { len, .. } = at else {
             return Err(at.refused());
         };
-        Ok(allocate::declared(&MEMO, (len, Operands::Unary), || {
-            crate::sfpu::kernel::requirements(len, Operands::Unary)
+        Ok(MEMO.get_or_build((len, Operands::Unary), || {
+            Arc::new(crate::sfpu::kernel::requirements(len, Operands::Unary))
         }))
     }
 

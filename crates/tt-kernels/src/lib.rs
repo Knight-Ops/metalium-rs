@@ -51,6 +51,7 @@ pub mod link;
 pub mod loops;
 pub mod matmul;
 pub mod matrix_eltwise;
+pub mod memo;
 pub mod mesh;
 pub mod mesh_trace;
 pub mod moe_fused;

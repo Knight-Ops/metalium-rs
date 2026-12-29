@@ -15,6 +15,7 @@ use super::subblocked::{
 use super::{Fidelity, MatmulSemaphores, Out, OutputTile, TILE_DST_ROWS};
 use crate::datapath::{config_program, src_thread_config};
 use crate::loops::Item;
+use crate::memo::MemoCache;
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::cfg::generated::thcon;
 use tt_isa::format::TileFormat;
@@ -527,8 +528,7 @@ pub(crate) fn block_stream_programs(
     dst: Option<&crate::tile_op::dst::RowPlan>,
     out: Out,
 ) -> BlockPrograms {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::Arc;
     type Key = (
         [usize; 3],
         [usize; 3],
@@ -551,12 +551,11 @@ pub(crate) fn block_stream_programs(
             Option<[usize; 2]>,
         ),
     );
-    static CACHE: OnceLock<Mutex<HashMap<Key, BlockPrograms>>> = OnceLock::new();
+    static CACHE: MemoCache<Key, BlockPrograms> = MemoCache::new("blocked matmul programs");
     assert!(
         !(layout.b_by_column && b_transposed),
         "a transposed `B` is read a tile at a time, by row"
     );
-    let cache = CACHE.get_or_init(Default::default);
     #[cfg(test)]
     let looped = LOOPS_HERE
         .get()
@@ -584,64 +583,58 @@ pub(crate) fn block_stream_programs(
             layout.a_stacked,
         ),
     );
-    let count = |v: &BlockPrograms| {
-        if v.2.is_some() {
-            SUBBLOCKED_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    };
-    if let Some(v) = cache.lock().unwrap().get(&key) {
-        count(v);
-        return v.clone();
-    }
-    let subblocked = dst.and_then(|plan| {
-        block_stream_kernel_subblocked(
-            layout,
-            c,
-            tiles,
-            route,
-            fidelity,
-            b_transposed,
-            live,
-            plan,
-            out,
-        )
-        .map(|built| (built, plan.plan))
-    });
-    let held = subblocked.as_ref().map(|(_, plan)| *plan);
-    let built = subblocked
-        .map(|(built, _)| built)
-        .or_else(|| {
-            looped
-                .then(|| {
-                    block_stream_kernel_looped(
-                        layout,
-                        c,
-                        tiles,
-                        route,
-                        fidelity,
-                        b_transposed,
-                        live,
-                        out,
-                    )
-                })
-                .flatten()
-        })
-        .unwrap_or_else(|| {
-            let (l, priors) = layout.chunk(c, tiles);
-            let roles = block_stream_kernel(
-                &l,
-                priors.as_deref(),
-                (layout.cleared, layout.loaded),
+    let value = CACHE.get_or_build(key, || {
+        let subblocked = dst.and_then(|plan| {
+            block_stream_kernel_subblocked(
+                layout,
+                c,
+                tiles,
                 route,
                 fidelity,
                 b_transposed,
                 live,
+                plan,
                 out,
-            );
-            (roles, Default::default())
+            )
+            .map(|built| (built, plan.plan))
         });
-    let value = (Arc::new(built.0), Arc::new(built.1), held);
-    count(&value);
-    cache.lock().unwrap().insert(key, value.clone());
+        let held = subblocked.as_ref().map(|(_, plan)| *plan);
+        let built = subblocked
+            .map(|(built, _)| built)
+            .or_else(|| {
+                looped
+                    .then(|| {
+                        block_stream_kernel_looped(
+                            layout,
+                            c,
+                            tiles,
+                            route,
+                            fidelity,
+                            b_transposed,
+                            live,
+                            out,
+                        )
+                    })
+                    .flatten()
+            })
+            .unwrap_or_else(|| {
+                let (l, priors) = layout.chunk(c, tiles);
+                let roles = block_stream_kernel(
+                    &l,
+                    priors.as_deref(),
+                    (layout.cleared, layout.loaded),
+                    route,
+                    fidelity,
+                    b_transposed,
+                    live,
+                    out,
+                );
+                (roles, Default::default())
+            });
+        (Arc::new(built.0), Arc::new(built.1), held)
+    });
+    if value.2.is_some() {
+        SUBBLOCKED_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     value
 }
