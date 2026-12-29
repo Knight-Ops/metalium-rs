@@ -266,6 +266,34 @@ mod tests {
         each.sum::<f64>() / set.len() as f64
     }
 
+    /// `model` with every matrix drawn from `seed`, as wide as the layers' own draws, which are new
+    /// in every process: a failure can then be run again.
+    fn drawn(model: Llama<Flex>, seed: u64) -> Llama<Flex> {
+        let mut state = seed;
+        let mut unit = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+        };
+        let values = model
+            .parameters()
+            .into_iter()
+            .map(|name| (model.values(&name), name))
+            .filter(|((dims, _), _)| dims.len() == 2)
+            .map(|((dims, v), name)| {
+                let bound = if name.contains("embed") {
+                    3f32.sqrt()
+                } else {
+                    (dims[0] as f32).sqrt().recip()
+                };
+                let v = v.iter().map(|_| bound * unit()).collect();
+                (name, (dims, v))
+            })
+            .collect();
+        model.with_values(values)
+    }
+
     #[test]
     fn each_option_brings_the_layers_closer_and_stays_on_the_grid() {
         let cfg = LlamaConfig {
@@ -280,11 +308,7 @@ mod tests {
             eps: 1e-5,
             tied_head: true,
         };
-        let model = Llama::<Flex>::new(&cfg, &FlexDevice);
-        // Drawn now: a clone of a parameter nobody has read yet draws its own.
-        for name in model.parameters() {
-            model.values(&name);
-        }
+        let model = drawn(Llama::<Flex>::new(&cfg, &FlexDevice), 7);
         let set: Vec<Sequence> = (0..48)
             .map(|s: usize| Sequence {
                 source: "noise".into(),

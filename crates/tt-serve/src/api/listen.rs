@@ -88,6 +88,8 @@ pub fn open(bind: SocketAddr, stop: Stop, model: &str) -> Result<Open, String> {
     let listener = rt
         .block_on(tokio::net::TcpListener::bind(bind))
         .map_err(|e| format!("binding {bind}: {e}"))?;
+    // The port the system chose, where `bind` left it to it.
+    let bind = listener.local_addr().unwrap_or(bind);
     let routes = Arc::new(OnceLock::<Router>::new());
     let (inside, model, since) = (routes.clone(), model.to_owned(), Instant::now());
     let front = Router::new().fallback(move |r: Request| {
@@ -140,6 +142,12 @@ fn loading(r: &Request, model: &str, since: Instant) -> Response {
 }
 
 impl Open {
+    /// Where it listens: the port the system chose, if it was asked to.
+    #[cfg(test)]
+    fn address(&self) -> SocketAddr {
+        self.bind
+    }
+
     /// `routes` from here on: [`serve`].
     pub fn serve(
         self,
@@ -230,9 +238,9 @@ mod tests {
 
     #[test]
     fn a_server_says_that_it_is_loading_until_it_serves() {
-        let at = free_address();
         let (end, stop) = Stop::channel();
-        let open = open(at, stop, "a-model").unwrap();
+        let open = open_anywhere(stop, "a-model");
+        let at = open.address();
         let (status, body, again) = got(at, "/health");
         assert_eq!((status, again), (503, true));
         assert!(
@@ -283,10 +291,10 @@ mod tests {
         assert_eq!(e, "the cards are lost");
     }
 
-    /// An address that is free: a server says its own to nobody.
-    fn free_address() -> SocketAddr {
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        free.local_addr().unwrap()
+    /// A server at a port of the system's choice. A port looked up first and bound after can be
+    /// another program's by then.
+    fn open_anywhere(stop: Stop, model: &str) -> Open {
+        open(([127, 0, 0, 1], 0).into(), stop, model).unwrap()
     }
 
     /// A client that asks for `path` at `at`, whose handler never answers, and stays until it is let go.
@@ -308,7 +316,6 @@ mod tests {
     /// A reply that never ends, its client still there, does not keep a server whose engine is gone.
     #[test]
     fn a_client_that_stays_does_not_hold_a_server_whose_engine_ended() {
-        let at = free_address();
         let (asked_tx, asked) = mpsc::channel::<()>();
         let engine = std::thread::spawn(move || {
             asked.recv().unwrap();
@@ -321,9 +328,10 @@ mod tests {
                 std::future::pending::<&'static str>()
             }),
         );
-        let client = stays(at, "/health");
+        let open = open_anywhere(Stop::never(), "");
+        let client = stays(open.address(), "/health");
         let t0 = std::time::Instant::now();
-        let e = serve(at, routes, engine, Stop::never()).unwrap_err();
+        let e = open.serve(routes, engine).unwrap_err();
         assert_eq!(e, "the cards are lost");
         assert!(t0.elapsed() < LAST_WORDS + Duration::from_secs(5));
         client.join().unwrap();
@@ -333,7 +341,6 @@ mod tests {
     /// that was cut; until then it does.
     #[test]
     fn a_client_that_stays_holds_a_stopped_server_until_it_is_cut() {
-        let at = free_address();
         let (asked_tx, asked) = mpsc::channel::<()>();
         let (routes, engine, closed) = slow_to_close();
         // The engine lives as long as the server's routes do.
@@ -344,9 +351,10 @@ mod tests {
                 std::future::pending::<&'static str>()
             }),
         );
-        let client = stays(at, "/held");
         let (end, stop) = Stop::channel();
-        let server = std::thread::spawn(move || serve(at, held, engine, stop));
+        let open = open_anywhere(stop, "");
+        let client = stays(open.address(), "/held");
+        let server = std::thread::spawn(move || open.serve(held, engine));
         asked.recv().unwrap();
         end.send_replace(Phase::Stopping);
         std::thread::sleep(Duration::from_millis(500));
