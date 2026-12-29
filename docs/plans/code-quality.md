@@ -317,11 +317,6 @@ Merge `W3.A`–`W3.E`; update `xtask/quality-ratchet.toml`; run `gen-burn-ops --
 - **Scope:** Break up `main` (`main.rs`, 237L), `train_dp_traced` (`train_dp.rs`, 194L), `args` (`cli.rs`, 153L), `train_traced` (`train_traced.rs`, 143L); replace `Args`'s 10 booleans and `usize::MAX` sentinel with typed enums + `Option<usize>`; eliminate 4 `too_many_arguments` and prod panics; fix 2 misattached doc comments (on `open_cards` in `train_dp.rs`, `transformer.rs:98–101`).
 - **Gate:** `cargo test -p tt-mnist` + `cargo clippy -p tt-mnist --all-targets -- -D warnings`.
 
-### `W4.E` — `tt-dummy` typed errors & config hygiene
-- **Owned files:** `crates/tt-dummy/src/**`.
-- **Scope:** Replace 8 `Result<_, String>` with `DummyError` (`thiserror`), eliminate 4 prod `.unwrap()`, centralize `DUMMY_ENV`/`FIXTURE_ENV`.
-- **Gate:** `cargo test -p tt-dummy` + `cargo clippy -p tt-dummy --all-targets -- -D warnings`.
-
 ### Wave 4 Barrier
 Merge `W4.A`–`W4.E`; update `xtask/quality-ratchet.toml`; verify workspace build, clippy, `check-quality`, and
 `cargo test -p tt-models -p tt-quant -p tt-mnist -p tt-dummy`.
