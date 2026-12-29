@@ -299,14 +299,6 @@ Merge `W3.A`–`W3.E`; update `xtask/quality-ratchet.toml`; run `gen-burn-ops --
   - Fix 2 misattached doc comments in `moe.rs` (`L652–670`, `L830–835`); replace 5 global atomics in `moe.rs` with `MoeConfig`; eliminate 10 `too_many_arguments` (`attention_sinks.rs` 5, `delta_bound.rs` 4, `fp8.rs` 1) and `parallel.rs` `single_range_in_vec_init`.
 - **Gate:** `cargo test -p tt-models --lib`.
 
-### `W4.B` — `tt-models` unified `TracedDecoder` trait + `generate/` & `pipeline/` split
-- **Owned files:** `crates/tt-models/src/{generate.rs,generate/**}`, `crates/tt-models/src/{pipeline.rs,pipeline/**}`, `crates/tt-models/src/batched.rs`.
-- **Scope:**
-  - Define `pub trait TracedDecoder` + shared snapshot `Point`/`SampledChoices`/`Shapes`/prefix-recall helpers unifying `TracedGenerator`, `TracedPipeline`, and (in `W5.C`) `glimmer::traced::Traced`.
-  - Break up `Stage::build` (276L, `pipeline/stage.rs`) and `TracedGenerator::build_under` (220L, `generate/traced/build.rs`).
-  - Replace `SamplerTraces` `(usize, bool, bool)` tuple key with `SamplerKey` struct; replace 56 prod `unwrap`/`expect`/`unreachable` with `GenerateError`; fix the misattached doc comment on `a_host_draw_follows_the_cut_distribution` (`generate/tests.rs`; it is `rows_made_ahead_are_the_rows_made_in_turn`'s); centralize `TT_MODELS_TRACE`/`TT_CHUNK_REUSE` in `ModelsConfig`.
-- **Gate:** `cargo test -p tt-models --lib`.
-
 ### `W4.C` — `tt-quant` typed errors & generic model CLI
 - **Owned files:** `crates/tt-quant/src/**`.
 - **Scope:** Replace all 33 `Result<_, String>` functions with `QuantError` (`thiserror`); eliminate 22 prod `unwrap`/`expect`/`panic!`; replace hardcoded SmolLM2-1.7B constants in `main.rs` with model-spec selection; reuse shared mmap safetensors helpers from `tt-models::load`.
@@ -346,7 +338,7 @@ Merge `W4.A`–`W4.E`; update `xtask/quality-ratchet.toml`; verify workspace bui
 
 ### `W5.C` — `tt-models` (`glimmer`)
 - **Owned files:** `crates/tt-models/src/glimmer.rs`, `crates/tt-models/src/glimmer/**`, `crates/tt-models/src/bin/glimmer_acceptance.rs`.
-- **Scope:** Adopt `nn` primitives, `load.rs` (interruptible shard reads), and `W4.B` `TracedDecoder` (deduplicating snapshot/prefix/sampling logic in `glimmer/traced.rs` and `glimmer/traced/{build,slots,steps}.rs`); replace 17 prod `unwrap()`/`expect()` in `glimmer.rs` and 6 `too_many_arguments`/`type_complexity`.
+- **Scope:** Adopt `nn` primitives and `load.rs` (interruptible shard reads); replace 17 prod `unwrap()`/`expect()` in `glimmer.rs` and 6 `too_many_arguments`/`type_complexity`.
 - **Gate:** `cargo test -p tt-models --lib` + Glimmer unit checks.
 
 ### `W5.D` — `tt-serve` `ModelSpec` trait, typed errors & unified protocol envelopes
