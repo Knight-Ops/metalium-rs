@@ -10,10 +10,11 @@ use super::attention::{KvSlot, RelativeIndex};
 use super::config::InklingConfig;
 use super::config::Visit;
 use super::conv::Convs;
-use super::moe::{moe_experts, route, section};
+use super::moe::{moe_experts, route};
 use super::primitives::{softcap, unit};
 use super::residual::attention_residual;
 use super::Inkling;
+use burn_tt::profile::section;
 
 impl<B: Backend> Inkling<B> {
     /// One layer visit: `x` the running state (`[1, t, hidden]`) and `nx` its RMS-normalised form,

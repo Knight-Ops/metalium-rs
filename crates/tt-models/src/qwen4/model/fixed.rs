@@ -5,7 +5,6 @@ use burn::tensor::{IndexingUpdateOp, Int, Tensor};
 
 use super::super::hyper::write;
 use super::cache::{Passed, Qwen4Cache};
-use super::loader::section;
 use super::Qwen4;
 use crate::chosen_keys::ChosenKeys;
 use crate::generate::FixedShapeCache;
@@ -13,6 +12,7 @@ use crate::kv_cache::CacheLayout;
 use crate::pipeline::Enter;
 use crate::qwen35::{At, Reads};
 use crate::short_conv::After;
+use burn_tt::profile::section;
 
 impl<B: Backend> Qwen4<B> {
     /// The width of the host's n-gram rows, 0 where the layer that reads them is not here.
