@@ -133,7 +133,7 @@ impl<B: burn_tt::storage::StorageBackend> Qwen35<B> {
     /// reference contract, BFP8 under the performance one, BFP4 `gate|up` with
     /// [`WeightOptions::mlp_bfp4`]), each a product's weight read where it lies, and the embedding
     /// table a BF16 tensor, its rows widened to the F32 stream. A tied head reads that table,
-    /// stored once (roadmap W1: half the F32 table's bytes a step, and no head of its own beside
+    /// stored once (half the F32 table's bytes a step, and no head of its own beside
     /// it). For a loaded (prepared) model of BF16 values.
     ///
     /// [`WeightOptions::mlp_bfp4`]: crate::quant::WeightOptions::mlp_bfp4

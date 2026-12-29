@@ -217,7 +217,6 @@ fn gamma(n: usize) -> f64 {
 /// * `sum_j p_j v_jc` of `l` terms in two orders adds `2 gamma(l) sum_j p_j |v_jc|`; with
 ///   `sum_j p_j <= 1 + gamma(l + 4)` and `A_c = max_j |v_jc|`, the output differs by at most
 ///   `A_c ((exp(2E) - 1)(1 + g) + 2g + 2 gamma(l)) (1 + gamma(l)) (1 + g)`, `g = gamma(l + 4)`.
-#[allow(clippy::too_many_arguments)]
 fn reordered_bound(
     q: &[f32],
     k: &[f32],

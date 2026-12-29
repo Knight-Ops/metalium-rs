@@ -418,15 +418,6 @@ fn a_prelude_stops_before_the_loop() {
     assert!(l.iter().all(|v| v.is_finite() && v.abs() <= 30.0));
 }
 
-/// The per-row block residual ([`attention_residual_rows`]) against an F64 reference,
-/// within a derived bound. With `u = 2^-24`, a state `n`'s score is a dot product over `h`
-/// times the scale: its error is at most `sigma_n = (h + 1) u scale sum_i |s_ni q_i|` (the dot
-/// product's `gamma_h`, the scale's rounding). The top is one of the scores, so each
-/// `s_n - top` errs by at most `sigma_n + sigma_max + u |s_n - top|`, and its `exp` (1 ulp,
-/// `2u`) carries that as a relative error `eps_n`. The denominator's `n - 1` additions add
-/// `(n - 1) u` and the division `u`, so `|p_n - exact| <= (2 eps_max + n u) p_n`. The mix's
-/// products and `n - 1` additions add `(n + 1) u`:
-/// `|out - exact| <= (2 eps_max + (2 n + 1) u) sum_n p_n |s_n|`.
 /// The banded position bias against its definition in F64: for query `q`
 /// (position `start + q`) and key `p`, `sum_k rs[(q, h), k] proj[k, d]` at distance
 /// `d = start + q - p` in `0..extent`, zero at or past it. Each is a sum of `d_rel` products
@@ -521,6 +512,15 @@ fn the_banded_bias_is_its_definition() {
     }
 }
 
+/// The per-row block residual ([`attention_residual_rows`]) against an F64 reference,
+/// within a derived bound. With `u = 2^-24`, a state `n`'s score is a dot product over `h`
+/// times the scale: its error is at most `sigma_n = (h + 1) u scale sum_i |s_ni q_i|` (the dot
+/// product's `gamma_h`, the scale's rounding). The top is one of the scores, so each
+/// `s_n - top` errs by at most `sigma_n + sigma_max + u |s_n - top|`, and its `exp` (1 ulp,
+/// `2u`) carries that as a relative error `eps_n`. The denominator's `n - 1` additions add
+/// `(n - 1) u` and the division `u`, so `|p_n - exact| <= (2 eps_max + n u) p_n`. The mix's
+/// products and `n - 1` additions add `(n + 1) u`:
+/// `|out - exact| <= (2 eps_max + (2 n + 1) u) sum_n p_n |s_n|`.
 #[test]
 fn the_rows_block_residual_is_within_its_bound() {
     use burn::tensor::TensorData;

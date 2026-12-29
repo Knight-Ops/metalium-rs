@@ -54,9 +54,6 @@ impl<B: Backend> GatedNorm<B> {
         (normed.cast(DType::F32) * self.gate(z)).cast(dtype)
     }
 
-    /// [`Self::forward`] over token-major rows `[n, t, heads width]` of `x` and `z`: on the card one
-    /// grouped norm in groups of `width` (`burn_tt::rms_norm_grouped`, gamma `weight_heads`), so
-    /// neither `x`, `z` nor the result is laid out by head; else the heads' norms as rows.
     /// [`Self::forward_grouped`] over heads `x` `[n, t, heads, width]` read where they lie
     /// (`burn_tt::rms_norm_heads`, gamma `weight_heads`), `z` and the result `[n, t, heads
     /// width]`; `None` where the heads are not tile-aligned blocks of one buffer.
@@ -70,6 +67,9 @@ impl<B: Backend> GatedNorm<B> {
         Some(self.gate(z) * normed)
     }
 
+    /// [`Self::forward`] over token-major rows `[n, t, heads width]` of `x` and `z`: on the card one
+    /// grouped norm in groups of `width` (`burn_tt::rms_norm_grouped`, gamma `weight_heads`), so
+    /// neither `x`, `z` nor the result is laid out by head; else the heads' norms as rows.
     pub(super) fn forward_grouped(
         &self,
         x: Tensor<B, 3>,

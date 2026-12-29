@@ -447,11 +447,9 @@ impl<B: Backend> Gemma4<B> {
         }
     }
 
-    /// The same model with its two embedding tables widened to F32 as well. On burn-tt a BF16
-    /// tensor took an F32 tile's slot in GDDR when this was measured (2026-10-30; its own slots
-    /// since 2026-11-11, roadmap W1, the fit not re-run), so the BF16 per-layer table would hold
-    /// 11.3 GB anyway, and an F32 table is looked up by a row select and multiplied by the head
-    /// as it lies.
+    /// The same model with its two embedding tables widened to F32 as well. An F32
+    /// table is looked up by a row select and multiplied by the head as it lies; it holds twice the
+    /// BF16 one's bytes.
     /// Widened on their data, as [`Precision::F32`] widens the rest.
     pub fn with_f32_tables(self) -> Self {
         Self {

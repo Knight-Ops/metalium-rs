@@ -250,10 +250,8 @@ impl<B: Backend> Qwen35<B> {
 
     /// The logits `[1, vocab]` of a normed hidden row `[1, hidden]`, in the head's dtype: a tied
     /// head is `last @ table^T`, the table read where it lies (transposed by the product's
-    /// unpacker, F32 or BF16 alike), so its row is a plain one, which a trace can return. A BF16
-    /// table was once computed as `table @ last^T`: burn-tt copied a transposed BF16 right operand
-    /// plain first, and for this 248,320 x 2,560 table that copy's host bookkeeping passed 40 GB
-    /// (roadmap W1's defect 1, read as it lies since 2026-11-12, `step272_transposed_bf16_b`).
+    /// unpacker, F32 or BF16 alike), so its row is a plain one, which a trace can return
+    /// (`step272_transposed_bf16_b`).
     fn project_out(&self, last: Tensor<B, 2>) -> Tensor<B, 2> {
         let to = |x: Tensor<B, 2>, dtype: DType| if x.dtype() == dtype { x } else { x.cast(dtype) };
         match &self.lm_head {

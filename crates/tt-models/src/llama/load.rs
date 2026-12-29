@@ -92,7 +92,7 @@ impl<B: burn_tt::storage::StorageBackend> Llama<B> {
     /// ([`crate::quant::Plan::for_numerics`]: BF16 under the reference contract, BFP8 under the
     /// performance one, and BFP4 for `gate|up` with [`WeightOptions::mlp_bfp4`]), and the
     /// embedding table a BF16 tensor, its rows widened to the F32 stream. A tied head reads that
-    /// table, stored once (roadmap W1; [`WeightOptions::untied_head`] stores a head of its own
+    /// table, stored once ([`WeightOptions::untied_head`] stores a head of its own
     /// beside it).
     /// For a checkpoint of BF16 values, as every one `tt-models` loads. A traced generator captures
     /// the model's steps under its contract ([`FixedShapeDecoder::numerics`]).
