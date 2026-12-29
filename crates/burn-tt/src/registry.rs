@@ -3,7 +3,7 @@
 //! The first op that needs a [`TtDevice`] attaches it: the registry's default
 //! engine opens `/dev/tenstorrent/{chip}` with the configuration the environment
 //! gives (`TT_TOPOLOGY`, `TT_TILES`, `TT_MATH`, ...). [`init`] does the same
-//! eagerly and fallibly, with a [`TtConfig`] the caller chose; [`attach`] and
+//! eagerly and fallibly, with a [`TtConfig`] the caller chose; [`attach`](crate::attach) and
 //! [`attach_with`] keep the scoped, explicit forms for tests and benchmarks.
 //! [`set_default_engine`] replaces what the registry opens -- how the
 //! simulator, which `burn-tt` never depends on, serves a device lazily.

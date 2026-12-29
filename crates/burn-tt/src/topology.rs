@@ -1,6 +1,6 @@
 //! Which cards a Burn device computes on, chosen in one place.
 //!
-//! Training code attaches one [`TtDevice`] and never learns how many chips are
+//! Training code attaches one [`TtDevice`](crate::TtDevice) and never learns how many chips are
 //! behind it: both engines implement [`crate::Engine`]. So switching between one
 //! card and several -- to benchmark a single card, say -- is this one call, or
 //! the `TT_TOPOLOGY` environment variable through [`Topology::from_env`].
@@ -16,7 +16,7 @@
 use crate::error::TtError;
 use crate::TileChoice;
 
-/// The cards behind one [`TtDevice`].
+/// The cards behind one [`TtDevice`](crate::TtDevice).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Topology {
     /// `/dev/tenstorrent/{card}`, computing on `tile`.

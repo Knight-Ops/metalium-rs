@@ -12,7 +12,7 @@ impl<T: Transport> EngineInfo for TpEngine<T>
 where
     Session<T>: Send,
 {
-    /// Both cards' exchange state when an op first fails ([`Mesh::diagnose`]).
+    /// Both cards' exchange state when an op first fails (`Mesh::diagnose`).
     fn failure_context(&mut self) -> Option<String> {
         Some(self.mesh.diagnose())
     }
