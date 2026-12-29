@@ -12,7 +12,8 @@ affected_paths:
   - "crates/burn-tt/src/ops/matmul.rs"
   - "crates/burn-tt/src/ops/float/matmul.rs"
   - "crates/tt-kernels/src/matmul.rs"
-  - "crates/tt-models/src/generate.rs"
+  - "crates/tt-models/src/generate/decoder.rs"
+  - "crates/tt-models/src/generate/traced/build.rs"
 ---
 
 # 6. Two numeric contracts: reference for conformance and training, performance as the inference default

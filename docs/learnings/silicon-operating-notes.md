@@ -827,8 +827,8 @@ What does order the cards is the exchanges, made in one order on both (`tensor::
 - **The VM needs `viommu=virtio`.** The emulated Intel vIOMMU broke the passed-through NVMe drive (`I/O tag ...
   timeout`, `IO_PAGE_FAULT`).
 - **An NVMe drive sleeps between decode steps.** 16 cold 4 KiB reads take 1.75 ms back to back and 5-8 ms after 10-120
-  ms idle. A lookup from SSD therefore keeps the drive awake while it is in use (`qwen4::ple::KeepAwake`). Time such
-  an input with gaps between reads, and with rows not read before.
+  ms idle. A lookup from SSD therefore keeps the drive awake while it is in use (`KeepAwake`,
+  `qwen4/ple/keep_awake.rs`). Time such an input with gaps between reads, and with rows not read before.
 
 ## Capacity of a card and of a capture
 

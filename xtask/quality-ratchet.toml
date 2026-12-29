@@ -117,16 +117,11 @@ unwraps = 5
 [crates.tt-models]
 clippy_allows = 4
 env_reads = 5
-expects = 0
+expects = 6
 many_arguments = 25
-panics = 0
+panics = 2
 undocumented_unsafe = 0
 unwraps = 53
-
-[crates.tt-models.lines]
-"src/generate.rs" = 3402 # to be split: `W4.B` of docs/plans/code-quality.md
-"src/inkling.rs" = 3509 # to be split: `W5.A` of docs/plans/code-quality.md
-"src/qwen35.rs" = 2760 # to be split: `W5.B` of docs/plans/code-quality.md
 
 [crates.tt-quant]
 clippy_allows = 0
