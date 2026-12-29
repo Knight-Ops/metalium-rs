@@ -39,7 +39,7 @@ pub enum Format {
 
 impl Format {
     /// Bits of a block-floating-point datum, `None` for the ordinary floats.
-    fn bfp_width(self) -> Option<u32> {
+    pub(crate) fn bfp_width(self) -> Option<u32> {
         match self {
             Format::Bfp8 => Some(8),
             Format::Bfp4 => Some(4),

@@ -9,11 +9,12 @@ use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Tensor, TensorData};
 use burn_tt::Zeros;
 
-use super::super::experts::{ExpertBank, Projection};
+use super::super::experts::ExpertBank;
 use super::super::mtp::Mtp;
 use super::super::ple::{NgramRows, NgramTable};
 use super::super::{Qwen4Config, QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
 use super::{experts_format, storage_plan, Qwen4};
+use crate::expert_bank::ExpertProj;
 use crate::llama::Precision;
 use crate::load::{load_mapped_shards, weights_files, LoadError, Loaded, Source};
 use crate::moe::{DenseExperts, ExpertLayout, LaidOut};
@@ -271,14 +272,14 @@ impl<B: Backend> Qwen4<B> {
     /// ([`crate::quant::Emulated`]), and the bank's experts rounded as the card stores them
     /// ([`ExpertBank::rounded`]). What the card's model is checked against (the KV cache's BF16
     /// rounding is the card's alone).
-    pub fn emulating(self, numerics: burn_tt::Numerics) -> Result<Self, LoadError> {
+    pub fn emulating(self, numerics: burn_tt::Numerics) -> Self {
         let mut model = crate::quant::apply(self, &storage_plan(numerics), &crate::quant::Emulated);
         model.delta_blocks = delta_blocks(numerics);
         if let Some(format) = experts_format(numerics) {
             let bank = model.bank.as_ref().expect("a bank");
-            model.bank = Some(Arc::new(bank.rounded(format)?));
+            model.bank = Some(Arc::new(bank.rounded(format)));
         }
-        Ok(model)
+        model
     }
 
     /// Qwen4-35B-A3B ([`QWEN4_35B_A3B`], `cargo xtask fetch-weights --model qwen4-35b-a3b`), its
@@ -422,7 +423,7 @@ pub(super) fn section<B: Backend>(
 }
 
 pub(in crate::qwen4) fn dense_layer<B: burn_tt::storage::StorageBackend>(
-    bank: &Arc<ExpertBank>,
+    bank: &ExpertBank,
     layer: usize,
     layout: ExpertLayout,
     hidden: usize,
@@ -438,18 +439,16 @@ pub(in crate::qwen4) fn dense_layer<B: burn_tt::storage::StorageBackend>(
         && bank.format().is_none()
         && matches!(format, Format::Bfp8 | Format::Bfp4 | Format::Bfp2)
     {
-        let [gate, up, down] = [(0, 1), (1, 1), (2, 0)].map(|(which, dim)| {
-            let inner = Projection {
-                bank: bank.clone(),
-                layer,
-                which,
-            };
+        let [gate, up, down] = ExpertProj::ALL.map(|proj| {
+            let inner = bank.source(layer, 0..e, proj);
+            let inner = inner.expect("a bank that does not round");
+            let dim = proj.experts_along();
             let source = Arc::new(LaidOut { layout, inner, dim });
             burn_tt::storage::from_source::<B>(source, format.storage(), device)
         });
         return DenseExperts::new(gate, up, down);
     }
-    let [gate, up, down] = bank.dense(layer);
+    let [gate, up, down] = bank.dense(layer, 0..e);
     let store = |v: Vec<f32>, r: usize, c: usize, dim: usize| {
         let t = Tensor::<B, 2>::from_data(TensorData::new(v, [r, c]), device);
         if layout.zeros == Zeros::Halves {

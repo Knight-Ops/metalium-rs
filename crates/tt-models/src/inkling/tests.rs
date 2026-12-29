@@ -1,15 +1,13 @@
 use super::*;
 
-use std::sync::Mutex;
-
 use burn::tensor::activation::sigmoid;
 use burn::tensor::{DType, Int};
-use burn_tt::storage::RowSource;
 
 use super::attention::{band_bias, band_rows};
-use super::expert_bank::{e8m0, Packed, PackedLayer};
+use super::expert_bank::{e8m0, CheckpointExperts, Packed, PackedLayer};
 use super::primitives::softcap;
 use super::residual::attention_residual_rows;
+use crate::expert_bank::assert_reads;
 use crate::fp8::e4m3;
 use crate::generate::EagerDecoder;
 use crate::llama::Precision;
@@ -50,8 +48,8 @@ fn synthetic_bank(hidden: usize, ff: usize, experts: usize) -> (ExpertBank, std:
     };
     let path = std::env::temp_dir().join(format!("inkling-bank-test-{}.bin", std::process::id()));
     std::fs::write(&path, &bytes).unwrap();
-    let bank = ExpertBank {
-        file: Arc::new(MappedFile::open(&path).unwrap()),
+    let packed = CheckpointExperts {
+        file: MappedFile::open(&path).unwrap(),
         layers: vec![
             PackedLayer { w13: n13, w2: n2 },
             PackedLayer { w13: m13, w2: m2 },
@@ -59,11 +57,8 @@ fn synthetic_bank(hidden: usize, ff: usize, experts: usize) -> (ExpertBank, std:
         hidden,
         ff,
         experts,
-        format: None,
-        cache: Mutex::new(Default::default()),
-        capacity: 4,
     };
-    (bank, path)
+    (ExpertBank::new(packed, 4), path)
 }
 
 #[test]
@@ -71,35 +66,9 @@ fn the_fused_dense_chunk_is_the_per_expert_one_bit_for_bit() {
     let (bank, path) = synthetic_bank(96, 64, 6);
     for layer in 0..2 {
         for range in [0..6, 2..5] {
-            let (fused, by_expert) = (
-                bank.dense(layer, range.clone()),
-                bank.dense_by_expert(layer, range.clone()),
-            );
-            for (m, (a, b)) in fused.iter().zip(&by_expert).enumerate() {
-                assert_eq!(a.len(), b.len());
-                assert!(
-                    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
-                    "layer {layer} {range:?} matrix {m}"
-                );
-                // By a block that begins and ends inside experts.
-                let source = Projection {
-                    bank: &bank,
-                    layer,
-                    range: range.clone(),
-                    which: m,
-                };
-                let [rows, cols] = source.shape();
-                let (r, c) = (5..rows - 7, 9..cols - 3);
-                let mut out = vec![f32::NAN; r.len() * c.len()];
-                source.fill(r.clone(), c.clone(), &mut out, c.len());
-                for (row, line) in r.zip(out.chunks(c.len())) {
-                    let want = &b[row * cols..][c.clone()];
-                    assert!(line
-                        .iter()
-                        .zip(want)
-                        .all(|(x, y)| x.to_bits() == y.to_bits()));
-                }
-            }
+            assert_reads(&bank, layer, range, &|matrix| {
+                bank.packed().by_expert(matrix)
+            });
         }
     }
     drop(bank);

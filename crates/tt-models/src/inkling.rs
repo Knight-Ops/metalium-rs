@@ -77,7 +77,7 @@ pub use attention::{band_tiles, Attention, KvSlot, RelProj, RelativeIndex};
 pub use config::{InklingConfig, Visit, INKLING_2_MINI, TOY};
 pub use conv::{Conv, Convs, KvConv};
 pub use eager::State;
-pub use expert_bank::{Expert, ExpertBank, Projection};
+pub use expert_bank::{CheckpointExperts, ExpertBank};
 pub use fixed::InklingCache;
 pub use moe::{moe_experts, route, set_routed_experts, DenseChunk, Moe};
 use primitives::param;
