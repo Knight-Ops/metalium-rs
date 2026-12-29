@@ -101,7 +101,7 @@ fn the_mover_reads_and_writes_host_memory() {
         ] {
             let e = m.enqueue(d, &w, &[bad]).unwrap_err();
             assert!(
-                matches!(e, DmError::Invalid(c) if c == code),
+                matches!(e, DmError::Invalid(e) if e.word() == code),
                 "{bad:x?}: {e}"
             );
         }

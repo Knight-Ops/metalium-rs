@@ -160,10 +160,10 @@ fn a_tensor_laid_by_column_puts_each_column_in_one_channel() {
     // A mark with no length, or over no columns, names nothing.
     let mut w = by_column(8, 4, 2, 0).encode();
     w[0][5] = 0;
-    assert_eq!(TensorRef::decode(w), Err(super::super::error::RANGE));
+    assert_eq!(TensorRef::decode(w), Err(MoverError::RANGE));
     let mut w = by_column(8, 4, 2, 0).encode();
     w[0][3] = 0;
-    assert_eq!(TensorRef::decode(w), Err(super::super::error::RANGE));
+    assert_eq!(TensorRef::decode(w), Err(MoverError::RANGE));
 }
 
 /// A block over a `B` laid by column, read by row as today's kernels read it: a read a
@@ -197,8 +197,8 @@ fn a_block_reads_a_b_laid_by_column_a_tile_at_a_time() {
             assert_eq!(reads, oracle, "{what}");
             let mut ahead = rec.clone();
             ahead[0][1] |= GATHER_PREFETCH;
-            let layout = super::super::error::LAYOUT;
-            assert_eq!(expanded_reads(&ahead), Err(layout), "{what}: ahead");
+            let layout = MoverError::LAYOUT;
+            assert_eq!(expanded_reads(&ahead), Err(layout.word()), "{what}: ahead");
             let pump = PrefetchCursor::new(&ahead).map(|_| ());
             assert_eq!(pump, Err(layout), "{what}: pump");
             // One column past the row's end.
@@ -550,7 +550,7 @@ fn what_a_layout_by_column_cannot_take_is_refused() {
             r[0][1] = r[0][1] & !GATHER_STREAM | GATHER_PREFETCH;
             r
         }),
-        Err(LAYOUT)
+        Err(MoverError::LAYOUT)
     );
     // Transposed, on `A`, or marked laid for its reader too. Resident, the mark names the
     // order the slots hold: nothing is read.

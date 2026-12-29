@@ -35,7 +35,7 @@ pub use rows::*;
 pub use runs::*;
 pub use tensor_ref::*;
 
-use super::{error, op, BF16_TILE_SLOT, TILE_DATA, TILE_SLOT};
+use super::{error, op, MoverError, BF16_TILE_SLOT, TILE_DATA, TILE_SLOT};
 #[cfg(test)]
 use super::{Entry, Mover};
 
@@ -62,9 +62,9 @@ pub enum Direction {
 /// for long.
 pub const MAX_EXTENT: u32 = 1 << 16;
 
-fn extent(v: u32) -> Result<u32, u32> {
+fn extent(v: u32) -> Result<u32, MoverError> {
     if v == 0 || v > MAX_EXTENT {
-        Err(super::error::LENGTH)
+        Err(MoverError::LENGTH)
     } else {
         Ok(v)
     }

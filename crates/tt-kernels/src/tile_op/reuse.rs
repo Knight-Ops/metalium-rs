@@ -35,7 +35,7 @@
 
 use std::collections::HashMap;
 
-use tt_isa::dm::{credit_word, op, record};
+use tt_isa::dm::{credit_word, op, record, MoverError};
 
 use super::distribute::Shared;
 use super::Share;
@@ -173,7 +173,7 @@ impl Operand {
     }
 
     /// Its slot's bytes under `flags`.
-    pub(super) fn slot(self, flags: u32) -> std::result::Result<u64, u32> {
+    pub(super) fn slot(self, flags: u32) -> std::result::Result<u64, MoverError> {
         match self {
             Operand::A => record::gather_a_tile_format(flags).map(|f| f.slot_bytes()),
             Operand::B => record::gather_b_tile_format(flags).map(|f| f.slot_bytes()),
@@ -234,10 +234,8 @@ pub(super) fn gathers(
                                     .into(),
                             ));
                         }
-                        let slot = operand.slot(flags).map_err(|code| {
-                            TensorError::Shape(format!(
-                                "operand reuse: a gather's format code ({code})"
-                            ))
+                        let slot = operand.slot(flags).map_err(|e| {
+                            TensorError::Shape(format!("operand reuse: a gather's format ({e})"))
                         })?;
                         let bytes = head[extent] as u64 * record::gather_kt(flags) as u64 * slot;
                         out[unit].push(Gather {

@@ -221,11 +221,11 @@ pub(super) fn select_bf16_rows(
 
 /// The indices a [`SCATTER_ROWS`] with these flags writes: a range of them, or (none given) all.
 #[inline(always)]
-pub(super) fn scattered_range(flags: u32) -> Result<(u32, u32), u32> {
+pub(super) fn scattered_range(flags: u32) -> Result<(u32, u32), MoverError> {
     match (flags >> 8 & 0x3f, flags >> 16 & 0x3f) {
         (0, 0) => Ok((0, 32)),
         (first, end) if first < end && end <= 32 => Ok((first, end)),
-        _ => Err(super::error::RANGE),
+        _ => Err(MoverError::RANGE),
     }
 }
 
@@ -250,9 +250,9 @@ pub(super) fn indexed_rows(
     [bound, log]: [u32; 2],
     [j0, cols]: [u32; 2],
     half: bool,
-) -> Result<TensorRef, u32> {
+) -> Result<TensorRef, MoverError> {
     if count == 0 || count > 32 || bound == 0 || bound > i32::MAX as u32 {
-        return Err(super::error::LENGTH);
+        return Err(MoverError::LENGTH);
     }
     let cols = extent(cols)?;
     let x = tensor_slotted(rec, 1)?;
@@ -267,7 +267,7 @@ pub(super) fn indexed_rows(
         || j0.checked_add(cols).is_none_or(|end| end > x.ct)
         || half != (x.slot != 0)
     {
-        return Err(super::error::RANGE);
+        return Err(MoverError::RANGE);
     }
     Ok(x)
 }

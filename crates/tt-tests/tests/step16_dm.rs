@@ -109,7 +109,10 @@ fn b_does_not_write_gddr() {
         d.dram_write(&w4, r, &before).unwrap();
         d.l1_write(&w, t, L1_AT as u64, &pattern(64, 10)).unwrap();
         let e = m.write(d, &w, L1_AT, r, 0).unwrap_err();
-        assert!(matches!(e, DmError::Invalid(dm::error::DIRECTION)), "{e}");
+        assert!(
+            matches!(e, DmError::Invalid(dm::MoverError::DIRECTION)),
+            "{e}"
+        );
         // A raw descriptor the host did not check: the tile answers with the
         // same code and writes nothing.
         for (word, v) in [
@@ -149,7 +152,10 @@ fn a_bad_descriptor_is_refused_on_both_sides_and_the_mover_survives() {
         let e = m
             .read(d, &w, ch.range(0x10, 64).unwrap(), 0, L1_AT)
             .unwrap_err();
-        assert!(matches!(e, DmError::Invalid(dm::error::ALIGNMENT)), "{e}");
+        assert!(
+            matches!(e, DmError::Invalid(dm::MoverError::ALIGNMENT)),
+            "{e}"
+        );
         assert_eq!((d.traffic() - before).bytes_written, 0);
 
         // The firmware refuses one the host did not check: a raw descriptor with

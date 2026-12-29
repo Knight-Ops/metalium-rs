@@ -92,7 +92,10 @@ fn nc_does_not_read_gddr() {
         d.dram_write(&w4, r, &pattern(64, 3)).unwrap();
         d.l1_write(&w, t, L1_AT as u64, &[0u8; 64]).unwrap();
         let e = m.read(d, &w, r, 0, L1_AT).unwrap_err();
-        assert!(matches!(e, DmError::Invalid(dm::error::DIRECTION)), "{e}");
+        assert!(
+            matches!(e, DmError::Invalid(dm::MoverError::DIRECTION)),
+            "{e}"
+        );
         // Every entry NC does not run, from a list.
         for entry in [
             [op::READ_TRANSPOSED, 0, 0, 0x40, L1_AT, 4096, 0, 0],
@@ -101,7 +104,10 @@ fn nc_does_not_read_gddr() {
             [op::KERNEL, 1, 0, 0, 0, 0, 0, 0],
         ] {
             let e = m.enqueue(d, &w, &[entry]).unwrap_err();
-            assert!(matches!(e, DmError::Invalid(dm::error::DIRECTION)), "{e}");
+            assert!(
+                matches!(e, DmError::Invalid(dm::MoverError::DIRECTION)),
+                "{e}"
+            );
         }
         // The tile's own refusal, of a read the host did not check.
         let at = |word| Mover::NC.at(word);
@@ -163,7 +169,10 @@ fn nc_refuses_a_bad_descriptor_and_survives() {
         let e = m
             .write(d, &w, L1_AT, ch.range(0x08, 64).unwrap(), 0)
             .unwrap_err();
-        assert!(matches!(e, DmError::Invalid(dm::error::ALIGNMENT)), "{e}");
+        assert!(
+            matches!(e, DmError::Invalid(dm::MoverError::ALIGNMENT)),
+            "{e}"
+        );
         m.stop(d, &w).unwrap();
     });
 }

@@ -96,10 +96,10 @@ const fn gather_tile_format(
     flags: u32,
     mask: u32,
     shift: u32,
-) -> Result<crate::format::TileFormat, u32> {
+) -> Result<crate::format::TileFormat, MoverError> {
     let code = ((flags & mask) >> shift) as usize;
     if code >= GATHER_FORMATS.len() {
-        return Err(super::error::RANGE);
+        return Err(MoverError::RANGE);
     }
     Ok(crate::format::TileFormat::new(GATHER_FORMATS[code]))
 }
@@ -118,11 +118,11 @@ pub const fn gather_a_format(format: crate::tile::L1Format) -> Option<u32> {
     }
 }
 /// The format of [`GATHER`]'s `B` under `flags`, or a refusal for a code no format has.
-pub const fn gather_b_tile_format(flags: u32) -> Result<crate::format::TileFormat, u32> {
+pub const fn gather_b_tile_format(flags: u32) -> Result<crate::format::TileFormat, MoverError> {
     gather_tile_format(flags, GATHER_B_FORMAT_MASK, GATHER_B_FORMAT_SHIFT)
 }
 /// The format of [`GATHER`]'s `A` under `flags`, or a refusal for a code no format has.
-pub const fn gather_a_tile_format(flags: u32) -> Result<crate::format::TileFormat, u32> {
+pub const fn gather_a_tile_format(flags: u32) -> Result<crate::format::TileFormat, MoverError> {
     gather_tile_format(flags, GATHER_A_FORMAT_MASK, GATHER_A_FORMAT_SHIFT)
 }
 /// Whether [`GATHER`]'s `B` is packed (any format but FP32).
@@ -159,7 +159,7 @@ const GATHER_FLAG_BITS: u32 = GATHER_A_RESIDENT
 
 /// `B`'s slot under `flags`, in GDDR and L1 alike, and each read's length: its format's
 /// ([`gather_b_tile_format`]), [`TILE_SLOT`] for an FP32 `B`.
-pub(super) const fn gather_b_slot(flags: u32) -> Result<u64, u32> {
+pub(super) const fn gather_b_slot(flags: u32) -> Result<u64, MoverError> {
     match gather_b_tile_format(flags) {
         Ok(format) => Ok(format.slot_bytes()),
         Err(e) => Err(e),
@@ -169,13 +169,13 @@ pub(super) const fn gather_b_slot(flags: u32) -> Result<u64, u32> {
 /// `A`'s slot under `flags`, as [`gather_b_slot`] is `B`'s; and a refusal for a packed `A` with
 /// what only an FP32 `A` takes, a transposed read (bit 0), or only an FP32 or a BF16 one, thin
 /// rows ([`gather_rows`]).
-pub(super) const fn gather_a_slot(flags: u32) -> Result<u64, u32> {
+pub(super) const fn gather_a_slot(flags: u32) -> Result<u64, MoverError> {
     let thin = (flags >> GATHER_ROWS_SHIFT) & 0x1f != 0;
     match gather_a_tile_format(flags) {
         Ok(format) => {
             let slot = format.slot_bytes();
             if gather_a_packed(flags) && (flags & 1 != 0 || (thin && slot != BF16_TILE_SLOT)) {
-                return Err(super::error::RANGE);
+                return Err(MoverError::RANGE);
             }
             Ok(slot)
         }
@@ -250,19 +250,19 @@ pub const GATHER_INDEXED_ROWS: u32 = 1;
 pub fn indexed_gather(
     rec: &[[u32; 8]],
     index: &mut impl FnMut(u32) -> u32,
-) -> Result<[[u32; 8]; 5], u32> {
+) -> Result<[[u32; 8]; 5], MoverError> {
     if rec.len() != len(GATHER_INDEXED) || rec[0][0] != GATHER_INDEXED {
-        return Err(super::error::OP);
+        return Err(MoverError::OP);
     }
     let [idx_at, r, block, bound, mode, skip, w6, w7] = rec[5];
     if w6 | w7 != 0 || mode > GATHER_INDEXED_ROWS || r >= 32 {
-        return Err(super::error::RANGE);
+        return Err(MoverError::RANGE);
     }
     if block == 0 || block > MAX_EXTENT || bound == 0 || bound > MAX_EXTENT {
-        return Err(super::error::LENGTH);
+        return Err(MoverError::LENGTH);
     }
     if skip > bound {
-        return Err(super::error::RANGE);
+        return Err(MoverError::RANGE);
     }
     let flags = rec[0][1];
     // A transposed `B` only as the unpacker transposes it (its tiles read as they lie) and moved by
@@ -272,13 +272,13 @@ pub fn indexed_gather(
     if flags & (GATHER_B_RESIDENT | GATHER_PREFETCH) != 0
         || b_t && (flags & GATHER_B_UNPACK_TRANSPOSE == 0 || mode != GATHER_INDEXED_ROWS)
     {
-        return Err(super::error::RANGE);
+        return Err(MoverError::RANGE);
     }
     let v = index(idx_at + TILE_DATA as u32 + (r / 16 * 256 + r % 16) * 4);
     // A skipped block: block 0's geometry checked below, then nothing read.
     let skipped = skip != 0 && v >= skip;
     if v >= bound && !skipped {
-        return Err(super::error::DOMAIN);
+        return Err(MoverError::DOMAIN);
     }
     let v = if skipped { 0 } else { v };
     // Both at most 2^16: the product fits.
@@ -295,22 +295,22 @@ pub fn indexed_gather(
             .and_then(|end| end.checked_add(shift))
             .is_none_or(|end| end > ct)
         {
-            return Err(super::error::RANGE);
+            return Err(MoverError::RANGE);
         }
         g[0][6] = j0 + shift;
     } else {
         let rows = if b_t {
-            g[0][6].checked_add(g[0][7]).ok_or(super::error::RANGE)?
+            g[0][6].checked_add(g[0][7]).ok_or(MoverError::RANGE)?
         } else {
             gather_kt(flags)
         };
         if ct == 0 || (first / ct).checked_add(rows).is_none_or(|end| end > block) {
-            return Err(super::error::RANGE);
+            return Err(MoverError::RANGE);
         }
         g[3][2] = shift
             .checked_mul(ct)
             .and_then(|s| s.checked_add(first))
-            .ok_or(super::error::RANGE)?;
+            .ok_or(MoverError::RANGE)?;
     }
     if skipped {
         // Nothing read: `A` and `B` both stand as their slots hold them.

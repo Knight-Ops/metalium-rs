@@ -26,22 +26,22 @@ fn an_l1_write_decodes_only_whole_and_only_on_nc() {
         Entry::decode(0xFF, good),
         Ok(Entry::L1Write { .. })
     ));
-    assert_eq!(with(1, 8), Err(error::RANGE), "the non-memory column");
-    assert_eq!(with(1, 9), Err(error::RANGE), "a DRAM column");
-    assert_eq!(with(2, 1), Err(error::RANGE), "above the Tensix rows");
-    assert_eq!(with(1, 64), Err(error::RANGE), "past six bits");
-    assert_eq!(with(5, 0), Err(error::LENGTH));
-    assert_eq!(with(5, 16384 + 16), Err(error::LENGTH));
-    assert_eq!(with(6, 1), Err(error::LENGTH), "a reserved word");
+    assert_eq!(with(1, 8), Err(MoverError::RANGE), "the non-memory column");
+    assert_eq!(with(1, 9), Err(MoverError::RANGE), "a DRAM column");
+    assert_eq!(with(2, 1), Err(MoverError::RANGE), "above the Tensix rows");
+    assert_eq!(with(1, 64), Err(MoverError::RANGE), "past six bits");
+    assert_eq!(with(5, 0), Err(MoverError::LENGTH));
+    assert_eq!(with(5, 16384 + 16), Err(MoverError::LENGTH));
+    assert_eq!(with(6, 1), Err(MoverError::LENGTH), "a reserved word");
     assert_eq!(
         with(3, to + 8),
-        Err(error::ALIGNMENT),
+        Err(MoverError::ALIGNMENT),
         "not congruent mod 16"
     );
-    assert_eq!(with(3, 0x1_0000), Err(error::ALIGNMENT), "below DATA");
+    assert_eq!(with(3, 0x1_0000), Err(MoverError::ALIGNMENT), "below DATA");
     assert_eq!(
         with(3, crate::l1::LISTED.end as u32 - 64),
-        Err(error::ALIGNMENT),
+        Err(MoverError::ALIGNMENT),
         "past what a list may name"
     );
     assert!(Mover::NC.permits(op::WRITE_L1));
@@ -74,31 +74,31 @@ fn an_l1_read_decodes_only_whole_and_only_on_b() {
         Entry::decode(0xFF, good),
         Ok(Entry::L1Read { .. })
     ));
-    assert_eq!(with(1, 8), Err(error::RANGE), "the non-memory column");
-    assert_eq!(with(1, 9), Err(error::RANGE), "a DRAM column");
-    assert_eq!(with(2, 1), Err(error::RANGE), "above the Tensix rows");
-    assert_eq!(with(1, 64), Err(error::RANGE), "past six bits");
-    assert_eq!(with(5, 0), Err(error::LENGTH));
-    assert_eq!(with(5, 16384 + 16), Err(error::LENGTH));
-    assert_eq!(with(7, 1), Err(error::LENGTH), "a reserved word");
+    assert_eq!(with(1, 8), Err(MoverError::RANGE), "the non-memory column");
+    assert_eq!(with(1, 9), Err(MoverError::RANGE), "a DRAM column");
+    assert_eq!(with(2, 1), Err(MoverError::RANGE), "above the Tensix rows");
+    assert_eq!(with(1, 64), Err(MoverError::RANGE), "past six bits");
+    assert_eq!(with(5, 0), Err(MoverError::LENGTH));
+    assert_eq!(with(5, 16384 + 16), Err(MoverError::LENGTH));
+    assert_eq!(with(7, 1), Err(MoverError::LENGTH), "a reserved word");
     assert_eq!(
         with(3, from + 8),
-        Err(error::ALIGNMENT),
+        Err(MoverError::ALIGNMENT),
         "not congruent mod 16"
     );
     assert_eq!(
         with(3, 0x1_0000),
-        Err(error::ALIGNMENT),
+        Err(MoverError::ALIGNMENT),
         "the remote side below DATA"
     );
     assert_eq!(
         with(4, 0x1_0010),
-        Err(error::ALIGNMENT),
+        Err(MoverError::ALIGNMENT),
         "the local side below DATA"
     );
     assert_eq!(
         with(4, crate::l1::LISTED.end as u32 - 48),
-        Err(error::ALIGNMENT),
+        Err(MoverError::ALIGNMENT),
         "the local side past what a list may name"
     );
     assert!(Mover::B.permits(op::READ_L1));
@@ -139,13 +139,13 @@ fn a_multicast_sets_a_credit_word_only_whole_and_only_from_one() {
     );
     assert_eq!(mc(w3, w0, 16).map(|_| ()), Ok(()));
     // Not a whole word, not word-aligned, from the arena, or past the words: refused.
-    assert_eq!(mc(w0, w0, 32), Err(error::ALIGNMENT));
-    assert_eq!(mc(w0, w0, 4), Err(error::ALIGNMENT));
-    assert_eq!(mc(w0 + 4, w0 + 4, 16), Err(error::ALIGNMENT));
-    assert_eq!(mc(w0, 0x4_0000, 16), Err(error::ALIGNMENT));
-    assert_eq!(mc(0x4_0000, w0, 16), Err(error::ALIGNMENT));
+    assert_eq!(mc(w0, w0, 32), Err(MoverError::ALIGNMENT));
+    assert_eq!(mc(w0, w0, 4), Err(MoverError::ALIGNMENT));
+    assert_eq!(mc(w0 + 4, w0 + 4, 16), Err(MoverError::ALIGNMENT));
+    assert_eq!(mc(w0, 0x4_0000, 16), Err(MoverError::ALIGNMENT));
+    assert_eq!(mc(0x4_0000, w0, 16), Err(MoverError::ALIGNMENT));
     let past = credit_word(CREDIT_WORDS - 1) + 16;
-    assert_eq!(mc(past, past, 16), Err(error::ALIGNMENT));
+    assert_eq!(mc(past, past, 16), Err(MoverError::ALIGNMENT));
 }
 
 /// A multicast entry may move a strip of up to [`MCAST_LEN_MAX`] bytes (NC issues it as
@@ -177,13 +177,13 @@ fn a_multicast_moves_a_strip_of_requests_in_one_entry() {
     assert_eq!(mc(base + 135_168, base, 135_168).map(|_| ()), Ok(()));
     assert_eq!(
         mc(base + 2 * half, base, half + 16),
-        Err(error::LENGTH),
+        Err(MoverError::LENGTH),
         "past the most an entry moves"
     );
     let end = crate::l1::LISTED.end as u32;
     assert_eq!(
         mc(end - half + 16, base, half),
-        Err(error::ALIGNMENT),
+        Err(MoverError::ALIGNMENT),
         "its range past the listed window"
     );
 }
@@ -240,27 +240,27 @@ fn a_multicast_decodes_only_over_tensix_columns() {
     ));
     assert_eq!(
         flagged(2),
-        Err(error::LENGTH),
+        Err(MoverError::LENGTH),
         "a bit word 6 does not define"
     );
-    assert_eq!(flagged(MCAST_RUN_ACKS | 1 << 31), Err(error::LENGTH));
+    assert_eq!(flagged(MCAST_RUN_ACKS | 1 << 31), Err(MoverError::LENGTH));
     assert_eq!(
         mc((7, 2), (10, 2), 64),
-        Err(error::RANGE),
+        Err(MoverError::RANGE),
         "across columns 8 and 9"
     );
     assert_eq!(
         mc((0, 2), (3, 2), 64),
-        Err(error::RANGE),
+        Err(MoverError::RANGE),
         "from the DRAM column"
     );
     assert_eq!(
         mc((3, 1), (3, 4), 64),
-        Err(error::RANGE),
+        Err(MoverError::RANGE),
         "above the Tensix rows"
     );
-    assert_eq!(mc((4, 4), (3, 4), 64), Err(error::RANGE), "reversed");
-    assert_eq!(mc((3, 4), (4, 4), 0), Err(error::LENGTH));
+    assert_eq!(mc((4, 4), (3, 4), 64), Err(MoverError::RANGE), "reversed");
+    assert_eq!(mc((3, 4), (4, 4), 0), Err(MoverError::LENGTH));
     assert!(Mover::NC.permits(op::WRITE_L1_MCAST));
     assert!(!Mover::B.permits(op::WRITE_L1_MCAST));
 }

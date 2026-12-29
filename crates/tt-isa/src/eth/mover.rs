@@ -198,73 +198,63 @@ pub mod event {
 
 /// `ERROR` codes.
 pub mod error {
-    /// A descriptor with a length that is zero, not a multiple of 16, or
-    /// over [`super::MAX_LEN`].
-    pub const LENGTH: u32 = 1;
-    /// A Tensix address not 16-byte aligned (the NoC copy needs it
-    /// congruent with the 16-aligned staging buffers).
-    pub const ALIGNMENT: u32 = 2;
-    /// The RX queue never reported its writes committed.
-    pub const LANDING: u32 = 3;
-    /// A record's [`super::SIGNAL_SELF`] signal named a word other than
-    /// [`super::queue::READY`].
-    pub const SIGNAL: u32 = 4;
-    /// A NoC wait outlasted its bound ([`super::queue::NOC_STUCK`] holds
-    /// what was still outstanding, [`super::queue::PHASE`] the step).
-    pub const NOC: u32 = 5;
-    /// The NoC request initiator stayed busy (`NOC_CMD_CTRL` bit 0) past
-    /// its bound: a request never taken.
-    pub const NOC_CMD: u32 = 6;
-    /// The TX queue stayed busy (`STATUS.cmd_ongoing`) past its bound: the
-    /// link not taking a command (a retrain, a link down).
-    pub const LINK: u32 = 7;
-    /// At start, E1's transaction ID already had requests outstanding on
-    /// its NIU, left by an earlier image held in reset mid-request
-    /// ([`super::queue::NOC_STUCK`] holds the count).
-    pub const NOC_INHERITED: u32 = 8;
-    /// Ring mode: a record that is not the page its slot expects (a
-    /// record for another page whole in the slot, or one naming another
-    /// RX slot or TX entry than the receiver's own): a page reordered,
-    /// misplaced, or lists that do not match.
-    pub const RING_ORDER: u32 = 9;
-    /// Ring mode: a configuration or descriptor out of range (depth,
-    /// slot size, list length, a page or piece past its slot).
-    pub const RING: u32 = 10;
-    /// A whole record ([`super::INBOX`]) neither empty, the last one
-    /// ([`super::RECEIVED`]), nor the next ([`super::next_seq`]): an
-    /// earlier session's, an older one's, or one ahead. In a window
-    /// ([`super::queue::WINDOW`]), a whole record in the next transfer's
-    /// place that is neither its own nor the one a lap before. Counted in
-    /// [`super::queue::ANOMALIES`] (its `[expected, got]` in
-    /// `ANOMALY_PREV` / `ANOMALY_OLD`), and [`super::ABORT_TILE`] aborted.
-    pub const RECORD_SEQ: u32 = 11;
-    /// An acknowledgement ([`super::ACK`]) neither empty, the last one
-    /// ([`super::ACKED`]), nor the send outstanding ([`super::SENT`]): a
-    /// stale one, one of no send, or one ahead. In a window, a count that
-    /// falls, passes what was sent, or has more written out than landed
-    /// (the numbers kept: the last landed and what came). Counted and aborted as
-    /// [`RECORD_SEQ`].
-    pub const ACK_SEQ: u32 = 12;
+    crate::codes::error_codes! {
+        /// Why an E1 mover gave up.
+        pub struct EthMoverError;
 
-    /// An `ERROR` code's name, for reports (`mover::event` codes share
+        /// A descriptor with a length that is zero, not a multiple of 16, or
+        /// over [`super::MAX_LEN`].
+        LENGTH = 1;
+        /// A Tensix address not 16-byte aligned (the NoC copy needs it
+        /// congruent with the 16-aligned staging buffers).
+        ALIGNMENT = 2;
+        /// The RX queue never reported its writes committed.
+        LANDING = 3;
+        /// A record's [`super::SIGNAL_SELF`] signal named a word other than
+        /// [`super::queue::READY`].
+        SIGNAL = 4;
+        /// A NoC wait outlasted its bound ([`super::queue::NOC_STUCK`] holds
+        /// what was still outstanding, [`super::queue::PHASE`] the step).
+        NOC = 5;
+        /// The NoC request initiator stayed busy (`NOC_CMD_CTRL` bit 0) past
+        /// its bound: a request never taken.
+        NOC_CMD = 6;
+        /// The TX queue stayed busy (`STATUS.cmd_ongoing`) past its bound: the
+        /// link not taking a command (a retrain, a link down).
+        LINK = 7;
+        /// At start, E1's transaction ID already had requests outstanding on
+        /// its NIU, left by an earlier image held in reset mid-request
+        /// ([`super::queue::NOC_STUCK`] holds the count).
+        NOC_INHERITED = 8;
+        /// Ring mode: a record that is not the page its slot expects (a
+        /// record for another page whole in the slot, or one naming another
+        /// RX slot or TX entry than the receiver's own): a page reordered,
+        /// misplaced, or lists that do not match.
+        RING_ORDER = 9;
+        /// Ring mode: a configuration or descriptor out of range (depth,
+        /// slot size, list length, a page or piece past its slot).
+        RING = 10;
+        /// A whole record ([`super::INBOX`]) neither empty, the last one
+        /// ([`super::RECEIVED`]), nor the next ([`super::next_seq`]): an
+        /// earlier session's, an older one's, or one ahead. In a window
+        /// ([`super::queue::WINDOW`]), a whole record in the next transfer's
+        /// place that is neither its own nor the one a lap before. Counted in
+        /// [`super::queue::ANOMALIES`] (its `[expected, got]` in
+        /// `ANOMALY_PREV` / `ANOMALY_OLD`), and [`super::ABORT_TILE`] aborted.
+        RECORD_SEQ = 11;
+        /// An acknowledgement ([`super::ACK`]) neither empty, the last one
+        /// ([`super::ACKED`]), nor the send outstanding ([`super::SENT`]): a
+        /// stale one, one of no send, or one ahead. In a window, a count that
+        /// falls, passes what was sent, or has more written out than landed
+        /// (the numbers kept: the last landed and what came). Counted and aborted as
+        /// [`EthMoverError::RECORD_SEQ`].
+        ACK_SEQ = 12;
+    }
+
+    /// An `ERROR` word's name, for reports ([`EthMoverError::name`]; `mover::event` codes share
     /// some numbers: this names `ERROR` words only).
-    pub const fn name(code: u32) -> &'static str {
-        match code {
-            0 => "none",
-            LENGTH => "LENGTH",
-            ALIGNMENT => "ALIGNMENT",
-            LANDING => "LANDING",
-            SIGNAL => "SIGNAL",
-            NOC => "NOC",
-            NOC_CMD => "NOC_CMD",
-            LINK => "LINK",
-            NOC_INHERITED => "NOC_INHERITED",
-            RING_ORDER => "RING_ORDER",
-            RING => "RING",
-            RECORD_SEQ => "RECORD_SEQ",
-            ACK_SEQ => "ACK_SEQ",
-            _ => "unknown",
-        }
+    pub const fn name(word: u32) -> &'static str {
+        EthMoverError::from_word(word).name()
     }
 }
 

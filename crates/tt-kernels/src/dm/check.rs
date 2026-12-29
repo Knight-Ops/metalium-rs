@@ -2,7 +2,7 @@
 //! that is not the session's, a packet that breaks its ownership rules.
 
 use tt_isa::dataflow::{Channel, Endpoint};
-use tt_isa::dm::{self, op, record, Entry, Mover, Transform};
+use tt_isa::dm::{self, op, record, Entry, Mover, MoverError, Transform};
 use tt_isa::noc::NocId;
 
 use super::error::{DmError, Result};
@@ -36,14 +36,14 @@ fn containment() -> Containment {
 /// `tt_isa::l1::PROGRAM_CACHE`, decoded against the chip's `usable` channels as the mover will.
 pub fn check_program_restore(mover: Mover, usable: u32, reads: &[[u32; 8]]) -> Result<()> {
     if reads.is_empty() || reads.len() > dm::LIST_MAX as usize {
-        return Err(DmError::Invalid(dm::error::LENGTH));
+        return Err(DmError::Invalid(MoverError::LENGTH));
     }
     if mover != Mover::B {
-        return Err(DmError::Invalid(dm::error::DIRECTION));
+        return Err(DmError::Invalid(MoverError::DIRECTION));
     }
     for e in reads {
         if e[0] != op::READ {
-            return Err(DmError::Invalid(dm::error::OP));
+            return Err(DmError::Invalid(MoverError::OP));
         }
         match Entry::decode(usable, *e).map_err(DmError::Invalid)? {
             Entry::Move {
@@ -51,7 +51,7 @@ pub fn check_program_restore(mover: Mover, usable: u32, reads: &[[u32; 8]]) -> R
                 transform: Transform::None,
             } if tt_isa::l1::PROGRAM_CACHE
                 .contains(descriptor.l1 as u64, descriptor.range.len()) => {}
-            _ => return Err(DmError::Invalid(dm::error::RANGE)),
+            _ => return Err(DmError::Invalid(MoverError::RANGE)),
         }
     }
     Ok(())
@@ -68,7 +68,7 @@ fn contained(arena: tt_isa::l1::Region, op: u32, l1: u32, len: u64) -> Result<()
         eprintln!("CONTAIN op={op:#x} l1={l1:#x} len={len}");
         return Ok(());
     }
-    Err(DmError::Invalid(dm::error::RANGE))
+    Err(DmError::Invalid(MoverError::RANGE))
 }
 
 /// [`Entry::decode`], and a read or write's L1 range must be in `arena` ([`contained`]).
@@ -76,11 +76,11 @@ fn decode_contained(
     arena: tt_isa::l1::Region,
     usable: u32,
     e: [u32; 8],
-) -> std::result::Result<(), u32> {
+) -> std::result::Result<(), MoverError> {
     match Entry::decode(usable, e)? {
         Entry::Move { descriptor, .. } => {
             contained(arena, e[0], descriptor.l1, descriptor.range.len())
-                .map_err(|_| dm::error::RANGE)?;
+                .map_err(|_| MoverError::RANGE)?;
         }
         Entry::CopyWords {
             src,
@@ -100,13 +100,22 @@ fn decode_contained(
                     + (count - 1) as u64 * stride as u64
                     + width;
                 if (at as u64) < arena.base || end > arena.end {
-                    return Err(dm::error::RANGE);
+                    return Err(MoverError::RANGE);
                 }
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+/// Expand the record `rec`, each entry it makes checked by `check`.
+fn expand_checked(
+    rec: &[[u32; 8]],
+    check: impl Fn([u32; 8]) -> std::result::Result<(), MoverError>,
+) -> Result<()> {
+    record::expand(rec, |e| check(e).map_err(u32::from))
+        .map_err(|word| DmError::Invalid(MoverError::from_word(word)))
 }
 
 impl<N: NocId> DataMover<N> {
@@ -120,7 +129,7 @@ impl<N: NocId> DataMover<N> {
     /// section is NC's, whichever mover it is queued on.
     fn check_as(&self, mover: Mover, entries: &[[u32; 8]]) -> Result<()> {
         if entries.is_empty() || entries.len() > dm::LIST_MAX as usize {
-            return Err(DmError::Invalid(dm::error::LENGTH));
+            return Err(DmError::Invalid(MoverError::LENGTH));
         }
         let usable = self.usable as u32;
         if entries[0][0] == op::PAIR {
@@ -128,7 +137,7 @@ impl<N: NocId> DataMover<N> {
                 || tt_isa::dataflow::packet_length(entries[0]).map_err(DmError::Invalid)?
                     != entries.len()
             {
-                return Err(DmError::Invalid(dm::error::LENGTH));
+                return Err(DmError::Invalid(MoverError::LENGTH));
             }
             self.check_as(Mover::B, &entries[1..1 + entries[0][1] as usize])?;
             let writer_end = 1 + entries[0][1] as usize + entries[0][2] as usize;
@@ -136,7 +145,7 @@ impl<N: NocId> DataMover<N> {
             check_pair(&entries[..writer_end]).map_err(DmError::Invalid)?;
             if entries[0][4] != 0 {
                 if entries[writer_end][0] != op::BARRIER {
-                    return Err(DmError::Invalid(dm::error::OP));
+                    return Err(DmError::Invalid(MoverError::OP));
                 }
                 self.check_as(Mover::B, &entries[writer_end..])?;
             }
@@ -146,7 +155,7 @@ impl<N: NocId> DataMover<N> {
         while i < entries.len() {
             if entries[i][0] == op::LOOP {
                 if mover != Mover::B {
-                    return Err(DmError::Invalid(dm::error::DIRECTION));
+                    return Err(DmError::Invalid(MoverError::DIRECTION));
                 }
                 let check_one = |e: [u32; 8]| {
                     decode_contained(self.arena, usable, e)?;
@@ -156,19 +165,19 @@ impl<N: NocId> DataMover<N> {
                             .zip(u8::try_from(e[2]).ok())
                             .is_some_and(|(x, y)| tt_isa::noc::grid::is_ethernet_translated(x, y));
                     if ethernet {
-                        return Err(dm::error::DIRECTION);
+                        return Err(MoverError::DIRECTION);
                     }
                     if matches!(
                         e[0],
                         op::WRITE_L1 | op::WRITE_L1_MCAST | op::READ_L1 | op::CREDIT
                     ) && !self.l1_writes.admits(e)
                     {
-                        return Err(dm::error::RANGE);
+                        return Err(MoverError::RANGE);
                     }
                     let credits = tt_isa::dm::CREDITS..tt_isa::dm::CREDITS_END;
                     if e[0] == op::WAIT_CREDIT && !credits.contains(&(e[1] as u64)) {
                         contained(self.arena, op::WAIT_CREDIT, e[1], 4)
-                            .map_err(|_| dm::error::RANGE)?;
+                            .map_err(|_| MoverError::RANGE)?;
                     }
                     Ok(())
                 };
@@ -197,7 +206,7 @@ impl<N: NocId> DataMover<N> {
                         if n == 1 {
                             check_one(body[k]).map_err(DmError::Invalid)?;
                         } else {
-                            record::expand(&body[k..k + n], check_one).map_err(DmError::Invalid)?;
+                            expand_checked(&body[k..k + n], check_one)?;
                         }
                         k += n;
                     }
@@ -207,7 +216,7 @@ impl<N: NocId> DataMover<N> {
             }
             let n = record::len(entries[i][0]);
             if !mover.permits(entries[i][0]) {
-                return Err(DmError::Invalid(dm::error::DIRECTION));
+                return Err(DmError::Invalid(MoverError::DIRECTION));
             }
             if n == 1 {
                 decode_contained(self.arena, usable, entries[i]).map_err(DmError::Invalid)?;
@@ -219,17 +228,17 @@ impl<N: NocId> DataMover<N> {
                         .is_some_and(|(x, y)| tt_isa::noc::grid::is_ethernet_translated(x, y));
                 if ethernet {
                     if mover != dm::Mover::NC || self.write_noc.get() != WriteNoc::Noc1 {
-                        return Err(DmError::Invalid(dm::error::DIRECTION));
+                        return Err(DmError::Invalid(MoverError::DIRECTION));
                     }
                     if !self.eth_writes.tiles.contains(&(e[1] as u8, e[2] as u8)) {
-                        return Err(DmError::Invalid(dm::error::RANGE));
+                        return Err(DmError::Invalid(MoverError::RANGE));
                     }
                 } else if matches!(
                     entries[i][0],
                     op::WRITE_L1 | op::WRITE_L1_MCAST | op::READ_L1 | op::CREDIT
                 ) && !self.l1_writes.admits(entries[i])
                 {
-                    return Err(DmError::Invalid(dm::error::RANGE));
+                    return Err(DmError::Invalid(MoverError::RANGE));
                 }
                 // A credit word waited on is this tile's, in what its lists may name, or one of
                 // its op-level credit words (`tt_isa::dm::CREDITS`), which no arena holds.
@@ -240,9 +249,8 @@ impl<N: NocId> DataMover<N> {
             } else {
                 let rec = entries
                     .get(i..i + n)
-                    .ok_or(DmError::Invalid(dm::error::LENGTH))?;
-                record::expand(rec, |e| decode_contained(self.arena, usable, e))
-                    .map_err(DmError::Invalid)?;
+                    .ok_or(DmError::Invalid(MoverError::LENGTH))?;
+                expand_checked(rec, |e| decode_contained(self.arena, usable, e))?;
             }
             i += n;
         }
@@ -344,12 +352,12 @@ impl L1Writes {
 /// [`L1Writes`]) -- so NC stays on NoC #1: an NC read would share B's NoC #0
 /// initiator. `entries` is the header, the reader section and the writer
 /// section.
-pub fn check_pair(entries: &[[u32; 8]]) -> std::result::Result<(), u32> {
-    let header = entries.first().ok_or(dm::error::LENGTH)?;
+pub fn check_pair(entries: &[[u32; 8]]) -> std::result::Result<(), MoverError> {
+    let header = entries.first().ok_or(MoverError::LENGTH)?;
     let capacity = header[3];
     let readers = header[1] as usize;
     if entries.len() != 1 + readers + header[2] as usize {
-        return Err(dm::error::LENGTH);
+        return Err(MoverError::LENGTH);
     }
     let endpoint = |writer: bool| {
         if writer {
@@ -360,22 +368,22 @@ pub fn check_pair(entries: &[[u32; 8]]) -> std::result::Result<(), u32> {
     };
     // One pass over entry heads: the sections were each checked entry by
     // entry already (`DataMover::check`), so a record is judged by its kind.
-    let each = |section: &[[u32; 8]], writer: bool| -> std::result::Result<(), u32> {
+    let each = |section: &[[u32; 8]], writer: bool| -> std::result::Result<(), MoverError> {
         let mut index = 0;
         while index < section.len() {
             let head = section[index];
             if head[0] == op::LOOP {
                 if writer {
-                    return Err(dm::error::DIRECTION);
+                    return Err(MoverError::DIRECTION);
                 }
-                index += dm::loop_span(head).ok_or(dm::error::LENGTH)?;
+                index += dm::loop_span(head).ok_or(MoverError::LENGTH)?;
                 continue;
             }
             let count = record::len(head[0]);
             if count > 1 {
                 // Only the L1 -> GDDR records may be the writer's.
                 if writer && record::direction(head[0]) != Some(record::Direction::Write) {
-                    return Err(dm::error::OP);
+                    return Err(MoverError::OP);
                 }
             } else {
                 match Entry::decode(u32::MAX, head)? {
@@ -389,13 +397,13 @@ pub fn check_pair(entries: &[[u32; 8]]) -> std::result::Result<(), u32> {
                     } if c as u32 == capacity
                         && Channel::of(stream, c)
                             .is_some_and(|ch| ch.permits(endpoint(writer), action)) => {}
-                    Entry::Buffer { .. } => return Err(dm::error::OP),
+                    Entry::Buffer { .. } => return Err(MoverError::OP),
                     Entry::Move { descriptor, .. } if writer && descriptor.op == op::WRITE => {}
                     Entry::L1Write { .. } | Entry::L1Multicast { .. } if writer => {}
                     // A cross-core channel's credits, either way (`crate::channel`).
                     Entry::Credit { .. } | Entry::WaitCredit { .. } if writer => {}
                     Entry::CheckFlags { .. } | Entry::Compact(_) if writer => {}
-                    _ if writer => return Err(dm::error::OP),
+                    _ if writer => return Err(MoverError::OP),
                     _ => {}
                 }
             }
@@ -481,7 +489,7 @@ mod program_restore {
     fn code(r: Result<(), DmError>) -> u32 {
         match r {
             Ok(()) => dm::error::NONE,
-            Err(DmError::Invalid(c)) => c,
+            Err(DmError::Invalid(e)) => e.word(),
             Err(e) => panic!("{e:?}"),
         }
     }

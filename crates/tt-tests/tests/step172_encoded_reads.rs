@@ -83,7 +83,7 @@ fn nc_refuses_the_retired_op() {
         let mut m = start(d, &w, Mover::NC);
         let r = m.run_list(d, &w, &[retired()]);
         assert!(
-            matches!(r, Err(DmError::Invalid(dm::error::DIRECTION))),
+            matches!(r, Err(DmError::Invalid(dm::MoverError::DIRECTION))),
             "{r:?}"
         );
         m.stop(d, &w).unwrap();
@@ -111,7 +111,7 @@ fn a_read_cannot_be_aimed_at_the_movers_own_l1() {
             // 128 bytes: the last aligned unit of the arena and the one after it.
             let r = m.run_list(d, &w, &[plain(0, 0, off, l1 + off % 64, 128)]);
             assert!(
-                matches!(r, Err(DmError::Invalid(dm::error::RANGE))),
+                matches!(r, Err(DmError::Invalid(dm::MoverError::RANGE))),
                 "{what}: {r:?}"
             );
         }
@@ -182,7 +182,10 @@ fn the_retired_op_is_refused_by_the_host_and_by_the_card() {
         d.l1_write(&w, t, L1_AT as u64, &[POISON; 4096]).unwrap();
         // The host refuses it first, with the code the card gives.
         let r = m.run_list(d, &w, &[retired()]);
-        assert!(matches!(r, Err(DmError::Invalid(dm::error::OP))), "{r:?}");
+        assert!(
+            matches!(r, Err(DmError::Invalid(dm::MoverError::OP))),
+            "{r:?}"
+        );
         // Sent past the host altogether (`enqueue_raw` trusts its caller).
         let n = m.enqueue_raw(d, &w, &[retired()]).unwrap();
         let r = m.wait_for(d, &w, n);

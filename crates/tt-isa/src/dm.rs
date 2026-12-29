@@ -59,6 +59,7 @@ mod tests;
 
 pub use descriptor::Descriptor;
 pub use entry::{index_pick_flags, Entry, Transform};
+pub use error::MoverError;
 pub use loops::{
     entry_span, expand_loop, loop_delta_pos, loop_delta_unpack, loop_forbidden_in_body,
     loop_header, loop_span, validate_loop, LOOP_DELTAS_PER_ENTRY, LOOP_DELTA_ENTRIES_MAX,

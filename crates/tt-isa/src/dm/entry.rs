@@ -169,11 +169,11 @@ impl Entry {
     /// [`Entry::decode`] of an [`op::READ_L1`] or [`op::WRITE_L1`] (`w[0]` is one of them): what the
     /// mover's own `READ_L1` path runs before its request, so the two refuse alike.
     #[inline(always)]
-    pub fn decode_l1(w: [u32; 8]) -> Result<Self, u32> {
+    pub fn decode_l1(w: [u32; 8]) -> Result<Self, MoverError> {
         // The same five words: the remote address third, the local fourth.
         let (x, y, to, from, len) = (w[1], w[2], w[3], w[4], w[5]);
         if len == 0 || len > crate::noc::niu::MAX_REQUEST_BYTES || w[6] != 0 || w[7] != 0 {
-            return Err(error::LENGTH);
+            return Err(MoverError::LENGTH);
         }
         if w[0] == op::WRITE_L1
             && x <= 0x3f
@@ -186,7 +186,7 @@ impl Entry {
                 || !crate::l1::LISTED.contains(from as u64, len as u64)
                 || !crate::eth::tensix_may_write(to as u64, len as u64)
             {
-                return Err(error::ALIGNMENT);
+                return Err(MoverError::ALIGNMENT);
             }
             return Ok(Entry::L1Write {
                 x: x as u8,
@@ -197,13 +197,13 @@ impl Entry {
             });
         }
         if x > 0x3f || y > 0x3f || !crate::noc::grid::is_tensix_geometry(x as u8, y as u8) {
-            return Err(error::RANGE);
+            return Err(MoverError::RANGE);
         }
         if from % 16 != to % 16
             || !crate::l1::LISTED.contains(from as u64, len as u64)
             || !crate::l1::LISTED.contains(to as u64, len as u64)
         {
-            return Err(error::ALIGNMENT);
+            return Err(MoverError::ALIGNMENT);
         }
         Ok(if w[0] == op::READ_L1 {
             Entry::L1Read {
@@ -229,20 +229,20 @@ impl Entry {
     /// Decode entry words against the `usable` mask. A transposed read must be
     /// exactly one slot into a 16-aligned L1 slot inside L1.
     #[inline(always)]
-    pub fn decode(usable: u32, w: [u32; 8]) -> Result<Self, u32> {
+    pub fn decode(usable: u32, w: [u32; 8]) -> Result<Self, MoverError> {
         if w[0] == op::CHECK_FLAGS {
             let (slot, rows, cols) = (w[1], w[2], w[3]);
             if !(1..=32).contains(&rows)
                 || !(1..=32).contains(&cols)
                 || w[4..].iter().any(|&v| v != 0)
             {
-                return Err(error::OP);
+                return Err(MoverError::OP);
             }
             if slot % 16 != 0
                 || (slot as u64) < crate::l1::LISTED.base
                 || slot as u64 + TILE_SLOT > crate::l1::LISTED.end
             {
-                return Err(error::ALIGNMENT);
+                return Err(MoverError::ALIGNMENT);
             }
             return Ok(Entry::CheckFlags { slot, rows, cols });
         }
@@ -252,22 +252,23 @@ impl Entry {
         // The hot path first: a plain read or write is most of every list
         // (`silicon_perf::mover_read_shapes` times it per entry).
         if w[0] == op::READ || w[0] == op::WRITE {
-            return Descriptor::decode(usable, w[0], w[1], w[2], w[3], w[4], w[5]).map(
-                |descriptor| Entry::Move {
+            return match Descriptor::decode(usable, w[0], w[1], w[2], w[3], w[4], w[5]) {
+                Ok(descriptor) => Ok(Entry::Move {
                     descriptor,
                     transform: Transform::None,
-                },
-            );
+                }),
+                Err(word) => Err(MoverError::from_word(word)),
+            };
         }
         if matches!(w[0], op::COPY_WORDS | op::COPY_HALFWORDS) {
             let reps = match w[6] {
                 0 if w[7] == 0 => 1,
-                0 => return Err(error::OP),
+                0 => return Err(MoverError::OP),
                 2..=op::COPY_REPS_MAX => w[6],
-                _ => return Err(error::LENGTH),
+                _ => return Err(MoverError::LENGTH),
             };
             if w[3] == 0 || w[3] > 1024 {
-                return Err(error::LENGTH);
+                return Err(MoverError::LENGTH);
             }
             let (src_rep, dst_rep) = (w[7] & 0xffff, w[7] >> 16);
             let width = if w[0] == op::COPY_HALFWORDS { 2 } else { 4 };
@@ -277,13 +278,13 @@ impl Entry {
                     .and_then(|v| v.checked_add(((w[3] - 1) as u64) * (stride as u64)))
                     .and_then(|v| v.checked_add(width as u64));
                 let Some(end) = end else {
-                    return Err(error::ALIGNMENT);
+                    return Err(MoverError::ALIGNMENT);
                 };
                 if (at | stride | step) % width != 0
                     || (at as u64) < crate::l1::LISTED.base
                     || end > crate::l1::LISTED.end
                 {
-                    return Err(error::ALIGNMENT);
+                    return Err(MoverError::ALIGNMENT);
                 }
             }
             return Ok(Self::CopyWords {
@@ -307,10 +308,10 @@ impl Entry {
                 || w[6] & !MCAST_RUN_ACKS != 0
                 || w[7] != 0
             {
-                return Err(error::LENGTH);
+                return Err(MoverError::LENGTH);
             }
             if x0 > x1 || y0 > y1 {
-                return Err(error::RANGE);
+                return Err(MoverError::RANGE);
             }
             let mut x = x0;
             while x <= x1 {
@@ -318,7 +319,7 @@ impl Entry {
                 if !crate::noc::grid::is_tensix_geometry(x, y0)
                     || !crate::noc::grid::is_tensix_geometry(x, y1)
                 {
-                    return Err(error::RANGE);
+                    return Err(MoverError::RANGE);
                 }
                 x += 1;
             }
@@ -332,7 +333,7 @@ impl Entry {
             let listed = crate::l1::LISTED.contains(from as u64, len as u64)
                 && crate::l1::LISTED.contains(to as u64, len as u64);
             if from % 16 != to % 16 || !(listed || (len == 16 && credit(from) && credit(to))) {
-                return Err(error::ALIGNMENT);
+                return Err(MoverError::ALIGNMENT);
             }
             return Ok(Entry::L1Multicast {
                 start: (x0, y0),
@@ -346,17 +347,17 @@ impl Entry {
         if w[0] == op::CREDIT {
             let (x, y, addr, value) = (w[1], w[2], w[3], w[4]);
             if w[5..].iter().any(|&word| word != 0) {
-                return Err(error::OP);
+                return Err(MoverError::OP);
             }
             if value == 0 {
-                return Err(error::LENGTH);
+                return Err(MoverError::LENGTH);
             }
             if x <= 0x3f && y <= 0x3f && crate::noc::grid::is_ethernet_translated(x as u8, y as u8)
             {
                 // An Ethernet tile's ring doorbell, its one creditable word
                 // (`crate::eth::tensix_may_credit`); only NC on NoC #1 sends it.
                 if !crate::eth::tensix_may_credit(addr as u64) {
-                    return Err(error::ALIGNMENT);
+                    return Err(MoverError::ALIGNMENT);
                 }
                 return Ok(Entry::Credit {
                     x: x as u8,
@@ -366,10 +367,10 @@ impl Entry {
                 });
             }
             if x > 0x3f || y > 0x3f || !crate::noc::grid::is_tensix_geometry(x as u8, y as u8) {
-                return Err(error::RANGE);
+                return Err(MoverError::RANGE);
             }
             if !credit_addr(addr) {
-                return Err(error::ALIGNMENT);
+                return Err(MoverError::ALIGNMENT);
             }
             return Ok(Entry::Credit {
                 x: x as u8,
@@ -381,10 +382,10 @@ impl Entry {
         if w[0] == op::WAIT_CREDIT {
             let (addr, target) = (w[1], w[2]);
             if w[3..].iter().any(|&word| word != 0) {
-                return Err(error::OP);
+                return Err(MoverError::OP);
             }
             if !credit_addr(addr) {
-                return Err(error::ALIGNMENT);
+                return Err(MoverError::ALIGNMENT);
             }
             return Ok(Entry::WaitCredit { addr, target });
         }
@@ -408,7 +409,7 @@ impl Entry {
                 || tiles > 32
                 || w[7] >> 24 != 0
             {
-                return Err(error::LENGTH);
+                return Err(MoverError::LENGTH);
             }
             let slot = if bytes == 2 {
                 BF16_TILE_SLOT
@@ -420,7 +421,7 @@ impl Entry {
                     || (at as u64) < crate::l1::LISTED.base
                     || at as u64 + len > crate::l1::LISTED.end
                 {
-                    return Err(error::ALIGNMENT);
+                    return Err(MoverError::ALIGNMENT);
                 }
             }
             return Ok(Self::IndexPick {
@@ -436,9 +437,9 @@ impl Entry {
             });
         }
         if w[0] == op::RELEASED {
-            let which = crate::dataflow::Release::decode(w[2]).ok_or(error::OP)?;
+            let which = crate::dataflow::Release::decode(w[2]).ok_or(MoverError::OP)?;
             if w[1] > u16::MAX as u32 || w[3..].iter().any(|&word| word != 0) {
-                return Err(error::OP);
+                return Err(MoverError::OP);
             }
             return Ok(Entry::Released {
                 target: w[1] as u16,
@@ -446,10 +447,10 @@ impl Entry {
             });
         }
         if w[0] == op::CB {
-            let action = crate::dataflow::Action::decode(w[2]).ok_or(error::OP)?;
-            let stream = crate::dataflow::Stream::decode(w[1]).ok_or(error::OP)?;
+            let action = crate::dataflow::Action::decode(w[2]).ok_or(MoverError::OP)?;
+            let stream = crate::dataflow::Stream::decode(w[1]).ok_or(MoverError::OP)?;
             if w[3] == 0 || w[3] >= 0x8000 || w[4..].iter().any(|&word| word != 0) {
-                return Err(error::OP);
+                return Err(MoverError::OP);
             }
             return Ok(Entry::Buffer {
                 stream,
@@ -459,7 +460,7 @@ impl Entry {
         }
         if w[0] == op::PAIR_CALL {
             if w[7] == 0 || w[7] >= 0x8000 {
-                return Err(error::OP);
+                return Err(MoverError::OP);
             }
             for stream in [&w[1..4], &w[4..7]] {
                 let stream_end = stream[1] as u64 + stream[2] as u64 * ENTRY_BYTES;
@@ -469,7 +470,7 @@ impl Entry {
                     || stream[2] == 0
                     || stream_end > crate::dram::CHANNEL_BYTES
                 {
-                    return Err(error::RANGE);
+                    return Err(MoverError::RANGE);
                 }
             }
             return Ok(Entry::PairCall {
@@ -485,12 +486,13 @@ impl Entry {
         };
         if transform != Transform::None {
             if w[5] as u64 != TILE_SLOT || w[4] % 16 != 0 {
-                return Err(error::LENGTH);
+                return Err(MoverError::LENGTH);
             }
             // The NoC half lands in the scratch slot, 64-aligned; check it so.
-            let d = Descriptor::decode(usable, op::READ, w[1], w[2], w[3], SCRATCH as u32, w[5])?;
+            let d = Descriptor::decode(usable, op::READ, w[1], w[2], w[3], SCRATCH as u32, w[5])
+                .map_err(MoverError::from_word)?;
             if w[4] as u64 + TILE_SLOT > crate::tensix::L1_SIZE {
-                return Err(error::ALIGNMENT);
+                return Err(MoverError::ALIGNMENT);
             }
             return Ok(Entry::Move {
                 descriptor: Descriptor { l1: w[4], ..d },
@@ -498,14 +500,14 @@ impl Entry {
             });
         }
         if w[0] == op::LIST {
-            return Err(error::OP);
+            return Err(MoverError::OP);
         }
         if w[0] == op::KERNEL_WAIT {
             if w[1] == 0 || w[2..].iter().any(|&v| v != 0) {
                 return Err(if w[1] == 0 {
-                    error::GENERATION
+                    MoverError::GENERATION
                 } else {
-                    error::OP
+                    MoverError::OP
                 });
             }
             return Ok(Entry::KernelWait { generation: w[1] });
@@ -513,7 +515,7 @@ impl Entry {
         if w[0] == op::KERNEL || w[0] == op::LAUNCH {
             // Zero is what a resident runner reads as "not resident".
             if w[1] == 0 {
-                return Err(error::GENERATION);
+                return Err(MoverError::GENERATION);
             }
             let cache = crate::l1::PROGRAM_CACHE;
             let mut programs = [(0, 0); 3];
@@ -531,7 +533,7 @@ impl Entry {
                     || words > crate::mailbox::PROGRAM_MAX
                     || !cache.contains(at as u64, bytes)
                 {
-                    return Err(error::PROGRAM);
+                    return Err(MoverError::PROGRAM);
                 }
                 *p = (at, len);
             }
@@ -551,7 +553,7 @@ impl Entry {
             return match w[1] {
                 0 => Ok(Entry::Wait { prefetch: false }),
                 WAIT_PREFETCH => Ok(Entry::Wait { prefetch: true }),
-                _ => Err(error::RANGE),
+                _ => Err(MoverError::RANGE),
             };
         }
         if w[0] == op::BARRIER {
@@ -564,7 +566,7 @@ impl Entry {
                 || w[6] > 1
                 || w[7] != 0
             {
-                return Err(error::OP);
+                return Err(MoverError::OP);
             }
             return Ok(Entry::Barrier {
                 target: w[1],
@@ -578,10 +580,10 @@ impl Entry {
             // Entries are 32 bytes, read 32-byte aligned; a channel's offset
             // fits the word (`crate::dram`).
             if w[3] == 0 || w[2] % ENTRY_BYTES as u32 != 0 || w[6] != 0 || w[7] != 0 {
-                return Err(error::OP);
+                return Err(MoverError::OP);
             }
             if w[1] >= crate::dram::CHANNELS as u32 || usable & (1 << w[1]) == 0 {
-                return Err(error::RANGE);
+                return Err(MoverError::RANGE);
             }
             return Ok(Entry::Call {
                 channel: w[1],
@@ -593,7 +595,7 @@ impl Entry {
         }
         if w[0] == op::POKE {
             if !is_role_mailbox_word(w[1]) || w[3..].iter().any(|&v| v != 0) {
-                return Err(error::OP);
+                return Err(MoverError::OP);
             }
             return Ok(Entry::Poke {
                 address: w[1],
@@ -602,10 +604,10 @@ impl Entry {
         }
         if w[0] == op::SKIP_IF {
             if w[3..].iter().any(|&v| v != 0) {
-                return Err(error::OP);
+                return Err(MoverError::OP);
             }
             if w[1] % 4 != 0 || !crate::l1::LISTED.contains(w[1] as u64, 4) {
-                return Err(error::ALIGNMENT);
+                return Err(MoverError::ALIGNMENT);
             }
             return Ok(Entry::SkipIf {
                 at: w[1],
@@ -616,15 +618,15 @@ impl Entry {
             let host = (w[2] as u64) << 32 | w[1] as u64;
             let (l1, len) = (w[4], w[5]);
             if w[3] != 0 || w[6] != 0 || w[7] != 0 || !host_window(host) {
-                return Err(error::OP);
+                return Err(MoverError::OP);
             }
             if len == 0 {
-                return Err(error::LENGTH);
+                return Err(MoverError::LENGTH);
             }
             let in_l1 = (l1 as u64 + len as u64) <= crate::tensix::L1_SIZE;
             let one_word = (w[1] as u64) + len as u64 <= 1 << 32;
             if host % crate::dram::ALIGN != l1 as u64 % crate::dram::ALIGN || !in_l1 || !one_word {
-                return Err(error::ALIGNMENT);
+                return Err(MoverError::ALIGNMENT);
             }
             return Ok(Entry::Host {
                 write: w[0] == op::HOST_WRITE,
@@ -637,7 +639,7 @@ impl Entry {
         if w[0] == op::TILIZE || w[0] == op::UNTILIZE {
             let (block, stride, slot, valid) = (w[1], w[2], w[3], w[4]);
             if valid & !0x1f1f != 0 || w[5..].iter().any(|&v| v != 0) {
-                return Err(error::OP);
+                return Err(MoverError::OP);
             }
             let l1 = crate::tensix::L1_SIZE;
             // What it touches of the block: its valid rows' valid columns.
@@ -653,7 +655,7 @@ impl Entry {
                 || block_end > l1
                 || slot as u64 + 4096 > l1
             {
-                return Err(error::ALIGNMENT);
+                return Err(MoverError::ALIGNMENT);
             }
             return Ok(Entry::Tilize {
                 tilize: w[0] == op::TILIZE,
@@ -665,7 +667,7 @@ impl Entry {
         }
         if matches!(w[0], op::FILL | op::FILL_HALFWORDS) {
             if w[0] == op::FILL_HALFWORDS && w[1] > u16::MAX as u32 {
-                return Err(error::OP);
+                return Err(MoverError::OP);
             }
             let bytes = if w[0] == op::FILL_HALFWORDS {
                 BF16_TILE_SLOT
@@ -674,12 +676,12 @@ impl Entry {
             };
             let slot = |at: u32| at % 16 == 0 && at as u64 + bytes <= crate::tensix::L1_SIZE;
             if !slot(w[3]) {
-                return Err(error::ALIGNMENT);
+                return Err(MoverError::ALIGNMENT);
             }
             // Only the region's bits, and nothing past them: a valid-row
             // count past 32 would walk past the tile.
             if w[2] & !0x1f1f != 0 || w[4..].iter().any(|&v| v != 0) {
-                return Err(error::OP);
+                return Err(MoverError::OP);
             }
             return Ok(Entry::Fill {
                 value: w[1],
@@ -688,11 +690,12 @@ impl Entry {
                 halfwords: w[0] == op::FILL_HALFWORDS,
             });
         }
-        Descriptor::decode(usable, w[0], w[1], w[2], w[3], w[4], w[5]).map(|descriptor| {
-            Entry::Move {
+        match Descriptor::decode(usable, w[0], w[1], w[2], w[3], w[4], w[5]) {
+            Ok(descriptor) => Ok(Entry::Move {
                 descriptor,
                 transform,
-            }
-        })
+            }),
+            Err(word) => Err(MoverError::from_word(word)),
+        }
     }
 }
