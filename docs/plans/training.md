@@ -131,7 +131,7 @@ are updated and exchanged.
 
 ### Phase 5: Scaling backward kernels and mixed-precision training contract
 
-- [ ] **Replace serial per-index `select_add_rows_jobs`** in [tensor.rs](../../crates/tt-kernels/src/tensor.rs). Today
+- [ ] **Replace serial per-index `select_add_rows_jobs`** in [select_add.rs](../../crates/tt-kernels/src/tensor/select_add.rs). Today
   it emits three serial steps (gather, ADD kernel, scatter) per token index `j in 0..n` to preserve exact index-order
   accumulation; replace with a grouped/sorted or segmented row accumulation that scales to `batch * seq >= 2,048-8,192`.
 - [ ] **Port `conv2d` backward off 32-position chunks** in [conv.rs](../../crates/burn-tt/src/ops/conv.rs) onto
