@@ -135,7 +135,10 @@ pub(super) fn gather_span(
     cols: u32,
     slot: u32,
 ) -> Result<Option<BSpan>, MoverError> {
-    let (b_t, b_resident) = (flags & 2 != 0, flags & GATHER_B_RESIDENT != 0);
+    let (b_t, b_resident) = (
+        flags & GATHER_B_TRANSPOSED != 0,
+        flags & GATHER_B_RESIDENT != 0,
+    );
     if l1_by_column(rec, 1) || (b.col_tiles != 0 && laid_for_reader(rec, 3)) {
         return Err(MoverError::LAYOUT);
     }

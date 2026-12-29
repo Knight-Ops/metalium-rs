@@ -6,7 +6,7 @@ use super::*;
 /// rows, j0, cols]` + `A` + `B`. Row `i` of the block's `A` tiles, `K` tile
 /// `kk`, goes to `a_at + (i * kt + kk) * TILE_SLOT`; `K` tile `kk` of its
 /// column `j` of `B` to `b_at + (kk * cols + j) * TILE_SLOT`. `flags`: bit 0
-/// `A` is read transposed, bit 1 `B`, bits 8..=21 `kt` ([`gather_kt`]), bits 22-24 `A`'s format
+/// [`GATHER_A_TRANSPOSED`], bit 1 [`GATHER_B_TRANSPOSED`], bits 8..=21 `kt` ([`gather_kt`]), bits 22-24 `A`'s format
 /// ([`gather_a_format`]), bit 25 [`GATHER_A_RESIDENT`], bit 26 [`GATHER_B_UNPACK_TRANSPOSE`], bit
 /// 27 [`GATHER_PREFETCH`], bit 28 [`GATHER_STREAM`], bits 29-31 `B`'s format ([`gather_b_format`]).
 /// Bit 2 [`GATHER_B_RESIDENT`] (once packed BF16, retired). A packed operand's tiles
@@ -20,6 +20,10 @@ use super::*;
 /// padding; either reaches only the same rows of the output -- its padding,
 /// then undefined. 0: whole tiles.
 pub const GATHER: u32 = 0x10;
+/// [`GATHER`]: `A` is read transposed.
+pub const GATHER_A_TRANSPOSED: u32 = 1 << 0;
+/// [`GATHER`]: `B` is read transposed.
+pub const GATHER_B_TRANSPOSED: u32 = 1 << 1;
 /// [`GATHER`]'s flag for a block whose `B` is already in its slots, [`GATHER_A_RESIDENT`]'s
 /// mirror: only `A` is read, and `B`'s slots keep what they hold (a strip copied there from
 /// another unit's L1 first, `tt_kernels::tile_op::reuse`). With [`GATHER_A_RESIDENT`] the record
@@ -138,7 +142,7 @@ pub const fn gather_a_packed(flags: u32) -> bool {
 /// face is moved to `SrcA` as is and transposed there as an FP32 one is, roadmap W1).
 pub(super) const fn gather_b_transpose_refused(flags: u32) -> bool {
     gather_b_packed(flags)
-        && flags & 2 != 0
+        && flags & GATHER_B_TRANSPOSED != 0
         && (flags & GATHER_B_UNPACK_TRANSPOSE == 0 || flags & GATHER_B_FORMAT_MASK != GATHER_B_BF16)
 }
 /// [`GATHER`]'s flags for a `B` stored BF16 (a weight in half the bytes) beside an FP32 `A`:
@@ -174,7 +178,9 @@ pub(super) const fn gather_a_slot(flags: u32) -> Result<u64, MoverError> {
     match gather_a_tile_format(flags) {
         Ok(format) => {
             let slot = format.slot_bytes();
-            if gather_a_packed(flags) && (flags & 1 != 0 || (thin && slot != BF16_TILE_SLOT)) {
+            if gather_a_packed(flags)
+                && (flags & GATHER_A_TRANSPOSED != 0 || (thin && slot != BF16_TILE_SLOT))
+            {
                 return Err(MoverError::RANGE);
             }
             Ok(slot)
@@ -268,7 +274,7 @@ pub fn indexed_gather(
     // A transposed `B` only as the unpacker transposes it (its tiles read as they lie) and moved by
     // rows: its tile rows are op(B)'s columns, `j0..j0 + cols` (attention's keys, a block of
     // positions at the offset the index names).
-    let b_t = flags & 2 != 0;
+    let b_t = flags & GATHER_B_TRANSPOSED != 0;
     if flags & (GATHER_B_RESIDENT | GATHER_PREFETCH) != 0
         || b_t && (flags & GATHER_B_UNPACK_TRANSPOSE == 0 || mode != GATHER_INDEXED_ROWS)
     {

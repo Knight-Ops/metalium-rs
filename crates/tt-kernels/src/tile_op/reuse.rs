@@ -126,10 +126,13 @@ pub fn share(reuse: Reuse, tiles: &[(u8, u8)]) -> Option<Share> {
 
 /// The flags that say which tiles of the first operand a `GATHER` reads and how: transposed,
 /// live rows, terms and format.
-const A_FLAGS: u32 = 1 | 0x1F << 3 | 0x3FFF << 8 | record::GATHER_A_FORMAT_MASK;
+const A_FLAGS: u32 =
+    record::GATHER_A_TRANSPOSED | 0x1F << 3 | 0x3FFF << 8 | record::GATHER_A_FORMAT_MASK;
 /// [`A_FLAGS`] for the second operand: transposed, transposed by the unpacker, terms and format.
-const B_FLAGS: u32 =
-    2 | record::GATHER_B_UNPACK_TRANSPOSE | 0x3FFF << 8 | record::GATHER_B_FORMAT_MASK;
+const B_FLAGS: u32 = record::GATHER_B_TRANSPOSED
+    | record::GATHER_B_UNPACK_TRANSPOSE
+    | 0x3FFF << 8
+    | record::GATHER_B_FORMAT_MASK;
 
 /// One of a contraction's two operands, as a `GATHER` names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

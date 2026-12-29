@@ -412,8 +412,8 @@ fn sfpu_divide(
         if let Some(rb) = rb {
             let flags = match bcast {
                 Broadcast::None | Broadcast::Block => 0,
-                Broadcast::Row => 1,
-                Broadcast::Col => 2,
+                Broadcast::Row => record::READ_RUN_BROADCAST_ROW,
+                Broadcast::Col => record::READ_RUN_BROADCAST_COL,
             };
             gather.extend(read(b_at, flags, rb));
             if bcast == Broadcast::Row {
