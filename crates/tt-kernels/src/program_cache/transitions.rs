@@ -1,9 +1,9 @@
 //! What a trace's replay leaves of the cache, kept once and put back whole.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
-use super::allocator::release;
 use super::{CacheStats, ProgramCache};
+use crate::free_list::IntervalFreeList;
 
 /// What one replay of a segmented trace does to a cache that the same trace's last replay left, with
 /// nothing between ([`ProgramCache::settle`]): all of it relative, so each such replay repeats it.
@@ -24,14 +24,14 @@ pub struct Settled {
     changes: u64,
     stats: CacheStats,
     /// The free ranges and the fences while the replay runs.
-    free: BTreeMap<u64, u64>,
+    free: IntervalFreeList,
     fenced: Vec<(u64, u64)>,
 }
 
 impl Settled {
     /// The bytes it keeps on the host, about.
     pub fn host_bytes(&self) -> u64 {
-        (self.uses.len() * 16 + (self.free.len() + self.fenced.len()) * 16) as u64
+        (self.uses.len() * 16 + (self.free.run_count() + self.fenced.len()) * 16) as u64
     }
 
     /// For a gate: the same with its last used program's use forgotten and its fences dropped, as a
@@ -336,10 +336,10 @@ impl ProgramCache {
             v
         };
         let fences = |c: &ProgramCache| {
-            let mut v = BTreeMap::new();
-            c.fenced.iter().for_each(|&(at, len)| {
-                release(&mut v, at, len);
-            });
+            let mut v = IntervalFreeList::default();
+            for &(at, len) in &c.fenced {
+                v.release(at, len);
+            }
             v
         };
         let what = [

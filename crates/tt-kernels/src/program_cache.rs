@@ -48,12 +48,13 @@
 //!   evicted that it does not cover are given to nothing until [`ProgramCache::unpin_all`], since a
 //!   list queued before the copy may still run from them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use tt_isa::l1::Region;
 
 use crate::codec::{Reader, Writer};
+use crate::free_list::IntervalFreeList;
 
 mod allocator;
 mod log;
@@ -64,7 +65,6 @@ mod restore_cost;
 mod tests;
 mod transitions;
 
-use allocator::release;
 pub use log::{Event, Outcome};
 pub use transitions::{Before, Settled, Start, Transition};
 
@@ -154,8 +154,7 @@ pub struct Kept {
 #[derive(Clone)]
 pub struct ProgramCache {
     region: Region,
-    /// Free byte ranges, `offset -> bytes`, coalesced.
-    free: BTreeMap<u64, u64>,
+    free: IntervalFreeList,
     resident: Vec<Resident>,
     by_hash: HashMap<u64, Vec<usize>>,
     clock: u64,
@@ -213,7 +212,7 @@ impl ProgramCache {
         let base = region.base.next_multiple_of(ALIGN);
         ProgramCache {
             region,
-            free: BTreeMap::from([(base, region.end - base)]),
+            free: IntervalFreeList::whole(base, region.end - base),
             resident: Vec::new(),
             by_hash: HashMap::new(),
             clock: 0,
@@ -245,11 +244,7 @@ impl ProgramCache {
     ) {
         w.u64(self.region.base);
         w.u64(self.region.end);
-        w.len(self.free.len());
-        for (&at, &len) in &self.free {
-            w.u64(at);
-            w.u64(len);
-        }
+        self.free.write_to(w);
         w.all(&self.resident, |w, r| {
             w.len(number(&r.words, r.hash));
             w.u64(r.at);
@@ -272,7 +267,7 @@ impl ProgramCache {
         if [r.u64()?, r.u64()?] != [self.region.base, self.region.end] {
             return None;
         }
-        c.free = r.all(|r| Some((r.u64()?, r.u64()?)))?.into_iter().collect();
+        c.free = IntervalFreeList::read_from(r)?;
         c.resident = r.all(|r| {
             let (words, hash) = programs.get(r.size()?)?.clone();
             let (at, last_use) = (r.u64()?, r.u64()?);
@@ -432,7 +427,7 @@ impl ProgramCache {
             r.pinned = false;
         }
         for (at, len) in std::mem::take(&mut self.fenced) {
-            release(&mut self.free, at, len);
+            self.free.release(at, len);
         }
     }
 

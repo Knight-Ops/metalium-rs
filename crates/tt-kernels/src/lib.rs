@@ -39,6 +39,7 @@ pub mod delta_rule;
 pub mod dm;
 pub mod fp16;
 pub mod fpu;
+mod free_list;
 pub mod graph;
 pub mod grouped_filter;
 pub mod hyper_fused;

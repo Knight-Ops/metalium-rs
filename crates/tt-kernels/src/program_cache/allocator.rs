@@ -1,6 +1,5 @@
 //! Where a program goes: a free run of the region, or one made by eviction.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::log::{Event, Outcome};
@@ -67,7 +66,7 @@ impl ProgramCache {
         }
         let bytes = (words.len() as u64 * 4).next_multiple_of(ALIGN);
         let at = self.free_run(bytes, held_too)?;
-        self.carve(at, bytes);
+        self.free.carve(at, bytes);
         self.resident.push(Resident {
             words: words.clone(),
             hash: h,
@@ -91,7 +90,7 @@ impl ProgramCache {
     /// nothing in flight names and the capture in progress does not hold (those no trace holds
     /// first) until one fits.
     pub(super) fn free_run(&mut self, bytes: u64, held_too: bool) -> Result<u64, CacheError> {
-        if let Some((&at, _)) = self.free.iter().find(|(_, &len)| len >= bytes) {
+        if let Some(at) = self.free.first_fit(bytes) {
             return Ok(at);
         }
         // Fast path for a single eviction: no allocation, and only the newly coalesced free run
@@ -178,23 +177,6 @@ impl ProgramCache {
         }
     }
 
-    /// Take `[at, at + bytes)` out of the free range that holds it.
-    pub(super) fn carve(&mut self, at: u64, bytes: u64) {
-        let (&start, &len) = self
-            .free
-            .range(..=at)
-            .next_back()
-            .filter(|(&s, &l)| s + l >= at + bytes)
-            .expect("the bytes are free");
-        self.free.remove(&start);
-        if at > start {
-            self.free.insert(start, at - start);
-        }
-        if start + len > at + bytes {
-            self.free.insert(at + bytes, start + len - at - bytes);
-        }
-    }
-
     /// Evict resident `i`. The last resident takes its index, and the hash index is mended for
     /// both, rather than rebuilt (a restore evicts many; a rebuild a time cost a 120-unit
     /// generation tens of milliseconds, `docs/plans/roadmap.md` item 1a). Returns the coalesced
@@ -218,7 +200,7 @@ impl ProgramCache {
             }
         }
         let bytes = (r.words.len() as u64 * 4).next_multiple_of(ALIGN);
-        let coalesced = release(&mut self.free, r.at, bytes);
+        let coalesced = self.free.release(r.at, bytes);
         self.stats.evictions += 1;
         if r.held > 0 {
             self.stats.held_evictions += 1;
@@ -227,21 +209,4 @@ impl ProgramCache {
         self.changes += 1;
         coalesced
     }
-}
-
-pub(super) fn release(free: &mut BTreeMap<u64, u64>, at: u64, len: u64) -> (u64, u64) {
-    let (mut at, mut len) = (at, len);
-    if let Some((&p, &plen)) = free.range(..at).next_back() {
-        if p + plen == at {
-            free.remove(&p);
-            at = p;
-            len += plen;
-        }
-    }
-    if let Some(&nlen) = free.get(&(at + len)) {
-        free.remove(&(at + len));
-        len += nlen;
-    }
-    free.insert(at, len);
-    (at, len)
 }
