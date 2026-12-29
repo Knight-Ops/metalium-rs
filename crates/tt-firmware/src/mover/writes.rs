@@ -214,10 +214,7 @@ fn multicast_l1(
     run: bool,
 ) -> Result<(), u32> {
     use tt_isa::noc::multicast::{corners_hi, registers_to};
-    const MCAST_TXN: TxnId = match TxnId::new(dm::TXN_NC_MCAST) {
-        Some(t) => t,
-        None => panic!(),
-    };
+    const MCAST_TXN: TxnId = noc::txn(dm::TXN_NC_MCAST);
     let w = WRITES.get();
     if w.niu != Niu::Noc1 {
         return Err(dm::error::DIRECTION);

@@ -7,6 +7,14 @@ use tt_isa::noc::niu::{self, initiator, Command, InFlight, Niu, RequestError, Tx
 
 const _: () = assert!(niu::NOC1_BASE <= u32::MAX as u64 && niu::NOC0_BASE < niu::NOC1_BASE);
 
+/// Transaction ID `id`, for a constant: one that does not exist fails the build.
+pub const fn txn(id: u8) -> TxnId {
+    match TxnId::new(id) {
+        Some(txn) => txn,
+        None => panic!(),
+    }
+}
+
 fn reg(niu: Niu, off: u64) -> *mut u32 {
     (niu.base() + off) as *mut u32
 }
@@ -427,7 +435,6 @@ pub fn issue_read(
 /// `txn`: [`issue_dram_on`] with the high address words a host address
 /// needs. Cold: host moves are not the per-tile path.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 pub fn issue_host(r: tt_isa::noc::niu::HostRequest, txn: TxnId) {
     use initiator::*;
     let niu = Niu::Noc0;

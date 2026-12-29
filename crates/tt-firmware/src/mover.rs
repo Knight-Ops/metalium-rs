@@ -30,44 +30,26 @@ include!("mover/list.rs");
 include!("mover/records.rs");
 include!("mover/replay.rs");
 
-const TXN: TxnId = match TxnId::new(if IS_NC { dm::TXN_NC } else { dm::TXN_B }) {
-    Some(t) => t,
-    None => panic!(),
-};
+const TXN: TxnId = noc::txn(if IS_NC { dm::TXN_NC } else { dm::TXN_B });
 /// The barrier's own requests, apart from the moves'.
-const BARRIER_TXN: TxnId = match TxnId::new(3) {
-    Some(t) => t,
-    None => panic!(),
-};
+const BARRIER_TXN: TxnId = noc::txn(3);
 /// A barrier release's multicasts: never waited on by ID (`noc::issue_multicast`).
-const RELEASE_TXN: TxnId = match TxnId::new(5) {
-    Some(t) => t,
-    None => panic!(),
-};
+const RELEASE_TXN: TxnId = noc::txn(5);
 /// RISCV B's prefetch reads (`record::GATHER_PREFETCH`): drained only by a `WAIT` with
 /// `dm::WAIT_PREFETCH`, and before a list is reported done.
-const PREFETCH_TXN: TxnId = match TxnId::new(dm::TXN_PREFETCH) {
-    Some(t) => t,
-    None => panic!(),
-};
+const PREFETCH_TXN: TxnId = noc::txn(dm::TXN_PREFETCH);
 
 /// RISCV B's trace fetches read ahead ([`fetch_ahead`]): drained only by B, before it runs the
 /// chunk they bring and at a list's end.
-const FETCH_TXN: TxnId = match TxnId::new(dm::TXN_FETCH) {
-    Some(t) => t,
-    None => panic!(),
-};
+const FETCH_TXN: TxnId = noc::txn(dm::TXN_FETCH);
 
 /// This mover's credits ([`credit`]): apart from its moves', so the wait for a credit's response
 /// is for the credit alone, and from the other mover's, since an ID's count is the tile's NIU's.
-const CREDIT_TXN: TxnId = match TxnId::new(if IS_NC {
+const CREDIT_TXN: TxnId = noc::txn(if IS_NC {
     dm::TXN_CREDIT_NC
 } else {
     dm::TXN_CREDIT_B
-}) {
-    Some(t) => t,
-    None => panic!(),
-};
+});
 
 fn rd(addr: u64) -> u32 {
     // SAFETY: every address used is an aligned word of the mover's mailbox, its

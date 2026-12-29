@@ -1,16 +1,12 @@
 // One list entry, whatever its op.
 
-/// Run one list entry: plain entries are issued without waiting; a transposed
-/// read waits for its own tile before rearranging it; a kernel or a wait entry
-/// first waits for everything before it.
-#[link_section = ".text.hot"]
-fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
-    // Reject the other mover's ops with explicit `const IS_NC` opcode lists before `Entry::decode`
-    // (which is inlined here) so LLVM dead-code-eliminates every decode branch this mover never
-    // runs. Unknown/retired ops fall through to `Entry::decode` and report `error::OP`.
-    if IS_NC
-        && matches!(
-            w[0],
+/// Whether `op` is one of the other mover's alone. Constant lists, not `Mover::permits`: with them
+/// the compiler drops every branch of `Entry::decode` this mover never runs (it is inlined in
+/// [`exec`]), and an op that is no op at all is left for `decode` to call `error::OP`.
+const fn refused(op: u32) -> bool {
+    if IS_NC {
+        matches!(
+            op,
             op::READ
                 | op::READ_TRANSPOSED
                 | op::READ_BROADCAST_COL
@@ -36,15 +32,27 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
                 | op::FILL_HALFWORDS
                 | op::LOOP
         )
-    {
-        return Err(dm::error::DIRECTION);
-    }
-    if !IS_NC
-        && matches!(
-            w[0],
+    } else {
+        matches!(
+            op,
             op::WRITE | op::WRITE_L1 | op::WRITE_L1_MCAST | op::CHECK_FLAGS | op::COMPACT
         )
-    {
+    }
+}
+const _: () = {
+    let mut op = 0;
+    while op <= OP_KINDS_LEN {
+        assert!(!(refused(op) && M.permits(op)), "refused and permitted");
+        op += 1;
+    }
+};
+
+/// Run one list entry: plain entries are issued without waiting; a transposed
+/// read waits for its own tile before rearranging it; a kernel or a wait entry
+/// first waits for everything before it.
+#[link_section = ".text.hot"]
+fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
+    if refused(w[0]) {
         return Err(dm::error::DIRECTION);
     }
     // B's peer read skips the general decode, as a GDDR read skips `exec` ([`read_l1`]).
