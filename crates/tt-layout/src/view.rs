@@ -4,7 +4,61 @@
 //! and adapting at the boundary later would mean a copy this crate is otherwise in a
 //! position to avoid.
 
-use crate::convert::HostDtype;
+use core::ops::Range;
+
+use crate::convert::{HostDtype, LayoutError};
+
+/// Where a view's elements are in its buffer.
+#[derive(Copy, Clone, Debug)]
+struct Axes {
+    dtype: HostDtype,
+    shape: [usize; 3],
+    strides: [isize; 3],
+    offset: usize,
+}
+
+impl Axes {
+    fn contiguous(dtype: HostDtype, shape: [usize; 3]) -> Self {
+        let [_, rows, cols] = shape;
+        Axes {
+            dtype,
+            shape,
+            strides: [(rows * cols) as isize, cols as isize, 1],
+            offset: 0,
+        }
+    }
+
+    /// Refuse axes that leave a buffer of `bytes`, which hand-built strides can do.
+    fn check(&self, bytes: usize) -> Result<(), LayoutError> {
+        if self.shape.contains(&0) {
+            return Ok(());
+        }
+        // The lowest and the highest index: each axis at whichever end its sign says.
+        let (mut low, mut high) = (self.offset as i128, self.offset as i128);
+        for (&extent, &stride) in self.shape.iter().zip(&self.strides) {
+            let reach = (extent - 1) as i128 * stride as i128;
+            low += reach.min(0);
+            high += reach.max(0);
+        }
+        let elements = bytes / self.dtype.bytes();
+        let index = if low < 0 { low } else { high };
+        if low < 0 || high >= elements as i128 {
+            return Err(LayoutError::OutsideBuffer { index, elements });
+        }
+        Ok(())
+    }
+
+    /// The bytes of one element, inside a buffer [`Axes::check`] has passed.
+    fn bytes_of(&self, [b, r, c]: [usize; 3]) -> Range<usize> {
+        let index = self.offset as isize
+            + b as isize * self.strides[0]
+            + r as isize * self.strides[1]
+            + c as isize * self.strides[2];
+        let width = self.dtype.bytes();
+        let start = index as usize * width;
+        start..start + width
+    }
+}
 
 /// A read-only view of a host tensor: `[batch, rows, cols]`.
 ///
@@ -12,23 +66,16 @@ use crate::convert::HostDtype;
 /// negative (a reversed axis). `offset` is the element index of `[0, 0, 0]`.
 #[derive(Copy, Clone, Debug)]
 pub struct TensorView<'a> {
-    pub(crate) data: &'a [u8],
-    pub(crate) dtype: HostDtype,
-    pub(crate) shape: [usize; 3],
-    pub(crate) strides: [isize; 3],
-    pub(crate) offset: usize,
+    data: &'a [u8],
+    axes: Axes,
 }
 
 impl<'a> TensorView<'a> {
     /// A view over a contiguous, row-major `[batch, rows, cols]` buffer.
     pub fn contiguous(data: &'a [u8], dtype: HostDtype, shape: [usize; 3]) -> Self {
-        let [_, rows, cols] = shape;
         TensorView {
             data,
-            dtype,
-            shape,
-            strides: [(rows * cols) as isize, cols as isize, 1],
-            offset: 0,
+            axes: Axes::contiguous(dtype, shape),
         }
     }
 
@@ -42,58 +89,50 @@ impl<'a> TensorView<'a> {
     ) -> Self {
         TensorView {
             data,
-            dtype,
-            shape,
-            strides,
-            offset,
+            axes: Axes {
+                dtype,
+                shape,
+                strides,
+                offset,
+            },
         }
     }
 
     pub fn shape(&self) -> [usize; 3] {
-        self.shape
+        self.axes.shape
     }
 
     pub fn dtype(&self) -> HostDtype {
-        self.dtype
+        self.axes.dtype
     }
 
-    /// Raw bits of one element, or `None` if the computed index falls outside the
-    /// buffer -- which a hand-built stride set can do.
-    pub(crate) fn element(&self, b: usize, r: usize, c: usize) -> Option<u32> {
-        let index = self.offset as isize
-            + b as isize * self.strides[0]
-            + r as isize * self.strides[1]
-            + c as isize * self.strides[2];
-        let index = usize::try_from(index).ok()?;
-        let width = self.dtype.bytes();
-        let start = index.checked_mul(width)?;
-        let bytes = self.data.get(start..start + width)?;
-        Some(match width {
-            4 => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            _ => u16::from_le_bytes([bytes[0], bytes[1]]) as u32,
-        })
+    /// Refuse a view that leaves its buffer: what [`TensorView::element`] relies on.
+    pub(crate) fn check(&self) -> Result<(), LayoutError> {
+        self.axes.check(self.data.len())
+    }
+
+    /// Raw bits of the element at `[batch, row, col]`.
+    pub(crate) fn element(&self, at: [usize; 3]) -> u32 {
+        match self.data[self.axes.bytes_of(at)] {
+            [a, b, c, d] => u32::from_le_bytes([a, b, c, d]),
+            [a, b] => u16::from_le_bytes([a, b]).into(),
+            _ => unreachable!("a dtype of 2 or 4 bytes"),
+        }
     }
 }
 
 /// A writable view, used as the destination of [`crate::detilize`].
 #[derive(Debug)]
 pub struct TensorViewMut<'a> {
-    pub(crate) data: &'a mut [u8],
-    pub(crate) dtype: HostDtype,
-    pub(crate) shape: [usize; 3],
-    pub(crate) strides: [isize; 3],
-    pub(crate) offset: usize,
+    data: &'a mut [u8],
+    axes: Axes,
 }
 
 impl<'a> TensorViewMut<'a> {
     pub fn contiguous(data: &'a mut [u8], dtype: HostDtype, shape: [usize; 3]) -> Self {
-        let [_, rows, cols] = shape;
         TensorViewMut {
             data,
-            dtype,
-            shape,
-            strides: [(rows * cols) as isize, cols as isize, 1],
-            offset: 0,
+            axes: Axes::contiguous(dtype, shape),
         }
     }
 
@@ -106,37 +145,31 @@ impl<'a> TensorViewMut<'a> {
     ) -> Self {
         TensorViewMut {
             data,
-            dtype,
-            shape,
-            strides,
-            offset,
+            axes: Axes {
+                dtype,
+                shape,
+                strides,
+                offset,
+            },
         }
     }
 
     pub fn shape(&self) -> [usize; 3] {
-        self.shape
+        self.axes.shape
     }
 
     pub fn dtype(&self) -> HostDtype {
-        self.dtype
+        self.axes.dtype
     }
 
-    pub(crate) fn set_element(&mut self, b: usize, r: usize, c: usize, bits: u32) {
-        let index = self.offset as isize
-            + b as isize * self.strides[0]
-            + r as isize * self.strides[1]
-            + c as isize * self.strides[2];
-        let Ok(index) = usize::try_from(index) else {
-            return;
-        };
-        let width = self.dtype.bytes();
-        let Some(start) = index.checked_mul(width) else {
-            return;
-        };
-        let Some(slot) = self.data.get_mut(start..start + width) else {
-            return;
-        };
-        match width {
+    /// Refuse a view that leaves its buffer: what [`TensorViewMut::set_element`] relies on.
+    pub(crate) fn check(&self) -> Result<(), LayoutError> {
+        self.axes.check(self.data.len())
+    }
+
+    pub(crate) fn set_element(&mut self, at: [usize; 3], bits: u32) {
+        let slot = &mut self.data[self.axes.bytes_of(at)];
+        match slot.len() {
             4 => slot.copy_from_slice(&bits.to_le_bytes()),
             _ => slot.copy_from_slice(&(bits as u16).to_le_bytes()),
         }
