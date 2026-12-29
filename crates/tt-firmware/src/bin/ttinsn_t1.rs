@@ -87,8 +87,10 @@ unsafe fn try_push(code: u64, code_len: u32, loops: &[(u32, u32, u32)]) -> bool 
     // SAFETY: fixed aligned scratch word.
     let word = unsafe { l1_read32(MODE) };
     match word & 0xff {
-        MODE_BAKED => baked(code, code_len, loops.len() as u32),
-        MODE_TRANSLATE => translated(code, code_len, loops, word),
+        // SAFETY: the runner's checked program, as this function's caller guarantees.
+        MODE_BAKED => unsafe { baked(code, code_len, loops.len() as u32) },
+        // SAFETY: as above.
+        MODE_TRANSLATE => unsafe { translated(code, code_len, loops, word) },
         MODE_SELFTEST => {
             selftest();
             true
@@ -104,12 +106,19 @@ unsafe fn try_push(code: u64, code_len: u32, loops: &[(u32, u32, u32)]) -> bool 
 /// events and must not be what is measured. The host then checks the whole
 /// program by comparing every row of its result against the same binary's own
 /// push.
+///
+/// # Safety
+///
+/// As [`try_push`].
 unsafe fn baked(code: u64, code_len: u32, loops: u32) -> bool {
     for p in PROGRAMS.iter() {
         if p.code_len != code_len || p.loops != loops || code_len == 0 {
             continue;
         }
-        let at = |k: usize| unsafe { l1_read32(code + 4 * k as u64) };
+        let at = |k: usize| {
+            // SAFETY: a word of the runner's checked program: below, `k` is under `code_len`.
+            unsafe { l1_read32(code + 4 * k as u64) }
+        };
         let n = code_len as usize;
         // The first and last (up to) four words.
         let same = (0..p.head.len()).all(|k| at(k) == p.head[k])
@@ -129,6 +138,10 @@ unsafe fn baked(code: u64, code_len: u32, loops: u32) -> bool {
 
 /// Translate the staged program into fused code, invalidate T1's instruction
 /// cache so the new code is what is fetched, and call it.
+///
+/// # Safety
+///
+/// As [`try_push`].
 unsafe fn translated(code: u64, code_len: u32, loops: &[(u32, u32, u32)], word: u32) -> bool {
     let timed = word & FLAG_TIME != 0;
     // SAFETY: a CSR read; only when the host says this is silicon.
@@ -171,7 +184,7 @@ unsafe fn translated(code: u64, code_len: u32, loops: &[(u32, u32, u32)], word: 
 /// (so its lines are cached); rewritten to `a0 = 2` and called *without*
 /// invalidating (a stale cache returns 1); then invalidated and called (must
 /// return 2). The three results go to the scratch block.
-unsafe fn selftest() {
+fn selftest() {
     // SAFETY: this image owns the buffer; the code is `a0 = value; ret`.
     unsafe {
         ttinsn::write_return_value(CODE_BUFFER, 1);

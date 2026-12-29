@@ -42,7 +42,7 @@ pub unsafe fn invalidate_icache(last_written: u64, mask: u32) {
     }
     for _ in 0..24 {
         // SAFETY: a no-op; not `spin_loop`, whose `pause` Blackhole lacks.
-        unsafe { core::arch::asm!("nop") };
+        unsafe { core::arch::asm!("nop", options(nostack, preserves_flags)) };
     }
 }
 

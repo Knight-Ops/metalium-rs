@@ -145,28 +145,36 @@ fn copy_words(
 
 /// 16 words from `src` to `dst`: all the loads, then all the stores, so the
 /// loads overlap (a call to `memcpy` cost more than the copy).
+///
+/// # Safety
+///
+/// Both are sixteen aligned words of L1.
 #[inline(always)]
 unsafe fn copy16(src: *const u32, dst: *mut u32) {
-    let w: [u32; 16] = [
-        core::ptr::read_volatile(src),
-        core::ptr::read_volatile(src.add(1)),
-        core::ptr::read_volatile(src.add(2)),
-        core::ptr::read_volatile(src.add(3)),
-        core::ptr::read_volatile(src.add(4)),
-        core::ptr::read_volatile(src.add(5)),
-        core::ptr::read_volatile(src.add(6)),
-        core::ptr::read_volatile(src.add(7)),
-        core::ptr::read_volatile(src.add(8)),
-        core::ptr::read_volatile(src.add(9)),
-        core::ptr::read_volatile(src.add(10)),
-        core::ptr::read_volatile(src.add(11)),
-        core::ptr::read_volatile(src.add(12)),
-        core::ptr::read_volatile(src.add(13)),
-        core::ptr::read_volatile(src.add(14)),
-        core::ptr::read_volatile(src.add(15)),
-    ];
+    // SAFETY: the sixteen words the caller guarantees.
+    let w: [u32; 16] = unsafe {
+        [
+            core::ptr::read_volatile(src),
+            core::ptr::read_volatile(src.add(1)),
+            core::ptr::read_volatile(src.add(2)),
+            core::ptr::read_volatile(src.add(3)),
+            core::ptr::read_volatile(src.add(4)),
+            core::ptr::read_volatile(src.add(5)),
+            core::ptr::read_volatile(src.add(6)),
+            core::ptr::read_volatile(src.add(7)),
+            core::ptr::read_volatile(src.add(8)),
+            core::ptr::read_volatile(src.add(9)),
+            core::ptr::read_volatile(src.add(10)),
+            core::ptr::read_volatile(src.add(11)),
+            core::ptr::read_volatile(src.add(12)),
+            core::ptr::read_volatile(src.add(13)),
+            core::ptr::read_volatile(src.add(14)),
+            core::ptr::read_volatile(src.add(15)),
+        ]
+    };
     for (i, v) in w.into_iter().enumerate() {
-        core::ptr::write_volatile(dst.add(i), v);
+        // SAFETY: as above.
+        unsafe { core::ptr::write_volatile(dst.add(i), v) };
     }
 }
 

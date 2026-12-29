@@ -566,22 +566,27 @@ unsafe fn until_free(command: *mut u32, txn: TxnId) {
     #[cfg(not(feature = "profile"))]
     {
         let _ = txn;
-        while read_volatile(command) & 1 != 0 {}
+        // SAFETY: the caller guarantees an initiator's register, which reads without effect.
+        while unsafe { read_volatile(command) } & 1 != 0 {}
     }
+    // SAFETY: as above.
     #[cfg(feature = "profile")]
-    if read_volatile(command) & 1 != 0 {
+    if unsafe { read_volatile(command) } & 1 != 0 {
         // Not a Rust call: though rarely made, one would have every path that reads inlined
         // save its registers around it, in an image that has no room for that.
-        core::arch::asm!(
-            "jal t0, {wait}",
-            wait = sym wait_free,
-            inout("t1") command => _,
-            inout("t2") txn.index() => _,
-            out("t0") _,
-            out("t3") _,
-            out("t4") _,
-            options(nostack),
-        );
+        // SAFETY: `wait_free` returns through `t0`, and changes the registers named here alone.
+        unsafe {
+            core::arch::asm!(
+                "jal t0, {wait}",
+                wait = sym wait_free,
+                inout("t1") command => _,
+                inout("t2") txn.index() => _,
+                out("t0") _,
+                out("t3") _,
+                out("t4") _,
+                options(nostack),
+            )
+        };
     }
 }
 

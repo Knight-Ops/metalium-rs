@@ -3,9 +3,12 @@ use tt_isa::dataflow::{self, Action, Channel, Endpoint, Release, Stream};
 use tt_isa::{dm, mailbox};
 
 fn read(address: u64) -> u32 {
+    // SAFETY: every address in this module is an aligned L1 word: a role's or a mover's mailbox, or a
+    // word of the stream protocol (`tt_isa::dataflow`).
     unsafe { l1_read32(address) }
 }
 fn write(address: u64, value: u32) {
+    // SAFETY: as `read`.
     unsafe { l1_write32(address, value) }
 }
 

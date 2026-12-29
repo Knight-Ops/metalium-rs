@@ -169,8 +169,8 @@ where
         // one. The host writes the whole descriptor and program before the new
         // generation, and the poll goes through a fence, since nothing the NoC
         // writes invalidates the L0 data cache (`MemoryOrdering.md:59`).
-        // SAFETY: fixed aligned mailbox locations inside L1.
         let tracing = || {
+            // SAFETY: a fixed aligned mailbox location inside L1.
             cfg!(feature = "profile")
                 && unsafe { l1_read32(mb.trace()) } & mailbox::trace_word::RUNS != 0
         };
@@ -204,23 +204,26 @@ where
     Thread: TensixThread,
     Riscv: PushesTo<Thread>,
 {
-    // SAFETY: fixed, aligned mailbox locations written by the host before this core
-    // left reset (or, resident, before it wrote the new generation).
-    let thread = unsafe { l1_read32(mb.thread_index()) };
-    let fmt = unsafe { l1_read32(mb.dst_access_fmt()) };
+    let read = |at: u64| {
+        // SAFETY: only given fixed, aligned words of the mailbox, which the host wrote before this
+        // core left reset (or, resident, before it wrote the new generation).
+        unsafe { l1_read32(at) }
+    };
+    let thread = read(mb.thread_index());
+    let fmt = read(mb.dst_access_fmt());
     // A loop header leads the program where its length says so
     // (`mailbox::loops::LOOPED`).
-    let program_len_word = unsafe { l1_read32(mb.program_len()) };
+    let program_len_word = read(mb.program_len());
     let streamed = program_len_word & tt_isa::dataflow::STREAMED != 0;
     let looped = program_len_word & mailbox::loops::LOOPED != 0;
     let paramed = program_len_word & mailbox::params::PARAMED != 0;
     // Fused `.ttinsn` code (`crate::fused`): the math role's only, its loops in the code.
     let fused_code = program_len_word & tt_isa::ttinsn::FUSED != 0;
     let program_len = program_len_word & tt_isa::dataflow::LENGTH_MASK;
-    let dump_first = unsafe { l1_read32(mb.dump_row_first()) };
-    let dump_rows = unsafe { l1_read32(mb.dump_row_count()) };
+    let dump_first = read(mb.dump_row_first());
+    let dump_rows = read(mb.dump_row_count());
     let trace_word = if cfg!(feature = "profile") {
-        unsafe { l1_read32(mb.trace()) }
+        read(mb.trace())
     } else {
         0
     };
@@ -231,10 +234,9 @@ where
         trace_word & mailbox::trace_word::BATCHES != 0,
         Thread::INDEX,
     );
-    let mut push_window = unsafe { l1_read32(mb.push_window()) };
-    let program_addr = unsafe { l1_read32(mb.program_addr()) } as u64;
-    // SAFETY: as above.
-    if unsafe { l1_read32(mb.unwedge()) } != 0 {
+    let mut push_window = read(mb.push_window());
+    let program_addr = read(mb.program_addr()) as u64;
+    if read(mb.unwedge()) != 0 {
         unwedge();
     }
 
@@ -541,7 +543,11 @@ where
     Riscv: PushesTo<Thread>,
 {
     use tt_isa::{dataflow, dm};
-    let read = |index| unsafe { l1_read32(program + index * 4) };
+    let read = |index| {
+        // SAFETY: a word of the staged program, which `run_once` placed inside the program region or
+        // cache; every index is checked against `words`, its length, first.
+        unsafe { l1_read32(program + index * 4) }
+    };
     if words < 4 || read(0) != dataflow::VERSION || read(3) != Thread::INDEX {
         return Err(dm::error::PROGRAM);
     }

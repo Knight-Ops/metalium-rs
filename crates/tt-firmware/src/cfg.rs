@@ -9,6 +9,8 @@ use tt_isa::cfg::{ConfigBank, ConfigField, ThreadConfigField};
 /// The Tensix backend must be out of soft reset.
 #[inline]
 pub unsafe fn read_config_word(field: ConfigField, bank: ConfigBank) -> u32 {
+    // SAFETY: a word of the configuration aperture, its address from the generated field table; the
+    // caller guarantees the backend is out of reset.
     unsafe { core::ptr::read_volatile(field.riscv_address(bank) as *const u32) }
 }
 
@@ -54,6 +56,7 @@ pub unsafe fn write_config_field(field: ConfigField, bank: ConfigBank, value: u3
 pub unsafe fn read_thread_config(field: ThreadConfigField, thread: u32) -> u16 {
     // The entry is 32 bits wide with the value in the low half; read the word
     // and narrow, rather than issuing a 16-bit load against an MMIO region.
+    // SAFETY: as `read_config_word`, for a `thread` the caller guarantees is one of the three.
     let word = unsafe { core::ptr::read_volatile(field.riscv_read_address(thread) as *const u32) };
     field.extract(word as u16)
 }
