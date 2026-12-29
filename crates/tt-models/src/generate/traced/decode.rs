@@ -1,7 +1,5 @@
 //! Tokens after a prompt: one at a time, chosen or chosen again, in rounds, and whole generations.
 
-use std::time::Instant;
-
 use burn_tt::{InputPayload, OutputPayload};
 
 use super::super::decoder::FixedShapeDecoder;
@@ -191,24 +189,10 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             Sampler::Sample { seed, .. } => Draws::new(seed),
             Sampler::Greedy => Draws::new(0),
         };
-        let mut out = Tokens {
-            times: Vec::with_capacity(steps),
-            readback: Vec::with_capacity(steps),
-            tokens: Vec::with_capacity(steps),
-        };
-        let (t0, r0) = (Instant::now(), burn_tt::profile::readback_took());
-        let mut next = self.prefill_token(prompt, &mut draws)?;
-        out.times.push(t0.elapsed());
-        out.readback.push(burn_tt::profile::readback_took() - r0);
-        out.tokens.push(next);
-        for step in 1..steps {
-            let (t0, r0) = (Instant::now(), burn_tt::profile::readback_took());
-            next = self.decode_token(next, prompt.len() + step - 1, &mut draws)?;
-            out.times.push(t0.elapsed());
-            out.readback.push(burn_tt::profile::readback_took() - r0);
-            out.tokens.push(next);
-        }
-        Ok(out)
+        Tokens::timed(steps, |step, token| match step {
+            0 => self.prefill_token(prompt, &mut draws),
+            _ => self.decode_token(token, prompt.len() + step - 1, &mut draws),
+        })
     }
 
     /// One token at `position` (every earlier position already fed): the logits after it, from

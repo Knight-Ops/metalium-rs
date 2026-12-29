@@ -143,6 +143,30 @@ pub struct Tokens {
     pub tokens: Vec<i32>,
 }
 
+impl Tokens {
+    /// `steps` tokens, each timed: `next(step, token)` chooses the one of `step` after `token`, the one
+    /// before it (of step 0, which reads the prompt, no token).
+    pub(crate) fn timed(
+        steps: usize,
+        mut next: impl FnMut(usize, i32) -> Result<i32, GenerateError>,
+    ) -> Result<Self, GenerateError> {
+        let mut out = Self {
+            times: Vec::with_capacity(steps),
+            readback: Vec::with_capacity(steps),
+            tokens: Vec::with_capacity(steps),
+        };
+        let mut token = 0;
+        for step in 0..steps {
+            let (t0, r0) = (Instant::now(), burn_tt::profile::readback_took());
+            token = next(step, token)?;
+            out.times.push(t0.elapsed());
+            out.readback.push(burn_tt::profile::readback_took() - r0);
+            out.tokens.push(token);
+        }
+        Ok(out)
+    }
+}
+
 pub(crate) fn read<B: Backend>(logits: Tensor<B, 2>) -> Vec<f32> {
     try_read(logits).unwrap_or_else(|e| panic!("{e}"))
 }

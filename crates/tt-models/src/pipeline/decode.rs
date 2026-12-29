@@ -316,22 +316,9 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
     /// `steps` greedy tokens after `prompt`, only the tokens read back.
     pub fn generate_tokens(&self, prompt: &[i32], steps: usize) -> Result<Tokens, GenerateError> {
         check_request(prompt, steps, self.shapes.max_len)?;
-        let mut out = Tokens {
-            times: Vec::with_capacity(steps),
-            readback: Vec::with_capacity(steps),
-            tokens: Vec::with_capacity(steps),
-        };
-        let mut next = 0;
-        for step in 0..steps {
-            let (t0, r0) = (Instant::now(), burn_tt::profile::readback_took());
-            next = match step {
-                0 => self.prefill_token(prompt)?,
-                _ => self.decode_token(next, prompt.len() + step - 1)?,
-            };
-            out.times.push(t0.elapsed());
-            out.readback.push(burn_tt::profile::readback_took() - r0);
-            out.tokens.push(next);
-        }
-        Ok(out)
+        Tokens::timed(steps, |step, token| match step {
+            0 => self.prefill_token(prompt),
+            _ => self.decode_token(token, prompt.len() + step - 1),
+        })
     }
 }
