@@ -1,23 +1,15 @@
 //! Loading the checkpoints, and the model as inference stores it under a numeric contract.
 
-use burn::module::{Module, ModuleMapper, Param};
+use burn::module::Module;
 use burn::tensor::backend::Backend;
-use burn::tensor::{DType, Tensor};
+use burn::tensor::DType;
 
 use super::config::{LlamaConfig, Precision, SMOLLM2_135M, SMOLLM2_1_7B_INSTRUCT};
 use super::Llama;
 #[cfg(doc)]
 use crate::generate::FixedShapeDecoder;
 use crate::load::{load_safetensors, weights_path, Layout, LoadError, Loaded};
-
-/// Widens every float parameter to F32.
-struct ToF32;
-
-impl<B: Backend> ModuleMapper<B> for ToF32 {
-    fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
-        param.map(|t| t.cast(DType::F32))
-    }
-}
+use crate::nn::ToF32;
 
 impl<B: Backend> Llama<B> {
     /// A pretrained Llama-architecture checkpoint (`cargo xtask fetch-weights --model <weights>`)

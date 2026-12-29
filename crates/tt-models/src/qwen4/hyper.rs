@@ -12,10 +12,12 @@
 //! of it is computed in F32, as the reference's F32 model does.
 
 use burn::module::{Module, Param};
-use burn::nn::{Linear, LinearConfig};
+use burn::nn::Linear;
 use burn::tensor::activation::{sigmoid, silu};
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Int, Tensor};
+
+use crate::nn::linear;
 
 /// An RMSNorm over groups of `group` features (`Qwen4MoeTextRMSNorm` with `group_size`), its scale
 /// `1 + weight` per feature, in F32.
@@ -83,10 +85,6 @@ impl<B: Backend> GroupedNorm<B> {
 /// reshaping (a tile's rows): below it the reshape's copy is small and the slices' extra ops
 /// cost more (the dummy's Qwen4 decode step, four layers: 258 ops reshaped, 304 sliced).
 const SLICED_ROWS: usize = 32;
-
-fn linear<B: Backend>(inp: usize, out: usize, device: &B::Device) -> Linear<B> {
-    LinearConfig::new(inp, out).with_bias(false).init(device)
-}
 
 /// One block's read from the streams (`attn_hyper_connection`, `mlp_hyper_connection`), or the
 /// model's last read (`hyper_connection_mixer`), which has no `block_inject_weight`.

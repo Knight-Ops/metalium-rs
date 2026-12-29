@@ -50,6 +50,7 @@ use burn::tensor::{DType, Int, Tensor};
 
 use crate::generate::{eager, EagerDecoder, Generation};
 use crate::llama::Precision;
+use crate::nn::linear;
 use crate::rope::Rope;
 
 pub use attention::GatedAttention;
@@ -65,10 +66,8 @@ pub(crate) use fixed::At;
 pub use fixed::UnmaskedPadding;
 pub use hybrid_cache::HybridCache;
 pub use layer::{Layer, Mlp};
-pub(crate) use loader::ToF32;
 pub(crate) use norm::rms;
 pub use norm::{CenteredNorm, GatedNorm};
-pub(crate) use projection::linear;
 
 /// What one layer keeps between steps.
 #[derive(Clone, Debug)]

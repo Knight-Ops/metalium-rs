@@ -1,7 +1,7 @@
 //! One pre-norm layer: grouped-query attention and the MLP, their projections apart or fused.
 
 use burn::module::{Module, Param};
-use burn::nn::{Linear, LinearConfig, RmsNorm, RmsNormConfig};
+use burn::nn::{Linear, RmsNorm, RmsNormConfig};
 use burn::tensor::activation::silu;
 use burn::tensor::backend::Backend;
 use burn::tensor::module::attention;
@@ -10,11 +10,8 @@ use burn::tensor::{DType, Tensor};
 
 use super::cache::Write;
 use super::config::LlamaConfig;
+use crate::nn::{linear, project};
 use crate::rope::Rope;
-
-pub(super) fn linear<B: Backend>(inp: usize, out: usize, device: &B::Device) -> Linear<B> {
-    LinearConfig::new(inp, out).with_bias(false).init(device)
-}
 
 pub(super) fn rms_norm<B: Backend>(cfg: &LlamaConfig, device: &B::Device) -> RmsNorm<B> {
     RmsNormConfig::new(cfg.hidden)
@@ -172,19 +169,6 @@ pub(crate) fn project_into<B: Backend>(
     match &linear.bias {
         Some(b) => y + b.val().cast(stream).unsqueeze(),
         None => y,
-    }
-}
-
-/// `x @ W` for a projection, computed in the weight's own dtype: the activation is cast in and the
-/// result cast back to the residual stream's dtype, so matrices held in different formats (F32,
-/// BF16, F16, block floating point) share one stream.
-pub(crate) fn project<B: Backend>(x: Tensor<B, 3>, linear: &Linear<B>) -> Tensor<B, 3> {
-    let stream = x.dtype();
-    let weight = linear.weight.val().dtype();
-    if weight == stream {
-        linear.forward(x)
-    } else {
-        linear.forward(x.cast(weight)).cast(stream)
     }
 }
 

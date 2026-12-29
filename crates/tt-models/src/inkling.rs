@@ -56,6 +56,7 @@ use burn::tensor::backend::Backend;
 use burn::tensor::{Distribution, Tensor, TensorData};
 
 pub use crate::moe::{top_k_ids, Routing};
+use crate::nn::linear;
 
 mod attention;
 mod config;
@@ -79,7 +80,7 @@ pub use eager::State;
 pub use expert_bank::{Expert, ExpertBank, Projection};
 pub use fixed::InklingCache;
 pub use moe::{moe_experts, route, set_routed_experts, DenseChunk, Moe};
-use primitives::{linear, param};
+use primitives::param;
 pub use primitives::{Norm, Ones, Scale};
 pub use residual::{attention_residual, Controllers, Gate};
 

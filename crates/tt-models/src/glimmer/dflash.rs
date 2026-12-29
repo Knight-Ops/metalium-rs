@@ -39,10 +39,9 @@ use burn::tensor::backend::Backend;
 use burn::tensor::{Bool, Distribution, Tensor};
 
 use super::grouped_attention;
-use crate::gemma4::{Norm, ToF32};
-use crate::llama::project;
+use crate::gemma4::Norm;
 use crate::load::{load_safetensors, weights_path, Layout, LoadError, Loaded};
-use crate::qwen35::linear;
+use crate::nn::{linear, project, ToF32OnHost};
 use crate::rope::Rope;
 
 pub use drafter::{Context, DFlashDrafter, GlimmerVerifier, Lattice, Read};
@@ -353,7 +352,7 @@ impl<B: Backend> DFlash<B> {
                 ignore: &|_| false,
             },
         )?;
-        Ok((model.map(&mut ToF32), loaded))
+        Ok((model.map(&mut ToF32OnHost), loaded))
     }
 
     pub fn config(&self) -> &DFlashConfig {

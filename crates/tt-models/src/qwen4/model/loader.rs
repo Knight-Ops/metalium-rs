@@ -17,8 +17,8 @@ use super::{experts_format, storage_plan, Qwen4};
 use crate::llama::Precision;
 use crate::load::{load_mapped_shards, weights_files, LoadError, Loaded};
 use crate::moe::{DenseExperts, ExpertLayout, LaidOut};
+use crate::nn::ToF32;
 use crate::quant::Format;
-use crate::qwen35::ToF32;
 
 /// The experts' layout of a whole model: two halves, each closed by a zero block, or plain.
 fn halves_or_none(halves: bool) -> Zeros {

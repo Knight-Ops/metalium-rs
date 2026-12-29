@@ -33,8 +33,8 @@ use burn::tensor::{Bool, DType, Int, Tensor};
 
 use super::Qwen4Config;
 use crate::chosen_keys::chosen;
-use crate::llama::project;
-use crate::qwen35::{linear, CenteredNorm};
+use crate::nn::{linear, project};
+use crate::qwen35::CenteredNorm;
 use crate::rope::Rope;
 
 /// One attention layer's indexer. Its parameters are the checkpoint's `self_attn.indexer.*`.

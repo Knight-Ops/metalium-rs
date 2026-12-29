@@ -10,10 +10,11 @@ use burn::tensor::{Bool, Int, Tensor};
 
 use super::config::Qwen35Config;
 use super::norm::CenteredNorm;
-use super::projection::{concat, linear, split_columns};
+use super::projection::{concat, split_columns};
 use crate::chosen_keys::{ChosenKeys, BY_ROW};
 use crate::kv_cache::FixedWrite;
-use crate::llama::{project, repeat_kv};
+use crate::llama::repeat_kv;
+use crate::nn::{linear, project};
 use crate::rope::Rope;
 
 /// Full attention with q/k norms, partial rotary embeddings and a sigmoid output gate.

@@ -10,10 +10,10 @@ use super::attention::{GatedAttention, Reads};
 use super::config::Qwen35Config;
 use super::delta_net::GatedDeltaNet;
 use super::norm::CenteredNorm;
-use super::projection::{concat, linear, split_columns};
+use super::projection::{concat, split_columns};
 use super::LayerState;
 use crate::kv_cache::FixedWrite;
-use crate::llama::project;
+use crate::nn::{linear, project};
 use crate::rope::Rope;
 
 #[derive(Module, Debug)]

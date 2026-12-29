@@ -49,11 +49,11 @@ use burn::nn::{Embedding, EmbeddingConfig, Linear};
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Int, Tensor, TensorData};
 
-use crate::gemma4::{Norm, ToF32};
+use crate::gemma4::Norm;
 use crate::generate::{eager, EagerDecoder, Generation};
-use crate::llama::{project, Precision};
+use crate::llama::Precision;
 use crate::load::{load_safetensors_shards, weights_files, Layout, LoadError, Loaded};
-use crate::qwen35::linear;
+use crate::nn::{linear, project, ToF32OnHost};
 use crate::rope::Rope;
 
 pub use config::{GlimmerConfig, MUSE_GLIMMER_1_5, MUSE_GLIMMER_1_5_FILES};
@@ -166,9 +166,13 @@ impl<B: Backend> Glimmer<B> {
     /// instead (the same values, without holding the 1.3-billion-entry table twice).
     fn widened(self) -> Self {
         Self {
-            layers: self.layers.into_iter().map(|l| l.map(&mut ToF32)).collect(),
-            norm: self.norm.map(&mut ToF32),
-            lm_head: self.lm_head.map(&mut ToF32),
+            layers: self
+                .layers
+                .into_iter()
+                .map(|l| l.map(&mut ToF32OnHost))
+                .collect(),
+            norm: self.norm.map(&mut ToF32OnHost),
+            lm_head: self.lm_head.map(&mut ToF32OnHost),
             ..self
         }
     }

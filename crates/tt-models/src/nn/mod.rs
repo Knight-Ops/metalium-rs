@@ -1,0 +1,10 @@
+//! What the language models are built of alike: projections, norms, feed-forwards, eager key/value
+//! caches, and the mappers their checkpoints are widened by. A part here has several users and names
+//! none of them; where two models compute the same thing in another order, or round it elsewhere,
+//! each keeps its own code, since the order is what their traces and their bits are.
+
+mod linear;
+mod mapper;
+
+pub(crate) use linear::{linear, linear_with_bias, project};
+pub(crate) use mapper::{ToF32, ToF32OnHost};

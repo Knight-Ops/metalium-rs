@@ -1,13 +1,8 @@
 //! What the layers are built of: initialisers, RMS norms, clips, caps and scales.
 
 use burn::module::{Module, Param};
-use burn::nn::{Linear, LinearConfig};
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Distribution, Tensor};
-
-pub(super) fn linear<B: Backend>(inp: usize, out: usize, device: &B::Device) -> Linear<B> {
-    LinearConfig::new(inp, out).with_bias(false).init(device)
-}
 
 pub(super) fn param<B: Backend, const D: usize>(
     shape: [usize; D],

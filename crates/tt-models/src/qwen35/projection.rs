@@ -1,13 +1,9 @@
-//! Projections without a bias: made, joined into one matrix, and a joined product cut into its parts.
+//! Projections joined into one matrix, and a joined product cut into its parts.
 
 use burn::module::Param;
-use burn::nn::{Linear, LinearConfig};
+use burn::nn::Linear;
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Tensor, TensorData};
-
-pub(crate) fn linear<B: Backend>(inp: usize, out: usize, device: &B::Device) -> Linear<B> {
-    LinearConfig::new(inp, out).with_bias(false).init(device)
-}
 
 /// The projections `parts` (no bias) as one, their weights side by side along the outputs.
 pub(super) fn concat<B: Backend>(parts: &[Linear<B>]) -> Linear<B> {

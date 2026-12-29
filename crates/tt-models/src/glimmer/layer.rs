@@ -9,10 +9,11 @@ use burn::tensor::ops::AttentionModuleOptions;
 use burn::tensor::{Bool, DType, Tensor};
 
 use super::config::GlimmerConfig;
-use crate::gemma4::{mask, Norm, ToF32};
-use crate::llama::{project, Precision};
+use crate::gemma4::{mask, Norm};
+use crate::llama::Precision;
 use crate::load::{load_safetensors_shards, weights_files, Layout, LoadError, Loaded};
-use crate::qwen35::{linear, CenteredNorm};
+use crate::nn::{linear, project, ToF32OnHost};
+use crate::qwen35::CenteredNorm;
 use crate::rope::Rope;
 
 #[derive(Module, Debug)]
@@ -259,7 +260,7 @@ impl<B: Backend> Layer<B> {
         )?;
         let layer = match precision {
             Precision::Bf16 => layer,
-            Precision::F32 => layer.map(&mut ToF32),
+            Precision::F32 => layer.map(&mut ToF32OnHost),
         };
         Ok((layer, loaded))
     }

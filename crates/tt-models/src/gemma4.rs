@@ -32,16 +32,17 @@
 //! checkpoint's BF16 and each looked-up row is widened (exactly), so the 2.8-billion-entry
 //! per-layer table is not held at twice its size; the output head is the token table widened.
 
-use burn::module::{Module, ModuleMapper, Param};
-use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig};
+use burn::module::{Module, Param};
+use burn::nn::{Embedding, EmbeddingConfig, Linear};
 use burn::tensor::backend::Backend;
 use burn::tensor::module::attention;
 use burn::tensor::ops::AttentionModuleOptions;
 use burn::tensor::{Bool, DType, Int, Tensor, TensorData};
 
 use crate::generate::{eager, EagerDecoder, Generation};
-use crate::llama::{project, repeat_kv, Precision};
+use crate::llama::{repeat_kv, Precision};
 use crate::load::{load_safetensors, weights_files, Layout, LoadError, Loaded};
+use crate::nn::{linear, project, ToF32OnHost};
 use crate::qwen35::rms;
 use crate::rope::{frequencies, Rope};
 
@@ -159,10 +160,6 @@ impl Gemma4Config {
             self.kv_source(i);
         }
     }
-}
-
-fn linear<B: Backend>(inp: usize, out: usize, device: &B::Device) -> Linear<B> {
-    LinearConfig::new(inp, out).with_bias(false).init(device)
 }
 
 /// An RMSNorm scaling by `weight` (none when absent), in F32, returned in `x`'s dtype.
@@ -438,28 +435,6 @@ pub struct Gemma4<B: Backend> {
     config: Gemma4Config,
 }
 
-/// Widens every float parameter to F32, on its data (exact), lazily: a freshly loaded burn-tt
-/// tensor is still on the host, and the widened one stays there until its first use uploads it, so
-/// a parameter [`Gemma4::with_bf16_weights`] stores BF16 next never reaches the card in F32. (A
-/// `cast` would widen on the host too since 2026-11-12, roadmap W1's defect 4, but uploads its
-/// result at once, every matrix in F32 queued for the card: `step261_gemma4` was killed at its 40 GB
-/// host cap that way, 2026-11-12.)
-pub(crate) struct ToF32;
-
-fn widen<B: Backend, const D: usize>(t: Tensor<B, D>) -> Tensor<B, D> {
-    if t.dtype() == DType::F32 {
-        return t;
-    }
-    let device = t.device();
-    Tensor::from_data(t.into_data().convert::<f32>(), (&device, DType::F32))
-}
-
-impl<B: Backend> ModuleMapper<B> for ToF32 {
-    fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
-        param.map(widen)
-    }
-}
-
 impl<B: Backend> Gemma4<B> {
     /// The architecture `config` describes, with its initialiser's weights.
     pub fn new(config: &Gemma4Config, device: &B::Device) -> Self {
@@ -519,10 +494,14 @@ impl<B: Backend> Gemma4<B> {
     /// widened instead (the same values).
     fn widened(self) -> Self {
         Self {
-            per_layer_model_projection: self.per_layer_model_projection.map(&mut ToF32),
-            per_layer_projection_norm: self.per_layer_projection_norm.map(&mut ToF32),
-            layers: self.layers.into_iter().map(|l| l.map(&mut ToF32)).collect(),
-            norm: self.norm.map(&mut ToF32),
+            per_layer_model_projection: self.per_layer_model_projection.map(&mut ToF32OnHost),
+            per_layer_projection_norm: self.per_layer_projection_norm.map(&mut ToF32OnHost),
+            layers: self
+                .layers
+                .into_iter()
+                .map(|l| l.map(&mut ToF32OnHost))
+                .collect(),
+            norm: self.norm.map(&mut ToF32OnHost),
             ..self
         }
     }
@@ -535,8 +514,8 @@ impl<B: Backend> Gemma4<B> {
     /// Widened on their data, as [`Precision::F32`] widens the rest.
     pub fn with_f32_tables(self) -> Self {
         Self {
-            embed_tokens: self.embed_tokens.map(&mut ToF32),
-            embed_tokens_per_layer: self.embed_tokens_per_layer.map(&mut ToF32),
+            embed_tokens: self.embed_tokens.map(&mut ToF32OnHost),
+            embed_tokens_per_layer: self.embed_tokens_per_layer.map(&mut ToF32OnHost),
             ..self
         }
     }

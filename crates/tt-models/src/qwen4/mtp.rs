@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use burn::module::Module;
-use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig};
+use burn::nn::{Embedding, EmbeddingConfig, Linear};
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Int, Tensor};
 
@@ -25,11 +25,11 @@ use super::experts::ExpertBank;
 use super::hyper::GroupedNorm;
 use super::model::{dense_layer, experts_format, storage_plan, Qwen4, VectorsToF32};
 use super::Qwen4Config;
-use crate::llama::{project, Precision};
+use crate::llama::Precision;
 use crate::load::{load_mapped_shards, weights_files, LoadError, Loaded};
 use crate::moe::ExpertLayout;
+use crate::nn::{linear, project, ToF32};
 use crate::quant::Format;
-use crate::qwen35::ToF32;
 
 /// The multi-token-prediction layer, with the model's token table and head.
 #[derive(Module, Debug)]
@@ -129,11 +129,7 @@ impl<B: Backend> Mtp<B> {
         if !head {
             layer.lm_head = None;
         }
-        let square = || {
-            LinearConfig::new(m.hidden, m.hidden)
-                .with_bias(false)
-                .init(device)
-        };
+        let square = || linear(m.hidden, m.hidden, device);
         let streams = cfg.streams();
         Self {
             pre_fc_norm_embedding: GroupedNorm::new(m.hidden, m.hidden, m.eps, device),
