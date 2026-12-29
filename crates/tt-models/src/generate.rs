@@ -35,6 +35,7 @@ mod kept;
 pub(crate) mod names;
 mod sampled_choices;
 mod sampler;
+mod sequence;
 mod shapes;
 #[cfg(test)]
 mod tests;
@@ -48,7 +49,7 @@ pub use fixed::generate_fixed;
 pub(crate) use fixed::generate_fixed_cached;
 pub(crate) use host_rows::host_rows;
 pub use host_rows::rows_waited;
-pub(crate) use kept::{cache_over, keeps, sequence, CatchUp, Kept};
+pub(crate) use kept::{cache_over, keeps, CatchUp, Kept};
 pub(crate) use sampled_choices::SampledChoices;
 pub(crate) use sampler::{argmax, choose_allowed, choose_among, Choices};
 pub use sampler::{
@@ -56,6 +57,7 @@ pub use sampler::{
     gumbel_values, sample_layout, Draws, Sampler, SamplerInputs, CUT_HALVINGS, CUT_RESOLUTION,
     DENSE, REACH,
 };
+pub(crate) use sequence::{Earlier, History};
 pub(crate) use shapes::{check_request, padded, schedule_from};
 pub use shapes::{
     probe_refuse_chunks_from, schedule, score_cap, Chunk, Shapes, LARGEST_DEFAULT_CHUNK, LONG_CACHE,

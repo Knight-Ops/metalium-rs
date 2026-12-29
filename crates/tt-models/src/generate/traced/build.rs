@@ -125,10 +125,9 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             choices: SampledChoices::new(),
             history: Default::default(),
             catch_up: vec![std::cell::RefCell::new(CatchUp::new(past))],
-            pending: Default::default(),
             chose: Default::default(),
             kept: std::cell::RefCell::new(own),
-            saved: Default::default(),
+            earlier: Default::default(),
         }))
     }
 
@@ -328,12 +327,11 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             sampler,
             numerics,
             choices: SampledChoices::new(),
-            history: std::sync::Mutex::new(Vec::new()),
+            history: Default::default(),
             catch_up,
-            pending: Default::default(),
             chose: Default::default(),
             kept: std::cell::RefCell::new(kept),
-            saved: Default::default(),
+            earlier: Default::default(),
         };
         Ok((built, point))
     }

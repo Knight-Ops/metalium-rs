@@ -7,13 +7,14 @@
 //! chunk; between slots a stage's results cross to the next stage where that is on another card.
 
 use std::cell::{Cell, RefCell};
-use std::sync::Mutex;
 use std::time::Duration;
 
 use burn_tt::{Tt, TtDevice};
 
-use crate::generate::{logits, GenerateError, Key, SampledChoices, Shapes, TracedBackend};
-use crate::saved::{self, PageShapes, Saved};
+use crate::generate::{
+    logits, Earlier, GenerateError, History, Key, SampledChoices, Shapes, TracedBackend,
+};
+use crate::saved::{Of, PageShapes};
 use crate::speculative::Rounds;
 
 mod decode;
@@ -71,10 +72,8 @@ impl SlotTime {
 /// What the host knows of the sequence in a pipeline's caches.
 #[derive(Default)]
 struct Sequence {
-    /// Its tokens, as far as they were fed: what a pass's host rows are computed after.
-    history: Mutex<Vec<i32>>,
-    /// The first position of a round whose tokens are not settled yet.
-    pending: Cell<Option<usize>>,
+    /// Its tokens, and the last round's not yet settled.
+    history: History,
     /// The first position of the last pass's rows a guess can be made after, and how many there are.
     seen: Cell<Option<(usize, usize)>>,
     /// The last pass, whose logits of those rows the last stage's card still has.
@@ -93,21 +92,9 @@ impl Sequence {
         (tokens.get(i) == Some(&fed)).then(|| tokens.get(i + 1).copied())?
     }
 
-    /// How many of the pending round's tokens come before `position`, the ones kept, of a round of
-    /// `rows`; 0 without one.
-    fn kept_before(&self, position: usize, rows: usize) -> Result<usize, GenerateError> {
-        let Some(start) = self.pending.get() else {
-            return Ok(0);
-        };
-        let kept = position.checked_sub(start);
-        kept.filter(|&k| k <= rows).ok_or_else(|| {
-            GenerateError::Refused(format!("position {position} after a round from {start}"))
-        })
-    }
-
     /// A pass or a prompt replaces what is in the caches: nothing said of them before holds.
     fn leave(&self) {
-        self.pending.set(None);
+        self.history.set_pending(None);
         self.seen.set(None);
         self.chose.set(None);
         *self.ahead.borrow_mut() = None;
@@ -159,7 +146,7 @@ pub struct TracedPipeline<'m, M: ShardedDecoder<B>, B: TracedBackend = Tt> {
     /// The sampled choices captured after the last stage's traces, on its card.
     choices: SampledChoices,
     /// Earlier sequences ([`Self::keep_sequences`]).
-    saved: RefCell<Saved>,
+    earlier: Earlier,
     /// The rounds run and the tokens they chose.
     rounds: Cell<Rounds>,
 }
@@ -266,7 +253,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
             entered: Cell::new(0),
             times: RefCell::new(Vec::new()),
             choices: SampledChoices::new(),
-            saved: RefCell::default(),
+            earlier: Earlier::default(),
             rounds: Cell::default(),
         })
     }
@@ -364,7 +351,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
     }
 
     /// Each card's cache's pages, a stage's shards after another's.
-    fn page_shapes(&self) -> Vec<Option<PageShapes>> {
+    fn pages(&self) -> Vec<Option<PageShapes>> {
         let chunk = self.shapes.largest_chunk();
         let caches = self.stages.iter().flat_map(|s| &s.lanes[0].caches);
         caches.map(|c| PageShapes::of::<B, _>(c, chunk)).collect()
@@ -372,49 +359,40 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
 
     /// As [`crate::generate::TracedGenerator::keep_sequences`], in `bytes` of each card.
     pub fn keep_sequences(&self, bytes: u64) -> Result<usize, GenerateError> {
-        let chunk = self.shapes.largest_chunk();
-        let shapes = self.page_shapes();
-        self.saved.borrow_mut().leave_card();
-        let Some(room) = saved::room(&shapes, bytes, self.shapes.max_len / chunk) else {
-            return Ok(0);
-        };
-        let devices = self.stages.iter().flat_map(|s| &s.devices);
-        let caches = shapes.into_iter().flatten().zip(devices);
-        let caches = caches
-            .map(|(s, d)| s.make::<B>(room, d))
-            .collect::<Result<_, _>>()?;
-        self.saved.borrow_mut().keep_on_card(chunk, caches);
-        Ok(room[0] * chunk)
+        let devices = self.stages.iter().flat_map(|s| s.devices.iter().copied());
+        self.earlier
+            .keep_on_cards::<B>(&self.shapes, self.pages(), devices, bytes)
     }
 
     /// As [`crate::generate::TracedGenerator::keep_on_host`], every card's in `bytes`.
     pub fn keep_on_host(&self, bytes: u64) -> Result<usize, GenerateError> {
-        let chunk = self.shapes.largest_chunk();
-        let shapes = self.page_shapes();
         let lanes = self.stages.iter().map(|s| &s.lanes[0]);
         let of = lanes.flat_map(|l| (0..self.shards).map(|c| l.set.card(c)));
         let of: Vec<_> = of.collect();
-        let least = self.shapes.max_len / chunk;
-        let mut saved = self.saved.borrow_mut();
-        Ok(saved.keep_on_host(chunk, shapes, bytes, least, &of)? * chunk)
+        self.earlier
+            .keep_on_host(&self.shapes, self.pages(), bytes, &of)
     }
 
-    /// Keep the prompt just read into `lane` ([`Self::keep_sequences`]).
-    fn save(&self, lane: usize) {
-        let lanes = || self.stages.iter().map(|s| &s.lanes[lane]);
+    /// `f` of every card's cache of `slot`, a stage's shards after another's.
+    fn with_caches<R>(&self, slot: usize, f: impl FnOnce(&mut [Of<'_>]) -> R) -> R {
+        let lanes = || self.stages.iter().map(|s| &s.lanes[slot]);
         let mut kept: Vec<_> = lanes().map(|l| l.kept.borrow_mut()).collect();
         let of = lanes().zip(&mut kept).flat_map(|(l, k)| {
             let each = k.iter_mut().enumerate();
             each.map(|(c, k)| (l.set.card(c), k))
         });
-        let mut of: Vec<_> = of.collect();
-        let history = self.sequences[lane].history.lock().unwrap();
-        self.saved.borrow_mut().save(&history, &mut of);
+        f(&mut of.collect::<Vec<_>>())
+    }
+
+    /// Keep the prompt just read into `slot` ([`Self::keep_sequences`]).
+    fn save(&self, slot: usize) {
+        let fed = &self.sequences[slot].history;
+        self.with_caches(slot, |of| self.earlier.save(fed, of));
     }
 
     /// As [`crate::generate::TracedGenerator::recalls`].
     pub fn recalls(&self, prompt: &[i32], common: usize) -> usize {
-        self.saved.borrow().furthest(prompt, common)
+        self.earlier.recalls(prompt, common)
     }
 
     /// As [`crate::generate::TracedGenerator::recall`].
@@ -429,26 +407,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
         prompt: &[i32],
         common: usize,
     ) -> Result<usize, GenerateError> {
-        let mut saved = self.saved.borrow_mut();
-        if saved.is_empty() {
-            return Ok(0);
-        }
-        let mut history = self.sequences[slot].history.lock().unwrap();
-        let live = std::mem::take(&mut *history);
-        let live = live.iter().zip(prompt).take_while(|(a, b)| a == b).count();
-        let lanes = || self.stages.iter().map(|s| &s.lanes[slot]);
-        let mut kept: Vec<_> = lanes().map(|l| l.kept.borrow_mut()).collect();
-        let loaded = {
-            let of = lanes().zip(&mut kept).flat_map(|(l, k)| {
-                let each = k.iter_mut().enumerate();
-                each.map(|(c, k)| (l.set.card(c), k))
-            });
-            saved.load(prompt, common, live, &mut of.collect::<Vec<_>>())
-        };
-        match loaded {
-            Ok(at) => *history = prompt[..at].to_vec(),
-            Err(_) => (kept.iter_mut().flat_map(|k| k.iter_mut())).for_each(|k| k.forget()),
-        }
-        loaded
+        let fed = &self.sequences[slot].history;
+        self.with_caches(slot, |of| self.earlier.recall(prompt, common, fed, of))
     }
 }

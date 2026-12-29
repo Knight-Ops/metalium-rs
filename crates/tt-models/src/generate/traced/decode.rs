@@ -172,36 +172,20 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         let trace = self.sets[0]
             .get(Key::Round(len))
             .ok_or_else(|| GenerateError::Refused(format!("no round attending to {len}")))?;
-        let kept = self.kept_before(position)?;
+        let kept = self.history.kept_before(position, t)?;
         self.catch_up(0, len)?;
         let mut inputs = self.payloads(tokens, position)?;
         inputs.insert(2, InputPayload::Bits(vec![kept as u32]));
         // Until the round has run, what is pending is not known; an error leaves it so.
-        self.pending.set(None);
+        self.history.set_pending(None);
         let out = trace.run_outputs(inputs, &[which])?.outputs;
-        self.pending.set(Some(position));
+        self.history.set_pending(Some(position));
         Ok(out)
-    }
-
-    /// How many of the last round's tokens lie before `position`: 0 with none pending.
-    fn kept_before(&self, position: usize) -> Result<usize, GenerateError> {
-        let Some(start) = self.pending.get() else {
-            return Ok(0);
-        };
-        let kept = position.checked_sub(start);
-        kept.filter(|&k| k <= self.model.held_rows())
-            .ok_or_else(|| {
-                GenerateError::Refused(format!(
-                    "tokens at position {position} after a round of {} from {start}",
-                    self.model.held_rows()
-                ))
-            })
     }
 
     /// Before a step at `position`: the last round's tokens before it settled.
     pub(super) fn settle(&self, position: usize) -> Result<(), GenerateError> {
-        let kept = self.kept_before(position)?;
-        if self.pending.take().is_some() {
+        if let Some(kept) = self.history.settle(position, self.model.held_rows())? {
             let trace = self.sets[0].get(Key::Settle);
             let trace = trace.expect("a model with rounds has their settling's trace");
             trace.run_outputs(vec![InputPayload::Bits(vec![kept as u32])], &[])?;

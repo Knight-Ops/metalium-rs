@@ -5,15 +5,16 @@ use burn_tt::{InputPayload, SharedStateTraces, Tt, TtDevice, TtTensor};
 
 use super::decoder::FixedShapeDecoder;
 use super::host_rows::{chunk_payloads, host_rows, with_rows_ahead};
-use super::kept::{keeps, sequence, CatchUp, Kept};
+use super::kept::{keeps, CatchUp, Kept};
 use super::sampled_choices::SampledChoices;
 use super::sampler::{check_sampler, Draws, Sampler};
+use super::sequence::{Earlier, History};
 #[cfg(doc)]
 use super::shapes::schedule;
 use super::shapes::{schedule_from, Chunk, Shapes};
 use super::trace_io::{logits, TracedBackend};
 use super::GenerateError;
-use crate::saved::{self, PageShapes, Saved};
+use crate::saved::PageShapes;
 
 mod build;
 mod decode;
@@ -68,20 +69,18 @@ pub struct TracedGenerator<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
     numerics: burn_tt::Numerics,
     /// The sampled choices captured after the traces.
     choices: SampledChoices,
-    /// The sequence's tokens fed so far, for a decoder that takes host rows
-    /// ([`FixedShapeDecoder::host_rows`]): what each one's rows are computed after.
-    history: std::sync::Mutex<Vec<i32>>,
+    /// The sequence's tokens fed so far (a step's only for a decoder that takes host rows,
+    /// [`FixedShapeDecoder::host_rows`]), and the last round's not yet settled ([`Self::round`]).
+    history: History,
     /// Whether each of `sets`' caches is caught up for a longer pass
     /// ([`FixedShapeDecoder::catch_up_past`]), whose trace is [`Key::CatchUp`].
     catch_up: Vec<std::cell::RefCell<CatchUp>>,
-    /// Where the last round's tokens begin ([`Self::round`]), until they are settled.
-    pending: std::cell::Cell<Option<usize>>,
     /// The trace that chose last, and the position of the token it was fed last.
     chose: std::cell::Cell<Option<(Key, usize)>>,
     /// Where the chunks' cache can be gone on from ([`Self::resumes`]).
     kept: std::cell::RefCell<Kept>,
     /// Earlier sequences ([`Self::keep_sequences`]).
-    saved: std::cell::RefCell<Saved>,
+    earlier: Earlier,
 }
 
 impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
@@ -237,60 +236,37 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     /// than one whole cache, or a chunk is not whole tile rows of every state tensor. What was kept on the
     /// card is dropped.
     pub fn keep_sequences(&self, bytes: u64) -> Result<usize, GenerateError> {
-        let chunk = self.shapes.largest_chunk();
         let device = self.sets[self.prefill].device();
-        let shapes = [PageShapes::of::<B, _>(&self.caches[self.prefill], chunk)];
-        self.saved.borrow_mut().leave_card();
-        let Some(room) = saved::room(&shapes, bytes, self.shapes.max_len / chunk) else {
-            return Ok(0);
-        };
-        let caches = shapes.into_iter().flatten();
-        let caches = caches
-            .map(|s| s.make::<B>(room, &device))
-            .collect::<Result<_, _>>()?;
-        self.saved.borrow_mut().keep_on_card(chunk, caches);
-        Ok(room[0] * chunk)
+        self.earlier
+            .keep_on_cards::<B>(&self.shapes, self.pages(), [device], bytes)
+    }
+
+    /// The pages of the cache that the chunks write.
+    fn pages(&self) -> Vec<Option<PageShapes>> {
+        let (cache, chunk) = (&self.caches[self.prefill], self.shapes.largest_chunk());
+        vec![PageShapes::of::<B, _>(cache, chunk)]
     }
 
     /// [`Self::keep_sequences`] in `bytes` of the host's memory as well, or instead: what the card gives up
     /// is still there, and comes back by its DMA. The memory is taken as prompts come.
     pub fn keep_on_host(&self, bytes: u64) -> Result<usize, GenerateError> {
-        let chunk = self.shapes.largest_chunk();
-        let shapes = vec![PageShapes::of::<B, _>(&self.caches[self.prefill], chunk)];
         let of = [&self.sets[self.prefill]];
-        let least = self.shapes.max_len / chunk;
-        let mut saved = self.saved.borrow_mut();
-        Ok(saved.keep_on_host(chunk, shapes, bytes, least, &of)? * chunk)
+        self.earlier
+            .keep_on_host(&self.shapes, self.pages(), bytes, &of)
     }
 
     /// The furthest position, within its first `common` tokens, that `prompt` can go on from by what
     /// is kept of earlier sequences ([`Self::keep_sequences`]), once [`Self::recall`] has put it back.
     pub fn recalls(&self, prompt: &[i32], common: usize) -> usize {
-        self.saved.borrow().furthest(prompt, common)
+        self.earlier.recalls(prompt, common)
     }
 
     /// Put back what is kept of `prompt` within its first `common` tokens in place of the last
     /// prompt's: [`Self::prefill_on`] goes on from the position returned. After an error, only from 0.
     pub fn recall(&self, prompt: &[i32], common: usize) -> Result<usize, GenerateError> {
-        let mut saved = self.saved.borrow_mut();
-        if saved.is_empty() {
-            return Ok(0);
-        }
-        let mut history = self.history.lock().unwrap();
-        let live = std::mem::take(&mut *history);
-        let live = live.iter().zip(prompt).take_while(|(a, b)| a == b).count();
         let mut kept = self.kept.borrow_mut();
-        let loaded = saved.load(
-            prompt,
-            common,
-            live,
-            &mut [(&self.sets[self.prefill], &mut kept)],
-        );
-        match loaded {
-            Ok(at) => *history = prompt[..at].to_vec(),
-            Err(_) => kept.forget(),
-        }
-        loaded
+        let of = &mut [(&self.sets[self.prefill], &mut *kept)];
+        self.earlier.recall(prompt, common, &self.history, of)
     }
 
     /// Feed `tokens` from position `start` on, the tokens before it the last prompt's
@@ -316,9 +292,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         if picked.is_some() {
             let mut kept = self.kept.borrow_mut();
             let of = &mut [(&self.sets[self.prefill], &mut *kept)];
-            self.saved
-                .borrow_mut()
-                .save(&self.history.lock().unwrap(), of);
+            self.earlier.save(&self.history, of);
         }
         Ok(picked)
     }
@@ -335,13 +309,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             bool,
         ) -> Result<(), GenerateError>,
     ) -> Result<(), GenerateError> {
-        // Until every token is fed, the sequence is the one before `start`.
-        let whole = {
-            let mut history = self.history.lock().unwrap();
-            let whole = sequence(&history, tokens, start, &self.shapes)?;
-            history.truncate(start);
-            whole
-        };
+        let whole = self.history.begin(tokens, start, &self.shapes)?;
         let largest = self.shapes.largest_chunk();
         self.model.prefetch_host_rows(&whole);
         let mut kept = self.kept.borrow_mut();
@@ -350,7 +318,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         kept.leave();
         // The state is the one kept at `start`, before any round.
         if self.prefill == 0 {
-            self.pending.set(None);
+            self.history.set_pending(None);
         }
         if start == 0 {
             self.start_prompt()?;
@@ -369,7 +337,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             i += 1;
             Ok(())
         })?;
-        *self.history.lock().unwrap() = whole;
+        self.history.is_now(whole);
         Ok(())
     }
 
@@ -398,20 +366,12 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             InputPayload::Bits(vec![position as u32]),
         ];
         if self.model.host_rows() > 0 {
-            let mut history = self.history.lock().unwrap();
-            if history.len() < position {
-                return Err(GenerateError::Refused(format!(
-                    "a step at position {position} after {} tokens: the host's rows need every \
-                     earlier token",
-                    history.len()
-                )));
-            }
-            history.truncate(position);
+            let mut fed = self.history.before(position)?;
             let t0 = std::time::Instant::now();
-            let rows = host_rows(self.model, &history, tokens, tokens.len());
+            let rows = host_rows(self.model, &fed, tokens, tokens.len());
             inputs.extend(rows.map(InputPayload::F32));
             burn_tt::profile::host_inputs_took(t0.elapsed());
-            history.extend(tokens);
+            fed.extend(tokens);
         }
         Ok(inputs)
     }

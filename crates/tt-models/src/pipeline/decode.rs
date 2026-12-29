@@ -106,15 +106,8 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
         };
         let t0 = Instant::now();
         let mut chosen: Vec<u32> = {
-            let mut history = sequence.history.lock().unwrap();
-            if history.len() < position {
-                return Err(GenerateError::Refused(format!(
-                    "a round at position {position} after {} tokens",
-                    history.len()
-                )));
-            }
-            history.truncate(position);
-            history[start + 1..].iter().map(|&x| x as u32).collect()
+            let before = sequence.history.before(position)?;
+            before[start + 1..].iter().map(|&x| x as u32).collect()
         };
         chosen.push(fed as u32);
         chosen.resize(t, 0);
@@ -162,8 +155,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
             let token = of.choose(row, sampler, draws);
             token.expect("a round that draws reads its logits")
         });
-        let mut history = self.sequences[lane].history.lock().unwrap();
-        history.extend(&tokens[..next.len()]);
+        self.sequences[lane].history.extend(&tokens[..next.len()]);
         if t > 1 {
             self.rounds.set(self.rounds.get().and(next.len()));
         }
@@ -180,11 +172,12 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
         position: usize,
     ) -> Result<Vec<Vec<f32>>, GenerateError> {
         let t = self.guesses() + 1;
-        let history = self.sequences[0].history.lock().unwrap().len();
-        if t == 1 || tokens.len() != t || position == 0 || position > history {
+        let fed = &self.sequences[0].history;
+        if t == 1 || tokens.len() != t || position == 0 || position > fed.len() {
             return Err(GenerateError::Refused(format!(
-                "a round of {} tokens at position {position} of {history}: this model's take {t}",
-                tokens.len()
+                "a round of {} tokens at position {position} of {}: this model's take {t}",
+                tokens.len(),
+                fed.len()
             )));
         }
         if position + t > self.shapes.max_len {
@@ -193,9 +186,9 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
                 max_len: self.shapes.max_len,
             });
         }
-        self.sequences[0].history.lock().unwrap().truncate(position);
+        drop(fed.before(position)?);
         let all = logits(self.pass(tokens, position, 0)?)?;
-        self.sequences[0].history.lock().unwrap().extend(tokens);
+        fed.extend(tokens);
         let vocab = all.len() / t;
         Ok(all.chunks(vocab).map(<[f32]>::to_vec).collect())
     }
@@ -254,7 +247,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
                 self.settle(lane, position)?;
                 None
             }
-            _ => Some(sequence.kept_before(position, self.guesses() + 1)?),
+            _ => Some(sequence.history.kept_before(position, self.guesses() + 1)?),
         };
         for stage in &self.stages {
             stage.lanes[lane].leave();
@@ -264,16 +257,8 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
         first.extend(kept.map(one));
         let model = self.stages[0].model;
         if model.host_rows() > 0 {
-            let mut history = sequence.history.lock().unwrap();
-            if history.len() < position {
-                return Err(GenerateError::Refused(format!(
-                    "a pass at position {position} after {} tokens: the host's rows need every \
-                     earlier token",
-                    history.len()
-                )));
-            }
-            history.truncate(position);
-            let rows = model.host_input(&history, &tokens, tokens.len());
+            let before = sequence.history.before(position)?;
+            let rows = model.host_input(&before, &tokens, tokens.len());
             first.extend(rows.map(|r| Some(InputPayload::F32(r))));
         }
         sequence.leave();
@@ -298,7 +283,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
     /// Every stage has run the pass that `entered`.
     pub(super) fn arrive(&self, entered: &Entered) {
         let (sequence, at) = (&self.sequences[entered.lane], entered.position);
-        sequence.pending.set(entered.kept.map(|_| at));
+        sequence.history.set_pending(entered.kept.map(|_| at));
         sequence.seen.set(Some((at, entered.tokens.len())));
         sequence.chose.set(Some(self.key_of(entered)));
     }
@@ -313,9 +298,8 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
 
     /// Before a step at `position` in `lane`: the pending round's tokens before it settled on every card.
     fn settle(&self, lane: usize, position: usize) -> Result<(), GenerateError> {
-        let sequence = &self.sequences[lane];
-        let kept = sequence.kept_before(position, self.guesses() + 1)?;
-        if sequence.pending.take().is_some() {
+        let fed = &self.sequences[lane].history;
+        if let Some(kept) = fed.settle(position, self.guesses() + 1)? {
             for stage in &self.stages {
                 let kept = vec![InputPayload::Bits(vec![kept as u32])];
                 stage.lanes[lane].set.replay(Key::Settle, kept, &[])?;

@@ -155,7 +155,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
         let (entered, first) = self.enter(0, vec![token], position)?;
         let out = self.through(&entered, first, which, t0)?;
         if self.stages[0].model.host_rows() > 0 {
-            self.sequences[0].history.lock().unwrap().push(token);
+            self.sequences[0].history.extend(&[token]);
         }
         Ok(out)
     }
