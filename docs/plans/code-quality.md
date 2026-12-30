@@ -141,6 +141,10 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 - **Scope:**
   - Encapsulate `DramTensor` fields (`rows`, `cols`, `elem`, `placement`) behind accessors + validated constructors and add RAII `ScopedDramTensor` guard.
   - Adopt `free_list::IntervalFreeList`, `memo::MemoCache` (replacing 5 unbounded caches), and `KernelConfig` (removing panics on `TT_OPERAND_REUSE`/`TT_MATMUL_BLOCK`).
+  - Keep every op's programs for the process, as `programs::placed_run` and `placed_reduction` do. Built on every call
+    still: `argmax.rs`, `top_k.rs`, `scan.rs`, `sum_products.rs`, integer division (`eltwise.rs`), a long sum's chunks
+    and a split reduction (`reduce.rs`), a split row statistic (`row_statistic.rs`). Each goes into the test
+    `tensor/tests/kept_programs.rs`.
   - Introduce `MatmulPrefetchSpec`/`RowStatSpec` removing 22 `too_many_arguments`.
   - Split `softmax_short_rows` (`softmax_short.rs`, 369L), `row_statistic_apply_from` (`row_normalize.rs`, 364L), `gather_rows` (`gather.rs`, 336L), and `matmul_dram` (`matmul_dram.rs`, 316L).
   - Gate 18 `PROBE_*` statics behind `test-probes`; wrap global `MEASURED`/`DISK` condvar state (`matmul_dram/{measured,thin,choices_file}.rs`) in `BlockChoiceStore`.
