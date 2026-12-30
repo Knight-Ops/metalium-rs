@@ -172,8 +172,8 @@ See [multi-card](multi-card.md) for placement in general and for Qwen4's pipelin
 ## Switches and gates
 
 There is no environment variable for this path in normal use. Process-wide switches exist for gates and are hidden from
-the documentation: `moe::set_grouped_rows`, `probe_moe_joined`, `probe_dense_combine` and `probe_skip_from`,
-`inkling::set_routed_experts`, and `burn_tt::set_route_joined`.
+the documentation: `moe::set_grouped_rows`, `probe_moe_joined`, `probe_dense_combine` and `probe_skip_from`, and
+`burn_tt::set_route_joined`. `Inkling::computing_every_expert` is a model that takes the dense form.
 
 | Gate | Holds |
 |---|---|

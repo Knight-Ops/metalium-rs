@@ -266,9 +266,11 @@ impl<B: Backend> FixedShapeDecoder<B> for Inkling<B> {
         self.numerics
     }
 
-    /// All that is skipped as no parameter. A model of random weights keeps none.
+    /// All that is skipped as no parameter. A model of random weights keeps none, nor one that
+    /// computes every expert for a gate.
     fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
-        (!self.files.is_empty()).then(|| burn_tt::snapshot::Identity {
+        let kept = !self.files.is_empty() && !self.layers.iter().any(|l| l.mlp.every_expert);
+        kept.then(|| burn_tt::snapshot::Identity {
             model: format!(
                 "Inkling {:?} {:?} {} {}",
                 self.config,

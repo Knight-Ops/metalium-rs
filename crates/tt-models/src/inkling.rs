@@ -79,7 +79,7 @@ pub use conv::{Conv, Convs, KvConv};
 pub use eager::State;
 pub use expert_bank::{CheckpointExperts, ExpertBank};
 pub use fixed::InklingCache;
-pub use moe::{moe_experts, route, set_routed_experts, DenseChunk, Moe};
+pub use moe::{moe_experts, route, DenseChunk, Moe};
 use primitives::param;
 pub use primitives::{Norm, Ones, Scale};
 pub use residual::{attention_residual, Controllers, Gate};
@@ -214,6 +214,7 @@ impl<B: Backend> Layer<B> {
                 gate: linear(h, cfg.experts, device),
                 gate_bias: param([cfg.experts], device),
                 dense: Vec::new(),
+                every_expert: false,
             },
             controllers: cfg.is_loop(index).then(|| Controllers {
                 attn: gate(),
@@ -354,6 +355,17 @@ impl<B: Backend> Inkling<B> {
     /// Layer `layer`'s MoE: its router and experts, for [`route`] and [`moe_experts`].
     pub fn moe(&self, layer: usize) -> &Moe<B> {
         &self.layers[layer].mlp
+    }
+
+    /// The same model with every expert of its dense matrices computed and the unrouted ones weighted
+    /// zero, where the card would read the routed ones alone: what a gate holds the routed form to. It
+    /// keeps no trace snapshot.
+    #[doc(hidden)]
+    pub fn computing_every_expert(mut self) -> Self {
+        for l in &mut self.layers {
+            l.mlp.every_expert = true;
+        }
+        self
     }
 
     /// The same model on another backend's `device`: every parameter's values copied (in the

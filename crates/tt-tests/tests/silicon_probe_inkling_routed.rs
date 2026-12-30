@@ -8,7 +8,7 @@ mod ladder_support;
 
 use burn_flex::{Flex, FlexDevice};
 use tt_models::generate::Shapes;
-use tt_models::inkling::{set_routed_experts, Inkling, TOY};
+use tt_models::inkling::{Inkling, TOY};
 use tt_tests::burn_device::Config;
 
 #[test]
@@ -26,9 +26,12 @@ fn dense_traces_build() {
 fn build(routed: bool) {
     let host = Inkling::<Flex>::new(&TOY, &FlexDevice);
     let prompt = ladder_support::prompt(5, TOY.unpadded_vocab);
-    set_routed_experts(routed);
     tt_tests::burn_device::with_device(Config::default(), |d| {
         let model = host.copied_to::<burn_tt::TtBackend>(&d);
+        let model = match routed {
+            true => model,
+            false => model.computing_every_expert(),
+        };
         burn_tt::set_capture_reuse(d, true).unwrap();
         let t0 = std::time::Instant::now();
         let shapes = Shapes::new(64, &[1]).with_prefixes(&[]);
