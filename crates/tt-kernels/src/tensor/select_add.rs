@@ -7,6 +7,7 @@ use super::error::{Result, TensorError};
 use super::programs::{placed_run, RowsOp, RunSlots};
 use super::work::{Job, Step};
 use super::{DramTensor, Elem};
+use crate::job::read_part;
 
 /// `out`'s rows plus `values`' rows at the rows `indices` name, in index order, written over
 /// `out` in place: Burn's `select_add` along rows (an embedding's gradient), the indices resident
@@ -27,8 +28,6 @@ pub(crate) fn select_add_rows_jobs(
     units: usize,
 ) -> Result<Vec<Job>> {
     use crate::sfpu::kernel::Formats;
-    use crate::sfpu::ops::Broadcast;
-    use tt_isa::dm::op;
     let n = indices.rows;
     out.expect("a select-add's table", Elem::F32)?;
     values.expect("a select-add's values", Elem::F32)?;
@@ -65,37 +64,17 @@ pub(crate) fn select_add_rows_jobs(
     }
     crate::l1::note_planned_top(o_at + slots);
     let add = RowsOp {
-        kind: crate::kind::ADD,
-        scalar: 0.0,
-        bcast: Broadcast::None,
         rows: eltwise_rows(crate::kind::ADD, 1),
+        ..RowsOp::whole(crate::kind::ADD)
     };
     let (out_ref, values_ref) = (out.tensor_ref().encode(), values.tensor_ref().encode());
-    let read_tile = |range: tt_isa::dram::DramRange, at: u64, port: u32| {
-        [
-            op::READ,
-            range.channel().index() as u32,
-            port % tt_isa::dram::PORTS as u32,
-            range.offset() as u32,
-            at as u32,
-            range.len() as u32,
-            0,
-            0,
-        ]
-    };
+    let read_tile = |tile, at: u64, port| read_part(tile, 0..TILE_SLOT, port, at);
     let mut jobs = Vec::new();
     for g in 0..ct.div_ceil(width) {
         let (j0, j1) = (g * width, ((g + 1) * width).min(ct));
         let cols = j1 - j0;
-        let slots = RunSlots {
-            tiles: cols,
-            a_at,
-            b_at: Some(b_at),
-            b_once: false,
-            c_at: None,
-            out_at: o_at,
-        };
-        let (layout, programs) = placed_run(add, slots, Formats::FP32)?;
+        let slots = RunSlots::unary(cols, a_at, o_at).by(b_at);
+        let sum = placed_run(add, slots, Formats::FP32)?;
         let mut job = Vec::new();
         for j in 0..n {
             // Index `j` is row `q` of its tile: the records read it at `(0, 0)` of the slot that
@@ -140,15 +119,9 @@ pub(crate) fn select_add_rows_jobs(
             ]];
             scatter.extend(out_ref);
             job.extend([
-                Step::List {
-                    what: "select-add gather",
-                    entries: gather,
-                },
-                Step::kernel(programs.clone(), layout.init.clone(), None),
-                Step::List {
-                    what: "select-add scatter",
-                    entries: scatter,
-                },
+                Step::list("select-add gather", gather),
+                sum.clone(),
+                Step::list("select-add scatter", scatter),
             ]);
         }
         jobs.push(job);
