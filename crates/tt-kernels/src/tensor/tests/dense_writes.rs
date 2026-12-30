@@ -2,6 +2,7 @@
 
 use tt_isa::dm::{record, TILE_DATA, TILE_SLOT};
 
+use crate::job::records;
 use crate::tensor::alloc::DramAlloc;
 use crate::tensor::work::{Job, Step};
 use crate::tensor::{DramTensor, Elem};
@@ -230,9 +231,7 @@ fn combine_entry_census() {
         kernels: usize,
     }
     fn count_into(c: &mut Count, entries: &[[u32; 8]], side_nc: Option<bool>) {
-        let mut i = 0;
-        while i < entries.len() {
-            let n = record::len(entries[i][0]);
+        for rec in records(entries) {
             let mut one = |e: [u32; 8]| {
                 match e[0] {
                     op::WRITE => c.writes += 1,
@@ -243,12 +242,10 @@ fn combine_entry_census() {
                 }
                 Ok(())
             };
-            if n == 1 {
-                one(entries[i]).unwrap();
-            } else {
-                record::expand(&entries[i..i + n], &mut one).unwrap();
+            match rec {
+                [entry] => one(*entry).unwrap(),
+                _ => record::expand(rec, &mut one).unwrap(),
             }
-            i += n;
         }
     }
     let census = |jobs: &[Job], times: usize| -> Vec<Count> {

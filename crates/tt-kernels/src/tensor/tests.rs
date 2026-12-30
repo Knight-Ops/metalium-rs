@@ -18,6 +18,7 @@ use super::matmul_dram::{matmul_dram, ProductJobs, BUSY_PREFETCH, PREFETCH};
 use super::product::{Operand, Product};
 use super::work::{Job, Step};
 use super::{DramTensor, SWITCHES};
+use crate::job::records;
 use crate::matmul::{Fidelity, SrcRoute};
 
 /// Pages of `a` against the blocks of `tiles` tiles of `b` that `ids` names, at HiFi2 on `units`, into
@@ -65,19 +66,16 @@ mod work;
 
 /// `entries` with each record expanded, appended to `out`.
 fn expanded(entries: &[[u32; 8]], out: &mut Vec<Result<[u32; 8], Vec<u32>>>) {
-    let mut i = 0;
-    while i < entries.len() {
-        let n = record::len(entries[i][0]);
-        if n == 1 {
-            out.push(Ok(entries[i]));
-        } else {
-            record::expand(&entries[i..i + n], |e| {
-                out.push(Ok(e));
-                Ok(())
-            })
-            .unwrap_or_else(|c| panic!("record refused: code {c}"));
+    for rec in records(entries) {
+        if let [entry] = rec {
+            out.push(Ok(*entry));
+            continue;
         }
-        i += n;
+        record::expand(rec, |e| {
+            out.push(Ok(e));
+            Ok(())
+        })
+        .unwrap_or_else(|c| panic!("record refused: code {c}"));
     }
 }
 

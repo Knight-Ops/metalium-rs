@@ -9,6 +9,7 @@ use super::program_bytes::op_programs_take;
 use super::segments::{lead_with, streaming_segments, Segment};
 use super::submit::shape_of;
 use super::{linked_groups, HostStage, QueuedList, Session};
+use crate::job::records;
 use crate::tensor::{self, Step, TensorError};
 use crate::trace::{self, TraceError};
 
@@ -193,23 +194,20 @@ impl<T: Transport> Session<T> {
                     continue;
                 }
                 let mut out = Vec::with_capacity(entries.len());
-                let mut i = 0;
-                while i < entries.len() {
-                    let head = entries[i];
-                    let len = (tt_isa::dm::record::len(head[0])).max(1);
+                for record in records(entries) {
+                    let head = record[0];
                     let moved = match head[0] == tt_isa::dm::record::GATHER {
                         true => tensor::contiguous_b_bytes(&head)?,
                         false => None,
                     };
                     let Some((bytes, b_at)) = moved else {
-                        out.extend_from_slice(&entries[i..i + len]);
-                        i += len;
+                        out.extend_from_slice(record);
                         continue;
                     };
                     let mut key_head = head;
                     key_head[2] = 0;
                     key_head[3] = 0;
-                    let key = (u, key_head, [entries[i + 3], entries[i + 4]]);
+                    let key = (u, key_head, [record[3], record[4]]);
                     let region = match dram.contiguous_b.get(&key) {
                         Some(&r) => r,
                         None => {
@@ -225,7 +223,6 @@ impl<T: Transport> Session<T> {
                         }
                     };
                     out.extend(tensor::contiguous_b_reads(b_at, bytes, region, entry)?);
-                    i += len;
                 }
                 *entries = out;
             }

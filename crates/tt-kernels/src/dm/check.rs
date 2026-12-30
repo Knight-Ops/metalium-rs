@@ -2,6 +2,7 @@
 //! that is not the session's, a packet that breaks its ownership rules.
 
 use crate::config::{self, Containment};
+use crate::job::records;
 use tt_isa::dataflow::{Channel, Endpoint};
 use tt_isa::dm::{self, op, record, Entry, Mover, MoverError, Transform};
 use tt_isa::noc::NocId;
@@ -161,15 +162,11 @@ impl<N: NocId> DataMover<N> {
                 };
                 let block = dm::LoopBlock::decode(&entries[i..]).map_err(DmError::Invalid)?;
                 block.each(|_, body| {
-                    let mut k = 0;
-                    while k < body.len() {
-                        let n = record::len(body[k][0]).max(1);
-                        if n == 1 {
-                            check_one(body[k]).map_err(DmError::Invalid)?;
-                        } else {
-                            expand_checked(&body[k..k + n], check_one)?;
+                    for rec in records(body) {
+                        match rec {
+                            [entry] => check_one(*entry).map_err(DmError::Invalid)?,
+                            _ => expand_checked(rec, check_one)?,
                         }
-                        k += n;
                     }
                     Ok::<_, DmError>(())
                 })?;

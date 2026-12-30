@@ -1,5 +1,6 @@
 //! Grouped products' reads, writes and pages.
 
+use crate::job::records;
 use crate::tensor::alloc::DramAlloc;
 use crate::tensor::work::Step;
 use crate::tensor::{DramTensor, Elem};
@@ -40,16 +41,13 @@ fn grouped_products_read_a_page_once_a_unit() {
                     continue;
                 };
                 let mut plain = Vec::with_capacity(entries.len());
-                let mut i = 0;
-                while i < entries.len() {
-                    let n = record::len(entries[i][0]).max(1);
-                    if entries[i][0] == record::GATHER_INDEXED {
-                        let g = record::indexed_gather(&entries[i..i + n], &mut |_| 0).unwrap();
+                for rec in records(entries) {
+                    if rec[0][0] == record::GATHER_INDEXED {
+                        let g = record::indexed_gather(rec, &mut |_| 0).unwrap();
                         plain.extend_from_slice(&g);
                     } else {
-                        plain.extend_from_slice(&entries[i..(i + n).min(entries.len())]);
+                        plain.extend_from_slice(rec);
                     }
-                    i += n;
                 }
                 per_unit[j % units].count(&plain);
             }
@@ -338,14 +336,9 @@ fn by_column_pages_take_the_same_l1_and_programs() {
                         programs.extend((0..3).map(|t| (t, p.code(t).stored().unwrap().0)));
                     }
                     Step::List { entries, .. } => {
-                        let mut i = 0;
-                        while i < entries.len() {
-                            let e = entries[i];
-                            if e[0] == record::GATHER_INDEXED {
-                                at.insert([e[2], e[3]]);
-                            }
-                            i += record::len(e[0]).max(1);
-                        }
+                        let heads = records(entries).map(|rec| rec[0]);
+                        let gathers = heads.filter(|e| e[0] == record::GATHER_INDEXED);
+                        at.extend(gathers.map(|e| [e[2], e[3]]));
                     }
                     Step::Transfer { .. } => {}
                 }
