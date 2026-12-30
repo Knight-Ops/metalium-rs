@@ -20,7 +20,7 @@ use burn::tensor::{Tensor, TensorData};
 use tt_kernels::delta_blocks::{fits_raw, probe_delta_split, probe_delta_wy_raw};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
-use tt_models::qwen35::delta_wy_wide;
+use tt_models::qwen35::{delta_wy_wide, DeltaTokens};
 use tt_tests::kept::runs_again;
 use tt_ttsim::fork_scope;
 
@@ -158,7 +158,13 @@ fn check_raw_vs_unfused(
         Tensor::<burn_flex::Flex, 3>::from_data(TensorData::new(g_d.clone(), [1, t, vh]), &fdev);
     let fb =
         Tensor::<burn_flex::Flex, 3>::from_data(TensorData::new(b_d.clone(), [1, t, vh]), &fdev);
-    let wy = delta_wy_wide(fq, fk, fv, fg, fb);
+    let wy = delta_wy_wide(DeltaTokens {
+        q: fq,
+        k: fk,
+        v: fv,
+        g: fg,
+        beta: fb,
+    });
     let _ = fs;
     let nb = t / 32;
     let items: Vec<tt_kernels::delta_blocks::Item> = (0..vh)

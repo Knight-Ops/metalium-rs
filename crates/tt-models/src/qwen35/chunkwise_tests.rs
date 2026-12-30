@@ -145,7 +145,7 @@ fn run(x: &[Tensor<Flex, 4>; 6], c: &Case, block: usize) -> (Vec<f32>, Vec<f32>)
     let mut s = s;
     let g = g.reshape([1, c.t, c.vh]);
     let beta = beta.reshape([1, c.t, c.vh]);
-    let o = delta_rule_chunkwise(&mut s, q, k, v, g, beta, block);
+    let o = delta_rule_chunkwise(&mut s, DeltaTokens { q, k, v, g, beta }, block);
     (values(&o), values(&s))
 }
 
@@ -154,7 +154,7 @@ fn run_blocks(x: &[Tensor<Flex, 4>; 6], c: &Case) -> (Vec<f32>, Vec<f32>) {
     let mut s = s;
     let g = g.reshape([1, c.t, c.vh]);
     let beta = beta.reshape([1, c.t, c.vh]);
-    let o = delta_rule_blocks(&mut s, q, k, v, g, beta);
+    let o = delta_rule_blocks(&mut s, DeltaTokens { q, k, v, g, beta });
     (values(&o), values(&s))
 }
 
@@ -262,13 +262,13 @@ fn the_blocked_delta_rule_is_the_chunkwise_rule_within_its_bound() {
         // swapped (every operand of theirs).
         let x = inputs(c, 17 + n as u64, false);
         let [s, q, k, v, g, beta] = x.clone();
-        let parts = delta_blocks_wide(
+        let parts = delta_blocks_wide(DeltaTokens {
             q,
             k,
             v,
-            g.reshape([1, c.t, c.vh]),
-            beta.reshape([1, c.t, c.vh]),
-        );
+            g: g.reshape([1, c.t, c.vh]),
+            beta: beta.reshape([1, c.t, c.vh]),
+        });
         let fed = |parts: &DeltaBlocks<Flex>| {
             let mut s = s.clone();
             let o = delta_blocks_composed(&mut s, parts).swap_dims(1, 2).slice([

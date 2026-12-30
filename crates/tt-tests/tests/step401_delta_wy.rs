@@ -28,7 +28,7 @@ use tt_kernels::session::Spread;
 use tt_models::delta_bound::{
     sequential_head, wy_head, wy_operands, Bounded, Head, WyOperands, WyState, WyUnits,
 };
-use tt_models::qwen35::{delta_rule_blocks, delta_wy_wide};
+use tt_models::qwen35::{delta_rule_blocks, delta_wy_wide, DeltaTokens};
 use tt_tests::burn_device::{with_device, Config};
 
 const C: usize = 32;
@@ -678,7 +678,7 @@ fn tensors(
 /// The whole fused rule on the card: the outputs `[vh, tp, vd]` and the state.
 fn whole(c: Case, x: &Inputs, d: &burn_tt::TtDevice) -> (Vec<f32>, Vec<f32>) {
     let (s, [q, k, v], [g, beta]) = tensors(c, x, d);
-    let w = delta_wy_wide(q, k, v, g, beta);
+    let w = delta_wy_wide(DeltaTokens { q, k, v, g, beta });
     let (o, st) = burn_tt::delta_wy(&s, &w.a, &w.rw, &w.ru, &w.qg, &w.p, &w.kdt, &w.gamma)
         .expect("the fused op takes the wide part's tensors");
     (host(o), host(st))
@@ -755,7 +755,7 @@ fn the_whole_rule_is_the_token_rule_within_its_bound() {
             }
             // The model's own rule is this op, bit for bit.
             let mut st = s.clone();
-            let o = delta_rule_blocks(&mut st, q, k, v, g, beta);
+            let o = delta_rule_blocks(&mut st, DeltaTokens { q, k, v, g, beta });
             let fed = |o: &[f32]| {
                 (0..vh)
                     .flat_map(|h| bits(&o[h * tp * vd..(h * tp + t) * vd]))

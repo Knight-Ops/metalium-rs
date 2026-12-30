@@ -21,7 +21,7 @@
 use burn::tensor::{backend::Backend, Tensor, TensorData};
 use burn_tt::{TileChoice, TtBackend};
 use tt_models::delta_bound::{chunkwise_head, Bounded, Head, Units};
-use tt_models::qwen35::delta_rule_chunkwise;
+use tt_models::qwen35::{delta_rule_chunkwise, DeltaTokens};
 use tt_tests::burn_device::{with_device, Config};
 
 fn config() -> Config {
@@ -140,15 +140,14 @@ fn on_card(
     } = c;
     let [s, q, k, v, g, beta] = x;
     let mut s = upload(s, [1, vh, kd, vd], d);
-    let out = delta_rule_chunkwise(
-        &mut s,
-        upload(q, [1, t, kh, kd], d),
-        upload(k, [1, t, kh, kd], d),
-        upload(v, [1, t, vh, vd], d),
-        upload(g, [1, t, vh], d),
-        upload(beta, [1, t, vh], d),
-        block,
-    );
+    let tokens = DeltaTokens {
+        q: upload(q, [1, t, kh, kd], d),
+        k: upload(k, [1, t, kh, kd], d),
+        v: upload(v, [1, t, vh, vd], d),
+        g: upload(g, [1, t, vh], d),
+        beta: upload(beta, [1, t, vh], d),
+    };
+    let out = delta_rule_chunkwise(&mut s, tokens, block);
     (host(out), host(s))
 }
 
@@ -299,6 +298,13 @@ fn probe_accurate_products_at_large_blocks() {
             let decay = g3.clone().exp();
             let (o, st) = burn_tt::delta_rule(&up(s), &q4, &k4, &v4, &decay, &b3)
                 .expect("the one-op rule takes Qwen4's head shape");
+            let tokens = DeltaTokens {
+                q: q4,
+                k: k4,
+                v: v4,
+                g: g3,
+                beta: b3,
+            };
             let token = relative_error(c, &x, &(host(o), host(st)));
             println!(
                 "MEASURE keys alike {mix}: token op: outputs {:.2e}, state {:.2e}",
@@ -312,15 +318,7 @@ fn probe_accurate_products_at_large_blocks() {
             for block in [16usize, 32, 64] {
                 let mut st = up(s);
                 let o = burn_tt::accurate_matmul(|| {
-                    tt_models::qwen35::delta_rule_chunkwise(
-                        &mut st,
-                        q4.clone(),
-                        k4.clone(),
-                        v4.clone(),
-                        g3.clone(),
-                        b3.clone(),
-                        block,
-                    )
+                    delta_rule_chunkwise(&mut st, tokens.clone(), block)
                 });
                 let e = relative_error(c, &x, &(host(o), host(st)));
                 println!(
@@ -369,6 +367,13 @@ fn probe_the_card_error_of_each_form() {
             let decay = g3.clone().exp();
             let (o, st) = burn_tt::delta_rule(&up(s), &q4, &k4, &v4, &decay, &b3)
                 .expect("the one-op rule takes Qwen4's head shape");
+            let tokens = DeltaTokens {
+                q: q4,
+                k: k4,
+                v: v4,
+                g: g3,
+                beta: b3,
+            };
             let token = relative_error(c, &x, &(host(o), host(st)));
             println!(
                 "MEASURE keys alike {mix}: token op: outputs {:.2e}, state {:.2e}",
@@ -383,19 +388,10 @@ fn probe_the_card_error_of_each_form() {
                 );
             }
             let mut st = up(s);
-            let o = tt_models::qwen35::delta_rule_chunkwise_with(
-                &mut st,
-                q4.clone(),
-                k4.clone(),
-                v4.clone(),
-                g3.clone(),
-                b3.clone(),
-                8,
-                |a, b| {
-                    let ((ah, al), (bh, bl)) = (split(a), split(b));
-                    ah.clone().matmul(bh.clone()) + (al.matmul(bh) + ah.matmul(bl))
-                },
-            );
+            let o = tt_models::qwen35::delta_rule_chunkwise_with(&mut st, tokens, 8, |a, b| {
+                let ((ah, al), (bh, bl)) = (split(a), split(b));
+                ah.clone().matmul(bh.clone()) + (al.matmul(bh) + ah.matmul(bl))
+            });
             forms.push(("WY 8 split", relative_error(c, &x, &(host(o), host(st)))));
             for (name, (eo, es)) in forms {
                 println!("MEASURE keys alike {mix}: {name}: outputs {eo:.2e}, state {es:.2e}");

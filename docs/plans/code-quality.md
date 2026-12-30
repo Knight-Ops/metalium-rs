@@ -268,8 +268,7 @@ Merge `W4.A`–`W4.E`; update `xtask/quality-ratchet.toml`; verify workspace bui
 
 ### `W5.B` — `tt-models` (`qwen35`, `qwen4`)
 - **Owned files:** `crates/tt-models/src/qwen35.rs`, `crates/tt-models/src/qwen35/**`, `crates/tt-models/src/qwen4/**`.
-- **Scope:** Break up `layers_pass` (359L, `qwen4/model/fixed.rs`) and `GatedDeltaNet::pass` (193L, `qwen35/delta_net.rs`); replace the `expect()`/`panic!()` on `Option`-field stage state with stage typestate enum (`FirstStage`/`MiddleStage`/`LastStage`); remove `static SAID` and 3 `too_many_arguments`.
-- **Gate:** `cargo test -p tt-models --lib` + Qwen3.5/Qwen4 unit checks.
+- **Left on purpose:** a stage's `Option` fields (`embed_tokens`, `norm`, `lm_head`, the n-gram layer). Their names are the paths of the checkpoint's tensors and of saved quantization plans, which an enum of the stage's role would change; the `expect()`s on them state what the loader made.
 
 ### `W5.C` — `tt-models` (`glimmer`)
 - **Owned files:** `crates/tt-models/src/glimmer.rs`, `crates/tt-models/src/glimmer/**`, `crates/tt-models/src/bin/glimmer_acceptance.rs`.
