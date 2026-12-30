@@ -32,7 +32,7 @@ use crate::l1::{Placed, Requirements};
 use crate::sfpu::kernel::{
     self as sk, Formats, Input, Operands, Out, A_ROW, B_ROW, C_ROW, OUT_ROW,
 };
-use crate::sfpu::{self, reduce, Cond, Format, LReg, Program};
+use crate::sfpu::{reduce, Cond, Format, LReg, Program, Scope};
 use crate::tensor::{self, DramAlloc, DramTensor, Elem, Job, Result, Step, TensorError, Work};
 
 /// The columns of a group: a face's.
@@ -85,12 +85,10 @@ fn error(what: impl std::fmt::Display) -> TensorError {
 
 /// `body` over the row groups of a tile that hold its first `rows` rows, after `head`.
 fn program(rows: u32, head: impl Fn(&mut Program), body: impl Fn(&mut Program, u32)) -> Code {
-    sfpu::with_rows(rows, || {
-        let mut p = Program::new();
-        head(&mut p);
-        p.for_each_row_group(64, body);
-        p.finish_code()
-    })
+    let mut p = Program::over(Scope::rows(rows));
+    head(&mut p);
+    p.for_each_row_group(64, body);
+    p.finish_code()
 }
 
 /// `OUT = A + B`.

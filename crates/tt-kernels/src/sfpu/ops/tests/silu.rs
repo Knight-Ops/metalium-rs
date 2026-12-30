@@ -1,5 +1,7 @@
 //! Kinds that fuse an activation against the separate ops.
 
+use crate::kind;
+
 use super::super::*;
 
 /// A tile of every special value (signed zeros, subnormals, infinities, NaN payloads,

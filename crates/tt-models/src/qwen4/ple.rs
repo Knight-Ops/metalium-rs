@@ -25,13 +25,14 @@ mod keep_awake;
 mod table;
 
 use burn::module::{Module, Param};
-use burn::nn::{Linear, LinearConfig};
+use burn::nn::Linear;
 use burn::tensor::activation::{sigmoid, silu};
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Distribution, Tensor};
 
 use super::hyper::GroupedNorm;
 use super::Qwen4Config;
+use crate::nn::linear;
 use crate::short_conv::After;
 
 pub use hash::{NgramContext, NgramHash};
@@ -69,10 +70,9 @@ pub struct PleLayer<B: Backend> {
 impl<B: Backend> PleLayer<B> {
     pub fn new(cfg: &Qwen4Config, device: &B::Device) -> Self {
         let (h, w) = (cfg.mixer.hidden, cfg.streams());
-        let linear = |i, o| LinearConfig::new(i, o).with_bias(false).init(device);
         Self {
-            key_proj: linear(cfg.ple_dim, w),
-            value_proj: linear(cfg.ple_dim, h),
+            key_proj: linear(cfg.ple_dim, w, device),
+            value_proj: linear(cfg.ple_dim, h, device),
             norm_key: GroupedNorm::new(w, h, cfg.mixer.eps, device),
             norm_query: GroupedNorm::new(w, h, cfg.mixer.eps, device),
             norm_conv: GroupedNorm::new(w, h, cfg.mixer.eps, device),

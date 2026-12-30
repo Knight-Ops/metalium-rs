@@ -1,13 +1,14 @@
 //! TLB windows as a [`Device`] hands them out: the handle, the pool it returns to, and what each
 //! window points at.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use tt_isa::noc::{NocCoord, NocId};
 
 use super::Device;
-use crate::tlb::{self, TlbConfig, WindowKind, KERNEL_RESERVED_WINDOW, NUM_2MIB_WINDOWS};
+use crate::tlb::{
+    self, TlbConfig, WindowKind, KERNEL_RESERVED_WINDOW, NUM_2MIB_WINDOWS, NUM_WINDOWS,
+};
 use crate::{Result, Transport, TransportError};
 
 /// A TLB window reserved for this `Device`'s use.
@@ -20,8 +21,7 @@ use crate::{Result, Transport, TransportError};
 /// The pool is shared rather than borrowed because `Drop` cannot take
 /// `&mut Device`, and a window that borrowed its device would make holding
 /// several at once -- what every multi-window transfer does -- a borrow
-/// conflict. Before this, a dropped window was lost to the pool for the rest of
-/// the process, silently; that cost the Phase 1 silicon gate a run.
+/// conflict.
 pub struct Window {
     pub(super) index: u16,
     pub(super) kind: WindowKind,
@@ -48,7 +48,7 @@ impl Eq for Window {}
 impl Drop for Window {
     fn drop(&mut self) {
         // A poisoned pool means a panic while it was held; the index is lost,
-        // which is the old behaviour and no worse than the panic itself.
+        // which is no worse than the panic itself.
         if let Ok(mut pool) = self.pool.lock() {
             pool.release(self.index);
         }
@@ -84,7 +84,8 @@ pub(super) struct Shadow {
 pub(super) struct Pool {
     /// Windows not currently handed out, lowest first.
     pub(super) free: Vec<u16>,
-    pub(super) shadow: BTreeMap<u16, Shadow>,
+    /// What each window points at, by index; `None` where nothing here has said.
+    pub(super) shadow: [Option<Shadow>; NUM_WINDOWS as usize],
 }
 
 impl Pool {
@@ -93,7 +94,7 @@ impl Pool {
     /// configuration is left as it was: there is no "unconfigured" state to
     /// restore it to, and the next holder reconfigures before use.
     fn release(&mut self, index: u16) {
-        self.shadow.remove(&index);
+        self.shadow[usize::from(index)] = None;
         let insert_at = self.free.partition_point(|&i| i < index);
         debug_assert!(self.free.get(insert_at) != Some(&index), "double release");
         self.free.insert(insert_at, index);
@@ -139,7 +140,7 @@ impl<T: Transport> Device<T> {
                 }
                 let mut pool = self.pool();
                 // A claimed window has no shadow yet: nothing this process wrote says where it points.
-                pool.shadow.remove(&index);
+                pool.shadow[usize::from(index)] = None;
                 let at = pool.free.partition_point(|&i| i < index);
                 pool.free.insert(at, index);
             }
@@ -199,14 +200,15 @@ impl<T: Transport> Device<T> {
             readable: config.is_readable(),
         };
 
-        if self.pool().shadow.get(&window.index) == Some(&shadow) {
+        let index = usize::from(window.index);
+        if self.pool().shadow[index] == Some(shadow) {
             return Ok(());
         }
         tlb::write_config(&mut self.transport, window.index, &config)?;
         self.traffic.retargets += 1;
         self.traffic.write_calls += 3;
         self.traffic.bytes_written += 12;
-        self.pool().shadow.insert(window.index, shadow);
+        self.pool().shadow[index] = Some(shadow);
         Ok(())
     }
 }

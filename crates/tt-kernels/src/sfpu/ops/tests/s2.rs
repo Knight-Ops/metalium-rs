@@ -180,7 +180,7 @@ fn the_unary_ops_are_the_host_s_bit_for_bit() {
 
 #[test]
 fn the_comparisons_are_ieee_s() {
-    for (t, sk) in COMPARES {
+    for (t, sk) in (EQ..=LE).zip(EQ_S..=LE_S) {
         check(t, [0.0; 2], move |x, y| b(ieee_compare(t, x, y)), false);
         for s in [
             0.0f32,

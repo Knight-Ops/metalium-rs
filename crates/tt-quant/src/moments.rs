@@ -11,6 +11,7 @@ use safetensors::tensor::{Dtype, TensorView};
 use serde::{Deserialize, Serialize};
 
 use crate::calibrate::{Activations, Moment, Sequence};
+use crate::files::{at, floats, kept, write_json, write_tensors};
 use crate::stages::Stages;
 
 type Hidden = Tensor<Flex, 3>;
@@ -33,18 +34,14 @@ impl Moments {
     /// The moments in `dir`, made there if there are none; another model's or set's are refused.
     pub fn open(dir: &Path, index: Index) -> Result<Self, String> {
         let path = dir.join("index.json");
-        let at = |e: String| format!("{}: {e}", path.display());
-        match std::fs::read(&path) {
-            Ok(text) => {
-                let held: Index = serde_json::from_slice(&text).map_err(|e| at(e.to_string()))?;
-                if held != index {
-                    return Err(at(format!("holds {held:?}, not {index:?}")));
-                }
+        match kept::<Index>(&path)? {
+            Some(held) if held != index => {
+                return Err(at(&path)(format!("holds {held:?}, not {index:?}")));
             }
-            Err(_) => {
-                std::fs::create_dir_all(dir).map_err(|e| at(e.to_string()))?;
-                let text = serde_json::to_vec_pretty(&index).map_err(|e| e.to_string())?;
-                std::fs::write(&path, text).map_err(|e| at(e.to_string()))?;
+            Some(_) => {}
+            None => {
+                std::fs::create_dir_all(dir).map_err(at(dir))?;
+                write_json(&path, &index)?;
             }
         }
         Ok(Self {
@@ -87,6 +84,7 @@ impl Moments {
         };
         for layer in from..to {
             let started = std::time::Instant::now();
+            model.load(layer)?;
             let moments = on.layer(layer, &mut hidden)?;
             let ran = started.elapsed();
             self.write(layer, &moments)?;
@@ -129,6 +127,9 @@ impl Moments {
             let site = parts.next()?.to_string();
             let mut number = || parts.next()?.parse::<usize>().ok();
             let (width, tokens) = (number()?, number()?);
+            if width == 0 || lower.len() != width * (width + 1) / 2 {
+                return None;
+            }
             let mut sum = vec![0f32; width * width];
             for (i, row) in sum.chunks_mut(width).enumerate() {
                 row[..=i].copy_from_slice(&lower[i * (i + 1) / 2..][..=i]);
@@ -142,7 +143,6 @@ impl Moments {
 }
 
 fn write(path: &Path, tensors: &[Named]) -> Result<(), String> {
-    let at = |e: String| format!("{}: {e}", path.display());
     let bytes: Vec<Vec<u8>> = tensors
         .iter()
         .map(|(_, _, v)| v.par_iter().flat_map_iter(|v| v.to_le_bytes()).collect())
@@ -151,31 +151,56 @@ fn write(path: &Path, tensors: &[Named]) -> Result<(), String> {
         .iter()
         .zip(&bytes)
         .map(|((name, dims, _), b)| {
-            TensorView::new(Dtype::F32, dims.clone(), b)
-                .map(|v| (name.as_str(), v))
-                .map_err(|e| at(e.to_string()))
+            let view = TensorView::new(Dtype::F32, dims.clone(), b);
+            view.map(|v| (name, v)).map_err(at(path))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    // Whole under another name first, so a file that exists is complete.
-    let part = path.with_extension("part");
-    safetensors::serialize_to_file(views, None, &part).map_err(|e| at(e.to_string()))?;
-    std::fs::rename(&part, path).map_err(|e| at(e.to_string()))
+    write_tensors(path, views, None)
 }
 
 /// A file's tensors in the order of their names.
 fn read(path: &Path) -> Result<Vec<Named>, String> {
-    let at = |e: String| format!("{}: {e}", path.display());
-    let bytes = std::fs::read(path).map_err(|e| at(e.to_string()))?;
-    let held = safetensors::SafeTensors::deserialize(&bytes).map_err(|e| at(e.to_string()))?;
+    let bytes = std::fs::read(path).map_err(at(path))?;
+    let held = safetensors::SafeTensors::deserialize(&bytes).map_err(at(path))?;
     let mut out: Vec<_> = held
         .tensors()
         .into_iter()
-        .map(|(name, t)| {
-            let four = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            let v = t.data().par_chunks_exact(4).map(four).collect();
-            (name, t.shape().to_vec(), v)
-        })
+        .map(|(name, t)| (name, t.shape().to_vec(), floats(t.data())))
         .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_moment_is_read_as_it_was_written_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("tt-quant-moments-{}", std::process::id()));
+        let index = |model: &str| Index {
+            model: model.into(),
+            calibration: "set".into(),
+        };
+        let moments = Moments::open(&dir, index("toy")).unwrap();
+        assert!(Moments::open(&dir, index("other")).is_err());
+        let sum = vec![1.0, 0.0, 2.0, 3.0];
+        let of = Moment {
+            width: 2,
+            tokens: 5,
+            sum: sum.clone(),
+        };
+        moments
+            .write(0, &BTreeMap::from([("mlp_in".into(), of)]))
+            .unwrap();
+        let read = &moments.read(0).unwrap()["mlp_in"];
+        assert_eq!((read.width, read.tokens, &read.sum), (2, 5, &sum));
+        let short = ("mlp_in/2/5".to_string(), vec![2], vec![1.0, 2.0]);
+        write(&moments.layer_file(1), &[short]).unwrap();
+        let refused = moments.read(1).err().unwrap();
+        std::fs::write(dir.join("index.json"), "{").unwrap();
+        assert!(Moments::open(&dir, index("toy")).is_err(), "a broken index");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(refused.contains("not a file of moments"), "{refused}");
+    }
 }

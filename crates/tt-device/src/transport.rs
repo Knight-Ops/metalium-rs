@@ -5,6 +5,7 @@
 //! QEMU guest. Everything above this trait is written once.
 
 use std::fmt;
+use std::ops::Range;
 
 use tt_isa::noc::ChipId;
 
@@ -105,8 +106,16 @@ pub enum TransportError {
     },
     /// The device reported something other than a Blackhole.
     NotBlackhole { vendor: u16, device: u16 },
-    /// An implementation-specific failure (an ioctl, a missing device node).
+    /// The operating system refused (an ioctl, a missing device node).
     Io(std::io::Error),
+    /// The kernel driver, or how this host is set up around it, is not one this
+    /// code can use the card through.
+    Driver(String),
+    /// What the chip or its ARC firmware reports, or fails to, is nothing this
+    /// code can go on from.
+    Chip(String),
+    /// This transport does not do what was asked of it.
+    Unsupported(&'static str),
     /// The access is addressable but is known to hang or corrupt the chip in the
     /// current state, so it was refused before reaching the transport.
     Hazard { address: u64, reason: &'static str },
@@ -135,6 +144,8 @@ impl fmt::Display for TransportError {
                  found {vendor:#06x}:{device:#06x}"
             ),
             TransportError::Io(e) => write!(f, "{e}"),
+            TransportError::Driver(why) | TransportError::Chip(why) => f.write_str(why),
+            TransportError::Unsupported(why) => f.write_str(why),
             TransportError::Hazard { address, reason } => {
                 write!(f, "refused access at {address:#x}: {reason}")
             }
@@ -159,9 +170,10 @@ impl From<std::io::Error> for TransportError {
 
 pub type Result<T> = std::result::Result<T, TransportError>;
 
-/// Host memory the card reaches by DMA ([`Transport::host_memory`]). Its
-/// bytes belong to the host only while nothing queued on the card reads or
-/// writes them: the caller orders the two, as it would any shared buffer.
+/// Host memory the card reaches by DMA ([`Transport::host_memory`]). The card
+/// moves its bytes whenever what is queued on it gets there, which no borrow of
+/// the host's can see: so the one way to them is `unsafe`, by the range, and
+/// its caller shows that the card is not at them.
 pub trait HostMemory: Send {
     /// The NoC address of its first byte at the host-connected PCIe tile.
     fn noc_address(&self) -> u64;
@@ -169,13 +181,15 @@ pub trait HostMemory: Send {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    /// Copy `dst.len()` bytes from `offset`. Panics past the end.
-    fn read(&self, offset: usize, dst: &mut [u8]);
-    /// Copy `src` in at `offset`. Panics past the end.
-    fn write(&mut self, offset: usize, src: &[u8]);
-    /// Run `f` on all of its bytes in place: for filling or reading it
-    /// without a copy.
-    fn with_bytes(&mut self, f: &mut dyn FnMut(&mut [u8]));
+    /// Run `f`, once, on the bytes of `range` in place. Panics where `range`
+    /// is not inside the memory.
+    ///
+    /// # Safety
+    ///
+    /// Until this returns, nothing the card runs or has queued reads or writes
+    /// a byte of `range`. It may be at the memory's other bytes.
+    #[allow(unsafe_code)] // The contract is the implementor's and the caller's to keep.
+    unsafe fn with_bytes(&mut self, range: Range<usize>, f: &mut dyn FnMut(&mut [u8]));
 }
 
 /// How the host reaches the chip.
@@ -239,10 +253,9 @@ pub trait Transport {
     /// transport without it says so rather than pretending.
     fn host_memory(&mut self, len: usize) -> Result<Box<dyn HostMemory>> {
         let _ = len;
-        Err(TransportError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
+        Err(TransportError::Unsupported(
             "this transport has no host memory for the card to reach",
-        )))
+        ))
     }
 
     /// Does something outside this process hand out TLB windows -- the driver, on silicon -- so that a
@@ -262,10 +275,9 @@ pub trait Transport {
     /// the transport: its index into the configuration array. Never called where nothing arbitrates.
     fn claim_window(&mut self, kind: crate::tlb::WindowKind) -> Result<u16> {
         let _ = kind;
-        Err(TransportError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
+        Err(TransportError::Unsupported(
             "this transport does not arbitrate TLB windows",
-        )))
+        ))
     }
 
     /// Read a single dword from a BAR.

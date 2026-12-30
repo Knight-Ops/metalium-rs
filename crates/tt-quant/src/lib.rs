@@ -10,10 +10,10 @@
 //! - The packer keeps a BFP4 or BFP2 magnitude's top bits: it **truncates**. Values already on
 //!   the format's grid pack exactly, so the rounding is ours to choose ([`grid`]).
 //!
-//! [`gptq`] chooses it against the calibration inputs' second moments, [`calibrate`] collects
-//! those a layer at a time and [`moments`] keeps them, [`bank`] keeps every matrix in every format, and [`bench`] scores any
-//! mix of them, [`solve`] picks one, and [`checkpoint`] writes it. [`refine`] quantizes a chosen mix
-//! again, layer after layer, with [`equalize`] and [`tune`] as options.
+//! [`gptq`] chooses it against the calibration inputs' second moments. [`calibrate`] collects those
+//! a layer at a time and [`moments`] keeps them. [`bank`] keeps every matrix in every format,
+//! [`bench`] scores any mix of them, [`solve`] picks one, and [`checkpoint`] writes it. [`refine`]
+//! quantizes a chosen mix again, layer after layer, with [`equalize`] and [`tune`] as options.
 
 pub mod bank;
 pub mod bench;
@@ -21,6 +21,7 @@ pub mod calibrate;
 pub mod card;
 pub mod checkpoint;
 pub mod equalize;
+pub mod files;
 pub mod glimmer;
 pub mod goal;
 pub mod gptq;

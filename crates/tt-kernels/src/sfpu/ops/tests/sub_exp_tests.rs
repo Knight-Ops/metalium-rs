@@ -1,5 +1,7 @@
 //! Kinds that fuse two ops against the ops one by one, and staged programs against their bodies.
 
+use crate::kind;
+
 use super::super::binary::binary_body;
 use super::super::*;
 use crate::sfpu::kernel::{A_ROW, B_ROW, OUT_ROW};
@@ -178,7 +180,7 @@ fn sub_exp_is_sub_then_exp_bit_for_bit() {
     }
 }
 
-/// `SUB_EXP` and `DIV` as staged row loops ([`staged`]) are [`binary_body`] in one loop, bit
+/// `SUB_EXP` and `DIV` as staged row loops ([`staged_at`]) are [`binary_body`] in one loop, bit
 /// for bit, over the specials both meet (zeros, denormals, infinities, NaNs of both signs,
 /// `f32::MAX`, divisors past `2^100`, exponents past the range), plain and with a column
 /// broadcast; and every stage replays (no row loop is pushed word by word).
@@ -205,7 +207,8 @@ fn staged_programs_are_the_body_bit_for_bit() {
         -7.0e31,
         1.5,
     ];
-    for kind in [kind_sfpu::SUB_EXP, kind_sfpu::DIV] {
+    for op in [BinaryOp::SubExp, BinaryOp::Div] {
+        let kind = SfpuOp::Binary(op).number();
         let (_, staged) = code2(kind, [0.0; 2]).unwrap();
         assert!(
             staged.loops.is_empty(),
@@ -214,9 +217,9 @@ fn staged_programs_are_the_body_bit_for_bit() {
         );
         let staged = staged.expand();
         let mut one = Program::new();
-        binary_constants(&mut one, kind, [0.0; 2]);
+        binary_constants(&mut one, op, [0.0; 2]);
         one.for_each_row_group(64, |p, o| {
-            binary_body(p, kind, A_ROW + o, B_ROW + o, OUT_ROW + o)
+            binary_body(p, op, A_ROW + o, B_ROW + o, OUT_ROW + o)
         });
         let one = one.finish();
         for seed in 0..24u32 {

@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Int, Tensor, TensorData};
@@ -23,8 +23,9 @@ use tt_models::quant::{Format, Kept};
 
 use crate::bank::{plan_format, Bank, Held};
 use crate::card::Calibrator;
+use crate::files::{floats, map, write_tensors};
 use crate::solve::{bytes, stored, Mix, Unit, ORDER};
-use crate::stages::{find, Matrix, Sites, Stages, Values};
+use crate::stages::{find, in_every_layer, Matrix, Sites, Stages, Values};
 
 /// Reads a layer.
 type Read = dyn Fn(usize) -> Result<Layer<Flex>, String> + Send + Sync;
@@ -68,17 +69,23 @@ impl Streamed {
         find(&*self.held(index), name)
     }
 
+    /// Layer `index` where nothing can be returned: [`Stages::load`] has read it by then.
     fn held(&self, index: usize) -> Arc<Layer<Flex>> {
-        let mut held = self.held.lock().unwrap();
+        self.fetch(index).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn fetch(&self, index: usize) -> Result<Arc<Layer<Flex>>, String> {
+        // One that failed or panicked while reading left none behind.
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         match &*held {
-            Some((i, layer)) if *i == index => layer.clone(),
+            Some((i, layer)) if *i == index => Ok(layer.clone()),
             _ => {
                 // The old layer goes before the new one comes: one is 4.6 GB in F32.
                 *held = None;
-                let layer = (self.read)(index).unwrap_or_else(|e| panic!("layer {index}: {e}"));
+                let layer = (self.read)(index).map_err(|e| format!("layer {index}: {e}"))?;
                 let layer = Arc::new(layer);
                 *held = Some((index, layer.clone()));
-                layer
+                Ok(layer)
             }
         }
     }
@@ -108,10 +115,9 @@ pub fn calibrator<'a>(
 /// `base`'s weights with some matrices as a bank rounded them, each stored matrix whole.
 pub struct Mixed<'a> {
     base: &'a dyn Weights,
-    bank: &'a Bank,
     /// By stored matrix, and by the checkpoint's names of its parts, both without `.weight`.
     formats: BTreeMap<String, BfpFormat>,
-    parts: HashMap<String, (Matrix, BfpFormat)>,
+    parts: HashMap<String, Arc<Held>>,
 }
 
 impl<'a> Mixed<'a> {
@@ -119,33 +125,34 @@ impl<'a> Mixed<'a> {
     /// makes of `base`: only the others are read from the bank.
     pub fn new(
         base: &'a dyn Weights,
-        bank: &'a Bank,
+        bank: &Bank,
         matrices: &[Matrix],
         formats: &BTreeMap<String, BfpFormat>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let short = |name: &str| name.trim_end_matches(".weight").to_string();
         let coarse = |stored: &str| {
             let format = formats.get(stored).copied();
             format.filter(|f| *f != BfpFormat::Bfp8)
         };
-        Self {
+        let parts = matrices.iter().filter_map(|m| {
+            let format = coarse(&m.stored)?;
+            let held = bank.held(m, format);
+            Some(held.map(|held| (short(&m.name), Arc::new(held))))
+        });
+        Ok(Self {
             base,
-            bank,
             formats: formats
                 .keys()
                 .filter_map(|name| Some((short(name), coarse(name)?)))
                 .collect(),
-            parts: matrices
-                .iter()
-                .filter_map(|m| Some((short(&m.name), (m.clone(), coarse(&m.stored)?))))
-                .collect(),
-        }
+            parts: parts.collect::<Result<_, _>>()?,
+        })
     }
 }
 
 /// Parts of a bank's matrices side by side: rows `inputs`, and of each its outputs.
 struct Joined {
-    parts: Vec<(Held, Range<usize>)>,
+    parts: Vec<(Arc<Held>, Range<usize>)>,
     inputs: Range<usize>,
 }
 
@@ -177,13 +184,11 @@ impl Weights for Mixed<'_> {
         if !self.parts.contains_key(parts[0].0) {
             return self.base.joined(parts, inputs);
         }
-        let parts = parts.iter().map(|(name, outputs)| {
-            let (matrix, format) = &self.parts[*name];
-            let held = self.bank.held(matrix, *format);
-            (held.unwrap_or_else(|e| panic!("{e}")), outputs.clone())
-        });
+        // One stored matrix, so all of them or none.
+        let part =
+            |(name, outputs): &(&str, Range<usize>)| (self.parts[*name].clone(), outputs.clone());
         Arc::new(Joined {
-            parts: parts.collect(),
+            parts: parts.iter().map(part).collect(),
             inputs,
         })
     }
@@ -203,11 +208,13 @@ impl Weights for Mixed<'_> {
 }
 
 /// The layer of a stored matrix and its name there.
-fn place(stored: &str) -> (usize, &str) {
-    let path = stored.trim_start_matches("layers.");
-    let (l, kind) = path.split_once('.').expect("a layer's matrix");
-    let l = l.parse().expect("a layer's number");
-    (l, kind.trim_end_matches(".weight"))
+fn place(stored: &str) -> Result<(usize, &str), String> {
+    let path = stored.strip_prefix("layers.");
+    let place = path.and_then(|path| {
+        let (l, kind) = path.split_once('.')?;
+        Some((l.parse().ok()?, kind.trim_end_matches(".weight")))
+    });
+    place.ok_or(format!("{stored}: not a layer's matrix"))
 }
 
 /// Mixes measured whole on a sharded model, against the original's logits.
@@ -244,10 +251,10 @@ impl<'a, B: Backend> Scorer<'a, B> {
     }
 
     pub fn score(&mut self, mix: &Mix) -> Result<Kept, String> {
-        let mixed = Mixed::new(self.base, self.bank, self.matrices, &mix.formats);
+        let mixed = Mixed::new(self.base, self.bank, self.matrices, &mix.formats)?;
         for (name, format) in &mix.formats {
             if *self.held.get(name).unwrap_or(&BfpFormat::Bfp8) != *format {
-                let (l, kind) = place(name);
+                let (l, kind) = place(name)?;
                 let held = self.reads.hold(l, kind, &mixed);
                 held.map_err(|e| e.to_string())?;
                 self.held.insert(name.clone(), *format);
@@ -291,10 +298,17 @@ pub fn every_fourth(tokens: usize) -> Vec<usize> {
 
 impl Asked {
     /// Every fourth position of texts of one length.
-    pub fn spread(text: Vec<Vec<i32>>) -> Self {
-        let rows = every_fourth(text[0].len());
+    pub fn spread(text: Vec<Vec<i32>>) -> Result<Self, String> {
+        let tokens = text.first().ok_or("no texts")?.len();
+        if let Some(other) = text.iter().find(|t| t.len() != tokens) {
+            return Err(format!(
+                "one pass reads texts of one length, not {tokens} and {} tokens",
+                other.len()
+            ));
+        }
+        let rows = every_fourth(tokens);
         let scored = vec![0..rows.len(); text.len()];
-        Self { text, rows, scored }
+        Ok(Self { text, rows, scored })
     }
 
     /// The positions a prompt set is scored at (`tt_models::prompt_sets::agreement`): the one before
@@ -344,24 +358,15 @@ pub struct Original {
 impl Original {
     /// What `file` keeps for `asked`, or, if it is of other texts or not there, `None`.
     pub fn open(file: &Path, asked: &Asked, depth: usize) -> Option<Self> {
-        let map = std::fs::File::open(file).ok()?;
-        // SAFETY: written whole and renamed into place, never changed.
-        let map = unsafe { memmap2::Mmap::map(&map) }.ok()?;
+        let map = map(file).ok()?;
         let (_, header) = safetensors::SafeTensors::read_metadata(&map).ok()?;
         let of = header.metadata().as_ref()?.get("of")?.clone();
         if of != asked.digest(depth) {
             return None;
         }
         let held = safetensors::SafeTensors::deserialize(&map).ok()?;
-        let logits = (0..asked.text.len()).map(|i| {
-            let t = held.tensor(&format!("{i:06}")).ok()?;
-            let words = t.data().chunks_exact(4);
-            Some(
-                words
-                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-                    .collect(),
-            )
-        });
+        let logits = (0..asked.text.len())
+            .map(|i| Some(floats(held.tensor(&format!("{i:06}")).ok()?.data())));
         Some(Self {
             asked: asked.clone(),
             logits: logits.collect::<Option<_>>()?,
@@ -391,10 +396,7 @@ impl Original {
             (format!("{i:06}"), view.expect("the bytes of its shape"))
         });
         let of = HashMap::from([("of".to_string(), asked.digest(depth))]);
-        let part = file.with_extension("part");
-        let at = |e: String| format!("{}: {e}", file.display());
-        safetensors::serialize_to_file(views, Some(of), &part).map_err(|e| at(e.to_string()))?;
-        std::fs::rename(&part, file).map_err(|e| at(e.to_string()))
+        write_tensors(file, views, Some(of))
     }
 }
 
@@ -425,7 +427,7 @@ pub fn costs<B: Backend>(
             bytes: [0; 3],
             cost: [0.0; 3],
         };
-        let (l, kind) = place(&name);
+        let (l, kind) = place(&name)?;
         for (i, format) in ORDER.into_iter().enumerate() {
             let sizes = parts.iter().map(|m| Ok(bytes(bank.dims(m)?, format)));
             unit.bytes[i] = sizes.sum::<Result<u64, String>>()?;
@@ -433,7 +435,7 @@ pub fn costs<B: Backend>(
                 continue;
             }
             let one = BTreeMap::from([(name.clone(), format)]);
-            let mixed = Mixed::new(base, bank, matrices, &one);
+            let mixed = Mixed::new(base, bank, matrices, &one)?;
             reads.hold(l, kind, &mixed).map_err(failed)?;
             let mut apart = Vec::new();
             for (text, like) in text.iter().zip(&like) {
@@ -450,34 +452,35 @@ pub fn costs<B: Backend>(
     Ok(units)
 }
 
+/// The matrices of a Glimmer's first `depth` layers. Those a card fuses share a `stored` name
+/// (`tt_models::glimmer::sharded`).
+pub fn matrices(depth: usize) -> Vec<Matrix> {
+    in_every_layer(
+        depth,
+        [
+            ("self_attn.q_proj", "self_attn.qkvg", "attn_in"),
+            ("self_attn.k_proj", "self_attn.qkvg", "attn_in"),
+            ("self_attn.v_proj", "self_attn.qkvg", "attn_in"),
+            ("self_attn.gate_proj", "self_attn.qkvg", "attn_in"),
+            ("self_attn.o_proj", "self_attn.o_proj", "attn_ctx"),
+            ("mlp.gate_proj", "mlp.gate_up", "mlp_in"),
+            ("mlp.up_proj", "mlp.gate_up", "mlp_in"),
+            ("mlp.down_proj", "mlp.down_proj", "mlp_hidden"),
+        ],
+    )
+}
+
 impl Stages for Streamed {
     fn depth(&self) -> usize {
         self.depth
     }
 
-    /// The matrices a card fuses share a `stored` name (`tt_models::glimmer::sharded`).
     fn matrices(&self) -> Vec<Matrix> {
-        (0..self.depth)
-            .flat_map(|layer| {
-                [
-                    ("self_attn.q_proj", "self_attn.qkvg", "attn_in"),
-                    ("self_attn.k_proj", "self_attn.qkvg", "attn_in"),
-                    ("self_attn.v_proj", "self_attn.qkvg", "attn_in"),
-                    ("self_attn.gate_proj", "self_attn.qkvg", "attn_in"),
-                    ("self_attn.o_proj", "self_attn.o_proj", "attn_ctx"),
-                    ("mlp.gate_proj", "mlp.gate_up", "mlp_in"),
-                    ("mlp.up_proj", "mlp.gate_up", "mlp_in"),
-                    ("mlp.down_proj", "mlp.down_proj", "mlp_hidden"),
-                ]
-                .map(|(kind, stored, site)| Matrix {
-                    name: format!("layers.{layer}.{kind}.weight"),
-                    kind,
-                    layer,
-                    stored: format!("layers.{layer}.{stored}.weight"),
-                    site,
-                })
-            })
-            .collect()
+        matrices(self.depth)
+    }
+
+    fn load(&self, index: usize) -> Result<(), String> {
+        self.fetch(index).map(drop)
     }
 
     fn embed(&self, tokens: &[i32]) -> Tensor<Flex, 3> {
@@ -509,6 +512,7 @@ impl Stages for Streamed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bank;
     use crate::bench::divergence;
     use crate::calibrate::{Host, Sequence};
     use crate::moments::{self, Moments};
@@ -715,7 +719,7 @@ mod tests {
         let plain = Checkpoint::open(&[&path], &CFG, 2).unwrap();
         let read = Checkpoint::open_quantized(&[&path], &out, &CFG, 2).unwrap();
         assert_ne!(read.files(), plain.files(), "one snapshot for two models");
-        let want = Mixed::new(&plain, bank, matrices, &mix);
+        let want = Mixed::new(&plain, bank, matrices, &mix).unwrap();
         for (name, parts) in stored(matrices) {
             let short = name.trim_end_matches(".weight");
             let format = plan_format(mix[&name]);
@@ -795,12 +799,15 @@ mod tests {
         let formats = [BfpFormat::Bfp4, BfpFormat::Bfp2];
         let bank = Bank::build(
             &dir,
-            "toy",
+            bank::Index {
+                model: "toy".into(),
+                calibration: "set".into(),
+                calibration_tokens: 128,
+                ..Default::default()
+            },
             &streamed,
             2,
             &formats,
-            ("set", 128),
-            false,
             |l| {
                 kept.fill(&streamed, &set, l + 1, &mut Host(&streamed))?;
                 kept.read(l)
@@ -851,7 +858,8 @@ mod tests {
         let base = InMemory(&model);
         let file = dir.join("original.safetensors");
         let layer = |l: usize| Ok((*streamed.held(l)).clone());
-        let mut asked = Asked::spread(texts.to_vec());
+        let mut asked = Asked::spread(texts.to_vec()).unwrap();
+        assert!(Asked::spread(vec![vec![1; 8], vec![1; 9]]).is_err());
         assert_eq!(asked.rows, rows);
         Original::write(&file, &asked, &streamed.model, 2, layer).unwrap();
         let original = Original::open(&file, &asked, 2).unwrap();
@@ -860,7 +868,8 @@ mod tests {
             let far = far.map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
             assert!(far < 1e-4, "{far}");
         }
-        assert!(Original::open(&file, &Asked::spread(texts[..1].to_vec()), 2).is_none());
+        let one = Asked::spread(texts[..1].to_vec()).unwrap();
+        assert!(Original::open(&file, &one, 2).is_none());
         assert!(Original::open(&file, &asked, 1).is_none());
         let other = Asked {
             rows: rows.iter().map(|r| r - 1).collect(),

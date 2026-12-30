@@ -1,5 +1,7 @@
 //! Every op's longest run fits a program slot.
 
+use crate::kind;
+
 use super::super::*;
 use crate::sfpu::kernel::{plan_layout, roles_code};
 
@@ -14,7 +16,7 @@ fn every_op_s_longest_run_fits_a_program_slot() {
         kind_sfpu::SUB_EXP,
         kind_sfpu::SILU,
         kind_sfpu::SILU_MUL,
-        super::super::approx::kind::SILU_MUL,
+        crate::sfpu::approx::kind::SILU_MUL,
         kind::SUB,
         kind::MUL,
         kind::MUL_SCALAR,

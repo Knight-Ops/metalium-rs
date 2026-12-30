@@ -41,7 +41,7 @@ blocks, offers each op to every fuser, and runs the ready match with the highest
 
 | Fuser | Finds | Counter |
 |---|---|---|
-| `ElementWiseFuser` (`eltwise.rs`) | `relu`, and `add` then `relu` | `tt_relu`, `tt_add_relu` |
+| `ElementWiseFuser` (`eltwise.rs`) | `relu`, and `add` then `relu` where nothing else reads the sum | `tt_relu`, `tt_add_relu` |
 | `ChainFuser(SILU_MUL)` (`chain.rs`) | Burn's `sigmoid`; `silu`; `silu(x) * y` | `tt_sigmoid`, `tt_silu`, `tt_silu_mul` |
 | `RMS_NORM` | Burn's `RmsNorm` up to its scale | `tt_rms_norm` |
 | `MUL_ADD` | `a b + c d` | `tt_mul_add` |
@@ -60,7 +60,9 @@ blocks, offers each op to every fuser, and runs the ready match with the highest
 - **Same bits as the ops it replaces** under the reference contract. A chain link runs its kind's own program and
   hands over raw words, so a chain equals its ops one by one.
 - **Every intermediate must die inside the match** (last read, or dropped). Only the result is registered, so an
-  intermediate read later would have no handle. A result that must survive goes in `Pattern::keep`.
+  intermediate read later would have no handle. A result that must survive goes in `Pattern::keep`. Autodiff keeps
+  the inputs of many ops for the backward pass: `relu(x @ w + b)` fuses in inference, and in training runs as its
+  `add`, `lower_equal_elem` and `mask_fill`.
 - **Scalars are unknown while matching.** They arrive as ids and are bound at execution, because a plan is cached and
   reused with other values. A match records what each must be (`Expect::Exact`) or that it reads it (`Expect::Bind`),
   and checks before running.
@@ -82,8 +84,8 @@ for timing only. Gate: `step284_probe_free`.
 ### Adding one
 
 1. Dump the stream with `BURN_FUSION_LOG=full`: match what arrives, not what the model source says.
-2. If the ops are element-wise, the `DagFuser` probably takes them already. To add a kind, make it `linkable`
-   (`crates/tt-kernels/src/sfpu/chain.rs`): one F32 pass that writes only `OUT_ROW` and the spill rows.
+2. If the ops are element-wise, the `DagFuser` probably takes them already. To add a kind, give it `links()`
+   (`crates/tt-kernels/src/sfpu/ops/facts.rs`): one F32 pass that writes only `OUT_ROW` and the spill rows.
 3. For a linear pattern, add a `Pattern` and `ChainKind` in `chain/patterns.rs`, its execution in `execute_chain`, any
    precondition in `chain_runs` (both in `execute.rs`), and the fuser in `fusers()`.
 4. Add a gate that compares `Tt` with the unfused ops and an independent oracle, asserts the counter moved, and has
@@ -157,7 +159,8 @@ itself. It is never in a shippable build; its gate is `probe_ttinsn_push`. The m
 | `step194_fused_sigmoid_silu`, `step195_fused_rms_norm`, `step282_l2_clip`, `step321_softmax_short`, `step323_pick_normalize` | the chain patterns |
 | `step285_element_wise_chains`, `step308_moe_glue_chain` | graphs of element-wise ops |
 | `step193_fusion_decode_trace` | a traced decode step on `Tt` equals `TtBackend`'s |
-| `step12_mnist` | `add` then `relu` in training |
+| `step12_mnist` | `add` then `relu` in the forward pass |
+| `step161_fusion_scalar_guard`, `step484_fusion_training` | a `relu` whose scalars are not zero; a `relu` whose input or mask is read again, and training steps on `Autodiff<Tt>` |
 | `step231_ttinsn_push` | fused against pushed bits, a mutated control, a reused address |
 
 Unit tests beside the code cover near misses, `emit` / `validate` / `execute`, and the rows links may touch.

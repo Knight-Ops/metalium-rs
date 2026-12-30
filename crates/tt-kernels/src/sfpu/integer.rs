@@ -1,122 +1,163 @@
 //! Full-width two's-complement ALU programs. No integer operand passes
 //! through floating-point arithmetic or a sign-magnitude conversion.
-use super::{Cond, LReg, Program};
+use crate::code::Code;
 
-/// Tensor kinds 0x170..0x17d, scalar forms 0x180..0x18d, NOT 0x17e.
-pub fn operation(kind: u32) -> Option<(u32, bool)> {
-    match kind {
-        0x170..=0x17e => Some((kind - 0x170, false)),
-        0x180..=0x18d => Some((kind - 0x180, true)),
-        0x18e => Some((15, false)),
-        0x18f => Some((16, false)),
-        0x1a0 => Some((15, true)),
-        0x1a1 => Some((16, true)),
-        _ => None,
-    }
+use super::kernel::{A_ROW, B_ROW, C_ROW, OUT_ROW};
+use super::op_kind::{BinaryOp, Comparison, IntOp, SfpuOp};
+use super::{Cond, Format, LReg, Program, Scope};
+
+/// Whether `kind` is a division or remainder, which read whole tensors and not blocks of them.
+pub fn divides(kind: u32) -> bool {
+    matches!(
+        SfpuOp::try_from(kind),
+        Ok(SfpuOp::Binary(BinaryOp::Int(IntOp::Div | IntOp::Rem))
+            | SfpuOp::IntScalar(IntOp::Div | IntOp::Rem))
+    )
 }
 
-/// Division and remainder, which read whole tensors and not blocks of them.
-pub fn divides(kind: u32) -> bool {
-    operation(kind).is_some_and(|(op, _)| op == 15 || op == 16)
+/// `op`'s program over two tiles.
+pub(super) fn code(op: IntOp, scope: Scope) -> Code {
+    each_tile(op, scope, |p, o| p.load(LReg::L1, Format::Int32, B_ROW + o))
+}
+
+/// `op`'s program over a tile and `b`.
+pub(super) fn code_with_scalar(op: IntOp, b: u32, scope: Scope) -> Code {
+    each_tile(op, scope, |p, _| p.loadi_bits(LReg::L1, b))
+}
+
+/// `op` of a tile and what `load_b` leaves in `L1`. A division also stores at `C_ROW` whether its divisor is not zero.
+fn each_tile(op: IntOp, scope: Scope, load_b: impl Fn(&mut Program, u32)) -> Code {
+    let mut p = Program::over(scope);
+    p.for_each_row_group(64, |p, o| {
+        p.load(LReg::L0, Format::Int32, A_ROW + o);
+        load_b(p, o);
+        if matches!(op, IntOp::Div | IntOp::Rem) {
+            p.loadi_bits(LReg::L3, 1);
+            p.if_(Cond::Eq0(LReg::L1), |p| p.mov(LReg::ZERO, LReg::L3));
+            p.store(LReg::L3, Format::Int32, C_ROW + o);
+        }
+        body(p, op);
+        p.store(LReg::L2, Format::Int32, OUT_ROW + o);
+    });
+    p.finish_code()
+}
+
+/// Every bit flipped.
+pub(super) fn not(scope: Scope) -> Code {
+    let mut p = Program::over(scope);
+    p.for_each_row_group(64, |p, o| {
+        p.load(LReg::L0, Format::Int32, A_ROW + o);
+        p.not(LReg::L0, LReg::L2);
+        p.store(LReg::L2, Format::Int32, OUT_ROW + o);
+    });
+    p.finish_code()
 }
 
 /// LReg::L2 = op(LReg::L0, LReg::L1), LReg::L3..LReg::L7 scratch. Counts wrap modulo 32.
-pub fn body(p: &mut Program, op: u32) {
+pub(super) fn body(p: &mut Program, op: IntOp) {
     match op {
-        0 => {
+        IntOp::Add => {
             p.mov(LReg::L0, LReg::L2);
             p.iadd(LReg::L1, LReg::L2);
         }
-        1 => {
+        IntOp::Sub => {
             p.mov(LReg::L1, LReg::L2);
             p.isub_from(LReg::L0, LReg::L2);
         }
-        2 => {
+        IntOp::Mul => {
             // a*b mod 2^32 = alo*blo + ((ahi*blo + alo*bhi) << 16).
             // SFPMUL24 returns 23 bits, so reconstruct the full 16x16
             // low product from its LOW and UPPER modes (VC is constant zero).
             p.loadi_bits(LReg::L3, 0xffff);
             p.and(LReg::L0, LReg::L3, LReg::L4);
             p.and(LReg::L1, LReg::L3, LReg::L5);
-            p.mul24(LReg::L4, LReg::L5, false, LReg::L2);
-            p.mul24(LReg::L4, LReg::L5, true, LReg::L6);
+            p.mul24_low(LReg::L4, LReg::L5, LReg::L2);
+            p.mul24_high(LReg::L4, LReg::L5, LReg::L6);
             p.shl(LReg::L6, 23, LReg::L6);
             p.or(LReg::L6, LReg::L2, LReg::L2);
             p.loadi_bits(LReg::L3, (-16i32) as u32);
             p.shr_by(LReg::L3, LReg::L0);
             p.shr_by(LReg::L3, LReg::L1);
-            p.mul24(LReg::L0, LReg::L5, false, LReg::L6);
+            p.mul24_low(LReg::L0, LReg::L5, LReg::L6);
             p.shl(LReg::L6, 16, LReg::L6);
             p.iadd(LReg::L6, LReg::L2);
-            p.mul24(LReg::L1, LReg::L4, false, LReg::L6);
+            p.mul24_low(LReg::L1, LReg::L4, LReg::L6);
             p.shl(LReg::L6, 16, LReg::L6);
             p.iadd(LReg::L6, LReg::L2);
         }
-        3 => p.and(LReg::L0, LReg::L1, LReg::L2),
-        4 => p.or(LReg::L0, LReg::L1, LReg::L2),
-        5 => {
+        IntOp::And => p.and(LReg::L0, LReg::L1, LReg::L2),
+        IntOp::Or => p.or(LReg::L0, LReg::L1, LReg::L2),
+        IntOp::Xor => {
             p.mov(LReg::L0, LReg::L2);
             p.xor(LReg::L1, LReg::L2);
         }
-        6 | 7 => {
-            p.loadi_bits(LReg::L3, 31);
-            p.and(LReg::L1, LReg::L3, LReg::L1);
+        IntOp::Shl => {
+            count_and_value(p);
+            p.shl_by(LReg::L1, LReg::L2);
+        }
+        IntOp::Shr => {
+            count_and_value(p);
+            p.isub_from(LReg::ZERO, LReg::L1);
+            p.shr_by(LReg::L1, LReg::L2);
+            p.if_(Cond::Lt0(LReg::L0), |p| {
+                p.not(LReg::ZERO, LReg::L3);
+                p.shr_by(LReg::L1, LReg::L3);
+                p.not(LReg::L3, LReg::L3);
+                p.or(LReg::L3, LReg::L2, LReg::L2);
+            });
+        }
+        IntOp::Compare(cmp) => compare(p, cmp),
+        IntOp::Div => {
+            divide(p);
+            p.if_(Cond::Lt0(LReg::L6), |p| p.isub_from(LReg::ZERO, LReg::L2));
+        }
+        IntOp::Rem => {
+            divide(p);
+            p.if_(Cond::Lt0(LReg::L3), |p| p.isub_from(LReg::ZERO, LReg::L0));
+            p.if_(Cond::Ne0(LReg::L0), |p| {
+                p.if_(Cond::Lt0(LReg::L6), |p| p.iadd(LReg::L4, LReg::L0));
+            });
             p.mov(LReg::L0, LReg::L2);
-            if op == 6 {
-                p.shl_by(LReg::L1, LReg::L2);
-            } else {
-                p.isub_from(LReg::ZERO, LReg::L1);
-                p.shr_by(LReg::L1, LReg::L2);
-                p.if_(Cond::Lt0(LReg::L0), |p| {
-                    p.not(LReg::ZERO, LReg::L3);
-                    p.shr_by(LReg::L1, LReg::L3);
-                    p.not(LReg::L3, LReg::L3);
-                    p.or(LReg::L3, LReg::L2, LReg::L2);
-                });
-            }
         }
-        8..=13 => {
-            // Invert the magnitude field of negative two's-complement words
-            // to embed signed integer order in SFPGT's sign-magnitude order.
-            p.loadi_bits(LReg::L3, 0x7fffffff);
-            p.if_(Cond::Lt0(LReg::L0), |p| p.xor(LReg::L3, LReg::L0));
-            p.if_(Cond::Lt0(LReg::L1), |p| p.xor(LReg::L3, LReg::L1));
-            p.loadi_bits(LReg::L4, 1);
-            p.mov(LReg::ZERO, LReg::L2);
-            match op {
-                8 | 9 => {
-                    p.xor(LReg::L0, LReg::L1);
-                    let cond = if op == 8 {
-                        Cond::Eq0(LReg::L1)
-                    } else {
-                        Cond::Ne0(LReg::L1)
-                    };
-                    p.if_(cond, |p| p.mov(LReg::L4, LReg::L2));
-                }
-                10 => p.if_(Cond::Less(LReg::L1, LReg::L0), |p| {
-                    p.mov(LReg::L4, LReg::L2)
-                }),
-                11 => p.if_(Cond::LessEq(LReg::L1, LReg::L0), |p| {
-                    p.mov(LReg::L4, LReg::L2)
-                }),
-                12 => p.if_(Cond::Less(LReg::L0, LReg::L1), |p| {
-                    p.mov(LReg::L4, LReg::L2)
-                }),
-                _ => p.if_(Cond::LessEq(LReg::L0, LReg::L1), |p| {
-                    p.mov(LReg::L4, LReg::L2)
-                }),
-            }
-        }
-        14 => p.not(LReg::L0, LReg::L2),
-        15 | 16 => divide(p, op == 16),
-        _ => unreachable!("integer op"),
     }
 }
 
-/// Signed division truncated toward zero and Python-style remainder. Zero
+/// `L1` modulo 32 and `L0` copied to `L2`, for a shift of `L2` by `L1`.
+fn count_and_value(p: &mut Program) {
+    p.loadi_bits(LReg::L3, 31);
+    p.and(LReg::L1, LReg::L3, LReg::L1);
+    p.mov(LReg::L0, LReg::L2);
+}
+
+/// `L2 = L0 (cmp) L1` as a `Bool`, both signed.
+fn compare(p: &mut Program, cmp: Comparison) {
+    let (a, b, one) = (LReg::L0, LReg::L1, LReg::L4);
+    // Invert the magnitude field of negative two's-complement words
+    // to embed signed integer order in SFPGT's sign-magnitude order.
+    p.loadi_bits(LReg::L3, 0x7fffffff);
+    p.if_(Cond::Lt0(a), |p| p.xor(LReg::L3, a));
+    p.if_(Cond::Lt0(b), |p| p.xor(LReg::L3, b));
+    p.loadi_bits(one, 1);
+    p.mov(LReg::ZERO, LReg::L2);
+    if matches!(cmp, Comparison::Eq | Comparison::Ne) {
+        p.xor(a, b);
+    }
+    let holds = match cmp {
+        Comparison::Eq => Cond::Eq0(b),
+        Comparison::Ne => Cond::Ne0(b),
+        Comparison::Gt => Cond::Less(b, a),
+        Comparison::Ge => Cond::LessEq(b, a),
+        Comparison::Lt => Cond::Less(a, b),
+        Comparison::Le => Cond::LessEq(a, b),
+    };
+    p.if_(holds, |p| p.mov(one, LReg::L2));
+}
+
+/// `|L0| / |L1|`: the quotient in `L2` and the remainder in `L0`, unsigned; the dividend in `L3`, the divisor in `L4`
+/// and their signs' exclusive or in `L6`, from which the caller gives either its sign: a quotient truncated toward zero
+/// (MIN/-1 wraps to MIN, matching the backend's I64 intermediate cast to I32), or Python's remainder. Zero
 /// divisors are rejected by the writer using separately packed domain flags.
-/// MIN/-1 wraps to MIN, matching the backend's I64 intermediate cast to I32.
-fn divide(p: &mut Program, remainder: bool) {
+fn divide(p: &mut Program) {
     p.mov(LReg::L0, LReg::L3);
     p.mov(LReg::L1, LReg::L4);
     p.if_(Cond::Lt0(LReg::L0), |p| p.isub_from(LReg::ZERO, LReg::L0));
@@ -161,15 +202,6 @@ fn divide(p: &mut Program, remainder: bool) {
     }
     p.mov(LReg::L4, LReg::L6);
     p.xor(LReg::L3, LReg::L6);
-    if remainder {
-        p.if_(Cond::Lt0(LReg::L3), |p| p.isub_from(LReg::ZERO, LReg::L0));
-        p.if_(Cond::Ne0(LReg::L0), |p| {
-            p.if_(Cond::Lt0(LReg::L6), |p| p.iadd(LReg::L4, LReg::L0));
-        });
-        p.mov(LReg::L0, LReg::L2);
-    } else {
-        p.if_(Cond::Lt0(LReg::L6), |p| p.isub_from(LReg::ZERO, LReg::L2));
-    }
 }
 
 #[cfg(test)]

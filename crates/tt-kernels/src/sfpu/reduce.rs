@@ -64,6 +64,7 @@ pub use chunks::{
     chunk_requirements, chunk_roles, continuation_roles, plan_chunk_layout, ChunkLayout, ROW_CHUNK,
 };
 pub(crate) use math::combine;
+pub(in crate::sfpu) use math::sum_rows_in_order;
 pub use math::{
     accumulate, accumulate_in_order, accumulate_products_in_order, accumulate_products_of_column,
     accumulate_rows, accumulate_squares, accumulate_squares_in_order, finish, finish_rows,
