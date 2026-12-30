@@ -1,7 +1,7 @@
 //! Tensors that live in GDDR, and the matmul that reads and writes them there.
 //!
-//! Phase 9's point: a tensor is uploaded once, stays on the card, and ops read
-//! and write it there, so what crosses PCIe per op is descriptors, not data.
+//! A tensor is uploaded once, stays on the card, and ops read and write it there,
+//! so what crosses PCIe per op is descriptors, not data.
 //!
 //! A [`DramTensor`] is a row-major `[rows, cols]` FP32 matrix stored as 32x32
 //! tiles, one `tt_isa::dm::TILE_SLOT` each, interleaved across the chip's
@@ -210,7 +210,6 @@ pub use work::{blocks, pipelining_pays, runs, Job, Step, TransferBatch, Work, TR
 pub use write_rows::{write_row_runs, write_rows, RowRunWrite};
 
 #[cfg(test)]
-#[cfg(test)]
 pub(crate) use packed_rows::face_row_jobs;
 #[cfg(test)]
 pub(crate) use programs::sfpu_group_for_tests;
@@ -328,13 +327,9 @@ pub(crate) struct WeakTensor {
 impl WeakTensor {
     /// The tensor, if something still holds it.
     pub(crate) fn upgrade(&self) -> Option<DramTensor> {
-        Some(DramTensor {
-            rows: self.rows,
-            cols: self.cols,
-            elem: self.elem,
-            placement: self.placement.upgrade()?,
-            pad: std::cell::Cell::new(self.pad),
-        })
+        let placement = self.placement.upgrade()?;
+        let dims = [self.rows, self.cols];
+        Some(DramTensor::over(placement, dims, self.elem, self.pad))
     }
 
     /// As [`DramTensor::write_to`].
@@ -395,13 +390,7 @@ impl DramTensor {
         let (rows, cols, elem, pad, padding) = read_header(r)?;
         let placement = of.placement(r)?;
         read_padding(placement.padding(), padding);
-        Some(DramTensor {
-            rows,
-            cols,
-            elem,
-            placement,
-            pad: std::cell::Cell::new(pad),
-        })
+        Some(DramTensor::over(placement, [rows, cols], elem, pad))
     }
 
     /// What the padding holds, for an op to act on: who is told [`Pad::Zero`] may take it for good,
@@ -480,13 +469,9 @@ impl DramTensor {
     /// A BFP tensor's slots as a stored BFP weight ([`Elem::Packed`]): a product's `B`
     /// ([`SrcRoute::Tf32WithB`]). A BFP tensor's padding is zero.
     pub fn from_bfp(t: crate::bfp::BfpTensor) -> Self {
-        let d = DramTensor {
-            rows: t.rows(),
-            cols: t.cols(),
-            elem: Elem::Packed(TileFormat::new(t.format().l1_format())),
-            placement: t.placement,
-            pad: std::cell::Cell::new(Pad::Undefined),
-        };
+        let elem = Elem::Packed(TileFormat::new(t.format().l1_format()));
+        let dims = [t.rows(), t.cols()];
+        let d = DramTensor::over(t.placement, dims, elem, Pad::Undefined);
         d.set_pad(Pad::Zero);
         d
     }
@@ -494,13 +479,7 @@ impl DramTensor {
     /// A BF16 tensor's slots as a stored BF16 weight ([`Elem::BF16`]): a product's `B`
     /// ([`SrcRoute::Tf32WithB`]), whose padding is `pad`.
     pub fn from_bf16(t: crate::bf16::Bf16Tensor, pad: Pad) -> Self {
-        let d = DramTensor {
-            rows: t.rows,
-            cols: t.cols,
-            elem: Elem::BF16,
-            placement: t.placement,
-            pad: std::cell::Cell::new(Pad::Undefined),
-        };
+        let d = DramTensor::over(t.placement, [t.rows, t.cols], Elem::BF16, Pad::Undefined);
         d.set_pad(pad);
         d
     }
@@ -530,6 +509,30 @@ impl DramTensor {
         })
     }
 
+    /// `[rows, cols]` datums of `elem` in the slots of `placement`, a tile a slot, what the padding holds
+    /// taken as `pad` says ([`DramTensor::set_pad`] is for a claim that a tensor with no padding
+    /// widens).
+    pub(crate) fn over(
+        placement: Placement,
+        [rows, cols]: [usize; 2],
+        elem: Elem,
+        pad: Pad,
+    ) -> Self {
+        let tiles = rows.div_ceil(32).max(1) * cols.div_ceil(32).max(1);
+        debug_assert!(
+            tiles <= placement.tiles,
+            "[{rows}, {cols}] in {} tiles",
+            placement.tiles
+        );
+        DramTensor {
+            rows,
+            cols,
+            elem,
+            placement,
+            pad: std::cell::Cell::new(pad),
+        }
+    }
+
     /// Allocate a `[rows, cols]` FP32 tensor, contents undefined.
     pub fn alloc(alloc: &mut DramAlloc, rows: usize, cols: usize) -> Result<Self> {
         Self::alloc_elem(alloc, rows, cols, Elem::F32)
@@ -544,13 +547,8 @@ impl DramTensor {
             Elem::Packed(format) => format.slot_bytes(),
             _ => TILE_SLOT,
         };
-        let t = DramTensor {
-            rows,
-            cols,
-            elem,
-            placement: alloc.alloc_slots(tiles, slot)?,
-            pad: std::cell::Cell::new(Pad::Undefined),
-        };
+        let placement = alloc.alloc_slots(tiles, slot)?;
+        let t = DramTensor::over(placement, [rows, cols], elem, Pad::Undefined);
         t.set_pad(Pad::Undefined);
         Ok(t)
     }

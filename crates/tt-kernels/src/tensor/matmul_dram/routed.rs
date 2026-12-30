@@ -391,13 +391,8 @@ fn packed_rows_slots(kt: usize) -> usize {
 /// Row `i`'s packed row in `packed`, a [`pack_rows`] result of `kt`-tile rows: a view of its tiles.
 fn packed_row_of(packed: &DramTensor, i: usize, kt: usize) -> DramTensor {
     let s = packed_rows_slots(kt);
-    DramTensor {
-        rows: kt,
-        cols: 32,
-        elem: packed.elem,
-        placement: packed.placement.borrowed_tiles(i * s, s),
-        pad: std::cell::Cell::new(Pad::Undefined),
-    }
+    let tiles = packed.placement.borrowed_tiles(i * s, s);
+    DramTensor::over(tiles, [kt, 32], packed.elem, Pad::Undefined)
 }
 
 /// A one-row product's jobs, built to write `c`'s first tile row whole (each [`record::SCATTER`]

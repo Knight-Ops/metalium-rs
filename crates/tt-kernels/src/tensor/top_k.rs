@@ -261,12 +261,9 @@ pub fn leave_out_rows(
     let programs = KEPT.get_or_build((cols, k), &layout, |keep, &(cols, k), layout| {
         keep.programs(choose::roles(layout, cols, k))
     });
-    let out = DramTensor {
-        elem: Elem::Bool,
-        placement: alloc.alloc_slots(rows * n, TILE_SLOT)?,
-        pad: std::cell::Cell::new(Pad::Undefined),
-        ..*dense
-    };
+    let placement = alloc.alloc_slots(rows * n, TILE_SLOT)?;
+    let dims = [dense.rows, dense.cols];
+    let out = DramTensor::over(placement, dims, Elem::Bool, Pad::Undefined);
     let run = |what: u32, t: &DramTensor, r: usize, at: u64| {
         let t = t.tensor_ref().encode();
         [

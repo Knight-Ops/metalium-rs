@@ -21,17 +21,6 @@ pub const fn packed_row_bytes(format: TileFormat) -> u64 {
     }
 }
 
-/// One row of `K` values (`t`, `[1, K]`, `K` a multiple of 32) laid out `[K / 32, 32]`: row
-/// `kk` is `t`'s columns `32 kk..32 kk + 32`, the row of `t`'s tile `kk` that holds data. A
-/// product's packed `A` ([`Reads::packed_a`]): it reads `K / 1024` tiles, where a thin read
-/// reads `K / 32`, an entry each. Spread over `units`: each reads its tiles' rows (one entry a
-/// tile) and writes each row's two face rows into place (two `WRITE`s), B reading and NC
-/// writing ([`Step::Transfer`]), no kernel. Data movement only, so bit for bit; the last tile's
-/// rows past `K / 32` are not written (padding, `Undefined`).
-///
-/// FP32 or BF16 (a BF16 activation, roadmap W1): the packed row keeps `t`'s format, its face
-/// rows [`packed_row_bytes`] long. A BFP row is refused: its exponents are shared along 16
-/// datums of a face row, which one row's move cannot carry alone.
 /// The tensor a packed row of `kt` tiles of `elem` (F32 or BF16) is laid in ([`pack_row`], a
 /// packed twin): `[kt, 32]` in FP32-sized slots whatever the format, which a product reads with
 /// `READ_RUN` a `TILE_SLOT` a tile; its padding undefined.
@@ -40,15 +29,21 @@ pub(crate) fn packed_row_tensor(
     kt: usize,
     elem: Elem,
 ) -> Result<DramTensor> {
-    Ok(DramTensor {
-        rows: kt,
-        cols: 32,
-        elem,
-        placement: alloc.alloc_slots(kt.div_ceil(32), TILE_SLOT)?,
-        pad: std::cell::Cell::new(Pad::Undefined),
-    })
+    let placement = alloc.alloc_slots(kt.div_ceil(32), TILE_SLOT)?;
+    Ok(DramTensor::over(placement, [kt, 32], elem, Pad::Undefined))
 }
 
+/// One row of `K` values (`t`, `[1, K]`, `K` a multiple of 32) laid out `[K / 32, 32]`: row
+/// `kk` is `t`'s columns `32 kk..32 kk + 32`, the row of `t`'s tile `kk` that holds data. A
+/// product's packed `A` ([`Reads::packed_a`]): it reads `K / 1024` tiles, where a thin read
+/// reads `K / 32`, an entry each. Spread over `units`: each reads its tiles' rows (one entry a
+/// tile) and writes each row's two face rows into place (two `WRITE`s), B reading and NC
+/// writing ([`Step::Transfer`]), no kernel. Data movement only, so bit for bit; the last tile's
+/// rows past `K / 32` are not written (padding, `Undefined`).
+///
+/// FP32 or BF16: the packed row keeps `t`'s format, its face
+/// rows [`packed_row_bytes`] long. A BFP row is refused: its exponents are shared along 16
+/// datums of a face row, which one row's move cannot carry alone.
 pub fn pack_row(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result<Work> {
     if t.rows != 1 || t.cols % 32 != 0 {
         return Err(TensorError::Shape(format!(
@@ -149,13 +144,11 @@ fn pack_rows_to(
     let out = match (into, alloc) {
         (Some(out), _) => out.clone(),
         (None, Some(alloc)) if rows == 1 => packed_row_tensor(alloc, kt, t.elem)?,
-        (None, Some(alloc)) => DramTensor {
-            rows: rows * s * 32,
-            cols: 32,
-            elem: t.elem,
-            placement: alloc.alloc_slots(rows * s, TILE_SLOT)?,
-            pad: std::cell::Cell::new(Pad::Undefined),
-        },
+        (None, Some(alloc)) => {
+            let placement = alloc.alloc_slots(rows * s, TILE_SLOT)?;
+            let dims = [rows * s * 32, 32];
+            DramTensor::over(placement, dims, t.elem, Pad::Undefined)
+        }
         (None, None) => unreachable!("a packed row is made or given"),
     };
     let jobs = face_row_jobs(

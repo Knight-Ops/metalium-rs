@@ -351,14 +351,9 @@ impl<'a> BlockOperand<'a> {
     /// where the block is ragged (only ever at the parent's edge), and none
     /// where it is whole tiles.
     pub fn shape_only(&self) -> DramTensor {
-        let t = DramTensor {
-            rows: self.dims[0],
-            cols: self.dims[1],
-            elem: self.tensor.elem,
-            placement: self.tensor.placement.view(),
-            pad: std::cell::Cell::new(self.tensor.claimed_pad()),
-        };
-        t.set_pad(self.tensor.claimed_pad());
+        let (view, claim) = (self.tensor.placement.view(), self.tensor.claimed_pad());
+        let t = DramTensor::over(view, self.dims, self.tensor.elem, claim);
+        t.set_pad(claim);
         t
     }
 
