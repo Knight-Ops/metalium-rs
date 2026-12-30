@@ -43,6 +43,7 @@ use std::time::{Duration, Instant};
 use tt_device::{Device, Transport, Window};
 use tt_isa::eth::mover::queue;
 
+use super::queue::LaidList;
 use super::{Dir, Doorbell, Encoded, LinkError, Mover, Result};
 
 /// The ring a streamed list runs through: `slots` entries from
@@ -352,8 +353,11 @@ impl Mover {
             w,
             dir,
             doorbell,
-            ring.slots,
-            (&entries, &pieces),
+            LaidList {
+                slots: ring.slots,
+                entries: &entries,
+                pieces: &pieces,
+            },
             |issued| match issued.wrapping_add(written) {
                 0 => u32::MAX,
                 n => n,
