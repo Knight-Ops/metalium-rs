@@ -1,5 +1,7 @@
 //! The programs against host oracles, through the interpreter.
 
+use crate::kind;
+
 use super::super::interp::Vector;
 use super::super::kernel::{A_ROW, B_ROW, OUT_ROW};
 use super::*;

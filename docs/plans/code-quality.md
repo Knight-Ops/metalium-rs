@@ -108,15 +108,14 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
 - **Scope:** done but for typed ARC telemetry tags and message codes (`telemetry.rs`, `arc_msg.rs`): their constants are `tt_isa::arc`'s.
 - **Gate:** `cargo test -p tt-device -p tt-kmd -p tt-layout`, clippy clean. `tt-device/tests/allocations.rs` holds register and memory accesses to zero heap allocations, `tests/wire_sequence.rs` to their order on the bus.
 
-### `W1.D` — `tt-kernels` additive primitives (config, errors, `SfpuOp`, `MemoCache`, `IntervalFreeList`)
-- **Owned files:** NEW `crates/tt-kernels/src/{config.rs,memo.rs,free_list.rs,error.rs,parallel.rs,sfpu/op_kind.rs}` plus standalone `crates/tt-kernels/src/{kind.rs,prng.rs,scratch.rs,l1.rs}` (`lib.rs` exports wired at Barrier 1).
+### `W1.D` — `tt-kernels` additive primitives (config, errors, `MemoCache`, `IntervalFreeList`)
+- **Owned files:** NEW `crates/tt-kernels/src/{config.rs,memo.rs,free_list.rs,error.rs,parallel.rs}` plus standalone `crates/tt-kernels/src/{kind.rs,prng.rs,scratch.rs,l1.rs}` (`lib.rs` exports wired at Barrier 1).
 - **Scope:**
   - `KernelConfig`: parse and validate all 49 `TT_*` env vars once at startup without panicking (replacing inconsistent `!= "0"` / `== "1"` / panicking parsers).
   - `MemoCache<K, V>`: one type for the 25+ `OnceLock<Mutex<HashMap<K, V>>>` caches, which counts its entries and is unbounded unless given a bound. Log the counts of a long serving run first: only a cache that keeps growing gets one.
   - `IntervalFreeList`: coalescing `BTreeMap<u64, u64>` allocator replacing 3 copies (`tensor/alloc.rs`, `program_cache/allocator.rs`, `scratch.rs`).
   - Errors: a common `KernelError` only for what several modules return alike. An enum of one subject stays with its module; of the 26+ `Result<_, String>`, type those a caller matches on.
   - `parallel::par_map`: shared scoped thread mapper replacing 4 ad-hoc `thread::scope` helpers.
-  - `sfpu/op_kind.rs`: closed `enum SfpuOp` with temporary `TryFrom<u32>` bridge for incremental migration in Wave 2.
   - Shared argument types, used by every workstream that shortens a signature: how a product runs (`route`, `fidelity`,
     `budget` or `units`, `block`), an operand with its transpose flag (`a` with `a_transposed`), and attention's operands
     (`q`, `k`, `v`, `mask`). 34 functions take two or more `bool`s and 40 three or more numbers of one type, which a caller
@@ -124,7 +123,7 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
   - `prng.rs`: `PrngMode` enum replacing 7 raw `u32` constants.
   - `scratch.rs`: delegate to `IntervalFreeList`.
   - `l1.rs`: document/audit `thread_local!` state, retire or gate unused `Requirements::fuse`, and replace library `panic!` calls (`L411,423,811`) with `Result`.
-- **Gate:** Unit tests for `KernelConfig`, `MemoCache` counting and its optional bound, `IntervalFreeList` coalescing, `SfpuOp` round-trip, and `l1`.
+- **Gate:** Unit tests for `KernelConfig`, `MemoCache` counting and its optional bound, `IntervalFreeList` coalescing, and `l1`.
 
 ### `W1.E` — `xtask` structural refactoring & unified CLI/JSON/subprocess core
 - **Owned files:** `xtask/src/**` (excluding `quality/` and `ship.rs`).
@@ -169,14 +168,12 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
   - Gate 18 `PROBE_*` statics behind `test-probes`; wrap global `MEASURED`/`DISK` condvar state (`matmul_dram/{measured,thin,choices_file}.rs`) in `BlockChoiceStore`.
 - **Gate:** `cargo test -p tt-kernels` + byte-identical `TT_PROBE_TRACE_DIGEST=1`.
 
-### `W2.C` — `sfpu/` (`SfpuOp` exhaustiveness, builder context)
-- **Owned files:** `crates/tt-kernels/src/sfpu/**` (consuming `sfpu/op_kind.rs` from `W1.D`).
+### `W2.C` — `sfpu/` (`SfpuOp` outside it, builder context)
+- **Owned files:** `crates/tt-kernels/src/sfpu/**`.
 - **Scope:**
-  - Replace the 122 raw `u32` constants of `sfpu/ops/kind_sfpu.rs` and 16+ wildcard `match kind` blocks with exhaustive `SfpuOp`.
-  - Break up the 499-line `code2` of `sfpu/ops/dispatch.rs`.
-  - Replace boolean pair flags (`inverse`, `cosh`, `acosh`, `cos`, `acos`) with 2-variant enums.
-  - Adopt `MemoCache` in `chain.rs` and `sort.rs`; remove `#[allow(unused_mut)]` from `sfpu/sort/network.rs`.
-  - Replace `thread_local!` builder state in `sfpu/{mod,solve}.rs`, `sfpu/ops/exp_log.rs` and `sfpu/reduce/math.rs` with explicit builder context; replace library `panic!` in `sfpu/{softmax,kernel}.rs` and `sfpu/reduce/products.rs` with `KernelError`.
+  - Outside `sfpu/` an operation is still a `u32`: `tensor::Eltwise`, `tensor/padding.rs` (`zero_at_zero` and `produces`, both with a wildcard) and burn-tt. Move them to `sfpu::op_kind::SfpuOp`, then drop the `u32` functions of `sfpu/ops.rs` and `sfpu/ops/dispatch.rs`, which only convert.
+  - Adopt `MemoCache` in `chain.rs` and `sort.rs`.
+  - The gates' negative controls in `sfpu/solve.rs` and `sfpu/reduce/math.rs` (`probe_*`) are `thread_local!` flags a gate sets around a `Session` call: pass them down with the typed probes of `W2.E`.
 - **Gate:** `cargo test -p tt-kernels` + SFPU simulator gates.
 
 ### `W2.D` — `matmul/` + `tile_op/` convergence + encoder hygiene

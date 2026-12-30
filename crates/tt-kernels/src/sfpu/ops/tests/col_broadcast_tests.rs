@@ -3,7 +3,7 @@
 use super::super::*;
 use crate::sfpu::interp::Vector;
 use crate::sfpu::kernel::{A_ROW, B_ROW, OUT_ROW};
-use crate::sfpu::Program;
+use crate::sfpu::{Program, Scope};
 use tt_isa::dm::face_index;
 use tt_isa::isa::Instruction;
 
@@ -71,11 +71,9 @@ fn the_broadcast_is_the_mover_s_tile() {
     for seed in 1..4 {
         let b = tile(seed);
         for rows in [1u32, 3, 4, 5, 15, 16, 17, 31, 32] {
-            let prologue = super::super::with_rows(rows, || {
-                let mut p = Program::with_policy(super::super::LoopPolicy::Unrolled);
-                p.broadcast_col0(B_ROW);
-                p.finish()
-            });
+            let mut p = Program::over(Scope::rows(rows)).unrolled();
+            p.broadcast_col0(B_ROW);
+            let prologue = p.finish();
             let mut v = Vector::new();
             v.put_tile(A_ROW as usize, &vec![0x7fc0_aaaa; 1024]);
             v.put_tile(B_ROW as usize, &as_read(&b));

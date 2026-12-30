@@ -33,15 +33,19 @@ pub mod candidates;
 pub mod chain;
 pub mod choose;
 pub mod choose_ids;
+#[cfg(test)]
+mod golden;
 pub mod integer;
 pub mod interp;
 pub mod kernel;
 pub mod macro_sched;
 pub mod norm;
+pub mod op_kind;
 pub mod ops;
 pub mod reduce;
 pub mod round;
 pub mod scan;
+mod scope;
 pub mod select;
 pub mod softmax;
 pub mod solve;
@@ -55,6 +59,8 @@ use tt_isa::sfpu::{self as enc, mad_mod1, mod0_fmt};
 pub use tt_isa::sfpu::{ConfigLReg, LReg};
 
 use crate::datapath::thread_entry;
+
+pub use scope::Scope;
 
 /// Depth of the per-lane flag stack (`SFPPUSHC.md`).
 pub const FLAG_STACK: u8 = 8;
@@ -172,53 +178,8 @@ pub struct Program {
     policy: LoopPolicy,
     /// The runner's block repeats over `ins` (`crate::code::Loop`).
     repeats: Vec<crate::code::Loop>,
-    /// The tensor rows of a tile a whole-tile row loop runs over ([`with_rows`]): 32, or
-    /// fewer for a program built for tiles whose rows past these are padding.
-    rows: u32,
-    /// Built for tiles of which only column 0 is computed ([`with_col0`]).
-    col0: bool,
-}
-
-std::thread_local! {
-    /// The row limit programs built now take ([`with_rows`]).
-    static ROWS: std::cell::Cell<u32> = const { std::cell::Cell::new(32) };
-    /// Whether programs built now compute column 0 alone ([`with_col0`]).
-    static COL0: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// `f`'s programs, built for tiles of which only the first `rows` (1..=32) tensor rows are
-/// computed: each whole-tile row loop (`for_each_row_group(64, ..)`) runs only the row groups
-/// that hold them ([`reduce::row_offsets`]), unrolled, and the other rows of `Dst` are left as
-/// they were. Only for a program that never moves a value between row groups (a lanewise
-/// element-wise kind, `ops::row_limited`): the computed rows then keep their bits.
-pub fn with_rows<R>(rows: u32, f: impl FnOnce() -> R) -> R {
-    assert!((1..=32).contains(&rows), "{rows} rows of a tile");
-    let old = ROWS.with(|r| r.replace(rows));
-    let out = f();
-    ROWS.with(|r| r.set(old));
-    out
-}
-
-/// The row limit programs built now take ([`with_rows`]): 32 outside it.
-pub(crate) fn row_limit() -> u32 {
-    ROWS.with(|r| r.get())
-}
-
-/// `f`'s programs, built for tiles of which only column 0 is read: each whole-tile row loop runs only
-/// the row groups that hold it (face 0's and face 2's even-column loads, 8 of 32: the bases
-/// [`Program::broadcast_col0`] reads), unrolled; the other columns of the output are left as `Dst`
-/// held them. Only for a lanewise kind (`ops::row_limited`), whose computed lanes then keep their
-/// bits, and whose every reader reads column 0 alone (a column broadcast, a column's state).
-pub fn with_col0<R>(f: impl FnOnce() -> R) -> R {
-    let old = COL0.with(|c| c.replace(true));
-    let out = f();
-    COL0.with(|c| c.set(old));
-    out
-}
-
-/// Whether programs built now compute column 0 alone ([`with_col0`]).
-pub(crate) fn col0() -> bool {
-    COL0.with(|c| c.get())
+    /// What a whole-tile row loop computes.
+    scope: Scope,
 }
 
 impl Default for Program {
@@ -232,10 +193,19 @@ impl Program {
     /// start, as `VectorUnit.md` recommends: `SFPENCC` setting both
     /// `UseLaneFlagsForLaneEnable` and `LaneFlags`.
     pub fn new() -> Self {
-        Program::with_policy(LoopPolicy::Replay)
+        Program::over(Scope::TILE)
     }
 
+    /// [`Program::new`] whose row loops take the form `policy` says.
     pub fn with_policy(policy: LoopPolicy) -> Self {
+        Program {
+            policy,
+            ..Program::new()
+        }
+    }
+
+    /// [`Program::new`] whose whole-tile row loops compute `scope`.
+    pub fn over(scope: Scope) -> Self {
         let mut p = Program {
             ins: Vec::new(),
             depth: 0,
@@ -244,10 +214,9 @@ impl Program {
             exact_stalls: false,
             in_loop: false,
             loops: Vec::new(),
-            policy,
+            policy: LoopPolicy::Replay,
             repeats: Vec::new(),
-            rows: ROWS.with(|r| r.get()),
-            col0: col0(),
+            scope,
         };
         // `SFPENCC_MOD1_EI | SFPENCC_MOD1_RI`, both immediate bits set.
         p.push(encode::sfpencc(3, 0, 2 | 8).unwrap());
@@ -258,6 +227,17 @@ impl Program {
             .push(thread_entry(crate::datapath::addr_mod_entry(0).dst_incr, 0));
         p.ins.push(clear_dst_rwc());
         p
+    }
+
+    /// What its whole-tile row loops compute.
+    pub(crate) fn scope(&self) -> Scope {
+        self.scope
+    }
+
+    /// Its row loops from here on written out ([`LoopPolicy::Unrolled`]).
+    pub(crate) fn unrolled(mut self) -> Self {
+        self.policy = LoopPolicy::Unrolled;
+        self
     }
 
     /// Append `i`, first inserting the `SFPNOP` automatic stalling would miss.
@@ -531,16 +511,12 @@ impl Program {
         self.push(encode::sfpshft2(0, s.index(), Self::dst(d), 3).unwrap());
     }
 
-    /// `Dst`'s tile at `at` with its column 0 in every column, as raw bits: datum `(r, c)`
-    /// Broadcast column `col` (`0..32`) across every column of `at` — in the row groups this
-    /// program computes ([`with_rows`]). Uses `L0..L4` and `L7`.
+    /// `Dst`'s tile at `at` with its column `col` (`0..32`) in every column, as raw bits, in the row groups this
+    /// program computes ([`Scope`]). Uses `L0..L4` and `L7`.
     pub fn broadcast_col(&mut self, at: u32, col: u32) {
         assert!(!self.in_loop, "a broadcast inside a row loop");
         assert!(col < 32, "column {col} outside 0..32");
-        let bases: Vec<u32> = reduce::row_offsets(self.rows)
-            .into_iter()
-            .filter(|o| o % 4 == 0 && o % 32 < 16)
-            .collect();
+        let bases: Vec<u32> = self.scope.column_zero().row_groups().collect();
         let src_off = (col / 16) * 16 + (col % 2) * 2;
         let lane = ((col % 16) / 2) as i32;
         // `L7` = `2 * (lane & 7) - 2 * lane`: zero only in the lane holding column `col`.
@@ -620,17 +596,25 @@ impl Program {
         self.push(encode::sfplz(s.index(), Self::dst(d), mod1).unwrap());
     }
 
-    /// `d` = the product of `a` and `b`'s low 23 bits: its low 23 bits, or if
-    /// `upper` the 23 above them (`SFPMUL24`, Blackhole only). `VC` is always
-    /// the zero constant -- any other value adds the page's
+    /// `d` = the low 23 bits of the product of `a`'s and `b`'s low 23 bits (`SFPMUL24`, Blackhole only).
+    pub fn mul24_low(&mut self, a: LReg, b: LReg, d: LReg) {
+        self.mul24(a, b, 0, d);
+    }
+
+    /// `d` = the 23 bits above [`Program::mul24_low`]'s.
+    pub fn mul24_high(&mut self, a: LReg, b: LReg, d: LReg) {
+        self.mul24(a, b, 1, d);
+    }
+
+    /// `VC` is always the zero constant: any other value adds the page's
     /// `NonContractualBehavior` shift-add, so it is not offered.
-    pub fn mul24(&mut self, a: LReg, b: LReg, upper: bool, d: LReg) {
+    fn mul24(&mut self, a: LReg, b: LReg, mod1: u32, d: LReg) {
         let i = encode::Sfpmul24::ZERO
             .va(a.index())
             .vb(b.index())
             .vc(LReg::ZERO.index())
             .vd(Self::dst(d))
-            .mod1(u32::from(upper))
+            .mod1(mod1)
             .encode()
             .unwrap();
         self.push(i);
@@ -855,7 +839,7 @@ impl Program {
     /// two rows on: one group's instructions fill the cycle another's multiply-add takes to land. Of
     /// whole tiles only.
     pub fn for_each_two_row_groups(&mut self, rows: u32, body: impl Fn(&mut Self, u32)) {
-        assert!(self.rows == 32 && !self.col0, "pairs of a whole tile's");
+        assert!(self.scope.is_whole_tile(), "pairs of a whole tile's");
         self.row_loop(rows, 4, body);
     }
 
@@ -877,8 +861,7 @@ impl Program {
             loops: Vec::new(),
             policy: self.policy,
             repeats: Vec::new(),
-            rows: self.rows,
-            col0: self.col0,
+            scope: self.scope,
         };
         body(&mut b, 0);
         assert_eq!(
@@ -901,14 +884,8 @@ impl Program {
                 .first()
                 .is_some_and(|i| !i.stalls_automatically_after_mad());
         let fits = b.ins.len() + usize::from(wraps_nop) <= frontend::REPLAY_BUFFER as usize;
-        if rows == 64 && (self.rows < 32 || self.col0) {
-            // Built for tiles of `self.rows` rows ([`with_rows`]), or for column 0 alone
-            // ([`with_col0`]): their row groups, unrolled.
-            let col0 = self.col0;
-            for o in reduce::row_offsets(self.rows)
-                .into_iter()
-                .filter(|o| !col0 || (o % 4 == 0 && o % 32 < 16))
-            {
+        if rows == 64 && !self.scope.is_whole_tile() {
+            for o in self.scope.row_groups() {
                 body(self, o);
             }
             self.loops.push(LoopForm::Unrolled { body: b.ins.len() });
