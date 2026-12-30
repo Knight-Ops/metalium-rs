@@ -35,7 +35,9 @@ use tt_isa::dm::nc_counters as c;
 use tt_isa::perf::niu;
 use tt_isa::tensix::timestamper::WALL_CLOCK_L;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::profile_mode::{nc_samples, CounterSet, CounterTable};
+#[cfg(feature = "silicon")]
+use tt_kernels::profile_mode::CounterSet;
+use tt_kernels::profile_mode::{nc_samples, CounterTable};
 use tt_kernels::session::{Session, TileChoice};
 #[cfg(feature = "silicon")]
 use tt_kernels::tensor::DramTensor;
@@ -472,8 +474,8 @@ fn counted_copy<T: tt_device::Transport>(
     s.free(out).unwrap();
     let tr = report.traces.values().next().expect("one trace");
     (
-        tr.counter_units.clone(),
-        tr.counters.iter().map(|c| c.pairs).collect(),
+        tr.streams.iter().map(|s| s.sampled.clone()).collect(),
+        tr.streams.iter().map(|s| s.counts.pairs).collect(),
     )
 }
 
@@ -541,10 +543,18 @@ fn every_unit_started_during_a_profile_is_sampled() {
         s.free(t).unwrap();
         s.free(out).unwrap();
         let tr = report.traces.values().next().expect("one trace");
-        let ran: std::collections::BTreeSet<u16> =
-            tr.pipe_batches.iter().flatten().map(|u| u.0).collect();
-        let sampled: std::collections::BTreeSet<u16> =
-            tr.counter_units.iter().flatten().copied().collect();
+        let ran: std::collections::BTreeSet<u16> = tr
+            .streams
+            .iter()
+            .flat_map(|s| &s.first)
+            .map(|u| u.unit)
+            .collect();
+        let sampled: std::collections::BTreeSet<u16> = tr
+            .streams
+            .iter()
+            .flat_map(|s| &s.sampled)
+            .copied()
+            .collect();
         eprintln!(
             "{} units ran the copy's pairs, {} sampled: {sampled:?}",
             ran.len(),
