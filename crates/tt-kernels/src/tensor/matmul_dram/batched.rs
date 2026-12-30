@@ -18,7 +18,7 @@ use crate::tensor::error::{Result, TensorError};
 use crate::tensor::work::{blocks, Job, Work};
 use crate::tensor::{DramTensor, Elem};
 use crate::tile_op::distribute::Overlap;
-use crate::tile_op::matmul::{Plan, Schedule, Side};
+use crate::tile_op::matmul::{Plan, Schedule, Side, TileProduct};
 
 /// One operand of a [`BatchedProduct`] product: the block of a tensor
 /// whose top-left element is `at` (a multiple of 32 on both axes), read
@@ -245,7 +245,7 @@ impl BatchedProduct<'_> {
         per_item: usize,
         (shape, layout): (BlockStreamShape, BlockStreamLayout),
     ) -> Result<Work> {
-        let Arithmetic { route, fidelity } = self.how;
+        let route = self.how.route;
         let c = self.alloc_result(alloc)?;
         let mut jobs: Vec<Job> = Vec::new();
         let mut desc = OpDesc::new("batched matmul", [self.a, self.b], [&c]);
@@ -258,21 +258,18 @@ impl BatchedProduct<'_> {
                 // Whole tiles: attention's products are not the decode weights' reads.
                 live_rows: false,
             };
-            let mut op = crate::tile_op::matmul(
+            let (a, b) = (
                 side(ra, ta, route.packed_a()),
                 side(rb, tb, route.packed_b()),
-                self.mkn,
-                route,
-                fidelity,
-                on.unpack_b && route.unpacks_transposed_b(),
-                None,
-                Schedule::BlockStream {
-                    tiles: layout.tiles,
-                    stacked: None,
-                },
-                Out::Fp32,
-                PackLayout::Tiles,
-            )?;
+            );
+            let product = TileProduct {
+                unpack_b: on.unpack_b && route.unpacks_transposed_b(),
+                ..TileProduct::new(a, b, self.mkn, self.how)
+            };
+            let mut op = product.cut(Schedule::BlockStream {
+                tiles: layout.tiles,
+                stacked: None,
+            })?;
             op.results[0].layout = crate::tile_op::Layout::Tiles(self.result_of(&c, i));
             let (made, access) = op.jobs_described(per_item, Overlap::Off, 0)?;
             jobs.extend(made);

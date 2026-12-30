@@ -65,7 +65,7 @@ impl<T: Transport> Session<T> {
     /// [`Session::matmul_dram`] with a result of `out`: F32, or BF16 (roadmap W1, native BF16
     /// arithmetic) -- each output tile rounded once its `K` chain is done, by the compress's
     /// quantize, and packed as BF16, bit for bit `bf16_from_f32` of the F32 product
-    /// (`tile_op::matmul()`). A BF16 result has no K-blocked schedule and no packed twin.
+    /// (`tile_op::matmul::TileProduct`). A BF16 result has no K-blocked schedule and no packed twin.
     pub fn matmul_dram_as<'a>(
         &mut self,
         a: impl Into<Operand<'a>>,
