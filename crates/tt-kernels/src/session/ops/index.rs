@@ -290,7 +290,7 @@ impl<T: Transport> Session<T> {
             )?;
             let copied = out
                 .rows_view(0, table.rows)
-                .and_then(|rows| self.copy_into(table, &rows))
+                .and_then(|rows| self.copy_into_own(table, &rows))
                 .and_then(|()| crate::index::zero_tile_row_jobs(&out, table.rows / 32))
                 .and_then(|jobs| {
                     let desc = crate::graph::OpDesc::new("zero tile row", [], [&out]);
@@ -409,10 +409,9 @@ impl<T: Transport> Session<T> {
                 .iter()
                 .all(|&(k, _)| k == tensor::GATHER_HOLE || sources[k].pad() == tensor::Pad::Zero);
         // The padding rows zeroed by the shape alone, whatever the sources' claims: the gather is
-        // laid out alike in every run of a step, as a planned capture needs of its second run (a
-        // step's state, a source here, may be claimed zero when its plan pass begins and not
-        // after the pass wrote it: `step318_short_conv`, a ragged width). The output is claimed
-        // zero only where its columns' padding is too (below).
+        // laid out alike in every run of a step, as a planned capture needs of its second run,
+        // whatever is known then of a source the first wrote (a step's state). The output is
+        // claimed zero only where its columns' padding is too (below).
         let zero_row = match sources.first() {
             Some(t)
                 if tensor::gather_pad_zero()
@@ -442,8 +441,20 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
-    /// Rows of `src` over rows of `dst`, in place ([`tensor::write_rows`]).
+    /// Rows of `src` over rows of `dst`, in place ([`tensor::write_rows`]). Padding of `dst`'s that an
+    /// op takes to be zero stays zero.
     pub fn write_rows(
+        &mut self,
+        dst: &DramTensor,
+        src: &DramTensor,
+        rows: &[(usize, usize)],
+    ) -> Result<(), TensorError> {
+        let clean = self.meet_in_place(dst, src)?;
+        self.write_rows_into_own(dst, clean.as_ref().unwrap_or(src), rows)
+    }
+
+    /// [`Session::write_rows`] into a tensor of the op's own, `src`'s padding columns as they are.
+    fn write_rows_into_own(
         &mut self,
         dst: &DramTensor,
         src: &DramTensor,
@@ -464,7 +475,8 @@ impl<T: Transport> Session<T> {
     /// Runs of rows of `src` over rows of `dst`, in place ([`tensor::write_row_runs`]): `(d, s,
     /// n)` makes `dst` rows `d..d + n` `src` rows `s..s + n`. A short convolution's state
     /// advanced by a step, its window's last rows over the state's own, a face band's rows one
-    /// read and one write a face column. Nothing queued for what it refuses.
+    /// read and one write a face column. Nothing queued for what it refuses. Padding of `dst`'s that
+    /// an op takes to be zero stays zero.
     pub fn write_row_runs(
         &mut self,
         dst: &DramTensor,
@@ -480,6 +492,9 @@ impl<T: Transport> Session<T> {
         tile_rows.dedup();
         let units = self.spread_for(tile_rows.len() * dst.grid()[1]);
         let jobs = tensor::write_row_runs(dst, src, runs, units)?;
+        if let Some(clean) = self.meet_in_place(dst, src)? {
+            return self.write_row_runs(dst, &clean, runs);
+        }
         self.drop_twin(dst)?;
         // In place, but `dst`'s rows are only written: the rest of it is not moved.
         let desc = crate::graph::OpDesc::new("write_row_runs", [src], [dst]);
@@ -500,7 +515,7 @@ impl<T: Transport> Session<T> {
         rows: &[(usize, usize)],
     ) -> Result<DramTensor, TensorError> {
         let out = self.copy(t)?;
-        if let Err(e) = self.write_rows(&out, value, rows) {
+        if let Err(e) = self.write_rows_into_own(&out, value, rows) {
             self.free(out)?;
             return Err(e);
         }
@@ -543,8 +558,27 @@ impl<T: Transport> Session<T> {
 
     /// [`Session::scatter_rows_into`] with a choice of what a repeated index means
     /// ([`crate::index::Repeats`]): `Unordered` runs more than 32 indices on many units, and the
-    /// caller answers for any row two of them name.
+    /// caller answers for any row two of them name. Padding of `dst`'s that an op takes to be zero
+    /// stays zero.
     pub fn scatter_rows_with(
+        &mut self,
+        dst: &DramTensor,
+        indices: &DramTensor,
+        values: tensor::BlockOperand<'_>,
+        column: bool,
+        repeats: crate::index::Repeats,
+    ) -> Result<(), TensorError> {
+        let clean = self.meet_in_place(dst, values.tensor)?;
+        let values = tensor::BlockOperand {
+            tensor: clean.as_ref().unwrap_or(values.tensor),
+            ..values
+        };
+        self.scatter_rows_into_own(dst, indices, values, column, repeats)
+    }
+
+    /// [`Session::scatter_rows_with`] into a tensor of the op's own, the values' padding columns as
+    /// they are.
+    fn scatter_rows_into_own(
         &mut self,
         dst: &DramTensor,
         indices: &DramTensor,
@@ -566,7 +600,7 @@ impl<T: Transport> Session<T> {
                         dims: [rows, values.dims[1]],
                         ..values
                     };
-                    self.scatter_rows_with(dst, &at, block, column, repeats)?;
+                    self.scatter_rows_into_own(dst, &at, block, column, repeats)?;
                 }
                 return Ok(());
             }
@@ -618,7 +652,11 @@ impl<T: Transport> Session<T> {
         column: bool,
     ) -> Result<DramTensor, TensorError> {
         let out = self.copy(table)?;
-        if let Err(e) = self.scatter_rows_into(&out, indices, values, column) {
+        let (block, repeats) = (
+            tensor::BlockOperand::whole(values),
+            crate::index::Repeats::LastWins,
+        );
+        if let Err(e) = self.scatter_rows_into_own(&out, indices, block, column, repeats) {
             self.free(out)?;
             return Err(e);
         }
@@ -740,7 +778,7 @@ impl<T: Transport> Session<T> {
         self.free(zero)?;
         let out = self.copy(t)?;
         let rows: Vec<(usize, usize)> = touched.iter().enumerate().map(|(k, &r)| (r, k)).collect();
-        let written = self.write_rows(&out, &acc, &rows);
+        let written = self.write_rows_into_own(&out, &acc, &rows);
         self.free(acc)?;
         written?;
         Ok(out)

@@ -270,8 +270,9 @@ impl OpPadding for RowRunWrite {
     }
     fn produces(&self, inputs: &[&DramTensor]) -> Pad {
         let (dst, src) = (inputs[0], inputs[1]);
-        if dst.cols % 32 == 0 || src.pad() == dst.pad() {
-            dst.pad()
+        let held = dst.claimed_pad();
+        if dst.cols % 32 == 0 || src.pad() == held {
+            held
         } else {
             Pad::Undefined
         }

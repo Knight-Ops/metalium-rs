@@ -5,8 +5,12 @@ use tt_isa::dm::{record, TILE_SLOT};
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
 use super::matmul_dram::batched::block_ref;
+use super::padding::{edge_tiles, Pad};
 use super::work::{arena_group, runs, staging, Job, Step, TransferBatch, Work, TRANSFER_SIDE_MAX};
-use super::DramTensor;
+use super::{DramTensor, Elem};
+
+#[cfg(test)]
+mod tests;
 
 /// `t`, bit for bit, into a tensor of its own: every tile read whole into L1
 /// and its datums written out (`record::READ_RUN`, `record::WRITE_RUN`). Data
@@ -71,10 +75,57 @@ pub fn copy_into(src: &DramTensor, dst: &DramTensor, units: usize) -> Result<Wor
 /// Most pieces of tensors one batch of [`copy_all_into`] moves: three entries each on either side.
 const COPY_PIECES: usize = TRANSFER_SIDE_MAX / 3;
 
+/// Must a copy of `src` over `dst` zero the padding as it goes ([`copy_all_into`])?
+pub(crate) fn copy_zeroes_padding(src: &DramTensor, dst: &DramTensor) -> bool {
+    dst.keeps_zero_padding()
+        && src.claimed_pad() != Pad::Zero
+        && !matches!(dst.elem, Elem::Packed(_))
+}
+
+/// Tiles of one pair of a [`copy_all_into`], consecutive as its records number them.
+struct Stretch {
+    pair: usize,
+    /// Edge tiles, in [`record::FILL_PAD`]'s numbering, their padding zeroed on the way; else the
+    /// tensor's tiles, row-major.
+    edge: bool,
+    first: usize,
+    count: usize,
+}
+
+/// `src`'s tiles as [`copy_all_into`] moves them: all in one stretch, or where its padding is zeroed
+/// on the way, the tiles inside the ragged edges, then the edge tiles.
+fn stretches(pair: usize, src: &DramTensor, zeroes: bool) -> Vec<Stretch> {
+    let [rt, ct] = src.grid();
+    let tiles = |edge, first, count| Stretch {
+        pair,
+        edge,
+        first,
+        count,
+    };
+    if !zeroes {
+        return vec![tiles(false, 0, rt * ct)];
+    }
+    let inner_rows = rt - usize::from(src.rows % 32 != 0);
+    let inner_cols = ct - usize::from(src.cols % 32 != 0);
+    let mut all = match inner_cols == ct {
+        true => vec![tiles(false, 0, inner_rows * ct)],
+        false => (0..inner_rows)
+            .map(|i| tiles(false, i * ct, inner_cols))
+            .collect(),
+    };
+    all.push(tiles(true, 0, rt * ct - inner_rows * inner_cols));
+    all.retain(|s| s.count > 0);
+    all
+}
+
 /// Copy each `src`, bit for bit, into the existing tensor `dst` beside it, as one op: the tiles of all
 /// pairs, one after another, dealt evenly over the units. The host writes a list a unit, where a copy a
 /// pair would write one a unit for each pair. Each pair matches in dimensions and element type, and no
 /// `dst` is another tensor of the call.
+///
+/// The padding is copied with the rest, but where an op takes `dst`'s to be zero
+/// ([`DramTensor::keeps_zero_padding`]) and `src`'s is not known to be: there the edge tiles are filled
+/// as they pass ([`record::FILL_PAD`]).
 pub fn copy_all_into(
     pairs: &[(&DramTensor, &DramTensor)],
     units: usize,
@@ -97,42 +148,54 @@ pub fn copy_all_into(
     }
     let group = arena_group(128);
     let stage = staging("copy slots", group)?;
-    let tiles = pairs.iter().map(|(src, _)| src.grid().iter().product());
-    let total: usize = tiles.clone().sum();
-    // Where each pair's tiles begin among all of them.
-    let starts: Vec<usize> = tiles
-        .scan(0, |at, n: usize| Some(std::mem::replace(at, *at + n)))
+    let all: Vec<Stretch> = (pairs.iter().enumerate())
+        .flat_map(|(i, (src, dst))| stretches(i, src, copy_zeroes_padding(src, dst)))
+        .collect();
+    let total: usize = all.iter().map(|s| s.count).sum();
+    // Where each stretch's tiles begin among all of them.
+    let starts: Vec<usize> = (all.iter())
+        .scan(0, |at, s| Some(std::mem::replace(at, *at + s.count)))
         .collect();
     let batch = |pieces: &[(usize, std::ops::Range<usize>)], first: usize| {
         let (mut read, mut write) = (Vec::new(), Vec::new());
-        for (pair, at) in pieces {
-            let (src, dst) = pairs[*pair];
-            let (tile, count) = ((at.start - starts[*pair]) as u32, at.len() as u32);
+        for (i, at) in pieces {
+            let stretch = &all[*i];
+            let (src, dst) = pairs[stretch.pair];
+            let tile = (stretch.first + at.start - starts[*i]) as u32;
+            let count = at.len() as u32;
             let slot = (stage + (at.start - first) as u64 * TILE_SLOT) as u32;
-            let cols = src.grid()[1] as u32;
+            let [from, to] = match stretch.edge {
+                true => [record::FILL_PAD, record::PAD_WRITE]
+                    .map(|op| edge_tiles(op, src, 0.0, tile, count, slot)),
+                false => [
+                    [
+                        record::READ_RUN,
+                        tile,
+                        count,
+                        slot,
+                        0,
+                        src.grid()[1] as u32,
+                        0,
+                        0,
+                    ],
+                    [record::WRITE_RUN, tile, count, slot, 0, 0, 0, 0],
+                ],
+            };
             let (rs, ro) = (src.tensor_ref().encode(), dst.tensor_ref().encode());
-            read.extend([
-                [record::READ_RUN, tile, count, slot, 0, cols, 0, 0],
-                rs[0],
-                rs[1],
-            ]);
-            write.extend([
-                [record::WRITE_RUN, tile, count, slot, 0, 0, 0, 0],
-                ro[0],
-                ro[1],
-            ]);
+            read.extend([from, rs[0], rs[1]]);
+            write.extend([to, ro[0], ro[1]]);
         }
         TransferBatch { read, write }
     };
     let jobs = runs(total, units, group)
         .into_iter()
         .map(|run| {
-            // The run's piece of each tensor it reaches into.
+            // The run's piece of each stretch it reaches into.
             let from = starts.partition_point(|&s| s <= run.start) - 1;
-            let pieces: Vec<_> = (from..pairs.len())
+            let pieces: Vec<_> = (from..all.len())
                 .take_while(|&p| starts[p] < run.end)
                 .map(|p| {
-                    let end = starts.get(p + 1).copied().unwrap_or(total);
+                    let end = starts[p] + all[p].count;
                     (p, run.start.max(starts[p])..run.end.min(end))
                 })
                 .filter(|(_, at)| !at.is_empty())

@@ -26,7 +26,7 @@ use tt_isa::dram::DramRange;
 use tt_isa::format::TileFormat;
 
 use crate::codec::{Reader, Writer};
-use crate::lease::{Restored, WeakPlacement};
+use crate::lease::{PaddingUse, Restored, WeakPlacement};
 
 mod alloc;
 mod argmax;
@@ -72,6 +72,7 @@ pub use argmax::{
 };
 pub(crate) use combine_dense::combine_dense_jobs;
 pub use combine_dense::{probe_combine_dense, CombineProbe, COMBINE_PICKS_MAX};
+pub(crate) use copy::copy_zeroes_padding;
 pub use copy::{copy, copy_all_into, copy_blocks, copy_blocks_with, copy_into, BlockMove};
 pub use dense_rows::{
     dense_rows, dense_slots, probe_dense_first_row, probe_dense_misdeal, probe_dense_skew,
@@ -278,7 +279,7 @@ pub struct DramTensor {
 }
 
 /// What [`WeakTensor::write_to`] writes before the placement.
-fn read_header(r: &mut Reader) -> Option<(usize, usize, Elem, Pad)> {
+fn read_header(r: &mut Reader) -> Option<(usize, usize, Elem, Pad, [bool; 2])> {
     let (rows, cols) = (r.size()?, r.size()?);
     let elem = match r.size()? {
         0 => Elem::F32,
@@ -290,7 +291,17 @@ fn read_header(r: &mut Reader) -> Option<(usize, usize, Elem, Pad)> {
         true => Pad::Zero,
         false => Pad::Undefined,
     };
-    Some((rows, cols, elem, pad))
+    Some((rows, cols, elem, pad, [r.flag()?, r.flag()?]))
+}
+
+/// Its padding as the snapshot's tensor had it ([`crate::lease::PaddingUse`]).
+fn read_padding(p: &PaddingUse, [relied_on, spoiled]: [bool; 2]) {
+    if relied_on {
+        p.rely();
+    }
+    if spoiled {
+        p.spoil();
+    }
 }
 
 /// A tensor known but not held ([`WeakPlacement`]).
@@ -329,17 +340,21 @@ impl WeakTensor {
             }
         }
         w.flag(self.pad == Pad::Zero);
+        w.flag(self.placement.padding().is_relied_on());
+        w.flag(self.placement.padding().is_spoiled());
         self.placement.slots.write_to(w);
     }
 
     /// What it wrote, of a tensor `of` knows a holder of.
     pub(crate) fn read_from(r: &mut Reader, of: &Restored) -> Option<WeakTensor> {
-        let (rows, cols, elem, pad) = read_header(r)?;
+        let (rows, cols, elem, pad, padding) = read_header(r)?;
+        let placement = of.weak(r)?;
+        read_padding(placement.padding(), padding);
         Some(WeakTensor {
             rows,
             cols,
             elem,
-            placement: of.weak(r)?,
+            placement,
             pad,
         })
     }
@@ -353,7 +368,7 @@ impl DramTensor {
             cols: self.cols,
             elem: self.elem,
             placement: self.placement.downgrade(),
-            pad: self.pad(),
+            pad: self.claimed_pad(),
         }
     }
 
@@ -366,19 +381,53 @@ impl DramTensor {
     /// What [`DramTensor::write_to`] wrote, held as `of` holds a snapshot's tensors.
     #[doc(hidden)]
     pub fn read_from(r: &mut Reader, of: &Restored) -> Option<DramTensor> {
-        let (rows, cols, elem, pad) = read_header(r)?;
+        let (rows, cols, elem, pad, padding) = read_header(r)?;
+        let placement = of.placement(r)?;
+        read_padding(placement.padding(), padding);
         Some(DramTensor {
             rows,
             cols,
             elem,
-            placement: of.placement(r)?,
+            placement,
             pad: std::cell::Cell::new(pad),
         })
     }
 
-    /// What the padding holds.
+    /// What the padding holds, for an op to act on: who is told [`Pad::Zero`] may take it for good,
+    /// as the op does if a trace records it, so writes in place keep it so from here on
+    /// ([`DramTensor::keeps_zero_padding`]).
     pub fn pad(&self) -> Pad {
-        self.pad.get()
+        let pad = self.claimed_pad();
+        if pad == Pad::Zero && self.has_padding() {
+            self.placement.padding().rely();
+        }
+        pad
+    }
+
+    /// What the padding holds, to be passed on to another handle of these slots, or looked at with
+    /// nothing made to depend on it.
+    pub(crate) fn claimed_pad(&self) -> Pad {
+        match self.has_padding() && self.placement.padding().is_spoiled() {
+            true => Pad::Undefined,
+            false => self.pad.get(),
+        }
+    }
+
+    /// Must a write in place leave the padding zero? Where something was told it is
+    /// ([`DramTensor::pad`]).
+    pub(crate) fn keeps_zero_padding(&self) -> bool {
+        self.has_padding() && self.placement.padding().is_relied_on()
+    }
+
+    /// A write in place has left the padding undefined, and may again (it may be recorded in a
+    /// trace): it is never zero from here on, whatever repairs it and through whichever handle it is
+    /// asked. Not for a tensor that [`DramTensor::keeps_zero_padding`].
+    pub(crate) fn spoil_padding(&self) {
+        debug_assert!(!self.keeps_zero_padding(), "an op takes it to be zero");
+        self.set_pad(Pad::Undefined);
+        if self.has_padding() {
+            self.placement.padding().spoil();
+        }
     }
 
     /// Record what the padding holds. A tensor with no ragged edge has no

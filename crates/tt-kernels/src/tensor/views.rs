@@ -27,7 +27,7 @@ impl DramTensor {
             placement: self.placement.view(),
             pad: self.pad.clone(),
         };
-        v.set_pad(self.pad());
+        v.set_pad(self.claimed_pad());
         Ok(v)
     }
 
@@ -59,7 +59,7 @@ impl DramTensor {
         };
         // A view that stops at a tile row has none of the parent's padding
         // rows, only its padding columns: no better known than the parent's.
-        v.set_pad(self.pad());
+        v.set_pad(self.claimed_pad());
         Ok(v)
     }
 
@@ -104,7 +104,7 @@ impl DramTensor {
                     .into(),
             ));
         }
-        let claim = self.pad();
+        let claim = self.claimed_pad();
         let v = DramTensor {
             rows: self.rows,
             cols,
@@ -168,7 +168,9 @@ impl DramTensor {
     /// tile column `first_col / 32`: a column view ([`DramTensor::cols_view`]) of any width and
     /// height its tiles hold, ragged last column included. A tensor-parallel engine's gather
     /// destinations are such views of one reserved tensor a card (`burn_tt::tp`). Its claim is
-    /// [`Pad::Undefined`], and its parent's drops to it, as for `cols_view`.
+    /// [`Pad::Undefined`], and its parent's drops to it, as for `cols_view`. It is a tensor of its
+    /// own: what ops make of its padding says nothing of the parent's other runs, or of the next
+    /// tensor to lie here.
     pub fn run_view(&self, first_col: usize, rows: usize, cols: usize) -> Result<Self> {
         let [rt, ct] = self.grid();
         if rt != 1
@@ -194,7 +196,8 @@ impl DramTensor {
             elem: self.elem,
             placement: self
                 .placement
-                .borrowed_tiles(first_col / 32, cols.div_ceil(32)),
+                .borrowed_tiles(first_col / 32, cols.div_ceil(32))
+                .for_another(),
             pad: std::cell::Cell::new(Pad::Undefined),
         };
         v.set_pad(Pad::Undefined);
@@ -232,7 +235,7 @@ impl DramTensor {
             ));
         }
         let claim = match rows == self.rows && first_col + cols == self.cols {
-            true => self.pad(),
+            true => self.claimed_pad(),
             false => Pad::Undefined,
         };
         let v = DramTensor {
