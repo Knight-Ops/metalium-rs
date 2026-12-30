@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use super::error::later;
 use super::reply::{answer, lines, not_shown, prompt_ids, sealed, unsealed};
 use super::reply::{Change, End, Listed, Part, Protocol, Used};
-use super::request::{json_format, parse, Body, Common, Settings, StopField};
+use super::request::{json_format, lenient, parse, Body, Common, Settings, StopField};
 use super::{anthropic_body, response_id, ApiError, AppState, Kind};
 use crate::engine::room;
 use crate::grammar::Choice;
@@ -39,9 +39,40 @@ pub(super) struct Request {
     top_k: Option<usize>,
     stop_sequences: Option<Vec<String>>,
     tools: Option<Vec<Value>>,
-    tool_choice: Option<Value>,
-    thinking: Option<Value>,
-    output_config: Option<Value>,
+    #[serde(default, deserialize_with = "lenient")]
+    tool_choice: ToolChoice,
+    #[serde(default, deserialize_with = "lenient")]
+    thinking: Thinking,
+    #[serde(default, deserialize_with = "lenient")]
+    output_config: OutputConfig,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ToolChoice {
+    #[serde(rename = "type", deserialize_with = "lenient")]
+    kind: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    name: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    disable_parallel_tool_use: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Thinking {
+    #[serde(rename = "type", deserialize_with = "lenient")]
+    kind: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    display: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OutputConfig {
+    format: Option<Value>,
+    /// As the chat template is given it.
+    effort: Option<Value>,
 }
 
 /// An error in Anthropic's shape.
@@ -247,19 +278,17 @@ fn read(state: &AppState, r: &Request) -> Result<(Vec<u32>, Settings), ApiError>
         ..Common::default()
     };
     let mut settings = common.settings(state, state.watch.limits().reply)?;
-    let config = r.output_config.as_ref().unwrap_or(&Value::Null);
-    settings.format = json_format("output_config.format", config.get("format"), |f| {
-        &f["schema"]
-    })?;
+    let format = r.output_config.format.as_ref();
+    settings.format = json_format("output_config.format", format, |f| &f["schema"])?;
     let (declared, all) = tools(r)?;
-    let choice = r.tool_choice.as_ref().unwrap_or(&Value::Null);
-    let declared = match choice["type"].as_str() {
+    let choice = &r.tool_choice;
+    let declared = match choice.kind.as_deref() {
         Some("none") => Vec::new(),
         kind => {
-            settings.choice = match (kind, choice["name"].as_str()) {
+            settings.choice = match (kind, &choice.name) {
                 (None | Some("auto"), _) => Choice::Auto,
                 (Some("any"), _) => Choice::Required,
-                (Some("tool"), Some(name)) => Choice::Named(name.to_owned()),
+                (Some("tool"), Some(name)) => Choice::Named(name.clone()),
                 (Some("tool"), None) => {
                     return Err(ApiError::invalid("a tool_choice of a tool has its name"))
                 }
@@ -274,15 +303,14 @@ fn read(state: &AppState, r: &Request) -> Result<(Vec<u32>, Settings), ApiError>
             declared
         }
     };
-    settings.one_call = choice["disable_parallel_tool_use"] == true;
-    let thinking = r.thinking.as_ref().and_then(|t| t["type"].as_str());
-    let effort = match thinking {
-        Some("disabled") => Some(Value::from("none")),
-        _ => config.get("effort").filter(|e| !e.is_null()).cloned(),
+    settings.one_call = choice.disable_parallel_tool_use;
+    let effort = match r.thinking.kind.as_deref() {
+        Some("disabled") => Some(&Value::from("none")),
+        _ => r.output_config.effort.as_ref(),
     };
     let messages = conversation(r, &all)?;
     settings.circle = circle(&messages);
-    let prompt = prompt_ids(state, &messages, &declared, effort.as_ref())?;
+    let prompt = prompt_ids(state, &messages, &declared, effort)?;
     settings.suggest(state, &prompt);
     Ok((prompt, settings))
 }
@@ -299,14 +327,10 @@ pub(super) async fn create(State(state): State<Arc<AppState>>, body: Body) -> Re
                 state.max_len
             )));
         }
-        let hidden = r
-            .thinking
-            .as_ref()
-            .is_some_and(|t| t["display"] == "omitted");
         let protocol = Messages {
             id: response_id("msg"),
             model: state.model.clone(),
-            hidden,
+            hidden: r.thinking.display.as_deref() == Some("omitted"),
         };
         answer(state, Listed::new(protocol), prompt, settings).await
     }
@@ -475,6 +499,21 @@ mod tests {
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         serde_json::from_value(r).unwrap()
+    }
+
+    #[test]
+    fn a_setting_in_another_shape_asks_for_nothing() {
+        let r = request(json!({
+            "tool_choice": {"type": "any", "name": 7, "disable_parallel_tool_use": "yes"},
+            "thinking": "enabled",
+            "output_config": {"effort": "low", "format": null, "verbosity": 2},
+        }));
+        assert_eq!(r.tool_choice.kind.as_deref(), Some("any"));
+        assert_eq!(r.tool_choice.name, None);
+        assert!(!r.tool_choice.disable_parallel_tool_use);
+        assert!(r.thinking.kind.is_none() && r.thinking.display.is_none());
+        assert_eq!(r.output_config.effort, Some("low".into()));
+        assert_eq!(r.output_config.format, None);
     }
 
     #[test]

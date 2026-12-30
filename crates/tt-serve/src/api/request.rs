@@ -6,7 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::http::StatusCode;
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use tracing::warn;
 use tt_models::generate::{check_sampler, Sampler};
@@ -64,6 +65,14 @@ pub(super) fn parse<T: for<'de> Deserialize<'de>>(body: Body) -> Result<T, ApiEr
         ..ApiError::invalid(format!("the request body: {}", e.body_text()))
     })?;
     serde_json::from_slice(&body).map_err(|e| ApiError::invalid(format!("the request body: {e}")))
+}
+
+/// A field that asks for something, or its default where the client wrote it in a shape that asks for
+/// nothing: clients send what other servers ignore, and are not refused for it.
+pub(super) fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
+    d: D,
+) -> Result<T, D::Error> {
+    Ok(T::deserialize(Value::deserialize(d)?).unwrap_or_default())
 }
 
 /// A request's generation settings, checked.

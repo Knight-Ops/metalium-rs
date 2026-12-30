@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 use super::reply::{answer, lines, not_shown, prompt_ids, sealed, unsealed};
 use super::reply::{Change, End, Listed, Part, Protocol, Used};
-use super::request::{json_format, parse, tool_choice, Body, Common, Settings};
+use super::request::{json_format, lenient, parse, tool_choice, Body, Common, Settings};
 use super::{response_id, unix_now, ApiError, AppState, Kind};
 use crate::stuck::circle;
 use crate::watch::FinishReason;
@@ -36,12 +36,27 @@ pub(super) struct Request {
     tools: Option<Vec<Value>>,
     tool_choice: Option<Value>,
     parallel_tool_calls: Option<bool>,
-    reasoning: Option<Value>,
-    text: Option<Value>,
+    #[serde(default, deserialize_with = "lenient")]
+    reasoning: Reasoning,
+    #[serde(default, deserialize_with = "lenient")]
+    text: TextConfig,
     include: Option<Vec<String>>,
     previous_response_id: Option<Value>,
     conversation: Option<Value>,
     background: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Reasoning {
+    /// As the chat template is given it.
+    effort: Option<Value>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct TextConfig {
+    format: Option<Value>,
 }
 
 /// Between a namespace and a tool's name in it, in the one name the model is given.
@@ -260,19 +275,21 @@ fn read(state: &AppState, r: &Request) -> Result<(Vec<u32>, Settings, Responses)
             ));
         }
     }
-    let format = r.text.as_ref().map(|t| &t["format"]);
-    settings.format = json_format("text.format", format, |f| &f["schema"])?;
+    settings.format = json_format("text.format", r.text.format.as_ref(), |f| &f["schema"])?;
     let (declared, namespaces) = tools(r)?;
     let named = |c: &Value| Some(joined(c["namespace"].as_str(), c["name"].as_str()?));
     if let Some(choice) = tool_choice(r.tool_choice.as_ref(), named)? {
         (settings.tools, settings.choice) = (declared, choice);
     }
     settings.one_call = r.parallel_tool_calls == Some(false);
-    let effort = r.reasoning.as_ref().and_then(|v| v.get("effort"));
-    let effort = effort.filter(|e| !e.is_null());
     let messages = conversation(r)?;
     settings.circle = circle(&messages);
-    let prompt = prompt_ids(state, &messages, &settings.tools, effort)?;
+    let prompt = prompt_ids(
+        state,
+        &messages,
+        &settings.tools,
+        r.reasoning.effort.as_ref(),
+    )?;
     settings.suggest(state, &prompt);
     let sealed = r.include.iter().flatten();
     let told = Responses {
