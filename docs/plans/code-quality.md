@@ -101,7 +101,7 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
 ### `W1.D` — `tt-kernels` shared argument types: what is left
 - **Scope:**
   - The shared argument types are there: `tensor::{Operand, Product, ProductJobs, Routes, Grouped}`, `matmul::{Arithmetic, KernelForm}`,
-    `attention::{Operands, Rows}`, `link::LinkEnd`. 81 functions outside `sfpu/` still ask for more than seven
+    `attention::{Operands, Rows}`, `link::LinkEnd`. 23 functions outside `sfpu/` still ask for more than seven
     arguments. The owner of each file moves them: `route` with `fidelity` becomes an `Arithmetic`, a tensor with its
     transpose flag an `Operand`.
   - `prng::role::UNIT` stays for `burn-tt`'s card server.
@@ -128,10 +128,9 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 ### `W2.A` — `Session`'s states, long functions and arguments
 - **Owned files:** `crates/tt-kernels/src/session.rs` (the struct, its modules and re-exports) and `crates/tt-kernels/src/session/**`.
 - **Scope:**
-  - `ProgramCache::transit` (`crates/tt-kernels/src/program_cache/transitions.rs`) builds a whole cache for every unit of a replay after another trace's: 28 of the 38 allocations a unit that such a replay makes (`crates/tt-dummy/tests/replay_allocations.rs`). Take the record's lists into the cache's own.
-  - `Unit::started` gives a unit's roles and mover or an error; the op path (`session/{enqueue,unit_queue,programs}.rs`), `paused.rs` and `capture.rs` still `unwrap()` them. The same for the open capture and the staging memory. Replace nested `Result<Result<f64, String>, TensorError>` (`measure.rs`) with one type; fix poison-panicking `PROGRAM_METER`/`OP_PROGRAMS` locks (`program_bytes.rs`).
   - Gate the `probe_*` fault injectors behind `#[cfg(any(test, feature = "test-probes"))]`.
-  - Replace `too_many_arguments` with parameter structs where the operands have a meaning together; break up `store_trace`, `end_trace_inner`, `enqueue_work_inner` and `Session::open`.
+  - Five functions still ask for more than seven arguments: `matmul_on` (`session/submit.rs`), `matmul_weight_stream`, `matmul_dram_batched_with`, `delta_rule_with` and `delta_blocks_with` (`session/ops/`). No group among theirs has a meaning of its own yet.
+  - `ProgramCache::fingerprint` (`crates/tt-kernels/src/program_cache/transitions.rs`) is computed twice for a unit of a replay after another trace's, once to find the record and once to check it, which is 8 of the 12 allocations such a unit costs (`crates/tt-dummy/tests/replay_allocations.rs`).
 - **Gate:** Byte-identical `TT_PROBE_TRACE_DIGEST=1`, `cargo test -p tt-kernels`, silicon decode bench confirming reduced replay host time.
 
 ### `W2.B` — `tensor/`: `DramTensor` encapsulation & cache cleanup
