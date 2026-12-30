@@ -51,15 +51,16 @@ pub(crate) fn push_block(
 }
 
 /// `lists[n]`, jobs that run in order on one unit, laid so that they run on unit `n % units`: the session
-/// gives job `j` to unit `j % units`, so each round has a job a unit, empty where a unit has fewer.
-pub(crate) fn in_rounds(lists: Vec<Vec<Job>>, units: usize) -> Vec<Job> {
+/// gives job `j` to unit `j % units`, so each round has a job a unit, empty where a unit has fewer. A
+/// job may have with it what its op knows of it.
+pub(crate) fn in_rounds<J: Default + Clone>(lists: Vec<Vec<J>>, units: usize) -> Vec<J> {
     let units = units.max(1);
-    let mut per_unit: Vec<Vec<Job>> = vec![Vec::new(); units];
+    let mut per_unit = vec![Vec::new(); units];
     for (n, jobs) in lists.into_iter().enumerate() {
         per_unit[n % units].extend(jobs);
     }
     let depth = per_unit.iter().map(Vec::len).max().unwrap_or(0);
-    let mut laid: Vec<Job> = vec![Vec::new(); depth * units];
+    let mut laid = vec![J::default(); depth * units];
     for (u, jobs) in per_unit.into_iter().enumerate() {
         for (r, job) in jobs.into_iter().enumerate() {
             laid[r * units + u] = job;
@@ -157,6 +158,39 @@ pub(crate) fn read_part(tile: DramRange, part: Range<u64>, turn: usize, slot: u6
 pub(crate) fn write_part(slot: u64, tile: DramRange, part: Range<u64>, turn: usize) -> Entry {
     let from = slot + part.start;
     write_bytes(from, tile, part, turn)
+}
+
+/// The records and the single entries of a list, each as its own entries, in order.
+pub(crate) fn records(entries: &[Entry]) -> impl Iterator<Item = &[Entry]> {
+    let mut left = entries;
+    std::iter::from_fn(move || {
+        let count = record::len(left.first()?[0]);
+        let (record, after) = left.split_at(count.min(left.len()));
+        left = after;
+        Some(record)
+    })
+}
+
+/// Whether `record`'s first operand is `t`.
+pub(crate) fn names(record: &[Entry], t: &TensorRef) -> bool {
+    record.get(1..3) == Some(&t.encode())
+}
+
+/// Make each list of `jobs` again of what `rewrite` puts out for each of its [`records`].
+pub(crate) fn rewrite_lists(
+    jobs: &mut [Job],
+    mut rewrite: impl FnMut(&[Entry], &mut Vec<Entry>) -> Result<()>,
+) -> Result<()> {
+    for step in jobs.iter_mut().flatten() {
+        if let Step::List { entries, .. } = step {
+            let mut list = Vec::with_capacity(entries.len());
+            for record in records(entries) {
+                rewrite(record, &mut list)?;
+            }
+            *entries = list;
+        }
+    }
+    Ok(())
 }
 
 /// A `GATHER` that reads a product's `B` alone: its `A` lies in L1 already.
@@ -293,7 +327,7 @@ mod tests {
             names(&in_rounds(lists, 2)),
             ["a0", "b0", "a1", "", "c0", ""]
         );
-        assert!(in_rounds(Vec::new(), 4).is_empty());
+        assert!(in_rounds::<Job>(Vec::new(), 4).is_empty());
     }
 
     #[test]

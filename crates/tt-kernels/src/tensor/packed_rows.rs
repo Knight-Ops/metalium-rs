@@ -62,7 +62,7 @@ pub fn pack_row(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result<W
 /// [`pack_row`] of each of `t`'s rows (`[rows, K]`, `K` whole tiles) in one op: row
 /// `r`'s packed row is the `ceil(K / 1024)` tiles from tile `r ceil(K / 1024)` of the result (laid
 /// as [`packed_row_tensor`] lays one), a product's packed `A` for that row alone (a routed product
-/// of several rows, [`matmul_routed_rows`]). Row `r` of each of `t`'s tiles is read from its first
+/// of several rows, [`super::matmul_dram::routed::RoutedProduct`]). Row `r` of each of `t`'s tiles is read from its first
 /// face-row on (faces `2 (r / 16)` and the next) and its two face rows written into place, as
 /// [`pack_row`] moves row 0's: for one row, [`pack_row`]'s jobs exactly.
 pub fn pack_rows(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result<Work> {

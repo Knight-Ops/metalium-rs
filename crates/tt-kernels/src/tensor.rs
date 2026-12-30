@@ -100,7 +100,7 @@ pub use host_dma::{
     TILIZE_CHUNK,
 };
 pub use layout::{Layout, Slots};
-pub use matmul_dram::batched::{block_fits, matmul_dram_batched, Block};
+pub use matmul_dram::batched::{block_fits, Block};
 pub(crate) use matmul_dram::batched::{block_ref, matmul_dram_batched_limited};
 pub(crate) use matmul_dram::block_model::count_products;
 pub use matmul_dram::block_model::{
