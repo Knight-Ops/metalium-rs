@@ -23,6 +23,7 @@ pub mod atomics;
 pub mod attention;
 pub mod attention_bounded;
 pub mod barriers;
+mod between_units;
 pub mod bf16;
 pub mod bfp;
 pub mod block_cache;

@@ -13,6 +13,10 @@ use crate::tensor::{block_ref, DramTensor, Elem, Job, Pad, Result, Step};
 /// One entry of a data-mover list, or one of a record's.
 pub(crate) type Entry = [u32; 8];
 
+/// An entry that only waits for what its list moved before it: alone, a list that does nothing. No list
+/// is empty.
+pub(crate) const IDLE: Entry = [op::WAIT, 0, 0, 0, 0, 0, 0, 0];
+
 /// What an op's lists are called ([`Step::List`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ListNames {
@@ -65,7 +69,7 @@ pub(crate) fn in_rounds(lists: Vec<Vec<Job>>, units: usize) -> Vec<Job> {
     laid
 }
 
-/// The `n`-th FP32 slot from `base`.
+/// The `n`-th [`TILE_SLOT`] from `base`.
 pub(crate) fn slot(base: u64, n: usize) -> u64 {
     base + n as u64 * TILE_SLOT
 }
