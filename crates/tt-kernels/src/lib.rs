@@ -29,6 +29,7 @@ pub mod block_cache;
 pub mod cache;
 pub mod causal_conv;
 pub mod channel;
+mod choice;
 pub mod chosen_attention;
 pub mod code;
 #[doc(hidden)]
