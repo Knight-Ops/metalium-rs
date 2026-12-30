@@ -68,11 +68,16 @@ pub(super) fn parse<T: for<'de> Deserialize<'de>>(body: Body) -> Result<T, ApiEr
 }
 
 /// A field that asks for something, or its default where the client wrote it in a shape that asks for
-/// nothing: clients send what other servers ignore, and are not refused for it.
+/// nothing: clients send what other servers ignore, and are not refused for it. A list is such a shape,
+/// where serde would read an object's fields from it by their order.
 pub(super) fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
     d: D,
 ) -> Result<T, D::Error> {
-    Ok(T::deserialize(Value::deserialize(d)?).unwrap_or_default())
+    let written = Value::deserialize(d)?;
+    if written.is_array() {
+        return Ok(T::default());
+    }
+    Ok(T::deserialize(written).unwrap_or_default())
 }
 
 /// A request's generation settings, checked.

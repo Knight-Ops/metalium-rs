@@ -514,6 +514,9 @@ mod tests {
         assert!(r.thinking.kind.is_none() && r.thinking.display.is_none());
         assert_eq!(r.output_config.effort, Some("low".into()));
         assert_eq!(r.output_config.format, None);
+        // Nor does a list, whose entries are not a setting's fields in order.
+        let r = request(json!({"tool_choice": ["any"], "thinking": ["disabled"]}));
+        assert!(r.tool_choice.kind.is_none() && r.thinking.kind.is_none());
     }
 
     #[test]
