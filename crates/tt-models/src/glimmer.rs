@@ -56,7 +56,7 @@ use crate::nn::{linear, project, Norm, ToF32OnHost};
 use crate::rope::Rope;
 
 pub use config::{GlimmerConfig, MUSE_GLIMMER_1_5, MUSE_GLIMMER_1_5_FILES};
-pub use layer::{grouped_attention, Attention, Layer, LayerCache, Seen};
+pub use layer::{grouped_attention, At, Attention, Layer, LayerCache, Seen};
 
 /// The keys and values of every position a model has seen, for each layer it holds. A sliding
 /// layer keeps every position here too (the host reference's simplicity, not the device's plan: a
@@ -93,6 +93,18 @@ pub type Tapped<B> = (Tensor<B, 3>, Tensor<B, 3>);
 
 /// [`Tapped`] with each tap apart, `[1, t, hidden]`.
 type Streams<B> = (Tensor<B, 3>, Vec<Tensor<B, 3>>);
+
+/// How a run a layer at a time reads its sequences ([`Glimmer::streamed_with_taps`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Streamed<'a> {
+    /// The model's first layers it runs.
+    pub depth: usize,
+    /// The layers whose output it keeps, ascending.
+    pub taps: &'a [usize],
+    /// The positions of a sequence a layer takes at a time over its cache, which bounds the attention
+    /// scores of a long one (`rows x t` a head, not `t x t`).
+    pub rows: usize,
+}
 
 impl<B: Backend> Glimmer<B> {
     /// The architecture `config` describes, its first `depth` layers, with its initialiser's
@@ -311,8 +323,13 @@ impl<B: Backend> Glimmer<B> {
         let mut x = self.embed(tokens, dtype);
         let mut tapped = Vec::with_capacity(taps.len());
         for (i, (layer, kv)) in self.layers.iter().zip(&mut cache.layers).enumerate() {
-            let rope = cfg.rope_theta_of(i).map(|_| &rope);
-            x = layer.forward(cfg, i, x, rope, start, kv);
+            let at = At {
+                cfg,
+                index: i,
+                rope: cfg.rope_theta_of(i).map(|_| &rope),
+                start,
+            };
+            x = layer.forward(x, &at, kv);
             if taps.contains(&i) {
                 tapped.push(x.clone());
             }
@@ -363,7 +380,12 @@ impl<B: Backend> Glimmer<B> {
         layer: impl FnMut(usize) -> Result<Layer<B>, LoadError>,
     ) -> Result<Vec<Tensor<B, 2>>, LoadError> {
         let rows = sequences.iter().map(|s| s.len()).max().unwrap_or(1);
-        let runs = self.stream(sequences, depth, &[], rows, dtype, device, layer)?;
+        let read = Streamed {
+            depth,
+            taps: &[],
+            rows,
+        };
+        let runs = self.stream(sequences, read, dtype, device, layer)?;
         let logits = |(x, _): (Tensor<B, 3>, _)| {
             let t = x.dims()[1];
             self.logits(x.reshape([t, self.config.hidden]))
@@ -371,38 +393,31 @@ impl<B: Backend> Glimmer<B> {
         Ok(runs.into_iter().map(logits).collect())
     }
 
-    /// [`Glimmer::hidden_with_taps`] of each of `sequences` through the first `depth` layers, each
-    /// read once, as [`Glimmer::streamed_logits_of`] reads them. A layer takes a sequence `rows`
-    /// positions at a time over its cache, which bounds the attention scores of a long sequence
-    /// (`rows x t` a head, not `t x t`); the head is left to the caller, since the logits of a long
-    /// sequence are 0.8 MB a position.
-    #[allow(clippy::too_many_arguments)]
+    /// [`Glimmer::hidden_with_taps`] of each of `sequences` through the layers `read` asks for, each
+    /// read once, as [`Glimmer::streamed_logits_of`] reads them. The head is left to the caller, since
+    /// the logits of a long sequence are 0.8 MB a position.
     pub fn streamed_with_taps(
         &self,
         sequences: &[&[i32]],
-        depth: usize,
-        taps: &[usize],
-        rows: usize,
+        read: Streamed<'_>,
         dtype: DType,
         device: &B::Device,
         layer: impl FnMut(usize) -> Result<Layer<B>, LoadError>,
     ) -> Result<Vec<Tapped<B>>, LoadError> {
-        self.check_taps(taps, depth);
-        let runs = self.stream(sequences, depth, taps, rows, dtype, device, layer)?;
+        self.check_taps(read.taps, read.depth);
+        let runs = self.stream(sequences, read, dtype, device, layer)?;
         Ok(runs.into_iter().map(|(x, t)| (x, stack(t))).collect())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn stream(
         &self,
         sequences: &[&[i32]],
-        depth: usize,
-        taps: &[usize],
-        rows: usize,
+        read: Streamed<'_>,
         dtype: DType,
         device: &B::Device,
         mut layer: impl FnMut(usize) -> Result<Layer<B>, LoadError>,
     ) -> Result<Vec<Streams<B>>, LoadError> {
+        let Streamed { depth, taps, rows } = read;
         let cfg = &self.config;
         assert!(depth <= cfg.layers, "{depth} of {} layers", cfg.layers);
         assert!(rows >= 1);
@@ -429,7 +444,13 @@ impl<B: Backend> Glimmer<B> {
                         let to = (from + rows).min(t);
                         let rope = cfg.rope_theta_of(i).map(|_| rope.rows(from, to));
                         let part = x.clone().slice([0..1, from..to, 0..cfg.hidden]);
-                        one.forward(cfg, i, part, rope.as_ref(), from, &mut kv)
+                        let at = At {
+                            cfg,
+                            index: i,
+                            rope: rope.as_ref(),
+                            start: from,
+                        };
+                        one.forward(part, &at, &mut kv)
                     })
                     .collect();
                 *x = Tensor::cat(parts, 1);

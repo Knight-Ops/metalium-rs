@@ -32,7 +32,7 @@ for 8,192 positions.
 
 ```rust
 let (model, _) = Llama::<Tt>::smollm2_1_7b_instruct(SMOLLM2_1_7B_INSTRUCT.layers, Precision::F32, &device)?;
-let model = model.for_inference(Numerics::Performance, WeightOptions::default());
+let model = model.for_inference(Numerics::Performance, WeightOptions::default())?;
 let generator = TracedGenerator::<_, Tt>::new(&model, &Shapes::for_cache(4096), &device)?;
 let tokens = generator.generate_tokens(&prompt, 64)?;
 ```

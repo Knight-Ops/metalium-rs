@@ -6,7 +6,7 @@ use burn::tensor::Tensor;
 use burn_tt::snapshot::Point;
 use burn_tt::{TtDevice, TtTensor};
 
-use super::super::sharded::ShardedGlimmer;
+use super::super::sharded::{ShardedGlimmer, State};
 use super::plan::Plan;
 use super::{by_card, native_state, on_each, Passed, Set, Traced};
 use crate::generate::{
@@ -276,7 +276,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
     /// A pass's results as a trace leaves them, on each card: its part of the logits ([`LOGITS`]),
     /// each row's first largest of them and its value ([`BEST`]), its short lists of the largest
     /// ([`LISTS`]), and the new state.
-    fn passed((logits, state): (Vec<Tensor<B, 2>>, Vec<Vec<Tensor<B, 4>>>)) -> Passed {
+    fn passed((logits, state): (Vec<Tensor<B, 2>>, State<B>)) -> Passed {
         let outs = logits.into_iter().map(|y| {
             // The value by a reduction: a `gather` of one column reads the whole row on one unit.
             let next = greedy(y.clone());

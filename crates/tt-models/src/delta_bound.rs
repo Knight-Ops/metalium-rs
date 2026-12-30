@@ -358,41 +358,53 @@ pub fn unit_lower_inverse(a: &Bounded, leaf: usize, doublings_less: usize, u: Un
     inverse
 }
 
-/// One value head's chunkwise rule with `T`'s power products on blocks of up to [`POWER_BLOCK`]
-/// rows ([`chunkwise_head_with`]): `s` `[kd, vd]`, `q`, `k` `[t, kd]` (its key head's), `v`
-/// `[t, vd]`, `g`, `beta` `[t, 1]` (the log decay and write strength), blocks of `block` rows,
-/// `doublings_less` doubling steps fewer than the block needs (0; more is the negative control).
-/// The outputs `[t, vd]` and the state after.
-#[allow(clippy::too_many_arguments)]
-pub fn chunkwise_head(
-    s: &Bounded,
-    q: &Bounded,
-    k: &Bounded,
-    v: &Bounded,
-    g: &Bounded,
-    beta: &Bounded,
-    block: usize,
-    doublings_less: usize,
-    u: Units,
-) -> (Bounded, Bounded) {
-    chunkwise_head_with(s, q, k, v, g, beta, block, POWER_BLOCK, doublings_less, u)
+/// What one value head's rule reads, each row-major.
+pub struct Head<T> {
+    /// The state before, `[kd, vd]`.
+    pub s: T,
+    /// Its key head's queries and keys, `[t, kd]`.
+    pub q: T,
+    pub k: T,
+    /// `[t, vd]`.
+    pub v: T,
+    /// The log decay, `[t, 1]`.
+    pub g: T,
+    /// The write strength, `[t, 1]`.
+    pub beta: T,
 }
 
-/// [`chunkwise_head`] with `T`'s power products on blocks of up to `leaf` rows
-/// ([`unit_lower_inverse`]).
-#[allow(clippy::too_many_arguments)]
-pub fn chunkwise_head_with(
-    s: &Bounded,
-    q: &Bounded,
-    k: &Bounded,
-    v: &Bounded,
-    g: &Bounded,
-    beta: &Bounded,
+impl Head<Bounded> {
+    /// The values without their bounds.
+    pub fn values(&self) -> Head<Vec<f64>> {
+        let of = |x: &Bounded| x.v.clone();
+        Head {
+            s: of(&self.s),
+            q: of(&self.q),
+            k: of(&self.k),
+            v: of(&self.v),
+            g: of(&self.g),
+            beta: of(&self.beta),
+        }
+    }
+}
+
+/// One value head's chunkwise rule in blocks of `block` rows, `T`'s power products on blocks of up to
+/// [`POWER_BLOCK`] rows ([`unit_lower_inverse`]) and `doublings_less` doubling steps fewer than the
+/// block needs (0; more is the negative control). The outputs `[t, vd]` and the state after.
+pub fn chunkwise_head(
+    head: &Head<Bounded>,
     block: usize,
-    leaf: usize,
     doublings_less: usize,
     u: Units,
 ) -> (Bounded, Bounded) {
+    let Head {
+        s,
+        q,
+        k,
+        v,
+        g,
+        beta,
+    } = head;
     let t = q.rows;
     let mut s = s.clone();
     let mut outs: Vec<Bounded> = Vec::new();
@@ -436,7 +448,7 @@ pub fn chunkwise_head_with(
         let kbeta = kb.scale_rows(&bb, u);
         let inverse = unit_lower_inverse(
             &kbeta.matmul(&kt, u).mul(&strict, u),
-            leaf,
+            POWER_BLOCK,
             doublings_less,
             u,
         );
@@ -881,18 +893,16 @@ impl WyState {
 
 /// One value head of the fused chunkwise rule (`qwen35::delta_wy_wide` then `burn_tt::delta_wy`)
 /// over blocks of `block` rows (the last padded with rows of 0, as the card's are): the outputs
-/// `[t, vd]` and the state after, with their bounds. Shapes as [`chunkwise_head`]'s.
-#[allow(clippy::too_many_arguments)]
-pub fn wy_head(
-    s: &Bounded,
-    q: &Bounded,
-    k: &Bounded,
-    v: &Bounded,
-    g: &Bounded,
-    beta: &Bounded,
-    block: usize,
-    u: &WyUnits,
-) -> (Bounded, Bounded) {
+/// `[t, vd]` and the state after, with their bounds.
+pub fn wy_head(head: &Head<Bounded>, block: usize, u: &WyUnits) -> (Bounded, Bounded) {
+    let Head {
+        s,
+        q,
+        k,
+        v,
+        g,
+        beta,
+    } = head;
     let t = q.rows;
     let mut st = WyState::exact(s);
     let (mut ov, mut oe) = (Vec::new(), Vec::new());
@@ -921,17 +931,15 @@ pub fn wy_head(
 
 /// The token-at-a-time rule in f64 for one value head (the exact value to f64's rounding, a
 /// cross-check of [`chunkwise_head`]'s): the outputs `[t, vd]` and the state after.
-#[allow(clippy::too_many_arguments)]
-pub fn sequential_head(
-    s: &[f64],
-    q: &[f64],
-    k: &[f64],
-    v: &[f64],
-    g: &[f64],
-    beta: &[f64],
-    kd: usize,
-    vd: usize,
-) -> (Vec<f64>, Vec<f64>) {
+pub fn sequential_head(head: &Head<Vec<f64>>, [kd, vd]: [usize; 2]) -> (Vec<f64>, Vec<f64>) {
+    let Head {
+        s,
+        q,
+        k,
+        v,
+        g,
+        beta,
+    } = head;
     let t = g.len();
     let mut s = s.to_vec();
     let mut out = vec![0.0; t * vd];
@@ -1000,18 +1008,16 @@ mod tests {
             );
             let (mut g, beta) = (uniform(6, t, -0.1, 0.0), uniform(7, t, 0.9, 1.0));
             (g[3], g[4]) = (-200.0, 0.0);
-            let b = |r, c, v: &Vec<f64>| Bounded::exact(r, c, v.clone());
-            let (o, st) = wy_head(
-                &b(kd, vd, &s),
-                &b(t, kd, &q),
-                &b(t, kd, &k),
-                &b(t, vd, &v),
-                &b(t, 1, &g),
-                &b(t, 1, &beta),
-                32,
-                &WyUnits::F64,
-            );
-            let (wo, ws) = sequential_head(&s, &q, &k, &v, &g, &beta, kd, vd);
+            let head = Head {
+                s: Bounded::exact(kd, vd, s),
+                q: Bounded::exact(t, kd, q),
+                k: Bounded::exact(t, kd, k),
+                v: Bounded::exact(t, vd, v),
+                g: Bounded::exact(t, 1, g),
+                beta: Bounded::exact(t, 1, beta),
+            };
+            let (o, st) = wy_head(&head, 32, &WyUnits::F64);
+            let (wo, ws) = sequential_head(&head.values(), [kd, vd]);
             let off =
                 |a: &[f64], b: &[f64]| a.iter().zip(b).fold(0f64, |m, (x, y)| m.max((x - y).abs()));
             assert!(off(&o.v, &wo) < 1e-12, "{} {}", mix, off(&o.v, &wo));

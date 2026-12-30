@@ -102,7 +102,8 @@ fn glimmer_agrees_with_its_f32_after_a_long_text() {
             &card_storage(),
             &devices,
             std::sync::Arc::new(RingLink),
-        );
+        )
+        .unwrap();
         let g = Traced::new(&model, &Plan::for_context(ids.len(), 1, &[CHUNK])).unwrap();
         println!("lengths {:?}", g.plan().lens);
         let run = |ids: &[i32], read: usize| -> [Vec<Vec<f32>>; 2] {

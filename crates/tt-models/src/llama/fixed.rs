@@ -4,7 +4,7 @@ use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Int, Tensor};
 
 use super::cache::{LlamaCache, Write};
-use super::layer::normed;
+use super::layer::{normed, Pass};
 use super::Llama;
 use crate::generate::FixedShapeDecoder;
 use crate::kv_cache::{CacheLayout, FixedCache, FixedWrite};
@@ -259,23 +259,19 @@ impl<B: Backend> Llama<B> {
         } else {
             later.repeat_dim(2, groups)
         };
-        let write = Write::Fixed { write, mask };
+        let pass = Pass {
+            cfg: &self.config,
+            rope,
+            write: Write::Fixed { write, mask },
+            act: None,
+            operand: self.operand,
+        };
         let mut state = Vec::with_capacity(2 * self.layers.len());
         for (index, layer) in self.layers.iter().enumerate() {
             let (k, v) = cache.kv.layer(index);
-            let (y, k, v) = layer.forward(
-                &self.config,
-                x,
-                rope,
-                &k,
-                &v,
-                &write,
-                index,
-                None,
-                self.operand,
-            );
+            let (y, new) = layer.forward(index, x, [&k, &v], &pass);
             x = y;
-            state.extend([k, v]);
+            state.extend(new);
         }
         (x, state)
     }

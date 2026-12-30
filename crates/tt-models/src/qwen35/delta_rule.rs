@@ -61,13 +61,26 @@ pub fn delta_rule_composed<B: Backend>(
     Tensor::cat(outs, 2).swap_dims(1, 2)
 }
 
+/// What the chunkwise rule reads of its tokens, F32, the key heads apart from the value heads.
+#[derive(Clone, Debug)]
+pub struct DeltaTokens<B: Backend> {
+    /// `[n, t, kh, kd]`.
+    pub q: Tensor<B, 4>,
+    pub k: Tensor<B, 4>,
+    /// `[n, t, vh, vd]`.
+    pub v: Tensor<B, 4>,
+    /// The **log** of the decay [`delta_rule_composed`] takes, `[n, t, vh]`; a padding row's 0.
+    pub g: Tensor<B, 3>,
+    /// The write strength, `[n, t, vh]`; a padding row's 0.
+    pub beta: Tensor<B, 3>,
+}
+
 /// The delta rule of [`delta_rule_composed`] computed a block of up to `block` tokens at a time
 /// (the chunkwise, WY form: `torch_chunk_gated_delta_rule`, flash-linear-attention's, and
 /// `ttnn.transformer.chunk_gated_delta_rule`'s): the same function, its sums taken in another
 /// order, so it agrees with the token-at-a-time rule to rounding (`delta_bound`), not bit for
-/// bit. `g` is the log of the decay (`decay = exp(g)`; a padding row's 0, its `beta` 0), the other
-/// shapes [`delta_rule_composed`]'s. Per value head and block, `G` the running sum of `g` in the
-/// block and `Kb = beta K`:
+/// bit. `s` is advanced past the tokens; the outputs are `[n, t, vh, vd]`. Per value head and block,
+/// `G` the running sum of `g` in the block and `Kb = beta K`:
 /// - `A = strictly_lower((Kb K^T) exp(G_i - G_j))`, `T = (I + A)^-1` by doubling
 ///   (`(I + N)(I + N^2)(I + N^4)...`, `N = -A` nilpotent): `log2 block` squarings, no per-row step;
 /// - `W = T (Kb exp(G))`, `U = T (beta V)`, `V' = U - W S`;
@@ -78,23 +91,19 @@ pub fn delta_rule_composed<B: Backend>(
 ///
 /// No model runs it (`docs/learnings/failed-approaches.md`): composed of Burn ops on the card it has
 /// no block both within Qwen4's quality floor and faster than `burn_tt::delta_rule` (the Matrix
-/// Unit's products lose `T` of alike keys at blocks of 8 or more; blocks of 4 are 17% slower).
-/// Retried 2026-12-18 at blocks of 64 with `MatmulMode::Accurate`
-/// products and `T` merged from blocks of 16 ([`unit_lower_inverse`]): numerically it holds (ttsim,
-/// step341's `probe_accurate_products_at_large_blocks`), but composed it multiplies a 32-row chunk's
-/// ops tenfold (four layers on the dummy: 500 to 4,796 ops, 2.9M to 29M entries, estimate +77%).
+/// Unit's products lose `T` of alike keys at blocks of 8 or more; blocks of 4 are 17% slower). At
+/// blocks of 64 with `MatmulMode::Accurate` products and `T` merged from blocks of 16
+/// ([`unit_lower_inverse`]) it holds numerically (ttsim, step341's
+/// `probe_accurate_products_at_large_blocks`), but multiplies a 32-row chunk's ops tenfold (four
+/// layers planned: 500 to 4,796 ops, 2.9M to 29M entries).
 /// It is the oracle of [`delta_rule_blocks`], the same form at blocks of 32 as a wide part of
 /// batched ops and one op for the recurrence, which the model runs.
 pub fn delta_rule_chunkwise<B: Backend>(
     s: &mut Tensor<B, 4>,
-    q: Tensor<B, 4>,
-    k: Tensor<B, 4>,
-    v: Tensor<B, 4>,
-    g: Tensor<B, 3>,
-    beta: Tensor<B, 3>,
+    x: DeltaTokens<B>,
     block: usize,
 ) -> Tensor<B, 4> {
-    delta_rule_chunkwise_with(s, q, k, v, g, beta, block, |a, b| a.matmul(b))
+    delta_rule_chunkwise_with(s, x, block, |a, b| a.matmul(b))
 }
 
 /// The largest diagonal block [`delta_rule_chunkwise`]'s [`unit_lower_inverse`] inverts by its
@@ -109,8 +118,8 @@ pub const POWER_BLOCK: usize = 16;
 /// merged as `[[T11, 0], [-T22 A21 T11, T22]]` (FLA's `solve_tril`), the two halves' inverses one
 /// batch where they are the same size. The power product alone is unstable past 16 rows
 /// ([`POWER_BLOCK`]): when keys are alike its powers grow like `|N|^k` and cancel, and the error on
-/// the card went from the token op's 1e-3 to 1e5-1e10 at 32 and 64 rows (step341's
-/// `probe_accurate_products_at_large_blocks`, 2026-12-18).
+/// the card goes from the token op's 1e-3 to 1e5-1e10 at 32 and 64 rows (step341's
+/// `probe_accurate_products_at_large_blocks`).
 pub fn unit_lower_inverse<B: Backend>(
     a: Tensor<B, 4>,
     leaf: usize,
@@ -167,18 +176,14 @@ pub fn unit_lower_inverse<B: Backend>(
 }
 
 /// [`delta_rule_chunkwise`] with each of its products `a b` computed as `product(a, b)`.
-#[allow(clippy::too_many_arguments)]
 pub fn delta_rule_chunkwise_with<B: Backend>(
     s: &mut Tensor<B, 4>,
-    q: Tensor<B, 4>,
-    k: Tensor<B, 4>,
-    v: Tensor<B, 4>,
-    g: Tensor<B, 3>,
-    beta: Tensor<B, 3>,
+    x: DeltaTokens<B>,
     block: usize,
     product: impl Fn(Tensor<B, 4>, Tensor<B, 4>) -> Tensor<B, 4>,
 ) -> Tensor<B, 4> {
     let mm = product;
+    let DeltaTokens { q, k, v, g, beta } = x;
     let [n, t, kh, kd] = q.dims();
     let [_, vh, _, vd] = s.dims();
     assert!(block > 0, "a block of at least one token");
@@ -286,22 +291,15 @@ pub struct DeltaBlocks<B: Backend> {
 /// The wide part of the chunkwise delta rule ([`delta_rule_chunkwise`] at blocks of
 /// [`DELTA_BLOCK_ROWS`]): everything that does not read the state, for every value head and block
 /// at once, as batched Burn ops whose count does not grow with the rows (the blocks are a tensor
-/// axis, `[n, vh nb, 32, _]`). `q`, `k` `[n, t, kh, kd]`, `v` `[n, t, vh, vd]`, `g` (log decay)
-/// and `beta` `[n, t, vh]`, a padding row's `g` and `beta` 0; the rows are padded to whole blocks
-/// with zero rows (which, with `beta` 0, write nothing and, with `g` 0, decay nothing).
+/// axis, `[n, vh nb, 32, _]`). The rows are padded to whole blocks with zero rows (which, with
+/// `beta` 0, write nothing and, with `g` 0, decay nothing).
 ///
 /// The products of `A`, `T`, `W` and `U` are the backend's own (on the card the fast ones;
 /// `MatmulMode::Accurate` was slower than the token recurrence and still missed the agreement
 /// floor: failed-approaches.md), `T` from [`unit_lower_inverse`]. Every `exp` argument is at
 /// most 0, the triangle's masked before it.
-pub fn delta_blocks_wide<B: Backend>(
-    q: Tensor<B, 4>,
-    k: Tensor<B, 4>,
-    v: Tensor<B, 4>,
-    g: Tensor<B, 3>,
-    beta: Tensor<B, 3>,
-) -> DeltaBlocks<B> {
-    blocks_from(wy_wide(q, k, v, g, beta))
+pub fn delta_blocks_wide<B: Backend>(x: DeltaTokens<B>) -> DeltaBlocks<B> {
+    blocks_from(wy_wide(x))
 }
 
 /// [`DeltaBlocks`] from the wide part's tensors before `T`: `T` from [`unit_lower_inverse`] (power
@@ -373,14 +371,9 @@ impl<B: Backend> Wide<B> {
 }
 
 /// Everything of the wide part but `T` and its products.
-fn wy_wide<B: Backend>(
-    q: Tensor<B, 4>,
-    k: Tensor<B, 4>,
-    v: Tensor<B, 4>,
-    g: Tensor<B, 3>,
-    beta: Tensor<B, 3>,
-) -> Wide<B> {
+fn wy_wide<B: Backend>(x: DeltaTokens<B>) -> Wide<B> {
     const C: usize = DELTA_BLOCK_ROWS;
+    let DeltaTokens { q, k, v, g, beta } = x;
     let [n, t, kh, kd] = q.dims();
     let [_, _, vh, vd] = v.dims();
     let device = q.device();
@@ -473,14 +466,8 @@ fn wy_wide<B: Backend>(
 /// [`delta_blocks_wide`] computes but `T` and its products, which the op solves in F32 on the card
 /// (`A` and the right-hand sides instead of `W` and `U`). The same inputs; `A`'s product is the
 /// backend's own.
-pub fn delta_wy_wide<B: Backend>(
-    q: Tensor<B, 4>,
-    k: Tensor<B, 4>,
-    v: Tensor<B, 4>,
-    g: Tensor<B, 3>,
-    beta: Tensor<B, 3>,
-) -> DeltaWy<B> {
-    wy_from(wy_wide(q, k, v, g, beta))
+pub fn delta_wy_wide<B: Backend>(x: DeltaTokens<B>) -> DeltaWy<B> {
+    wy_from(wy_wide(x))
 }
 
 /// [`DeltaWy`] from the wide part's tensors before `T`.
@@ -532,45 +519,24 @@ pub fn delta_blocks_composed<B: Backend>(s: &mut Tensor<B, 4>, x: &DeltaBlocks<B
 }
 
 /// The delta rule of [`delta_rule_composed`] chunkwise in blocks of [`DELTA_BLOCK_ROWS`] (the
-/// performance contract's prefill). On the card one fused op a
-/// chunk: the wide part's element-wise work and `A`, `P` as batched ops
-/// ([`delta_wy_wide`]), then `burn_tt::delta_wy`, which solves each block's `W` and `U` in F32 and
-/// runs the recurrence, each head's state through L1 once. Where it does not apply (another
-/// backend, a shape it does not take; each said once by name), composed of Burn ops: `T`'s products
-/// ([`delta_blocks_wide`]), then the recurrence ([`delta_blocks_composed`]). The same function as [`delta_rule_chunkwise`] at blocks of
-/// 32, its sums in another order. `g` is the log decay (a padding row's 0, its `beta` 0), the
-/// other shapes [`delta_rule_composed`]'s; the outputs `[n, t, vh, vd]`.
-pub fn delta_rule_blocks<B: Backend>(
-    s: &mut Tensor<B, 4>,
-    q: Tensor<B, 4>,
-    k: Tensor<B, 4>,
-    v: Tensor<B, 4>,
-    g: Tensor<B, 3>,
-    beta: Tensor<B, 3>,
-) -> Tensor<B, 4> {
-    let [n, t, vh, vd] = v.dims();
-    let wide = wy_wide(q, k, v, g, beta);
+/// performance contract's prefill). On the card one fused op a chunk: the wide part's element-wise
+/// work and `A`, `P` as batched ops ([`delta_wy_wide`]), then `burn_tt::delta_wy`, which solves each
+/// block's `W` and `U` in F32 and runs the recurrence, each head's state through L1 once. Where it
+/// does not apply (another backend, a shape it does not take), composed of Burn ops: `T`'s products
+/// ([`delta_blocks_wide`]), then the recurrence ([`delta_blocks_composed`]). Which of the two ran is
+/// in the report (`TT_REPORT=1`: `delta rule WY`).
+///
+/// The same function as [`delta_rule_chunkwise`] at blocks of 32, its sums in another order.
+pub fn delta_rule_blocks<B: Backend>(s: &mut Tensor<B, 4>, x: DeltaTokens<B>) -> Tensor<B, 4> {
+    let [n, t, vh, vd] = x.v.dims();
+    let wide = wy_wide(x);
     let x = wy_from(wide.clone());
     let out = match burn_tt::delta_wy(s, &x.a, &x.rw, &x.ru, &x.qg, &x.p, &x.kdt, &x.gamma) {
         Some((out, next)) => {
             *s = next;
             out
         }
-        None => {
-            // Each refused shape said once.
-            static SAID: std::sync::Mutex<Vec<Vec<usize>>> = std::sync::Mutex::new(Vec::new());
-            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-            let shape = s.dims().to_vec();
-            if !said.contains(&shape) {
-                eprintln!(
-                    "delta rule WY: the fused op does not take a state of {shape:?} on this \
-                     backend; the rule is composed of Burn ops instead"
-                );
-                said.push(shape);
-            }
-            drop(said);
-            delta_blocks_composed(s, &blocks_from(wide))
-        }
+        None => delta_blocks_composed(s, &blocks_from(wide)),
     }
     .swap_dims(1, 2);
     if out.dims()[1] == t {

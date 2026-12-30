@@ -180,7 +180,7 @@ fn the_toy_model_traces_on_fusion_as_on_tt_backend() {
 )]
 fn the_routed_experts_are_the_dense_form_bit_for_bit() {
     use burn::tensor::{Distribution, Tensor};
-    use tt_models::inkling::{moe_experts, route, set_routed_experts, InklingConfig};
+    use tt_models::inkling::{moe_experts, route, InklingConfig};
     use tt_models::quant::Format;
     let cfg = InklingConfig {
         experts: 16,
@@ -198,6 +198,7 @@ fn the_routed_experts_are_the_dense_form_bit_for_bit() {
             let model = host
                 .copied_to::<burn_tt::TtBackend>(&d)
                 .with_formats(numerics, experts);
+            let every = model.clone().computing_every_expert();
             for layer in [0, cfg.layers - 1] {
                 let moe = model.moe(layer);
                 for t in [1usize, 3] {
@@ -225,11 +226,15 @@ fn the_routed_experts_are_the_dense_form_bit_for_bit() {
                         ran("matmul_routed") > 0 && ran("topk/ids") == 0,
                         "{what}: routed"
                     );
-                    set_routed_experts(false);
                     let (dense, report) = burn_tt::with_report(|| {
-                        bits(moe_experts(&cfg, moe, None, x.clone(), &routing))
+                        bits(moe_experts(
+                            &cfg,
+                            every.moe(layer),
+                            None,
+                            x.clone(),
+                            &routing,
+                        ))
                     });
-                    set_routed_experts(true);
                     assert_eq!(
                         report.op("matmul_routed").map_or(0, |s| s.jobs),
                         0,
@@ -460,7 +465,7 @@ fn model_traced_agrees<B: tt_models::generate::TracedBackend>() {
 )]
 fn the_model_s_routed_experts_are_its_dense_form_bit_for_bit() {
     use tt_models::generate::{generate_fixed, Shapes};
-    use tt_models::inkling::{set_routed_experts, INKLING_2_MINI};
+    use tt_models::inkling::INKLING_2_MINI;
     use tt_models::quant::Format;
     const STEPS: usize = 3;
     let config = Config {
@@ -491,10 +496,10 @@ fn the_model_s_routed_experts_are_its_dense_form_bit_for_bit() {
             report.op("matmul_routed").map_or(0, |s| s.jobs) > 0,
             "routed"
         );
-        set_routed_experts(false);
+        let every = model.clone().computing_every_expert();
         let t0 = std::time::Instant::now();
-        let dense = generate_fixed(&model, prompt, STEPS, &shapes, &d).unwrap();
-        set_routed_experts(true);
+        let dense = generate_fixed(&every, prompt, STEPS, &shapes, &d).unwrap();
+        drop(every);
         eprintln!(
             "dense, eagerly: tokens {:?} in {:.1} s",
             dense.tokens,

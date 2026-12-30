@@ -1,7 +1,7 @@
 use burn::tensor::{DType, TensorData};
 use burn_flex::{Flex, FlexDevice};
 
-use super::super::Glimmer;
+use super::super::{Glimmer, Streamed};
 use super::drafter::floats;
 use super::*;
 use crate::acceptance::{agreeing, replay};
@@ -167,8 +167,13 @@ fn a_tap_is_the_stream_leaving_its_layer() {
         assert_ne!(tap(i), after(layer), "the stream entering layer {layer}");
     }
 
+    let read = Streamed {
+        depth: TINY.layers,
+        taps: TOY.taps,
+        rows: 4,
+    };
     let streamed = target
-        .streamed_with_taps(&[&p], TINY.layers, TOY.taps, 4, DType::F32, &DEV, |i| {
+        .streamed_with_taps(&[&p], read, DType::F32, &DEV, |i| {
             Ok(target.layers[i].clone())
         })
         .unwrap()

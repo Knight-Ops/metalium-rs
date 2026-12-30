@@ -4,14 +4,15 @@
 //! [`PackedExperts`] is what a checkpoint's format gives: any block of any expert's matrix. The rest is
 //! here: [`ExpertBank::expert`], an expert a token is routed to, the most recent kept;
 //! [`ExpertBank::dense`], a layer's experts side by side as the card multiplies them; and
-//! [`ExpertBank::source`], the same read by the block, for a store that packs its tiles straight from
-//! the file.
+//! [`ExpertBank::sources`], the same read by the block, for a store that packs its tiles straight from
+//! the file. [`store_experts`] puts a dense matrix on a card in the format it is kept in.
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use burn_tt::storage::RowSource;
+use burn::tensor::{Tensor, TensorData};
+use burn_tt::storage::{RowSource, StorageBackend, TensorStorageExt};
 
 use crate::fp8::whole;
 use crate::moe::ExpertWeights;
@@ -142,12 +143,12 @@ impl<F: PackedExperts> ExpertBank<F> {
     /// Expert `expert` of layer `layer`, kept or dequantised.
     pub fn expert(&self, layer: usize, expert: usize) -> Arc<ExpertWeights> {
         let key = (layer, expert);
-        if let Some(hit) = self.kept.lock().unwrap().0.get(&key) {
+        if let Some(hit) = self.kept().0.get(&key) {
             return hit.clone();
         }
         let [gate, up, down] = self.matrices(layer, expert..expert + 1);
         let made = Arc::new(ExpertWeights { gate, up, down });
-        let mut kept = self.kept.lock().unwrap();
+        let mut kept = self.kept();
         let (experts, order) = &mut *kept;
         if experts.insert(key, made.clone()).is_none() {
             order.push_back(key);
@@ -158,6 +159,12 @@ impl<F: PackedExperts> ExpertBank<F> {
             }
         }
         made
+    }
+
+    /// The experts kept. A thread that panicked while it held them left at worst an expert that is not
+    /// in the order, kept longer than its turn: no reason to refuse every later one.
+    fn kept(&self) -> MutexGuard<'_, Kept> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Layer `layer`'s experts `range` as three dense matrices, row-major: `gate` and `up` `[hidden,
@@ -181,15 +188,12 @@ impl<F: PackedExperts> ExpertBank<F> {
         })
     }
 
-    /// Matrix `proj` of [`Self::dense`], dequantised by the block as it is asked for: what the card's
-    /// tiles are packed from. `None` of a bank that rounds, whose values are not the file's.
-    pub fn source(
-        &self,
-        layer: usize,
-        range: Range<usize>,
-        proj: ExpertProj,
-    ) -> Option<Projection<F>> {
-        (self.format.is_none()).then(|| self.packed_source(layer, range, proj))
+    /// The three matrices of [`Self::dense`], in [`ExpertProj::ALL`]'s order, dequantised by the block
+    /// as it is asked for: what the card's tiles are packed from. `None` of a bank that rounds, whose
+    /// values are not the file's.
+    pub fn sources(&self, layer: usize, range: Range<usize>) -> Option<[Projection<F>; 3]> {
+        (self.format.is_none())
+            .then(|| ExpertProj::ALL.map(|proj| self.packed_source(layer, range.clone(), proj)))
     }
 
     fn packed_source(&self, layer: usize, range: Range<usize>, proj: ExpertProj) -> Projection<F> {
@@ -202,12 +206,19 @@ impl<F: PackedExperts> ExpertBank<F> {
     }
 }
 
-/// One of a layer's three dense matrices, read from the mapped file ([`ExpertBank::source`]).
+/// One of a layer's three dense matrices, read from the mapped file ([`ExpertBank::sources`]).
 pub struct Projection<F> {
     packed: Arc<F>,
     layer: usize,
     range: Range<usize>,
     proj: ExpertProj,
+}
+
+impl<F> Projection<F> {
+    /// The dimension its experts lie along ([`ExpertProj::experts_along`]).
+    pub fn experts_along(&self) -> usize {
+        self.proj.experts_along()
+    }
 }
 
 impl<F: PackedExperts> RowSource for Projection<F> {
@@ -222,7 +233,7 @@ impl<F: PackedExperts> RowSource for Projection<F> {
 
     fn fill(&self, rows: Range<usize>, cols: Range<usize>, out: &mut [f32], stride: usize) {
         let ff = self.packed.size()[1];
-        let by_column = self.proj.experts_along() == 1;
+        let by_column = self.experts_along() == 1;
         let along = if by_column { &cols } else { &rows }.clone();
         let mut at = along.start;
         while at < along.end {
@@ -244,6 +255,28 @@ impl<F: PackedExperts> RowSource for Projection<F> {
     }
 }
 
+/// The dense matrix `values` (`[rows, cols]`, row-major) on `device`, stored in `format`. With
+/// `dealt`, the dimension its experts lie along and how many they are, it is dealt by expert over a
+/// tensor-parallel device's cards (`burn_tt::tp::place_experts`; nothing on one card) as soon as it is
+/// up, before its format lays it out for the products: each card's half is then stored on its own, and
+/// a layer's matrices are never whole on both cards beside the other layers'.
+pub(crate) fn store_experts<B: StorageBackend>(
+    values: Vec<f32>,
+    shape: [usize; 2],
+    dealt: Option<(usize, usize)>,
+    format: Format,
+    device: &B::Device,
+) -> Result<Tensor<B, 2>, burn_tt::TtError> {
+    let t = Tensor::from_data(TensorData::new(values, shape), device);
+    if let Some((dim, experts)) = dealt {
+        burn_tt::tp::place_experts(&t, dim, experts)?;
+    }
+    Ok(match format {
+        Format::F32 => t,
+        _ => t.with_storage(format.storage()),
+    })
+}
+
 /// Checks that experts `range` of layer `layer` are `one`'s bit for bit, `one` dequantising an expert by
 /// itself: read whole, one at a time, side by side, and by blocks that begin and end inside experts.
 #[cfg(test)]
@@ -257,7 +290,8 @@ pub(crate) fn assert_reads<F: PackedExperts>(
     let wide = range.len() * ff;
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     let dense = bank.dense(layer, range.clone());
-    for (proj, dense) in ExpertProj::ALL.into_iter().zip(&dense) {
+    let sources = bank.sources(layer, range.clone()).unwrap();
+    for ((proj, dense), source) in ExpertProj::ALL.into_iter().zip(&dense).zip(sources) {
         let what = format!("layer {layer}, experts {range:?}, {proj:?}");
         let (rows, cols) = match proj {
             ExpertProj::Down => (wide, hidden),
@@ -287,7 +321,6 @@ pub(crate) fn assert_reads<F: PackedExperts>(
             }
         }
         assert!(bits(dense) == bits(&want), "{what}");
-        let source = bank.source(layer, range.clone(), proj).unwrap();
         assert_eq!(source.shape(), [rows, cols], "{what}");
         for (r, c) in [
             (5..rows - 7, 30..cols - 1),
@@ -300,5 +333,56 @@ pub(crate) fn assert_reads<F: PackedExperts>(
                 assert!(bits(got) == bits(want), "{what}: row {row} of {c:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One layer of two experts, every value of expert `e` being `e`.
+    struct Constant;
+
+    impl PackedExperts for Constant {
+        fn size(&self) -> [usize; 2] {
+            [32, 16]
+        }
+        fn layers(&self) -> usize {
+            1
+        }
+        fn experts(&self) -> usize {
+            2
+        }
+        fn fill(
+            &self,
+            matrix: ExpertMatrix,
+            rows: Range<usize>,
+            cols: Range<usize>,
+            out: &mut [f32],
+            stride: usize,
+        ) {
+            for row in 0..rows.len() {
+                out[row * stride..][..cols.len()].fill(matrix.expert as f32);
+            }
+        }
+    }
+
+    /// A thread that panicked holding the kept experts does not refuse them to every later one.
+    #[test]
+    fn a_panic_beside_the_kept_experts_leaves_the_bank_usable() {
+        let bank = ExpertBank::new(Constant, 1);
+        let held = std::thread::scope(|s| {
+            let holder = s.spawn(|| {
+                let _kept = bank.kept();
+                panic!("while the experts are held");
+            });
+            holder.join()
+        });
+        assert!(held.is_err() && bank.kept.is_poisoned());
+        for expert in [0, 1, 0] {
+            let got = bank.expert(0, expert);
+            assert!(got.gate.iter().all(|&v| v == expert as f32));
+        }
+        assert_eq!(bank.kept().1.len(), 1, "the capacity still holds");
     }
 }

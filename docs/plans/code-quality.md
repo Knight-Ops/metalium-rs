@@ -206,7 +206,7 @@ Merge `W3.A`–`W3.E`; update `xtask/quality-ratchet.toml`; run `gen-burn-ops --
 
 ### `W4.A` — `tt-models` shared parts: what is left
 - **Owned files:** `crates/tt-models/src/{moe.rs,attention_sinks.rs,delta_bound.rs,fp8.rs,parallel.rs}`.
-- **Scope:** Replace the 5 process-wide atomics in `moe.rs` with `MoeConfig` (gates set them between models of one process); 7 `too_many_arguments` (`attention_sinks.rs` 2, `delta_bound.rs` 4, `fp8.rs` 1); `parallel.rs` `single_range_in_vec_init`.
+- **Scope:** Replace the 5 process-wide atomics in `moe.rs` with `MoeConfig` (gates set them between models of one process); `parallel.rs` `single_range_in_vec_init`.
 - **Gate:** `cargo test -p tt-models --lib`.
 
 ### `W4.C` — `tt-quant` on the shared loader
@@ -228,18 +228,15 @@ Merge `W4.A`–`W4.E`; update `xtask/quality-ratchet.toml`; verify workspace bui
 
 ### `W5.A` — `tt-models` (`inkling`, `llama`, `gemma4`, `moss_image`, `vit`)
 - **Owned files:** `crates/tt-models/src/{inkling.rs,inkling/**}`, `inkling_dspark.rs`, `llama.rs`, `llama/**`, `gemma4.rs`, `moss_image/**`, `vit.rs`.
-- **Scope:** Replace `Mutex::lock().unwrap()` and the `.expect()`s and `panic!`s of the storing paths (`Llama::for_inference`, a dense layer dealt over two cards) with `LoadError`/`GenerateError`; remove the `static ROUTED` global (`inkling/moe.rs`) and 5 `too_many_arguments` (`inkling` 3, `llama/layer.rs`, `gemma4.rs`).
-- **Gate:** `cargo test -p tt-models --lib` + model unit checks.
+- **Left on purpose:** the two panics on a card's refusal that remain, in `RingLink::all` (`parallel.rs`) and where a KV cache is placed by heads (`kv_cache.rs`): both are called amid Burn ops, which panic on the same refusals and return no `Result`, so a typed error in these two would not make a pass fallible.
 
 ### `W5.B` — `tt-models` (`qwen35`, `qwen4`)
 - **Owned files:** `crates/tt-models/src/qwen35.rs`, `crates/tt-models/src/qwen35/**`, `crates/tt-models/src/qwen4/**`.
-- **Scope:** Break up `layers_pass` (359L, `qwen4/model/fixed.rs`) and `GatedDeltaNet::pass` (193L, `qwen35/delta_net.rs`); replace the `expect()`/`panic!()` on `Option`-field stage state with stage typestate enum (`FirstStage`/`MiddleStage`/`LastStage`); remove `static SAID` and 3 `too_many_arguments`.
-- **Gate:** `cargo test -p tt-models --lib` + Qwen3.5/Qwen4 unit checks.
+- **Left on purpose:** a stage's `Option` fields (`embed_tokens`, `norm`, `lm_head`, the n-gram layer). Their names are the paths of the checkpoint's tensors and of saved quantization plans, which an enum of the stage's role would change; the `expect()`s on them state what the loader made.
 
 ### `W5.C` — `tt-models` (`glimmer`)
 - **Owned files:** `crates/tt-models/src/glimmer.rs`, `crates/tt-models/src/glimmer/**`, `crates/tt-models/src/bin/glimmer_acceptance.rs`.
-- **Scope:** Make the sharded load (`glimmer/sharded`) end when builds are stopped; replace 17 prod `unwrap()`/`expect()` in `glimmer.rs` and 6 `too_many_arguments`/`type_complexity`.
-- **Gate:** `cargo test -p tt-models --lib` + Glimmer unit checks.
+- **Left on purpose:** `Weights::joined` and `Storage` have no error: a mapped checkpoint's tensors are checked when it is opened, and what a card refuses of one is a panic in `burn_tt::storage::from_source`, which returns a tensor. The `expect()`s left state what the model itself made (its parts, its rings, a dtype it converted to).
 
 ### `W5.D` — `tt-serve`: what was left
 - **Owned files:** `crates/tt-serve/src/**`.
