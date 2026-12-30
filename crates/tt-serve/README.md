@@ -366,6 +366,7 @@ to the reference's ids (`reference/*.py`, `tests/text_against_huggingface.rs`) a
 | Where | What |
 |---|---|
 | `tests/http_api/`, the modules' own tests | The APIs and the loop over canned decoders and a clock |
+| `tests/http_api/wire.rs` | Every byte of each API's answers, whole, streamed and refused, against `wire.txt` (`--features weights`; `TT_BLESS=1` writes it anew, for a change that is meant) |
 | `tests/text_against_huggingface.rs`, `tests/grammar.rs` | Prompts to the reference's ids, replies routed; whatever a grammar allows is read as a call (`--features weights`) |
 | `tests/switch.rs`, `tests/signals.rs` | The switch over scripted servers; signals |
 | `tests/clients.rs` | The Codex, Claude Code and opencode installed here, each reading a file through a tool call (`-- --ignored --nocapture`) |

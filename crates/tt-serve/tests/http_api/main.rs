@@ -27,6 +27,7 @@ mod agents;
 mod completions;
 mod serving;
 mod tools;
+mod wire;
 
 const REPLY: &str = "Hello there! How can I help?";
 
