@@ -386,6 +386,7 @@ fn program_with(policy: LoopPolicy, c: &Case) -> Program {
 /// The instructions milestone 10.2 adds (`isa-coverage.md` 10.2a), one
 /// case each, plus the Tier 2 `SFPLUTFP32` destination measured directly.
 fn cases_10_2a() -> Vec<Case> {
+    use tt_isa::isa::generated::encode;
     use tt_kernels::sfpu::{ConfigLReg, LutTable};
     let c = |name, prologue, body, fmt| Case {
         name,
@@ -423,7 +424,7 @@ fn cases_10_2a() -> Vec<Case> {
             "SFPLE writing a mask",
             none,
             |p| {
-                p.raw(tt_isa::isa::generated::encode::sfple(1, 0, 8).unwrap());
+                p.raw(encode::sfple(1, 0, 8).unwrap());
                 p.mov(LReg::L0, LReg::L2);
             },
             Format::Int32,
@@ -465,6 +466,27 @@ fn cases_10_2a() -> Vec<Case> {
                 p.addi(0.75, LReg::L2);
             },
             Format::Fp32,
+        ),
+        c(
+            "a logical right shift by an immediate",
+            none,
+            |p| p.raw(encode::sfpshft(-3i32 as u32 & 0xfff, 0, 2, 1 | 4).unwrap()),
+            Format::Int32,
+        ),
+        c(
+            "an arithmetic right shift by an immediate",
+            none,
+            |p| p.raw(encode::sfpshft(-7i32 as u32 & 0xfff, 0, 2, 1 | 2 | 4).unwrap()),
+            Format::Int32,
+        ),
+        c(
+            "an integer shift by the most negative amount",
+            |p| p.loadi_bits(LReg::L3, 0x8000_0000),
+            |p| {
+                p.mov(LReg::L0, LReg::L2);
+                p.shr_by(LReg::L3, LReg::L2);
+            },
+            Format::Int32,
         ),
         c(
             "xor",
@@ -616,7 +638,7 @@ fn cases_10_2a() -> Vec<Case> {
                 p.loadi_bits(LReg::L7, 5);
                 // `VD = 2`, `Mod1 = 10`, the mirror matching: the result lands in
                 // `L5`, and `L2` keeps B.
-                p.raw(tt_isa::isa::generated::encode::sfplutfp32(8, 2, 10).unwrap());
+                p.raw(encode::sfplutfp32(8, 2, 10).unwrap());
                 p.xor(LReg::L5, LReg::L2);
             },
             Format::Int32,

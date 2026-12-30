@@ -381,4 +381,26 @@ mod tests {
         let e = Vector::new().run(&[store]).unwrap_err();
         assert!(e.to_string().contains("SFPSTORE in Wormhole"), "{e}");
     }
+
+    /// `SFPSHFT` shifts right by a negative amount, in a register or in its signed immediate; the
+    /// most negative one, `-0.0`'s bits, is a shift by 0.
+    #[test]
+    fn a_negative_shift_goes_right() {
+        let x = 0x8040_0000u32;
+        let shifted = |amount: u32, ins: Instruction| {
+            let mut v = Vector::new();
+            v.lreg[1] = Some([amount; 32]);
+            v.lreg[2] = Some([x; 32]);
+            v.run(&[ins]).unwrap();
+            v.lreg[2].unwrap()[0]
+        };
+        let by_register = encode::sfpshft(0, 1, 2, 0).unwrap();
+        assert_eq!(shifted(-3i32 as u32, by_register), x >> 3);
+        assert_eq!(shifted(0x8000_0000, by_register), x);
+        let minus_3 = -3i32 as u32 & 0xfff;
+        let logical = encode::sfpshft(minus_3, 1, 2, 1).unwrap();
+        assert_eq!(shifted(0, logical), x >> 3);
+        let arithmetic = encode::sfpshft(minus_3, 1, 2, 1 | 2).unwrap();
+        assert_eq!(shifted(0, arithmetic), ((x as i32) >> 3) as u32);
+    }
 }

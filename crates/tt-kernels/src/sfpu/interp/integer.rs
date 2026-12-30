@@ -44,6 +44,11 @@ pub(super) enum Integer {
     LeadingZeros { vc: u32, vd: u32, mod1: u32 },
 }
 
+/// `Imm12`, a signed field.
+fn signed12(imm12: u32) -> i32 {
+    (imm12 << 20) as i32 >> 20
+}
+
 impl Vector {
     pub(super) fn exec_integer(&mut self, site: Site, op: Integer) -> Result<(), InterpError> {
         match op {
@@ -55,10 +60,10 @@ impl Vector {
             } => {
                 let c = self.read(site, vc)?;
                 let b = self.read(site, vd)?;
-                let sext = ((imm12 << 20) as i32 >> 20) as u32;
+                let imm = signed12(imm12) as u32;
                 let v: [u32; 32] = std::array::from_fn(|l| {
                     if mod1 & 1 != 0 {
-                        c[l].wrapping_add(sext)
+                        c[l].wrapping_add(imm)
                     } else if mod1 & 2 != 0 {
                         c[l].wrapping_sub(b[l])
                     } else {
@@ -109,14 +114,15 @@ impl Vector {
                         if mod1 & 4 != 0 {
                             x = c[l];
                         }
-                        amount = imm12 as i32;
+                        amount = signed12(imm12);
                     }
+                    let places = amount.unsigned_abs() & 31;
                     if amount >= 0 {
-                        x << (amount & 31)
+                        x << places
                     } else if mod1 & 2 != 0 {
-                        ((x as i32) >> ((-amount) & 31)) as u32
+                        ((x as i32) >> places) as u32
                     } else {
-                        x >> ((-amount) & 31)
+                        x >> places
                     }
                 });
                 self.write(vd, v, false);
