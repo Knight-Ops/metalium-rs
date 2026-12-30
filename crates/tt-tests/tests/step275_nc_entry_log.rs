@@ -221,7 +221,8 @@ fn the_pipeline_detail_tells_the_senders() {
         s.set_block_stream(BlockStream::Fixed([2, 2, 1]));
         s.set_operand_reuse(Reuse::Multicast { a: true, b: true })
             .unwrap();
-        let k = 512;
+        // An op of more stamps than a window holds is timed whole, and its batches are not told.
+        let k = 384;
         let a = s.upload(&values(128 * k, 3), 128, k).unwrap();
         let b = s.upload(&values(k * 288, 4), k, 288).unwrap();
         let options = ProfileOptions {
@@ -252,6 +253,10 @@ fn the_pipeline_detail_tells_the_senders() {
         }
         let t = report.traces.values().next().expect("one trace");
         assert_eq!(t.overflowed, 0);
+        assert!(
+            t.whole.iter().all(Vec::is_empty),
+            "the product outgrew a window: make it smaller"
+        );
         assert_eq!(t.pipe_dropped, [0; 7], "a pair not told");
         let sample = t
             .by_op
