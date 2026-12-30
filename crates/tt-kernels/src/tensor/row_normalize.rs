@@ -9,8 +9,8 @@ use super::alloc::DramAlloc;
 use super::eltwise::{bf16_result, eltwise_rows, result_elem, Eltwise};
 use super::error::{Result, TensorError};
 use super::matmul_dram::batched::block_ref;
-use super::programs::sfpu_group;
-use super::row_statistic::{statistic_roles, StatRoles};
+use super::programs::{kernel_step, placed_run, sfpu_group, RowsOp, RunSlots};
+use super::row_statistic::{packed_statistic_roles, statistic_roles, StatRoles};
 use super::row_twins::packed_twin_writes;
 use super::work::{runs, share_semaphore_init, Step, Work};
 use super::{DramTensor, Elem};
@@ -37,9 +37,9 @@ pub fn rms_divide(
     twin: Option<&DramTensor>,
     out: Elem,
 ) -> Result<Work> {
-    use crate::sfpu::kernel::{self as sk, Formats, Operands};
-    use crate::sfpu::ops::{code_for_rows_as, kind_sfpu, Broadcast};
-    use crate::sfpu::{norm, reduce};
+    use crate::sfpu::kernel::{Formats, Operands};
+    use crate::sfpu::ops::{kind_sfpu, Broadcast};
+    use crate::sfpu::reduce;
     a.expect("an RMS division", Elem::F32)?;
     let last = match out {
         Elem::F32 => Formats::FP32,
@@ -112,29 +112,18 @@ pub fn rms_divide(
         ..stat_layout
     };
     let a_at = stat_layout.out_at + TILE_SLOT;
-    let (squares, fin) = norm::math_packed(cols, eps);
-    let stat_roles = Arc::new(reduce::roles(&stat_layout, &squares, &fin));
-    let (_, code) = code_for_rows_as(
-        div.kind,
-        [0.0, 0.0],
-        Broadcast::Col,
-        eltwise_rows(div.kind, 1),
-        quotient.out.quantized(),
-    )
-    .ok_or_else(|| TensorError::Shape("no column-broadcast DIV program".into()))?;
-    let scale = match gamma {
-        Some(_) => Some(
-            code_for_rows_as(
-                crate::kind::MUL,
-                [0.0, 0.0],
-                Broadcast::None,
-                eltwise_rows(crate::kind::MUL, 1),
-                last.out.quantized(),
-            )
-            .ok_or_else(|| TensorError::Shape("no MUL program".into()))?
-            .1,
-        ),
-        None => None,
+    let stat_roles = packed_statistic_roles(cols, eps, &stat_layout);
+    let divide = RowsOp {
+        kind: div.kind,
+        scalar: 0.0,
+        bcast: Broadcast::Col,
+        rows: eltwise_rows(div.kind, 1),
+    };
+    let scale = RowsOp {
+        kind: crate::kind::MUL,
+        scalar: 0.0,
+        bcast: Broadcast::None,
+        rows: eltwise_rows(crate::kind::MUL, 1),
     };
     let out = DramTensor::alloc_elem(alloc, 1, cols, result_elem(kind_sfpu::DIV, last))?;
     let (rp, ra, ro) = (packed.tensor_ref(), a.tensor_ref(), out.tensor_ref());
@@ -142,47 +131,22 @@ pub fn rms_divide(
     let mut jobs = Vec::new();
     for run in runs(ct, units, group) {
         let len = run.len();
-        let planned = sk::plan_layout(len, Operands::ColBroadcast)
-            .map_err(|e| TensorError::Shape(e.to_string()))?;
-        let layout = sk::Layout {
+        // The product by the scale: `gamma`'s tiles after the quotient's, the product's after
+        // those.
+        let slots = len as u64 * TILE_SLOT;
+        let quotient_at = a_at + slots;
+        let g_at = quotient_at + slots;
+        let result_at = quotient_at + if gamma.is_some() { 2 * slots } else { 0 };
+        crate::l1::note_planned_top(result_at + slots);
+        let divided = RunSlots {
             tiles: len,
             a_at,
             b_at: Some(stat_layout.out_at),
             b_once: true,
-            b_per: None,
             c_at: None,
-            out_at: a_at + len as u64 * TILE_SLOT,
-            sems: planned.sems,
-            init: planned.init,
+            out_at: quotient_at,
         };
-        // The product by the scale: `gamma`'s tiles after the quotient's, the product's after
-        // those.
-        let slots = len as u64 * TILE_SLOT;
-        let scaled = match &scale {
-            Some(mul) => {
-                let planned = sk::plan_layout(len, Operands::Binary)
-                    .map_err(|e| TensorError::Shape(e.to_string()))?;
-                let product = sk::Layout {
-                    tiles: len,
-                    a_at: layout.out_at,
-                    b_at: Some(layout.out_at + slots),
-                    b_once: false,
-                    b_per: None,
-                    c_at: None,
-                    out_at: layout.out_at + 2 * slots,
-                    sems: planned.sems,
-                    init: planned.init,
-                };
-                let (roles, loops) = sk::roles_code_as(&product, Operands::Binary, mul, last);
-                Some((product, roles, loops))
-            }
-            None => None,
-        };
-        let result_at = scaled
-            .as_ref()
-            .map_or(layout.out_at, |(product, _, _)| product.out_at);
-        crate::l1::note_planned_top(result_at + slots);
-        let (roles, loops) = sk::roles_code_as(&layout, Operands::ColBroadcast, &code, quotient);
+        let (layout, roles, loops) = placed_run(divide, divided, quotient)?;
         let read = |x: &TensorRef, start: usize, n: usize, at: u64, grid_ct: usize| {
             [
                 [
@@ -201,8 +165,7 @@ pub fn rms_divide(
         };
         let mut gather = read(&rp, 0, pt, stat_layout.in_at, 1).to_vec();
         gather.extend(read(&ra, run.start, len, a_at, ct));
-        if let (Some(rg), Some((product, _, _))) = (&rg, &scaled) {
-            let g_at = product.b_at.expect("a binary layout");
+        if let Some(rg) = &rg {
             gather.extend(read(rg, run.start, len, g_at, ct));
         }
         let mut scatter = vec![
@@ -227,13 +190,11 @@ pub fn rms_divide(
                 what: "rms divide gather",
                 entries: gather,
             },
-            Step::Kernel {
-                roles: stat_roles.clone(),
-                init: stat_layout.init.clone(),
-                mop: Box::new([None; 3]),
-                loops: Default::default(),
-                half: None,
-            },
+            kernel_step(
+                stat_layout.init.clone(),
+                stat_roles.clone(),
+                Default::default(),
+            ),
             Step::List {
                 what: "rms divide statistic",
                 entries: Vec::new(),
@@ -242,15 +203,18 @@ pub fn rms_divide(
                 what: "rms divide",
                 entries: Vec::new(),
             },
-            Step::Kernel {
-                roles: Arc::new(roles),
-                init: layout.init.clone(),
-                mop: Box::new([None; 3]),
-                loops: Arc::new(loops),
-                half: None,
-            },
+            kernel_step(layout.init, roles, loops),
         ];
-        if let Some((product, roles, loops)) = scaled {
+        if gamma.is_some() {
+            let product = RunSlots {
+                tiles: len,
+                a_at: quotient_at,
+                b_at: Some(g_at),
+                b_once: false,
+                c_at: None,
+                out_at: result_at,
+            };
+            let (layout, roles, loops) = placed_run(scale, product, last)?;
             job.extend([
                 Step::List {
                     what: "rms divide quotient",
@@ -260,13 +224,7 @@ pub fn rms_divide(
                     what: "rms divide scale",
                     entries: Vec::new(),
                 },
-                Step::Kernel {
-                    roles: Arc::new(roles),
-                    init: product.init,
-                    mop: Box::new([None; 3]),
-                    loops: Arc::new(loops),
-                    half: None,
-                },
+                kernel_step(layout.init, roles, loops),
             ]);
         }
         job.push(Step::List {
@@ -391,9 +349,9 @@ pub fn row_statistic_apply_from(
     let a = source.tensor();
     let [a_rows, a_cols] = source.dims();
     use crate::session::RowStatProbe;
-    use crate::sfpu::kernel::{self as sk, Formats};
+    use crate::sfpu::kernel::{Formats, Operands};
     use crate::sfpu::norm::{self, Statistic};
-    use crate::sfpu::ops::{code_for_rows_as, kind_sfpu, Broadcast};
+    use crate::sfpu::ops::{kind_sfpu, Broadcast};
     use crate::sfpu::reduce;
     let probe = crate::session::probing_row_stat();
     let gamma = gamma.filter(|_| probe != RowStatProbe::SkipGamma);
@@ -467,45 +425,43 @@ pub fn row_statistic_apply_from(
     // The programs the separate ops run (`tile_op::eltwise_as`): the column broadcast of the
     // statistic, then `gamma` as `broadcast_of` meets it -- the same shape for one row, a row
     // broadcast for more -- each over the rows `eltwise_rows` gives `a`'s.
-    let (apply_operands, apply_code) = code_for_rows_as(
-        apply.kind,
-        [0.0, 0.0],
-        Broadcast::Col,
-        eltwise_rows(apply.kind, a_rows),
-        applied.out.quantized(),
-    )
-    .ok_or_else(|| TensorError::Shape("no column-broadcast program to apply".into()))?;
+    let applying = RowsOp {
+        kind: apply.kind,
+        scalar: 0.0,
+        bcast: Broadcast::Col,
+        rows: eltwise_rows(apply.kind, a_rows),
+    };
     let mul = Eltwise {
         kind: crate::kind::MUL,
         scalar: 0.0,
         scalar2: 0.0,
     };
-    let scale_bcast = if a_rows == 1 {
-        Broadcast::None
+    let (scale_bcast, scale_operands) = if a_rows == 1 {
+        (Broadcast::None, Operands::Binary)
     } else {
-        Broadcast::Row
+        (Broadcast::Row, Operands::RowBroadcast)
     };
-    let scale = match gamma {
-        Some(_) => Some(
-            code_for_rows_as(
-                mul.kind,
-                [0.0, 0.0],
-                scale_bcast,
-                eltwise_rows(mul.kind, a_rows),
-                last.out.quantized(),
-            )
-            .ok_or_else(|| TensorError::Shape("no MUL program for a scale".into()))?,
-        ),
-        None => None,
+    let scaling = RowsOp {
+        kind: mul.kind,
+        scalar: 0.0,
+        bcast: scale_bcast,
+        rows: eltwise_rows(mul.kind, a_rows),
     };
     // A run's slots beside the tile row's and the statistic's: its results, and with a scale its
     // tiles of `gamma` and of the product.
     let per_tile = if gamma.is_some() { 3 } else { 1 };
     let by_slots =
         ((crate::l1::arena().len() / TILE_SLOT) as usize).saturating_sub(tpg + 1) / per_tile;
-    let mut group = sfpu_group(apply, Broadcast::Col, apply_operands, false, applied).min(by_slots);
-    if let Some((operands, _)) = &scale {
-        group = group.min(sfpu_group(mul, scale_bcast, *operands, false, last));
+    let mut group = sfpu_group(
+        apply,
+        Broadcast::Col,
+        Operands::ColBroadcast,
+        false,
+        applied,
+    )
+    .min(by_slots);
+    if gamma.is_some() {
+        group = group.min(sfpu_group(mul, scale_bcast, scale_operands, false, last));
     }
     if group == 0 {
         return Err(TensorError::Shape(format!(
@@ -611,43 +567,16 @@ pub fn row_statistic_apply_from(
         };
         for run in &runs {
             let len = run.len();
-            let planned = sk::plan_layout(len, apply_operands)
-                .map_err(|e| TensorError::Shape(e.to_string()))?;
-            let layout = sk::Layout {
+            let slots = RunSlots {
                 tiles: len,
                 a_at: tiles_at + run.start as u64 * TILE_SLOT,
                 b_at: Some(stat_at),
                 b_once: true,
-                b_per: None,
                 c_at: None,
                 out_at: applied_at,
-                sems: planned.sems,
-                init: planned.init,
             };
-            let (roles, loops) = sk::roles_code_as(&layout, apply_operands, &apply_code, applied);
-            let scaled = match (&scale, scale_at) {
-                (Some((operands, code)), Some((g_at, p_at))) => {
-                    let planned = sk::plan_layout(len, *operands)
-                        .map_err(|e| TensorError::Shape(e.to_string()))?;
-                    let product = sk::Layout {
-                        tiles: len,
-                        a_at: applied_at,
-                        b_at: Some(g_at),
-                        b_once: false,
-                        b_per: None,
-                        c_at: None,
-                        out_at: p_at,
-                        sems: planned.sems,
-                        init: planned.init,
-                    };
-                    let (roles, loops) = sk::roles_code_as(&product, *operands, code, last);
-                    Some((product, roles, loops))
-                }
-                _ => None,
-            };
-            let result_at = scaled
-                .as_ref()
-                .map_or(applied_at, |(product, _, _)| product.out_at);
+            let (layout, roles, loops) = placed_run(applying, slots, applied)?;
+            let result_at = scale_at.map_or(applied_at, |(_, scaled_at)| scaled_at);
             let mut gather = match &group_refs {
                 None => read(&ra, k * per + read_first, tpg, tiles_at, per).to_vec(),
                 Some(refs) => read(&refs[read_first / tpg], k * tpg, tpg, tiles_at, tpg).to_vec(),
@@ -679,13 +608,11 @@ pub fn row_statistic_apply_from(
                     what: gather_what,
                     entries: gather,
                 },
-                Step::Kernel {
-                    roles: stat_roles.0.clone(),
-                    init: stat_layout.init.clone(),
-                    mop: Box::new([None; 3]),
-                    loops: stat_roles.1.clone(),
-                    half: None,
-                },
+                kernel_step(
+                    stat_layout.init.clone(),
+                    stat_roles.0.clone(),
+                    stat_roles.1.clone(),
+                ),
                 Step::List {
                     what: "row statistic",
                     entries: Vec::new(),
@@ -694,15 +621,18 @@ pub fn row_statistic_apply_from(
                     what: "row statistic apply",
                     entries: Vec::new(),
                 },
-                Step::Kernel {
-                    roles: Arc::new(roles),
-                    init: layout.init.clone(),
-                    mop: Box::new([None; 3]),
-                    loops: Arc::new(loops),
-                    half: None,
-                },
+                kernel_step(layout.init, roles, loops),
             ];
-            if let Some((product, roles, loops)) = scaled {
+            if let Some((g_at, scaled_at)) = scale_at {
+                let slots = RunSlots {
+                    tiles: len,
+                    a_at: applied_at,
+                    b_at: Some(g_at),
+                    b_once: false,
+                    c_at: None,
+                    out_at: scaled_at,
+                };
+                let (layout, roles, loops) = placed_run(scaling, slots, last)?;
                 job.extend([
                     Step::List {
                         what: "row statistic applied",
@@ -712,13 +642,7 @@ pub fn row_statistic_apply_from(
                         what: "row statistic scale",
                         entries: Vec::new(),
                     },
-                    Step::Kernel {
-                        roles: Arc::new(roles),
-                        init: product.init,
-                        mop: Box::new([None; 3]),
-                        loops: Arc::new(loops),
-                        half: None,
-                    },
+                    kernel_step(layout.init, roles, loops),
                 ]);
             }
             job.push(Step::List {

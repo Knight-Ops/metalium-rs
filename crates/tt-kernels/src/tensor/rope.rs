@@ -1,17 +1,14 @@
 //! Rotary position embedding as one op.
 
-use std::sync::Arc;
-
 use tt_isa::dm::record::TensorRef;
 use tt_isa::dm::{record, TILE_SLOT};
 
 use super::alloc::DramAlloc;
 use super::eltwise::{bf16_result, eltwise_rows, result_elem, BlockOperand};
 use super::error::{Result, TensorError};
-use super::programs::SfpuPrograms;
+use super::programs::{kernel_step, placed_run, RowsOp, RunSlots, SfpuPrograms};
 use super::work::{runs, share_semaphore_init, Step, Work};
 use super::{DramTensor, Elem};
-use crate::memo::PlannedMemo;
 use crate::sfpu::kernel::Formats;
 
 /// Rotary position embedding in the rotate-half layout, as one op: `x cos + rotate(x) sin` over
@@ -157,13 +154,7 @@ pub fn rope_blocks_into(
             ro.encode()[0],
             ro.encode()[1],
         ];
-        let kernel = |(layout, roles, loops): SfpuPrograms| Step::Kernel {
-            roles,
-            init: layout.init,
-            mop: Box::new([None; 3]),
-            loops,
-            half: None,
-        };
+        let kernel = |(layout, roles, loops): SfpuPrograms| kernel_step(layout.init, roles, loops);
         let mut job = vec![
             Step::List {
                 what: "rope gather",
@@ -197,86 +188,35 @@ fn run_slots(len: usize) -> [u64; 6] {
 }
 
 /// The two kernels of a run of `len` tiles at [`run_slots`], `x cos` and `rotate(x) sin` added to
-/// it, over `live` rows of each tile with the result as `last` says. Kept for the process: eager
-/// decoding asks for the same few on every step.
+/// it, over `live` rows of each tile with the result as `last` says.
 fn run_programs(len: usize, live: u32, last: Formats) -> Result<[SfpuPrograms; 2]> {
-    use crate::sfpu::kernel::{self as sk, Operands};
-    use crate::sfpu::ops::{code_for_rows, code_for_rows_as, kind_sfpu, Broadcast};
-    static MEMO: PlannedMemo<(usize, u32, Formats), [SfpuPrograms; 2]> =
-        PlannedMemo::new("RoPE programs");
-    MEMO.get_or_try_build((len, live, last), || {
-        let (_, mul) = code_for_rows(crate::kind::MUL, [0.0, 0.0], Broadcast::None, live)
-            .ok_or_else(|| TensorError::Shape("no MUL program".into()))?;
-        let (_, mul_add) = code_for_rows_as(
-            kind_sfpu::MUL_ADD,
-            [0.0, 0.0],
-            Broadcast::None,
-            live,
-            last.out.quantized(),
-        )
-        .ok_or_else(|| TensorError::Shape("no MUL_ADD program".into()))?;
-        let [x_at, c_at, r_at, s_at, p_at, o_at] = run_slots(len);
-        crate::l1::note_planned_top(o_at + len as u64 * TILE_SLOT);
-        let planned = |operands| {
-            sk::plan_layout(len, operands).map_err(|e| TensorError::Shape(e.to_string()))
-        };
-        let (pb, pt) = (planned(Operands::Binary)?, planned(Operands::Ternary)?);
-        let product = sk::Layout {
-            tiles: len,
-            a_at: x_at,
-            b_at: Some(c_at),
-            b_once: false,
-            b_per: None,
-            c_at: None,
-            out_at: p_at,
-            sems: pb.sems,
-            init: pb.init,
-        };
-        let sum = sk::Layout {
-            tiles: len,
-            a_at: r_at,
-            b_at: Some(s_at),
-            b_once: false,
-            b_per: None,
-            c_at: Some(p_at),
-            out_at: o_at,
-            sems: pt.sems,
-            init: pt.init,
-        };
-        let (product_roles, product_loops) = sk::roles_code(&product, Operands::Binary, &mul);
-        let (sum_roles, sum_loops) = sk::roles_code_as(&sum, Operands::Ternary, &mul_add, last);
-        Ok([
-            (product, Arc::new(product_roles), Arc::new(product_loops)),
-            (sum, Arc::new(sum_roles), Arc::new(sum_loops)),
-        ])
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The same run asked for again is the same kernels, with the same L1 noted as the op's: the
-    /// stored programs (`session::programs`) are found by their allocation.
-    #[test]
-    fn a_runs_kernels_are_built_once() {
-        let ask = |live, last| {
-            let _ = crate::l1::take_planned();
-            let kernels = run_programs(4, live, last).unwrap();
-            (kernels, crate::l1::take_planned())
-        };
-        let (first, noted) = ask(32, Formats::FP32);
-        let (again, noted_again) = ask(32, Formats::FP32);
-        for (a, b) in first.iter().zip(&again) {
-            assert!(Arc::ptr_eq(&a.1, &b.1) && Arc::ptr_eq(&a.2, &b.2));
-        }
-        assert!(noted.top >= run_slots(4)[5] + 4 * TILE_SLOT);
-        assert_eq!(noted, noted_again);
-        // Another result type is another pair of kernels.
-        let bf16 = Formats {
-            out: bf16_result(),
-            ..Formats::FP32
-        };
-        assert!(!Arc::ptr_eq(&first[1].1, &ask(32, bf16).0[1].1));
-    }
+    use crate::sfpu::ops::{kind_sfpu, Broadcast};
+    let [x_at, c_at, r_at, s_at, p_at, o_at] = run_slots(len);
+    crate::l1::note_planned_top(o_at + len as u64 * TILE_SLOT);
+    let op = |kind| RowsOp {
+        kind,
+        scalar: 0.0,
+        bcast: Broadcast::None,
+        rows: live,
+    };
+    let product = RunSlots {
+        tiles: len,
+        a_at: x_at,
+        b_at: Some(c_at),
+        b_once: false,
+        c_at: None,
+        out_at: p_at,
+    };
+    let sum = RunSlots {
+        tiles: len,
+        a_at: r_at,
+        b_at: Some(s_at),
+        b_once: false,
+        c_at: Some(p_at),
+        out_at: o_at,
+    };
+    Ok([
+        placed_run(op(crate::kind::MUL), product, Formats::FP32)?,
+        placed_run(op(kind_sfpu::MUL_ADD), sum, last)?,
+    ])
 }

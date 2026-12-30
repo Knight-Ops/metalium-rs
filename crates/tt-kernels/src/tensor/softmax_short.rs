@@ -4,13 +4,11 @@ use std::sync::Arc;
 
 use tt_isa::dm::record::TensorRef;
 use tt_isa::dm::{record, TILE_SLOT};
-use tt_isa::isa::Instruction;
 
 use super::alloc::DramAlloc;
 use super::eltwise::Eltwise;
 use super::error::{Result, TensorError};
-use super::programs::sfpu_group;
-use super::reduce::finishing;
+use super::programs::{kernel_step, placed_reduction, placed_run, sfpu_group, RowsOp, RunSlots};
 use super::work::{share_semaphore_init, Step, Work};
 use super::{DramTensor, Elem};
 
@@ -93,9 +91,9 @@ pub fn softmax_short_rows(
     masks: [Option<&DramTensor>; 2],
     scale: Option<f32>,
 ) -> Result<Work> {
-    use crate::sfpu::kernel::{self as sk, Formats, Operands};
-    use crate::sfpu::ops::{code_for_rows_as, kind_sfpu, Broadcast};
-    use crate::sfpu::reduce::{self, Axis, ReduceOp};
+    use crate::sfpu::kernel::{Formats, Operands};
+    use crate::sfpu::ops::{kind_sfpu, Broadcast};
+    use crate::sfpu::reduce::ReduceOp;
     x.expect("a short-row softmax", Elem::F32)?;
     if !softmax_short_fits(x.rows, x.cols) {
         return Err(TensorError::Shape(format!(
@@ -136,9 +134,11 @@ pub fn softmax_short_rows(
     // whole-tile one does (`sfpu::ops::row_limited_programs_keep_the_computed_rows`), and the
     // mask writes the padding rows. One program a kind for every shape, where the separate ops
     // build one for each count of live rows (and a joined list's script names each).
-    let colwise = |kind: u32| {
-        code_for_rows_as(kind, [0.0, 0.0], Broadcast::Col, 32, fp32.out.quantized())
-            .ok_or_else(|| TensorError::Shape("no column-broadcast program for a softmax".into()))
+    let colwise = |kind: u32, rows: u32| RowsOp {
+        kind,
+        scalar: 0.0,
+        bcast: Broadcast::Col,
+        rows,
     };
     // Every run of an element-wise kernel here is at most the row's tiles.
     let sub_exp = Eltwise {
@@ -150,22 +150,13 @@ pub fn softmax_short_rows(
         kind: kind_sfpu::DIV,
         ..sub_exp
     };
-    let (sub_exp_operands, sub_exp_code) = colwise(sub_exp.kind)?;
-    let (div_operands, div_code) = colwise(div.kind)?;
-    // The scale, over whole tiles or a tile row's live rows.
-    let scaled = |s: f32, rows: u32| {
-        code_for_rows_as(
-            crate::kind::MUL_SCALAR,
-            [s, 0.0],
-            Broadcast::None,
-            rows,
-            fp32.out.quantized(),
-        )
-        .filter(|(o, _)| *o == Operands::Unary)
-        .map(|(_, c)| c)
-        .ok_or_else(|| TensorError::Shape("no MUL_SCALAR program for a softmax".into()))
+    // Over whole tiles or a tile row's live rows.
+    let elementwise = |kind: u32, scalar: f32, rows: u32| RowsOp {
+        kind,
+        scalar,
+        bcast: Broadcast::None,
+        rows,
     };
-    let scale_code = scale.map(|s| scaled(s, 32)).transpose()?;
     // A tile row with padding rows (masked) computes its live rows only,
     // rounded up to the SFPU's 4-row group, in its element-wise kernels: the scale, `SUB_EXP` and
     // `DIV` by their row-limited programs (`sfpu::ops::row_limited_programs_keep_the_computed_rows`).
@@ -183,42 +174,9 @@ pub fn softmax_short_rows(
         let most = if short { 8 } else { 4 };
         (rows <= most).then_some(4)
     };
-    type RowPrograms = (
-        crate::code::Code,
-        crate::code::Code,
-        Option<crate::code::Code>,
+    let mut group = sfpu_group(sub_exp, Broadcast::Col, Operands::ColBroadcast, false, fp32).min(
+        sfpu_group(div, Broadcast::Col, Operands::ColBroadcast, false, fp32),
     );
-    let programs_for = |limit: u32| -> Result<RowPrograms> {
-        let rowwise = |kind: u32, operands: Operands| {
-            code_for_rows_as(
-                kind,
-                [0.0, 0.0],
-                Broadcast::Col,
-                limit,
-                fp32.out.quantized(),
-            )
-            .filter(|(o, _)| *o == operands)
-            .map(|(_, c)| c)
-            .ok_or_else(|| TensorError::Shape("no row-limited program for a softmax".into()))
-        };
-        Ok((
-            rowwise(sub_exp.kind, sub_exp_operands)?,
-            rowwise(div.kind, div_operands)?,
-            scale.map(|s| scaled(s, limit)).transpose()?,
-        ))
-    };
-    // The mask's move over whole tiles: every row, the padding's included.
-    let (where_operands, where_code) = code_for_rows_as(
-        kind_sfpu::MASK_WHERE,
-        [0.0, 0.0],
-        Broadcast::None,
-        32,
-        fp32.out.quantized(),
-    )
-    .filter(|(o, _)| *o == Operands::Ternary)
-    .ok_or_else(|| TensorError::Shape("no MASK_WHERE program for a softmax".into()))?;
-    let mut group = sfpu_group(sub_exp, Broadcast::Col, sub_exp_operands, false, fp32)
-        .min(sfpu_group(div, Broadcast::Col, div_operands, false, fp32));
     if let Some(s) = scale {
         let mul = Eltwise {
             kind: crate::kind::MUL_SCALAR,
@@ -238,10 +196,6 @@ pub fn softmax_short_rows(
             "a short-row softmax of {per} tiles a row: element-wise runs take {group}"
         )));
     }
-    let (inputs_max, _) = reduce::math_programs(ReduceOp::Max, Axis::Cols, per, valid);
-    let (inputs_sum, _) = reduce::math_programs(ReduceOp::Sum, Axis::Cols, per, valid);
-    let fin_max = finishing(ReduceOp::Max, Axis::Cols, None).expect("a plain fold");
-    let fin_sum = finishing(ReduceOp::Sum, Axis::Cols, None).expect("a plain fold");
     // The slots: the same for every shape of `per` tiles a row.
     let req = {
         let mut req = crate::l1::Requirements::new(1);
@@ -268,51 +222,22 @@ pub fn softmax_short_rows(
         "softmax out",
     ]
     .map(|n| l1.addr(n));
-    let planned_reduce =
-        reduce::plan_layout(1, per).map_err(|e| TensorError::Shape(e.to_string()))?;
-    let reduction = |inputs: &[Vec<Instruction>], fin: &[Instruction], from: u64, to: u64| {
-        let layout = reduce::Layout {
-            in_at: from,
-            out_at: to,
-            ..planned_reduce.clone()
-        };
-        let (roles, loops) = reduce::roles_code(&layout, inputs, fin);
-        Step::Kernel {
-            roles: Arc::new(roles),
-            init: layout.init.clone(),
-            mop: Box::new([None; 3]),
-            loops: Arc::new(loops),
-            half: None,
-        }
+    let reduction = |op: ReduceOp, from: u64, to: u64| -> Result<Step> {
+        let (layout, roles, loops) = placed_reduction(op, per, valid, [from, to])?;
+        Ok(kernel_step(layout.init, roles, loops))
     };
-    // An element-wise kernel over the row's tiles.
-    let kernel = |operands: Operands,
-                  code: &crate::code::Code,
-                  b: Option<(u64, bool)>,
-                  c_at: Option<u64>,
-                  a_at: u64,
-                  to: u64| {
-        let planned =
-            sk::plan_layout(per, operands).map_err(|e| TensorError::Shape(e.to_string()))?;
-        let layout = sk::Layout {
+    // An element-wise kernel over the row's tiles, `b` with whether it is one column held once.
+    let kernel = |op: RowsOp, b: Option<(u64, bool)>, c_at: Option<u64>, a_at: u64, to: u64| {
+        let slots = RunSlots {
             tiles: per,
             a_at,
             b_at: b.map(|b| b.0),
             b_once: b.is_some_and(|b| b.1),
-            b_per: None,
             c_at,
             out_at: to,
-            sems: planned.sems,
-            init: planned.init,
         };
-        let (roles, loops) = sk::roles_code_as(&layout, operands, code, fp32);
-        Ok::<_, TensorError>(Step::Kernel {
-            roles: Arc::new(roles),
-            init: layout.init.clone(),
-            mop: Box::new([None; 3]),
-            loops: Arc::new(loops),
-            half: None,
-        })
+        let (layout, roles, loops) = placed_run(op, slots, fp32)?;
+        Ok::<_, TensorError>(kernel_step(layout.init, roles, loops))
     };
     let out = DramTensor::alloc_elem(alloc, x.rows, x.cols, Elem::F32)?;
     let (rx, ro) = (x.tensor_ref(), out.tensor_ref());
@@ -340,14 +265,7 @@ pub fn softmax_short_rows(
     for k in 0..rt {
         let mask = mask_for(rows_of(k))?.filter(|_| !unzeroed);
         // Row-limited programs only where the mask writes the padding rows.
-        let row_programs = match limited(rows_of(k)).filter(|_| mask.is_some()) {
-            Some(limit) => Some(programs_for(limit)?),
-            None => None,
-        };
-        let (sub_exp_code, div_code, scale_code) = match &row_programs {
-            Some((se, d, sc)) => (se, d, sc.as_ref()),
-            None => (&sub_exp_code, &div_code, scale_code.as_ref()),
-        };
+        let live = limited(rows_of(k)).filter(|_| mask.is_some()).unwrap_or(32);
         let mut gather = read_run(&rx, k * per, row_at).to_vec();
         if let Some(m) = &mask {
             gather.extend(read_run(m, 0, mask_at));
@@ -380,11 +298,12 @@ pub fn softmax_short_rows(
             job.push(step);
         };
         // Scaled, `x * scale` goes to the `e` slot and `e` to the row's: the slots swap.
-        let (x_at, e_at) = match scale_code {
-            Some(code) => {
+        let (x_at, e_at) = match scale {
+            Some(s) => {
+                let op = elementwise(crate::kind::MUL_SCALAR, s, live);
                 then(
                     &mut job,
-                    kernel(Operands::Unary, code, None, None, row_at, e_at)?,
+                    kernel(op, None, None, row_at, e_at)?,
                     "softmax scale",
                 );
                 (e_at, row_at)
@@ -395,14 +314,13 @@ pub fn softmax_short_rows(
         let divided_at = if mask.is_some() { x_at } else { out_at };
         then(
             &mut job,
-            reduction(&inputs_max, &fin_max, x_at, max_at),
+            reduction(ReduceOp::Max, x_at, max_at)?,
             "softmax maximum",
         );
         then(
             &mut job,
             kernel(
-                sub_exp_operands,
-                sub_exp_code,
+                colwise(sub_exp.kind, live),
                 Some((max_at, true)),
                 None,
                 x_at,
@@ -412,14 +330,13 @@ pub fn softmax_short_rows(
         );
         then(
             &mut job,
-            reduction(&inputs_sum, &fin_sum, e_at, sum_at),
+            reduction(ReduceOp::Sum, e_at, sum_at)?,
             "softmax sum",
         );
         then(
             &mut job,
             kernel(
-                div_operands,
-                div_code,
+                colwise(div.kind, live),
                 Some((sum_at, true)),
                 None,
                 e_at,
@@ -432,8 +349,8 @@ pub fn softmax_short_rows(
             then(
                 &mut job,
                 kernel(
-                    where_operands,
-                    &where_code,
+                    // Over whole tiles: every row, the padding's included.
+                    elementwise(kind_sfpu::MASK_WHERE, 0.0, 32),
                     Some((mask_at, false)),
                     Some(divided_at),
                     mask_at,

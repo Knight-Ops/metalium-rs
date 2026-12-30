@@ -25,6 +25,7 @@ mod contiguous_b;
 mod dense_writes;
 mod eltwise;
 mod grouped;
+mod kept_programs;
 mod matmul;
 mod measured;
 mod metadata;

@@ -9,6 +9,7 @@ use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
 use super::work::{Step, Work};
 use super::{DramTensor, Elem};
+use crate::memo::MemoCache;
 
 /// Each row's `sqrt(mean(a a) + eps)` over its columns, `[rows, 1]`, on the SFPU
 /// (`crate::sfpu::norm`): bit for bit `MUL(a, a)`, the sum over columns, `MUL_SCALAR(1/cols)`,
@@ -270,29 +271,52 @@ pub(super) fn statistic_roles(
     layout: &crate::sfpu::reduce::Layout,
 ) -> (Option<StatRoles>, StatRoles) {
     use crate::sfpu::{norm, reduce};
+    // By the rows of the last tile row and whether there is a whole one, which is all `rows` says.
+    type Key = (
+        bool,
+        usize,
+        usize,
+        u32,
+        [u32; 4],
+        [u64; 2],
+        reduce::ReduceSemaphores,
+    );
+    static MEMO: MemoCache<Key, (Option<StatRoles>, StatRoles)> =
+        MemoCache::new("row statistic programs");
+    let key = (
+        rows >= 32,
+        rows % 32,
+        per,
+        valid,
+        stat.key(),
+        [layout.in_at, layout.out_at],
+        layout.sems,
+    );
     let roles_for = |rows: usize| -> StatRoles {
         let (squares, fin) = norm::math_of(per, valid, stat, rows as u32);
         let (roles, loops) = reduce::roles_code(layout, &squares, &fin);
         (Arc::new(roles), Arc::new(loops))
     };
-    let whole = (rows >= 32).then(|| roles_for(32));
-    let fits = |(roles, _): &StatRoles| {
-        roles
-            .iter()
-            .all(|p| p.len() <= tt_isa::mailbox::PROGRAM_MAX as usize)
-    };
-    let last = match rows % 32 {
-        0 => whole.clone().expect("a whole tile row"),
-        r => {
-            let limited = roles_for(r);
-            if fits(&limited) {
-                limited
-            } else {
-                whole.clone().unwrap_or_else(|| roles_for(32))
+    MEMO.get_or_build(key, || {
+        let whole = (rows >= 32).then(|| roles_for(32));
+        let fits = |(roles, _): &StatRoles| {
+            roles
+                .iter()
+                .all(|p| p.len() <= tt_isa::mailbox::PROGRAM_MAX as usize)
+        };
+        let last = match rows % 32 {
+            0 => whole.clone().expect("a whole tile row"),
+            r => {
+                let limited = roles_for(r);
+                if fits(&limited) {
+                    limited
+                } else {
+                    whole.clone().unwrap_or_else(|| roles_for(32))
+                }
             }
-        }
-    };
-    (whole, last)
+        };
+        (whole, last)
+    })
 }
 
 /// [`sfpu_rms`] of one row of `cols` columns (whole tiles) from its packed layout (`packed`,
@@ -305,7 +329,7 @@ pub fn sfpu_rms_packed(
     cols: usize,
     eps: f32,
 ) -> Result<Work> {
-    use crate::sfpu::{norm, reduce};
+    use crate::sfpu::reduce;
     packed.expect("a packed RMS statistic", Elem::F32)?;
     if cols % 32 != 0 || (packed.rows, packed.cols) != (cols / 32, 32) {
         return Err(TensorError::Shape(format!(
@@ -315,8 +339,7 @@ pub fn sfpu_rms_packed(
     }
     let [pt, _] = packed.grid();
     let layout = reduce::plan_layout(1, pt).map_err(|e| TensorError::Shape(e.to_string()))?;
-    let (squares, fin) = norm::math_packed(cols, eps);
-    let roles = Arc::new(reduce::roles(&layout, &squares, &fin));
+    let roles = packed_statistic_roles(cols, eps, &layout);
     let out = DramTensor::alloc_elem(alloc, 1, 1, Elem::F32)?;
     let (rp, ro) = (packed.tensor_ref(), out.tensor_ref());
     let gather = [
@@ -357,4 +380,23 @@ pub fn sfpu_rms_packed(
     ]];
     let desc = crate::graph::OpDesc::new("rms_packed", [packed], [&out]);
     Ok(Work { out, jobs, desc })
+}
+
+/// The programs of a packed row's RMS over `layout` (`sfpu::norm::math_packed`), built once a
+/// process.
+pub(super) fn packed_statistic_roles(
+    cols: usize,
+    eps: f32,
+    layout: &crate::sfpu::reduce::Layout,
+) -> Arc<[Vec<Instruction>; 3]> {
+    use crate::sfpu::{norm, reduce};
+    type Key = (usize, u32, usize, [u64; 2], reduce::ReduceSemaphores);
+    static MEMO: MemoCache<Key, Arc<[Vec<Instruction>; 3]>> =
+        MemoCache::new("packed row statistic programs");
+    let slots = [layout.in_at, layout.out_at];
+    let key = (cols, eps.to_bits(), layout.per, slots, layout.sems);
+    MEMO.get_or_build(key, || {
+        let (squares, fin) = norm::math_packed(cols, eps);
+        Arc::new(reduce::roles(layout, &squares, &fin))
+    })
 }
