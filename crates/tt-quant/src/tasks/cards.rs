@@ -93,7 +93,8 @@ pub(crate) fn solve_on_cards(a: &Args) -> Result<(), String> {
             &storage,
             &devices,
             std::sync::Arc::new(RingLink),
-        );
+        )
+        .map_err(|e| e.to_string())?;
         let texts = |tokens: usize, rows: &[usize]| {
             TracedTexts::new(&model, tokens, rows).map_err(|e| e.to_string())
         };

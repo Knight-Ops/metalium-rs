@@ -77,7 +77,9 @@ fn drafting(model: ShardedGlimmer<burn_tt::Tt>) -> ShardedGlimmer<burn_tt::Tt> {
         ..MUSE_GLIMMER_1_5_DFLASH
     };
     let weights = Checkpoint::muse_glimmer_1_5_draft().unwrap();
-    model.with_draft(&config, &weights, &card_storage())
+    model
+        .with_draft(&config, &weights, &card_storage())
+        .unwrap()
 }
 
 fn ms(t: Instant) -> f64 {
@@ -294,7 +296,7 @@ fn glimmer_half_layers() {
             let weights = checkpoint(depth);
             let storage = card_storage();
             let config = &MUSE_GLIMMER_1_5;
-            let model = ShardedGlimmer::lone(config, depth, &weights, &storage, &d, 2);
+            let model = ShardedGlimmer::lone(config, depth, &weights, &storage, &d, 2).unwrap();
             let model = drafting(model);
             let plan = plan();
             let g = build(&model, &plan);
@@ -344,7 +346,8 @@ fn glimmer_on_cards() {
             &card_storage(),
             &devices,
             std::sync::Arc::new(RingLink),
-        );
+        )
+        .unwrap();
         let model = drafting(model);
         println!("LOADED in {:.1} s", ms(t) / 1e3);
         let plan = plan();

@@ -14,7 +14,7 @@ use burn::tensor::{DType, Int, Tensor, TensorData, TensorPrimitive};
 use burn_tt::{OutputPayload, TtBackend, TtDevice, TtTensor};
 use rayon::prelude::*;
 
-use super::sharded::{ShardedCache, ShardedGlimmer};
+use super::sharded::{ShardedCache, ShardedGlimmer, State};
 use crate::generate::{
     self, check_sampler, choose_allowed, chunk_inputs, input, try_read, Choices, Chunk, Draws,
     GenerateError, Key, Sampler, TracedBackend,
@@ -126,7 +126,7 @@ fn by_card<const N: usize>(args: [Vec<TtTensor>; N]) -> Vec<Vec<TtTensor>> {
         .collect()
 }
 
-fn native_state<B: TracedBackend>(state: Vec<Vec<Tensor<B, 4>>>) -> Vec<Vec<TtTensor>> {
+fn native_state<B: TracedBackend>(state: State<B>) -> Vec<Vec<TtTensor>> {
     state.into_iter().map(generate::native_state).collect()
 }
 

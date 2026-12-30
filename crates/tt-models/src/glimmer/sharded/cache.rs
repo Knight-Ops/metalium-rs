@@ -8,7 +8,7 @@ use super::super::GlimmerConfig;
 use super::draft::DraftIndex;
 use super::layer::Heads;
 use super::norm::TILE_ROWS;
-use super::{ShardedGlimmer, STEP_ROWS};
+use super::{ShardedGlimmer, State, STEP_ROWS};
 use crate::generate::{float_input, input, TracedBackend};
 use crate::rope::{LongRope, Rope};
 
@@ -28,7 +28,7 @@ pub struct ShardedCache<B: Backend> {
     /// `[shard][k0, v0, k1, v1, ..]`, each `[batch, 1, rows, kv_heads / n head_dim]`, `rows` the
     /// ring's for a sliding layer and `max_len` for a global one; then a draft's layers', a row a
     /// head and the ring's rows ([`draft`]).
-    pub(super) state: Vec<Vec<Tensor<B, 4>>>,
+    pub(super) state: State<B>,
     pub(super) index: Vec<Index<B>>,
     pub(super) batch: usize,
     pub(super) max_len: usize,
@@ -159,7 +159,7 @@ impl<B: Backend> ShardedCache<B> {
 
     /// Tensors as [`Self::state`]'s, apart from it: a sliding layer's of its shape, a global layer's of
     /// one row, not to be used.
-    pub(crate) fn rings_apart(&self) -> Vec<Vec<Tensor<B, 4>>> {
+    pub(crate) fn rings_apart(&self) -> State<B> {
         let apart = |t: &Tensor<B, 4>| {
             let [n, one, rows, w] = t.dims();
             let rows = if rows == self.ring { rows } else { 32 };
@@ -169,7 +169,7 @@ impl<B: Backend> ShardedCache<B> {
         shards.map(|s| s.iter().map(apart).collect()).collect()
     }
 
-    pub fn set_state(&mut self, state: Vec<Vec<Tensor<B, 4>>>) {
+    pub fn set_state(&mut self, state: State<B>) {
         assert_eq!(state.len(), self.state.len(), "a state a shard");
         for (new, old) in state.iter().flatten().zip(self.state.iter().flatten()) {
             assert_eq!(new.dims(), old.dims(), "the cache's shape");

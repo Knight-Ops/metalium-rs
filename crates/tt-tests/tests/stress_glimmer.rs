@@ -53,7 +53,9 @@ fn run(model: ShardedGlimmer<Tt>) {
             ..MUSE_GLIMMER_1_5_DFLASH
         };
         let weights = Checkpoint::muse_glimmer_1_5_draft().unwrap();
-        model.with_draft(&config, &weights, &card_storage())
+        model
+            .with_draft(&config, &weights, &card_storage())
+            .unwrap()
     };
     let plan = Plan {
         max_len: 17_280,
@@ -121,14 +123,10 @@ fn half_the_model_on_one_card() {
         burn_tt::set_capture_reuse(d, true).unwrap();
         let depth = env("TT_STRESS_LAYERS", 4);
         let weights = Checkpoint::muse_glimmer_1_5(depth).unwrap();
-        run(ShardedGlimmer::lone(
-            &MUSE_GLIMMER_1_5,
-            depth,
-            &weights,
-            &card_storage(),
-            &d,
-            2,
-        ));
+        run(
+            ShardedGlimmer::lone(&MUSE_GLIMMER_1_5, depth, &weights, &card_storage(), &d, 2)
+                .unwrap(),
+        );
     });
 }
 
@@ -148,6 +146,7 @@ fn both_halves_on_two_cards() {
             &card_storage(),
             &devices,
             Arc::new(RingLink),
-        ));
+        )
+        .unwrap());
     });
 }
