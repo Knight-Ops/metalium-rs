@@ -320,7 +320,7 @@ impl<T: Transport> Session<T> {
             self.set_l1_writes(crate::dm::L1Writes {
                 tiles: all.clone(),
                 window: region..data.end,
-                reads: self.l1_writes.reads.clone(),
+                reads: self.bounds.writes.reads.clone(),
             })?;
         }
         let reading: Vec<usize> = readers.clone().collect();
@@ -547,7 +547,7 @@ impl<T: Transport> Session<T> {
         self.set_l1_writes(crate::dm::L1Writes {
             tiles: all.clone(),
             window: region..data.end,
-            reads: self.l1_writes.reads.clone(),
+            reads: self.bounds.writes.reads.clone(),
         })?;
         // The sender's pattern, and the receivers' copies cleared.
         let pattern: Vec<u8> = (0..bytes)

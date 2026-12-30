@@ -8,10 +8,6 @@ use super::{QueuedList, Session};
 use crate::tensor::TensorError;
 use crate::trace::{self, TraceError};
 
-/// Put `entry`, a B entry, ahead of everything else `seg` runs: first in a packet's
-/// reader section (NC's writes wait on credits only the reader and the roles release, so
-/// they follow it too), or first in a plain list. `false`, and `seg` unchanged, if the
-/// list is already as long as a list may be.
 /// Unit 0's barrier counter and every unit's release word zeroed, through window `w`, and unit
 /// 0's release rectangles written (`dm::BARRIER_RECTS`; none where `rects` is `None`).
 pub(super) fn write_barrier_words<T: Transport>(
@@ -140,6 +136,21 @@ pub(super) fn unit_barriers(
     out
 }
 
+/// The session's side of the barriers between its units' ops.
+#[derive(Default)]
+pub(super) struct Barriers {
+    /// Arrivals at the barrier counter queued so far (`dm::op::BARRIER`): the
+    /// latest barrier's target. A barrier adds the units its op ran on, not
+    /// every unit, so an op on a few of many tiles enqueues on those few
+    /// ([`Session::catch_up`] orders the others before their next list).
+    pub(super) arrivals: u32,
+    /// The leader's release rectangles (`dm::BARRIER_RECTS`, [`release_rects`]): `None` where
+    /// the units need more than `BARRIER_RECTS_MAX`, and barriers poll.
+    pub(super) release_rects: Option<Vec<(u32, u32)>>,
+    /// What the last capture's pruning did ([`Session::last_barrier_prune`]).
+    pub(super) last_prune: Option<Result<crate::barriers::Pruned, String>>,
+}
+
 impl<T: Transport> Session<T> {
     /// Queue ops on the movers and wait only at a sync point (the default),
     /// or run each op to completion. Syncs first.
@@ -166,7 +177,7 @@ impl<T: Transport> Session<T> {
                 // (run `1795983709`).
                 if self.units[u].recovered {
                     let t = self.units[u].tile;
-                    self.broken = Some(format!(
+                    self.health.broken = Some(format!(
                         "tile ({}, {}) did not recover from an earlier failed op: its first work \
                          since failed too ({e}). The session refuses further work; reset the card \
                          (`cargo xtask card-reset`) and open a new one",
@@ -191,13 +202,13 @@ impl<T: Transport> Session<T> {
                 self.units[u].queued.clear();
                 self.recover(&[(u, had_kernels)]);
             }
-            self.lost = Some((self.epoch, e.to_string()));
+            self.health.lost = Some((self.health.epoch, e.to_string()));
             self.restart_barriers();
             let _ = self.reset_barrier_words();
             self.apply_pending_frees();
             self.staging_at = 0;
             self.staging_busy = false;
-            if let Some(why) = &self.broken {
+            if let Some(why) = &self.health.broken {
                 return Err(TensorError::Shape(why.clone()));
             }
             return Err(e);
@@ -208,7 +219,7 @@ impl<T: Transport> Session<T> {
         self.staging_busy = false;
         // Every list has run, so every barrier's units have arrived: no tile
         // has anything to catch up on.
-        let target = self.barriers;
+        let target = self.barriers.arrivals;
         for unit in &mut self.units {
             unit.barrier_seen = target;
         }
@@ -241,13 +252,13 @@ impl<T: Transport> Session<T> {
             .and_then(|u| u.resident.as_ref())
             .map(|r| r.window())
         else {
-            return Ok((Vec::new(), self.barriers));
+            return Ok((Vec::new(), self.barriers.arrivals));
         };
         let words = units
             .iter()
             .map(|u| dev.read32(w, u.tile, tt_isa::dm::BARRIER_RELEASE))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok((words, self.barriers))
+        Ok((words, self.barriers.arrivals))
     }
 
     /// A gate's negative control: unit 0 releases nothing from here on (no rectangles) and
@@ -273,7 +284,7 @@ impl<T: Transport> Session<T> {
 
     /// Whether barriers wait for unit 0's release ([`Session::set_barrier_release`]).
     pub(super) fn releasing(&self) -> bool {
-        self.settings.barrier_release && self.release_rects.is_some()
+        self.settings.barrier_release && self.barriers.release_rects.is_some()
     }
 
     /// Drop the barriers a capture's data does not need from its streams as it ends (on by
@@ -290,7 +301,7 @@ impl<T: Transport> Session<T> {
     /// unneeded, one unit), `Err` where a check refused it (the trace then keeps every barrier).
     #[doc(hidden)]
     pub fn last_barrier_prune(&self) -> Option<Result<crate::barriers::Pruned, String>> {
-        self.last_prune.clone()
+        self.barriers.last_prune.clone()
     }
 
     /// Wait at a barrier for unit 0's release rather than by polling its counter (on by
@@ -310,9 +321,9 @@ impl<T: Transport> Session<T> {
         }
         self.sync()?;
         self.settings.barrier_release = on;
-        self.epoch += 1;
+        self.health.epoch += 1;
         if self.releasing() {
-            let count = self.barriers;
+            let count = self.barriers.arrivals;
             let Session { dev, units, .. } = self;
             if let Some(w) = units
                 .first()
@@ -365,15 +376,13 @@ impl<T: Transport> Session<T> {
             .collect()
     }
 
-    /// The barrier counter and the session's count start again at zero, and no
-    /// tile has a target to wait for: on a recovery, with nothing queued.
     /// Unit 0's barrier counter and every unit's release word to zero, and unit 0's release
     /// rectangles written (`dm::BARRIER_RECTS`): with nothing queued anywhere.
     pub(super) fn reset_barrier_words(&mut self) -> Result<(), TensorError> {
         let Session {
             dev,
             units,
-            release_rects,
+            barriers,
             ..
         } = self;
         let tiles: Vec<_> = units.iter().map(|u| u.tile).collect();
@@ -384,11 +393,13 @@ impl<T: Transport> Session<T> {
         else {
             return Ok(());
         };
-        write_barrier_words(dev, w, &tiles, release_rects.as_deref())
+        write_barrier_words(dev, w, &tiles, barriers.release_rects.as_deref())
     }
 
+    /// The session's count starts again at zero, and no tile has a target to wait for: on a
+    /// recovery, with nothing queued.
     pub(super) fn restart_barriers(&mut self) {
-        self.barriers = 0;
+        self.barriers.arrivals = 0;
         for unit in &mut self.units {
             unit.barrier_seen = 0;
         }
@@ -404,7 +415,7 @@ impl<T: Transport> Session<T> {
     /// barrier list of its own (one PCIe enqueue a tile an op: a 2-tile op on 120
     /// tiles was 118 of them, and the all-tiles transformer 355,000 a step).
     pub(super) fn catch_up(&mut self, u: usize) -> Result<(), TensorError> {
-        let target = self.barriers;
+        let target = self.barriers.arrivals;
         self.catch_up_to(u, target)
     }
 

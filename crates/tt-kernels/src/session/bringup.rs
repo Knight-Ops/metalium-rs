@@ -7,7 +7,7 @@ use tt_isa::noc::{Noc0, NocCoord};
 use tt_isa::tensix::{self, Core};
 
 use super::barrier_wait::release_rects;
-use super::capture::next_serial;
+use super::claim::Claim;
 use super::recovery::restart_roles_or_wedged;
 use super::settings::Settings;
 use super::submit::std_hash;
@@ -202,31 +202,22 @@ impl<T: Transport> Session<T> {
             profile: runtime::Profile::default(),
             settings: Settings::new(&config, math),
             twins: Default::default(),
-            last_prune: None,
-            release_rects: None,
+            barriers: Default::default(),
             next_op: Default::default(),
             read_ahead: Default::default(),
             sharing: Default::default(),
             clears: Default::default(),
             paused: Default::default(),
-            mover_restored_bytes: 0,
-            kept_replays: 0,
-            moved_replays: 0,
-            stored_restores: 0,
+            counters: Default::default(),
             plans: Default::default(),
-            serial: next_serial(),
-            claimed_by: None,
-            captures: 0,
-            l1_writes: Default::default(),
-            mover_arena: tt_isa::l1::DATA,
+            claim: Claim::new(),
+            traces: Default::default(),
+            bounds: Default::default(),
             host: HostTimes::new(),
             last_dense_dealt: None,
             probe_scratch: None,
             staging_at: 0,
             staging_busy: false,
-            pipelined: 0,
-            drains: 0,
-            restored_bytes: 0,
             dram: None,
             profiling: None,
             profiler: None,
@@ -242,16 +233,9 @@ impl<T: Transport> Session<T> {
                 tt_isa::mailbox::TRACE_BUFFER,
                 tt_isa::mailbox::TRACE_BUFFER_BYTES,
             ),
-            barriers: 0,
             pending_frees: Default::default(),
             capture: None,
-            traces: Default::default(),
-            next_trace: 0,
-            captures_begun: 0,
-            epoch: 0,
-            lost: None,
-            recoveries: 0,
-            broken: None,
+            health: Default::default(),
             _cleanup: Vec::new(),
             staging: None,
         };
@@ -287,7 +271,7 @@ impl<T: Transport> Session<T> {
             .iter()
             .map(|u| (u.tile.x(), u.tile.y()))
             .collect();
-        session.release_rects = release_rects(&session.grid, &tiles);
+        session.barriers.release_rects = release_rects(&session.grid, &tiles);
         let asked = if want == usize::MAX { 1 } else { want };
         if session.units.len() < asked {
             return Err(SessionError::TooFewHealthy {
@@ -322,13 +306,13 @@ impl<T: Transport> Session<T> {
             dev,
             units,
             images,
-            epoch,
+            health,
             ..
         } = self;
         let unit = &mut units[u];
         // The reset holds RISCV B too; GDDR contents survive, the mover does
         // not, and what L1 holds is no longer the host's to vouch for.
-        *epoch += 1;
+        health.epoch += 1;
         unit.mover = None;
         unit.nc = None;
         unit.programs.clear();

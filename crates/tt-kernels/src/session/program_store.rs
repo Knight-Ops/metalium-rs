@@ -358,7 +358,7 @@ impl<T: Transport> Session<T> {
     ) -> Result<(), TensorError> {
         use crate::program_cache::{CacheError, Placed};
         let skip = PROBE_SKIP_RESTORE.load(std::sync::atomic::Ordering::Relaxed);
-        let kept = self.traces[&id.0].units[u]
+        let kept = self.traces.find(id)?.units[u]
             .as_ref()
             .and_then(|ut| ut.settled.as_ref())
             .filter(|s| self.units[u].programs.is_settled(&s.records) && !skip && !replay_walk());
@@ -368,7 +368,7 @@ impl<T: Transport> Session<T> {
             *records = Records::Kept;
             self.unit_records[0] += 1;
             if self.profiler.is_some() {
-                let ut = self.traces[&id.0].units[u].as_ref();
+                let ut = self.traces.find(id)?.units[u].as_ref();
                 let ut = ut.expect("a kept record is of a captured unit");
                 let put_back = crate::profile_mode::replays::put_back(
                     u as u16,
@@ -388,7 +388,7 @@ impl<T: Transport> Session<T> {
             let c = &self.units[u].programs;
             (c.generation(), c.changes())
         };
-        let Some(ut) = self.traces[&id.0].units[u].as_ref() else {
+        let Some(ut) = self.traces.find(id)?.units[u].as_ref() else {
             return Ok(());
         };
         // A segmented trace's stream copies programs over what lies at their addresses: never
@@ -415,7 +415,7 @@ impl<T: Transport> Session<T> {
                 self.stage(HostStage::ReplayScan, (scan, now));
             }
         }
-        let Some(ut) = self.traces[&id.0].units[u].as_ref() else {
+        let Some(ut) = self.traces.find(id)?.units[u].as_ref() else {
             return Ok(());
         };
         if ut.restored == Some((generation, changes)) || skip {
@@ -491,7 +491,7 @@ impl<T: Transport> Session<T> {
                         let w = unit.resident.as_ref().unwrap().window();
                         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                         dev.l1_write(w, unit.tile, *at, &bytes)?;
-                        self.restored_bytes += bytes.len() as u64;
+                        self.counters.restored_bytes += bytes.len() as u64;
                         break;
                     }
                     Ok(Placed::Bypass) => unreachable!("restore never bypasses"),
@@ -534,7 +534,7 @@ impl<T: Transport> Session<T> {
         self.stage(HostStage::Restore, begun);
         let c = &self.units[u].programs;
         let stamp = Some((c.generation(), c.changes()));
-        if let Some(ut) = self.traces.get_mut(&id.0).and_then(|t| t.units[u].as_mut()) {
+        if let Some(ut) = self.traces.get_mut(id).and_then(|t| t.units[u].as_mut()) {
             ut.restored = stamp;
             if let Some((t, reads)) = transition {
                 keep_transition(ut, reads, t);
@@ -556,7 +556,7 @@ impl<T: Transport> Session<T> {
         records: &mut Records,
     ) -> Result<(), TensorError> {
         let start = self.mark();
-        let ut = self.traces[&id.0].units[u].as_ref();
+        let ut = self.traces.find(id)?.units[u].as_ref();
         let ut = ut.expect("a transition is of a captured unit");
         let reads = ut.transitions[i].reads.clone();
         if checking_replay_records() {
@@ -605,10 +605,10 @@ impl<T: Transport> Session<T> {
         };
         if !segmented {
             let Session { units, traces, .. } = self;
-            let ut = traces.get_mut(&id.0).and_then(|t| t.units[u].as_mut());
+            let ut = traces.get_mut(id).and_then(|t| t.units[u].as_mut());
             let ut = ut.expect("a transition is of a captured unit");
             units[u].programs.transit(&ut.transitions[i].record, with);
-            self.moved_replays += 1;
+            self.counters.moved_replays += 1;
             let c = &self.units[u].programs;
             ut.restored = Some((c.generation(), c.changes()));
         }
@@ -628,7 +628,7 @@ impl<T: Transport> Session<T> {
         copies: &[[u32; 8]],
     ) -> Result<(), TensorError> {
         let queue = self.mark();
-        let ut = self.traces[&id.0].units[u].as_ref();
+        let ut = self.traces.find(id)?.units[u].as_ref();
         let stored = ut.filter(|ut| {
             !ut.restore_calls.is_empty()
                 && trace::stored_restores_pay(copies.len(), ut.restore_reads.len())
@@ -651,8 +651,8 @@ impl<T: Transport> Session<T> {
                 });
                 unit.lists += 1;
             }
-            self.mover_restored_bytes += bytes;
-            self.stored_restores += 1;
+            self.counters.mover_restored_bytes += bytes;
+            self.counters.stored_restores += 1;
             self.stage(HostStage::RestoreQueue, queue);
             return Ok(());
         }
@@ -669,7 +669,7 @@ impl<T: Transport> Session<T> {
                 what: "program restore",
             });
             unit.lists += 1;
-            self.mover_restored_bytes += list.iter().map(|e| e[5] as u64).sum::<u64>();
+            self.counters.mover_restored_bytes += list.iter().map(|e| e[5] as u64).sum::<u64>();
         }
         if !copies.is_empty() {
             self.stage(HostStage::RestoreQueue, queue);
@@ -680,7 +680,7 @@ impl<T: Transport> Session<T> {
     /// Record trace `id`'s first programs in unit `u`'s cache, their copies queued (or as many as
     /// were before a list failed, which stops the unit and empties its cache).
     pub(super) fn record_first_programs(&mut self, u: usize, id: TraceId) {
-        if let Some(ut) = self.traces[&id.0].units[u].as_ref() {
+        if let Some(ut) = self.traces.get(&id.0).and_then(|t| t.units[u].as_ref()) {
             let _ = record_programs(&mut self.units[u].programs, &ut.programs);
         }
     }

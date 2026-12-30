@@ -22,13 +22,14 @@ use tt_isa::format::TileFormat;
 
 use super::host_dma::{advise_huge, HOST_SLOTS_TRIP};
 use super::host_io::copy_rows;
+use super::traces::Traces;
 use super::twins::Twins;
 use super::{Session, RESET_BUDGET};
 use crate::codec::{Reader, Writer};
 use crate::lease::Restored;
 use crate::scratch::Ranges;
 use crate::tensor::{self, DramTensor, FreeSnapshot, Placement, Slots, TensorError};
-use crate::trace::{Composition, KeptSection, SectionKey, Trace, UnitTrace};
+use crate::trace::{Composition, KeptSection, SectionKey, Trace, TraceId, UnitTrace};
 
 /// The format of what [`Session::take_snapshot`] gives: raise it whenever its bytes, or what they
 /// mean, change.
@@ -196,7 +197,7 @@ impl<T: Transport> Session<T> {
     pub fn take_snapshot_beside(
         &mut self,
         start: &[u8],
-        meshed: &[crate::trace::TraceId],
+        meshed: &[TraceId],
     ) -> Result<Snapshot, TensorError> {
         self.quiet()?;
         let channels = self.dram_state()?.alloc.channels().to_vec();
@@ -216,7 +217,7 @@ impl<T: Transport> Session<T> {
             )));
         }
         // Scratch is written by each replay before it is read.
-        let scratch = Ranges::of(self.traces.values().flat_map(|t| t.scratch.iter()));
+        let scratch = Ranges::of(self.traces.iter().flat_map(|t| t.scratch.iter()));
         let contents = was.minus(&free).minus(&scratch);
         // The other card's beside it, and both once more where a pair's are joined into one file's.
         crate::trace_snapshot::memory_for(3 * contents.bytes()).map_err(refused)?;
@@ -233,11 +234,10 @@ impl<T: Transport> Session<T> {
             unit.programs
                 .write_to(&mut body, &mut |w, h| programs.number(w, h));
         }
-        let mut ids: Vec<u64> = self.traces.keys().copied().collect();
-        ids.sort_unstable();
+        let ids = self.traces.ids();
         body.len(ids.len());
         for id in ids {
-            let with_peer = meshed.iter().any(|m| m.raw() == id);
+            let with_peer = meshed.contains(&id);
             self.write_trace(id, with_peer, &mut body, &mut programs)?;
         }
 
@@ -298,7 +298,7 @@ impl<T: Transport> Session<T> {
         held: &[&Placement],
         state: &[u8],
         bytes: usize,
-        meshed: &[crate::trace::TraceId],
+        meshed: &[TraceId],
         of: &Restored,
     ) -> Result<ReadSnapshot, TensorError> {
         if self.snapshot_state(held)? != start {
@@ -333,7 +333,7 @@ impl<T: Transport> Session<T> {
         for unit in &self.units {
             caches.push(unit.programs.read_from(r, &programs).ok_or_else(whole)?);
         }
-        let epoch = self.epoch;
+        let epoch = self.health.epoch;
         let generations: Vec<u64> = caches.iter().map(|c| c.generation()).collect();
         let traces = r
             .all(|r| read_trace(r, of, &programs, &generations, epoch))
@@ -388,8 +388,7 @@ impl<T: Transport> Session<T> {
         d.softmax_masks = tables.softmax_masks;
         self.twins = tables.twins;
         self.plans.base = tables.planned_base;
-        [self.next_trace, self.captures_begun, self.captures] = tables.counts;
-        self.traces = traces.into_iter().collect();
+        self.traces = Traces::restore(tables.counts, traces);
         Ok(())
     }
 
@@ -493,8 +492,8 @@ impl<T: Transport> Session<T> {
             self.settings.reuse,
             self.settings.prefetch_anchor,
             self.settings.residency_rows,
-            self.mover_arena,
-            self.release_rects,
+            self.bounds.arena,
+            self.barriers.release_rects,
             self.settings.math,
             self.settings.tilize,
         )
@@ -504,7 +503,7 @@ impl<T: Transport> Session<T> {
     fn write_tables(&mut self, w: &mut Writer) -> Result<(), TensorError> {
         self.twins.write_to(w);
         let planned = self.plans.base;
-        let counts = [self.next_trace, self.captures_begun, self.captures];
+        let counts = self.traces.counts();
         let d = self.dram_state()?;
         if d.zero_rows.iter().any(|(_, e, t)| *e != t.elem) {
             return Err(refused(
@@ -535,14 +534,14 @@ impl<T: Transport> Session<T> {
     /// second.
     fn write_trace(
         &self,
-        id: u64,
+        id: TraceId,
         with_peer: bool,
         w: &mut Writer,
         programs: &mut Programs,
     ) -> Result<(), TensorError> {
         use tt_isa::dm::op;
-        let t = &self.traces[&id];
-        let why = if t.epoch != self.epoch {
+        let t = self.traces.find(id)?;
+        let why = if t.epoch != self.health.epoch {
             Some("is stale")
         } else if t.unstored.is_some() {
             Some("is a plan pass's")
@@ -562,9 +561,9 @@ impl<T: Transport> Session<T> {
             None
         };
         if let Some(why) = why {
-            return Err(refused(format!("trace {id} {why}")));
+            return Err(refused(format!("trace {} {why}", id.raw())));
         }
-        w.u64(id);
+        w.u64(id.raw());
         w.flag(with_peer);
         w.u64(t.barriers.into());
         t.free_at_end.write_to(w);

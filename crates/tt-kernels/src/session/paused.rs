@@ -298,12 +298,12 @@ impl<T: Transport> Session<T> {
         self.paused.dropped.push((made, Vec::new()));
         let arena_end = crate::l1::arena().end;
         let ring_end = crate::l1::set_ring_end(None);
-        let mover_arena = self.mover_arena;
+        let mover_arena = self.bounds.arena;
         // What `f` captures ends with captures of its own, and begins them with the program
         // meters afresh: the paused capture's are put back after it.
         let clears = self.clears.clone();
         let meters = program_meters_take();
-        let barriers = self.barriers;
+        let barriers = self.barriers.arrivals;
         let generations: Vec<Option<u32>> = self
             .units
             .iter()
@@ -341,7 +341,7 @@ impl<T: Transport> Session<T> {
         if rebase {
             c.barriers_base = c
                 .barriers_base
-                .wrapping_add(self.barriers.wrapping_sub(barriers));
+                .wrapping_add(self.barriers.arrivals.wrapping_sub(barriers));
         }
         for ((unit, uc), before) in self.units.iter_mut().zip(&mut c.units).zip(generations) {
             if let (Some(r), Some(before), true) = (unit.resident.as_mut(), before, rebase) {

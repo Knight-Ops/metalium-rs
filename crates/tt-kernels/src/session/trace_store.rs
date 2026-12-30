@@ -164,9 +164,9 @@ impl<T: Transport> Session<T> {
             give_back(self, freed);
             return Err(e);
         }
-        let lost = self.lost.as_ref().filter(|(at, _)| *at >= epoch);
+        let lost = self.health.lost.as_ref().filter(|(at, _)| *at >= epoch);
         let lost = lost.map(|(_, why)| why.clone());
-        let stale = epoch != self.epoch;
+        let stale = epoch != self.health.epoch;
         if let Some(e) = trace::refusal(stale, lost, failed, [scattered, crowded]) {
             give_back(self, freed);
             return Err(e);
@@ -352,26 +352,20 @@ impl<T: Transport> Session<T> {
         if park {
             let held = units.into_iter().map(|u| u.held_programs).collect();
             let free_at_end = self.dram_state()?.alloc.snapshot();
-            let id = self.next_trace;
-            self.next_trace += 1;
-            self.traces.insert(
-                id,
-                trace::Trace {
-                    epoch,
-                    units: (0..self.units.len()).map(|_| None).collect(),
-                    barriers,
-                    free_at_end,
-                    freed,
-                    scratch,
-                    exchanged: pool.exchanged,
-                    within,
-                    ops,
-                    unit_barriers,
-                    unstored: Some(held),
-                    store_landed: true,
-                },
-            );
-            return Ok(TraceId(id));
+            return Ok(self.traces.keep(trace::Trace {
+                epoch,
+                units: (0..self.units.len()).map(|_| None).collect(),
+                barriers,
+                free_at_end,
+                freed,
+                scratch,
+                exchanged: pool.exchanged,
+                within,
+                ops,
+                unit_barriers,
+                unstored: Some(held),
+                store_landed: true,
+            }));
         }
         let mut stored: Vec<Option<trace::UnitTrace>> = Vec::with_capacity(units.len());
         let mut failure = None;
@@ -456,25 +450,19 @@ impl<T: Transport> Session<T> {
             return Err(e);
         }
         let free_at_end = self.dram_state()?.alloc.snapshot();
-        let id = self.next_trace;
-        self.next_trace += 1;
-        self.traces.insert(
-            id,
-            trace::Trace {
-                epoch,
-                units: stored,
-                barriers,
-                free_at_end,
-                freed,
-                scratch,
-                exchanged: pool.exchanged,
-                within,
-                ops,
-                unit_barriers,
-                unstored: None,
-                store_landed: false,
-            },
-        );
-        Ok(TraceId(id))
+        Ok(self.traces.keep(trace::Trace {
+            epoch,
+            units: stored,
+            barriers,
+            free_at_end,
+            freed,
+            scratch,
+            exchanged: pool.exchanged,
+            within,
+            ops,
+            unit_barriers,
+            unstored: None,
+            store_landed: false,
+        }))
     }
 }

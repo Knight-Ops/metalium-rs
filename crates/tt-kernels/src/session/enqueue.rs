@@ -339,8 +339,8 @@ impl<T: Transport> Session<T> {
                 self.ensure_unit(u)?;
             }
             for (u, b) in behind.iter_mut().enumerate() {
-                if !queues[u].is_empty() && self.units[u].barrier_seen != self.barriers {
-                    *b = Some(self.barriers);
+                if !queues[u].is_empty() && self.units[u].barrier_seen != self.barriers.arrivals {
+                    *b = Some(self.barriers.arrivals);
                 }
             }
         }
@@ -353,7 +353,7 @@ impl<T: Transport> Session<T> {
             Some(c) if n > 1 => (0..queues.len())
                 .map(|u| {
                     (!queues[u].is_empty() && c.units[u].barriers_accounted != c.barrier_ops)
-                        .then(|| self.barriers.wrapping_sub(c.barriers_base))
+                        .then(|| self.barriers.arrivals.wrapping_sub(c.barriers_base))
                 })
                 .collect(),
             _ => vec![None; queues.len()],
@@ -418,8 +418,8 @@ impl<T: Transport> Session<T> {
         // except while capturing, whose streams take it as an entry of its own.
         let arrivals = arriving.len() as u32;
         let barrier = (n > 1 && !self.next_op.unbarriered && arrivals > 0).then(|| {
-            self.barriers = self.barriers.wrapping_add(arrivals);
-            let target = self.barriers;
+            self.barriers.arrivals = self.barriers.arrivals.wrapping_add(arrivals);
+            let target = self.barriers.arrivals;
             let c = self.units[0].tile;
             [
                 tt_isa::dm::op::BARRIER,

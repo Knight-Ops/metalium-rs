@@ -266,7 +266,7 @@ impl<T: Transport> Session<T> {
                 .map(|u| (u.tile.x(), u.tile.y()))
                 .collect(),
             window: base..region_top_of(base),
-            reads: self.l1_writes.reads.clone(),
+            reads: self.bounds.writes.reads.clone(),
         };
         self.set_l1_writes(writes)?;
         crate::graph::enter_planned(applied.decisions.clone());
@@ -395,53 +395,6 @@ impl<T: Transport> Session<T> {
     #[doc(hidden)]
     pub fn probe_last_plan(&self) -> Option<Arc<Applied>> {
         self.plans.last.clone()
-    }
-
-    /// Let every unit's movers' lists name `arena` in L1 (`DataMover::set_arena`), and each
-    /// started later.
-    pub(super) fn set_mover_arena(&mut self, arena: tt_isa::l1::Region) -> Result<(), TensorError> {
-        for unit in self.units.iter_mut() {
-            for m in [unit.mover.as_mut(), unit.nc.as_mut()]
-                .into_iter()
-                .flatten()
-            {
-                m.set_arena(arena)?;
-            }
-        }
-        self.mover_arena = arena;
-        Ok(())
-    }
-
-    /// Let every unit's movers write `writes` ([`crate::dm::L1Writes`]), and each started later.
-    pub(super) fn set_l1_writes(&mut self, writes: crate::dm::L1Writes) -> Result<(), TensorError> {
-        for unit in self.units.iter_mut() {
-            for m in [unit.mover.as_mut(), unit.nc.as_mut()]
-                .into_iter()
-                .flatten()
-            {
-                m.set_l1_writes(writes.clone())?;
-            }
-        }
-        self.l1_writes = writes;
-        Ok(())
-    }
-
-    /// `f`, which queues one op whose units write each other's L1 where the op's arena placed what
-    /// they write: the movers admit that while it is queued, and after it what they did before (a
-    /// planned capture's region, or nothing).
-    pub(super) fn writing_arena<R>(
-        &mut self,
-        f: impl FnOnce(&mut Self) -> Result<R, TensorError>,
-    ) -> Result<R, TensorError> {
-        let listed = tt_isa::l1::LISTED;
-        let before = self.l1_writes.clone();
-        self.set_l1_writes(crate::dm::L1Writes {
-            window: listed.base..listed.end,
-            ..before.clone()
-        })?;
-        let made = f(self);
-        self.set_l1_writes(before)?;
-        made
     }
 
     /// In a planned capture, rewrite the op being queued as its plan says (`Applied::rewrite`),

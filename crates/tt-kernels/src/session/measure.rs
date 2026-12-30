@@ -348,7 +348,7 @@ impl<T: Transport> Session<T> {
         let scores = self.settings.block_scores;
         let timed = self.paused_to_measure("a thin product's reuse", |s| {
             s.unprofiled(|s| {
-                let recoveries = s.recoveries;
+                let recoveries = s.counters.recoveries;
                 let kept = s.settings.reuse;
                 let single = s
                     .set_operand_reuse(tensor::Reuse::Off)
@@ -370,7 +370,7 @@ impl<T: Transport> Session<T> {
                         for (c, us) in &mut times {
                             let (block, reuse) = mode_of(*c);
                             let t = s.time_candidate(product, budget, block, reuse, copies)?;
-                            if s.recoveries != recoveries {
+                            if s.counters.recoveries != recoveries {
                                 return Err(TensorError::Shape(format!(
                                     "{c:?}: a tile was reset ({t:?})"
                                 )));
@@ -527,7 +527,7 @@ impl<T: Transport> Session<T> {
                     e
                 };
                 let kept = (s.settings.block_stream, s.settings.reuse);
-                let recoveries = s.recoveries;
+                let recoveries = s.counters.recoveries;
                 s.settings.block_stream = tensor::BlockStream::Fixed(first.block);
                 let single = s
                     .set_operand_reuse(first.reuse)
@@ -535,7 +535,7 @@ impl<T: Transport> Session<T> {
                 s.settings.block_stream = kept.0;
                 s.set_operand_reuse(kept.1)?;
                 let single = single.map_err(|e| named(first, e))?;
-                if let (Err(cause), true) = (&single, s.recoveries != recoveries) {
+                if let (Err(cause), true) = (&single, s.counters.recoveries != recoveries) {
                     return Err(named(
                         first,
                         TensorError::Shape(format!("a tile was reset: {cause}")),
@@ -558,13 +558,13 @@ impl<T: Transport> Session<T> {
                 let mut refused: Vec<(tensor::BlockChoice, String)> = Vec::new();
                 let once = |s: &mut Self, c: tensor::BlockChoice| {
                     let fixed = tensor::BlockStream::Fixed(c.block);
-                    let recoveries = s.recoveries;
+                    let recoveries = s.counters.recoveries;
                     let us = s
                         .time_candidate(product, budget, fixed, c.reuse, copies)
                         .map_err(|e| named(c, e))?;
                     // A run that failed inside the capture comes back as one that did not
                     // capture, but its recovery reset tiles: a failure of the card, not a skip.
-                    if let (Err(cause), true) = (&us, s.recoveries != recoveries) {
+                    if let (Err(cause), true) = (&us, s.counters.recoveries != recoveries) {
                         return Err(named(
                             c,
                             TensorError::Shape(format!("a tile was reset: {cause}")),

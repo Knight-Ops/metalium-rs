@@ -10,9 +10,9 @@ use super::probes::PROBE_SHARE_OUTPUTS;
 use super::Session;
 use crate::scratch::Ranges;
 use crate::tensor::TensorError;
-use crate::trace::{self, TraceError, TraceId};
+use crate::trace::{self, TraceId};
 
-/// How many captures in turn may be refused for what outlived them ([`TraceError::Outlived`]) before one
+/// How many captures in turn may be refused for what outlived them ([`TraceError::Outlived`](crate::trace::TraceError::Outlived)) before one
 /// shares nothing.
 const OUTLIVED_CAPTURES: u32 = 3;
 
@@ -22,7 +22,7 @@ pub(super) struct ScratchSharing {
     /// What the next capture shares other traces' scratch for: all its tensors but these, by their place in
     /// its allocations. `None` where nothing says which outlive it: it shares nothing.
     lend: Option<HashSet<usize>>,
-    /// The tensors that lay there when captures were refused for it ([`TraceError::Outlived`]), and how many
+    /// The tensors that lay there when captures were refused for it, and how many
     /// captures in turn.
     outlived: HashSet<usize>,
     refusals: u32,
@@ -98,10 +98,7 @@ impl<T: Transport> Session<T> {
     /// The live traces' scratch: what a capture may take beside its own.
     pub(super) fn shared_scratch(&self) -> crate::scratch::Ranges {
         let of = |t: &trace::Trace| t.scratch.clone();
-        let traces = self
-            .traces
-            .values()
-            .filter(|t| t.epoch == self.epoch && !t.within);
+        let traces = self.traces.live(self.health.epoch).filter(|t| !t.within);
         crate::scratch::Ranges::of(traces.map(of).flat_map(|r| r.iter().collect::<Vec<_>>()))
     }
 
@@ -112,7 +109,7 @@ impl<T: Transport> Session<T> {
             return;
         }
         let due = std::mem::take(&mut self.sharing.due);
-        let held = self.traces.values().flat_map(|t| t.scratch.iter());
+        let held = self.traces.iter().flat_map(|t| t.scratch.iter());
         let free = due.minus(&crate::scratch::Ranges::of(held));
         if let Some(d) = self.dram.as_mut() {
             d.alloc.free_ranges(free.iter());
@@ -147,7 +144,7 @@ impl<T: Transport> Session<T> {
     /// The GDDR bytes of trace `id`'s scratch, and of all the live traces' together: what they would hold
     /// apart is the sum of the first over them.
     pub fn trace_scratch_bytes(&self, id: TraceId) -> Result<(u64, u64), TensorError> {
-        let t = self.traces.get(&id.0).ok_or(TraceError::Unknown(id.0))?;
+        let t = self.traces.find(id)?;
         Ok((t.scratch.bytes(), self.shared_scratch().bytes()))
     }
 }

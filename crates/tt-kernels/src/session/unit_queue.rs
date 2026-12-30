@@ -35,10 +35,8 @@ impl<T: Transport> Session<T> {
             dram,
             profiling,
             barriers,
-            epoch,
-            release_rects,
-            l1_writes,
-            mover_arena,
+            health,
+            bounds,
             settings,
             ..
         } = self;
@@ -56,7 +54,7 @@ impl<T: Transport> Session<T> {
         if unit.mover.is_none() {
             // The barrier counter starts again below, and nothing the mover
             // was running survives: traces captured before are stale.
-            *epoch += 1;
+            health.epoch += 1;
             // NC may still be waiting on B's packet: it stops, and starts
             // again with B below.
             if let Some(nc) = unit.nc.take() {
@@ -81,11 +79,9 @@ impl<T: Transport> Session<T> {
             )?;
             nc.set_write_noc(dev, r.window(), crate::dm::WriteNoc::Noc1)?;
             let mut nc = nc;
-            nc.set_l1_writes(l1_writes.clone())?;
-            nc.set_arena(*mover_arena)?;
+            bounds.bind(&mut nc)?;
             if let Some(b) = unit.mover.as_mut() {
-                b.set_l1_writes(l1_writes.clone())?;
-                b.set_arena(*mover_arena)?;
+                bounds.bind(b)?;
                 if let Some(cap) = prefetch_cap(settings.column_weights) {
                     b.set_prefetch_cap(dev, r.window(), cap)?;
                 }
@@ -116,8 +112,8 @@ impl<T: Transport> Session<T> {
             if u == 0 {
                 debug_assert!(idle, "the coordinator restarted under queued barriers");
                 let w = r.window();
-                write_barrier_words(dev, w, &tiles, release_rects.as_deref())?;
-                *barriers = 0;
+                write_barrier_words(dev, w, &tiles, barriers.release_rects.as_deref())?;
+                barriers.arrivals = 0;
                 // Every tile's last target was on the old count; with nothing
                 // queued, none of them has anything to wait for.
                 for unit in units.iter_mut() {
@@ -325,7 +321,7 @@ impl<T: Transport> Session<T> {
         }
         let start = self.mark();
         if seg.streaming && seg.entries[0][3] == 2 {
-            self.pipelined += seg.programs.len() as u64;
+            self.counters.pipelined += seg.programs.len() as u64;
         }
         let mut entries = seg.entries.clone();
         if seg.resident && !seg.kernels.is_empty() {
@@ -454,8 +450,7 @@ impl<T: Transport> Session<T> {
         )?;
         nc.set_write_noc(dev, window, crate::dm::WriteNoc::Noc1)?;
         let mut nc = nc;
-        nc.set_l1_writes(self.l1_writes.clone())?;
-        nc.set_arena(self.mover_arena)?;
+        self.bounds.bind(&mut nc)?;
         unit.nc = Some(nc);
         Ok(())
     }

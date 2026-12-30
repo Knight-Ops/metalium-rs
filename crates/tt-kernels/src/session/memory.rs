@@ -192,7 +192,7 @@ impl<T: Transport> Session<T> {
             }
             return Ok(());
         }
-        if let Some(t) = self.traces.values_mut().find(|t| t.holds(&p)) {
+        if let Some(t) = self.traces.holding(&p) {
             t.freed.push(p);
             return Ok(());
         }

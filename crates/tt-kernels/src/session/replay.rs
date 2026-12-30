@@ -30,16 +30,12 @@ impl<T: Transport> Session<T> {
         if !self.settings.batching {
             return Err(TraceError::NotBatching.into());
         }
-        match self.traces.get(&id.0) {
-            None => return Err(TraceError::Unknown(id.0).into()),
-            Some(t) if t.unstored.is_some() => {
-                return Err(TensorError::Shape(format!(
-                    "trace {} is a plan pass's, kept unstored once its plan was made \
-                     (`Session::begin_trace_planning`): it is only to be released",
-                    id.0
-                )))
-            }
-            Some(_) => {}
+        if self.traces.find(id)?.unstored.is_some() {
+            return Err(TensorError::Shape(format!(
+                "trace {} is a plan pass's, kept unstored once its plan was made \
+                 (`Session::begin_trace_planning`): it is only to be released",
+                id.0
+            )));
         }
         // The profile mode's: the host's time so far, to tell this replay's from it.
         let began = self
@@ -60,8 +56,8 @@ impl<T: Transport> Session<T> {
         }
         self.stage(HostStage::ReplayEnsure, check);
         let queued = self.units[0].lists;
-        let t = &self.traces[&id.0];
-        if t.epoch != self.epoch {
+        let t = self.traces.find(id)?;
+        if t.epoch != self.health.epoch {
             return Err(TraceError::Stale.into());
         }
         // A tensor a refused capture's caller still holds would be written over, with nothing said.
@@ -87,7 +83,10 @@ impl<T: Transport> Session<T> {
             .map(|ut| ut.as_ref().map(|ut| (ut.calls.clone(), ut.generations)))
             .collect();
         let barriers = t.barriers;
-        let restored = (self.mover_restored_bytes, self.restored_bytes);
+        let restored = (
+            self.counters.mover_restored_bytes,
+            self.counters.restored_bytes,
+        );
         let runs: Vec<bool> = calls.iter().map(Option::is_some).collect();
         let mut records: Vec<Records> = runs.iter().map(|_| Records::Walked(None)).collect();
         self.unit_records = [0; 3];
@@ -104,9 +103,9 @@ impl<T: Transport> Session<T> {
         }
         let window = queued?;
         // The arrivals the capture counted: each captured barrier's units.
-        self.barriers = self.barriers.wrapping_add(barriers);
+        self.barriers.arrivals = self.barriers.arrivals.wrapping_add(barriers);
         if barriers > 0 {
-            let target = self.barriers;
+            let target = self.barriers.arrivals;
             for (unit, ran) in self.units.iter_mut().zip(runs) {
                 if ran {
                     unit.barrier_seen = target;
@@ -147,7 +146,7 @@ impl<T: Transport> Session<T> {
         // read a program store that the "store trace" op, queued on other units, may not have
         // written yet (on the simulator a role then runs words of zeros; on the card a Qwen4
         // 1,024-row chunk's tokens changed from process to process: `step354_program_segments`).
-        let store_landed = self.traces[&id.0].store_landed;
+        let store_landed = self.traces.find(id)?.store_landed;
         // Its programs where it names them: another trace's may have taken the room since
         // (`ProgramCache::restore`).
         for (u, call) in calls.iter().enumerate() {
@@ -173,7 +172,7 @@ impl<T: Transport> Session<T> {
             }
         }
         self.stage(HostStage::ReplayCatchUp, catch_up);
-        if let Some(t) = self.traces.get_mut(&id.0) {
+        if let Some(t) = self.traces.get_mut(id) {
             t.store_landed = true;
         }
         let start_calls = self.mark();
@@ -182,7 +181,7 @@ impl<T: Transport> Session<T> {
             true => Some(self.profile_window(id)),
             false => None,
         };
-        let barrier_base = self.barriers;
+        let barrier_base = self.barriers.arrivals;
         let Session { dev, units, .. } = self;
         if let Some(w) = window {
             for unit in units.iter() {
@@ -229,12 +228,11 @@ impl<T: Transport> Session<T> {
         let Session {
             units,
             traces,
-            kept_replays,
-            moved_replays,
+            counters,
             unit_records,
             ..
         } = self;
-        let t = traces.get_mut(&id.0).expect("a trace its replay found");
+        let t = traces.get_mut(id).expect("a trace its replay found");
         // A segmented trace's copies, in the order its stream makes them: what the unit's cache
         // holds once it has run, what it evicts fenced while it may still run. Host bookkeeping
         // only, done once every unit's `CALL` is queued: between the `CALL`s it held each later
@@ -260,7 +258,7 @@ impl<T: Transport> Session<T> {
                         })
                         .transpose()?;
                     unit.programs.replay_settled(kept);
-                    *kept_replays += 1;
+                    counters.kept_replays += 1;
                     if let Some(what) = walked.and_then(|w| w.differs(&unit.programs)) {
                         return Err(TensorError::Shape(format!(
                             "a segmented trace's kept program records on {:?} are not its \
@@ -290,7 +288,7 @@ impl<T: Transport> Session<T> {
                         .transpose()?;
                     unit.programs.transit(&ut.transitions[i].record, 0);
                     ut.walked = Some(unit.programs.edits());
-                    *moved_replays += 1;
+                    counters.moved_replays += 1;
                     if let Some(what) = walked.and_then(|w| w.differs(&unit.programs)) {
                         return Err(TensorError::Shape(format!(
                             "a segmented trace's program records from another trace's cache on \
@@ -406,11 +404,8 @@ impl<T: Transport> Session<T> {
             p.iter().map(|(&(at, _), &b)| (at, at + b)).collect()
         };
         let mine = covered(&mut ranges(&own));
-        let mut over: Vec<(u64, u64)> = self
-            .traces
-            .iter()
-            .filter(|(&other, _)| other != id.0)
-            .filter_map(|(&other, t)| {
+        let mut over: Vec<(u64, u64)> = (self.traces.others(id))
+            .filter_map(|(other, t)| {
                 // Where the two hold the same program at the same address, neither sends it out.
                 let theirs: std::collections::BTreeMap<_, _> = programs(t)
                     .into_iter()
@@ -443,8 +438,8 @@ impl<T: Transport> Session<T> {
         use crate::profile_mode::replays::Phase;
         self.sync()?;
         self.profile_collect();
-        host.mover_bytes = self.mover_restored_bytes - restored.0;
-        host.host_bytes = self.restored_bytes - restored.1;
+        host.mover_bytes = self.counters.mover_restored_bytes - restored.0;
+        host.host_bytes = self.counters.restored_bytes - restored.1;
         host.drain = std::mem::take(&mut self.profile_drain_time);
         host.host = start.elapsed();
         host.phases[Phase::Stamps as usize] = host.drain.as_secs_f64() * 1e6;
@@ -489,11 +484,9 @@ impl<T: Transport> Session<T> {
     /// Give trace `id` back: once nothing queued runs it, its programs may be
     /// evicted, its stream's slots are free, and the frees it deferred happen.
     pub fn release_trace(&mut self, id: TraceId) -> Result<(), TensorError> {
-        if !self.traces.contains_key(&id.0) {
-            return Err(TraceError::Unknown(id.0).into());
-        }
+        self.traces.find(id)?;
         self.sync()?;
-        let t = self.traces.remove(&id.0).expect("checked above");
+        let t = self.traces.take(id)?;
         for (unit, held) in self.units.iter_mut().zip(t.unstored.into_iter().flatten()) {
             for (generation, at) in held {
                 unit.programs.release_held(generation, at);
@@ -508,7 +501,7 @@ impl<T: Transport> Session<T> {
             }
             if let Some(d) = self.dram.as_mut() {
                 // Not a region another trace reads: it goes with the last that does.
-                let others = || self.traces.values().filter_map(|t| t.units[u].as_ref());
+                let others = || self.traces.iter().filter_map(|t| t.units[u].as_ref());
                 let regions = ut.stream.iter().chain(&ut.borrowed);
                 let regions = regions.filter(|p| !others().any(|t| t.reads(p)));
                 for p in regions.chain(&ut.program_store) {

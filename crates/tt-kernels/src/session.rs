@@ -42,20 +42,28 @@ use crate::runtime::{self, Resident, RoleImages};
 use crate::tensor::{self, DramAlloc, DramTensor};
 use crate::trace;
 
+use barrier_wait::Barriers;
+use claim::Claim;
 use clears::Clears;
+use counters::Counters;
 use memory::PendingFrees;
+use mover_bounds::MoverBounds;
 use next_op::NextOp;
 use paused::PausedCaptures;
 use plan::Plans;
 use read_ahead::ReadAhead;
+use recovery::Health;
 use scratch_sharing::ScratchSharing;
 use settings::Settings;
+use traces::Traces;
 use twins::Twins;
 
 mod barrier_wait;
 mod bringup;
 mod capture;
+mod claim;
 mod clears;
+mod counters;
 mod dataflow;
 mod enqueue;
 mod error;
@@ -65,6 +73,7 @@ mod host_times;
 mod linking;
 mod measure;
 mod memory;
+mod mover_bounds;
 mod next_op;
 mod ops;
 mod packed_io;
@@ -89,6 +98,7 @@ mod submit;
 mod tests;
 mod trace_report;
 mod trace_store;
+mod traces;
 mod tuning;
 mod twins;
 mod unit_queue;
@@ -158,41 +168,18 @@ pub struct Session<T: Transport> {
     grid: Tensix,
     images: RoleImages<'static>,
     settings: Settings,
-    /// What the last capture's pruning did ([`Session::last_barrier_prune`]).
-    last_prune: Option<Result<crate::barriers::Pruned, String>>,
-    /// The leader's release rectangles (`dm::BARRIER_RECTS`, [`release_rects`]): `None` where
-    /// the units need more than `BARRIER_RECTS_MAX`, and barriers poll.
-    ///
-    /// [`release_rects`]: self::barrier_wait::release_rects
-    release_rects: Option<Vec<(u32, u32)>>,
+    barriers: Barriers,
     twins: Twins,
     next_op: NextOp,
     read_ahead: ReadAhead,
     sharing: ScratchSharing,
     clears: Clears,
     paused: PausedCaptures,
-    /// [`Session::mover_restored_bytes`].
-    mover_restored_bytes: u64,
-    /// [`Session::moved_replays`].
-    moved_replays: u64,
-    /// [`Session::stored_restores`].
-    stored_restores: u64,
-    /// [`Session::kept_replays`].
-    kept_replays: u64,
+    counters: Counters,
     plans: Plans,
-    /// This session's number, unique in the process ([`Session::claim_thread`]).
-    serial: u64,
-    /// The thread that last claimed it, unless another has worked on it since
-    /// ([`Session::unclaim`]).
-    claimed_by: Option<std::thread::ThreadId>,
-    /// Captures begun ([`Session::probe_captures`]).
-    captures: u64,
-    /// Where this session's movers may write other tiles' L1 (`dm::L1Writes`): nowhere outside a
-    /// planned capture.
-    l1_writes: crate::dm::L1Writes,
-    /// What every unit's movers' lists may name in L1 now, and each started later
-    /// (`DataMover::set_arena`): `DATA`, or the trace arena while a capture plans into it.
-    mover_arena: tt_isa::l1::Region,
+    claim: Claim,
+    pub(crate) traces: Traces,
+    bounds: MoverBounds,
     /// [`Session::host_times`].
     host: HostTimes,
     /// What the last [`Session::matmul_dram_half_dense`] did with its pack: `Some(true)` dealt as
@@ -204,12 +191,6 @@ pub struct Session<T: Transport> {
     /// and whether anything queued may still read what is behind it.
     staging_at: usize,
     staging_busy: bool,
-    /// [`Session::pipelined_blocks`].
-    pipelined: u64,
-    /// [`Session::drains`].
-    drains: u64,
-    /// [`Session::restored_bytes`].
-    restored_bytes: u64,
     /// Every run's phases since the last [`Session::take_profile`].
     profile: runtime::Profile,
     /// GDDR, once [`Session::enable_dram`] has been called.
@@ -245,38 +226,10 @@ pub struct Session<T: Transport> {
     /// Where each unit's timestamper stream goes, and its bytes
     /// ([`Session::set_profile_buffer`]): the fixed trace buffer unless moved.
     profile_buffer: (u64, u64),
-    /// Arrivals at the barrier counter queued so far (`dm::op::BARRIER`): the
-    /// latest barrier's target. A barrier adds the units its op ran on, not
-    /// every unit, so an op on a few of many tiles enqueues on those few
-    /// (`Session::catch_up` orders the others before their next list).
-    barriers: u32,
     pending_frees: PendingFrees,
     /// The trace being captured ([`Session::begin_trace`]).
     pub(crate) capture: Option<trace::Capture>,
-    /// Finished traces, by number.
-    pub(crate) traces: std::collections::HashMap<u64, trace::Trace>,
-    next_trace: u64,
-    /// Captures begun, each its [`trace::Capture::serial`].
-    captures_begun: u64,
-    /// Moves on whenever a tile's state is lost -- a reset, a mover restart --
-    /// which every trace captured before is [`TraceError::Stale`] against.
-    ///
-    /// [`TraceError::Stale`]: crate::trace::TraceError::Stale
-    epoch: u64,
-    /// The last failure on the card, and the epoch when it was reported, which its recovery moves on
-    /// then or as each mover starts again: what a capture open then reports ([`TraceError::Lost`]).
-    ///
-    /// [`TraceError::Lost`]: crate::trace::TraceError::Lost
-    lost: Option<(u64, String)>,
-    /// Units recovered after a failed queue ([`Session::recover`]): a measured candidate that
-    /// moves it failed on the card.
-    recoveries: u64,
-    /// Why the session refuses all further work: a tile a recovery restarted failed its first
-    /// work since, so the recovery did not take and only a card reset will
-    /// (silicon run `1797922223`, a stalled hyper boundary on perf/hyper-boundary-m3: the upload
-    /// after it waited out its deadline on the recovered tile, once in 12 tries;
-    /// `step244_operand_reuse::a_stalled_shared_product_then_an_upload` is the general case).
-    broken: Option<String>,
+    health: Health,
     /// Whatever keeps each unit's crash-cleanup write registered beyond the
     /// first (on silicon, one driver file descriptor per tile: the driver keeps
     /// one cleanup write per descriptor).
@@ -318,6 +271,15 @@ struct Unit {
     /// Restarted by a recovery ([`Session::recover`]) and not yet seen finishing a list: if its
     /// first work since fails as well, the tile did not recover ([`Session::broken`]).
     recovered: bool,
+}
+
+impl Unit {
+    /// Its movers that run: B's and NC's.
+    fn movers(&mut self) -> impl Iterator<Item = &mut DataMover<Noc0>> {
+        [self.mover.as_mut(), self.nc.as_mut()]
+            .into_iter()
+            .flatten()
+    }
 }
 
 /// A list on a mover's queue: its number, whether it reserved kernels (to

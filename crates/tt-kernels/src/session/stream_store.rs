@@ -136,7 +136,7 @@ impl<T: Transport> Session<T> {
     /// stale keeps its regions until it is released, so no two of these overlap.
     fn regions_of(&self, u: usize, at: &[trace::SectionAt]) -> Vec<tensor::Slots> {
         let mut regions = std::collections::BTreeMap::new();
-        for t in self.traces.values().filter_map(|t| t.units[u].as_ref()) {
+        for t in self.traces.iter().filter_map(|t| t.units[u].as_ref()) {
             for p in t.stream.iter().chain(&t.borrowed) {
                 let r = p.region().expect("a one-channel placement");
                 regions.insert((r.channel().index() as u32, r.offset()), p);
@@ -181,7 +181,7 @@ impl<T: Transport> Session<T> {
         trace::compress_unit_capture(&mut uc);
         let top = trace::chunked_len(&uc.stream);
         // A section some live trace has stored on the unit already is read from there.
-        let live = self.traces.values().filter(|t| t.epoch == self.epoch);
+        let live = self.traces.live(self.health.epoch);
         let held = live.filter_map(|t| t.units[u].as_ref());
         let held = held.flat_map(|t| &t.kept_sections);
         let laid = trace::lay_sections(top, &uc.pending_sections, held);

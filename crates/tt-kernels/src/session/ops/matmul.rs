@@ -864,7 +864,7 @@ impl<T: Transport> Session<T> {
         // It is also the own anchor of each unit whose stream grew in it (a job, a list read
         // ahead), and of each unit that has none yet.
         if out.is_ok() && streams {
-            let rel = self.barriers;
+            let rel = self.barriers.arrivals;
             if let Some(c) = self.capture.as_mut() {
                 let rel = rel.wrapping_sub(c.barriers_base);
                 let lens: Vec<usize> = c.units.iter().map(|u| u.stream.len()).collect();

@@ -328,7 +328,7 @@ impl<T: Transport> Session<T> {
         // A multicast writes its readers' slots wherever the op's arena placed them.
         let window = match reuse {
             tensor::Reuse::Multicast { .. } => listed.base..listed.end,
-            _ => self.l1_writes.window.clone(),
+            _ => self.bounds.writes.window.clone(),
         };
         self.set_l1_writes(crate::dm::L1Writes {
             tiles,
@@ -705,55 +705,6 @@ impl<T: Transport> Session<T> {
             (true, true) => tensor::Overlap::Captured,
             (true, false) => tensor::Overlap::Fresh,
         }
-    }
-
-    /// How many blocks have run overlapped with their neighbours' moves
-    /// (`Session::set_pipeline`), since the session opened.
-    pub fn pipelined_blocks(&self) -> u64 {
-        self.pipelined
-    }
-
-    /// How many times the host has waited for a unit's queued lists to finish
-    /// before it could go on enqueueing -- for programs to place, or role
-    /// configuration to change -- since the session opened. Each one stops
-    /// that unit's work overlapping the host's.
-    pub fn drains(&self) -> u64 {
-        self.drains
-    }
-
-    /// Program bytes replays have put back in the program caches, where another trace's
-    /// programs had taken the room (`ProgramCache::restore`): what paging the traces' programs
-    /// costs, in uploads.
-    pub fn restored_bytes(&self) -> u64 {
-        self.restored_bytes
-    }
-
-    /// Program bytes replays' B movers have copied back into the units' caches from GDDR
-    /// ([`Session::set_mover_restore`]); [`Session::restored_bytes`] counts the host's.
-    pub fn mover_restored_bytes(&self) -> u64 {
-        self.mover_restored_bytes
-    }
-
-    /// How many times a unit's records of a segmented trace's replay were put back whole, the trace's
-    /// own last replay having left its cache, instead of walked
-    /// ([`crate::program_cache::ProgramCache::settle`]).
-    pub fn kept_replays(&self) -> u64 {
-        self.kept_replays
-    }
-
-    /// How many times a unit's programs of a trace were put back from where another trace's
-    /// replay left its cache by what an earlier replay from the same cache did, instead of walked
-    /// ([`crate::program_cache::ProgramCache::transition`]).
-    pub fn moved_replays(&self) -> u64 {
-        self.moved_replays
-    }
-
-    /// Unit replays whose first programs were put back by the trace's own stored list of copies,
-    /// one `CALL` queued ([`trace::UnitTrace::restore_calls`]), not by copies the host sent.
-    ///
-    /// [`trace::UnitTrace::restore_calls`]: crate::trace::UnitTrace::restore_calls
-    pub fn stored_restores(&self) -> u64 {
-        self.stored_restores
     }
 
     /// Give the timestamper `bytes` of L1 at the top of the program cache instead of the

@@ -244,7 +244,7 @@ impl<T: Transport> Session<T> {
     pub(super) fn refresh_twins(&mut self) -> Result<(), TensorError> {
         // Those a capture writes: each replay may have written the operand.
         let mut volatile = std::mem::take(&mut self.twins.volatile);
-        volatile.retain(|(_, twin)| self.traces.values().any(|tr| tr.holds(&twin.placement)));
+        volatile.retain(|(_, twin)| self.traces.iter().any(|tr| tr.holds(&twin.placement)));
         for (src, twin) in &volatile {
             // Its operand dropped, and not given back yet: nothing reads the twin.
             let Some(src) = src.upgrade() else { continue };
@@ -313,7 +313,7 @@ impl<T: Transport> Session<T> {
                             t.rows, t.cols
                         )
                     });
-                } else if self.traces.values().any(|tr| tr.holds(&twin.placement)) {
+                } else if self.traces.iter().any(|tr| tr.holds(&twin.placement)) {
                     self.twins.stale.push((src, twin));
                     continue;
                 }
@@ -340,7 +340,7 @@ impl<T: Transport> Session<T> {
     /// ([`Session::set_operand_reuse`]) and the movers may copy from each other's arena; empty
     /// otherwise.
     pub(super) fn reuse_tiles(&self, units: usize) -> Vec<(u8, u8)> {
-        if self.settings.reuse == tensor::Reuse::Off || self.l1_writes.reads.is_empty() {
+        if self.settings.reuse == tensor::Reuse::Off || self.bounds.writes.reads.is_empty() {
             return Vec::new();
         }
         self.units[..units.min(self.units.len())]
