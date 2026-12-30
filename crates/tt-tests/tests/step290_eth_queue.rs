@@ -21,7 +21,9 @@
 
 #![cfg(not(feature = "silicon"))]
 
-use tt_device::{tlb::WindowKind, Device, Window};
+use tt_device::{
+    tlb::WindowKind, Bar, ConfigOffset, Device, PowerPolicy, Transport, TransportError, Window,
+};
 use tt_isa::eth::mover::queue;
 use tt_isa::eth::{mover, Ethernet};
 use tt_isa::noc::niu::Niu;
@@ -1089,6 +1091,44 @@ fn an_ends_state_tells_running_from_parked() {
         let h1 = beat(a);
         a.tick(100_000);
         assert_eq!(beat(a), h1, "a parked end's heartbeat stands");
+    });
+}
+
+/// A Blackhole that answers every read with zeros: its E1 never reports that it runs.
+struct Silent;
+
+impl Transport for Silent {
+    fn bar_read(&mut self, _: Bar, _: u64, dst: &mut [u8]) -> Result<(), TransportError> {
+        dst.fill(0);
+        Ok(())
+    }
+
+    fn bar_write(&mut self, _: Bar, _: u64, _: &[u8]) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    fn config_read32(&mut self, _: ConfigOffset) -> Result<u32, TransportError> {
+        Ok(0xB140_1E52) // A Blackhole's.
+    }
+
+    fn tick(&mut self, _: u32) {}
+
+    fn is_simulated(&self) -> bool {
+        false
+    }
+}
+
+/// A link whose second end does not come up leaves its first end held in reset: nothing else
+/// would park it.
+#[test]
+fn a_link_that_half_starts_leaves_no_end_running() {
+    in_two_chips(|a, wa, _, _| {
+        let mut b = Device::open_with_power(Silent, PowerPolicy::Manual).unwrap();
+        let wb = b.alloc_window(WindowKind::TwoMib).unwrap();
+        let l = link(0);
+        let started = Mover::start((a, wa), (&mut b, &wb), l, tt_firmware_images::ETH_E1);
+        assert!(matches!(started, Err(LinkError::NotStarted)));
+        assert!(a.is_e1_in_reset(wa, l.a).unwrap(), "the first end runs on");
     });
 }
 

@@ -202,7 +202,7 @@ impl Code {
     }
 
     /// The stream the runner pushes: each loop's range `count` times, as
-    /// `tt_firmware::corpus::Pusher::span` walks it.
+    /// `Pusher::span` walks it (`tt-firmware/src/corpus/pusher.rs`).
     pub fn expand(&self) -> Vec<Instruction> {
         let mut out = Vec::new();
         span(&self.ins, &self.loops, 0, self.ins.len() as u32, &mut out);

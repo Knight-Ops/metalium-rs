@@ -6,10 +6,9 @@ use tt_device::trace::TraceEvent;
 
 use super::attribute::{attribute_eager, attribute_entries, attribute_replay, EntryCosts};
 use super::barriers::{unit_times, ReleaseSample, UnitBarrier, UnitTime};
-use super::nc::NcCounts;
 use super::options::{Detail, ProfileOptions};
 use super::reads::{card_reads, unit_reads, UnitReads};
-use super::samples::{replay_wall, EagerSample, OpInfo, ReplayRecord, TraceSamples};
+use super::samples::{replay_wall, EagerSample, OpInfo, OpStreams, ReplayRecord, TraceSamples};
 use super::windows::{bare_strays, window_at, Window, PROBE_WINDOW_UNFLAGGED};
 use super::{replays, waits, ProfileReport};
 
@@ -99,12 +98,7 @@ impl Profiler {
                 releases: vec![Vec::new(); ops.len()],
                 waits: vec![waits::OpWork::default(); ops.len()],
                 reads: vec![Vec::new(); ops.len()],
-                pipes: vec![Vec::new(); ops.len()],
-                pipe_batches: vec![Vec::new(); ops.len()],
-                counters: vec![NcCounts::default(); ops.len()],
-                counter_runs: vec![0; ops.len()],
-                counter_units: vec![std::collections::BTreeSet::new(); ops.len()],
-                pipe_dropped_ops: vec![0; ops.len()],
+                streams: vec![OpStreams::default(); ops.len()],
                 entries: vec![EntryCosts::new(); ops.len()],
                 ops,
                 stamps,

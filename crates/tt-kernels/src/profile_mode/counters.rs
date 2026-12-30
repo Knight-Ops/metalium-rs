@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use tt_isa::perf::{self, niu, Bank, Counter};
+
 use super::nc::{NcCounts, COUNTER_MISS_CYCLES};
 use super::samples::TraceSamples;
 use super::{named, ProfileReport};
@@ -20,9 +22,41 @@ pub struct CounterTable {
     reads: [u32; tt_isa::dm::nc_counters::MAX_READS as usize],
     writes: [[u32; 2]; tt_isa::dm::nc_counters::MAX_WRITES as usize],
     counts: u32,
-    /// What each read counts, as the summary names it ([`CounterTable::named`]); empty where the
+    /// What each read counts, as the summary names it ([`CounterTable::of_set`]); empty where the
     /// table was made from addresses.
     names: [&'static str; tt_isa::dm::nc_counters::MAX_READS as usize],
+}
+
+/// The counters `TT_PROFILE_COUNTERS` names together: at most one a bank, those that tell an op's
+/// kinds of time apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CounterSet {
+    /// The matrix unit busy, math with its operands, T1's next instruction held back.
+    Compute,
+    /// Math (either unit) busy, the packer busy, T2 held back.
+    Pack,
+    /// Math busy, unpacker A busy, T0 held back.
+    Unpack,
+    /// The 64-byte words NoC 0 brought in, and each NoC's write acknowledgements and words sent.
+    Noc,
+}
+
+impl std::str::FromStr for CounterSet {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, String> {
+        Ok(match name {
+            "compute" => Self::Compute,
+            "pack" => Self::Pack,
+            "unpack" => Self::Unpack,
+            "noc" => Self::Noc,
+            other => {
+                return Err(format!(
+                    "no counter set {other:?}: compute, pack, unpack or noc"
+                ))
+            }
+        })
+    }
 }
 
 impl CounterTable {
@@ -55,8 +89,7 @@ impl CounterTable {
     /// counter's select. One counter a bank (a bank shows one select at a time), and none of the L1
     /// bank's: choosing its ports writes [`tt_isa::perf::L1_MUX`], which no card has been seen to
     /// take yet. Unpack's selects are 0 to 10 and Pack's 11 to 18 (`tt_isa::perf`).
-    pub fn of_counters(counters: &[tt_isa::perf::Counter], niu: &[(u8, u8)]) -> Result<Self, u32> {
-        use tt_isa::perf::{self, Bank};
+    pub fn of_counters(counters: &[Counter], niu: &[(u8, u8)]) -> Result<Self, u32> {
         let mut reads = vec![tt_isa::tensix::timestamper::WALL_CLOCK_L];
         let mut writes = Vec::new();
         for (i, c) in counters.iter().enumerate() {
@@ -85,30 +118,25 @@ impl CounterTable {
         CounterTable::new(&reads, &writes)
     }
 
-    /// A set by name, for `TT_PROFILE_COUNTERS`: the tile's wall clock and, at most one a bank,
-    /// the counters that tell an op's kinds of time apart. `compute`: the matrix unit busy, math
-    /// with its operands, T1's next instruction held back. `pack`: math (either unit) busy, the
-    /// packer busy, T2 held back. `unpack`: math busy, unpacker A busy, T0 held back. `noc`: the
-    /// 64-byte words NoC 0 brought in, and each NoC's write acknowledgements and words sent.
-    pub fn named(set: &str) -> Result<Self, String> {
-        use tt_isa::perf::{niu, Counter};
-        let (counters, niu_reads, names): (&[Counter], &[(u8, u8)], &[&'static str]) = match set {
-            "compute" => (
+    /// The table of `set`: the tile's wall clock, then the set's counters.
+    pub fn of_set(set: CounterSet) -> Self {
+        match set {
+            CounterSet::Compute => Self::of_named(
                 &[Counter::FPU, Counter::SOURCE_READY, Counter::STALLED[1]],
                 &[],
                 &["FPU busy", "math had operands", "T1 held back"],
             ),
-            "pack" => (
+            CounterSet::Pack => Self::of_named(
                 &[Counter::MATH, Counter::PACKER, Counter::STALLED[2]],
                 &[],
                 &["math busy", "packer busy", "T2 held back"],
             ),
-            "unpack" => (
+            CounterSet::Unpack => Self::of_named(
                 &[Counter::MATH, Counter::UNPACK_A, Counter::STALLED[0]],
                 &[],
                 &["math busy", "unpacker A busy", "T0 held back"],
             ),
-            "noc" => (
+            CounterSet::Noc => Self::of_named(
                 &[],
                 &[
                     (0, niu::READ_WORDS),
@@ -125,22 +153,19 @@ impl CounterTable {
                     "NoC1 words sent",
                 ],
             ),
-            other => {
-                return Err(format!(
-                    "no counter set {other:?}: compute, pack, unpack or noc"
-                ))
-            }
-        };
-        let mut table = CounterTable::of_counters(counters, niu_reads)
-            .map_err(|e| format!("counter set {set:?} refused at {e}"))?;
-        table.names[0] = "cycles";
-        for (n, &name) in table.names[1..].iter_mut().zip(names) {
-            *n = name;
         }
-        Ok(table)
     }
 
-    /// What each read counts ([`CounterTable::named`]), the wall clock's first.
+    /// [`CounterTable::of_counters`] of a set, and what the summary calls each counter.
+    fn of_named(counters: &[Counter], niu: &[(u8, u8)], names: &[&'static str]) -> Self {
+        let mut table = Self::of_counters(counters, niu)
+            .expect("a set's counters are one a bank, and NC may read them");
+        table.names[0] = "cycles";
+        table.names[1..][..names.len()].copy_from_slice(names);
+        table
+    }
+
+    /// What each read counts ([`CounterTable::of_set`]), the wall clock's first.
     pub fn names(&self) -> &[&'static str] {
         &self.names[..(self.counts & 0xff) as usize]
     }
@@ -170,7 +195,7 @@ impl ProfileReport {
     /// between its samples (units and replays summed), with how far the samples lay from B's
     /// stamps of the same boundaries.
     pub(super) fn counter_table(&self, out: &mut String, t: &TraceSamples) {
-        if t.counters.iter().all(|c| c.pairs == 0) || self.counter_names.len() < 2 {
+        if t.streams.iter().all(|s| s.counts.pairs == 0) || self.counter_names.len() < 2 {
             return;
         }
         let names = &self.counter_names[1..];
@@ -179,30 +204,25 @@ impl ProfileReport {
         let mut all = NcCounts::default();
         let mut runs = 0;
         let mut distinct: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
-        for (((o, c), r), us) in t
-            .ops
-            .iter()
-            .zip(&t.counters)
-            .zip(&t.counter_runs)
-            .zip(&t.counter_units)
-        {
+        for (o, streams) in t.ops.iter().zip(&t.streams) {
+            let c = &streams.counts;
             if c.pairs == 0 && c.unpaired == 0 {
                 continue;
             }
             let e = labels.entry(o.label).or_default();
             e.0 += 1;
             e.1.add(c);
-            e.2 += r;
-            e.3.extend(us);
+            e.2 += streams.runs;
+            e.3.extend(&streams.sampled);
             all.add(c);
-            runs += r;
-            distinct.extend(us);
+            runs += streams.runs;
+            distinct.extend(&streams.sampled);
         }
         // The units that streamed any op of the trace in the replays kept.
         let streamed = t
-            .pipe_batches
+            .streams
             .iter()
-            .flat_map(|b| b.iter().map(|u| u.0))
+            .flat_map(|s| s.first.iter().map(|u| u.unit))
             .collect::<std::collections::BTreeSet<u16>>()
             .len();
         let _ = write!(
@@ -269,9 +289,9 @@ impl ProfileReport {
         out.push_str("\tbegin_after\tend_before\tmisses\n");
         for (&id, t) in &self.traces {
             let source = name(id);
-            for (i, (o, units)) in t.ops.iter().zip(&t.pipe_batches).enumerate() {
-                for (u, _, _, _, nc) in units {
-                    let c = &nc.counters;
+            for (i, (o, streams)) in t.ops.iter().zip(&t.streams).enumerate() {
+                for unit in &streams.first {
+                    let (u, c) = (unit.unit, &unit.nc.counters);
                     if c.pairs == 0 && c.unpaired == 0 {
                         continue;
                     }

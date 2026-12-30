@@ -121,8 +121,8 @@ pub fn pipeline<T: Transport>(
                 println!("{roles}");
             }
         };
-        for samples in &t.pipes {
-            let Some(sample) = samples.first() else {
+        for streams in &t.streams {
+            let Some(sample) = streams.samples.first() else {
                 continue;
             };
             line("slowest unit", &sample.slowest, 1);
@@ -163,29 +163,27 @@ pub fn pipeline<T: Transport>(
                 );
             }
         }
-        for op in &t.pipe_batches {
-            for (u, since, arrive, batches, nc) in op {
-                if picked.contains(&(*u as usize)) {
-                    let p = PipeStats::of(*since, *arrive, batches).with_nc(*nc);
-                    line(&format!("unit {u}"), &p, 1);
-                }
+        for b in t.streams.iter().flat_map(|s| &s.first) {
+            if picked.contains(&usize::from(b.unit)) {
+                line(&format!("unit {}", b.unit), &b.stats(), 1);
             }
         }
         if ranked > 0 {
-            for (k, op) in t.pipe_batches.iter().enumerate() {
+            for (k, op) in t.streams.iter().enumerate() {
                 let Some(info) = t.ops.get(k) else {
                     continue;
                 };
                 let units: Vec<UnitRead> = op
+                    .first
                     .iter()
-                    .map(|(u, since, arrive, batches, nc)| {
-                        let tile = tiles.get(*u as usize);
+                    .map(|b| {
+                        let tile = tiles.get(usize::from(b.unit));
                         UnitRead {
-                            unit: *u,
+                            unit: b.unit,
                             at: tile.map_or((0, 0), |t| (t.x(), t.y())),
-                            stats: PipeStats::of(*since, *arrive, batches).with_nc(*nc),
+                            stats: b.stats(),
                             channels: info
-                                .unit_bytes(*u)
+                                .unit_bytes(b.unit)
                                 .map_or([0; CHANNELS], |b| b.span_channels()),
                         }
                     })

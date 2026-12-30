@@ -305,20 +305,20 @@ where
         // Refilled while the cards run, before any sync a card's session deferred: a sync
         // would wait for exchanges whose transfers are not yet written.
         let all_issued = issued.iter().all(|r| r.is_ok());
-        let streamed = match all_issued {
-            true => self.stream(&mut streams),
-            false => Err(MeshError::Refused(
-                "a card's replay was not issued: its streamed sender list stopped".into(),
-            )),
+        let exchanged = if all_issued {
+            self.stream(&mut streams)
+        } else if lists.iter().any(Option::is_some) {
+            // The cards that did issue wait for exchanges the others will not ring.
+            Err(MeshError::Refused(
+                "a card's replay was not issued: the others' exchanges were cancelled".into(),
+            ))
+        } else {
+            Ok(())
         };
-        let streamed = match streamed {
-            Err(e) if streams.iter().any(Option::is_some) => {
-                self.abort_exchanges();
-                self.stopped = Some(e.to_string());
-                Err(e)
-            }
-            _ => Ok(()),
-        };
+        if let Err(e) = &exchanged {
+            self.abort_exchanges();
+            self.stopped = Some(e.to_string());
+        }
         for (s, st) in streams.iter().enumerate() {
             if let Some(st) = st {
                 self.lanes[s].streamed = Some(st.stats());
@@ -338,8 +338,8 @@ where
         }
         // A card whose replay was not issued says why; otherwise a failed stream does.
         match all_issued {
-            true => streamed.and(first),
-            false => first.and(streamed),
+            true => exchanged.and(first),
+            false => first.and(exchanged),
         }
     }
 }

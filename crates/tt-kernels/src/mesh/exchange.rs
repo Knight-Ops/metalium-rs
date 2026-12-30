@@ -63,7 +63,7 @@ impl<T: Transport> Mesh<T> {
         Ok(())
     }
 
-    /// Refused once the senders stopped at a failed streamed replay
+    /// Refused once the senders stopped at a failed replay
     /// ([`MeshError::Stopped`]).
     pub fn usable(&self) -> Result<()> {
         match &self.stopped {
