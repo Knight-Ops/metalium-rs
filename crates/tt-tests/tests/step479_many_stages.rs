@@ -16,11 +16,12 @@ use burn::tensor::{Int, Tensor, TensorData};
 use burn_tt::snapshot::{self, Identity};
 use burn_tt::{LayoutSpec, TtBackend, TtDevice};
 use tt_models::generate::{
-    choose_on_host, Draws, FixedShapeCache, FixedShapeDecoder, Sampler, Shapes, TracedGenerator,
+    choose_on_host, Draws, FixedShapeCache, FixedShapeDecoder, Prompted, Sampler, Shapes,
+    TracedGenerator,
 };
 use tt_models::parallel::{Echo, Link, RingLink, ShardSpec};
 use tt_models::pipeline::{
-    Enter, Fed, Left, Prompted, Schedule, ShardedDecoder, StagedDecoder, TracedPipeline,
+    Enter, Fed, Left, Schedule, ShardedDecoder, StagedDecoder, TracedPipeline,
 };
 use tt_tests::burn_device::{with_mesh_group, Config};
 

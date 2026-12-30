@@ -10,14 +10,10 @@ use super::super::sharded::ShardedGlimmer;
 use super::plan::Plan;
 use super::{by_card, native_state, on_each, Passed, Set, Traced};
 use crate::generate::{
-    clear_unprotected_programs, float, greedy, GenerateError, Key, TracedBackend,
+    clear_unprotected_programs, float, greedy, landed, names, snapshot_point, try_read,
+    GenerateError, Key, TracedBackend,
 };
 use crate::parallel::with_reuse_on;
-
-/// The name in a snapshot of set `i`'s trace of `key`.
-fn kept_name(i: usize, key: Key) -> String {
-    format!("{i} {key:?}")
-}
 
 impl<'m, B: TracedBackend> Traced<'m, B> {
     /// Capture every pass `plan` names, under the performance contract.
@@ -30,20 +26,9 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         }
         burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
             let devices = model.devices();
-            let landed = |what: &str| -> Result<(), GenerateError> {
-                for d in &devices {
-                    B::sync(d).map_err(|e| GenerateError::Refused(format!("{what}: {e:?}")))?;
-                }
-                Ok(())
-            };
             // Where a build that is the last one's begins, that one's traces are put back in its place.
-            let point = match model.snapshot_identity() {
-                Some(of) if burn_tt::snapshot::enabled() => {
-                    landed("the weights")?;
-                    Point::here(&devices, &of, &format!("{plan:?}"))
-                }
-                _ => None,
-            };
+            let of = model.snapshot_identity();
+            let point = snapshot_point::<B>(of, &format!("{plan:?}"), &devices)?;
             if let Some(point) = &point {
                 if let Some(kept) = point.restore(&[Self::named(plan)]) {
                     if let Some(traced) = Self::put_back(model, plan, &devices, kept)? {
@@ -53,7 +38,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             }
             let built = Self::build(model, plan)?;
             if let Some(point) = point {
-                landed("the traces' build")?;
+                landed::<B>(&devices, "the traces' build")?;
                 built.save_build(point);
             }
             Ok(built)
@@ -85,7 +70,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         let of = |i| {
             Self::keys(plan, i)
                 .into_iter()
-                .map(move |key| kept_name(i, key))
+                .map(move |key| names::trace_in(i, key))
         };
         (0..Self::sets_of(plan)).flat_map(of).collect()
     }
@@ -101,7 +86,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         let traces: Vec<_> = sets
             .flat_map(|(i, set)| {
                 let traces = set.traces().into_iter();
-                traces.map(move |(key, t)| (kept_name(i, key), t))
+                traces.map(move |(key, t)| (names::trace_in(i, key), t))
             })
             .collect();
         point.save(&tensors, &traces);
@@ -130,7 +115,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         let mut sets = Vec::with_capacity(n);
         for i in 0..n {
             let keys = Self::keys(plan, i);
-            let named = keys.iter().map(|&key| (key, kept_name(i, key)));
+            let named = keys.iter().map(|&key| (key, names::trace_in(i, key)));
             sets.push(Set::new(devices, on_cards())?.with_traces(named, &mut kept)?);
         }
         let rings = match plan.slots {
@@ -172,20 +157,20 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             let positions = on_each::<B, 1>(vec![0; slots], [slots], &devices).0;
             let (stepped, _) = model.step(&tokens, &positions, c, &model.cache(c, slots, c));
             for y in y.into_iter().chain(stepped) {
-                let _ = y.into_data();
+                try_read(y)?;
             }
             for &rows in &plan.checks {
                 let tokens = on_each::<B, 2>(vec![0; slots * rows], [slots, rows], &devices).0;
                 let (y, _) = model.step(&tokens, &positions, c, &model.cache(c, slots, c));
                 for y in y {
-                    let _ = y.into_data();
+                    try_read(y)?;
                 }
             }
             for &rows in &plan.rounds {
                 let last = on_each::<B, 1>(vec![0; slots], [slots], &devices).0;
                 let cache = model.cache(c, slots, c);
                 for y in model.round(&last, &positions, rows, c, &cache).logits {
-                    let _ = y.into_data();
+                    try_read(y)?;
                 }
             }
         }
@@ -215,8 +200,8 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         let mut sets = Vec::new();
         for (i, cache) in caches.iter().enumerate() {
             let mut set = Set::new(&devices, native_state(cache.state().to_vec()))?;
-            let model = std::any::type_name::<ShardedGlimmer<B>>();
-            set.set_plan_name(format!("{model}, set {i} of {}", caches.len()));
+            let part = format_args!("set {i} of {}", caches.len());
+            set.set_plan_name(names::plans::<ShardedGlimmer<B>>(part));
             sets.push(set);
         }
         let last = sets.len() - 1;

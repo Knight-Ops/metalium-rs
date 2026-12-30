@@ -1,7 +1,7 @@
-/* Link script for the T2 role image: at T2's default reset PC
- * (SoftReset.md:118-123), so it needs no override and coexists with the T0 image
- * at 0x6000 and the other role images. LENGTH stops at the next core's default
- * reset PC (0x12000, NC), for the reason link.x gives. */
+/* Link script for the images loaded at T2's default reset PC (SoftReset.md:118-123), which need no
+ * override: the guarded role runner and the probes, never loaded beside the mover (the role images have
+ * their own slots, `tt_isa::l1::roles`). LENGTH stops at the next core's default reset PC (0x12000, NC), for
+ * the reason link.x gives. */
 MEMORY
 {
   L1    (rwx) : ORIGIN = 0x0000E000, LENGTH = 0x4000

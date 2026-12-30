@@ -84,6 +84,7 @@ extern "Rust" {
 unsafe extern "C" fn main_trampoline() -> ! {
     noc::reset();
     set_status(status::RUNNING);
+    // SAFETY: every binary defines it with this signature, and it runs once, here.
     unsafe { firmware_main() }
 }
 
@@ -94,6 +95,7 @@ unsafe extern "C" fn main_trampoline() -> ! {
 /// `offset` must be within L1 and 4-byte aligned.
 #[inline]
 pub unsafe fn l1_write32(offset: u64, value: u32) {
+    // SAFETY: the caller guarantees an aligned word of L1, where a core's address is the offset.
     unsafe { write_volatile(offset as *mut u32, value) }
 }
 
@@ -104,6 +106,7 @@ pub unsafe fn l1_write32(offset: u64, value: u32) {
 /// As [`l1_write32`].
 #[inline]
 pub unsafe fn l1_read32(offset: u64) -> u32 {
+    // SAFETY: as `l1_write32`.
     unsafe { read_volatile(offset as *const u32) }
 }
 
@@ -241,7 +244,7 @@ pub fn spin() -> ! {
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! {
+fn panic(info: &PanicInfo<'_>) -> ! {
     // The message is discarded: formatting it needs an allocator-free `Write`
     // implementation and several KiB of code, on a core with 4 KiB of stack. The
     // panic *location* is what debugging actually needs, and the code below stands

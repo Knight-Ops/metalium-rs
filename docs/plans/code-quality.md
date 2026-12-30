@@ -38,10 +38,10 @@ Baseline measured across **591,276 LOC** (18 workspace crates + excluded `tt-fir
 | Category | Current state |
 |---|---|
 | **God files** | Files that do several jobs: `cargo xtask check-quality --list` names every file over 1,000 lines, and `xtask/quality-ratchet.toml` holds those over 2,500 with a reason each. |
-| **Soundness & safety (P0)** | One gap: a mesh group's `CardBuffers` points into engines that are also used through `&mut` (`W3.D`). 39 `static mut`s in the firmware (`W1.B`). Undocumented `unsafe`: 53 in the firmware, 25 on the host. |
+| **Soundness & safety (P0)** | One gap: a mesh group's `CardBuffers` points into engines that are also used through `&mut` (`W3.D`). Undocumented `unsafe`: 25 on the host. |
 | **Structural perf debt** | `Session::replay_inner` clones ~120 `Vec`s (~123 heap allocs/replay) to fight borrow-checker conflicts on the 145-field struct; `burn-tt/src/server/queue.rs::submit` allocates 2 `Box<dyn FnOnce>` closures, locks 5–6 global `Mutex`es, and calls `Instant::now()` 3× per op. |
 | **Trait deficit & duplication** | `tt-kernels` has **2 traits in 157.5k LOC** (`OpPadding`, `Microkernel`); `burn-tt` repeats 6× per-op `Engine` boilerplate and **35× `fn cast` (`Box<dyn Any>`)**; `tt-models` has 4 parallel traced runners (~8.6k LOC) with no shared trait, 6–7× duplicated `Mlp`/`RmsNorm`/`ToF32`/mmap-loader/KV-cache blocks, and two 400+ LOC copies of `ExpertBank`; `tt-serve` has 13+ `enum Model` switch tables. |
-| **Lints & CI gaps** | Three lints of `[workspace.lints]` still at `allow`, by sites on the host and in the firmware: `elided_lifetimes_in_paths` (90 and 1), `undocumented_unsafe_blocks` (25 and 51), `unsafe_op_in_unsafe_fn` (0, denied there, and 39); **330 allowed Clippy lints** (252 `too_many_arguments` up to 18 params, which the ratchet counts by themselves outside tests; 37 `type_complexity`); 245 functions over the 120 lines of `clippy.toml` (`too_many_lines`, off). |
+| **Lints & CI gaps** | Three lints of `[workspace.lints]` still at `allow`, by sites on the host: `elided_lifetimes_in_paths` (90), `undocumented_unsafe_blocks` (25), `unsafe_op_in_unsafe_fn` (0, denied there); **330 allowed Clippy lints** (252 `too_many_arguments` up to 18 params, which the ratchet counts by themselves outside tests; 37 `type_complexity`); 245 functions over the 120 lines of `clippy.toml` (`too_many_lines`, off). |
 | **Panics, config & globals** | 1,208 non-test `.unwrap()`s, 25 non-test `.expect()`s and 5 `panic!()`s and their kin where outside input is read (`cargo xtask check-quality --list`); **151 non-test `env::var` reads** (56 `tt-kernels`, 36 `burn-tt`, 16 `xtask`, 43 in the other crates that have any); ~240+ non-test statics/thread-locals across `tt-kernels` (~185) and `burn-tt` (~57+); 132 unconditional `pub fn probe_*` hooks in `tt-kernels`. |
 | **Tests & tooling drag** | `tt-tests` builds **459 standalone integration test binaries** (208k LOC; 41–107 GB `target/debug`, forcing CI to delete ~20 GB of runner SDKs) with **169 copy-pasted `with_session` helpers**; `xtask` (19.9k LOC) has 8 manual CLI parsers, 3 JSON parsers (one with a UTF-8 slice panic), 27 `Command::new` sites, and missing card lock in `conformance --silicon`. |
 
@@ -88,16 +88,9 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
 - **Left on purpose:** `expand_for` (`dm/record/expand.rs`) stays one function: a function a record, all `#[inline(always)]`, made both movers' images larger and moved their hot code. `L1Addr`, `MoverEntry` and enums for op and status words have no user that they would make safer: the words are matched beside raw list and L1 words. The `u32` encoders of `sfpu.rs` stay beside the typed layer in `tt-kernels/src/sfpu`. A `READ` or `WRITE` with words 6 or 7 set is not refused: the check would sit on the movers' hottest path.
 - **Gate:** `cargo test -p tt-isa`, `cargo clippy -p tt-isa --all-targets -- -D warnings`, `cargo xtask gen-isa --check`, `cargo xtask gen-cfg --check`, `cargo xtask fw-size`.
 
-### `W1.B` — `tt-firmware` & `tt-firmware-images` modularization, `LocalCell` & `SAFETY:` hygiene
+### `W1.B` — `tt-firmware` & `tt-firmware-images`: `tt-isa`'s types in the mover
 - **Owned files:** `crates/tt-firmware/src/**`, `crates/tt-firmware-images/src/**`, `crates/tt-firmware-images/build.rs`.
-- **Scope:**
-  - Turn `mover.rs` and the 15 files of `mover/` it takes in with `include!` into a proper generic/`const`-generic library module: each file becomes a `mod` with its own `use`s, and `M` and `GATHER_PROBE`, which the binaries define, become its parameters. A module path moves the code (silicon-operating-notes, "RISCV B's code placement"), so this needs timing on silicon. Call `Mover::permits` inside `exec` (removing duplicated 24/5-op `matches!` tables) and unify `run_loop` with `run_entries_based`.
-  - `bin/eth_e1/`: unify the `txq_*` helpers (`link.rs`) and the duplicate quiesce loops (in `ring_main` and `firmware_main`); replace raw `(u8, u8, u32)` with `Endpoint` (removing the `type_complexity` allow in `transfer.rs`); eliminate both runtime `unreachable!()` calls (`link.rs`).
-  - Unify the 5 NIU request writers (`noc.rs`) and the 5 `rd`/`wr` copies; a `stream.rs` for `run_stream` and `push_body` beside `corpus.rs`'s other parts moves the role images' code.
-  - Migrate the remaining 39 `static mut` globals (31 in `mover/`, 5 in `noc.rs`, 3 in `corpus.rs`) to `LocalCell<T>` (`cell.rs`), one cell a field where fields are set apart (silicon-operating-notes, "RISCV B's image budget").
-  - Add `// SAFETY:` comments to all ~65 undocumented `unsafe` blocks, fix `fused.rs:43` `asm!("nop")` options, and flip `undocumented_unsafe_blocks = "deny"` in firmware.
-  - Add `TxnId::from_const<const N: u8>()` to remove all 9 `const` panics; remove stale `too_many_arguments` on `issue_host` (`noc.rs`) and the remaining 8.
-  - Deduplicate `tt-firmware-images` `BINARIES`/`ENTRIES` lists and gate ~15 dev/probe images behind a feature so shipped builds do not embed them.
+- **Scope:** once `W1.A` has them, take `DmError` (for the `Result<(), u32>` of every function of `mover/`), `L1Addr`, `dm::Op` and `eth::mover::Event`. The mover's code moves with it: compare the images, and time them on silicon (silicon-operating-notes, "RISCV B's code placement").
 - **Gate:** Firmware clippy (default + `--features profile`), `cargo xtask fw-size` (**>= 4 KiB** free `profile dm_b`, **>= 2 KiB** free `profile dm_nc`), `step172_encoded_reads`, `step173_mover_differential`, `step12_mnist`.
 
 ### `W1.C` — `tt-device`, `tt-kmd` & `tt-layout` zero-alloc MMIO, error ergonomics & deduplication
@@ -272,14 +265,6 @@ Merge `W3.A`–`W3.E`; update `xtask/quality-ratchet.toml`; run `gen-burn-ops --
 - **Scope:** Replace the 5 process-wide atomics in `moe.rs` with `MoeConfig` (gates set them between models of one process); 7 `too_many_arguments` (`attention_sinks.rs` 2, `delta_bound.rs` 4, `fp8.rs` 1); `parallel.rs` `single_range_in_vec_init`.
 - **Gate:** `cargo test -p tt-models --lib`.
 
-### `W4.B` — `tt-models` unified `TracedDecoder` trait + `generate/` & `pipeline/` split
-- **Owned files:** `crates/tt-models/src/{generate.rs,generate/**}`, `crates/tt-models/src/{pipeline.rs,pipeline/**}`, `crates/tt-models/src/batched.rs`.
-- **Scope:**
-  - Define `pub trait TracedDecoder` + shared snapshot `Point`/`SampledChoices`/`Shapes`/prefix-recall helpers unifying `TracedGenerator`, `TracedPipeline`, and (in `W5.C`) `glimmer::traced::Traced`.
-  - Break up `Stage::build` (276L, `pipeline/stage.rs`) and `TracedGenerator::build_under` (220L, `generate/traced/build.rs`).
-  - Replace `SamplerTraces` `(usize, bool, bool)` tuple key with `SamplerKey` struct; replace 56 prod `unwrap`/`expect`/`unreachable` with `GenerateError`; fix the misattached doc comment on `a_host_draw_follows_the_cut_distribution` (`generate/tests.rs`; it is `rows_made_ahead_are_the_rows_made_in_turn`'s); centralize `TT_MODELS_TRACE`/`TT_CHUNK_REUSE` in `ModelsConfig`.
-- **Gate:** `cargo test -p tt-models --lib`.
-
 ### `W4.C` — `tt-quant` on the shared loader
 - **Owned files:** `crates/tt-quant/src/**`.
 - **Scope:** Once `W4.A`'s loader is in `tt-models::load`, use its file mapping in `src/files.rs` (`map`) and its tensor lookup in `src/bank.rs` and `src/checkpoint.rs`.
@@ -309,7 +294,7 @@ Merge `W4.A`–`W4.E`; update `xtask/quality-ratchet.toml`; verify workspace bui
 
 ### `W5.C` — `tt-models` (`glimmer`)
 - **Owned files:** `crates/tt-models/src/glimmer.rs`, `crates/tt-models/src/glimmer/**`, `crates/tt-models/src/bin/glimmer_acceptance.rs`.
-- **Scope:** Make the sharded load (`glimmer/sharded`) end when builds are stopped, and adopt `W4.B` `TracedDecoder` (deduplicating snapshot/prefix/sampling logic in `glimmer/traced.rs` and `glimmer/traced/{build,slots,steps}.rs`); replace 17 prod `unwrap()`/`expect()` in `glimmer.rs` and 6 `too_many_arguments`/`type_complexity`.
+- **Scope:** Make the sharded load (`glimmer/sharded`) end when builds are stopped; replace 17 prod `unwrap()`/`expect()` in `glimmer.rs` and 6 `too_many_arguments`/`type_complexity`.
 - **Gate:** `cargo test -p tt-models --lib` + Glimmer unit checks.
 
 ### `W5.D` — `tt-serve` `ModelSpec` trait, typed errors & unified protocol envelopes

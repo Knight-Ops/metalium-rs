@@ -1,16 +1,31 @@
-// One list entry, whatever its op.
+//! One list entry, whatever its op.
 
-/// Run one list entry: plain entries are issued without waiting; a transposed
-/// read waits for its own tile before rearranging it; a kernel or a wait entry
-/// first waits for everything before it.
-#[link_section = ".text.hot"]
-fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
-    // Reject the other mover's ops with explicit `const IS_NC` opcode lists before `Entry::decode`
-    // (which is inlined here) so LLVM dead-code-eliminates every decode branch this mover never
-    // runs. Unknown/retired ops fall through to `Entry::decode` and report `error::OP`.
-    if IS_NC
-        && matches!(
-            w[0],
+use super::barrier::{barrier, ARRIVE, SPLIT, SPLIT_BUILT, WHOLE};
+use super::barrier_stamps::{barrier_done, barrier_met};
+use super::list::DEAD;
+use super::op_kinds::OP_KINDS_LEN;
+use super::prefetch::{prefetch_cap, pump, pump_finish, PUMP_TURN};
+use super::reads::{host_move, read_l1, read_l1_at};
+use super::replay::{pair_call, CALL_BASE};
+use super::roles::{await_roles, kernel, launch};
+use super::stamps::{wait_begin, wait_end, STAMPS};
+use super::tiles::{
+    broadcast_col0_from_scratch, copy_words, fill, tile_layout, transpose_from_scratch,
+};
+use super::totals::{land, nc_clock, nc_waited, since_now, spent, spent_at, TOTALS, TOTALS_BUILT};
+use super::writes::{credit, issue, issue_l1_write, multicast_l1, run};
+use super::{rd, reader_only, wr, IS_NC, PREFETCH_TXN, TXN};
+use crate::M;
+use tt_firmware::{noc, publish};
+use tt_isa::dm::{self, op, Descriptor, Entry, Transform};
+
+/// Whether `op` is one of the other mover's alone. Constant lists, not `Mover::permits`: with them
+/// the compiler drops every branch of `Entry::decode` this mover never runs (it is inlined in
+/// [`exec`]), and an op that is no op at all is left for `decode` to call `error::OP`.
+const fn refused(op: u32) -> bool {
+    if IS_NC {
+        matches!(
+            op,
             op::READ
                 | op::READ_TRANSPOSED
                 | op::READ_BROADCAST_COL
@@ -36,15 +51,27 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
                 | op::FILL_HALFWORDS
                 | op::LOOP
         )
-    {
-        return Err(dm::error::DIRECTION);
-    }
-    if !IS_NC
-        && matches!(
-            w[0],
+    } else {
+        matches!(
+            op,
             op::WRITE | op::WRITE_L1 | op::WRITE_L1_MCAST | op::CHECK_FLAGS | op::COMPACT
         )
-    {
+    }
+}
+const _: () = {
+    let mut op = 0;
+    while op <= OP_KINDS_LEN {
+        assert!(!(refused(op) && M.permits(op)), "refused and permitted");
+        op += 1;
+    }
+};
+
+/// Run one list entry: plain entries are issued without waiting; a transposed
+/// read waits for its own tile before rearranging it; a kernel or a wait entry
+/// first waits for everything before it.
+#[link_section = ".text.hot"]
+pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
+    if refused(w[0]) {
         return Err(dm::error::DIRECTION);
     }
     // B's peer read skips the general decode, as a GDDR read skips `exec` ([`read_l1`]).
@@ -52,7 +79,17 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
         return read_l1(me, &w);
     }
     match Entry::decode(usable, w)? {
-        Entry::IndexPick { indices, source, output, bound, first, rows, bytes, columns, tiles } => {
+        Entry::IndexPick {
+            indices,
+            source,
+            output,
+            bound,
+            first,
+            rows,
+            bytes,
+            columns,
+            tiles,
+        } => {
             reader_only()?;
             land();
             publish();
@@ -63,15 +100,23 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
                 for r in 0..rows {
                     let at = dm::face_index(r as usize, c as usize) as u64;
                     let index = rd(indices as u64 + dm::TILE_DATA + at * 4);
-                    if index >= bound { return Err(dm::error::DOMAIN); }
+                    if index >= bound {
+                        return Err(dm::error::DOMAIN);
+                    }
                 }
             }
-            let slot = if bytes == 2 { dm::BF16_TILE_SLOT } else { dm::TILE_SLOT };
+            let slot = if bytes == 2 {
+                dm::BF16_TILE_SLOT
+            } else {
+                dm::TILE_SLOT
+            };
             for c in 0..columns {
                 for r in 0..rows {
                     let dst = dm::face_index(r as usize, c as usize) as u64;
                     let index = rd(indices as u64 + dm::TILE_DATA + dst * 4);
-                    if index < first || index - first >= 32 * tiles { continue; }
+                    if index < first || index - first >= 32 * tiles {
+                        continue;
+                    }
                     let (t, j) = ((index - first) / 32, (index - first) % 32);
                     let src = dm::face_index(r as usize, j as usize) as u64;
                     let from = source as u64 + t as u64 * slot + dm::TILE_DATA + src * bytes as u64;
@@ -81,9 +126,15 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
                     // face indices.
                     unsafe {
                         if bytes == 2 {
-                            core::ptr::write_volatile(to as *mut u16, core::ptr::read_volatile(from as *const u16));
+                            core::ptr::write_volatile(
+                                to as *mut u16,
+                                core::ptr::read_volatile(from as *const u16),
+                            );
                         } else {
-                            core::ptr::write_volatile(to as *mut u32, core::ptr::read_volatile(from as *const u32));
+                            core::ptr::write_volatile(
+                                to as *mut u32,
+                                core::ptr::read_volatile(from as *const u32),
+                            );
                         }
                     }
                 }
@@ -112,7 +163,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             publish();
             spent(dm::b_totals::What::Copy, since);
             if TOTALS_BUILT {
-                totals().sums[dm::b_totals::What::Words as usize] += reps * count;
+                TOTALS.add(dm::b_totals::What::Words as usize, reps * count);
             }
         }
         Entry::Buffer {
@@ -144,7 +195,10 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             tt_firmware::dataflow::released(target, which)?;
             // The slot's next user waits for the compute cores, or for NC.
             let packed = matches!(which, tt_isa::dataflow::Release::Packed);
-            spent_at(dm::b_totals::What::Written as usize + packed as usize, since);
+            spent_at(
+                dm::b_totals::What::Written as usize + packed as usize,
+                since,
+            );
         }
         Entry::PairCall {
             reader,
@@ -152,7 +206,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             capacity,
         } => {
             reader_only()?;
-            let generation_base = unsafe { CALL_BASE };
+            let generation_base = CALL_BASE.get();
             pair_call(me, usable, reader, writer, capacity, generation_base)?;
         }
         Entry::Move {
@@ -276,7 +330,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             noc::wait(TXN);
             publish();
             // SAFETY: one core, no interrupts.
-            let phase = if SPLIT_BUILT && unsafe { SPLIT } {
+            let phase = if SPLIT_BUILT && SPLIT.get() {
                 ARRIVE
             } else {
                 WHOLE
@@ -297,11 +351,12 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             reader_only()?;
             // The word landed before its batch's `CB` push, an earlier batch's: nothing to wait for.
             let dead = tt_isa::dataflow::dead(rd(at as u64), bound);
-            // SAFETY: one core, no interrupts.
-            unsafe { DEAD = dead };
+            DEAD.set(dead);
         }
         Entry::CheckFlags { slot, rows, cols } => {
-            if !IS_NC { return Err(dm::error::DIRECTION); }
+            if !IS_NC {
+                return Err(dm::error::DIRECTION);
+            }
             // The packet's ready credit follows pack retirement. Fence the
             // SFPU-generated status tile before validating it; no tensor
             // arithmetic or host intermediate download is involved.
@@ -316,7 +371,9 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             }
         }
         Entry::Compact(c) => {
-            if !IS_NC { return Err(dm::error::DIRECTION); }
+            if !IS_NC {
+                return Err(dm::error::DIRECTION);
+            }
             // As `CHECK_FLAGS`: the packed flags are visible first, and the slid datums before
             // the writes that follow read them.
             publish();
@@ -370,7 +427,12 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             publish();
             spent_at(dm::b_totals::What::Loops as usize, since);
         }
-        Entry::Fill { value, param, dst, halfwords } => {
+        Entry::Fill {
+            value,
+            param,
+            dst,
+            halfwords,
+        } => {
             reader_only()?;
             // The tile it fills may still be arriving.
             land();
@@ -385,4 +447,4 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
 
 /// What [`exec`] returns for a valid `CALL`, which only [`run_list_at`] runs:
 /// no `dm::error` code.
-const IS_CALL: u32 = u32::MAX;
+pub(super) const IS_CALL: u32 = u32::MAX;

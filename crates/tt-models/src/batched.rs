@@ -30,9 +30,9 @@ use burn::tensor::{DType, Int, Tensor, TensorData, TensorPrimitive};
 use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, Tt, TtBackend, TtDevice, TtTensor};
 
 use crate::generate::{
-    argmax, check_request, chunk_inputs, float, greedy, index, input, padded, schedule,
-    with_chunk_reuse, FixedShapeCache, FixedShapeDecoder, GenerateError, Generation, Key, Shapes,
-    TracedBackend, TracedGenerator,
+    argmax, check_request, check_room, chosen_on_card, chunk_inputs, index, input, names,
+    native_state, padded, schedule, try_read, with_chunk_reuse, FixedShapeCache, FixedShapeDecoder,
+    GenerateError, Generation, Key, Shapes, TracedBackend, TracedGenerator,
 };
 
 /// The most rows a chunk of every sequence's prompt takes, `n c` (`n` sequences of `c` tokens).
@@ -170,7 +170,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedBatch<'m, M, B> {
             let (l, state) = model.step(column(&zeros, device), index(0, device), len, &cache);
             cache.set_state(state);
             vocab = l.dims()[1];
-            let _ = l.into_data();
+            try_read(l)?;
         }
         let chunks = Self::chunk_keys(shapes, batch);
         for &(c, len) in &chunks {
@@ -182,32 +182,18 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedBatch<'m, M, B> {
                 &cache,
             );
             cache.set_state(state);
-            let _ = l.into_data();
+            try_read(l)?;
         }
-        let mut traces = SharedStateTraces::new(cache.state().into_iter().map(float).collect())?;
-        traces.set_plan_scope({
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            (
-                std::any::type_name::<M>(),
-                model as *const M as usize,
-                batch,
-            )
-                .hash(&mut h);
-            h.finish()
-        });
-        traces.set_plan_name(format!("{}, batch {batch}", std::any::type_name::<M>()));
+        let mut traces = SharedStateTraces::new(native_state(cache.state()))?;
+        traces.set_plan_scope(names::plan_scope(model, batch));
+        traces.set_plan_name(names::plans::<M>(format_args!("batch {batch}")));
         for &len in &shapes.steps {
             let tokens = column::<B>(&zeros, device);
             let position = index::<B>(0, device);
             let (tp, pp) = (input(&tokens), input(&position));
             traces.capture(Key::Step(len), &[&tp, &pp], || {
                 let (y, state) = model.step(tokens.clone(), position.clone(), len, &cache);
-                let next = greedy(y.clone());
-                (
-                    vec![float(y), B::int_native(next.into_primitive())],
-                    state.into_iter().map(float).collect(),
-                )
+                (chosen_on_card(y), native_state(state))
             })?;
         }
         // Each chunk writes every sequence's rows into its own block of the batch's cache: the
@@ -221,11 +207,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedBatch<'m, M, B> {
                 traces.capture(Key::Chunk { c, len }, &[&tp, &sp, &lp], || {
                     let (y, state) =
                         model.chunk(tokens.clone(), start.clone(), last.clone(), len, &cache);
-                    let next = greedy(y.clone());
-                    (
-                        vec![float(y), B::int_native(next.into_primitive())],
-                        state.into_iter().map(float).collect(),
-                    )
+                    (chosen_on_card(y), native_state(state))
                 })?;
             }
             Ok(())
@@ -399,12 +381,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedBatch<'m, M, B> {
 
     fn step_trace(&self, position: usize) -> Result<&burn_tt::TracedInference, GenerateError> {
         let shapes = self.single.shapes();
-        if position >= shapes.max_len {
-            return Err(GenerateError::Capacity {
-                needed: position + 1,
-                max_len: shapes.max_len,
-            });
-        }
+        check_room(position + 1, shapes.max_len)?;
         self.trace_of(shapes.step_len(position))
     }
 

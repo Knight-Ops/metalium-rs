@@ -96,6 +96,27 @@ fn two_cards(f: impl FnOnce(&mut Setup<'_>)) {
     });
 }
 
+/// Start an NC mover alone on card 0's tile `t`. Its waits also look at what no session has cleared
+/// here: the tile's abort word, and whether its B mover, which these benches do not start, has failed.
+/// L1 keeps both from whatever ran before.
+fn start_nc(
+    s: &mut Setup<'_>,
+    t: tt_isa::noc::NocCoord<tt_isa::noc::Noc0>,
+    dram: &tt_isa::dram::Dram,
+) -> tt_kernels::dm::DataMover<tt_isa::noc::Noc0> {
+    use tt_isa::dm::{self, Mover as DmMover};
+    tt_kernels::channel::prepare(s.a, &s.wa, t, &[]).unwrap();
+    let b = DmMover::B;
+    for word in [
+        b.at(dm::QUEUE_ERROR),
+        b.mailbox + tt_isa::mailbox::offset::STATUS,
+    ] {
+        s.a.write32(&s.wa, t, word, 0).unwrap();
+    }
+    let nc = tt_firmware_images::DM_NC.1;
+    tt_kernels::dm::DataMover::start_on(s.a, &s.wa, t, dram, DmMover::NC, nc).unwrap()
+}
+
 /// Ring `n` more pages (from `done`), wait, and return host us and the
 /// sender's counter span.
 fn run(s: &mut Setup<'_>, m: &Mover, done: u32, n: u32) -> (f64, Option<f64>) {
@@ -479,9 +500,8 @@ fn ring_meter() {
 #[test]
 #[ignore = "benchmark"]
 fn ring_push_throughput() {
-    use tt_isa::dm::Mover as DmMover;
     use tt_kernels::channel::Ring;
-    use tt_kernels::dm::{DataMover, EthWrites, WriteNoc};
+    use tt_kernels::dm::{EthWrites, WriteNoc};
     two_cards(|s| {
         let (p, dst) = (tile(s.a, 3, 4), tile(s.b, 3, 4));
         const SRC: u32 = 0x4_0000;
@@ -490,15 +510,7 @@ fn ring_push_throughput() {
         let data = pattern(LAP as usize, 0x2977);
         s.a.write_fenced(&s.wa, p, u64::from(SRC), &data).unwrap();
         let dram = s.a.dram_grid(&s.wa).unwrap();
-        let mut nc = DataMover::start_on(
-            s.a,
-            &s.wa,
-            p,
-            &dram,
-            DmMover::NC,
-            tt_firmware_images::DM_NC.1,
-        )
-        .unwrap();
+        let mut nc = start_nc(s, p, &dram);
         nc.set_write_noc(s.a, &s.wa, WriteNoc::Noc1).unwrap();
         nc.set_eth_writes(EthWrites::of(&[s.link.a]).unwrap())
             .unwrap();
@@ -879,7 +891,7 @@ fn e1_read_rate() {
 #[test]
 #[ignore = "benchmark"]
 fn nc_write_rate() {
-    use tt_isa::dm::{op, Mover as DmMover};
+    use tt_isa::dm::op;
     use tt_isa::eth::mover::ring;
     use tt_kernels::dm::{DataMover, EthWrites, L1Writes, WriteNoc};
     two_cards(|s| {
@@ -909,15 +921,7 @@ fn nc_write_rate() {
                 let t = tile(s.a, x, y);
                 s.a.write_fenced(&s.wa, t, 0x4_0000, &pattern(16384, u32::from(x)))
                     .unwrap();
-                let mut nc = DataMover::start_on(
-                    s.a,
-                    &s.wa,
-                    t,
-                    &dram,
-                    DmMover::NC,
-                    tt_firmware_images::DM_NC.1,
-                )
-                .unwrap();
+                let mut nc = start_nc(s, t, &dram);
                 nc.set_write_noc(s.a, &s.wa, WriteNoc::Noc1).unwrap();
                 nc.set_eth_writes(EthWrites::of(&[s.link.a]).unwrap())
                     .unwrap();
@@ -1061,7 +1065,7 @@ fn nc_write_rate() {
 fn credit_probe(what: &str, writes: bool, credit_tensix: bool, paced: bool) {
     use tt_isa::dm::{op, Mover as DmMover};
     use tt_isa::eth::mover::ring;
-    use tt_kernels::dm::{DataMover, EthWrites, L1Writes, WriteNoc};
+    use tt_kernels::dm::{EthWrites, L1Writes, WriteNoc};
     two_cards(|s| {
         let _live = Mover::start_ring(
             (s.a, &s.wa),
@@ -1091,15 +1095,7 @@ fn credit_probe(what: &str, writes: bool, credit_tensix: bool, paced: bool) {
         .unwrap();
         s.a.write_fenced(&s.wa, word, u64::from(target), &[0; 16])
             .unwrap();
-        let mut nc = DataMover::start_on(
-            s.a,
-            &s.wa,
-            p,
-            &dram,
-            DmMover::NC,
-            tt_firmware_images::DM_NC.1,
-        )
-        .unwrap();
+        let mut nc = start_nc(s, p, &dram);
         nc.set_write_noc(s.a, &s.wa, WriteNoc::Noc1).unwrap();
         nc.set_eth_writes(EthWrites::of(&[s.link.a]).unwrap())
             .unwrap();

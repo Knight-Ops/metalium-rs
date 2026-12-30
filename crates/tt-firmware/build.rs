@@ -62,11 +62,11 @@ fn main() {
             tt_isa::mailbox::role::BASE + t * tt_isa::mailbox::role::STRIDE,
         );
     }
-    // The `.ttinsn` experiment image, linked as the T1 role image is
-    // (`docs/guide/kernel-fusion.md`). Only when the feature is on: cargo
+    // The `.ttinsn` experiment image, at T1's default reset PC (`docs/guide/kernel-fusion.md`): it is
+    // larger than a role's slot and never loaded beside the mover. Only when the feature is on: cargo
     // refuses link arguments for a binary it is not building.
     if std::env::var_os("CARGO_FEATURE_TTINSN_EXPERIMENT").is_some() {
-        link("ttinsn_t1", "link_role_t1.x", tt_isa::mailbox::MAILBOX_BASE);
+        link("ttinsn_t1", "link_t1.x", tt_isa::mailbox::MAILBOX_BASE);
     }
     // As above: only when the feature that builds it is on.
     if std::env::var_os("CARGO_FEATURE_PROFILE").is_some() {

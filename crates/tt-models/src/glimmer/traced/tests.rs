@@ -1,3 +1,4 @@
+use super::steps::rows_a_slot;
 use super::*;
 
 /// A long prompt's last few tokens go in a large chunk where no small one attends that far, and
@@ -61,4 +62,26 @@ fn a_prompt_resumes_only_where_the_ring_still_holds_the_window() {
         resumed > 300 && over > 100,
         "{resumed} resumed, {over} started over"
     );
+}
+
+/// A build's snapshot is kept under its plan's text: a change of that gives up every one that users have.
+#[test]
+fn a_plan_keeps_its_name_on_disk() {
+    let plan = Plan {
+        rounds: vec![8],
+        ..Plan::for_context(1024, 2, &[128, 960])
+    };
+    assert_eq!(
+        format!("{plan:?}"),
+        "Plan { max_len: 1920, slots: 2, chunks: [128, 960], lens: [1920], checks: [], rounds: [8] }"
+    );
+}
+
+#[test]
+fn a_pass_has_as_many_rows_in_every_slot() {
+    assert!(matches!(rows_a_slot(4, 4), Ok(1)));
+    assert!(matches!(rows_a_slot(8, 4), Ok(2)));
+    for tokens in [0, 3, 6] {
+        assert!(rows_a_slot(tokens, 4).is_err(), "{tokens}");
+    }
 }

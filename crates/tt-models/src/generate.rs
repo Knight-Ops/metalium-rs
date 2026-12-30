@@ -28,17 +28,21 @@ use burn::tensor::backend::Backend;
 use burn::tensor::Tensor;
 use burn_tt::TtError;
 
+mod config;
 mod decoder;
 mod fixed;
 mod host_rows;
 mod kept;
+pub(crate) mod names;
 mod sampled_choices;
 mod sampler;
+mod sequence;
 mod shapes;
 #[cfg(test)]
 mod tests;
 mod trace_io;
 mod traced;
+mod traced_decoder;
 
 pub(crate) use decoder::{eager, eager_tokens};
 pub use decoder::{EagerDecoder, FixedShapeCache, FixedShapeDecoder};
@@ -47,7 +51,7 @@ pub use fixed::generate_fixed;
 pub(crate) use fixed::generate_fixed_cached;
 pub(crate) use host_rows::host_rows;
 pub use host_rows::rows_waited;
-pub(crate) use kept::{cache_over, keeps, sequence, CatchUp, Kept};
+pub(crate) use kept::{cache_over, keeps, CatchUp, Kept};
 pub(crate) use sampled_choices::SampledChoices;
 pub(crate) use sampler::{argmax, choose_allowed, choose_among, Choices};
 pub use sampler::{
@@ -55,17 +59,20 @@ pub use sampler::{
     gumbel_values, sample_layout, Draws, Sampler, SamplerInputs, CUT_HALVINGS, CUT_RESOLUTION,
     DENSE, REACH,
 };
-pub(crate) use shapes::{check_request, padded, schedule_from};
+pub(crate) use sequence::{Earlier, History};
+pub(crate) use shapes::{check_request, check_room, check_slot, padded, schedule_from};
 pub use shapes::{
     probe_refuse_chunks_from, schedule, score_cap, Chunk, Shapes, LARGEST_DEFAULT_CHUNK, LONG_CACHE,
 };
 pub use trace_io::TracedBackend;
 pub(crate) use trace_io::{
-    chunk_inputs, clear_unprotected_programs, float, float_input, ids, index, input, logits,
-    snapshot_point, token, with_chunk_reuse,
+    chosen_on_card, chunk_inputs, clear_unprotected_programs, float, float_input, ids, index,
+    input, landed, logits, native_state, snapshot_point, token, with_chunk_reuse,
 };
 pub(crate) use traced::Key;
 pub use traced::TracedGenerator;
+pub(crate) use traced_decoder::only_slot;
+pub use traced_decoder::{Pick, Prompted, Staging, TracedDecoder};
 
 /// The logits a run of next-token predictions produced.
 #[derive(Debug)]
@@ -100,7 +107,7 @@ impl Generation {
         let t0 = Instant::now();
         self.logits.push(forward()?);
         self.times.push(t0.elapsed());
-        if std::env::var_os("TT_MODELS_TRACE").is_some() {
+        if config::config().trace {
             eprintln!("forward {}: {:.2?}", self.times.len() - 1, t0.elapsed());
         }
         Ok(())
@@ -134,6 +141,30 @@ pub struct Tokens {
     /// time without the profile.
     pub readback: Vec<Duration>,
     pub tokens: Vec<i32>,
+}
+
+impl Tokens {
+    /// `steps` tokens, each timed: `next(step, token)` chooses the one of `step` after `token`, the one
+    /// before it (of step 0, which reads the prompt, no token).
+    pub(crate) fn timed(
+        steps: usize,
+        mut next: impl FnMut(usize, i32) -> Result<i32, GenerateError>,
+    ) -> Result<Self, GenerateError> {
+        let mut out = Self {
+            times: Vec::with_capacity(steps),
+            readback: Vec::with_capacity(steps),
+            tokens: Vec::with_capacity(steps),
+        };
+        let mut token = 0;
+        for step in 0..steps {
+            let (t0, r0) = (Instant::now(), burn_tt::profile::readback_took());
+            token = next(step, token)?;
+            out.times.push(t0.elapsed());
+            out.readback.push(burn_tt::profile::readback_took() - r0);
+            out.tokens.push(token);
+        }
+        Ok(out)
+    }
 }
 
 pub(crate) fn read<B: Backend>(logits: Tensor<B, 2>) -> Vec<f32> {
@@ -182,6 +213,13 @@ impl From<TtError> for GenerateError {
     fn from(e: TtError) -> Self {
         GenerateError::Device(e)
     }
+}
+
+/// Before an eager pass that a build runs ahead of its captures: refused where builds were stopped
+/// (`burn_tt::may_build`), else its time counted as a warm-up's until what is returned is dropped.
+pub(crate) fn warming() -> Result<burn_tt::startup::Span, GenerateError> {
+    burn_tt::may_build()?;
+    Ok(burn_tt::startup::span(burn_tt::startup::Stage::WarmUp))
 }
 
 /// `f` timed as a build event named `label` (`burn_tt::startup::note`), with the tensors it made

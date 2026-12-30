@@ -30,10 +30,11 @@ use pusher::Pusher;
 use totals::{Batches, Totals};
 
 /// The hooks the `.ttinsn` experiment image (`bin/ttinsn_t1.rs`) installs
-/// (`docs/guide/kernel-fusion.md`). Single-threaded: one core runs
-/// this, and the image sets them before the runner starts.
+/// (`docs/guide/kernel-fusion.md`), set before the runner starts.
 #[cfg(feature = "ttinsn-experiment")]
 pub mod experiment {
+    use crate::LocalCell;
+
     /// Push the staged program by other means, returning whether it did.
     /// Arguments: the program's address, its length in words and its block
     /// repeats, as the runner holds them.
@@ -42,16 +43,15 @@ pub mod experiment {
     /// dump.
     pub type AfterRetire = fn();
 
-    pub static mut TRY_PUSH: Option<TryPush> = None;
-    pub static mut AFTER_RETIRE: Option<AfterRetire> = None;
+    pub static TRY_PUSH: LocalCell<Option<TryPush>> = LocalCell::new(None);
+    pub static AFTER_RETIRE: LocalCell<Option<AfterRetire>> = LocalCell::new(None);
     /// Leave instruction gathering on, as the core boots, instead of turning it
     /// off as every shipped image does (`crate::disable_gathering`): what the
     /// experiment's gathering measurements compare against.
-    pub static mut KEEP_GATHERING: bool = false;
+    pub static KEEP_GATHERING: LocalCell<bool> = LocalCell::new(false);
 
     pub(super) fn try_push(code: u64, code_len: u32, loops: &[(u32, u32, u32)]) -> bool {
-        // SAFETY: written once before the runner starts, by this core.
-        match unsafe { TRY_PUSH } {
+        match TRY_PUSH.get() {
             // SAFETY: the hook's own contract; the arguments are the runner's
             // checked program.
             Some(f) => unsafe { f(code, code_len, loops) },
@@ -60,8 +60,7 @@ pub mod experiment {
     }
 
     pub(super) fn after_retire() {
-        // SAFETY: as above.
-        if let Some(f) = unsafe { AFTER_RETIRE } {
+        if let Some(f) = AFTER_RETIRE.get() {
             f()
         }
     }
@@ -141,9 +140,8 @@ where
 {
     // Gathering off before anything is pushed (`crate::disable_gathering`); the
     // `.ttinsn` experiment may ask to measure with it left on.
-    // SAFETY: written once before the runner starts, by this core.
     #[cfg(feature = "ttinsn-experiment")]
-    let keep_gathering = unsafe { experiment::KEEP_GATHERING };
+    let keep_gathering = experiment::KEEP_GATHERING.get();
     #[cfg(not(feature = "ttinsn-experiment"))]
     let keep_gathering = false;
     if !keep_gathering {
@@ -171,8 +169,8 @@ where
         // one. The host writes the whole descriptor and program before the new
         // generation, and the poll goes through a fence, since nothing the NoC
         // writes invalidates the L0 data cache (`MemoryOrdering.md:59`).
-        // SAFETY: fixed aligned mailbox locations inside L1.
         let tracing = || {
+            // SAFETY: a fixed aligned mailbox location inside L1.
             cfg!(feature = "profile")
                 && unsafe { l1_read32(mb.trace()) } & mailbox::trace_word::RUNS != 0
         };
@@ -206,23 +204,26 @@ where
     Thread: TensixThread,
     Riscv: PushesTo<Thread>,
 {
-    // SAFETY: fixed, aligned mailbox locations written by the host before this core
-    // left reset (or, resident, before it wrote the new generation).
-    let thread = unsafe { l1_read32(mb.thread_index()) };
-    let fmt = unsafe { l1_read32(mb.dst_access_fmt()) };
+    let read = |at: u64| {
+        // SAFETY: only given fixed, aligned words of the mailbox, which the host wrote before this
+        // core left reset (or, resident, before it wrote the new generation).
+        unsafe { l1_read32(at) }
+    };
+    let thread = read(mb.thread_index());
+    let fmt = read(mb.dst_access_fmt());
     // A loop header leads the program where its length says so
     // (`mailbox::loops::LOOPED`).
-    let program_len_word = unsafe { l1_read32(mb.program_len()) };
+    let program_len_word = read(mb.program_len());
     let streamed = program_len_word & tt_isa::dataflow::STREAMED != 0;
     let looped = program_len_word & mailbox::loops::LOOPED != 0;
     let paramed = program_len_word & mailbox::params::PARAMED != 0;
     // Fused `.ttinsn` code (`crate::fused`): the math role's only, its loops in the code.
     let fused_code = program_len_word & tt_isa::ttinsn::FUSED != 0;
     let program_len = program_len_word & tt_isa::dataflow::LENGTH_MASK;
-    let dump_first = unsafe { l1_read32(mb.dump_row_first()) };
-    let dump_rows = unsafe { l1_read32(mb.dump_row_count()) };
+    let dump_first = read(mb.dump_row_first());
+    let dump_rows = read(mb.dump_row_count());
     let trace_word = if cfg!(feature = "profile") {
-        unsafe { l1_read32(mb.trace()) }
+        read(mb.trace())
     } else {
         0
     };
@@ -233,10 +234,9 @@ where
         trace_word & mailbox::trace_word::BATCHES != 0,
         Thread::INDEX,
     );
-    let mut push_window = unsafe { l1_read32(mb.push_window()) };
-    let program_addr = unsafe { l1_read32(mb.program_addr()) } as u64;
-    // SAFETY: as above.
-    if unsafe { l1_read32(mb.unwedge()) } != 0 {
+    let mut push_window = read(mb.push_window());
+    let program_addr = read(mb.program_addr()) as u64;
+    if read(mb.unwedge()) != 0 {
         unwedge();
     }
 
@@ -349,11 +349,11 @@ where
             crate::fused::call(program, args);
         }
     } else if !paramed && !looped {
+        trace(tracing, Thread::INDEX, mailbox::trace::START);
         #[cfg(feature = "ttinsn-experiment")]
         let baked = experiment::try_push(program, program_len, &[]);
         #[cfg(not(feature = "ttinsn-experiment"))]
         let baked = false;
-        trace(tracing, Thread::INDEX, mailbox::trace::START);
         if !baked {
             let mut push = Pusher::<Riscv, Thread> {
                 program,
@@ -446,6 +446,10 @@ where
         &mut loops,
         &mut patches,
     )?;
+    #[cfg(feature = "ttinsn-experiment")]
+    if np == 0 && experiment::try_push(code, code_len, &loops[..n]) {
+        return Ok(());
+    }
     let mut push = Pusher::<Riscv, Thread> {
         program: code,
         push_window,
@@ -539,7 +543,11 @@ where
     Riscv: PushesTo<Thread>,
 {
     use tt_isa::{dataflow, dm};
-    let read = |index| unsafe { l1_read32(program + index * 4) };
+    let read = |index| {
+        // SAFETY: a word of the staged program, which `run_once` placed inside the program region or
+        // cache; every index is checked against `words`, its length, first.
+        unsafe { l1_read32(program + index * 4) }
+    };
     if words < 4 || read(0) != dataflow::VERSION || read(3) != Thread::INDEX {
         return Err(dm::error::PROGRAM);
     }

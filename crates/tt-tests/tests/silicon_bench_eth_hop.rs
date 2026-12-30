@@ -735,6 +735,12 @@ fn strided_entry(
 #[test]
 #[ignore = "benchmark"]
 fn ping_pong_pieces() {
+    // 256 KiB each, inside the data arena: from the file's `DST` they would end in the mailboxes.
+    const SRC: u32 = 0x4_0000;
+    const DST: u32 = 0x8_0000;
+    const SPAN_MAX: u32 = PIECE_COUNTS[PIECE_COUNTS.len() - 1] * PIECE_STRIDE;
+    const _: () = assert!(SRC + SPAN_MAX <= DST);
+    const _: () = assert!((DST + SPAN_MAX) as u64 <= tt_isa::l1::DATA.end);
     pair(|p| {
         let l = p.links[0];
         for len in PIECE_LENS {

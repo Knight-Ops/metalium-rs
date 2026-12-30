@@ -1,7 +1,5 @@
 //! Tokens after a prompt: one at a time, chosen or chosen again, in rounds, and whole generations.
 
-use std::time::Instant;
-
 use burn_tt::{InputPayload, OutputPayload};
 
 use super::super::decoder::FixedShapeDecoder;
@@ -10,9 +8,9 @@ use super::super::fixed::generate_fixed;
 #[cfg(doc)]
 use super::super::sampler::choose;
 use super::super::sampler::{check_sampler, choose_among, Draws, Sampler};
-use super::super::shapes::check_request;
 #[cfg(doc)]
 use super::super::shapes::Shapes;
+use super::super::shapes::{check_request, check_room};
 use super::super::trace_io::{logits, token, TracedBackend};
 use super::super::{GenerateError, Generation, Tokens};
 use super::{Key, TracedGenerator};
@@ -79,12 +77,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         draws: &mut Draws,
     ) -> Result<i32, GenerateError> {
         check_sampler(sampler)?;
-        if position >= self.shapes.max_len {
-            return Err(GenerateError::Capacity {
-                needed: position + 1,
-                max_len: self.shapes.max_len,
-            });
-        }
+        check_room(position + 1, self.shapes.max_len)?;
         let len = self.shapes.step_len(position);
         let trace = self.step_trace(len)?;
         let fixed = self.step_payloads(token_in, position)?;
@@ -162,46 +155,25 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                 tokens.len()
             )));
         }
-        if position + t > self.shapes.max_len {
-            return Err(GenerateError::Capacity {
-                needed: position + t,
-                max_len: self.shapes.max_len,
-            });
-        }
+        check_room(position + t, self.shapes.max_len)?;
         let len = self.shapes.step_len(position + t - 1);
         let trace = self.sets[0]
             .get(Key::Round(len))
             .ok_or_else(|| GenerateError::Refused(format!("no round attending to {len}")))?;
-        let kept = self.kept_before(position)?;
+        let kept = self.history.kept_before(position, t)?;
         self.catch_up(0, len)?;
         let mut inputs = self.payloads(tokens, position)?;
         inputs.insert(2, InputPayload::Bits(vec![kept as u32]));
         // Until the round has run, what is pending is not known; an error leaves it so.
-        self.pending.set(None);
+        self.history.set_pending(None);
         let out = trace.run_outputs(inputs, &[which])?.outputs;
-        self.pending.set(Some(position));
+        self.history.set_pending(Some(position));
         Ok(out)
-    }
-
-    /// How many of the last round's tokens lie before `position`: 0 with none pending.
-    fn kept_before(&self, position: usize) -> Result<usize, GenerateError> {
-        let Some(start) = self.pending.get() else {
-            return Ok(0);
-        };
-        let kept = position.checked_sub(start);
-        kept.filter(|&k| k <= self.model.held_rows())
-            .ok_or_else(|| {
-                GenerateError::Refused(format!(
-                    "tokens at position {position} after a round of {} from {start}",
-                    self.model.held_rows()
-                ))
-            })
     }
 
     /// Before a step at `position`: the last round's tokens before it settled.
     pub(super) fn settle(&self, position: usize) -> Result<(), GenerateError> {
-        let kept = self.kept_before(position)?;
-        if self.pending.take().is_some() {
+        if let Some(kept) = self.history.settle(position, self.model.held_rows())? {
             let trace = self.sets[0].get(Key::Settle);
             let trace = trace.expect("a model with rounds has their settling's trace");
             trace.run_outputs(vec![InputPayload::Bits(vec![kept as u32])], &[])?;
@@ -217,35 +189,16 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             Sampler::Sample { seed, .. } => Draws::new(seed),
             Sampler::Greedy => Draws::new(0),
         };
-        let mut out = Tokens {
-            times: Vec::with_capacity(steps),
-            readback: Vec::with_capacity(steps),
-            tokens: Vec::with_capacity(steps),
-        };
-        let (t0, r0) = (Instant::now(), burn_tt::profile::readback_took());
-        let mut next = self.prefill_token(prompt, &mut draws)?;
-        out.times.push(t0.elapsed());
-        out.readback.push(burn_tt::profile::readback_took() - r0);
-        out.tokens.push(next);
-        for step in 1..steps {
-            let (t0, r0) = (Instant::now(), burn_tt::profile::readback_took());
-            next = self.decode_token(next, prompt.len() + step - 1, &mut draws)?;
-            out.times.push(t0.elapsed());
-            out.readback.push(burn_tt::profile::readback_took() - r0);
-            out.tokens.push(next);
-        }
-        Ok(out)
+        Tokens::timed(steps, |step, token| match step {
+            0 => self.prefill_token(prompt, &mut draws),
+            _ => self.decode_token(token, prompt.len() + step - 1, &mut draws),
+        })
     }
 
     /// One token at `position` (every earlier position already fed): the logits after it, from
     /// the step attending to the fewest positions that include it ([`Shapes::step_len`]).
     pub fn decode(&self, token: i32, position: usize) -> Result<Vec<f32>, GenerateError> {
-        if position >= self.shapes.max_len {
-            return Err(GenerateError::Capacity {
-                needed: position + 1,
-                max_len: self.shapes.max_len,
-            });
-        }
+        check_room(position + 1, self.shapes.max_len)?;
         self.decode_within(token, position, self.shapes.step_len(position))
     }
 

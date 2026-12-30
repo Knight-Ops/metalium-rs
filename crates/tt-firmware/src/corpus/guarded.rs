@@ -38,7 +38,7 @@ pub(super) fn unwedge() {
         for _ in 0..256 {
             // Not `spin_loop`: its `pause` is an encoding Blackhole lacks.
             // SAFETY: a no-op.
-            unsafe { core::arch::asm!("nop") };
+            unsafe { core::arch::asm!("nop", options(nostack, preserves_flags)) };
         }
     }
 }

@@ -5,10 +5,10 @@ use core::cell::UnsafeCell;
 /// A global of an image: what a `static mut` is, with the accesses that cannot alias safe to write.
 /// It is `T` itself in memory, so `sym` and `#[link_section]` see the plain value.
 ///
-/// [`get`](Self::get) and [`set`](Self::set) copy the value whole and run no other code meanwhile,
-/// so no reference to it ever leaves them. [`with`](Self::with) lends a reference, and is `unsafe`
-/// because nothing checks that its closure stays away from the cell: a flag that did would cost
-/// every access a load and a branch.
+/// [`get`](Self::get), [`set`](Self::set) and [`replace`](Self::replace) copy the value whole and
+/// run no other code meanwhile, so no reference to it ever leaves them. [`with`](Self::with) and
+/// [`borrow`](Self::borrow) lend a reference, and are `unsafe` because nothing checks that the cell
+/// is left alone meanwhile: a flag that did would cost every access a load and a branch.
 #[repr(transparent)]
 pub struct LocalCell<T>(UnsafeCell<T>);
 
@@ -38,6 +38,18 @@ impl<T> LocalCell<T> {
         // `Sync` above argues.
         f(unsafe { &mut *self.0.get() })
     }
+
+    /// The value in place, for one read from several places while nothing writes it.
+    ///
+    /// # Safety
+    ///
+    /// Until the reference's last use, nothing may write this cell: no `set`, `replace` or `with`.
+    #[inline(always)]
+    pub unsafe fn borrow(&self) -> &T {
+        // SAFETY: valid and aligned, being the cell's own; not written while it is read, as the
+        // caller promises and `Sync` above argues.
+        unsafe { &*self.0.get() }
+    }
 }
 
 impl<T: Copy> LocalCell<T> {
@@ -50,7 +62,15 @@ impl<T: Copy> LocalCell<T> {
 
     #[inline(always)]
     pub fn set(&self, value: T) {
-        // SAFETY: as `get`; `T: Copy` has no destructor to run on the old value.
+        // SAFETY: as `get`, and no `borrow` is alive, as its caller promised; `T: Copy` has no
+        // destructor to run on the old value.
         unsafe { *self.0.get() = value }
+    }
+
+    /// Put `value` in the cell and return what it held.
+    #[inline(always)]
+    pub fn replace(&self, value: T) -> T {
+        // SAFETY: as `set`; the reference ends with the exchange.
+        core::mem::replace(unsafe { &mut *self.0.get() }, value)
     }
 }

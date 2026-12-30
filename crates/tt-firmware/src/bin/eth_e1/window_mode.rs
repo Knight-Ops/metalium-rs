@@ -1,9 +1,9 @@
 //! Window mode (`tt_isa::eth::mover::queue::WINDOW`, `docs/guide/multi-card.md`).
 
 use super::link::{txq_free, txq_idle, txq_send};
-use super::requests::{drain, drain_id, issue, issue_as, txn, BATCH_REQUESTS};
+use super::requests::{copy, drain, drain_id, endpoint, issue, issue_as, txn, BATCH_REQUESTS};
 use super::ring_mode::COMMANDS_A_PASS;
-use super::transfer::{anomaly, check_piece, entry, legacy, piece};
+use super::transfer::{anomaly, check_piece, entry, legacy, piece, signalled};
 use super::{fail, rd, reached, stamp, wr, Nic, TXN};
 use tt_firmware::{noc, publish};
 use tt_isa::eth::mover::{event, queue, ring};
@@ -282,9 +282,9 @@ impl Window {
         let mut left = if others { REQUESTS_A_PASS } else { u32::MAX };
         while m.next < m.pieces {
             let at = m.table + u64::from(m.next) * queue::PIECE_BYTES;
-            let (src, off, len, dst) = piece(at);
+            let p = piece(at);
             if m.done == 0 {
-                check_piece(off, len, data, src.2, dst.2);
+                check_piece(&p, data);
                 if into_local {
                     let to = slot + u64::from(data) + u64::from(m.next) * queue::PIECE_BYTES;
                     for w in 0..queue::PIECE_BYTES / 4 {
@@ -292,7 +292,7 @@ impl Window {
                     }
                 }
             }
-            while m.done < len {
+            while m.done < p.len {
                 // An ID's count of requests out is 8 bits: see it idle before it could pass them.
                 if m.in_flight >= BATCH_REQUESTS && noc::outstanding(me.niu, id) == 0 {
                     m.in_flight = 0;
@@ -301,27 +301,10 @@ impl Window {
                     self.moving = Some(m);
                     return false;
                 }
-                let bytes = (len - m.done).min(MAX_REQUEST_BYTES);
-                let local = (slot + u64::from(off + m.done)) as u32;
-                let (x, y, addr) = if into_local { src } else { dst };
-                let remote = Endpoint {
-                    x,
-                    y,
-                    addr: addr + m.done,
-                };
-                let cmd = match into_local {
-                    true => Command::Read {
-                        from: remote,
-                        to_local: local,
-                        len: bytes,
-                    },
-                    false => Command::Write {
-                        from_local: local,
-                        to: remote,
-                        len: bytes,
-                    },
-                };
-                issue_as(me, &cmd, id);
+                let bytes = (p.len - m.done).min(MAX_REQUEST_BYTES);
+                let local = (slot + u64::from(p.off + m.done)) as u32;
+                let tile = if into_local { p.src } else { p.dst };
+                issue_as(me, &copy(tile, m.done, local, bytes, into_local), id);
                 left -= 1;
                 m.in_flight += 1;
                 m.done += bytes;
@@ -394,27 +377,14 @@ impl Window {
     }
 
     /// Add what is owed to its word, without waiting for the addition: the next one waits for it.
-    /// One addition for all the transfers done meanwhile. As [`signal`], the old value it returns is
-    /// checked: this E1 alone adds to the word.
+    /// One addition for all the transfers done meanwhile.
     fn signal(&mut self, me: Nic) {
         if self.signalling[1] != 0 {
             if noc::outstanding(me.niu, TXN) != 0 {
                 return;
             }
-            publish();
             let [addr, n] = self.signalling;
-            let old = rd(queue::ATOMIC_RETURN + u64::from(addr & 0xC));
-            let prev = rd(queue::LAST_OLD);
-            if rd(queue::SIGNALLED) != 0 && old != prev.wrapping_add(1) {
-                let anomalies = rd(queue::ANOMALIES);
-                if anomalies == 0 {
-                    wr(queue::ANOMALY_PREV, prev);
-                    wr(queue::ANOMALY_OLD, old);
-                }
-                wr(queue::ANOMALIES, anomalies.wrapping_add(1));
-            }
-            wr(queue::LAST_OLD, old.wrapping_add(n - 1));
-            wr(queue::SIGNALLED, rd(queue::SIGNALLED).wrapping_add(n));
+            signalled(addr, n);
             self.signalling = [0; 2];
         }
         let [word, addr, n] = self.owed;
@@ -422,11 +392,7 @@ impl Window {
             return;
         }
         let cmd = Command::AtomicIncrement {
-            to: Endpoint {
-                x: (word & 0xFF) as u8,
-                y: ((word >> 8) & 0xFF) as u8,
-                addr,
-            },
+            to: endpoint(word, addr),
             value: n,
             ret_local: queue::ATOMIC_RETURN as u32,
         };

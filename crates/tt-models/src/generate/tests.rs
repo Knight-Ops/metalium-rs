@@ -4,8 +4,6 @@ use burn::tensor::TensorData;
 
 use super::host_rows::with_rows_ahead;
 
-/// A chunk's rows made while the chunk before it runs are the rows made just before it: every
-/// chunk once, in order, each after its own history. An error ends the prompt at its chunk.
 /// Every `u` of a fine grid drawn on the host: each token's share of them is its probability
 /// among what the cut-offs keep, and nothing else is ever drawn.
 #[test]
@@ -204,6 +202,8 @@ fn a_choice_from_short_lists_is_the_one_from_every_logit() {
     );
 }
 
+/// A chunk's rows made while the chunk before it runs are the rows made just before it: every
+/// chunk once, in order, each after its own history. An error ends the prompt at its chunk.
 #[test]
 fn rows_made_ahead_are_the_rows_made_in_turn() {
     use crate::qwen4::{model::Qwen4, QWEN4_TOY};

@@ -166,9 +166,10 @@ it is scheduled.
 - [ ] Layouts no model has: Muse Glimmer in stages, or in stages of two shards (`ShardedGlimmer` holds every layer, and
   its rings would be the stages' running state); Qwen4 in shards. Muse Glimmer has two key/value heads, so four shards
   need a cache that two cards share.
-- [ ] One runner in place of `TracedGenerator`, `TracedPipeline` and `glimmer::traced::Traced`. They share their
-  traces' state, the kept conversations and the acceptance of guesses; what differs is how they schedule: Muse Glimmer
-  puts its slots in one pass, a pipeline one slot in each stage. Worth it with a third model that needs both.
+- [ ] One runner in place of `TracedGenerator`, `TracedPipeline` and `glimmer::traced::Traced`. A server drives them by
+  one trait (`generate::TracedDecoder`), and they share their traces' state, the kept conversations, the sampler's
+  rules and the acceptance of guesses; what differs is how they schedule: Muse Glimmer puts its slots in one pass, a
+  pipeline one slot in each stage. Worth it with a third model that needs both.
 
 ## Training
 
@@ -244,8 +245,8 @@ are scheduled in [code-quality.md](code-quality.md).
   the session.
 - [ ] `tt-mnist` ships and depends on burn-flex: decide whether it may.
 - [ ] Typed errors for the `unwrap`s under `crates/tt-kernels/src/session/`.
-- [ ] Doc comments attached to the wrong item in `inkling.rs`, `inkling/{moe,tests}.rs`, `generate/tests.rs`,
-  `moe.rs`, `qwen35/norm.rs` and `qwen4/model/loader.rs`.
+- [ ] Doc comments attached to the wrong item in `inkling.rs`, `inkling/{moe,tests}.rs`, `moe.rs`,
+  `qwen35/norm.rs` and `qwen4/model/loader.rs`.
 
 ## Tooling and tests
 
