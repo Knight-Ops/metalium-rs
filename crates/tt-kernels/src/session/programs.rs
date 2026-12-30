@@ -49,7 +49,9 @@ pub(super) fn stored_program(
 ) -> Result<Arc<StoredProgram>, TensorError> {
     /// The roles' and loops' allocations, whether the math role is fused, and the role.
     type Key = (usize, usize, u8, usize);
-    const MOST: usize = 3 * 4096;
+    // 2048 kernels. An op that builds fresh programs on every call keeps the cache filling up and
+    // being emptied, and twice as many made such a step 4% slower.
+    const MOST: usize = 3 * 2048;
     static MEMO: MemoCache<Key, Arc<StoredProgram>> = MemoCache::bounded("stored programs", MOST);
     // No loops is one key, whichever allocation carries it: matmuls and
     // reductions build a fresh empty table for every kernel.
