@@ -17445,3 +17445,6 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   traces take 2-3 ms more, often every other one, plain sums' too; not seen under 1.5 ms.
 - **Plan fitting** (2026-12-17, profile `1797485680`): per-class costs on eight features, R^2 0.995; two held-out
   configurations ranked as on the card, each ratio within 3.5%.
+- **RoPE's programs kept for the process** (2026-12-30, SmolLM2-135M, card 0, reference contract, six pairs turn about,
+  `1798606510-1798606566`): the eager step 50.09 -> 42.51 ms. Built afresh on every call before, they missed the stored programs'
+  cache too, about one lookup in ten. The traced step stays at 7.4 ms.
