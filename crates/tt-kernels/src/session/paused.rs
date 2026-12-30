@@ -253,15 +253,16 @@ impl<T: Transport> Session<T> {
     }
 
     /// [`Session::paused`] with the programs set aside ([`Session::programs_aside`]), `measured`
-    /// what is. If they could not be put back the capture is refused at its end, by name.
+    /// what is, unprofiled ([`Session::unprofiled`]). If they could not be put back the capture is
+    /// refused at its end, by name.
     pub(super) fn paused_to_measure<R>(
         &mut self,
         measured: &str,
-        f: impl FnOnce(&mut Self) -> R,
+        f: impl FnOnce(&mut Self) -> Result<R, TensorError>,
     ) -> Result<R, TensorError> {
         let mut lost = None;
         let out = self.paused(|s| {
-            s.programs_aside(f)
+            s.programs_aside(|s| s.unprofiled(f))
                 .inspect_err(|e| lost = Some(e.to_string()))
         });
         if let (Some(why), Some(c)) = (lost, self.capture.as_mut()) {
@@ -269,7 +270,7 @@ impl<T: Transport> Session<T> {
                 format!("measuring {measured}: {why}; capture again, or pin the block choices")
             });
         }
-        out.and_then(|r| r)
+        out???
     }
 
     pub(super) fn paused_as<R>(
