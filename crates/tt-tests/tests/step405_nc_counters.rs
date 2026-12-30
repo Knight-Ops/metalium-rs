@@ -35,7 +35,9 @@ use tt_isa::dm::nc_counters as c;
 use tt_isa::perf::niu;
 use tt_isa::tensix::timestamper::WALL_CLOCK_L;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::profile_mode::{nc_samples, CounterSet, CounterTable};
+#[cfg(feature = "silicon")]
+use tt_kernels::profile_mode::CounterSet;
+use tt_kernels::profile_mode::{nc_samples, CounterTable};
 use tt_kernels::session::{Session, TileChoice};
 #[cfg(feature = "silicon")]
 use tt_kernels::tensor::DramTensor;
