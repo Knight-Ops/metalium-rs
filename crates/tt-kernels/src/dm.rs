@@ -87,6 +87,8 @@ pub struct DataMover<N: NocId> {
     /// Lists queued whose completion the host must enable ([`DataMover::enqueue_held`]) and
     /// has not yet ([`DataMover::release_held`]).
     held: Vec<u32>,
+    /// The list being queued, as the bytes written: kept, so a list queued allocates nothing.
+    bytes: Vec<u8>,
     /// The Ethernet tiles this mover's [`op::WRITE_L1`] and [`op::CREDIT`] entries may reach
     /// ([`DataMover::set_eth_writes`]): none until a ring names them.
     eth_writes: EthWrites,
