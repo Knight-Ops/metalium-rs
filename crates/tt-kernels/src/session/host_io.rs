@@ -106,8 +106,8 @@ impl Src<'_> {
     ) {
         use crate::matmul::tilize_into;
         match *self {
-            Src::F32(v) => tilize_into(|i| v[i].to_bits(), t.rows, t.cols, tiles, out, stride),
-            Src::Bits(v) => tilize_into(|i| v[i], t.rows, t.cols, tiles, out, stride),
+            Src::F32(v) => tilize_into(v, t.rows, t.cols, tiles, out, stride),
+            Src::Bits(v) => tilize_into(v, t.rows, t.cols, tiles, out, stride),
         }
     }
 }
