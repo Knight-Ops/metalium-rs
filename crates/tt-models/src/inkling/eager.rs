@@ -7,6 +7,7 @@ use super::attention::{KvSlot, RelativeIndex};
 #[cfg(doc)]
 use super::config::InklingConfig;
 use super::conv::Convs;
+use super::forward::Slot;
 use super::Inkling;
 use crate::generate::{eager, EagerDecoder, Generation};
 use crate::llama::Precision;
@@ -65,8 +66,14 @@ impl<B: Backend> Inkling<B> {
         }
     }
 
-    /// The final hidden states `[1, t, hidden]` of `tokens` (`[1, t]`), appended to `state`.
-    pub fn hidden(&self, tokens: Tensor<B, 2, Int>, state: &mut State<B>) -> Tensor<B, 3> {
+    /// The pass of `tokens` (`[1, t]`), appended to `state`: the final hidden states `[1, t, hidden]`
+    /// and the streams entering the visits `taps` ([`Self::decode`]).
+    fn grown(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        state: &mut State<B>,
+        taps: &[usize],
+    ) -> (Tensor<B, 3>, Vec<Tensor<B, 3>>) {
         let [_, t] = tokens.dims();
         let device = tokens.device();
         let start = state.len;
@@ -80,14 +87,17 @@ impl<B: Backend> Inkling<B> {
             start % 32 == 0,
         );
         let x = self.embed(tokens);
-        let mut kv: Vec<Box<dyn KvSlot<B> + '_>> = state
-            .kv
-            .iter_mut()
-            .map(|g| Box::new(GrownRef(g)) as Box<dyn KvSlot<B> + '_>)
+        let mut slots: Vec<Slot<'_, B>> = (state.kv.iter_mut().zip(&mut state.convs))
+            .map(|(kv, convs)| Slot { kv, convs })
             .collect();
-        let out = self.decode(x, &mut kv, &mut state.convs, None, &at);
+        let out = self.decode(x, &mut slots, &self.pass(at, None), taps);
         state.len = len;
         out
+    }
+
+    /// The final hidden states `[1, t, hidden]` of `tokens` (`[1, t]`), appended to `state`.
+    pub fn hidden(&self, tokens: Tensor<B, 2, Int>, state: &mut State<B>) -> Tensor<B, 3> {
+        self.grown(tokens, state, &[]).0
     }
 
     /// [`Self::hidden`] with the target features a draft reads: `[1, t, taps, hidden]`, one row a
@@ -105,26 +115,7 @@ impl<B: Backend> Inkling<B> {
             taps.windows(2).all(|w| w[0] < w[1]) && taps.iter().all(|&i| i <= visits),
             "taps must be increasing visit indices up to {visits}, got {taps:?}"
         );
-        let device = tokens.device();
-        let start = state.len;
-        let len = start + t;
-        let positions = Tensor::<B, 1, Int>::arange(start as i64..len as i64, &device);
-        let at = RelativeIndex::new(
-            &self.config,
-            positions,
-            len,
-            len <= self.config.log_floor,
-            start % 32 == 0,
-        );
-        let x = self.embed(tokens);
-        let mut kv: Vec<Box<dyn KvSlot<B> + '_>> = state
-            .kv
-            .iter_mut()
-            .map(|g| Box::new(GrownRef(g)) as Box<dyn KvSlot<B> + '_>)
-            .collect();
-        let mut rows = Vec::new();
-        let out = self.decode_tapped(x, &mut kv, &mut state.convs, None, &at, taps, &mut rows);
-        state.len = len;
+        let (out, mut rows) = self.grown(tokens, state, taps);
         if taps.last() == Some(&visits) {
             rows.push(out.clone());
         }
@@ -155,15 +146,6 @@ impl<B: Backend> Inkling<B> {
         let h = self.config.hidden;
         let x = self.hidden(tokens, state);
         self.head(x.narrow(1, t - 1, 1).reshape([1, h]))
-    }
-}
-
-/// A borrowed [`Grown`].
-struct GrownRef<'a, B: Backend>(&'a mut Grown<B>);
-
-impl<B: Backend> KvSlot<B> for GrownRef<'_, B> {
-    fn store(&mut self, k: Tensor<B, 4>, v: Tensor<B, 4>) -> (Tensor<B, 4>, Tensor<B, 4>) {
-        self.0.store(k, v)
     }
 }
 

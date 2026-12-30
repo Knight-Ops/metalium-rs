@@ -293,13 +293,6 @@ impl<B: Backend> Inkling<B> {
         }
     }
 
-    fn ones(&self) -> Ones<B> {
-        Ones {
-            hidden: self.ones_hidden.val(),
-            head: self.ones_head.val(),
-        }
-    }
-
     /// The same model with what each step would otherwise make again made once: every
     /// convolution's taps as rows. A model is made prepared ([`Self::new`], [`Self::pretrained`]).
     pub fn prepared(mut self) -> Self {
