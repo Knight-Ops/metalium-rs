@@ -6,6 +6,7 @@ use super::barrier_wait::barrier_entries;
 use super::host_dma::{ring_end, HOST_DMA_STAGING};
 use super::probes::PROBE_FLIP_STAGED;
 use super::{Session, RESET_BUDGET, TRACE_PIECE_BYTES};
+use crate::parallel;
 use crate::tensor::{self, TensorError};
 use crate::trace;
 
@@ -591,30 +592,11 @@ impl<T: Transport> Session<T> {
                     }
                 }
             };
-            let threads = if work.len() > 1 && total_bytes >= (64 << 10) {
-                std::thread::available_parallelism()
-                    .map(usize::from)
-                    .unwrap_or(1)
-                    .min(work.len())
-            } else {
-                1
+            let threads = match total_bytes >= (64 << 10) {
+                true => parallel::cores().min(work.len()),
+                false => 1,
             };
-            if threads <= 1 {
-                for item in work {
-                    run(item);
-                }
-            } else {
-                let queue = std::sync::Mutex::new(work.into_iter());
-                std::thread::scope(|scope| {
-                    for _ in 0..threads {
-                        scope.spawn(|| {
-                            while let Some(item) = queue.lock().unwrap().next() {
-                                run(item);
-                            }
-                        });
-                    }
-                });
-            }
+            parallel::par_take(work, threads, run);
         };
         // SAFETY: from the first to the last region claimed since the ring was last flushed. What was
         // claimed since is queued only after this (`flush_trace_writes`), and a claim is of bytes
