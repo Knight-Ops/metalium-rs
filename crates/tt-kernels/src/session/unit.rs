@@ -87,6 +87,15 @@ impl Unit {
         Ok(())
     }
 
+    /// Check `reads`, which a trace keeps to put programs back in its cache, as its mover will before
+    /// it queues them ([`Unit::queue_restore`]), however many lists they take.
+    pub(super) fn check_restore(&mut self, reads: &[[u32; 8]]) -> Result<(), TensorError> {
+        for list in reads.chunks(tt_isa::dm::LIST_MAX as usize) {
+            self.started()?.1.check_program_restore(list)?;
+        }
+        Ok(())
+    }
+
     fn note_queued(&mut self, number: u32, what: &'static str, roles: bool) {
         self.queued.push_back(QueuedList {
             roles,
