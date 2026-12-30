@@ -166,6 +166,7 @@ pub use pick_normalize::{
     pick_normalize_fits, pick_normalize_rows, probe_pick_normalize_scale_first,
     PICK_NORMALIZE_TILES,
 };
+pub(crate) use product::{dense_product_out, product_out};
 pub use product::{Operand, Product};
 pub(crate) use programs::{reduce_group, sfpu_group, ReduceRun, SfpuRun};
 pub(crate) use reduce::{chunk_programs, Chunk};

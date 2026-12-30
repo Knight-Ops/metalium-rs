@@ -3,6 +3,7 @@
 
 use tt_device::Transport;
 
+use crate::matmul::weight_stream::{self, Feed, Streamed};
 use crate::matmul::{Fidelity, SrcRoute};
 use crate::session::probes::probing_stale_b;
 use crate::session::read_ahead::BusyAnchors;
@@ -82,48 +83,16 @@ impl<T: Transport> Session<T> {
     }
 
     /// A product whose partials stay in `Dst`, its weight streamed past resident strips of `A`
-    /// ([`crate::matmul::weight_stream`]), cut as `shape`: the bits of
-    /// [`Session::matmul_dram_as`].
-    #[allow(clippy::too_many_arguments)]
+    /// ([`crate::matmul::weight_stream`]): the bits of [`Session::matmul_dram_as`].
     pub fn matmul_weight_stream(
         &mut self,
-        a: &DramTensor,
-        b: &DramTensor,
-        shape: crate::matmul::weight_stream::Shape,
-        fidelity: Fidelity,
-        out_elem: tensor::Elem,
-        feed: crate::matmul::weight_stream::Feed,
+        product: Streamed<'_>,
         budget: u64,
     ) -> Result<DramTensor, TensorError> {
-        let out = match out_elem {
-            tensor::Elem::F32 => crate::matmul::Out::Fp32,
-            tensor::Elem::BF16 => tensor::bf16_result(),
-            tensor::Elem::BFP8 => crate::matmul::Out::Bfp8,
-            got => {
-                return Err(TensorError::Elem {
-                    op: "a weight-stream product".into(),
-                    got,
-                    wants: tensor::Elem::F32,
-                })
-            }
-        };
-        let tiles: Vec<(u8, u8)> = self
-            .units
-            .iter()
-            .map(|u| (u.tile.x(), u.tile.y()))
-            .collect();
-        let work = self.dram_state().and_then(|d| {
-            let product = crate::matmul::weight_stream::Streamed {
-                a,
-                b,
-                shape,
-                feed,
-                fidelity,
-                out,
-            };
-            product.work(&mut d.alloc, &tiles, None)
-        })?;
+        let tiles = self.unit_tiles(self.units.len());
+        let work = (self.dram_state()).and_then(|d| product.work(&mut d.alloc, &tiles, None))?;
         let units = work.jobs.len();
+        let Streamed { a, b, fidelity, .. } = product;
         self.note_flops(
             2 * a.rows as u64 * a.cols as u64 * b.cols as u64,
             Some(fidelity),
@@ -131,6 +100,14 @@ impl<T: Transport> Session<T> {
         let c = self.writing_arena(|s| s.execute_on(work, units, budget))?;
         c.set_pad(tensor::Pad::Zero);
         Ok(c)
+    }
+
+    /// The tiles of units `0..units`.
+    fn unit_tiles(&self, units: usize) -> Vec<(u8, u8)> {
+        self.units[..units]
+            .iter()
+            .map(|u| (u.tile.x(), u.tile.y()))
+            .collect()
     }
 
     /// [`Session::matmul_dram_as`] with the result written into `into`, a tensor the caller
@@ -428,18 +405,7 @@ impl<T: Transport> Session<T> {
             runs,
             dense,
         } = to;
-        let out = match out_elem {
-            tensor::Elem::F32 => crate::matmul::Out::Fp32,
-            tensor::Elem::BF16 => tensor::bf16_result(),
-            tensor::Elem::BFP8 => crate::matmul::Out::Bfp8,
-            other => {
-                return Err(TensorError::Elem {
-                    op: "a matmul's result".into(),
-                    got: other,
-                    wants: tensor::Elem::F32,
-                })
-            }
-        };
+        let out = tensor::dense_product_out(out_elem, "a matmul's result")?;
         // Before any padding fill: an integer tensor is refused untouched.
         for t in [a, b] {
             if matches!(t.elem, tensor::Elem::I32 | tensor::Elem::Bool) {
@@ -532,7 +498,7 @@ impl<T: Transport> Session<T> {
         let plain = !a_transposed && !b_transposed && runs.is_none() && dense.is_none();
         let streamed = if self.settings.weight_stream && measuring && plain && max_k_tiles.is_none()
         {
-            crate::matmul::weight_stream::choose(a, b, fidelity, units)
+            weight_stream::choose(a, b, fidelity, units)
         } else {
             None
         };
@@ -744,21 +710,18 @@ impl<T: Transport> Session<T> {
         // or by a development probe's weights.
         let deal = tensor::probing_deal().or_else(|| self.settings.even_deal.then(Vec::new));
         let built = self.mark();
-        let unit_tiles: Vec<(u8, u8)> = self.units[..units]
-            .iter()
-            .map(|u| (u.tile.x(), u.tile.y()))
-            .collect();
+        let unit_tiles = self.unit_tiles(units);
         let out = match streamed {
             Some(shape) => self
                 .dram_state()
                 .and_then(|d| {
-                    let product = crate::matmul::weight_stream::Streamed {
+                    let product = Streamed {
                         a: ca.as_ref().unwrap_or(a),
                         b: cb.as_ref().unwrap_or(b),
                         shape,
-                        feed: crate::matmul::weight_stream::Feed::Stream,
+                        feed: Feed::Stream,
                         fidelity,
-                        out,
+                        out: out_elem,
                     };
                     product.work(&mut d.alloc, &unit_tiles, into)
                 })
