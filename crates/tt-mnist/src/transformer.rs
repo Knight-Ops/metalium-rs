@@ -10,6 +10,7 @@
 //! task is next-token prediction on arithmetic progressions mod the
 //! vocabulary, which is learnable from the current token alone.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use burn::module::{Module, ModuleMapper, ModuleVisitor, Param};
@@ -193,18 +194,29 @@ pub fn train_traced(
     })
     .map_err(|e| format!("a traced transformer training step: {e}"))?;
     let mut run = Run::of(steps);
+    let mut started = VecDeque::with_capacity(2);
+    let mut last = Instant::now();
+    let failed = |step: usize, e| format!("transformer training step {step}: {e}");
     for step in 0..steps {
         let (x, y) = batch_data(step);
         let words = |v: Vec<i32>| InputPayload::Bits(v.into_iter().map(|v| v as u32).collect());
-        let payloads = vec![words(x), words(y)];
-        let t = Instant::now();
-        let timing = traced
-            .step(payloads)
-            .map_err(|e| format!("transformer training step {step}: {e}"))?;
-        run.losses.push(timing.loss);
-        run.times.push(t.elapsed());
-        if timing.kind != StepKind::Replayed {
-            run.warm = step + 1;
+        started.push_back(
+            traced
+                .start(vec![words(x), words(y)])
+                .map_err(|e| failed(step, e))?,
+        );
+        // The host notes a step while the card runs the one before.
+        while started.len() > usize::from(step + 1 < steps) {
+            let Some(oldest) = started.pop_front() else {
+                break;
+            };
+            let done = oldest.wait().map_err(|e| failed(run.losses.len(), e))?;
+            run.losses.push(done.loss);
+            run.times.push(last.elapsed());
+            last = Instant::now();
+            if done.kind != StepKind::Replayed {
+                run.warm = run.losses.len();
+            }
         }
     }
     Ok(run)
