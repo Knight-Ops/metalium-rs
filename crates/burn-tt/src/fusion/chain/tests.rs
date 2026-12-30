@@ -1,5 +1,11 @@
 //! Which operation lists each chain matches, and which near misses it leaves alone.
 
+use burn_backend::DType;
+use burn_ir::{
+    BaseOperationIr, BinaryOpIr, CastOpIr, FloatOperationIr, MaskFillOpIr, ReduceDimOpIr,
+    ScalarOpIr, UnaryOpIr,
+};
+
 use super::*;
 use burn_backend::Shape;
 
