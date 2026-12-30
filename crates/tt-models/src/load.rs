@@ -14,7 +14,6 @@
 //! The dtype is the file's: `burn-store` builds each parameter with `Tensor::from_data(data,
 //! (device, snapshot.dtype))`, so a BF16 checkpoint becomes a BF16 model. Nothing here casts.
 
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -72,16 +71,20 @@ pub struct Loaded {
 }
 
 /// Why a load was refused.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum LoadError {
     /// The weights are not there; `cargo xtask fetch-weights` puts them in place.
+    #[error("{} does not exist: run `cargo xtask fetch-weights` first", .0.display())]
     NotFetched(PathBuf),
     /// The file could not be read; the text names it.
+    #[error("the checkpoint could not be read: {0}")]
     Store(String),
     /// The file and the module disagree; each entry names the tensor and the disagreement.
+    #[error("the checkpoint does not match the model ({} problems):{}", .0.len(), listed(.0))]
     Mismatch(Vec<String>),
     /// A card refused `what` of the load, or builds were stopped before it
     /// ([`burn_tt::stop_builds`]).
+    #[error("{what}: {error}")]
     Device {
         what: String,
         error: burn_tt::TtError,
@@ -104,35 +107,15 @@ pub(crate) fn may_load() -> Result<(), LoadError> {
     burn_tt::may_build().map_err(LoadError::device("loading the checkpoint"))
 }
 
-impl fmt::Display for LoadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            LoadError::NotFetched(p) => write!(
-                f,
-                "{} does not exist: run `cargo xtask fetch-weights` first",
-                p.display()
-            ),
-            LoadError::Store(e) => write!(f, "the checkpoint could not be read: {e}"),
-            LoadError::Mismatch(m) => {
-                write!(
-                    f,
-                    "the checkpoint does not match the model ({} problems):",
-                    m.len()
-                )?;
-                for line in m.iter().take(24) {
-                    write!(f, "\n  {line}")?;
-                }
-                if m.len() > 24 {
-                    write!(f, "\n  ... and {} more", m.len() - 24)?;
-                }
-                Ok(())
-            }
-            LoadError::Device { what, error } => write!(f, "{what}: {error}"),
-        }
+/// The first of a [`LoadError::Mismatch`]'s disagreements, a line each, and how many more there are.
+fn listed(all: &[String]) -> String {
+    const MOST: usize = 24;
+    let mut lines: String = all.iter().take(MOST).map(|l| format!("\n  {l}")).collect();
+    if all.len() > MOST {
+        lines += &format!("\n  ... and {} more", all.len() - MOST);
     }
+    lines
 }
-
-impl std::error::Error for LoadError {}
 
 /// A file of a checkpoint mapped into memory. An error to open or to read it names the file.
 #[derive(Debug)]

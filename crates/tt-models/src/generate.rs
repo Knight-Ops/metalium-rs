@@ -183,32 +183,21 @@ pub(crate) fn try_read<B: Backend>(logits: Tensor<B, 2>) -> Result<Vec<f32>, Gen
 }
 
 /// Why a generation was refused or failed.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum GenerateError {
     /// The request does not fit the cache.
+    #[error("the generation needs {needed} cache positions, the cache holds {max_len}")]
     Capacity { needed: usize, max_len: usize },
     /// A request this driver does not take, named.
+    #[error("refused: {0}")]
     Refused(String),
     /// The device failed (an op's error is sticky, so reattach before retrying; a refused
     /// capture's is not: it goes with the capture).
+    #[error("device: {0}")]
     Device(TtError),
 }
 
-impl std::fmt::Display for GenerateError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            GenerateError::Capacity { needed, max_len } => write!(
-                f,
-                "the generation needs {needed} cache positions, the cache holds {max_len}"
-            ),
-            GenerateError::Refused(why) => write!(f, "refused: {why}"),
-            GenerateError::Device(e) => write!(f, "device: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for GenerateError {}
-
+/// Not by `#[from]`, which would make it the `source` as well: the message holds the device's.
 impl From<TtError> for GenerateError {
     fn from(e: TtError) -> Self {
         GenerateError::Device(e)

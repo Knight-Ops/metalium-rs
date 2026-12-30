@@ -705,6 +705,7 @@ dependencies = [
  "num-traits",
  "rand 0.10.3",
  "serde",
+ "thiserror 2.0.20",
  "tt-device",
  "tt-firmware-images",
  "tt-isa",
@@ -5374,6 +5375,7 @@ dependencies = [
  "safetensors 0.7.0",
  "serde",
  "serde_json",
+ "thiserror 2.0.20",
  "tt-isa",
 ]
 
