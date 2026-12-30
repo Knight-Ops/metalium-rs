@@ -258,19 +258,19 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         let all = self.all();
         let group = &mut *all.group;
         let mut held = Vec::with_capacity(sends.len());
-        for (from, to, sent, into) in &sends {
-            let (src, dst) = (group.buffers.card(*from)?, group.buffers.card(*to)?);
-            let src = sent.iter().map(|&i| src.get(i));
-            let dst = into.iter().map(|&i| dst.get(i));
+        for send in &sends {
+            let (src, dst) = (group.buffers.card(send.from)?, group.buffers.card(send.to)?);
+            let src = send.sent.iter().map(|&i| src.get(i));
+            let dst = send.into.iter().map(|&i| dst.get(i));
             held.push((
                 src.collect::<Result<Vec<_>, _>>()?,
                 dst.collect::<Result<Vec<_>, _>>()?,
             ));
         }
         let each = sends.iter().zip(&held);
-        let moves = each.map(|(&(from, to, ..), (sent, into))| Move {
-            from,
-            to,
+        let moves = each.map(|(send, (sent, into))| Move {
+            from: send.from,
+            to: send.to,
             sent,
             into,
         });
@@ -311,16 +311,21 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         self.all().group.mesh.has_pending_plan(cards)
     }
 
-    fn repack_programs(&mut self, cards: &[usize], spread: bool) -> Result<(), TtError> {
+    fn clear_programs(&mut self, cards: &[usize]) -> Result<(), TtError> {
         let all = self.all();
         for &c in cards {
-            let session = all.group.mesh.card(c);
-            session.set_spread_capture(spread);
-            session
-                .clear_unprotected_programs()
-                .map_err(TtError::from)?;
+            all.group.mesh.card(c).clear_unprotected_programs()?;
         }
         Ok(())
+    }
+
+    fn clear_scattered_programs(&mut self, cards: &[usize]) -> Result<bool, TtError> {
+        let all = self.all();
+        let mut any = false;
+        for &c in cards {
+            any |= all.group.mesh.card(c).clear_scattered_programs()?;
+        }
+        Ok(any)
     }
 
     fn set_scratch_sharing(&mut self, cards: &[usize], on: bool) {

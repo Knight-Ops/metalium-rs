@@ -57,9 +57,15 @@ pub struct GroupRun {
 
 pub use tt_kernels::mesh::Begin;
 
-/// Tensors copied into a neighbour's existing ones ([`GroupOps::send_into`]): from card, to card,
-/// what is sent and what takes it, as the engines number them.
-pub type EngineSend = (usize, usize, Vec<BufferId>, Vec<BufferId>);
+/// Tensors copied into a neighbour's existing ones ([`GroupOps::send_into`]), as the engines number
+/// them: `sent` of card `from` into `into` of card `to`.
+#[derive(Clone, Debug)]
+pub struct EngineSend {
+    pub from: usize,
+    pub to: usize,
+    pub sent: Vec<BufferId>,
+    pub into: Vec<BufferId>,
+}
 
 /// What a job on a card of a group can ask of the group: a job of card 0's, but for
 /// [`GroupOps::card`] and [`GroupOps::devices`]. Buffers are the engines' numbers.
@@ -95,9 +101,12 @@ pub trait GroupOps {
     fn keep_plan_as(&mut self, cards: &[usize], key: u64, name: &str);
     /// Whether the last plan pass of any of `cards` made a plan (`Mesh::has_pending_plan`).
     fn has_pending_plan(&mut self, cards: &[usize]) -> bool;
-    /// The program caches of `cards` cleared of what no trace holds, and their next captures' small
-    /// ops spread over the units or not (`Session::set_spread_capture`).
-    fn repack_programs(&mut self, cards: &[usize], spread: bool) -> Result<(), TtError>;
+    /// [`crate::server::engine::CaptureOps::clear_unprotected_programs`], on `cards`.
+    fn clear_programs(&mut self, cards: &[usize]) -> Result<(), TtError>;
+    /// [`crate::server::engine::CaptureOps::clear_scattered_programs`], on `cards`: whether any of them
+    /// had refused one.
+    fn clear_scattered_programs(&mut self, cards: &[usize]) -> Result<bool, TtError>;
+    /// [`crate::server::engine::CaptureOps::set_spread_capture`], on `cards`.
     fn set_spread_capture(&mut self, cards: &[usize], on: bool);
     /// [`crate::server::engine::CaptureOps::set_scratch_sharing`], on `cards`.
     fn set_scratch_sharing(&mut self, cards: &[usize], on: bool);
@@ -238,6 +247,19 @@ pub struct SlotJob {
     pub trace: EngineTrace,
     pub inputs: Vec<(BufferId, InputPayload)>,
     pub outputs: Vec<(BufferId, OutputKind)>,
+}
+
+impl SlotJob {
+    /// Its buffers, the caller's, as the engine numbers them.
+    fn numbered(self, of: impl Fn(BufferId) -> Result<BufferId, TtError>) -> Result<Self, TtError> {
+        let inputs = self.inputs.into_iter().map(|(b, p)| Ok((of(b)?, p)));
+        let outputs = self.outputs.into_iter().map(|(b, k)| Ok((of(b)?, k)));
+        Ok(Self {
+            trace: self.trace,
+            inputs: inputs.collect::<Result<_, TtError>>()?,
+            outputs: outputs.collect::<Result<_, TtError>>()?,
+        })
+    }
 }
 
 pub(crate) fn mesh_err(e: MeshError) -> TtError {

@@ -16,8 +16,10 @@
 //! The input and output are the capture's, kept alive by the trace; dropping
 //! the trace releases it on the device.
 
+pub(crate) mod capture;
 mod device;
 mod inference;
+pub(crate) mod passes;
 mod shared_state;
 mod training;
 
@@ -27,8 +29,7 @@ pub use device::{
     set_l1_region, set_profile_buffer, set_residency,
 };
 pub use inference::TracedInference;
-pub(crate) use inference::{kept_plan_name, shares_scratch};
-pub use shared_state::{SetFootprint, SharedStateTraces};
+pub use shared_state::{Copied, SetFootprint, SharedStateTraces};
 pub(crate) use training::listed;
 pub use training::{
     tensors_read_by, StartedStep, StepKind, StepState, StepTiming, TracedTrainingStep,
@@ -142,13 +143,7 @@ impl Trace {
         if !input.is_stored_f32() || input.storage_format() != crate::storage::StorageFormat::F32 {
             return Err(TtError::Device("a trace's input is an F32 tensor".into()));
         }
-        let d = input.to_dram();
-        if d.transposed || d.buffer.parent.is_some() {
-            return Err(TtError::Device(
-                "a trace's input must own its buffer: not a transposed or row view".into(),
-            ));
-        }
-        let input_id = d.buffer.id;
+        let input_id = capture::own_buffer(input, "a trace's input")?;
         // Each replay writes it.
         server::written_in_place(input_id);
         server::run(device, |e, _| e.begin_trace())?;
@@ -298,14 +293,7 @@ pub fn overwrite(held: &TtTensor, with: &TtTensor) -> Result<(), TtError> {
         )));
     }
     with.ensure_resident();
-    let (to, from) = (held.to_dram(), with.to_dram());
-    if [to, from]
-        .iter()
-        .any(|d| d.transposed || d.buffer.parent.is_some())
-    {
-        return Err(TtError::Device(
-            "an overwritten tensor and its new values own their buffers: no view of another".into(),
-        ));
-    }
-    server::copy_into(held.device, from.buffer.id, to.buffer.id)
+    let to = capture::own_buffer(held, "an overwritten tensor")?;
+    let from = capture::own_buffer(with, "an overwritten tensor's new values")?;
+    server::copy_into(held.device, from, to)
 }

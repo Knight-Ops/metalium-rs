@@ -34,6 +34,9 @@ pub(crate) struct BurnTtConfig {
     /// `TT_SECTIONS`, set and not `0`: model code's sections name its ops
     /// ([`crate::profile::section`]).
     pub(crate) sections: bool,
+    /// `TT_SCRATCH_SHARING=0` clears it: a device's traces share their scratch where they reuse it
+    /// (`Session::set_scratch_sharing`).
+    pub(crate) scratch_sharing: bool,
 }
 
 impl BurnTtConfig {
@@ -45,10 +48,12 @@ impl BurnTtConfig {
 
     fn read(get: impl Fn(&str) -> Option<String>) -> Self {
         let one = |name| get(name).is_some_and(|v| v == "1");
+        let unless_zero = |name| get(name).is_none_or(|v| v != "0");
         Self {
             report: one("TT_REPORT"),
             strict: one("TT_STRICT"),
             sections: get("TT_SECTIONS").is_some_and(|v| v != "0"),
+            scratch_sharing: unless_zero("TT_SCRATCH_SHARING"),
         }
     }
 }
@@ -265,7 +270,8 @@ mod tests {
             BurnTtConfig {
                 report: false,
                 strict: false,
-                sections: false
+                sections: false,
+                scratch_sharing: true,
             }
         );
         assert_eq!(
@@ -294,6 +300,8 @@ mod tests {
         ]));
         assert!(all.report && all.strict && all.sections);
         assert!(!BurnTtConfig::read(only(&[("TT_SECTIONS", "0")])).sections);
+        let off = BurnTtConfig::read(only(&[("TT_SCRATCH_SHARING", "0")]));
+        assert!(!off.scratch_sharing);
 
         let session = SessionConfig::read(only(&[
             ("TT_PIPELINE", "0"),
