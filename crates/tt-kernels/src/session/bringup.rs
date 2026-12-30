@@ -238,8 +238,7 @@ impl<T: Transport> Session<T> {
         let config = KernelConfig::from_env()?;
         let grid = tensix_grid(dev)?;
         let asked = asked_tiles(&grid, choice)?;
-        let math = crate::sfpu::approx::MathMode::from_env().map_err(SessionError::Math)?;
-        let settings = Settings::new(&config, math);
+        let settings = Settings::new(&config);
         Ok((config, settings, grid, asked))
     }
 

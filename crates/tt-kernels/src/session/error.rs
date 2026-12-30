@@ -28,8 +28,6 @@ pub enum SessionError {
         healthy: usize,
         wedged: Vec<(u8, u8)>,
     },
-    /// `TT_MATH` named no math mode (`sfpu::approx::MathMode`).
-    Math(String),
     /// A variable's value is outside its grammar (`crate::config`).
     Setting {
         name: &'static str,
@@ -85,7 +83,6 @@ impl std::fmt::Display for SessionError {
                  {wedged:?} are wedged, which software cannot clear; reset the board \
                  (`tt-smi -r`, or a power cycle)"
             ),
-            SessionError::Math(e) => write!(f, "{e}"),
         }
     }
 }

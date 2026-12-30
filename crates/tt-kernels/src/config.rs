@@ -1,5 +1,4 @@
-//! Every `TT_*` variable this crate reads (`docs/guide/configuration.md` says what each is for), but
-//! `TT_MATH`, which is [`MathMode::from_env`](crate::sfpu::approx::MathMode::from_env)'s.
+//! Every `TT_*` variable this crate reads (`docs/guide/configuration.md` says what each is for).
 //!
 //! There are three times to read one:
 //!
@@ -25,6 +24,7 @@ use crate::residency::{Rows, HOLDERS};
 use crate::session::{
     PrefetchAnchor, SessionError, PREFETCH_UNITS, THIN_STREAM_UNITS, THIN_STREAM_UNITS_BF16,
 };
+use crate::sfpu::approx::MathMode;
 use crate::tensor::{BlockStream, Reuse};
 
 /// Where variables are read from: the environment, or a test's own.
@@ -81,6 +81,8 @@ pub(crate) struct KernelConfig {
     pub ttinsn: bool,
     /// `TT_DERIVED_FIDELITY`: only the fidelity phases the operands' formats need.
     pub derived_fidelity: bool,
+    /// `TT_MATH`: `precise` or `approx`.
+    pub math: MathMode,
 
     /// `TT_MATMUL_BLOCK`: `off`, `auto`, `measured` or `mb,kq,nb`.
     pub block_stream: BlockStream,
@@ -147,6 +149,7 @@ impl KernelConfig {
             batching: env.on("TT_BATCH"),
             ttinsn: env.on("TT_TTINSN"),
             derived_fidelity: env.asked("TT_DERIVED_FIDELITY"),
+            math: env.parsed("TT_MATH", MathMode::Precise)?,
             block_stream: env.parsed("TT_MATMUL_BLOCK", BlockStream::Measured)?,
             reuse: env.parsed("TT_OPERAND_REUSE", Reuse::Auto)?,
             column_weights: env.on("TT_WEIGHT_COLUMNS"),
@@ -402,6 +405,7 @@ mod tests {
             batching: true,
             ttinsn: true,
             derived_fidelity: false,
+            math: MathMode::Precise,
             block_stream: BlockStream::Measured,
             reuse: Reuse::Auto,
             column_weights: true,
@@ -542,6 +546,9 @@ mod tests {
         assert_eq!(block("off"), BlockStream::Off);
         assert_eq!(block("1,32,2"), BlockStream::Fixed([1, 32, 2]));
         assert_eq!(opened(&[("TT_OPERAND_REUSE", "0")]).reuse, Reuse::Off);
+        let math = |v| opened(&[("TT_MATH", v)]).math;
+        assert_eq!(math("approx"), MathMode::Approx);
+        assert_eq!([math(""), math("precise")], [MathMode::Precise; 2]);
     }
 
     /// A value outside its variable's grammar refuses the session by name, and never panics.
@@ -552,6 +559,7 @@ mod tests {
             ("TT_MATMUL_BLOCK", "sometimes"),
             ("TT_OPERAND_REUSE", "pull:0"),
             ("TT_PAIR_ORDER", "face"),
+            ("TT_MATH", "fast"),
             ("TT_SUB_TRACES", "1"),
             ("TT_WEIGHT_LAYOUT", "column"),
         ] {
