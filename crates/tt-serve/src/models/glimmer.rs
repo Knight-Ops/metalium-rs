@@ -1,121 +1,98 @@
-//! Muse Glimmer's traces as a [`SlotDecoder`].
+//! Muse Glimmer 1.5, every layer in a shard a card.
 
-use tt_models::generate::GenerateError;
-use tt_models::glimmer::traced::Traced;
+use std::sync::Arc;
+use std::time::Instant;
 
-use crate::slots::{Pick, SlotDecoder};
+use burn_tt::mesh_group::{self, GroupConfig};
+use burn_tt::{TileChoice, Tt};
+use tt_models::glimmer::checkpoint::Checkpoint;
+use tt_models::glimmer::dflash::MUSE_GLIMMER_1_5_DFLASH;
+use tt_models::glimmer::sharded::ShardedGlimmer;
+use tt_models::glimmer::traced::{card_storage, Plan, Traced, FIDELITY};
+use tt_models::glimmer::MUSE_GLIMMER_1_5;
+use tt_models::parallel::RingLink;
 
-/// Muse Glimmer's traces as the scheduler drives them: one staging cache, and a cache a slot.
-pub(super) struct Glimmer<'m>(pub(super) Traced<'m, burn_tt::Tt>);
+use super::load::{devices, serve_built, unbuilt, unloaded, Built, Serve};
+use super::{EngineConfig, Layouts, ModelSpec};
+use crate::text::Family;
 
-impl Glimmer<'_> {
-    /// The tokens of a slot a round checks, where the model drafts.
-    fn block(&self) -> Option<usize> {
-        self.0.plan().rounds.first().copied()
+/// 960 rows fill a card's 120 units evenly in a chunk's attention (`tt_models::glimmer`).
+const LARGEST_CHUNK: usize = 960;
+
+pub(super) const SPEC: ModelSpec = ModelSpec {
+    name: "muse-glimmer-1.5",
+    family: Family::Recipients,
+    // Two key/value heads: two shards at the most.
+    layouts: Layouts {
+        tp: &[1, 2],
+        pp: &[1],
+        weights: 30_900_000_000,
+        default: "tp:0,1",
+    },
+    default_max_len: 262_144,
+    trained_len: 1_048_576,
+    // A chat's short prompt goes in the small one.
+    default_chunks: |_, _| Some(vec![128, LARGEST_CHUNK]),
+    blocks: &[8, 4, MUSE_GLIMMER_1_5_DFLASH.block],
+    default_slots: 4,
+    several_slots: true,
+    quantized: true,
+    bfp8_experts_fill_a_card: false,
+    load,
+};
+
+fn load(config: &EngineConfig, serve: Serve<'_>) -> Result<(), String> {
+    let devices = devices(&config.layout);
+    let group = GroupConfig {
+        fidelity: FIDELITY,
+        ..GroupConfig::default()
+    };
+    let _attached = mesh_group::attach_kmd(&devices, TileChoice::All, group)
+        .map_err(|e| format!("attaching {devices:?} as shards: {e}"))?;
+    for &d in &devices {
+        burn_tt::set_capture_reuse(d, true).map_err(|e| e.to_string())?;
     }
-}
-
-impl SlotDecoder for Glimmer<'_> {
-    fn slots(&self) -> usize {
-        self.0.plan().slots
-    }
-
-    fn max_len(&self) -> usize {
-        // A round's last draft has a row too.
-        self.0.plan().max_len - self.block().map_or(0, |r| r - 1)
-    }
-
-    fn chunk_rows(&self) -> usize {
-        self.0.plan().chunks.iter().copied().max().unwrap_or(1)
-    }
-
-    fn resumes(&self, held: usize, common: usize) -> usize {
-        // One slot's own cache is the staging cache, and its replies are written round the rings.
-        match self.slots() {
-            1 => 0,
-            _ => self.0.resumes_staged(held, common),
+    let t0 = Instant::now();
+    let weights = match &config.quantized {
+        Some(dir) => Checkpoint::muse_glimmer_1_5_quantized(dir, MUSE_GLIMMER_1_5.layers),
+        None => Checkpoint::muse_glimmer_1_5(MUSE_GLIMMER_1_5.layers),
+    };
+    let weights = weights.map_err(|e| unloaded(config, e))?;
+    let model = ShardedGlimmer::<Tt>::new(
+        &MUSE_GLIMMER_1_5,
+        MUSE_GLIMMER_1_5.layers,
+        &weights,
+        &card_storage(),
+        &devices,
+        Arc::new(RingLink),
+    );
+    let model = match config.guess {
+        None => model,
+        Some(_) => {
+            let weights = Checkpoint::muse_glimmer_1_5_draft().map_err(|e| {
+                format!(
+                    "loading what guesses {}'s tokens (or serve it with --guess off): {e}",
+                    config.model.name()
+                )
+            })?;
+            model.with_draft(&MUSE_GLIMMER_1_5_DFLASH, &weights, &card_storage())
         }
-    }
-
-    fn chunk(
-        &self,
-        _staging: usize,
-        tokens: &[i32],
-        start: usize,
-        last: Option<Pick<'_>>,
-    ) -> Result<Option<i32>, GenerateError> {
-        self.0
-            .chunk(tokens, start, last.map(|p| (p.sampler, p.draws)))
-    }
-
-    fn commit(&self, _staging: usize, slot: usize, len: usize) -> Result<(), GenerateError> {
-        self.0.commit(slot, len)
-    }
-
-    fn parks(&self) -> bool {
-        self.slots() > 1
-    }
-
-    fn park(&self, _staging: usize, slot: usize, at: usize) -> Result<(), GenerateError> {
-        self.0.park(slot, at)
-    }
-
-    fn recalls(&self, prompt: &[i32], common: usize) -> usize {
-        self.0.recalls(prompt, common)
-    }
-
-    fn recall(
-        &self,
-        _staging: usize,
-        prompt: &[i32],
-        common: usize,
-    ) -> Result<usize, GenerateError> {
-        self.0.recall(prompt, common)
-    }
-
-    fn keeps_slots(&self) -> bool {
-        self.slots() > 1
-    }
-
-    fn resumes_slot(&self, slot: usize, held: usize, common: usize) -> usize {
-        self.0.resumes(slot, held, common)
-    }
-
-    fn reload(
-        &self,
-        slot: usize,
-        held: usize,
-        _staging: usize,
-        at: usize,
-    ) -> Result<(), GenerateError> {
-        self.0.reload(slot, held, at)
-    }
-
-    fn step(
-        &self,
-        tokens: &[i32],
-        positions: &[usize],
-        picks: &mut [Option<Pick<'_>>],
-    ) -> Result<Vec<Vec<i32>>, GenerateError> {
-        let mut picks: Vec<_> = picks
-            .iter_mut()
-            .map(|p| p.as_mut().map(|p| (p.sampler, &mut *p.draws)))
-            .collect();
-        if let Some(rows) = self.block() {
-            return self.0.round(rows, tokens, positions, &mut picks);
-        }
-        let next = self.0.step(tokens, positions, &mut picks)?;
-        Ok(next.into_iter().map(|t| vec![t]).collect())
-    }
-
-    fn choose_again(
-        &self,
-        slot: usize,
-        position: usize,
-        allowed: &dyn Fn(usize) -> bool,
-        pick: Pick<'_>,
-    ) -> Result<i32, GenerateError> {
-        self.0
-            .choose_again(slot, position, allowed, pick.sampler, pick.draws)
-    }
+    };
+    let load_secs = t0.elapsed().as_secs_f64();
+    let t0 = Instant::now();
+    let chunks = config.chunks.as_deref().unwrap_or(&[LARGEST_CHUNK]);
+    let plan = Plan {
+        rounds: config.guess.into_iter().collect(),
+        ..Plan::for_context(config.max_len, config.slots, chunks)
+    };
+    let g = Traced::new(&model, &plan).map_err(|e| unbuilt(config, &e.to_string()))?;
+    let built = Built {
+        load_secs,
+        build_secs: t0.elapsed().as_secs_f64(),
+        captures_choices: false,
+        // Its cards' memory goes to its slots.
+        keeps_on: &[],
+        keeps_on_host: true,
+    };
+    serve_built(config, &g, built, serve)
 }

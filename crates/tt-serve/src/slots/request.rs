@@ -58,10 +58,7 @@ impl Request {
     }
 
     pub(super) fn pick(&mut self) -> Pick<'_> {
-        Pick {
-            sampler: &self.sampler,
-            draws: &mut self.draws,
-        }
+        (&self.sampler, &mut self.draws)
     }
 
     /// The `token` chosen after the one fed at `position` in `slot`, or where the reply may not go on with
@@ -81,10 +78,7 @@ impl Request {
             return Ok((token, false));
         }
         let mask = rules.mask().map_err(failed)?;
-        let pick = Pick {
-            sampler: &self.sampler,
-            draws: &mut self.draws,
-        };
+        let pick = (&self.sampler, &mut self.draws);
         let token = decoder.choose_again(slot, position, &|t| mask.allows(t as u32), pick)?;
         match rules.take(token as u32).map_err(failed)? {
             true => Ok((token, true)),

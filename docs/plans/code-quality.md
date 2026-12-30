@@ -295,7 +295,6 @@ Merge `W4.A`–`W4.E`; update `xtask/quality-ratchet.toml`; verify workspace bui
 ### `W5.D` — `tt-serve` `ModelSpec` trait, typed errors & unified protocol envelopes
 - **Owned files:** `crates/tt-serve/src/**`.
 - **Scope:**
-  - Replace 13+ `enum Model` switch sites and 4 `unreachable!()` in `models.rs` and `models/load.rs` with a cohesive `ModelSpec` descriptor/trait; consume `W4.B` `TracedDecoder`, collapsing `engine.rs`'s duplicate `Decoder` wrappers.
   - Replace 49 `Result<_, String>` functions with `ServeError` (`thiserror`, mapping cleanly to `ApiError` and removing `why.contains("contiguous bytes left on channel")` string matching).
   - Replace raw stringly error codes and finish reasons (`"invalid_request_error"`, `"stop"`, etc.) with typed enums and unify OpenAI/Anthropic/Responses JSON + SSE envelopes across `api/{error,completions,messages,responses}.rs`, `switch.rs`, and `service.rs`.
   - Replace untyped `serde_json::Value` indexing/cloning with typed serde structs; replace `Settings::given: [bool; 3]` with `Option<f32>`/`SamplingOverrides`.

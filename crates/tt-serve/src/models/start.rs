@@ -6,9 +6,8 @@ use std::time::Duration;
 use burn_tt::{TtDevice, TtError};
 use tt_models::generate::GenerateError;
 
-use super::{with_decoder, with_slots, EngineConfig, Ready};
+use super::{with_decoder, EngineConfig, Ready};
 use crate::engine::{self, Job};
-use crate::slots;
 use crate::stop::{Phase, Stop};
 
 /// A running engine: its queue (requests go in, each is run to its end in turn), what it
@@ -54,16 +53,10 @@ pub fn start(config: EngineConfig, stop: &Stop) -> Result<Engine, String> {
             let devices: Vec<TtDevice> = cards.map(TtDevice::new).collect();
             let is_lost = |e: &GenerateError| lost(&devices, e);
             // The receiver waits for `ready`; if it is gone, so is the server.
-            let served = match config.by_slots() {
-                true => with_slots(&config, |g, ready| {
-                    let _ = ready_tx.send(Ok(ready));
-                    slots::run(g, rx, config.policy, &is_lost)
-                }),
-                false => with_decoder(&config, |g, ready| {
-                    let _ = ready_tx.send(Ok(ready));
-                    engine::run(g, rx, &is_lost)
-                }),
-            };
+            let served = with_decoder(&config, |g, ready| {
+                let _ = ready_tx.send(Ok(ready));
+                engine::run(g, rx, config.policy, &is_lost)
+            });
             served.unwrap_or_else(|e| {
                 let _ = ready_tx.send(Err(e.clone()));
                 Err(e)

@@ -35,13 +35,13 @@ use axum::http::Request;
 use http_body_util::BodyExt;
 use serde_json::{json, Map, Value};
 use tower::ServiceExt;
-use tt_models::generate::{Draws, Prompted, Sampler};
+use tt_models::generate::{Draws, Pick, Prompted, Sampler, TracedDecoder};
 use tt_models::prompt_sets::{inkling_2_mini, muse_glimmer_1_5, qwen4_35b_a3b, smollm2_1_7b, Case};
 use tt_models::quant::Format;
 use tt_serve::api::{router, AppState};
-use tt_serve::engine::{self, Decoder, Event, Job};
-use tt_serve::models::{with_decoder, with_slots, EngineConfig, Model};
-use tt_serve::slots::{self, Pick, SlotDecoder};
+use tt_serve::engine::{self, Event, Job, Served};
+use tt_serve::models::{with_decoder, EngineConfig, Model};
+use tt_serve::slots::{Policy, SlotDecoder};
 use tt_serve::stop::{Phase, Stop};
 use tt_serve::text::{Delta, Text};
 use tt_serve::watch::Watch;
@@ -93,14 +93,14 @@ fn text(model: Model) -> Text {
 
 /// A served reply: its text by field, finish reason and token count.
 #[derive(Debug, PartialEq)]
-struct Served {
+struct Answered {
     reply: Delta,
     finish: String,
     tokens: u64,
 }
 
 /// `body` (`/v1/chat/completions`, `"stream": true`) sent to `app`, the stream read to its end.
-async fn chat(app: &axum::Router, body: Value) -> Served {
+async fn chat(app: &axum::Router, body: Value) -> Answered {
     let r = app
         .clone()
         .oneshot(
@@ -114,7 +114,7 @@ async fn chat(app: &axum::Router, body: Value) -> Served {
     assert!(r.status().is_success(), "{}", r.status());
     let bytes = r.into_body().collect().await.unwrap().to_bytes();
     let s = String::from_utf8(bytes.to_vec()).unwrap();
-    let mut served = Served {
+    let mut served = Answered {
         reply: Delta::default(),
         finish: String::new(),
         tokens: 0,
@@ -145,27 +145,37 @@ async fn chat(app: &axum::Router, body: Value) -> Served {
 }
 
 fn greedy(draws: &mut Draws) -> Pick<'_> {
-    Pick {
-        sampler: &Sampler::Greedy,
-        draws,
+    (&Sampler::Greedy, draws)
+}
+
+/// The token `g` chooses after a prompt whose `tokens` it reads into its first slot from `start` on.
+fn read(g: &dyn TracedDecoder, tokens: &[i32], start: usize, draws: &mut Draws) -> i32 {
+    match g.read(0, tokens, start, Some(greedy(draws)), &|| true) {
+        Ok(Prompted::All(Some(first))) => first,
+        other => panic!("a prompt's first token: {other:?}"),
     }
+}
+
+/// The token after `token`, fed at `position` to the one slot of `g`.
+fn next(g: &dyn TracedDecoder, token: i32, position: usize, draws: &mut Draws) -> i32 {
+    let next = g.step(&[token], &[position], &mut [Some(greedy(draws))]);
+    next.unwrap()[0][0]
 }
 
 /// [`STEPS`] greedy tokens after `prompt` without the server: the generator's own loop, a step a token.
 /// Where it `guesses`, the decoder's own calls, whose rounds of several rows round near ties otherwise
 /// than its steps do (`silicon_tp_qwen4::the_whole_models_rounds_agree_with_transformers` holds them to
 /// the base model); how many of them the steps choose too is reported.
-fn alone(g: &dyn Decoder, guesses: bool, prompt: &[i32]) -> Vec<i32> {
+fn alone(g: &dyn TracedDecoder, guesses: bool, prompt: &[i32]) -> Vec<i32> {
     let steps = g.reference_greedy(prompt, STEPS).unwrap().unwrap();
     if !guesses {
         return steps;
     }
     let mut draws = Draws::new(0);
-    let first = g.read(prompt, 0, Some(greedy(&mut draws))).unwrap();
-    let mut ids = vec![first.expect("a prompt's first token")];
+    let mut ids = vec![read(g, prompt, 0, &mut draws)];
     for i in 0..STEPS - 1 {
         let at = prompt.len() + i;
-        ids.push(g.next(ids[i], at, greedy(&mut draws)).unwrap());
+        ids.push(next(g, ids[i], at, &mut draws));
     }
     println!(
         "MEASURE by rounds of guesses after {} tokens: the first {} of {STEPS} are the steps' too",
@@ -177,7 +187,12 @@ fn alone(g: &dyn Decoder, guesses: bool, prompt: &[i32]) -> Vec<i32> {
 
 /// What the server should answer for `prompt`: the generator's greedy tokens ([`alone`]), cut at the
 /// first end id, parsed into fields as the server parses them.
-fn expected(text: &Text, g: &dyn Decoder, guesses: bool, prompt: &[i32]) -> (Served, Vec<i32>) {
+fn expected(
+    text: &Text,
+    g: &dyn TracedDecoder,
+    guesses: bool,
+    prompt: &[i32],
+) -> (Answered, Vec<i32>) {
     let ids = alone(g, guesses, prompt);
     let ended = ids.iter().position(|&t| text.stops().contains(&(t as u32)));
     let kept = &ids[..ended.unwrap_or(ids.len())];
@@ -193,7 +208,7 @@ fn expected(text: &Text, g: &dyn Decoder, guesses: bool, prompt: &[i32]) -> (Ser
     reply.content.push_str(&d.content);
     reply.reasoning.push_str(&d.reasoning);
     (
-        Served {
+        Answered {
             reply,
             finish: if ended.is_some() { "stop" } else { "length" }.into(),
             tokens: kept.len() as u64,
@@ -221,7 +236,7 @@ fn agreeing(got: &[i32], want: &[i32]) -> usize {
 fn serve_cases(
     model: Model,
     label: &str,
-    g: &dyn Decoder,
+    g: &dyn TracedDecoder,
     max_len: usize,
     cases: &[Case],
     vars: &Map<String, Value>,
@@ -281,7 +296,7 @@ fn serve_cases(
             (served, a, (b, t0.elapsed().as_secs_f64()))
         })
     });
-    engine::run(g, rx, &|_| None).unwrap();
+    engine::run(g, rx, Policy::default(), &|_| None).unwrap();
     let (served, a, (b, sampled_secs)) = client.join().unwrap();
 
     let text = text(model);
@@ -314,7 +329,8 @@ fn serve_cases(
 /// [`STEPS`] tokens and more of a greedy reply to each of `prompts`, one a slot: the token chosen again after
 /// each fed one, none refused, is the one chosen first, and with that one refused another. Of a round of
 /// guesses that is said of each of its tokens, by the row of the logits that is its own.
-fn chosen_again(label: &str, g: &dyn SlotDecoder, prompts: &[&[i32]]) {
+fn chosen_again(label: &str, g: &dyn TracedDecoder, prompts: &[&[i32]]) {
+    let g = Served(g);
     let n = g.slots();
     let mut draws: Vec<Draws> = (0..n).map(|_| Draws::new(0)).collect();
     let mut spare = Draws::new(0);
@@ -333,7 +349,10 @@ fn chosen_again(label: &str, g: &dyn SlotDecoder, prompts: &[&[i32]]) {
     for (s, prompt) in prompts.iter().enumerate() {
         let staging = if g.in_place() { s } else { 0 };
         let last = Some(greedy(&mut draws[s]));
-        let first = g.chunk(staging, prompt, 0, last).unwrap().unwrap();
+        let Prompted::All(Some(first)) = g.chunk(staging, prompt, 0, last, &|| true).unwrap()
+        else {
+            panic!("{label}: slot {s}'s prompt chose no token");
+        };
         hold(s, prompt.len() - 1, first);
         g.commit(staging, s, prompt.len()).unwrap();
         fed.push((first, prompt.len()));
@@ -361,22 +380,16 @@ fn chosen_again(label: &str, g: &dyn SlotDecoder, prompts: &[&[i32]]) {
 /// message, and only what comes after the last chunk boundary of the first's is read. Its greedy reply
 /// is the one the whole prompt, read from 0, gets, and so it is once another conversation has been read
 /// over it. `prompt` is longer than the largest chunk.
-fn second_turn(g: &dyn Decoder, guesses: bool, label: &str, prompt: &[i32], message: &[i32]) {
+fn second_turn(g: &dyn TracedDecoder, guesses: bool, label: &str, prompt: &[i32], message: &[i32]) {
     let reply = |prompt: &[i32], start: usize| {
         let mut draws = Draws::new(0);
         let t0 = std::time::Instant::now();
-        let first = g
-            .read(&prompt[start..], start, Some(greedy(&mut draws)))
-            .unwrap();
-        let read = t0.elapsed().as_secs_f64();
-        let mut ids = vec![first.expect("a prompt's first token")];
+        let mut ids = vec![read(g, &prompt[start..], start, &mut draws)];
+        let secs = t0.elapsed().as_secs_f64();
         for i in 0..STEPS - 1 {
-            ids.push(
-                g.next(ids[i], prompt.len() + i, greedy(&mut draws))
-                    .unwrap(),
-            );
+            ids.push(next(g, ids[i], prompt.len() + i, &mut draws));
         }
-        (ids, read)
+        (ids, secs)
     };
     let needed = prompt.len() + STEPS + message.len() + STEPS;
     assert!(
@@ -386,7 +399,7 @@ fn second_turn(g: &dyn Decoder, guesses: bool, label: &str, prompt: &[i32], mess
     );
     let (first, _) = reply(prompt, 0);
     let second = [prompt, &first, message].concat();
-    let start = g.resumes(prompt.len());
+    let start = g.resumes(0, prompt.len(), prompt.len());
     assert!(
         start > 0,
         "{label}: nothing kept of {} tokens",
@@ -406,10 +419,10 @@ fn second_turn(g: &dyn Decoder, guesses: bool, label: &str, prompt: &[i32], mess
     let go_on = || asked.replace(asked.get() + 1) == 0;
     reply(message, 0);
     let mut draws = Draws::new(0);
-    let left = g.read_while(&second, 0, Some(greedy(&mut draws)), &go_on);
+    let left = g.read(0, &second, 0, Some(greedy(&mut draws)), &go_on);
     if let Prompted::Part(n) = left.unwrap() {
         assert!(n > 0 && n < second.len(), "{label}: {n} positions read");
-        assert_eq!(g.resumes(n), n, "{label}: where a prompt was left");
+        assert_eq!(g.resumes(0, n, n), n, "{label}: where a prompt was left");
         let (again, _) = reply(&second, n);
         assert_eq!(again, want, "{label}: gone on from where it was left");
         println!("MEASURE serve {label}: a prompt left at {n} was gone on from there");
@@ -418,7 +431,7 @@ fn second_turn(g: &dyn Decoder, guesses: bool, label: &str, prompt: &[i32], mess
     let (other, _) = reply(message, 0);
     let common = second.len() - 1;
     let t0 = std::time::Instant::now();
-    let at = g.recall(&second, common).unwrap();
+    let at = g.recall(0, &second, common).unwrap();
     let put_back = t0.elapsed().as_secs_f64();
     assert!(
         at >= start,
@@ -442,7 +455,7 @@ fn second_turn(g: &dyn Decoder, guesses: bool, label: &str, prompt: &[i32], mess
     g.keep_sequences(0).unwrap();
     reply(message, 0);
     let t0 = std::time::Instant::now();
-    let at = g.recall(&second, common).unwrap();
+    let at = g.recall(0, &second, common).unwrap();
     let put_back = t0.elapsed().as_secs_f64();
     assert!(at >= start, "{label}: {at} positions kept by the host");
     let (again, on) = reply(&second, at);
@@ -462,7 +475,7 @@ fn second_turn(g: &dyn Decoder, guesses: bool, label: &str, prompt: &[i32], mess
 }
 
 /// `steps` tokens of each case chosen by `sampler` through the engine on `g`, as ids.
-fn sampled_ids(g: &dyn Decoder, cases: &[Case], sampler: Sampler) -> Vec<Vec<u32>> {
+fn sampled_ids(g: &dyn TracedDecoder, cases: &[Case], sampler: Sampler) -> Vec<Vec<u32>> {
     cases
         .iter()
         .map(|c| {
@@ -479,7 +492,7 @@ fn sampled_ids(g: &dyn Decoder, cases: &[Case], sampler: Sampler) -> Vec<Vec<u32
             };
             jobs.send(job).unwrap();
             drop(jobs);
-            engine::run(g, queue, &|_| None).unwrap();
+            engine::run(g, queue, Policy::default(), &|_| None).unwrap();
             let mut ids = Vec::new();
             while let Ok(e) = rx.try_recv() {
                 match e {
@@ -496,7 +509,7 @@ fn sampled_ids(g: &dyn Decoder, cases: &[Case], sampler: Sampler) -> Vec<Vec<u32
 /// [`sampled_ids`] with the choices captured after each trace, and again run eagerly on the same
 /// generator: the same tokens.
 fn captured_as_eager(
-    g: &dyn Decoder,
+    g: &dyn TracedDecoder,
     cases: &[Case],
     sampler: Sampler,
     label: &str,
@@ -546,7 +559,7 @@ fn smollm2_serves_its_own_greedy_reply_on_one_card() {
                 cases[1].prompt,
             );
             let prompt = cases[0].prompt;
-            chosen_again("smollm2 one card", &engine::OneSlot(g), &[prompt]);
+            chosen_again("smollm2 one card", g, &[prompt]);
         })
         .unwrap();
     }) {
@@ -827,7 +840,7 @@ fn glimmer_makes_the_calls_it_is_asked_for() {
 fn makes_calls(label: &'static str, config: EngineConfig, chats: &[&str]) {
     if let Err(e) = tt_ttsim::fork_scope(|| {
         let m = config.model;
-        with_slots(&config, |g, ready| {
+        with_decoder(&config, |g, ready| {
             assert_eq!(chats.len(), g.slots(), "{label}: a prompt a slot");
             let of = |chat: &&str| {
                 let user = json!({"role": "user", "content": *chat});
@@ -849,7 +862,7 @@ fn makes_calls(label: &'static str, config: EngineConfig, chats: &[&str]) {
                 watch: Watch::default(),
             }));
             let client = std::thread::spawn(move || calls_asked_for(label, m, app));
-            slots::run(g, rx, config.policy, &|_| None).unwrap();
+            engine::run(g, rx, config.policy, &|_| None).unwrap();
             client.join().unwrap();
         })
         .unwrap();
@@ -974,7 +987,7 @@ fn serves_users(label: &str, config: EngineConfig, cases: &'static [Case], effor
     if let Err(e) = tt_ttsim::fork_scope(|| {
         let m = config.model;
         let users = config.slots;
-        with_slots(&config, |g, ready| {
+        with_decoder(&config, |g, ready| {
             println!(
                 "MEASURE serve {label}: loaded in {:.1} s, traces built in {:.1} s, {users} slots \
                  of {} positions",
@@ -1079,7 +1092,7 @@ fn serves_users(label: &str, config: EngineConfig, cases: &'static [Case], effor
                     (alone, beside, long, from_slot, resumed, turns, drawn)
                 })
             });
-            slots::run(g, rx, config.policy, &|_| None).unwrap();
+            engine::run(g, rx, config.policy, &|_| None).unwrap();
             let (alone, beside, long, from_slot, resumed, turns, drawn) = client.join().unwrap();
             for (what, (served, secs)) in [
                 ("each greedy, all asked at once", &beside),
@@ -1124,7 +1137,7 @@ fn serves_users(label: &str, config: EngineConfig, cases: &'static [Case], effor
             for (first, second) in [(0, 2), (1, 3)] {
                 let [first, second] = [first, second].map(|t| &turns[t]);
                 let per_token = beside.1 / beside.0.iter().map(|s| s.tokens).max().unwrap() as f64;
-                let reading = |t: &(Vec<Served>, f64)| t.1 - per_token * t.0[0].tokens as f64;
+                let reading = |t: &(Vec<Answered>, f64)| t.1 - per_token * t.0[0].tokens as f64;
                 assert!(
                     reading(second) < reading(first) / 2.0,
                     "a second turn read its prompt in {:.2} s, the first in {:.2}",

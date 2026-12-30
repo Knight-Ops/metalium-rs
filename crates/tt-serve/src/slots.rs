@@ -86,7 +86,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use tt_models::generate::{Draws, GenerateError, Prompted, Sampler};
+use tt_models::generate::{GenerateError, Prompted};
 
 use crate::engine::{Event, Job};
 
@@ -98,15 +98,12 @@ use request::{Live, Prefill, Request};
 use turns::Turn;
 
 /// How one sequence's next token is chosen: its request's sampler, and that request's own draws. A
-/// decoder takes noise for a sequence from its `draws` and from nowhere else, and as much for each
+/// decoder takes noise for a sequence from its draws and from nowhere else, and as much for each
 /// token whatever the other slots hold. The logits it chooses from can differ in their last bits with
 /// the company: a decoder may run every slot at the length the furthest one needs, whose sums are
 /// grouped otherwise. So a seed gives the same reply beside the same lengths, and nearly always beside
 /// any.
-pub struct Pick<'a> {
-    pub sampler: &'a Sampler,
-    pub draws: &'a mut Draws,
-}
+pub use tt_models::generate::Pick;
 
 /// A decoder of several sequences: prompts go through a staging cache into a slot, and a step feeds
 /// a token to every slot at once.
@@ -212,28 +209,17 @@ pub trait SlotDecoder {
     }
     /// Write a prompt's `tokens` into `staging` from position `start` on; with `last`, they are the
     /// prompt's last, and the token after them is chosen and returned. A prompt's first chunk is at 0,
-    /// whatever the staging cache held, or where [`Self::resumes`] said.
+    /// whatever the staging cache held, or where [`Self::resumes`] said. A decoder that takes several
+    /// chunks in a call ([`Self::turn_rows`]) asks `go_on` between two, and once it says no, the rest are
+    /// not read. What was is in the cache, as after a call of those tokens alone.
     fn chunk(
         &self,
         staging: usize,
         tokens: &[i32],
         start: usize,
         last: Option<Pick<'_>>,
-    ) -> Result<Option<i32>, GenerateError>;
-    /// [`Self::chunk`] as long as `go_on` says so, by a decoder that takes several chunks in a call
-    /// ([`Self::turn_rows`]): asked between two, and once it does not, the rest are not read. What was is
-    /// in the cache, as after a call of those tokens alone.
-    fn chunk_while(
-        &self,
-        staging: usize,
-        tokens: &[i32],
-        start: usize,
-        last: Option<Pick<'_>>,
         go_on: &dyn Fn() -> bool,
-    ) -> Result<Prompted<Option<i32>>, GenerateError> {
-        let _ = go_on;
-        self.chunk(staging, tokens, start, last).map(Prompted::All)
-    }
+    ) -> Result<Prompted<Option<i32>>, GenerateError>;
     /// Copy the `len` positions prefilled into `staging` to `slot`. Nothing `slot` held before
     /// may be seen by a later step: idle slots have been written to ([`Self::step`]).
     ///
@@ -266,12 +252,10 @@ pub trait SlotDecoder {
         pick: Pick<'_>,
     ) -> Result<i32, GenerateError> {
         let _ = (slot, position, allowed, pick);
-        Err(no_second_choice())
+        Err(GenerateError::Refused(
+            "this model's decoder cannot choose again among some tokens".into(),
+        ))
     }
-}
-
-pub(crate) fn no_second_choice() -> GenerateError {
-    GenerateError::Refused("this model's decoder cannot choose again among some tokens".into())
 }
 
 /// Where an idle slot's dummy token is written. An idle slot is retired, or reserved for a prompt

@@ -392,7 +392,7 @@ fn run(args: Args) -> Result<(), Failed> {
 
 /// Load the model, and serve it until the stop.
 fn serve(args: Args, text: Text, open: Open, stop: Stop) -> Result<(), String> {
-    let (model, slots) = (args.config.model, args.config.slots);
+    let model = args.config.model;
     let engine = match models::start(args.config, &stop) {
         Err(e) if stop.phase() >= Phase::Stopping => {
             info!("stopped before it served: {e}");
@@ -420,8 +420,7 @@ fn serve(args: Args, text: Text, open: Open, stop: Stop) -> Result<(), String> {
     }
     // Now that this setup's own are in use.
     burn_tt::snapshot::prune();
-    // Several slots are sampled by the host, from logits read back.
-    if model != Model::MuseGlimmer1_5 && slots == 1 {
+    if engine.ready.captures_choices {
         info!(
             "the first sampled token after each decode length captures its choice \
              once (~0.6 s on inkling-2-mini over two cards); after that a sampled token costs \

@@ -13,6 +13,7 @@ use tt_serve::models::Model;
 use tt_serve::record::recorded;
 use tt_serve::scripted::{Pace, Player, Rule};
 use tt_serve::service::with_file;
+use tt_serve::slots::Policy;
 use tt_serve::stop::{Phase, Stop};
 use tt_serve::text::Text;
 use tt_serve::watch::{Limits, Watch};
@@ -97,7 +98,7 @@ fn run() -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(20));
     }
     let (jobs, rx) = mpsc::channel();
-    let engine = std::thread::spawn(move || engine::run(&player, rx, &|_| None));
+    let engine = std::thread::spawn(move || engine::run(&player, rx, Policy::default(), &|_| None));
     let state = AppState {
         model: model.name().to_owned(),
         text: open()?,
