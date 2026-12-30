@@ -1,31 +1,54 @@
 //! Negative controls and meters of the tensor-parallel engine, for gates: each a process-wide switch
-//! that makes one rule wrong, or a count of what ran.
+//! that makes one rule wrong, or a count of what ran. Always built: a relaxed load an op, against a
+//! second build of this crate and all above it for the gates that set them.
 //!
 //! A comment here that names the module docs means [`super`]'s.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
 use crate::error::TtError;
 
-pub(super) static WHOLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub(super) static REUSE_AT_ONCE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// Whether a rule is to be broken, or a meter to run.
+pub(super) struct Switch(AtomicBool);
+
+impl Switch {
+    const fn off() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    pub(super) fn set(&self, on: bool) {
+        self.0.store(on, Relaxed);
+    }
+
+    pub(super) fn on(&self) -> bool {
+        self.0.load(Relaxed)
+    }
+
+    /// Whether it is on, and off from here.
+    pub(super) fn take(&self) -> bool {
+        self.0.swap(false, Relaxed)
+    }
+}
+
+pub(super) static WHOLE: Switch = Switch::off();
+pub(super) static REUSE_AT_ONCE: Switch = Switch::off();
 
 /// Run every product on both cards whole, a split weight's too (its parts gathered first is not
 /// built: a split weight is then refused): the single card's step on each card, the reference a
 /// split product is compared with. Process-wide; for gates.
 #[doc(hidden)]
 pub fn probe_whole_products(on: bool) {
-    WHOLE.store(on, std::sync::atomic::Ordering::Relaxed);
+    WHOLE.set(on);
 }
 
 /// A negative control: a freed gather destination is free again at once, not two exchanges on
 /// (module docs). **The results can be wrong.** Process-wide; never for real work.
 #[doc(hidden)]
 pub fn probe_reuse_at_once(on: bool) {
-    REUSE_AT_ONCE.store(on, std::sync::atomic::Ordering::Relaxed);
+    REUSE_AT_ONCE.set(on);
 }
 
-pub(super) static NO_EXCHANGES: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub(super) static NO_EXCHANGES: Switch = Switch::off();
 
 /// A meter (`docs/guide/multi-card.md`): every gather from here on is the
 /// exchange's op alone, its entries met at once (`Mesh::null_exchange`): no E1 transfer and no
@@ -36,12 +59,11 @@ pub(super) static NO_EXCHANGES: std::sync::atomic::AtomicBool =
 /// each card keeps whatever its destinations held in the other card's columns. Process-wide.
 #[doc(hidden)]
 pub fn probe_no_exchanges(on: bool) {
-    NO_EXCHANGES.store(on, std::sync::atomic::Ordering::Relaxed);
+    NO_EXCHANGES.set(on);
 }
 
-pub(super) static PERTURB: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-pub(super) static PARK_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(super) static PERTURB: Switch = Switch::off();
+pub(super) static PARK_AT: AtomicU64 = AtomicU64::new(0);
 
 /// A negative control: the next weight dealt over the cards has card 1's first part doubled --
 /// one card's half of it corrupted. A power of two, so the corruption survives whatever format the
@@ -50,7 +72,7 @@ pub(super) static PARK_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 /// control saw nothing (run `1795986110`). Once; process-wide; never for real work.
 #[doc(hidden)]
 pub fn probe_perturb_next_split() {
-    PERTURB.store(true, std::sync::atomic::Ordering::Relaxed);
+    PERTURB.set(true);
 }
 
 /// A negative control: card 1's receiving E1 parked just before exchange `n` (counted from the
@@ -58,7 +80,7 @@ pub fn probe_perturb_next_split() {
 /// Process-wide; never for real work.
 #[doc(hidden)]
 pub fn probe_park_receiver_at(n: u64) {
-    PARK_AT.store(n, std::sync::atomic::Ordering::Relaxed);
+    PARK_AT.store(n, Relaxed);
     *PARKED.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
@@ -72,8 +94,7 @@ pub fn probe_parked_at() -> Option<std::time::Instant> {
     *PARKED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub(super) static ONE_TILE_OFF: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub(super) static ONE_TILE_OFF: Switch = Switch::off();
 
 /// A negative control for one product a card over a fused weight's parts: each
 /// card's second part written one tile column on from its place in the result.
@@ -81,10 +102,9 @@ pub(super) static ONE_TILE_OFF: std::sync::atomic::AtomicBool =
 /// real work.
 #[doc(hidden)]
 pub fn probe_parts_one_tile_off(on: bool) {
-    ONE_TILE_OFF.store(on, std::sync::atomic::Ordering::Relaxed);
+    ONE_TILE_OFF.set(on);
 }
-pub(super) static PICK_LOCAL: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub(super) static PICK_LOCAL: Switch = Switch::off();
 
 /// A negative control for the greedy pick on a split row ([`TpEngine`]'s `argmax_row`): each
 /// card's argmax counts its indices from its own first column, not the row's. **The ids are
@@ -92,10 +112,9 @@ pub(super) static PICK_LOCAL: std::sync::atomic::AtomicBool =
 /// Process-wide; never for real work.
 #[doc(hidden)]
 pub fn probe_split_pick_local(on: bool) {
-    PICK_LOCAL.store(on, std::sync::atomic::Ordering::Relaxed);
+    PICK_LOCAL.set(on);
 }
-pub(super) static HEADS_AT_START: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub(super) static HEADS_AT_START: Switch = Switch::off();
 
 /// A negative control for attention by head: every card's heads rebased to its part's first
 /// column (each card's items all read its first head's keys and values, in decode attention and a
@@ -103,11 +122,10 @@ pub(super) static HEADS_AT_START: std::sync::atomic::AtomicBool =
 /// head. Process-wide; never for real work.
 #[doc(hidden)]
 pub fn probe_heads_at_part_start(on: bool) {
-    HEADS_AT_START.store(on, std::sync::atomic::Ordering::Relaxed);
+    HEADS_AT_START.set(on);
 }
 
-pub(super) static NO_ROW_OPS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub(super) static NO_ROW_OPS: Switch = Switch::off();
 
 /// A negative control for the row-local forms ([`TpEngine`]'s `row_op`): off, an element-wise op
 /// or a row reduction on a chunk's rows of attention by head is refused by name, as before they
@@ -115,41 +133,37 @@ pub(super) static NO_ROW_OPS: std::sync::atomic::AtomicBool =
 /// for gates.
 #[doc(hidden)]
 pub fn probe_no_row_ops(on: bool) {
-    NO_ROW_OPS.store(on, std::sync::atomic::Ordering::Relaxed);
+    NO_ROW_OPS.set(on);
 }
 
-pub(super) static K_HALF_OFF: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-pub(super) static SUM_ONE_BLOCK: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-pub(super) static FUSED_ADDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(super) static K_HALF_OFF: Switch = Switch::off();
+pub(super) static SUM_ONE_BLOCK: Switch = Switch::off();
+pub(super) static FUSED_ADDS: AtomicU64 = AtomicU64::new(0);
 
 /// How many residual adds took a held sum ([`TpEngine`]'s `ADD_ADD`) in this
 /// process: what a gate reads to see a model's route fuse them. For gates.
 #[doc(hidden)]
 pub fn probe_fused_adds() -> u64 {
-    FUSED_ADDS.load(std::sync::atomic::Ordering::Relaxed)
+    FUSED_ADDS.load(Relaxed)
 }
 
 /// A negative control for the fused sum: the residual's add reads card 0's half
 /// twice (`x + (p0 + p0)`). **Results wrong.** Process-wide; never for real work.
 #[doc(hidden)]
 pub fn probe_fused_sum_one_block(on: bool) {
-    SUM_ONE_BLOCK.store(on, std::sync::atomic::Ordering::Relaxed);
+    SUM_ONE_BLOCK.set(on);
 }
 
-pub(super) static HALVES_SWAPPED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub(super) static HALVES_SWAPPED: Switch = Switch::off();
 
-pub(super) static EXPERT_IDS_OFF: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub(super) static EXPERT_IDS_OFF: Switch = Switch::off();
 
 /// Negative control: card 1's local expert ids one expert off (each of its experts read as
 /// the next one down: `id - held + 1`), so a routed product over experts dealt by expert reads
 /// the wrong blocks on card 1.
 #[doc(hidden)]
 pub fn probe_expert_ids_one_off(on: bool) {
-    EXPERT_IDS_OFF.store(on, std::sync::atomic::Ordering::Relaxed);
+    EXPERT_IDS_OFF.set(on);
 }
 
 /// A negative control for the Megatron layout's products: card 1 reads its `K` half of `A` one
@@ -157,7 +171,7 @@ pub fn probe_expert_ids_one_off(on: bool) {
 /// wrong.** Process-wide; never for real work.
 #[doc(hidden)]
 pub fn probe_k_half_one_tile_off(on: bool) {
-    K_HALF_OFF.store(on, std::sync::atomic::Ordering::Relaxed);
+    K_HALF_OFF.set(on);
 }
 
 /// The Megatron layout's halves added card 1's first. Two F32 terms: IEEE addition is
@@ -166,7 +180,7 @@ pub fn probe_k_half_one_tile_off(on: bool) {
 /// that, not a control (the fixed order binds from three parts on). Process-wide; for gates.
 #[doc(hidden)]
 pub fn probe_halves_card1_first(on: bool) {
-    HALVES_SWAPPED.store(on, std::sync::atomic::Ordering::Relaxed);
+    HALVES_SWAPPED.set(on);
 }
 
 /// One trace's replays under the exchange meter ([`probe_exchange_meter`]).

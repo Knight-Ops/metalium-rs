@@ -2,7 +2,9 @@
 
 use burn_backend::TensorMetadata;
 
-use super::inference::{kept_plan_name, TracedInference};
+use super::capture::{own_buffer, replacing};
+use super::inference::TracedInference;
+use super::passes::{graph_key, kept_plan_name};
 use crate::error::TtError;
 use crate::server::{self, BufferId};
 use crate::tensor::TtTensor;
@@ -62,12 +64,7 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
                 ));
             }
             t.ensure_resident();
-            let d = t.to_dram();
-            if d.transposed || d.buffer.parent.is_some() {
-                return Err(TtError::Device(
-                    "shared state must own its buffers: not a transposed or row view".into(),
-                ));
-            }
+            own_buffer(t, "shared state")?;
         }
         Ok(Self {
             device,
@@ -206,18 +203,13 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
             )));
         }
         value.ensure_resident();
-        let d = value.to_dram();
-        if d.transposed || d.buffer.parent.is_some() {
-            return Err(TtError::Device(format!(
-                "state value {i} must own its buffer: not a transposed or row view"
-            )));
-        }
-        Ok([d.buffer.id, state.to_dram().buffer.id])
+        let value = own_buffer(value, format_args!("state value {i}"))?;
+        Ok([value, state.to_dram().buffer.id])
     }
 
     /// `rows` rows of state tensor `i`'s matrix (its dimensions but the last, in order), from row `at`
     /// on, copied on the card to or from `page` at row `page_at`: whole tile rows, of its columns,
-    /// dtype and storage. `out`: from the state. Every other row of both is left as it is.
+    /// dtype and storage. Every other row of both is left as it is.
     pub fn copy_state_rows(
         &self,
         i: usize,
@@ -225,7 +217,7 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
         page: &TtTensor,
         page_at: usize,
         rows: usize,
-        out: bool,
+        copied: Copied,
     ) -> Result<(), TtError> {
         let state = self
             .state
@@ -255,15 +247,16 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
         }
         let (state_rows, _) = server::slice_rows(self.device, s.buffer.id, at, rows);
         let (page_rows, _) = server::slice_rows(self.device, p.buffer.id, page_at, rows);
-        let copied = match out {
-            true => server::copy_into(self.device, state_rows, page_rows),
-            false => server::copy_into(self.device, page_rows, state_rows),
+        let (from, to, written) = match copied {
+            Copied::OutOfState => (state_rows, page_rows, p.buffer.id),
+            Copied::IntoState => (page_rows, state_rows, s.buffer.id),
         };
+        let done = server::copy_into(self.device, from, to);
         server::free(self.device, state_rows);
         server::free(self.device, page_rows);
         // What is kept on the host from what was written is stale.
-        server::written_in_place(if out { p.buffer.id } else { s.buffer.id });
-        copied
+        server::written_in_place(written);
+        done
     }
 
     /// `rows` rows of state tensor `i`'s matrix from row `at` on, as [`Self::copy_state_rows`] names them,
@@ -288,20 +281,20 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
     /// write (`Session::scatter_rows_into`), its rows' indices uploaded. Each value must own its
     /// buffer (not a view or a transposed one).
     pub fn write_state_block(&self, index: usize, values: &[TtTensor]) -> Result<(), TtError> {
-        self.move_state_block(index, values, true)
+        self.move_state_block(index, values, Copied::IntoState)
     }
 
     /// [`Self::write_state_block`]'s reverse: `values` overwritten with block `index` of the state,
     /// which is left as it is. Only of a block of whole tile rows.
     pub fn read_state_block(&self, index: usize, values: &[TtTensor]) -> Result<(), TtError> {
-        self.move_state_block(index, values, false)
+        self.move_state_block(index, values, Copied::OutOfState)
     }
 
     fn move_state_block(
         &self,
         index: usize,
         values: &[TtTensor],
-        write: bool,
+        moved: Copied,
     ) -> Result<(), TtError> {
         if values.len() != self.state.len() {
             return Err(TtError::Device(format!(
@@ -312,7 +305,7 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
         }
         // One op for all of them: by itself each costs the host a list a unit.
         let (mut pairs, mut views) = (Vec::new(), Vec::new());
-        let asked = self.block_pairs(index, values, write, &mut pairs, &mut views);
+        let asked = self.block_pairs(index, values, moved, &mut pairs, &mut views);
         let copied = asked.and_then(|()| server::copy_all_into(self.device, pairs));
         for view in views {
             server::free(self.device, view);
@@ -326,7 +319,7 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
         &self,
         index: usize,
         values: &[TtTensor],
-        write: bool,
+        moved: Copied,
         pairs: &mut Vec<(BufferId, BufferId)>,
         views: &mut Vec<BufferId>,
     ) -> Result<(), TtError> {
@@ -350,12 +343,8 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
                 )));
             }
             value.ensure_resident();
+            let id = own_buffer(value, format_args!("state value {i}"))?;
             let (d, s) = (value.to_dram(), state.to_dram());
-            if d.transposed || d.buffer.parent.is_some() {
-                return Err(TtError::Device(format!(
-                    "state value {i} must own its buffer: not a transposed or row view"
-                )));
-            }
             let (rows, cols) = (d.buffer.rows, d.buffer.cols);
             if s.transposed || s.buffer.rows != blocks * rows || s.buffer.cols != cols {
                 return Err(TtError::Device(format!(
@@ -366,16 +355,16 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
             if rows % 32 == 0 {
                 let (view, _) = server::slice_rows(self.device, s.buffer.id, index * rows, rows);
                 views.push(view);
-                pairs.push(match write {
-                    true => (d.buffer.id, view),
-                    false => (view, d.buffer.id),
+                pairs.push(match moved {
+                    Copied::IntoState => (id, view),
+                    Copied::OutOfState => (view, id),
                 });
-                if write {
+                if moved == Copied::IntoState {
                     // What is kept on the host from the state (a plain transpose, derived tensors)
                     // is stale: the view's write is its parent's.
                     server::written_in_place(s.buffer.id);
                 }
-            } else if !write {
+            } else if moved == Copied::OutOfState {
                 return Err(TtError::Device(format!(
                     "state {i}: a block of {rows} rows read back, not whole tile rows"
                 )));
@@ -389,7 +378,7 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
                 );
                 let indices = crate::ops::plain_dram(&indices);
                 let values = server::BlockArg {
-                    id: d.buffer.id,
+                    id,
                     at: [0, 0],
                     dims: [rows, cols],
                 };
@@ -418,53 +407,25 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
                 "a trace keyed {key:?} is already in the set"
             )));
         }
-        let state = self.state.clone();
-        let mut mismatch = None;
-        let donated: Vec<&TtTensor> = self.state.iter().collect();
         // The graph's name for its residency plan: the step's key and what it reads.
-        let plan_key = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            // The contract too: a plan made under one is never applied to a graph built under
-            // the other, whose ops may differ.
-            let numerics = crate::numerics(self.device)?;
-            (self.plan_scope, format!("{key:?}"), numerics).hash(&mut h);
-            for t in inputs.iter().copied().chain(&self.state) {
-                (t.shape(), format!("{:?}", t.dtype())).hash(&mut h);
-            }
-            h.finish()
-        };
+        let numerics = crate::numerics(self.device)?;
+        let tensors = || inputs.iter().copied().chain(&self.state);
+        let plan_key = graph_key(self.plan_scope, &key, numerics, tensors());
         if let Some(name) = &self.plan_name {
-            let tensors = inputs.iter().copied().chain(&self.state);
-            let named = kept_plan_name(name, &key, crate::numerics(self.device)?, tensors);
+            let named = kept_plan_name(name, &key, numerics, tensors());
             server::run(self.device, move |e, _| e.keep_plan_as(plan_key, &named))?;
         }
         let held: Vec<K> = self.traces.keys().copied().collect();
+        let mut mismatch = None;
         let (trace, first) =
-            TracedInference::capture_donating_planned(inputs, &donated, plan_key, || {
+            TracedInference::capture_donating_planned(inputs, &self.state, plan_key, || {
                 let (outs, new) = f();
-                if new.len() != state.len() {
-                    mismatch = Some(format!(
-                        "the step returned {} state tensors for {}",
-                        new.len(),
-                        state.len()
-                    ));
-                } else if let Some(i) = (0..new.len()).find(|&i| {
-                    new[i].shape() != state[i].shape() || new[i].dtype() != state[i].dtype()
-                }) {
-                    mismatch = Some(format!(
-                        "new state {i} is {:?} {:?}, the state {:?} {:?}",
-                        new[i].shape(),
-                        new[i].dtype(),
-                        state[i].shape(),
-                        state[i].dtype()
-                    ));
-                }
-                if mismatch.is_some() {
+                let updates = replacing(new, &self.state).unwrap_or_else(|why| {
                     // Nothing written back: the trace is dropped below.
-                    return (outs, Vec::new());
-                }
-                (outs, new.into_iter().zip(state.iter().cloned()).collect())
+                    mismatch = Some(why);
+                    Vec::new()
+                });
+                (outs, updates)
             })
             // Which trace failed, and which hold the program cache beside it.
             .map_err(|cause| TtError::Op {
@@ -509,6 +470,13 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
     pub fn device(&self) -> TtDevice {
         self.device
     }
+}
+
+/// Which way a part of a state is copied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Copied {
+    IntoState,
+    OutOfState,
 }
 
 /// What a [`SharedStateTraces`] costs: each trace's per-unit footprint, by key.

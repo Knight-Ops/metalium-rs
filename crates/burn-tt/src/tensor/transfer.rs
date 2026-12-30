@@ -6,9 +6,11 @@ use burn_backend::{DType, TensorData};
 
 use super::buffer::{Buffer, DramRef};
 use super::{device_elem, is_half, stored_dims, TtTensor};
+use crate::config::BurnTtConfig;
 use crate::error::TtError;
 use crate::host::HostBuffer;
 use crate::server::{self, BufferId, Elem};
+use crate::storage::StorageFormat;
 use crate::views::Strided;
 
 impl TtTensor {
@@ -20,53 +22,45 @@ impl TtTensor {
     /// Read the tensor's current data directly from the device's GDDR buffer,
     /// bypassing any cached initial host copy.
     pub fn download_device(&self) -> TensorData {
-        if self.storage_format() != crate::storage::StorageFormat::F32 {
+        if self.storage_format() != StorageFormat::F32 {
             return self
                 .clone()
-                .with_storage(crate::storage::StorageFormat::F32)
+                .with_storage(StorageFormat::F32)
                 .download_device();
         }
         let d = self
             .dram()
             .expect("a tensor to download from device must have a device copy");
-        let (r, c) = (d.buffer.rows, d.buffer.cols);
-        fn transposed<T: Copy + Default>(v: Vec<T>, t: bool, r: usize, c: usize) -> Vec<T> {
-            if !t {
-                return v;
-            }
-            let mut out = vec![T::default(); v.len()];
-            for i in 0..r {
-                for j in 0..c {
-                    out[j * r + i] = v[i * c + j];
-                }
-            }
-            out
-        }
-        let shape = self.cell.shape.clone();
+        self.read_back(d).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// The values of `d`, this tensor's device copy, in its row-major order: a bool's as `bool`s.
+    fn read_back(&self, d: &DramRef) -> Result<TensorData, TtError> {
+        let (id, r, c) = (d.buffer.id, d.buffer.rows, d.buffer.cols);
+        let (device, shape) = (self.device, self.cell.shape.clone());
         if is_half(self.cell.dtype) {
-            let bits = server::download_bf16(self.device, d.buffer.id, r, c);
-            let bits = transposed(bits, d.transposed, r, c);
-            let mut data = TensorData::new(bits, shape);
+            let bits = server::try_download_bf16(device, id, r, c)?;
+            // Construct typed bytes; explicit readback performs no arithmetic.
+            let mut data = TensorData::new(d.in_order(bits), shape);
             data.dtype = self.cell.dtype;
-            data
-        } else {
-            match device_elem(self.cell.dtype) {
-                Some(Elem::F32) => {
-                    let v = server::download(self.device, d.buffer.id, r, c);
-                    TensorData::new(transposed(v, d.transposed, r, c), shape)
-                }
-                Some(elem) => {
-                    let v = server::download_bits(self.device, d.buffer.id, r, c);
-                    let v = transposed(v, d.transposed, r, c);
-                    if elem == Elem::I32 {
-                        TensorData::new(v.into_iter().map(|b| b as i32).collect::<Vec<_>>(), shape)
-                    } else {
-                        TensorData::new(v.into_iter().map(|b| b != 0).collect::<Vec<_>>(), shape)
-                    }
-                }
-                None => unreachable!("device_elem supported for storable tensors"),
-            }
+            return Ok(data);
         }
+        let elem = device_elem(self.cell.dtype).expect("only a stored dtype has a device copy");
+        if elem == Elem::F32 {
+            let values = server::try_download(device, id, r, c)?;
+            return Ok(TensorData::new(d.in_order(values), shape));
+        }
+        let bits = d.in_order(server::try_download_bits(device, id, r, c)?);
+        Ok(match elem {
+            Elem::I32 => {
+                let ints: Vec<i32> = bits.into_iter().map(|b| b as i32).collect();
+                TensorData::new(ints, shape)
+            }
+            _ => {
+                let bools: Vec<bool> = bits.into_iter().map(|b| b != 0).collect();
+                TensorData::new(bools, shape)
+            }
+        })
     }
 
     /// The host copy, downloaded the first time it is needed.
@@ -91,22 +85,23 @@ impl TtTensor {
     }
 
     fn load_host(&self) -> Result<HostBuffer, TtError> {
-        if self.storage_format() != crate::storage::StorageFormat::F32 {
+        if self.storage_format() != StorageFormat::F32 {
             return Ok(self
                 .clone()
-                .with_storage(crate::storage::StorageFormat::F32)
+                .with_storage(StorageFormat::F32)
                 .try_host()?
                 .clone());
         }
         if let (None, Some(v)) = (self.cell.dram.get(), &self.cell.strided) {
-            if !self.materialises_on_device(v) {
+            // On a card a view is made a matrix there, by native copies or word repacking.
+            if !(self.is_storable() && server::supports_dram(self.device)) {
                 return self.gathered(v);
             }
         }
         let d = self
             .dram()
             .expect("a tensor with no host copy has a device copy");
-        if std::env::var_os("TT_TRACE_FALLBACK").is_some() {
+        if BurnTtConfig::get().trace_fallback {
             eprintln!(
                 "burn-tt: downloading {:?}{} for a host op\n{}",
                 self.cell.shape.to_vec(),
@@ -114,47 +109,11 @@ impl TtTensor {
                 std::backtrace::Backtrace::force_capture()
             );
         }
-        let (r, c) = (d.buffer.rows, d.buffer.cols);
-        fn transposed<T: Copy + Default>(v: Vec<T>, t: bool, r: usize, c: usize) -> Vec<T> {
-            if !t {
-                return v;
-            }
-            let mut out = vec![T::default(); v.len()];
-            for i in 0..r {
-                for j in 0..c {
-                    out[j * r + i] = v[i * c + j];
-                }
-            }
-            out
-        }
-        let shape = self.cell.shape.clone();
-        let data = if is_half(self.cell.dtype) {
-            let bits = server::try_download_bf16(self.device, d.buffer.id, r, c)?;
-            let bits = transposed(bits, d.transposed, r, c);
-            // Construct typed bytes; explicit readback performs no arithmetic.
-            let mut data = TensorData::new(bits, shape);
-            data.dtype = self.cell.dtype;
-            data
-        } else {
-            match device_elem(self.cell.dtype) {
-                Some(Elem::F32) => {
-                    let v = server::try_download(self.device, d.buffer.id, r, c)?;
-                    TensorData::new(transposed(v, d.transposed, r, c), shape)
-                }
-                Some(elem) => {
-                    let v = server::try_download_bits(self.device, d.buffer.id, r, c)?;
-                    let v = transposed(v, d.transposed, r, c);
-                    if elem == Elem::I32 {
-                        TensorData::new(v.into_iter().map(|b| b as i32).collect::<Vec<_>>(), shape)
-                    } else {
-                        TensorData::new(v.into_iter().map(|b| b != 0).collect::<Vec<_>>(), shape)
-                            .convert_dtype(self.cell.dtype)
-                    }
-                }
-                None => unreachable!("only a stored dtype has a device copy"),
-            }
-        };
-        Ok(HostBuffer::from_data(data))
+        let data = self.read_back(d)?;
+        Ok(HostBuffer::from_data(match self.cell.dtype {
+            dtype @ DType::Bool(_) => data.convert_dtype(dtype),
+            _ => data,
+        }))
     }
 
     /// The host copy, owned: taken if this is the only reference to it.
@@ -266,16 +225,11 @@ impl TtTensor {
             .then(|| (host.shared(), dims))
     }
 
-    /// Can this view be materialized by native copies or word repacking?
-    fn materialises_on_device(&self, _v: &Strided) -> bool {
-        self.is_storable() && server::supports_dram(self.device)
-    }
-
     /// A strided view's elements, on the host: its source downloaded and
     /// read through the strides.
     fn gathered(&self, v: &Strided) -> Result<HostBuffer, TtError> {
         let b = &v.src.buffer;
-        if std::env::var_os("TT_TRACE_FALLBACK").is_some() {
+        if BurnTtConfig::get().trace_fallback {
             eprintln!(
                 "burn-tt: downloading [{}, {}] to read a {:?} view of it on the host\n{}",
                 b.rows,
@@ -325,22 +279,12 @@ impl TtTensor {
                 let full = crate::ops::expanded(&source, self.cell.shape.clone(), "expand");
                 return crate::ops::plain_dram(&full);
             }
-            let owned = |(id, dims): (BufferId, [usize; 2])| DramRef {
-                buffer: Arc::new(Buffer {
-                    id,
-                    device,
-                    rows: dims[0],
-                    cols: dims[1],
-                    parent: None,
-                    storage: crate::storage::StorageFormat::F32,
-                    plain: Default::default(),
-                }),
-                transposed: false,
-                generation: 0,
+            let owned = |(id, dims): (BufferId, [usize; 2])| {
+                DramRef::of(Buffer::owned(device, id, dims), false, 0)
             };
             // (`views::split_row_on`) A moved row or a read view where the view is one.
-            let moves_rows = crate::views::split_row_on()
-                && v.src.buffer.storage == crate::storage::StorageFormat::F32;
+            let moves_rows =
+                crate::views::split_row_on() && v.src.buffer.storage == StorageFormat::F32;
             if let Some((first, r, c)) = v.row_prefix(&shape).filter(|_| moves_rows) {
                 // The same slots, nothing copied; the source kept alive by the view.
                 let (id, dims) = server::read_view(device, v.src.buffer.id, first, r, c);
@@ -351,7 +295,7 @@ impl TtTensor {
                         rows: dims[0],
                         cols: dims[1],
                         parent: Some(v.src.buffer.clone()),
-                        storage: crate::storage::StorageFormat::F32,
+                        storage: StorageFormat::F32,
                         plain: Default::default(),
                     }),
                     transposed: false,
@@ -416,18 +360,23 @@ impl TtTensor {
                 ),
             }
         };
-        DramRef {
-            buffer: Arc::new(Buffer {
-                id,
-                device: self.device,
-                rows,
-                cols,
-                parent: None,
-                storage: crate::storage::StorageFormat::F32,
-                plain: Default::default(),
-            }),
-            transposed: false,
-            generation: 0,
+        DramRef::of(Buffer::owned(self.device, id, [rows, cols]), false, 0)
+    }
+}
+
+impl DramRef {
+    /// The slots of its buffer, read row by row, as the tensor's elements.
+    fn in_order<T: Copy + Default>(&self, slots: Vec<T>) -> Vec<T> {
+        if !self.transposed {
+            return slots;
         }
+        let (rows, cols) = (self.buffer.rows, self.buffer.cols);
+        let mut out = vec![T::default(); slots.len()];
+        for r in 0..rows {
+            for c in 0..cols {
+                out[c * rows + r] = slots[r * cols + c];
+            }
+        }
+        out
     }
 }

@@ -1,20 +1,22 @@
 //! How a weight's columns or rows are dealt over the two cards: whole units, whole tiles, each
 //! segment on its own.
 
+use std::sync::{Mutex, PoisonError};
+
 use super::probes::HEADS_AT_START;
 use crate::error::TtError;
 
 /// Where a card's block at column `c0` of a tensor placed by heads lies in its part (`col0` its
 /// first column): `c0 - col0`, or `0` under [`probe_heads_at_part_start`].
 pub(super) fn rebased(c0: usize, col0: usize) -> usize {
-    match HEADS_AT_START.load(std::sync::atomic::Ordering::Relaxed) {
+    match HEADS_AT_START.on() {
         true => 0,
         false => c0 - col0,
     }
 }
 
-/// 0: the environment says; 1: one chain (the default); 2: the halves.
-static ROW_PARALLEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// What [`set_row_parallel_halves`] said last; until then the environment says.
+static HALVES: Mutex<Option<bool>> = Mutex::new(None);
 
 /// The one-card oracle of the Megatron layout, on any topology: with `on`, a weight
 /// placed along its rows (`Llama::place_split`'s `o` and `down`, `PlacementOps::place_split` with
@@ -26,25 +28,14 @@ static ROW_PARALLEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::
 /// `TT_ROW_PARALLEL` (`halves`, or `chain`, the default). Process-wide; read when a weight is
 /// placed (a model's load), so set it before.
 pub fn set_row_parallel_halves(on: bool) {
-    ROW_PARALLEL.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    *HALVES.lock().unwrap_or_else(PoisonError::into_inner) = Some(on);
 }
 
 /// Whether row-parallel weights run as two `K` halves ([`set_row_parallel_halves`], else
 /// `TT_ROW_PARALLEL`). Any other value of the variable is refused by name.
 pub fn row_parallel_halves() -> Result<bool, TtError> {
-    match ROW_PARALLEL.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => return Ok(false),
-        2 => return Ok(true),
-        _ => {}
-    }
-    match std::env::var("TT_ROW_PARALLEL").as_deref() {
-        Err(_) | Ok("chain") => Ok(false),
-        Ok("halves") => Ok(true),
-        Ok(other) => Err(TtError::unsupported(format!(
-            "TT_ROW_PARALLEL={other}: `chain` (the default: one `K` chain a product) or `halves` \
-             (the Megatron layout's two `K` halves, added in F32 and rounded once)"
-        ))),
-    }
+    let set = *HALVES.lock().unwrap_or_else(PoisonError::into_inner);
+    set.map_or_else(crate::config::row_parallel_halves, Ok)
 }
 
 /// Where a row-parallel weight of `K` rows (`segments`, one `(K, unit)`: `o`'s by a key/value

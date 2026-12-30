@@ -7,8 +7,9 @@ pub mod eltwise;
 
 mod execute;
 
-use execute::{chain_runs, execute_chain, execute_dag, global, run_unfused};
+use execute::Run;
 
+use crate::config::BurnTtConfig;
 use crate::{TtBackend, TtDevice, TtHandle};
 use burn_backend::tensor::FloatTensor;
 use burn_backend::DType;
@@ -113,29 +114,10 @@ pub fn register_float_tensor(
     )
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum TtOptimizationState {
-    AddRelu {
-        lhs: TensorIr,
-        rhs: TensorIr,
-        out: TensorIr,
-        zeros: Vec<u64>,
-        num_ops: usize,
-    },
-    Relu {
-        input: TensorIr,
-        out: TensorIr,
-        zeros: Vec<u64>,
-        num_ops: usize,
-    },
-    Chain(ChainMatch),
-    Dag(DagMatch),
-}
-
 /// A fused pattern. `zeros` are the runtime scalars (relative ids) the match took to be `+0.0`:
 /// the fuser sees every scalar as an id whose value is bound only at execution, so
 /// [`Optimization::execute`] checks them and runs the original operations when one differs.
-#[derive(Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum TtOptimization {
     AddRelu {
         lhs: TensorIr,
@@ -151,9 +133,9 @@ pub enum TtOptimization {
         num_ops: usize,
     },
     /// A [`chain`] pattern.
-    Chain(ChainMatch),
+    Chain(Box<ChainMatch>),
     /// A [`dag`] graph of element-wise ops.
-    Dag(DagMatch),
+    Dag(Box<DagMatch>),
 }
 
 impl NumOperations for TtOptimization {
@@ -181,164 +163,40 @@ impl Optimization<TtFusionRuntime> for TtOptimization {
         context: &mut burn_fusion::stream::Context<TtHandle>,
         execution: &burn_fusion::stream::OrderedExecution<TtFusionRuntime>,
     ) {
-        let zeros = match &*self {
-            TtOptimization::AddRelu { zeros, .. } | TtOptimization::Relu { zeros, .. } => zeros,
-            TtOptimization::Chain(m) => {
-                let scalars = &context.scalars;
-                let bound = m.bind(|id| {
-                    scalars
-                        .get(&burn_fusion::stream::ScalarId { value: id })
-                        .copied()
-                });
-                match bound {
-                    Some(bound) if chain_runs(m, &bound, context) => {
-                        execute_chain(m, &bound, context, execution)
-                    }
-                    _ => run_unfused(m.num_ops, context, execution),
-                }
-                return;
-            }
-            TtOptimization::Dag(m) => return execute_dag(m, context, execution),
-        };
-        let all_zero = zeros.iter().all(|&id| {
-            matches!(
-                context.scalars.get(&burn_fusion::stream::ScalarId { value: id }),
-                Some(burn_ir::ScalarIr::Float(v)) if v.to_bits() == 0
-            )
-        });
-        if !all_zero {
+        let len = self.len();
+        let mut run = Run::new(context, execution);
+        match &*self {
             // `relu(x)` is `mask_fill(x, x <= 0, 0)`; `thresholded_relu(x, alpha)` and
             // `mask_fill(x, x <= t, v)` have the same shape with other scalars.
-            run_unfused(self.len(), context, execution);
-            return;
-        }
-        match self {
-            TtOptimization::AddRelu { lhs, rhs, out, .. } => {
-                count("tt_add_relu");
-                let lhs_global = global(context, lhs);
-                let rhs_global = global(context, rhs);
-                let out_global = global(context, out);
-
-                let lhs_tensor = context.handles.get_float_tensor::<TtBackend>(&lhs_global);
-                let rhs_tensor = context.handles.get_float_tensor::<TtBackend>(&rhs_global);
-
-                let result = if lhs_tensor.storage_format() != crate::storage::StorageFormat::F32
-                    || rhs_tensor.storage_format() != crate::storage::StorageFormat::F32
-                {
-                    let sum =
-                        <TtBackend as burn_backend::ops::FloatTensorOps<TtBackend>>::float_add(
-                            lhs_tensor, rhs_tensor,
-                        );
-                    <TtBackend as burn_backend::ops::ActivationOps<TtBackend>>::relu(sum)
-                } else {
-                    let _op = crate::report::enter("add_relu", true);
-                    crate::ops::float::float_add_relu(lhs_tensor, rhs_tensor)
-                };
-
-                context
-                    .handles
-                    .register_float_tensor::<TtBackend>(&out_global.id, result);
+            Self::AddRelu { zeros, .. } | Self::Relu { zeros, .. } if !run.all_zero(zeros) => {
+                run.as_recorded(0..len)
             }
-            TtOptimization::Chain(_) | TtOptimization::Dag(_) => {
-                unreachable!("chains and graphs return above")
-            }
-            TtOptimization::Relu { input, out, .. } => {
-                count("tt_relu");
-                let in_global = global(context, input);
-                let out_global = global(context, out);
-
-                let in_tensor = context.handles.get_float_tensor::<TtBackend>(&in_global);
-                let result =
-                    <TtBackend as burn_backend::ops::ActivationOps<TtBackend>>::relu(in_tensor);
-
-                context
-                    .handles
-                    .register_float_tensor::<TtBackend>(&out_global.id, result);
-            }
+            Self::AddRelu { lhs, rhs, out, .. } => run.add_relu(lhs, rhs, out),
+            Self::Relu { input, out, .. } => run.relu(input, out),
+            Self::Chain(m) => run.chain(m),
+            Self::Dag(m) => run.graph(m),
         }
     }
 
-    fn to_state(&self) -> TtOptimizationState {
-        match self {
-            TtOptimization::AddRelu {
-                lhs,
-                rhs,
-                out,
-                zeros,
-                num_ops,
-            } => TtOptimizationState::AddRelu {
-                lhs: lhs.clone(),
-                rhs: rhs.clone(),
-                out: out.clone(),
-                zeros: zeros.clone(),
-                num_ops: *num_ops,
-            },
-            TtOptimization::Relu {
-                input,
-                out,
-                zeros,
-                num_ops,
-            } => TtOptimizationState::Relu {
-                input: input.clone(),
-                out: out.clone(),
-                zeros: zeros.clone(),
-                num_ops: *num_ops,
-            },
-            TtOptimization::Chain(m) => TtOptimizationState::Chain(m.clone()),
-            TtOptimization::Dag(m) => TtOptimizationState::Dag(m.clone()),
-        }
+    fn to_state(&self) -> Self {
+        self.clone()
     }
 
-    fn from_state(_device: &TtDevice, state: TtOptimizationState) -> Self {
-        match state {
-            TtOptimizationState::AddRelu {
-                lhs,
-                rhs,
-                out,
-                zeros,
-                num_ops,
-            } => TtOptimization::AddRelu {
-                lhs,
-                rhs,
-                out,
-                zeros,
-                num_ops,
-            },
-            TtOptimizationState::Relu {
-                input,
-                out,
-                zeros,
-                num_ops,
-            } => TtOptimization::Relu {
-                input,
-                out,
-                zeros,
-                num_ops,
-            },
-            TtOptimizationState::Chain(m) => TtOptimization::Chain(m),
-            TtOptimizationState::Dag(m) => TtOptimization::Dag(m),
-        }
+    fn from_state(_device: &TtDevice, state: Self) -> Self {
+        state
     }
 }
 
-/// Whether element-wise graphs reach past one shape ([`dag`], G2.2): on,
-/// `TT_CHAIN_REACH=0` off (G2.1's graphs; an A/B in one build).
+/// Whether element-wise graphs reach past one shape ([`dag`]): `TT_CHAIN_REACH=0` keeps them to one.
 pub(crate) fn chain_reach() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TT_CHAIN_REACH").map_or(true, |v| v != "0"))
-}
-
-/// Whether element-wise graphs fuse ([`dag`]): on, `TT_CHAIN_FUSION=0` off (an A/B in one build).
-fn chain_fusion() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TT_CHAIN_FUSION").map_or(true, |v| v != "0"))
+    BurnTtConfig::get().chain_reach
 }
 
 #[derive(Debug)]
 pub struct TtFusionRuntime;
 
 impl FusionRuntime for TtFusionRuntime {
-    type OptimizationState = TtOptimizationState;
+    type OptimizationState = TtOptimization;
     type Optimization = TtOptimization;
     type FusionHandle = TtHandle;
     type FusionDevice = TtDevice;
@@ -358,7 +216,7 @@ impl FusionRuntime for TtFusionRuntime {
             Box::new(ChainFuser::new(&chain::PICK_RENORMALIZE)),
             Box::new(ChainFuser::new(&chain::SUM_PRODUCTS)),
         ];
-        if chain_fusion() {
+        if BurnTtConfig::get().chain_fusion {
             fusers.push(Box::new(DagFuser::default()));
         }
         fusers

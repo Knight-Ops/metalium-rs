@@ -7,8 +7,9 @@ use tt_device::Transport;
 use tt_kernels::session::Session;
 
 use super::probes::NO_ROW_OPS;
-use super::{intern, Experts, Local, Part, Parts, Placed, RowParts, Rows, TpEngine};
+use super::{Experts, Local, Part, Parts, Placed, RowParts, Rows, TpEngine};
 use crate::error::TtError;
+use crate::profile::intern;
 use crate::server::{BlockArg, BufferId, DramBuffers, PowArg};
 
 /// A row-parallel weight read by anything but a product with it as `B`: refused by name.
@@ -28,7 +29,10 @@ pub(super) fn experts_refused(x: &Experts, op: &str) -> TtError {
     TtError::unsupported(format!(
         "tensor parallelism: an expert matrix dealt by expert ([{}, {}], {} experts a card along \
          dimension {}: `place_experts`, read only by a routed product over its experts), not by {op}",
-        x.rows, x.cols, x.held, x.dim
+        x.rows,
+        x.cols,
+        x.held,
+        x.by.dim()
     ))
 }
 
@@ -203,6 +207,13 @@ where
         }
     }
 
+    /// Free buffer `ids[c]` of each card `c`.
+    pub(super) fn free_both(&mut self, ids: [BufferId; 2]) {
+        for (c, id) in ids.into_iter().enumerate() {
+            self.bufs[c].free(self.mesh.card(c), id);
+        }
+    }
+
     /// Free what each card made after its newest buffer was `newest`'s.
     fn free_since(&mut self, newest: [BufferId; 2]) {
         for (c, newest) in newest.into_iter().enumerate() {
@@ -222,9 +233,7 @@ where
         r: [(BufferId, [usize; 2]); 2],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         if r[0].1 != r[1].1 {
-            for (c, (i, _)) in r.into_iter().enumerate() {
-                self.bufs[c].free(self.mesh.card(c), i);
-            }
+            self.free_both([r[0].0, r[1].0]);
             return Err(TtError::Device(format!(
                 "tensor parallelism: the cards made [{}, {}] and [{}, {}] of one op",
                 r[0].1[0], r[0].1[1], r[1].1[0], r[1].1[1]
@@ -264,7 +273,7 @@ where
             &Map<'_>,
         ) -> Result<(BufferId, [usize; 2]), TtError>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        if NO_ROW_OPS.load(std::sync::atomic::Ordering::Relaxed) {
+        if NO_ROW_OPS.on() {
             return self.rep_op(op, f);
         }
         let seen = std::cell::RefCell::new(Vec::new());
@@ -281,9 +290,7 @@ where
             })
         };
         if r[0].1 != r[1].1 || !seen.iter().all(|x| x.rows == first.rows && tall(self, x)) {
-            for c in 0..2 {
-                self.bufs[c].free(self.mesh.card(c), r[c].0);
-            }
+            self.free_both([r[0].0, r[1].0]);
             return Err(TtError::unsupported(format!(
                 "tensor parallelism: {op} of attention by head's rows a card whose operands hold \
                  different rows, or broadcast one row down the others"
@@ -442,9 +449,7 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let r = self.each_with(op, None, true, f)?;
         if r[0].1 != r[1].1 {
-            for (c, (i, _)) in r.into_iter().enumerate() {
-                self.bufs[c].free(self.mesh.card(c), i);
-            }
+            self.free_both([r[0].0, r[1].0]);
             return Err(TtError::Device(format!(
                 "tensor parallelism: the cards made [{}, {}] and [{}, {}] of one op",
                 r[0].1[0], r[0].1[1], r[1].1[0], r[1].1[1]

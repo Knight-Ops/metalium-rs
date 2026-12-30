@@ -69,7 +69,7 @@ use tt_kernels::sfpu::chain::{self as sfpu_chain, Graph, Link, Src};
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::Scope;
 
-use super::chain::{ChainFuser, ChainKind, Expect, ScalarRef, SILU_MUL};
+use super::chain::{scalar_ref, ChainFuser, ChainKind, Expect, ScalarRef, SILU_MUL};
 use super::TtOptimization;
 
 /// A link's scalar: none, or one the stream binds (negated for `sub_scalar`, which the backend
@@ -445,11 +445,6 @@ impl State {
     /// Takes `operation` as a link (or a cast's alias, or a drop), or returns `false`: the
     /// state is then stale.
     fn take(&mut self, operation: &OperationIr) -> bool {
-        let scalar = |s: &burn_ir::ScalarIr| match s {
-            burn_ir::ScalarIr::UInt(id) => Some(ScalarRef::Id(*id)),
-            burn_ir::ScalarIr::Float(v) => Some(ScalarRef::Value(*v)),
-            _ => None,
-        };
         let was_pending = self.pending;
         let ok = match operation {
             OperationIr::Drop(t) => {
@@ -490,22 +485,30 @@ impl State {
                 NumericOperationIr::Mul(BinaryOpIr { lhs, rhs, out }) => {
                     self.link(kind::MUL, LinkScalar::None, &[lhs, rhs], out)
                 }
-                NumericOperationIr::AddScalar(ScalarOpIr { lhs, rhs, out }) => match scalar(rhs) {
-                    Some(s) => self.link(kind::ADD_SCALAR, LinkScalar::Of(s), &[lhs], out),
-                    None => false,
-                },
-                NumericOperationIr::SubScalar(ScalarOpIr { lhs, rhs, out }) => match scalar(rhs) {
-                    Some(s) => self.link(kind::ADD_SCALAR, LinkScalar::Negated(s), &[lhs], out),
-                    None => false,
-                },
-                NumericOperationIr::MulScalar(ScalarOpIr { lhs, rhs, out }) => match scalar(rhs) {
-                    Some(s) => self.link(kind::MUL_SCALAR, LinkScalar::Of(s), &[lhs], out),
-                    None => false,
-                },
-                NumericOperationIr::DivScalar(ScalarOpIr { lhs, rhs, out }) => match scalar(rhs) {
-                    Some(s) => self.link(kind_sfpu::DIV_SCALAR, LinkScalar::Of(s), &[lhs], out),
-                    None => false,
-                },
+                NumericOperationIr::AddScalar(ScalarOpIr { lhs, rhs, out }) => {
+                    match scalar_ref(rhs) {
+                        Some(s) => self.link(kind::ADD_SCALAR, LinkScalar::Of(s), &[lhs], out),
+                        None => false,
+                    }
+                }
+                NumericOperationIr::SubScalar(ScalarOpIr { lhs, rhs, out }) => {
+                    match scalar_ref(rhs) {
+                        Some(s) => self.link(kind::ADD_SCALAR, LinkScalar::Negated(s), &[lhs], out),
+                        None => false,
+                    }
+                }
+                NumericOperationIr::MulScalar(ScalarOpIr { lhs, rhs, out }) => {
+                    match scalar_ref(rhs) {
+                        Some(s) => self.link(kind::MUL_SCALAR, LinkScalar::Of(s), &[lhs], out),
+                        None => false,
+                    }
+                }
+                NumericOperationIr::DivScalar(ScalarOpIr { lhs, rhs, out }) => {
+                    match scalar_ref(rhs) {
+                        Some(s) => self.link(kind_sfpu::DIV_SCALAR, LinkScalar::Of(s), &[lhs], out),
+                        None => false,
+                    }
+                }
                 NumericOperationIr::SumDim(burn_ir::ReduceDimOpIr {
                     input, out, axis, ..
                 }) if super::chain_reach()
@@ -625,61 +628,40 @@ impl DagMatch {
                 return None;
             }
         }
-        let mut links = Vec::new();
+        let mut scalars = Vec::new();
         for (j, l) in self.links.iter().enumerate() {
             // The scalar converted as the backend's ops convert it (`to_f64() as f32`), negated
             // for `sub_scalar` after.
-            let s = match l.scalar {
+            scalars.push(match l.scalar {
                 LinkScalar::None => 0.0,
                 LinkScalar::Of(s) => value(s)? as f32,
                 LinkScalar::Negated(s) => -(value(s)? as f32),
                 LinkScalar::Rows => rows(j)?,
-            };
-            links.push(Link::new(
-                l.kind,
-                [s, 0.0],
-                l.args.iter().map(|&a| a.into()).collect(),
-            ));
+            });
         }
-        let outputs = self
-            .outputs
-            .iter()
-            .filter_map(|(_, s)| match s {
-                DagSrc::Link(k) => Some(*k),
-                DagSrc::Input(_) => None,
-            })
-            .collect();
-        Some(Graph {
+        Some(self.graph_with(|j| scalars[j]))
+    }
+
+    /// The graph with `scalar(link)` as each link's scalar.
+    fn graph_with(&self, scalar: impl Fn(usize) -> f32) -> Graph {
+        let link = |(j, l): (usize, &DagLink)| {
+            let args = l.args.iter().map(|&a| a.into()).collect();
+            Link::new(l.kind, [scalar(j), 0.0], args)
+        };
+        let output = |(_, src): &(TensorIr, DagSrc)| match src {
+            DagSrc::Link(k) => Some(*k),
+            DagSrc::Input(_) => None,
+        };
+        Graph {
             inputs: self.inputs.len(),
-            links,
-            outputs,
-        })
+            links: self.links.iter().enumerate().map(link).collect(),
+            outputs: self.outputs.iter().filter_map(output).collect(),
+        }
     }
 
     /// The ops the graph runs as, estimated with every chain fitting its slot.
     fn estimated_ops(&self) -> usize {
-        let graph = Graph {
-            inputs: self.inputs.len(),
-            links: self
-                .links
-                .iter()
-                .map(|l| {
-                    Link::new(
-                        l.kind,
-                        [1.0, 0.0],
-                        l.args.iter().map(|&a| a.into()).collect(),
-                    )
-                })
-                .collect(),
-            outputs: self
-                .outputs
-                .iter()
-                .filter_map(|(_, s)| match s {
-                    DagSrc::Link(k) => Some(*k),
-                    _ => None,
-                })
-                .collect(),
-        };
+        let graph = self.graph_with(|_| 1.0);
         sfpu_chain::plan_with(&graph, |c| c.code(Scope::TILE).map(|_| 0)).len()
     }
 }
@@ -789,11 +771,10 @@ impl OperationFuser<TtOptimization> for DagFuser {
     }
 
     fn finish(&mut self) -> TtOptimization {
-        TtOptimization::Dag(
-            self.best
-                .take()
-                .expect("finish called on a fuser with no graph"),
-        )
+        let best = self.best.take();
+        TtOptimization::Dag(Box::new(
+            best.expect("finish called on a fuser with no graph"),
+        ))
     }
 
     fn reset(&mut self) {

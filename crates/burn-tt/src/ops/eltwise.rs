@@ -403,7 +403,10 @@ pub(super) fn relaid(x: &TtTensor, shape: &[usize], strides: &[[usize; 2]]) -> O
     };
     let (dims, moves) =
         crate::views::Strided::layout_moves(&[(&expanded, shape)], 0, shape, strides)?;
-    let key = format!("laid out as {shape:?} {strides:?}");
+    let key = crate::tensor::DerivedKey::LaidOut {
+        shape: shape.to_vec(),
+        strides: strides.to_vec(),
+    };
     let (device, shape, strides) = (
         x.device,
         burn_backend::Shape::from(shape.to_vec()),
