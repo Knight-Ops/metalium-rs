@@ -149,7 +149,7 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 ### `W2.C` — `sfpu/` (`SfpuOp` outside it, builder context)
 - **Owned files:** `crates/tt-kernels/src/sfpu/**`.
 - **Scope:**
-  - The gates' negative controls in `sfpu/solve.rs` and `sfpu/reduce/math.rs` (`probe_*`) are `thread_local!` flags a gate sets around a `Session` call: pass them down with the typed probes of `W2.E`.
+  - The two negative controls in `sfpu/reduce/math.rs` (`probe_*`) are `thread_local!` flags that `step324_route` sets around a `Session` call: pass them down with the typed probes of `W2.E`.
 - **Gate:** `cargo test -p tt-kernels` + SFPU simulator gates.
 
 ### `W2.D` — `matmul/` + `tile_op/` convergence + encoder hygiene

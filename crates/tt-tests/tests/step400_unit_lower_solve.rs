@@ -210,9 +210,7 @@ fn operands(c: &Case, seed: u64) -> (Bounded, Bounded) {
 fn the_solve_is_the_interpreter_s_and_within_its_bound() {
     harness::in_device(|dev| {
         let prog = solve::program();
-        solve::probe_wrong_lane(true);
-        let wrong = solve::program();
-        solve::probe_wrong_lane(false);
+        let wrong = solve::wrong_lane_program();
         for (n, c) in CASES.iter().enumerate() {
             let (a, x) = operands(c, 400 + 10 * n as u64);
             let (ta, tx) = (tile(&a.v), tile(&x.v));
