@@ -222,11 +222,7 @@ release silicon bench non-regression.
 
 ### `W3.C` — `tp.rs`: compact `Placed` enum & feature-gated probes
 - **Owned files:** `crates/burn-tt/src/tp.rs`, `crates/burn-tt/src/tp/{engine,experts,gather,heads,layout,place,probes,product,reserve,run,split_ops}.rs`.
-- **Scope:**
-  - Break up 184-LOC `row_product` (`crates/burn-tt/src/tp/product.rs`).
-  - Box cold variants of `tp::Placed` (shrinking 95%-case `Rep` from ~80B to 24B).
-  - Gate 15+ fault-injection `probe_*` hooks/statics behind `#[cfg(any(test, feature = "test-probes"))]`.
-  - Replace `ROW_PARALLEL: AtomicU8`, `dim: usize`, `PartDims` tuple, 4× `try_into().map_err(|_| unreachable!()).unwrap()`, `Box::leak` interner, `#![allow(clippy::needless_range_loop)]`, and 5 `too_many_arguments`.
+- **Scope:** done but for the `needless_range_loop` allow over the loops by card and 4 `too_many_arguments`.
 - **Gate:** `cargo test -p burn-tt` + `step292_tp_engine` (sim).
 
 ### `W3.D` — `trace.rs` + `mesh_group.rs`: unified trace orchestration

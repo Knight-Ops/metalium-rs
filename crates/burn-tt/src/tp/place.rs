@@ -5,7 +5,7 @@ use tt_kernels::session::Session;
 use tt_kernels::tensor::BlockMove;
 
 use super::layout::{deal_units, row_split};
-use super::{Part, Parts, Placed, RowParts, TpEngine};
+use super::{ExpertBlocks, Part, Parts, Placed, RowParts, TpEngine};
 use crate::error::TtError;
 use crate::ops::card_op::{float, on_card};
 use crate::server::BufferId;
@@ -235,16 +235,16 @@ pub fn cards_of<B: burn_backend::Backend, const D: usize>(
     }
 }
 
-/// The extent of a `[rows, cols]` expert matrix dealt by expert along `dim`, checked: an even
+/// How a `[rows, cols]` expert matrix is dealt by expert along `dim`, and its extent there, checked: an even
 /// count of experts laid out as two halves each closed by a zero block, each block whole tiles.
 pub(super) fn expert_extent(
     [rows, cols]: [usize; 2],
     dim: usize,
     experts: usize,
-) -> Result<usize, TtError> {
-    let extent = match dim {
-        0 => rows,
-        1 => cols,
+) -> Result<(ExpertBlocks, usize), TtError> {
+    let (by, extent) = match dim {
+        0 => (ExpertBlocks::Rows, rows),
+        1 => (ExpertBlocks::Columns, cols),
         _ => {
             return Err(TtError::unsupported(format!(
                 "tensor parallelism: experts dealt along dimension {dim} (their row blocks, \
@@ -260,7 +260,7 @@ pub(super) fn expert_extent(
              block, `[E0..h, Z, Eh..2h, Z]`, each block whole tiles)"
         )));
     }
-    Ok(extent)
+    Ok((by, extent))
 }
 
 /// Place a mixture-of-experts layer's expert matrix `weight` by expert over a tensor-parallel

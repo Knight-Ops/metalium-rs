@@ -164,6 +164,74 @@ impl SessionConfig {
     }
 }
 
+/// How the tensor-parallel engine runs ([`crate::tp`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TpConfig {
+    /// `TT_TP_EXCHANGES`: `none`, a meter, leaves the exchanges out
+    /// ([`crate::tp::probe_no_exchanges`]); `all` runs them.
+    pub(crate) no_exchanges: Option<bool>,
+    /// `TT_TP_RESERVE_TILES`: tiles a card's gather reserve grows by at least.
+    pub(crate) reserve_tiles: usize,
+}
+
+impl TpConfig {
+    pub(crate) fn from_env() -> Result<Self, TtError> {
+        Self::read(env)
+    }
+
+    fn read(get: impl Fn(&str) -> Option<String>) -> Result<Self, TtError> {
+        for retired in [
+            "TT_TP_LAYOUT",
+            "TT_TP_GATHER",
+            "TT_TP_PARTIALS",
+            "TT_TP_DENSE",
+            "TT_TP_SUM",
+        ] {
+            if let Some(v) = get(retired) {
+                return Err(TtError::Device(format!(
+                    "{retired}={v}: retired (the Megatron layout is tensor parallelism's only \
+                     layout, its partials dense up to 16 rows; \
+                     docs/learnings/failed-approaches.md)"
+                )));
+            }
+        }
+        Ok(Self {
+            no_exchanges: match get("TT_TP_EXCHANGES").as_deref() {
+                None => None,
+                Some("none") => Some(true),
+                Some("all") => Some(false),
+                Some(v) => {
+                    let expected = "`all` (the default) or `none` (a meter: every gather but the \
+                                    pick's the exchange op alone, results wrong)";
+                    return Err(invalid("TT_TP_EXCHANGES", v, expected));
+                }
+            },
+            reserve_tiles: match get("TT_TP_RESERVE_TILES") {
+                None => crate::tp::RESERVE_TILES,
+                Some(v) => {
+                    (v.parse()).map_err(|_| invalid("TT_TP_RESERVE_TILES", &v, "a tile count"))?
+                }
+            },
+        })
+    }
+}
+
+/// `TT_ROW_PARALLEL=halves` ([`crate::tp::set_row_parallel_halves`]): read each time a weight is placed.
+pub(crate) fn row_parallel_halves() -> Result<bool, TtError> {
+    halves(env("TT_ROW_PARALLEL").as_deref())
+}
+
+fn halves(value: Option<&str>) -> Result<bool, TtError> {
+    match value {
+        None | Some("chain") => Ok(false),
+        Some("halves") => Ok(true),
+        Some(other) => Err(TtError::unsupported(format!(
+            "TT_ROW_PARALLEL={other}: `chain` (the default: one `K` chain a product) or `halves` \
+             (the Megatron layout's two `K` halves, added in F32 and rounded once)"
+        ))),
+    }
+}
+
 /// Settings of the executors that were removed: refused with what replaces
 /// them rather than ignored, so a script that still sets one learns why it no
 /// longer does anything.
@@ -351,6 +419,32 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+
+    #[test]
+    fn tensor_parallel_settings_take_their_values_and_refuse_others_by_name() {
+        let plain = TpConfig {
+            no_exchanges: None,
+            reserve_tiles: crate::tp::RESERVE_TILES,
+        };
+        assert_eq!(TpConfig::read(|_| None).unwrap(), plain);
+        let set = [("TT_TP_EXCHANGES", "none"), ("TT_TP_RESERVE_TILES", "64")];
+        let set = TpConfig::read(only(&set)).unwrap();
+        assert_eq!((set.no_exchanges, set.reserve_tiles), (Some(true), 64));
+        for (name, why) in [
+            ("TT_TP_EXCHANGES", "expected `all`"),
+            ("TT_TP_RESERVE_TILES", "expected a tile count"),
+            ("TT_TP_LAYOUT", "retired"),
+        ] {
+            let refused = TpConfig::read(only(&[(name, "x")]))
+                .unwrap_err()
+                .to_string();
+            assert!(refused.starts_with(&format!("{name}=x: ")), "{refused}");
+            assert!(refused.contains(why), "{refused}");
+        }
+        assert!(!halves(None).unwrap() && !halves(Some("chain")).unwrap());
+        assert!(halves(Some("halves")).unwrap());
+        assert!(halves(Some("x")).is_err());
     }
 
     #[test]

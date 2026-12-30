@@ -5,16 +5,40 @@
 use tt_device::Transport;
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::Session;
-use tt_kernels::tensor::{DramTensor, Elem, Layout};
+use tt_kernels::tensor::{Elem, Layout, Routed};
 
 use super::place::expert_extent;
-use super::probes::{EXPERT_IDS_OFF, HALVES_SWAPPED};
-use super::{intern, Experts, HalvesSum, Local, Pending, Placed, TpEngine};
+use super::probes::EXPERT_IDS_OFF;
+use super::{ExpertBlocks, Experts, Local, Placed, TpEngine};
 use crate::error::TtError;
+use crate::profile::intern;
 use crate::server::engine::BufferOps;
 #[cfg(doc)]
 use crate::server::engine::PlacementOps;
 use crate::server::BufferId;
+
+impl Experts {
+    /// Whether `what`, a product of `mode` over blocks of `block` tiles, reads its `B` as these are dealt.
+    pub(super) fn read_by(&self, mode: Routed, block: usize, what: &str) -> Result<(), TtError> {
+        let extent = match self.by {
+            ExpertBlocks::Rows => self.rows,
+            ExpertBlocks::Columns => self.cols,
+        };
+        let reads = match mode {
+            Routed::Rows => ExpertBlocks::Rows,
+            Routed::Columns => ExpertBlocks::Columns,
+        };
+        match self.by == reads && extent == 2 * (self.held + 1) * block * 32 {
+            true => Ok(()),
+            false => Err(TtError::unsupported(format!(
+                "tensor parallelism: {what} ({mode:?}, blocks of {block} tiles) over experts dealt \
+                 by expert along dimension {} ({} a card and a zero block, {extent} in all)",
+                self.by.dim(),
+                self.held
+            ))),
+        }
+    }
+}
 
 impl<T: Transport> TpEngine<T>
 where
@@ -32,7 +56,7 @@ where
         let _span = crate::startup::span(crate::startup::Stage::Deal);
         // Dealt already, alike (a model's experts dealt as they are stored, then by the model).
         if let Some(Placed::Experts(x)) = self.placed.get(&id) {
-            if x.dim == dim && x.held * 2 == experts {
+            if x.by.dim() == dim && x.held * 2 == experts {
                 return Ok(());
             }
         }
@@ -56,11 +80,11 @@ where
             }
             None => return Err(TtError::Device(format!("no device buffer {id}"))),
         };
-        let extent = expert_extent([rows, cols], dim, experts)?;
+        let (by, extent) = expert_extent([rows, cols], dim, experts)?;
         let half = extent / 2;
-        match dim {
-            0 => self.place_rows(id, &[(extent, half)], false)?,
-            _ => self.place_parts(id, &[(extent, half)], false)?,
+        match by {
+            ExpertBlocks::Rows => self.place_rows(id, &[(extent, half)], false)?,
+            ExpertBlocks::Columns => self.place_parts(id, &[(extent, half)], false)?,
         }
         let ids = match self.placed.get(&id) {
             Some(Placed::RowParts(r)) => r.ids,
@@ -70,7 +94,7 @@ where
         self.placed.insert(
             id,
             Placed::Experts(Experts {
-                dim,
+                by,
                 rows,
                 cols,
                 held: experts / 2,
@@ -95,7 +119,7 @@ where
         use tt_kernels::sfpu::ops::kind_sfpu;
         let src = self.rep_ids_mapped(ids, "a routed product's ids")?;
         let int = |v: usize| f32::from_bits(v as i32 as u32);
-        let off = usize::from(EXPERT_IDS_OFF.load(std::sync::atomic::Ordering::Relaxed));
+        let off = usize::from(EXPERT_IDS_OFF.on());
         let mut out = [BufferId::MAX; 2];
         for c in 0..2 {
             let made = (|| -> Result<BufferId, TtError> {
@@ -152,23 +176,10 @@ where
         ids: BufferId,
         row_k: [usize; 2],
         block: usize,
-        mode: tt_kernels::tensor::Routed,
+        mode: Routed,
         fidelity: Fidelity,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        use tt_kernels::tensor::Routed;
-        let dim = match mode {
-            Routed::Columns => 1,
-            Routed::Rows => 0,
-        };
-        let extent = if x.dim == 1 { x.cols } else { x.rows };
-        if x.dim != dim || extent != 2 * (x.held + 1) * block * 32 {
-            return Err(TtError::unsupported(format!(
-                "tensor parallelism: a routed product ({mode:?}, blocks of {block} tiles) over \
-                 experts dealt by expert along dimension {} ({} a card and a zero block, {extent} \
-                 in all)",
-                x.dim, x.held
-            )));
-        }
+        x.read_by(mode, block, "a routed product")?;
         let local = self.local_ids(ids, x.held)?;
         let a_ids = match self.placed.get(&a) {
             Some(Placed::Local(l)) => l.ids,
@@ -190,35 +201,34 @@ where
             }
         }
         if r[0].1 != r[1].1 {
-            for (c, (i, _)) in r.into_iter().enumerate() {
-                self.bufs[c].free(self.mesh.card(c), i);
-            }
+            self.free_both([r[0].0, r[1].0]);
             return Err(TtError::Device(format!(
                 "tensor parallelism: the cards' routed products made {:?} and {:?}",
                 r[0].1, r[1].1
             )));
         }
-        let dims = r[0].1;
+        self.routed_result([r[0].0, r[1].0], r[0].1, row_k[1], block, mode)
+    }
+
+    /// Each card's routed product `p` of `k` experts, held as [`TpEngine::routed_by_expert`] says.
+    fn routed_result(
+        &mut self,
+        p: [BufferId; 2],
+        [m, n]: [usize; 2],
+        k: usize,
+        block: usize,
+        mode: Routed,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
         match mode {
             Routed::Columns => {
-                let made = intern(format!(
-                    "routed product of {} experts, [{}, {}]",
-                    row_k[1], dims[0], dims[1]
-                ));
-                let id = self.name(Placed::Local(Local {
-                    ids: [r[0].0, r[1].0],
-                    made,
-                }));
-                Ok((id, dims))
+                let made = intern(format!("routed product of {k} experts, [{m}, {n}]"));
+                let id = self.name(Placed::Local(Local { ids: p, made }));
+                Ok((id, [m, n]))
             }
             Routed::Rows => {
-                let made = intern(format!(
-                    "routed product {}x{}x{}'s dense partials by expert",
-                    dims[0],
-                    row_k[1] * block * 32,
-                    dims[1]
-                ));
-                self.partials_as_halves([r[0].0, r[1].0], dims, made)
+                let k = k * block * 32;
+                let made = format!("routed product {m}x{k}x{n}'s dense partials by expert");
+                self.partials_as_halves(p, [m, n], intern(made))
             }
         }
     }
@@ -234,23 +244,17 @@ where
         ids: BufferId,
         row_k: [usize; 2],
         block: usize,
-        mode: tt_kernels::tensor::Routed,
+        mode: Routed,
         fidelity: Fidelity,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
-        use tt_kernels::tensor::Routed;
-        let dim = match mode {
-            Routed::Columns => 1,
-            Routed::Rows => 0,
-        };
         let held = xs.first().map_or(0, |x| x.held);
         for x in xs {
-            let extent = if x.dim == 1 { x.cols } else { x.rows };
-            if x.dim != dim || x.held != held || extent != 2 * (x.held + 1) * block * 32 {
+            x.read_by(mode, block, "routed products as one op")?;
+            if x.held != held {
                 return Err(TtError::unsupported(format!(
-                    "tensor parallelism: routed products ({mode:?}, blocks of {block} tiles) as one \
-                     op over experts dealt by expert along dimension {} ({} a card and a zero \
-                     block, {extent} in all)",
-                    x.dim, x.held
+                    "tensor parallelism: routed products as one op over {held} and {} experts a \
+                     card",
+                    x.held
                 )));
             }
         }
@@ -294,28 +298,7 @@ where
         let mut out = Vec::with_capacity(xs.len());
         let mut pairs = r0.into_iter().zip(r1);
         while let Some(((i0, dims), (i1, _))) = pairs.next() {
-            let made = match mode {
-                Routed::Columns => {
-                    let made = intern(format!(
-                        "routed product of {} experts, [{}, {}]",
-                        row_k[1], dims[0], dims[1]
-                    ));
-                    let id = self.name(Placed::Local(Local {
-                        ids: [i0, i1],
-                        made,
-                    }));
-                    Ok((id, dims))
-                }
-                Routed::Rows => {
-                    let made = intern(format!(
-                        "routed product {}x{}x{}'s dense partials by expert",
-                        dims[0],
-                        row_k[1] * block * 32,
-                        dims[1]
-                    ));
-                    self.partials_as_halves([i0, i1], dims, made)
-                }
-            };
+            let made = self.routed_result([i0, i1], dims, row_k[1], block, mode);
             match made {
                 Ok(m) => out.push(m),
                 Err(e) => {
@@ -323,8 +306,7 @@ where
                         self.free(i);
                     }
                     for ((i0, _), (i1, _)) in pairs {
-                        self.bufs[0].free(self.mesh.card(0), i0);
-                        self.bufs[1].free(self.mesh.card(1), i1);
+                        self.free_both([i0, i1]);
                     }
                     return Err(e);
                 }
@@ -340,99 +322,17 @@ where
     fn partials_as_halves(
         &mut self,
         p: [BufferId; 2],
-        [m, n]: [usize; 2],
+        dims: [usize; 2],
         made: &'static str,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let free_p = |e: &mut Self| {
-            for (c, i) in p.into_iter().enumerate() {
-                e.bufs[c].free(e.mesh.card(c), i);
-            }
-        };
-        let np = n.div_ceil(32) * 32;
-        let Some(t) = tt_kernels::tensor::dense_slots(m, n) else {
-            free_p(self);
-            return Err(TtError::unsupported(format!(
-                "tensor parallelism: {made} of {m} rows (at most 16: a decode row's)"
-            )));
-        };
-        let at = match HALVES_SWAPPED.load(std::sync::atomic::Ordering::Relaxed) {
-            true => [np, 0],
-            false => [0, np],
-        };
-        let mut parts = Vec::new();
-        for c in 0..2 {
-            match self.mesh.card(c).empty(m, 2 * np, Elem::F32) {
-                Ok(x) => parts.push(x),
-                Err(e) => {
-                    for x in parts {
-                        let _ = self.mesh.card(0).free(x);
-                    }
-                    free_p(self);
-                    return Err(e.into());
-                }
-            }
-        }
-        let dest = self.destination(1, 2 * 32 * t, Elem::F32);
-        let result = (|| -> Result<(), TtError> {
-            let (id, whole) = dest.as_ref().map_err(Clone::clone)?;
-            let block = |w: &DramTensor, c: usize| w.cols_view(c * 32 * t, 32 * t);
-            for c in 0..2 {
-                let own = parts[c].run_view(c * np, m, n).map_err(TtError::from)?;
-                let sent = block(&whole[c], c).map_err(TtError::from)?;
-                let src = self.bufs[c].operand(p[c])?;
-                let s = self.mesh.card(c);
-                s.copy_into(&src, &own).map_err(TtError::from)?;
-                s.rows_to_dense(&own, &sent).map_err(TtError::from)?;
-            }
-            let ids = self.rep_ids(*id)?;
-            self.placed.insert(
-                *id,
-                Placed::Pending(Pending {
-                    ids,
-                    cols: [vec![(0, 32 * t)], vec![(32 * t, 32 * t)]],
-                    made,
-                }),
-            );
-            self.gather_for(*id, "the halves' sum")?;
-            for c in 0..2 {
-                let o = 1 - c;
-                let got = block(&whole[c], o).map_err(TtError::from)?;
-                let into = parts[c].run_view(o * np, m, n).map_err(TtError::from)?;
-                self.mesh
-                    .card(c)
-                    .rows_from_dense(&got, &into)
-                    .map_err(TtError::from)?;
-            }
+        let halves = self.cross_dense(dims, made, |e, c, own, sent| {
+            let src = e.bufs[c].operand(p[c])?;
+            let s = e.mesh.card(c);
+            s.copy_into(&src, own)?;
+            s.rows_to_dense(own, sent)?;
             Ok(())
-        })();
-        // Its readers are issued; free again two exchanges on (module docs).
-        if let Ok((id, _)) = dest {
-            self.free(id);
-        }
-        free_p(self);
-        if let Err(e) = result {
-            for (c, x) in parts.into_iter().enumerate() {
-                let _ = self.mesh.card(c).free(x);
-            }
-            return Err(e);
-        }
-        let mut held = [BufferId::MAX; 2];
-        for (c, x) in parts.into_iter().enumerate() {
-            held[c] = self.bufs[c].insert(x).0;
-        }
-        let id = self.name(Placed::Halves(HalvesSum {
-            ids: held,
-            m,
-            n,
-            at,
-            out: Elem::F32,
-        }));
-        if n % 32 != 0 {
-            if let Err(e) = self.gather_for(id, "") {
-                self.free(id);
-                return Err(e);
-            }
-        }
-        Ok((id, [m, n]))
+        });
+        self.free_both(p);
+        self.hold_halves(halves?, dims, Elem::F32)
     }
 }

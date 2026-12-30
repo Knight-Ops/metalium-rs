@@ -120,8 +120,15 @@ pub const RESERVE_TILES: usize = 1024;
 /// table read as the head): narrower ones run on both cards whole.
 pub const TRANSPOSED_SPLIT_MIN: usize = 4096;
 
-/// `(first column, columns, [rows, cols] of its own tensor)` of a part ([`TpEngine::probe_parts`]).
-pub type PartDims = (usize, usize, [usize; 2]);
+/// A card's part of a tensor split by columns ([`TpEngine::probe_parts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartDims {
+    /// Its columns of the whole: the first, and how many.
+    pub col0: usize,
+    pub cols: usize,
+    /// `[rows, cols]` of the card's tensor that holds it.
+    pub tensor: [usize; 2],
+}
 
 /// Column (or row) ranges, `(first, count)`.
 type Ranges = Vec<(usize, usize)>;
@@ -155,7 +162,7 @@ struct Parts {
 #[derive(Clone, Debug)]
 struct Pending {
     ids: [BufferId; 2],
-    cols: [Vec<(usize, usize)>; 2],
+    cols: CardCols,
     /// What made it (`product 1x2048x6144`, `attention by head`, ...): its gather's exchange
     /// is labelled `tp gather: <made>` (the profile mode's op label and the exchange meter's).
     made: &'static str,
@@ -171,18 +178,10 @@ fn reduces(kind: u32) -> bool {
     tt_kernels::sfpu::chain::get(kind).is_some_and(|c| c.reduces().is_some())
 }
 
-/// `s` as a `&'static str`, each distinct string leaked once: the labels of what made a split
-/// result (a few dozen kinds in a model).
-fn intern(s: String) -> &'static str {
-    static NAMES: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
-    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&n) = names.get(s.as_str()) {
-        return n;
-    }
-    let n: &'static str = Box::leak(s.into_boxed_str());
-    names.insert(n);
-    n
+/// `of` card 0, then of card 1.
+fn both<R, E: Into<TtError>>(mut of: impl FnMut(usize) -> Result<R, E>) -> Result<[R; 2], TtError> {
+    let first = of(0).map_err(E::into)?;
+    Ok([first, of(1).map_err(E::into)?])
 }
 
 /// A result valid in some of its rows a card (attention by head): a prompt chunk's
@@ -208,14 +207,32 @@ struct RowParts {
     ids: [BufferId; 2],
 }
 
+/// Which way an expert matrix's experts lie side by side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpertBlocks {
+    /// `down`'s.
+    Rows,
+    /// `gate`'s and `up`'s.
+    Columns,
+}
+
+impl ExpertBlocks {
+    /// The matrix's dimension they lie along.
+    fn dim(self) -> usize {
+        match self {
+            Self::Rows => 0,
+            Self::Columns => 1,
+        }
+    }
+}
+
 /// A mixture-of-experts layer's expert matrix dealt over the cards by expert
 /// ([`PlacementOps::place_experts`]): card `c` holds experts `c held..(c + 1) held` and after them
-/// one zero block, `held + 1` blocks along `dim` (1: column blocks, `gate`/`up`; 0: row blocks,
-/// `down`), as a tensor of its own `ids[c]`. Read only by a routed product
+/// one zero block, `held + 1` blocks as `by` says, as a tensor of its own `ids[c]`. Read only by a routed product
 /// ([`TpEngine::routed_by_expert`]).
 #[derive(Clone, Debug)]
 struct Experts {
-    dim: usize,
+    by: ExpertBlocks,
     rows: usize,
     cols: usize,
     held: usize,
@@ -337,33 +354,8 @@ where
             )));
         }
         let reserves = vec![Reserve::new(Elem::F32), Reserve::new(Elem::BF16)];
-        match std::env::var("TT_TP_EXCHANGES").as_deref() {
-            Ok("none") => probe_no_exchanges(true),
-            Ok("all") => probe_no_exchanges(false),
-            Ok(other) => {
-                return Err(TtError::Device(format!(
-                    "TT_TP_EXCHANGES={other}: `all` (the default) or `none` (a meter: every \
-                     gather but the pick's the exchange op alone, results wrong)"
-                )))
-            }
-            Err(_) => {}
-        }
-        // Retired 2026-11-30 (failed-approaches): v1's gathers at the product and the columns
-        // layout; the Megatron layout is the only one.
-        for retired in [
-            "TT_TP_LAYOUT",
-            "TT_TP_GATHER",
-            "TT_TP_PARTIALS",
-            "TT_TP_DENSE",
-            "TT_TP_SUM",
-        ] {
-            if let Ok(v) = std::env::var(retired) {
-                return Err(TtError::Device(format!(
-                    "{retired}={v}: retired 2026-11-30 (the Megatron layout is tensor \
-                     parallelism's only layout, its partials dense up to 16 rows; \
-                     docs/learnings/failed-approaches.md)"
-                )));
-            }
+        if let Some(none) = crate::config::TpConfig::from_env()?.no_exchanges {
+            probe_no_exchanges(none);
         }
         row_parallel_halves()?;
         mesh.sync()?;
@@ -424,8 +416,8 @@ where
         self.exchanges
     }
 
-    /// A tensor split over the cards by columns (`place_split`, `place_heads`): each card's parts,
-    /// `(first column, columns, [rows, cols] of the part's own tensor)`. `None` for any other.
+    /// A tensor split over the cards by columns (`place_split`, `place_heads`): each card's parts.
+    /// `None` for any other.
     /// What a gate reads to see a cache placed by heads hold half the columns a card.
     #[doc(hidden)]
     pub fn probe_parts(&self, id: BufferId) -> Option<[Vec<PartDims>; 2]> {
@@ -436,7 +428,11 @@ where
         for c in 0..2 {
             for part in &p.cards[c] {
                 let t = self.bufs[c].operand(part.id).ok()?;
-                out[c].push((part.col0, part.cols, [t.rows, t.cols]));
+                out[c].push(PartDims {
+                    col0: part.col0,
+                    cols: part.cols,
+                    tensor: [t.rows, t.cols],
+                });
             }
         }
         Some(out)
@@ -504,33 +500,22 @@ pub(crate) fn card_tp_engine<O: crate::opener::CardOpener>(
 ) -> impl FnOnce(crate::server::Serve) -> Result<(), TtError> + Send + 'static {
     move |serve| {
         let config = crate::config::SessionConfig::from_env()?;
-        let mut sessions = Vec::new();
-        for card in cards {
+        let mut sessions = both(|c| -> Result<_, TtError> {
             let mut s = opener
-                .open(card, tt_kernels::session::TileChoice::All)
-                .map_err(|e| crate::error::open_error(card, e))?;
-            s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                .map_err(TtError::from)?;
+                .open(cards[c], tt_kernels::session::TileChoice::All)
+                .map_err(|e| crate::error::open_error(cards[c], e))?;
+            s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)?;
             config.apply(&mut s);
             s.set_spread(crate::config::EAGER_SPREAD);
             s.set_capture_spread(Some(tt_kernels::session::Spread::All));
-            sessions.push(s);
-        }
+            Ok(s)
+        })?;
         let links = {
-            let [a, b] = &mut sessions[..] else {
-                unreachable!()
-            };
+            let [a, b] = &mut sessions;
             opener.links(cards, a, b)?
         };
-        let sessions: [Session<O::Transport>; 2] =
-            sessions.try_into().map_err(|_| unreachable!()).unwrap();
         let mesh = Mesh::new(sessions, links, tt_firmware_images::ETH_E1)?;
-        let tiles = match std::env::var("TT_TP_RESERVE_TILES") {
-            Err(_) => RESERVE_TILES,
-            Ok(v) => v.parse().map_err(|_| {
-                TtError::Device(format!("TT_TP_RESERVE_TILES={v}: expected a tile count"))
-            })?,
-        };
+        let tiles = crate::config::TpConfig::from_env()?.reserve_tiles;
         let mut engine = TpEngine::new(mesh, route, fidelity, 400_000, tiles)?;
         // `TT_PROFILE=<dir>` (`cargo xtask bench --profile`): both cards in the profile mode.
         let profile = crate::config::ProfileTo::mode_from_env()?;
