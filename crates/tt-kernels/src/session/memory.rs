@@ -4,7 +4,22 @@ use tt_device::Transport;
 
 use super::{DramState, Session};
 use crate::tensor::{self, DramAlloc, DramTensor, TensorError};
-use crate::trace::{self, TraceError, TraceId};
+use crate::trace;
+
+/// Placements freed while lists that may read them are queued: given back at the next sync.
+#[derive(Default)]
+pub(super) struct PendingFrees {
+    slots: Vec<tensor::Slots>,
+    /// What they hold on a channel.
+    bytes: u64,
+}
+
+impl PendingFrees {
+    fn push(&mut self, p: tensor::Slots) {
+        self.bytes += p.channel_bytes();
+        self.slots.push(p);
+    }
+}
 
 impl<T: Transport> Session<T> {
     /// The GDDR allocator and what goes with it, after what was dropped since is given back.
@@ -155,18 +170,13 @@ impl<T: Transport> Session<T> {
     /// open capture, a trace or the queue.
     pub(super) fn free_slots(&mut self, p: tensor::Slots) -> Result<(), TensorError> {
         // A paused capture's ops may name whatever was there when it paused: its to give back.
-        if let Some((_, meanwhile)) = self
-            .paused_at
-            .last_mut()
-            .filter(|(made, _)| p.serial() < *made)
-        {
-            meanwhile.push(p);
+        let Some(p) = self.paused.keep(p) else {
             return Ok(());
-        }
+        };
         self.twins.forget(&p);
-        if self.left_in_scratch.remove(&p.serial()) {
+        if self.sharing.dropped(p.serial()) {
             // The last of them: what waited for it. An open capture that shares waits for its own end.
-            if !self.lent {
+            if !self.sharing.lent {
                 self.free_scratch_due();
             }
             return Ok(());
@@ -189,13 +199,12 @@ impl<T: Transport> Session<T> {
         // A queued list may still read it, and the next allocation must not
         // hand its slots to an upload that would land first.
         if self.units.iter().any(|u| !u.queued.is_empty()) {
-            self.pending_bytes += p.channel_bytes();
             self.pending_frees.push(p);
             // More waiting to be freed than is free: wait for the queue and take it back, rather
             // than let a long chain of queued ops run GDDR out (an eager 32K prefill's 255
             // chunks, each a new copy of the cache, filled 31 GB; `docs/learnings/performance-log.md`).
             let free = self.dram.as_ref().map_or(0, |d| d.alloc.free_bytes());
-            if self.pending_bytes > free {
+            if self.pending_frees.bytes > free {
                 self.sync()?;
             }
             return Ok(());
@@ -208,9 +217,8 @@ impl<T: Transport> Session<T> {
 
     pub(super) fn apply_pending_frees(&mut self) {
         let frees = std::mem::take(&mut self.pending_frees);
-        self.pending_bytes = 0;
         if let Some(d) = self.dram.as_mut() {
-            for p in &frees {
+            for p in &frees.slots {
                 d.alloc.free(p);
             }
         }
@@ -406,70 +414,12 @@ impl<T: Transport> Session<T> {
         }
     }
 
-    /// The live traces' scratch: what a capture may take beside its own.
-    pub(super) fn shared_scratch(&self) -> crate::scratch::Ranges {
-        let of = |t: &trace::Trace| t.scratch.clone();
-        let traces = self
-            .traces
-            .values()
-            .filter(|t| t.epoch == self.epoch && !t.within);
-        crate::scratch::Ranges::of(traces.map(of).flat_map(|r| r.iter().collect::<Vec<_>>()))
-    }
-
-    /// Give back the released traces' scratch, but for what another's covers: that one's to give back.
-    /// None while a refused capture's tensor lies there.
-    pub(super) fn free_scratch_due(&mut self) {
-        if !self.left_in_scratch.is_empty() {
-            return;
-        }
-        let due = std::mem::take(&mut self.scratch_due);
-        let held = self.traces.values().flat_map(|t| t.scratch.iter());
-        let free = due.minus(&crate::scratch::Ranges::of(held));
-        if let Some(d) = self.dram.as_mut() {
-            d.alloc.free_ranges(free.iter());
-        }
-    }
-
-    /// The capture that may have shared other traces' scratch is over: give back what waited for its end.
-    pub(super) fn end_sharing(&mut self) {
-        self.lent = false;
-        self.free_scratch_due();
-    }
-
-    /// Let captures from here on that reuse their own GDDR ([`Session::set_capture_reuse`]) and apply a plan
-    /// take the live traces' scratch as well, so that a session's traces hold their largest's scratch between
-    /// them, not each its own. Traces run one after another, and each writes its scratch before reading it.
-    ///
-    /// What outlives a capture (its outputs, whatever its caller keeps, what another card reads or writes) may
-    /// not lie there. The plan says which tensors do ([`crate::residency::Tensor::internal`],
-    /// [`crate::residency::Tensor::agent`]), so a capture with none shares nothing. One that
-    /// keeps a tensor its plan does not name is refused ([`TraceError::Outlived`]) with its plan kept; the next
-    /// under that plan keeps the tensor apart too, or after [`OUTLIVED_CAPTURES`] refusals in turn shares
-    /// nothing. Off by default: the caller must capture again then.
-    ///
-    /// [`OUTLIVED_CAPTURES`]: super::OUTLIVED_CAPTURES
-    pub fn set_scratch_sharing(&mut self, on: bool) {
-        self.settings.scratch_sharing = on;
-    }
-
     /// While `on`, a capture's tensors are kept past it, whatever its plan says: none lies in other traces'
     /// scratch. Counted, so nested uses hold.
     pub fn keep_past_capture(&mut self, on: bool) {
         if let Some(d) = self.dram.as_mut() {
             d.alloc.keep_past_capture(on);
         }
-    }
-
-    /// [`Session::set_scratch_sharing`].
-    pub fn scratch_sharing(&self) -> bool {
-        self.settings.scratch_sharing
-    }
-
-    /// The GDDR bytes of trace `id`'s scratch, and of all the live traces' together: what they would hold
-    /// apart is the sum of the first over them.
-    pub fn trace_scratch_bytes(&self, id: TraceId) -> Result<(u64, u64), TensorError> {
-        let t = self.traces.get(&id.0).ok_or(TraceError::Unknown(id.0))?;
-        Ok((t.scratch.bytes(), self.shared_scratch().bytes()))
     }
 
     /// Free GDDR bytes on the fullest channel.

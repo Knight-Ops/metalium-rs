@@ -10,8 +10,49 @@ use super::probes::{
 };
 use super::program_bytes::{program_meters_put, program_meters_take};
 use super::{Session, UNREPAIRED_ROOM};
-use crate::tensor::TensorError;
+use crate::program_cache::ProgramCache;
+use crate::tensor::{Slots, TensorError};
 use crate::trace::TraceError;
+
+/// The captures set aside, outermost first.
+#[derive(Default)]
+pub(super) struct PausedCaptures {
+    /// Each unit's program addresses each of them protects: a capture run while it is paused (a
+    /// measurement's) ends with [`ProgramCache::unprotect_all`], and these are protected again, so
+    /// nothing the paused capture still needs is evicted before it ends.
+    protected: Vec<Vec<Vec<u64>>>,
+    /// The serial the next tensor had when each paused, and the older ones dropped since, given
+    /// back when it goes on.
+    dropped: Vec<(u64, Vec<Slots>)>,
+}
+
+impl PausedCaptures {
+    /// Whether one is, and its programs are in the caches ([`Session::programs_aside`]).
+    pub(super) fn any(&self) -> bool {
+        !self.protected.is_empty()
+    }
+
+    /// Protect their programs again in `cache`, unit `u`'s.
+    pub(super) fn protect(&self, u: usize, cache: &mut ProgramCache) {
+        for frame in &self.protected {
+            for &at in frame.get(u).into_iter().flatten() {
+                cache.protect(at);
+            }
+        }
+    }
+
+    /// `p`, which no handle names, back unless it is older than the last pause: that capture's ops
+    /// may name whatever was there when it paused, so it is kept for it to give back.
+    pub(super) fn keep(&mut self, p: Slots) -> Option<Slots> {
+        match self.dropped.last_mut() {
+            Some((made, meanwhile)) if p.serial() < *made => {
+                meanwhile.push(p);
+                None
+            }
+            _ => Some(p),
+        }
+    }
+}
 
 impl<T: Transport> Session<T> {
     /// Run `f` with the profile mode, or a bare profile, suspended: nothing `f` runs is stamped,
@@ -133,9 +174,9 @@ impl<T: Transport> Session<T> {
             })
             .collect();
         // Nothing of a paused capture is in the caches to protect.
-        let frames = std::mem::take(&mut self.paused_protected);
+        let frames = std::mem::take(&mut self.paused.protected);
         let out = f(self);
-        self.paused_protected = frames;
+        self.paused.protected = frames;
         self.idle_to_evict()?;
         let verify = cfg!(debug_assertions) || PROBE_VERIFY_ASIDE.load(Ordering::Relaxed);
         for (u, (generation, programs)) in kept.iter().enumerate() {
@@ -254,14 +295,13 @@ impl<T: Transport> Session<T> {
         let planned = crate::graph::suspend_planned();
         let suspended = self.dram.as_mut().map(|d| d.alloc.suspend());
         let made = self.dram.as_ref().map_or(0, |d| d.alloc.next_serial());
-        self.paused_at.push((made, Vec::new()));
+        self.paused.dropped.push((made, Vec::new()));
         let arena_end = crate::l1::arena().end;
         let ring_end = crate::l1::set_ring_end(None);
         let mover_arena = self.mover_arena;
         // What `f` captures ends with captures of its own, and begins them with the program
         // meters afresh: the paused capture's are put back after it.
-        let (cleared, uncleared) = (self.cleared.clone(), self.uncleared);
-        let scattered = self.scattered.clone();
+        let clears = self.clears.clone();
         let meters = program_meters_take();
         let barriers = self.barriers;
         let generations: Vec<Option<u32>> = self
@@ -282,15 +322,14 @@ impl<T: Transport> Session<T> {
                     .collect()
             })
             .collect();
-        self.paused_protected.push(protected);
+        self.paused.protected.push(protected);
         let restored = self.set_mover_arena(tt_isa::l1::DATA);
         let out = restored.map(|()| crate::l1::unnoted(|| f(self)));
         // What `f` made and dropped is not the capture's.
         let reclaimed = self.reclaim();
-        let (_, meanwhile) = self.paused_at.pop().expect("pushed above");
-        self.paused_protected.pop();
-        (self.cleared, self.uncleared) = (cleared, uncleared);
-        self.scattered = scattered;
+        let (_, meanwhile) = self.paused.dropped.pop().expect("pushed above");
+        self.paused.protected.pop();
+        self.clears = clears;
         program_meters_put(meters);
         if let (Some(d), Some(s)) = (self.dram.as_mut(), suspended) {
             d.alloc.resume(s);

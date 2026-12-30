@@ -416,8 +416,7 @@ impl<T: Transport> Session<T> {
     /// plans are dropped: they hold each op's layout.
     pub fn set_trace_arena(&mut self, on: bool) {
         self.settings.trace_arena = on;
-        self.plans.clear();
-        self.planned_base = None;
+        self.plans.settings_changed();
     }
 
     /// Whether the math role runs its long programs as fused `.ttinsn` code (on by default,
@@ -451,7 +450,7 @@ impl<T: Transport> Session<T> {
     /// [`TraceError::ProgramsCrowded`]: crate::trace::TraceError::ProgramsCrowded
     pub fn set_spread_capture(&mut self, on: bool) {
         self.settings.spread_capture = on;
-        self.spread_by_plan = false;
+        self.plans.spread_by_plan = false;
     }
 
     /// [`Session::set_spread_capture`].
@@ -470,8 +469,7 @@ impl<T: Transport> Session<T> {
     /// residency plans are dropped: they hold each op's layout.
     pub fn set_prefetch_anchor(&mut self, anchor: PrefetchAnchor) {
         self.settings.prefetch_anchor = anchor;
-        self.plans.clear();
-        self.planned_base = None;
+        self.plans.settings_changed();
     }
 
     /// Keep `bytes` at the top of each unit's `DATA` arena for a persistent region in every capture
@@ -484,8 +482,7 @@ impl<T: Transport> Session<T> {
     /// [`TraceError::IntoRegion`]: crate::trace::TraceError::IntoRegion
     pub fn set_l1_region(&mut self, bytes: u64) {
         self.settings.l1_region = bytes;
-        self.plans.clear();
-        self.planned_base = None;
+        self.plans.settings_changed();
     }
 
     /// How a residency plan delivers a row an op reads whole on many units
@@ -493,8 +490,7 @@ impl<T: Transport> Session<T> {
     /// `held:2`, `docs/guide/l1-residency.md`). For the plans made from now on.
     pub fn set_residency_rows(&mut self, rows: crate::residency::Rows) {
         self.settings.residency_rows = rows;
-        self.plans.clear();
-        self.planned_base = None;
+        self.plans.settings_changed();
     }
 
     /// Whether a residency plan drops the writes of the tensors its graph makes and never reads
@@ -502,8 +498,7 @@ impl<T: Transport> Session<T> {
     /// off, `docs/guide/l1-residency.md`). For the plans made from now on.
     pub fn set_residency_drop(&mut self, drop: bool) {
         self.settings.residency_drop = drop;
-        self.plans.clear();
-        self.planned_base = None;
+        self.plans.settings_changed();
     }
 
     /// Let the next captures reuse their own tensors' GDDR (`docs/guide/l1-residency.md`):

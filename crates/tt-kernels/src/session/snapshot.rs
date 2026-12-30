@@ -387,7 +387,7 @@ impl<T: Transport> Session<T> {
         d.attention_constants = tables.attention_constants;
         d.softmax_masks = tables.softmax_masks;
         self.twins = tables.twins;
-        self.planned_base = tables.planned_base;
+        self.plans.base = tables.planned_base;
         [self.next_trace, self.captures_begun, self.captures] = tables.counts;
         self.traces = traces.into_iter().collect();
         Ok(())
@@ -405,13 +405,13 @@ impl<T: Transport> Session<T> {
         self.sync()?;
         self.units.iter_mut().for_each(|u| u.programs.unpin_all());
         let open = [
-            ("a capture is paused", !self.paused_protected.is_empty()),
+            ("a capture is paused", self.paused.any()),
             (
                 "tensors of refused captures are still held",
-                !self.left_in_scratch.is_empty(),
+                self.sharing.left() > 0,
             ),
-            ("scratch waits to be freed", self.scratch_due.bytes() > 0),
-            ("a capture shares scratch", self.lent),
+            ("scratch waits to be freed", self.sharing.owes()),
+            ("a capture shares scratch", self.sharing.lent),
             ("the profile mode is on", self.profiler.is_some()),
             ("a profile is on", self.profiling.is_some()),
         ];
@@ -503,7 +503,7 @@ impl<T: Transport> Session<T> {
     /// As [`Tables::read`] reads.
     fn write_tables(&mut self, w: &mut Writer) -> Result<(), TensorError> {
         self.twins.write_to(w);
-        let planned = self.planned_base;
+        let planned = self.plans.base;
         let counts = [self.next_trace, self.captures_begun, self.captures];
         let d = self.dram_state()?;
         if d.zero_rows.iter().any(|(_, e, t)| *e != t.elem) {

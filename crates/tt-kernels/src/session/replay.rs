@@ -66,16 +66,16 @@ impl<T: Transport> Session<T> {
         }
         // A tensor a refused capture's caller still holds would be written over, with nothing said.
         let probing = PROBE_SHARE_OUTPUTS.load(Ordering::Relaxed) == 2;
-        if !self.left_in_scratch.is_empty() && !probing {
+        if self.sharing.left() > 0 && !probing {
             return Err(TensorError::Shape(format!(
                 "trace {} replayed while {} tensors of refused captures, still held, lie in the traces' \
                  scratch: drop them first, or make what is kept under `Session::keep_past_capture`",
                 id.0,
-                self.left_in_scratch.len()
+                self.sharing.left()
             )));
         }
         // A paused capture's tensors may lie in this trace's scratch.
-        if self.lent && !t.within && !self.paused_protected.is_empty() {
+        if self.sharing.lent && !t.within && self.paused.any() {
             return Err(TensorError::Shape(format!(
                 "trace {} replayed while a capture is paused that shares its scratch",
                 id.0
@@ -523,9 +523,9 @@ impl<T: Transport> Session<T> {
         if let Some(d) = self.dram.as_mut() {
             d.alloc.free_ranges(t.exchanged);
         }
-        t.scratch.iter().for_each(|r| self.scratch_due.add(r));
+        self.sharing.owe(&t.scratch);
         // A capture that is open, or paused, may have taken some of it.
-        if self.capture.is_none() && self.paused_protected.is_empty() {
+        if self.capture.is_none() && !self.paused.any() {
             self.free_scratch_due();
         }
         Ok(())

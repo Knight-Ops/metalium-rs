@@ -188,11 +188,9 @@ impl<T: Transport> Session<T> {
         if queued > 0 {
             return Err(format!("{queued} lists are still queued on the unit"));
         }
-        let packed = self.cleared.contains(&u);
-        let cleared = packed && !unrepaired(UNREPAIRED_SCATTERED);
-        let uncleared = match packed {
-            true => "the repair is off (`probe_unrepaired`)",
-            false => self.uncleared,
+        let cleared = match unrepaired(UNREPAIRED_SCATTERED) {
+            true => (self.clears.cleared(u)).and(Err("the repair is off (`probe_unrepaired`)")),
+            false => self.clears.cleared(u),
         };
         let Some(c) = self.capture.as_mut() else {
             return Err("no capture is in progress".into());
@@ -201,12 +199,13 @@ impl<T: Transport> Session<T> {
         match refused {
             TensorError::Trace(TraceError::ProgramsCrowded(_)) => {}
             TensorError::Trace(TraceError::ProgramsScattered(_))
-                if cleared || uc.program_segments > 0 => {}
+                if cleared.is_ok() || uc.program_segments > 0 => {}
             TensorError::Trace(TraceError::ProgramsScattered(_)) => {
-                self.scattered.insert(u);
+                self.clears.note_scattered(u);
                 return Err(format!(
                     "scattered, the capture has begun none, and its caches were not cleared for \
-                     it ({uncleared}): taken again in cleared caches, it begins one"
+                     it ({}): taken again in cleared caches, it begins one",
+                    cleared.err().unwrap_or_default()
                 ));
             }
             _ => return Err("refused for something other than room".into()),
@@ -231,11 +230,7 @@ impl<T: Transport> Session<T> {
         uc.program_segments += 1;
         cache.unprotect_all();
         // A paused capture's programs stay protected (`Session::end_trace` does the same).
-        for frame in &self.paused_protected {
-            for &at in frame.get(u).into_iter().flatten() {
-                cache.protect(at);
-            }
-        }
+        self.paused.protect(u, cache);
         Ok(())
     }
 

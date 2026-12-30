@@ -213,7 +213,7 @@ impl<T: Transport> Session<T> {
         // Once a planned capture has held, a plan pass keeps its region: the programs of the
         // traces kept name addresses planned below it, and a pass in the whole arena held a second
         // set beside them (a model on 12 tiles filled the program cache).
-        let base = match (self.l1_region_base(), self.planned_base) {
+        let base = match (self.l1_region_base(), self.plans.base) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
@@ -356,7 +356,7 @@ impl<T: Transport> Session<T> {
             reuse: self.reuses_captures(),
             pooled: Vec::new(),
             pool: Default::default(),
-            within: !self.paused_protected.is_empty(),
+            within: self.paused.any(),
         });
         self.captures += 1;
         if let Some(background) = probing_background() {
@@ -370,18 +370,16 @@ impl<T: Transport> Session<T> {
         self.dram_state()?.alloc.start_log();
         if self.capture.as_ref().is_some_and(|c| c.reuse) {
             // Within a paused capture nothing is shared: its tensors may lie in that scratch now.
-            let outer = self.paused_protected.is_empty();
-            let free = outer && self.left_in_scratch.is_empty();
+            let outer = !self.paused.any();
             let lend = self
-                .lend
-                .take()
-                .filter(|_| self.settings.scratch_sharing && free);
+                .sharing
+                .take_lend(self.settings.scratch_sharing && outer);
             let shared = match &lend {
                 Some(_) => self.shared_scratch(),
                 None => Default::default(),
             };
             if outer {
-                self.lent = shared.bytes() > 0;
+                self.sharing.lent = shared.bytes() > 0;
             }
             let alloc = &mut self.dram_state()?.alloc;
             alloc.start_pool_over(&shared, lend.unwrap_or_default());
@@ -420,20 +418,10 @@ impl<T: Transport> Session<T> {
     /// [`ProgramCache::protect`]: crate::program_cache::ProgramCache::protect
     pub fn end_trace(&mut self) -> Result<TraceId, TensorError> {
         let result = self.end_trace_inner();
-        self.cleared.clear();
-        if result.is_ok() {
-            self.scattered.clear();
-        }
-        self.uncleared = "a capture ended since the last clear";
-        for unit in &mut self.units {
+        self.clears.end_capture(result.is_ok());
+        for (u, unit) in self.units.iter_mut().enumerate() {
             unit.programs.unprotect_all();
-        }
-        for frame in &self.paused_protected {
-            for (unit, addresses) in self.units.iter_mut().zip(frame) {
-                for &at in addresses {
-                    unit.programs.protect(at);
-                }
-            }
+            self.paused.protect(u, &mut unit.programs);
         }
         result
     }
@@ -459,8 +447,7 @@ impl<T: Transport> Session<T> {
         let within = capture.within;
         let outlived = capture.pool.outlived.clone();
         // Not the allocator's to take back, whoever frees them.
-        self.left_in_scratch
-            .extend(outlived.iter().filter_map(|o| o.0));
+        self.sharing.leave(outlived.iter().filter_map(|o| o.0));
         // Ops after the capture plan in the whole arena again, their lists in `DATA`, and what the
         // capture's own run left in the program slots is not what the eager runtime last wrote there.
         crate::l1::set_arena_end(tt_isa::l1::DATA.end);
@@ -542,7 +529,7 @@ impl<T: Transport> Session<T> {
                 }
             }
             if capture.plan_pass {
-                self.last_graph = Some(std::sync::Arc::new(g));
+                self.plans.graph = Some(std::sync::Arc::new(g));
             }
         }
         // A planned capture is its plan's or refused; a plain one, with residency on, plans the
@@ -565,7 +552,7 @@ impl<T: Transport> Session<T> {
             ),
             _ => {
                 if capture.plan_pass {
-                    self.last_plan = if capture.failed.is_none() {
+                    self.plans.last = if capture.failed.is_none() {
                         let _span = crate::startup::span(crate::startup::Stage::Plan);
                         self.plan_of(&capture, &allocs)
                     } else {
@@ -618,7 +605,7 @@ impl<T: Transport> Session<T> {
             capture.failed.is_some() || refused.is_some() || unordered.is_some() || refuse;
         // A plan pass whose trace is wanted only if it plans nothing, its plan made: neither
         // analysed nor stored ([`Session::begin_trace_planning`]).
-        let park = capture.discard_if_planned && !discarding && self.last_plan.is_some();
+        let park = capture.discard_if_planned && !discarding && self.plans.last.is_some();
         // Which of its barriers its data needs (`crate::barriers`): written out for
         // `TT_PROBE_BARRIERS`, and the rest dropped from its streams unless pruning is off.
         let prune = self.settings.barrier_prune
@@ -745,8 +732,7 @@ impl<T: Transport> Session<T> {
         if let Some((key, applied)) = cached {
             match (applied, &result) {
                 (Some(applied), Ok(_)) => {
-                    let new = self.plans.insert(key, applied.clone());
-                    if !new.is_some_and(|had| std::sync::Arc::ptr_eq(&had, &applied)) {
+                    if self.plans.keep(key, applied.clone()) {
                         if let Some((store, name)) = self.stored_plan(key) {
                             store.write(&name, &applied, self.settings.spread_capture);
                         }
@@ -754,7 +740,7 @@ impl<T: Transport> Session<T> {
                 }
                 // The plan holds: the same capture again, some of its tensors elsewhere.
                 (Some(applied), Err(TensorError::Trace(TraceError::Outlived(_)))) => {
-                    self.plans.insert(key, applied);
+                    self.plans.keep(key, applied);
                 }
                 _ => {
                     self.drop_plan(key);
@@ -769,16 +755,15 @@ impl<T: Transport> Session<T> {
             }
         }
         if let (Some(base), Ok(_), None) = (planned_base, &result, &refused) {
-            self.planned_base = Some(base);
+            self.plans.base = Some(base);
         }
         if !within {
             match &result {
                 // Taken again, it keeps these apart as well.
                 Err(TensorError::Trace(TraceError::Outlived(_))) => {
-                    self.outlived.0.extend(outlived.iter().map(|o| o.1));
-                    self.outlived.1 += 1;
+                    self.sharing.refused(outlived.iter().map(|o| o.1));
                 }
-                _ => self.outlived = Default::default(),
+                _ => self.sharing.held(),
             }
             self.end_sharing();
         }

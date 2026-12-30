@@ -42,14 +42,20 @@ use crate::runtime::{self, Resident, RoleImages};
 use crate::tensor::{self, DramAlloc, DramTensor};
 use crate::trace;
 
+use clears::Clears;
+use memory::PendingFrees;
 use next_op::NextOp;
+use paused::PausedCaptures;
+use plan::Plans;
 use read_ahead::ReadAhead;
+use scratch_sharing::ScratchSharing;
 use settings::Settings;
 use twins::Twins;
 
 mod barrier_wait;
 mod bringup;
 mod capture;
+mod clears;
 mod dataflow;
 mod enqueue;
 mod error;
@@ -73,6 +79,7 @@ mod programs;
 mod read_ahead;
 mod recovery;
 mod replay;
+mod scratch_sharing;
 mod segments;
 mod settings;
 mod snapshot;
@@ -142,12 +149,6 @@ enum Deferred {
     },
 }
 
-/// How many captures in turn may be refused for what outlived them ([`TraceError::Outlived`]) before one
-/// shares nothing.
-///
-/// [`TraceError::Outlived`]: crate::trace::TraceError::Outlived
-const OUTLIVED_CAPTURES: u32 = 3;
-
 /// A chip opened for compute on one or more Tensix tiles, in the order the
 /// module documentation gives.
 pub struct Session<T: Transport> {
@@ -167,35 +168,9 @@ pub struct Session<T: Transport> {
     twins: Twins,
     next_op: NextOp,
     read_ahead: ReadAhead,
-    /// What the next capture shares other traces' scratch for: all its tensors but these, by their place in
-    /// its allocations. `None` where nothing says which outlive it: it shares nothing.
-    lend: Option<std::collections::HashSet<usize>>,
-    /// The tensors that lay there when captures were refused for it ([`TraceError::Outlived`]), and how many
-    /// captures in turn.
-    ///
-    /// [`TraceError::Outlived`]: crate::trace::TraceError::Outlived
-    outlived: (std::collections::HashSet<usize>, u32),
-    /// What refused captures left there and is still held, by serial: those traces', not to be freed. Until the
-    /// last is, no trace is replayed, no capture shares and no scratch is given back: each would write over it.
-    left_in_scratch: std::collections::HashSet<u64>,
-    /// Whether the open capture, or the paused one, took other traces' scratch to share.
-    lent: bool,
-    /// Scratch of traces released while a capture that may have taken it was open: given back at its end.
-    scratch_due: crate::scratch::Ranges,
-    /// Units whose program cache was cleared for the capture in progress, or the next
-    /// ([`Session::clear_unprotected_programs`], [`Session::clear_scattered_programs`]): its programs
-    /// lie there as packed as they will get.
-    cleared: std::collections::BTreeSet<usize>,
-    /// Why a unit is not in [`Session::cleared`], for a refusal that begins no segment.
-    uncleared: &'static str,
-    /// Units that refused a capture as scattered since the last capture that was kept
-    /// ([`Session::clear_scattered_programs`]).
-    scattered: std::collections::BTreeSet<usize>,
-    /// Per paused capture ([`Session::paused`]), outermost first, each unit's program addresses it
-    /// protects: a capture run while it is paused (a measurement's) ends with
-    /// [`ProgramCache::unprotect_all`], and these are protected again, so nothing the paused capture
-    /// still needs is evicted before it ends.
-    paused_protected: Vec<Vec<Vec<u64>>>,
+    sharing: ScratchSharing,
+    clears: Clears,
+    paused: PausedCaptures,
     /// [`Session::mover_restored_bytes`].
     mover_restored_bytes: u64,
     /// [`Session::moved_replays`].
@@ -204,32 +179,12 @@ pub struct Session<T: Transport> {
     stored_restores: u64,
     /// [`Session::kept_replays`].
     kept_replays: u64,
-    /// [`Session::probe_planned_region`].
-    probe_planned_region: Option<u64>,
-    /// Where the region of the last planned capture that held begins: later plan passes keep it
-    /// ([`Session::begin_trace_plan_pass`]).
-    planned_base: Option<u64>,
+    plans: Plans,
     /// This session's number, unique in the process ([`Session::claim_thread`]).
     serial: u64,
     /// The thread that last claimed it, unless another has worked on it since
     /// ([`Session::unclaim`]).
     claimed_by: Option<std::thread::ThreadId>,
-    /// The plan the last plain capture made, for a planned capture of the same graph to apply
-    /// ([`Session::begin_trace_planned`]).
-    last_plan: Option<std::sync::Arc<crate::residency::Applied>>,
-    /// The L2 graph of the last plan pass ([`crate::graph`], G0): what later passes decide over.
-    last_graph: Option<std::sync::Arc<crate::graph::Graph>>,
-    /// Plans whose planned captures were their plans', by the key their callers gave
-    /// ([`Session::begin_trace_cached`]).
-    plans: std::collections::HashMap<u64, std::sync::Arc<crate::residency::Applied>>,
-    /// Where the plans named by [`Session::keep_plan_as`] are kept for later processes: `None` on
-    /// the simulator or with caches off ([`Session::set_plan_store`]).
-    plan_store: Option<crate::plan_store::PlanStore>,
-    /// The names later processes find plans under, by the key this one gives them.
-    plan_names: std::collections::HashMap<u64, String>,
-    /// A plan read from the store turned [`Session::set_spread_capture`] on: off again if its
-    /// capture is refused.
-    spread_by_plan: bool,
     /// Captures begun ([`Session::probe_captures`]).
     captures: u64,
     /// Where this session's movers may write other tiles' L1 (`dm::L1Writes`): nowhere outside a
@@ -295,14 +250,7 @@ pub struct Session<T: Transport> {
     /// every unit, so an op on a few of many tiles enqueues on those few
     /// (`Session::catch_up` orders the others before their next list).
     barriers: u32,
-    /// Placements freed while lists that may read them are queued: given back
-    /// at the next sync.
-    pending_frees: Vec<tensor::Slots>,
-    /// For each paused capture ([`Session::paused`]): the serial the next tensor had when it
-    /// paused, and the older ones dropped since, given back when it goes on.
-    paused_at: Vec<(u64, Vec<tensor::Slots>)>,
-    /// What `pending_frees` hold on a channel.
-    pending_bytes: u64,
+    pending_frees: PendingFrees,
     /// The trace being captured ([`Session::begin_trace`]).
     pub(crate) capture: Option<trace::Capture>,
     /// Finished traces, by number.

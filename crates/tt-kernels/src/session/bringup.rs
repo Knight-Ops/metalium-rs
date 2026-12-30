@@ -206,29 +206,16 @@ impl<T: Transport> Session<T> {
             release_rects: None,
             next_op: Default::default(),
             read_ahead: Default::default(),
-            lend: None,
-            outlived: Default::default(),
-            left_in_scratch: Default::default(),
-            lent: false,
-            scratch_due: Default::default(),
-            cleared: Default::default(),
-            scattered: Default::default(),
-            uncleared: "no clear since the session opened",
-            paused_protected: Vec::new(),
+            sharing: Default::default(),
+            clears: Default::default(),
+            paused: Default::default(),
             mover_restored_bytes: 0,
             kept_replays: 0,
             moved_replays: 0,
             stored_restores: 0,
-            probe_planned_region: None,
-            planned_base: None,
+            plans: Default::default(),
             serial: next_serial(),
             claimed_by: None,
-            last_plan: None,
-            last_graph: None,
-            plans: Default::default(),
-            plan_store: None,
-            plan_names: Default::default(),
-            spread_by_plan: false,
             captures: 0,
             l1_writes: Default::default(),
             mover_arena: tt_isa::l1::DATA,
@@ -256,9 +243,7 @@ impl<T: Transport> Session<T> {
                 tt_isa::mailbox::TRACE_BUFFER_BYTES,
             ),
             barriers: 0,
-            pending_frees: Vec::new(),
-            paused_at: Vec::new(),
-            pending_bytes: 0,
+            pending_frees: Default::default(),
             capture: None,
             traces: Default::default(),
             next_trace: 0,
@@ -487,7 +472,7 @@ impl<T: Transport> Session<T> {
             let lists = crate::cache::product("shortlists", crate::cache::SHORTLISTS_VERSION);
             crate::shortlist::use_file(firmware(lists));
             // The residency plans of the traces captured by name (`Session::keep_plan_as`).
-            self.plan_store = crate::plan_store::PlanStore::of(
+            let plans = crate::plan_store::PlanStore::of(
                 crate::cache::build("plans", crate::plan_store::PLANS_VERSION)
                     .with_str(&fp.hex())
                     // What a dummy card planned is never a card's.
@@ -498,6 +483,7 @@ impl<T: Transport> Session<T> {
                     })
                     .with(&std_hash().to_le_bytes()),
             );
+            self.set_plan_store(plans);
         }
         Ok(())
     }
