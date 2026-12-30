@@ -8,7 +8,8 @@
 //!   result rounded to BF16.
 //! - **The same programs** for every number: the cache of element-wise programs does not grow.
 //! - **A trace takes the number of its replay:** captured once and replayed at other numbers, a small update
-//!   (`p - (g / c) * r + d`) has the bits of the ops run afresh with those numbers built in.
+//!   (`p - (g / c) * r + d`) has the bits of the ops run afresh with those numbers built in, whether each number is
+//!   a tensor or all are in one (`Session::numbers`).
 //! - **Refused by name:** a kind whose number stays in its program, a BF16 operand, and a number written
 //!   inside a capture.
 //!
@@ -273,11 +274,19 @@ fn a_trace_takes_the_numbers_of_its_replay() {
         let refused = s.write_number(&numbers[0], 2.0).unwrap_err();
         assert!(matches!(refused, TensorError::Trace(_)), "{refused}");
         let reading = s.end_trace().unwrap();
+        // The same numbers in one tensor, written at once.
+        let together = s.numbers(&[first.c, first.r, first.d]).unwrap();
+        let parts = [0, 1, 2].map(|i| together.at(i).unwrap());
+        s.begin_trace().unwrap();
+        let of_one = update.read(s, &parts);
+        let reading_one = s.end_trace().unwrap();
         s.begin_trace().unwrap();
         let fixed = update.built_in(s, first);
         let fixed_numbers = s.end_trace().unwrap();
         let captured = s.download_bits(&read).unwrap();
         assert!(captured == s.download_bits(&fixed).unwrap(), "the capture");
+        let captured_one = s.download_bits(&of_one).unwrap();
+        assert!(captured == captured_one, "the capture of numbers in one");
 
         for (step, now) in [
             Numbers {
@@ -303,16 +312,21 @@ fn a_trace_takes_the_numbers_of_its_replay() {
             for (number, v) in numbers.iter().zip([now.c, now.r, now.d]) {
                 s.write_number(number, v).unwrap();
             }
+            s.write_numbers(&together, &[now.c, now.r, now.d]).unwrap();
             s.replay(reading).unwrap();
+            s.replay(reading_one).unwrap();
             s.replay(fixed_numbers).unwrap();
             let got = s.download_bits(&read).unwrap();
             let stale = s.download_bits(&fixed).unwrap();
             let fresh = update.built_in(s, now);
             assert!(got == s.download_bits(&fresh).unwrap(), "replay {step}");
+            let one = s.download_bits(&of_one).unwrap();
+            assert!(got == one, "replay {step}: numbers in one tensor");
             assert!(stale == captured, "replay {step}: numbers built in stay");
             assert_eq!(got != captured, step != 3, "replay {step} tells them apart");
         }
         s.release_trace(reading).unwrap();
+        s.release_trace(reading_one).unwrap();
         s.release_trace(fixed_numbers).unwrap();
     });
 }
@@ -328,6 +342,10 @@ fn what_cannot_read_its_number_is_refused_by_name() {
             let why = refused.unwrap_err().to_string();
             assert!(why.contains("reads its number"), "{kind:#x}: {why}");
         }
+        let both = s.numbers(&[1.0, 2.0]).unwrap();
+        assert_eq!(both.count(), 2);
+        assert!(both.at(2).is_err(), "a third of two numbers");
+        assert!(s.write_numbers(&both, &[1.0]).is_err(), "one value for two");
         let narrow = s.empty(32, 32, Elem::BF16).unwrap();
         let refused = s.eltwise_with_number(kind::MUL_SCALAR, of(&narrow), &number, None);
         assert!(matches!(refused, Err(TensorError::Elem { .. })));

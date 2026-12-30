@@ -4,7 +4,7 @@ use tt_device::Transport;
 
 use crate::session::{Session, RESET_BUDGET};
 use crate::tensor::{
-    BlockOperand, DramTensor, Elem, Eltwise, Number, NumberPadding, OpPadding, TensorError,
+    BlockOperand, DramTensor, Elem, Eltwise, Number, NumberPadding, Numbers, OpPadding, TensorError,
 };
 
 impl<T: Transport> Session<T> {
@@ -19,6 +19,25 @@ impl<T: Transport> Session<T> {
     /// Refused inside a capture, as any write by the host is.
     pub fn write_number(&mut self, n: &Number, v: f32) -> Result<(), TensorError> {
         self.write_bits(n.tensor(), &Number::datums(v))
+    }
+
+    /// `values` in GDDR, in one tensor, for the ops of a step to read each its own ([`Numbers::at`]).
+    pub fn numbers(&mut self, values: &[f32]) -> Result<Numbers, TensorError> {
+        let [rows, cols] = Numbers::dims(values.len());
+        let filled = self.upload_bits(&Numbers::datums(values), rows, cols, Elem::F32)?;
+        Ok(Numbers::of_filled(filled))
+    }
+
+    /// Make `n` the numbers `values`, as many as it has, in one transfer: as [`Session::write_number`] does one.
+    pub fn write_numbers(&mut self, n: &Numbers, values: &[f32]) -> Result<(), TensorError> {
+        if values.len() != n.count() {
+            return Err(TensorError::Shape(format!(
+                "{} values for {} numbers",
+                values.len(),
+                n.count()
+            )));
+        }
+        self.write_bits(n.tensor(), &Numbers::datums(values))
     }
 
     /// `a (op) n`, `kind` an element-wise op with a number built in (`kind::ADD_SCALAR`, `kind::MUL_SCALAR`,

@@ -35,6 +35,50 @@ impl Number {
     }
 }
 
+/// Several numbers in one tensor, for the ops of one step: all are written in one transfer
+/// (`Session::write_numbers`), and an op reads one of them as a [`Number`] ([`Numbers::at`]).
+#[derive(Clone, Debug)]
+pub struct Numbers(DramTensor);
+
+impl Numbers {
+    /// The rows and columns of the tensor of `n` numbers.
+    pub fn dims(n: usize) -> [usize; 2] {
+        [Number::DIMS[0] * n, Number::DIMS[1]]
+    }
+
+    /// What its tensor holds for `values`.
+    pub(crate) fn datums(values: &[f32]) -> Vec<u32> {
+        let each = Number::DIMS[0] * Number::DIMS[1];
+        let one = |v: &f32| std::iter::repeat_n(v.to_bits(), each);
+        values.iter().flat_map(one).collect()
+    }
+
+    /// `tensor`, of [`Numbers::dims`] and filled with [`Numbers::datums`].
+    pub(crate) fn of_filled(tensor: DramTensor) -> Self {
+        debug_assert_eq!(
+            [tensor.rows % Number::DIMS[0], tensor.cols],
+            [0, Number::DIMS[1]]
+        );
+        Numbers(tensor)
+    }
+
+    /// How many there are.
+    pub fn count(&self) -> usize {
+        self.0.rows / Number::DIMS[0]
+    }
+
+    /// Number `i`, which names these numbers' GDDR and does not hold it: they outlive every op and trace that
+    /// reads it. An error where there is none.
+    pub fn at(&self, i: usize) -> super::Result<Number> {
+        let row = self.0.rows_view(i * Number::DIMS[0], Number::DIMS[0])?;
+        Ok(Number::of_filled(row))
+    }
+
+    pub(crate) fn tensor(&self) -> &DramTensor {
+        &self.0
+    }
+}
+
 /// The padding rules of an op that reads a [`Number`]. The number is not known where the op is built, and a
 /// replay may bring another: `0 * n` is no zero for an infinite one, nor `0 + n` for most.
 pub struct NumberPadding;
