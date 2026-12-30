@@ -36,7 +36,8 @@ usage: cargo xtask miri [options]
   --package P           only this package's tests; repeatable
   --list                print the tests' filters, and why the other crates with
                         `unsafe` code have none, and exit
-  --if-installed        without the toolchain, say so and succeed (the git hook)
+  --if-installed        without the toolchain take the plain `nightly`, and
+                        without Miri there too say so and succeed (the git hook)
   --toolchain NAME      an installed toolchain to use in place of the pinned one
   --print-toolchain     print the pinned toolchain's name and exit";
 
@@ -120,13 +121,17 @@ pub fn run(args: &Args) -> Result<(), String> {
         return Ok(());
     }
     let selected = selected(&args.all("--package").collect::<Vec<_>>())?;
-    let toolchain = args.get("--toolchain").unwrap_or(MIRI_TOOLCHAIN);
+    let mut toolchain = args.get("--toolchain").unwrap_or(MIRI_TOOLCHAIN);
     if let Err(missing) = has_miri(toolchain) {
-        if args.has("--if-installed") {
+        if !args.has("--if-installed") {
+            return Err(missing);
+        }
+        if has_miri("nightly").is_err() {
             println!("skipped: {missing}");
             return Ok(());
         }
-        return Err(missing);
+        println!("with the installed nightly: {toolchain}, which CI runs, is not here");
+        toolchain = "nightly";
     }
     let root = workspace_root();
     for p in selected {
