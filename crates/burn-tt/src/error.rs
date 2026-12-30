@@ -41,6 +41,8 @@ pub enum TtError {
     /// No GDDR channel has room for a tensor: the channel that refused it had `free` bytes, the
     /// largest run of them `largest`.
     OutOfMemory { slots: u64, free: u64, largest: u64 },
+    /// A capture found no room in GDDR for its trace (`TensorError::NoTraceRoom`).
+    NoTraceRoom { detail: String },
     /// The engine cannot do this (an engine without device storage, a trace on
     /// an engine that captures none, an op the mesh does not run).
     Unsupported { what: String },
@@ -124,7 +126,8 @@ impl std::fmt::Display for TtError {
                 write!(f, "{asked} tiles asked for, the chip has {have}")
             }
             TtError::Timeout { detail } => write!(f, "{detail}"),
-            TtError::ProgramsScattered { detail }
+            TtError::NoTraceRoom { detail }
+            | TtError::ProgramsScattered { detail }
             | TtError::ProgramsCrowded { detail }
             | TtError::Outlived { detail } => f.write_str(detail),
             TtError::OutOfMemory {
@@ -238,6 +241,7 @@ impl From<TensorError> for TtError {
                 free,
                 largest,
             },
+            TensorError::NoTraceRoom(detail) => TtError::NoTraceRoom { detail },
             TensorError::Transport(t) => t.into(),
             TensorError::Mover(m) => m.into(),
             TensorError::Run(r) => r.into(),
@@ -270,12 +274,15 @@ impl From<SessionError> for TtError {
     }
 }
 
-/// A card's refusal inside a mesh, its text led by `at`: a capture refused for program room stays
-/// typed, so `TracedInference` takes it again on every card as it does on one (as text it would
-/// fail a capture that only had to be taken again); anything else is the device's text.
+/// A card's refusal inside a mesh, its text led by `at`: a refused capture stays typed, as
+/// `TracedInference` takes one refused for program room again on every card as it does on one, and a
+/// caller can say what would leave a trace room; anything else is the device's text.
 fn on_card(at: String, error: TensorError) -> TtError {
     use tt_kernels::trace::TraceError;
     match error {
+        TensorError::NoTraceRoom(detail) => TtError::NoTraceRoom {
+            detail: format!("{at}{detail}"),
+        },
         TensorError::Trace(TraceError::ProgramsScattered(detail)) => TtError::ProgramsScattered {
             detail: format!("{at}{detail}"),
         },
@@ -417,6 +424,24 @@ mod tests {
         assert!(
             matches!(in_trace, TtError::ProgramsCrowded { .. }),
             "{in_trace}"
+        );
+        // So does a trace that finds no room, for whoever can ask for less.
+        let full = || TensorError::NoTraceRoom("x".into());
+        assert_eq!(
+            TtError::from(full()),
+            TtError::NoTraceRoom { detail: "x".into() }
+        );
+        let of_a_chip: TtError = tt_kernels::mesh_trace::MeshTraceError::Session {
+            chip: 0,
+            op: "could not end a capture",
+            error: full(),
+        }
+        .into();
+        assert_eq!(
+            of_a_chip,
+            TtError::NoTraceRoom {
+                detail: "mesh trace: chip 0 could not end a capture: x".into()
+            }
         );
     }
 
