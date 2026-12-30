@@ -2,17 +2,17 @@
 
 use crate::server::ids::dims_of;
 use crate::server::queue::{submit, submit_many, timed_run};
-use crate::server::{BufferId, SortedBuffers};
+use crate::server::{BufferName, SortedBuffers};
 use crate::TtDevice;
 
 /// A sort of `a`'s planes on the device, without waiting: the keys'
 /// and, if `spec.indices`, the indices' buffers are named now, both `dims`.
 pub(crate) fn sort_planes(
     device: TtDevice,
-    a: BufferId,
+    a: BufferName,
     spec: tt_kernels::sfpu::sort::Spec,
     dims: [usize; 2],
-) -> SortedBuffers {
+) -> SortedBuffers<BufferName> {
     let makes = vec![dims; 1 + usize::from(spec.indices)];
     let what = move || format!("sort {spec:?}");
     let made = submit_many("sort", device, makes, what, move |engine, ids| {
@@ -36,11 +36,11 @@ pub(crate) fn full_reduce(device: TtDevice, values: Vec<f32>, dims: [usize; 2], 
 
 pub(crate) fn pool_bf16(
     device: TtDevice,
-    a: BufferId,
+    a: BufferName,
     windows: Vec<Vec<[usize; 2]>>,
     divisors: Vec<usize>,
     dims: [usize; 2],
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "pool_bf16",
         device,
@@ -54,10 +54,10 @@ pub(crate) fn pool_bf16(
 /// column (over columns) of `a`'s.
 pub(crate) fn reduce(
     device: TtDevice,
-    a: BufferId,
+    a: BufferName,
     op: tt_kernels::sfpu::reduce::ReduceOp,
     axis: tt_kernels::sfpu::reduce::Axis,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     reduce_then(device, a, op, axis, None)
 }
 
@@ -66,11 +66,11 @@ pub(crate) fn reduce(
 /// units (`Session::reduce_in`), a sum's only under the performance contract.
 pub(crate) fn reduce_then(
     device: TtDevice,
-    a: BufferId,
+    a: BufferName,
     op: tt_kernels::sfpu::reduce::ReduceOp,
     axis: tt_kernels::sfpu::reduce::Axis,
     then: tt_kernels::tensor::ReduceThen,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     use tt_kernels::sfpu::reduce::Axis;
     let [r, c] = dims_of(a);
     let dims = match axis {
@@ -91,7 +91,7 @@ pub(crate) fn reduce_then(
 /// `[rows, 1]`. The caller has checked the row fits one job (`tt_kernels::sfpu::norm::fits`).
 /// The index of each of `rows` rows' largest element on the device (`[rows, 1]`, `rows` up to
 /// 32), without waiting.
-pub(crate) fn argmax_row(device: TtDevice, a: BufferId, rows: usize) -> (BufferId, [usize; 2]) {
+pub(crate) fn argmax_row(device: TtDevice, a: BufferName, rows: usize) -> (BufferName, [usize; 2]) {
     submit(
         "argmax_row",
         device,
@@ -104,10 +104,10 @@ pub(crate) fn argmax_row(device: TtDevice, a: BufferId, rows: usize) -> (BufferI
 /// The indices of each row's `k` largest elements on the device, ascending, without waiting.
 pub(crate) fn top_k_ids(
     device: TtDevice,
-    a: BufferId,
+    a: BufferName,
     rows: usize,
     k: usize,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "top_k_ids",
         device,
@@ -121,10 +121,10 @@ pub(crate) fn top_k_ids(
 /// such pairs, without waiting (`TopKOps::top_k_pairs`).
 pub(crate) fn top_k_pairs(
     device: TtDevice,
-    a: BufferId,
+    a: BufferName,
     rows: usize,
     of_pairs: bool,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "top_k_pairs",
         device,
@@ -138,9 +138,9 @@ pub(crate) fn top_k_pairs(
 /// (`TopKOps::top_k_candidates`).
 pub(crate) fn top_k_candidates(
     device: TtDevice,
-    a: BufferId,
+    a: BufferName,
     dims: [usize; 2],
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "top_k_candidates",
         device,
@@ -154,11 +154,11 @@ pub(crate) fn top_k_candidates(
 /// (`TopKOps::leave_out`).
 pub(crate) fn leave_out(
     device: TtDevice,
-    a: BufferId,
-    limits: BufferId,
+    a: BufferName,
+    limits: BufferName,
     [rows, cols]: [usize; 2],
     k: usize,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "leave_out",
         device,
@@ -172,11 +172,11 @@ pub(crate) fn leave_out(
 /// (`TopKOps::wide_top_k_ids`).
 pub(crate) fn wide_top_k_ids(
     device: TtDevice,
-    a: BufferId,
-    limits: BufferId,
+    a: BufferName,
+    limits: BufferName,
     rows: usize,
     k: usize,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "wide_top_k_ids",
         device,
@@ -190,10 +190,10 @@ pub(crate) fn wide_top_k_ids(
 /// (`Session::softmax_rows`).
 pub(crate) fn softmax_rows(
     device: TtDevice,
-    x: BufferId,
-    mask: BufferId,
+    x: BufferName,
+    mask: BufferName,
     scale: f32,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "softmax_rows",
         device,
@@ -206,10 +206,10 @@ pub(crate) fn softmax_rows(
 /// `a / sqrt(mean(a a) + eps)` over each row on the device, without waiting.
 pub(crate) fn rms_norm(
     device: TtDevice,
-    a: BufferId,
-    gamma: Option<BufferId>,
+    a: BufferName,
+    gamma: Option<BufferName>,
     eps: f32,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     rms_norm_as(device, a, gamma, eps, false)
 }
 
@@ -217,11 +217,11 @@ pub(crate) fn rms_norm(
 /// (`RoundedOps::rms_norm_as`), without waiting.
 pub(crate) fn rms_norm_as(
     device: TtDevice,
-    a: BufferId,
-    gamma: Option<BufferId>,
+    a: BufferName,
+    gamma: Option<BufferName>,
     eps: f32,
     bf16: bool,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "rms_norm",
         device,
@@ -244,13 +244,13 @@ pub(crate) fn rms_norm_as(
 /// waiting: the result `[rows, at.len() width]`.
 pub(crate) fn rms_norm_blocks(
     device: TtDevice,
-    src: BufferId,
+    src: BufferName,
     rows: usize,
     width: usize,
     at: Vec<[usize; 2]>,
-    gamma: Option<BufferId>,
+    gamma: Option<BufferName>,
     eps: f32,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     let dims = [rows, width * at.len()];
     submit(
         "rms_norm_blocks",
@@ -275,12 +275,12 @@ pub(crate) fn rms_norm_blocks(
 /// A grouped RMSNorm on the device (`ReduceOps::rms_norm_grouped`), without waiting.
 pub(crate) fn rms_norm_grouped(
     device: TtDevice,
-    a: BufferId,
-    gamma: Option<BufferId>,
+    a: BufferName,
+    gamma: Option<BufferName>,
     group: usize,
     eps: f32,
     bf16: bool,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "rms_norm_grouped",
         device,
@@ -303,7 +303,7 @@ pub(crate) fn rms_norm_grouped(
 
 /// Each row's `sqrt(mean(a a) + eps)`, `[rows, 1]` F32 (`ReduceOps::rms`, `Session::rms`), without
 /// waiting.
-pub(crate) fn rms_stat(device: TtDevice, a: BufferId, eps: f32) -> (BufferId, [usize; 2]) {
+pub(crate) fn rms_stat(device: TtDevice, a: BufferName, eps: f32) -> (BufferName, [usize; 2]) {
     let [rows, _] = dims_of(a);
     submit(
         "rms",
@@ -318,9 +318,9 @@ pub(crate) fn rms_stat(device: TtDevice, a: BufferId, eps: f32) -> (BufferId, [u
 /// one op (`ReduceOps::softmax_short`), without waiting.
 pub(crate) fn softmax_short(
     device: TtDevice,
-    x: BufferId,
+    x: BufferName,
     scale: Option<f32>,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "softmax_short",
         device,
@@ -337,11 +337,11 @@ pub(crate) fn softmax_short(
 /// waiting.
 pub(crate) fn pick_normalize(
     device: TtDevice,
-    x: BufferId,
-    picks: BufferId,
+    x: BufferName,
+    picks: BufferName,
     eps: Option<f32>,
     scale: Option<f32>,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "pick_normalize",
         device,
@@ -355,12 +355,12 @@ pub(crate) fn pick_normalize(
 /// without waiting.
 pub(crate) fn top_k_pick_normalize(
     device: TtDevice,
-    select: BufferId,
-    source: BufferId,
+    select: BufferName,
+    source: BufferName,
     k: usize,
     eps: Option<f32>,
     scale: Option<f32>,
-) -> [(BufferId, [usize; 2]); 2] {
+) -> [(BufferName, [usize; 2]); 2] {
     let rows = dims_of(select)[0];
     let made = submit_many(
         "top_k_pick_normalize",
@@ -378,7 +378,11 @@ pub(crate) fn top_k_pick_normalize(
 
 /// A router's scores, F32 (`ReduceOps::sum_products`), without waiting: `[1, w.cols]` for a column
 /// `x`, else `[32 n, w.cols]` for `n` columns (column `j`'s in row `32 j`).
-pub(crate) fn sum_products(device: TtDevice, w: BufferId, x: BufferId) -> (BufferId, [usize; 2]) {
+pub(crate) fn sum_products(
+    device: TtDevice,
+    w: BufferName,
+    x: BufferName,
+) -> (BufferName, [usize; 2]) {
     let cols = dims_of(w)[1];
     let rows = match dims_of(x)[1] {
         1 => 1,
@@ -396,11 +400,11 @@ pub(crate) fn sum_products(device: TtDevice, w: BufferId, x: BufferId) -> (Buffe
 /// An L2 clip of each row, `a`'s dims, F32 (`ReduceOps::l2_clip`), without waiting.
 pub(crate) fn l2_clip(
     device: TtDevice,
-    a: BufferId,
+    a: BufferName,
     eps: f32,
     scale: f32,
     cap: f32,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "l2_clip",
         device,
@@ -412,9 +416,9 @@ pub(crate) fn l2_clip(
 
 pub(crate) fn scan(
     device: TtDevice,
-    a: BufferId,
+    a: BufferName,
     op: tt_kernels::sfpu::scan::ScanOp,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "scan",
         device,

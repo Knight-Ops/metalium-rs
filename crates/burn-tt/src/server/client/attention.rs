@@ -6,20 +6,20 @@ use crate::server::donation::{donate, write_row_runs_into};
 use crate::server::donation::{is_state, next_generation};
 use crate::server::ids::dims_of;
 use crate::server::queue::{submit, submit_many};
-use crate::server::{BoundedSegment, BufferId};
+use crate::server::{BoundedSegment, BufferName};
 use crate::TtDevice;
 
 /// The causal depthwise convolution of `x` (`[t, c]`, F32) after `state` with `taps` at
 /// `dilation`, then `epilogue`, `x`'s dims (`CacheOps::causal_conv`), without waiting.
 pub(crate) fn causal_conv(
     device: TtDevice,
-    x: BufferId,
+    x: BufferName,
     x_cols: Option<tt_kernels::causal_conv::Cols>,
-    state: BufferId,
-    taps: BufferId,
+    state: BufferName,
+    taps: BufferName,
     dilation: usize,
     epilogue: tt_kernels::causal_conv::Epilogue,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     let [rows, cols] = dims_of(x);
     let dims = [rows, x_cols.map_or(cols, |w| w.cols)];
     submit(
@@ -49,11 +49,11 @@ pub(crate) fn causal_conv(
 /// `[state, x]` that `index` names (`CacheOps::conv_carry`), without waiting.
 pub(crate) fn conv_carry(
     device: TtDevice,
-    x: BufferId,
+    x: BufferName,
     x_cols: Option<tt_kernels::causal_conv::Cols>,
-    state: BufferId,
-    index: BufferId,
-) -> (BufferId, [usize; 2]) {
+    state: BufferName,
+    index: BufferName,
+) -> (BufferName, [usize; 2]) {
     let dims = dims_of(state);
     submit(
         "conv_carry",
@@ -68,29 +68,21 @@ pub(crate) fn conv_carry(
 /// (`Session::attention_rows`), without waiting: `[q, k, v, mask]`, the result `place.out`.
 pub(crate) fn attention_rows(
     device: TtDevice,
-    buffers: [BufferId; 4],
+    buffers: [BufferName; 4],
     items: Vec<tt_kernels::attention::Item>,
     place: tt_kernels::attention::Placement,
     dims: [usize; 4],
     scale: f32,
-    sinks: Option<[BufferId; 2]>,
-) -> (BufferId, [usize; 2]) {
+    sinks: Option<[BufferName; 2]>,
+) -> (BufferName, [usize; 2]) {
     submit(
         "attention_rows",
         device,
         place.out,
         || "attention rows".into(),
         move |engine, ids| {
-            let buffers = [
-                ids.get(buffers[0])?,
-                ids.get(buffers[1])?,
-                ids.get(buffers[2])?,
-                ids.get(buffers[3])?,
-            ];
-            let sinks = match sinks {
-                Some([bias, sink]) => Some([ids.get(bias)?, ids.get(sink)?]),
-                None => None,
-            };
+            let buffers = ids.each(buffers)?;
+            let sinks = sinks.map(|of| ids.each(of)).transpose()?;
             engine.attention_rows(buffers, &items, place, dims, scale, sinks)
         },
     )
@@ -101,11 +93,11 @@ pub(crate) fn attention_rows(
 /// dims).
 pub(crate) fn delta_rule(
     device: TtDevice,
-    operands: [BufferId; 6],
+    operands: [BufferName; 6],
     items: Vec<tt_kernels::delta_rule::Item>,
     out: [usize; 2],
     dims: [usize; 2],
-) -> [(BufferId, [usize; 2]); 2] {
+) -> [(BufferName, [usize; 2]); 2] {
     let state = dims_of(operands[0]);
     let made = submit_many(
         "delta_rule",
@@ -113,8 +105,7 @@ pub(crate) fn delta_rule(
         vec![out, state],
         || "the delta rule".to_string(),
         move |engine, ids| {
-            let o = |i: usize| ids.get(operands[i]);
-            let ops = [o(0)?, o(1)?, o(2)?, o(3)?, o(4)?, o(5)?];
+            let ops = ids.each(operands)?;
             engine.delta_rule(ops, false, &items, out, dims)
         },
     );
@@ -126,11 +117,11 @@ pub(crate) fn delta_rule(
 /// (as [`write_row_runs_into`]'s).
 pub(crate) fn delta_rule_in_place(
     device: TtDevice,
-    operands: [BufferId; 6],
+    operands: [BufferName; 6],
     items: Vec<tt_kernels::delta_rule::Item>,
     out: [usize; 2],
     dims: [usize; 2],
-) -> Result<((BufferId, [usize; 2]), u64), TtError> {
+) -> Result<((BufferName, [usize; 2]), u64), TtError> {
     let s = operands[0];
     is_state(s)?;
     let made = submit(
@@ -139,8 +130,7 @@ pub(crate) fn delta_rule_in_place(
         out,
         || "the delta rule, its state in place".to_string(),
         move |engine, ids| {
-            let o = |i: usize| ids.get(operands[i]);
-            let ops = [o(0)?, o(1)?, o(2)?, o(3)?, o(4)?, o(5)?];
+            let ops = ids.each(operands)?;
             let made = engine.delta_rule(ops, true, &items, out, dims)?;
             Ok(made[0])
         },
@@ -153,11 +143,11 @@ pub(crate) fn delta_rule_in_place(
 /// dims).
 pub(crate) fn delta_blocks(
     device: TtDevice,
-    operands: [BufferId; 8],
+    operands: [BufferName; 8],
     items: Vec<tt_kernels::delta_blocks::Item>,
     out: [usize; 2],
     dims: [usize; 2],
-) -> [(BufferId, [usize; 2]); 2] {
+) -> [(BufferName, [usize; 2]); 2] {
     let state = dims_of(operands[0]);
     let made = submit_many(
         "delta_blocks",
@@ -165,8 +155,7 @@ pub(crate) fn delta_blocks(
         vec![out, state],
         || "the delta rule's blocks".to_string(),
         move |engine, ids| {
-            let o = |i: usize| ids.get(operands[i]);
-            let ops = [o(0)?, o(1)?, o(2)?, o(3)?, o(4)?, o(5)?, o(6)?, o(7)?];
+            let ops = ids.each(operands)?;
             engine.delta_blocks(ops, false, &items, out, dims)
         },
     );
@@ -178,11 +167,11 @@ pub(crate) fn delta_blocks(
 /// (as [`delta_rule_in_place`]'s).
 pub(crate) fn delta_blocks_in_place(
     device: TtDevice,
-    operands: [BufferId; 8],
+    operands: [BufferName; 8],
     items: Vec<tt_kernels::delta_blocks::Item>,
     out: [usize; 2],
     dims: [usize; 2],
-) -> Result<((BufferId, [usize; 2]), u64), TtError> {
+) -> Result<((BufferName, [usize; 2]), u64), TtError> {
     let s = operands[0];
     is_state(s)?;
     let made = submit(
@@ -191,8 +180,7 @@ pub(crate) fn delta_blocks_in_place(
         out,
         || "the delta rule's blocks, its state in place".to_string(),
         move |engine, ids| {
-            let o = |i: usize| ids.get(operands[i]);
-            let ops = [o(0)?, o(1)?, o(2)?, o(3)?, o(4)?, o(5)?, o(6)?, o(7)?];
+            let ops = ids.each(operands)?;
             let made = engine.delta_blocks(ops, true, &items, out, dims)?;
             Ok(made[0])
         },
@@ -204,9 +192,9 @@ pub(crate) fn delta_blocks_in_place(
 /// output `[T, vh * vd]` and next state (`s`'s dims).
 pub(crate) fn delta_blocks_raw(
     device: TtDevice,
-    operands: [BufferId; 6],
+    operands: [BufferName; 6],
     dims: [usize; 4],
-) -> [(BufferId, [usize; 2]); 2] {
+) -> [(BufferName, [usize; 2]); 2] {
     let state = dims_of(operands[0]);
     let out = [dims_of(operands[1])[0], dims[1] * dims[3]];
     let made = submit_many(
@@ -215,14 +203,7 @@ pub(crate) fn delta_blocks_raw(
         vec![out, state],
         || "the raw delta rule's blocks".to_string(),
         move |engine, ids| {
-            let ops = [
-                ids.get(operands[0])?,
-                ids.get(operands[1])?,
-                ids.get(operands[2])?,
-                ids.get(operands[3])?,
-                ids.get(operands[4])?,
-                ids.get(operands[5])?,
-            ];
+            let ops = ids.each(operands)?;
             engine.delta_blocks_raw(ops, false, dims)
         },
     );
@@ -232,9 +213,9 @@ pub(crate) fn delta_blocks_raw(
 /// [`delta_blocks_raw`] writing `s` in place (for state of an open capture).
 pub(crate) fn delta_blocks_raw_in_place(
     device: TtDevice,
-    operands: [BufferId; 6],
+    operands: [BufferName; 6],
     dims: [usize; 4],
-) -> Result<((BufferId, [usize; 2]), u64), TtError> {
+) -> Result<((BufferName, [usize; 2]), u64), TtError> {
     let s = operands[0];
     is_state(s)?;
     let out = [dims_of(operands[1])[0], dims[1] * dims[3]];
@@ -244,14 +225,7 @@ pub(crate) fn delta_blocks_raw_in_place(
         out,
         || "the raw delta rule's blocks, its state in place".to_string(),
         move |engine, ids| {
-            let ops = [
-                ids.get(operands[0])?,
-                ids.get(operands[1])?,
-                ids.get(operands[2])?,
-                ids.get(operands[3])?,
-                ids.get(operands[4])?,
-                ids.get(operands[5])?,
-            ];
+            let ops = ids.each(operands)?;
             let made = engine.delta_blocks_raw(ops, true, dims)?;
             Ok(made[0])
         },
@@ -262,20 +236,17 @@ pub(crate) fn delta_blocks_raw_in_place(
 /// Rows that each chose their keys, on the device, without waiting (`CacheOps::attention_chosen`).
 pub(crate) fn attention_chosen(
     device: TtDevice,
-    buffers: [BufferId; 5],
+    buffers: [BufferName; 5],
     shape: tt_kernels::chosen_attention::Shape,
     t: usize,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "attention_chosen",
         device,
         [shape.kv * shape.per * t, shape.d],
         move || format!("{t} rows' attention over blocks of their own"),
         move |engine, ids| {
-            let mut b = buffers;
-            for x in &mut b {
-                *x = ids.get(*x)?;
-            }
+            let b = ids.each(buffers)?;
             engine.attention_chosen(b, shape, t)
         },
     )
@@ -285,21 +256,18 @@ pub(crate) fn attention_chosen(
 /// waiting (`CacheOps::write_blocks`).
 pub(crate) fn write_blocks(
     device: TtDevice,
-    buffers: [BufferId; 3],
+    buffers: [BufferName; 3],
     heads: Vec<[usize; 2]>,
     d: usize,
     dims: [usize; 2],
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "write_blocks",
         device,
         dims,
         || "positions written into a cache laid by block".into(),
         move |engine, ids| {
-            let mut b = buffers;
-            for x in &mut b {
-                *x = ids.get(*x)?;
-            }
+            let b = ids.each(buffers)?;
             engine.write_blocks(b, &heads, d, false)
         },
     )
@@ -308,11 +276,11 @@ pub(crate) fn write_blocks(
 /// Blocks of a cache laid by block, as rows, without waiting (`CacheOps::take_blocks`).
 pub(crate) fn take_blocks(
     device: TtDevice,
-    cache: BufferId,
-    ids_at: BufferId,
+    cache: BufferName,
+    ids_at: BufferName,
     d: usize,
     dims: [usize; 2],
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "take_blocks",
         device,
@@ -326,22 +294,19 @@ pub(crate) fn take_blocks(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attention_online(
     device: TtDevice,
-    buffers: [BufferId; 4],
+    buffers: [BufferName; 4],
     chains: Vec<tt_kernels::attention::OnlineChain>,
     dims: [usize; 3],
     rows: usize,
     scale: f32,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "attention_online",
         device,
         [rows, dims[2]],
         || "online attention".into(),
         move |engine, ids| {
-            let mut b = [buffers[0]; 4];
-            for (x, &id) in b.iter_mut().zip(&buffers) {
-                *x = ids.get(id)?;
-            }
+            let b = ids.each(buffers)?;
             engine.attention_online(b, &chains, dims, rows, scale)
         },
     )
@@ -350,13 +315,13 @@ pub(crate) fn attention_online(
 /// Attention whose scores are bounded on the device, without waiting.
 pub(crate) fn attention_bounded(
     device: TtDevice,
-    q: BufferId,
-    segments: Vec<BoundedSegment>,
+    q: BufferName,
+    segments: Vec<BoundedSegment<BufferName>>,
     chains: Vec<tt_kernels::attention_bounded::Chain>,
     dims: [usize; 3],
     out: [usize; 2],
     scale: f32,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "attention_bounded",
         device,
@@ -380,14 +345,14 @@ pub(crate) fn attention_bounded(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attention_partials(
     device: TtDevice,
-    buffers: [BufferId; 5],
+    buffers: [BufferName; 5],
     items: Vec<tt_kernels::attention::BlockItem>,
-    index: Option<(BufferId, usize)>,
+    index: Option<(BufferName, usize)>,
     dims: [usize; 4],
     layout: [usize; 2],
     rows: usize,
     scale: f32,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     let out = [rows, dims[3] + tt_kernels::attention::PARTIALS_EXTRA];
     submit(
         "attention_partials",
@@ -395,14 +360,9 @@ pub(crate) fn attention_partials(
         out,
         || "attention partials".into(),
         move |engine, ids| {
-            let mut b = [buffers[0]; 5];
-            for (x, &id) in b.iter_mut().zip(&buffers) {
-                *x = ids.get(id)?;
-            }
-            let ix = match index {
-                Some((id, bound)) => Some((ids.get(id)?, bound)),
-                None => None,
-            };
+            let b = ids.each(buffers)?;
+            let ix = index.map(|(id, bound)| Ok::<_, TtError>((ids.get(id)?, bound)));
+            let ix = ix.transpose()?;
             engine.attention_partials(b, &items, ix, dims, layout, rows, scale)
         },
     )

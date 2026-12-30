@@ -1,10 +1,9 @@
 //! Element-wise ops, over whole buffers and over blocks.
 
-use crate::error::TtError;
 use crate::server::ids::dims_of;
 use crate::server::note;
 use crate::server::queue::submit;
-use crate::server::{BlockArg, BufferId, PowArg};
+use crate::server::{BlockArg, BufferName, PowArg};
 use crate::TtDevice;
 
 /// Element-wise on the device -- the whole op, both scalars, and a ternary
@@ -12,10 +11,10 @@ use crate::TtDevice;
 pub(crate) fn eltwise_op(
     device: TtDevice,
     op: tt_kernels::tensor::Eltwise,
-    a: BufferId,
-    b: Option<BufferId>,
-    c: Option<BufferId>,
-) -> (BufferId, [usize; 2]) {
+    a: BufferName,
+    b: Option<BufferName>,
+    c: Option<BufferName>,
+) -> (BufferName, [usize; 2]) {
     eltwise_op_as(device, op, a, b, c, false)
 }
 
@@ -24,11 +23,11 @@ pub(crate) fn eltwise_op(
 pub(crate) fn eltwise_op_as(
     device: TtDevice,
     op: tt_kernels::tensor::Eltwise,
-    a: BufferId,
-    b: Option<BufferId>,
-    c: Option<BufferId>,
+    a: BufferName,
+    b: Option<BufferName>,
+    c: Option<BufferName>,
     bf16: bool,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     let slot = note::slot(&op, b.is_none() && c.is_none());
     let dims = dims_of(a);
     submit(
@@ -48,8 +47,8 @@ pub(crate) fn eltwise_op_as(
                 };
                 return engine.eltwise_with_number(op.kind, a, (ids.get(numbers)?, i), bf16);
             }
-            let b = b.map(|b| ids.get(b)).transpose()?;
-            let c = c.map(|c| ids.get(c)).transpose()?;
+            let b = ids.optional(b)?;
+            let c = ids.optional(c)?;
             match bf16 {
                 false => engine.eltwise_op(op, ids.get(a)?, b, c),
                 true => engine.eltwise_op_as(op, ids.get(a)?, b, c, true),
@@ -64,19 +63,19 @@ pub(crate) fn eltwise_op_as(
 pub(crate) fn chain_op(
     device: TtDevice,
     op: tt_kernels::tensor::Eltwise,
-    a: BufferId,
-    b: Option<BufferId>,
-    c: Option<BufferId>,
+    a: BufferName,
+    b: Option<BufferName>,
+    c: Option<BufferName>,
     dims: [usize; 2],
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "eltwise",
         device,
         dims,
         move || format!("element-wise chain {:#x}", op.kind),
         move |engine, ids| {
-            let b = b.map(|b| ids.get(b)).transpose()?;
-            let c = c.map(|c| ids.get(c)).transpose()?;
+            let b = ids.optional(b)?;
+            let c = ids.optional(c)?;
             engine.eltwise_op(op, ids.get(a)?, b, c)
         },
     )
@@ -88,11 +87,11 @@ pub(crate) fn chain_op(
 pub(crate) fn eltwise_blocks_as(
     device: TtDevice,
     op: tt_kernels::tensor::Eltwise,
-    a: BlockArg,
-    b: Option<BlockArg>,
-    c: Option<BlockArg>,
+    a: BlockArg<BufferName>,
+    b: Option<BlockArg<BufferName>>,
+    c: Option<BlockArg<BufferName>>,
     bf16: bool,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     let slot = note::slot(&op, b.is_none() && c.is_none());
     submit(
         "eltwise",
@@ -103,19 +102,19 @@ pub(crate) fn eltwise_blocks_as(
             true => format!("element-wise {:#x} on blocks, a BF16 result", op.kind),
         },
         move |engine, ids| {
-            let get = |x: BlockArg| -> Result<BlockArg, TtError> {
-                Ok(BlockArg {
-                    id: ids.get(x.id)?,
-                    ..x
-                })
-            };
             if let Some((numbers, i)) = slot {
-                return engine.eltwise_with_number(op.kind, get(a)?, (ids.get(numbers)?, i), bf16);
+                return engine.eltwise_with_number(
+                    op.kind,
+                    ids.block(a)?,
+                    (ids.get(numbers)?, i),
+                    bf16,
+                );
             }
-            let (b, c) = (b.map(get).transpose()?, c.map(get).transpose()?);
+            let block = |of: Option<_>| of.map(|of| ids.block(of)).transpose();
+            let (b, c) = (block(b)?, block(c)?);
             match bf16 {
-                false => engine.eltwise_blocks(op, get(a)?, b, c),
-                true => engine.eltwise_blocks_as(op, get(a)?, b, c, true),
+                false => engine.eltwise_blocks(op, ids.block(a)?, b, c),
+                true => engine.eltwise_blocks_as(op, ids.block(a)?, b, c, true),
             }
         },
     )
@@ -124,31 +123,29 @@ pub(crate) fn eltwise_blocks_as(
 /// Rotary position embedding as one op on the device, without waiting: `x`'s block's dims.
 pub(crate) fn rope_blocks(
     device: TtDevice,
-    x: BlockArg,
-    cos: BlockArg,
-    sin: BlockArg,
+    x: BlockArg<BufferName>,
+    cos: BlockArg<BufferName>,
+    sin: BlockArg<BufferName>,
     head: usize,
     bf16: bool,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "rope",
         device,
         x.dims,
         move || format!("rope, heads of {head}"),
         move |engine, ids| {
-            let get = |b: BlockArg| -> Result<BlockArg, TtError> {
-                Ok(BlockArg {
-                    id: ids.get(b.id)?,
-                    ..b
-                })
-            };
-            engine.rope_blocks(get(x)?, get(cos)?, get(sin)?, head, bf16)
+            engine.rope_blocks(ids.block(x)?, ids.block(cos)?, ids.block(sin)?, head, bf16)
         },
     )
 }
 
 /// `x^y` on the device, without waiting: `x`'s shape.
-pub(crate) fn pow(device: TtDevice, x: BufferId, y: PowArg) -> (BufferId, [usize; 2]) {
+pub(crate) fn pow(
+    device: TtDevice,
+    x: BufferName,
+    y: PowArg<BufferName>,
+) -> (BufferName, [usize; 2]) {
     submit(
         "pow",
         device,
@@ -158,7 +155,7 @@ pub(crate) fn pow(device: TtDevice, x: BufferId, y: PowArg) -> (BufferId, [usize
             let y = match y {
                 PowArg::Tensor(t) => PowArg::Tensor(ids.get(t)?),
                 PowArg::Int(t) => PowArg::Int(ids.get(t)?),
-                s @ PowArg::Scalar(_) => s,
+                PowArg::Scalar(s) => PowArg::Scalar(s),
             };
             engine.pow(ids.get(x)?, y)
         },
@@ -170,20 +167,20 @@ pub(crate) fn pow(device: TtDevice, x: BufferId, y: PowArg) -> (BufferId, [usize
 pub(crate) fn eltwise_spread(
     device: TtDevice,
     op: tt_kernels::tensor::Eltwise,
-    a: BufferId,
-    b: Option<BufferId>,
-    c: Option<BufferId>,
+    a: BufferName,
+    b: Option<BufferName>,
+    c: Option<BufferName>,
     spread: [usize; 2],
     dims: [usize; 2],
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "eltwise",
         device,
         dims,
         move || format!("element-wise {:#x} over column blocks", op.kind),
         move |engine, ids| {
-            let b = b.map(|b| ids.get(b)).transpose()?;
-            let c = c.map(|c| ids.get(c)).transpose()?;
+            let b = ids.optional(b)?;
+            let c = ids.optional(c)?;
             engine.eltwise_spread(op, ids.get(a)?, b, c, spread)
         },
     )

@@ -2,7 +2,7 @@
 
 use super::card_op::{card_op, float, int};
 use super::*;
-use crate::server::BufferId;
+use crate::server::BufferName;
 use tt_kernels::tensor::Routed;
 
 /// The most rows one [`matmul_routed`] takes at once with `b` as its weight:
@@ -46,7 +46,7 @@ fn rows_fit(ar: usize, [ir, ic]: [usize; 2], [row, k]: [usize; 2]) -> bool {
 pub(super) fn product_by_ids(
     [a, b, ids]: &[TtTensor; 3],
     name: &'static str,
-    product: impl FnOnce(TtDevice, [BufferId; 3]) -> (BufferId, [usize; 2]),
+    product: impl FnOnce(TtDevice, [BufferName; 3]) -> (BufferName, [usize; 2]),
 ) -> Option<[TtTensor; 1]> {
     let device = a.device;
     if !crate::server::supports_dram(device) {

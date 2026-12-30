@@ -139,7 +139,7 @@ fn retag(tensor: TtTensor, device: &TtDevice) -> TtTensor {
 }
 
 /// A device result as a tensor.
-fn device_result(device: TtDevice, id: crate::server::BufferId, dims: [usize; 2]) -> TtTensor {
+fn device_result(device: TtDevice, id: crate::server::BufferName, dims: [usize; 2]) -> TtTensor {
     device_view(device, id, dims, None, DType::F32)
 }
 
@@ -147,7 +147,7 @@ fn device_result(device: TtDevice, id: crate::server::BufferId, dims: [usize; 2]
 /// (`crate::tensor::stored_dims`).
 pub(crate) fn device_result_shaped(
     device: TtDevice,
-    id: crate::server::BufferId,
+    id: crate::server::BufferName,
     dims: [usize; 2],
     shape: burn_backend::Shape,
     dtype: DType,

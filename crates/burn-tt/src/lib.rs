@@ -125,9 +125,9 @@ pub use scope::{accurate_matmul, exact_matmul, with_matmul_mode, with_numerics};
 pub use server::engine;
 pub use server::{
     attach, attach_together, device_traffic, mesh_execution, AttachGuard, BlockArg, BoundedSegment,
-    BufferId, CardEngine, DramBuffers, Elem, Engine, EngineSnapshot, EngineTrace, GenericTraceRun,
-    InputPayload, KmdEngine, MeshEngine, OutputKind, OutputPayload, PowArg, RowGroup, Serve,
-    SessionBox, SessionSlot, SortedBuffers, TraceRun,
+    BufferId, BufferName, CardEngine, DramBuffers, Elem, Engine, EngineSnapshot, EngineTrace,
+    GenericTraceRun, InputPayload, KmdEngine, MeshEngine, OutputKind, OutputPayload, PowArg,
+    RowGroup, Serve, SessionBox, SessionSlot, SortedBuffers, TraceRun,
 };
 #[doc(hidden)]
 pub use server::{one_card_unused, GroupedFilter, Zeros};

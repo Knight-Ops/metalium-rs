@@ -32,7 +32,7 @@ fn scalar(kind: SfpuOp, scalar: f32) -> Eltwise {
 /// leaves.
 fn noted_by(
     answers: Answers,
-    step: impl FnOnce(BufferId, BufferId) -> BufferId,
+    step: impl FnOnce(BufferName, BufferName) -> BufferName,
 ) -> Result<Noted, TtError> {
     let (input, state) = (name(DIMS), name(DIMS));
     let known = [(input, Token::Input(0)), (state, Token::State(0))];
@@ -42,20 +42,20 @@ fn noted_by(
     open.noted()
 }
 
-fn noted(step: impl FnOnce(BufferId, BufferId) -> BufferId) -> Noted {
+fn noted(step: impl FnOnce(BufferName, BufferName) -> BufferName) -> Noted {
     noted_by(ANSWERS, step).unwrap()
 }
 
-fn times(a: BufferId, number: f32) -> BufferId {
+fn times(a: BufferName, number: f32) -> BufferName {
     server::eltwise_op(DEVICE, scalar(MUL_SCALAR, number), a, None, None).0
 }
 
-fn sum(a: BufferId, b: BufferId) -> BufferId {
+fn sum(a: BufferName, b: BufferName) -> BufferName {
     let add = scalar(tt_kernels::kind::ADD, 0.0);
     server::eltwise_op(DEVICE, add, a, Some(b), None).0
 }
 
-fn from_values(values: &[f32]) -> BufferId {
+fn from_values(values: &[f32]) -> BufferName {
     let data = TensorData::new(values.to_vec(), [1, values.len()]);
     server::upload(DEVICE, Arc::new(data), 1, values.len())
 }
@@ -75,7 +75,7 @@ fn a_step_is_the_same_whatever_its_buffers_and_numbers() {
 #[test]
 fn another_op_operand_or_result_is_another_step() {
     let step = noted(|x, s| sum(times(x, 0.5), s));
-    let differs = |other: &dyn Fn(BufferId, BufferId) -> BufferId, how: &str| {
+    let differs = |other: &dyn Fn(BufferName, BufferName) -> BufferName, how: &str| {
         let said = step.differs(&noted(other)).unwrap_or_default();
         assert!(
             said.contains(how),
@@ -126,7 +126,7 @@ fn values_from_the_host_are_part_of_the_step() {
 
 #[test]
 fn what_a_replay_cannot_do_is_refused_by_name() {
-    let refused = |why: &str, step: &dyn Fn(BufferId)| {
+    let refused = |why: &str, step: &dyn Fn(BufferName)| {
         let said = noted_by(ANSWERS, |x, _| {
             step(x);
             // A step goes on after what is refused: the first reason is given.
@@ -161,8 +161,10 @@ fn one_step_is_watched_at_a_time() {
     assert!(!noting());
 }
 
+const NUMBERS: BufferName = BufferName::of_number(99);
+
 /// The slot each op was given, if it was.
-type Slots = Vec<Option<(BufferId, usize)>>;
+type Slots = Vec<Option<(BufferName, usize)>>;
 
 /// The capture of a step of two numbers and a tensor from the host, held to `noted`: the slots its ops were given,
 /// and what the capture was found to be.
@@ -172,7 +174,6 @@ fn followed(
     dims: [usize; 2],
     host: &[f32],
 ) -> (Slots, Result<(), TtError>) {
-    const NUMBERS: BufferId = 99;
     let open = follow(DEVICE, noted.clone(), vec![None, Some(0)], Some(NUMBERS)).unwrap();
     from_host(DEVICE, bytemuck::cast_slice(host));
     sent(DEVICE, "upload", &[[1, host.len()]]);
@@ -195,7 +196,7 @@ fn a_capture_is_held_to_its_note() {
     let step = Rc::new(step);
     let (slots, same) = followed(&step, [3.0, 4.0], DIMS, &[1.0, 2.0]);
     same.unwrap();
-    assert_eq!(slots, [None, Some((99, 0))]);
+    assert_eq!(slots, [None, Some((NUMBERS, 0))]);
 
     let differs = |(_, found): (Slots, Result<(), TtError>), how: &str| {
         let said = found.unwrap_err().to_string();
@@ -217,7 +218,7 @@ fn a_capture_is_held_to_its_note() {
         followed(&step, [3.0, 4.0], DIMS, &[1.0, 2.5]),
         "other values",
     );
-    let open = follow(DEVICE, step.clone(), vec![None, Some(0)], Some(99)).unwrap();
+    let open = follow(DEVICE, step.clone(), vec![None, Some(0)], Some(NUMBERS)).unwrap();
     differs((Vec::new(), open.followed()), "0 ops of the 3 noted");
 }
 
@@ -227,7 +228,7 @@ fn a_token_is_itself_in_a_note_s_text() {
         Token::Input(3),
         Token::State(0),
         Token::Result(12),
-        Token::Outside(7),
+        Token::Outside(BufferName::of_number(7)),
     ] {
         assert_eq!(Token::unpacked(token.packed()), Some(token));
         assert_eq!(

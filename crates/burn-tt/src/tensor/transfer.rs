@@ -9,7 +9,7 @@ use super::{device_elem, is_half, stored_dims, TtTensor};
 use crate::config::BurnTtConfig;
 use crate::error::TtError;
 use crate::host::HostBuffer;
-use crate::server::{self, BufferId, Elem};
+use crate::server::{self, BufferName, Elem};
 use crate::storage::StorageFormat;
 use crate::views::Strided;
 
@@ -279,7 +279,7 @@ impl TtTensor {
                 let full = crate::ops::expanded(&source, self.cell.shape.clone(), "expand");
                 return crate::ops::plain_dram(&full);
             }
-            let owned = |(id, dims): (BufferId, [usize; 2])| {
+            let owned = |(id, dims): (BufferName, [usize; 2])| {
                 DramRef::of(Buffer::owned(device, id, dims), false, 0)
             };
             // (`views::split_row_on`) A moved row or a read view where the view is one.

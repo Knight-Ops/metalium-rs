@@ -6,7 +6,7 @@ use std::fmt::Display;
 use burn_backend::TensorMetadata;
 
 use crate::error::TtError;
-use crate::server::{self, BufferId, OutputKind, OutputPayload};
+use crate::server::{self, BufferName, OutputKind, OutputPayload};
 use crate::tensor::TtTensor;
 use crate::TtDevice;
 
@@ -23,7 +23,7 @@ pub(crate) enum Step {
 
 /// The buffer of `t`, its own: not another tensor's seen transposed or by its rows. `what` names it where it is
 /// refused.
-pub(crate) fn own_buffer(t: &TtTensor, what: impl Display) -> Result<BufferId, TtError> {
+pub(crate) fn own_buffer(t: &TtTensor, what: impl Display) -> Result<BufferName, TtError> {
     let d = t.to_dram();
     match d.transposed || d.buffer.parent.is_some() {
         true => Err(TtError::Device(format!(
@@ -87,7 +87,7 @@ pub(crate) fn write_back(updates: Updates, devices: &[TtDevice]) -> Result<Vec<T
 /// What the capture's own run left in `outputs`, buffers of `device`.
 pub(crate) fn first_outputs(
     device: TtDevice,
-    outputs: Vec<(BufferId, OutputKind)>,
+    outputs: Vec<(BufferName, OutputKind)>,
 ) -> Result<Vec<OutputPayload>, TtError> {
     server::try_run(device, move |e, ids| {
         let read = |(id, kind)| {

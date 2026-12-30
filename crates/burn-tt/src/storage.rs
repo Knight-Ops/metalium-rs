@@ -49,7 +49,7 @@ const ON_A_MESH: &str = "packed storage of a tensor on a mesh";
 impl TtTensor {
     /// The whole of the card's buffer `id`, `[rows, cols]` in `format`.
     fn stored_ref(
-        id: crate::BufferId,
+        id: crate::server::BufferName,
         dims: [usize; 2],
         storage: StorageFormat,
         device: crate::TtDevice,
@@ -59,7 +59,7 @@ impl TtTensor {
 
     /// The logical F32 tensor of `shape` the card's buffer `id`, `dims` in `format`, holds.
     pub(crate) fn held_as(
-        id: crate::BufferId,
+        id: crate::server::BufferName,
         dims: [usize; 2],
         format: StorageFormat,
         shape: burn_backend::Shape,

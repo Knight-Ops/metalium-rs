@@ -26,7 +26,7 @@ use tt_kernels::trace_snapshot::{self, SnapshotFile, Stored};
 pub use tt_kernels::trace_snapshot::{on_by_default, prune};
 
 use crate::mesh_group::{on_some, GroupPart, GroupTrace};
-use crate::server::{self, BufferId, EngineTrace, OutputKind};
+use crate::server::{self, BufferId, BufferName, EngineTrace, OutputKind};
 use crate::storage::StorageFormat;
 use crate::tensor::{Buffer, DramRef, TtTensor};
 use crate::{Numerics, TracedInference, TtDevice, TtError};
@@ -409,9 +409,9 @@ impl Point {
             kept.iter().chain(of)
         };
         // Each caller's number as its engine's.
-        let mut engine: HashMap<(usize, BufferId), BufferId> = HashMap::new();
+        let mut engine: HashMap<(usize, BufferName), BufferId> = HashMap::new();
         for (c, &device) in self.devices.iter().enumerate() {
-            let ids: Vec<BufferId> = every().filter(|t| t.kept.card == c).map(|t| t.id).collect();
+            let ids: Vec<BufferName> = every().filter(|t| t.kept.card == c).map(|t| t.id).collect();
             let of = server::try_run(device, move |_, names| {
                 names.healthy()?;
                 (ids.iter().map(|&id| Ok((id, names.get(id)?))))
@@ -545,7 +545,7 @@ struct Kept {
 
 /// [`Kept`] while the engine's number of it is not known: by the caller's.
 struct Named {
-    id: BufferId,
+    id: BufferName,
     storage: usize,
     kept: Kept,
 }

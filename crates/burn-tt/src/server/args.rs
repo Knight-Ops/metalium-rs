@@ -10,10 +10,10 @@ use tt_kernels::tensor::Elem;
 /// What [`EltwiseOps::pow`] raises to: a buffer of the base's shape, a scalar, or
 /// an `I32` buffer.
 #[derive(Copy, Clone, Debug)]
-pub enum PowArg {
-    Tensor(BufferId),
+pub enum PowArg<B = BufferId> {
+    Tensor(B),
     Scalar(f32),
-    Int(BufferId),
+    Int(B),
 }
 
 /// Input payload to write into a trace's input buffer before replay.
@@ -94,17 +94,17 @@ pub struct TraceRun {
 }
 
 /// What [`TopKOps::sort_planes`] made: each buffer with its `[rows, cols]`.
-pub struct SortedBuffers {
-    pub keys: (BufferId, [usize; 2]),
-    pub indices: Option<(BufferId, [usize; 2])>,
+pub struct SortedBuffers<B = BufferId> {
+    pub keys: (B, [usize; 2]),
+    pub indices: Option<(B, [usize; 2])>,
 }
 
 /// A block of a resident buffer, as [`EltwiseOps::eltwise_blocks`] reads it: the
 /// `dims` elements whose top-left is `at` (a tile boundary; ragged only at
 /// the buffer's own edge).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct BlockArg {
-    pub id: BufferId,
+pub struct BlockArg<B = BufferId> {
+    pub id: B,
     pub at: [usize; 2],
     pub dims: [usize; 2],
 }
@@ -147,11 +147,7 @@ pub struct GroupedFilter {
 }
 
 /// A bounded attention's keys, values and bias (`tt_kernels::attention_bounded::Segment`).
-pub type BoundedSegment = (
-    BufferId,
-    BufferId,
-    Option<(BufferId, tt_kernels::attention_bounded::Bias)>,
-);
+pub type BoundedSegment<B = BufferId> = (B, B, Option<(B, tt_kernels::attention_bounded::Bias)>);
 
 /// Rows `(buffer, first, rows)` that go together ([`crate::rows_to_host`]).
-pub type RowGroup = Vec<(BufferId, usize, usize)>;
+pub type RowGroup<B = BufferId> = Vec<(B, usize, usize)>;

@@ -211,7 +211,7 @@ pub(crate) fn cat_native(tensors: &[TtTensor], dim: usize) -> Option<TtTensor> {
     let out = cat_shape(&shapes.iter().map(|s| &s[..]).collect::<Vec<_>>(), dim);
     let dims = stored_dims(&out)?;
     // One source a buffer: the pieces of a `repeat_kv` are views of a few buffers.
-    let mut buffers: Vec<crate::server::BufferId> = Vec::new();
+    let mut buffers: Vec<crate::server::BufferName> = Vec::new();
     let index: Vec<usize> = views
         .iter()
         .map(|v| {
@@ -377,7 +377,7 @@ mod tests {
     fn view(id: u64, shape: &[usize]) -> Strided {
         let [rows, cols] = stored_dims(shape).unwrap();
         let buffer = Arc::new(Buffer {
-            id,
+            id: crate::server::BufferName::of_number(id),
             device: crate::TtDevice::new(u16::MAX),
             rows,
             cols,

@@ -8,7 +8,7 @@ use burn_backend::{DType, TensorMetadata};
 use super::trace::engine_ids;
 use super::{cards_of, not_a_group, EngineSend, SlotJob};
 use crate::error::TtError;
-use crate::server::{self, BufferId, GenericTraceRun, InputPayload};
+use crate::server::{self, BufferId, BufferName, GenericTraceRun, InputPayload};
 use crate::{TtDevice, TtTensor};
 
 /// `t`'s buffer as a plain matrix it owns: a transposed or row view copied first (by a
@@ -27,7 +27,7 @@ fn plain(t: &TtTensor) -> TtTensor {
 }
 
 /// A tensor on `device` naming the caller's buffer `id` of `like`'s shape and dtype.
-fn adopt(id: BufferId, like: &TtTensor, device: TtDevice) -> TtTensor {
+fn adopt(id: BufferName, like: &TtTensor, device: TtDevice) -> TtTensor {
     let d = like.to_dram();
     let (rows, cols) = (d.buffer.rows, d.buffer.cols);
     TtTensor::on_device(
@@ -228,7 +228,7 @@ pub fn run_slot<'a>(
         let job = slot.trace.job(device, slot.inputs, slot.outputs)?;
         let job = server::try_run(device, move |_, ids| {
             ids.healthy()?;
-            job.numbered(|id| ids.get(id))
+            job.numbered(ids)
         })??;
         jobs[card] = Some(job);
     }

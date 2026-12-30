@@ -4,7 +4,7 @@ use crate::server::ids::dims_of;
 #[cfg(doc)]
 use crate::server::query::supports_batched_layout;
 use crate::server::queue::{submit, timed_run};
-use crate::server::BufferId;
+use crate::server::BufferName;
 use crate::TtDevice;
 use tt_kernels::session::BatchedLayout;
 use tt_kernels::tensor::{Block, Elem};
@@ -22,11 +22,11 @@ pub(crate) fn matmul(device: TtDevice, a: &[f32], b: &[f32], mkn: [usize; 3]) ->
 /// `op(A) @ op(B)` on the device, without waiting.
 pub(crate) fn matmul_dram(
     device: TtDevice,
-    a: BufferId,
+    a: BufferName,
     a_transposed: bool,
-    b: BufferId,
+    b: BufferName,
     b_transposed: bool,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     let ([ar, ac], [br, bc]) = (dims_of(a), dims_of(b));
     let m = if a_transposed { ac } else { ar };
     let n = if b_transposed { br } else { bc };
@@ -46,12 +46,12 @@ pub(crate) fn matmul_dram(
 /// waiting. At a fidelity override, the product at it narrowed once, which the native one is.
 pub(crate) fn matmul_dram_as(
     device: TtDevice,
-    a: BufferId,
+    a: BufferName,
     a_transposed: bool,
-    b: BufferId,
+    b: BufferName,
     b_transposed: bool,
     out: Elem,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     let ([ar, ac], [br, bc]) = (dims_of(a), dims_of(b));
     let m = if a_transposed { ac } else { ar };
     let n = if b_transposed { br } else { bc };
@@ -88,12 +88,12 @@ pub(crate) fn matmul_dram_as(
 /// [`supports_batched_layout`], at the attachment's own fidelity.
 pub(crate) fn matmul_dram_batched_layout(
     device: TtDevice,
-    a: BufferId,
-    b: BufferId,
+    a: BufferName,
+    b: BufferName,
     items: Vec<(Block, Block)>,
     mkn: [usize; 3],
     layout: BatchedLayout,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     let [m, _, n] = mkn;
     let rows = if layout.stacked || items.len() == 1 {
         items.len() * m
@@ -114,11 +114,11 @@ pub(crate) fn matmul_dram_batched_layout(
 /// A batched matmul over blocks on the device, without waiting.
 pub(crate) fn matmul_dram_batched(
     device: TtDevice,
-    a: BufferId,
-    b: BufferId,
+    a: BufferName,
+    b: BufferName,
     items: Vec<(Block, Block)>,
     mkn: [usize; 3],
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     let [m, _, n] = mkn;
     submit(
         "matmul_dram",

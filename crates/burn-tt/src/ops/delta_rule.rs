@@ -9,7 +9,7 @@
 use burn_backend::{DType, Shape, TensorMetadata};
 
 use super::card_op::{card_op, float};
-use crate::server::BufferId;
+use crate::server::BufferName;
 use crate::tensor::{DramRef, TtTensor};
 
 /// Whether the delta rule runs as one op ([`set_delta_rule_one_op`]): on; off only for gates'
@@ -33,7 +33,7 @@ pub fn delta_rule_one_op() -> bool {
 }
 
 /// A buffer the server names, and its dims.
-type Made = (BufferId, [usize; 2]);
+type Made = (BufferName, [usize; 2]);
 
 /// The dims [`delta_rule`] takes, `[t, vh, kh, kd, vd]`, from its operands' shapes.
 fn rule_dims(

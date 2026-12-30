@@ -174,8 +174,8 @@ pub(crate) fn batched_matmul(lhs: &TtTensor, rhs: &TtTensor) -> Option<TtTensor>
 /// What [`batched_matmul`] submits: the operands' buffers, a pair of
 /// blocks a product, `[m, k, n]`, and the broadcast batch dimensions.
 pub(crate) struct BatchedPlan {
-    pub(crate) a: crate::BufferId,
-    pub(crate) b: crate::BufferId,
+    pub(crate) a: crate::server::BufferName,
+    pub(crate) b: crate::server::BufferName,
     pub(crate) items: Vec<(crate::Block, crate::Block)>,
     pub(crate) mkn: [usize; 3],
     pub(crate) batch: Vec<usize>,
@@ -239,7 +239,7 @@ pub(crate) fn batched_dims(lhs: &TtTensor, rhs: &TtTensor) -> Option<([usize; 3]
 pub(crate) fn operand_blocks(
     t: &TtTensor,
     batch: &[usize],
-) -> Option<(crate::BufferId, Vec<crate::Block>)> {
+) -> Option<(crate::server::BufferName, Vec<crate::Block>)> {
     let shape = t.shape().to_vec();
     let v = t.as_strided().or_else(|| {
         t.to_dram();

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::server::{self, BufferId};
+use crate::server::{self, BufferName};
 use crate::storage::StorageFormat;
 use crate::TtDevice;
 
@@ -22,7 +22,7 @@ pub(crate) struct DramRef {
 /// tensor using it goes.
 #[derive(Debug)]
 pub(crate) struct Buffer {
-    pub(crate) id: BufferId,
+    pub(crate) id: BufferName,
     pub(crate) device: TtDevice,
     pub(crate) rows: usize,
     pub(crate) cols: usize,
@@ -46,14 +46,14 @@ pub(crate) struct PlainTranspose {
 
 impl Buffer {
     /// The engine's F32 buffer `id` of `dims`, with this its owner.
-    pub(crate) fn owned(device: TtDevice, id: BufferId, dims: [usize; 2]) -> Arc<Self> {
+    pub(crate) fn owned(device: TtDevice, id: BufferName, dims: [usize; 2]) -> Arc<Self> {
         Self::stored(device, id, dims, StorageFormat::F32)
     }
 
     /// [`Buffer::owned`], of a buffer stored as `storage`.
     pub(crate) fn stored(
         device: TtDevice,
-        id: BufferId,
+        id: BufferName,
         [rows, cols]: [usize; 2],
         storage: StorageFormat,
     ) -> Arc<Self> {

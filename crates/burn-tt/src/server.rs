@@ -52,6 +52,8 @@ pub(crate) use donation::{
     scatter_rows_into, undonate, write_blocks_into, write_generation, write_row_runs_into,
     write_state_rows, written_in_place,
 };
+pub use ids::BufferName;
+pub(crate) use ids::Ids;
 pub(crate) use ids::{name_buffer, resolved};
 pub(crate) use mesh::kmd_mesh_engine;
 pub(crate) use query::{
@@ -62,9 +64,8 @@ pub(crate) use queue::{ask, keep_past_capture, run, run_if_attached, try_run, tr
 
 use crate::error::TtError;
 
-/// A tensor kept on the device: by the engine's own numbering inside an
-/// [`Engine`]; by a process-wide number, never reused, on the caller's side
-/// of the server (`server::Ids` translates).
+/// A tensor kept on the device, by the numbering of the [`Engine`] that holds it. Its callers have
+/// a [`BufferName`], which `server::Ids` translates.
 pub type BufferId = u64;
 
 /// A trace an engine holds, by the engine's own numbering. Not the trace's number in its session,
