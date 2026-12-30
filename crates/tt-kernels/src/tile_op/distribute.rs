@@ -11,7 +11,8 @@
 //! An operand whose map does not use the innermost parallel iterator reads one tile for a whole
 //! row of items. Where runs that keep inside one such row are cheaper in transfers than the
 //! plain runs (`tensor::row_runs`), the op takes them and each run reads that operand's tile
-//! once and holds it.
+//! once and holds it. An operand of the same datums for every item ([`Dim::AnyOf`]) is read once a run
+//! and held whatever the runs.
 
 use std::ops::Range;
 
@@ -27,7 +28,8 @@ pub struct Deal {
     pub blocks: Vec<[Range<usize>; 2]>,
     /// Staged in alternating halves of the arena.
     pub pipelined: bool,
-    /// Each operand's one tile read once a run and held (the runs keep inside its rows).
+    /// Each operand's one tile read once a run and held (the runs keep inside its rows, or its tiles are
+    /// all alike).
     pub held: Vec<bool>,
     /// Blocks dealt so that the units reading the same first-operand strip stay together
     /// ([`TileOp::share`], `tile_op::reuse`); `None`: block `j` to unit `j % units`.
@@ -91,6 +93,9 @@ pub fn deal(op: &TileOp, units: usize, overlap: Overlap) -> Result<Deal> {
             tensor::runs(items, units, g)
         }
     };
+    let alike: Vec<bool> = (op.operands.iter())
+        .map(|a| matches!(a.map.cols, Dim::AnyOf { .. }))
+        .collect();
     let holdable = holdable(op);
     let by_rows = match (holdable.iter().any(|&h| h), op.parallel().last()) {
         (true, Some(inner)) if col_once() => {
@@ -126,14 +131,16 @@ pub fn deal(op: &TileOp, units: usize, overlap: Overlap) -> Result<Deal> {
             runs,
             blocks: Vec::new(),
             pipelined,
-            held: holdable,
+            held: std::iter::zip(holdable, alike)
+                .map(|(row, alike)| row || alike)
+                .collect(),
             shared: None,
         },
         None => Deal {
             runs: plain,
             blocks: Vec::new(),
             pipelined,
-            held: vec![false; op.operands.len()],
+            held: alike,
             shared: None,
         },
     })

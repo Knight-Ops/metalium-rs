@@ -88,6 +88,14 @@ pay for that on every call.
   on a hit and refuse programs other than the kept ones.
 - **A number the caller may change on every call** (a scale, an epsilon, a clip's bound) is a `Scalar`, a part of its
   own in the key and among the builder's arguments. Leave it out where the programs do not hold it.
+- **A number that changes from step to step** (a learning rate) stays out of the programs, and out of a trace: the op reads
+  a `tensor::Number`, which `Session::write_number` changes between replays. `Session::eltwise_with_number` does so for a
+  sum, a product and a quotient with a number, bit for bit the op with it built in (`step486_numbers_read`). A kind is
+  added in `sfpu::ops::with_number_read` where an operation of two tensors computes the same bits, which
+  `sfpu/ops/tests/number.rs` checks for every kind named there. For Burn, a traced training step does it by itself
+  ([traced execution](traced-execution.md#training)): it writes every operation down with what it is given, so an
+  operation new to `server::Engine` needs its line in `crates/burn-tt/src/server/note/engine.rs`. Without one, a step that
+  uses it is refused by name.
 - **What varies by job stays out of the programs**: an address in GDDR belongs in B's and NC's lists.
 - **The op's gate says so**: `tt_tests::kept::runs_again` runs it twice and refuses programs built again for the second
   run, whatever the op (`session::rebuilt_programs` counts them where a program is encoded). An op of simple operands

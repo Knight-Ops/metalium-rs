@@ -185,6 +185,10 @@ pub struct ProgramCache {
     /// Whether anything was reserved since [`ProgramCache::unreserve_all`]: every op calls it, so
     /// it costs nothing where none was.
     any_reserved: bool,
+    /// Programs that could be evicted when they were listed, `(last_use, hash, at)`, the least recently used last:
+    /// what [`ProgramCache::free_run`] evicts next. A list to be made again when empty, and no part of the cache's
+    /// state.
+    least_used: Vec<(u64, u64, u64)>,
 }
 
 /// Is a role program of `words` words cached on a tile, rather than run from
@@ -226,6 +230,7 @@ impl ProgramCache {
             fenced: Vec::new(),
             reserving: false,
             any_reserved: false,
+            least_used: Vec::new(),
         }
     }
 
@@ -346,6 +351,8 @@ impl ProgramCache {
         if let Some(r) = self.resident.iter_mut().find(|r| r.at == at) {
             r.held = r.held.saturating_sub(1);
             self.changes += 1;
+            let last_use = r.last_use;
+            self.may_go_again(last_use);
         }
     }
 
@@ -374,9 +381,13 @@ impl ProgramCache {
         self.note(|_| Event::UnprotectAll);
         self.edits += 1;
         self.any_protected = false;
+        let mut oldest = u64::MAX;
         for r in &mut self.resident {
-            r.protected = false;
+            if std::mem::take(&mut r.protected) {
+                oldest = oldest.min(r.last_use);
+            }
         }
+        self.may_go_again(oldest);
     }
 
     /// The words and hash of the program at `at`, if one is resident there.
@@ -450,9 +461,13 @@ impl ProgramCache {
         self.note(|_| Event::UnreserveAll);
         self.edits += 1;
         (self.reserving, self.any_reserved) = (false, false);
+        let mut oldest = u64::MAX;
         for r in &mut self.resident {
-            r.reserved = false;
+            if std::mem::take(&mut r.reserved) {
+                oldest = oldest.min(r.last_use);
+            }
         }
+        self.may_go_again(oldest);
     }
 
     /// Bytes reserved ([`ProgramCache::set_reserving`]).

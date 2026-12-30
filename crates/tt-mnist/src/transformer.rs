@@ -10,6 +10,7 @@
 //! task is next-token prediction on arithmetic progressions mod the
 //! vocabulary, which is learnable from the current token alone.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use burn::module::{Module, ModuleMapper, ModuleVisitor, Param};
@@ -128,13 +129,23 @@ pub fn batch<B: Backend>(
 pub struct Run {
     pub losses: Vec<f32>,
     pub times: Vec<Duration>,
+    /// The first steps, which pay one-time costs: programs built and placed, parameters uploaded, a trace
+    /// captured.
+    pub warm: usize,
 }
 
 impl Run {
-    /// Mean time per step after the first, which pays one-time costs
-    /// (programs built and placed, parameters uploaded).
+    fn of(steps: usize) -> Self {
+        Run {
+            losses: Vec::with_capacity(steps),
+            times: Vec::with_capacity(steps),
+            warm: 1,
+        }
+    }
+
+    /// Mean time per step after the first ones ([`Run::warm`]).
     pub fn steady(&self) -> Option<Duration> {
-        let rest = self.times.get(1..).filter(|r| !r.is_empty())?;
+        let rest = self.times.get(self.warm..).filter(|r| !r.is_empty())?;
         Some(rest.iter().sum::<Duration>() / rest.len() as u32)
     }
 }
@@ -144,10 +155,7 @@ pub fn train<B: AutodiffBackend>(weights: &[TensorData], steps: usize, device: &
     let mut model = load::<B>(weights, device);
     let mut optim = SgdConfig::new().init();
     let loss_fn = CrossEntropyLossConfig::new().init(device);
-    let mut run = Run {
-        losses: Vec::with_capacity(steps),
-        times: Vec::with_capacity(steps),
-    };
+    let mut run = Run::of(steps);
     for step in 0..steps {
         let t0 = Instant::now();
         let (x, y) = batch::<B>(step, device);
@@ -160,74 +168,57 @@ pub fn train<B: AutodiffBackend>(weights: &[TensorData], steps: usize, device: &
     run
 }
 
-/// Train `steps` steps from `weights` using hardware-traced execution (`TracedTrainingStep`).
-///
-/// The forward pass, loss calculation, backward pass, optimizer parameter updates,
-/// and in-place GDDR weight buffer updates are captured into a single hardware command stream.
-/// Subsequent steps replay the stream in hardware without host op construction.
+/// Train `steps` steps from `weights`, replayed from a trace once the step is captured
+/// (`burn_tt::TracedTrainingStep`): the first steps run op by op.
 pub fn train_traced(
     weights: &[TensorData],
     steps: usize,
     device: &burn_tt::TtDevice,
 ) -> Result<Run, String> {
-    use crate::trace::{
-        collect_parameter_updates, ensure_resident, primitive_float, primitive_int,
-    };
+    use crate::trace::{primitive_float, primitive_int, Trained};
     use burn::backend::Autodiff;
-    use burn_tt::{InputPayload, TracedTrainingStep, TtBackend};
+    use burn_tt::{InputPayload, StepKind, TracedTrainingStep, TtBackend};
+    type Ad = Autodiff<TtBackend>;
 
-    let model = load::<Autodiff<TtBackend>>(weights, device);
-    let mut optim = SgdConfig::new().init();
+    let state = Trained::new(load::<Ad>(weights, device), SgdConfig::new().init());
     let loss_fn = CrossEntropyLossConfig::new().init(device);
-
-    let mut run = Run {
-        losses: Vec::with_capacity(steps),
-        times: Vec::with_capacity(steps),
-    };
-
-    if steps == 0 {
-        return Ok(run);
-    }
-
-    // Ensure parameters are resident in GDDR before capture
-    ensure_resident(&model);
-
-    // Step 0: Capture the entire training step into a hardware trace
-    let t0 = Instant::now();
-    let (x0, y0) = batch::<Autodiff<TtBackend>>(0, device);
-    let xp = primitive_int(x0.clone());
-    let yp = primitive_int(y0.clone());
-
-    let (traced_step, first_loss) = TracedTrainingStep::capture(&[&xp, &yp], || {
-        let loss = loss_fn.forward(model.forward(x0), y0);
-        let grads = GradientsParams::from_grads(loss.backward(), &model);
-        let new_model = optim.step(LR, model.clone(), grads);
-        let updates = collect_parameter_updates(&model, &new_model);
-        (primitive_float(loss), updates)
+    let (x, y) = batch::<Ad>(0, device);
+    let inputs = [primitive_int(x), primitive_int(y)];
+    let mut traced = TracedTrainingStep::new(&[&inputs[0], &inputs[1]], state, |s, inputs, _| {
+        let x = Tensor::<Ad, 2, Int>::from_inner(Tensor::from_primitive(inputs[0].clone()));
+        let y = Tensor::<Ad, 1, Int>::from_inner(Tensor::from_primitive(inputs[1].clone()));
+        let loss = loss_fn.forward(s.model.forward(x), y);
+        let grads = GradientsParams::from_grads(loss.backward(), &s.model);
+        s.model = s.optim.step(LR, s.model.clone(), grads);
+        primitive_float(loss)
     })
-    .map_err(|e| format!("capturing transformer training trace: {e}"))?;
-
-    run.losses.push(first_loss);
-    run.times.push(t0.elapsed());
-
-    // Steps 1..steps: Stream new batch data directly to device and replay the hardware trace
-    for step in 1..steps {
-        let (x_raw, y_raw) = batch_data(step);
-        let x_payload: Vec<u32> = x_raw.into_iter().map(|v| v as u32).collect();
-        let y_payload: Vec<u32> = y_raw.into_iter().map(|v| v as u32).collect();
-
-        let t = Instant::now();
-        let timing = traced_step
-            .step(vec![
-                InputPayload::Bits(x_payload),
-                InputPayload::Bits(y_payload),
-            ])
-            .map_err(|e| format!("replaying transformer training step {step}: {e}"))?;
-
-        run.losses.push(timing.loss);
-        run.times.push(t.elapsed());
+    .map_err(|e| format!("a traced transformer training step: {e}"))?;
+    let mut run = Run::of(steps);
+    let mut started = VecDeque::with_capacity(2);
+    let mut last = Instant::now();
+    let failed = |step: usize, e| format!("transformer training step {step}: {e}");
+    for step in 0..steps {
+        let (x, y) = batch_data(step);
+        let words = |v: Vec<i32>| InputPayload::Bits(v.into_iter().map(|v| v as u32).collect());
+        started.push_back(
+            traced
+                .start(vec![words(x), words(y)])
+                .map_err(|e| failed(step, e))?,
+        );
+        // The host notes a step while the card runs the one before.
+        while started.len() > usize::from(step + 1 < steps) {
+            let Some(oldest) = started.pop_front() else {
+                break;
+            };
+            let done = oldest.wait().map_err(|e| failed(run.losses.len(), e))?;
+            run.losses.push(done.loss);
+            run.times.push(last.elapsed());
+            last = Instant::now();
+            if done.kind != StepKind::Replayed {
+                run.warm = run.losses.len();
+            }
+        }
     }
-
     Ok(run)
 }
 
@@ -243,10 +234,7 @@ pub fn train_dp<B: AutodiffBackend, R: crate::dp::Reducer<B::InnerBackend>>(
     let n = devices.len();
     let mut replicas = crate::dp::replicate(load::<B>(weights, &devices[0]), devices);
     let mut optims: Vec<_> = devices.iter().map(|_| SgdConfig::new().init()).collect();
-    let mut run = Run {
-        losses: Vec::with_capacity(steps),
-        times: Vec::with_capacity(steps),
-    };
+    let mut run = Run::of(steps);
     for step in 0..steps {
         let t0 = Instant::now();
         let (next, losses) = crate::dp::step(
@@ -284,10 +272,7 @@ pub fn train_dp_traced(
     use burn_tt::{InputPayload, TtBackend};
     type Ad = Autodiff<TtBackend>;
     let n = devices.len();
-    let mut run = Run {
-        losses: Vec::with_capacity(steps),
-        times: Vec::with_capacity(steps),
-    };
+    let mut run = Run::of(steps);
     if steps == 0 {
         return Ok(run);
     }

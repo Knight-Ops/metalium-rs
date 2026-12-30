@@ -39,7 +39,7 @@ mod sfpu;
 
 pub(crate) use matmul::matmul;
 pub use reduce::reduce;
-pub use sfpu::{cast, eltwise, eltwise_as, eltwise_spread};
+pub use sfpu::{cast, eltwise, eltwise_as, eltwise_spread, eltwise_with_number};
 
 /// Apply a decision of the L2 graph's passes ([`crate::graph::Decision`]). G0 has none to apply.
 fn apply(d: crate::graph::Decision) {
@@ -157,6 +157,13 @@ pub enum Dim {
         wrap: Option<usize>,
     },
     Fixed,
+    /// Columns of an operand of `of` tiles that all hold the same datums (with `rows: Dim::Fixed`): one of
+    /// them is read for every index, and which one is the deal's choice. Each run reads the tile of its
+    /// turn, so that the units, which all start on it at once, ask as many channels as it has tiles
+    /// (`crate::tensor::Number`).
+    AnyOf {
+        of: usize,
+    },
     /// Rows of a **column-block** operand (with `cols: Dim::Fixed`, its one tile column) over an
     /// element-wise domain of two parallel iterators: the domain's item `(i, j)` reads the
     /// operand's tile row `i (ct / by) + j / by` (`ct` the domain's tile columns, a multiple of
@@ -177,7 +184,7 @@ impl Dim {
     fn iter(self) -> Option<usize> {
         match self {
             Dim::Iter { iter, .. } => Some(iter),
-            Dim::Fixed | Dim::Blocks { .. } => None,
+            Dim::Fixed | Dim::AnyOf { .. } | Dim::Blocks { .. } => None,
         }
     }
 }
@@ -472,8 +479,10 @@ impl TileOp {
                         )));
                     }
                 }
-                if d == (Dim::Blocks { by: 0 }) {
-                    return Err(TensorError::Shape("column blocks of 0 tiles".into()));
+                if d == (Dim::Blocks { by: 0 }) || d == (Dim::AnyOf { of: 0 }) {
+                    return Err(TensorError::Shape(format!(
+                        "a tile map {d:?} over no tiles"
+                    )));
                 }
             }
         }

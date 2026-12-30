@@ -93,6 +93,12 @@ impl ProgramCache {
         if let Some(at) = self.free.first_fit(bytes) {
             return Ok(at);
         }
+        while let Some(i) = self.least_used() {
+            let (start, len) = self.evict(i);
+            if len >= bytes {
+                return Ok(start);
+            }
+        }
         // Fast path for a single eviction: no allocation, and only the newly coalesced free run
         // can reach `bytes` (every other free run was checked `< bytes` above).
         let first = self
@@ -157,6 +163,48 @@ impl ProgramCache {
             if len >= bytes {
                 return Ok(start);
             }
+        }
+    }
+
+    /// The least recently used of the programs that may go and that no trace holds, off the kept list of them
+    /// ([`ProgramCache::least_used`]), so that evicting for one program after another looks at every resident once
+    /// in as many evictions as the list is long, not each time. `None` with no such program, or with two last used
+    /// at once: the caller's to tell apart.
+    ///
+    /// What is not on the list was used after what is: a program is pinned as it is used and until all are unpinned,
+    /// and one that loses what else kept it is looked at then ([`ProgramCache::may_go_again`]).
+    fn least_used(&mut self) -> Option<usize> {
+        let free = |r: &Resident| !r.pinned && !r.protected && !r.reserved && r.held == 0;
+        for listed in [true, false] {
+            while let Some((last_use, h, at)) = self.least_used.pop() {
+                let here = self.by_hash.get(&h).into_iter().flatten();
+                let here = here.copied().find(|&i| self.resident[i].at == at);
+                let same = here.filter(|&i| {
+                    let r = &self.resident[i];
+                    r.last_use == last_use && free(r)
+                });
+                if same.is_some() {
+                    return same;
+                }
+            }
+            if listed {
+                let all = self.resident.iter().filter(|r| free(r));
+                self.least_used = all.map(|r| (r.last_use, r.hash, r.at)).collect();
+                self.least_used.sort_unstable_by(|a, b| b.cmp(a));
+                if self.least_used.windows(2).any(|w| w[0].0 == w[1].0) {
+                    self.least_used.clear();
+                }
+            }
+        }
+        None
+    }
+
+    /// A program last used at `last_use` may have lost what kept it: the list lacks it, and is made again if it
+    /// belongs before one that is on it.
+    pub(super) fn may_go_again(&mut self, last_use: u64) {
+        let newest = self.least_used.first();
+        if newest.is_some_and(|&(listed, ..)| last_use < listed) {
+            self.least_used.clear();
         }
     }
 

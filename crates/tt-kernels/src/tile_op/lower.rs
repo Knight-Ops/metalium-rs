@@ -13,6 +13,7 @@
 //! | outer parallel | inner parallel | the run's tiles, row-major |
 //! | none | inner parallel | the row's tile for every item (`flags` 1) |
 //! | outer parallel | none | the column's tile as it lies (`READ_RUN_COL_AS_IT_LIES`), once a run where held |
+//! | none | any of `n` alike | one tile, once a run: run `j`'s is tile `j % n` |
 //! | outer parallel, wrapped | inner parallel | the wrapped rows, a `READ_RUN` a wrap (`tensor::block_reads`) |
 //! | column blocks of `by` tiles | none | tile row `t / by` for item `t`, as it lies (`READ_RUN_COL_AS_IT_LIES` over a grid `by` wide) |
 //! | parallel | reduction | each item's tiles in turn, row-major |
@@ -74,6 +75,7 @@ pub fn jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Vec<
                     a,
                     &parallel,
                     &reductions,
+                    j,
                     run,
                     span,
                     at,
@@ -178,6 +180,7 @@ pub fn chunked_jobs(op: &TileOp, chunk: usize) -> Result<Vec<Job>> {
                         a,
                         &parallel,
                         &reductions,
+                        item,
                         &items,
                         span.clone(),
                         at,
@@ -234,14 +237,15 @@ fn tiles_of(a: &Access) -> Result<tt_isa::dm::record::TensorRef> {
     }
 }
 
-/// An operand's tiles for the items `run`, as its map says (the module's table): `span`, the
-/// tiles of the walk they fold (items times [`TileOp::weight`], or a chunk of one item's).
+/// An operand's tiles for the items `run`, the `turn`-th run dealt, as its map says (the module's table):
+/// `span`, the tiles of the walk they fold (items times [`TileOp::weight`], or a chunk of one item's).
 #[allow(clippy::too_many_arguments)]
 fn read(
     op: &TileOp,
     a: &Access,
     parallel: &[usize],
     reductions: &[usize],
+    turn: usize,
     run: &std::ops::Range<usize>,
     span: std::ops::Range<usize>,
     at: u64,
@@ -287,6 +291,9 @@ fn read(
                     ct,
                     0,
                 )),
+                (Dim::Fixed, Dim::AnyOf { of }) if held && of > 0 => {
+                    push(run_record(turn % of, 1, at, 0, of, 0))
+                }
                 // A column-block operand: item `t` (row-major over the domain) reads tile row
                 // `t / by` of the operand's one tile column, the column broadcast's count over a
                 // grid `by` tiles wide, its tile read as it lies.

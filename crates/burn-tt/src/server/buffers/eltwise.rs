@@ -5,7 +5,7 @@ use crate::server::{unsupported, BlockArg, BufferId, DramBuffers, PowArg};
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::matrix_eltwise::{ElementwiseMode, MatrixEltwiseOp, SrcPrecision};
 use tt_kernels::session::Session;
-use tt_kernels::tensor::Elem;
+use tt_kernels::tensor::{Elem, Numbers};
 
 impl DramBuffers {
     fn matrix_eltwise<T: tt_device::Transport>(
@@ -214,6 +214,71 @@ impl DramBuffers {
             )
             .map_err(TtError::from)?;
         Ok(self.insert_any(made))
+    }
+
+    /// `values` in one tensor, for the ops of a trace to read each its own.
+    pub fn numbers<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        values: &[f32],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let made = s.numbers(values).map_err(TtError::from)?;
+        self.next += 1;
+        self.numbers.insert(self.next, made);
+        Ok((self.next, Numbers::dims(values.len())))
+    }
+
+    fn numbers_of(&self, id: BufferId) -> Result<&Numbers, TtError> {
+        self.numbers
+            .get(&id)
+            .ok_or_else(|| TtError::Device(format!("no numbers {id}")))
+    }
+
+    pub fn write_numbers<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        id: BufferId,
+        values: &[f32],
+    ) -> Result<(), TtError> {
+        s.write_numbers(self.numbers_of(id)?, values)
+            .map_err(TtError::from)
+    }
+
+    /// [`DramBuffers::eltwise_blocks_as`] of a `kind` with a number, which it reads: number `n.1` of those of `n.0`.
+    /// A BF16 `a` is widened first, and its result rounded once: bit for bit the op with the number built in.
+    pub fn eltwise_with_number<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        kind: u32,
+        a: BlockArg,
+        n: (BufferId, usize),
+        bf16: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let number = self.numbers_of(n.0)?.at(n.1).map_err(TtError::from)?;
+        let narrow = self.is_bf16(a.id);
+        let out = (narrow || bf16).then_some(Elem::BF16);
+        let wide = match narrow {
+            true => Some(self.cast_block(s, a, false)?.0),
+            false => None,
+        };
+        let block = match wide {
+            Some(id) => BlockArg {
+                id,
+                at: [0, 0],
+                dims: a.dims,
+            },
+            None => a,
+        };
+        let operand = tt_kernels::tensor::BlockOperand {
+            tensor: self.get(block.id)?,
+            at: block.at,
+            dims: block.dims,
+        };
+        let made = s.eltwise_with_number(kind, operand, &number, out);
+        if let Some(id) = wide {
+            self.free(s, id);
+        }
+        Ok(self.insert_any(made?))
     }
 
     pub fn rope_blocks<T: tt_device::Transport>(

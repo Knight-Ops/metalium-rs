@@ -4,13 +4,14 @@ use std::time::{Duration, Instant};
 
 use burn::module::AutodiffModule;
 use burn::nn::loss::CrossEntropyLossConfig;
-use burn::optim::{GradientsParams, Optimizer, SgdConfig};
+use burn::optim::{AdamConfig, GradientsParams, Optimizer, SgdConfig};
 use burn::tensor::backend::{AutodiffBackend, Backend};
 use burn::tensor::{ElementConversion, FloatDType, Tensor, TensorData};
 
+use crate::cli::Update;
 use crate::dataset::{labels, Split};
 use crate::model::{Classifier, Init};
-use crate::{BATCH, LR, PIXELS};
+use crate::{ADAM_LR, BATCH, LR, PIXELS};
 
 pub(super) struct Run {
     /// burn-tt's per-call timers once the dataset is resident.
@@ -19,18 +20,19 @@ pub(super) struct Run {
     pub(super) accuracy: f64,
     pub(super) preload: Duration,
     pub(super) train: Duration,
-    /// Of `train`, the first step: programs built, and a traced run's capture (its products'
-    /// blocks measured on the card), which the steps after it do not pay.
+    /// Of `train`, the first `warm` steps: programs built, and a traced run's steps up to its capture (its
+    /// products' blocks measured on the card), which the steps after them do not pay.
     pub(super) first: Duration,
+    pub(super) warm: usize,
     pub(super) steps: usize,
 }
 
 impl Run {
-    /// Milliseconds a step after the first, or over every step if there was only one.
+    /// Milliseconds a step after the first ones, or over every step if there were no others.
     pub(super) fn steady_ms(&self) -> f64 {
-        match self.steps {
-            0 | 1 => self.train.as_secs_f64() * 1e3,
-            n => (self.train - self.first).as_secs_f64() * 1e3 / (n - 1) as f64,
+        match self.steps.saturating_sub(self.warm) {
+            0 => self.train.as_secs_f64() * 1e3 / self.steps.max(1) as f64,
+            n => (self.train - self.first).as_secs_f64() * 1e3 / n as f64,
         }
     }
 
@@ -72,6 +74,7 @@ pub(super) struct Job<'a> {
     pub(super) epochs: usize,
     /// Stop after so many steps.
     pub(super) steps: Option<usize>,
+    pub(super) update: Update,
 }
 
 impl Job<'_> {
@@ -85,6 +88,18 @@ impl Job<'_> {
         let samples = self.samples(per_step);
         let every = (0..self.epochs).flat_map(move |_| (0..samples).step_by(per_step));
         every.take(self.steps.unwrap_or(usize::MAX)).enumerate()
+    }
+
+    /// The learning rate of `step`, of a run of `per_step` images a step.
+    pub(super) fn rate(&self, step: usize, per_step: usize) -> f64 {
+        match self.update {
+            Update::Sgd => LR,
+            Update::Adam => {
+                let whole = self.epochs * (self.samples(per_step) / per_step);
+                let steps = self.steps.map_or(whole, |s| s.min(whole)).max(1);
+                ADAM_LR * (steps - step.min(steps)) as f64 / steps as f64
+            }
+        }
     }
 
     /// The share of the test images `model` names rightly.
@@ -116,14 +131,26 @@ impl Job<'_> {
     }
 }
 
+/// Training op by op.
 pub(super) fn train<B: AutodiffBackend>(
     job: &Job,
     device: &B::Device,
     report: impl Fn(usize, f32),
 ) -> Run {
+    match job.update {
+        Update::Sgd => train_by::<B, _>(job, device, SgdConfig::new().init(), report),
+        Update::Adam => train_by::<B, _>(job, device, AdamConfig::new().init(), report),
+    }
+}
+
+fn train_by<B: AutodiffBackend, O: Optimizer<Classifier<B>, B>>(
+    job: &Job,
+    device: &B::Device,
+    mut optim: O,
+    report: impl Fn(usize, f32),
+) -> Run {
     let t0 = Instant::now();
     let mut model = Classifier::<B>::new(job.init, device);
-    let mut optim = SgdConfig::new().init();
     let loss_fn = CrossEntropyLossConfig::new().init(device);
     let samples = job.samples(BATCH);
     // Uploaded once; each batch is a view of it (on the card: no copy).
@@ -151,7 +178,7 @@ pub(super) fn train<B: AutodiffBackend>(
             losses.push((step, l));
         }
         let grads = GradientsParams::from_grads(loss.backward(), &model);
-        model = optim.step(LR, model, grads);
+        model = optim.step(job.rate(step, BATCH), model, grads);
         if step == 0 {
             first = t0.elapsed();
         }
@@ -165,6 +192,7 @@ pub(super) fn train<B: AutodiffBackend>(
         preload,
         train,
         first,
+        warm: 1,
         steps,
     }
 }

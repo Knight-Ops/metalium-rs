@@ -19,6 +19,10 @@ pub(crate) struct Ids {
     /// every wait from then on (a download, a trace's replay), whatever it
     /// reads, so a failure whose result nobody reads is not lost.
     pub(super) failed: Option<Arc<TtError>>,
+    /// How many names each engine buffer has beside its first ([`Ids::named_again`]).
+    more_names: HashMap<BufferId, usize>,
+    /// Of a noted step (`server::note`): a buffer without a name here is one from outside the step.
+    noting: bool,
 }
 
 impl Ids {
@@ -69,6 +73,68 @@ impl Ids {
         why
     }
 
+    /// The names of a step that is noted (`server::note`).
+    pub(super) fn noting() -> Self {
+        Ids {
+            noting: true,
+            ..Ids::default()
+        }
+    }
+
+    /// Give the buffer that the caller names `of` the name `id` too. It is freed with its last name
+    /// ([`Ids::let_go`]).
+    pub(crate) fn named_again(&mut self, id: BufferId, of: BufferId) -> Result<(), TtError> {
+        let engine = self.get(of)?;
+        *self.more_names.entry(engine).or_default() += 1;
+        self.map.insert(id, Ok(engine));
+        Ok(())
+    }
+
+    /// The caller has no more use of the name `id`: the engine's buffer to free, if it was the last of one.
+    pub(super) fn let_go(&mut self, id: BufferId) -> Option<BufferId> {
+        // A buffer this attachment never made (a stale tensor's) is not anyone's here: nothing to free.
+        let engine = self.map.remove(&id)?.ok()?;
+        match self.more_names.get_mut(&engine) {
+            Some(1) => self.more_names.remove(&engine).and(None),
+            Some(n) => {
+                *n -= 1;
+                None
+            }
+            None => Some(engine),
+        }
+    }
+
+    /// The state of a traced training step moves on in the buffers it lies in: each `(new, held)` names `held`'s
+    /// buffer `new`, and a read by one of the names in `old` is refused from here on, as it would find the new
+    /// values.
+    pub(crate) fn renamed(
+        &mut self,
+        names: &[(BufferId, BufferId)],
+        old: &[BufferId],
+    ) -> Result<(), TtError> {
+        for &(new, held) in names {
+            self.named_again(new, held)?;
+        }
+        let gone = Arc::new(TtError::Device(
+            "a tensor of a traced training step's state from before its last step, which wrote over it: read \
+             the state after the step, and what is to last before it"
+                .into(),
+        ));
+        for &id in old {
+            // `held` names it still, so nothing is to be freed.
+            self.let_go(id);
+            self.map.insert(id, Err(gone.clone()));
+        }
+        Ok(())
+    }
+
+    /// A replay failed for `cause` with the state's buffers named for the step after it: what they hold is
+    /// unknown, so every later wait on this attachment says so.
+    pub(crate) fn state_lost(&mut self, cause: TtError) -> TtError {
+        self.failed.get_or_insert_with(|| Arc::new(cause.clone()));
+        cause
+    }
+
     /// Record that the caller's `id` is the engine's buffer `engine` (`crate::mesh_group`, whose
     /// exchange makes buffers on both cards of a pair in one job).
     pub(crate) fn bind(&mut self, id: BufferId, engine: BufferId) {
@@ -82,6 +148,7 @@ impl Ids {
         match self.map.get(&id) {
             Some(Ok(e)) => Ok(*e),
             Some(Err(why)) => Err(TtError::clone(why)),
+            None if self.noting => Ok(crate::server::note::outside(id)),
             None => Err(TtError::StaleTensor { id }),
         }
     }
@@ -153,5 +220,28 @@ mod tests {
             panic!("the earlier failure was forgotten");
         };
         assert_eq!(why.to_string(), "an earlier op");
+    }
+
+    /// A buffer of two names is freed with the last, and a state that moves on leaves no old name to it.
+    #[test]
+    fn a_buffer_s_names_are_counted_and_the_state_s_old_ones_refused() {
+        use super::*;
+        const ENGINE: BufferId = 70;
+        let mut ids = Ids::default();
+        ids.bind(1, ENGINE);
+        ids.named_again(2, 1).unwrap();
+        // A step: what was 1 is 3.
+        ids.renamed(&[(3, 2)], &[1]).unwrap();
+        assert_eq!(ids.get(3).unwrap(), ENGINE);
+        let said = ids.get(1).unwrap_err().to_string();
+        assert!(said.contains("before its last step"), "{said}");
+        assert_eq!(ids.let_go(1), None);
+        ids.renamed(&[(4, 2)], &[3]).unwrap();
+        assert_eq!(ids.let_go(3), None);
+        // The trace goes, then the state; or the other way round.
+        assert_eq!(ids.let_go(2), None);
+        assert_eq!(ids.get(4).unwrap(), ENGINE);
+        assert_eq!(ids.let_go(4), Some(ENGINE));
+        assert_eq!(ids.let_go(4), None);
     }
 }

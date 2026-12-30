@@ -1,5 +1,5 @@
 //! The pointwise SFPU family as a [`TileOp`]: every kind of `sfpu::ops` (`Eltwise`), unary,
-//! binary with any broadcast, and ternary, over blocks of resident tensors.
+//! binary with any broadcast or a number read from GDDR, and ternary, over blocks of resident tensors.
 
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use crate::memo::KeptPrograms;
 use crate::sfpu::kernel::Formats;
 use crate::sfpu::kernel::Operands;
 use crate::sfpu::ops::Broadcast;
-use crate::tensor::{self, BlockOperand, DramTensor, Eltwise, Result, TensorError};
+use crate::tensor::{self, BlockOperand, DramTensor, Eltwise, Number, Result, TensorError};
 
 /// `a (op) b` -- or `a (op) scalar`, or a ternary op's `c` -- over blocks of resident tensors
 /// ([`BlockOperand`]: each operand's tiles read where they lie, at its parent's row stride), the
@@ -286,6 +286,74 @@ pub fn eltwise_spread(
     }))
 }
 
+/// `a (op) n` for `kind`, an operation with a number built in (`kind::MUL_SCALAR`), its number read
+/// from `n` instead: bit for bit [`eltwise_as`] of `kind` with the number `n` holds, by programs that
+/// are the same for every number. A run reads one of `n`'s tiles, once, beside its tiles of `a`. FP32 `a`:
+/// a BF16 one is widened first. Refused for a kind whose number has to stay in its program
+/// (`sfpu::ops::with_number_read`).
+pub fn eltwise_with_number(
+    kind: u32,
+    a: BlockOperand<'_>,
+    n: &Number,
+    out: Option<tensor::Elem>,
+) -> Result<TileOp> {
+    let Some(read) = crate::sfpu::ops::with_number_read(kind) else {
+        return Err(TensorError::Shape(format!(
+            "element-wise {kind:#x} has no form that reads its number from a tensor"
+        )));
+    };
+    let n = n.tensor();
+    let formats = tensor::eltwise_formats_as(read, &[a.tensor, n], out)?;
+    let elem = tensor::result_elem(read, formats);
+    let same = TileMap {
+        rows: Dim::of(0),
+        cols: Dim::of(1),
+    };
+    let edge = |layout, map, elem| Access {
+        layout: Layout::Tiles(layout),
+        map,
+        elem,
+        live_rows: false,
+    };
+    let any_copy = TileMap {
+        rows: Dim::Fixed,
+        cols: Dim::AnyOf { of: Number::COPIES },
+    };
+    let [rows, cols] = a.dims;
+    Ok(TileOp {
+        domain: vec![Iter::parallel(rows), Iter::parallel(cols)],
+        operands: vec![
+            edge(
+                a.tensor_ref("an element-wise op's block")?,
+                same,
+                a.tensor.elem,
+            ),
+            edge(n.tensor_ref(), any_copy, n.elem),
+        ],
+        // Placed when the op is built (`TileOp::build`).
+        results: vec![edge(Default::default(), same, elem)],
+        body: Box::new(Sfpu {
+            op: Eltwise {
+                kind: read,
+                scalar: 0.0,
+                scalar2: 0.0,
+            },
+            bcast: Broadcast::None,
+            operands: Operands::Binary,
+            rows: tensor::eltwise_rows(read, rows),
+            formats,
+        }),
+        contract: NumericContract::Program,
+        ahead: Vec::new(),
+        share: None,
+        out: ([rows, cols], elem),
+        reads: [a.tensor, n]
+            .map(crate::graph::Declared::of_tensor)
+            .to_vec(),
+        writes: Vec::new(),
+    })
+}
+
 /// One SFPU program over a run of tiles (`sfpu::kernel`): the mover stages each operand's tiles,
 /// the roles unpack them to `Dst`, run the kind's program and pack the results.
 struct Sfpu {
@@ -329,7 +397,7 @@ impl Microkernel for Sfpu {
         let &At::Run { len, half, held } = at else {
             return Err(at.refused());
         };
-        // Only `B` is ever one tile a row (a column's broadcast).
+        // Only `B` is ever one tile a run (a column's broadcast, a number).
         let b_once = held.get(1).copied().unwrap_or(false);
         let (layout, programs) = tensor::sfpu_programs(
             self.op,

@@ -29,7 +29,10 @@ pub use device::{
 pub use inference::TracedInference;
 pub(crate) use inference::{kept_plan_name, shares_scratch};
 pub use shared_state::{SetFootprint, SharedStateTraces};
-pub use training::{StepTiming, TracedTrainingStep};
+pub(crate) use training::listed;
+pub use training::{
+    tensors_read_by, StartedStep, StepKind, StepState, StepTiming, TracedTrainingStep,
+};
 
 use burn_backend::TensorMetadata;
 
@@ -91,6 +94,15 @@ impl Capturing {
             open: true,
             training,
         }
+    }
+}
+
+impl Capturing {
+    /// A training step that is noted, not captured: it does what its capture does, and there is no trace to end.
+    pub(crate) fn noting(device: TtDevice) -> Self {
+        let mut noting = Capturing::new(device, true);
+        noting.open = false;
+        noting
     }
 }
 
