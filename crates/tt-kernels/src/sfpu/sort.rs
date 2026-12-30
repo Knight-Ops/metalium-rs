@@ -65,18 +65,20 @@
 
 mod network;
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use tt_device::Transport;
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::dm::{record, TILE_SLOT};
 use tt_isa::isa::Instruction;
 use tt_isa::sync::{self, Unit};
 
+use crate::code::Programs;
 use crate::datapath::{
     clear_unpacker0_adcs, config_program, pack_tile_from_dst, state_id, thread_config,
     tile_unpack_config, unpack_tile_to_dst,
 };
-use crate::l1::{Planned, Requirements};
+use crate::l1::Requirements;
+use crate::memo::KeptPrograms;
 use crate::session::Session;
 use crate::tensor::{DramTensor, Elem, Pad, Step, TensorError};
 
@@ -98,7 +100,7 @@ pub const fn max_axis(_indices: bool) -> usize {
     MAX_AXIS
 }
 
-/// One sort's shape. Everything here is in the programs, so it is the memo key.
+/// One sort's shape. Everything here is in the programs, so it is their key.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Spec {
     /// `F32` (`total_cmp`) or `I32`.
@@ -301,41 +303,17 @@ pub fn roles(
     [unpack, m, pack]
 }
 
-type Programs = (Layout, Arc<[Vec<Instruction>; 3]>);
-
-/// A kernel's layout and role programs, memoised.
-fn programs(spec: Spec, kernel: Kernel) -> Result<Programs, TensorError> {
-    // By the arena's end too (`crate::l1::arena`), where the layout is planned. What the layout
-    // reached and needed is noted again on every hit (`crate::l1::note_planned`): a captured
-    // sort that noted nothing did not plan its L1 layout as far as the capture can tell, and a
-    // planned capture refuses it (`TraceError::IntoRegion`; Qwen4's `Step(4096)` with its QSA
-    // top-k, found 2026-12-16).
-    type Memo = Mutex<std::collections::HashMap<(Spec, Kernel, u64), (Programs, Planned)>>;
-    static MEMO: OnceLock<Memo> = OnceLock::new();
-    let memo = MEMO.get_or_init(Default::default);
-    let end = crate::l1::arena().end;
-    if let Some((p, planned)) = memo
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&(spec, kernel, end))
-    {
-        crate::l1::note_planned(*planned);
-        return Ok(p.clone());
-    }
-    let math = program(spec, kernel)?;
-    let (inputs, outputs) = tiles_io(&spec, kernel);
-    let before = crate::l1::take_planned();
-    let layout = plan_layout(inputs, outputs);
-    let planned = crate::l1::take_planned();
-    crate::l1::note_planned(before);
-    crate::l1::note_planned(planned);
-    let layout = layout.map_err(|e| TensorError::Shape(e.to_string()))?;
-    let roles = Arc::new(roles(&layout, inputs, outputs, &math));
-    let p = (layout, roles);
-    memo.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert((spec, kernel, end), (p.clone(), planned));
-    Ok(p)
+/// A kernel's layout and programs.
+fn programs(spec: Spec, kernel: Kernel) -> Result<Arc<(Layout, Programs)>, TensorError> {
+    static KEPT: KeptPrograms<(Spec, Kernel), Arc<(Layout, Programs)>> =
+        KeptPrograms::new("sort programs");
+    KEPT.get_or_try_build((spec, kernel), (), |keep, &(spec, kernel), ()| {
+        let math = program(spec, kernel)?;
+        let (inputs, outputs) = tiles_io(&spec, kernel);
+        let layout = plan_layout(inputs, outputs).map_err(|e| TensorError::Shape(e.to_string()))?;
+        let programs = keep.plain(roles(&layout, inputs, outputs, &math));
+        Ok(Arc::new((layout, programs)))
+    })
 }
 
 /// What a sort produced.
@@ -410,7 +388,7 @@ impl<T: Transport> Session<T> {
         let results: Vec<&DramTensor> = std::iter::once(&keys).chain(&indices).collect();
         for (n, stage) in stages.iter().enumerate() {
             // Each stage is its own op: what its kernels planned in L1 is noted for it again
-            // (`programs`' memo hit), or a planned capture refuses it as unplanned.
+            // (a hit notes it), or a planned capture refuses it as unplanned.
             for pass in stage {
                 programs(spec, pass.kernel())?;
             }
@@ -419,7 +397,7 @@ impl<T: Transport> Session<T> {
             for cb in 0..ct {
                 let tile_of = |t: usize| t * ct + cb;
                 for pass in stage {
-                    let (layout, roles) = &kernels[&pass.kernel()];
+                    let (layout, programs) = &*kernels[&pass.kernel()];
                     let slot_in = |i: usize| layout.in_at + i as u64 * TILE_SLOT;
                     let slot_out = |i: usize| layout.out_at + i as u64 * TILE_SLOT;
                     let mut gather = Vec::new();
@@ -465,13 +443,7 @@ impl<T: Transport> Session<T> {
                             what: "sort gather",
                             entries: gather,
                         },
-                        Step::Kernel {
-                            roles: roles.clone(),
-                            init: layout.init.clone(),
-                            mop: Box::new([None; 3]),
-                            loops: Default::default(),
-                            half: None,
-                        },
+                        Step::kernel(programs.clone(), layout.init.clone(), None),
                         Step::List {
                             what: "sort scatter",
                             entries: scatter,

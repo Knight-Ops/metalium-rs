@@ -4,7 +4,7 @@
 use super::form::{Arithmetic, KernelForm};
 use super::items::{finish_output, matmul_items_continuing, out_format, Continuation};
 use super::layout::{Layout, Slots};
-use super::pair_order::{pair_code, pair_order, PairCode, PairOrder};
+use super::pair_order::{pair_code, PairCode};
 use super::prelude::math_prelude;
 use super::probes::{skip_reload, with_throttle_override};
 use super::retarget::{gpr_step, write_bases, A_BASE_GPR, A_STRIDE_GPR, B_BASE_GPR, B_STRIDE_GPR};
@@ -12,9 +12,10 @@ use super::subblocked::{
     block_stream_kernel_subblocked, dst_mutation, DstMutation, SUBBLOCKED_BUILT,
 };
 use super::{MatmulSemaphores, OutputTile, TILE_DST_ROWS};
+use crate::code::Programs;
 use crate::datapath::{config_program, src_thread_config};
 use crate::loops::Item;
-use crate::memo::MemoCache;
+use crate::memo::KeptPrograms;
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::cfg::generated::thcon;
 use tt_isa::format::TileFormat;
@@ -484,18 +485,13 @@ thread_local! {
     pub(crate) static LOOPS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// A blocked product's chunk's programs, their loops, and the `Dst` plan they were built with
+/// A blocked product's chunk's programs, and the `Dst` plan they were built with
 /// where they hold subblocks (a run of them starts `free` at its sections: [`subblock_init`]).
-pub(crate) type BlockPrograms = (
-    std::sync::Arc<[Vec<Instruction>; 3]>,
-    std::sync::Arc<[Vec<crate::code::Loop>; 3]>,
-    Option<crate::tile_op::dst::DstPlan>,
-);
+pub(crate) type BlockPrograms = (Programs, Option<crate::tile_op::dst::DstPlan>);
 
 /// A blocked product's chunk's programs and their loops: [`block_stream_kernel_subblocked`]'s for
 /// `dst`'s row plan where given and built, else [`block_stream_kernel_looped`]'s where
-/// [`set_block_loops`] has them on and they fit, else [`block_stream_kernel`]'s. Built once a
-/// process for each chunk shape, half, layout and arena.
+/// [`set_block_loops`] has them on and they fit, else [`block_stream_kernel`]'s.
 pub(crate) fn block_stream_programs(
     layout: &BlockStreamLayout,
     c: usize,
@@ -504,27 +500,24 @@ pub(crate) fn block_stream_programs(
     form: KernelForm,
     dst: Option<&crate::tile_op::dst::RowPlan>,
 ) -> BlockPrograms {
-    use std::sync::Arc;
-    type Key = (
-        [usize; 3],
-        [usize; 3],
-        usize,
-        bool,
-        Arithmetic,
-        KernelForm,
-        // Where its rings and output sets are: a shape is laid two ways ([`block_stream_requirements`]).
-        [[u64; 2]; 3],
-        MatmulSemaphores,
-        bool,
-        (
-            PairOrder,
-            Option<crate::tile_op::dst::RowPlan>,
-            DstMutation,
-            bool,
-            Option<[usize; 2]>,
-        ),
-    );
-    static CACHE: MemoCache<Key, BlockPrograms> = MemoCache::new("blocked matmul programs");
+    #[derive(PartialEq, Eq, Hash)]
+    struct Key {
+        tiles: [usize; 3],
+        layout: [usize; 3],
+        /// Where its rings and output sets are: a shape is laid two ways ([`block_stream_requirements`]).
+        at: [[u64; 2]; 3],
+        sems: MatmulSemaphores,
+        b_by_column: bool,
+        a_stacked: Option<[usize; 2]>,
+        half: usize,
+        continues: bool,
+        how: Arithmetic,
+        form: KernelForm,
+        looped: bool,
+        dst: Option<crate::tile_op::dst::RowPlan>,
+        mutation: DstMutation,
+    }
+    static KEPT: KeptPrograms<Key, BlockPrograms> = KeptPrograms::new("blocked matmul programs");
     assert!(
         !(layout.b_by_column && form.b_transposed),
         "a transposed `B` is read a tile at a time, by row"
@@ -535,26 +528,27 @@ pub(crate) fn block_stream_programs(
         .unwrap_or_else(|| BLOCK_LOOPS.load(std::sync::atomic::Ordering::Relaxed));
     #[cfg(not(test))]
     let looped = BLOCK_LOOPS.load(std::sync::atomic::Ordering::Relaxed);
-    let key = (
+    let key = Key {
         tiles,
-        layout.tiles,
-        c % 2,
-        c > 0,
+        layout: layout.tiles,
+        at: [layout.a_at, layout.b_at, layout.out],
+        sems: layout.sems,
+        b_by_column: layout.b_by_column,
+        a_stacked: layout.a_stacked,
+        half: c % 2,
+        continues: c > 0,
         how,
         form,
-        [layout.a_at, layout.b_at, layout.out],
-        layout.sems,
         looped,
-        (
-            pair_order(),
-            dst.cloned(),
-            dst_mutation(),
-            layout.b_by_column,
-            layout.a_stacked,
-        ),
-    );
-    let value = CACHE.get_or_build(key, || {
-        let subblocked = dst.and_then(|plan| {
+        dst: dst.cloned(),
+        mutation: dst_mutation(),
+    };
+    // Of the chunk's number, only its half and whether it continues one are read.
+    let value = KEPT.get_or_build(key, (layout, c), |keep, k, (layout, c)| {
+        let &Key {
+            tiles, how, form, ..
+        } = k;
+        let subblocked = k.dst.as_ref().and_then(|plan| {
             block_stream_kernel_subblocked(layout, c, tiles, how, form, plan)
                 .map(|built| (built, plan.plan))
         });
@@ -562,7 +556,7 @@ pub(crate) fn block_stream_programs(
         let built = subblocked
             .map(|(built, _)| built)
             .or_else(|| {
-                looped
+                k.looped
                     .then(|| block_stream_kernel_looped(layout, c, tiles, how, form))
                     .flatten()
             })
@@ -577,9 +571,9 @@ pub(crate) fn block_stream_programs(
                 );
                 (roles, Default::default())
             });
-        (Arc::new(built.0), Arc::new(built.1), held)
+        (keep.programs(built), held)
     });
-    if value.2.is_some() {
+    if value.1.is_some() {
         SUBBLOCKED_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     value

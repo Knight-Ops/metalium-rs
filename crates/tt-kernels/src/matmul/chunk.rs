@@ -3,7 +3,7 @@
 use super::layout::{plan_layout_route, Slots, Staging};
 use super::live_rows::LiveRows;
 use super::src_route::SrcRoute;
-use super::{matmul_roles_with, programs, Fidelity};
+use super::{programs, Fidelity};
 use crate::memo::MemoCache;
 use tt_isa::tile::L1Format;
 
@@ -40,14 +40,15 @@ pub fn chunk_fits_in(
     let Ok(layout) = plan_layout_route(tiles, in_fmt, staging, Slots::FP32) else {
         return false;
     };
-    let roles = programs(
+    let programs = programs(
         (tiles, staging),
         route,
         fidelity,
         layout.sems,
         LiveRows::All,
-        || matmul_roles_with(&layout.outputs, layout.sems, route.src_formats(), fidelity),
+        &layout.outputs,
     );
+    let roles = programs.roles();
     roles
         .iter()
         .all(|p| p.len() <= tt_isa::mailbox::PROGRAM_MAX as usize)

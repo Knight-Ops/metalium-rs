@@ -8,7 +8,7 @@ use tt_isa::dm::{record, TILE_SLOT};
 use super::alloc::DramAlloc;
 use super::eltwise::Eltwise;
 use super::error::{Result, TensorError};
-use super::programs::{kernel_step, placed_reduction, placed_run, sfpu_group, RowsOp, RunSlots};
+use super::programs::{placed_reduction, placed_run, sfpu_group, RowsOp, RunSlots};
 use super::work::{share_semaphore_init, Step, Work};
 use super::{DramTensor, Elem};
 
@@ -223,8 +223,8 @@ pub fn softmax_short_rows(
     ]
     .map(|n| l1.addr(n));
     let reduction = |op: ReduceOp, from: u64, to: u64| -> Result<Step> {
-        let (layout, roles, loops) = placed_reduction(op, per, valid, [from, to])?;
-        Ok(kernel_step(layout.init, roles, loops))
+        let (layout, programs) = placed_reduction(op, per, valid, [from, to])?;
+        Ok(Step::kernel(programs, layout.init, None))
     };
     // An element-wise kernel over the row's tiles, `b` with whether it is one column held once.
     let kernel = |op: RowsOp, b: Option<(u64, bool)>, c_at: Option<u64>, a_at: u64, to: u64| {
@@ -236,8 +236,8 @@ pub fn softmax_short_rows(
             c_at,
             out_at: to,
         };
-        let (layout, roles, loops) = placed_run(op, slots, fp32)?;
-        Ok::<_, TensorError>(kernel_step(layout.init, roles, loops))
+        let (layout, programs) = placed_run(op, slots, fp32)?;
+        Ok::<_, TensorError>(Step::kernel(programs, layout.init, None))
     };
     let out = DramTensor::alloc_elem(alloc, x.rows, x.cols, Elem::F32)?;
     let (rx, ro) = (x.tensor_ref(), out.tensor_ref());

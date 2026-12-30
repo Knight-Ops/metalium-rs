@@ -6,7 +6,7 @@ use tt_isa::dm::{record, TILE_SLOT};
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
-use super::programs::{kernel_step, placed_reduction, placed_run, RowsOp, RunSlots};
+use super::programs::{placed_reduction, placed_run, RowsOp, RunSlots};
 use super::work::{share_semaphore_init, Job, Step, Work};
 use super::{DramTensor, Elem};
 
@@ -148,8 +148,8 @@ pub(super) fn pick_normalize_jobs(
     ]
     .map(|n| l1.addr(n));
     let reduction = |from: u64, to: u64| -> Result<Step> {
-        let (layout, roles, loops) = placed_reduction(ReduceOp::Sum, 1, k as u32, [from, to])?;
-        Ok(kernel_step(layout.init, roles, loops))
+        let (layout, programs) = placed_reduction(ReduceOp::Sum, 1, k as u32, [from, to])?;
+        Ok(Step::kernel(programs, layout.init, None))
     };
     // An element-wise kernel over one tile: `b` a column held once, for a binary one.
     let kernel = |op: RowsOp, b: Option<u64>, a_at, to| -> Result<Step> {
@@ -161,8 +161,8 @@ pub(super) fn pick_normalize_jobs(
             c_at: None,
             out_at: to,
         };
-        let (layout, roles, loops) = placed_run(op, slots, Formats::FP32)?;
-        Ok(kernel_step(layout.init, roles, loops))
+        let (layout, programs) = placed_run(op, slots, Formats::FP32)?;
+        Ok(Step::kernel(programs, layout.init, None))
     };
     let empty = |what: &'static str| Step::List {
         what,

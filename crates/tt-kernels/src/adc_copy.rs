@@ -1,13 +1,15 @@
 //! Bit-preserving rectangular F32 copies using unpacker XY counters.
 //! Column boundaries are whole 16-datum faces; rows may start anywhere.
 use crate::{
+    code::Programs,
     datapath,
-    sfpu::kernel,
+    memo::KeptPrograms,
+    sfpu::kernel::{self, LayoutKey},
     tensor::{
         DramAlloc, DramTensor, Elem, OpPadding, Pad, PadNeed, Result, Step, TensorError, Work,
     },
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 use tt_isa::{
     adc::{self, Coordinates, Targets, Xy},
     backend::{self, Before, ConfigWords},
@@ -28,7 +30,9 @@ impl OpPadding for RectPadding {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+/// Rows of a face of the source, and where they go. `tile` is the source's tile, and to the kernel
+/// the slot it was read to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Run {
     tile: usize,
     face: usize,
@@ -105,11 +109,16 @@ fn cursor_rows(program: &mut Vec<Instruction>, mut input: usize, mut output: usi
     }
 }
 
-fn roles(
-    layout: &kernel::Layout,
-    sources: &BTreeMap<usize, usize>,
-    runs: &[Run],
-) -> [Vec<Instruction>; 3] {
+/// [`roles`] as a kernel's programs.
+fn rectangle_programs(layout: &kernel::Layout, runs: Vec<Run>) -> Programs {
+    static KEPT: KeptPrograms<(LayoutKey, Vec<Run>), Programs> =
+        KeptPrograms::new("ADC rectangle programs");
+    KEPT.get_or_build((layout.key(), runs), layout, |keep, (_, runs), layout| {
+        keep.plain(roles(layout, runs))
+    })
+}
+
+fn roles(layout: &kernel::Layout, runs: &[Run]) -> [Vec<Instruction>; 3] {
     let sems = layout.sems;
     // Clear before any unpack. Reversing the usual math/unpack handoff is
     // intentional: computed means cleared, unpacked means ready to pack.
@@ -127,7 +136,7 @@ fn roles(
     for run in runs {
         unpack.push(backend::wait_for_unpacker0(Before::CONFIG).unwrap());
         let mut words = ConfigWords::new();
-        let at = layout.a_at + sources[&run.tile] as u64 * TILE_SLOT + run.face as u64 * 1024;
+        let at = layout.a_at + run.tile as u64 * TILE_SLOT + run.face as u64 * 1024;
         datapath::unpack_config(&mut words, datapath::flat_descriptor(16).with_y_dim(16), at);
         // Input is sixteen contiguous datums per source face row. Output
         // channel Y selects one sixteen-datum Dst row (byte stride 64).
@@ -219,11 +228,14 @@ pub(crate) fn build(
     out.set_pad(RectPadding.produces(&[source]));
     let jobs = (0..out.grid()[0] * out.grid()[1])
         .map(|tile| {
-            let runs = runs(source, origin, dims, tile);
+            let mut runs = runs(source, origin, dims, tile);
             let mut sources = BTreeMap::new();
             for run in &runs {
                 let index = sources.len();
                 sources.entry(run.tile).or_insert(index);
+            }
+            for run in &mut runs {
+                run.tile = sources[&run.tile];
             }
             let mut read = Vec::new();
             for (&src, &index) in &sources {
@@ -255,13 +267,7 @@ pub(crate) fn build(
                     what: "ADC rectangle gather",
                     entries: read,
                 },
-                Step::Kernel {
-                    roles: Arc::new(roles(&layout, &sources, &runs)),
-                    init: layout.init.clone(),
-                    mop: Box::new([None; 3]),
-                    loops: Default::default(),
-                    half: None,
-                },
+                Step::kernel(rectangle_programs(&layout, runs), layout.init.clone(), None),
                 Step::List {
                     what: "ADC rectangle scatter",
                     entries: write,
@@ -291,9 +297,10 @@ mod tests {
                 panic!("gather")
             };
             assert!(entries.chunks_exact(3).all(|r| r[0][0] == record::READ_RUN));
-            let Step::Kernel { roles, .. } = &job[1] else {
+            let Step::Kernel { programs, .. } = &job[1] else {
                 panic!("kernel")
             };
+            let roles = programs.roles();
             let names: Vec<_> = roles[0].iter().map(|i| i.def().mnemonic()).collect();
             if runs.iter().any(|r| r.rows > 1) {
                 assert!(names.contains(&"INCADCXY"));
@@ -373,7 +380,7 @@ fn fragments(
 }
 
 fn plane_roles(layout: &kernel::Layout) -> [Vec<Instruction>; 3] {
-    let mut roles = roles(layout, &BTreeMap::new(), &[]);
+    let mut roles = roles(layout, &[]);
     let mut unpack = datapath::thread_config();
     unpack.extend(sync::take(layout.sems.computed, Before::UNPACKER));
     unpack.push(backend::wait_for_unpacker0(Before::CONFIG).unwrap());
@@ -450,7 +457,10 @@ pub(crate) fn build_planes(
     let zero = stage + TILE_SLOT;
     let out = DramTensor::alloc_elem(alloc, rows, cols, Elem::F32)?;
     out.set_pad(RectPadding.produces(&[source]));
-    let programs = Arc::new(plane_roles(&layout));
+    static KEPT: KeptPrograms<LayoutKey, Programs> = KeptPrograms::new("ADC plane programs");
+    let programs = KEPT.get_or_build(layout.key(), &layout, |keep, _, layout| {
+        keep.plain(plane_roles(layout))
+    });
     let mut jobs = Vec::new();
     for tile in 0..out.grid()[0] * out.grid()[1] {
         let fs = fragments(source, shape, origin, dims, tile);
@@ -515,13 +525,7 @@ pub(crate) fn build_planes(
                 what: "ADC plane gather",
                 entries: read,
             },
-            Step::Kernel {
-                roles: programs.clone(),
-                init: layout.init.clone(),
-                mop: Box::new([None; 3]),
-                loops: Default::default(),
-                half: None,
-            },
+            Step::kernel(programs.clone(), layout.init.clone(), None),
             Step::List {
                 what: "ADC plane scatter",
                 entries: write,
@@ -564,9 +568,10 @@ mod plane_tests {
                             covered[row * x + c] = true;
                         }
                     }
-                    let Step::Kernel { roles, .. } = &job[1] else {
+                    let Step::Kernel { programs, .. } = &job[1] else {
                         panic!("kernel")
                     };
+                    let roles = programs.roles();
                     let names: Vec<_> = roles[0].iter().map(|i| i.def().mnemonic()).collect();
                     assert_eq!(names.iter().filter(|&&n| n == "INCADCZW").count(), 56);
                     assert_eq!(names.iter().filter(|&&n| n == "ADDRCRZW").count(), 7);

@@ -1,22 +1,23 @@
 //! Explicit reduced-precision FPU pooling. These entry points never replace
 //! an F32 SFPU reduction implicitly. GMPOOL is not an IEEE max instruction.
-use std::sync::Arc;
-
 use crate::{
+    code::Programs,
     datapath::{self, Unpacker},
-    sfpu::kernel,
+    matmul::SrcRoute,
+    memo::KeptPrograms,
+    sfpu::kernel::{self, Layout, LayoutKey},
     tensor::{DramAlloc, DramTensor, Elem, Pad, Placement, Result, Step, TensorError, Work},
 };
 use tt_isa::{
     backend::{self, Before, ConfigWords},
     cfg::generated::alu,
     dm::{op, record},
-    isa::generated::encode,
+    isa::{generated::encode, Instruction},
     matrix::Banks,
     sync::{self, Unit},
 };
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PoolOp {
     Max,
     /// Diagnostic ArgMax bit: raw I32 output words. The measured packed
@@ -137,21 +138,18 @@ pub(crate) fn bf16_block(
     build(alloc, &a.placement, a.rows, a.cols, true, op)
 }
 
-fn build(
-    alloc: &mut DramAlloc,
-    placement: &Placement,
-    rows: usize,
-    cols: usize,
-    bf16: bool,
-    op: PoolOp,
-) -> Result<Work> {
-    if [rows, cols] != [16, 16] {
-        return Err(TensorError::Shape(
-            "FPU block pooling requires [16,16]".into(),
-        ));
-    }
-    let layout = kernel::plan_layout(1, kernel::Operands::Binary)
-        .map_err(|e| TensorError::Shape(e.to_string()))?;
+/// The programs that pool one block with `op`, its datums BF16 (`bf16`) or F32.
+fn pool_programs(op: PoolOp, bf16: bool, layout: &Layout) -> Programs {
+    static KEPT: KeptPrograms<(PoolOp, bool, LayoutKey), Programs> =
+        KeptPrograms::new("FPU pool programs");
+    KEPT.get_or_build(
+        (op, bf16, layout.key()),
+        layout,
+        |keep, &(op, bf16, _), layout| keep.plain(pool_roles(op, bf16, layout)),
+    )
+}
+
+fn pool_roles(op: PoolOp, bf16: bool, layout: &Layout) -> [Vec<Instruction>; 3] {
     let b_at = layout.b_at.expect("pool weights");
     let sems = layout.sems;
     let mut up = datapath::src_thread_config();
@@ -244,6 +242,26 @@ fn build(
         0,
     ));
     pack.extend(sync::post_after(Unit::Packer, sems.free));
+    [up, math, pack]
+}
+
+fn build(
+    alloc: &mut DramAlloc,
+    placement: &Placement,
+    rows: usize,
+    cols: usize,
+    bf16: bool,
+    op: PoolOp,
+) -> Result<Work> {
+    if [rows, cols] != [16, 16] {
+        return Err(TensorError::Shape(
+            "FPU block pooling requires [16,16]".into(),
+        ));
+    }
+    let layout = kernel::plan_layout(1, kernel::Operands::Binary)
+        .map_err(|e| TensorError::Shape(e.to_string()))?;
+    let b_at = layout.b_at.expect("pool weights");
+    let programs = pool_programs(op, bf16, &layout);
     let out = DramTensor::alloc_elem(
         alloc,
         1,
@@ -289,13 +307,7 @@ fn build(
                 what: "FPU pool gather",
                 entries: gather,
             },
-            Step::Kernel {
-                roles: Arc::new([up, math, pack]),
-                init: layout.init,
-                mop: Box::new([None; 3]),
-                loops: Default::default(),
-                half: None,
-            },
+            Step::kernel(programs, layout.init, None),
             Step::List {
                 what: "FPU pool scatter",
                 entries: scatter,
@@ -304,21 +316,18 @@ fn build(
     })
 }
 
-/// Explicit Src conversion followed by TRNSPSRCB on one face. Raw tensor
-/// materialization must continue using the byte-preserving copy route.
-pub(crate) fn transpose_block(
-    alloc: &mut DramAlloc,
-    input: &DramTensor,
-    route: crate::matmul::SrcRoute,
-) -> Result<Work> {
-    input.expect("Src transpose", Elem::F32)?;
-    if [input.rows, input.cols] != [16, 16] || route == crate::matmul::SrcRoute::Bf16FromBf16 {
-        return Err(TensorError::Shape(
-            "Src transpose requires a 16x16 F32 storage block and an F32 input route".into(),
-        ));
-    }
-    let layout = kernel::plan_layout(1, kernel::Operands::Unary)
-        .map_err(|e| TensorError::Shape(e.to_string()))?;
+/// The programs that transpose one face, its datums as `route` brings them into `SrcB`.
+fn transpose_programs(route: SrcRoute, layout: &Layout) -> Programs {
+    static KEPT: KeptPrograms<(SrcRoute, LayoutKey), Programs> =
+        KeptPrograms::new("Src transpose programs");
+    KEPT.get_or_build(
+        (route, layout.key()),
+        layout,
+        |keep, &(route, _), layout| keep.plain(transpose_roles(route, layout)),
+    )
+}
+
+fn transpose_roles(route: SrcRoute, layout: &Layout) -> [Vec<Instruction>; 3] {
     let sems = layout.sems;
     let mut up = datapath::src_thread_config();
     up.push(
@@ -382,6 +391,25 @@ pub(crate) fn transpose_block(
         0,
     ));
     pack.extend(sync::post_after(Unit::Packer, sems.free));
+    [up, math, pack]
+}
+
+/// Explicit Src conversion followed by TRNSPSRCB on one face. Raw tensor
+/// materialization must continue using the byte-preserving copy route.
+pub(crate) fn transpose_block(
+    alloc: &mut DramAlloc,
+    input: &DramTensor,
+    route: SrcRoute,
+) -> Result<Work> {
+    input.expect("Src transpose", Elem::F32)?;
+    if [input.rows, input.cols] != [16, 16] || route == SrcRoute::Bf16FromBf16 {
+        return Err(TensorError::Shape(
+            "Src transpose requires a 16x16 F32 storage block and an F32 input route".into(),
+        ));
+    }
+    let layout = kernel::plan_layout(1, kernel::Operands::Unary)
+        .map_err(|e| TensorError::Shape(e.to_string()))?;
+    let programs = transpose_programs(route, &layout);
     let out = DramTensor::alloc(alloc, 16, 16)?;
     out.set_pad(Pad::Undefined);
     let slot = input.placement.slot(0);
@@ -419,13 +447,7 @@ pub(crate) fn transpose_block(
                 what: "Src transpose gather",
                 entries: gather,
             },
-            Step::Kernel {
-                roles: Arc::new([up, math, pack]),
-                init: layout.init,
-                mop: Box::new([None; 3]),
-                loops: Default::default(),
-                half: None,
-            },
+            Step::kernel(programs, layout.init, None),
             Step::List {
                 what: "Src transpose scatter",
                 entries: scatter,

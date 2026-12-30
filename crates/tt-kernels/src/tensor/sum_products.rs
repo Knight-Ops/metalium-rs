@@ -8,6 +8,9 @@ use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
 use super::work::{runs, Step, Work};
 use super::{DramTensor, Elem};
+use crate::code::Programs;
+use crate::memo::KeptPrograms;
+use crate::sfpu::reduce::{LaneRun, ProductsLayout};
 
 /// Reads of the tiles whose GDDR slots are `slots` into L1 slots from `at` on, in as few reads as
 /// their placement allows: the tiles grouped by channel, each run of consecutive slots on one
@@ -101,10 +104,7 @@ pub fn sum_products_columns(
     x: &DramTensor,
     units: usize,
 ) -> Result<Work> {
-    use crate::sfpu::reduce::{
-        accumulate_products_of_column, finish, products_prior, products_requirements,
-        roles_products, Axis, ProductsLayout, ReduceOp,
-    };
+    use crate::sfpu::reduce::products_requirements;
     w.expect("a sum of products' matrix", Elem::F32)?;
     x.expect("a sum of products' columns", Elem::F32)?;
     if x.rows != w.rows || x.cols == 0 {
@@ -138,43 +138,8 @@ pub fn sum_products_columns(
         .map_err(|e| TensorError::Shape(e.to_string()))?;
     let l1 = crate::l1::Placed::new(req, plan, 0);
     let layout = ProductsLayout::placed(kq, &l1);
-    let fin = finish(ReduceOp::Sum, Axis::Rows);
     let out = DramTensor::alloc(alloc, if n == 1 { 1 } else { 32 * n }, w.cols)?;
     let ro = out.tensor_ref();
-    // The roles of chunk `k` of a column in half `h`, `x`'s column `j` broadcast, its tiles where
-    // `at` says.
-    let roles = |k: usize, h: usize, j: usize, at: &[[u64; 2]]| {
-        let tiles = chunks[k].clone();
-        let last = k + 1 == chunks.len();
-        let mut inputs = Vec::new();
-        if k > 0 {
-            inputs.push(products_prior());
-        }
-        for n in tiles.clone() {
-            let v = if n + 1 == rt { valid } else { 32 };
-            inputs.push(accumulate_products_of_column(
-                n == 0,
-                n + 1 == rt,
-                v,
-                (j % 32) as u32,
-            ));
-        }
-        let pack_at = if last {
-            layout.out_at
-        } else {
-            layout.prior_at[h ^ 1]
-        };
-        let no_finish: [tt_isa::isa::Instruction; 0] = [];
-        roles_products(
-            &layout,
-            h,
-            (k > 0).then_some(layout.prior_at[h]),
-            at,
-            pack_at,
-            &inputs,
-            if last { &fin } else { &no_finish },
-        )
-    };
     let mut jobs = Vec::new();
     for run in runs(n * ct, units, ct) {
         let mut steps = Vec::new();
@@ -194,7 +159,8 @@ pub fn sum_products_columns(
                 let (x_reads, x_at) = span_reads(&x_slots, layout.x_at[h])?;
                 gather.extend(x_reads);
                 let at: Vec<[u64; 2]> = w_at.into_iter().zip(x_at).map(|(w, x)| [w, x]).collect();
-                let (code, loops) = roles(k, h, j, &at);
+                let chunk = ProductsChunk::of(tiles, rt, valid);
+                let programs = products_programs(chunk, h, (j % 32) as u32, at, &layout);
                 let scatter = if k + 1 == chunks.len() {
                     vec![
                         [
@@ -218,13 +184,7 @@ pub fn sum_products_columns(
                         what: "products gather",
                         entries: gather,
                     },
-                    Step::Kernel {
-                        roles: Arc::new(code),
-                        init: layout.init.clone(),
-                        mop: Box::new([None; 3]),
-                        loops: Arc::new(loops),
-                        half: Some(h as u8),
-                    },
+                    Step::kernel(programs, layout.init.clone(), Some(h as u8)),
                     Step::List {
                         what: "products scatter",
                         entries: scatter,
@@ -261,10 +221,7 @@ fn sum_products_lanes(
     x: &DramTensor,
     units: usize,
 ) -> Result<Option<Work>> {
-    use crate::sfpu::reduce::{
-        finish, lane_runs, products_lanes_requirements, roles_products_lanes, Axis, ProductsLayout,
-        ReduceOp,
-    };
+    use crate::sfpu::reduce::{lane_runs, products_lanes_requirements};
     let n = x.cols;
     let [rt, ct] = w.grid();
     let valid = match (w.rows % 32) as u32 {
@@ -288,8 +245,6 @@ fn sum_products_lanes(
     let l1 = crate::l1::Placed::new(req, plan, 0);
     let layout = ProductsLayout::placed(kq, &l1);
     let prior_base = l1.addr("products prior");
-    let fin = finish(ReduceOp::Sum, Axis::Rows);
-    let no_finish: [tt_isa::isa::Instruction; 0] = [];
     let out = DramTensor::alloc(alloc, 32 * n, w.cols)?;
     let ro = out.tensor_ref();
     let subsets = 32 / lanes;
@@ -323,7 +278,6 @@ fn sum_products_lanes(
             let last = k + 1 == chunks.len();
             // The chunk's tiles, each in its own read, slot `i` of the half row `tiles.start + i`.
             let mut gather = Vec::with_capacity(2 * tiles.len());
-            let mut at = Vec::with_capacity(tiles.len());
             for (i, r) in tiles.clone().enumerate() {
                 let (wa, xa) = (
                     layout.w_at[h] + i as u64 * TILE_SLOT,
@@ -331,21 +285,10 @@ fn sum_products_lanes(
                 );
                 gather.extend(span_reads(&[w.tile(r, col)], wa)?.0);
                 gather.extend(span_reads(&[x.tile(r, g)], xa)?.0);
-                at.push([wa, xa]);
             }
             // One kernel takes all the job's columns, each from its own slot.
-            let (code, loops) = roles_products_lanes(
-                &layout,
-                h,
-                k > 0,
-                &at,
-                tiles.clone(),
-                rt,
-                valid,
-                &runs,
-                slots,
-                if last { &fin } else { &no_finish },
-            );
+            let chunk = ProductsChunk::of(tiles, rt, valid);
+            let programs = lanes_programs(chunk, h, &runs, slots, &layout);
             let scatter = if last {
                 order
                     .iter()
@@ -378,13 +321,11 @@ fn sum_products_lanes(
                     what: "products gather",
                     entries: gather,
                 },
-                Step::Kernel {
-                    roles: Arc::new(code),
-                    init: layout.init.clone(),
-                    mop: Box::new([None; 3]),
-                    loops: Arc::new(loops),
-                    half: Some(((steps.len() / 3) % 2) as u8),
-                },
+                Step::kernel(
+                    programs,
+                    layout.init.clone(),
+                    Some(((steps.len() / 3) % 2) as u8),
+                ),
                 Step::List {
                     what: "products scatter",
                     entries: scatter,
@@ -395,6 +336,121 @@ fn sum_products_lanes(
     }
     let desc = crate::graph::OpDesc::new("sum_products_columns", [w, x], [&out]);
     Ok(Some(Work { out, jobs, desc }))
+}
+
+/// What the programs of a chunk of a column's tile rows depend on.
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+struct ProductsChunk {
+    rows: usize,
+    /// It holds the column's first rows: it starts the sums that others continue.
+    first: bool,
+    /// It holds the last, of which this many rows are the matrix's: it finishes the sums.
+    last: Option<u32>,
+}
+
+impl ProductsChunk {
+    /// Tile rows `tiles` of `rt`, the last of which holds `valid` rows.
+    fn of(tiles: &std::ops::Range<usize>, rt: usize, valid: u32) -> Self {
+        ProductsChunk {
+            rows: tiles.len(),
+            first: tiles.start == 0,
+            last: (tiles.end == rt).then_some(valid),
+        }
+    }
+
+    fn finish(self) -> Vec<tt_isa::isa::Instruction> {
+        use crate::sfpu::reduce::{finish, Axis, ReduceOp};
+        match self.last {
+            Some(_) => finish(ReduceOp::Sum, Axis::Rows),
+            None => Vec::new(),
+        }
+    }
+}
+
+/// The programs of `chunk` in half `h` of `layout`, column `column` of `x`'s tiles broadcast, its tile
+/// pairs at `at`.
+fn products_programs(
+    chunk: ProductsChunk,
+    h: usize,
+    column: u32,
+    at: Vec<[u64; 2]>,
+    layout: &ProductsLayout,
+) -> Programs {
+    /// The layout by its chunks' most tile rows.
+    type Key = (ProductsChunk, usize, u32, Vec<[u64; 2]>, usize);
+    static KEPT: KeptPrograms<Key, Programs> = KeptPrograms::new("sum of products programs");
+    let key = (chunk, h, column, at, layout.kq);
+    KEPT.get_or_build(key, layout, |keep, k, layout| {
+        use crate::sfpu::reduce::{accumulate_products_of_column, products_prior, roles_products};
+        let &(chunk, h, column, ref at, _) = k;
+        let mut inputs = Vec::new();
+        if !chunk.first {
+            inputs.push(products_prior());
+        }
+        for n in 0..chunk.rows {
+            let last = chunk.last.filter(|_| n + 1 == chunk.rows);
+            inputs.push(accumulate_products_of_column(
+                chunk.first && n == 0,
+                last.is_some(),
+                last.unwrap_or(32),
+                column,
+            ));
+        }
+        let pack_at = match chunk.last {
+            Some(_) => layout.out_at,
+            None => layout.prior_at[h ^ 1],
+        };
+        let prior = (!chunk.first).then_some(layout.prior_at[h]);
+        keep.programs(roles_products(
+            layout,
+            h,
+            prior,
+            at,
+            pack_at,
+            &inputs,
+            &chunk.finish(),
+        ))
+    })
+}
+
+/// The programs of `chunk` in half `h` of `layout` for the columns of `runs`, their sums in the slots
+/// from `slots` on.
+fn lanes_programs(
+    chunk: ProductsChunk,
+    h: usize,
+    runs: &[LaneRun],
+    slots: u64,
+    layout: &ProductsLayout,
+) -> Programs {
+    /// The layout by its chunks' most tile rows.
+    type Key = (ProductsChunk, usize, [Option<LaneRun>; 2], u64, usize);
+    static KEPT: KeptPrograms<Key, Programs> = KeptPrograms::new("sums of products programs");
+    let two = [runs.first().copied(), runs.get(1).copied()];
+    let key = (chunk, h, two, slots, layout.kq);
+    KEPT.get_or_build(key, layout, |keep, k, layout| {
+        let &(chunk, h, runs, slots, _) = k;
+        let runs: Vec<LaneRun> = runs.into_iter().flatten().collect();
+        let tile = |base: u64, i: usize| base + i as u64 * TILE_SLOT;
+        let at: Vec<[u64; 2]> = (0..chunk.rows)
+            .map(|i| [tile(layout.w_at[h], i), tile(layout.x_at[h], i)])
+            .collect();
+        // Any rows of a matrix that start and end as the chunk does.
+        let start = usize::from(!chunk.first);
+        let rows = start..start + chunk.rows;
+        let rt = rows.end + usize::from(chunk.last.is_none());
+        keep.programs(crate::sfpu::reduce::roles_products_lanes(
+            layout,
+            h,
+            !chunk.first,
+            &at,
+            rows,
+            rt,
+            chunk.last.unwrap_or(32),
+            &runs,
+            slots,
+            &chunk.finish(),
+        ))
+    })
 }
 
 /// The most tile rows a chunk of [`sum_products_rows`] takes.

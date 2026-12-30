@@ -10,22 +10,9 @@ use super::segments::{fill_generations, Segment};
 use super::tuning::prefetch_cap;
 use super::{HostStage, QueuedList, Session, UNREPAIRED_SCATTERED};
 use crate::dm::DataMover;
-use crate::runtime::{self, Kernel, Schedule};
+use crate::runtime;
 use crate::tensor::TensorError;
 use crate::trace::TraceError;
-
-/// The kernel a segment's lists run: its first `KERNEL` entry's roles (`Session::enqueue_segment`).
-fn segment_kernel(seg: &Segment) -> Option<Kernel<'_>> {
-    seg.kernel_roles.first().map(|roles| {
-        let [unpack, math, pack] = &**roles;
-        Kernel {
-            restores_semaphores: true,
-            mop: seg.mop,
-            loops: [&seg.loops[0], &seg.loops[1], &seg.loops[2]],
-            ..Kernel::new([unpack, math, pack], Schedule::Concurrent(&seg.init))
-        }
-    })
-}
 
 impl<T: Transport> Session<T> {
     /// Start unit `u`'s roles and mover if they are not running.
@@ -338,7 +325,7 @@ impl<T: Transport> Session<T> {
                     // A capture's setup runs from the program cache as well (`enqueue_segment`):
                     // its program reserved too, whether or not the tile will need it then.
                     if placed.is_ok() && self.capture.is_some() {
-                        placed = match segment_kernel(seg).map(|k| runtime::setup_program(&k)) {
+                        placed = match seg.kernel().map(|k| runtime::setup_program(&k)) {
                             Some(Ok(Some(setup))) => self.place_program(u, &setup).map(|_| ()),
                             Some(Err(e)) => Err(e.into()),
                             _ => Ok(()),
@@ -363,7 +350,7 @@ impl<T: Transport> Session<T> {
         seg: &Segment,
         budget: u64,
     ) -> Result<(), TensorError> {
-        if self.capture.is_some() && !seg.kernel_roles.is_empty() && !seg.resident {
+        if self.capture.is_some() && !seg.programs.is_empty() && !seg.resident {
             return Err(TraceError::NotResident.into());
         }
         let start = self.mark();
@@ -376,7 +363,7 @@ impl<T: Transport> Session<T> {
         // a drain unpins every program, and those placed for this list must
         // stay pinned until it has run -- the next placement would otherwise
         // be free to evict them under it.
-        let kernel = segment_kernel(seg);
+        let kernel = seg.kernel();
         let start = self.mark();
         if let Some(kernel) = &kernel {
             let idle = {
@@ -395,7 +382,7 @@ impl<T: Transport> Session<T> {
         }
         let start = self.mark();
         if seg.streaming && seg.entries[0][3] == 2 {
-            self.pipelined += seg.kernel_roles.len() as u64;
+            self.pipelined += seg.programs.len() as u64;
         }
         let mut entries = seg.entries.clone();
         if seg.resident && !seg.kernels.is_empty() {
@@ -439,7 +426,7 @@ impl<T: Transport> Session<T> {
         if self.capture.is_some() {
             if let Err(e) = self.capture_segment(u, seg, &entries) {
                 let r = self.units[u].resident.as_mut().unwrap();
-                if !seg.kernel_roles.is_empty() {
+                if !seg.programs.is_empty() {
                     let _ = r.reserved_done(&mut self.dev, false);
                 }
                 return Err(e);
@@ -468,25 +455,25 @@ impl<T: Transport> Session<T> {
         let number = match enqueued {
             Ok(n) => n,
             Err(e) => {
-                if !seg.kernel_roles.is_empty() {
+                if !seg.programs.is_empty() {
                     let _ = r.reserved_done(dev, false);
                 }
                 return Err(e.into());
             }
         };
         unit.queued.push_back(QueuedList {
-            roles: !seg.kernel_roles.is_empty(),
+            roles: !seg.programs.is_empty(),
             number,
-            kernels: !seg.kernel_roles.is_empty(),
+            kernels: !seg.programs.is_empty(),
             what: seg.what,
         });
         unit.lists += 1;
         unit.steps += seg.steps;
-        if seg.streaming && seg.kernel_roles.is_empty() {
+        if seg.streaming && seg.programs.is_empty() {
             self.dataflow.transfer_packets += 1;
         } else if seg.streaming {
             self.dataflow.regions += 1;
-            self.dataflow.batches += seg.kernel_roles.len() as u64;
+            self.dataflow.batches += seg.programs.len() as u64;
             for entry in seg
                 .entries
                 .iter()

@@ -738,7 +738,9 @@ fn a_placed_head_s_rows_land_where_its_item_says() {
             o_step: [1, 0],
             out: [batch, heads * d],
         };
-        let out = op(&mut s, &q, &placed, place).unwrap();
+        let out = tt_tests::kept::runs_again(&mut s, "attention over rows", |s| {
+            op(s, &q, &placed, place).unwrap()
+        });
         let got: Vec<u32> = s
             .download(&out)
             .unwrap()

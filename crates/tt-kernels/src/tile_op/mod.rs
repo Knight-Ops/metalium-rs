@@ -17,10 +17,10 @@
 
 use std::sync::Arc;
 
+use crate::code::Programs;
 use tt_isa::dm::record::TensorRef;
 use tt_isa::format::TileFormat;
 use tt_isa::frontend::mop::MopConfig;
-use tt_isa::isa::Instruction;
 
 use crate::runtime::SemaphoreInit;
 use crate::tensor::{DramAlloc, DramTensor, Elem, Overlap, Result, TensorError, Work};
@@ -54,7 +54,7 @@ pub(crate) mod golden;
 
 /// A kernel's role programs and the half of its double-buffered pair ([`kernels_of`]).
 #[cfg(test)]
-pub(crate) type KernelOf = (std::sync::Arc<[Vec<Instruction>; 3]>, Option<u8>);
+pub(crate) type KernelOf = (Programs, Option<u8>);
 
 /// A product's kernels (each one's role programs and half) as a multiset, for tests comparing a
 /// product before and after an operand-reuse pass: ordered by a hash of each one's instruction
@@ -67,20 +67,22 @@ pub(crate) fn kernels_of(jobs: &[crate::tensor::Job]) -> Vec<KernelOf> {
         .iter()
         .flatten()
         .filter_map(|s| match s {
-            crate::tensor::Step::Kernel { roles, half, .. } => Some((roles.clone(), *half)),
+            crate::tensor::Step::Kernel { programs, half, .. } => Some((programs.clone(), *half)),
             _ => None,
         })
         .collect();
     let mut seen = std::collections::HashMap::new();
-    k.sort_by_cached_key(|(roles, half)| {
-        let at = std::sync::Arc::as_ptr(roles) as *const () as usize;
-        let h = *seen.entry(at).or_insert_with(|| {
+    k.sort_by_cached_key(|(programs, half)| {
+        let h = *seen.entry(programs.id()).or_insert_with(|| {
             let mix = |h: u64, w: u64| (h ^ w).wrapping_mul(0x0100_0000_01b3);
-            roles.iter().fold(0xcbf2_9ce4_8422_2325, |h, role| {
-                role.iter().fold(mix(h, role.len() as u64), |h, i| {
-                    mix(h, u64::from(i.word()))
+            programs
+                .roles()
+                .iter()
+                .fold(0xcbf2_9ce4_8422_2325, |h, role| {
+                    role.iter().fold(mix(h, role.len() as u64), |h, i| {
+                        mix(h, u64::from(i.word()))
+                    })
                 })
-            })
         });
         (h, *half)
     });
@@ -269,8 +271,7 @@ pub struct RunCode {
     pub resident: Option<(std::ops::Range<usize>, u64)>,
     pub mop: [Option<MopConfig>; 3],
     pub init: Vec<SemaphoreInit>,
-    pub roles: Arc<[Vec<Instruction>; 3]>,
-    pub loops: Arc<[Vec<crate::code::Loop>; 3]>,
+    pub programs: Programs,
 }
 
 /// What the passes ask a body for, one run at a time.

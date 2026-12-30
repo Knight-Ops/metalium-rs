@@ -292,7 +292,7 @@ fn block_stream_programs_fit(
     });
     (0..2).all(|c| {
         orders.iter().all(|layout| {
-            let (roles, loops, _) = matmul::block_stream_programs(
+            let (programs, _) = matmul::block_stream_programs(
                 layout,
                 c,
                 layout.tiles,
@@ -300,12 +300,8 @@ fn block_stream_programs_fit(
                 matmul::KernelForm::PLAIN,
                 dst.as_ref(),
             );
-            roles.iter().zip(loops.iter()).all(|(p, l)| {
-                let code = crate::code::Code {
-                    ins: p.clone(),
-                    loops: l.clone(),
-                };
-                code.stored().is_ok_and(|(words, _)| {
+            (0..3).all(|t| {
+                programs.code(t).stored().is_ok_and(|(words, _)| {
                     words.len() <= tt_isa::mailbox::PROGRAM_MAX as usize
                         && crate::program_cache::admitted(words.len())
                 })

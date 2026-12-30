@@ -104,7 +104,9 @@ pub use probes::{
     RowStatProbe, UNREPAIRED_ROOM, UNREPAIRED_SCATTERED, UNREPAIRED_SEGMENTS,
 };
 pub use program_bytes::{program_meter, program_meter_busiest};
-pub use programs::{fused_placements, probe_fuse_mutation, probe_last_fused_at, FUSE_MIN_WORDS};
+pub use programs::{
+    fused_placements, probe_fuse_mutation, probe_last_fused_at, rebuilt_programs, FUSE_MIN_WORDS,
+};
 pub(crate) use recovery::RESET_BUDGET;
 pub use recovery::{reset_thread_state, reset_tile, restart_roles, unwedge_tile};
 pub use snapshot::{ReadSnapshot, Snapshot, SNAPSHOT_VERSION};

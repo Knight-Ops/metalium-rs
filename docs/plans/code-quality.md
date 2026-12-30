@@ -107,7 +107,8 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
     repeat twelve arguments six times, a struct of what is asked.
   - Two argument lists stay for `burn-tt`'s card server, until it takes the types: `Session::attention_rows_with` and
     `Session::matmul_dram_as`. `prng::role::UNIT` too.
-  - Print `memo::counts()` with `TT_HOST_TIMES` at the end of a serving run. Only a cache that keeps growing gets a bound.
+  - Print `memo::counts()` with `TT_HOST_TIMES` at the end of a serving run. Those of kernel
+    programs have a bound (`memo::MOST`); another gets one only if it keeps growing.
 - **Gate:** `cargo test -p tt-kernels`, clippy clean.
 
 ### `W1.E` — `xtask`: what other work's files still do by themselves
@@ -141,10 +142,6 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 - **Scope:**
   - Encapsulate `DramTensor` fields (`rows`, `cols`, `elem`, `placement`) behind accessors + validated constructors and add RAII `ScopedDramTensor` guard.
   - Adopt `free_list::IntervalFreeList`, `memo::MemoCache` (replacing 5 unbounded caches), and `KernelConfig` (removing panics on `TT_OPERAND_REUSE`/`TT_MATMUL_BLOCK`).
-  - Keep every op's programs for the process, as `programs::placed_run` and `placed_reduction` do. Built on every call
-    still: `argmax.rs`, `top_k.rs`, `scan.rs`, `sum_products.rs`, integer division (`eltwise.rs`), a long sum's chunks
-    and a split reduction (`reduce.rs`), a split row statistic (`row_statistic.rs`). Each goes into the test
-    `tensor/tests/kept_programs.rs`.
   - Introduce `MatmulPrefetchSpec`/`RowStatSpec` removing 22 `too_many_arguments`.
   - Split `softmax_short_rows` (`softmax_short.rs`, 369L), `row_statistic_apply_from` (`row_normalize.rs`, 364L), `gather_rows` (`gather.rs`, 336L), and `matmul_dram` (`matmul_dram.rs`, 316L).
   - Gate 18 `PROBE_*` statics behind `test-probes`; wrap global `MEASURED`/`DISK` condvar state (`matmul_dram/{measured,thin,choices_file}.rs`) in `BlockChoiceStore`.
@@ -154,7 +151,6 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 - **Owned files:** `crates/tt-kernels/src/sfpu/**`.
 - **Scope:**
   - Outside `sfpu/` an operation is still a `u32`: `tensor::Eltwise`, `tensor/padding.rs` (`zero_at_zero` and `produces`, both with a wildcard) and burn-tt. Move them to `sfpu::op_kind::SfpuOp`, then drop the `u32` functions of `sfpu/ops.rs` and `sfpu/ops/dispatch.rs`, which only convert.
-  - Adopt `MemoCache` in `chain.rs` and `sort.rs`.
   - The gates' negative controls in `sfpu/solve.rs` and `sfpu/reduce/math.rs` (`probe_*`) are `thread_local!` flags a gate sets around a `Session` call: pass them down with the typed probes of `W2.E`.
 - **Gate:** `cargo test -p tt-kernels` + SFPU simulator gates.
 
@@ -174,7 +170,7 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
   - Unify the duplicated `Slots`/`plan_slots`/`fits`/`deal`/`kv_route` of `attention/plan.rs`, `attention_bounded.rs`, `attention_bounded/shape.rs` and `chosen_attention.rs`, and the 8 `shape_error`/`error`, which differ in their prefix.
   - The split is in: `attention/{probe,plan,kernels,rows,partials,online}.rs`, `attention_bounded/{exp,shape,roles,share,merge,reference}.rs`, `delta_blocks/{raw,raw_kernels,split}.rs`, `hyper_fused/{norm_kernels,stream_norm,read_mix}.rs`, `index/{pick,select,dense,scatter}.rs`, `sandwich/{programs,boundary,reference}.rs`. The other owned files do one job each and stay whole.
   - Decompose `moe_grouped_fused` (704L, 18 params), `build_kernels` (613L), `block_roles` (461L), `attention_rows_into` (456L, 16 params), `attention_partials` (393L, 14 params), `stream_norm` (334L), `hyper_read_mix` (328L), `attention_bounded` (286L, 14 params), `attention_online` (284L), and `delta_blocks_split` (261L).
-  - Replace all `too_many_arguments`/`type_complexity` allows and 3-`bool` `mix_accum_roles` with typed `*Spec` structs; replace raw `u8`/`u32` probe bitmasks and 6 global caches with typed probes and `MemoCache`.
+  - Replace all `too_many_arguments`/`type_complexity` allows and 3-`bool` `mix_accum_roles` with typed `*Spec` structs; replace raw `u8`/`u32` probe bitmasks with typed probes.
 - **Gate:** `cargo test -p tt-kernels` + attention/MoE/delta simulator gates.
 
 ### `W2.F` — Compiler, graph, residency, barriers & program cache

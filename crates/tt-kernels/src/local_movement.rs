@@ -1,11 +1,13 @@
 //! Exclusive T0 L1 movement, carried by ordinary serialized ownership jobs.
 //! B/NC use software NoC movers. No firmware/host TDMA-RISC users exist in this
 //! stack; bring-up completes before these jobs. Never opt into staging overlap.
+use std::sync::Arc;
+
 use crate::{
     l1::{Buf, Plan, Requirements},
+    memo::KeptPrograms,
     tensor::{Job, Placement, Result, Step, TensorError},
 };
-use std::sync::Arc;
 use tt_isa::{
     backend::{self, Before, ConfigWords},
     cfg::generated::{thcon, thread},
@@ -198,7 +200,7 @@ impl Local {
         }
         Ok(())
     }
-    fn finish(mut self) -> Arc<[Vec<Instruction>; 3]> {
+    fn finish(mut self) -> [Vec<Instruction>; 3] {
         self.program
             .push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
         self.program
@@ -208,7 +210,7 @@ impl Local {
         // ownership to T0, then block publication until T0 drained both engines.
         let mut publish = vec![sync::post(self.ready)];
         publish.extend(sync::take(self.done, Before::EVERYTHING));
-        Arc::new([self.program, vec![], publish])
+        [self.program, vec![], publish]
     }
 }
 fn transfer(range: tt_isa::dram::DramRange, read: bool, l1: u64, bytes: u32) -> [u32; 8] {
@@ -222,6 +224,53 @@ fn transfer(range: tt_isa::dram::DramRange, read: bool, l1: u64, bytes: u32) -> 
         0,
         0,
     ]
+}
+/// What a tile's kernel does, and what decides its programs.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TileMove {
+    elem_bytes: u64,
+    /// The tile's valid rows and columns, copied into a zeroed tile; `None`: only the zeros.
+    valid: Option<[usize; 2]>,
+}
+
+struct TileKernel {
+    source_at: u64,
+    dest_at: u64,
+    step: Step,
+}
+
+fn tile_kernel(of: TileMove) -> Result<Arc<TileKernel>> {
+    static KEPT: KeptPrograms<TileMove, Arc<TileKernel>> = KeptPrograms::new("XMOV programs");
+    KEPT.get_or_try_build(of, (), |keep, of, ()| {
+        let whole = 1024 * of.elem_bytes;
+        let mut local = Local::new(whole + 64)?;
+        let (source, dest) = (local.source, local.dest);
+        match of.valid {
+            Some([32, 32]) => {
+                local.transfer(Some((source, TILE_DATA)), (dest, TILE_DATA), whole)?;
+            }
+            _ => local.transfer(None, (dest, TILE_DATA), whole)?,
+        }
+        if let Some([height, width]) = of.valid.filter(|v| *v != [32, 32]) {
+            let [height, width] = [height, width].map(|n| n as u64);
+            for (face, row) in (0..4).flat_map(|f| (0..16).map(move |r| (f, r))) {
+                if face / 2 * 16 + row >= height || face % 2 * 16 >= width {
+                    continue;
+                }
+                let offset = TILE_DATA + (face * 256 + row * 16) * of.elem_bytes;
+                let length = (width - face % 2 * 16).min(16) * of.elem_bytes;
+                local.transfer(Some((source, offset)), (dest, offset), length)?;
+            }
+        }
+        let [source_at, dest_at] = [source, dest].map(|b| local.plan.addr(b));
+        let init = local.plan.semaphore_init();
+        let step = Step::kernel(keep.plain(local.finish()), init, None);
+        Ok(Arc::new(TileKernel {
+            source_at,
+            dest_at,
+            step,
+        }))
+    })
 }
 pub(crate) fn jobs(
     source: Option<&Placement>,
@@ -239,36 +288,13 @@ pub(crate) fn jobs(
     let slot = 1024 * elem_bytes + 64;
     let mut jobs = Vec::with_capacity(count);
     for tile in 0..count {
-        let mut local = Local::new(slot)?;
-        let src = local.plan.addr(local.source);
-        let dst = local.plan.addr(local.dest);
         let height = (dims[0] - tile / dims[1].div_ceil(32) * 32).min(32);
         let width = (dims[1] - tile % dims[1].div_ceil(32) * 32).min(32);
-        if source.is_some() && height == 32 && width == 32 {
-            local.transfer(
-                Some((local.source, TILE_DATA)),
-                (local.dest, TILE_DATA),
-                1024 * elem_bytes,
-            )?;
-        } else {
-            local.transfer(None, (local.dest, TILE_DATA), 1024 * elem_bytes)?;
-            if source.is_some() {
-                for face in 0..4u64 {
-                    for row in 0..16u64 {
-                        if face / 2 * 16 + row >= height as u64 || face % 2 * 16 >= width as u64 {
-                            continue;
-                        }
-                        let offset = TILE_DATA + (face * 256 + row * 16) * elem_bytes;
-                        let length = (width as u64 - face % 2 * 16).min(16) * elem_bytes;
-                        local.transfer(
-                            Some((local.source, offset)),
-                            (local.dest, offset),
-                            length,
-                        )?;
-                    }
-                }
-            }
-        }
+        let kernel = tile_kernel(TileMove {
+            elem_bytes,
+            valid: source.map(|_| [height, width]),
+        })?;
+        let (src, dst) = (kernel.source_at, kernel.dest_at);
         let mut job = vec![];
         job.push(Step::List {
             what: "XMOV gather",
@@ -276,14 +302,7 @@ pub(crate) fn jobs(
                 vec![transfer(source.slot(tile), true, src, slot as u32)]
             }),
         });
-        let init = local.plan.semaphore_init();
-        job.push(Step::Kernel {
-            roles: local.finish(),
-            init,
-            mop: Box::new([None; 3]),
-            loops: Default::default(),
-            half: None,
-        });
+        job.push(kernel.step.clone());
         job.push(Step::List {
             what: "XMOV scatter",
             entries: vec![transfer(
@@ -427,7 +446,10 @@ mod tests {
                     .unwrap();
                     for (tile, job) in work.iter().enumerate() {
                         let Step::Kernel {
-                            roles, init, half, ..
+                            programs,
+                            init,
+                            half,
+                            ..
                         } = &job[1]
                         else {
                             panic!("kernel")
@@ -446,7 +468,7 @@ mod tests {
                             .map(|i| ((i * 37 + tile * 19) % 251) as u8)
                             .collect();
                         memory[src..src + slot].copy_from_slice(&source);
-                        model(&roles[0], &mut memory);
+                        model(&programs.roles()[0], &mut memory);
                         let mut want = vec![0; 1024 * bytes as usize];
                         if copy {
                             for r in 0..32 {

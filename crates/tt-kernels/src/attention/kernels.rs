@@ -9,19 +9,34 @@ use super::online::{online_trim, OnlineTrim, ONLINE_STEPS};
 use super::plan::{bytes_needed, plan_slots};
 use super::{shape_error, Softmax};
 use crate::matmul::{self, Fidelity, LiveRows, OutputTile, SrcRoute, Staging};
-use crate::memo::PlannedMemo;
+use crate::memo::{Keep, KeptPrograms, Scalar};
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::{kind_sfpu, Broadcast};
 use crate::sfpu::reduce::{self, ReduceOp};
 use crate::sfpu::Scope;
 use crate::tensor::{Result, Step, TensorError};
 
-/// The kernels of a job of `g` heads, memoised: they name only L1 addresses, so every job of
+/// What decides the kernels of a job of `heads` heads.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct JobKernels {
+    /// The key's, the positions' and the values' tiles.
+    tiles: [usize; 3],
+    heads: usize,
+    rows: usize,
+    scale: Scalar,
+    route: SrcRoute,
+    fidelity: Fidelity,
+    unpack_b: bool,
+    softmax: Softmax,
+    trim: OnlineTrim,
+}
+
+/// The kernels of a job of `heads` heads: they name only L1 addresses, so every job of
 /// every step with the same tiles, heads, rows and scale shares them.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn kernels(
     tiles: [usize; 3],
-    g: usize,
+    heads: usize,
     rows: usize,
     scale: f32,
     route: SrcRoute,
@@ -29,45 +44,36 @@ pub(super) fn kernels(
     unpack_b: bool,
     softmax: Softmax,
 ) -> Result<Arc<Vec<Step>>> {
-    type Key = (
-        [usize; 3],
-        usize,
-        usize,
-        u32,
-        SrcRoute,
-        Fidelity,
-        bool,
-        Softmax,
-        OnlineTrim,
-    );
-    static MEMO: PlannedMemo<Key, Arc<Vec<Step>>> = PlannedMemo::new("attention kernels");
-    let key = (
+    static KEPT: KeptPrograms<JobKernels, Arc<Vec<Step>>> = KeptPrograms::new("attention kernels");
+    let job = JobKernels {
         tiles,
-        g,
+        heads,
         rows,
-        scale.to_bits(),
+        scale: scale.into(),
         route,
         fidelity,
         unpack_b,
         softmax,
-        online_trim(scale),
-    );
-    MEMO.get_or_try_build(key, || {
-        build_kernels(tiles, g, rows, scale, route, fidelity, unpack_b, softmax).map(Arc::new)
+        trim: online_trim(scale),
+    };
+    KEPT.get_or_try_build(job, (), |keep, job, ()| {
+        build_kernels(keep, job).map(Arc::new)
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_kernels(
-    [kt, nt, dvt]: [usize; 3],
-    g: usize,
-    rows: usize,
-    scale: f32,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    unpack_b: bool,
-    softmax: Softmax,
-) -> Result<Vec<Step>> {
+fn build_kernels(keep: &Keep, job: &JobKernels) -> Result<Vec<Step>> {
+    let &JobKernels {
+        tiles: [kt, nt, dvt],
+        heads: g,
+        rows,
+        scale,
+        route,
+        fidelity,
+        unpack_b,
+        softmax,
+        trim,
+    } = job;
+    let scale = scale.get();
     let kv_slot = route.b_slot();
     let at = plan_slots([kt, nt, dvt], g, kv_slot, softmax)
         .ok_or_else(|| shape_error("the job does not fit L1"))?;
@@ -99,10 +105,9 @@ fn build_kernels(
             },
         );
         Ok::<_, TensorError>(Step::Kernel {
-            roles: Arc::new(roles),
+            programs: keep.plain(roles),
             init: layout.init,
             mop: Box::new(mop),
-            loops: Default::default(),
             half: None,
         })
     };
@@ -137,14 +142,8 @@ fn build_kernels(
             sems: planned.sems,
             init: planned.init,
         };
-        let (roles, loops) = sk::roles_code(&layout, operands, &code);
-        Ok::<_, TensorError>(Step::Kernel {
-            roles: Arc::new(roles),
-            init: layout.init,
-            mop: Box::new([None; 3]),
-            loops: Arc::new(loops),
-            half: None,
-        })
+        let programs = keep.programs(sk::roles_code(&layout, operands, &code));
+        Ok::<_, TensorError>(Step::kernel(programs, layout.init, None))
     };
     // What every step computes of a tile: the head's rows.
     let live_rows = Scope::rows(rows as u32);
@@ -173,14 +172,8 @@ fn build_kernels(
             sems: planned.sems,
             init: planned.init,
         };
-        let (roles, loops) = sk::roles_code(&layout, operands, &code);
-        Ok::<_, TensorError>(Step::Kernel {
-            roles: Arc::new(roles),
-            init: layout.init,
-            mop: Box::new([None; 3]),
-            loops: Arc::new(loops),
-            half: None,
-        })
+        let programs = keep.programs(sk::roles_code(&layout, operands, &code));
+        Ok::<_, TensorError>(Step::kernel(programs, layout.init, None))
     };
     // [`sfpu_over`] the head's rows, in a job of one head.
     let sfpu_on =
@@ -222,14 +215,8 @@ fn build_kernels(
             sems: planned.sems,
             init: planned.init,
         };
-        let (roles, loops) = sk::roles_code(&layout, operands, &code);
-        Ok::<_, TensorError>(Step::Kernel {
-            roles: Arc::new(roles),
-            init: layout.init,
-            mop: Box::new([None; 3]),
-            loops: Arc::new(loops),
-            half: None,
-        })
+        let programs = keep.programs(sk::roles_code(&layout, operands, &code));
+        Ok::<_, TensorError>(Step::kernel(programs, layout.init, None))
     };
     let program = |scope: Scope, kind: u32| {
         crate::sfpu::ops::code_over(kind, [0.0, 0.0], Broadcast::None, scope)
@@ -287,13 +274,8 @@ fn build_kernels(
             .ok_or_else(|| shape_error("a reduction's clamp is no exact kind"))?;
             fin.extend(clamp);
         }
-        Ok::<_, TensorError>(Step::Kernel {
-            roles: Arc::new(reduce::roles(&layout, &inputs, &fin)),
-            init: layout.init,
-            mop: Box::new([None; 3]),
-            loops: Default::default(),
-            half: None,
-        })
+        let programs = keep.plain(reduce::roles(&layout, &inputs, &fin));
+        Ok::<_, TensorError>(Step::kernel(programs, layout.init, None))
     };
     // `O = P V`: `P` is the division's output, `K` tile `kk` of head `i`'s output tile `j` its
     // value tile `(kk, j)`.
@@ -325,7 +307,6 @@ fn build_kernels(
         let gn = g * nt;
         // The trim ([`OnlineTrim`]): with the scale folded into the queries, the products land in
         // `t`, where the scale's step would have put the scaled scores.
-        let trim = online_trim(scale);
         let scores = if trim.fold_scale { at.t } else { at.s };
         // One block of keys and values for every head.
         let qk = (0..g)

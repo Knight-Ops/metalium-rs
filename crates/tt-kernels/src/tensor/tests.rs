@@ -79,8 +79,8 @@ pub(super) fn stream(job: &Job) -> Vec<Result<[u32; 8], Vec<u32>>> {
                 }
                 after_list = true;
             }
-            Step::Kernel { roles, init, .. } => {
-                let mut k: Vec<u32> = roles.iter().map(|p| p.len() as u32).collect();
+            Step::Kernel { programs, init, .. } => {
+                let mut k: Vec<u32> = programs.roles().iter().map(|p| p.len() as u32).collect();
                 k.extend(
                     init.iter()
                         .flat_map(|(s, v, m)| [s.index() as u32, *v as u32, *m as u32]),

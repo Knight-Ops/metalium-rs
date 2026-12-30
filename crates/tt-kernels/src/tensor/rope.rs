@@ -6,7 +6,7 @@ use tt_isa::dm::{record, TILE_SLOT};
 use super::alloc::DramAlloc;
 use super::eltwise::{bf16_result, eltwise_rows, result_elem, BlockOperand};
 use super::error::{Result, TensorError};
-use super::programs::{kernel_step, placed_run, RowsOp, RunSlots, SfpuPrograms};
+use super::programs::{placed_run, RowsOp, RunSlots, SfpuPrograms};
 use super::work::{runs, share_semaphore_init, Step, Work};
 use super::{DramTensor, Elem};
 use crate::sfpu::kernel::Formats;
@@ -154,7 +154,7 @@ pub fn rope_blocks_into(
             ro.encode()[0],
             ro.encode()[1],
         ];
-        let kernel = |(layout, roles, loops): SfpuPrograms| kernel_step(layout.init, roles, loops);
+        let kernel = |(layout, programs): SfpuPrograms| Step::kernel(programs, layout.init, None);
         let mut job = vec![
             Step::List {
                 what: "rope gather",

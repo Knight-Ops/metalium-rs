@@ -17,16 +17,16 @@
 //!
 //! All of it moves data and computes nothing: bit for bit.
 
-use std::sync::Arc;
-
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::dm::{op, record, TILE_DATA, TILE_SLOT};
 use tt_isa::isa::generated::encode;
+use tt_isa::isa::Instruction;
 use tt_isa::sync::{self, Unit};
 use tt_isa::tile::L1Format;
 
 use crate::datapath as dp;
 use crate::matmul;
+use crate::memo::KeptPrograms;
 use crate::sfpu::kernel as sk;
 use crate::tensor::{
     DramAlloc, DramTensor, Elem, Job, Result, Step, TensorError, TransferBatch, Work,
@@ -89,6 +89,22 @@ pub(crate) fn read_blocks(
 /// slots must be consecutive. BF16 goes through `SrcA` and `MOVA2D` into 32-bit `Dst`, which widens
 /// every pattern exactly, F32 by `UnpackToDst`: data movement only, bit for bit either way.
 pub(crate) fn tile_step(blocks: &[u64], pitch: u32, out: u64, kv: Elem) -> Result<Step> {
+    static KEPT: KeptPrograms<(Vec<u64>, u32, u64, Elem), Step> =
+        KeptPrograms::new("block tileize steps");
+    KEPT.get_or_try_build((blocks.to_vec(), pitch, out, kv), (), |keep, k, ()| {
+        let (blocks, pitch, out, kv) = k;
+        let (roles, init) = tile_roles(blocks, *pitch, *out, *kv)?;
+        Ok(Step::kernel(keep.plain(roles), init, None))
+    })
+}
+
+/// [`tile_step`]'s programs, and what its semaphores start as.
+fn tile_roles(
+    blocks: &[u64],
+    pitch: u32,
+    out: u64,
+    kv: Elem,
+) -> Result<([Vec<Instruction>; 3], Vec<crate::runtime::SemaphoreInit>)> {
     /// Tiles `Dst` holds at a time: half of it, the other half being packed.
     const GROUP: usize = 4;
     let half_row = |g: usize| (g % 2 * GROUP) as u32 * dp::TILE_DST_ROWS;
@@ -203,23 +219,7 @@ pub(crate) fn tile_step(blocks: &[u64], pitch: u32, out: u64, kv: Elem) -> Resul
     pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
     // The place added, taken back: every semaphore as it was found.
     pack.extend(sync::take(sems.free, Before::PACKER));
-    Ok(kernel(
-        ([unpack, math, pack], Default::default()),
-        layout.init,
-    ))
-}
-
-pub(crate) fn kernel(
-    (roles, loops): crate::code::LoopedRoles,
-    init: Vec<crate::runtime::SemaphoreInit>,
-) -> Step {
-    Step::Kernel {
-        roles: Arc::new(roles),
-        init,
-        mop: Box::new([None; 3]),
-        loops: Arc::new(loops),
-        half: None,
-    }
+    Ok(([unpack, math, pack], layout.init))
 }
 
 /// Positions' keys or values written over `cache`'s in place, one write a position and head.
@@ -433,16 +433,13 @@ pub fn take_blocks(
         .map(|half| {
             let first = raw + half * raw_bytes + TILE_DATA;
             let from: Vec<u64> = (0..dt).map(|c| first + (c * 32 * datum) as u64).collect();
-            let mut step = tile_step(
+            let step = tile_step(
                 &from,
                 pitch as u32,
                 tiles + half * dt as u64 * slot,
                 cache.elem,
             )?;
-            if let Step::Kernel { half: h, .. } = &mut step {
-                *h = Some(half as u8);
-            }
-            Ok(step)
+            Ok(step.in_half(half as u8))
         })
         .collect::<Result<_>>()?;
     let out = DramTensor::alloc_elem(alloc, kv * n * block, d, cache.elem)?;

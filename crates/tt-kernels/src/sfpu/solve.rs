@@ -46,9 +46,8 @@ pub fn probe_wrong_lane(on: bool) {
     WRONG_LANE.with(|r| r.set(on));
 }
 
-/// Whether [`probe_wrong_lane`] is on, on this thread (a kernel memo keys on it).
-#[doc(hidden)]
-pub fn probing() -> bool {
+/// Whether [`probe_wrong_lane`] is on, on this thread (the key of every kept program holds it).
+pub(super) fn probing() -> bool {
     WRONG_LANE.with(|r| r.get())
 }
 

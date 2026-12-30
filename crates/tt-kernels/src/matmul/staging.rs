@@ -4,7 +4,7 @@ use super::host_tilize::{detilize_packed, tilize_f32};
 use super::layout::{plan_layout, tile_image_bytes, Layout, Staging};
 use super::live_rows::LiveRows;
 use super::src_route::SrcRoute;
-use super::{matmul_roles_with, programs, Fidelity, MatmulSemaphores, OutputTile};
+use super::{programs, Fidelity, MatmulSemaphores, OutputTile};
 use tt_isa::format::TileFormat;
 use tt_isa::tile::L1Format;
 
@@ -153,15 +153,15 @@ pub fn matmul_with(
     let fmts = route.src_formats();
     let staged = stage_matmul_with(a, b, [m, k, n], (fmts.a, fmts.b))?;
     let tiles = [m.div_ceil(32), k.div_ceil(32), n.div_ceil(32)];
-    let roles = programs(
+    let programs = programs(
         (tiles, Staging::Host),
         route,
         fidelity,
         staged.sems,
         LiveRows::All,
-        || matmul_roles_with(&staged.outputs, staged.sems, fmts, fidelity),
+        &staged.outputs,
     );
-    let [unpack, math, pack] = &*roles;
+    let [unpack, math, pack] = programs.roles();
     let stage = [
         (MATMUL_STAGE, staged.a.as_slice()),
         (staged.b_at, staged.b.as_slice()),

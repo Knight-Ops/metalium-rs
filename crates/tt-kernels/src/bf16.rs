@@ -2,8 +2,6 @@
 //! accident. Conversions run on Tensix; B/NC only copy the packed payload.
 //! Conversion rounds ties-even, quiets NaNs and flushes BF16 subnormals to
 //! signed zero, matching Blackhole late pack narrowing.
-use std::sync::Arc;
-
 use tt_isa::{
     backend::{self, Before, ConfigWords},
     cfg::generated::{global, thcon},
@@ -14,8 +12,14 @@ use tt_isa::{
 };
 
 use crate::{
+    code::Programs,
     datapath,
-    sfpu::{kernel, Cond, Format, LReg, Program, Scope},
+    matmul::{late_math, LateMath},
+    memo::KeptPrograms,
+    sfpu::{
+        kernel::{self, LayoutKey},
+        Cond, Format, LReg, Program, Scope,
+    },
     tensor::{DramAlloc, DramTensor, Elem, Job, Pad, Placement, Result, Step, TensorError, Work},
 };
 
@@ -166,11 +170,11 @@ pub(crate) fn quantize_items(row: u32, rows: u32) -> Vec<crate::loops::Item> {
     items
 }
 
-fn roles(layout: &kernel::Layout, compress: bool) -> [Vec<Instruction>; 3] {
+fn roles(layout: &kernel::Layout, compress: bool, late: LateMath) -> [Vec<Instruction>; 3] {
     let s = layout.sems;
     let mut unpack = datapath::thread_config();
     unpack.extend(datapath::clear_unpacker0_adcs());
-    let mut math = crate::matmul::conversion_math(compress);
+    let mut math = crate::matmul::conversion_math(compress, late);
     if compress {
         unpack.extend(sync::take(s.free, Before::UNPACKER));
         let mut words = ConfigWords::new();
@@ -260,7 +264,12 @@ fn roles(layout: &kernel::Layout, compress: bool) -> [Vec<Instruction>; 3] {
 fn jobs(input: &Placement, output: &Placement, compress: bool) -> Result<Vec<Job>> {
     let layout = kernel::plan_layout(1, kernel::Operands::Unary)
         .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let roles = Arc::new(roles(&layout, compress));
+    static KEPT: KeptPrograms<(LayoutKey, bool, LateMath), Programs> =
+        KeptPrograms::new("BF16 conversion programs");
+    let key = (layout.key(), compress, late_math());
+    let programs = KEPT.get_or_build(key, &layout, |keep, &(_, compress, late), layout| {
+        keep.plain(roles(layout, compress, late))
+    });
     Ok((0..input.tiles())
         .map(|t| {
             vec![
@@ -277,13 +286,7 @@ fn jobs(input: &Placement, output: &Placement, compress: bool) -> Result<Vec<Job
                         },
                     )],
                 },
-                Step::Kernel {
-                    roles: roles.clone(),
-                    init: layout.init.clone(),
-                    mop: Box::new([None; 3]),
-                    loops: Default::default(),
-                    half: None,
-                },
+                Step::kernel(programs.clone(), layout.init.clone(), None),
                 Step::List {
                     what: "BF16 scatter",
                     entries: vec![transfer(
@@ -626,7 +629,7 @@ mod tests {
         let layout = crate::sfpu::kernel::plan_layout(1, crate::sfpu::kernel::Operands::Unary);
         let layout = layout.unwrap();
         let clear = tt_isa::isa::generated::encode::zeroacc(3, 0, 0, 0).unwrap();
-        assert!(!super::roles(&layout, true)[1].contains(&clear));
+        assert!(!super::roles(&layout, true, Default::default())[1].contains(&clear));
     }
 
     #[test]

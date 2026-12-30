@@ -64,6 +64,7 @@ pub use chunks::{
     chunk_requirements, chunk_roles, continuation_roles, plan_chunk_layout, ChunkLayout, ROW_CHUNK,
 };
 pub(crate) use math::combine;
+pub(super) use math::probes;
 pub(in crate::sfpu) use math::sum_rows_in_order;
 pub use math::{
     accumulate, accumulate_in_order, accumulate_products_in_order, accumulate_products_of_column,
@@ -178,7 +179,36 @@ pub struct Layout {
     pub init: Vec<SemaphoreInit>,
 }
 
+/// Where a [`Layout`] is, as a part of a key.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LayoutKey {
+    outputs: usize,
+    per: usize,
+    in_at: u64,
+    out_at: u64,
+    sems: ReduceSemaphores,
+}
+
 impl Layout {
+    /// What of it a run's programs name: all but how its semaphores start.
+    pub(crate) fn key(&self) -> LayoutKey {
+        let &Layout {
+            outputs,
+            per,
+            in_at,
+            out_at,
+            sems,
+            init: _,
+        } = self;
+        LayoutKey {
+            outputs,
+            per,
+            in_at,
+            out_at,
+            sems,
+        }
+    }
+
     /// This layout with its slots `by` bytes on, its semaphores where they
     /// were: the second half of a double-buffered pair.
     pub fn shifted(&self, by: u64) -> Layout {

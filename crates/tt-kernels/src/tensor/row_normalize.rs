@@ -9,8 +9,8 @@ use super::alloc::DramAlloc;
 use super::eltwise::{bf16_result, eltwise_rows, result_elem, Eltwise};
 use super::error::{Result, TensorError};
 use super::matmul_dram::batched::block_ref;
-use super::programs::{kernel_step, placed_run, sfpu_group, RowsOp, RunSlots};
-use super::row_statistic::{packed_statistic_roles, statistic_roles, StatRoles};
+use super::programs::{placed_run, sfpu_group, RowsOp, RunSlots};
+use super::row_statistic::{packed_statistic_programs, row_programs};
 use super::row_twins::packed_twin_writes;
 use super::work::{runs, share_semaphore_init, Step, Work};
 use super::{DramTensor, Elem};
@@ -112,7 +112,7 @@ pub fn rms_divide(
         ..stat_layout
     };
     let a_at = stat_layout.out_at + TILE_SLOT;
-    let stat_roles = packed_statistic_roles(cols, eps, &stat_layout);
+    let statistic = packed_statistic_programs(cols, eps, &stat_layout);
     let divide = RowsOp {
         kind: div.kind,
         scalar: 0.0,
@@ -146,7 +146,7 @@ pub fn rms_divide(
             c_at: None,
             out_at: quotient_at,
         };
-        let (layout, roles, loops) = placed_run(divide, divided, quotient)?;
+        let (layout, programs) = placed_run(divide, divided, quotient)?;
         let read = |x: &TensorRef, start: usize, n: usize, at: u64, grid_ct: usize| {
             [
                 [
@@ -190,11 +190,7 @@ pub fn rms_divide(
                 what: "rms divide gather",
                 entries: gather,
             },
-            kernel_step(
-                stat_layout.init.clone(),
-                stat_roles.clone(),
-                Default::default(),
-            ),
+            Step::kernel(statistic.clone(), stat_layout.init.clone(), None),
             Step::List {
                 what: "rms divide statistic",
                 entries: Vec::new(),
@@ -203,7 +199,7 @@ pub fn rms_divide(
                 what: "rms divide",
                 entries: Vec::new(),
             },
-            kernel_step(layout.init, roles, loops),
+            Step::kernel(programs, layout.init, None),
         ];
         if gamma.is_some() {
             let product = RunSlots {
@@ -214,7 +210,7 @@ pub fn rms_divide(
                 c_at: None,
                 out_at: result_at,
             };
-            let (layout, roles, loops) = placed_run(scale, product, last)?;
+            let (layout, programs) = placed_run(scale, product, last)?;
             job.extend([
                 Step::List {
                     what: "rms divide quotient",
@@ -224,7 +220,7 @@ pub fn rms_divide(
                     what: "rms divide scale",
                     entries: Vec::new(),
                 },
-                kernel_step(layout.init, roles, loops),
+                Step::kernel(programs, layout.init, None),
             ]);
         }
         job.push(Step::List {
@@ -505,14 +501,12 @@ pub fn row_statistic_apply_from(
         0 => 32,
         v => v as u32,
     };
-    let (whole, last_roles) = match probe {
+    let (whole, last_programs) = match probe {
         RowStatProbe::FirstRows => {
-            let (squares, fin) = norm::math_of(tpg, valid, stat, 1);
-            let (roles, loops) = reduce::roles_code(&stat_layout, &squares, &fin);
-            let roles: StatRoles = (Arc::new(roles), Arc::new(loops));
-            (Some(roles.clone()), roles)
+            let (_, one_row) = row_programs(1, tpg, valid, stat, &stat_layout);
+            (Some(one_row.clone()), one_row)
         }
-        _ => statistic_roles(a_rows, tpg, valid, stat, &stat_layout),
+        _ => row_programs(a_rows, tpg, valid, stat, &stat_layout),
     };
     let result = DramTensor::alloc_elem(alloc, a_rows, a_cols, result_elem(apply.kind, last))?;
     let (ra, ro) = (a.tensor_ref(), result.tensor_ref());
@@ -556,9 +550,9 @@ pub fn row_statistic_apply_from(
     };
     let mut jobs = Vec::new();
     for (k, s) in (0..rt).flat_map(|k| (0..groups).map(move |s| (k, s))) {
-        let stat_roles = match &whole {
-            Some(w) if k + 1 < rt => w.clone(),
-            _ => last_roles.clone(),
+        let statistic = match &whole {
+            Some(w) if k + 1 < rt => w,
+            _ => &last_programs,
         };
         // The group's first tile in the row; the probe reads group 0's tiles for every group.
         let (first, read_first) = match probe {
@@ -575,7 +569,7 @@ pub fn row_statistic_apply_from(
                 c_at: None,
                 out_at: applied_at,
             };
-            let (layout, roles, loops) = placed_run(applying, slots, applied)?;
+            let (layout, programs) = placed_run(applying, slots, applied)?;
             let result_at = scale_at.map_or(applied_at, |(_, scaled_at)| scaled_at);
             let mut gather = match &group_refs {
                 None => read(&ra, k * per + read_first, tpg, tiles_at, per).to_vec(),
@@ -608,11 +602,7 @@ pub fn row_statistic_apply_from(
                     what: gather_what,
                     entries: gather,
                 },
-                kernel_step(
-                    stat_layout.init.clone(),
-                    stat_roles.0.clone(),
-                    stat_roles.1.clone(),
-                ),
+                Step::kernel(statistic.clone(), stat_layout.init.clone(), None),
                 Step::List {
                     what: "row statistic",
                     entries: Vec::new(),
@@ -621,7 +611,7 @@ pub fn row_statistic_apply_from(
                     what: "row statistic apply",
                     entries: Vec::new(),
                 },
-                kernel_step(layout.init, roles, loops),
+                Step::kernel(programs, layout.init, None),
             ];
             if let Some((g_at, scaled_at)) = scale_at {
                 let slots = RunSlots {
@@ -632,7 +622,7 @@ pub fn row_statistic_apply_from(
                     c_at: None,
                     out_at: scaled_at,
                 };
-                let (layout, roles, loops) = placed_run(scaling, slots, last)?;
+                let (layout, programs) = placed_run(scaling, slots, last)?;
                 job.extend([
                     Step::List {
                         what: "row statistic applied",
@@ -642,7 +632,7 @@ pub fn row_statistic_apply_from(
                         what: "row statistic scale",
                         entries: Vec::new(),
                     },
-                    kernel_step(layout.init, roles, loops),
+                    Step::kernel(programs, layout.init, None),
                 ]);
             }
             job.push(Step::List {

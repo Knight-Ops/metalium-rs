@@ -5,6 +5,7 @@ use super::*;
 use crate::sfpu::interp::Vector;
 use crate::sfpu::kernel::{A_ROW, B_ROW, C_ROW, OUT_ROW};
 use tt_isa::dm::face_index;
+use tt_isa::isa::Instruction;
 
 /// Rows of a stream, `[rows, cols]`.
 pub struct Rows<'a>(pub &'a [f32], pub usize);

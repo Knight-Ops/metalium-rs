@@ -9,8 +9,13 @@
 //! program, flagged in its length -- and what reaches the coprocessor is exactly
 //! [`Code::expand`]'s stream, which is what every model and gate runs.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
 use tt_isa::isa::Instruction;
 use tt_isa::mailbox::loops;
+
+use crate::memo::Keep;
 
 /// `ins[start..start + len]` pushed `count` times where it is stored once.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -28,6 +33,117 @@ impl Loop {
 
 /// Three role programs and each one's block repeats, as a looped builder returns them.
 pub type LoopedRoles = ([Vec<Instruction>; 3], [Vec<Loop>; 3]);
+
+/// A kernel's three role programs and their block repeats, as the session stores them once and runs
+/// them any number of times ([`crate::tensor::Step::Kernel`]).
+///
+/// They are told apart by [`Programs::id`], not by their words, so an op has to name the same ones
+/// each time it runs: only a cache makes them (`memo::KeptPrograms`).
+#[derive(Clone)]
+pub struct Programs(Arc<Numbered>);
+
+struct Numbered {
+    id: u64,
+    /// The programs each role was made for: these, or those it was taken from.
+    made_for: [u64; 3],
+    roles: [Vec<Instruction>; 3],
+    loops: [Vec<Loop>; 3],
+}
+
+impl Programs {
+    pub(crate) fn new(_: &Keep, roles: LoopedRoles) -> Self {
+        Self::numbered(roles)
+    }
+
+    /// Programs no cache keeps, for a test's hand-made kernel. An op cannot name it.
+    #[cfg(test)]
+    pub(crate) fn once(roles: LoopedRoles) -> Self {
+        Self::numbered(roles)
+    }
+
+    fn numbered((roles, loops): LoopedRoles) -> Self {
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        let id = MADE.fetch_add(1, Ordering::Relaxed);
+        Programs(Arc::new(Numbered {
+            id,
+            made_for: [id; 3],
+            roles,
+            loops,
+        }))
+    }
+
+    /// These with another math role: the unpack and pack roles stay the ones they are.
+    pub(crate) fn with_math(&self, _: &Keep, math: Code) -> Self {
+        let ([unpack, _, pack], [unpack_loops, _, pack_loops]) =
+            (self.roles().clone(), self.loops().clone());
+        let made = Self::numbered((
+            [unpack, math.ins, pack],
+            [unpack_loops, math.loops, pack_loops],
+        ));
+        let [unpack, _, pack] = self.0.made_for;
+        let mut made = Arc::into_inner(made.0).expect("made here");
+        made.made_for = [unpack, made.id, pack];
+        Programs(Arc::new(made))
+    }
+
+    /// Which programs these are: no two made in a process have one number, and later ones have the
+    /// higher.
+    pub fn id(&self) -> u64 {
+        self.0.id
+    }
+
+    /// Which role `t` this is: one role of several programs ([`Programs::with_math`]) has one number.
+    pub(crate) fn role_id(&self, t: usize) -> u64 {
+        self.0.made_for[t]
+    }
+
+    /// The unpack, math and pack roles' instructions, a repeated block once.
+    pub fn roles(&self) -> &[Vec<Instruction>; 3] {
+        &self.0.roles
+    }
+
+    pub fn loops(&self) -> &[Vec<Loop>; 3] {
+        &self.0.loops
+    }
+
+    /// Role `t`'s program with its repeats.
+    pub fn code(&self, t: usize) -> Code {
+        Code {
+            ins: self.0.roles[t].clone(),
+            loops: self.0.loops[t].clone(),
+        }
+    }
+
+    /// Of the words and repeats, whichever programs these are.
+    #[cfg(debug_assertions)]
+    pub(crate) fn digest(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for role in self.roles() {
+            role.len().hash(&mut h);
+            role.iter().for_each(|i| i.word().hash(&mut h));
+        }
+        self.loops().hash(&mut h);
+        h.finish()
+    }
+}
+
+/// Word for word, whichever programs these are.
+#[cfg(test)]
+impl PartialEq for Programs {
+    fn eq(&self, other: &Self) -> bool {
+        self.roles() == other.roles() && self.loops() == other.loops()
+    }
+}
+
+impl std::fmt::Debug for Programs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Programs")
+            .field("roles", self.roles())
+            .field("loops", self.loops())
+            .finish()
+    }
+}
 
 /// Why a program's loops cannot be handed to the runner.
 #[derive(Clone, Debug, PartialEq, Eq)]
