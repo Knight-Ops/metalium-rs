@@ -16,8 +16,8 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    /// Card `card`'s.
-    pub(super) fn spawn(card: usize) -> Worker {
+    /// Card `card`'s. An error where the system gives no thread.
+    pub(super) fn spawn(card: usize) -> std::io::Result<Worker> {
         let (jobs, rx) = std::sync::mpsc::channel::<Job>();
         let (tx, done) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -29,13 +29,12 @@ impl Worker {
                         return;
                     }
                 }
-            })
-            .expect("a mesh card's thread");
-        Worker {
+            })?;
+        Ok(Worker {
             jobs: Some(jobs),
             done,
             thread: Some(thread),
-        }
+        })
     }
 }
 
@@ -134,10 +133,15 @@ impl Drop for Joined<'_> {
 mod worker {
     use super::{fan, Worker};
 
+    /// A worker a card past the first of `cards`.
+    fn workers(cards: usize) -> Vec<Worker> {
+        (1..cards).map(|c| Worker::spawn(c).unwrap()).collect()
+    }
+
     #[test]
     fn the_parts_run_at_once_on_kept_threads() {
         for n in 1..=4 {
-            let w: Vec<Worker> = (1..n).map(Worker::spawn).collect();
+            let w = workers(n);
             let mut items = vec![vec![0u32]; n];
             // Each part waits for the others: run one after the other, this
             // would never return.
@@ -169,7 +173,7 @@ mod worker {
 
     #[test]
     fn a_panic_in_any_part_is_raised_after_all_end() {
-        let w: Vec<Worker> = (1..3).map(Worker::spawn).collect();
+        let w = workers(3);
         for bad in [0usize, 1, 2] {
             let ended = std::sync::atomic::AtomicU32::new(0);
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

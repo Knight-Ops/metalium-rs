@@ -102,12 +102,12 @@ pub struct Mesh<T: Transport> {
     fold: Option<Fold>,
     /// The next [`MeshTrace`] number.
     next_trace: u64,
-    /// Why the senders stopped, after a streamed replay failed
+    /// Why the senders stopped, after a replay failed
     /// ([`MeshError::Stopped`]): `None` while they are usable.
     stopped: Option<String>,
     /// The threads that run the cards' parts of [`Mesh::each_card`] past card
-    /// 0's, one a card, started on its first use on silicon and kept for the
-    /// mesh's life: a thread spawned a call cost ~0.07-0.1 ms (run `1795972743`).
+    /// 0's, one a card, started with the mesh (none on a simulator) and kept
+    /// for its life: a thread spawned a call cost ~0.07-0.1 ms (run `1795972743`).
     workers: Vec<Worker>,
     /// The last [`Mesh::on_every`]: when each card's part returned and whether it issued, for a
     /// failure's report ([`Mesh::diagnose`]). Host clock reads only; nothing on the cards.
@@ -178,12 +178,21 @@ impl<T: Transport> Mesh<T> {
     /// `lanes`: from, to and the link, the lower-numbered card at its `a` end, no Ethernet tile on
     /// two.
     fn start(
-        sessions: Vec<Session<T>>,
+        mut sessions: Vec<Session<T>>,
         lanes: &[(usize, usize, Link)],
         e1_image: &[u8],
         niu: tt_isa::noc::niu::Niu,
     ) -> Result<Self> {
         let n = sessions.len();
+        // None on a simulator, which is not reentrant ([`Mesh::each_card`]).
+        let simulated = (sessions.iter_mut()).any(|s| s.device().transport().is_simulated());
+        let threads = if simulated { 1..1 } else { 1..n };
+        let workers = threads
+            .map(|c| {
+                Worker::spawn(c)
+                    .map_err(|e| MeshError::Refused(format!("no thread for card {c}'s work: {e}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let cards = sessions.into_iter().enumerate().map(|(c, mut session)| {
             let window = session
                 .device()
@@ -226,7 +235,7 @@ impl<T: Transport> Mesh<T> {
             fold: None,
             next_trace: 0,
             stopped: None,
-            workers: Vec::new(),
+            workers,
             last_issue: vec![None; n],
             proofs: Vec::new(),
         };
@@ -298,7 +307,7 @@ where
     Session<T>: Send,
 {
     /// `f` on every card's session at once, card 0's on this thread and each
-    /// other's on a thread of the mesh's own (started once, kept), where the
+    /// other's on a thread of the mesh's own (started with it, kept), where the
     /// transports allow it (silicon: each device its own file); one
     /// after the other, card 0 first, on a simulator (ttsim is one
     /// process-wide library and is not reentrant). Each card's result, in
@@ -306,18 +315,11 @@ where
     /// For the host's per-card work around a replay that need not wait for
     /// another card: its start, a trace's inputs written, its outputs read.
     pub fn each_card<R: Send>(&mut self, f: impl Fn(usize, &mut Session<T>) -> R + Sync) -> Vec<R> {
-        let simulated = self
-            .cards
-            .iter_mut()
-            .any(|c| c.session.device().transport().is_simulated());
         let sessions = self.cards.iter_mut().map(|c| &mut c.session);
-        if simulated {
+        if self.workers.is_empty() {
             return sessions.enumerate().map(|(c, s)| f(c, s)).collect();
         }
         let mut sessions: Vec<_> = sessions.collect();
-        for c in self.workers.len() + 1..sessions.len() {
-            self.workers.push(Worker::spawn(c));
-        }
         fan(&self.workers, &mut sessions, &f)
     }
 
