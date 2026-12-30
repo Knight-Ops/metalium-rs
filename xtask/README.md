@@ -66,6 +66,7 @@ Each test's output is in `target/sim/<stamp>/`, and its time in `target/sim/time
 ```bash
 cargo xtask silicon --release --device 0 --filter step28_division
 cargo xtask silicon --smoke --release --device 0
+cargo xtask silicon --smoke --release --split        # the same over both cards, in about half the time
 ```
 
 | Option of `silicon` | Meaning |
@@ -73,13 +74,14 @@ cargo xtask silicon --smoke --release --device 0
 | `--device N\|all` | The card (default 0). `all` runs the selection on each card in turn, which only multi-card work needs. |
 | `--filter S` | Tests whose `binary::test` name contains `S`; repeatable, run in that order. A filter that matches nothing fails the run. |
 | `--smoke` | Adds the `SMOKE` filters of `src/silicon/smoke.rs`: the everyday check of burn-tt against burn-flex, and the only routine run of the model workloads. |
+| `--split` | Uses cards 0 and 1 at once: each takes the next test of one card when it is free, the longest first (Burn's own stay on card 0), and the tests that open both run last, alone. Needs the lock `all`; `--device`, `--profile` and `TT_TOPOLOGY` do not go with it. |
 | `--include-ignored` | Also runs `#[ignore]` probes. |
 | `--keep-going` | Continues after a failure. The default is to stop, because a failed gate may leave the card in a bad state. |
 | `--timeout-secs N` | The limit of a test (120 s). Without it, the gates in `LONG` have their own. |
 | `--feature NAME` | Also builds `tt-tests` with this feature; repeatable. |
 | `--profile` | Runs each test in profile mode, into `target/silicon/profile/<stamp>/<test>/chip<N>/`. |
 | `--release` | Quote timings only from this. |
-| `--list` | Prints the selection and touches no card. |
+| `--list` | Prints the selection and touches no card; with `--split`, where each test runs. |
 | `--dry-run` | Builds, selects and checks the card lock, then stops. |
 
 **The log**, `target/silicon/<stamp>.log`, is fsync'd after every line and carries the host's `boot_id`; each test's

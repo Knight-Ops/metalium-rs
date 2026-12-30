@@ -106,9 +106,10 @@ entry in `xtask/src/silicon/smoke.rs`, its only routine run. burn-flex is the CP
 ```bash
 cargo xtask silicon --release --device 0 --filter <gate>
 cargo xtask silicon --smoke --release --device 0
+cargo xtask silicon --smoke --release --split        # the smoke set over both cards, under the lock of both
 ```
 
-Validate on **one card** (card 0). Use `--device all` only for work that needs both: mesh and multi-card ops, Ethernet,
+Validate on **one card** (card 0, or either through `--split`). Use `--device all` only for work that needs both: mesh and multi-card ops, Ethernet,
 models that span the two. `--list` inspects a selection without touching cards; logs are under `target/silicon/`. If
 hardware is unavailable, report the unrun gate: compilation and simulator results do not establish silicon correctness.
 

@@ -67,11 +67,19 @@ together.
 
 ## The silicon runner
 
-`cargo xtask silicon` runs one test a process, one at a time, and needs the card's lock
+`cargo xtask silicon` runs one test a process, one at a time a card, and needs the card's lock
 ([handling runs](silicon-operating-notes.md#handling-the-cards-and-runs)).
 
 - It builds only the binaries a filter can select from: the part of `--filter` before `::` must be in a binary's name.
   If it is in none, everything is built.
+- **`--split` runs a selection over both cards at once,** which the smoke set's length asks for. A test of one card runs on
+  whichever is free, so it must open the card it is told (`TT_SILICON_DEVICE`) and pass on either. Its process holds that
+  card's lock alone, so the driver's binding refuses it the other. Tests that open both cards are known by name (`TWO_CARD_BINARIES`
+  and `TWO_CARD_WORDS` in `xtask/src/silicon/lock.rs`) and run after the rest. A failure ends both cards' work.
+- **`--split` is not for times:** the two tests share the host, and each gets twice its usual limit. Measure with the other card
+  idle.
+- A run's times are kept in `target/silicon/times.tsv` for the next split run's order (release runs, not profiled). A tree
+  without them starts with the tests in `LONG`.
 - Its time limit does not count time the runner itself was stopped.
 - **Where its time goes:** the median smoke test takes 0.8 s, of which about 0.7 s is opening and closing the card
   ([host side](silicon-operating-notes.md#host-side)). Many small tests cost far more than their work.
