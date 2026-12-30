@@ -93,7 +93,7 @@ pub(crate) fn swiglu_mul_col_math(out: Out, skip_wp: bool, drop_u: bool) -> crat
     });
     let code = p.finish_code();
     if out.quantized() {
-        code.then(crate::bf16::quantize_code(OUT_ROW))
+        code.then(crate::bf16::quantize_code(OUT_ROW, sfpu::Scope::TILE))
     } else {
         code
     }

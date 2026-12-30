@@ -151,7 +151,8 @@ See [multi-card](multi-card.md) for placement in general and for Qwen4's pipelin
 
 ## Adding a model
 
-1. Write a bank that dequantises the checkpoint's experts exactly (`inkling::ExpertBank`, `qwen4/experts.rs`), and
+1. Say how the checkpoint packs its experts, dequantised exactly: a `PackedExperts` for
+   `tt_models::expert_bank` (`inkling/expert_bank.rs`, `qwen4/experts.rs`), and
    check the host model against its reference with `bank_experts`.
 2. Choose `sigmoid_routing` or `softmax_routing`, or return a `Routing` of your own with ascending ids.
 3. Build a `DenseExperts` for each layer with `ExpertLayout::lay_out`, call `place_experts` for two cards, then store

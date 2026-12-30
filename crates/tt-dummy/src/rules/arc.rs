@@ -7,13 +7,11 @@
 //! and `AICLK_GO_LONG_IDLE` move the AICLK tag between the fixture's operating points (the host
 //! waits for it to settle); any other message is answered with a failing status, naming it.
 
-use std::collections::HashMap;
-
 use tt_isa::arc::{self, msg, queue, tag};
 
-use super::Effects;
+use super::ARC;
 use crate::fixture::Card;
-use crate::transport::Sparse;
+use crate::transport::{Counters, Sparse, Tiles};
 
 const HEADER: u64 = arc::CSM_BASE + 0x1000;
 const DATA: u64 = arc::CSM_BASE + 0x2000;
@@ -38,8 +36,8 @@ fn data_word(card: &Card, t: u16) -> Option<u64> {
 }
 
 /// Lay the ARC's table and queue out in its tile's memory.
-pub(crate) fn install(card: &Card, tiles: &mut HashMap<(u8, u8), Sparse>) {
-    let m = tiles.entry((arc::ARC_X, arc::ARC_Y)).or_default();
+pub(crate) fn install(card: &Card, tiles: &mut Tiles) {
+    let m = tiles.entry(ARC).or_default();
     m.w32(arc::TELEMETRY_PTR, HEADER as u32);
     m.w32(arc::TELEMETRY_DATA, DATA as u32);
     m.w32(HEADER, 1 << 16);
@@ -65,11 +63,18 @@ pub(crate) fn watched(addr: u64, end: u64) -> bool {
     addr < queue::FW_INT + 4 && end > queue::FW_INT
 }
 
-/// `FW_INT` raised: answer every request waiting in the application queue.
-pub(crate) fn on_write(m: &mut Sparse, addr: u64, src: &[u8], fx: &mut Effects) {
+/// `FW_INT` raised: answer every request waiting in the application queue. The error names the last
+/// message among them that the dummy does not answer, which got a failing status.
+pub(crate) fn on_write(
+    m: &mut Sparse,
+    addr: u64,
+    src: &[u8],
+    counters: &mut Counters,
+) -> Result<(), String> {
     if addr != queue::FW_INT || src.len() != 4 {
-        return;
+        return Ok(());
     }
+    let mut answered = Ok(());
     let base = queue_base();
     let word = |i: u64| base + i * 4;
     let wrap = 2 * ENTRIES;
@@ -79,7 +84,7 @@ pub(crate) fn on_write(m: &mut Sparse, addr: u64, src: &[u8], fx: &mut Effects) 
             u64::from(m.r32(word(queue::REQUEST_RPTR))),
         );
         if wptr == rptr {
-            return;
+            return answered;
         }
         let slot = queue::HEADER_WORDS + (rptr % ENTRIES) * queue::ENTRY_WORDS;
         let code = m.r32(word(slot));
@@ -90,7 +95,7 @@ pub(crate) fn on_write(m: &mut Sparse, addr: u64, src: &[u8], fx: &mut Effects) 
             msg::AICLK_GO_LONG_IDLE if aiclk != 0 => m.w32(aiclk, m.r32(CONTROL + 12)),
             _ => {
                 response[0] = UNANSWERED;
-                fx.refused = Some(format!(
+                answered = Err(format!(
                     "the ARC got message {code:#x}, which the dummy does not answer"
                 ));
             }
@@ -102,6 +107,6 @@ pub(crate) fn on_write(m: &mut Sparse, addr: u64, src: &[u8], fx: &mut Effects) 
         }
         m.w32(word(queue::RESPONSE_WPTR), ((resp + 1) % wrap) as u32);
         m.w32(word(queue::REQUEST_RPTR), ((rptr + 1) % wrap) as u32);
-        fx.arc_messages += 1;
+        counters.arc_messages += 1;
     }
 }

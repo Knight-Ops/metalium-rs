@@ -157,14 +157,19 @@ pub struct Card {
 }
 
 /// The sequences of `set` side by side.
-fn side_by_side(set: &[Hidden]) -> (Vec<f32>, [usize; 3]) {
-    let [_, t, hidden] = set[0].dims();
+fn side_by_side(set: &[Hidden]) -> Result<(Vec<f32>, [usize; 3]), String> {
+    let [_, t, hidden] = set.first().ok_or("no sequences")?.dims();
     let mut out = Vec::with_capacity(set.len() * t * hidden);
     for x in set {
-        assert_eq!(x.dims(), [1, t, hidden], "sequences of one length");
+        let [_, own, _] = x.dims();
+        if own != t {
+            return Err(format!(
+                "a card takes sequences of one length, not {t} and {own} tokens"
+            ));
+        }
         out.extend(x.to_data().to_vec::<f32>().expect("F32 activations"));
     }
-    (out, [set.len(), t, hidden])
+    Ok((out, [set.len(), t, hidden]))
 }
 
 fn floats(o: OutputPayload) -> Result<Vec<f32>, String> {
@@ -201,13 +206,18 @@ impl Card {
     }
 
     /// Both models' hidden states as the inputs of a trace to be captured.
-    fn inputs(&self, original: &[Hidden], entering: &[Hidden]) -> [Tensor<TtBackend, 3>; 2] {
-        [original, entering].map(|set| {
-            let (v, dims) = side_by_side(set);
+    fn inputs(
+        &self,
+        original: &[Hidden],
+        entering: &[Hidden],
+    ) -> Result<[Tensor<TtBackend, 3>; 2], String> {
+        let on_card = |set| {
+            let (v, dims) = side_by_side(set)?;
             let t = Tensor::from_data(TensorData::new(v, dims), &self.device);
             primitive::<3>(t.clone()).ensure_resident();
-            t
-        })
+            Ok::<_, String>(t)
+        };
+        Ok([on_card(original)?, on_card(entering)?])
     }
 
     fn capture_site(&self, site: &str, x: [Tensor<TtBackend, 3>; 2]) -> Result<Site, String> {
@@ -264,7 +274,8 @@ impl Card {
         entering: &[Hidden],
         outputs: &[usize],
     ) -> Result<Vec<Vec<f32>>, String> {
-        let inputs = [original, entering].map(|s| InputPayload::F32(side_by_side(s).0));
+        let (original, entering) = (side_by_side(original)?.0, side_by_side(entering)?.0);
+        let inputs = [original, entering].map(InputPayload::F32);
         let done = trace.run_outputs(inputs.into(), outputs);
         let done = done.map_err(fail("a replay"))?;
         done.outputs.into_iter().map(floats).collect()
@@ -294,7 +305,7 @@ impl Products<Llama<Flex>> for Card {
     ) -> Result<Moment, String> {
         let n = self.batch;
         if !self.sites.contains_key(site) {
-            let x = self.inputs(&original[..n], &entering[..n]);
+            let x = self.inputs(&original[..n], &entering[..n])?;
             let captured = self.capture_site(site, x)?;
             self.sites.insert(site.to_string(), captured);
         }
@@ -322,7 +333,7 @@ impl Products<Llama<Flex>> for Card {
     ) -> Result<(Vec<Hidden>, Vec<Hidden>), String> {
         let n = self.batch;
         if self.step.is_none() {
-            let x = self.inputs(&original[..n], &entering[..n]);
+            let x = self.inputs(&original[..n], &entering[..n])?;
             let given = x.clone().map(primitive);
             let (trace, _) = TracedInference::capture_training(&[&given[0], &given[1]], || {
                 let [o, e] = x.clone();
@@ -440,7 +451,7 @@ impl<'a, M: Module<TtBackend>> Calibrator<'a, M> {
     }
 
     fn capture_layer(&mut self, index: usize, set: &[Hidden]) -> Result<TracedInference, String> {
-        let (v, dims) = side_by_side(set);
+        let (v, dims) = side_by_side(set)?;
         let [n, t, hidden] = dims;
         let x = Tensor::<TtBackend, 3>::from_data(TensorData::new(v, dims), &self.device);
         let given = primitive(x.clone());
@@ -564,7 +575,7 @@ impl<M: Module<TtBackend>> Activations for Calibrator<'_, M> {
         let tokens = hidden.iter().map(|x| x.dims()[1]).sum();
         let mut moments = BTreeMap::new();
         for (i, some) in hidden.chunks_mut(n).enumerate() {
-            let (v, dims) = side_by_side(some);
+            let (v, dims) = side_by_side(some)?;
             let done = self.layers[&kind].run_outputs(vec![InputPayload::F32(v)], &[0]);
             let done = done.map_err(fail("a layer's replay"))?;
             let out = done.outputs.into_iter().next().ok_or("no output")?;

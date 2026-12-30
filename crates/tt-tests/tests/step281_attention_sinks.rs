@@ -219,8 +219,8 @@ fn the_sink_term_changes_the_bits() {
         let c = case(&d, 6, 2, 64, 64, 50, 7, false, true, false);
         let (fused, _) = run(&c, true);
         let [b, h, t, l] = c.bias.dims();
-        let k = tt_models::llama::repeat_kv(c.k.clone(), h / c.k.dims()[1]);
-        let v = tt_models::llama::repeat_kv(c.v.clone(), h / c.v.dims()[1]);
+        let k = tt_models::nn::repeat_kv(c.k.clone(), h / c.k.dims()[1]);
+        let v = tt_models::nn::repeat_kv(c.v.clone(), h / c.v.dims()[1]);
         let scores = c.q.clone().matmul(k.swap_dims(2, 3)).mul_scalar(c.scale) + c.bias.clone();
         let scores = scores.mask_fill(c.mask.clone().expand([b, h, t, l]), f32::NEG_INFINITY);
         let top = scores.clone().max_dim(3);

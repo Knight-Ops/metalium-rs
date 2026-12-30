@@ -22,6 +22,7 @@ use burn::tensor::{DType, Int, Tensor, TensorData};
 
 use crate::llama::Precision;
 use crate::load::{load_safetensors_shards, weights_files, Layout, LoadError, Loaded};
+use crate::nn::ToF32;
 use crate::qwen35::{Qwen35, MOSS_TEXT_ENCODER};
 use dit::{Dit, DitConfig, MOSS_IMAGE_BASE};
 
@@ -102,18 +103,6 @@ fn transformer_of<B: Backend>(
         Precision::F32 => model.map(&mut ToF32),
     };
     Ok((model, loaded))
-}
-
-/// Widens every float parameter to F32.
-struct ToF32;
-
-impl<B: Backend> burn::module::ModuleMapper<B> for ToF32 {
-    fn map_float<const D: usize>(
-        &mut self,
-        param: burn::module::Param<Tensor<B, D>>,
-    ) -> burn::module::Param<Tensor<B, D>> {
-        param.map(|t| t.cast(DType::F32))
-    }
 }
 
 /// The Euler schedule: `sigmas[i]` for each step and a terminal zero, and the transformer's

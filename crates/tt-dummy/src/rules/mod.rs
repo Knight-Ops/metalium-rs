@@ -25,28 +25,17 @@
 //!
 //! The ARC's ([`arc`]) and the Ethernet tiles' ([`eth`]) are in their modules.
 
-use std::collections::HashMap;
-
 use tt_isa::dm::{self, Mover};
 use tt_isa::mailbox::{self, role::Mailbox, status};
 use tt_isa::tensix::{self, Core};
 
-use crate::transport::Sparse;
+use crate::transport::{Counters, Sparse, Tiles};
 
 pub mod arc;
 pub mod eth;
 
-/// What a write's rules did, for the transport's counters, or why the write is refused.
-#[derive(Default)]
-pub(crate) struct Effects {
-    pub lists: u64,
-    pub descriptors: u64,
-    pub arc_messages: u64,
-    pub generations: u64,
-    pub credits: u64,
-    /// The write asks for something the dummy will not pretend to do.
-    pub refused: Option<String>,
-}
+/// The ARC's tile.
+const ARC: (u8, u8) = (tt_isa::arc::ARC_X, tt_isa::arc::ARC_Y);
 
 /// The cores a `SOFT_RESET_0` word holds.
 const BABIES: [Core; 5] = [Core::B, Core::T0, Core::T1, Core::T2, Core::NC];
@@ -55,7 +44,7 @@ const BABIES: [Core; 5] = [Core::B, Core::T0, Core::T1, Core::T2, Core::NC];
 /// bulk of the host's writes (programs, lists, data) touch none.
 pub(crate) fn watched(tile: (u8, u8), addr: u64, len: usize) -> bool {
     let end = addr + len as u64;
-    if (tile.0, tile.1) == (tt_isa::arc::ARC_X, tt_isa::arc::ARC_Y) {
+    if tile == ARC {
         return arc::watched(addr, end);
     }
     if eth::is_eth_tile(tile) {
@@ -71,43 +60,38 @@ pub(crate) fn watched(tile: (u8, u8), addr: u64, len: usize) -> bool {
         || hits(Mover::NC.mailbox, Mover::NC.mailbox + 0x100)
 }
 
-/// Apply the rules a write of `src` at `addr` (which held `before`) fires on `tile`.
+/// Apply the rules a write of `src` at `addr` (which held `before`) fires on `tile`, counting what
+/// they did. The error says what the write asks for that the dummy will not pretend to do.
 pub(crate) fn on_write(
     tile: (u8, u8),
     addr: u64,
     before: &[u8],
     src: &[u8],
-    tiles: &mut HashMap<(u8, u8), Sparse>,
+    tiles: &mut Tiles,
     eth_mask: u32,
-    fx: &mut Effects,
-) -> Result<(), tt_device::TransportError> {
-    if (tile.0, tile.1) == (tt_isa::arc::ARC_X, tt_isa::arc::ARC_Y) {
-        let m = tiles.entry(tile).or_default();
-        arc::on_write(m, addr, src, fx);
-        return Ok(());
+    counters: &mut Counters,
+) -> Result<(), String> {
+    let m = tiles.entry(tile).or_default();
+    if tile == ARC {
+        return arc::on_write(m, addr, src, counters);
     }
     if eth::is_eth_tile(tile) {
-        let m = tiles.entry(tile).or_default();
-        let old = before
-            .get(..4)
-            .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
-        eth::on_write(m, old, addr, src, fx);
+        if let (Some(old), Ok(new)) = (before.first_chunk(), src.try_into()) {
+            eth::on_write(m, addr, u32::from_le_bytes(*old), u32::from_le_bytes(new));
+        }
         return Ok(());
     }
-    let m = tiles.entry(tile).or_default();
     // Each aligned dword the write covers, old and new.
     let first = addr & !3;
     let mut at = first;
     let mut credits = Vec::new();
     while at < addr + src.len() as u64 {
         let word = |bytes: &[u8]| -> Option<u32> {
-            let lo = at.checked_sub(addr)? as usize;
-            bytes
-                .get(lo..lo + 4)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            let from = bytes.get(at.checked_sub(addr)? as usize..)?;
+            from.first_chunk().map(|b| u32::from_le_bytes(*b))
         };
         if let (Some(old), Some(new)) = (word(before), word(src)) {
-            on_tensix_write(m, at, old, new, fx);
+            on_tensix_write(m, at, old, new, counters);
             for mover in [Mover::B, Mover::NC] {
                 if at == mover.at(dm::QUEUE_HEAD) && running(m, mover.core) {
                     credits.extend(queued_credits(m, mover, old, new));
@@ -121,7 +105,7 @@ pub(crate) fn on_write(
         let target = eth::raw_of(eth_mask, (x, y)).unwrap_or((x, y));
         let t = tiles.entry(target).or_default();
         t.w32(addr, t.r32(addr).wrapping_add(value));
-        fx.credits += 1;
+        counters.credits += 1;
     }
     Ok(())
 }
@@ -172,17 +156,17 @@ fn mover_of(core: Core) -> Option<Mover> {
 }
 
 /// A role runs its image: one run (`DONE`), or the resident runner's acknowledgement.
-fn role_runs(m: &mut Sparse, thread: u32, fx: &mut Effects) {
+fn role_runs(m: &mut Sparse, thread: u32, counters: &mut Counters) {
     let mb = Mailbox::of(thread);
     let generation = m.r32(mb.generation());
     if generation != 0 {
         m.w32(mb.ack(), generation);
-        fx.generations += 1;
+        counters.generations += 1;
     }
     m.w32(mb.status(), status::DONE);
 }
 
-fn on_tensix_write(m: &mut Sparse, at: u64, old: u32, new: u32, fx: &mut Effects) {
+fn on_tensix_write(m: &mut Sparse, at: u64, old: u32, new: u32, counters: &mut Counters) {
     if at == tensix::SOFT_RESET_0 {
         for core in BABIES {
             let mask = core.soft_reset_mask();
@@ -192,7 +176,7 @@ fn on_tensix_write(m: &mut Sparse, at: u64, old: u32, new: u32, fx: &mut Effects
                     m.w32(mover.at(dm::CAPS), dm::caps::VALID);
                 }
                 if let Some(thread) = thread_of(core) {
-                    role_runs(m, thread, fx);
+                    role_runs(m, thread, counters);
                 }
             }
         }
@@ -205,7 +189,7 @@ fn on_tensix_write(m: &mut Sparse, at: u64, old: u32, new: u32, fx: &mut Effects
             && running(m, [Core::T0, Core::T1, Core::T2][thread as usize])
         {
             m.w32(mb.ack(), new);
-            fx.generations += 1;
+            counters.generations += 1;
             return;
         }
     }
@@ -216,7 +200,7 @@ fn on_tensix_write(m: &mut Sparse, at: u64, old: u32, new: u32, fx: &mut Effects
         if at == mover.at(dm::SEQ) && new != 0 {
             m.w32(mover.at(dm::ERROR), dm::error::NONE);
             m.w32(mover.at(dm::DONE), new);
-            fx.descriptors += 1;
+            counters.descriptors += 1;
         } else if at == mover.at(dm::QUEUE_HEAD) {
             m.w32(mover.at(dm::QUEUE_ERROR), dm::error::NONE);
             m.w32(mover.at(dm::QUEUE_DONE), new);
@@ -225,14 +209,14 @@ fn on_tensix_write(m: &mut Sparse, at: u64, old: u32, new: u32, fx: &mut Effects
                 mover.at(dm::TRACE_PROGRESS),
                 progress.wrapping_add(new.wrapping_sub(old)),
             );
-            fx.lists += u64::from(new.wrapping_sub(old));
+            counters.lists += u64::from(new.wrapping_sub(old));
         }
     }
 }
 
 /// A name for the word at `addr` on `tile`, for a failure message.
 pub fn describe(tile: (u8, u8), addr: u64) -> String {
-    if (tile.0, tile.1) == (tt_isa::arc::ARC_X, tt_isa::arc::ARC_Y) {
+    if tile == ARC {
         return format!("the ARC's word {addr:#x}");
     }
     if eth::is_eth_tile(tile) {

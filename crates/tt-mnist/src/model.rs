@@ -6,7 +6,7 @@ use burn::tensor::activation;
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Tensor, TensorData};
 
-use crate::{CLASSES, PIXELS};
+use crate::{BATCH, CLASSES, PIXELS};
 
 #[derive(Module, Debug)]
 struct Mlp<B: Backend> {
@@ -30,18 +30,30 @@ pub(super) enum Act {
 }
 
 impl Act {
-    pub(super) const ALL: [(&'static str, Act); 7] = [
-        ("relu", Act::Relu),
-        ("leaky-relu", Act::LeakyRelu),
-        ("gelu", Act::Gelu),
-        ("tanh", Act::Tanh),
-        ("sigmoid", Act::Sigmoid),
-        ("silu", Act::Silu),
-        ("hard-sigmoid", Act::HardSigmoid),
+    const ALL: [Act; 7] = [
+        Act::Relu,
+        Act::LeakyRelu,
+        Act::Gelu,
+        Act::Tanh,
+        Act::Sigmoid,
+        Act::Silu,
+        Act::HardSigmoid,
     ];
 
     pub(super) fn name(self) -> &'static str {
-        Act::ALL.iter().find(|(_, a)| *a == self).unwrap().0
+        match self {
+            Act::Relu => "relu",
+            Act::LeakyRelu => "leaky-relu",
+            Act::Gelu => "gelu",
+            Act::Tanh => "tanh",
+            Act::Sigmoid => "sigmoid",
+            Act::Silu => "silu",
+            Act::HardSigmoid => "hard-sigmoid",
+        }
+    }
+
+    pub(super) fn named(name: &str) -> Option<Self> {
+        Act::ALL.into_iter().find(|a| a.name() == name)
     }
 
     fn apply<B: Backend>(self, x: Tensor<B, 2>) -> Tensor<B, 2> {
@@ -57,16 +69,49 @@ impl Act {
     }
 }
 
-/// The initial weights, drawn once so the card and the host start the same,
-/// and the activation between the layers.
+/// A classifier's initial weights, drawn once so the card and the host start the same, and what
+/// it stores them and its activations in.
 pub(super) struct Init {
-    pub(super) layers: Vec<(TensorData, TensorData)>,
-    pub(super) act: Act,
     pub(super) dtype: DType,
-    pub(super) cnn: Option<tt_mnist::cnn::Init>,
+    net: Net,
 }
 
-pub(super) fn init(hidden: &[usize]) -> Init {
+enum Net {
+    /// Each layer's weight and bias, and the activation between the layers.
+    Mlp {
+        layers: Vec<(TensorData, TensorData)>,
+        act: Act,
+    },
+    Cnn(Box<tt_mnist::cnn::Init>),
+}
+
+impl Init {
+    pub(super) fn mlp(hidden: &[usize], act: Act, dtype: DType) -> Self {
+        let layers = layers(hidden);
+        Self {
+            dtype,
+            net: Net::Mlp { layers, act },
+        }
+    }
+
+    pub(super) fn cnn(dtype: DType) -> Self {
+        Self {
+            dtype,
+            net: Net::Cnn(Box::default()),
+        }
+    }
+
+    /// Test images a forward pass takes at once when accuracy is measured.
+    pub(super) fn eval_batch(&self) -> usize {
+        match self.net {
+            Net::Mlp { .. } => 1000,
+            Net::Cnn(_) => BATCH,
+        }
+    }
+}
+
+/// An MLP's weights and biases, `hidden` its hidden layer sizes.
+fn layers(hidden: &[usize]) -> Vec<(TensorData, TensorData)> {
     let mut s: u64 = 0x3a15;
     let mut unit = move || {
         s = s
@@ -90,26 +135,26 @@ pub(super) fn init(hidden: &[usize]) -> Init {
         prev = h;
     }
     layers.push(layer(prev, CLASSES));
-    Init {
-        layers,
-        act: Act::Relu,
-        dtype: DType::F32,
-        cnn: None,
-    }
+    layers
 }
 
 impl<B: Backend> Mlp<B> {
-    fn new(init: &Init, device: &B::Device) -> Self {
+    fn new(
+        layers: &[(TensorData, TensorData)],
+        act: Act,
+        dtype: DType,
+        device: &B::Device,
+    ) -> Self {
         let linear = |(w, b): &(TensorData, TensorData)| Linear {
-            weight: Param::from_tensor(Tensor::from_data(w.clone(), (device, init.dtype))),
+            weight: Param::from_tensor(Tensor::from_data(w.clone(), (device, dtype))),
             bias: Some(Param::from_tensor(Tensor::from_data(
                 b.clone(),
-                (device, init.dtype),
+                (device, dtype),
             ))),
         };
         Mlp {
-            layers: init.layers.iter().map(linear).collect(),
-            act: init.act,
+            layers: layers.iter().map(linear).collect(),
+            act,
         }
     }
 
@@ -125,7 +170,8 @@ impl<B: Backend> Mlp<B> {
     }
 }
 
-/// Both classifiers use the same optimizer, resident dataset and trace paths.
+/// Both classifiers use the same optimizer, resident dataset and trace paths. Exactly one is
+/// there: an enum would be as large as the CNN for either, and Burn has no `Module` for a `Box`.
 #[derive(Module, Debug)]
 pub(super) struct Classifier<B: Backend> {
     mlp: Option<Mlp<B>>,
@@ -134,14 +180,15 @@ pub(super) struct Classifier<B: Backend> {
 
 impl<B: Backend> Classifier<B> {
     pub(super) fn new(init: &Init, device: &B::Device) -> Self {
-        match &init.cnn {
-            Some(cnn) => Self {
-                mlp: None,
-                cnn: Some(tt_mnist::cnn::Cnn::new(cnn, init.dtype, device)),
-            },
-            None => Self {
-                mlp: Some(Mlp::new(init, device)),
+        let dtype = init.dtype;
+        match &init.net {
+            Net::Mlp { layers, act } => Self {
+                mlp: Some(Mlp::new(layers, *act, dtype, device)),
                 cnn: None,
+            },
+            Net::Cnn(cnn) => Self {
+                mlp: None,
+                cnn: Some(tt_mnist::cnn::Cnn::new(cnn, dtype, device)),
             },
         }
     }
@@ -149,7 +196,7 @@ impl<B: Backend> Classifier<B> {
     pub(super) fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
         match &self.cnn {
             Some(cnn) => cnn.forward(x),
-            None => self.mlp.as_ref().expect("MLP classifier").forward(x),
+            None => self.mlp.as_ref().expect("one of the two").forward(x),
         }
     }
 }

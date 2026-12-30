@@ -36,7 +36,7 @@ use crate::tensor::{
 };
 
 /// FNV-1a, 64 bits: a stable hash of words.
-fn fnv(words: impl IntoIterator<Item = u32>) -> u64 {
+pub(crate) fn fnv(words: impl IntoIterator<Item = u32>) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for w in words {
         for b in w.to_le_bytes() {

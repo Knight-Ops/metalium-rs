@@ -378,9 +378,6 @@ pub struct Session<T: Transport> {
     thin_stream_count_bf16: usize,
     /// [`Session::host_times`].
     host: HostTimes,
-    /// Host memory the card moves tensors through ([`Session::host_dma`]),
-    /// pinned on first use; `Err` once it could not be, with why.
-    staging: Option<Result<Box<dyn tt_device::HostMemory>, String>>,
     /// Whether tensor transfers go through `staging` where they can.
     host_dma: bool,
     /// While set, queued work takes no barrier: a host DMA transfer, which
@@ -505,6 +502,11 @@ pub struct Session<T: Transport> {
     /// first (on silicon, one driver file descriptor per tile: the driver keeps
     /// one cleanup write per descriptor).
     _cleanup: Vec<Box<dyn std::any::Any + Send>>,
+    /// Host memory the card moves tensors through ([`Session::host_dma`]),
+    /// pinned on first use; `Err` once it could not be, or was given up
+    /// ([`Session::abandon_staging`]), with why. The last field: a session dropped
+    /// with work queued frees it only once `_cleanup` has every mover held.
+    staging: Option<Result<Box<dyn tt_device::HostMemory>, String>>,
 }
 
 /// One tile a session computes on.

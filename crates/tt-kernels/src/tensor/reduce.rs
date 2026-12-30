@@ -180,6 +180,7 @@ pub(super) fn finishing(
             kind,
             [f32::from_bits(s), 0.0],
             crate::sfpu::kernel::OUT_ROW,
+            crate::sfpu::Scope::TILE,
         )?);
     }
     Some(fin)

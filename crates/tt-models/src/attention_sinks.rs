@@ -20,7 +20,6 @@ use burn::tensor::{Bool, DType, Int, Tensor};
 /// A decode step's rows (`t` 1) on the card are one op, bit for bit this composition: each key/value
 /// head's query rows folded into one job (`burn_tt::attention_sinks`), keys and values read as they
 /// lie (a BF16 cache's widened values, bit for bit).
-#[allow(clippy::too_many_arguments)]
 pub fn attention_sinks<B: Backend>(
     q: Tensor<B, 4>,
     k: Tensor<B, 4>,
@@ -48,7 +47,7 @@ pub fn attention_sinks<B: Backend>(
             return out.reshape([b, h, t, dv]);
         }
     }
-    let repeat = |x: Tensor<B, 4>| crate::llama::repeat_kv(x.cast(DType::F32), groups);
+    let repeat = |x: Tensor<B, 4>| crate::nn::repeat_kv(x.cast(DType::F32), groups);
     let (k, v) = (repeat(k), repeat(v));
     let scores = q.matmul(k.swap_dims(2, 3)).mul_scalar(scale) + bias;
     let scores = scores.mask_fill(mask.expand([b, h, t, l]), f32::NEG_INFINITY);
@@ -70,7 +69,6 @@ pub const FLASH_PAST: usize = 512;
 /// over more, flash-style blocks ([`attention_sinks_flash`]). Fixed by `l`, never by the backend or
 /// the units, so every backend computes the same arithmetic for a shape. Operands as
 /// [`attention_sinks`]'.
-#[allow(clippy::too_many_arguments)]
 pub fn attention_sinks_by_length<B: Backend>(
     q: Tensor<B, 4>,
     k: Tensor<B, 4>,
@@ -120,7 +118,6 @@ pub fn flash_block(l: usize) -> usize {
 /// from `+0.0`, one block at a time (`tt_kernels::sfpu::reduce`'s rule over rows). A block every key
 /// of which is masked for a row has `m_b = -f32::MAX`, so `w_b`, `l_b` and `o_b` are `0` there and
 /// it changes nothing: such a block may be left out. Operands as [`attention_sinks`]'.
-#[allow(clippy::too_many_arguments)]
 pub fn attention_sinks_flash<B: Backend>(
     q: Tensor<B, 4>,
     k: Tensor<B, 4>,
@@ -249,7 +246,7 @@ fn flash<B: Backend>(
                 }
                 None => (k, v),
             };
-            let repeat = |x: Tensor<B, 4>| crate::llama::repeat_kv(x.cast(DType::F32), groups);
+            let repeat = |x: Tensor<B, 4>| crate::nn::repeat_kv(x.cast(DType::F32), groups);
             let (k, v) = (repeat(k), repeat(v));
             // The scores masked as they lie, `[b, h, t, l]`, then in blocks: `[b h, nb, t, block]`
             // (each score the same product of a query row and a key whichever way it is cut).

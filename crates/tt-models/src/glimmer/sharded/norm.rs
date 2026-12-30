@@ -4,7 +4,7 @@ use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Tensor, TensorData};
 
 use super::product::cast;
-use crate::qwen35::rms;
+use crate::nn::rms;
 
 /// An RMSNorm by a scale held as it multiplies: `1 + weight` of a centred norm, a constant of a
 /// unit norm.

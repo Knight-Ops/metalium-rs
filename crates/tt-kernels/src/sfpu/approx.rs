@@ -45,8 +45,9 @@
 //! silicon-only `approx_per_tile_saving` in `silicon_perf` measures the time.
 
 use super::kernel::{A_ROW, B_ROW, OUT_ROW};
+use super::op_kind::{ApproxOp, SfpuOp};
 use super::ops::kind_sfpu;
-use super::{Cond, ConfigLReg, Format, LReg, Program};
+use super::{Cond, ConfigLReg, Format, LReg, Program, Scope};
 use crate::code::Code;
 use tt_isa::isa::generated::defs;
 use tt_isa::isa::Instruction;
@@ -80,14 +81,11 @@ pub mod kind {
     /// `a sigmoid(a) b`, [`super::SILU_MUL_APPROX_BOUND`]. No mode picks it (it is not of
     /// [`super::TWINS`]): the caller of an op whose result is rounded to BF16 names it.
     pub const SILU_MUL: u32 = 0x1d6;
-    /// The first and last Approx kind.
-    pub const FIRST: u32 = EXP;
-    pub const LAST: u32 = SILU_MUL;
 }
 
 /// Whether `kind` is one of this module's programs.
-pub const fn is_approx(kind: u32) -> bool {
-    kind >= kind::FIRST && kind <= kind::LAST
+pub fn is_approx(kind: u32) -> bool {
+    matches!(SfpuOp::try_from(kind), Ok(SfpuOp::Approx(_)))
 }
 
 /// `(precise, approx)` for every op with an Approx program.
@@ -343,8 +341,8 @@ fn bits(c: f64) -> u32 {
 
 /// A unary program: `L0` in (raw bits), `L7` out (FP32 store, which flushes a
 /// denormal result as the Precise programs' does), the constants in `LReg[11..]`.
-fn unary(c13: Option<u32>, c14: Option<u32>, body: impl Fn(&mut Program)) -> Code {
-    let mut p = Program::new();
+fn unary(scope: Scope, c13: Option<u32>, c14: Option<u32>, body: impl Fn(&mut Program)) -> Code {
+    let mut p = Program::over(scope);
     p.constant(MASK, 0x7fff_ffff);
     p.constant(INFINITY, 0x7f80_0000);
     if let Some(b) = c13 {
@@ -398,11 +396,16 @@ fn exp_body(p: &mut Program, x: LReg, d: LReg, s: [LReg; 5], ends: bool) {
     }
 }
 
-fn exp_code() -> Code {
-    unary(Some(bits(EXP_COEFFS[3])), Some(bits(EXP_COEFFS[2])), |p| {
-        use LReg as R;
-        exp_body(p, R::L0, R::L7, [R::L1, R::L2, R::L3, R::L4, R::L5], true)
-    })
+fn exp_code(scope: Scope) -> Code {
+    unary(
+        scope,
+        Some(bits(EXP_COEFFS[3])),
+        Some(bits(EXP_COEFFS[2])),
+        |p| {
+            use LReg as R;
+            exp_body(p, R::L0, R::L7, [R::L1, R::L2, R::L3, R::L4, R::L5], true)
+        },
+    )
 }
 
 /// `ln x` of `x` (`L0`) into `L7`; `LReg[13]`, `LReg[14]` hold `c4`, `c3`.
@@ -443,8 +446,9 @@ fn log_body(p: &mut Program) {
     p.if_(Cond::LessEq(f, x), |p| p.mov(x, d));
 }
 
-fn log_code() -> Code {
+fn log_code(scope: Scope) -> Code {
     unary(
+        scope,
         Some(bits(LOG_COEFFS[4])),
         Some(bits(LOG_COEFFS[3])),
         log_body,
@@ -471,8 +475,8 @@ fn recip_body(p: &mut Program) {
     });
 }
 
-fn recip_code() -> Code {
-    unary(None, None, recip_body)
+fn recip_code(scope: Scope) -> Code {
+    unary(scope, None, None, recip_body)
 }
 
 /// `1/(1 + e)` or `e/(1 + e)` (by `x`'s sign) into `out`, `e = e^-|z|`
@@ -504,8 +508,9 @@ fn sigmoid_body(p: &mut Program) {
     keep_nan(p, x, R::L3, R::L7);
 }
 
-fn sigmoid_code() -> Code {
+fn sigmoid_code(scope: Scope) -> Code {
     unary(
+        scope,
         Some(bits(EXP_COEFFS[3])),
         Some(bits(EXP_COEFFS[2])),
         sigmoid_body,
@@ -513,9 +518,9 @@ fn sigmoid_code() -> Code {
 }
 
 /// `x sigmoid(x) y`, the products in `ops::kind_sfpu::SILU_MUL`'s order.
-fn silu_mul_code() -> Code {
+fn silu_mul_code(scope: Scope) -> Code {
     use LReg as R;
-    let mut p = Program::new();
+    let mut p = Program::over(scope);
     p.constant(C0, bits(EXP_COEFFS[3]));
     p.constant(C1, bits(EXP_COEFFS[2]));
     p.for_each_row_group(64, |p, o| {
@@ -573,8 +578,9 @@ fn tanh_body(p: &mut Program) {
     keep_nan(p, x, magic, d);
 }
 
-fn tanh_code() -> Code {
+fn tanh_code(scope: Scope) -> Code {
     unary(
+        scope,
         Some(bits(EXPM1_COEFFS[3])),
         Some(bits(EXPM1_COEFFS[2])),
         tanh_body,
@@ -606,26 +612,26 @@ fn gelu_body(p: &mut Program) {
     keep_nan(p, x, R::L3, R::L7);
 }
 
-fn gelu_code() -> Code {
+fn gelu_code(scope: Scope) -> Code {
     unary(
+        scope,
         Some(bits(EXP_COEFFS[3])),
         Some(bits(EXP_COEFFS[2])),
         gelu_body,
     )
 }
 
-/// The Approx program for `kind`, if it is one of this module's.
-pub fn code(kind: u32) -> Option<Code> {
-    Some(match kind {
-        kind::EXP => exp_code(),
-        kind::LOG => log_code(),
-        kind::RECIP => recip_code(),
-        kind::SIGMOID => sigmoid_code(),
-        kind::TANH => tanh_code(),
-        kind::GELU => gelu_code(),
-        kind::SILU_MUL => silu_mul_code(),
-        _ => return None,
-    })
+/// `op`'s program.
+pub fn code(op: ApproxOp, scope: Scope) -> Code {
+    match op {
+        ApproxOp::Exp => exp_code(scope),
+        ApproxOp::Log => log_code(scope),
+        ApproxOp::Recip => recip_code(scope),
+        ApproxOp::Sigmoid => sigmoid_code(scope),
+        ApproxOp::Tanh => tanh_code(scope),
+        ApproxOp::Gelu => gelu_code(scope),
+        ApproxOp::SiluMul => silu_mul_code(scope),
+    }
 }
 
 /// How many instructions the math thread executes running `program` over one

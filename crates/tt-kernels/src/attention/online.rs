@@ -23,9 +23,9 @@ pub(super) struct OnlineSteps {
 /// attention's SFPU trim), always taken: (E) the scale folded into the queries, once a chain, where
 /// it is a power of two (`(q s) k = (q k) s` exactly), so a block has no scale step; (A) the
 /// combine's column steps (`M`'s merge, its two exponentials, `L`'s update) computed in column 0
-/// alone, which is all their readers read ([`crate::sfpu::with_col0`]); (B1) the exponentials of
+/// alone, which is all their readers read ([`crate::sfpu::Scope::column_zero`]); (B1) the exponentials of
 /// the scores less their maximum and of `M - M'`, `m_b - M'`, whose arguments are never positive
-/// or NaN, with the lower range check alone ([`crate::sfpu::ops::with_nonpositive_exp`]); and `a`
+/// or NaN, with the lower range check alone ([`crate::sfpu::Scope::nonpositive_exponents`]); and `a`
 /// and `c` made whole tiles where they are computed (column 0 copied into every column, once a
 /// head), so the `O` rescale and `L`'s update hold each head's tile over its run instead of
 /// copying the column out again tile by tile.

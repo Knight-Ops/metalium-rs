@@ -13,6 +13,7 @@ use crate::memo::PlannedMemo;
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::{kind_sfpu, Broadcast};
 use crate::sfpu::reduce::{self, ReduceOp};
+use crate::sfpu::Scope;
 use crate::tensor::{Result, Step, TensorError};
 
 /// The kernels of a job of `g` heads, memoised: they name only L1 addresses, so every job of
@@ -145,24 +146,28 @@ fn build_kernels(
             half: None,
         })
     };
-    // Any element-wise kind over `tiles` tiles of a job of one head: `a`, then `b` (a column held
-    // once where `bcast` is `Col`) and `c` where the kind takes them.
-    let sfpu_on = |kind: u32,
-                   scalars: [f32; 2],
-                   bcast: Broadcast,
-                   tiles: usize,
-                   [a, b, c]: [Option<u64>; 3],
-                   out: u64| {
-        let (operands, code) =
-            crate::sfpu::ops::code_for_rows(kind, scalars, bcast, rows as u32)
-                .ok_or_else(|| shape_error(format!("no program for kind {kind:#x}")))?;
+    // What every step computes of a tile: the head's rows.
+    let live_rows = Scope::rows(rows as u32);
+    // Any element-wise kind over `tiles` tiles of a job, computing `scope`: `a`, then `b` (a column held once where
+    // `bcast` is `Col`, an item's over each run of `per` tiles where given: `sk::Layout::b_per`) and `c` where the
+    // kind takes them.
+    let sfpu_over = |scope: Scope,
+                     kind: u32,
+                     scalars: [f32; 2],
+                     bcast: Broadcast,
+                     tiles: usize,
+                     [a, b, c]: [Option<u64>; 3],
+                     b_per: Option<usize>,
+                     out: u64| {
+        let (operands, code) = crate::sfpu::ops::code_over(kind, scalars, bcast, scope)
+            .ok_or_else(|| shape_error(format!("no program for kind {kind:#x}")))?;
         let planned = sk::plan_layout(tiles, operands).map_err(shape_error)?;
         let layout = sk::Layout {
             tiles,
             a_at: a.ok_or_else(|| shape_error("an element-wise step with no operand"))?,
             b_at: b,
             b_once: bcast == Broadcast::Col,
-            b_per: None,
+            b_per,
             c_at: c,
             out_at: out,
             sems: planned.sems,
@@ -177,38 +182,24 @@ fn build_kernels(
             half: None,
         })
     };
-    // [`sfpu_on`] over runs of `per` tiles, an item's `B` each (`sk::Layout::b_per`): a column a
-    // head where `bcast` is `Col`, else one run every head reads in turn.
+    // [`sfpu_over`] the head's rows, in a job of one head.
+    let sfpu_on =
+        |kind: u32,
+         scalars: [f32; 2],
+         bcast: Broadcast,
+         tiles: usize,
+         abc: [Option<u64>; 3],
+         out: u64| { sfpu_over(live_rows, kind, scalars, bcast, tiles, abc, None, out) };
+    // [`sfpu_over`] the head's rows, over runs of `per` tiles: a column a head where `bcast` is
+    // `Col`, else one run every head reads in turn.
     let sfpu_per = |kind: u32,
                     scalars: [f32; 2],
                     bcast: Broadcast,
                     tiles: usize,
-                    [a, b, c]: [Option<u64>; 3],
+                    abc: [Option<u64>; 3],
                     per: usize,
                     out: u64| {
-        let (operands, code) =
-            crate::sfpu::ops::code_for_rows(kind, scalars, bcast, rows as u32)
-                .ok_or_else(|| shape_error(format!("no program for kind {kind:#x}")))?;
-        let planned = sk::plan_layout(tiles, operands).map_err(shape_error)?;
-        let layout = sk::Layout {
-            tiles,
-            a_at: a.ok_or_else(|| shape_error("an element-wise step with no operand"))?,
-            b_at: b,
-            b_once: bcast == Broadcast::Col,
-            b_per: Some(per),
-            c_at: c,
-            out_at: out,
-            sems: planned.sems,
-            init: planned.init,
-        };
-        let (roles, loops) = sk::roles_code(&layout, operands, &code);
-        Ok::<_, TensorError>(Step::Kernel {
-            roles: Arc::new(roles),
-            init: layout.init,
-            mop: Box::new([None; 3]),
-            loops: Arc::new(loops),
-            half: None,
-        })
+        sfpu_over(live_rows, kind, scalars, bcast, tiles, abc, Some(per), out)
     };
     // An element-wise kernel of `operands` running `code` over `tiles` tiles: `b` held once (each
     // item's, over runs of `per`, where `per` is given) or a tile each.
@@ -240,16 +231,16 @@ fn build_kernels(
             half: None,
         })
     };
-    let program = |kind: u32, bcast: Broadcast| {
-        crate::sfpu::ops::code_for_rows(kind, [0.0, 0.0], bcast, rows as u32)
+    let program = |scope: Scope, kind: u32| {
+        crate::sfpu::ops::code_over(kind, [0.0, 0.0], Broadcast::None, scope)
             .ok_or_else(|| shape_error(format!("no program for kind {kind:#x}")))
     };
     // A column step whose result is then copied from column 0 into every column
     // ([`crate::sfpu::Program::broadcast_col0`], raw bits): a whole tile its readers need not
     // broadcast again, tile by tile ([`OnlineTrim`]).
-    let col_whole = |kind: u32, abc: [Option<u64>; 3], out: u64| {
-        let (operands, code) = program(kind, Broadcast::None)?;
-        let mut p = crate::sfpu::Program::new();
+    let col_whole = |scope: Scope, kind: u32, abc: [Option<u64>; 3], out: u64| {
+        let (operands, code) = program(scope, kind)?;
+        let mut p = crate::sfpu::Program::over(scope);
         p.broadcast_col0(sk::OUT_ROW);
         kernel_of(
             operands,
@@ -261,11 +252,11 @@ fn build_kernels(
             out,
         )
     };
-    // `kind` of `a`, `tiles` of them a head, by its head's whole-tile `b` (from [`col_whole`]),
+    // The product of `a`, `tiles` of them a head, by its head's whole-tile `b` (from [`col_whole`]),
     // held over the head's run; `per_item: false` (the trim's negative control) holds the first
     // head's for every head.
-    let held = |kind: u32, a: u64, b: u64, tiles: usize, per_item: bool, out: u64| {
-        let (operands, code) = program(kind, Broadcast::None)?;
+    let held = |scope: Scope, a: u64, b: u64, tiles: usize, per_item: bool, out: u64| {
+        let (operands, code) = program(scope, crate::kind::MUL)?;
         kernel_of(
             operands,
             code,
@@ -287,9 +278,12 @@ fn build_kernels(
         // Only the row groups of the head's rows: the reduction and its clamp leave the others.
         let (inputs, mut fin) = reduce::math_programs_rows(op, nt, 32, rows as u32);
         if let Some(clamp) = clamp {
-            let clamp = crate::sfpu::with_rows(rows as u32, || {
-                crate::sfpu::ops::exact_in_place(kind_sfpu::CLAMP_MIN, [clamp, 0.0], sk::OUT_ROW)
-            })
+            let clamp = crate::sfpu::ops::exact_in_place(
+                kind_sfpu::CLAMP_MIN,
+                [clamp, 0.0],
+                sk::OUT_ROW,
+                live_rows,
+            )
             .ok_or_else(|| shape_error("a reduction's clamp is no exact kind"))?;
             fin.extend(clamp);
         }
@@ -354,13 +348,9 @@ fn build_kernels(
                 })
             })
             .collect();
-        // Column-0 programs for the combine's column steps, and the scores' exponentials over
-        // arguments known `<= 0` ([`OnlineTrim`]).
-        let col0 = |on: bool, f: &dyn Fn() -> Result<Step>| match on {
-            true => crate::sfpu::with_col0(f),
-            false => f(),
-        };
-        let nonpos = |f: &dyn Fn() -> Result<Step>| crate::sfpu::ops::with_nonpositive_exp(f);
+        // The combine's column steps compute column 0 alone, which is all their readers read (a column broadcast, or
+        // the next block's column steps), and the exponentials take arguments known `<= 0` ([`OnlineTrim`]).
+        let column = live_rows.column_zero();
         let mut steps = vec![
             matmul_step(qk, [1, kt, gn], unpack_b)?,
             if trim.fold_scale {
@@ -395,55 +385,50 @@ fn build_kernels(
             )?,
             // The block's maximum, clamped below at `-f32::MAX` (a block all masked: `p` 0).
             reduce_step(ReduceOp::Max, Some(-f32::MAX), at.s, at.max)?,
-            nonpos(&|| {
-                sfpu_per(
-                    kind_sfpu::SUB_EXP,
-                    [0.0, 0.0],
-                    Broadcast::Col,
-                    gn,
-                    [Some(at.s), Some(at.max), none],
-                    nt,
-                    at.t,
-                )
-            })?,
+            sfpu_over(
+                live_rows.nonpositive_exponents(),
+                kind_sfpu::SUB_EXP,
+                [0.0, 0.0],
+                Broadcast::Col,
+                gn,
+                [Some(at.s), Some(at.max), none],
+                Some(nt),
+                at.t,
+            )?,
             reduce_step(ReduceOp::Sum, None, at.t, at.sum)?,
             matmul_step(pv, [1, nt, g * dvt], false)?,
         ];
-        let col = |kind, abc, out| sfpu_on(kind, [0.0, 0.0], Broadcast::None, g, abc, out);
+        let col = |kind, abc, out| {
+            sfpu_over(column, kind, [0.0, 0.0], Broadcast::None, g, abc, None, out)
+        };
+        let exp =
+            |abc, out| col_whole(column.nonpositive_exponents(), kind_sfpu::SUB_EXP, abc, out);
         for p in 0..2 {
             let (m_in, m_out) = (at.mm[p], at.mm[1 - p]);
             steps.extend([
-                // `M' = max_pair(M, m_b)`: `mask_where(M < m_b, m_b)`. Column steps: their every
-                // reader reads column 0 (a column broadcast, or the next block's column steps).
-                col0(true, &|| {
-                    col(kind_sfpu::LT, [Some(m_in), Some(at.max), none], at.lt)
-                })?,
-                col0(true, &|| {
-                    col(
-                        kind_sfpu::MASK_WHERE,
-                        [Some(m_in), Some(at.lt), Some(at.max)],
-                        m_out,
-                    )
-                })?,
+                // `M' = max_pair(M, m_b)`: `mask_where(M < m_b, m_b)`.
+                col(kind_sfpu::LT, [Some(m_in), Some(at.max), none], at.lt)?,
+                col(
+                    kind_sfpu::MASK_WHERE,
+                    [Some(m_in), Some(at.lt), Some(at.max)],
+                    m_out,
+                )?,
                 // `a` and `c`, made whole tiles here, once a head.
-                col0(true, &|| {
-                    nonpos(&|| {
-                        col_whole(kind_sfpu::SUB_EXP, [Some(m_in), Some(m_out), none], at.top)
-                    })
-                })?,
-                col0(true, &|| {
-                    nonpos(&|| {
-                        col_whole(kind_sfpu::SUB_EXP, [Some(at.max), Some(m_out), none], at.se)
-                    })
-                })?,
+                exp([Some(m_in), Some(m_out), none], at.top)?,
+                exp([Some(at.max), Some(m_out), none], at.se)?,
                 // `O' = O a + o_b c` (the scores' runs free by now: `x` in `s`, `y` in `t`), each
                 // head's whole `c` and `a` held over its run. Every column is read: column 0 alone
                 // here is a negative control (`wrong`), as is the first head's `c` for every head
                 // (`wrong_head`).
-                col0(trim.wrong, &|| {
-                    held(crate::kind::MUL, at.o, at.se, dvt, !trim.wrong_head, at.s)
-                })?,
-                held(crate::kind::MUL, at.os[p], at.top, dvt, true, at.t)?,
+                held(
+                    if trim.wrong { column } else { live_rows },
+                    at.o,
+                    at.se,
+                    dvt,
+                    !trim.wrong_head,
+                    at.s,
+                )?,
+                held(live_rows, at.os[p], at.top, dvt, true, at.t)?,
                 sfpu_on(
                     crate::kind::ADD,
                     [0.0, 0.0],
@@ -453,19 +438,13 @@ fn build_kernels(
                     at.os[1 - p],
                 )?,
                 // `L' = L a + l_b c`: column steps.
-                col0(true, &|| {
-                    held(crate::kind::MUL, at.sum, at.se, 1, true, at.x1)
-                })?,
-                col0(true, &|| {
-                    held(crate::kind::MUL, at.ls[p], at.top, 1, true, at.y1)
-                })?,
-                col0(true, &|| {
-                    col(
-                        crate::kind::ADD,
-                        [Some(at.x1), Some(at.y1), none],
-                        at.ls[1 - p],
-                    )
-                })?,
+                held(column, at.sum, at.se, 1, true, at.x1)?,
+                held(column, at.ls[p], at.top, 1, true, at.y1)?,
+                col(
+                    crate::kind::ADD,
+                    [Some(at.x1), Some(at.y1), none],
+                    at.ls[1 - p],
+                )?,
             ]);
         }
         let fill = |value: f32, tiles: usize, out: u64| {

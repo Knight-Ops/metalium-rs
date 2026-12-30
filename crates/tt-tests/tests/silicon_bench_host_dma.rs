@@ -51,7 +51,8 @@ fn host_dma_bandwidth() {
         let pattern: Vec<u8> = (0..SHARE as usize * 32)
             .map(|i| (i * 7 + i / 4096) as u8)
             .collect();
-        host.write(0, &pattern);
+        // SAFETY: no mover has been given a list yet.
+        unsafe { host.with_bytes(0..pattern.len(), &mut |b| b.copy_from_slice(&pattern)) };
         for n in [1usize, 2, 4, 8, 16, 32] {
             for (name, kind) in [("read", op::HOST_READ), ("write", op::HOST_WRITE)] {
                 let lists: Vec<Vec<Vec<[u32; 8]>>> = (0..n)

@@ -426,7 +426,10 @@ impl Cast {
         });
         let copy = p.finish_code();
         match self.formats.out.quantized() {
-            true => copy.then(crate::bf16::quantize_code(OUT_ROW)),
+            true => copy.then(crate::bf16::quantize_code(
+                OUT_ROW,
+                crate::sfpu::Scope::TILE,
+            )),
             false => copy,
         }
     }

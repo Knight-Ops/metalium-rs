@@ -106,19 +106,12 @@ impl Session<tt_kmd::Kmd> {
         let dev = Device::open(kmd)?;
         let mut first = true;
         Self::open(dev, images, choice, |kmd, tile| {
-            let (x, y) = (tile.x(), tile.y());
             if std::mem::take(&mut first) {
-                kmd.set_cleanup_write(x, y, 0, tensix::SOFT_RESET_0, ALL_BABIES_HELD)?;
+                kmd.set_cleanup_write(tile, tensix::SOFT_RESET_0, ALL_BABIES_HELD)?;
                 return Ok(None);
             }
-            let extra = tt_kmd::CleanupWrite::register(
-                index,
-                x,
-                y,
-                0,
-                tensix::SOFT_RESET_0,
-                ALL_BABIES_HELD,
-            )?;
+            let extra =
+                tt_kmd::CleanupWrite::register(index, tile, tensix::SOFT_RESET_0, ALL_BABIES_HELD)?;
             Ok(Some(Box::new(extra)))
         })
     }
@@ -306,7 +299,6 @@ impl<T: Transport> Session<T> {
             thin_stream_count: config.thin_stream_units,
             thin_stream_count_bf16: config.thin_stream_units_bf16,
             host: HostTimes::new(),
-            staging: None,
             host_dma: true,
             unbarriered: false,
             last_dense_dealt: None,
@@ -354,6 +346,7 @@ impl<T: Transport> Session<T> {
             recoveries: 0,
             broken: None,
             _cleanup: Vec::new(),
+            staging: None,
         };
         let (_, wedged) = healthy_tiles(&candidates, want, |(x, y)| {
             let tile = NocCoord::new(x, y).expect("a grid tile is a NoC coordinate");
@@ -435,7 +428,11 @@ impl<T: Transport> Session<T> {
         if let Some(r) = unit.resident.take() {
             r.stop(dev, images)?;
         }
-        reset_tile(dev, unit.tile)?;
+        if let Err(e) = reset_tile(dev, unit.tile) {
+            // Its movers may run on.
+            self.abandon_staging(&e.to_string());
+            return Err(e.into());
+        }
         let mut r = match restart_roles_or_wedged(dev, unit.tile, images) {
             // ttsim has no backend pulse (divergence row 16), the half of the
             // recovery that takes the fed banks back: there the tile would

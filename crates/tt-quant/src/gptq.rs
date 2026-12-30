@@ -55,8 +55,8 @@ pub struct Factor {
 
 impl Factor {
     /// The factor of `h` `[k, k]` ([`crate::linalg::add_second_moment`]). The damping is raised
-    /// tenfold at a time if rounding error leaves `h` indefinite.
-    pub fn new(h: &[f32], k: usize) -> Self {
+    /// tenfold at a time if rounding error leaves `h` indefinite; past that `h` is no second moment.
+    pub fn new(h: &[f32], k: usize) -> Result<Self, String> {
         let mut order: Vec<usize> = (0..k).collect();
         order.sort_by(|&a, &b| h[a * k + a].total_cmp(&h[b * k + b]).then(a.cmp(&b)));
         let mut damp = DAMP;
@@ -64,12 +64,9 @@ impl Factor {
             let mut a = damped(h, &order, damp);
             match cholesky(&mut a, k) {
                 Ok(()) => break a,
+                Err(_) if damp < 1.0 => damp *= 10.0,
                 Err(pivot) => {
-                    assert!(
-                        damp < 1.0,
-                        "pivot {pivot} of a second moment is not positive"
-                    );
-                    damp *= 10.0;
+                    return Err(format!("pivot {pivot} of a second moment is not positive"))
                 }
             }
         };
@@ -79,12 +76,12 @@ impl Factor {
                 *v = l[j * k + i] as f32;
             }
         });
-        Self {
+        Ok(Self {
             k,
             damp,
             order,
             upper,
-        }
+        })
     }
 
     /// `w` `[k, n]` on `format`'s grid.
@@ -361,7 +358,7 @@ mod tests {
         let w = noise(k * n, 4);
         let mut h = vec![0f32; k * k];
         add_second_moment(&x, k, &mut h);
-        let f = Factor::new(&h, k);
+        let f = Factor::new(&h, k).unwrap();
         for (bfp, format) in [
             (BfpFormat::Bfp8, Format::Bfp8),
             (BfpFormat::Bfp4, Format::Bfp4),
@@ -393,7 +390,7 @@ mod tests {
         let mut h = vec![0f32; k * k];
         (0..k).for_each(|i| h[i * k + i] = 1.0 + i as f32);
         let w = noise(k * n, 9);
-        let q = Factor::new(&h, k).round(&w, n, BfpFormat::Bfp4);
+        let q = Factor::new(&h, k).unwrap().round(&w, n, BfpFormat::Bfp4);
         assert_eq!(q.values, nearest_matrix(&w, n, BfpFormat::Bfp4));
     }
 
@@ -419,7 +416,8 @@ mod tests {
                 b[i * n + c] = (sum + add * want[i * n + c] as f64) as f32;
             }
         }
-        let got = Factor::new(&h, k).solve(&b, n);
+        let got = Factor::new(&h, k).unwrap().solve(&b, n);
+        assert!(Factor::new(&vec![f32::NAN; k * k], k).is_err());
         let size = |v: &mut dyn Iterator<Item = f32>| v.map(|v| (v as f64).powi(2)).sum::<f64>();
         let off =
             size(&mut got.iter().zip(&want).map(|(a, b)| a - b)) / size(&mut want.iter().copied());

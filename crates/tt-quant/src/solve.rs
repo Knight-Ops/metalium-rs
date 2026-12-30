@@ -6,6 +6,7 @@
 //! assumption, so the mixes it proposes are scored whole ([`crate::bench::Judge`]).
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use burn::tensor::Tensor;
 use burn_flex::Flex;
@@ -17,6 +18,7 @@ use tt_layout::bfp::BfpFormat;
 use crate::bank::{Bank, Method};
 use crate::bench::{divergence, hold};
 use crate::calibrate::Sequence;
+use crate::files::{at, read_json};
 use crate::stages::{Matrix, Whole};
 
 /// GDDR bytes of a `[k, n]` matrix in `format`.
@@ -52,6 +54,28 @@ pub fn stored(matrices: &[Matrix]) -> Vec<(String, Vec<&Matrix>)> {
         }
     }
     out
+}
+
+/// The costs an earlier run kept in `path`, of all of `matrices`: a mix chosen among some would be
+/// silent about the others.
+pub fn measured(path: &Path, matrices: &[Matrix]) -> Result<Vec<Unit>, String> {
+    let units: Vec<Unit> = read_json(path).map_err(|e| format!("{e}: run solve"))?;
+    let missing = unmeasured(&units, matrices);
+    match missing.first() {
+        Some(name) => Err(at(path)(format!(
+            "lacks {} of {} matrices, {name} the first: run solve",
+            missing.len(),
+            stored(matrices).len()
+        ))),
+        None => Ok(units),
+    }
+}
+
+/// The stored matrices of `matrices` that `units` has no cost of.
+pub fn unmeasured(units: &[Unit], matrices: &[Matrix]) -> Vec<String> {
+    let names = stored(matrices).into_iter().map(|(name, _)| name);
+    let lacks = |name: &String| !units.iter().any(|u| u.name == *name);
+    names.filter(lacks).collect()
 }
 
 /// Every stored matrix's cost over `text`.
@@ -226,6 +250,27 @@ mod tests {
                 assert!(bytes([32, 32], *f) <= bytes([32, 32], w[0].formats[name]));
             }
         }
+    }
+
+    #[test]
+    fn costs_of_some_matrices_are_not_those_of_all() {
+        let matrices = ["a", "b", "b"].map(|stored| Matrix {
+            name: String::new(),
+            kind: "",
+            layer: 0,
+            stored: stored.into(),
+            site: "",
+        });
+        let path = std::env::temp_dir().join(format!("tt-quant-costs-{}.json", std::process::id()));
+        let kept = |units: &[Unit]| {
+            std::fs::write(&path, serde_json::to_vec(units).unwrap()).unwrap();
+            measured(&path, &matrices).map(|u| u.len())
+        };
+        let [a, b] = ["a", "b"].map(|name| unit(name, [0.0, 0.1, 0.2]));
+        assert_eq!(kept(&[a.clone(), b]), Ok(2));
+        let refused = kept(&[a]).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(refused.contains("lacks 1 of 2 matrices, b"), "{refused}");
     }
 
     #[test]

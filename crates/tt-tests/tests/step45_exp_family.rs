@@ -10,7 +10,7 @@
 //! own error --
 //! an ulp, and for `gelu` the cancellation of Flex's own `1 + erf` on the
 //! negative side (`|x| 2^-24` absolute), which the device's `erfc` does not
-//! suffer (`ops::transcendental` holds the device to the exact value there).
+//! suffer (`ops::tests::transcendental` holds the device to the exact value there).
 //! `sigmoid_backward` is exact, Flex's order of roundings.
 
 use burn::tensor::backend::ops::ActivationOps;

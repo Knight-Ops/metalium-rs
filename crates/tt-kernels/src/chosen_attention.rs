@@ -30,6 +30,7 @@ use crate::matmul::{self, Fidelity, LiveRows, OutputTile, Staging};
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::{kind_sfpu, Broadcast};
 use crate::sfpu::reduce::{self, ReduceOp};
+use crate::sfpu::Scope;
 use crate::tensor::{DramAlloc, DramTensor, Elem, Result, Step, TensorError, Work};
 
 /// Most key tiles a run of blocks makes: what one product takes at a time.
@@ -188,6 +189,7 @@ fn build(
     let tile = |n: usize| at.tiles + n as u64 * route.b_slot();
     let live = LiveRows::for_rows(x.per);
     let rows = x.per as u32;
+    let live_rows = Scope::rows(rows);
     crate::l1::note_planned_top(crate::l1::arena().base + at.bytes);
     let product = |outputs: Vec<OutputTile>, shape: [usize; 3], transposed: bool| {
         let layout =
@@ -206,21 +208,29 @@ fn build(
         );
         Ok::<_, TensorError>(kernel((roles, Default::default()), layout.init))
     };
+    let each_over = |scope: Scope,
+                     kind: u32,
+                     scalars: [f32; 2],
+                     bcast: Broadcast,
+                     n: usize,
+                     [a, b, out]: [u64; 3]| {
+        let (operands, code) = crate::sfpu::ops::code_over(kind, scalars, bcast, scope)
+            .ok_or_else(|| shape_error(format!("no program for kind {kind:#x}")))?;
+        let planned = sk::plan_layout(n, operands).map_err(shape_error)?;
+        let layout = sk::Layout {
+            a_at: a,
+            b_at: Some(b),
+            b_once: bcast == Broadcast::Col,
+            b_per: None,
+            out_at: out,
+            ..planned
+        };
+        let roles = sk::roles_code(&layout, operands, &code);
+        Ok::<_, TensorError>(kernel(roles, layout.init))
+    };
     let each =
         |kind: u32, scalars: [f32; 2], bcast: Broadcast, n: usize, a: u64, b: u64, out: u64| {
-            let (operands, code) = crate::sfpu::ops::code_for_rows(kind, scalars, bcast, rows)
-                .ok_or_else(|| shape_error(format!("no program for kind {kind:#x}")))?;
-            let planned = sk::plan_layout(n, operands).map_err(shape_error)?;
-            let layout = sk::Layout {
-                a_at: a,
-                b_at: Some(b),
-                b_once: bcast == Broadcast::Col,
-                b_per: None,
-                out_at: out,
-                ..planned
-            };
-            let roles = sk::roles_code(&layout, operands, &code);
-            Ok::<_, TensorError>(kernel(roles, layout.init))
+            each_over(live_rows, kind, scalars, bcast, n, [a, b, out])
         };
     let over_row = |reduction: ReduceOp, clamp: f32, out: u64| {
         let planned = reduce::plan_layout(1, kt).map_err(shape_error)?;
@@ -231,9 +241,12 @@ fn build(
         };
         let (inputs, mut fin) = reduce::math_programs_rows(reduction, kt, 32, rows);
         fin.extend(
-            crate::sfpu::with_rows(rows, || {
-                crate::sfpu::ops::exact_in_place(kind_sfpu::CLAMP_MIN, [clamp, 0.0], sk::OUT_ROW)
-            })
+            crate::sfpu::ops::exact_in_place(
+                kind_sfpu::CLAMP_MIN,
+                [clamp, 0.0],
+                sk::OUT_ROW,
+                live_rows,
+            )
             .ok_or_else(|| shape_error("a reduction's clamp is no exact kind"))?,
         );
         Ok::<_, TensorError>(kernel(
@@ -282,17 +295,14 @@ fn build(
     out.push((Part::Other, over_row(ReduceOp::Max, -f32::MAX, at.max)?));
     out.push((
         Part::Other,
-        crate::sfpu::ops::with_nonpositive_exp(|| {
-            each(
-                kind_sfpu::SUB_EXP,
-                [0.0; 2],
-                Broadcast::Col,
-                kt,
-                at.s,
-                at.max,
-                at.s,
-            )
-        })?,
+        each_over(
+            live_rows.nonpositive_exponents(),
+            kind_sfpu::SUB_EXP,
+            [0.0; 2],
+            Broadcast::Col,
+            kt,
+            [at.s, at.max, at.s],
+        )?,
     ));
     out.push((
         Part::Other,
