@@ -10,17 +10,16 @@ struct Geometry {
 }
 
 fn shape(x: &TtTensor) -> [usize; 4] {
-    let shape = x.shape().to_vec();
-    assert!(
-        shape.len() == 4
-            && x.is_storable()
-            && matches!(x.dtype(), DType::F32 | DType::BF16 | DType::F16)
-            && !shape.contains(&0),
-        "pooling requires a nonempty resident NCHW tensor: {}",
-        context(x)
-    );
+    let poolable = x.is_storable() && matches!(x.dtype(), DType::F32 | DType::BF16 | DType::F16);
+    let shape = <[usize; 4]>::try_from(x.shape().to_vec());
+    let Some(shape) = shape.ok().filter(|s| poolable && !s.contains(&0)) else {
+        fail(
+            "pooling",
+            format_args!("requires a nonempty resident NCHW tensor: {}", context(x)),
+        )
+    };
     checked_elements(&shape);
-    shape.try_into().unwrap()
+    shape
 }
 
 fn checked_elements(dims: &[usize]) {
@@ -36,14 +35,15 @@ fn adaptive(x: &TtTensor, [oh, ow]: [usize; 2]) -> Geometry {
     let [n, c, h, w] = shape(x);
     assert!(oh > 0 && ow > 0, "adaptive pooling output must be nonempty");
     checked_elements(&[n, c, oh, ow]);
+    // The bounds below reach these two products.
+    checked_elements(&[h, oh]);
+    checked_elements(&[w, ow]);
     let mut windows = Vec::new();
     for plane in 0..n * c {
         for r in 0..oh {
             for col in 0..ow {
-                let r0 = r.checked_mul(h).unwrap() / oh;
-                let r1 = (r + 1).checked_mul(h).unwrap().div_ceil(oh);
-                let c0 = col.checked_mul(w).unwrap() / ow;
-                let c1 = (col + 1).checked_mul(w).unwrap().div_ceil(ow);
+                let (r0, r1) = (r * h / oh, ((r + 1) * h).div_ceil(oh));
+                let (c0, c1) = (col * w / ow, ((col + 1) * w).div_ceil(ow));
                 windows.push(
                     (r0..r1)
                         .flat_map(|i| (c0..c1).map(move |j| [plane * h + i, j]))
@@ -144,12 +144,20 @@ pub(super) fn pooled_len(
     dilation: usize,
     ceil: bool,
 ) -> usize {
+    let too_large = || -> ! {
+        let window = format_args!("kernel {kernel}, dilation {dilation}, padding {padding}");
+        fail(
+            "pooling",
+            format_args!("too large a window over {len}: {window}"),
+        )
+    };
     let effective = (kernel - 1)
         .checked_mul(dilation)
-        .unwrap()
-        .checked_add(1)
-        .unwrap();
-    let padded = len.checked_add(padding.checked_mul(2).unwrap()).unwrap();
+        .and_then(|n| n.checked_add(1));
+    let padded = padding.checked_mul(2).and_then(|n| n.checked_add(len));
+    let (Some(effective), Some(padded)) = (effective, padded) else {
+        too_large()
+    };
     let span = padded as i128 - effective as i128;
     let mut count = if ceil {
         -(-span).div_euclid(stride as i128)
@@ -160,7 +168,7 @@ pub(super) fn pooled_len(
         count -= 1;
     }
     assert!(count > 0, "empty pooling output");
-    usize::try_from(count).expect("pooling output overflow")
+    usize::try_from(count).unwrap_or_else(|_| too_large())
 }
 
 pub(super) fn constant(device: TtDevice, values: Vec<f32>, dims: [usize; 2]) -> TtTensor {
@@ -215,22 +223,20 @@ fn sfpu_forward(x: &TtTensor, g: &Geometry, kind: PoolKind) -> (TtTensor, Option
             // Select the value through the same first-tie/first-NaN index as the
             // backward path. SFPU's total-order max differs for negative NaNs.
             let local = maximum.then(|| float::float_argmax(packed.clone(), 1, IntDType::I32));
-            let mut out = if maximum {
-                float::float_gather_bits(1, packed.clone(), local.as_ref().unwrap().clone())
+            let out = if let Some(local) = &local {
+                float::float_gather_bits(1, packed.clone(), local.clone())
             } else {
-                float::float_sum_dim(packed.clone(), 1)
-            };
-            if !maximum {
+                let sum = float::float_sum_dim(packed.clone(), 1);
                 let count = constant(
                     x.device,
                     ids.iter().map(|&i| g.divisors[i] as f32).collect(),
                     [ids.len(), 1],
                 );
-                out = float::float_div(out, count);
-            }
-            if indices {
+                float::float_div(sum, count)
+            };
+            if let Some(local) = local.filter(|_| indices) {
                 assert!(
-                    g.input[2].checked_mul(g.input[3]).unwrap() <= 1 << 23,
+                    g.input[2] * g.input[3] <= 1 << 23,
                     "pooling spatial indices exceed exact F32 metadata range"
                 );
                 let positions = ids
@@ -242,7 +248,7 @@ fn sfpu_forward(x: &TtTensor, g: &Geometry, kind: PoolKind) -> (TtTensor, Option
                     })
                     .collect();
                 let positions = constant(x.device, positions, [ids.len(), width]);
-                let selected = float::float_gather(1, positions, local.unwrap());
+                let selected = float::float_gather(1, positions, local);
                 indexes.push(float::float_into_int(selected, IntDType::I32));
             }
             let group = values.len();
@@ -450,7 +456,7 @@ pub fn max_pool2d_with_indices(
     let (output, indices) = sfpu_forward(&x, &g, PoolKind::MaxWithIndices);
     MaxPool2dWithIndices {
         output,
-        indices: indices.unwrap(),
+        indices: indices.expect("a maximum with indices has them"),
     }
 }
 // Matches Burn's ModuleOps signature.

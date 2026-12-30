@@ -123,7 +123,7 @@ fn cast_f16(tensor: &TtTensor, dtype: DType) -> Option<TtTensor> {
 /// elements are the ones a cast of the view would give, and its layout is kept: a decode step's
 /// keys after RoPE (heads as column blocks of one row) stay one row, which the cache write reads
 /// where it lies, where materialising the view first laid them a head a row and the write then
-/// repacked them (a BF16 KV cache, roadmap W1). `None` for a plain tensor, a transposed buffer,
+/// repacked them (a BF16 KV cache). `None` for a plain tensor, a transposed buffer,
 /// a broadcast (a stride of zero over more than one element), or a view of a small part.
 ///
 /// A view that is a block of its buffer on tile boundaries (a value head's columns of a fused

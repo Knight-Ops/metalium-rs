@@ -5,7 +5,9 @@
 //! `MUL_ADD`'s product and sum, `rotate(x)` read as `x`'s own tiles across each head's halves.
 
 use burn_backend::DType;
+use burn_tensor::Tensor;
 
+use super::card_op::{card_op_always, float};
 use super::*;
 use crate::server::BlockArg;
 use crate::TtTensor;
@@ -166,71 +168,16 @@ pub(crate) fn rope_tt(x: TtTensor, cos: TtTensor, sin: TtTensor, out: DType) -> 
     out
 }
 
-#[cfg(feature = "fusion")]
-pub(crate) mod fused {
-    use burn_fusion::stream::{Operation, OperationStreams};
-    use burn_fusion::FusionTensor;
-    use burn_ir::{CustomOpIr, HandleContainer, OperationIr, TensorIr};
-
-    use crate::fusion::TtFusionRuntime;
-    use crate::{TtBackend, TtHandle};
-
-    #[derive(Debug)]
-    struct RopeOp {
-        desc: CustomOpIr,
-        out: burn_backend::DType,
-    }
-
-    impl Operation<TtFusionRuntime> for RopeOp {
-        fn execute(&self, handles: &mut HandleContainer<TtHandle>) {
-            let ([x, cos, sin], [out]) = self.desc.as_fixed::<3, 1>();
-            let x = handles.get_float_tensor::<TtBackend>(x);
-            let cos = handles.get_float_tensor::<TtBackend>(cos);
-            let sin = handles.get_float_tensor::<TtBackend>(sin);
-            handles
-                .register_float_tensor::<TtBackend>(&out.id, super::rope_tt(x, cos, sin, self.out));
-        }
-    }
-
-    /// RoPE in `Tt`'s fusion stream as one custom operation, run in order with the rest.
-    pub(crate) fn rope(
-        x: FusionTensor<TtFusionRuntime>,
-        cos: FusionTensor<TtFusionRuntime>,
-        sin: FusionTensor<TtFusionRuntime>,
-        dtype: burn_backend::DType,
-    ) -> FusionTensor<TtFusionRuntime> {
-        let client = x.client.clone();
-        let streams = OperationStreams::with_inputs([&x, &cos, &sin]);
-        let out = TensorIr::uninit(client.create_empty_handle(), x.shape.clone(), dtype);
-        let mut desc = CustomOpIr::new(
-            "tt_rope",
-            &[x.into_ir(), cos.into_ir(), sin.into_ir()],
-            &[out],
-        );
-        // The result's dtype rides in the id (a custom operation's IR holds only tensors).
-        desc.id = format!("tt_rope:{dtype:?}");
-        client
-            .register(
-                streams,
-                OperationIr::Custom(desc.clone()),
-                RopeOp { desc, out: dtype },
-            )
-            .into_iter()
-            .next()
-            .expect("one output")
-    }
-}
-
 /// `x cos + rotate_half(x) sin` (`x` `[n, heads, t, head]`, the tables `[1, 1, t, head]` with
 /// `sin`'s first half negated, the rotate-half layout) as one op on `TtBackend` and `Tt`, bit for
 /// bit `x * cos + cat(x2, x1) * sin` there. `None` on any other backend: the caller composes it.
 /// RoPE is the manual fusion of an op every rotary model runs, where burn-fusion's blocks keep a
 /// fuser from seeing it.
 pub fn rope<B: burn_backend::Backend>(
-    x: &burn_tensor::Tensor<B, 4>,
-    cos: &burn_tensor::Tensor<B, 4>,
-    sin: &burn_tensor::Tensor<B, 4>,
-) -> Option<burn_tensor::Tensor<B, 4>> {
+    x: &Tensor<B, 4>,
+    cos: &Tensor<B, 4>,
+    sin: &Tensor<B, 4>,
+) -> Option<Tensor<B, 4>> {
     rope_as(x, cos, sin, x.dtype())
 }
 
@@ -238,51 +185,16 @@ pub fn rope<B: burn_backend::Backend>(
 /// made, bit for bit `rope(x, cos, sin).cast(BF16)` (a BF16 KV cache's keys: no cast op after).
 /// `None` on any other backend.
 pub fn rope_as<B: burn_backend::Backend>(
-    x: &burn_tensor::Tensor<B, 4>,
-    cos: &burn_tensor::Tensor<B, 4>,
-    sin: &burn_tensor::Tensor<B, 4>,
+    x: &Tensor<B, 4>,
+    cos: &Tensor<B, 4>,
+    sin: &Tensor<B, 4>,
     dtype: DType,
-) -> Option<burn_tensor::Tensor<B, 4>> {
-    use burn_tensor::{Tensor, TensorPrimitive};
-    use std::any::{Any, TypeId};
-    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
-        (Box::new(x) as Box<dyn Any>)
-            .downcast::<T>()
-            .ok()
-            .map(|b| *b)
-    }
-    fn float<X: burn_backend::Backend>(t: TensorPrimitive<X>) -> Option<X::FloatTensorPrimitive> {
-        match t {
-            TensorPrimitive::Float(t) => Some(t),
-            TensorPrimitive::QFloat(_) => None,
-        }
-    }
-    if TypeId::of::<B>() == TypeId::of::<crate::TtBackend>() {
-        let [x, c, s]: [Tensor<crate::TtBackend, 4>; 3] =
-            [cast(x.clone())?, cast(cos.clone())?, cast(sin.clone())?];
-        let y = rope_tt(
-            float(x.into_primitive())?,
-            float(c.into_primitive())?,
-            float(s.into_primitive())?,
-            dtype,
-        );
-        return cast(Tensor::<crate::TtBackend, 4>::from_primitive(
-            TensorPrimitive::Float(y),
-        ));
-    }
-    #[cfg(feature = "fusion")]
-    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
-        let [x, c, s]: [Tensor<crate::Tt, 4>; 3] =
-            [cast(x.clone())?, cast(cos.clone())?, cast(sin.clone())?];
-        let y = fused::rope(
-            float(x.into_primitive())?,
-            float(c.into_primitive())?,
-            float(s.into_primitive())?,
-            dtype,
-        );
-        return cast(Tensor::<crate::Tt, 4>::from_primitive(
-            TensorPrimitive::Float(y),
-        ));
-    }
-    None
+) -> Option<Tensor<B, 4>> {
+    let made = card_op_always(
+        format_args!("tt_rope:{dtype:?}"),
+        [float(x.clone())?, float(cos.clone())?, float(sin.clone())?],
+        [(&x.dims(), dtype)],
+        move |[x, cos, sin]| [rope_tt(x, cos, sin, dtype)],
+    );
+    made.map(|[y]| y.float())
 }

@@ -3,27 +3,15 @@
 use super::*;
 use burn_backend::Scalar;
 
-pub fn bool_scatter_or(
-    dim: usize,
-    tensor: TtTensor,
-    indices: TtTensor,
-    value: TtTensor,
-) -> TtTensor {
-    scatter_add_native(dim, tensor, indices, value)
+kinds::moves_words! {
+    empty: bool_empty, swap_dims: bool_swap_dims;
+    bool_device, bool_to_device, bool_into_data, bool_expand, bool_flip, bool_unfold,
+    bool_transpose, bool_repeat_dim, bool_slice, bool_slice_assign, bool_gather, bool_select,
+    bool_scatter_or, bool_select_or,
 }
-pub fn bool_select_or(
-    tensor: TtTensor,
-    dim: usize,
-    indices: TtTensor,
-    value: TtTensor,
-) -> TtTensor {
-    select_add_native(tensor, dim, indices, value)
-}
-pub fn bool_gather(dim: usize, tensor: TtTensor, indices: TtTensor) -> TtTensor {
-    gather_native(dim, tensor, indices)
-}
-pub fn bool_select(tensor: TtTensor, dim: usize, indices: TtTensor) -> TtTensor {
-    select_native(tensor, dim, indices)
+kinds::moves_plain_words! {
+    empty: bool_empty;
+    bool_swap_dims, bool_permute, bool_reshape, bool_cat,
 }
 
 pub fn bool_from_data(data: TensorData, device: &TtDevice) -> TtTensor {
@@ -64,25 +52,6 @@ pub fn bool_ones(
         TensorData::ones::<bool, _>(shape).convert_dtype(dtype.into()),
         device,
     )
-}
-
-pub fn bool_device(tensor: &BoolTensor<TtBackend>) -> Device<TtBackend> {
-    tensor.device
-}
-
-/// On `device`, and resident there as `0`/`1` (D3).
-pub fn bool_to_device(
-    tensor: BoolTensor<TtBackend>,
-    device: &Device<TtBackend>,
-) -> BoolTensor<TtBackend> {
-    to_device_resident(tensor, device)
-}
-
-/// Broadcast Boolean bytes with the native copier.
-/// As `int_expand`: a broadcast view where the device holds the tensor.
-pub fn bool_expand(tensor: TtTensor, shape: burn_backend::Shape) -> TtTensor {
-    super::broadcast_view(&tensor, &shape)
-        .unwrap_or_else(|| expanded(&tensor, shape, "bool_expand"))
 }
 
 /// Convert device Boolean 0/1 to F32 without reading back.
@@ -173,89 +142,6 @@ pub fn bool_equal_elem(lhs: TtTensor, rhs: burn_backend::Scalar) -> TtTensor {
     }
 }
 
-/// As `float_reshape`: a view where the stored matrix is kept or the strides
-/// still express the shape, else a native copy into the new matrix.
-pub fn bool_reshape(
-    tensor: BoolTensor<TtBackend>,
-    shape: burn_backend::Shape,
-) -> BoolTensor<TtBackend> {
-    if let Some(t) = float::reshaped_strided(&tensor, &shape) {
-        return t;
-    }
-    reshaped(tensor, shape)
-}
-
-pub fn bool_slice_assign(
-    tensor: TtTensor,
-    slices: &[burn_backend::Slice],
-    value: TtTensor,
-) -> TtTensor {
-    slice_assign_native(tensor, slices, value)
-}
-
-/// One device job (`region`), as `float_cat`.
-pub fn bool_cat(tensors: Vec<TtTensor>, dim: usize) -> TtTensor {
-    let (device, dtype) = (tensors[0].device, tensors[0].dtype());
-    region::cat(tensors, dim, |shape| {
-        bool_empty(shape, &device, dtype.into())
-    })
-}
-
-/// `times` copies along `dim`, as one `cat` (`region`).
-pub fn bool_repeat_dim(tensor: TtTensor, dim: usize, times: usize) -> TtTensor {
-    let (device, dtype) = (tensor.device, tensor.dtype());
-    region::repeat_dim(tensor, dim, times, |shape| {
-        bool_empty(shape, &device, dtype.into())
-    })
-}
-
-pub fn bool_slice(
-    tensor: BoolTensor<TtBackend>,
-    slices: &[burn_backend::Slice],
-) -> BoolTensor<TtBackend> {
-    if let Some(v) = super::float::row_view(&tensor, slices) {
-        return v;
-    }
-    if let Some(t) = sliced_native(&tensor, slices) {
-        return t;
-    }
-    let device = tensor.device;
-    {
-        if tensor.computed_on_device() {
-            fail("bool_slice", context(&tensor));
-        }
-        TtTensor::new(tensor.into_host().slice(slices), device)
-    }
-}
-
-pub fn bool_swap_dims(
-    tensor: BoolTensor<TtBackend>,
-    dim1: usize,
-    dim2: usize,
-) -> BoolTensor<TtBackend> {
-    if let Some(v) = super::float::swapped_strided(&tensor, dim1, dim2) {
-        return v;
-    }
-    if let Some(v) = swapped_view(&tensor, dim1, dim2) {
-        return v;
-    }
-    let device = tensor.device;
-    {
-        if tensor.computed_on_device() {
-            fail("bool_swap_dims", context(&tensor));
-        }
-        TtTensor::new(tensor.into_host().swap_dims(dim1, dim2), device)
-    }
-}
-
-pub fn bool_transpose(tensor: BoolTensor<TtBackend>) -> BoolTensor<TtBackend> {
-    let n = tensor.shape().num_dims();
-    if n < 2 {
-        return tensor;
-    }
-    bool_swap_dims(tensor, n - 2, n - 1)
-}
-
 /// `!x` on the device where the tensor is (`kind_sfpu::BOOL_NOT`).
 pub fn bool_not(tensor: BoolTensor<TtBackend>) -> BoolTensor<TtBackend> {
     if let Some(t) = device_eltwise(kind_sfpu::BOOL_NOT, 0.0, &tensor, None) {
@@ -286,12 +172,6 @@ logic!(bool_and, kind_sfpu::BOOL_AND);
 logic!(bool_or, kind_sfpu::BOOL_OR);
 logic!(bool_xor, kind_sfpu::BOOL_XOR);
 
-pub fn bool_into_data(
-    tensor: BoolTensor<TtBackend>,
-) -> impl Future<Output = Result<TensorData, ExecutionError>> + Send {
-    super::read_back(tensor)
-}
-
 /// The coordinates of the `true` elements, `[count, rank]` in row-major order.
 ///
 /// The shape depends on the data, so exactly one thing is read back: the
@@ -304,80 +184,60 @@ pub fn bool_into_data(
 ///
 /// The mask's element count is bounded by the device sort's axis limit; a
 /// larger one fails naming the operation and the limit.
-pub fn bool_argwhere(
+pub async fn bool_argwhere(
     tensor: BoolTensor<TtBackend>,
     out_dtype: IntDType,
-) -> impl Future<Output = IntTensor<TtBackend>> + 'static + Send {
-    async move {
-        use burn_backend::{Scalar, Slice};
-        let refuse = |why: &str| -> ! {
-            fail(
-                "bool_argwhere",
-                format_args!("{why}: {}, out_dtype={out_dtype:?}", context(&tensor)),
-            )
-        };
-        let shape = tensor.shape().to_vec();
-        let rank = shape.len();
-        let n: usize = shape.iter().product();
-        let device = tensor.device;
-        if out_dtype != IntDType::I32 {
-            refuse("only an I32 result");
-        }
-        if n == 0 {
-            return int::int_from_data(TensorData::zeros::<i32, _>([0, rank]), &device);
-        }
-        let limit = tt_kernels::sfpu::sort::max_axis(true);
-        if n > limit {
-            refuse(&format!(
-                "{n} elements exceed the device sort's limit of {limit}"
-            ));
-        }
-        if !tensor.is_storable() || !crate::server::supports_dram(device) {
-            refuse("the mask cannot be held on this device");
-        }
-        let flat = int::int_reshape(bool_into_int(tensor.clone(), IntDType::I32), [n].into());
-        let count = crate::report::host_ok(|| int::int_sum(flat.clone()).try_into_host())
-            .unwrap_or_else(|e| panic!("{e}"))
-            .into_data()
-            .to_vec::<i32>()
-            .expect("an I32 count")[0] as usize;
-        if count == 0 {
-            return int::int_from_data(TensorData::zeros::<i32, _>([0, rank]), &device);
-        }
-        let negated = int::int_mul_scalar(flat, Scalar::Int(-1));
-        let order = int::int_argsort(negated, 0, false);
-        let positions = int::int_slice(order, &[Slice::new(0, Some(count as isize), 1)]);
-        // `positions[k]` is the flat index of the k-th `true`; the coordinates are
-        // its mixed-radix digits for `shape`.
-        let strides: Vec<i32> = (0..rank)
-            .map(|j| shape[j + 1..].iter().product::<usize>() as i32)
-            .collect();
-        let row = |v: Vec<i32>| int::int_from_data(TensorData::new(v, [1, rank]), &device);
-        let wide = int::int_expand(
-            int::int_reshape(positions, [count, 1].into()),
-            [count, rank].into(),
-        );
-        let digits = int::int_div(wide, row(strides));
-        int::int_remainder(digits, row(shape.iter().map(|&d| d as i32).collect()))
+) -> IntTensor<TtBackend> {
+    use burn_backend::{Scalar, Slice};
+    let refuse = |why: &str| -> ! {
+        fail(
+            "bool_argwhere",
+            format_args!("{why}: {}, out_dtype={out_dtype:?}", context(&tensor)),
+        )
+    };
+    let shape = tensor.shape().to_vec();
+    let rank = shape.len();
+    let n: usize = shape.iter().product();
+    let device = tensor.device;
+    if out_dtype != IntDType::I32 {
+        refuse("only an I32 result");
     }
-}
-
-/// Reorder dimensions as strided views of the device buffer.
-pub fn bool_permute(tensor: TtTensor, axes: &[usize]) -> TtTensor {
-    permute_with(tensor, axes, "bool_permute", |t, i, j| {
-        resident_for_view(&t);
-        bool_swap_dims(t, i, j)
-    })
-}
-
-/// Reverse selected axes through bit-preserving device copies.
-pub fn bool_flip(tensor: TtTensor, axes: &[usize]) -> TtTensor {
-    flip_native(tensor, axes, "bool_flip")
-}
-
-/// Sliding windows of a `Bool` tensor, canonical `0`/`1` kept.
-pub fn bool_unfold(tensor: TtTensor, dim: usize, size: usize, step: usize) -> TtTensor {
-    unfold_native(tensor, dim, size, step)
+    if n == 0 {
+        return int::int_from_data(TensorData::zeros::<i32, _>([0, rank]), &device);
+    }
+    let limit = tt_kernels::sfpu::sort::max_axis(true);
+    if n > limit {
+        refuse(&format!(
+            "{n} elements exceed the device sort's limit of {limit}"
+        ));
+    }
+    if !tensor.is_storable() || !crate::server::supports_dram(device) {
+        refuse("the mask cannot be held on this device");
+    }
+    let flat = int::int_reshape(bool_into_int(tensor.clone(), IntDType::I32), [n].into());
+    let count = crate::report::host_ok(|| int::int_sum(flat.clone()).try_into_host())
+        .unwrap_or_else(|e| panic!("{e}"))
+        .into_data()
+        .to_vec::<i32>()
+        .expect("an I32 count")[0] as usize;
+    if count == 0 {
+        return int::int_from_data(TensorData::zeros::<i32, _>([0, rank]), &device);
+    }
+    let negated = int::int_mul_scalar(flat, Scalar::Int(-1));
+    let order = int::int_argsort(negated, 0, false);
+    let positions = int::int_slice(order, &[Slice::new(0, Some(count as isize), 1)]);
+    // `positions[k]` is the flat index of the k-th `true`; the coordinates are
+    // its mixed-radix digits for `shape`.
+    let strides: Vec<i32> = (0..rank)
+        .map(|j| shape[j + 1..].iter().product::<usize>() as i32)
+        .collect();
+    let row = |v: Vec<i32>| int::int_from_data(TensorData::new(v, [1, rank]), &device);
+    let wide = int::int_expand(
+        int::int_reshape(positions, [count, 1].into()),
+        [count, rank].into(),
+    );
+    let digits = int::int_div(wide, row(strides));
+    int::int_remainder(digits, row(shape.iter().map(|&d| d as i32).collect()))
 }
 
 /// `mask ? value : tensor` on canonical `0`/`1` words.

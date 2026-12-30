@@ -55,13 +55,13 @@ fn geometry(
     dim: usize,
     elem: DType,
     indices: bool,
-    detail: &str,
+    ask: Ask,
 ) -> Geometry {
     let shape = tensor.shape().to_vec();
     let refuse = |why: String| -> ! {
         fail(
             op,
-            format_args!("{why}: {}, dim={dim}{detail}", context(tensor)),
+            format_args!("{why}: {}, dim={dim}, {ask}", context(tensor)),
         )
     };
     if tensor.dtype() != elem {
@@ -177,15 +177,47 @@ fn from_planes(planes: &TtTensor, g: &Geometry, m: usize, dtype: DType) -> TtTen
     )
 }
 
+/// What a sort is asked for: every element in an order, or the largest `k`, largest first.
+#[derive(Clone, Copy)]
+enum Ask {
+    Whole { descending: bool },
+    Largest(usize),
+}
+
+impl core::fmt::Display for Ask {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Whole { descending } => write!(f, "descending={descending}"),
+            Self::Largest(k) => write!(f, "k={k}"),
+        }
+    }
+}
+
+/// The planes of a sort's keys and, if they were asked for, of the original indices, `len` of each
+/// problem's positions the ones asked for.
 struct Sorted {
     g: Geometry,
+    len: usize,
     keys: TtTensor,
     indices: Option<TtTensor>,
 }
 
-/// Sort every problem on the device: the planes of the sorted keys and,
-/// if asked, of the original indices.
-fn sort(tensor: &TtTensor, g: Geometry, elem: Elem, descending: bool, indices: bool) -> Sorted {
+/// Every problem of `tensor` along `dim` sorted on the card for the operation `op`, which a refusal
+/// names.
+fn sort(tensor: &TtTensor, dim: usize, elem: Elem, ask: Ask, indices: bool, op: &str) -> Sorted {
+    let dtype = match elem {
+        Elem::I32 => DType::I32,
+        _ => DType::F32,
+    };
+    let g = geometry(op, tensor, dim, dtype, indices, ask);
+    let (descending, len) = match ask {
+        Ask::Whole { descending } => (descending, g.n),
+        Ask::Largest(k) => (true, k),
+    };
+    if len == 0 || len > g.n {
+        let why = format_args!("k={len} outside 1..={}: {}", g.n, context(tensor));
+        fail(op, why);
+    }
     let spec = Spec {
         elem,
         n: g.n,
@@ -195,33 +227,23 @@ fn sort(tensor: &TtTensor, g: Geometry, elem: Elem, descending: bool, indices: b
     let planes = to_planes(tensor, &g);
     let dims = planes.stored().expect("planes are a matrix");
     let made = crate::server::sort_planes(tensor.device, planes.to_dram().buffer.id, spec, dims);
+    let view = |(id, dims), dtype| device_view(tensor.device, id, dims, None, dtype);
     Sorted {
-        keys: device_view(
-            tensor.device,
-            made.keys.0,
-            made.keys.1,
-            None,
-            tensor.dtype(),
-        ),
-        indices: made
-            .indices
-            .map(|i| device_view(tensor.device, i.0, i.1, None, DType::I32)),
+        keys: view(made.keys, dtype),
+        indices: made.indices.map(|made| view(made, DType::I32)),
         g,
+        len,
     }
 }
 
 impl Sorted {
-    fn values(&self, m: usize) -> TtTensor {
-        from_planes(&self.keys, &self.g, m, self.keys.dtype())
+    fn values(&self) -> TtTensor {
+        from_planes(&self.keys, &self.g, self.len, self.keys.dtype())
     }
 
-    fn index_tensor(&self, m: usize) -> TtTensor {
-        from_planes(
-            self.indices.as_ref().expect("sorted with indices"),
-            &self.g,
-            m,
-            DType::I32,
-        )
+    fn index_tensor(&self) -> TtTensor {
+        let indices = self.indices.as_ref().expect("sorted with indices");
+        from_planes(indices, &self.g, self.len, DType::I32)
     }
 }
 
@@ -240,16 +262,8 @@ fn require_i32(op: &str, tensor: &TtTensor, dtype: IntDType) {
 
 /// `total_cmp` order, ascending or descending, ties by original index.
 pub fn float_sort(tensor: TtTensor, dim: usize, descending: bool) -> TtTensor {
-    let g = geometry(
-        "float_sort",
-        &tensor,
-        dim,
-        DType::F32,
-        false,
-        &format!(", descending={descending}"),
-    );
-    let n = g.n;
-    sort(&tensor, g, Elem::F32, descending, false).values(n)
+    let ask = Ask::Whole { descending };
+    sort(&tensor, dim, Elem::F32, ask, false, "float_sort").values()
 }
 
 /// The sorted values and the original index of each.
@@ -259,18 +273,10 @@ pub fn float_sort_with_indices(
     descending: bool,
     indices_dtype: IntDType,
 ) -> (TtTensor, TtTensor) {
-    require_i32("float_sort_with_indices", &tensor, indices_dtype);
-    let g = geometry(
-        "float_sort_with_indices",
-        &tensor,
-        dim,
-        DType::F32,
-        true,
-        &format!(", descending={descending}"),
-    );
-    let n = g.n;
-    let sorted = sort(&tensor, g, Elem::F32, descending, true);
-    (sorted.values(n), sorted.index_tensor(n))
+    let (ask, op) = (Ask::Whole { descending }, "float_sort_with_indices");
+    require_i32(op, &tensor, indices_dtype);
+    let sorted = sort(&tensor, dim, Elem::F32, ask, true, op);
+    (sorted.values(), sorted.index_tensor())
 }
 
 /// The original index of each sorted element.
@@ -281,72 +287,30 @@ pub fn float_argsort(
     out_dtype: IntDType,
 ) -> TtTensor {
     require_i32("float_argsort", &tensor, out_dtype);
-    let g = geometry(
-        "float_argsort",
-        &tensor,
-        dim,
-        DType::F32,
-        true,
-        &format!(", descending={descending}"),
-    );
-    let n = g.n;
-    sort(&tensor, g, Elem::F32, descending, true).index_tensor(n)
+    let ask = Ask::Whole { descending };
+    sort(&tensor, dim, Elem::F32, ask, true, "float_argsort").index_tensor()
 }
 
 /// The `k` largest values, largest first: the first `k` of the descending
 /// sort, with no host-built index tensor to select by (Burn's default
 /// would upload an `arange`).
 pub fn float_topk(tensor: TtTensor, dim: usize, k: usize) -> TtTensor {
-    let g = geometry(
-        "float_topk",
-        &tensor,
-        dim,
-        DType::F32,
-        false,
-        &format!(", k={k}"),
-    );
-    if k == 0 || k > g.n {
-        fail(
-            "float_topk",
-            format_args!("k={k} outside 1..={}: {}", g.n, context(&tensor)),
-        );
-    }
-    sort(&tensor, g, Elem::F32, true, false).values(k)
+    let ask = Ask::Largest(k);
+    sort(&tensor, dim, Elem::F32, ask, false, "float_topk").values()
 }
 
 /// The indices of the `k` largest elements, largest first (ties by
 /// original index): the first `k` of the descending argsort.
 pub fn float_argtopk(tensor: TtTensor, dim: usize, k: usize, out_dtype: IntDType) -> TtTensor {
-    require_i32("float_argtopk", &tensor, out_dtype);
-    let g = geometry(
-        "float_argtopk",
-        &tensor,
-        dim,
-        DType::F32,
-        true,
-        &format!(", k={k}"),
-    );
-    if k == 0 || k > g.n {
-        fail(
-            "float_argtopk",
-            format_args!("k={k} outside 1..={}: {}", g.n, context(&tensor)),
-        );
-    }
-    sort(&tensor, g, Elem::F32, true, true).index_tensor(k)
+    let op = "float_argtopk";
+    require_i32(op, &tensor, out_dtype);
+    sort(&tensor, dim, Elem::F32, Ask::Largest(k), true, op).index_tensor()
 }
 
 /// Two's-complement order, ties by original index.
 pub fn int_sort(tensor: TtTensor, dim: usize, descending: bool) -> TtTensor {
-    let g = geometry(
-        "int_sort",
-        &tensor,
-        dim,
-        DType::I32,
-        false,
-        &format!(", descending={descending}"),
-    );
-    let n = g.n;
-    sort(&tensor, g, Elem::I32, descending, false).values(n)
+    let ask = Ask::Whole { descending };
+    sort(&tensor, dim, Elem::I32, ask, false, "int_sort").values()
 }
 
 pub fn int_sort_with_indices(
@@ -354,66 +318,24 @@ pub fn int_sort_with_indices(
     dim: usize,
     descending: bool,
 ) -> (TtTensor, TtTensor) {
-    let g = geometry(
-        "int_sort_with_indices",
-        &tensor,
-        dim,
-        DType::I32,
-        true,
-        &format!(", descending={descending}"),
-    );
-    let n = g.n;
-    let sorted = sort(&tensor, g, Elem::I32, descending, true);
-    (sorted.values(n), sorted.index_tensor(n))
+    let (ask, op) = (Ask::Whole { descending }, "int_sort_with_indices");
+    let sorted = sort(&tensor, dim, Elem::I32, ask, true, op);
+    (sorted.values(), sorted.index_tensor())
 }
 
 pub fn int_argsort(tensor: TtTensor, dim: usize, descending: bool) -> TtTensor {
-    let g = geometry(
-        "int_argsort",
-        &tensor,
-        dim,
-        DType::I32,
-        true,
-        &format!(", descending={descending}"),
-    );
-    let n = g.n;
-    sort(&tensor, g, Elem::I32, descending, true).index_tensor(n)
+    let ask = Ask::Whole { descending };
+    sort(&tensor, dim, Elem::I32, ask, true, "int_argsort").index_tensor()
 }
 
 /// The `k` largest values, largest first.
 pub fn int_topk(tensor: TtTensor, dim: usize, k: usize) -> TtTensor {
-    let g = geometry(
-        "int_topk",
-        &tensor,
-        dim,
-        DType::I32,
-        false,
-        &format!(", k={k}"),
-    );
-    if k == 0 || k > g.n {
-        fail(
-            "int_topk",
-            format_args!("k={k} outside 1..={}: {}", g.n, context(&tensor)),
-        );
-    }
-    sort(&tensor, g, Elem::I32, true, false).values(k)
+    let ask = Ask::Largest(k);
+    sort(&tensor, dim, Elem::I32, ask, false, "int_topk").values()
 }
 
 /// The indices of the `k` largest elements, largest first.
 pub fn int_argtopk(tensor: TtTensor, dim: usize, k: usize) -> TtTensor {
-    let g = geometry(
-        "int_argtopk",
-        &tensor,
-        dim,
-        DType::I32,
-        true,
-        &format!(", k={k}"),
-    );
-    if k == 0 || k > g.n {
-        fail(
-            "int_argtopk",
-            format_args!("k={k} outside 1..={}: {}", g.n, context(&tensor)),
-        );
-    }
-    sort(&tensor, g, Elem::I32, true, true).index_tensor(k)
+    let ask = Ask::Largest(k);
+    sort(&tensor, dim, Elem::I32, ask, true, "int_argtopk").index_tensor()
 }

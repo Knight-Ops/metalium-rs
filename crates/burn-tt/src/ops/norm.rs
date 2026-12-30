@@ -5,7 +5,9 @@
 //! on a decode row here, bit for bit the composition `(x / sqrt(mean(x x) + eps)) * gamma`.
 
 use burn_backend::DType;
+use burn_tensor::Tensor;
 
+use super::card_op::{card_op_always, card_op_or, float as operand, on_card};
 use super::*;
 use crate::TtTensor;
 
@@ -136,7 +138,7 @@ fn rms_norm_composed(x: TtTensor, gamma: TtTensor, eps: f32) -> TtTensor {
     TtBackend::float_mul(normed, gamma)
 }
 
-/// Burn's `RmsNorm::forward` on a BF16 `x` and `gamma` (roadmap W1, native BF16 arithmetic): the
+/// Burn's `RmsNorm::forward` on a BF16 `x` and `gamma` : the
 /// statistic in F32 on `x` widened, cast to BF16; then `x / rms` and `* gamma`, each a BF16 op that
 /// rounds once (`float_div`, `float_mul` on BF16 operands) -- the module's three roundings, bit for
 /// bit. The statistic is one op (`Session::rms`) where it fits a job, else Burn's four.
@@ -212,86 +214,16 @@ fn scaled_on() -> bool {
     *ON.get_or_init(|| std::env::var("TT_RMS_NORM_SCALED").as_deref() != Ok("0"))
 }
 
-/// The custom operation's id on `Tt`: `eps`'s bits ride in it, since a custom operation's IR
-/// holds only tensors.
-#[cfg(feature = "fusion")]
-pub(crate) const FUSED_ID: &str = "tt_rms_norm_scaled";
-
-#[cfg(feature = "fusion")]
-pub(crate) mod fused {
-    use burn_fusion::stream::{Operation, OperationStreams};
-    use burn_fusion::FusionTensor;
-    use burn_ir::{CustomOpIr, HandleContainer, OperationIr, TensorIr};
-
-    use crate::fusion::TtFusionRuntime;
-    use crate::{TtBackend, TtHandle};
-
-    #[derive(Debug)]
-    struct RmsNormOp {
-        desc: CustomOpIr,
-        eps: f32,
-    }
-
-    impl Operation<TtFusionRuntime> for RmsNormOp {
-        fn execute(&self, handles: &mut HandleContainer<TtHandle>) {
-            let ([x, gamma], [out]) = self.desc.as_fixed::<2, 1>();
-            let x = handles.get_float_tensor::<TtBackend>(x);
-            let gamma = handles.get_float_tensor::<TtBackend>(gamma);
-            handles.register_float_tensor::<TtBackend>(
-                &out.id,
-                super::rms_norm_tt(x, gamma, self.eps),
-            );
-        }
-    }
-
-    /// The scaled norm in `Tt`'s fusion stream as one custom operation, run in order with the
-    /// rest.
-    pub(crate) fn rms_norm(
-        x: FusionTensor<TtFusionRuntime>,
-        gamma: FusionTensor<TtFusionRuntime>,
-        eps: f32,
-    ) -> FusionTensor<TtFusionRuntime> {
-        let client = x.client.clone();
-        let streams = OperationStreams::with_inputs([&x, &gamma]);
-        let out = TensorIr::uninit(client.create_empty_handle(), x.shape.clone(), x.dtype);
-        let mut desc = CustomOpIr::new(super::FUSED_ID, &[x.into_ir(), gamma.into_ir()], &[out]);
-        desc.id = format!("{}:{:08x}", super::FUSED_ID, eps.to_bits());
-        client
-            .register(
-                streams,
-                OperationIr::Custom(desc.clone()),
-                RmsNormOp { desc, eps },
-            )
-            .into_iter()
-            .next()
-            .expect("one output")
-    }
-}
-
 /// Burn's `RmsNorm` with its scale, `x / sqrt(mean(x x) + eps) * gamma` over the last dimension,
 /// as one op on `TtBackend` and `Tt` (a decode row; elsewhere the norm and the product), bit for
 /// bit `RmsNorm::forward` there. `None` on any other backend: the caller runs the module. The
 /// manual fusion of an op every pre-norm model runs, where burn-fusion's blocks keep a fuser from
 /// seeing the scale.
 pub fn rms_norm<B: burn_backend::Backend, const D: usize>(
-    x: &burn_tensor::Tensor<B, D>,
-    gamma: &burn_tensor::Tensor<B, 1>,
+    x: &Tensor<B, D>,
+    gamma: &Tensor<B, 1>,
     eps: f64,
-) -> Option<burn_tensor::Tensor<B, D>> {
-    use burn_tensor::{Tensor, TensorPrimitive};
-    use std::any::{Any, TypeId};
-    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
-        (Box::new(x) as Box<dyn Any>)
-            .downcast::<T>()
-            .ok()
-            .map(|b| *b)
-    }
-    fn float<X: burn_backend::Backend>(t: TensorPrimitive<X>) -> Option<X::FloatTensorPrimitive> {
-        match t {
-            TensorPrimitive::Float(t) => Some(t),
-            TensorPrimitive::QFloat(_) => None,
-        }
-    }
+) -> Option<Tensor<B, D>> {
     // `RmsNorm::forward` takes a half type's statistic in F32 and casts it back: that composition
     // is the module's own, which a BF16 pair takes as it is (`rms_norm_bf16`).
     let pair = (x.dtype(), gamma.dtype());
@@ -299,24 +231,13 @@ pub fn rms_norm<B: burn_backend::Backend, const D: usize>(
         return None;
     }
     let eps = eps as f32;
-    if TypeId::of::<B>() == TypeId::of::<crate::TtBackend>() {
-        let x: Tensor<crate::TtBackend, D> = cast(x.clone())?;
-        let g: Tensor<crate::TtBackend, 1> = cast(gamma.clone())?;
-        let y = rms_norm_tt(float(x.into_primitive())?, float(g.into_primitive())?, eps);
-        return cast(Tensor::<crate::TtBackend, D>::from_primitive(
-            TensorPrimitive::Float(y),
-        ));
-    }
-    #[cfg(feature = "fusion")]
-    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
-        let x: Tensor<crate::Tt, D> = cast(x.clone())?;
-        let g: Tensor<crate::Tt, 1> = cast(gamma.clone())?;
-        let y = fused::rms_norm(float(x.into_primitive())?, float(g.into_primitive())?, eps);
-        return cast(Tensor::<crate::Tt, D>::from_primitive(
-            TensorPrimitive::Float(y),
-        ));
-    }
-    None
+    let made = card_op_always(
+        format_args!("tt_rms_norm_scaled:{:08x}", eps.to_bits()),
+        [operand(x.clone())?, operand(gamma.clone())?],
+        [(&x.dims(), x.dtype())],
+        move |[x, gamma]| [rms_norm_tt(x, gamma, eps)],
+    );
+    made.map(|[y]| y.float())
 }
 
 /// Grouped norms run as one native call since the process started ([`rms_norm_grouped_count`]).
@@ -471,8 +392,8 @@ fn grouped_in_place(x: &TtTensor, gamma: &TtTensor, group: usize, eps: f32) -> O
     Some(TtBackend::float_reshape(y, shape.into()))
 }
 
-/// [`grouped_in_place`], else [`rms_norm_grouped_native`], else [`rms_norm_grouped_composed`]: charged to an op of its own,
-/// `rms_norm_grouped`.
+/// [`grouped_in_place`], else [`rms_norm_grouped_native`], else [`rms_norm_grouped_composed`]:
+/// charged to an op of its own, `rms_norm_grouped`.
 pub(crate) fn rms_norm_grouped_tt(
     x: TtTensor,
     gamma: TtTensor,
@@ -492,63 +413,6 @@ pub(crate) fn rms_norm_grouped_tt(
     out
 }
 
-/// The grouped norm's custom operation id on `Tt`: `eps`'s bits and the group ride in it.
-#[cfg(feature = "fusion")]
-pub(crate) const GROUPED_ID: &str = "tt_rms_norm_grouped";
-
-#[cfg(feature = "fusion")]
-pub(crate) mod fused_grouped {
-    use burn_fusion::stream::{Operation, OperationStreams};
-    use burn_fusion::FusionTensor;
-    use burn_ir::{CustomOpIr, HandleContainer, OperationIr, TensorIr};
-
-    use crate::fusion::TtFusionRuntime;
-    use crate::{TtBackend, TtHandle};
-
-    #[derive(Debug)]
-    struct GroupedOp {
-        desc: CustomOpIr,
-        group: usize,
-        eps: f32,
-    }
-
-    impl Operation<TtFusionRuntime> for GroupedOp {
-        fn execute(&self, handles: &mut HandleContainer<TtHandle>) {
-            let ([x, gamma], [out]) = self.desc.as_fixed::<2, 1>();
-            let x = handles.get_float_tensor::<TtBackend>(x);
-            let gamma = handles.get_float_tensor::<TtBackend>(gamma);
-            handles.register_float_tensor::<TtBackend>(
-                &out.id,
-                super::rms_norm_grouped_tt(x, gamma, self.group, self.eps),
-            );
-        }
-    }
-
-    /// The grouped norm in `Tt`'s fusion stream as one custom operation, run in order with the
-    /// rest.
-    pub(crate) fn rms_norm_grouped(
-        x: FusionTensor<TtFusionRuntime>,
-        gamma: FusionTensor<TtFusionRuntime>,
-        group: usize,
-        eps: f32,
-    ) -> FusionTensor<TtFusionRuntime> {
-        let client = x.client.clone();
-        let streams = OperationStreams::with_inputs([&x, &gamma]);
-        let out = TensorIr::uninit(client.create_empty_handle(), x.shape.clone(), x.dtype);
-        let mut desc = CustomOpIr::new(super::GROUPED_ID, &[x.into_ir(), gamma.into_ir()], &[out]);
-        desc.id = format!("{}:{group}:{:08x}", super::GROUPED_ID, eps.to_bits());
-        client
-            .register(
-                streams,
-                OperationIr::Custom(desc.clone()),
-                GroupedOp { desc, group, eps },
-            )
-            .into_iter()
-            .next()
-            .expect("one output")
-    }
-}
-
 /// A grouped RMSNorm with a scale a column, over the last dimension: its `cols` columns in
 /// groups of `group`, each group `g` divided by `sqrt(mean(g g) + eps)` of its own columns, then
 /// the whole row multiplied by `gamma` (`[cols]`, one scale a column, not a group). For any model
@@ -563,25 +427,11 @@ pub(crate) mod fused_grouped {
 /// [`rms_norm`]'s: a composition that multiplies by the statistic's reciprocal instead rounds
 /// twice where this rounds once, a difference of a few units in the last place.
 pub fn rms_norm_grouped<B: burn_backend::Backend, const D: usize>(
-    x: &burn_tensor::Tensor<B, D>,
-    gamma: &burn_tensor::Tensor<B, 1>,
+    x: &Tensor<B, D>,
+    gamma: &Tensor<B, 1>,
     group: usize,
     eps: f64,
-) -> Option<burn_tensor::Tensor<B, D>> {
-    use burn_tensor::{Tensor, TensorPrimitive};
-    use std::any::{Any, TypeId};
-    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
-        (Box::new(x) as Box<dyn Any>)
-            .downcast::<T>()
-            .ok()
-            .map(|b| *b)
-    }
-    fn float<X: burn_backend::Backend>(t: TensorPrimitive<X>) -> Option<X::FloatTensorPrimitive> {
-        match t {
-            TensorPrimitive::Float(t) => Some(t),
-            TensorPrimitive::QFloat(_) => None,
-        }
-    }
+) -> Option<Tensor<B, D>> {
     let cols = *x.dims().last()?;
     let why = if (x.dtype(), gamma.dtype()) != (DType::F32, DType::F32) {
         Some(format!(
@@ -601,44 +451,19 @@ pub fn rms_norm_grouped<B: burn_backend::Backend, const D: usize>(
     };
     if let Some(why) = why {
         // Said on the card's backends only: elsewhere `None` is this function's whole answer.
-        #[cfg(feature = "fusion")]
-        let card = TypeId::of::<B>() == TypeId::of::<crate::Tt>();
-        #[cfg(not(feature = "fusion"))]
-        let card = false;
-        if card || TypeId::of::<B>() == TypeId::of::<crate::TtBackend>() {
+        if on_card::<B>() {
             refused(&x.dims(), group, &why, false);
         }
         return None;
     }
     let eps = eps as f32;
-    if TypeId::of::<B>() == TypeId::of::<crate::TtBackend>() {
-        let x: Tensor<crate::TtBackend, D> = cast(x.clone())?;
-        let g: Tensor<crate::TtBackend, 1> = cast(gamma.clone())?;
-        let y = rms_norm_grouped_tt(
-            float(x.into_primitive())?,
-            float(g.into_primitive())?,
-            group,
-            eps,
-        );
-        return cast(Tensor::<crate::TtBackend, D>::from_primitive(
-            TensorPrimitive::Float(y),
-        ));
-    }
-    #[cfg(feature = "fusion")]
-    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
-        let x: Tensor<crate::Tt, D> = cast(x.clone())?;
-        let g: Tensor<crate::Tt, 1> = cast(gamma.clone())?;
-        let y = fused_grouped::rms_norm_grouped(
-            float(x.into_primitive())?,
-            float(g.into_primitive())?,
-            group,
-            eps,
-        );
-        return cast(Tensor::<crate::Tt, D>::from_primitive(
-            TensorPrimitive::Float(y),
-        ));
-    }
-    None
+    let made = card_op_always(
+        format_args!("tt_rms_norm_grouped:{group}:{:08x}", eps.to_bits()),
+        [operand(x.clone())?, operand(gamma.clone())?],
+        [(&x.dims(), DType::F32)],
+        move |[x, gamma]| [rms_norm_grouped_tt(x, gamma, group, eps)],
+    );
+    made.map(|[y]| y.float())
 }
 
 /// Norms over heads read where they lie since the process started ([`rms_norm_heads_count`]).
@@ -654,8 +479,7 @@ pub fn rms_norm_heads_count() -> u64 {
 /// An RMSNorm over each head of `x` (`[n, t, heads, width]`, F32), each head's `width` values
 /// divided by `sqrt(mean(h h) + eps)` of its own, then scaled by `gamma` (`[width]`, every head
 /// the same, or `[heads width]`, each head its own columns). The heads are read **where they
-/// lie** when `x` is a view whose heads are tile-aligned blocks of one buffer (R1-general step 1,
-/// `restores/r1-general-spec.md`): a joined projection's heads (`[t, heads 2d]` sliced to `d`
+/// lie** when `x` is a view whose heads are tile-aligned blocks of one buffer: a joined projection's heads (`[t, heads 2d]` sliced to `d`
 /// columns a head), or a head-major tensor's heads read token-major (`[heads t, w]` swapped);
 /// no copy of the view is made first, and the result's bits are the copy's norm's (the same
 /// tiles in the same slots: `Session::rms_norm_grouped_blocks_as`). The result is `[n, t, heads,
@@ -668,59 +492,32 @@ pub fn rms_norm_heads_count() -> u64 {
 /// On `Tt` the shapes alone decide (`heads_shape_takes`): how `x` lies is known only when its
 /// stream runs, and asking would run it. Heads whose shapes qualify are one operation of the
 /// stream; where they then turn out not to be blocks, the operation norms them as the caller would
-/// have (`rms_norm_heads_tt`), the same bits.
+/// have (`rms_norm_heads_composed`), the same bits.
 pub fn rms_norm_heads<B: burn_backend::Backend>(
-    x: &burn_tensor::Tensor<B, 4>,
-    gamma: &burn_tensor::Tensor<B, 1>,
+    x: &Tensor<B, 4>,
+    gamma: &Tensor<B, 1>,
     eps: f64,
-) -> Option<burn_tensor::Tensor<B, 4>> {
-    use burn_tensor::{Tensor, TensorPrimitive};
-    use std::any::{Any, TypeId};
-    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
-        (Box::new(x) as Box<dyn Any>)
-            .downcast::<T>()
-            .ok()
-            .map(|b| *b)
-    }
-    #[cfg(feature = "fusion")]
-    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
-        if (x.dtype(), gamma.dtype()) != (DType::F32, DType::F32)
-            || !heads_shape_takes(x.dims(), gamma.dims()[0])
-        {
-            return None;
-        }
-        let x: Tensor<crate::Tt, 4> = cast(x.clone())?;
-        let g: Tensor<crate::Tt, 1> = cast(gamma.clone())?;
-        let (TensorPrimitive::Float(x), TensorPrimitive::Float(g)) =
-            (x.into_primitive(), g.into_primitive())
-        else {
-            return None;
-        };
-        let y = fused_heads::rms_norm_heads(x, g, eps as f32);
-        return cast(Tensor::<crate::Tt, 4>::from_primitive(
-            TensorPrimitive::Float(y),
-        ));
-    }
-    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
+) -> Option<Tensor<B, 4>> {
+    let dims = x.dims();
+    if (x.dtype(), gamma.dtype()) != (DType::F32, DType::F32)
+        || !heads_shape_takes(dims, gamma.dims()[0])
+    {
         return None;
     }
-    let x: Tensor<crate::TtBackend, 4> = cast(x.clone())?;
-    let g: Tensor<crate::TtBackend, 1> = cast(gamma.clone())?;
-    let (TensorPrimitive::Float(x), TensorPrimitive::Float(g)) =
-        (x.into_primitive(), g.into_primitive())
-    else {
-        return None;
-    };
-    let y = rms_norm_heads_native(&x, &g, eps as f32)?;
-    cast(Tensor::<crate::TtBackend, 4>::from_primitive(
-        TensorPrimitive::Float(y),
-    ))
+    let eps = eps as f32;
+    let made = card_op_or(
+        "burn-tt:rms_norm_heads",
+        [operand(x.clone())?, operand(gamma.clone())?],
+        [(&dims, DType::F32)],
+        move |[x, gamma]| rms_norm_heads_native(x, gamma, eps).map(|y| [y]),
+        move |[x, gamma]| [rms_norm_heads_composed(x, gamma, eps)],
+    );
+    made.map(|[y]| y.float())
 }
 
 /// Whether heads of shape `[n, t, heads, width]` scaled by `gammas` values may be blocks
 /// [`rms_norm_heads`] reads where they lie, as far as shapes say: whole tile rows, whole tile
 /// columns a head within one statistic job, and a scale a column of one head or of every head.
-#[cfg(feature = "fusion")]
 fn heads_shape_takes([n, t, heads, width]: [usize; 4], gammas: usize) -> bool {
     let rows = n * t;
     rows > 0
@@ -732,15 +529,11 @@ fn heads_shape_takes([n, t, heads, width]: [usize; 4], gammas: usize) -> bool {
         && (gammas == width || gammas == heads * width)
 }
 
-/// [`rms_norm_heads_native`], else the norm its callers fall back to on `None`: each head's row by
-/// itself with one scale a head ([`rms_norm_tt`]), the rows token-major in groups with a scale a
-/// column ([`rms_norm_grouped_tt`]).
-#[cfg(feature = "fusion")]
-fn rms_norm_heads_tt(x: TtTensor, gamma: TtTensor, eps: f32) -> TtTensor {
+/// The norm a caller of [`rms_norm_heads`] falls back to on `None`: each head's row by itself with
+/// one scale a head ([`rms_norm_tt`]), the rows token-major in groups with a scale a column
+/// ([`rms_norm_grouped_tt`]).
+fn rms_norm_heads_composed(x: TtTensor, gamma: TtTensor, eps: f32) -> TtTensor {
     use burn_backend::ops::FloatTensorOps;
-    if let Some(y) = rms_norm_heads_native(&x, &gamma, eps) {
-        return y;
-    }
     let shape = x.shape();
     let [n, t, heads, width] = [shape[0], shape[1], shape[2], shape[3]];
     if gamma.shape().num_elements() == width {
@@ -749,41 +542,6 @@ fn rms_norm_heads_tt(x: TtTensor, gamma: TtTensor, eps: f32) -> TtTensor {
     let rows = TtBackend::float_reshape(x, [n, t, heads * width].into());
     let y = rms_norm_grouped_tt(rows, gamma, width, eps);
     TtBackend::float_reshape(y, shape)
-}
-
-#[cfg(feature = "fusion")]
-pub(crate) mod fused_heads {
-    use burn_fusion::FusionTensor;
-
-    use crate::fusion::{custom, TtFusionRuntime};
-    use crate::TtBackend;
-
-    /// The heads' norm in `Tt`'s fusion stream as one custom operation, run in order with the
-    /// rest.
-    pub(crate) fn rms_norm_heads(
-        x: FusionTensor<TtFusionRuntime>,
-        gamma: FusionTensor<TtFusionRuntime>,
-        eps: f32,
-    ) -> FusionTensor<TtFusionRuntime> {
-        let out = (x.shape.clone(), x.dtype);
-        custom::register(
-            "burn-tt:rms_norm_heads",
-            vec![x, gamma],
-            &[out],
-            std::sync::Arc::new(move |desc, h| {
-                let ([x, gamma], [out]) = desc.as_fixed::<2, 1>();
-                let x = h.get_float_tensor::<TtBackend>(x);
-                let gamma = h.get_float_tensor::<TtBackend>(gamma);
-                h.register_float_tensor::<TtBackend>(
-                    &out.id,
-                    super::rms_norm_heads_tt(x, gamma, eps),
-                );
-            }),
-        )
-        .into_iter()
-        .next()
-        .expect("one output")
-    }
 }
 
 /// Each head's tile-aligned block of `x`'s buffer, `(the view, rows, the blocks' origins)`, or

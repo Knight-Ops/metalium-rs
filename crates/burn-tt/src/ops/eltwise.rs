@@ -61,8 +61,6 @@ pub(super) fn mask_fill_native(
 // Native approximations are held to the bounds in the SFPU operation gates.
 // Supported inputs upload as needed; there is no reference-backend mode.
 
-/// The shape `a` and `b` broadcast to (NumPy's rule, which Burn's binary ops
-/// follow), or `None` if they do not.
 /// Two operands of different shapes expanded to their broadcast shape by device
 /// copies (`expanded`), for a binary kernel that takes equal shapes only. `None`
 /// if the shapes already agree or do not broadcast.
@@ -75,7 +73,7 @@ pub(super) fn broadcast_pair(op: &str, a: &TtTensor, b: &TtTensor) -> Option<(Tt
     Some((expanded(a, shape.clone(), op), expanded(b, shape, op)))
 }
 
-/// Read-in-place R1: [`device_op_as`] with each operand that is a broadcast view
+/// [`device_op_as`] with each operand that is a broadcast view
 /// (`TtTensor::as_broadcast`) taken as the tensor it repeats, where the op's result keeps its
 /// shape: the op then broadcasts it itself (a row, a column or a block of the other's matrix) or
 /// copies it as before. The same values either way. `None` if no operand is one, or if the op
@@ -194,7 +192,7 @@ pub(crate) fn device_op_as(
     // Any rank: each operand as the matrix it is stored as
     // (`crate::tensor::stored_dims`), of the element type the kind computes on.
     let sig = tt_kernels::sfpu::ops::elems(kind);
-    // BF16 operands (roadmap W1, native BF16 arithmetic): read as they lie where the kind takes
+    // BF16 operands: read as they lie where the kind takes
     // F32 alone and every operand is BF16 -- the op is then its widened op rounded once
     // (`Session::eltwise3`), the composition below bit for bit -- else widened and narrowed.
     let operands = || [Some(a), b, c].into_iter().flatten();

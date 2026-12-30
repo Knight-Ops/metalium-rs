@@ -4,6 +4,15 @@ use burn_backend::ops::{ConvOptions, ConvTransposeOptions};
 
 pub(super) const PATCH_ROWS: usize = 32;
 
+/// How many places `taps` taps `dilation` apart fit in along an axis of `len` with `padding` on each
+/// side, the stride not counted. `None` if there is none, or a number does not fit.
+fn window_places(len: usize, taps: usize, dilation: usize, padding: usize) -> Option<usize> {
+    let padded = len.checked_add(padding.checked_mul(2)?)?;
+    padded
+        .checked_sub((taps - 1).checked_mul(dilation)?)
+        .filter(|&places| places > 0)
+}
+
 /// Shapes are `[batch, channels, spatial...]` with `D` spatial dimensions.
 pub(super) struct Geometry<const D: usize> {
     pub(super) x: Vec<usize>,
@@ -30,24 +39,29 @@ impl<const D: usize> Geometry<D> {
         assert_eq!(x[1] % options.groups, 0);
         assert_eq!(w[0] % options.groups, 0);
         assert_eq!(w[1].checked_mul(options.groups), Some(x[1]));
+        let refuse = |why: &str| -> ! {
+            fail(
+                "convolution",
+                format_args!("{why}: input {x:?}, weight {w:?}, {options:?}"),
+            )
+        };
         let mut y = vec![x[0], w[0]];
         for d in 0..D {
-            let effective = (w[d + 2] - 1)
-                .checked_mul(options.dilation[d])
-                .unwrap()
-                .checked_add(1)
-                .unwrap();
-            let padded = x[d + 2]
-                .checked_add(options.padding[d].checked_mul(2).unwrap())
-                .unwrap();
-            assert!(padded >= effective, "empty convolution output");
-            y.push((padded - effective) / options.stride[d] + 1);
+            let (stride, dilation, padding) =
+                (options.stride[d], options.dilation[d], options.padding[d]);
+            let Some(places) = window_places(x[d + 2], w[d + 2], dilation, padding) else {
+                refuse("empty or too large an output");
+            };
+            y.push((places - 1) / stride + 1);
         }
         for shape in [&x, &w, &y] {
-            shape
+            if shape
                 .iter()
                 .try_fold(1usize, |n, &d| n.checked_mul(d))
-                .expect("convolution shape overflow");
+                .is_none()
+            {
+                refuse("too many elements");
+            }
         }
         Self { x, w, y, options }
     }
@@ -147,7 +161,15 @@ impl<const D: usize> Geometry<D> {
 }
 
 pub(super) fn zero(device: TtDevice) -> TtTensor {
-    native_zeros([1, 1].into(), &device, DType::F32).expect("native convolution zeros")
+    zeros([1, 1].into(), device, DType::F32)
+}
+
+/// Zeros on the card. A convolution has no other place for them.
+fn zeros(shape: burn_backend::Shape, device: TtDevice, dtype: DType) -> TtTensor {
+    native_zeros(shape.clone(), &device, dtype).unwrap_or_else(|| {
+        let zeros = format_args!("{device} makes no zeros of {shape:?}, {dtype:?}");
+        fail("convolution", zeros)
+    })
 }
 
 fn conv<const D: usize>(
@@ -269,7 +291,7 @@ pub(super) fn weight_gradient<const D: usize>(
                 partial
             });
         }
-        outputs.push(sum.unwrap());
+        outputs.push(sum.expect("a convolution has an output position"));
     }
     let channels = g.channels();
     let sources = (0..g.w[0])
@@ -327,7 +349,7 @@ fn conv_x_backward_geometry<const D: usize>(
     let refs: Vec<_> = products.iter().collect();
     let mut outputs = Vec::new();
     for rows in contributions.chunks(PATCH_ROWS) {
-        let width = rows.iter().map(Vec::len).max().unwrap().max(1);
+        let width = rows.iter().map(Vec::len).fold(1, usize::max);
         let sources = rows
             .iter()
             .flat_map(|r| (0..width).map(move |c| r.get(c).copied().unwrap_or((zero_index, 0))))
@@ -365,6 +387,30 @@ fn regular<const D: usize>(options: &ConvTransposeOptions<D>) -> ConvOptions<D> 
     )
 }
 
+/// The output's shape, or `None` if it is empty or a number does not fit.
+///
+/// Burn defines any output padding: the trailing cells no input reaches are zero (plus the bias), and
+/// the backward pass drops `padding_out / stride` of them. PyTorch limits it below
+/// `max(stride, dilation)`; Burn's own tests (`conv_transpose1d_padding_out_stride1_backward_shape`)
+/// use more.
+fn transposed_shape<const D: usize>(
+    xs: &[usize],
+    ws: &[usize],
+    options: &ConvTransposeOptions<D>,
+) -> Option<Vec<usize>> {
+    let mut shape = vec![xs[0], ws[1].checked_mul(options.groups)?];
+    for d in 0..D {
+        let cells = (xs[d + 2].checked_sub(1)?)
+            .checked_mul(options.stride[d])?
+            .checked_add((ws[d + 2].checked_sub(1)?).checked_mul(options.dilation[d])?)?
+            .checked_add(options.padding_out[d])?
+            .checked_add(1)?
+            .checked_sub(options.padding[d].checked_mul(2)?)?;
+        shape.push(Some(cells).filter(|&n| n > 0)?);
+    }
+    Some(shape)
+}
+
 fn conv_transpose<const D: usize>(
     x: TtTensor,
     weight: TtTensor,
@@ -377,33 +423,23 @@ fn conv_transpose<const D: usize>(
     assert_eq!(xs.len(), D + 2);
     assert_eq!(ws.len(), D + 2);
     assert_eq!(xs[1], ws[0]);
-    let channels = ws[1].checked_mul(options.groups).unwrap();
-    let mut shape = vec![xs[0], channels];
-    for d in 0..D {
-        // Burn defines any output padding: the trailing cells no input reaches are
-        // zero (plus the bias), and the backward pass drops `padding_out / stride`
-        // of them. PyTorch limits it below `max(stride, dilation)`; Burn's own tests
-        // (`conv_transpose1d_padding_out_stride1_backward_shape`) use more.
-        assert!(
-            options.stride[d] > 0 && options.dilation[d] > 0,
-            "stride and dilation must be positive"
-        );
-        shape.push(
-            (xs[d + 2] - 1)
-                .checked_mul(options.stride[d])
-                .unwrap()
-                .checked_add((ws[d + 2] - 1).checked_mul(options.dilation[d]).unwrap())
-                .unwrap()
-                .checked_add(options.padding_out[d])
-                .unwrap()
-                .checked_add(1)
-                .unwrap()
-                .checked_sub(options.padding[d].checked_mul(2).unwrap())
-                .filter(|&n| n > 0)
-                .expect("empty transposed convolution"),
-        );
-    }
-    let template = native_zeros(shape.into(), &x.device, DType::F32).unwrap();
+    assert!(
+        options
+            .stride
+            .iter()
+            .chain(&options.dilation)
+            .all(|&n| n > 0),
+        "stride and dilation must be positive"
+    );
+    let shape = transposed_shape(&xs, &ws, &options).unwrap_or_else(|| {
+        let of = format_args!("input {xs:?}, weight {ws:?}, {options:?}");
+        fail(
+            "transposed convolution",
+            format_args!("empty or too large an output: {of}"),
+        )
+    });
+    let channels = shape[1];
+    let template = zeros(shape.into(), x.device, DType::F32);
     let mut g = Geometry::<D>::new(&template, &weight, regular(&options));
     g.y = xs;
     let mut output = conv_x_backward_geometry(
@@ -606,18 +642,14 @@ pub fn unfold4d(
     assert_eq!(shape.len(), 4);
     let device = x.device;
     let dtype = x.dtype();
-    let weights = native_zeros(
-        [1, shape[1], kernel_size[0], kernel_size[1]].into(),
-        &device,
-        dtype,
-    )
-    .unwrap();
+    let kernel = [1, shape[1], kernel_size[0], kernel_size[1]];
+    let weights = zeros(kernel.into(), device, dtype);
     let g = Geometry::<2>::new(
         &x,
         &weights,
         ConvOptions::new(options.stride, options.padding, options.dilation, 1),
     );
-    let zero = native_zeros([1].into(), &device, dtype).unwrap();
+    let zero = zeros([1].into(), device, dtype);
     let positions = g.spatial();
     let mut sources = Vec::new();
     for n in 0..g.x[0] {
@@ -631,4 +663,26 @@ pub fn unfold4d(
         }
     }
     mapped_native(&[&x, &zero], sources, vec![g.x[0], g.k(), positions])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::window_places;
+
+    #[test]
+    fn a_window_has_every_place_its_last_tap_reaches_and_overflow_is_none() {
+        for (len, taps, dilation, padding) in
+            [(8, 3, 1, 0), (8, 3, 2, 1), (4, 4, 1, 0), (1, 1, 5, 0)]
+        {
+            let padded = len + 2 * padding;
+            let by_hand = (0..padded)
+                .filter(|at| at + (taps - 1) * dilation < padded)
+                .count();
+            assert_eq!(window_places(len, taps, dilation, padding), Some(by_hand));
+        }
+        assert_eq!(window_places(2, 3, 1, 0), None);
+        assert_eq!(window_places(2, 3, usize::MAX, 0), None);
+        assert_eq!(window_places(2, 3, 1, usize::MAX), None);
+        assert_eq!(window_places(2, 1, 1, usize::MAX / 2), None);
+    }
 }

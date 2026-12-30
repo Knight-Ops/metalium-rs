@@ -1,7 +1,10 @@
 //! Experts' products grouped by page: a chunk's route table, the products over its pages, and
 //! the dense rows a product can leave.
 
+use super::card_op::{callers_numerics, card_op, float, int, under};
+use super::routed_matmul::{blocks_product, product_by_ids};
 use super::*;
+use tt_kernels::tensor::Routed;
 
 /// A chunk's route table on the card (`Session::route_pages`): the pages of up to 32
 /// picks each, every page one expert's, that [`matmul_grouped`] reads.
@@ -33,14 +36,6 @@ pub fn route_pages<B: burn_backend::Backend>(
     zeros: crate::Zeros,
     cards: usize,
 ) -> Option<Pages<B>> {
-    use burn_tensor::{Int, Tensor};
-    use std::any::{Any, TypeId};
-    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
-        (Box::new(x) as Box<dyn Any>)
-            .downcast::<T>()
-            .ok()
-            .map(|b| *b)
-    }
     let [t, k] = ids.dims();
     let halves = zeros == crate::Zeros::Halves;
     let held = if halves && cards >= 2 {
@@ -59,74 +54,34 @@ pub fn route_pages<B: burn_backend::Backend>(
         crate::Zeros::Last => Some(experts),
         crate::Zeros::Halves => Some(if cards >= 2 { held } else { experts + 1 }),
     };
-    let wrap = |v: Vec<Tensor<B, 2, Int>>| -> Option<Pages<B>> {
-        let mut it = v.into_iter();
-        let ids = it.next()?;
-        let rows = it.next()?.reshape([n]);
-        let picks = it.next()?.reshape([n]);
-        let slots = it.next()?;
-        Some(Pages {
-            ids,
-            rows,
-            picks,
-            slots,
-            unused,
-        })
-    };
-    #[cfg(feature = "fusion")]
-    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
-        let ids: Tensor<crate::Tt, 2, Int> = cast(ids.clone())?;
-        let outs = crate::fusion::custom::register(
-            "burn-tt:route_pages",
-            vec![ids.into_primitive()],
-            &shapes.map(|d| (burn_backend::Shape::new(d), DType::I32)),
-            std::sync::Arc::new(move |desc, h| {
-                let ([ids], outs) = desc.as_fixed::<1, 4>();
-                let ids = Tensor::<crate::TtBackend, 2, Int>::from_primitive(
-                    h.get_int_tensor::<crate::TtBackend>(ids),
-                );
-                let pages = route_pages(&ids, experts, zeros, cards)
-                    .expect("a route table the stream took");
-                let made = [
-                    pages.ids,
-                    pages.rows.reshape([1, n]),
-                    pages.picks.reshape([1, n]),
-                    pages.slots,
-                ];
-                for (o, y) in outs.iter().zip(made) {
-                    h.register_int_tensor::<crate::TtBackend>(&o.id, y.into_primitive());
-                }
-            }),
-        );
-        let v: Vec<Tensor<B, 2, Int>> = outs
-            .into_iter()
-            .map(|o| cast(Tensor::<crate::Tt, 2, Int>::from_primitive(o)))
-            .collect::<Option<_>>()?;
-        return wrap(v);
-    }
-    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
-        return None;
-    }
-    let ids: Tensor<crate::TtBackend, 2, Int> = cast(ids.clone())?;
-    let ti = ids.into_primitive();
-    if !crate::server::supports_dram(ti.device) {
-        return None;
-    }
-    let device = ti.device;
-    let _op = crate::report::enter("route_pages", true);
-    let di = plain_dram(&ti);
-    let made = crate::server::route_pages(device, di.buffer.id, experts, zeros);
-    crate::report::made(true);
-    let v: Vec<Tensor<B, 2, Int>> = made
-        .into_iter()
-        .map(|(id, dims)| {
-            cast(Tensor::<crate::TtBackend, 2, Int>::from_primitive(
-                device_result_shaped(device, id, dims, burn_backend::Shape::new(dims), DType::I32),
-            ))
-        })
-        .collect::<Option<_>>()?;
-    debug_assert!(v.iter().zip(&shapes).all(|(t, d)| t.dims() == *d));
-    wrap(v)
+    let made = card_op(
+        "burn-tt:route_pages",
+        [int(ids.clone())],
+        shapes.each_ref().map(|dims| (&dims[..], DType::I32)),
+        move |[ids]| {
+            let device = ids.device;
+            if !crate::server::supports_dram(device) {
+                return None;
+            }
+            let _op = crate::report::enter("route_pages", true);
+            let d = plain_dram(ids);
+            let made = crate::server::route_pages(device, d.buffer.id, experts, zeros);
+            crate::report::made(true);
+            let made: [_; 4] = made.try_into().expect("a route table of four parts");
+            debug_assert_eq!(made.map(|(_, dims)| dims), shapes);
+            Some(made.map(|(id, dims)| {
+                device_result_shaped(device, id, dims, burn_backend::Shape::new(dims), DType::I32)
+            }))
+        },
+    );
+    let [ids, rows, picks, slots] = made?;
+    Some(Pages {
+        ids: ids.int(),
+        rows: rows.int::<2>().reshape([n]),
+        picks: picks.int::<2>().reshape([n]),
+        slots: slots.int(),
+        unused,
+    })
 }
 
 /// A grouped product on the card as one op (`Session::matmul_grouped`;
@@ -145,102 +100,37 @@ pub fn matmul_grouped<B: burn_backend::Backend>(
     b: &burn_tensor::Tensor<B, 2>,
     pid: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
     block: usize,
-    mode: tt_kernels::tensor::Routed,
+    mode: Routed,
     skip: Option<usize>,
 ) -> Option<burn_tensor::Tensor<B, 2>> {
-    use burn_tensor::{Int, Tensor, TensorPrimitive};
-    use std::any::{Any, TypeId};
-    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
-        (Box::new(x) as Box<dyn Any>)
-            .downcast::<T>()
-            .ok()
-            .map(|b| *b)
-    }
-    let ([ar, ac], [br, bc], [pr, _]) = (a.dims(), b.dims(), pid.dims());
-    let fits = ar % 32 == 0
-        && ar > 0
-        && pr * 32 >= ar
-        && block > 0
-        && match mode {
-            tt_kernels::tensor::Routed::Columns => br == ac && bc % (32 * block) == 0,
-            tt_kernels::tensor::Routed::Rows => ac == block * 32 && br % (32 * block) == 0,
-        };
-    let n = match mode {
-        tt_kernels::tensor::Routed::Columns => block * 32,
-        tt_kernels::tensor::Routed::Rows => bc,
-    };
-    #[cfg(feature = "fusion")]
-    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() && a.dtype() == DType::F32 && fits {
-        let a: Tensor<crate::Tt, 2> = cast(a.clone())?;
-        let b: Tensor<crate::Tt, 2> = cast(b.clone())?;
-        let pid: Tensor<crate::Tt, 2, Int> = cast(pid.clone())?;
-        let (TensorPrimitive::Float(fa), TensorPrimitive::Float(fb)) =
-            (a.into_primitive(), b.into_primitive())
-        else {
-            return None;
-        };
-        let out = crate::fusion::custom::register(
-            "burn-tt:matmul_grouped",
-            vec![fa, fb, pid.into_primitive()],
-            &[(burn_backend::Shape::new([ar, n]), DType::F32)],
-            std::sync::Arc::new(move |desc, h| {
-                let ([a, b, pid], [out]) = desc.as_fixed::<3, 1>();
-                let f =
-                    |t| Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(t));
-                let (a, b) = (
-                    f(h.get_float_tensor::<crate::TtBackend>(a)),
-                    f(h.get_float_tensor::<crate::TtBackend>(b)),
-                );
-                let pid = Tensor::<crate::TtBackend, 2, Int>::from_primitive(
-                    h.get_int_tensor::<crate::TtBackend>(pid),
-                );
-                let y = matmul_grouped(&a, &b, &pid, block, mode, skip)
-                    .expect("a grouped product the stream took");
-                let TensorPrimitive::Float(y) = y.into_primitive() else {
-                    unreachable!("a float product")
-                };
-                h.register_float_tensor::<crate::TtBackend>(&out.id, y);
-            }),
-        );
-        return cast(Tensor::<crate::Tt, 2>::from_primitive(
-            TensorPrimitive::Float(out.into_iter().next()?),
-        ));
-    }
-    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() || a.dtype() != DType::F32 || !fits {
-        return None;
-    }
-    let a: Tensor<crate::TtBackend, 2> = cast(a.clone())?;
-    let b: Tensor<crate::TtBackend, 2> = cast(b.clone())?;
-    let pid: Tensor<crate::TtBackend, 2, Int> = cast(pid.clone())?;
-    let (TensorPrimitive::Float(ta), TensorPrimitive::Float(tb)) =
-        (a.into_primitive(), b.into_primitive())
-    else {
-        return None;
-    };
-    let tp = pid.into_primitive();
-    if !crate::server::supports_dram(ta.device) {
-        return None;
-    }
-    let device = ta.device;
-    let _op = crate::report::enter("matmul_grouped", true);
-    let (da, db, dp) = (plain_dram(&ta), tb.to_dram(), plain_dram(&tp));
-    if db.transposed {
-        return None;
-    }
-    let (id, dims) = crate::server::matmul_grouped(
-        device,
-        da.buffer.id,
-        db.buffer.id,
-        dp.buffer.id,
-        block,
-        mode,
-        skip,
+    let [rows, _] = a.dims();
+    let n = grouped_cols(a, b, pid, block, mode)?;
+    let made = card_op(
+        "burn-tt:matmul_grouped",
+        [float(a.clone())?, float(b.clone())?, int(pid.clone())],
+        [(&[rows, n], DType::F32)],
+        move |x| {
+            product_by_ids(x, "matmul_grouped", |device, [a, b, pid]| {
+                crate::server::matmul_grouped(device, a, b, pid, block, mode, skip)
+            })
+        },
     );
-    crate::report::made(true);
-    let out = device_result(device, id, dims);
-    cast(Tensor::<crate::TtBackend, 2>::from_primitive(
-        TensorPrimitive::Float(out),
-    ))
+    made.map(|[y]| y.float())
+}
+
+/// The columns of a grouped product of `a`, F32 rows of whole pages with a block named for each;
+/// `None` where the shapes are not such pages and blocks.
+fn grouped_cols<B: burn_backend::Backend>(
+    a: &burn_tensor::Tensor<B, 2>,
+    b: &burn_tensor::Tensor<B, 2>,
+    pid: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
+    block: usize,
+    mode: Routed,
+) -> Option<usize> {
+    let ([ar, ac], [pages, _]) = (a.dims(), pid.dims());
+    let fits = a.dtype() == DType::F32 && ar % 32 == 0 && ar > 0 && pages * 32 >= ar;
+    fits.then(|| blocks_product(ac, b.dims(), 1, block, mode))
+        .flatten()
 }
 
 /// A grouped product's result with its **rows laid dense** ([`matmul_grouped_dense`]; the
@@ -252,6 +142,12 @@ pub struct DenseRows<B: burn_backend::Backend> {
     pub(super) slots: burn_tensor::Tensor<B, 2>,
     pub(super) rows: usize,
     pub(super) cols: usize,
+}
+
+/// The dims of the slots of `rows` dense rows of `cols`: a tile row a row, a tile for every 32 tile
+/// columns.
+fn slot_dims(rows: usize, cols: usize) -> [usize; 2] {
+    [rows * 32, cols.div_ceil(32).div_ceil(32) * 32]
 }
 
 impl<B: burn_backend::Backend> DenseRows<B> {
@@ -270,110 +166,30 @@ pub fn matmul_grouped_dense<B: burn_backend::Backend>(
     b: &burn_tensor::Tensor<B, 2>,
     pid: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
     block: usize,
-    mode: tt_kernels::tensor::Routed,
+    mode: Routed,
     skip: Option<usize>,
 ) -> Option<DenseRows<B>> {
-    use burn_tensor::{Int, Tensor, TensorPrimitive};
-    use std::any::{Any, TypeId};
-    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
-        (Box::new(x) as Box<dyn Any>)
-            .downcast::<T>()
-            .ok()
-            .map(|b| *b)
-    }
-    let ([ar, ac], [br, bc], [pr, _]) = (a.dims(), b.dims(), pid.dims());
-    let fits = ar % 32 == 0
-        && ar > 0
-        && pr * 32 >= ar
-        && block > 0
-        && match mode {
-            tt_kernels::tensor::Routed::Columns => br == ac && bc % (32 * block) == 0,
-            tt_kernels::tensor::Routed::Rows => ac == block * 32 && br % (32 * block) == 0,
-        };
-    let n = match mode {
-        tt_kernels::tensor::Routed::Columns => block * 32,
-        tt_kernels::tensor::Routed::Rows => bc,
-    };
-    // The slots' own shape: a tile row a product row, a tile for every 32 tile columns.
-    let dims = [ar * 32, n.div_ceil(32).div_ceil(32) * 32];
-    let wrap = |slots| DenseRows {
-        slots,
-        rows: ar,
-        cols: n,
-    };
-    #[cfg(feature = "fusion")]
-    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() && a.dtype() == DType::F32 && fits {
-        let a: Tensor<crate::Tt, 2> = cast(a.clone())?;
-        let b: Tensor<crate::Tt, 2> = cast(b.clone())?;
-        let pid: Tensor<crate::Tt, 2, Int> = cast(pid.clone())?;
-        let (TensorPrimitive::Float(fa), TensorPrimitive::Float(fb)) =
-            (a.into_primitive(), b.into_primitive())
-        else {
-            return None;
-        };
-        let out = crate::fusion::custom::register(
-            "burn-tt:matmul_grouped_dense",
-            vec![fa, fb, pid.into_primitive()],
-            &[(burn_backend::Shape::new(dims), DType::F32)],
-            std::sync::Arc::new(move |desc, h| {
-                let ([a, b, pid], [out]) = desc.as_fixed::<3, 1>();
-                let f =
-                    |t| Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(t));
-                let (a, b) = (
-                    f(h.get_float_tensor::<crate::TtBackend>(a)),
-                    f(h.get_float_tensor::<crate::TtBackend>(b)),
-                );
-                let pid = Tensor::<crate::TtBackend, 2, Int>::from_primitive(
-                    h.get_int_tensor::<crate::TtBackend>(pid),
-                );
-                let y = matmul_grouped_dense(&a, &b, &pid, block, mode, skip)
-                    .expect("a grouped product the stream took");
-                let TensorPrimitive::Float(y) = y.slots.into_primitive() else {
-                    unreachable!("float slots")
-                };
-                h.register_float_tensor::<crate::TtBackend>(&out.id, y);
-            }),
-        );
-        let slots: Tensor<crate::Tt, 2> =
-            Tensor::from_primitive(TensorPrimitive::Float(out.into_iter().next()?));
-        return Some(wrap(cast(slots)?));
-    }
-    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() || a.dtype() != DType::F32 || !fits {
-        return None;
-    }
-    let a: Tensor<crate::TtBackend, 2> = cast(a.clone())?;
-    let b: Tensor<crate::TtBackend, 2> = cast(b.clone())?;
-    let pid: Tensor<crate::TtBackend, 2, Int> = cast(pid.clone())?;
-    let (TensorPrimitive::Float(ta), TensorPrimitive::Float(tb)) =
-        (a.into_primitive(), b.into_primitive())
-    else {
-        return None;
-    };
-    let tp = pid.into_primitive();
-    if !crate::server::supports_dram(ta.device) {
-        return None;
-    }
-    let device = ta.device;
-    let _op = crate::report::enter("matmul_grouped_dense", true);
-    let (da, db, dp) = (plain_dram(&ta), tb.to_dram(), plain_dram(&tp));
-    if db.transposed {
-        return None;
-    }
-    let (id, made) = crate::server::matmul_grouped_dense(
-        device,
-        da.buffer.id,
-        db.buffer.id,
-        dp.buffer.id,
-        block,
-        mode,
-        skip,
+    let [rows, _] = a.dims();
+    let cols = grouped_cols(a, b, pid, block, mode)?;
+    let dims = slot_dims(rows, cols);
+    let made = card_op(
+        "burn-tt:matmul_grouped_dense",
+        [float(a.clone())?, float(b.clone())?, int(pid.clone())],
+        [(&dims, DType::F32)],
+        move |x| {
+            product_by_ids(x, "matmul_grouped_dense", |device, [a, b, pid]| {
+                let made =
+                    crate::server::matmul_grouped_dense(device, a, b, pid, block, mode, skip);
+                debug_assert_eq!(made.1, dims);
+                made
+            })
+        },
     );
-    debug_assert_eq!(made, dims);
-    crate::report::made(true);
-    let slots = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
-        device_result(device, id, made),
-    ));
-    Some(wrap(cast(slots)?))
+    made.map(|[slots]| DenseRows {
+        slots: slots.float(),
+        rows,
+        cols,
+    })
 }
 
 /// Fused L1-resident grouped MoE expert-page stage (`Session::moe_grouped_fused`): gathers each
@@ -392,18 +208,10 @@ pub fn moe_grouped_fused<B: burn_backend::Backend>(
     block: usize,
     skip: Option<usize>,
 ) -> Option<DenseRows<B>> {
-    use burn_tensor::{Int, Tensor, TensorPrimitive};
-    use std::any::{Any, TypeId};
-    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
-        (Box::new(x) as Box<dyn Any>)
-            .downcast::<T>()
-            .ok()
-            .map(|b| *b)
-    }
     let ([xr, xc], [p32], [wpr, wpc]) = (x.dims(), page_rows.dims(), wp.dims());
     let ([gr, gc], [ur, uc], [dr, dc], [pr, _]) = (gate.dims(), up.dims(), down.dims(), pid.dims());
     let ff = block.checked_mul(32)?;
-    let fits_shape = xr > 0
+    let fits = xr > 0
         && xc > 0
         && xc % 32 == 0
         && block > 0
@@ -417,6 +225,7 @@ pub fn moe_grouped_fused<B: burn_backend::Backend>(
         && gc == uc
         && gc % ff == 0
         && dr == gc
+        && x.dtype() == DType::F32
         && page_rows.dtype() == DType::I32
         && pid.dtype() == DType::I32
         && wp.dtype() == DType::F32
@@ -428,148 +237,65 @@ pub fn moe_grouped_fused<B: burn_backend::Backend>(
             tt_kernels::tensor::Elem::F32,
             tt_kernels::tensor::RowsWrite::FaceRows,
         );
-    let dims = [p32 * 32, xc.div_ceil(32).div_ceil(32) * 32];
-    let wrap = |slots| DenseRows {
-        slots,
+    if !fits {
+        return None;
+    }
+    let dims = slot_dims(p32, xc);
+    let numerics = callers_numerics::<B>(&x.device());
+    let made = card_op(
+        "burn-tt:moe_grouped_fused",
+        [
+            float(x.clone())?,
+            int(page_rows.clone()),
+            float(wp.clone())?,
+            float(gate.clone())?,
+            float(up.clone())?,
+            float(down.clone())?,
+            int(pid.clone()),
+        ],
+        [(&dims, DType::F32)],
+        move |x| under(numerics, || expert_stage(x, dims, block, skip)),
+    );
+    made.map(|[slots]| DenseRows {
+        slots: slots.float(),
         rows: p32,
         cols: xc,
-    };
-    #[cfg(feature = "fusion")]
-    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() && x.dtype() == DType::F32 && fits_shape {
-        let dev: &dyn std::any::Any = &x.device();
-        let caller_numerics = dev
-            .downcast_ref::<crate::TtDevice>()
-            .and_then(|&d| crate::numerics::numerics(d).ok())
-            .unwrap_or(crate::Numerics::Reference);
-        let x: Tensor<crate::Tt, 2> = cast(x.clone())?;
-        let page_rows: Tensor<crate::Tt, 1, Int> = cast(page_rows.clone())?;
-        let wp: Tensor<crate::Tt, 2> = cast(wp.clone())?;
-        let gate: Tensor<crate::Tt, 2> = cast(gate.clone())?;
-        let up: Tensor<crate::Tt, 2> = cast(up.clone())?;
-        let down: Tensor<crate::Tt, 2> = cast(down.clone())?;
-        let pid: Tensor<crate::Tt, 2, Int> = cast(pid.clone())?;
-        let (
-            TensorPrimitive::Float(fx),
-            TensorPrimitive::Float(fwp),
-            TensorPrimitive::Float(fg),
-            TensorPrimitive::Float(fu),
-            TensorPrimitive::Float(fd),
-        ) = (
-            x.into_primitive(),
-            wp.into_primitive(),
-            gate.into_primitive(),
-            up.into_primitive(),
-            down.into_primitive(),
-        )
-        else {
-            return None;
-        };
-        let out = crate::fusion::custom::register(
-            "burn-tt:moe_grouped_fused",
-            vec![
-                fx,
-                page_rows.into_primitive(),
-                fwp,
-                fg,
-                fu,
-                fd,
-                pid.into_primitive(),
-            ],
-            &[(burn_backend::Shape::new(dims), DType::F32)],
-            std::sync::Arc::new(move |desc, h| {
-                let ([x, page_rows, wp, gate, up, down, pid], [out]) = desc.as_fixed::<7, 1>();
-                let f =
-                    |t| Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(t));
-                let (x, wp, gate, up, down) = (
-                    f(h.get_float_tensor::<crate::TtBackend>(x)),
-                    f(h.get_float_tensor::<crate::TtBackend>(wp)),
-                    f(h.get_float_tensor::<crate::TtBackend>(gate)),
-                    f(h.get_float_tensor::<crate::TtBackend>(up)),
-                    f(h.get_float_tensor::<crate::TtBackend>(down)),
-                );
-                let page_rows = Tensor::<crate::TtBackend, 1, Int>::from_primitive(
-                    h.get_int_tensor::<crate::TtBackend>(page_rows),
-                );
-                let pid = Tensor::<crate::TtBackend, 2, Int>::from_primitive(
-                    h.get_int_tensor::<crate::TtBackend>(pid),
-                );
-                let y = crate::numerics::with_numerics(caller_numerics, || {
-                    moe_grouped_fused(&x, &page_rows, &wp, &gate, &up, &down, &pid, block, skip)
-                })
-                .expect("a fused grouped MoE stage the stream took");
-                let TensorPrimitive::Float(y) = y.slots.into_primitive() else {
-                    unreachable!("float slots")
-                };
-                h.register_float_tensor::<crate::TtBackend>(&out.id, y);
-            }),
-        );
-        let slots: Tensor<crate::Tt, 2> =
-            Tensor::from_primitive(TensorPrimitive::Float(out.into_iter().next()?));
-        return Some(wrap(cast(slots)?));
-    }
-    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>()
-        || x.dtype() != DType::F32
-        || !fits_shape
-    {
+    })
+}
+
+/// [`moe_grouped_fused`] on the device, its slots of `dims`. `None` where the device has no GDDR
+/// execution or a weight lies transposed.
+fn expert_stage(
+    [x, page_rows, wp, gate, up, down, pid]: &[TtTensor; 7],
+    dims: [usize; 2],
+    block: usize,
+    skip: Option<usize>,
+) -> Option<[TtTensor; 1]> {
+    let device = x.device;
+    if !crate::server::supports_dram(device) {
         return None;
     }
-    let x: Tensor<crate::TtBackend, 2> = cast(x.clone())?;
-    let page_rows: Tensor<crate::TtBackend, 1, Int> = cast(page_rows.clone())?;
-    let wp: Tensor<crate::TtBackend, 2> = cast(wp.clone())?;
-    let gate: Tensor<crate::TtBackend, 2> = cast(gate.clone())?;
-    let up: Tensor<crate::TtBackend, 2> = cast(up.clone())?;
-    let down: Tensor<crate::TtBackend, 2> = cast(down.clone())?;
-    let pid: Tensor<crate::TtBackend, 2, Int> = cast(pid.clone())?;
-    let (
-        TensorPrimitive::Float(tx),
-        TensorPrimitive::Float(twp),
-        TensorPrimitive::Float(tg),
-        TensorPrimitive::Float(tu),
-        TensorPrimitive::Float(td),
-    ) = (
-        x.into_primitive(),
-        wp.into_primitive(),
-        gate.into_primitive(),
-        up.into_primitive(),
-        down.into_primitive(),
-    )
-    else {
-        return None;
-    };
-    let (tpr, tp) = (page_rows.into_primitive(), pid.into_primitive());
-    if !crate::server::supports_dram(tx.device) {
-        return None;
-    }
-    let device = tx.device;
     let _op = crate::report::enter("moe_grouped_fused", true);
-    let (dx, dpr, dwp, dg, du, dd, dp) = (
-        plain_dram(&tx),
-        plain_dram(&tpr),
-        plain_dram(&twp),
-        tg.to_dram(),
-        tu.to_dram(),
-        td.to_dram(),
-        plain_dram(&tp),
-    );
-    if dg.transposed || du.transposed || dd.transposed {
+    let [x, page_rows, wp] = [x, page_rows, wp].map(plain_dram);
+    let weights = [gate, up, down].map(TtTensor::to_dram);
+    let pid = plain_dram(pid);
+    if weights.iter().any(|w| w.transposed) {
         return None;
     }
+    let [gate, up, down] = weights.map(|w| w.buffer.id);
     let (id, made) = crate::server::moe_grouped_fused(
         device,
-        dx.buffer.id,
-        dpr.buffer.id,
-        dwp.buffer.id,
-        dg.buffer.id,
-        du.buffer.id,
-        dd.buffer.id,
-        dp.buffer.id,
+        x.buffer.id,
+        page_rows.buffer.id,
+        wp.buffer.id,
+        gate,
+        up,
+        down,
+        pid.buffer.id,
         block,
         skip,
     );
     debug_assert_eq!(made, dims);
     crate::report::made(true);
-    let slots = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
-        device_result(device, id, made),
-    ));
-    Some(wrap(cast(slots)?))
+    Some([device_result(device, id, made)])
 }
