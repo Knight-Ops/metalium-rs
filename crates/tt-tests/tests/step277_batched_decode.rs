@@ -211,7 +211,8 @@ fn a_performance_contract_llama_decodes_in_a_batch_as_alone() {
     with_device(grid(), |d| {
         for (what, config) in synthetic_configs() {
             let model = Llama::<TtBackend>::new(&config, &d)
-                .for_inference(burn_tt::Numerics::Performance, Default::default());
+                .for_inference(burn_tt::Numerics::Performance, Default::default())
+                .unwrap();
             assert_eq!(
                 model.new_batched_cache(MAX_LEN, 8, &d).unwrap().state()[0].dtype(),
                 DType::BF16,
@@ -325,7 +326,8 @@ fn wide_config() -> LlamaConfig {
 fn a_wide_llama_decodes_in_a_batch_as_alone_whatever_was_measured() {
     with_device(grid(), |d| {
         let model = Llama::<TtBackend>::new(&wide_config(), &d)
-            .for_inference(burn_tt::Numerics::Performance, Default::default());
+            .for_inference(burn_tt::Numerics::Performance, Default::default())
+            .unwrap();
         check(&model, "wide (performance contract, measured)", 32, &d);
         for (q, choice, timed) in tt_kernels::tensor::thin_measured() {
             println!(
@@ -348,7 +350,8 @@ fn a_wide_llama_in_streamed_blocks_decodes_in_a_batch_as_alone() {
     std::env::set_var("TT_MATMUL_BLOCK", "1,32,2");
     with_device(grid(), |d| {
         let model = Llama::<TtBackend>::new(&wide_config(), &d)
-            .for_inference(burn_tt::Numerics::Performance, Default::default());
+            .for_inference(burn_tt::Numerics::Performance, Default::default())
+            .unwrap();
         check(
             &model,
             "wide (performance contract, blocks [1, 32, 2])",

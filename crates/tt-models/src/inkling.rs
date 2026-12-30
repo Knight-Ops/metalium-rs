@@ -40,7 +40,7 @@
 //! (20-23), 98 GB as F32: an [`ExpertBank`] keeps them packed in the memory-mapped file and
 //! dequantises an expert, exactly as `transformers` does, when it is needed. On the host the MoE
 //! reads the routed experts from the bank (the oracle); on the card a layer's experts are three
-//! whole matrices stored in a block floating-point format ([`Inkling::with_dense_experts`]), of
+//! whole matrices stored in a block floating-point format ([`Inkling::pretrained_for_inference`]), of
 //! which each token's products read only its routed experts' blocks, chosen on the card
 //! (`burn_tt::top_k_ids`, `burn_tt::matmul_routed`; `docs/guide/mixture-of-experts.md`): bit for bit the
 //! dense form, every expert computed and the unrouted ones weighted zero, one arithmetic with the
@@ -132,7 +132,7 @@ pub struct Inkling<B: Backend> {
     /// The scales of ones the unit norms take on the card ([`unit`]): not the checkpoint's.
     ones_hidden: Param<Tensor<B, 1>>,
     ones_head: Param<Tensor<B, 1>>,
-    /// The numeric contract the model was made for ([`Inkling::for_inference`]), or `None`.
+    /// The numeric contract the model was made for ([`Inkling::pretrained_for_inference`]), or `None`.
     #[module(skip)]
     numerics: Option<burn_tt::Numerics>,
     /// What it was loaded from ([`burn_tt::snapshot::files`]); empty where that is not known, and it keeps no

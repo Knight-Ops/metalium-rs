@@ -110,11 +110,13 @@ fn a_quantized_checkpoint_agrees_with_huggingface() {
         let (model, _) =
             Llama::<burn_tt::Tt>::pretrained(&SMOLLM2_1_7B_INSTRUCT, &dir, Precision::F32, &d)
                 .unwrap();
-        let model = model.for_inference_as(
-            Numerics::Performance,
-            WeightOptions::default(),
-            &manifest.plan(),
-        );
+        let model = model
+            .for_inference_as(
+                Numerics::Performance,
+                WeightOptions::default(),
+                &manifest.plan(),
+            )
+            .unwrap();
         const CHUNK: usize = 64;
         let longest = CASES.iter().map(|c| c.prompt.len() + c.continuation.len());
         let shapes = Shapes::new(longest.max().unwrap().next_multiple_of(CHUNK), &[CHUNK]);

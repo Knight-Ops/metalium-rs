@@ -14,7 +14,7 @@ use super::Inkling;
 use crate::moe::Routing;
 
 /// The MoE's router and, on the card, its experts as dense matrices
-/// ([`Inkling::with_dense_experts`]), in chunks of [`InklingConfig::expert_chunk`] experts.
+/// ([`Inkling::pretrained_for_inference`]), in chunks of [`InklingConfig::expert_chunk`] experts.
 #[derive(Module, Debug)]
 pub struct Moe<B: Backend> {
     pub(super) gate: Linear<B>,

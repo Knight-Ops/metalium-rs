@@ -132,7 +132,7 @@ fn the_first_four_layers_run_eagerly_on_the_card_as_on_flex() {
         |d| {
             let t0 = std::time::Instant::now();
             let (model, _) = Qwen4::<TtBackend>::qwen4_35b_a3b(LAYERS, Precision::F32, d).unwrap();
-            let model = model.with_dense_experts(Format::F32, false);
+            let model = model.with_dense_experts(Format::F32, false).unwrap();
             eprintln!(
                 "{} layers of {} loaded, experts dense, in {:.1} s",
                 LAYERS,
@@ -371,7 +371,7 @@ fn past_the_dense_range_the_first_four_layers_select_on_the_card_as_on_flex() {
                 d,
             )
             .unwrap();
-            model.with_dense_experts(Format::F32, false)
+            model.with_dense_experts(Format::F32, false).unwrap()
         },
     );
 }

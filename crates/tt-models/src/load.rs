@@ -80,6 +80,28 @@ pub enum LoadError {
     Store(String),
     /// The file and the module disagree; each entry names the tensor and the disagreement.
     Mismatch(Vec<String>),
+    /// A card refused `what` of the load, or builds were stopped before it
+    /// ([`burn_tt::stop_builds`]).
+    Device {
+        what: String,
+        error: burn_tt::TtError,
+    },
+}
+
+impl LoadError {
+    /// A card's refusal of `what`.
+    pub(crate) fn device(what: impl Into<String>) -> impl FnOnce(burn_tt::TtError) -> Self {
+        move |error| LoadError::Device {
+            what: what.into(),
+            error,
+        }
+    }
+}
+
+/// An error once builds were stopped ([`burn_tt::stop_builds`]): for a load to call between its slow
+/// steps.
+pub(crate) fn may_load() -> Result<(), LoadError> {
+    burn_tt::may_build().map_err(LoadError::device("loading the checkpoint"))
 }
 
 impl fmt::Display for LoadError {
@@ -105,6 +127,7 @@ impl fmt::Display for LoadError {
                 }
                 Ok(())
             }
+            LoadError::Device { what, error } => write!(f, "{what}: {error}"),
         }
     }
 }
@@ -178,7 +201,7 @@ pub fn load_safetensors_shards<B: Backend, M: Module<B>>(
     let mut missing = Vec::new();
     let mut unused = Vec::new();
     for path in paths {
-        burn_tt::may_build().map_err(|e| LoadError::Store(e.to_string()))?;
+        may_load()?;
         let mut store = SafetensorsStore::from_file(path);
         if layout.pytorch {
             store = store.with_from_adapter(PyTorchToBurnAdapter);
@@ -282,8 +305,12 @@ pub fn load_mapped_shards<B: Backend, M: Module<B>>(
         containers: Vec::new(),
         consumed: std::collections::HashSet::new(),
         problems: Vec::new(),
+        stopped: None,
     };
     let model = model.map(&mut mapper);
+    if let Some(stopped) = mapper.stopped {
+        return Err(stopped);
+    }
     let mut problems = mapper.problems;
     let mut ignored = Vec::new();
     for shard in &shards {
@@ -321,6 +348,8 @@ struct FromShards<'a> {
     containers: Vec<String>,
     consumed: std::collections::HashSet<String>,
     problems: Vec<String>,
+    /// Why the parameters from here on are left as they are.
+    stopped: Option<LoadError>,
 }
 
 /// `n` values, value `k` made by `value(k)`, in parallel over runs of `row` values.
@@ -358,12 +387,10 @@ impl<B: Backend> ModuleMapper<B> for FromShards<'_> {
             Source::Widened(name) => (name, true),
             Source::Model => return param,
         };
-        if let Err(e) = burn_tt::may_build() {
-            let e = e.to_string();
-            // Once, not for every tensor that is left.
-            if self.problems.last() != Some(&e) {
-                self.problems.push(e);
-            }
+        if self.stopped.is_none() {
+            self.stopped = may_load().err();
+        }
+        if self.stopped.is_some() {
             return param;
         }
         // The container a field is entered with is the struct that holds it.
