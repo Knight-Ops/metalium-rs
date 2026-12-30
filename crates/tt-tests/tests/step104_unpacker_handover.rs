@@ -816,12 +816,18 @@ fn explicit_b_resets_source_row_to_nonzero_base() {
     let mut math = tt_kernels::matmul::math_prelude();
     let mut banks = Banks::after_reset();
     let unpack = encode::UnpacrRegular::ZERO.multi_context_mode(1);
-    for round in 0..4 {
+    // Rounds 2 and 3 are the test. 4 and 5 put the base and the source row back to zero in both
+    // banks: the row outlives the program, and setting the base alone does not reload it.
+    for round in 0..6 {
+        let tested = matches!(round, 2 | 3);
         if round != 0 {
             up.extend(sync::take(released, Before::EVERYTHING));
         }
         if round == 2 {
             up.push(d::thread_entry(thread::SRCB_SET_Base, 1));
+        }
+        if round == 4 {
+            up.push(d::thread_entry(thread::SRCB_SET_Base, 0));
         }
         let mut cfg = ConfigWords::new();
         d::unpack_src_config(
@@ -839,7 +845,7 @@ fn explicit_b_resets_source_row_to_nonzero_base() {
         cfg.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
         cfg.set(
             thcon::THCON_SEC1_REG2_Unpack_Src_Reg_Set_Upd,
-            u32::from(round >= 2),
+            u32::from(tested),
         )
         .unwrap();
         up.extend(d::config_program(&cfg));
@@ -847,7 +853,7 @@ fn explicit_b_resets_source_row_to_nonzero_base() {
         up.push(d::set_adc_x(d::Unpacker::SrcB, 0, 15));
         let (i, b) = banks.unpacr_nop_zerosrc_b().unwrap();
         up.push(i);
-        let loaded = if round < 2 {
+        let loaded = if !tested {
             // Establish both banks and source-row zero with regular FlipSrc.
             let (i, b) = b.unpack_b(unpack).unwrap();
             up.push(i);
@@ -864,7 +870,7 @@ fn explicit_b_resets_source_row_to_nonzero_base() {
         up.extend(sync::post_after(Unit::Unpacker1, ready));
         math.extend(sync::take(ready, Before::EVERYTHING));
         let mut loaded = loaded;
-        if round >= 2 {
+        if tested {
             let (i, b) = loaded
                 .movb2d(
                     encode::Movb2D::ZERO
