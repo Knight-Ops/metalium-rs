@@ -13,7 +13,9 @@
 //!   result;
 //! - what each output's `pad()` claims is what its raw tiles hold;
 //! - a view, which shares its parent's slots, is filled through a copy: the
-//!   parent's padding is left as it was.
+//!   parent's padding is left as it was;
+//! - a trace that writes its state in place from a tensor with garbage in its padding leaves none for
+//!   a product to accumulate, neither its own at the next replay nor an eager one between two.
 //!
 //! The values are small integers, so every sum and product is exact in FP32
 //! (and in TF32 for the matmul's operands), and the summation order cannot
@@ -24,7 +26,7 @@ use burn_flex::{Flex, FlexDevice};
 use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
-use tt_kernels::tensor::{DramTensor, Eltwise, Pad};
+use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Pad};
 use tt_tests::backend::GATE_TILE;
 use tt_ttsim::fork_scope;
 
@@ -434,6 +436,69 @@ fn padding_off_k_is_used_as_it_is() {
         assert_eq!(ve.pad(), Pad::Undefined);
         for t in [x, b, w, v, e, y, xb, ve] {
             s.free(t).unwrap();
+        }
+    });
+}
+
+/// A state's product with itself, over a ragged `K` on both sides, while a trace writes the state in
+/// place from a tensor with garbage there: by a copy, by runs of rows and by a scatter of rows. The
+/// product is in the trace, before the write, or eager, after each replay. Each product is Flex's of
+/// the state as the replays before left it: the traced one took the padding to be zero at its capture,
+/// and what the eager one repairs, the next replay dirties again.
+#[test]
+fn padding_written_in_place_by_a_replay_reaches_no_product() {
+    const REPLAYS: usize = 3;
+    let [rows, cols] = [40, 8];
+    let add = Eltwise {
+        scalar2: 0.0,
+        kind: kind::ADD_SCALAR,
+        scalar: 1.0,
+    };
+    with_session(|s| {
+        for (way, traced) in ["copy", "row runs", "row scatter"]
+            .into_iter()
+            .flat_map(|way| [(way, true), (way, false)])
+        {
+            let mut now = ints(1, rows * cols);
+            let state = s.upload(&now, rows, cols).unwrap();
+            let at: Vec<u32> = (0..rows as u32).collect();
+            let at = s.upload_bits(&at, 1, rows, Elem::I32).unwrap();
+            let square = |s: &mut _| mm(s, &state, false, &state, true);
+
+            s.begin_trace().unwrap();
+            let product = traced.then(|| square(s));
+            let next = s.eltwise(add, &state, None).unwrap();
+            assert_eq!(next.pad(), Pad::Undefined, "{way}: the control");
+            match way {
+                "copy" => s.copy_into(&next, &state).unwrap(),
+                "row runs" => s.write_row_runs(&state, &next, &[(0, 0, rows)]).unwrap(),
+                _ => s.scatter_rows_into(&state, &at, &next, false).unwrap(),
+            }
+            let trace = s.end_trace().unwrap();
+
+            for replay in 0..=REPLAYS {
+                if replay > 0 {
+                    s.replay(trace).unwrap();
+                }
+                let what = format!("{way}, traced {traced}, replay {replay}");
+                let before = now.clone();
+                now.iter_mut().for_each(|v| *v += 1.0);
+                assert_same(&s.download(&state).unwrap(), &now, &what);
+                let (got, of) = match &product {
+                    Some(p) => (s.download(p), &before),
+                    None => {
+                        let p = square(s);
+                        (s.download(&p), &now)
+                    }
+                };
+                let of = flex(of, rows, cols);
+                let want = values(of.clone().matmul(of.transpose()));
+                assert_same(&got.unwrap(), &want, &what);
+                pad_is_honest(s, &state, &what);
+            }
+            let kept = if traced { Pad::Zero } else { Pad::Undefined };
+            assert_eq!(state.pad(), kept, "{way}, traced {traced}");
+            s.release_trace(trace).unwrap();
         }
     });
 }
