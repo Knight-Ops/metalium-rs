@@ -10,13 +10,13 @@
 # On a merge conflict keep either side, then run `--tighten` on the merged tree.
 
 [crates.burn-tt]
-clippy_allows = 8
-env_reads = 12
+clippy_allows = 3
+env_reads = 3
 expects = 0
-many_arguments = 46
+many_arguments = 45
 panics = 0
 undocumented_unsafe = 0
-unwraps = 5
+unwraps = 1
 
 [crates.burn-tt-conformance]
 clippy_allows = 26
@@ -56,7 +56,7 @@ unwraps = 2
 
 [crates.tt-firmware-images]
 clippy_allows = 0
-env_reads = 10
+env_reads = 9
 expects = 0
 many_arguments = 0
 panics = 0

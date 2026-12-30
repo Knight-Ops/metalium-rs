@@ -298,8 +298,7 @@ where
         let mut out = Vec::with_capacity(xs.len());
         let mut pairs = r0.into_iter().zip(r1);
         while let Some(((i0, dims), (i1, _))) = pairs.next() {
-            let made = self.routed_result([i0, i1], dims, row_k[1], block, mode);
-            match made {
+            match self.routed_result([i0, i1], dims, row_k[1], block, mode) {
                 Ok(m) => out.push(m),
                 Err(e) => {
                     for (i, _) in out {
