@@ -277,8 +277,22 @@ jobs:
         run: cargo xtask gen-cfg --check
 
       # Full simulator validation suite (model workloads are silicon-tier and show as ignored)
+      - name: Restore the last run's test times (the slowest start first)
+        uses: actions/cache@v4
+        with:
+          path: target/sim/times.tsv
+          key: sim-times-${{ github.run_id }}
+          restore-keys: sim-times-
+
       - name: Test (simulator all)
-        run: cargo test -p tt-tests
+        run: cargo xtask sim --package tt-tests
+
+      - name: Upload the simulator tests' outputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulator
+          path: target/sim
 
       - name: Cache the pinned Burn test suite
         uses: actions/cache@v4

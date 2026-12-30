@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use super::expected::{outcome, Group, Outcome};
-use super::runner::Ran;
+use crate::testrun::pool::Ran;
 use crate::testrun::Built;
 
 pub(super) struct Compared<'a> {
