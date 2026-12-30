@@ -25,6 +25,40 @@ pub struct Matrix {
     pub site: &'static str,
 }
 
+/// The matrices of `depth` layers alike, each given as its kind, the matrix it is stored in and its
+/// site.
+pub(crate) fn in_every_layer<const N: usize>(
+    depth: usize,
+    matrices: [(&'static str, &'static str, &'static str); N],
+) -> Vec<Matrix> {
+    let of = |layer: usize| {
+        matrices.map(|(kind, stored, site)| Matrix {
+            name: format!("layers.{layer}.{kind}.weight"),
+            kind,
+            layer,
+            stored: format!("layers.{layer}.{stored}.weight"),
+            site,
+        })
+    };
+    (0..depth).flat_map(of).collect()
+}
+
+/// The matrices of a Llama of `depth` layers.
+pub fn llama_matrices(depth: usize) -> Vec<Matrix> {
+    in_every_layer(
+        depth,
+        [
+            ("self_attn.q_proj", "self_attn.qkv", "attn_in"),
+            ("self_attn.k_proj", "self_attn.qkv", "attn_in"),
+            ("self_attn.v_proj", "self_attn.qkv", "attn_in"),
+            ("self_attn.o_proj", "self_attn.o_proj", "attn_ctx"),
+            ("mlp.gate_proj", "mlp.gate_up", "mlp_in"),
+            ("mlp.up_proj", "mlp.gate_up", "mlp_in"),
+            ("mlp.down_proj", "mlp.down_proj", "mlp_hidden"),
+        ],
+    )
+}
+
 /// A layer's inputs to its matrices, by site.
 pub type Sites = HashMap<String, Tensor<Flex, 3>>;
 
@@ -33,6 +67,12 @@ pub type Sites = HashMap<String, Tensor<Flex, 3>>;
 pub trait Stages: Sync {
     fn depth(&self) -> usize;
     fn matrices(&self) -> Vec<Matrix>;
+    /// Reads layer `index`, for a model that has only one at a time. Asked before the layer is run or
+    /// its matrices are read, which cannot say that a file failed.
+    fn load(&self, index: usize) -> Result<(), String> {
+        let _ = index;
+        Ok(())
+    }
     /// `[1, t, hidden]`.
     fn embed(&self, tokens: &[i32]) -> Tensor<Flex, 3>;
     /// Layer `index` over a whole sequence, and what each site saw.
@@ -95,7 +135,7 @@ pub fn site_of<B: Backend>(
     let tap: ActFn<B> = {
         let (seen, site) = (seen.clone(), site.to_string());
         Arc::new(move |name, t| {
-            let mut seen = seen.lock().unwrap();
+            let mut seen = seen.lock().expect("no tap panics");
             if seen.is_none() && name.rsplit('.').next() == Some(&site) {
                 *seen = Some(t.clone());
             }
@@ -108,7 +148,7 @@ pub fn site_of<B: Backend>(
         })
     };
     model.whole_layer(index, x, Some(&tap));
-    let seen = seen.lock().unwrap().take();
+    let seen = seen.lock().expect("no tap panics").take();
     seen.unwrap_or_else(|| panic!("layer {index} has no site '{site}'"))
 }
 
@@ -161,26 +201,7 @@ impl Stages for Llama<Flex> {
     }
 
     fn matrices(&self) -> Vec<Matrix> {
-        (0..self.depth())
-            .flat_map(|layer| {
-                [
-                    ("self_attn.q_proj", "self_attn.qkv", "attn_in"),
-                    ("self_attn.k_proj", "self_attn.qkv", "attn_in"),
-                    ("self_attn.v_proj", "self_attn.qkv", "attn_in"),
-                    ("self_attn.o_proj", "self_attn.o_proj", "attn_ctx"),
-                    ("mlp.gate_proj", "mlp.gate_up", "mlp_in"),
-                    ("mlp.up_proj", "mlp.gate_up", "mlp_in"),
-                    ("mlp.down_proj", "mlp.down_proj", "mlp_hidden"),
-                ]
-                .map(|(kind, stored, site)| Matrix {
-                    name: format!("layers.{layer}.{kind}.weight"),
-                    kind,
-                    layer,
-                    stored: format!("layers.{layer}.{stored}.weight"),
-                    site,
-                })
-            })
-            .collect()
+        llama_matrices(self.depth())
     }
 
     fn embed(&self, tokens: &[i32]) -> Tensor<Flex, 3> {
@@ -194,12 +215,14 @@ impl Stages for Llama<Flex> {
             let seen = seen.clone();
             Arc::new(move |name, t| {
                 let site = name.rsplit('.').next().unwrap_or(name);
-                seen.lock().unwrap().insert(site.to_string(), t.clone());
+                seen.lock()
+                    .expect("no tap panics")
+                    .insert(site.to_string(), t.clone());
                 t
             })
         };
         let y = self.whole_layer(index, x, Some(&tap));
-        let seen = std::mem::take(&mut *seen.lock().unwrap());
+        let seen = std::mem::take(&mut *seen.lock().expect("no tap panics"));
         (y, seen)
     }
 

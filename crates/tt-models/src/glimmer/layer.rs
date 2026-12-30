@@ -9,10 +9,12 @@ use burn::tensor::ops::AttentionModuleOptions;
 use burn::tensor::{Bool, DType, Tensor};
 
 use super::config::GlimmerConfig;
-use crate::gemma4::{mask, Norm, ToF32};
-use crate::llama::{project, Precision};
+use crate::gemma4::mask;
+use crate::llama::Precision;
 use crate::load::{load_safetensors_shards, weights_files, Layout, LoadError, Loaded};
-use crate::qwen35::{linear, CenteredNorm};
+use crate::nn::{
+    linear, project, read_to, write_at, CenteredNorm, KeyValues, Mlp, Norm, ToF32OnHost,
+};
 use crate::rope::Rope;
 
 #[derive(Module, Debug)]
@@ -23,13 +25,6 @@ pub struct Attention<B: Backend> {
     /// The output gate, `[hidden, heads head_dim]`.
     pub(super) gate_proj: Linear<B>,
     pub(super) o_proj: Linear<B>,
-}
-
-#[derive(Module, Debug)]
-pub struct Mlp<B: Backend> {
-    pub(super) gate_proj: Linear<B>,
-    pub(super) up_proj: Linear<B>,
-    pub(super) down_proj: Linear<B>,
 }
 
 #[derive(Module, Debug)]
@@ -45,8 +40,7 @@ pub struct Layer<B: Backend> {
 /// One layer's keys and values, `[1, kv_heads, max_len, head_dim]`, filled front to back.
 #[derive(Clone, Debug)]
 pub struct LayerCache<B: Backend> {
-    pub k: Tensor<B, 4>,
-    pub v: Tensor<B, 4>,
+    kv: KeyValues<B>,
     /// Threads a call's query rows are parted over ([`parted_attention`]).
     pub(super) threads: usize,
 }
@@ -73,8 +67,7 @@ impl<B: Backend> LayerCache<B> {
     ) -> Self {
         let shape = [n, cfg.kv_heads, max_len, cfg.head_dim];
         Self {
-            k: Tensor::zeros(shape, (device, dtype)),
-            v: Tensor::zeros(shape, (device, dtype)),
+            kv: KeyValues::zeros(shape, dtype, device),
             threads: 1,
         }
     }
@@ -195,15 +188,14 @@ impl<B: Backend> Attention<B> {
             Some(rope) => (rope.apply(q), rope.apply(k)),
             None => (q, k),
         };
-        let at = [0..n, 0..kv_heads, start..total, 0..d];
-        cache.k = cache.k.clone().slice_assign(at.clone(), k);
-        cache.v = cache.v.clone().slice_assign(at, v.swap_dims(1, 2));
-        let seen = [0..n, 0..kv_heads, 0..total, 0..d];
+        let kv = &mut cache.kv;
+        kv.k = write_at(&kv.k, start, k);
+        kv.v = write_at(&kv.v, start, v.swap_dims(1, 2));
         let window = (!cfg.is_global(index)).then_some(cfg.sliding_window);
         let out = parted_attention(
             q,
-            cache.k.clone().slice(seen.clone()),
-            cache.v.clone().slice(seen),
+            read_to(&kv.k, total),
+            read_to(&kv.v, total),
             mask(start, t, window, &x.device()),
             (d as f64).powf(-0.5),
             cache.threads,
@@ -223,11 +215,7 @@ impl<B: Backend> Layer<B> {
             self_attn: Attention::new(cfg, device),
             post_attention_layernorm: CenteredNorm::new(cfg.hidden, cfg.post_norm_eps, device),
             pre_feedforward_layernorm: CenteredNorm::new(cfg.hidden, cfg.eps, device),
-            mlp: Mlp {
-                gate_proj: linear(cfg.hidden, cfg.ff, device),
-                up_proj: linear(cfg.hidden, cfg.ff, device),
-                down_proj: linear(cfg.ff, cfg.hidden, device),
-            },
+            mlp: Mlp::new(cfg.hidden, cfg.ff, device),
             post_feedforward_layernorm: CenteredNorm::new(cfg.hidden, cfg.post_norm_eps, device),
         }
     }
@@ -259,7 +247,7 @@ impl<B: Backend> Layer<B> {
         )?;
         let layer = match precision {
             Precision::Bf16 => layer,
-            Precision::F32 => layer.map(&mut ToF32),
+            Precision::F32 => layer.map(&mut ToF32OnHost),
         };
         Ok((layer, loaded))
     }
@@ -317,12 +305,10 @@ impl<B: Backend> Layer<B> {
         let x = x + self.post_attention_layernorm.forward(h);
 
         let h = self.pre_feedforward_layernorm.forward(x.clone());
-        let m = &self.mlp;
         see("mlp_in", &h);
-        let h = silu(project(h.clone(), &m.gate_proj)) * project(h, &m.up_proj);
+        let h = self.mlp.inner(h, silu);
         see("mlp_hidden", &h);
-        x + self
-            .post_feedforward_layernorm
-            .forward(project(h, &m.down_proj))
+        let h = project(h, &self.mlp.down_proj);
+        x + self.post_feedforward_layernorm.forward(h)
     }
 }

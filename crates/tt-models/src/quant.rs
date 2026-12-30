@@ -39,7 +39,7 @@ pub enum Format {
 
 impl Format {
     /// Bits of a block-floating-point datum, `None` for the ordinary floats.
-    fn bfp_width(self) -> Option<u32> {
+    pub(crate) fn bfp_width(self) -> Option<u32> {
         match self {
             Format::Bfp8 => Some(8),
             Format::Bfp4 => Some(4),
@@ -77,7 +77,7 @@ pub struct WeightOptions {
     /// 0.95; `step269_performance_contract`), to be judged again on the 8B-class model (W5).
     pub mlp_bfp4: bool,
     /// Under the performance contract, F32 activations into the products: the measurement's
-    /// baseline. By default (since 2026-11-11, roadmap W1) the contract's products read BF16
+    /// baseline. By default the contract's products read BF16
     /// activations: each norm's output and the MLP's `silu(gate) * up` rounded once to BF16 where
     /// it is made and read as it lies by the products after it, which give F32; the residual
     /// stream, the attention block and every op's arithmetic stay F32 (`Llama::for_inference`).
@@ -85,13 +85,13 @@ pub struct WeightOptions {
     pub f32_activations: bool,
     /// A tied model's output head kept as a projection of its own (`Llama::untied`), stored in the
     /// contract's weight format beside the BF16 table its lookup reads: two copies of the table.
-    /// Opt-in (roadmap, "a default holds a weight's bytes once"; owner, 2026-11-12): by default a
+    /// Opt-in, since a default holds a weight's bytes once: by default a
     /// tied model stores its table once, BF16, which its lookup and its head (`last @ table^T`,
     /// `burn_tt::matmul_wide`) both read. Its cost on SmolLM2-1.7B: the BFP8 head's 113 MB of GDDR
     /// more, for the BF16 head's extra bytes a decode step (`performance-log.md`).
     pub untied_head: bool,
     /// Under the performance contract, an F32 KV cache: the measurement's baseline. By default
-    /// (since 2026-11-12, roadmap W1) the contract's cache is BF16, each step's keys and values
+    /// the contract's cache is BF16, each step's keys and values
     /// rounded once as they are written (after RoPE) and attention reading them as they lie
     /// (`Llama::for_inference`, `burn_tt::attention_wide`): half the bytes a step attends over and
     /// half the cache's GDDR. The reference contract's cache is F32 either way.
@@ -147,9 +147,8 @@ impl Plan {
     ///   holding the rounded values ([`Emulated`]).
     ///
     /// Under both, the embedding table is a BF16 tensor ([`Format::Bf16`], exact for these
-    /// weights): its lookup reads its rows as they lie (roadmap W1, the BF16 lookup), and a tied
-    /// head reads the same table (roadmap W1, one tied table; [`WeightOptions::untied_head`] opts
-    /// out).
+    /// weights): its lookup reads its rows as they lie, and a tied
+    /// head reads the same table ([`WeightOptions::untied_head`] opts out).
     ///
     /// [`Numerics::Reference`]: burn_tt::Numerics::Reference
     /// [`Numerics::Performance`]: burn_tt::Numerics::Performance

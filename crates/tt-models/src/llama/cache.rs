@@ -8,13 +8,8 @@ use super::layer::ActFn;
 use super::Llama;
 use crate::generate::FixedShapeCache;
 use crate::kv_cache::{FixedCache, FixedWrite};
+use crate::nn::KeyValues;
 use crate::rope::Rope;
-
-/// One layer's keys and values, `[batch, kv_heads, max_len, head_dim]`, filled front to back.
-pub(super) struct LayerCache<B: Backend> {
-    pub(super) k: Tensor<B, 4>,
-    pub(super) v: Tensor<B, 4>,
-}
 
 /// How a step puts its keys and values into a layer's cache, and which of them it attends to.
 pub(super) enum Write<'a, B: Backend> {
@@ -79,9 +74,10 @@ impl<B: Backend> FixedShapeCache<B> for LlamaCache<B> {
     }
 }
 
-/// The keys and values of every position a model has seen.
+/// The keys and values of every position a model has seen, `[batch, kv_heads, max_len, head_dim]` a
+/// layer, filled front to back.
 pub struct KvCache<B: Backend> {
-    pub(super) layers: Vec<LayerCache<B>>,
+    pub(super) layers: Vec<KeyValues<B>>,
     pub(super) len: usize,
     pub(super) max_len: usize,
     pub(super) act: Option<ActFn<B>>,

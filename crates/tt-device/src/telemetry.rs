@@ -22,11 +22,11 @@ use crate::device::{Device, Window};
 use crate::transport::{Result, Transport, TransportError};
 
 fn malformed(what: &'static str) -> TransportError {
-    TransportError::Io(std::io::Error::other(format!(
+    TransportError::Chip(format!(
         "the ARC telemetry table is malformed: {what}. \
          Refusing to derive the Tensix grid from it -- a wrong grid puts an access \
          on a fused-off tile, which hangs the NoC and drops the PCIe link."
-    )))
+    ))
 }
 
 /// The chip's own account of itself.
@@ -156,12 +156,12 @@ impl<T: Transport> Device<T> {
             .ok_or_else(|| malformed("the chip does not publish ENABLED_TENSIX_COL (tag 34)"))?;
 
         let tensix = Tensix::from_enabled_column_mask(enabled_raw).ok_or_else(|| {
-            TransportError::Io(std::io::Error::other(format!(
+            TransportError::Chip(format!(
                 "ENABLED_TENSIX_COL = {enabled_raw:#x}: the enabled Tensix columns \
                  are not contiguous from bit 0, which contradicts \
                  NoC/Coordinates.md:54 (harvested columns sit at maximal X). \
                  Refusing to guess the bit order -- report this word."
-            )))
+            ))
         })?;
 
         if tensix.enabled_column_count() == 0 {
@@ -189,12 +189,13 @@ impl<T: Transport> Device<T> {
     pub fn tensix_grid(&mut self, window: &Window) -> Result<Tensix> {
         let t = self.chip_telemetry(window)?;
         if !t.noc_translation {
-            return Err(TransportError::Io(std::io::Error::other(
+            return Err(TransportError::Chip(
                 "this chip reports NoC coordinate translation disabled. The Tensix \
                  grid is derived from a column count, which only identifies the \
                  surviving columns when translation puts harvested ones at maximal \
-                 X (NoC/Coordinates.md:54). Refusing to guess.",
-            )));
+                 X (NoC/Coordinates.md:54). Refusing to guess."
+                    .into(),
+            ));
         }
         Ok(t.tensix)
     }

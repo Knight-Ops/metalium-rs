@@ -4,7 +4,7 @@
 //! (`tt_kernels::sfpu::ops::code_for_rows`: one group of eight for one row), on the card.
 //!
 //! The claims:
-//! - **Same bits.** Each kind the limit applies to (`sfpu::ops::row_limited`: add, subtract,
+//! - **Same bits.** Each kind the limit applies to (`sfpu::ops::row_limited_at`: add, subtract,
 //!   multiply, divide, the scalar add and multiply, sigmoid, `silu` and `silu(gate) * up`; and the long
 //!   lanewise kinds up to `ops::LONG_ROWS` rows, `row_limited_at`: `tanh`, the scalar division,
 //!   `exp`, `sqrt`, the reciprocal, `log`, GELU) equals the specification model's run of its

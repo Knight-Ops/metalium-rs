@@ -12,10 +12,12 @@
 //! of it is computed in F32, as the reference's F32 model does.
 
 use burn::module::{Module, Param};
-use burn::nn::{Linear, LinearConfig};
+use burn::nn::Linear;
 use burn::tensor::activation::{sigmoid, silu};
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Int, Tensor};
+
+use crate::nn::{linear, rms};
 
 /// An RMSNorm over groups of `group` features (`Qwen4MoeTextRMSNorm` with `group_size`), its scale
 /// `1 + weight` per feature, in F32.
@@ -58,9 +60,7 @@ impl<B: Backend> GroupedNorm<B> {
         let x = x.cast(DType::F32);
         let scale = self.weight.val().cast(DType::F32).add_scalar(1.0);
         if n * t < SLICED_ROWS {
-            let x = x.reshape([n, t, width / self.group, self.group]);
-            let mean_square = (x.clone() * x.clone()).mean_dim(3);
-            let normed = x * mean_square.add_scalar(self.eps).sqrt().recip();
+            let normed = rms(x.reshape([n, t, width / self.group, self.group]), self.eps);
             return normed.reshape([n, t, width]) * scale.unsqueeze::<3>();
         }
         // One op where the backend runs a grouped norm (each group divided by its statistic, the
@@ -69,11 +69,7 @@ impl<B: Backend> GroupedNorm<B> {
             return y;
         }
         let normed = (0..width / self.group)
-            .map(|g| {
-                let part = x.clone().narrow(2, g * self.group, self.group);
-                let mean_square = (part.clone() * part.clone()).mean_dim(2);
-                part * mean_square.add_scalar(self.eps).sqrt().recip()
-            })
+            .map(|g| rms(x.clone().narrow(2, g * self.group, self.group), self.eps))
             .collect();
         Tensor::cat(normed, 2) * scale.unsqueeze::<3>()
     }
@@ -83,10 +79,6 @@ impl<B: Backend> GroupedNorm<B> {
 /// reshaping (a tile's rows): below it the reshape's copy is small and the slices' extra ops
 /// cost more (the dummy's Qwen4 decode step, four layers: 258 ops reshaped, 304 sliced).
 const SLICED_ROWS: usize = 32;
-
-fn linear<B: Backend>(inp: usize, out: usize, device: &B::Device) -> Linear<B> {
-    LinearConfig::new(inp, out).with_bias(false).init(device)
-}
 
 /// One block's read from the streams (`attn_hyper_connection`, `mlp_hyper_connection`), or the
 /// model's last read (`hyper_connection_mixer`), which has no `block_inject_weight`.

@@ -3,7 +3,6 @@
 use tt_isa::tile::{L1Format, TileDescriptor, TileImage};
 
 use crate::convert::{self, HostDtype, LayoutError};
-use crate::view::{TensorView, TensorViewMut};
 
 /// What fills the elements a padded tile has but the tensor does not.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -44,8 +43,8 @@ impl Layout {
     /// ISA documentation mandates this**: the address generator only says datums run
     /// `W`, `Z`, `Y`, `X` with `X` fastest (`UNPACR_Regular.md`), and which
     /// two-dimensional patch a `Z` plane corresponds to is software's choice. It is
-    /// a parameter here rather than a constant so that Phase 6 can settle it against
-    /// what the unpacker's ADC walk actually wants, without redesigning anything.
+    /// a parameter here rather than a constant; [`Layout::tt_metal_32x32`] is the one the
+    /// kernels' unpackers are programmed for.
     pub fn new(
         descriptor: TileDescriptor,
         format: L1Format,
@@ -57,11 +56,6 @@ impl Layout {
     ) -> Result<Self, LayoutError> {
         if !convert::is_supported(format) {
             return Err(LayoutError::UnsupportedFormat { format });
-        }
-        if format.datum_bits() % 8 != 0 {
-            return Err(LayoutError::UnsupportedDescriptor {
-                why: "sub-byte datums have no host encoder until the packers run",
-            });
         }
         if descriptor.w_dim() != 1 {
             return Err(LayoutError::UnsupportedDescriptor {
@@ -195,21 +189,40 @@ impl Layout {
         row < self.rows && col < self.cols
     }
 
+    /// The bits of a padding datum.
     pub(crate) fn pad_bits(&self) -> u32 {
         match self.pad {
             PadValue::Zero => 0,
         }
     }
 
-    pub(crate) fn check_source(&self, src: &TensorView<'_>) -> Result<(), LayoutError> {
-        self.check_shape(src.shape(), src.dtype())
+    /// Give `f` each datum of tile `tile`: its index in the image, and the `[batch, row, col]` of the
+    /// element it holds, `None` where it is padding.
+    pub(crate) fn for_each_datum(
+        &self,
+        tile: usize,
+        mut f: impl FnMut(usize, Option<[usize; 3]>) -> Result<(), LayoutError>,
+    ) -> Result<(), LayoutError> {
+        let d = self.image.descriptor();
+        let (tile_row, tile_col) = self.tile_coord(tile);
+        let batch = tile / self.tiles_per_matrix();
+        for z in 0..d.z_dim() {
+            for y in 0..d.y_dim() {
+                for x in 0..d.x_dim() {
+                    let (row, col) = self.logical_coord(tile_row, tile_col, 0, z, y, x);
+                    let element = self.in_bounds(row, col).then_some([batch, row, col]);
+                    f(self.image.datum_index(0, z, y, x), element)?;
+                }
+            }
+        }
+        Ok(())
     }
 
-    pub(crate) fn check_destination(&self, dst: &TensorViewMut<'_>) -> Result<(), LayoutError> {
-        self.check_shape(dst.shape(), dst.dtype())
-    }
-
-    fn check_shape(&self, shape: [usize; 3], dtype: HostDtype) -> Result<(), LayoutError> {
+    pub(crate) fn check_shape(
+        &self,
+        shape: [usize; 3],
+        dtype: HostDtype,
+    ) -> Result<(), LayoutError> {
         let expected = [self.batch, self.rows, self.cols];
         if shape != expected {
             return Err(LayoutError::ShapeMismatch {
@@ -226,58 +239,27 @@ impl Layout {
         Ok(())
     }
 
-    /// Read a logical element, or `None` where the tile is padding.
-    pub(crate) fn read_source(
-        &self,
-        src: &TensorView<'_>,
-        batch: usize,
-        row: usize,
-        col: usize,
-    ) -> Option<u32> {
-        if !self.in_bounds(row, col) {
-            return None;
-        }
-        src.element(batch, row, col)
-    }
-
-    pub(crate) fn write_destination(
-        &self,
-        dst: &mut TensorViewMut<'_>,
-        batch: usize,
-        row: usize,
-        col: usize,
-        bits: u32,
-    ) {
-        dst.set_element(batch, row, col, bits);
-    }
-
     /// Place one datum, converting from the host element type.
     pub(crate) fn write_datum(
         &self,
         out: &mut [u8],
-        image: TileImage,
         index: usize,
         host_bits: u32,
     ) -> Result<(), LayoutError> {
-        let datum = convert::host_to_l1(self.dtype, host_bits, self.format)?;
+        let datum = convert::convert(self.dtype.identical_l1_format(), host_bits, self.format)?;
         let bytes = self.format.datum_bits() as usize / 8;
-        let at = image.datum_bit_offset(index) / 8;
+        let at = self.image.datum_bit_offset(index) / 8;
         out[at..at + bytes].copy_from_slice(&datum.to_le_bytes()[..bytes]);
         Ok(())
     }
 
     /// Read one datum back, converting to the host element type.
-    pub(crate) fn read_datum(
-        &self,
-        tiled: &[u8],
-        image: TileImage,
-        index: usize,
-    ) -> Result<u32, LayoutError> {
+    pub(crate) fn read_datum(&self, tiled: &[u8], index: usize) -> Result<u32, LayoutError> {
         let bytes = self.format.datum_bits() as usize / 8;
-        let at = image.datum_bit_offset(index) / 8;
+        let at = self.image.datum_bit_offset(index) / 8;
         let mut raw = [0u8; 4];
         raw[..bytes].copy_from_slice(&tiled[at..at + bytes]);
         let datum = u32::from_le_bytes(raw);
-        convert::l1_to_host(self.format, datum, self.dtype)
+        convert::convert(self.format, datum, self.dtype.identical_l1_format())
     }
 }

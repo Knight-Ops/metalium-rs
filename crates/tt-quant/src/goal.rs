@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tt_models::quant::Kept;
 
+use crate::files::{read_json, write_json};
 use crate::solve::Mix;
 
 /// All of these at once.
@@ -79,8 +80,7 @@ impl Scores {
         let of: String = (hash.finalize().iter())
             .map(|b| format!("{b:02x}"))
             .collect();
-        let held = std::fs::read(path).ok();
-        let held = held.and_then(|text| serde_json::from_slice::<File>(&text).ok());
+        let held = read_json::<File>(path).ok();
         let file = held.filter(|f| f.of == of).unwrap_or(File {
             of,
             kept: BTreeMap::new(),
@@ -107,9 +107,7 @@ impl Scores {
         }
         let kept = measure(&mixes[at])?;
         self.file.kept.insert(at, kept);
-        let text = serde_json::to_vec_pretty(&self.file).map_err(|e| e.to_string())?;
-        let written = std::fs::write(&self.path, text);
-        written.map_err(|e| format!("{}: {e}", self.path.display()))?;
+        write_json(&self.path, &self.file)?;
         Ok(kept)
     }
 

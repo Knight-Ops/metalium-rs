@@ -40,8 +40,9 @@ use super::ple::{NgramContext, NgramHash, NgramRows, PleLayer, SyntheticTable};
 use super::qsa::QsaIndexer;
 use super::Qwen4Config;
 use crate::moe::{DenseExperts, ExpertLayout};
+use crate::nn::linear;
 use crate::quant::Format;
-use crate::qwen35::{linear, GatedAttention, GatedDeltaNet, LayerState, Mlp};
+use crate::qwen35::{GatedAttention, GatedDeltaNet, LayerState, Mlp};
 
 pub use cache::{Passed, Qwen4Cache};
 pub(in crate::qwen4) use loader::{dense_layer, VectorsToF32};

@@ -8,11 +8,11 @@ use burn::tensor::{Bool, DType, Int, Tensor, TensorData};
 
 use super::config::InklingConfig;
 use super::conv::KvConv;
-use super::moe::section;
 use super::primitives::{l2_clip, unit, Ones, Scale};
 #[cfg(doc)]
 use super::Inkling;
-use crate::llama::project;
+use crate::nn::project;
+use burn_tt::profile::section;
 
 /// The relative position bias's bank of profiles, `[d_rel, extent]`, and once prepared
 /// ([`Inkling::prepared`]) as rows, `[extent, d_rel]` in F32: row `d` the profile at distance `d`,

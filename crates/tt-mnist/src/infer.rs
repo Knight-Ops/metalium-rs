@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 use burn::tensor::backend::Backend;
 use burn::tensor::{FloatDType, Tensor, TensorData};
-use burn_tt::{TtBackend, TtDevice};
+use burn_tt::{Trace, TtBackend, TtDevice, TtError, TtTensor};
 
+use crate::cli::Inference;
 use crate::dataset::Split;
 use crate::model::{Classifier, Init};
 use crate::PIXELS;
@@ -28,6 +29,14 @@ pub(super) struct Infer {
     pub(super) traced: Option<TraceParts>,
 }
 
+impl Inference {
+    /// The first image of every batch of every pass over `n` images.
+    fn batches(&self, n: usize) -> impl Iterator<Item = usize> {
+        let batch = self.batch;
+        (0..self.passes).flat_map(move |_| (0..n).step_by(batch))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct TraceParts {
     write: Duration,
@@ -36,17 +45,17 @@ pub(super) struct TraceParts {
 }
 
 /// The forward pass alone, no autodiff: the test set uploaded once, then
-/// `passes` rounds over it in batches of `batch`, each batch's predictions
+/// `how.passes` rounds over it in batches of `how.batch`, each batch's predictions
 /// downloaded (`argmax` on the host, as a caller would read them). Untrained
 /// weights unless the caller trains first; accuracy is printed only as a
 /// check that the right pictures went through.
 pub(super) fn infer<B: Backend>(
     test: &Split,
     init: &Init,
-    batch: usize,
-    passes: usize,
+    how: &Inference,
     device: &B::Device,
 ) -> Infer {
+    let batch = how.batch;
     let model = Classifier::<B>::new(init, device);
     let t0 = Instant::now();
     let n = test.n - test.n % batch;
@@ -55,47 +64,24 @@ pub(super) fn infer<B: Backend>(
         (device, init.dtype),
     )
     .to_device(device);
-    let preload = t0.elapsed();
-    let calls = burn_tt::device_time();
-    let (mut first, mut rest) = (Duration::ZERO, Duration::ZERO);
-    let (mut batches, mut right) = (0, 0usize);
-    for _ in 0..passes {
-        for from in (0..n).step_by(batch) {
-            let t = Instant::now();
-            let x = images.clone().slice([from..from + batch, 0..PIXELS]);
-            let pred: Vec<i64> = model
-                .forward(x)
-                .argmax(1)
-                .reshape([batch])
-                .into_data()
-                .convert::<i64>()
-                .to_vec()
-                .expect("integer predictions");
-            if batches == 0 {
-                first = t.elapsed();
-            } else {
-                rest += t.elapsed();
-            }
-            batches += 1;
-            right += pred
-                .iter()
-                .zip(&test.labels[from..from + batch])
-                .filter(|(p, &l)| **p == i64::from(l))
-                .count();
-        }
+    let mut tally = Tally::new(t0.elapsed());
+    for from in how.batches(n) {
+        let t = Instant::now();
+        let x = images.clone().slice([from..from + batch, 0..PIXELS]);
+        let pred: Vec<i64> = model
+            .forward(x)
+            .argmax(1)
+            .reshape([batch])
+            .into_data()
+            .convert::<i64>()
+            .to_vec()
+            .expect("converted to I64");
+        tally.count(t.elapsed(), &pred, &test.labels[from..from + batch]);
     }
-    Infer {
-        calls,
-        preload,
-        first,
-        rest,
-        batches,
-        accuracy: right as f64 / (batches * batch).max(1) as f64,
-        traced: None,
-    }
+    tally.finish(None)
 }
 
-/// [`infer`], each batch run by a trace (`burn_tt::Trace`, X4d): the forward
+/// [`infer`], each batch run by a trace (`burn_tt::Trace`): the forward
 /// pass captured once on a batch-sized input, then each batch written into
 /// that input and replayed -- the logits come back, and `argmax` runs on the
 /// host. A batch is written from the host each time, as a server's inputs
@@ -103,104 +89,119 @@ pub(super) fn infer<B: Backend>(
 pub(super) fn infer_traced(
     test: &Split,
     init: &Init,
-    batch: usize,
-    passes: usize,
+    how: &Inference,
     device: &TtDevice,
     fusion: bool,
-) -> Infer {
-    use burn::tensor::TensorPrimitive;
+) -> Result<Infer, String> {
+    let batch = how.batch;
     let t0 = Instant::now();
-    let n = test.n - test.n % batch;
-    let (trace, _) = if fusion {
-        let prim = |t: Tensor<burn_tt::Tt, 2>| match t.into_primitive() {
-            TensorPrimitive::Float(p) => burn_tt::resolve_float_tensor(&p),
-            _ => unreachable!("a float tensor"),
-        };
-        let model = Classifier::<burn_tt::Tt>::new(init, device);
-        let x: Tensor<burn_tt::Tt, 2> = Tensor::from_data(
-            TensorData::new(test.images[..batch * PIXELS].to_vec(), [batch, PIXELS]),
-            device,
-        );
-        let xp = prim(x.clone());
-        let _ = prim(model.forward(x.clone().cast(init.dtype)));
-        burn_tt::Trace::capture(&xp, || {
-            prim(
-                model
-                    .forward(x.clone().cast(init.dtype))
-                    .cast(FloatDType::F32),
-            )
+    let first = TensorData::new(test.images[..batch * PIXELS].to_vec(), [batch, PIXELS]);
+    let trace = if fusion {
+        capture::<burn_tt::Tt>(init, first, device, |t| {
+            burn_tt::resolve_float_tensor(&t.into_primitive().tensor())
         })
-        .unwrap_or_else(|e| panic!("capturing the forward pass with fusion: {e}"))
+        .map_err(|e| format!("capturing the forward pass with fusion: {e}"))?
     } else {
-        let prim = |t: Tensor<TtBackend, 2>| match t.into_primitive() {
-            TensorPrimitive::Float(p) => p,
-            _ => unreachable!("a float tensor"),
-        };
-        let model = Classifier::<TtBackend>::new(init, device);
-        let x: Tensor<TtBackend, 2> = Tensor::from_data(
-            TensorData::new(test.images[..batch * PIXELS].to_vec(), [batch, PIXELS]),
-            device,
-        );
-        let xp = prim(x.clone());
-        // Pre-run forward pass to ensure weights/biases are resident in GDDR before capture
-        let _ = model.forward(x.clone().cast(init.dtype));
-        burn_tt::Trace::capture(&xp, || {
-            prim(
-                model
-                    .forward(x.clone().cast(init.dtype))
-                    .cast(FloatDType::F32),
-            )
-        })
-        .unwrap_or_else(|e| panic!("capturing the forward pass: {e}"))
+        capture::<TtBackend>(init, first, device, |t| t.into_primitive().tensor())
+            .map_err(|e| format!("capturing the forward pass: {e}"))?
     };
     let classes = trace.output_dims()[1];
-    let preload = t0.elapsed();
-    let calls = burn_tt::device_time();
-    let (mut first, mut rest) = (Duration::ZERO, Duration::ZERO);
-    let (mut batches, mut right) = (0, 0usize);
+    let mut tally = Tally::new(t0.elapsed());
     let mut parts = TraceParts::default();
-    for _ in 0..passes {
-        for from in (0..n).step_by(batch) {
-            let t = Instant::now();
-            let input = test.images[from * PIXELS..(from + batch) * PIXELS].to_vec();
-            let run = trace
-                .run_timed(input)
-                .unwrap_or_else(|e| panic!("replaying the forward pass: {e}"));
-            if batches > 0 {
-                parts.write += run.write;
-                parts.replay += run.replay;
-                parts.read += run.read;
-            }
-            let logits = run.output;
-            let pred: Vec<usize> = logits
-                .chunks_exact(classes)
-                .map(|row| {
-                    (0..classes)
-                        .max_by(|&a, &b| row[a].total_cmp(&row[b]).then(b.cmp(&a)))
-                        .expect("classes")
-                })
-                .collect();
-            if batches == 0 {
-                first = t.elapsed();
-            } else {
-                rest += t.elapsed();
-            }
-            batches += 1;
-            right += pred
-                .iter()
-                .zip(&test.labels[from..from + batch])
-                .filter(|(p, &l)| **p == usize::from(l))
-                .count();
+    for from in how.batches(test.n - test.n % batch) {
+        let t = Instant::now();
+        let input = test.images[from * PIXELS..(from + batch) * PIXELS].to_vec();
+        let run = trace
+            .run_timed(input)
+            .map_err(|e| format!("replaying the forward pass: {e}"))?;
+        if tally.batches > 0 {
+            parts.write += run.write;
+            parts.replay += run.replay;
+            parts.read += run.read;
+        }
+        let pred: Vec<i64> = run
+            .output
+            .chunks_exact(classes)
+            .map(|row| {
+                let best = (0..classes)
+                    .max_by(|&a, &b| row[a].total_cmp(&row[b]).then(b.cmp(&a)))
+                    .expect("a row has classes");
+                best as i64
+            })
+            .collect();
+        tally.count(t.elapsed(), &pred, &test.labels[from..from + batch]);
+    }
+    Ok(tally.finish(Some(parts)))
+}
+
+/// The forward pass over a batch like `first` as a trace; `primitive` gives a tensor's own on the
+/// card, computed.
+fn capture<B: Backend<Device = TtDevice>>(
+    init: &Init,
+    first: TensorData,
+    device: &TtDevice,
+    primitive: impl Fn(Tensor<B, 2>) -> TtTensor,
+) -> Result<Trace, TtError> {
+    let model = Classifier::<B>::new(init, device);
+    let x: Tensor<B, 2> = Tensor::from_data(first, device);
+    let input = primitive(x.clone());
+    // Run once before the capture, so that the weights are resident in GDDR.
+    let _ = primitive(model.forward(x.clone().cast(init.dtype)));
+    let (trace, _) = Trace::capture(&input, || {
+        let logits = model.forward(x.clone().cast(init.dtype));
+        primitive(logits.cast(FloatDType::F32))
+    })?;
+    Ok(trace)
+}
+
+/// What the batches of a run add up to.
+struct Tally {
+    calls: Vec<(&'static str, u64, Duration)>,
+    preload: Duration,
+    first: Duration,
+    rest: Duration,
+    batches: usize,
+    images: usize,
+    right: usize,
+}
+
+impl Tally {
+    /// Of a run about to start, its inputs uploaded in `preload`.
+    fn new(preload: Duration) -> Self {
+        Self {
+            calls: burn_tt::device_time(),
+            preload,
+            first: Duration::ZERO,
+            rest: Duration::ZERO,
+            batches: 0,
+            images: 0,
+            right: 0,
         }
     }
-    Infer {
-        calls,
-        preload,
-        first,
-        rest,
-        batches,
-        accuracy: right as f64 / (batches * batch).max(1) as f64,
-        traced: Some(parts),
+
+    /// A batch that took `spent`, its predictions and labels.
+    fn count(&mut self, spent: Duration, pred: &[i64], labels: &[u8]) {
+        if self.batches == 0 {
+            self.first = spent;
+        } else {
+            self.rest += spent;
+        }
+        self.batches += 1;
+        self.images += labels.len();
+        let pairs = pred.iter().zip(labels);
+        self.right += pairs.filter(|(p, &l)| **p == i64::from(l)).count();
+    }
+
+    fn finish(self, traced: Option<TraceParts>) -> Infer {
+        Infer {
+            calls: self.calls,
+            preload: self.preload,
+            first: self.first,
+            rest: self.rest,
+            batches: self.batches,
+            accuracy: self.right as f64 / self.images.max(1) as f64,
+            traced,
+        }
     }
 }
 

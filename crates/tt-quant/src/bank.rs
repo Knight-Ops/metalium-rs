@@ -11,11 +11,13 @@ use burn::tensor::{Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use rayon::prelude::*;
 use safetensors::tensor::{Dtype, TensorView};
+use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
 use tt_layout::bfp::BfpFormat;
 use tt_models::quant::{bfp_round_trip, Format};
 
 use crate::calibrate::Moment;
+use crate::files::{self, at, kept, read_json, write_json, write_tensors};
 use crate::gptq::Factor;
 use crate::grid::nearest_matrix;
 use crate::stages::{Matrix, Stages};
@@ -88,6 +90,14 @@ pub struct Index {
     pub losses: BTreeMap<String, Losses>,
 }
 
+impl Index {
+    /// Whether two banks are of one model, prepared alike, and one calibration set.
+    fn same(&self, other: &Self) -> bool {
+        let of = |i: &Self| (i.model.clone(), i.calibration.clone(), i.equalized);
+        of(self) == of(other)
+    }
+}
+
 pub struct Bank {
     dir: PathBuf,
     pub index: Index,
@@ -126,66 +136,64 @@ fn layer_file(dir: &Path, layer: usize) -> PathBuf {
     dir.join(format!("layer-{layer:03}.safetensors"))
 }
 
+fn index_file(dir: &Path) -> PathBuf {
+    dir.join("index.json")
+}
+
+/// GPTQ's matrix `m` in `format`, of a layer's file.
+fn matrix<'a>(
+    layer: &SafeTensors<'a>,
+    m: &Matrix,
+    format: BfpFormat,
+) -> Result<(&'a [u8], [usize; 2]), String> {
+    let name = format!("{}/{}", m.name, format_name(format));
+    let t = layer.tensor(&name).map_err(|e| format!("{name}: {e}"))?;
+    match (t.dtype(), t.shape()) {
+        (Dtype::BF16, &[k, n]) => Ok((t.data(), [k, n])),
+        (dtype, dims) => Err(format!("{name} is {dtype:?} {dims:?}, not a BF16 matrix")),
+    }
+}
+
 impl Bank {
     pub fn open(dir: &Path) -> Result<Self, String> {
-        let path = dir.join("index.json");
-        let text = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let index =
-            serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Self {
             dir: dir.to_path_buf(),
-            index,
+            index: read_json(&index_file(dir))?,
         })
     }
 
-    /// Quantizes every matrix of `model`'s first `depth` layers (`equalized` or not) into `dir`, in
-    /// each of `formats`, each layer against its `moments` over a calibration set, given by its
-    /// digest and tokens. A bank of the same set that stopped part way goes on from its first layer
-    /// that lacks a format: `moments` is asked for those alone, in order.
-    #[allow(clippy::too_many_arguments)]
+    /// Quantizes every matrix of `model`'s first `depth` layers into `dir`, in each of `formats`,
+    /// each layer against its `moments` over a calibration set. `of` names the model and the set, and
+    /// has no losses yet. A bank of the same that stopped part way goes on from its first layer that
+    /// lacks a format: `moments` is asked for those alone, in order.
     pub fn build<M: Stages>(
         dir: &Path,
-        name: &str,
+        of: Index,
         model: &M,
         depth: usize,
         formats: &[BfpFormat],
-        calibration: (&str, usize),
-        equalized: bool,
         mut moments: impl FnMut(usize) -> Result<BTreeMap<String, Moment>, String>,
     ) -> Result<Self, String> {
-        let (calibration, calibration_tokens) = calibration;
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let mut bank = match Self::open(dir) {
-            Ok(b)
-                if (&*b.index.calibration, &*b.index.model, b.index.equalized)
-                    == (calibration, name, equalized) =>
-            {
-                b
-            }
-            Ok(b) => {
+        std::fs::create_dir_all(dir).map_err(at(dir))?;
+        let index = match kept::<Index>(&index_file(dir))? {
+            Some(held) if held.same(&of) => held,
+            Some(held) => {
                 return Err(format!(
                     "{} holds {} calibrated on {}, equalized: {}: name another directory",
                     dir.display(),
-                    b.index.model,
-                    b.index.calibration,
-                    b.index.equalized
+                    held.model,
+                    held.calibration,
+                    held.equalized
                 ))
             }
-            Err(_) => Self {
-                dir: dir.to_path_buf(),
-                index: Index {
-                    model: name.to_string(),
-                    calibration: calibration.to_string(),
-                    calibration_tokens,
-                    equalized,
-                    losses: BTreeMap::new(),
-                },
-            },
+            None => of,
         };
+        let dir = dir.to_path_buf();
+        let mut bank = Self { dir, index };
         let matrices = model.matrices();
         let from = (0..depth)
             .take_while(|&l| {
-                layer_file(dir, l).exists()
+                layer_file(&bank.dir, l).exists()
                     && matrices
                         .iter()
                         .filter(|m| m.layer == l)
@@ -194,15 +202,16 @@ impl Bank {
             .count();
         for layer in from..depth {
             let mut moments = moments(layer)?;
+            model.load(layer)?;
             let started = std::time::Instant::now();
             let mut tensors: Vec<(String, [usize; 2], Vec<u8>)> = Vec::new();
             let here: Vec<&Matrix> = matrices.iter().filter(|m| m.layer == layer).collect();
             let sites: std::collections::BTreeSet<&str> = here.iter().map(|m| m.site).collect();
             for site in sites {
-                let moment = moments
-                    .remove(site)
-                    .unwrap_or_else(|| panic!("layer {layer} has no site '{site}'"));
-                let factor = Factor::new(&moment.sum, moment.width);
+                let moment = moments.remove(site);
+                let moment = moment.ok_or(format!("layer {layer} has no moment of '{site}'"))?;
+                let factor = Factor::new(&moment.sum, moment.width)
+                    .map_err(|e| format!("layer {layer} {site}: {e}"))?;
                 drop(moment);
                 for m in here.iter().filter(|m| m.site == site) {
                     let w = model.weight(&m.name);
@@ -253,32 +262,18 @@ impl Bank {
                     .map_err(|e| e.to_string())
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // Written whole under another name first, so a file that exists is complete.
-        let path = layer_file(&self.dir, layer);
-        let part = path.with_extension("part");
-        safetensors::serialize_to_file(views, None, &part).map_err(|e| e.to_string())?;
-        std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
-        let index = serde_json::to_vec_pretty(&self.index).map_err(|e| e.to_string())?;
-        std::fs::write(self.dir.join("index.json"), index).map_err(|e| e.to_string())
-    }
-
-    fn map(&self, layer: usize) -> Result<memmap2::Mmap, String> {
-        let path = layer_file(&self.dir, layer);
-        let at = |e: std::io::Error| format!("{}: {e}", path.display());
-        let file = std::fs::File::open(&path).map_err(at)?;
-        // SAFETY: a bank's files are written whole and renamed into place, never changed.
-        unsafe { memmap2::Mmap::map(&file) }.map_err(at)
+        write_tensors(&layer_file(&self.dir, layer), views, None)?;
+        write_json(&index_file(&self.dir), &self.index)
     }
 
     /// Matrix `m` as GPTQ left it in `format`.
     pub fn held(&self, m: &Matrix, format: BfpFormat) -> Result<Held, String> {
-        let map = self.map(m.layer)?;
-        let name = format!("{}/{}", m.name, format_name(format));
+        let path = layer_file(&self.dir, m.layer);
+        let map = files::map(&path)?;
         let (at, dims) = {
-            let tensors = safetensors::SafeTensors::deserialize(&map).map_err(|e| e.to_string())?;
-            let t = tensors.tensor(&name).map_err(|e| format!("{name}: {e}"))?;
-            let at = t.data().as_ptr() as usize - map.as_ptr() as usize;
-            (at, [t.shape()[0], t.shape()[1]])
+            let layer = SafeTensors::deserialize(&map).map_err(at(&path))?;
+            let (data, dims) = matrix(&layer, m, format).map_err(at(&path))?;
+            (data.as_ptr() as usize - map.as_ptr() as usize, dims)
         };
         let turned = [dims[1], dims[0]];
         Ok(Held {
@@ -308,16 +303,11 @@ impl Bank {
         let mut out = HashMap::new();
         for (layer, wanted) in by_layer {
             let path = layer_file(&self.dir, layer);
-            let at = |e: String| format!("{}: {e}", path.display());
-            let map = self.map(layer)?;
-            let tensors =
-                safetensors::SafeTensors::deserialize(&map).map_err(|e| at(e.to_string()))?;
+            let map = files::map(&path)?;
+            let layer = SafeTensors::deserialize(&map).map_err(at(&path))?;
             for (m, format) in wanted {
-                let t = tensors
-                    .tensor(&format!("{}/{}", m.name, format_name(format)))
-                    .map_err(|e| at(e.to_string()))?;
-                let dims = [t.shape()[0], t.shape()[1]];
-                out.insert(m.name.clone(), tensor(widen(t.data()), dims));
+                let (data, dims) = matrix(&layer, m, format).map_err(at(&path))?;
+                out.insert(m.name.clone(), tensor(widen(data), dims));
             }
         }
         Ok(out)

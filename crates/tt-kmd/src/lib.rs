@@ -33,8 +33,9 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use mapping::Mapping;
+use tt_device::tlb::Ordering;
 use tt_device::{Bar, ConfigOffset, Transport, TransportError};
-use tt_isa::noc::ChipId;
+use tt_isa::noc::{ChipId, NocCoord, NocId};
 
 /// `TENSTORRENT_DRIVER_VERSION` at the pinned tag, mirrored from `PINS.toml`.
 ///
@@ -107,14 +108,14 @@ fn open_checked(path: &Path) -> Result<File, TransportError> {
     let fd = File::options().read(true).write(true).open(path)?;
     let info = ioctl::get_driver_info(fd.as_fd())?;
     if info.driver_version != PINNED_API_VERSION {
-        return Err(TransportError::Io(std::io::Error::other(format!(
+        return Err(TransportError::Driver(format!(
             "{} speaks tt-kmd ioctl API version {}, but tt-kmd is built against {}. \
              The structs in `tt_kmd::abi` describe a different ABI than the loaded \
              module; re-pin [tt-kmd] in PINS.toml against `modinfo tenstorrent`.",
             path.display(),
             info.driver_version,
             PINNED_API_VERSION,
-        ))));
+        )));
     }
     Ok(fd)
 }
@@ -133,11 +134,11 @@ fn held_card_only(path: &Path, lock: Option<&str>) -> Result<(), TransportError>
     if node == card {
         return Ok(());
     }
-    Err(TransportError::Io(std::io::Error::other(format!(
+    Err(TransportError::Driver(format!(
         "{} refused: this job holds card {card} only (TT_LOCK_CARD={card}); a job that opens \
          another card runs under the lock of every card (tt-lock.sh all)",
         path.display()
-    ))))
+    )))
 }
 
 /// A driver file descriptor held only for its crash-cleanup write.
@@ -154,18 +155,16 @@ pub struct CleanupWrite {
 }
 
 impl CleanupWrite {
-    /// Open `/dev/tenstorrent/<index>` and register `data -> (x, y, addr)` on
-    /// `noc` to be written when this handle is dropped or the process dies.
-    pub fn register(
+    /// Open `/dev/tenstorrent/<index>` and register `data` to be written to
+    /// `addr` of `tile` when this handle is dropped or the process dies.
+    pub fn register<N: NocId>(
         index: u16,
-        x: u8,
-        y: u8,
-        noc: u8,
+        tile: NocCoord<N>,
         addr: u64,
         data: u32,
     ) -> Result<Self, TransportError> {
         let fd = open_checked(&Path::new(DEV_DIR).join(index.to_string()))?;
-        ioctl::set_noc_cleanup(fd.as_fd(), true, x, y, noc, addr, data)?;
+        ioctl::set_noc_cleanup(fd.as_fd(), tile, addr, data)?;
         Ok(CleanupWrite { _fd: fd })
     }
 }
@@ -215,19 +214,19 @@ impl Kmd {
                 .iter()
                 .find(|m| m.mapping_id == id)
                 .ok_or_else(|| {
-                    std::io::Error::other(format!("{} reports no mapping {id}", path.display()))
+                    TransportError::Driver(format!("{} reports no mapping {id}", path.display()))
                 })?;
             // The driver reports the BAR's true length. If it disagrees with the
             // size this workspace has compiled in, every offset computed above
             // this trait is measured against the wrong aperture -- so refuse
             // rather than truncate.
             if m.mapping_size != bar.size() {
-                return Err(TransportError::Io(std::io::Error::other(format!(
+                return Err(TransportError::Driver(format!(
                     "{} reports {bar:?} as {} bytes; tt-device is built for {}",
                     path.display(),
                     m.mapping_size,
                     bar.size(),
-                ))));
+                )));
             }
             Ok(Mapping::new(
                 fd.as_fd(),
@@ -239,8 +238,7 @@ impl Kmd {
         // Uncached, not write-combining. The TLB configuration array and the NIU
         // registers both live in BAR0 and are documented as dword-only registers;
         // write-combining is free to merge and reorder stores, which for a
-        // write-only configuration register is silent corruption. A WC aperture
-        // for bulk L1 staging is a Phase 9 question, not a bring-up one.
+        // write-only configuration register is silent corruption.
         let bar0 = find(abi::mapping_id::RESOURCE0_UC, Bar::Bar0)?;
         let bar2 = find(abi::mapping_id::RESOURCE1_UC, Bar::Bar2)?;
         let bar4 = find(abi::mapping_id::RESOURCE2_UC, Bar::Bar4)?;
@@ -329,47 +327,35 @@ impl Kmd {
     /// Present as an oracle, not as the runtime path: configuring the same window
     /// both ways and comparing is how the hand-written 96-bit encoder earns
     /// silicon evidence.
-    pub fn configure_tlb_via_driver(
+    pub fn configure_tlb_via_driver<N: NocId>(
         &self,
         index: u32,
         addr: u64,
-        x_end: u16,
-        y_end: u16,
-        noc: u8,
-        ordering: u8,
+        tile: NocCoord<N>,
+        ordering: Ordering,
     ) -> Result<(), TransportError> {
-        Ok(ioctl::configure_tlb(
-            self.fd(),
-            index,
+        let config = abi::NocTlbConfig {
             addr,
-            x_end,
-            y_end,
-            noc,
-            ordering,
-        )?)
+            x_end: tile.x().into(),
+            y_end: tile.y().into(),
+            noc: N::INDEX,
+            ordering: ordering as u8,
+            ..Default::default()
+        };
+        Ok(ioctl::configure_tlb(self.fd(), index, config)?)
     }
 
-    /// Ask the driver to perform `data -> (x, y, addr)` when this fd closes.
+    /// Ask the driver to write `data` to `addr` of `tile` when this fd closes.
     ///
     /// Intended to hold every baby RISC-V in reset, so that a test which segfaults
     /// or is killed cannot leave a core running against the next one.
-    pub fn set_cleanup_write(
+    pub fn set_cleanup_write<N: NocId>(
         &self,
-        x: u8,
-        y: u8,
-        noc: u8,
+        tile: NocCoord<N>,
         addr: u64,
         data: u32,
     ) -> Result<(), TransportError> {
-        Ok(ioctl::set_noc_cleanup(
-            self.fd(),
-            true,
-            x,
-            y,
-            noc,
-            addr,
-            data,
-        )?)
+        Ok(ioctl::set_noc_cleanup(self.fd(), tile, addr, data)?)
     }
 
     /// Take one of the driver's arbitrated locks; `false` if another process holds it.
@@ -406,7 +392,7 @@ impl Kmd {
         let p = format!("/sys/bus/pci/devices/{}/tenstorrent", self.bdf);
         let dir = std::fs::read_dir(&p)?
             .next()
-            .ok_or_else(|| std::io::Error::other(format!("{p} is empty")))??;
+            .ok_or_else(|| TransportError::Driver(format!("{p} is empty")))??;
         Ok(std::fs::read_to_string(dir.path().join(name))?
             .trim()
             .to_string())
@@ -414,39 +400,10 @@ impl Kmd {
 }
 
 fn check_bounds(bar: Bar, offset: u64, len: usize) -> tt_device::Result<()> {
-    let oob = TransportError::OutOfBounds {
-        bar,
-        offset,
-        len: len as u64,
-    };
-    match offset.checked_add(len as u64) {
+    let len = len as u64;
+    match offset.checked_add(len) {
         Some(end) if end <= bar.size() => Ok(()),
-        _ => Err(oob),
-    }
-}
-
-// Each access relies on the trait's contract, which its callers keep: the bytes are the host's only
-// while nothing queued on the card reads or writes them.
-impl tt_device::HostMemory for host::HostBuffer {
-    fn noc_address(&self) -> u64 {
-        host::HostBuffer::noc_address(self)
-    }
-    fn len(&self) -> usize {
-        host::HostBuffer::len(self)
-    }
-    fn read(&self, offset: usize, dst: &mut [u8]) {
-        // SAFETY: the trait's contract: no DMA of the card's is under way in the buffer.
-        let bytes = unsafe { self.as_slice() };
-        dst.copy_from_slice(&bytes[offset..offset + dst.len()]);
-    }
-    fn write(&mut self, offset: usize, src: &[u8]) {
-        // SAFETY: as `read`.
-        let bytes = unsafe { self.as_mut_slice() };
-        bytes[offset..offset + src.len()].copy_from_slice(src);
-    }
-    fn with_bytes(&mut self, f: &mut dyn FnMut(&mut [u8])) {
-        // SAFETY: as `read`, for as long as `f` runs.
-        f(unsafe { self.as_mut_slice() })
+        _ => Err(TransportError::OutOfBounds { bar, offset, len }),
     }
 }
 
@@ -473,39 +430,13 @@ impl Transport for Kmd {
     }
 
     fn bar_read(&mut self, bar: Bar, offset: u64, dst: &mut [u8]) -> tt_device::Result<()> {
-        let end = offset
-            .checked_add(dst.len() as u64)
-            .ok_or(TransportError::OutOfBounds {
-                bar,
-                offset,
-                len: dst.len() as u64,
-            })?;
-        if end > bar.size() {
-            return Err(TransportError::OutOfBounds {
-                bar,
-                offset,
-                len: dst.len() as u64,
-            });
-        }
+        check_bounds(bar, offset, dst.len())?;
         self.bar(bar).read(offset as usize, dst);
         Ok(())
     }
 
     fn bar_write(&mut self, bar: Bar, offset: u64, src: &[u8]) -> tt_device::Result<()> {
-        let end = offset
-            .checked_add(src.len() as u64)
-            .ok_or(TransportError::OutOfBounds {
-                bar,
-                offset,
-                len: src.len() as u64,
-            })?;
-        if end > bar.size() {
-            return Err(TransportError::OutOfBounds {
-                bar,
-                offset,
-                len: src.len() as u64,
-            });
-        }
+        check_bounds(bar, offset, src.len())?;
         self.bar(bar).write(offset as usize, src);
         Ok(())
     }

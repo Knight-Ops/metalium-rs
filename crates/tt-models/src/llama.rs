@@ -27,6 +27,8 @@ use burn::nn::{Embedding, EmbeddingConfig, Linear, RmsNorm};
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Int, Tensor};
 
+use crate::nn::linear;
+
 pub use crate::generate::Generation;
 
 mod cache;
@@ -38,9 +40,8 @@ mod load;
 
 pub use cache::{KvCache, LlamaCache};
 pub use config::{LlamaConfig, Precision, SMOLLM2_135M, SMOLLM2_1_7B_INSTRUCT};
-pub(crate) use layer::project;
-use layer::{linear, normed, part, rms_norm};
-pub use layer::{repeat_kv, ActFn, Layer, Mlp, SelfAttn};
+use layer::{normed, part, rms_norm};
+pub use layer::{ActFn, Layer, Mlp, SelfAttn};
 
 #[derive(Module, Debug)]
 pub struct Llama<B: Backend> {

@@ -1,9 +1,11 @@
 //! What the online attention's SFPU steps execute a tile, trimmed and not (`MEASURE` lines for the
 //! trim's prediction; asserts only that each trim executes fewer).
 
+use crate::kind;
+
 use super::super::*;
 use crate::sfpu::kernel::OUT_ROW;
-use crate::sfpu::Program;
+use crate::sfpu::{Program, Scope};
 use tt_isa::isa::generated::defs;
 use tt_isa::isa::Instruction;
 
@@ -33,15 +35,14 @@ fn executed(program: &[Instruction]) -> usize {
 #[test]
 fn the_trimmed_steps_execute_less() {
     let count = |kind: u32, scalars: [f32; 2], bcast: Broadcast, col0: bool, nonpos: bool| {
-        let build = || code_for(kind, scalars, bcast).unwrap().1;
-        let build = || match nonpos {
-            true => with_nonpositive_exp(build),
-            false => build(),
-        };
-        let code = match col0 {
-            true => crate::sfpu::with_col0(build),
-            false => build(),
-        };
+        let mut scope = Scope::TILE;
+        if nonpos {
+            scope = scope.nonpositive_exponents();
+        }
+        if col0 {
+            scope = scope.column_zero();
+        }
+        let (_, code) = code_over(kind, scalars, bcast, scope).unwrap();
         executed(&code.expand())
     };
     // (step, tiles a block job of g = 2, nt = dvt = 8; kind, broadcast; trimmed as)

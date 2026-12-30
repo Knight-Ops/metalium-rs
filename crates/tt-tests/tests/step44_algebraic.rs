@@ -237,7 +237,7 @@ fn pow_is_its_program_within_its_bound() {
             for i in 0..n {
                 let what = format!("pow({:e}, {:e}) [{r}, {c}]", xv[i], yv[i]);
                 // Within the bound of the range's ends either side may round
-                // over (`ops::transcendental` holds those lanes).
+                // over (`ops::tests::transcendental` holds those lanes).
                 let w = want[i] as f64;
                 let b2 = 1.0 + 2.0 * pow_bound(xv[i], yv[i]);
                 if w.is_finite()

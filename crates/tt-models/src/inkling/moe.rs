@@ -34,15 +34,6 @@ pub use crate::moe::DenseExperts as DenseChunk;
 
 /// The routing of `x` (`[t, hidden]`): [`crate::moe::sigmoid_routing`] with this layer's router
 /// (`mlp.gate`, F32), its selection bias, `top_k` and `route_scale`.
-/// The model code's section on `device` for the ops queued until it is dropped
-/// ([`burn_tt::profile::section`], `TT_SECTIONS=1`; nothing otherwise).
-pub(super) fn section<B: Backend>(
-    device: &B::Device,
-    name: &'static str,
-) -> burn_tt::profile::Section {
-    burn_tt::profile::section::<B>(device, name)
-}
-
 pub fn route<B: Backend>(cfg: &InklingConfig, moe: &Moe<B>, x: Tensor<B, 2>) -> Routing<B> {
     crate::moe::sigmoid_routing(
         x,

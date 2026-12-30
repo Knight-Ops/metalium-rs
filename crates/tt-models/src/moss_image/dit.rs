@@ -18,15 +18,14 @@
 //! * The timestep's sinusoid (`cos` then `sin`, `10000^(-k / half)`) is computed in F64.
 
 use burn::module::{Module, Param};
-use burn::nn::{Linear, LinearConfig};
+use burn::nn::Linear;
 use burn::tensor::activation::{sigmoid, silu};
 use burn::tensor::backend::Backend;
 use burn::tensor::module::attention;
 use burn::tensor::ops::AttentionModuleOptions;
 use burn::tensor::{DType, Tensor, TensorData};
 
-use crate::llama::project;
-use crate::qwen35::rms;
+use crate::nn::{linear, linear_with_bias, project, rms};
 use crate::rope::Rope;
 
 /// The shape of a MOSS-Image transformer (`transformer/config.json`).
@@ -95,10 +94,6 @@ fn situ<B: Backend>(hidden: Tensor<B, 3>, gate: Tensor<B, 3>) -> Tensor<B, 3> {
     g * hidden.div_scalar(25.0).tanh().mul_scalar(25.0)
 }
 
-fn linear<B: Backend>(inp: usize, out: usize, bias: bool, device: &B::Device) -> Linear<B> {
-    LinearConfig::new(inp, out).with_bias(bias).init(device)
-}
-
 /// Full attention over `[1, n, heads head_dim]` queries, keys and values, all rotated by `rope`.
 fn attend<B: Backend>(
     q: Tensor<B, 3>,
@@ -154,11 +149,11 @@ impl<B: Backend> TextBlock<B> {
             norm2: Norm::new(dim, device),
             q_norm: Norm::new(cfg.head_dim(), device),
             k_norm: Norm::new(cfg.head_dim(), device),
-            qkv: linear(dim, 3 * dim, true, device),
-            proj: linear(dim, dim, true, device),
-            ffn_gate: linear(dim, ff, true, device),
-            ffn_up: linear(dim, ff, true, device),
-            ffn_down: linear(ff, dim, true, device),
+            qkv: linear_with_bias(dim, 3 * dim, device),
+            proj: linear_with_bias(dim, dim, device),
+            ffn_gate: linear_with_bias(dim, ff, device),
+            ffn_up: linear_with_bias(dim, ff, device),
+            ffn_down: linear_with_bias(ff, dim, device),
         }
     }
 
@@ -217,12 +212,12 @@ impl<B: Backend> Block<B> {
             q_norm: Norm::new(cfg.head_dim(), device),
             k_norm: Norm::new(cfg.head_dim(), device),
             proj: BlockProj {
-                q: linear(dim, dim, false, device),
-                k: linear(dim, dim, false, device),
-                v: linear(dim, dim, false, device),
-                o: linear(dim, dim, false, device),
-                ffn_up_gate: linear(dim, 2 * ff, false, device),
-                ffn_down: linear(ff, dim, false, device),
+                q: linear(dim, dim, device),
+                k: linear(dim, dim, device),
+                v: linear(dim, dim, device),
+                o: linear(dim, dim, device),
+                ffn_up_gate: linear(dim, 2 * ff, device),
+                ffn_down: linear(ff, dim, device),
             },
         }
     }
@@ -273,20 +268,20 @@ impl<B: Backend> Dit<B> {
     pub fn new(config: &DitConfig, device: &B::Device) -> Self {
         let (dim, c) = (config.dim, config.latent_channels);
         Self {
-            video_embedder: linear(c, dim, true, device),
+            video_embedder: linear_with_bias(c, dim, device),
             text_embedder: TextEmbedder {
-                proj: linear(config.text_dim, dim, true, device),
+                proj: linear_with_bias(config.text_dim, dim, device),
                 blocks: (0..2).map(|_| TextBlock::new(config, device)).collect(),
             },
-            time_in: linear(config.freq_dim, dim, true, device),
-            time_out: linear(dim, dim, true, device),
-            shared_block_modulation: linear(dim, 6 * dim, true, device),
+            time_in: linear_with_bias(config.freq_dim, dim, device),
+            time_out: linear_with_bias(dim, dim, device),
+            shared_block_modulation: linear_with_bias(dim, 6 * dim, device),
             layers: (0..config.layers)
                 .map(|_| Block::new(config, device))
                 .collect(),
             final_norm_video: Norm::new(dim, device),
-            final_linear_video: linear(dim, c, false, device),
-            video_head_modulation: linear(dim, 2 * dim, true, device),
+            final_linear_video: linear(dim, c, device),
+            video_head_modulation: linear_with_bias(dim, 2 * dim, device),
             config: *config,
         }
     }

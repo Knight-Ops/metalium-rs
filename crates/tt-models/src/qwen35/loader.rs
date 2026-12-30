@@ -1,22 +1,14 @@
 //! [`Qwen35`] from a checkpoint, and made ready to run: joined products, F32 or BF16 weights.
 
-use burn::module::{Module, ModuleMapper, Param};
+use burn::module::Module;
 use burn::tensor::backend::Backend;
-use burn::tensor::{DType, Tensor};
+use burn::tensor::DType;
 
 use super::config::{Qwen35Config, QWEN3_5_4B};
 use super::Qwen35;
 use crate::llama::Precision;
 use crate::load::{load_safetensors_shards, weights_files, Layout, LoadError, Loaded};
-
-/// Widens every float parameter to F32.
-pub(crate) struct ToF32;
-
-impl<B: Backend> ModuleMapper<B> for ToF32 {
-    fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
-        param.map(|t| t.cast(DType::F32))
-    }
-}
+use crate::nn::ToF32;
 
 /// The shards of `Qwen/Qwen3.5-4B` (`cargo xtask fetch-weights --model qwen3.5-4b`).
 const QWEN3_5_4B_FILES: [&str; 2] = [
@@ -141,7 +133,7 @@ impl<B: burn_tt::storage::StorageBackend> Qwen35<B> {
     /// reference contract, BFP8 under the performance one, BFP4 `gate|up` with
     /// [`WeightOptions::mlp_bfp4`]), each a product's weight read where it lies, and the embedding
     /// table a BF16 tensor, its rows widened to the F32 stream. A tied head reads that table,
-    /// stored once (roadmap W1: half the F32 table's bytes a step, and no head of its own beside
+    /// stored once (half the F32 table's bytes a step, and no head of its own beside
     /// it). For a loaded (prepared) model of BF16 values.
     ///
     /// [`WeightOptions::mlp_bfp4`]: crate::quant::WeightOptions::mlp_bfp4

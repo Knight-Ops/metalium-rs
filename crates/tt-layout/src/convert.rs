@@ -4,9 +4,8 @@ use tt_isa::tile::{self, Fp16EncodeError, Fp16Reading, L1Format};
 
 /// The element type of a host buffer.
 ///
-/// Three, matching the scope of this phase. Integer tensors and block float are not
-/// here: the first is not needed until Burn wants index tensors, and the second
-/// cannot be checked against anything until the packers run.
+/// The floats a datum has to itself. Block float, whose datums share an exponent, is
+/// packed by the tile ([`crate::bfp`]); integers have no layout here.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum HostDtype {
     /// IEEE754 FP32, the host's `f32`.
@@ -46,7 +45,7 @@ pub enum LayoutError {
     /// The descriptor describes a tile this crate cannot walk. Named rather than
     /// silently worked around.
     UnsupportedDescriptor { why: &'static str },
-    /// An L1 format with no conversion implemented in this phase.
+    /// An L1 format this crate does not convert.
     UnsupportedFormat { format: L1Format },
     /// `ZDim` is not the product of the face grid the layout was built with.
     FaceGridMismatch {
@@ -64,6 +63,8 @@ pub enum LayoutError {
         expected: HostDtype,
         found: HostDtype,
     },
+    /// The view's strides take an element, at this index, outside its buffer.
+    OutsideBuffer { index: i128, elements: usize },
     /// A tiled buffer of the wrong size.
     BufferLength { expected: usize, found: usize },
     /// A value with no representation the device reads the same way.
@@ -82,7 +83,7 @@ impl core::fmt::Display for LayoutError {
         match self {
             LayoutError::UnsupportedDescriptor { why } => write!(f, "unsupported tile: {why}"),
             LayoutError::UnsupportedFormat { format } => {
-                write!(f, "{format:?} has no host conversion in this phase")
+                write!(f, "{format:?} has no host conversion")
             }
             LayoutError::FaceGridMismatch {
                 z_dim,
@@ -98,6 +99,10 @@ impl core::fmt::Display for LayoutError {
             LayoutError::DtypeMismatch { expected, found } => {
                 write!(f, "expected {expected:?}, found {found:?}")
             }
+            LayoutError::OutsideBuffer { index, elements } => write!(
+                f,
+                "the view reaches element {index} of a buffer of {elements}"
+            ),
             LayoutError::BufferLength { expected, found } => {
                 write!(f, "expected {expected} bytes of tiles, found {found}")
             }
@@ -115,75 +120,52 @@ impl core::fmt::Display for LayoutError {
     }
 }
 
-/// Is this format one the host can convert to and from in this phase?
+impl core::error::Error for LayoutError {}
+
+/// Is this format one the host can convert to and from?
 pub(crate) const fn is_supported(format: L1Format) -> bool {
     matches!(format, L1Format::Fp32 | L1Format::Bf16 | L1Format::Fp16)
 }
 
-/// Convert one host element, given as its raw little-endian bits, into the bits of
-/// an L1 datum.
-pub(crate) fn host_to_l1(dtype: HostDtype, raw: u32, format: L1Format) -> Result<u32, LayoutError> {
-    if dtype.identical_l1_format() == format {
-        return Ok(raw);
+/// The bits of a value of `from` in `to`: unchanged where the two are one format, else through
+/// FP32, which is exact for BF16 and, where it is not exact for FP16, is an error rather than a
+/// guess.
+pub(crate) fn convert(from: L1Format, bits: u32, to: L1Format) -> Result<u32, LayoutError> {
+    if from == to {
+        return Ok(bits);
     }
-    // Everything goes through FP32 as the common currency, which is exact for BF16
-    // and, where it is not exact for FP16, is an error rather than a guess.
-    let fp32 = match dtype {
-        HostDtype::F32 => raw,
-        HostDtype::Bf16 => tile::bf16_to_fp32(raw as u16),
-        HostDtype::F16 => match tile::fp16_to_fp32(raw as u16) {
-            Fp16Reading::Agreed(b) | Fp16Reading::NotNanOrInfinity(b) => b,
+    from_fp32(to_fp32(from, bits)?, to)
+}
+
+fn to_fp32(from: L1Format, bits: u32) -> Result<u32, LayoutError> {
+    match from {
+        L1Format::Fp32 => Ok(bits),
+        L1Format::Bf16 => Ok(tile::bf16_to_fp32(bits as u16)),
+        L1Format::Fp16 => match tile::fp16_to_fp32(bits as u16) {
+            Fp16Reading::Agreed(b) | Fp16Reading::NotNanOrInfinity(b) => Ok(b),
             Fp16Reading::ConsumerDependent => {
-                return Err(LayoutError::ConsumerDependentDatum { datum: raw as u16 })
+                Err(LayoutError::ConsumerDependentDatum { datum: bits as u16 })
             }
         },
-    };
-    match format {
+        other => Err(LayoutError::UnsupportedFormat { format: other }),
+    }
+}
+
+fn from_fp32(fp32: u32, to: L1Format) -> Result<u32, LayoutError> {
+    match to {
         L1Format::Fp32 => Ok(fp32),
         // Rounding rather than truncating: the packer offers both and neither is the
         // default, but round-to-nearest loses less and is what a host-side
         // conversion is normally expected to do. `tt_isa::tile` exposes the other.
         L1Format::Bf16 => Ok(tile::fp32_to_bf16_round(fp32) as u32),
-        L1Format::Fp16 => tile::fp32_to_fp16(fp32)
-            .map(|v| v as u32)
-            .map_err(|reason| LayoutError::Unrepresentable {
-                value: fp32,
-                reason,
-            }),
-        other => Err(LayoutError::UnsupportedFormat { format: other }),
-    }
-}
-
-/// The inverse: an L1 datum's bits back to a host element's bits.
-pub(crate) fn l1_to_host(
-    format: L1Format,
-    datum: u32,
-    dtype: HostDtype,
-) -> Result<u32, LayoutError> {
-    if dtype.identical_l1_format() == format {
-        return Ok(datum);
-    }
-    let fp32 = match format {
-        L1Format::Fp32 => datum,
-        L1Format::Bf16 => tile::bf16_to_fp32(datum as u16),
-        L1Format::Fp16 => match tile::fp16_to_fp32(datum as u16) {
-            Fp16Reading::Agreed(b) | Fp16Reading::NotNanOrInfinity(b) => b,
-            Fp16Reading::ConsumerDependent => {
-                return Err(LayoutError::ConsumerDependentDatum {
-                    datum: datum as u16,
+        L1Format::Fp16 => {
+            tile::fp32_to_fp16(fp32)
+                .map(u32::from)
+                .map_err(|reason| LayoutError::Unrepresentable {
+                    value: fp32,
+                    reason,
                 })
-            }
-        },
-        other => return Err(LayoutError::UnsupportedFormat { format: other }),
-    };
-    match dtype {
-        HostDtype::F32 => Ok(fp32),
-        HostDtype::Bf16 => Ok(tile::fp32_to_bf16_round(fp32) as u32),
-        HostDtype::F16 => tile::fp32_to_fp16(fp32)
-            .map(|v| v as u32)
-            .map_err(|reason| LayoutError::Unrepresentable {
-                value: fp32,
-                reason,
-            }),
+        }
+        other => Err(LayoutError::UnsupportedFormat { format: other }),
     }
 }

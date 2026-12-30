@@ -3,7 +3,7 @@
 use super::super::{Cond, Format, LReg, Program};
 use super::binary::{divide, scale_large_divisor};
 use super::erf::{clenshaw, split12, split12_host, Piece, ASIN_FIT, ATAN_FIT};
-use super::power::sqrt_program;
+use super::power::{sqrt_program, Root};
 
 /// `2/pi`'s bits after the point, 24 to an entry: fdlibm's `ipio2`, as
 /// `libm`'s `rem_pio2_large` has them. 216 bits; [`trig_reduce`] reads to bit
@@ -116,9 +116,9 @@ pub fn trig_reduce(p: &mut Program, spill: u32) {
         (R::L2, R::L1, R::L2),
         (R::L1, R::L0, R::L1),
     ] {
-        p.mul24(R::L4, hi_of, true, R::L5);
+        p.mul24_high(R::L4, hi_of, R::L5);
         p.iadd(R::L5, into);
-        p.mul24(R::L4, lo_of, false, R::L5);
+        p.mul24_low(R::L4, lo_of, R::L5);
         p.iadd(R::L5, into);
     }
     // The carries (each limb below `3 * 2^23 + 2`), limb 3 kept to 23 bits.
@@ -260,6 +260,19 @@ fn sin_cos_cores(p: &mut Program, spill: u32) {
     p.sub(R::ONE, R::L1, R::L6);
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Circular {
+    Sin,
+    Cos,
+}
+
+/// The inverses of [`Circular`]'s.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ArcCircular {
+    Asin,
+    Acos,
+}
+
 /// `sin x` or `cos x` of `x` (in `L0`, raw bits) into `L7`, for every finite
 /// `x`: [`trig_reduce`], both of [`sin_cos_cores`], and the quadrant -- `sin
 /// x = sign(x) [S, C, -S, -C][q]`, `cos x = [C, -S, -C, S][q]`, `S = sin r`
@@ -269,7 +282,7 @@ fn sin_cos_cores(p: &mut Program, spill: u32) {
 /// Within [`SIN_BOUND`], [`COS_BOUND`] ([`sin_cos_cores`]); the quadrant is
 /// exact. `sin` is `x` itself below `|x| = 2^-12` (`x^2/6 < 2^-26`), bits and
 /// all; `cos` of a zero is `1`; `±inf` and NaNs give NaN.
-pub fn sin_cos_program(p: &mut Program, spill: u32, cos: bool) {
+pub fn sin_cos_program(p: &mut Program, spill: u32, f: Circular) {
     use LReg as R;
     trig_reduce(p, spill);
     sin_cos_cores(p, spill);
@@ -283,12 +296,12 @@ pub fn sin_cos_program(p: &mut Program, spill: u32, cos: bool) {
     // `q` odd takes the other core.
     p.loadi_bits(k, 1);
     p.and(qn, k, t);
-    let (first, other) = if cos { (c, s) } else { (s, c) };
+    let (first, other) = if f == Circular::Cos { (c, s) } else { (s, c) };
     p.mov(first, R::L7);
     p.if_(Cond::Ne0(t), |p| p.mov(other, R::L7));
     // The sign: `sin`'s from bit 1 of `q` and `x`'s; `cos`'s from bit 1 of
     // `q + 1` (set for `q` 1 and 2).
-    if cos {
+    if f == Circular::Cos {
         p.iadd_imm(qn, 1, t);
     } else {
         p.mov(qn, t);
@@ -296,7 +309,7 @@ pub fn sin_cos_program(p: &mut Program, spill: u32, cos: bool) {
     p.loadi_bits(k, 2);
     p.and(t, k, t);
     p.shl(t, 30, t);
-    if !cos {
+    if f == Circular::Sin {
         p.loadi_bits(k, 0x8000_0000);
         p.and(x, k, k);
         p.xor(k, t);
@@ -304,7 +317,7 @@ pub fn sin_cos_program(p: &mut Program, spill: u32, cos: bool) {
     p.xor(t, R::L7);
     p.loadi_bits(k, 0x7fff_ffff);
     p.and(x, k, t);
-    if !cos {
+    if f == Circular::Sin {
         p.loadi_bits(k, 0x3980_0000); // 2^-12
         p.if_(Cond::Less(t, k), |p| p.mov(x, R::L7));
     }
@@ -547,7 +560,7 @@ pub const ACOS_BOUND: f64 = 4.7 / 16_777_216.0;
 /// roundings: `3.58u`). Under [`ASIN_BOUND`] `= 6.8u`, [`ACOS_BOUND`] `=
 /// 4.7u`. `asin` is `x` itself below `|x| = 2^-12` (`x^2/6 < 2^-25`), bits
 /// and all; beyond 1, `±inf` included, NaN by name; a NaN stays one.
-pub fn asin_acos_program(p: &mut Program, spill: u32, acos: bool) {
+pub fn asin_acos_program(p: &mut Program, spill: u32, f: ArcCircular) {
     use LReg as R;
     let sx = spill + 64;
     let switch = 0.7f32;
@@ -557,7 +570,7 @@ pub fn asin_acos_program(p: &mut Program, spill: u32, acos: bool) {
     p.sub(R::ONE, R::L1, R::L2);
     p.loadi(R::L3, 0.5);
     p.mul(R::L2, R::L3, R::L2);
-    sqrt_program(p, R::L2, R::L0, false);
+    sqrt_program(p, R::L2, R::L0, Root::Square);
     p.load(R::L3, Format::Int32, sx);
     p.loadi_bits(R::L7, 0x7fff_ffff);
     p.and(R::L3, R::L7, R::L1);
@@ -569,7 +582,7 @@ pub fn asin_acos_program(p: &mut Program, spill: u32, acos: bool) {
     p.loadi_bits(k, 0x7fff_ffff);
     p.and(x, k, a);
     p.loadi(k, switch);
-    if acos {
+    if f == ArcCircular::Acos {
         p.if_else(
             Cond::LessEq(a, k),
             |p| {
