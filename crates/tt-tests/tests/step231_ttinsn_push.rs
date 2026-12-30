@@ -14,6 +14,7 @@
 
 use tt_kernels::session::{fused_placements, probe_fuse_mutation, Session, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_ttsim::fork_scope;
 
@@ -85,7 +86,7 @@ fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
 const ROWS: usize = 64;
 const COLS: usize = 96;
 
-fn op(kind: u32) -> Eltwise {
+fn op(kind: SfpuOp) -> Eltwise {
     Eltwise {
         kind,
         scalar: 0.0,
@@ -105,7 +106,7 @@ enum Form {
 
 /// The ops checked: the models' (`SILU_MUL`, the staged `SUB_EXP` and `DIV`, `SIGMOID`, `EXP`)
 /// and the long transcendentals (`GELU`, `TANH`, `ERF`, `LOG`, `SQRT`), in their forms.
-const CASES: &[(u32, Form)] = &[
+const CASES: &[(SfpuOp, Form)] = &[
     (kind_sfpu::GELU, Form::Unary),
     (kind_sfpu::SIGMOID, Form::Unary),
     (kind_sfpu::TANH, Form::Unary),
@@ -125,7 +126,7 @@ const CASES: &[(u32, Form)] = &[
 /// `kind` over fixed operands in `form`, with fused programs on or off: its bits.
 fn run<T: tt_device::Transport>(
     s: &mut Session<T>,
-    kind: u32,
+    kind: SfpuOp,
     form: Form,
     fused: bool,
     seed: u64,

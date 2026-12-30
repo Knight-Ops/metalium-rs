@@ -17,6 +17,7 @@ use burn_tt::distributed::{all_reduce, all_reduce_with, ReduceOp, Transport};
 use burn_tt::engine::{BufferOps, EltwiseOps, EngineInfo, StagedOps};
 use burn_tt::{attach, AttachGuard, BufferId, TtBackend, TtDevice, TtError, TtTensor};
 use tt_kernels::kind;
+use tt_kernels::sfpu::SfpuOp;
 
 /// Keeps tensors on the host; models `ADD`, `MUL` and `MUL_SCALAR` in IEEE F32.
 #[derive(Default)]
@@ -62,7 +63,7 @@ impl BufferOps for HostCard {
 impl EltwiseOps for HostCard {
     fn eltwise(
         &mut self,
-        k: u32,
+        k: SfpuOp,
         scalar: f32,
         a: BufferId,
         b: Option<BufferId>,
@@ -78,7 +79,7 @@ impl EltwiseOps for HostCard {
                 let vb = &self.get(b)?.0;
                 va.iter().zip(vb).map(|(x, y)| x * y).collect()
             }
-            _ => return Err(TtError::Device(format!("kind {k} not modelled"))),
+            _ => return Err(TtError::Device(format!("kind {k:#x} not modelled"))),
         };
         Ok((self.insert(out, r, c), [r, c]))
     }

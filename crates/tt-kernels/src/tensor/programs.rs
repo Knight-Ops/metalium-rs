@@ -8,12 +8,13 @@ use super::reduce::{finishing, ReduceThen};
 use super::work::Step;
 use crate::code::Programs;
 use crate::memo::{KeptPrograms, MemoCache, Scalar, MOST};
+use crate::sfpu::SfpuOp;
 
 pub(crate) type SfpuPrograms = (crate::sfpu::kernel::Layout, Programs);
 
 #[cfg(test)]
 pub(crate) fn sfpu_group_for_tests(
-    kind: u32,
+    kind: SfpuOp,
     scalar: f32,
     operands: crate::sfpu::kernel::Operands,
 ) -> usize {
@@ -52,7 +53,7 @@ pub(crate) fn sfpu_group(
     // scalar, broadcast and formats, not once per op.
     // By the arena's end too (`crate::l1::arena`): a group is sized from it.
     type Key = (
-        (u32, Scalar, Scalar),
+        (SfpuOp, Scalar, Scalar),
         crate::sfpu::ops::Broadcast,
         bool,
         crate::sfpu::kernel::Formats,
@@ -136,7 +137,7 @@ pub(crate) fn sfpu_programs(
     #[derive(PartialEq, Eq, Hash)]
     struct Key {
         /// The op and the numbers its caller gives it.
-        op: (u32, Scalar, Scalar),
+        op: (SfpuOp, Scalar, Scalar),
         bcast: crate::sfpu::ops::Broadcast,
         operands: crate::sfpu::kernel::Operands,
         len: usize,
@@ -281,7 +282,7 @@ pub(crate) fn reduce_programs(
         /// With the arena's end, where the run was placed.
         half: Option<u8>,
         /// The kind applied to the result, and its number.
-        then: Option<(u32, Scalar)>,
+        then: Option<(SfpuOp, Scalar)>,
     }
     static KEPT: KeptPrograms<Key, ReducePrograms> = KeptPrograms::new("reduction programs");
     let key = Key {
@@ -308,7 +309,7 @@ pub(crate) fn reduce_programs(
 /// An element-wise program as [`code_for_rows_as`](crate::sfpu::ops::code_for_rows_as) names it.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct RowsOp {
-    pub kind: u32,
+    pub kind: SfpuOp,
     pub scalar: f32,
     pub bcast: crate::sfpu::ops::Broadcast,
     /// The tensor rows of each tile that are computed.
@@ -317,7 +318,7 @@ pub(crate) struct RowsOp {
 
 impl RowsOp {
     /// `kind` over whole tiles, each with its own of the other operands'.
-    pub(crate) fn whole(kind: u32) -> Self {
+    pub(crate) fn whole(kind: SfpuOp) -> Self {
         RowsOp {
             kind,
             scalar: 0.0,
@@ -403,7 +404,7 @@ pub(crate) fn placed_run(
     use crate::sfpu::ops::{code_for_rows_as, Broadcast};
     #[derive(PartialEq, Eq, Hash)]
     struct Key {
-        kind: u32,
+        kind: SfpuOp,
         scalar: Scalar,
         bcast: Broadcast,
         rows: u32,

@@ -48,7 +48,7 @@ If ttsim refuses an instruction the operation needs, the simulator line is waive
 | Piece | Where |
 |---|---|
 | Encoding, register, numeric port | `crates/tt-isa/src/` |
-| An element-wise SFPU operation | a number in `crates/tt-kernels/src/sfpu/ops/kind_sfpu.rs`, its `SfpuOp` in `sfpu/op_kind.rs`, its element types, accuracy, broadcast and row limit in `sfpu/ops/facts.rs`, its program in the module of `sfpu/ops/` for its family (`exact.rs`, `trig.rs`, ...) and its arm in `sfpu/ops/dispatch.rs`; it then runs through the shared element-wise builder |
+| An element-wise SFPU operation | its `SfpuOp` and its number in `crates/tt-kernels/src/sfpu/op_kind.rs`, its constant in `sfpu/ops/kind_sfpu.rs`, its element types, accuracy, broadcast and row limit in `sfpu/ops/facts.rs`, its program in the module of `sfpu/ops/` for its family (`exact.rs`, `trig.rs`, ...) and its arm in `sfpu/ops/dispatch.rs`; it then runs through the shared element-wise builder |
 | Another kernel | a module of `crates/tt-kernels/src/`: the role programs, the jobs (B's reads, T0/T1/T2, NC's writes), and a `Session` method |
 | L1 buffers and semaphores | declared through `tt_kernels::l1::Requirements`; fixed regions are `tt_isa::l1` |
 | Padding rules | `impl OpPadding` beside the kernel; the trait and the common rules are in `crates/tt-kernels/src/tensor/padding.rs` |
@@ -91,7 +91,7 @@ pay for that on every call.
 - **A number that changes from step to step** (a learning rate) stays out of the programs, and out of a trace: the op reads
   a `tensor::Number`, which `Session::write_number` changes between replays. `Session::eltwise_with_number` does so for a
   sum, a product and a quotient with a number, bit for bit the op with it built in (`step486_numbers_read`). A kind is
-  added in `sfpu::ops::with_number_read` where an operation of two tensors computes the same bits, which
+  added in `SfpuOp::with_number_read` where an operation of two tensors computes the same bits, which
   `sfpu/ops/tests/number.rs` checks for every kind named there. For Burn, a traced training step does it by itself
   ([traced execution](traced-execution.md#training)): it writes every operation down with what it is given, so an
   operation new to `server::Engine` needs its line in `crates/burn-tt/src/server/note/engine.rs`. Without one, a step that

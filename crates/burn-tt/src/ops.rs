@@ -118,7 +118,8 @@ use gather_scatter::{
 use matmul::materialized_batched_matmul;
 use sink_attention::fallback_named;
 use storage_cast::retyped;
-use switches::{SoftmaxRows, ARGMAX_ROW, ATTENTION_ROWS, SOFTMAX_ROWS};
+pub(crate) use switches::SoftmaxRows;
+use switches::{ARGMAX_ROW, ATTENTION_ROWS, SOFTMAX_ROWS};
 use views::{
     broadcast_view, device_view, mapped_native, pack_axis, repack_shape, resident_for_view,
     slice_assign_native, sliced_native, swapped_view,
@@ -139,7 +140,7 @@ fn retag(tensor: TtTensor, device: &TtDevice) -> TtTensor {
 }
 
 /// A device result as a tensor.
-fn device_result(device: TtDevice, id: crate::server::BufferId, dims: [usize; 2]) -> TtTensor {
+fn device_result(device: TtDevice, id: crate::server::BufferName, dims: [usize; 2]) -> TtTensor {
     device_view(device, id, dims, None, DType::F32)
 }
 
@@ -147,7 +148,7 @@ fn device_result(device: TtDevice, id: crate::server::BufferId, dims: [usize; 2]
 /// (`crate::tensor::stored_dims`).
 pub(crate) fn device_result_shaped(
     device: TtDevice,
-    id: crate::server::BufferId,
+    id: crate::server::BufferName,
     dims: [usize; 2],
     shape: burn_backend::Shape,
     dtype: DType,
@@ -194,7 +195,9 @@ fn native_zeros(shape: burn_backend::Shape, device: &TtDevice, dtype: DType) -> 
         return None;
     }
     let elem = match dtype {
-        DType::F32 | DType::BF16 | DType::F16 => Elem::F32,
+        DType::F32 => Elem::F32,
+        // Two bytes of zeros are zero in either format.
+        DType::BF16 | DType::F16 => Elem::BF16,
         DType::I32 => Elem::I32,
         DType::Bool(_) => Elem::Bool,
         _ => return None,
@@ -206,7 +209,7 @@ fn native_zeros(shape: burn_backend::Shape, device: &TtDevice, dtype: DType) -> 
     if dims.contains(&0) {
         return None;
     }
-    let (id, dims) = crate::server::zeros(*device, dims, elem, crate::tensor::is_half(dtype));
+    let (id, dims) = crate::server::zeros(*device, dims, elem);
     Some(device_result_shaped(*device, id, dims, shape, dtype))
 }
 

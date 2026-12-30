@@ -1,14 +1,14 @@
 //! Blackhole SFPSTOCHRND_FloatFloat and VectorUnit PRNG functional models.
 //! These reproduce documented rounding defects; they are not IEEE conversions.
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum Precision {
     Tf32 = 0,
     Bf16 = 1,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum Rounding {
     Nearest = 0,

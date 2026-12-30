@@ -125,12 +125,16 @@ pub use scope::{accurate_matmul, exact_matmul, with_matmul_mode, with_numerics};
 pub use server::engine;
 pub use server::{
     attach, attach_together, device_traffic, mesh_execution, AttachGuard, BlockArg, BoundedSegment,
-    BufferId, CardEngine, DramBuffers, Elem, Engine, EngineSnapshot, EngineTrace, GenericTraceRun,
-    InputPayload, KmdEngine, MeshEngine, OutputKind, OutputPayload, PowArg, RowGroup, Serve,
-    SessionBox, SessionSlot, SortedBuffers, TraceRun,
+    BufferId, BufferName, CardEngine, DramBuffers, Elem, Engine, EngineSnapshot, EngineTrace,
+    GenericTraceRun, InputPayload, KmdEngine, MatmulArg, MeshEngine, OutputKind, OutputPayload,
+    PowArg, RowGroup, Serve, SessionBox, SessionSlot, SortedBuffers, TraceRun,
 };
 #[doc(hidden)]
-pub use server::{one_card_unused, GroupedFilter, Zeros};
+pub use server::{
+    one_card_unused, AttentionOperands, BoundedAttention, DeltaJobs, Float, GroupedFilter,
+    GroupedMoe, GroupedProduct, HalfCast, IndexShape, NormBlocks, OnlineAttention,
+    PartialsAttention, PartialsOperands, Rounding, RoutedProduct, RowsAttention, Update, Zeros,
+};
 pub use tensor::kept_made;
 #[cfg(feature = "fusion")]
 pub use tensor::TtHandle;
@@ -150,6 +154,7 @@ pub use tt_kernels::cache::available_memory;
 pub use tt_kernels::sfpu::candidates::{
     first_largest as first_of_candidates, largest as largest_of_candidates,
 };
+pub use tt_kernels::sfpu::SfpuOp;
 pub use tt_kernels::startup;
 pub use tt_kernels::tensor::Routed;
 #[doc(hidden)]

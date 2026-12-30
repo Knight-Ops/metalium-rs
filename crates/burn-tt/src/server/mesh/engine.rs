@@ -9,8 +9,8 @@ use crate::server::engine::{
 #[cfg(doc)]
 use crate::server::Engine;
 use crate::server::{
-    unsupported, BufferId, DramBuffers, EngineTrace, GenericTraceRun, InputPayload, MeshEngine,
-    OutputKind, TraceRun,
+    unsupported, BufferId, DramBuffers, EngineTrace, GenericTraceRun, InputPayload, MatmulArg,
+    MeshEngine, OutputKind, TraceRun,
 };
 use tt_device::Transport;
 use tt_kernels::matmul::Fidelity;
@@ -65,7 +65,7 @@ impl<T: Transport> StagedOps for MeshEngine<T> {
             temporary.push(a);
             let b = self.upload(b, k, n)?;
             temporary.push(b);
-            let (out, _) = self.matmul_dram(a, false, b, false)?;
+            let (out, _) = self.matmul_dram(a.into(), b.into())?;
             temporary.push(out);
             self.download(out)
         })();
@@ -110,25 +110,23 @@ impl<T: Transport> StagedOps for MeshEngine<T> {
 impl<T: Transport> MatmulOps for MeshEngine<T> {
     fn matmul_dram(
         &mut self,
-        a: BufferId,
-        ta: bool,
-        b: BufferId,
-        tb: bool,
+        a: MatmulArg,
+        b: MatmulArg,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        if self.buffers.is_bf16(a) || self.buffers.is_bf16(b) {
-            if ta || tb {
+        if self.buffers.is_bf16(a.id) || self.buffers.is_bf16(b.id) {
+            if a.transposed || b.transposed {
                 return Err(unsupported());
             }
-            return self.matmul_bf16_widened(a, b);
+            return self.matmul_bf16_widened(a.id, b.id);
         }
-        let a = self.buffers.get(a)?.clone();
-        let b = self.buffers.get(b)?.clone();
+        let ta = self.buffers.get(a.id)?.clone();
+        let tb = self.buffers.get(b.id)?.clone();
         let out = self
             .fabric
             .matmul_resident(
                 Product::new(
-                    Operand::new(&a, ta),
-                    Operand::new(&b, tb),
+                    Operand::new(&ta, a.transposed),
+                    Operand::new(&tb, b.transposed),
                     (self.route, self.fidelity),
                 ),
                 self.budget,
@@ -196,7 +194,7 @@ impl<T: Transport> MatmulOps for MeshEngine<T> {
                 temporary.push(pb);
                 // Every batch product uses the column partitions and resident
                 // Ethernet transfers, including the backward products.
-                let (out, _) = self.matmul_dram(pa, false, pb, false)?;
+                let (out, _) = self.matmul_dram(pa.into(), pb.into())?;
                 // Retain only outputs across batches. Session defers operand
                 // frees until their queued work retires.
                 temporary.pop();

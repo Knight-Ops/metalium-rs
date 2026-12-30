@@ -33,6 +33,7 @@ use tt_kernels::dm::DataMover;
 use tt_kernels::profile::DeviceProfile;
 use tt_kernels::runtime::{Kernel, Resident, Schedule};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::sfpu::SfpuOp;
 use tt_tests::backend::device_index;
 use tt_tests::bench::{on_card, report, Conditions, Stats, REPS};
 use tt_tests::harness::tensix_tile;
@@ -995,7 +996,7 @@ fn host_time_per_op() {
         Err(_) => vec![1, 8, 32],
     };
     const OPS: usize = 50;
-    fn ew(kind: u32) -> Eltwise {
+    fn ew(kind: SfpuOp) -> Eltwise {
         Eltwise {
             kind,
             scalar: 0.0,

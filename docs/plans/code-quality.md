@@ -144,8 +144,7 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 ### `W2.C` — `sfpu/` (`SfpuOp` outside it, builder context)
 - **Owned files:** `crates/tt-kernels/src/sfpu/**`.
 - **Scope:**
-  - Outside `sfpu/` an operation is still a `u32`: `tensor::Eltwise`, `tensor/padding.rs` (`zero_at_zero` and `produces`, both with a wildcard) and burn-tt. Move them to `sfpu::op_kind::SfpuOp`, then drop the `u32` functions of `sfpu/ops.rs` and `sfpu/ops/dispatch.rs`, which only convert.
-  - The gates' negative controls in `sfpu/solve.rs` and `sfpu/reduce/math.rs` (`probe_*`) are `thread_local!` flags a gate sets around a `Session` call: pass them down with the typed probes of `W2.E`.
+  - The two negative controls in `sfpu/reduce/math.rs` (`probe_*`) are `thread_local!` flags that `step324_route` sets around a `Session` call: pass them down with the typed probes of `W2.E`.
 - **Gate:** `cargo test -p tt-kernels` + SFPU simulator gates.
 
 ### `W2.D` — `matmul/` + `tile_op/` convergence + encoder hygiene
@@ -170,25 +169,20 @@ release silicon bench non-regression.
 
 ### `W3.A` — ids & argument groups of the device server
 - **Owned files:** `crates/burn-tt/src/{config.rs,error.rs,numerics.rs,matmul_mode.rs,scope.rs,registry.rs,topology.rs,report.rs,traffic.rs,profile.rs,probe.rs}`, `crates/burn-tt/src/server.rs` and `crates/burn-tt/src/server/**`.
-- **Scope:**
-  - `BufferId` is a `u64` with two meanings: the caller's process-wide number, and the engine's own that `server::Ids` turns it into. A type for the caller's would make a missed translation a compile error. The arguments both sides use (`BlockArg`, `RowGroup`, `BoundedSegment` in `server/args.rs`) must first say whose numbers they hold.
-  - `crates/burn-tt/src/config.rs` has the variables a device is opened, served and reported with. Ten more are read where they are used: `TT_CHAIN_REACH` and `TT_CHAIN_FUSION` (`fusion/mod.rs`), `TT_TRACE_FALLBACK` (`tensor/transfer.rs`), `TT_SCRATCH_SHARING` (`trace/inference.rs`), `TT_ROW_PRODUCTS`, `TT_RMS_NORM_SCALED` and `TT_SOFTMAX_ROWS` (`ops/`), `TT_ROW_PARALLEL`, `TT_TP_EXCHANGES` and `TT_TP_RESERVE_TILES` (`tp.rs`, `tp/layout.rs`): each moves there with its owner's workstream.
-  - Take the shared types of `tt-kernels` for how a product runs and for attention's operands, once they are there: `server/buffers/{matmul,moe,attention}.rs` and the same methods of `server/engine/{matmul,moe,attention}.rs`, `server/client/` and the three engines. They hold 26 of the 31 `too_many_arguments` left here, and the `a_transposed`/`b_transposed` flags.
-  - With `W3.B`, whose calls pass them: an element type for the `bf16`, `h_bf16` and `to_f16` flags, and named choices for `store`, `column` and `in_place`.
+- **Scope:** done.
 - **Gate:** `cargo test -p burn-tt` + `cargo xtask conformance --release` + the queue's cost (`queue_cost_medians`, `crates/burn-tt/src/server/queue/tests.rs`).
 
 ### `W3.B` — `ops/*` cleanup
 - **Owned files:** `crates/burn-tt/src/ops.rs` (the root: device results, module list, re-exports) and `crates/burn-tt/src/ops/**`.
 - **Scope:**
-  - Adopt `SfpuOp` (`W1.D`) instead of `kind: u32`.
-  - Remove the 8 `too_many_arguments` allows of `sink_attention.rs`, `grouped_matmul.rs`, `delta_rule.rs` and
-    `module/biased_attention.rs` with `W1.D`'s shared argument types, and `sandwich.rs`'s `type_complexity`, which needs
-    its callers in `tt-models` changed. The ninth, `max_pool2d_with_indices_backward`, has Burn's own signature.
+  - `attention_partials`, `moe_grouped_fused` and `delta_wy`, which the models call, take 8 or 9 tensors and sizes one
+    by one, and `sandwich.rs` has a `type_complexity`: each needs its callers in `tt-models` changed. The other
+    `too_many_arguments`, `max_pool2d_with_indices_backward`, has Burn's own signature.
 - **Gate:** `cargo test -p burn-tt` + `cargo xtask conformance --release`.
 
 ### `W3.C` — `tp.rs`: compact `Placed` enum & feature-gated probes
 - **Owned files:** `crates/burn-tt/src/tp.rs`, `crates/burn-tt/src/tp/{engine,experts,gather,heads,layout,place,probes,product,reserve,run,split_ops}.rs`.
-- **Scope:** done but for the `needless_range_loop` allow over the loops by card and 4 `too_many_arguments`.
+- **Scope:** done but for the `needless_range_loop` allow over the loops by card.
 - **Gate:** `cargo test -p burn-tt` + `step292_tp_engine` (sim).
 
 ### `W3.D` — `trace.rs` + `mesh_group.rs`: unified trace orchestration
@@ -198,8 +192,7 @@ release silicon bench non-regression.
 
 ### `W3.E` — `fusion/`, `tensor.rs`, `views.rs`, `storage.rs` & `generated/ops.rs` cleanup
 - **Owned files:** `crates/burn-tt/src/{fusion/**,tensor.rs,tensor/**,views.rs,storage.rs,random.rs,unsupported.rs,lib.rs}`, `xtask/src/gen_burn.rs`, `crates/burn-tt/src/generated/ops.rs` (regenerated via `cargo xtask gen-burn-ops`).
-- **Scope:** done but for `DagLink`'s `kind`, still a number: a graph's links are also row sums (`chain::SUM_ROWS`), which
-  no `SfpuOp` names, and `chain::Link` takes a number; the type belongs in `tt_kernels::sfpu::chain`.
+- **Scope:** done.
 - **Gate:** `cargo xtask gen-burn-ops --check`, `cargo xtask burn-coverage --check`, `cargo test -p burn-tt`.
 
 ### Wave 3 Barrier

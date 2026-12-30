@@ -14,8 +14,10 @@ use crate::server::engine::{
     ReduceOps, RoundedOps, RowOps, RowWriteOps, StagedOps, TopKOps,
 };
 use crate::server::{
-    unsupported, BlockArg, BoundedSegment, BufferId, Engine, GroupedFilter, PowArg, SortedBuffers,
-    Zeros,
+    unsupported, AttentionOperands, BlockArg, BoundedAttention, BoundedSegment, BufferId,
+    DeltaJobs, Engine, Float, GroupedFilter, GroupedMoe, GroupedProduct, HalfCast, IndexShape,
+    MatmulArg, NormBlocks, OnlineAttention, PartialsAttention, PartialsOperands, PowArg, Rounding,
+    RoutedProduct, RowsAttention, SortedBuffers, Update, Zeros,
 };
 
 /// A buffer an op made, with its `[rows, cols]`.
@@ -194,20 +196,20 @@ impl BufferOps for NoteEngine {
             "random numbers, which every replay would draw alike",
         ))
     }
-    fn cast_float(&mut self, id: BufferId, bf16: bool) -> Result<Made, TtError> {
-        self.call("cast_float", format_args!("({id}, {bf16})"));
+    fn cast_float(&mut self, id: BufferId, to: Float) -> Result<Made, TtError> {
+        self.call("cast_float", format_args!("({id}, {to:?})"));
         Results::of(&self.dims)
     }
-    fn cast_block(&mut self, a: BlockArg, bf16: bool) -> Result<Made, TtError> {
-        self.call("cast_block", format_args!("({a:?}, {bf16})"));
+    fn cast_block(&mut self, a: BlockArg, to: Float) -> Result<Made, TtError> {
+        self.call("cast_block", format_args!("({a:?}, {to:?})"));
         Results::of(&self.dims)
     }
-    fn cast_f16(&mut self, id: BufferId, to_f16: bool) -> Result<Made, TtError> {
-        self.call("cast_f16", format_args!("({id}, {to_f16})"));
+    fn cast_f16(&mut self, id: BufferId, how: HalfCast) -> Result<Made, TtError> {
+        self.call("cast_f16", format_args!("({id}, {how:?})"));
         Results::of(&self.dims)
     }
-    fn zeros_dram(&mut self, dims: [usize; 2], elem: Elem, bf16: bool) -> Result<Made, TtError> {
-        self.call("zeros_dram", format_args!("({dims:?}, {elem:?}, {bf16})"));
+    fn zeros_dram(&mut self, dims: [usize; 2], elem: Elem) -> Result<Made, TtError> {
+        self.call("zeros_dram", format_args!("({dims:?}, {elem:?})"));
         Results::of(&self.dims)
     }
 }
@@ -251,9 +253,9 @@ impl EltwiseOps for NoteEngine {
         cos: BlockArg,
         sin: BlockArg,
         head: usize,
-        bf16: bool,
+        out: Float,
     ) -> Result<Made, TtError> {
-        let given = format_args!("({x:?}, {cos:?}, {sin:?}, {head}, {bf16})");
+        let given = format_args!("({x:?}, {cos:?}, {sin:?}, {head}, {out:?})");
         self.call("rope_blocks", given);
         Results::of(&self.dims)
     }
@@ -270,10 +272,10 @@ impl RoundedOps for NoteEngine {
         a: BufferId,
         b: Option<BufferId>,
         c: Option<BufferId>,
-        bf16: bool,
+        round: Rounding,
     ) -> Result<Made, TtError> {
         let alone = b.is_none() && c.is_none();
-        let given = format_args!("{a}, {b:?}, {c:?}, {bf16}");
+        let given = format_args!("{a}, {b:?}, {c:?}, {round:?}");
         self.eltwise_call("eltwise_op_as", op, alone, given)
     }
     fn eltwise_blocks_as(
@@ -282,10 +284,10 @@ impl RoundedOps for NoteEngine {
         a: BlockArg,
         b: Option<BlockArg>,
         c: Option<BlockArg>,
-        bf16: bool,
+        round: Rounding,
     ) -> Result<Made, TtError> {
         let alone = b.is_none() && c.is_none();
-        let given = format_args!("{a:?}, {b:?}, {c:?}, {bf16}");
+        let given = format_args!("{a:?}, {b:?}, {c:?}, {round:?}");
         self.eltwise_call("eltwise_blocks_as", op, alone, given)
     }
     fn rms_norm_as(
@@ -293,11 +295,11 @@ impl RoundedOps for NoteEngine {
         a: BufferId,
         gamma: Option<BufferId>,
         eps: f32,
-        bf16: bool,
+        out: Float,
     ) -> Result<Made, TtError> {
         self.call(
             "rms_norm_as",
-            format_args!("({a}, {gamma:?}, {eps:?}, {bf16})"),
+            format_args!("({a}, {gamma:?}, {eps:?}, {out:?})"),
         );
         Results::of(&self.dims)
     }
@@ -311,17 +313,17 @@ impl StagedOps for NoteEngine {
 
 noted!(PlacementOps {
     cast_bfp(id: BufferId, format: Option<tt_kernels::bfp::BfpFormat>) -> Made;
-    cast_bf16_storage(id: BufferId, store: bool) -> Made;
+    cast_bf16_storage(id: BufferId, how: HalfCast) -> Made;
     sum_cards(a: BufferId) -> Made;
 });
 
 noted!(MatmulOps {
-    matmul_dram(a: BufferId, a_transposed: bool, b: BufferId, b_transposed: bool) -> Made;
+    matmul_dram(a: MatmulArg, b: MatmulArg) -> Made;
     matmul_dram_as(
-        a: BufferId, a_transposed: bool, b: BufferId, b_transposed: bool, out: Elem,
+        a: MatmulArg, b: MatmulArg, out: Elem,
     ) -> Made;
     matmul_dram_at(
-        a: BufferId, a_transposed: bool, b: BufferId, b_transposed: bool, fidelity: Fidelity,
+        a: MatmulArg, b: MatmulArg, fidelity: Fidelity,
     ) -> Made;
     matmul_dram_batched_at(
         a: BufferId, b: BufferId, items: &[(Block, Block)], mkn: [usize; 3], fidelity: Fidelity,
@@ -336,33 +338,18 @@ noted!(MatmulOps {
 
 noted!(AttentionOps {
     delta_rule(
-        operands: [BufferId; 6], in_place: bool, items: &[tt_kernels::delta_rule::Item],
-        out: [usize; 2], dims: [usize; 2],
+        operands: [BufferId; 6], update: Update, jobs: &DeltaJobs<tt_kernels::delta_rule::Item>,
     ) -> Vec<Made>;
     delta_blocks(
-        operands: [BufferId; 8], in_place: bool, items: &[tt_kernels::delta_blocks::Item],
-        out: [usize; 2], dims: [usize; 2],
+        operands: [BufferId; 8], update: Update, jobs: &DeltaJobs<tt_kernels::delta_blocks::Item>,
     ) -> Vec<Made>;
-    delta_blocks_raw(operands: [BufferId; 6], in_place: bool, dims: [usize; 4]) -> Vec<Made>;
+    delta_blocks_raw(operands: [BufferId; 6], update: Update, dims: [usize; 4]) -> Vec<Made>;
     attention_rows(
-        buffers: [BufferId; 4], items: &[tt_kernels::attention::Item],
-        place: tt_kernels::attention::Placement, dims: [usize; 4], scale: f32,
-        sinks: Option<[BufferId; 2]>,
+        of: AttentionOperands, sinks: Option<[BufferId; 2]>, asked: &RowsAttention,
     ) -> Made;
-    attention_online(
-        buffers: [BufferId; 4], chains: &[tt_kernels::attention::OnlineChain], dims: [usize; 3],
-        rows: usize, scale: f32,
-    ) -> Made;
-    attention_bounded(
-        q: BufferId, segments: &[BoundedSegment],
-        chains: &[tt_kernels::attention_bounded::Chain], dims: [usize; 3], out: [usize; 2],
-        scale: f32,
-    ) -> Made;
-    attention_partials(
-        buffers: [BufferId; 5], items: &[tt_kernels::attention::BlockItem],
-        index: Option<(BufferId, usize)>, dims: [usize; 4], layout: [usize; 2], rows: usize,
-        scale: f32,
-    ) -> Made;
+    attention_online(of: AttentionOperands, asked: &OnlineAttention) -> Made;
+    attention_bounded(q: BufferId, segments: &[BoundedSegment], asked: &BoundedAttention) -> Made;
+    attention_partials(of: PartialsOperands, asked: &PartialsAttention) -> Made;
 });
 
 noted!(CacheOps {
@@ -371,12 +358,12 @@ noted!(CacheOps {
     ) -> Made;
     take_blocks(cache: BufferId, ids: BufferId, d: usize) -> Made;
     causal_conv(
-        x: BufferId, x_cols: Option<tt_kernels::causal_conv::Cols>, state: BufferId,
-        taps: BufferId, dilation: usize, epilogue: tt_kernels::causal_conv::Epilogue,
+        operands: [BufferId; 3],
+        x_cols: Option<tt_kernels::causal_conv::Cols>, dilation: usize, epilogue: tt_kernels::causal_conv::Epilogue,
     ) -> Made;
     conv_carry(
-        x: BufferId, x_cols: Option<tt_kernels::causal_conv::Cols>, state: BufferId,
-        index: BufferId,
+        operands: [BufferId; 3],
+        x_cols: Option<tt_kernels::causal_conv::Cols>,
     ) -> Made;
 });
 
@@ -402,7 +389,7 @@ noted!(RowWriteOps {
     rows_add(t: BufferId, indices: &[usize], value: BufferId) -> Made;
     select_add_rows(t: BufferId, indices: BufferId, value: BufferId) -> Made;
     assign_rows(t: BufferId, value: BufferId, rows: &[(usize, usize)]) -> Made;
-    scatter_rows(table: BufferId, indices: BufferId, values: BufferId, column: bool) -> Made;
+    scatter_rows(table: BufferId, indices: BufferId, values: BufferId, at: IndexShape) -> Made;
 });
 
 noted!(ReduceOps {
@@ -422,10 +409,10 @@ noted!(ReduceOps {
     sum_products(w: BufferId, x: BufferId) -> Made;
     rms_norm(a: BufferId, gamma: Option<BufferId>, eps: f32) -> Made;
     rms_norm_grouped(
-        a: BufferId, gamma: Option<BufferId>, group: usize, eps: f32, bf16: bool,
+        a: BufferId, gamma: Option<BufferId>, group: usize, eps: f32,
     ) -> Made;
     rms_norm_blocks(
-        src: BufferId, rows: usize, width: usize, at: Vec<[usize; 2]>, gamma: Option<BufferId>,
+        src: BufferId, of: &NormBlocks, gamma: Option<BufferId>,
         eps: f32,
     ) -> Made;
 });
@@ -446,30 +433,27 @@ noted!(TopKOps {
 
 noted!(MoeOps {
     matmul_routed(
-        a: BufferId, b: BufferId, ids: BufferId, row_k: [usize; 2], block: usize,
-        mode: tt_kernels::tensor::Routed, fidelity: Option<Fidelity>,
+        a: BufferId, b: BufferId, ids: BufferId, of: RoutedProduct, fidelity: Option<Fidelity>,
     ) -> Made;
     matmul_routed_many(
-        a: BufferId, bs: &[BufferId], ids: BufferId, row_k: [usize; 2], block: usize,
-        mode: tt_kernels::tensor::Routed, fidelity: Option<Fidelity>,
+        a: BufferId, bs: &[BufferId], ids: BufferId, of: RoutedProduct, fidelity: Option<Fidelity>,
     ) -> Vec<Made>;
     matmul_grouped(
-        a: BufferId, b: BufferId, pid: BufferId, block: usize, mode: tt_kernels::tensor::Routed,
-        fidelity: Option<Fidelity>, skip: Option<usize>,
+        a: BufferId, b: BufferId, pid: BufferId, of: GroupedProduct,
+        fidelity: Option<Fidelity>,
     ) -> Made;
     matmul_grouped_dense(
-        a: BufferId, b: BufferId, pid: BufferId, block: usize, mode: tt_kernels::tensor::Routed,
-        fidelity: Option<Fidelity>, skip: Option<usize>,
+        a: BufferId, b: BufferId, pid: BufferId, of: GroupedProduct,
+        fidelity: Option<Fidelity>,
     ) -> Made;
     select_dense(slots: BufferId, table: [usize; 2], indices: BufferId) -> Made;
     combine_dense(slots: BufferId, table: [usize; 2], picks: BufferId) -> Made;
     moe_grouped_fused(
-        x: BufferId, page_rows: BufferId, wp: BufferId, gate: BufferId, up: BufferId,
-        down: BufferId, pid: BufferId, block: usize, fidelity: Option<Fidelity>, h_bf16: bool,
-        skip: Option<usize>,
+        of: GroupedMoe,
+        fidelity: Option<Fidelity>,
     ) -> Made;
     hyper_write_norm(
-        x: BufferId, y: BufferId, w: BufferId, scale: BufferId, streams: usize, eps: f32,
+        operands: [BufferId; 4], streams: usize, eps: f32,
     ) -> Vec<Made>;
     sum_norm_add(ids: &[BufferId], eps: [f32; 2], then: Option<Elem>) -> Vec<Made>;
     grouped_filter(ids: &[BufferId], shape: GroupedFilter) -> Made;

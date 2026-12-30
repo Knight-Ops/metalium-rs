@@ -73,7 +73,7 @@ fn tile(seed: u32) -> Vec<u32> {
 
 /// The mover's per-datum arithmetic (`dm_b.rs`), in IEEE terms with its
 /// denormal flush -- the reference the programs must equal.
-fn mover(kind: u32, s: f32, a: u32, b: u32, bias: u32) -> u32 {
+fn mover(kind: SfpuOp, s: f32, a: u32, b: u32, bias: u32) -> u32 {
     let f = f32::from_bits;
     let positive = (a as i32) > 0 && a <= 0x7f80_0000;
     let r = match kind {
@@ -143,7 +143,7 @@ fn every_program_computes_what_the_mover_does() {
         } else {
             v.put_tile(B_ROW as usize, &b);
         }
-        v.run(&math).unwrap_or_else(|e| panic!("kind {k}: {e}"));
+        v.run(&math).unwrap_or_else(|e| panic!("kind {k:#x}: {e}"));
         let got = v.tile(OUT_ROW as usize);
         for i in 0..1024 {
             // Datum i's column, for the broadcast row.
@@ -152,7 +152,7 @@ fn every_program_computes_what_the_mover_does() {
             assert_eq!(
                 got[i],
                 mover(k, s, a[i], b[i], bias),
-                "kind {k}: datum {i}: a {:#010x} b {:#010x}",
+                "kind {k:#x}: datum {i}: a {:#010x} b {:#010x}",
                 a[i],
                 b[i]
             );

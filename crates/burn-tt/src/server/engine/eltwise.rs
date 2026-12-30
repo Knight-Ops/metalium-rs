@@ -1,7 +1,8 @@
 //! [`EltwiseOps`]: element-wise arithmetic.
 
 use crate::error::TtError;
-use crate::server::{unsupported, BlockArg, BufferId, PowArg, SessionBacked};
+use crate::server::{unsupported, BlockArg, BufferId, Float, PowArg, SessionBacked};
+use tt_kernels::sfpu::SfpuOp;
 
 /// Element-wise arithmetic.
 pub trait EltwiseOps {
@@ -21,7 +22,7 @@ pub trait EltwiseOps {
     /// result left on the device.
     fn eltwise(
         &mut self,
-        _kind: u32,
+        _kind: SfpuOp,
         _scalar: f32,
         _a: BufferId,
         _b: Option<BufferId>,
@@ -63,7 +64,7 @@ pub trait EltwiseOps {
         _cos: BlockArg,
         _sin: BlockArg,
         _head: usize,
-        _bf16: bool,
+        _out: Float,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -88,7 +89,7 @@ impl<E: SessionBacked> EltwiseOps for E {
     }
     fn eltwise(
         &mut self,
-        kind: u32,
+        kind: SfpuOp,
         scalar: f32,
         a: BufferId,
         b: Option<BufferId>,
@@ -122,10 +123,10 @@ impl<E: SessionBacked> EltwiseOps for E {
         cos: BlockArg,
         sin: BlockArg,
         head: usize,
-        bf16: bool,
+        out: Float,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (bufs, session) = self.resident();
-        bufs.rope_blocks(session, x, cos, sin, head, bf16)
+        bufs.rope_blocks(session, x, cos, sin, head, out)
     }
     fn pow(&mut self, x: BufferId, y: PowArg) -> Result<(BufferId, [usize; 2]), TtError> {
         let (bufs, session) = self.resident();

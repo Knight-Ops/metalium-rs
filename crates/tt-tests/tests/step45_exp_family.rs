@@ -22,6 +22,7 @@ use tt_kernels::sfpu::ops::{
     ASINH_BOUND, ATANH_BOUND, COSH_BOUND, ERF_BOUND, EXPM1_BOUND, GELU_BOUND, LOG_SIGMOID_BOUND,
     SIGMOID_BOUND, SINH_BOUND, TANH_BOUND,
 };
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::backend::GATE_TILE;
 use tt_ttsim::fork_scope;
@@ -161,7 +162,7 @@ fn flex_atanh_error(x: f32) -> f64 {
     (2.0 * k + 2.0) / 16_777_216.0
 }
 
-fn op(kind: u32) -> Eltwise {
+fn op(kind: SfpuOp) -> Eltwise {
     Eltwise {
         kind,
         scalar: 0.0,
@@ -169,7 +170,7 @@ fn op(kind: u32) -> Eltwise {
     }
 }
 
-fn run<T: tt_device::Transport>(s: &mut Session<T>, kind: u32, t: &[&DramTensor]) -> DramTensor {
+fn run<T: tt_device::Transport>(s: &mut Session<T>, kind: SfpuOp, t: &[&DramTensor]) -> DramTensor {
     s.eltwise3(op(kind), t[0], t.get(1).copied(), t.get(2).copied())
         .unwrap()
 }

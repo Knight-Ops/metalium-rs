@@ -8,7 +8,7 @@ use crate::server::engine::{BufferOps, PlacementOps};
 use crate::server::ids::forget;
 use crate::server::note;
 use crate::server::queue::{send_free, submit, try_run};
-use crate::server::{BlockArg, BufferId};
+use crate::server::{BlockArg, BufferName, Float, HalfCast};
 use crate::TtDevice;
 use tt_kernels::tensor::Elem;
 
@@ -17,7 +17,7 @@ pub(crate) fn random(
     dims: [usize; 2],
     draw: crate::random::Draw,
     base: u64,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "random",
         device,
@@ -29,16 +29,16 @@ pub(crate) fn random(
 
 pub(crate) fn cast_f16(
     device: TtDevice,
-    id: BufferId,
+    id: BufferName,
     dims: [usize; 2],
-    to_f16: bool,
-) -> (BufferId, [usize; 2]) {
+    how: HalfCast,
+) -> (BufferName, [usize; 2]) {
     submit(
         "cast_f16",
         device,
         dims,
         || "native FP16 storage conversion".into(),
-        move |engine, ids| engine.cast_f16(ids.get(id)?, to_f16),
+        move |engine, ids| engine.cast_f16(ids.get(id)?, how),
     )
 }
 
@@ -71,7 +71,7 @@ pub(crate) fn upload(
     values: Arc<burn_backend::TensorData>,
     rows: usize,
     cols: usize,
-) -> BufferId {
+) -> BufferName {
     if !note::from_host(device, &values.bytes) {
         crate::traffic::uploaded(rows, cols);
         crate::report::uploaded(rows, cols);
@@ -99,7 +99,7 @@ pub(crate) fn store_experts(
     dim: usize,
     experts: usize,
     format: Option<tt_kernels::bfp::BfpFormat>,
-) -> BufferId {
+) -> BufferName {
     let tiles = rows.div_ceil(32) * cols.div_ceil(32);
     let bytes = match format {
         Some(f) => tiles * tt_isa::format::TileFormat::new(f.l1_format()).data_bytes(),
@@ -129,7 +129,7 @@ pub(crate) fn upload_bfp(
     rows: usize,
     cols: usize,
     format: tt_kernels::bfp::BfpFormat,
-) -> BufferId {
+) -> BufferName {
     let packed = tt_isa::format::TileFormat::new(format.l1_format());
     let tiles = rows.div_ceil(32) * cols.div_ceil(32);
     let bytes = tiles * packed.data_bytes();
@@ -154,7 +154,7 @@ pub(crate) fn upload_bfp_source(
     device: TtDevice,
     source: Arc<dyn tt_kernels::source::RowSource>,
     format: tt_kernels::bfp::BfpFormat,
-) -> BufferId {
+) -> BufferName {
     let dims = source.shape();
     let [rows, cols] = dims;
     let packed = tt_isa::format::TileFormat::new(format.l1_format());
@@ -176,7 +176,12 @@ pub(crate) fn upload_bfp_source(
     .0
 }
 
-pub(crate) fn metadata(device: TtDevice, bits: Vec<u32>, dims: [usize; 2], elem: Elem) -> BufferId {
+pub(crate) fn metadata(
+    device: TtDevice,
+    bits: Vec<u32>,
+    dims: [usize; 2],
+    elem: Elem,
+) -> BufferName {
     note::from_host(device, bytemuck::cast_slice(&bits));
     submit(
         "metadata",
@@ -193,7 +198,7 @@ pub(crate) fn upload_bf16(
     values: Arc<burn_backend::TensorData>,
     rows: usize,
     cols: usize,
-) -> BufferId {
+) -> BufferName {
     if !note::from_host(device, &values.bytes) {
         crate::traffic::uploaded_width(rows, cols, 2);
         crate::report::uploaded_width(rows, cols, 2);
@@ -224,7 +229,7 @@ fn download_failed(device: TtDevice, what: String, cause: TtError) -> TtError {
 /// Download a BF16 or FP16 buffer's datums as bits.
 pub(crate) fn try_download_bf16(
     device: TtDevice,
-    id: BufferId,
+    id: BufferName,
     rows: usize,
     cols: usize,
 ) -> Result<Vec<u16>, TtError> {
@@ -245,42 +250,40 @@ pub(crate) fn try_download_bf16(
 
 pub(crate) fn cast_float(
     device: TtDevice,
-    id: BufferId,
+    id: BufferName,
     dims: [usize; 2],
-    bf16: bool,
-) -> (BufferId, [usize; 2]) {
+    to: Float,
+) -> (BufferName, [usize; 2]) {
     submit(
         "cast_float",
         device,
         dims,
         || "native floating-point storage conversion".into(),
-        move |engine, ids| engine.cast_float(ids.get(id)?, bf16),
+        move |engine, ids| engine.cast_float(ids.get(id)?, to),
     )
 }
 
 /// [`cast_float`] of a block of a resident buffer, without waiting: the block's dims.
-pub(crate) fn cast_block(device: TtDevice, a: BlockArg, bf16: bool) -> (BufferId, [usize; 2]) {
+pub(crate) fn cast_block(
+    device: TtDevice,
+    a: BlockArg<BufferName>,
+    to: Float,
+) -> (BufferName, [usize; 2]) {
     submit(
         "cast_float",
         device,
         a.dims,
         || "native floating-point conversion of a block".into(),
-        move |engine, ids| {
-            let a = BlockArg {
-                id: ids.get(a.id)?,
-                ..a
-            };
-            engine.cast_block(a, bf16)
-        },
+        move |engine, ids| engine.cast_block(ids.block(a)?, to),
     )
 }
 
 pub(crate) fn cast_bfp(
     device: TtDevice,
-    id: BufferId,
+    id: BufferName,
     dims: [usize; 2],
     format: Option<tt_kernels::bfp::BfpFormat>,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "cast_bfp",
         device,
@@ -293,16 +296,16 @@ pub(crate) fn cast_bfp(
 /// [`PlacementOps::cast_bf16_storage`]: `id` stored as BF16, or widened back to F32.
 pub(crate) fn cast_bf16_storage(
     device: TtDevice,
-    id: BufferId,
+    id: BufferName,
     dims: [usize; 2],
-    store: bool,
-) -> (BufferId, [usize; 2]) {
+    how: HalfCast,
+) -> (BufferName, [usize; 2]) {
     submit(
         "cast_bf16_storage",
         device,
         dims,
-        move || format!("BF16 storage, store {store}"),
-        move |engine, ids| engine.cast_bf16_storage(ids.get(id)?, store),
+        move || format!("BF16 storage, {how:?}"),
+        move |engine, ids| engine.cast_bf16_storage(ids.get(id)?, how),
     )
 }
 
@@ -313,7 +316,7 @@ pub(crate) fn upload_bits(
     rows: usize,
     cols: usize,
     elem: Elem,
-) -> BufferId {
+) -> BufferName {
     if !note::from_host(device, bytemuck::cast_slice(&bits)) {
         crate::traffic::uploaded(rows, cols);
         crate::report::uploaded(rows, cols);
@@ -335,7 +338,7 @@ pub(crate) fn upload_bits(
 /// Download any buffer's datums as bits.
 pub(crate) fn try_download_bits(
     device: TtDevice,
-    id: BufferId,
+    id: BufferName,
     rows: usize,
     cols: usize,
 ) -> Result<Vec<u32>, TtError> {
@@ -359,7 +362,7 @@ pub(crate) fn try_download_bits(
 /// Download. `rows` and `cols` are the buffer's, for the traffic count.
 pub(crate) fn try_download(
     device: TtDevice,
-    id: BufferId,
+    id: BufferName,
     rows: usize,
     cols: usize,
 ) -> Result<Vec<f32>, TtError> {
@@ -381,30 +384,25 @@ pub(crate) fn try_download(
 }
 
 /// Free, without waiting; nothing to do if the device has gone.
-pub(crate) fn free(device: TtDevice, id: BufferId) {
+pub(crate) fn free(device: TtDevice, id: BufferName) {
     forget(id);
     send_free(device, id);
 }
 
-pub(crate) fn zeros(
-    device: TtDevice,
-    dims: [usize; 2],
-    elem: Elem,
-    bf16: bool,
-) -> (BufferId, [usize; 2]) {
+pub(crate) fn zeros(device: TtDevice, dims: [usize; 2], elem: Elem) -> (BufferName, [usize; 2]) {
     submit(
         "zeros",
         device,
         dims,
         || "native initialization".into(),
-        move |engine, _| engine.zeros_dram(dims, elem, bf16),
+        move |engine, _| engine.zeros_dram(dims, elem),
     )
 }
 
 /// [`PlacementOps::place_split`] for buffer `id`, waited for.
 pub(crate) fn place_split(
     device: TtDevice,
-    id: BufferId,
+    id: BufferName,
     dim: usize,
     segments: Vec<(usize, usize)>,
 ) -> Result<(), TtError> {
@@ -417,7 +415,7 @@ pub(crate) fn place_split(
 /// [`PlacementOps::place_experts`] for buffer `id`, waited for.
 pub(crate) fn place_experts(
     device: TtDevice,
-    id: BufferId,
+    id: BufferName,
     dim: usize,
     experts: usize,
 ) -> Result<(), TtError> {
@@ -428,7 +426,7 @@ pub(crate) fn place_experts(
 }
 
 /// [`PlacementOps::place_heads`] for buffer `id`, waited for.
-pub(crate) fn place_heads(device: TtDevice, id: BufferId, unit: usize) -> Result<(), TtError> {
+pub(crate) fn place_heads(device: TtDevice, id: BufferName, unit: usize) -> Result<(), TtError> {
     try_run(device, move |engine, ids| {
         ids.healthy()?;
         engine.place_heads(ids.get(id)?, unit)
@@ -459,11 +457,21 @@ mod tests {
         })
         .unwrap();
         // An op on a buffer this attachment never made fails, asynchronously.
-        let (broken, _) = cast_float(device, 999_999_999, [1, 1], true);
+        let (broken, _) = cast_float(
+            device,
+            BufferName::of_number(999_999_999),
+            [1, 1],
+            Float::Bf16,
+        );
         let read = try_download_bf16(device, broken, 1, 1).unwrap_err();
         assert!(read.to_string().contains("outlived"), "{read}");
         // Another buffer's read is refused by the failure, not by itself.
-        let (other, _) = cast_float(device, 999_999_998, [1, 1], true);
+        let (other, _) = cast_float(
+            device,
+            BufferName::of_number(999_999_998),
+            [1, 1],
+            Float::Bf16,
+        );
         let err = try_download_bf16(device, other, 1, 1).unwrap_err();
         assert!(matches!(err.root(), TtError::StaleTensor { .. }), "{err:?}");
         drop(guard);

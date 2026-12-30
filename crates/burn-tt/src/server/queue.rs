@@ -9,7 +9,7 @@ use crate::server::engine::CaptureOps;
 use crate::server::ids::{name, Ids};
 use crate::server::note;
 use crate::server::serve::{guarded, Job, Poison};
-use crate::server::{BufferId, Engine};
+use crate::server::{BufferId, BufferName, Engine};
 use crate::TtDevice;
 
 /// Run `job` on `device`'s engine and wait for it.
@@ -138,7 +138,7 @@ pub(crate) fn keep_past_capture(device: TtDevice, on: bool) {
 
 /// Queue the free of the caller's buffer `id`, without waiting; nothing to do if the device has
 /// gone.
-pub(super) fn send_free(device: TtDevice, id: BufferId) {
+pub(super) fn send_free(device: TtDevice, id: BufferName) {
     if note::made_here(id) {
         return;
     }
@@ -182,7 +182,7 @@ pub(super) fn submit(
     dims: [usize; 2],
     what: impl FnOnce() -> String + Send + 'static,
     op: impl FnOnce(&mut dyn Engine, &Ids) -> Result<(BufferId, [usize; 2]), TtError> + Send + 'static,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     if note::noting() {
         let noted = note::submitted(kind, device, &[dims], what, |e, ids| op(e, ids).map(drop));
         return (noted[0], dims);
@@ -218,13 +218,13 @@ pub(super) fn submit_many(
     op: impl FnOnce(&mut dyn Engine, &Ids) -> Result<Vec<(BufferId, [usize; 2])>, TtError>
         + Send
         + 'static,
-) -> Vec<(BufferId, [usize; 2])> {
+) -> Vec<(BufferName, [usize; 2])> {
     if note::noting() {
         let noted = note::submitted(kind, device, &dims, what, |e, ids| op(e, ids).map(drop));
         return noted.into_iter().zip(dims).collect();
     }
     note::sent(device, kind, &dims);
-    let named: Vec<(BufferId, [usize; 2])> = dims.iter().map(|&d| (name(d), d)).collect();
+    let named: Vec<(BufferName, [usize; 2])> = dims.iter().map(|&d| (name(d), d)).collect();
     let makes = named.clone();
     let job = move |engine: &mut dyn Engine, ids: &mut Ids| {
         let made = op(engine, ids).and_then(|got| {

@@ -39,7 +39,7 @@ fn lanes(seed: u32) -> Vec<u32> {
         .collect()
 }
 
-fn run(kind: u32, scalar: u32, rows: &[(u32, &[u32])]) -> Vec<u32> {
+fn run(kind: SfpuOp, scalar: u32, rows: &[(u32, &[u32])]) -> Vec<u32> {
     let (_, math) = program(kind, f32::from_bits(scalar)).unwrap();
     let mut v = Vector::new();
     for (row, data) in rows {
@@ -53,16 +53,16 @@ fn run(kind: u32, scalar: u32, rows: &[(u32, &[u32])]) -> Vec<u32> {
 #[test]
 fn signatures_and_operands() {
     use crate::tensor::Elem::{Bool, I32};
-    let sig = |k| (elems(k).inputs.to_vec(), elems(k).out);
+    let sig = |k: SfpuOp| (k.sig().inputs.to_vec(), k.sig().out);
     assert_eq!(sig(INT_MASK_FILL), (vec![I32, Bool], I32));
     assert_eq!(sig(BOOL_MASK_FILL), (vec![Bool, Bool], Bool));
     assert_eq!(sig(INT_MASK_WHERE), (vec![I32, Bool, I32], I32));
     assert_eq!(sig(BOOL_MASK_WHERE), (vec![Bool, Bool, Bool], Bool));
     assert_eq!(sig(INT_ABS), (vec![I32], I32));
-    assert_eq!(operands(INT_ABS), Some(Operands::Unary));
-    assert_eq!(operands(INT_MASK_FILL), Some(Operands::Binary));
-    assert_eq!(operands(INT_MASK_WHERE), Some(Operands::Ternary));
-    assert!(broadcasts(INT_MASK_FILL) && broadcasts(BOOL_MASK_FILL));
+    assert_eq!(INT_ABS.operands(), Operands::Unary);
+    assert_eq!(INT_MASK_FILL.operands(), Operands::Binary);
+    assert_eq!(INT_MASK_WHERE.operands(), Operands::Ternary);
+    assert!(INT_MASK_FILL.broadcasts() && BOOL_MASK_FILL.broadcasts());
 }
 
 /// `|x|` wraps: `i32::MIN` stays itself, every other lane is `wrapping_abs`, whatever its bits

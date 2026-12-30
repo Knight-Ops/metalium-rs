@@ -55,7 +55,7 @@ pub enum TtError {
     AlreadyAttached { device: TtDevice, auto: bool },
     /// A tensor that outlived the attachment it was made in, or the note of a traced training step
     /// ([`TracedTrainingStep`](crate::TracedTrainingStep)), which computes nothing.
-    StaleTensor { id: u64 },
+    StaleTensor { id: crate::server::BufferName },
     /// The device's server thread panicked while running a job.
     ServerPanicked { device: TtDevice, message: String },
     /// `cause`, while running `what` on `device`: how an asynchronous op's

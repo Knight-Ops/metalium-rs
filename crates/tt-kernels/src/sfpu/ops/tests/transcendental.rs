@@ -13,7 +13,7 @@ fn ulps(got: f32, want: f64) -> f64 {
 
 /// Every input's result within `bound` of the exact value, relative (the
 /// bound derived on the program); the worst case is reported in ulps.
-fn sweep(kind: u32, xs: impl Iterator<Item = f32>, exact: fn(f64) -> f64, bound: f64) {
+fn sweep(kind: SfpuOp, xs: impl Iterator<Item = f32>, exact: fn(f64) -> f64, bound: f64) {
     let xs: Vec<f32> = xs.collect();
     let mut worst = (0.0, 0.0f32);
     for chunk in xs.chunks(1024) {
@@ -887,9 +887,9 @@ fn every_approximation_keeps_a_nan_of_either_sign() {
     let a: Vec<f32> = (0..1024)
         .map(|i| f32::from_bits(nans[i % nans.len()]))
         .collect();
-    for kind in (0x100..=kind_sfpu::LAST)
-        .filter(|&k| accuracy(k) == Accuracy::Approximate && operands(k) == Some(Operands::Unary))
-    {
+    let of_one = |op: &&SfpuOp| op.operands() == Operands::Unary;
+    let approximate = |op: &&SfpuOp| op.accuracy() == Accuracy::Approximate;
+    for &kind in SfpuOp::ALL.iter().filter(approximate).filter(of_one) {
         let got = reference(kind, 0.5, &a, None, 32, 32);
         for (i, g) in got.iter().enumerate() {
             assert!(

@@ -2,7 +2,7 @@
 
 use crate::error::TtError;
 use crate::server::engine::ReduceOps;
-use crate::server::{BufferId, DramBuffers};
+use crate::server::{BufferId, DramBuffers, NormBlocks};
 use crate::tp::run::Map;
 use crate::tp::{Placed, TpEngine};
 use tt_device::Transport;
@@ -108,24 +108,20 @@ where
         gamma: Option<BufferId>,
         group: usize,
         eps: f32,
-        bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let out = if bf16 { Elem::BF16 } else { Elem::F32 };
         self.rep_op("rms_norm_grouped", |bf, s, m| {
-            bf.rms_norm_grouped(s, m.id(a)?, m.opt(gamma)?, group, eps, out)
+            bf.rms_norm_grouped(s, m.id(a)?, m.opt(gamma)?, group, eps, Elem::F32)
         })
     }
     fn rms_norm_blocks(
         &mut self,
         src: BufferId,
-        rows: usize,
-        width: usize,
-        at: Vec<[usize; 2]>,
+        of: &NormBlocks,
         gamma: Option<BufferId>,
         eps: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.rep_op("rms_norm_blocks", |bf, s, m| {
-            bf.rms_norm_blocks(s, m.id(src)?, rows, width, &at, m.opt(gamma)?, eps)
+            bf.rms_norm_blocks(s, m.id(src)?, of, m.opt(gamma)?, eps)
         })
     }
     fn scan(

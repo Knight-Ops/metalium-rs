@@ -11,6 +11,7 @@ use tt_isa::noc::ChipId;
 use tt_kernels::kind;
 use tt_kernels::session::{check_replay_records, Session, Spread, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_kernels::trace::TraceId;
 
@@ -98,7 +99,7 @@ fn replay(s: &mut Session<Uncounted>, id: TraceId) -> u64 {
     ASKED.get() - before
 }
 
-fn op(kind: u32) -> Eltwise {
+fn op(kind: SfpuOp) -> Eltwise {
     Eltwise {
         kind,
         scalar: 0.0,

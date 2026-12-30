@@ -22,7 +22,7 @@
 //!
 //! - **A row sum**: `sum_dim` over the second-to-last dimension of a tensor whose earlier
 //!   dimensions are 1 (the rows of one tile row at a decode row) is a link
-//!   ([`sfpu_chain::SUM_ROWS`]), its rows read at execution; the links after it are on its row,
+//!   ([`DagOp::SumRows`]), its rows read at execution; the links after it are on its row,
 //!   their operands rows too. A depthwise convolution's `(window taps).sum_dim(1)` and its tail.
 //! - **A column**: an addition, subtraction or product may read an operand that is a column of
 //!   the graph's tensors (`[.., 1]`), as a separate op broadcasts it.
@@ -65,9 +65,9 @@ use burn_ir::{
 };
 use serde::{Deserialize, Serialize};
 use tt_kernels::kind;
-use tt_kernels::sfpu::chain::{self as sfpu_chain, Graph, Link, Src};
+use tt_kernels::sfpu::chain::{self as sfpu_chain, Graph, Link, LinkOp, Src};
 use tt_kernels::sfpu::ops::kind_sfpu;
-use tt_kernels::sfpu::Scope;
+use tt_kernels::sfpu::{Scope, SfpuOp};
 
 use super::chain::{scalar_ref, ChainFuser, ChainKind, Expect, ScalarRef, SILU_MUL};
 use super::TtOptimization;
@@ -79,15 +79,34 @@ pub enum LinkScalar {
     None,
     Of(ScalarRef),
     Negated(ScalarRef),
-    /// A row sum's: its operand's rows, read at execution.
-    Rows,
+}
+
+/// What a link computes ([`LinkOp`], what it takes of the stream not read yet).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum DagOp {
+    Each(#[serde(with = "by_number")] SfpuOp, LinkScalar),
+    /// A row sum, of its operand's rows.
+    SumRows,
+}
+
+/// An operation in a fuser's saved state: its number.
+mod by_number {
+    use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
+    use tt_kernels::sfpu::SfpuOp;
+
+    pub fn serialize<S: Serializer>(op: &SfpuOp, to: S) -> Result<S::Ok, S::Error> {
+        op.number().serialize(to)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<SfpuOp, D::Error> {
+        SfpuOp::try_from(u32::deserialize(from)?).map_err(D::Error::custom)
+    }
 }
 
 /// A link as the fuser saw it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DagLink {
-    pub kind: u32,
-    pub scalar: LinkScalar,
+    pub op: DagOp,
     pub args: Vec<DagSrc>,
     /// Its result as the stream names it (its real shape at execution).
     pub out: TensorIr,
@@ -370,11 +389,11 @@ impl State {
         true
     }
 
-    /// `kind` over `args` making `out`, if the forms hold: a row sum of a whole tensor whose
+    /// `op` over `args` making `out`, if the forms hold: a row sum of a whole tensor whose
     /// dimensions before the summed one are 1, once; after it, rows alone; otherwise whole
     /// tensors, an addition, subtraction or product reading one column among them.
-    fn link(&mut self, kind: u32, scalar: LinkScalar, args: &[&TensorIr], out: &TensorIr) -> bool {
-        let sum = kind == sfpu_chain::SUM_ROWS;
+    fn link(&mut self, op: DagOp, args: &[&TensorIr], out: &TensorIr) -> bool {
+        let sum = op == DagOp::SumRows;
         self.set_full(if sum { args[0] } else { out });
         let Some(out_form) = self.form_of(out) else {
             return false;
@@ -411,11 +430,12 @@ impl State {
                 .all(|(a, &f)| f != Form::Full || a.shape == out.shape);
             let blocks = forms.contains(&Form::Blocks);
             let split = self.split.as_ref().is_some_and(|v| v.shape == out.shape);
+            let takes_column = matches!(op, DagOp::Each(kind::ADD | kind::SUB | kind::MUL, _));
             out_form == Form::Full
                 && whole
                 && (!blocks || split)
                 && forms.iter().all(|&f| f != Form::Row)
-                && (cols == 0 || (cols == 1 && matches!(kind, kind::ADD | kind::SUB | kind::MUL)))
+                && (cols == 0 || (cols == 1 && takes_column))
         };
         if !ok {
             return false;
@@ -433,13 +453,27 @@ impl State {
             }
         }
         self.links.push(DagLink {
-            kind,
-            scalar,
+            op,
             args: srcs,
             out: out.clone(),
         });
         self.summed |= sum;
         true
+    }
+
+    /// [`State::link`] of an operation without a scalar.
+    fn plain(&mut self, kind: SfpuOp, args: &[&TensorIr], out: &TensorIr) -> bool {
+        self.link(DagOp::Each(kind, LinkScalar::None), args, out)
+    }
+
+    /// [`State::link`] of an operation with one, `as_link` how it is taken.
+    fn with_scalar(
+        &mut self,
+        kind: SfpuOp,
+        as_link: fn(ScalarRef) -> LinkScalar,
+        ScalarOpIr { lhs, rhs, out }: &ScalarOpIr,
+    ) -> bool {
+        scalar_ref(rhs).is_some_and(|s| self.link(DagOp::Each(kind, as_link(s)), &[lhs], out))
     }
 
     /// Takes `operation` as a link (or a cast's alias, or a drop), or returns `false`: the
@@ -477,37 +511,25 @@ impl State {
             }
             OperationIr::NumericFloat(_, n) => match n {
                 NumericOperationIr::Add(BinaryOpIr { lhs, rhs, out }) => {
-                    self.link(kind::ADD, LinkScalar::None, &[lhs, rhs], out)
+                    self.plain(kind::ADD, &[lhs, rhs], out)
                 }
                 NumericOperationIr::Sub(BinaryOpIr { lhs, rhs, out }) => {
-                    self.link(kind::SUB, LinkScalar::None, &[lhs, rhs], out)
+                    self.plain(kind::SUB, &[lhs, rhs], out)
                 }
                 NumericOperationIr::Mul(BinaryOpIr { lhs, rhs, out }) => {
-                    self.link(kind::MUL, LinkScalar::None, &[lhs, rhs], out)
+                    self.plain(kind::MUL, &[lhs, rhs], out)
                 }
-                NumericOperationIr::AddScalar(ScalarOpIr { lhs, rhs, out }) => {
-                    match scalar_ref(rhs) {
-                        Some(s) => self.link(kind::ADD_SCALAR, LinkScalar::Of(s), &[lhs], out),
-                        None => false,
-                    }
+                NumericOperationIr::AddScalar(o) => {
+                    self.with_scalar(kind::ADD_SCALAR, LinkScalar::Of, o)
                 }
-                NumericOperationIr::SubScalar(ScalarOpIr { lhs, rhs, out }) => {
-                    match scalar_ref(rhs) {
-                        Some(s) => self.link(kind::ADD_SCALAR, LinkScalar::Negated(s), &[lhs], out),
-                        None => false,
-                    }
+                NumericOperationIr::SubScalar(o) => {
+                    self.with_scalar(kind::ADD_SCALAR, LinkScalar::Negated, o)
                 }
-                NumericOperationIr::MulScalar(ScalarOpIr { lhs, rhs, out }) => {
-                    match scalar_ref(rhs) {
-                        Some(s) => self.link(kind::MUL_SCALAR, LinkScalar::Of(s), &[lhs], out),
-                        None => false,
-                    }
+                NumericOperationIr::MulScalar(o) => {
+                    self.with_scalar(kind::MUL_SCALAR, LinkScalar::Of, o)
                 }
-                NumericOperationIr::DivScalar(ScalarOpIr { lhs, rhs, out }) => {
-                    match scalar_ref(rhs) {
-                        Some(s) => self.link(kind_sfpu::DIV_SCALAR, LinkScalar::Of(s), &[lhs], out),
-                        None => false,
-                    }
+                NumericOperationIr::DivScalar(o) => {
+                    self.with_scalar(kind_sfpu::DIV_SCALAR, LinkScalar::Of, o)
                 }
                 NumericOperationIr::SumDim(burn_ir::ReduceDimOpIr {
                     input, out, axis, ..
@@ -515,13 +537,13 @@ impl State {
                     && input.shape.num_dims() >= 2
                     && *axis == input.shape.num_dims() - 2 =>
                 {
-                    self.link(sfpu_chain::SUM_ROWS, LinkScalar::Rows, &[input], out)
+                    self.link(DagOp::SumRows, &[input], out)
                 }
                 _ => false,
             },
             OperationIr::Float(_, f) => {
-                let unary = |k: u32, UnaryOpIr { input, out }: &UnaryOpIr, s: &mut State| {
-                    s.link(k, LinkScalar::None, &[input], out)
+                let unary = |k: SfpuOp, UnaryOpIr { input, out }: &UnaryOpIr, s: &mut State| {
+                    s.plain(k, &[input], out)
                 };
                 match f {
                     FloatOperationIr::Exp(u) => unary(kind_sfpu::EXP, u, self),
@@ -566,7 +588,7 @@ impl State {
         }
         let args: Vec<&TensorIr> = m.inputs.iter().collect();
         let base = self.ops;
-        if !self.link(kind, LinkScalar::None, &args, &m.out) {
+        if !self.plain(kind, &args, &m.out) {
             return false;
         }
         self.drops.extend(m.drops.iter().map(|d| base + d));
@@ -606,13 +628,18 @@ impl State {
     }
 }
 
+/// `kind` with its scalar, as a link.
+fn each(kind: SfpuOp, scalar: f32) -> LinkOp {
+    LinkOp::Each(kind, [scalar, 0.0].map(Into::into))
+}
+
 impl DagMatch {
     /// The graph for [`sfpu_chain::plan`], scalars bound (`None` where one is missing or a
     /// recognised `sigmoid`'s is not the value it must be), a row sum's rows `rows(link)`.
     pub fn graph(
         &self,
         lookup: impl Fn(u64) -> Option<burn_ir::ScalarIr>,
-        rows: impl Fn(usize) -> Option<f32>,
+        rows: impl Fn(usize) -> Option<u32>,
     ) -> Option<Graph> {
         let value = |s: ScalarRef| -> Option<f64> {
             match s {
@@ -628,25 +655,30 @@ impl DagMatch {
                 return None;
             }
         }
-        let mut scalars = Vec::new();
-        for (j, l) in self.links.iter().enumerate() {
-            // The scalar converted as the backend's ops convert it (`to_f64() as f32`), negated
-            // for `sub_scalar` after.
-            scalars.push(match l.scalar {
+        // The scalar converted as the backend's ops convert it (`to_f64() as f32`), negated
+        // for `sub_scalar` after.
+        let scalar = |s: LinkScalar| {
+            Some(match s {
                 LinkScalar::None => 0.0,
                 LinkScalar::Of(s) => value(s)? as f32,
                 LinkScalar::Negated(s) => -(value(s)? as f32),
-                LinkScalar::Rows => rows(j)?,
-            });
-        }
-        Some(self.graph_with(|j| scalars[j]))
+            })
+        };
+        let bound = |(j, l): (usize, &DagLink)| {
+            Some(match l.op {
+                DagOp::Each(kind, s) => each(kind, scalar(s)?),
+                DagOp::SumRows => LinkOp::SumRows { rows: rows(j)? },
+            })
+        };
+        let ops: Option<Vec<LinkOp>> = self.links.iter().enumerate().map(bound).collect();
+        Some(self.graph_of(ops?))
     }
 
-    /// The graph with `scalar(link)` as each link's scalar.
-    fn graph_with(&self, scalar: impl Fn(usize) -> f32) -> Graph {
-        let link = |(j, l): (usize, &DagLink)| {
+    /// The graph, its links computing `ops`.
+    fn graph_of(&self, ops: Vec<LinkOp>) -> Graph {
+        let link = |(op, l): (LinkOp, &DagLink)| {
             let args = l.args.iter().map(|&a| a.into()).collect();
-            Link::new(l.kind, [scalar(j), 0.0], args)
+            Link { op, args }
         };
         let output = |(_, src): &(TensorIr, DagSrc)| match src {
             DagSrc::Link(k) => Some(*k),
@@ -654,15 +686,19 @@ impl DagMatch {
         };
         Graph {
             inputs: self.inputs.len(),
-            links: self.links.iter().enumerate().map(link).collect(),
+            links: ops.into_iter().zip(&self.links).map(link).collect(),
             outputs: self.outputs.iter().filter_map(output).collect(),
         }
     }
 
     /// The ops the graph runs as, estimated with every chain fitting its slot.
     fn estimated_ops(&self) -> usize {
-        let graph = self.graph_with(|_| 1.0);
-        sfpu_chain::plan_with(&graph, |c| c.code(Scope::TILE).map(|_| 0)).len()
+        let any = |l: &DagLink| match l.op {
+            DagOp::Each(kind, _) => each(kind, 1.0),
+            DagOp::SumRows => LinkOp::SumRows { rows: 1 },
+        };
+        let graph = self.graph_of(self.links.iter().map(any).collect());
+        sfpu_chain::plan_with(&graph, |c| c.code(Scope::TILE).map(drop)).len()
     }
 }
 

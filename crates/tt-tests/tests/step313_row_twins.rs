@@ -41,7 +41,7 @@ use burn_tt::storage::{StorageBackend, StorageFormat, TensorStorageExt};
 use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
-use tt_kernels::sfpu::chain::{self, Chain, Link, Src, SUM_ROWS};
+use tt_kernels::sfpu::chain::{self, Chain, Link, Src};
 use tt_kernels::tensor::{self, DramTensor, Eltwise};
 use tt_kernels::trace::OpRecord;
 use tt_tests::tp::fractions;
@@ -124,7 +124,7 @@ fn norm<T: tt_device::Transport>(s: &mut Session<T>, a: &DramTensor) -> Vec<u32>
 fn window() -> Eltwise {
     let links = vec![
         Link::new(kind::MUL, [0.0, 0.0], vec![Src::Input(0), Src::Input(1)]),
-        Link::new(SUM_ROWS, [4.0, 0.0], vec![Src::Link(0)]),
+        Link::sum_rows(4, Src::Link(0)),
     ];
     Eltwise {
         kind: chain::intern(Chain::new(2, links).unwrap()).unwrap(),

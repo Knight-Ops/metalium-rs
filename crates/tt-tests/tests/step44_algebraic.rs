@@ -19,6 +19,7 @@ use tt_kernels::session::{PowExponent, Session, TileChoice};
 use tt_kernels::sfpu::ops::{
     kind_sfpu::*, pow_bound, pow_reference, reference_op, Broadcast, LOG1P_BOUND, RSQRT_BOUND,
 };
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise};
 use tt_tests::backend::GATE_TILE;
 use tt_ttsim::fork_scope;
@@ -135,7 +136,7 @@ fn same(got: &[f32], model: &[f32], what: &str) {
     }
 }
 
-fn unary<T: tt_device::Transport>(s: &mut Session<T>, kind: u32, a: &DramTensor) -> Vec<f32> {
+fn unary<T: tt_device::Transport>(s: &mut Session<T>, kind: SfpuOp, a: &DramTensor) -> Vec<f32> {
     let op = Eltwise {
         kind,
         scalar: 0.0,

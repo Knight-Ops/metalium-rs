@@ -22,6 +22,7 @@
 use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
@@ -93,7 +94,7 @@ fn mm<T: tt_device::Transport>(s: &mut Session<T>, a: &DramTensor, b: &DramTenso
 
 fn ew<T: tt_device::Transport>(
     s: &mut Session<T>,
-    kind: u32,
+    kind: SfpuOp,
     a: &DramTensor,
     b: &DramTensor,
 ) -> DramTensor {

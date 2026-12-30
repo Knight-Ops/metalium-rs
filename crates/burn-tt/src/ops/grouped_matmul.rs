@@ -4,6 +4,7 @@
 use super::card_op::{callers_numerics, card_op, float, int, under};
 use super::routed_matmul::{blocks_product, product_by_ids};
 use super::*;
+use crate::server::{GroupedMoe, GroupedProduct};
 use tt_kernels::tensor::Routed;
 
 /// A chunk's route table on the card (`Session::route_pages`): the pages of up to 32
@@ -105,13 +106,14 @@ pub fn matmul_grouped<B: burn_backend::Backend>(
 ) -> Option<burn_tensor::Tensor<B, 2>> {
     let [rows, _] = a.dims();
     let n = grouped_cols(a, b, pid, block, mode)?;
+    let of = GroupedProduct { block, mode, skip };
     let made = card_op(
         "burn-tt:matmul_grouped",
         [float(a.clone())?, float(b.clone())?, int(pid.clone())],
         [(&[rows, n], DType::F32)],
         move |x| {
             product_by_ids(x, "matmul_grouped", |device, [a, b, pid]| {
-                crate::server::matmul_grouped(device, a, b, pid, block, mode, skip)
+                crate::server::matmul_grouped(device, a, b, pid, of)
             })
         },
     );
@@ -171,6 +173,7 @@ pub fn matmul_grouped_dense<B: burn_backend::Backend>(
 ) -> Option<DenseRows<B>> {
     let [rows, _] = a.dims();
     let cols = grouped_cols(a, b, pid, block, mode)?;
+    let of = GroupedProduct { block, mode, skip };
     let dims = slot_dims(rows, cols);
     let made = card_op(
         "burn-tt:matmul_grouped_dense",
@@ -178,8 +181,7 @@ pub fn matmul_grouped_dense<B: burn_backend::Backend>(
         [(&dims, DType::F32)],
         move |x| {
             product_by_ids(x, "matmul_grouped_dense", |device, [a, b, pid]| {
-                let made =
-                    crate::server::matmul_grouped_dense(device, a, b, pid, block, mode, skip);
+                let made = crate::server::matmul_grouped_dense(device, a, b, pid, of);
                 debug_assert_eq!(made.1, dims);
                 made
             })
@@ -283,18 +285,22 @@ fn expert_stage(
         return None;
     }
     let [gate, up, down] = weights.map(|w| w.buffer.id);
-    let (id, made) = crate::server::moe_grouped_fused(
-        device,
-        x.buffer.id,
-        page_rows.buffer.id,
-        wp.buffer.id,
+    let of = GroupedMoe {
+        x: x.buffer.id,
+        page_rows: page_rows.buffer.id,
+        wp: wp.buffer.id,
         gate,
         up,
         down,
-        pid.buffer.id,
+        pid: pid.buffer.id,
         block,
         skip,
-    );
+        hidden: match crate::numerics::reorders(device) {
+            true => Elem::BF16,
+            false => Elem::F32,
+        },
+    };
+    let (id, made) = crate::server::moe_grouped_fused(device, of);
     debug_assert_eq!(made, dims);
     crate::report::made(true);
     Some([device_result(device, id, made)])

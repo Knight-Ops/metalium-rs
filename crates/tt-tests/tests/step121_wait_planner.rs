@@ -28,6 +28,7 @@ use tt_kernels::sfpu::kernel::{self, Operands};
 use tt_kernels::sfpu::ops::{self, kind_sfpu, Broadcast};
 use tt_kernels::sfpu::reduce::{self, Axis, ReduceOp};
 use tt_kernels::sfpu::scan::{self, ScanOp};
+use tt_kernels::sfpu::SfpuOp;
 
 /// A program the corpus checked, and what the checker said.
 struct Checked {
@@ -167,8 +168,7 @@ fn corpus() -> Vec<Checked> {
     }
 
     // SFPU element-wise: every kind that has a program, each broadcast form.
-    let kinds = (1..=tt_kernels::kind::LAST).chain(0x100..=kind_sfpu::LAST);
-    for kind in kinds {
+    for &kind in SfpuOp::ALL {
         for (bcast, name) in [
             (Broadcast::None, ""),
             (Broadcast::Row, " row"),
@@ -425,9 +425,7 @@ fn the_block_table_is_the_specification_s() {
 // Negative controls: remove a required wait from a real program.
 
 fn sfpu_unary_roles() -> [Vec<Instruction>; 3] {
-    let (operands, code) = ops::code_for(kind_sfpu::LAST.min(0x100), [0.5, 2.0], Broadcast::None)
-        .or_else(|| ops::code_for(5, [0.0, 0.0], Broadcast::None))
-        .unwrap();
+    let (operands, code) = ops::code_for(kind_sfpu::RECIP, [0.5, 2.0], Broadcast::None).unwrap();
     let layout = kernel::plan_layout(2, operands).unwrap();
     sfpu_roles(&layout, operands, &code)
 }
@@ -559,7 +557,7 @@ fn a_multiply_add_followed_by_a_case_stalling_misses_needs_its_nop() {
     // Find a real SFPU program with an SFPMAD-family instruction followed by an
     // SFPNOP the builder inserted, and remove the NOP.
     let mut found = None;
-    for kind in 1..=0x1f0 {
+    for &kind in SfpuOp::ALL {
         let Some((_, code)) = ops::code_for(kind, [0.5, 2.0], Broadcast::None) else {
             continue;
         };
@@ -638,8 +636,8 @@ fn an_unpacker_write_read_by_sfpload_in_one_thread_needs_its_wait() {
 #[test]
 fn how_push_bound_are_the_sfpu_math_programs() {
     const CYCLES_PER_WORD: f64 = 2.8;
-    let mut rows: Vec<(u32, usize, usize, f64)> = Vec::new();
-    for kind in (1..=tt_kernels::kind::LAST).chain(0x100..=kind_sfpu::LAST) {
+    let mut rows: Vec<(SfpuOp, usize, usize, f64)> = Vec::new();
+    for &kind in SfpuOp::ALL {
         let Some((_, code)) = ops::code_for(kind, [0.5, 2.0], Broadcast::None) else {
             continue;
         };
@@ -705,19 +703,18 @@ fn per_kind_push_table() {
         ("col", Broadcast::Col, 32),
         ("rows1", Broadcast::None, 1),
     ];
-    // The original range, then the integer, rounding and index kinds and the fused ones past it.
-    for kind in (1..=tt_kernels::kind::LAST).chain(0x100..=0x1ff) {
+    for &kind in SfpuOp::ALL {
         for (form, bcast, rows) in forms {
             let Some((operands, code)) = ops::code_for_rows(kind, [0.5, 2.0], bcast, rows) else {
                 continue;
             };
-            if rows < 32 && !ops::row_limited_at(kind, rows) {
+            if rows < 32 && !kind.row_limited_at(rows) {
                 continue;
             }
             let words = |c: &Code| c.expand().iter().map(|i| i.word()).collect::<Vec<u32>>();
             let scalar_free = ops::code_for_rows(kind, [0.75, 3.0], bcast, rows)
                 .is_some_and(|(_, other)| words(&other) == words(&code));
-            let staged = rows == 32 && ops::is_staged(kind);
+            let staged = rows == 32 && kind.is_staged();
             let pushed = code.expand().len();
             let stored = code.stored().map_or(0, |(w, _)| w.len());
             let backend_words = backend_of_code(&code).len();

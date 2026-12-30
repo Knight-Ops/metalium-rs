@@ -286,7 +286,6 @@ chain (a - b) (a + b) [F32, F32]->F32 Exact Some(Binary) broadcasts limited 31
   whole 4cde7ae17b515948 rows 2ee323ca781a3c36 forced 7dc6941537a6482c bf16 ce93d4bba51b94f6 col0 f01d89bcfbd8c514 nonpositive 51a9e990210ba311 in-place c7711968b780b1b1 roles d54708edee3963ff results a86b28d75dc34ec1
 chain sum(a b) + c [F32, F32, F32]->F32 Exact Some(Ternary) limited 31
   whole ddc727bf38fca25e rows b7b02ecefef5cc91 forced 6d1dcc4c149df323 bf16 1130fa40ab15e820 col0 b0a18812206de750 nonpositive 9dc0894d299bddda in-place c7711968b780b1b1 roles 011fe4a2021a480d results 42d3380221397244
-no operation 3a9510775b737dcc
 kernel Unary 1bf52faff2419801
 kernel Binary 8e1a8d73872cf3e3
 kernel RowBroadcast 648710c0d1e30777

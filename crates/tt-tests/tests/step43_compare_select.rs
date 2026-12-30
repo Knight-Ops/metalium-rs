@@ -13,6 +13,7 @@ use burn::tensor::{activation, Bool, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::{kind_sfpu::*, reference_op, Broadcast};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Pad};
 use tt_tests::backend::GATE_TILE;
 use tt_ttsim::fork_scope;
@@ -214,7 +215,7 @@ fn run<T: tt_device::Transport>(
     got
 }
 
-fn op(kind: u32, scalar: f32, scalar2: f32) -> Eltwise {
+fn op(kind: SfpuOp, scalar: f32, scalar2: f32) -> Eltwise {
     Eltwise {
         kind,
         scalar,
@@ -335,7 +336,7 @@ fn the_unary_ops_are_flex_s() {
             );
             for v in [0.5f32, -0.0, 0.0, f32::NAN, f32::from_bits(1)] {
                 let f = &fa;
-                let cases: [(u32, Vec<u32>); 6] = [
+                let cases: [(SfpuOp, Vec<u32>); 6] = [
                     (EQ_S, bool_bits(f.clone().equal_elem(v))),
                     (NE_S, bool_bits(f.clone().not_equal_elem(v))),
                     (GT_S, bool_bits(f.clone().greater_elem(v))),
@@ -393,7 +394,7 @@ fn comparisons_and_masks_are_flex_s_with_broadcasts() {
             let (fa, fb) = (flex(&av, r, c), flex(&bv, r, c));
             let (frow, fcol) = (flex(&rowv, 1, c), flex(&colv, r, 1));
             type Cmp = fn(Tensor<Flex, 2>, Tensor<Flex, 2>) -> Tensor<Flex, 2, Bool>;
-            let cmps: [(u32, Cmp); 6] = [
+            let cmps: [(SfpuOp, Cmp); 6] = [
                 (EQ, |x, y| x.equal(y)),
                 (NE, |x, y| x.not_equal(y)),
                 (GT, |x, y| x.greater(y)),

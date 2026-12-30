@@ -8,7 +8,7 @@ use std::sync::Arc;
 use burn_backend::TensorMetadata;
 
 use crate::error::TtError;
-use crate::server::{self, BufferId};
+use crate::server::{self, BufferName};
 use crate::tensor::TtTensor;
 use crate::TtDevice;
 
@@ -16,7 +16,7 @@ use crate::TtDevice;
 #[derive(Clone, Copy, Debug)]
 pub struct TileRows {
     device: TtDevice,
-    id: BufferId,
+    id: BufferName,
     at: usize,
     rows: usize,
     cols: usize,
@@ -53,7 +53,7 @@ impl TileRows {
 }
 
 /// The one device of `groups`, and what its server is told of them.
-type Asked = (TtDevice, Vec<Vec<(BufferId, usize, usize)>>);
+type Asked = (TtDevice, Vec<Vec<(BufferName, usize, usize)>>);
 
 fn asked(groups: &[Vec<TileRows>]) -> Result<Option<Asked>, TtError> {
     let mut all = groups.iter().flatten();

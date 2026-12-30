@@ -7,7 +7,8 @@ use burn_backend::ops::FloatTensorOps;
 use burn_backend::{DType, Shape, TensorMetadata};
 use burn_ir::TensorIr;
 use tt_kernels::kind;
-use tt_kernels::sfpu::chain::{self as sfpu_chain, Chain, Graph, Link, Segment, Src};
+use tt_kernels::sfpu::chain::{self as sfpu_chain, Chain, Graph, Link, LinkOp, Segment, Src};
+use tt_kernels::sfpu::SfpuOp;
 
 use super::Run;
 use crate::fusion::count;
@@ -72,12 +73,12 @@ impl Shapes {
     }
 
     /// The rows a row sum over `a` sums.
-    fn rows_of(&self, a: DagSrc) -> Option<f32> {
+    fn rows_of(&self, a: DagSrc) -> Option<u32> {
         let shape = match a {
             DagSrc::Input(k) => &self.inputs[k],
             DagSrc::Link(k) => &self.links[k],
         };
-        Some(shape[shape.len().checked_sub(2)?] as f32)
+        u32::try_from(shape[shape.len().checked_sub(2)?]).ok()
     }
 }
 
@@ -98,7 +99,7 @@ impl Rows {
 
     /// Whether the chain `kind`'s program fits its slot at every row count, of a column too where it may
     /// read one.
-    fn fit(&self, kind: u32) -> bool {
+    fn fit(&self, kind: SfpuOp) -> bool {
         let col = sfpu_chain::get(kind).is_some_and(|c| c.inputs() == 2 && c.reduces().is_none());
         self.0.iter().all(|&r| {
             let at = tt_kernels::tensor::eltwise_rows(kind, r as usize);
@@ -224,10 +225,7 @@ impl Values<'_> {
 
     /// A run of several links as one op, if it takes the operands. `to`: [`chain_op`]'s.
     fn fused(&self, segment: &Segment, to: Option<DType>) -> Option<TtTensor> {
-        if segment.links.len() == 1 {
-            return None;
-        }
-        let kind = segment.kind;
+        let kind = segment.chain?;
         let out = Shape::from(self.shapes.links[segment.links.end - 1].clone());
         let args = self.all(&segment.args);
         let mut blocks = (0..args.len()).filter(|&p| self.is_block(&segment.args[p]));
@@ -253,14 +251,16 @@ impl Values<'_> {
     }
 }
 
-/// `chain` with its operand `k` as operand `to(k)`: its kind.
-fn renumbered(chain: &Chain, to: impl Fn(usize) -> usize) -> Option<u32> {
+/// `chain` with its operand `k` as operand `to(k)`.
+fn renumbered(chain: &Chain, to: impl Fn(usize) -> usize) -> Option<SfpuOp> {
     let operand = |a: &Src| match *a {
         Src::Input(k) => Src::Input(to(k)),
         link => link,
     };
-    let links = chain.links().iter();
-    let links = links.map(|l| Link::new(l.kind, l.scalars(), l.args.iter().map(operand).collect()));
+    let links = chain.links().iter().map(|l| Link {
+        op: l.op,
+        args: l.args.iter().map(operand).collect(),
+    });
     sfpu_chain::intern(Chain::new(chain.inputs(), links.collect()).ok()?)
 }
 
@@ -269,7 +269,7 @@ fn renumbered(chain: &Chain, to: impl Fn(usize) -> usize) -> Option<u32> {
 /// ([`crate::ops::float::float_chain_f32`]); `None` where none holds. `to`: the element type asked
 /// for, which a run of one shape makes itself; another's result is F32.
 fn chain_op(
-    kind: u32,
+    kind: SfpuOp,
     args: &[TtTensor],
     out: Shape,
     to: Option<DType>,
@@ -301,7 +301,7 @@ fn chain_op(
 /// ([`crate::server::eltwise_spread`]), bit for bit the run's links over `args[p]` broadcast.
 /// `None` where that does not hold: the caller runs the links.
 fn chain_spread_op(
-    kind: u32,
+    kind: SfpuOp,
     args: &[TtTensor],
     p: usize,
     block: usize,
@@ -368,30 +368,30 @@ fn block_link_op(link: &Link, args: &[TtTensor], p: usize, split: &Split) -> TtT
         |t: &TtTensor, s: &[usize]| TtBackend::float_reshape(t.clone(), Shape::from(s.to_vec()));
     let column = [&view[..view.len() - 1], &[1]].concat();
     let shaped = |k: usize| reshaped(&args[k], if k == p { &column } else { view });
-    reshaped(&broadcast(link.kind, shaped(0), shaped(1)), whole)
+    reshaped(&broadcast(link.op, shaped(0), shaped(1)), whole)
 }
 
 /// One link as the separate op it stands for: a row sum as `sum_dim` over its rows, a broadcast
 /// addition, subtraction or product as the backend's op, any other on operands of one shape.
 fn link_op(link: &Link, args: &[TtTensor]) -> TtTensor {
     let shape = args[0].shape();
-    if link.kind == sfpu_chain::SUM_ROWS {
+    let LinkOp::Each(kind, scalars) = link.op else {
         return crate::ops::float::float_sum_dim(args[0].clone(), shape.num_dims() - 2);
-    }
+    };
     if args.iter().any(|t| t.shape() != shape) {
-        return broadcast(link.kind, args[0].clone(), args[1].clone());
+        return broadcast(link.op, args[0].clone(), args[1].clone());
     }
     let args: Vec<&TtTensor> = args.iter().collect();
-    crate::ops::float::float_eltwise_f32(link.kind, link.scalars(), &args)
-        .unwrap_or_else(|| panic!("element-wise kind {:#x} refused on F32 operands", link.kind))
+    crate::ops::float::float_eltwise_f32(kind, scalars.map(|s| s.get()), &args)
+        .unwrap_or_else(|| panic!("element-wise kind {:#x} refused on F32 operands", kind))
 }
 
-/// `kind` of `a` and `b`, one of them broadcast: the fuser takes a link that broadcasts only of these.
-fn broadcast(kind: u32, a: TtTensor, b: TtTensor) -> TtTensor {
-    match kind {
-        kind::ADD => TtBackend::float_add(a, b),
-        kind::SUB => TtBackend::float_sub(a, b),
-        kind::MUL => TtBackend::float_mul(a, b),
-        k => panic!("element-wise kind {k:#x} given a broadcast operand"),
+/// `op` of `a` and `b`, one of them broadcast: the fuser takes a link that broadcasts only of these.
+fn broadcast(op: LinkOp, a: TtTensor, b: TtTensor) -> TtTensor {
+    match op {
+        LinkOp::Each(kind::ADD, _) => TtBackend::float_add(a, b),
+        LinkOp::Each(kind::SUB, _) => TtBackend::float_sub(a, b),
+        LinkOp::Each(kind::MUL, _) => TtBackend::float_mul(a, b),
+        op => panic!("{op:?} given a broadcast operand"),
     }
 }

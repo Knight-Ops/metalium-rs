@@ -8,6 +8,7 @@ use super::card_op::{
     int, under,
 };
 use super::*;
+use crate::server::AttentionOperands;
 
 /// Attention with an additive bias and sink logits, a decode step's rows, as one op on the card
 /// (`module::attention_sinks_rows`, `tt_kernels::attention::Softmax::BiasSink`), bit for bit the
@@ -23,7 +24,6 @@ use super::*;
 /// `[b, h, l, dv]` (F32, or BF16 read as they lie), `mask` `[1, 1, 1, l]` (one row for every query
 /// row), `bias` `[b, h, m, l]`, `sink` `[b, h, m, 1]`. `None` on another backend, with attention as
 /// one op turned off, or where the op does not take the shapes or layouts: the caller composes.
-#[allow(clippy::too_many_arguments)]
 pub fn attention_sinks<B: burn_backend::Backend>(
     q: &Tensor<B, 4>,
     k: &Tensor<B, 4>,
@@ -53,7 +53,12 @@ pub fn attention_sinks<B: burn_backend::Backend>(
                 return None;
             }
             let _op = crate::report::enter("attention/sinks", true);
-            let y = module::attention_sinks_rows(q, k, v, mask, bias, sink, scale)?;
+            let y = module::attention_sinks_rows(
+                AttentionOperands { q, k, v, mask },
+                bias,
+                sink,
+                scale,
+            )?;
             crate::report::made(true);
             Some([y])
         },
@@ -196,7 +201,14 @@ pub fn attention_partials<B: burn_backend::Backend>(
             }
             let _op = crate::report::enter("attention/partials", true);
             let blocks = blocks.first();
-            let ys = module::attention_partials_rows(q, k, v, mask, bias, blocks, scale, lb, t)?;
+            let ys = module::attention_partials_rows(
+                AttentionOperands { q, k, v, mask },
+                bias,
+                blocks,
+                scale,
+                lb,
+                t,
+            )?;
             crate::report::made(true);
             Some(ys)
         },
@@ -263,7 +275,12 @@ pub fn attention_online<B: burn_backend::Backend>(
             }
             under(numerics, || {
                 let _op = crate::report::enter("attention/online", true);
-                let y = module::attention_online_rows(q, k, v, mask, scale, lb, t)?;
+                let y = module::attention_online_rows(
+                    AttentionOperands { q, k, v, mask },
+                    scale,
+                    lb,
+                    t,
+                )?;
                 crate::report::made(true);
                 Some([y])
             })

@@ -531,7 +531,7 @@ fn streams_among_ops_without_barriers_between_them_replay_bit_for_bit() {
                 s.matmul_dram_as(&a, b, (route, Fidelity::HiFi2), BUDGET, Elem::F32)
                     .unwrap()
             };
-            let op = |s: &mut Session<_>, kind: u32| {
+            let op = |s: &mut Session<_>, kind: tt_kernels::sfpu::SfpuOp| {
                 let op = Eltwise {
                     scalar2: 0.0,
                     kind,

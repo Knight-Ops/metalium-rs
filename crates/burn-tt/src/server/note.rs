@@ -26,7 +26,7 @@ use tt_kernels::tensor::Eltwise;
 
 use crate::error::TtError;
 use crate::server::ids::{name, Ids};
-use crate::server::{BufferId, Engine};
+use crate::server::{BufferId, BufferName, Engine};
 use crate::TtDevice;
 pub(crate) use engine::Answers;
 use engine::NoteEngine;
@@ -41,7 +41,7 @@ pub(crate) enum Token {
     /// What the step made, counted from its first op.
     Result(usize),
     /// A buffer the step did not make and was not given.
-    Outside(BufferId),
+    Outside(BufferName),
 }
 
 impl Token {
@@ -52,7 +52,7 @@ impl Token {
             Token::Input(i) => (1, i as u64),
             Token::State(i) => (2, i as u64),
             Token::Result(i) => (3, i as u64),
-            Token::Outside(id) => (4, id),
+            Token::Outside(id) => (4, id.number()),
         };
         tag << Self::PLACE | n
     }
@@ -63,7 +63,7 @@ impl Token {
             1 => Some(Token::Input(n as usize)),
             2 => Some(Token::State(n as usize)),
             3 => Some(Token::Result(n as usize)),
-            4 => Some(Token::Outside(n)),
+            4 => Some(Token::Outside(BufferName::of_number(n))),
             _ => None,
         }
     }
@@ -212,7 +212,7 @@ struct Follow {
     /// For each of the note's numbers, which of `numbers` the op reads; `None` has it built in.
     slots: Vec<Option<usize>>,
     /// The buffer of the numbers the ops read (`Engine::numbers`).
-    numbers: Option<BufferId>,
+    numbers: Option<BufferName>,
     reads: bool,
     ops: usize,
     seen: usize,
@@ -290,13 +290,13 @@ pub(super) fn from_host(device: TtDevice, bytes: &[u8]) -> bool {
 }
 
 /// The name in a note of a buffer that the step did not make and was not given.
-pub(super) fn outside(id: BufferId) -> BufferId {
+pub(super) fn outside(id: BufferName) -> BufferId {
     Token::Outside(id).packed()
 }
 
 /// Whether `op` on one operand has a form that reads its number from GDDR.
 fn reads_number(op: &Eltwise) -> bool {
-    op.scalar2 == 0.0 && tt_kernels::sfpu::ops::with_number_read(op.kind).is_some()
+    op.scalar2 == 0.0 && op.kind.with_number_read().is_some()
 }
 
 /// The step being taken with a watch on it: a note or a followed capture. Closed when dropped.
@@ -316,7 +316,7 @@ impl Open {
     }
 
     /// Where the device tensors `ids` come from, kept as what the step leaves ([`Noted::left`]).
-    pub(crate) fn left(&self, ids: impl IntoIterator<Item = BufferId>) {
+    pub(crate) fn left(&self, ids: impl IntoIterator<Item = BufferName>) {
         WATCH.with_borrow_mut(|w| {
             if let Some(Watch::Note(n)) = w {
                 let of = |id| n.ids.get(id).ok().and_then(Token::unpacked);
@@ -367,7 +367,7 @@ impl Drop for Open {
 /// buffers of the step's inputs and state, `answers` the device's to what the step asks about it.
 pub(crate) fn note(
     device: TtDevice,
-    known: impl IntoIterator<Item = (BufferId, Token)>,
+    known: impl IntoIterator<Item = (BufferName, Token)>,
     answers: Answers,
 ) -> Result<Open, TtError> {
     let mut ids = Ids::noting();
@@ -389,7 +389,7 @@ pub(crate) fn follow(
     device: TtDevice,
     noted: Rc<Noted>,
     slots: Vec<Option<usize>>,
-    numbers: Option<BufferId>,
+    numbers: Option<BufferName>,
 ) -> Result<Open, TtError> {
     Open::new(Watch::Follow(Box::new(Follow {
         device,
@@ -406,7 +406,7 @@ pub(crate) fn follow(
 
 /// The slot that the op about to be sent reads its number from, if it does: `(numbers, index)`. `alone` if `op` has
 /// one operand.
-pub(super) fn slot(op: &Eltwise, alone: bool) -> Option<(BufferId, usize)> {
+pub(super) fn slot(op: &Eltwise, alone: bool) -> Option<(BufferName, usize)> {
     WATCH.with_borrow_mut(|w| {
         let Some(Watch::Follow(f)) = w else {
             return None;
@@ -471,7 +471,7 @@ pub(super) fn submitted(
     dims: &[[usize; 2]],
     what: impl FnOnce() -> String,
     op: impl FnOnce(&mut dyn Engine, &Ids) -> Result<(), TtError>,
-) -> Vec<BufferId> {
+) -> Vec<BufferName> {
     with_note(|n| {
         let start = n.noted.text.len();
         let _ = write!(n.noted.text, "{kind} {dims:?}");
@@ -507,7 +507,7 @@ pub(super) fn submitted(
 }
 
 /// Whether the buffer `id`, freed by this thread, is one that its open note made: nothing of the device's.
-pub(super) fn made_here(id: BufferId) -> bool {
+pub(super) fn made_here(id: BufferName) -> bool {
     WATCH.with_borrow_mut(|w| {
         let Some(Watch::Note(n)) = w else {
             return false;

@@ -5,6 +5,7 @@ use super::*;
 use crate::kind;
 use crate::sfpu::interp::Vector;
 use crate::sfpu::ops::{code_for_rows, Broadcast};
+use crate::sfpu::SfpuOp;
 
 /// Whole tiles through `run`, padded with ones.
 fn tiles(n: usize, mut run: impl FnMut(std::ops::Range<usize>, usize) -> Vec<u32>) -> Vec<f32> {
@@ -34,7 +35,7 @@ pub fn exp(x: &[f32], scale: f32) -> Vec<f32> {
     })
 }
 
-fn binary(kind: u32, a: &[f32], b: &[f32]) -> Vec<f32> {
+fn binary(kind: SfpuOp, a: &[f32], b: &[f32]) -> Vec<f32> {
     assert_eq!(a.len(), b.len());
     let (_, code) = code_for_rows(kind, [0.0; 2], Broadcast::None, 32).unwrap();
     let code = code.expand();

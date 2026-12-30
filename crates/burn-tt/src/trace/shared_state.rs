@@ -6,7 +6,7 @@ use super::capture::{own_buffer, replacing};
 use super::inference::TracedInference;
 use super::passes::{graph_key, kept_plan_name};
 use crate::error::TtError;
-use crate::server::{self, BufferId};
+use crate::server::{self, BufferName};
 use crate::tensor::TtTensor;
 use crate::TtDevice;
 
@@ -186,7 +186,7 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
         i: usize,
         value: &TtTensor,
         state: &TtTensor,
-    ) -> Result<[server::BufferId; 2], TtError> {
+    ) -> Result<[server::BufferName; 2], TtError> {
         if value.device != self.device
             || value.shape() != state.shape()
             || value.dtype() != state.dtype()
@@ -320,8 +320,8 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
         index: usize,
         values: &[TtTensor],
         moved: Copied,
-        pairs: &mut Vec<(BufferId, BufferId)>,
-        views: &mut Vec<BufferId>,
+        pairs: &mut Vec<(BufferName, BufferName)>,
+        views: &mut Vec<BufferName>,
     ) -> Result<(), TtError> {
         for (i, (value, state)) in values.iter().zip(&self.state).enumerate() {
             let (vs, ss) = (value.shape().to_vec(), state.shape().to_vec());

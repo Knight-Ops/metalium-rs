@@ -2,7 +2,7 @@
 
 use crate::error::TtError;
 use crate::server::engine::BufferOps;
-use crate::server::{BlockArg, BufferId};
+use crate::server::{BlockArg, BufferId, Float, HalfCast};
 use crate::tp::probes::REUSE_AT_ONCE;
 use crate::tp::reserve::Owner;
 use crate::tp::{Pending, Placed, Rows, TpEngine};
@@ -127,28 +127,27 @@ where
             self.reserves[g.reserve].give(g.t0, g.n, ready, owner);
         }
     }
-    fn cast_float(&mut self, id: BufferId, bf16: bool) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.per_part("cast", id, |b, s, i| b.cast_float(s, i, bf16))
+    fn cast_float(&mut self, id: BufferId, to: Float) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.per_part("cast", id, |b, s, i| b.cast_float(s, i, to))
     }
-    fn cast_block(&mut self, a: BlockArg, bf16: bool) -> Result<(BufferId, [usize; 2]), TtError> {
+    fn cast_block(&mut self, a: BlockArg, to: Float) -> Result<(BufferId, [usize; 2]), TtError> {
         if self.any_local(&[Some(a.id)]) {
-            return self.local_op("cast", |b, s, m| b.cast_block(s, m.blk(a)?, bf16));
+            return self.local_op("cast", |b, s, m| b.cast_block(s, m.blk(a)?, to));
         }
-        if let Some(r) = self.split_cast(a, bf16)? {
+        if let Some(r) = self.split_cast(a, to)? {
             return Ok(r);
         }
-        self.rep_op("cast", |b, s, m| b.cast_block(s, m.blk(a)?, bf16))
+        self.rep_op("cast", |b, s, m| b.cast_block(s, m.blk(a)?, to))
     }
-    fn cast_f16(&mut self, id: BufferId, to_f16: bool) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.rep_op("cast", |b, s, m| b.cast_f16(s, m.id(id)?, to_f16))
+    fn cast_f16(&mut self, id: BufferId, how: HalfCast) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("cast", |b, s, m| b.cast_f16(s, m.id(id)?, how))
     }
     fn zeros_dram(
         &mut self,
         dims: [usize; 2],
         elem: Elem,
-        bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.rep_op("zeros", |bf, s, _| bf.zeros(s, dims, elem, bf16))
+        self.rep_op("zeros", |bf, s, _| bf.zeros(s, dims, elem))
     }
     fn random_dram(
         &mut self,

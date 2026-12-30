@@ -20,6 +20,7 @@
 use tt_kernels::kind;
 use tt_kernels::session::{probe_share_outputs, Session, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise, TensorError};
 use tt_kernels::trace::{TraceError, TraceId};
 use tt_ttsim::fork_scope;
@@ -53,7 +54,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
-fn op(kind: u32) -> Eltwise {
+fn op(kind: SfpuOp) -> Eltwise {
     Eltwise {
         kind,
         scalar: 0.0,

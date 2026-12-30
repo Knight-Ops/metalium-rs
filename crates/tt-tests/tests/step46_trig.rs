@@ -17,6 +17,7 @@ use tt_kernels::sfpu::ops::{
     kind_sfpu::*, reference_op, Broadcast, ACOS_BOUND, ASIN_BOUND, ATAN2_BOUND, ATAN_BOUND,
     COS_BOUND, SIN_BOUND, TAN_BOUND,
 };
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise, Pad};
 use tt_tests::backend::GATE_TILE;
 use tt_ttsim::fork_scope;
@@ -141,7 +142,7 @@ fn close(got: f32, want: f32, rel: f64, abs: f64, what: &str) {
     );
 }
 
-fn op(kind: u32) -> Eltwise {
+fn op(kind: SfpuOp) -> Eltwise {
     Eltwise {
         kind,
         scalar: 0.0,
@@ -153,7 +154,7 @@ fn op(kind: u32) -> Eltwise {
 /// claim; return its values.
 fn run<T: tt_device::Transport>(
     s: &mut Session<T>,
-    kind: u32,
+    kind: SfpuOp,
     t: &[&DramTensor],
     v: &[&[f32]],
     bcast: Broadcast,

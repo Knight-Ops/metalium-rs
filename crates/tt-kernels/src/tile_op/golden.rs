@@ -28,8 +28,9 @@ use tt_isa::format::TileFormat;
 use crate::kind;
 use crate::matmul::{Fidelity, PairOrder, SrcRoute, ORDER_HERE};
 use crate::sfpu::kernel::Operands;
-use crate::sfpu::ops::{self, kind_sfpu};
+use crate::sfpu::ops::kind_sfpu;
 use crate::sfpu::reduce::{Axis, ReduceOp};
+use crate::sfpu::SfpuOp;
 use crate::tensor::{
     self, Block, BlockOperand, BlockStream, DramAlloc, DramTensor, Elem, Eltwise, Job, Number,
     Overlap, Reads, Step, Work,
@@ -309,17 +310,12 @@ fn operand(alloc: &mut DramAlloc, [rows, cols]: [usize; 2], elem: Elem) -> DramT
     DramTensor::alloc_elem(alloc, rows, cols, elem).unwrap()
 }
 
-fn ew(kind: u32, scalar: f32, scalar2: f32) -> Eltwise {
+fn ew(kind: SfpuOp, scalar: f32, scalar2: f32) -> Eltwise {
     Eltwise {
         kind,
         scalar,
         scalar2,
     }
-}
-
-/// Every kind with an SFPU program, from `kind` and `kind_sfpu`'s ranges.
-fn kinds() -> impl Iterator<Item = u32> {
-    (1..=kind::LAST).chain(0x100..=0x1ff)
 }
 
 /// Each operand's shape: `a`'s, then `b`'s and `c`'s as `operands` reads them.
@@ -343,7 +339,7 @@ fn eltwise_case(
     twin: bool,
 ) {
     let mut alloc = fresh();
-    let sig = ops::elems(op.kind);
+    let sig = op.kind.sig();
     let ts: Vec<DramTensor> = shapes
         .iter()
         .enumerate()
@@ -378,10 +374,8 @@ fn eltwise_jobs_are_pinned() {
     let _held = defaults();
     pinned_twice("eltwise", |out| {
         // Every kind, ragged over a few tiles and whole over more, plain and pipelined.
-        for kind in kinds() {
-            let Some(operands) = ops::operands(kind) else {
-                continue;
-            };
+        for &kind in SfpuOp::ALL {
+            let operands = kind.operands();
             for (a, units, overlap) in [([37, 70], 3, Overlap::Fresh), ([64, 128], 1, Overlap::Off)]
             {
                 let shapes = operand_shapes(operands, a);
@@ -395,7 +389,7 @@ fn eltwise_jobs_are_pinned() {
             kind_sfpu::DIV,
             kind_sfpu::SILU_MUL,
         ] {
-            let operands = ops::operands(kind).unwrap();
+            let operands = kind.operands();
             for units in [1, 3, 8, 120] {
                 for overlap in [Overlap::Off, Overlap::Fresh, Overlap::Captured] {
                     let shapes = operand_shapes(operands, [256, 512]);
@@ -516,6 +510,7 @@ fn reduce_jobs_are_pinned() {
             let mut alloc = fresh();
             let a = operand(&mut alloc, shape, op.elem());
             let work = tensor::sfpu_reduce_then(&mut alloc, &a, op, axis, units, overlap, then);
+            let then = then.map(|(kind, by)| (kind.number(), by));
             case(
                 out,
                 &format!("{op:?} {axis:?} {shape:?} units {units} {overlap:?} then {then:?}"),

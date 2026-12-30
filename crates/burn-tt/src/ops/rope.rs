@@ -4,6 +4,7 @@
 //! composition `x cos + cat(x2, x1) sin` (`sin` carrying `rotate_half`'s sign): the product, then
 //! `MUL_ADD`'s product and sum, `rotate(x)` read as `x`'s own tiles across each head's halves.
 
+use crate::server::Float;
 use burn_backend::DType;
 use burn_tensor::Tensor;
 
@@ -106,7 +107,7 @@ pub(crate) fn rope_native(
     let _part = crate::report::part("rope/native");
     NATIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let (id, dims) =
-        crate::server::rope_blocks(device, xa, whole(&dc), whole(&ds), head, out == DType::BF16);
+        crate::server::rope_blocks(device, xa, whole(&dc), whole(&ds), head, Float::of(out));
     let made = device_view(device, id, dims, None, out).to_dram().clone();
     Some(TtTensor::view(
         crate::views::Strided {

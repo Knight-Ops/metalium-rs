@@ -12,6 +12,7 @@ use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, Spread, TileChoice};
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::harness::BUDGET;
@@ -69,7 +70,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
 
 fn ew<T: tt_device::Transport>(
     s: &mut Session<T>,
-    kind: u32,
+    kind: SfpuOp,
     a: &DramTensor,
     b: Option<&DramTensor>,
 ) -> DramTensor {

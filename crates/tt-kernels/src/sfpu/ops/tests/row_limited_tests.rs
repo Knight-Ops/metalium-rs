@@ -67,8 +67,7 @@ fn run(math: &[Instruction], operands: Operands) -> Vec<u32> {
 /// the kind takes. Control: the row after the last is not computed.
 #[test]
 fn row_limited_programs_keep_the_computed_rows() {
-    for op in SfpuOp::ALL.iter().filter(|op| op.row_limited_at(1)) {
-        let kind = op.number();
+    for &kind in SfpuOp::ALL.iter().filter(|op| op.row_limited_at(1)) {
         let mut checked = 0;
         for bcast in [Broadcast::None, Broadcast::Row, Broadcast::Col] {
             let scalars = [0.75, 0.0];
@@ -78,7 +77,7 @@ fn row_limited_programs_keep_the_computed_rows() {
             let full = run(&full.expand(), operands);
             checked += 1;
             for rows in [1u32, 2, 3, 4, 5, 8, 15, 16, 17, 20, 31] {
-                if !row_limited_at(kind, rows) {
+                if !kind.row_limited_at(rows) {
                     // A long kind past `LONG_ROWS`: the whole-tile program.
                     let (_, whole) = code_for_rows(kind, scalars, bcast, rows).unwrap();
                     assert_eq!(run(&whole.expand(), operands), full, "{kind:#x} {rows}");
@@ -121,7 +120,7 @@ fn long_kinds_limited_fit_a_slot_and_push_less() {
     let long = SfpuOp::ALL
         .iter()
         .filter(|op| op.facts().rows == RowLimit::Few);
-    for kind in long.map(|op| op.number()) {
+    for &kind in long {
         let (o, full) = code_for(kind, [0.75, 0.0], Broadcast::None).unwrap();
         assert_eq!(o, Operands::Unary, "{kind:#x}");
         assert!(!full.loops.is_empty(), "{kind:#x}: its row loop replays");
@@ -138,7 +137,7 @@ fn long_kinds_limited_fit_a_slot_and_push_less() {
                 roles[1].len()
             );
         }
-        assert!(!row_limited_at(kind, LONG_ROWS + 1), "{kind:#x}");
+        assert!(!kind.row_limited_at(LONG_ROWS + 1), "{kind:#x}");
     }
 }
 

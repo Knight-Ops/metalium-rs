@@ -29,6 +29,7 @@
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::softmax::Mode;
 use tt_kernels::tensor::{Elem, Eltwise};
 use tt_ttsim::fork_scope;
@@ -156,7 +157,7 @@ fn softmax_rows_are_the_model_bit_for_bit() {
     });
 }
 
-fn op(kind: u32, scalar: f32, scalar2: f32) -> Eltwise {
+fn op(kind: SfpuOp, scalar: f32, scalar2: f32) -> Eltwise {
     Eltwise {
         kind,
         scalar,

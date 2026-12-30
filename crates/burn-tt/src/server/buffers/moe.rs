@@ -3,22 +3,22 @@
 use crate::error::TtError;
 #[cfg(doc)]
 use crate::server::engine::MoeOps;
-use crate::server::{BufferId, DramBuffers, GroupedFilter};
+use crate::server::{
+    BufferId, DramBuffers, GroupedFilter, GroupedMoe, GroupedProduct, RoutedProduct,
+};
 use tt_kernels::matmul::Fidelity;
+use tt_kernels::moe_fused::Experts;
 use tt_kernels::session::Session;
-use tt_kernels::tensor::{Elem, Grouped, Routes};
+use tt_kernels::tensor::{DramTensor, Elem};
 
 impl DramBuffers {
-    #[allow(clippy::too_many_arguments)]
     pub fn matmul_routed<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
         a: BufferId,
         b: BufferId,
         ids: BufferId,
-        row_k: [usize; 2],
-        block: usize,
-        mode: tt_kernels::tensor::Routed,
+        of: RoutedProduct,
         fidelity: Fidelity,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (ta, tb, ti) = (
@@ -27,33 +27,18 @@ impl DramBuffers {
             self.get(ids)?.clone(),
         );
         let c = s
-            .matmul_routed(
-                &ta,
-                &tb,
-                &Routes {
-                    ids: &ti,
-                    row: row_k[0],
-                    k: row_k[1],
-                    block,
-                    mode,
-                },
-                fidelity,
-                Elem::F32,
-            )
+            .matmul_routed(&ta, &tb, &of.routes(&ti), fidelity, Elem::F32)
             .map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn matmul_routed_many<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
         a: BufferId,
         bs: &[BufferId],
         ids: BufferId,
-        row_k: [usize; 2],
-        block: usize,
-        mode: tt_kernels::tensor::Routed,
+        of: RoutedProduct,
         fidelity: Fidelity,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         let (ta, ti) = (self.get(a)?.clone(), self.get(ids)?.clone());
@@ -61,21 +46,9 @@ impl DramBuffers {
             .iter()
             .map(|&b| self.get(b).cloned())
             .collect::<Result<Vec<_>, _>>()?;
-        let refs: Vec<&tt_kernels::tensor::DramTensor> = tbs.iter().collect();
+        let refs: Vec<&DramTensor> = tbs.iter().collect();
         let cs = s
-            .matmul_routed_many(
-                &ta,
-                &refs,
-                &Routes {
-                    ids: &ti,
-                    row: row_k[0],
-                    k: row_k[1],
-                    block,
-                    mode,
-                },
-                fidelity,
-                Elem::F32,
-            )
+            .matmul_routed_many(&ta, &refs, &of.routes(&ti), fidelity, Elem::F32)
             .map_err(TtError::from)?;
         Ok(cs.into_iter().map(|c| self.insert(c)).collect())
     }
@@ -140,17 +113,14 @@ impl DramBuffers {
         ])
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn matmul_grouped<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
         a: BufferId,
         b: BufferId,
         pid: BufferId,
-        block: usize,
-        mode: tt_kernels::tensor::Routed,
+        of: GroupedProduct,
         fidelity: Fidelity,
-        skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (ta, tb, tp) = (
             self.get(a)?.clone(),
@@ -158,33 +128,19 @@ impl DramBuffers {
             self.get(pid)?.clone(),
         );
         let c = s
-            .matmul_grouped(
-                &Grouped {
-                    a: &ta,
-                    b: &tb,
-                    pid: &tp,
-                    block,
-                    mode,
-                    skip,
-                },
-                fidelity,
-                Elem::F32,
-            )
+            .matmul_grouped(&of.grouped(&ta, &tb, &tp), fidelity, Elem::F32)
             .map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn matmul_grouped_dense<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
         a: BufferId,
         b: BufferId,
         pid: BufferId,
-        block: usize,
-        mode: tt_kernels::tensor::Routed,
+        of: GroupedProduct,
         fidelity: Fidelity,
-        skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (ta, tb, tp) = (
             self.get(a)?.clone(),
@@ -192,75 +148,42 @@ impl DramBuffers {
             self.get(pid)?.clone(),
         );
         let dense = s
-            .matmul_grouped_dense(
-                &Grouped {
-                    a: &ta,
-                    b: &tb,
-                    pid: &tp,
-                    block,
-                    mode,
-                    skip,
-                },
-                fidelity,
-            )
+            .matmul_grouped_dense(&of.grouped(&ta, &tb, &tp), fidelity)
             .map_err(TtError::from)?;
         Ok(self.insert(dense.into_slots()))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn moe_grouped_fused<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
-        x: BufferId,
-        page_rows: BufferId,
-        wp: BufferId,
-        gate: BufferId,
-        up: BufferId,
-        down: BufferId,
-        pid: BufferId,
-        block: usize,
+        of: GroupedMoe,
         fidelity: Fidelity,
-        h_bf16: bool,
-        skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (tx, tpr, twp, tg, tu, td, tp) = (
-            self.get(x)?.clone(),
-            self.get(page_rows)?.clone(),
-            self.get(wp)?.clone(),
-            self.get(gate)?.clone(),
-            self.get(up)?.clone(),
-            self.get(down)?.clone(),
-            self.get(pid)?.clone(),
-        );
-        let h_elem = if h_bf16 { Elem::BF16 } else { Elem::F32 };
+        let t = of.renamed(|id| self.get(id).cloned())?;
         let dense = s
             .moe_grouped_fused(
-                &tx,
-                tt_kernels::moe_fused::Experts {
-                    page_rows: &tpr,
-                    wp: &twp,
-                    pid: &tp,
-                    gate: &tg,
-                    up: &tu,
-                    down: &td,
-                    block,
-                    skip,
+                &t.x,
+                Experts {
+                    page_rows: &t.page_rows,
+                    wp: &t.wp,
+                    pid: &t.pid,
+                    gate: &t.gate,
+                    up: &t.up,
+                    down: &t.down,
+                    block: t.block,
+                    skip: t.skip,
                 },
                 fidelity,
-                h_elem,
+                t.hidden,
             )
             .map_err(TtError::from)?;
         Ok(self.insert(dense.into_slots()))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn hyper_write_norm<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
-        x: BufferId,
-        y: BufferId,
-        w: BufferId,
-        scale: BufferId,
+        [x, y, w, scale]: [BufferId; 4],
         streams: usize,
         eps: f32,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
