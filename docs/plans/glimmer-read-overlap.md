@@ -71,9 +71,8 @@ Each is measured or bounded as stated, and none is started. Times are of a round
 - **The start of `gate|up`:** nothing is read for its first ~28 us, until `A` has reached a unit for the two chunks read ahead.
 - **The head's units finish unevenly,** ~110 us apart.
 - **Large downloads on the host.** Every logit of a pass (a sampler with no top-k, a grammar's `choose_again`, Qwen4's sampled
-  rounds) is laid out on one thread, since `matmul::detilize_from` deals whole tile rows to its threads and logits are
-  one, ~2.5 ms for 12.9 MB; and a process that loaded its traces takes a page fault every 4 KiB of the new buffer, ~5 ms. A buffer
-  kept between rounds, and tiles dealt within a row, would help both models. Qwen4 could also read short lists, as Glimmer
+  rounds) comes down in a new buffer, and a process that loaded its traces takes a page fault every 4 KiB of it, ~5 ms for 12.9 MB. A buffer
+  kept between rounds would help both models. Qwen4 could also read short lists, as Glimmer
   does (`generate::Choices`).
 - **Not measured:** agreement with the base model past 8,192 positions, and hours of serving. The long run waits for the
   owner's word.

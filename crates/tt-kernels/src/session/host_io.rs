@@ -106,8 +106,8 @@ impl Src<'_> {
     ) {
         use crate::matmul::tilize_into;
         match *self {
-            Src::F32(v) => tilize_into(|i| v[i].to_bits(), t.rows, t.cols, tiles, out, stride),
-            Src::Bits(v) => tilize_into(|i| v[i], t.rows, t.cols, tiles, out, stride),
+            Src::F32(v) => tilize_into(v, t.rows, t.cols, tiles, out, stride),
+            Src::Bits(v) => tilize_into(v, t.rows, t.cols, tiles, out, stride),
         }
     }
 }
@@ -245,9 +245,9 @@ impl<T: Transport> Session<T> {
     /// -- see row-major data only, and the bits are the same. The host is
     /// the default because it is faster everywhere card 0 measured
     /// (`silicon_bench_host_dma::session_transfers`): the host copies the
-    /// rows into pinned memory either way, at about the cost of tilizing
-    /// them, and a mover tilizes at ~2.6 us a tile (1024² up, 32 tiles: card
-    /// 0.98 ms, host 0.55). Applies to the card's DMA
+    /// rows into pinned memory either way, at not much less than the cost of
+    /// tilizing them, and a mover tilizes at ~2.6 us a tile (1024² up, 32 tiles:
+    /// card 1.1 ms, host 0.5). Applies to the card's DMA
     /// ([`Session::set_host_dma`]); the BAR path always tilizes on the host.
     pub fn set_tilize(&mut self, at: Tilize) {
         self.tilize = at;

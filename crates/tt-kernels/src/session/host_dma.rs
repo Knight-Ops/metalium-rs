@@ -306,7 +306,9 @@ impl<T: Transport> Session<T> {
         // the card whatever the setting: the tiles would carry four times the data
         // or more across PCIe (a `[1, 49152]` row of logits: 6.3 MB of tiles for its
         // 192 KiB, about 1 ms on card 1), against ~2.6 us of mover time a tile spread
-        // over the units.
+        // over the units. With more rows the host's cores are as fast or faster for a
+        // vocabulary of 202,048 (12 rows: 2.5 ms, the card 2.8), though not yet for one of
+        // 49,152 (0.9 against 0.7) (`silicon_bench_host_dma::wide_downloads`).
         let mostly_padding = 4 * t.rows <= 32 * rt;
         if (self.tilize == Tilize::Card || mostly_padding) && t.rows * stride <= HOST_DMA_STAGING {
             // The card untilizes; the rows come back as they are. A unit for every 96

@@ -83,7 +83,7 @@ impl DramTensor {
         let mut out = vec![0u8; tiles * matmul::TILE_IMAGE_BYTES];
         // The tilizer moves bits: every pattern is kept, NaN payloads included.
         matmul::tilize_into(
-            |i| values[i],
+            values,
             self.rows,
             self.cols,
             0..tiles,

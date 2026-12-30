@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [The host lays out tiles a face row at a time](#the-host-lays-out-tiles-a-face-row-at-a-time-2026-12-30-card-0) | 2026-12-30 | uploads of up to 1024² 21-34% faster, 8192×1024 5-12%; logits of 12 to 64 rows down 12-46% faster, 16 of 202,048 5.2 -> 2.8 ms; other downloads level |
 | [The mover's files as modules cost no time](#the-movers-files-as-modules-cost-no-time-2026-12-29-cards-0-and-1) | 2026-12-29 | B's functions in another order, `dm_b` 108 bytes smaller: gathers and waits level, a plain read of one tile 290.0 -> 291.0 cycles, SmolLM2-135M's decode step level |
 | [Leases on GDDR cost no time](#leases-on-gddr-cost-no-time-2026-12-28-cards-0-and-1) | 2026-12-28 | trace replay and host time an op level with freeing by hand; a Qwen4 step of four layers 7.17 -> 7.16 ms, the same tokens |
 | [Muse Glimmer 1.5 in fewer bits](#muse-glimmer-15-in-fewer-bits-its-mixes-and-what-one-gains-2026-12-27-cards-0-and-1) | 2026-12-27 | 26.2 GB of 28.3 is the smallest within the floors; 18.0 GB (PCC 0.99 on held-out text) misses them (top-1 94.8%), takes 18% off a step of four, and answers tool calls and Python as well as BFP8 but Rust probably worse; BFP4 and BFP2 weights streamed |
@@ -377,6 +378,56 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## The host lays out tiles a face row at a time (2026-12-30, card 0)
+
+`tilize_into` and `detilize_from` moved a datum at a time; they move a face row's 16 as one 64-byte value. A tensor with fewer
+tile rows than threads is dealt across its columns too, and below 2,048 tiles one thread does it all. The bits are the same.
+
+**The loops alone** (`tilize_speed`, medians of 41, ordinary memory, us, old -> new; ranges are over runs):
+
+| Shape | Tilize | Detilize |
+|---|--:|--:|
+| 64×784 | 16 -> 5-6 | 18 -> 8-9 |
+| 512×512 | 94 -> 40 | 94 -> 46-57 |
+| 1024×1024 | 455-526 -> 190 | 335 -> 210-223 |
+| 8192×1024 | 2,160 -> 1,510-1,600 | 1,700 -> 1,510-1,650 |
+| 16×202,048 | 1,210 -> 900-980 | 3,700 -> 730-770 |
+
+- **The compiler had to be shown.** A loop over 16 datums from a tile into the matrix stayed 16 scalar moves (~300 ns a tile), since the
+  two might overlap; the row read whole, then stored, halves it.
+- **Waking threads is dear on this host,** a virtual machine: 1,024 tiles took one thread 0.2 ms, two 0.64, four 0.42.
+
+**Through the card** (`silicon_bench_host_dma`, card 0, medians of 9 or 18; `1798616004`-`1798616195`: `wide_downloads` in the order
+A B B A A B B A, `session_transfers` A B B A). Another session was building on the host during most of it: the rows the card
+lays out, whose code did not change, agree within 3% between the arms, 8% at worst (a 64×10 tensor aside, 3-5 us). Medians of the runs, ms:
+
+| Host's transfer | Old | New |
+|---|--:|--:|
+| up, 64×784, 8 tiles | 0.063 | 0.050 |
+| up, 1024², 8 / 32 tiles | 0.69 / 0.69 | 0.46 / 0.51 |
+| up, 8192×1024, 8 / 32 tiles | 3.48 / 3.43 | 3.08 / 3.05 |
+| down, 1024², 8 / 32 tiles | 0.74 / 0.80 | 0.78 / 0.80 |
+| down, 8192×1024, 8 / 32 tiles | 3.97 / 4.16 | 4.05 / 4.26 |
+
+Whole matrices come down no faster, though the loop alone is: not explained. Wide ones, a few rows high, do (all units; the card's
+column is both arms'):
+
+| Down, rows | 49,152 wide: card | host, old -> new | 202,048 wide: card | host, old -> new |
+|--:|--:|--:|--:|--:|
+| 8 | 0.61 | (the card's) | 2.3 | (the card's) |
+| 12 | 0.70 | 1.27 -> 0.90 | 2.8 | 4.3 -> 2.5 |
+| 16 | 0.79 | 1.46 -> 0.98 | 3.3 | 5.2 -> 2.8 |
+| 24 | 1.22 | 1.48 -> 1.30 | 4.2 | 5.5 -> 3.5 |
+| 32 | 1.42 | 1.89 -> 1.49 | 5.1 | 7.6 -> 4.2 |
+| 64 | 2.58 | 3.27 -> 2.13 | 6.9 | 12.2 -> 6.8 |
+
+With the old loop the card won at every height, so its cutoff of 8 rows was too low. With the new one the cutoff stays: at 12 and 16
+rows the host wins at one width and the card at the other. The old loop's first run of all, `1798612747`, and an A B B A
+spoiled by another session's tests (`1798612752`-`1798614022`), say the same of the old loop.
+
+**Gates:** `fast_layout` (against `tt_layout`'s tilizer, NaN payloads, columns dealt over threads, runs that break inside a tile row),
+`step58_tile_layout` on ttsim and card 0.
 
 ## The mover's files as modules cost no time (2026-12-29, cards 0 and 1)
 
