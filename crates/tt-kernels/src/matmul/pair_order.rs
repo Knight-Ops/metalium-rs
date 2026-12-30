@@ -6,6 +6,7 @@ use super::probes::{half_whole_srcb, PROBE_THROTTLE};
 use super::src_route::SrcFormats;
 use super::{tile_descriptor, Fidelity, FACE_DATUMS};
 use crate::datapath::{config_program, src_thread_config, unpack_src_config, Unpacker};
+use crate::emit;
 use crate::loops::Item;
 use tt_isa::backend::ConfigWords;
 use tt_isa::cfg::generated::{alu, thcon, thread};
@@ -212,17 +213,14 @@ pub(crate) fn pair_code(
         TileFormat::new(fmts.a).image_at(a0),
         fmts.a_out,
     );
-    words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
-    words
-        .set(alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 0)
-        .unwrap();
+    emit::built(words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1));
+    emit::built(words.set(alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 0));
     let throttle = PROBE_THROTTLE.load(std::sync::atomic::Ordering::Relaxed);
     if throttle != 0 {
-        words
-            .set(thcon::THCON_SEC0_REG2_Throttle_mode, throttle & 0xff)
-            .unwrap()
-            .set(thcon::THCON_SEC1_REG2_Throttle_mode, throttle >> 8)
-            .unwrap();
+        emit::built(words.set_all(&[
+            (thcon::THCON_SEC0_REG2_Throttle_mode, throttle & 0xff),
+            (thcon::THCON_SEC1_REG2_Throttle_mode, throttle >> 8),
+        ]));
     }
     prelude.extend(config_program(&words));
     let order = pair_order().resolve(fmts);
@@ -250,11 +248,11 @@ pub(crate) fn pair_code(
     let group = |out: &mut Vec<Instruction>, dst: u32, mut loaded: Banks<Loaded, Loaded>| {
         if outer {
             for phase in 0..phases {
-                let (i, next) = loaded.mvmul(mv(dst, MATH_AM_NEXT_HALF)).unwrap();
+                let (i, next) = emit::built(loaded.mvmul(mv(dst, MATH_AM_NEXT_HALF)));
                 out.push(i);
                 loaded = next;
                 if phase + 1 < phases {
-                    let (i, next) = loaded.mvmul(mv(dst + 8, MATH_AM_NEXT_PHASE)).unwrap();
+                    let (i, next) = emit::built(loaded.mvmul(mv(dst + 8, MATH_AM_NEXT_PHASE)));
                     out.push(i);
                     loaded = next;
                 }
@@ -273,7 +271,7 @@ pub(crate) fn pair_code(
                 } else {
                     MATH_AM_PHASE
                 };
-                let (i, next) = loaded.mvmul(mv(dst + 8 * half, am)).unwrap();
+                let (i, next) = emit::built(loaded.mvmul(mv(dst + 8 * half, am)));
                 out.push(i);
                 loaded = next;
             }
@@ -282,12 +280,13 @@ pub(crate) fn pair_code(
     };
     let zw = |u: Unpacker, face: u32| {
         let z = encode::Setadczw::ZERO.z0(1).z0_val(face);
-        match u {
-            Unpacker::SrcA => z.u0(1),
-            Unpacker::SrcB => z.u1(1),
-        }
-        .encode()
-        .unwrap()
+        emit::built(
+            match u {
+                Unpacker::SrcA => z.u0(1),
+                Unpacker::SrcB => z.u1(1),
+            }
+            .encode(),
+        )
     };
     // One tile pair's face block on the unpack role, and on the math role one
     // `fi` unit -- its two `k` halves, the second ending by moving the `Dst`
@@ -304,21 +303,21 @@ pub(crate) fn pair_code(
         for k in 0..2u32 {
             // `A` is in0 and goes to `SrcB`: its face `(fi, k)`.
             ub.push(zw(Unpacker::SrcB, 2 * fi + k));
-            let (u, with_b) = banks.unpack_b(base).unwrap();
+            let (u, with_b) = emit::built(banks.unpack_b(base));
             ub.push(u);
             // `B` is in1 and goes to `SrcA`: its faces `(k, fj)`.
             ub.push(zw(Unpacker::SrcA, b_face(k, 0)));
-            let (u, both) = with_b.unpack_a(base).unwrap();
+            let (u, both) = emit::built(with_b.unpack_a(base));
             ub.push(u);
             let loaded = group(&mut mb, 0, both);
-            let (m, only_b) = loaded.mvmul_release_a(mv(last_row, MATH_AM_GROUP)).unwrap();
+            let (m, only_b) = emit::built(loaded.mvmul_release_a(mv(last_row, MATH_AM_GROUP)));
             mb.push(m);
             ub.push(zw(Unpacker::SrcA, b_face(k, 1)));
-            let (u, both) = only_b.unpack_a(base).unwrap();
+            let (u, both) = emit::built(only_b.unpack_a(base));
             ub.push(u);
             let loaded = group(&mut mb, 16, both);
             let end = if k == 0 { MATH_AM_GROUP } else { MATH_AM_FI };
-            let (m, empty) = loaded.mvmul_release_both(mv(16 + last_row, end)).unwrap();
+            let (m, empty) = emit::built(loaded.mvmul_release_both(mv(16 + last_row, end)));
             mb.push(m);
             banks = empty;
         }
@@ -332,14 +331,15 @@ pub(crate) fn pair_code(
     // A pair on the math role: `Dst`, its base, `SrcB` and the phase back to
     // zero, then the unit for each `fi`.
     let pair_math: Vec<Item> = {
-        let reset = encode::Setrwc::ZERO
-            .src_b(1)
-            .src_b_val(0)
-            .dst(1)
-            .dst_val(0)
-            .fidelity(1)
-            .encode()
-            .unwrap();
+        let reset = emit::built(
+            encode::Setrwc::ZERO
+                .src_b(1)
+                .src_b_val(0)
+                .dst(1)
+                .dst_val(0)
+                .fidelity(1)
+                .encode(),
+        );
         vec![
             Item::I(reset),
             Item::Repeat {
@@ -407,7 +407,7 @@ impl AddrMod {
         ] {
             d = set(d, ds(f), v);
         }
-        [w.encode().unwrap(), d.encode().unwrap()]
+        [emit::built(w.encode()), emit::built(d.encode())]
     }
 }
 
@@ -433,12 +433,13 @@ fn whole_pair_code(
     let (da_fj, da_k) = (16 * b_face(0, 1), 16 * b_face(1, 0));
     let zw = |u: Unpacker, face: u32| {
         let z = encode::Setadczw::ZERO.z0(1).z0_val(face);
-        match u {
-            Unpacker::SrcA => z.u0(1),
-            Unpacker::SrcB => z.u1(1),
-        }
-        .encode()
-        .unwrap()
+        emit::built(
+            match u {
+                Unpacker::SrcA => z.u0(1),
+                Unpacker::SrcB => z.u1(1),
+            }
+            .encode(),
+        )
     };
     let mut adc = Vec::new();
     let a_face_rows = if half_whole_srcb() { 1 } else { n_fi };
@@ -461,16 +462,17 @@ fn whole_pair_code(
     let mut mods = [none; 6];
     let mut ub = Vec::new();
     let mut unit = Vec::new();
-    let reset = encode::Setrwc::ZERO
-        .src_a(1)
-        .src_a_val(0)
-        .src_b(1)
-        .src_b_val(0)
-        .dst(1)
-        .dst_val(0)
-        .fidelity(1)
-        .encode()
-        .unwrap();
+    let reset = emit::built(
+        encode::Setrwc::ZERO
+            .src_a(1)
+            .src_a_val(0)
+            .src_b(1)
+            .src_b_val(0)
+            .dst(1)
+            .dst_val(0)
+            .fidelity(1)
+            .encode(),
+    );
     let (repeats, release) = match (a_whole, b_whole) {
         (true, true) => {
             // Per `k'` (the unit, twice): phase, `fj`, `fi`, half.
@@ -499,9 +501,9 @@ fn whole_pair_code(
                 f: (0, true),
                 ..none
             };
-            let (u, banks) = Banks::after_reset().unpack_b(base).unwrap();
+            let (u, banks) = emit::built(Banks::after_reset().unpack_b(base));
             ub.push(u);
-            let (u, mut loaded) = banks.unpack_a(base).unwrap();
+            let (u, mut loaded) = emit::built(banks.unpack_a(base));
             ub.push(u);
             for p in 0..phases {
                 for fj in 0..2 {
@@ -519,14 +521,14 @@ fn whole_pair_code(
                                 m_k
                             };
                             let (i, next) =
-                                loaded.mvmul(mv(16 * (2 * fi + fj) + 8 * h, am)).unwrap();
+                                emit::built(loaded.mvmul(mv(16 * (2 * fi + fj) + 8 * h, am)));
                             unit.push(i);
                             loaded = next;
                         }
                     }
                 }
             }
-            (2, loaded.release_both().unwrap().0)
+            (2, emit::built(loaded.release_both()).0)
         }
         (true, false) => {
             // Per `fi` (the unit): `k'` (a group, `A`'s face), phase, `fj`, half; `Dst` on 32
@@ -558,12 +560,12 @@ fn whole_pair_code(
                 d: (32, false),
                 f: (0, true),
             };
-            let (u, mut held) = Banks::after_reset().unpack_a(base).unwrap();
+            let (u, mut held) = emit::built(Banks::after_reset().unpack_a(base));
             ub.push(u);
             for fi in 0..n_fi {
                 for k in 0..2 {
                     ub.push(zw(Unpacker::SrcB, 2 * fi + k));
-                    let (u, mut loaded) = held.unpack_b(base).unwrap();
+                    let (u, mut loaded) = emit::built(held.unpack_b(base));
                     ub.push(u);
                     let mut group = Vec::new();
                     let mut last = None;
@@ -585,14 +587,14 @@ fn whole_pair_code(
                                 if p + 1 == phases && fj == 1 && h + 1 == n_h {
                                     last = Some(mv(row, am));
                                 } else {
-                                    let (i, next) = loaded.mvmul(mv(row, am)).unwrap();
+                                    let (i, next) = emit::built(loaded.mvmul(mv(row, am)));
                                     group.push(i);
                                     loaded = next;
                                 }
                             }
                         }
                     }
-                    let (i, next) = loaded.mvmul_release_b(last.unwrap()).unwrap();
+                    let (i, next) = emit::built(loaded.mvmul_release_b(last.unwrap()));
                     group.push(i);
                     held = next;
                     if fi == 0 {
@@ -600,7 +602,7 @@ fn whole_pair_code(
                     }
                 }
             }
-            (n_fi, held.release_a().unwrap().0)
+            (n_fi, emit::built(held.release_a()).0)
         }
         (false, true) => {
             // Per `k'` (the unit, twice): `fj` (a group, `B`'s face), phase, `fi`, half; `Dst` on
@@ -630,12 +632,12 @@ fn whole_pair_code(
                 f: (0, true),
                 ..none
             };
-            let (u, mut held) = Banks::after_reset().unpack_b(base).unwrap();
+            let (u, mut held) = emit::built(Banks::after_reset().unpack_b(base));
             ub.push(u);
             for k in 0..2 {
                 for fj in 0..2 {
                     ub.push(zw(Unpacker::SrcA, b_face(k, fj)));
-                    let (u, mut loaded) = held.unpack_a(base).unwrap();
+                    let (u, mut loaded) = emit::built(held.unpack_a(base));
                     ub.push(u);
                     let mut group = Vec::new();
                     let mut last = None;
@@ -657,14 +659,14 @@ fn whole_pair_code(
                                 if p + 1 == phases && fi + 1 == n_fi && h + 1 == n_h {
                                     last = Some(mv(row, am));
                                 } else {
-                                    let (i, next) = loaded.mvmul(mv(row, am)).unwrap();
+                                    let (i, next) = emit::built(loaded.mvmul(mv(row, am)));
                                     group.push(i);
                                     loaded = next;
                                 }
                             }
                         }
                     }
-                    let (i, next) = loaded.mvmul_release_a(last.unwrap()).unwrap();
+                    let (i, next) = emit::built(loaded.mvmul_release_a(last.unwrap()));
                     group.push(i);
                     held = next;
                     if k == 0 {
@@ -672,7 +674,7 @@ fn whole_pair_code(
                     }
                 }
             }
-            (2, held.release_b().unwrap().0)
+            (2, emit::built(held.release_b()).0)
         }
         (false, false) => unreachable!("an order with nothing whole has its faces"),
     };

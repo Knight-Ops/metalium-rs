@@ -13,6 +13,7 @@ use super::probes::{one_b_column, skip_reload, with_throttle_override};
 use super::retarget::{write_bases, A_BASE_GPR, A_STRIDE_GPR, B_BASE_GPR};
 use super::{MatmulSemaphores, TILE_DST_ROWS};
 use crate::datapath::config_program;
+use crate::emit;
 use crate::loops::Item;
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::cfg::generated::{thcon, thread};
@@ -133,8 +134,7 @@ pub(crate) fn block_stream_kernel_subblocked(
     let continuing = c > 0;
     let (a_at, b_at) = (layout.a_at[h], layout.b_at[h]);
     let slot = units(TILE_SLOT);
-    let set =
-        |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(backend::set_gpr(gpr, v).unwrap());
+    let set = |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(emit::set_gpr(gpr, v));
     let lowered = |items: Vec<Item>| crate::loops::lower_with(&items, false).words;
     let PairCode {
         prelude,
@@ -166,10 +166,11 @@ pub(crate) fn block_stream_kernel_subblocked(
     else {
         panic!("the tiles order's pair is a reset, its unit and a release")
     };
-    let (release_a, _) = tt_isa::matrix::Banks::after_reset()
-        .unpack_a(encode::UnpacrRegular::ZERO)
-        .and_then(|(_, b)| b.release_a())
-        .unwrap();
+    let (release_a, _) = emit::built(
+        tt_isa::matrix::Banks::after_reset()
+            .unpack_a(encode::UnpacrRegular::ZERO)
+            .and_then(|(_, b)| b.release_a()),
+    );
     let widths: Vec<usize> = {
         let mut w: Vec<usize> = plan.subblocks.iter().map(|s| s.w).collect();
         w.sort_unstable_by(|a, b| b.cmp(a));
@@ -231,8 +232,8 @@ pub(crate) fn block_stream_kernel_subblocked(
     let (to_dst, to_src) = reload_switch(&words, prior0);
     let unpack_row = |r: usize| -> Vec<Instruction> {
         let mut p = vec![
-            encode::adddmareg(A_ROW_GPR, A_ROW_STEP_GPR, A_ROW_GPR).unwrap(),
-            encode::adddmareg(B_COL_GPR, ZERO_GPR, B_COL0_GPR).unwrap(),
+            emit::add_gprs(A_ROW_GPR, A_ROW_STEP_GPR, A_ROW_GPR),
+            emit::add_gprs(B_COL_GPR, ZERO_GPR, B_COL0_GPR),
         ];
         for (_, sb, section) in plan.row(r) {
             let (w, x) = (sb.w, width_index(sb.w));
@@ -261,16 +262,16 @@ pub(crate) fn block_stream_kernel_subblocked(
                 p.extend(adc.iter().copied());
             }
             // The subblock's first pair: `A`'s row, `B`'s first column; then the next subblock's.
-            p.push(backend::wait_for_unpacker0(Before::CONFIG).unwrap());
-            p.push(backend::wait_for_unpacker1(Before::CONFIG).unwrap());
-            p.push(encode::adddmareg(A_BASE_GPR, ZERO_GPR, A_ROW_GPR).unwrap());
-            p.push(encode::adddmareg(B_BASE_GPR, ZERO_GPR, B_COL_GPR).unwrap());
+            p.push(emit::wait_for_unpacker0(Before::CONFIG));
+            p.push(emit::wait_for_unpacker1(Before::CONFIG));
+            p.push(emit::add_gprs(A_BASE_GPR, ZERO_GPR, A_ROW_GPR));
+            p.push(emit::add_gprs(B_BASE_GPR, ZERO_GPR, B_COL_GPR));
             if by_column {
-                p.push(encode::adddmareg(B_KROW_GPR, ZERO_GPR, B_COL_GPR).unwrap());
+                p.push(emit::add_gprs(B_KROW_GPR, ZERO_GPR, B_COL_GPR));
             }
             p.push(crate::datapath::gpr_settled());
             p.extend(write_bases());
-            p.push(encode::adddmareg(B_COL_GPR, B_WIDTH_GPR[x], B_COL_GPR).unwrap());
+            p.push(emit::add_gprs(B_COL_GPR, B_WIDTH_GPR[x], B_COL_GPR));
             // One `K` step: `A`'s tile, then `B`'s `w`, `B`'s base a slot on between them; then
             // both bases on to the next step.
             let mut step = vec![Item::I(unpack_a_tile)];
@@ -279,22 +280,14 @@ pub(crate) fn block_stream_kernel_subblocked(
                 if t + 1 < w && !one_b_column() {
                     step.extend(
                         [
-                            backend::wait_for_unpacker0(Before::CONFIG).unwrap(),
-                            encode::adddmareg(B_BASE_GPR, B_SLOT_GPR, B_BASE_GPR).unwrap(),
+                            emit::wait_for_unpacker0(Before::CONFIG),
+                            emit::add_gprs(B_BASE_GPR, B_SLOT_GPR, B_BASE_GPR),
                             // The `WRCFG` reads the sum, not the GPR's old value (card 0,
                             // `step246`, 1793338787: the next tile unpacked from this one's base).
                             crate::datapath::gpr_settled(),
-                            backend::write_word(
-                                B_BASE_GPR,
-                                thcon::THCON_SEC0_REG3_Base_address.addr32(),
-                            )
-                            .unwrap(),
+                            emit::config_from_gpr(thcon::THCON_SEC0_REG3_Base_address, B_BASE_GPR),
                             tt_isa::sfpu::nop(),
-                            backend::stallwait(
-                                backend::block::UNPACKER | backend::block::CONFIG,
-                                backend::cond::CONFIG_BUSY,
-                            )
-                            .unwrap(),
+                            emit::config_landed(backend::block::UNPACKER),
                         ]
                         .map(Item::I),
                     );
@@ -302,8 +295,8 @@ pub(crate) fn block_stream_kernel_subblocked(
             }
             step.extend(
                 [
-                    backend::wait_for_unpacker0(Before::CONFIG).unwrap(),
-                    backend::wait_for_unpacker1(Before::CONFIG).unwrap(),
+                    emit::wait_for_unpacker0(Before::CONFIG),
+                    emit::wait_for_unpacker1(Before::CONFIG),
                 ]
                 .map(Item::I),
             );
@@ -313,11 +306,11 @@ pub(crate) fn block_stream_kernel_subblocked(
             step.extend(
                 match by_column {
                     true => vec![
-                        encode::adddmareg(B_BASE_GPR, B_KSTEP_GPR[x], B_KROW_GPR).unwrap(),
-                        encode::adddmareg(B_KROW_GPR, B_KSTEP_GPR[x], B_KROW_GPR).unwrap(),
+                        emit::add_gprs(B_BASE_GPR, B_KSTEP_GPR[x], B_KROW_GPR),
+                        emit::add_gprs(B_KROW_GPR, B_KSTEP_GPR[x], B_KROW_GPR),
                     ],
                     false => {
-                        vec![encode::adddmareg(B_BASE_GPR, B_KSTEP_GPR[x], B_BASE_GPR).unwrap()]
+                        vec![emit::add_gprs(B_BASE_GPR, B_KSTEP_GPR[x], B_BASE_GPR)]
                     }
                 }
                 .into_iter()
@@ -325,7 +318,7 @@ pub(crate) fn block_stream_kernel_subblocked(
             );
             step.push(Item::I(crate::datapath::gpr_settled()));
             step.extend(write_bases().map(Item::I));
-            let by = |q: usize| encode::adddmareg(A_BASE_GPR, a_step(q), A_BASE_GPR).unwrap();
+            let by = |q: usize| emit::add_gprs(A_BASE_GPR, a_step(q), A_BASE_GPR);
             p.extend(lowered(match layout.a_stacked {
                 // The step that differs right after `A`'s own unpack, which has waited for the
                 // last write of its base: the rest is one body, recorded once.
@@ -370,8 +363,8 @@ pub(crate) fn block_stream_kernel_subblocked(
     for r in 0..tail {
         unpack.extend(unpack_row(r));
     }
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    unpack.push(backend::wait_for_unpacker1(Before::EVERYTHING).unwrap());
+    unpack.push(emit::wait_for_unpacker0(Before::EVERYTHING));
+    unpack.push(emit::wait_for_unpacker1(Before::EVERYTHING));
 
     // Math.
     let offset = |row: u32| {
@@ -392,14 +385,17 @@ pub(crate) fn block_stream_kernel_subblocked(
                 let w = sb.w;
                 i(&mut p, &sync::take(layout.sems.free, Before::MATRIX));
                 if mutation == DstMutation::ClearBoth {
-                    i(&mut p, &[encode::zeroacc(3, 0, 0, 0).unwrap()]);
+                    i(&mut p, &[emit::built(encode::zeroacc(3, 0, 0, 0))]);
                 } else if !continuing {
                     // Each tile's 64 FP32 rows, eight at a time: sixteen 16-bit rows a `ZEROACC`.
                     // A continuing chunk's reload writes every row of its tiles instead.
                     for t in 0..w {
                         let first = row_of(section, t);
                         for q in 0..dst_tile_blocks() {
-                            i(&mut p, &[encode::zeroacc(1, 0, 0, first / 8 + q).unwrap()]);
+                            i(
+                                &mut p,
+                                &[emit::built(encode::zeroacc(1, 0, 0, first / 8 + q))],
+                            );
                         }
                     }
                 }
@@ -427,10 +423,7 @@ pub(crate) fn block_stream_kernel_subblocked(
                     // From row 0 of `Dst`: the tiles' rows are the quantize's own addresses.
                     i(
                         &mut p,
-                        &[
-                            backend::wait_for_matrix(Before::EVERYTHING).unwrap(),
-                            offset(0),
-                        ],
+                        &[emit::wait_for_matrix(Before::EVERYTHING), offset(0)],
                     );
                 }
                 let rows: Vec<u32> = (0..w).map(|t| row_of(section, t)).collect();
@@ -453,7 +446,7 @@ pub(crate) fn block_stream_kernel_subblocked(
     }
     math.extend(math_rows(0..tail));
     // Later programs on this thread take `Dst` from row 0.
-    math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+    math.push(emit::wait_for_matrix(Before::EVERYTHING));
     math.push(offset(0));
 
     // Pack: the whole configuration once, then each output's destination and `Dst` rows.
@@ -461,15 +454,14 @@ pub(crate) fn block_stream_kernel_subblocked(
     let mut pw = ConfigWords::new();
     crate::datapath::pack_config(&mut pw, out0);
     with_throttle_override(&mut pw);
-    pw.set(thcon::THCON_SEC0_REG1_Out_data_format, out_format(out))
-        .unwrap();
+    emit::built(pw.set(thcon::THCON_SEC0_REG1_Out_data_format, out_format(out)));
     let mut pack = config_program(&pw);
     set(&mut pack, SLOT_GPR, slot);
     set(&mut pack, OUT_GPR, pack_dest_units(out0) - slot);
     let offset_word = tt_isa::cfg::generated::global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset;
     let row_word = |row: u32| {
         let mut w = pw;
-        w.set(offset_word, row).unwrap();
+        emit::built(w.set(offset_word, row));
         w.words()
             .iter()
             .find(|&&(a, _)| a == offset_word.addr32())
@@ -495,27 +487,19 @@ pub(crate) fn block_stream_kernel_subblocked(
         for (_, sb, section) in plan.row(r) {
             p.extend(sync::take(layout.sems.ready, Before::PACKER));
             for t in 0..sb.w {
-                p.push(backend::wait_for_packer(Before::CONFIG).unwrap());
-                p.push(encode::adddmareg(OUT_GPR, SLOT_GPR, OUT_GPR).unwrap());
+                p.push(emit::wait_for_packer(Before::CONFIG));
+                p.push(emit::add_gprs(OUT_GPR, SLOT_GPR, OUT_GPR));
                 p.push(crate::datapath::gpr_settled());
-                p.push(
-                    backend::write_word(
-                        OUT_GPR,
-                        tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32(),
-                    )
-                    .unwrap(),
-                );
-                p.push(
-                    backend::write_word(row_gpr(row_of(section, t)), offset_word.addr32()).unwrap(),
-                );
+                p.push(emit::config_from_gpr(
+                    tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr,
+                    OUT_GPR,
+                ));
+                p.push(emit::config_from_gpr(
+                    offset_word,
+                    row_gpr(row_of(section, t)),
+                ));
                 p.push(tt_isa::sfpu::nop());
-                p.push(
-                    backend::stallwait(
-                        backend::block::PACKER | backend::block::CONFIG,
-                        backend::cond::CONFIG_BUSY,
-                    )
-                    .unwrap(),
-                );
+                p.push(emit::config_landed(backend::block::PACKER));
                 p.extend(lowered(crate::datapath::pack_rows_items(TILE_DST_ROWS)));
             }
             p.extend(sync::post_after(Unit::Packer, layout.sems.free));
@@ -541,11 +525,11 @@ pub(crate) fn block_stream_kernel_subblocked(
         pack.extend(pack_row(r));
     }
     // Later packs read `Dst` from row 0 (as `pack_config` writes it).
-    pack.push(backend::wait_for_packer(Before::CONFIG).unwrap());
+    pack.push(emit::wait_for_packer(Before::CONFIG));
     set(&mut pack, PACK_ROW_GPR, row_word(0));
     pack.push(crate::datapath::gpr_settled());
-    pack.push(backend::write_word(PACK_ROW_GPR, offset_word.addr32()).unwrap());
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(emit::config_from_gpr(offset_word, PACK_ROW_GPR));
+    pack.push(emit::wait_for_packer(Before::EVERYTHING));
 
     let code = [unpack, math, pack];
     let loops = [unpack_loops, math_loops, pack_loops];

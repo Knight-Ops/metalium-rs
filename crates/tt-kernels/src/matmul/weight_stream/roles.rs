@@ -3,6 +3,7 @@
 use super::{ROWS, WIDTH};
 use crate::code::{Loop, Programs};
 use crate::datapath::{config_program, thread_entry};
+use crate::emit;
 use crate::loops::Item;
 use crate::matmul::items::{finish_output, out_format, out_tile};
 use crate::matmul::pair_order::pair_code;
@@ -123,8 +124,7 @@ pub(super) fn chunk_roles(
         "the tiles order's pair is its two unpacks"
     );
     let (unpack_a, unpack_b) = (by(1), by(0));
-    let set =
-        |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(backend::set_gpr(gpr, v).unwrap());
+    let set = |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(emit::set_gpr(gpr, v));
     let (sec_a, sec_b) = (
         thcon::THCON_SEC1_REG3_Base_address.addr32(),
         thcon::THCON_SEC0_REG3_Base_address.addr32(),
@@ -132,11 +132,7 @@ pub(super) fn chunk_roles(
     let stall = || {
         [
             tt_isa::sfpu::nop(),
-            backend::stallwait(
-                backend::block::UNPACKER | backend::block::CONFIG,
-                backend::cond::CONFIG_BUSY,
-            )
-            .unwrap(),
+            emit::config_landed(backend::block::UNPACKER),
         ]
     };
 
@@ -183,17 +179,17 @@ pub(super) fn chunk_roles(
         p.extend(pair.adc.iter().copied());
     }
     let mut step = vec![
-        backend::wait_for_unpacker0(Before::CONFIG).unwrap(),
-        backend::wait_for_unpacker1(Before::CONFIG).unwrap(),
+        emit::wait_for_unpacker0(Before::CONFIG),
+        emit::wait_for_unpacker1(Before::CONFIG),
         crate::datapath::gpr_settled(),
-        backend::write_word(A_GPR[0], sec_a).unwrap(),
-        backend::write_word(B_GPR[0], sec_b).unwrap(),
+        emit::built(backend::write_word(A_GPR[0], sec_a)),
+        emit::built(backend::write_word(B_GPR[0], sec_b)),
     ];
     step.extend(stall());
     for (r, &gpr) in A_GPR[..c.rows].iter().enumerate() {
         if r > 0 {
-            step.push(backend::wait_for_unpacker1(Before::CONFIG).unwrap());
-            step.push(backend::write_word(gpr, sec_a).unwrap());
+            step.push(emit::wait_for_unpacker1(Before::CONFIG));
+            step.push(emit::built(backend::write_word(gpr, sec_a)));
             step.extend(stall());
         }
         step.push(unpack_a);
@@ -203,18 +199,18 @@ pub(super) fn chunk_roles(
                 continue;
             }
             if n > 0 {
-                step.push(backend::wait_for_unpacker0(Before::CONFIG).unwrap());
-                step.push(backend::write_word(B_GPR[t], sec_b).unwrap());
+                step.push(emit::wait_for_unpacker0(Before::CONFIG));
+                step.push(emit::built(backend::write_word(B_GPR[t], sec_b)));
                 step.extend(stall());
             }
             step.push(unpack_b);
         }
     }
     for t in (0..c.cols).rev() {
-        step.push(encode::adddmareg(B_GPR[t], B_STEP, B_GPR[t]).unwrap());
+        step.push(emit::add_gprs(B_GPR[t], B_STEP, B_GPR[t]));
     }
     for &gpr in &A_GPR[..c.rows] {
-        step.push(encode::adddmareg(gpr, A_STEP, gpr).unwrap());
+        step.push(emit::add_gprs(gpr, A_STEP, gpr));
     }
     let start = unpack.ins.len() as u32;
     unpack.loops.push(Loop {
@@ -225,10 +221,10 @@ pub(super) fn chunk_roles(
     unpack.ins.extend(step);
     unpack
         .ins
-        .push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+        .push(emit::wait_for_unpacker0(Before::EVERYTHING));
     unpack
         .ins
-        .push(backend::wait_for_unpacker1(Before::EVERYTHING).unwrap());
+        .push(emit::wait_for_unpacker1(Before::EVERYTHING));
 
     // Math.
     let offset = |row: u32| thread_entry(thread::DEST_TARGET_REG_CFG_MATH_Offset, row as u16);
@@ -238,16 +234,16 @@ pub(super) fn chunk_roles(
     };
     let loaded = || {
         let base = encode::UnpacrRegular::ZERO;
-        let (_, b) = tt_isa::matrix::Banks::after_reset().unpack_a(base).unwrap();
-        b.unpack_b(base).unwrap().1
+        let (_, b) = emit::built(tt_isa::matrix::Banks::after_reset().unpack_a(base));
+        emit::built(b.unpack_b(base)).1
     };
-    let (release_a, _) = loaded().release_a().unwrap();
-    let (release_b, _) = loaded().release_b().unwrap();
+    let (release_a, _) = emit::built(loaded().release_a());
+    let (release_b, _) = emit::built(loaded().release_b());
     let mut math = crate::code::Code::plain(math_prelude());
     // The prelude's last word clears `Dst`, which here holds the subblock from its first chunk to
     // its last.
     let clear = math.ins.pop().expect("the clear");
-    assert_eq!(clear, encode::zeroacc(3, 0, 0, 0).unwrap());
+    assert_eq!(clear, emit::built(encode::zeroacc(3, 0, 0, 0)));
     math.ins.extend(pair.math_mods);
     math.ins = setup(math.ins);
     if let Some(partial) = c.first {
@@ -273,8 +269,7 @@ pub(super) fn chunk_roles(
         }
     }
     repeated(&mut math, step, c.count);
-    math.ins
-        .push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+    math.ins.push(emit::wait_for_matrix(Before::EVERYTHING));
     math.ins.push(offset(0));
     if let Some((out, _)) = c.last {
         let rows: Vec<u32> = (0..c.rows)
@@ -292,23 +287,21 @@ pub(super) fn chunk_roles(
         let out0 = at + out_tile(out).data_offset();
         let mut pw = ConfigWords::new();
         crate::datapath::pack_config(&mut pw, out0);
-        pw.set(thcon::THCON_SEC0_REG1_Out_data_format, out_format(out))
-            .unwrap();
+        emit::built(pw.set(thcon::THCON_SEC0_REG1_Out_data_format, out_format(out)));
         if out == Out::Bfp8 {
             // As `bfp::compress` packs a tile.
             let exponents = TileFormat::BFP8.image().exponent_section_bytes();
-            pw.set(
+            emit::built(pw.set(
                 thcon::THCON_SEC0_REG1_Exp_section_size,
                 exponents as u32 / 16,
-            )
-            .unwrap();
-            pw.set(alu::ALU_ROUNDING_MODE_Packer_srnd_en, 0).unwrap();
+            ));
+            emit::built(pw.set(alu::ALU_ROUNDING_MODE_Packer_srnd_en, 0));
         }
         pack.extend(config_program(&pw));
         let offset_word = tt_isa::cfg::generated::global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset;
         let row_word = |row: u32| {
             let mut w = pw;
-            w.set(offset_word, row).unwrap();
+            emit::built(w.set(offset_word, row));
             w.words()
                 .iter()
                 .find(|&&(a, _)| a == offset_word.addr32())
@@ -325,19 +318,15 @@ pub(super) fn chunk_roles(
         let mut tiles = Vec::new();
         for r in 0..c.rows {
             for t in 0..c.cols {
-                let mut head = vec![backend::wait_for_packer(Before::CONFIG).unwrap()];
+                let mut head = vec![emit::wait_for_packer(Before::CONFIG)];
                 set(&mut head, DST, row_word(row_of(r, t)));
                 head.extend([
                     crate::datapath::gpr_settled(),
-                    backend::write_word(OUT, thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32()).unwrap(),
-                    backend::write_word(DST, offset_word.addr32()).unwrap(),
+                    emit::config_from_gpr(thcon::THCON_SEC0_REG1_L1_Dest_addr, OUT),
+                    emit::config_from_gpr(offset_word, DST),
                     tt_isa::sfpu::nop(),
-                    backend::stallwait(
-                        backend::block::PACKER | backend::block::CONFIG,
-                        backend::cond::CONFIG_BUSY,
-                    )
-                    .unwrap(),
-                    encode::adddmareg(OUT, OUT_STEP, OUT).unwrap(),
+                    emit::config_landed(backend::block::PACKER),
+                    emit::add_gprs(OUT, OUT_STEP, OUT),
                 ]);
                 tiles.extend(head.into_iter().map(Item::I));
                 tiles.extend(crate::datapath::pack_rows_items(TILE_DST_ROWS));
@@ -346,12 +335,12 @@ pub(super) fn chunk_roles(
         pack.extend(crate::loops::lower_with(&tiles, false).words);
         pack.extend(sync::post_after(Unit::Packer, sems.pack.free));
         // Later packs read `Dst` from row 0.
-        pack.push(backend::wait_for_packer(Before::CONFIG).unwrap());
+        pack.push(emit::wait_for_packer(Before::CONFIG));
         set(&mut pack, DST, row_word(0));
         pack.push(crate::datapath::gpr_settled());
-        pack.push(backend::write_word(DST, offset_word.addr32()).unwrap());
+        pack.push(emit::config_from_gpr(offset_word, DST));
     }
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(emit::wait_for_packer(Before::EVERYTHING));
     (
         [unpack.ins, math.ins, pack],
         [unpack.loops, math.loops, Vec::new()],
