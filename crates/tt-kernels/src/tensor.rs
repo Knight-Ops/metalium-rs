@@ -100,8 +100,8 @@ pub use host_dma::{
     TILIZE_CHUNK,
 };
 pub use layout::{Layout, Slots};
-pub use matmul_dram::batched::{block_fits, Block};
-pub(crate) use matmul_dram::batched::{block_ref, BatchedJobs, BatchedProduct};
+pub use matmul_dram::batched::{block_fits, BatchedProduct, Block};
+pub(crate) use matmul_dram::batched::{block_ref, BatchedJobs};
 pub(crate) use matmul_dram::block_model::count_products;
 pub use matmul_dram::block_model::{
     block_stream_model, blocked_paths_model, BlockStreamShape, ProductPlan, Rival, BLOCK_SIDE_MAX,

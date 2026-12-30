@@ -105,15 +105,9 @@ pub(crate) fn block_ref(
 /// [`Session::matmul_dram_batched`]: crate::session::Session::matmul_dram_batched
 /// [`matmul_dram`]: super::matmul_dram
 #[derive(Clone, Copy)]
-pub(crate) struct BatchedProduct<'a> {
+pub struct BatchedProduct<'a> {
     pub a: &'a DramTensor,
     pub b: &'a DramTensor,
-    /// Which operands are laid out a block per whole tile rows, each block's tail rows zero
-    /// ([`Session::matmul_dram_batched`] makes them): such a block may end inside the tensor, since
-    /// what follows it to the tile boundary is its own zero padding, not a neighbour's elements.
-    ///
-    /// [`Session::matmul_dram_batched`]: crate::session::Session::matmul_dram_batched
-    pub padded: [bool; 2],
     pub items: &'a [(Block, Block)],
     /// `[m, k, n]` of each.
     pub mkn: [usize; 3],
@@ -155,7 +149,17 @@ impl Drop for Lowering {
 }
 
 impl BatchedProduct<'_> {
-    pub(crate) fn work(&self, alloc: &mut DramAlloc, on: BatchedJobs) -> Result<Work> {
+    /// The products as one op. `padded` says which operands are laid out a block per whole tile rows,
+    /// each block's tail rows its own ([`Session::matmul_dram_batched`] makes them): such a block may
+    /// end inside the tensor, since what follows it to the tile boundary is no neighbour's elements.
+    ///
+    /// [`Session::matmul_dram_batched`]: crate::session::Session::matmul_dram_batched
+    pub(crate) fn work(
+        &self,
+        alloc: &mut DramAlloc,
+        padded: [bool; 2],
+        on: BatchedJobs,
+    ) -> Result<Work> {
         let _lowering = Lowering::begin();
         let Arithmetic { route, fidelity } = self.how;
         let [m, k, n] = self.mkn;
@@ -178,7 +182,7 @@ impl BatchedProduct<'_> {
             on.max_k_tiles,
         )?;
         crate::l1::note_planned(crate::l1::Planned { top: 0, need });
-        let items = self.blocks()?;
+        let items = self.blocks(padded)?;
         let [mc, nc] = blocks([tiles[0], tiles[2]], [mc, nc], per_item);
         let block = [mc, kc, nc];
         let other_us = blocked_paths_model(tiles, block, per_item);
@@ -291,8 +295,8 @@ impl BatchedProduct<'_> {
         self.mkn.map(|n| n.div_ceil(32))
     }
 
-    /// Each product's blocks where they lie.
-    fn blocks(&self) -> Result<Vec<Item>> {
+    /// Each product's blocks where they lie, those of a `padded` operand on tile rows of their own.
+    fn blocks(&self, [padded_a, padded_b]: [bool; 2]) -> Result<Vec<Item>> {
         let [m, k, n] = self.mkn;
         let place = |t, padded, block: &Block, [rows, cols]: [usize; 2], what| {
             let extent = match block.transposed {
@@ -304,7 +308,6 @@ impl BatchedProduct<'_> {
                 false => block_ref(t, block.at, extent, what),
             }
         };
-        let [padded_a, padded_b] = self.padded;
         let of = |(a, b): &(Block, Block)| {
             let left = "a batched matmul's left operand";
             let right = "a batched matmul's right operand";

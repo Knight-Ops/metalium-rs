@@ -945,7 +945,6 @@ impl Batched {
         let product = tensor::BatchedProduct {
             a: &a,
             b: &b,
-            padded: self.padded,
             items: &self.items,
             mkn: self.mkn,
             how: (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
@@ -958,7 +957,11 @@ impl Batched {
             unpack_b: self.unpack_b,
             block_stream: self.block_stream,
         };
-        case(out, &name, product.work(&mut alloc, on).map(Some));
+        case(
+            out,
+            &name,
+            product.work(&mut alloc, self.padded, on).map(Some),
+        );
     }
 }
 

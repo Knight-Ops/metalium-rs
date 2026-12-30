@@ -4,7 +4,7 @@ use crate::error::TtError;
 use crate::server::{Batch, BufferId, DramBuffers, MatmulArg};
 use tt_kernels::matmul::{Arithmetic, SrcRoute};
 use tt_kernels::session::Session;
-use tt_kernels::tensor::{Elem, Operand};
+use tt_kernels::tensor::{BatchedProduct, Elem, Operand};
 
 impl DramBuffers {
     pub fn matmul<T: tt_device::Transport>(
@@ -87,8 +87,15 @@ impl DramBuffers {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         // A BF16 `B` (a BF16 KV cache) is read as it lies, its edge picking the route.
         let (ta, tb) = (self.get(a)?.clone(), self.operand(b)?);
+        let product = BatchedProduct {
+            a: &ta,
+            b: &tb,
+            items,
+            mkn,
+            how,
+        };
         let c = s
-            .matmul_dram_batched_with(&ta, &tb, items, mkn, how, budget, layout)
+            .matmul_dram_batched_with(product, layout, budget)
             .map_err(TtError::from)?;
         Ok(self.insert(c))
     }
