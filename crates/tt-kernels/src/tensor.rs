@@ -257,6 +257,12 @@ impl Elem {
     pub const BF16: Elem = Elem::Packed(TileFormat::BF16);
     /// BFP8 tiles: a stored weight's, or a product's result ([`crate::sfpu::kernel::Out::Bfp8`]).
     pub const BFP8: Elem = Elem::Packed(TileFormat::BFP8);
+
+    /// What a product's operand is stored as: `packed`, the format its route unpacks, or FP32 where the
+    /// route names none.
+    pub(crate) fn of_operand(packed: Option<TileFormat>) -> Elem {
+        packed.map_or(Elem::F32, Elem::Packed)
+    }
 }
 
 /// The packed formats, as a snapshot numbers them ([`DramTensor::write_to`]).
