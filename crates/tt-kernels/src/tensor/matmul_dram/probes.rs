@@ -20,7 +20,7 @@ pub fn probe_skip_a_reads(on: bool) {
 /// A development probe (`docs/guide/matmul.md`, `silicon_probe_pair_cost`): a
 /// blocked product's chunks gather nothing (a `WAIT` stands in), so its kernels compute on whatever
 /// the slots hold. What is left is the kernels and their handshakes. A routed or grouped product's
-/// gathers go too, their index's read with them ([`route_gathers`], `step382`). **The products are
+/// gathers go too, their index's read with them ([`ChosenBlocks::route`], `step382`). **The products are
 /// wrong**; only their time means anything.
 static PROBE_SKIP_BLOCK_GATHERS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -36,7 +36,7 @@ pub(crate) fn probing_skip_block_gathers() -> bool {
     PROBE_SKIP_BLOCK_GATHERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// [`PROBE_SKIP_A`] for the products of [`matmul_dram_batched`] alone (attention's `Q K^T` and
+/// [`PROBE_SKIP_A`] for the products of a [`BatchedProduct`] alone (attention's `Q K^T` and
 /// `P V`): the bound on sharing a batched product's `A` reads (`roadmap.md`, "F4b's leftovers").
 /// **The products are wrong**; only their time means anything.
 static PROBE_SKIP_BATCHED_A: std::sync::atomic::AtomicBool =
@@ -50,7 +50,7 @@ pub fn probe_skip_batched_a_reads(on: bool) {
 }
 
 thread_local! {
-    /// Whether this thread is lowering a batched product's jobs ([`matmul_dram_batched_limited`]).
+    /// Whether this thread is lowering a batched product's jobs ([`BatchedProduct`]).
     pub(super) static LOWERING_BATCHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

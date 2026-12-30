@@ -1,13 +1,16 @@
 //! Each row's picked dense rows summed into one tiled result.
 
-use std::collections::btree_map::{BTreeMap, Entry};
+use std::collections::btree_map::{self, BTreeMap};
+use std::ops::Range;
 
-use tt_isa::dm::{record, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{face_index, op, record, TILE_DATA, TILE_SLOT};
+use tt_isa::dram::DramRange;
 
 use super::error::{Result, TensorError};
 use super::work::{runs, Job, Step};
 use super::{DramTensor, Elem};
 use crate::code::Programs;
+use crate::job::{face_row, read_bytes, read_part, slot, write_part, Entry};
 use crate::memo::KeptPrograms;
 
 #[cfg(test)]
@@ -377,7 +380,6 @@ pub(crate) fn combine_dense_jobs(
     output: &DramTensor,
     units: usize,
 ) -> Result<Vec<Job>> {
-    use tt_isa::dm::op;
     picks.expect("a dense combine's picks", Elem::I32)?;
     let (t, k) = (picks.rows, picks.cols);
     let [ort, ct] = output.grid();
@@ -421,7 +423,6 @@ pub(crate) fn combine_dense_jobs(
     let probe = probing_combine();
     // Each half's programs, a block width each.
     let mut programs: BTreeMap<(usize, usize), Programs> = BTreeMap::new();
-    let ports = tt_isa::dram::PORTS as u32;
     let dense_ref = dense.tensor_ref().encode();
     let mut jobs = Vec::new();
     for unit in combine_blocks([ort, ct], units, wmax) {
@@ -430,33 +431,11 @@ pub(crate) fn combine_dense_jobs(
             let h = b % 2;
             let half = &plan.halves[h];
             let count = 32.min(t - 32 * ti);
-            let range = picks.tile(ti, 0);
-            let mut gather = vec![[
-                op::READ,
-                range.channel().index() as u32,
-                0,
-                range.offset() as u32,
-                half.idx as u32,
-                range.len() as u32,
-                0,
-                0,
-            ]];
-            // Pick `j`'s column of 32 tokens (two faces' column `j % 16`, 16 rows each, 64 bytes
-            // apart) laid as row `j` (its two faces' row `j % 16`).
-            for j in 0..k {
-                for h16 in 0..2 {
-                    let from =
-                        half.idx + TILE_DATA + 4 * tt_isa::dm::face_index(16 * h16, j) as u64;
-                    let to =
-                        half.by_pick + TILE_DATA + 4 * tt_isa::dm::face_index(j, 16 * h16) as u64;
-                    gather.push([op::COPY_WORDS, from as u32, to as u32, 16, 64, 4, 0, 0]);
-                }
-            }
+            let mut gather = picks_by_row(picks, ti, half);
             let block = (32 * w * 128) as u64;
             for j in 0..k {
                 // Row `j` of the slot, read as row 0 of one moved by its place in the face layout.
-                let q = j as u64;
-                let row = (q / 16 * 512 + q % 16 * 16) * 4;
+                let row = face_row(j, 0) - TILE_DATA;
                 gather.push([
                     record::SELECT_ROWS,
                     (half.by_pick + row) as u32,
@@ -470,46 +449,19 @@ pub(crate) fn combine_dense_jobs(
                 ]);
                 gather.extend(dense_ref);
             }
-            if let Some(z) = zero.filter(|_| count < 32) {
-                let mut n = 0u32;
-                for j in 0..k as u64 {
-                    let end = half.rows + (j + 1) * block;
-                    let mut at = half.rows + j * block + (count * w * 128) as u64;
-                    while at < end {
-                        let len = (end - at).min(4096);
-                        gather.push([
-                            op::READ,
-                            z.channel().index() as u32,
-                            n % ports,
-                            (z.offset() + TILE_DATA) as u32,
-                            at as u32,
-                            len as u32,
-                            0,
-                            0,
-                        ]);
-                        n += 1;
-                        at += len;
-                    }
-                }
+            if let Some(zero) = zero.filter(|_| count < 32) {
+                let blocks = (0..k as u64).map(|j| half.rows + j * block);
+                let padding = blocks.map(|at| at + (count * w * 128) as u64..at + block);
+                gather.extend(zeroed(zero, padding));
             }
             let scatter = (0..w)
-                .map(|c| {
-                    let to = output.tile(ti, j0 + c);
-                    [
-                        op::WRITE,
-                        to.channel().index() as u32,
-                        c as u32 % ports,
-                        (to.offset() + TILE_DATA) as u32,
-                        (half.out + c as u64 * TILE_SLOT + TILE_DATA) as u32,
-                        4096,
-                        0,
-                        0,
-                    ]
-                })
+                .map(|c| write_part(slot(half.out, c), output.tile(ti, j0 + c), DATUMS, c))
                 .collect();
             let programs = match programs.entry((h, w)) {
-                Entry::Occupied(e) => e.into_mut(),
-                Entry::Vacant(e) => e.insert(combine_programs(k, w, *half, plan.sems, probe)?),
+                btree_map::Entry::Occupied(e) => e.into_mut(),
+                btree_map::Entry::Vacant(e) => {
+                    e.insert(combine_programs(k, w, *half, plan.sems, probe)?)
+                }
             };
             job.extend([
                 Step::List {
@@ -526,4 +478,35 @@ pub(crate) fn combine_dense_jobs(
         jobs.push(job);
     }
     Ok(jobs)
+}
+
+/// The datums of an FP32 tile's slot.
+const DATUMS: Range<u64> = TILE_DATA..TILE_DATA + 4096;
+
+/// The entries that read tile row `ti` of `picks` and lay pick `j`'s column of 32 tokens (two faces'
+/// column `j % 16`, 16 rows each, 64 bytes apart) as row `j` (its two faces' row `j % 16`).
+fn picks_by_row(picks: &DramTensor, ti: usize, half: &CombineHalf) -> Vec<Entry> {
+    let mut entries = vec![read_part(picks.tile(ti, 0), 0..TILE_SLOT, 0, half.idx)];
+    for j in 0..picks.cols {
+        for h in 0..2 {
+            let from = half.idx + TILE_DATA + 4 * face_index(16 * h, j) as u64;
+            let to = half.by_pick + face_row(j, h);
+            entries.push([op::COPY_WORDS, from as u32, to as u32, 16, 64, 4, 0, 0]);
+        }
+    }
+    entries
+}
+
+/// Each of `spans` of L1 filled from the datums of the zeroed tile `zero`, a tile's worth at a time.
+fn zeroed(zero: DramRange, spans: impl Iterator<Item = Range<u64>>) -> impl Iterator<Item = Entry> {
+    spans
+        .flat_map(|span| {
+            let end = span.end;
+            span.step_by(4096).map(move |at| at..end.min(at + 4096))
+        })
+        .enumerate()
+        .map(move |(n, to)| {
+            let part = TILE_DATA..TILE_DATA + to.end - to.start;
+            read_bytes(zero, part, n, to.start)
+        })
 }

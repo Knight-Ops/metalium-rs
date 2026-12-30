@@ -18,7 +18,6 @@ use crate::tensor::{DramTensor, Elem};
 /// - a BF16 result is refused.
 #[test]
 fn dense_rows_writes_put_each_row_in_its_slot() {
-    use crate::matmul::{Fidelity, SrcRoute};
     use std::collections::HashMap;
     use tt_isa::dm::op;
     use tt_isa::format::TileFormat;
@@ -31,27 +30,13 @@ fn dense_rows_writes_put_each_row_in_its_slot() {
         let b = DramTensor::alloc_elem(&mut alloc, blocks * ff, n, bfp8).unwrap();
         let a = DramTensor::alloc(&mut alloc, pages * 32, ff).unwrap();
         let pid = DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
-        let route = SrcRoute::edges(a.format(), b.format()).unwrap();
         let work = |alloc: &mut DramAlloc, out, dense, narrow| {
-            super::grouped_runs(
-                alloc,
-                &super::Grouped {
-                    a: &a,
-                    b: &b,
-                    pid: &pid,
-                    block: ff / 32,
-                    mode: super::Routed::Rows,
-                    skip: None,
-                },
-                super::IndexedJobs {
-                    how: (route, Fidelity::HiFi2).into(),
-                    out,
-                    units,
-                    slot: 0,
-                },
+            super::GroupedProduct {
+                out,
                 dense,
-                narrow,
-            )
+                ..super::grouped([&a, &b, &pid], super::Routed::Rows, ff / 32, units)
+            }
+            .work_in_runs(alloc, narrow)
         };
         let nt = n / 32;
         let what = format!("{pages} pages of [32, {ff}] @ [{ff}, {n}] on {units} units");
@@ -100,24 +85,11 @@ fn dense_rows_writes_put_each_row_in_its_slot() {
             }
             let what = format!("{what}, {how:?}");
             // As the session builds it: `matmul_grouped` chooses the runs.
-            let dense = super::matmul_grouped(
-                &mut alloc,
-                &super::Grouped {
-                    a: &a,
-                    b: &b,
-                    pid: &pid,
-                    block: ff / 32,
-                    mode: super::Routed::Rows,
-                    skip: None,
-                },
-                super::IndexedJobs {
-                    how: (route, Fidelity::HiFi2).into(),
-                    out: crate::matmul::Out::Fp32,
-                    units,
-                    slot: 0,
-                },
-                Some(how),
-            )
+            let dense = super::GroupedProduct {
+                dense: Some(how),
+                ..super::grouped([&a, &b, &pid], super::Routed::Rows, ff / 32, units)
+            }
+            .work(&mut alloc)
             .unwrap();
             let d = &dense.out;
             assert_eq!(
@@ -247,7 +219,6 @@ fn dense_rows_writes_put_each_row_in_its_slot() {
 #[test]
 #[ignore = "a census: prints entry counts, checks nothing"]
 fn combine_entry_census() {
-    use crate::matmul::{Fidelity, SrcRoute};
     use tt_isa::dm::op;
     use tt_isa::format::TileFormat;
     let (t, k, h, experts, ff, units) = (1024usize, 8usize, 2048usize, 256usize, 512usize, 120);
@@ -344,26 +315,12 @@ fn combine_entry_census() {
     let b = DramTensor::alloc_elem(&mut alloc, experts * ff, h, bfp8).unwrap();
     let a = DramTensor::alloc(&mut alloc, pages * 32, ff).unwrap();
     let pid = DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
-    let route = SrcRoute::edges(a.format(), b.format()).unwrap();
     let down = |alloc: &mut DramAlloc, dense| {
-        super::matmul_grouped(
-            alloc,
-            &super::Grouped {
-                a: &a,
-                b: &b,
-                pid: &pid,
-                block: ff / 32,
-                mode: super::Routed::Rows,
-                skip: None,
-            },
-            super::IndexedJobs {
-                how: (route, Fidelity::HiFi2).into(),
-                out: crate::matmul::Out::Fp32,
-                units,
-                slot: 0,
-            },
+        super::GroupedProduct {
             dense,
-        )
+            ..super::grouped([&a, &b, &pid], super::Routed::Rows, ff / 32, units)
+        }
+        .work(alloc)
         .unwrap()
     };
     let idx = DramTensor::alloc_elem(&mut alloc, 1, t, Elem::I32).unwrap();

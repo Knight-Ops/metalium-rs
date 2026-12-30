@@ -10,7 +10,6 @@ use crate::tensor::{DramTensor, Elem};
 /// grouped_products_read -- --nocapture` prints the table.
 #[test]
 fn grouped_products_read_a_page_once_a_unit() {
-    use crate::matmul::{Fidelity, SrcRoute};
     use tt_isa::dm::record;
     use tt_isa::format::TileFormat;
     let units = 120;
@@ -30,26 +29,9 @@ fn grouped_products_read_a_page_once_a_unit() {
         };
         let a = DramTensor::alloc(&mut alloc, pages * 32, k).unwrap();
         let pid = DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
-        let route = SrcRoute::edges(a.format(), b.format()).unwrap();
-        let work = super::matmul_grouped(
-            &mut alloc,
-            &super::Grouped {
-                a: &a,
-                b: &b,
-                pid: &pid,
-                block: ff / 32,
-                mode,
-                skip: None,
-            },
-            super::IndexedJobs {
-                how: (route, Fidelity::HiFi2).into(),
-                out: crate::matmul::Out::Fp32,
-                units,
-                slot: 0,
-            },
-            None,
-        )
-        .unwrap();
+        let work = super::grouped([&a, &b, &pid], mode, ff / 32, units)
+            .work(&mut alloc)
+            .unwrap();
         // Each indexed gather as the gather its index (any valid block) makes.
         let mut per_unit = vec![crate::profile_mode::OpBytes::default(); units];
         for (j, job) in work.jobs.iter().enumerate() {
@@ -115,11 +97,9 @@ fn grouped_products_read_a_page_once_a_unit() {
 /// consecutive pages a unit, `B` read where a run's id changes. `--nocapture` prints the table.
 #[test]
 fn skipped_pages_read_no_weights() {
-    use crate::matmul::{Fidelity, SrcRoute};
     use tt_isa::format::TileFormat;
     let units = 120;
     let bfp8 = Elem::Packed(TileFormat::BFP8);
-    let route = SrcRoute::edges(TileFormat::FP32, TileFormat::BFP8).unwrap();
     let (hidden, ff, k) = (2304, 1152, 8);
     // A page's weights and tokens over `gate`, `up` and `down`.
     let b_page = 3 * (hidden / 32 * ff / 32) as u64 * TileFormat::BFP8.slot_bytes();
@@ -163,24 +143,11 @@ fn skipped_pages_read_no_weights() {
                 let b = DramTensor::alloc_elem(&mut alloc, br, bc, bfp8).unwrap();
                 let a = DramTensor::alloc(&mut alloc, pages * 32, kk).unwrap();
                 let ids = DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
-                let work = super::matmul_grouped(
-                    &mut alloc,
-                    &super::Grouped {
-                        a: &a,
-                        b: &b,
-                        pid: &ids,
-                        block: ff / 32,
-                        mode,
-                        skip,
-                    },
-                    super::IndexedJobs {
-                        how: (route, Fidelity::HiFi2).into(),
-                        out: crate::matmul::Out::Fp32,
-                        units,
-                        slot: 0,
-                    },
-                    None,
-                )
+                let work = super::GroupedProduct {
+                    skip,
+                    ..super::grouped([&a, &b, &ids], mode, ff / 32, units)
+                }
+                .work(&mut alloc)
                 .unwrap();
                 let counted = super::grouped_bytes(&work.jobs, units, &pid, 0);
                 for (u, n) in per_unit.iter_mut().zip(counted) {
@@ -362,26 +329,13 @@ fn by_column_pages_take_the_same_l1_and_programs() {
             b.placement = alloc.alloc_laid([br / 32, bc / 32], slot, layout).unwrap();
             let a = DramTensor::alloc(&mut alloc, pages * 32, k).unwrap();
             let ids = DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
-            let out = crate::matmul::Out::Fp32;
             let (f, skip) = (Fidelity::HiFi4, Some(held));
-            let work = super::matmul_grouped(
-                &mut alloc,
-                &super::Grouped {
-                    a: &a,
-                    b: &b,
-                    pid: &ids,
-                    block: ff / 32,
-                    mode,
-                    skip,
-                },
-                super::IndexedJobs {
-                    how: (route, f).into(),
-                    out,
-                    units,
-                    slot: 0,
-                },
-                None,
-            )
+            let work = super::GroupedProduct {
+                how: (route, f).into(),
+                skip,
+                ..super::grouped([&a, &b, &ids], mode, ff / 32, units)
+            }
+            .work(&mut alloc)
             .unwrap();
             let (mut programs, mut at) = (BTreeSet::new(), BTreeSet::new());
             for step in work.jobs.iter().flatten() {
@@ -457,24 +411,11 @@ fn step350s_many_pages_hold_a_a_page() {
         let b = DramTensor::alloc_elem(&mut alloc, wr, wc, bfp8).unwrap();
         let pid = DramTensor::alloc_elem(&mut alloc, 12, 1, Elem::I32).unwrap();
         let route = SrcRoute::edges(a.format(), b.format()).unwrap();
-        let work = super::matmul_grouped(
-            &mut alloc,
-            &super::Grouped {
-                a: &a,
-                b: &b,
-                pid: &pid,
-                block,
-                mode,
-                skip: None,
-            },
-            super::IndexedJobs {
-                how: (route, Fidelity::HiFi4).into(),
-                out: crate::matmul::Out::Fp32,
-                units: 8,
-                slot: 0,
-            },
-            None,
-        )
+        let work = super::GroupedProduct {
+            how: (route, Fidelity::HiFi4).into(),
+            ..super::grouped([&a, &b, &pid], mode, block, 8)
+        }
+        .work(&mut alloc)
         .unwrap();
         let held = work.jobs.iter().filter(|j| super::holds_a(j)).count();
         let breaks = work

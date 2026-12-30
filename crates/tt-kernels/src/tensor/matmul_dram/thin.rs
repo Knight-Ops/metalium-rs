@@ -1,8 +1,7 @@
 //! Products of one tile row: their measured choice of holders, and the deal of their columns over
 //! units.
 
-use super::choices_file::{disk_choices, encode_thin, persist};
-use super::measured::from_file;
+use super::measured::thin_measured_choice;
 use super::reads::Reuse;
 use crate::matmul::{Fidelity, SrcRoute, Staging};
 use crate::tensor::work::runs;
@@ -99,57 +98,6 @@ pub const THIN_BLOCK_HOLDERS: [usize; 2] = [8, 16];
 
 /// Each candidate a [`ThinQuestion`]'s measurement timed (`None` unshared) and its time in us.
 pub type ThinTrials = Vec<(Option<ThinChoice>, f64)>;
-
-/// Each [`ThinQuestion`]'s choice (`None`: unshared), and every candidate's time.
-type ThinMeasurements = std::collections::HashMap<ThinQuestion, (Option<ThinChoice>, ThinTrials)>;
-
-fn thin_measurements() -> std::sync::MutexGuard<'static, ThinMeasurements> {
-    static MEASURED: std::sync::OnceLock<std::sync::Mutex<ThinMeasurements>> =
-        std::sync::OnceLock::new();
-    MEASURED.get_or_init(Default::default).lock().unwrap()
-}
-
-/// What was measured for `q` in this process: `Some(choice)` (`None` inside: unshared), or
-/// `None` where it was not measured yet.
-pub fn thin_measured_choice(q: &ThinQuestion) -> Option<Option<ThinChoice>> {
-    if let Some(m) = thin_measurements().get(q) {
-        return Some(m.0);
-    }
-    // Measured by an earlier process ([`use_block_cache`]): kept for this one, nothing timed.
-    let choice = disk_choices()
-        .as_ref()?
-        .thin
-        .get(&format!("{q:?}"))
-        .copied()?;
-    from_file().insert(format!("{q:?}"));
-    thin_measurements().insert(*q, (choice, Vec::new()));
-    Some(choice)
-}
-
-/// What `q`'s measurement timed, each candidate's holders and us, if it was measured.
-pub fn thin_measured_trials(q: &ThinQuestion) -> Option<ThinTrials> {
-    thin_measurements().get(q).map(|m| m.1.clone())
-}
-
-/// Every [`ThinQuestion`] measured in this process: its choice and what was timed.
-pub fn thin_measured() -> Vec<(ThinQuestion, Option<ThinChoice>, ThinTrials)> {
-    thin_measurements()
-        .iter()
-        .map(|(q, (c, t))| (*q, *c, t.clone()))
-        .collect()
-}
-
-/// Keep `choice` as `q`'s for the rest of the process, with what was timed.
-pub(crate) fn note_thin_measured(q: ThinQuestion, choice: Option<ThinChoice>, timed: ThinTrials) {
-    // Only a measurement that timed something is kept for later processes: one that failed
-    // (nothing timed) is this process's.
-    if !timed.is_empty() {
-        persist(format!("T\t{q:?}\t{}", encode_thin(choice)), |d| {
-            d.thin.insert(format!("{q:?}"), choice);
-        });
-    }
-    thin_measurements().insert(q, (choice, timed));
-}
 
 /// How a one-tile-row product of several rows shares its `A` reads under `reuse`: an explicit
 /// [`Reuse::Pull`] as asked (its holders; `B` is never shared here), [`Reuse::Auto`] what a
