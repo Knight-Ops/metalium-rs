@@ -11,6 +11,7 @@ use crate::server::{DramBuffers, Serve};
 use crate::{MatmulMode, TtDevice};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::matrix_eltwise::ElementwiseMode;
+use tt_kernels::mesh::InTurns;
 use tt_kernels::session::{Session, TileChoice};
 
 // --- Silicon ------------------------------------------------------------------
@@ -25,8 +26,9 @@ pub struct CardEngine<S> {
     /// Per-role budget for each run; on silicon, a floor of one second applies
     /// (`tt_kernels::runtime::run`).
     budget: u64,
-    /// Tensors kept in GDDR.
-    pub(crate) buffers: DramBuffers,
+    /// Tensors kept in GDDR: this engine's, and its group's where the card is one of a mesh
+    /// (`crate::mesh_group`).
+    pub(crate) buffers: InTurns<DramBuffers>,
     /// How matmuls accumulate, fixed for the attachment.
     matmul: MatmulMode,
 }
@@ -80,14 +82,14 @@ impl<S> CardEngine<S> {
             route,
             fidelity,
             budget,
-            buffers: DramBuffers::default(),
+            buffers: InTurns::new(DramBuffers::default()),
             matmul,
         }
     }
 
     /// The engine with its element-wise arithmetic in `mode`, before it holds any tensor.
     pub fn with_elementwise_mode(mut self, mode: ElementwiseMode) -> Self {
-        self.buffers = self.buffers.with_elementwise_mode(mode);
+        *self.buffers = std::mem::take(&mut *self.buffers).with_elementwise_mode(mode);
         self
     }
 }

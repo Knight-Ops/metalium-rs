@@ -103,18 +103,23 @@ impl Serve {
         self.device
     }
 
-    /// [`Serve::serve`], each job run while what `turn` returned for it is held: how a card whose
-    /// sessions another thread also reaches ([`crate::mesh_group`]) keeps it out during a job.
+    /// [`Serve::serve`], `engine` reached only while what `turn` returned is held, one for each job:
+    /// how a card whose session another thread also reaches ([`crate::mesh_group`]) keeps it out.
     pub(crate) fn serve_in_turns<G>(
         self,
         engine: &mut dyn Engine,
         mut turn: impl FnMut(&mut dyn Engine) -> G,
     ) {
-        let _ = self.ready.send(Ok((
-            engine.elementwise_mode(),
-            engine.matmul_mode(),
-            engine.supports_exact_matmul(),
-        )));
+        // The engine is asked in a turn too: another card's job may already run.
+        let computes = {
+            let _turn = turn(engine);
+            (
+                engine.elementwise_mode(),
+                engine.matmul_mode(),
+                engine.supports_exact_matmul(),
+            )
+        };
+        let _ = self.ready.send(Ok(computes));
         let mut ids = Ids::default();
         while let Ok(job) = self.jobs.recv() {
             if self.poison.get().is_some() {
