@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tt_isa::dm::op;
 
-use crate::parallel::{cores, par_shares, threads_for, OPS_A_THREAD};
+use crate::parallel::{par_map, par_shares, threads_for, OPS_A_THREAD};
 use crate::trace::Capture;
 
 use super::access::{accesses, route_multicasts, Access, Space};
@@ -272,38 +272,16 @@ pub(super) fn build_tracked_segments(feet: &[BTreeMap<u16, Vec<Access>>]) -> Vec
         return collect_chunk(feet);
     }
     let parts = par_shares(feet.len(), threads, |share| collect_chunk(&feet[share]));
-    let mut by_space: Vec<Vec<(u64, u64)>> = vec![Vec::new(); MAX_SPACES];
-    for part in parts {
-        for (s, ranges) in part.into_iter().enumerate() {
-            if !ranges.is_empty() {
-                by_space[s].extend(ranges);
-            }
-        }
-    }
-    let active: Vec<usize> = (0..MAX_SPACES).filter(|&s| by_space[s].len() > 1).collect();
-    if active.len() <= 1 {
-        for s in active {
-            merge_intervals(&mut by_space[s]);
-        }
-    } else {
-        let work_threads = cores().min(active.len());
-        let mut taken: Vec<(usize, Vec<(u64, u64)>)> = active
-            .into_iter()
-            .map(|s| (s, std::mem::take(&mut by_space[s])))
-            .collect();
-        std::thread::scope(|scope| {
-            let chunk_size = taken.len().div_ceil(work_threads);
-            for slice in taken.chunks_mut(chunk_size) {
-                scope.spawn(move || {
-                    for (_, ranges) in slice.iter_mut() {
-                        merge_intervals(ranges);
-                    }
-                });
-            }
-        });
-        for (s, ranges) in taken {
-            by_space[s] = ranges;
-        }
+    let written = |&s: &usize| parts.iter().any(|part| !part[s].is_empty());
+    let written: Vec<usize> = (0..MAX_SPACES).filter(written).collect();
+    let merged = par_map(&written, threads_for(written.len(), 1), |&s| {
+        let mut ranges: Vec<(u64, u64)> = parts.iter().flat_map(|part| &part[s]).copied().collect();
+        merge_intervals(&mut ranges);
+        ranges
+    });
+    let mut by_space = vec![Vec::new(); MAX_SPACES];
+    for (s, ranges) in written.into_iter().zip(merged) {
+        by_space[s] = ranges;
     }
     by_space
 }
