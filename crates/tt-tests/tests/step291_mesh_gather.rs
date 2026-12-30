@@ -20,8 +20,12 @@
 // `c` names a card: it indexes the mesh and each card's tensors alike.
 #![allow(clippy::needless_range_loop)]
 
-use tt_device::{Device, Transport};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+
+use tt_device::{Bar, ConfigOffset, Device, HostMemory, Transport, TransportError};
 use tt_isa::eth::Ethernet;
+use tt_isa::noc::ChipId;
 use tt_kernels::link::Link;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::mesh::Mesh;
@@ -45,31 +49,34 @@ fn with_mesh(f: impl FnOnce(&mut Mesh<LibTtsim<'_>>)) {
 fn with_mesh_on(tiles: usize, f: impl FnOnce(&mut Mesh<LibTtsim<'_>>)) {
     if let Err(e) = fork_scope(|| {
         let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
-        let sessions: Vec<S<'_>> = sim
-            .transports()
-            .into_iter()
-            .map(|t| {
-                let dev = Device::open(t).unwrap();
-                let mut s = Session::open(
-                    dev,
-                    tt_firmware_images::ROLES,
-                    TileChoice::Count(tiles),
-                    |_, _| Ok(None),
-                )
-                .unwrap();
-                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                    .unwrap();
-                s
-            })
-            .collect();
-        let sessions: [S<'_>; 2] = sessions.try_into().ok().unwrap();
-        let t = |x| Ethernet::FULL.tile(x).unwrap();
-        let links = LINKS.map(|(a, b)| Link { a: t(a), b: t(b) });
-        let mut mesh = Mesh::new(sessions, links, tt_firmware_images::ETH_E1).unwrap();
-        f(&mut mesh);
+        f(&mut open_mesh(sim.transports(), tiles));
     }) {
         panic!("{e}");
     }
+}
+
+/// The pair's mesh over `transports`, card 0's first.
+fn open_mesh<T: Transport>(transports: impl IntoIterator<Item = T>, tiles: usize) -> Mesh<T> {
+    let sessions: Vec<Session<T>> = transports
+        .into_iter()
+        .map(|t| {
+            let dev = Device::open(t).unwrap();
+            let mut s = Session::open(
+                dev,
+                tt_firmware_images::ROLES,
+                TileChoice::Count(tiles),
+                |_, _| Ok(None),
+            )
+            .unwrap();
+            s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+                .unwrap();
+            s
+        })
+        .collect();
+    let sessions: [Session<T>; 2] = sessions.try_into().ok().unwrap();
+    let t = |x| Ethernet::FULL.tile(x).unwrap();
+    let links = LINKS.map(|(a, b)| Link { a: t(a), b: t(b) });
+    Mesh::new(sessions, links, tt_firmware_images::ETH_E1).unwrap()
 }
 
 fn fractions(seed: u64, n: usize) -> Vec<f32> {
@@ -970,4 +977,99 @@ fn a_replay_one_card_does_not_issue_releases_the_other() {
             Err(MeshError::Stopped { .. })
         ));
     });
+}
+
+/// When card 1 of a pair of [`Deafened`] stops taking writes: with [`ARMED`], from card 0's first
+/// write after one of card 1's own. An exchange loads card 0's sender, then card 1's, then queues
+/// card 0's op, then card 1's: that one fails.
+const HEARS: u8 = 0;
+const ARMED: u8 = 1;
+const LOADED: u8 = 2;
+const DEAF: u8 = 3;
+
+/// The simulator's transport to one card of a pair.
+struct Deafened<'a> {
+    card: LibTtsim<'a>,
+    stage: Arc<AtomicU8>,
+}
+
+impl Transport for Deafened<'_> {
+    fn bar_read(&mut self, bar: Bar, offset: u64, dst: &mut [u8]) -> tt_device::Result<()> {
+        self.card.bar_read(bar, offset, dst)
+    }
+
+    fn bar_write(&mut self, bar: Bar, offset: u64, src: &[u8]) -> tt_device::Result<()> {
+        match (self.chip().0, self.stage.load(Ordering::Relaxed)) {
+            (1, DEAF) => return Err(TransportError::Unsupported("a write to a deaf card")),
+            (1, ARMED) => self.stage.store(LOADED, Ordering::Relaxed),
+            (0, LOADED) => self.stage.store(DEAF, Ordering::Relaxed),
+            _ => {}
+        }
+        self.card.bar_write(bar, offset, src)
+    }
+
+    fn config_read32(&mut self, offset: ConfigOffset) -> tt_device::Result<u32> {
+        self.card.config_read32(offset)
+    }
+
+    fn tick(&mut self, n: u32) {
+        self.card.tick(n)
+    }
+
+    fn is_simulated(&self) -> bool {
+        self.card.is_simulated()
+    }
+
+    fn host_memory(&mut self, len: usize) -> tt_device::Result<Box<dyn HostMemory>> {
+        self.card.host_memory(len)
+    }
+
+    fn chip(&self) -> ChipId {
+        self.card.chip()
+    }
+}
+
+/// An exchange whose half card 1 cannot issue cancels the half card 0 issued and waits in: its sync
+/// fails by the abort, long before its deadline. Card 0's sender was rung for a transfer card 1 never
+/// took off its count, which the next exchange would take for its own, so that one is refused.
+#[test]
+fn an_exchange_one_card_does_not_issue_releases_the_other() {
+    use tt_kernels::mesh::MeshError;
+    let ran = fork_scope(|| {
+        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
+        let stage = Arc::new(AtomicU8::new(HEARS));
+        let cards = sim.transports().into_iter().map(|card| Deafened {
+            card,
+            stage: stage.clone(),
+        });
+        let mut mesh = open_mesh(cards, TILES);
+        let x = [fractions(72, 512), fractions(73, 512)];
+        let sent = [0, 1].map(|c| mesh.card(c).upload(&x[c], 1, 512).unwrap());
+        let into = [0, 1].map(|c| mesh.card(c).upload(&x[c], 1, 512).unwrap());
+        let exchange = |mesh: &mut Mesh<Deafened>| {
+            mesh.exchange_into([&sent[0], &sent[1]], [&into[0], &into[1]])
+        };
+        exchange(&mut mesh).unwrap();
+        mesh.settle().unwrap();
+        mesh.sync().unwrap();
+        stage.store(ARMED, Ordering::Relaxed);
+        let failed = exchange(&mut mesh);
+        assert_eq!(stage.swap(HEARS, Ordering::Relaxed), DEAF);
+        eprintln!("{failed:?}");
+        assert!(
+            matches!(failed, Err(MeshError::Tensor { card: 1, .. })),
+            "{failed:?}"
+        );
+        let waited = mesh.card(0).sync().unwrap_err().to_string();
+        let abort = tt_kernels::mesh::STREAM_ABORT;
+        assert!(
+            waited.contains(&abort.to_string()) || waited.contains(&format!("{abort:#x}")),
+            "card 0's exchange was not cancelled: {waited}"
+        );
+        let next = exchange(&mut mesh);
+        assert!(matches!(next, Err(MeshError::Stopped { .. })), "{next:?}");
+    });
+    if let Err(e) = ran {
+        panic!("{e}");
+    }
 }
