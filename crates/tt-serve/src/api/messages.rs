@@ -17,13 +17,14 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::error::later;
-use super::reply::{lines, not_shown, prompt_ids, sealed, unsealed};
-use super::reply::{Change, End, Part, Protocol, Used};
+use super::reply::{answer, lines, not_shown, prompt_ids, sealed, unsealed};
+use super::reply::{Change, End, Listed, Part, Protocol, Used};
 use super::request::{json_format, parse, Body, Common, Settings, StopField};
-use super::{reply, response_id, ApiError, AppState};
+use super::{anthropic_body, response_id, ApiError, AppState, Kind};
 use crate::engine::room;
 use crate::grammar::Choice;
 use crate::stuck::circle;
+use crate::watch::FinishReason;
 
 #[derive(Deserialize)]
 pub(super) struct Request {
@@ -49,21 +50,17 @@ struct Refused(ApiError);
 impl IntoResponse for Refused {
     fn into_response(self) -> Response {
         let kind = match self.0.status {
-            StatusCode::NOT_FOUND => "not_found_error",
-            StatusCode::PAYLOAD_TOO_LARGE => "request_too_large",
-            StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
-            StatusCode::SERVICE_UNAVAILABLE => "overloaded_error",
-            s if s.is_server_error() => "api_error",
-            _ => "invalid_request_error",
+            StatusCode::NOT_FOUND => Kind::NotFound,
+            StatusCode::PAYLOAD_TOO_LARGE => Kind::TooLarge,
+            StatusCode::TOO_MANY_REQUESTS => Kind::RateLimit,
+            StatusCode::SERVICE_UNAVAILABLE => Kind::Overloaded,
+            s if s.is_server_error() => Kind::Api,
+            _ => Kind::InvalidRequest,
         };
-        let body = error(kind, &self.0.message);
+        let body = anthropic_body(kind, &self.0.message);
         let answer = (self.0.status, Json(body)).into_response();
         self.0.why().of(later(self.0.status, answer))
     }
-}
-
-fn error(kind: &str, message: &str) -> Value {
-    json!({"type": "error", "error": {"type": kind, "message": message}})
 }
 
 /// The line Claude Code puts before its instructions for Anthropic's billing, and theirs strips.
@@ -311,10 +308,7 @@ pub(super) async fn create(State(state): State<Arc<AppState>>, body: Body) -> Re
             model: state.model.clone(),
             hidden,
         };
-        match settings.stream {
-            true => reply::streamed(state, protocol, prompt, settings),
-            false => reply::whole(state, protocol, prompt, settings).await,
-        }
+        answer(state, Listed::new(protocol), prompt, settings).await
     }
     .await
     .unwrap_or_else(|e| Refused(e).into_response())
@@ -373,10 +367,10 @@ impl Messages {
 
 fn reason(end: &End) -> &'static str {
     match (end.finish, &end.stop) {
-        ("tool_calls", _) => "tool_use",
-        ("length", _) => "max_tokens",
-        (_, Some(_)) => "stop_sequence",
-        _ => "end_turn",
+        (FinishReason::ToolCalls, _) => "tool_use",
+        (FinishReason::Length, _) => "max_tokens",
+        (FinishReason::Stop, Some(_)) => "stop_sequence",
+        (FinishReason::Stop, None) => "end_turn",
     }
 }
 
@@ -458,7 +452,7 @@ impl Protocol for Messages {
     }
 
     fn failed(&mut self, message: &str) -> Vec<SseEvent> {
-        vec![event(error("api_error", message))]
+        vec![event(anthropic_body(Kind::Api, message))]
     }
 
     fn idle() -> SseEvent {

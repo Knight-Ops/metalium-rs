@@ -15,11 +15,12 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::reply::{lines, not_shown, prompt_ids, sealed, unsealed};
-use super::reply::{Change, End, Part, Protocol, Used};
+use super::reply::{answer, lines, not_shown, prompt_ids, sealed, unsealed};
+use super::reply::{Change, End, Listed, Part, Protocol, Used};
 use super::request::{json_format, parse, tool_choice, Body, Common, Settings};
-use super::{reply, response_id, unix_now, ApiError, AppState};
+use super::{response_id, unix_now, ApiError, AppState, Kind};
 use crate::stuck::circle;
+use crate::watch::FinishReason;
 
 #[derive(Deserialize)]
 pub(super) struct Request {
@@ -290,10 +291,7 @@ pub(super) async fn create(State(state): State<Arc<AppState>>, body: Body) -> Re
     async {
         let r: Request = parse(body)?;
         let (prompt, settings, told) = read(&state, &r)?;
-        match settings.stream {
-            true => reply::streamed(state, told, prompt, settings),
-            false => reply::whole(state, told, prompt, settings).await,
-        }
+        answer(state, Listed::new(told), prompt, settings).await
     }
     .await
     .unwrap_or_else(IntoResponse::into_response)
@@ -391,7 +389,7 @@ impl Responses {
 
     /// The response ended, its last item cut short where the reply was.
     fn ended(&self, parts: &[Part], end: &End) -> (&'static str, Value) {
-        let cut = end.finish == "length";
+        let cut = end.finish == FinishReason::Length;
         let status = if cut { "incomplete" } else { "completed" };
         let last = parts.len().saturating_sub(1);
         let items = parts.iter().enumerate().map(|(i, p)| {
@@ -510,7 +508,7 @@ impl Protocol for Responses {
 
     fn failed(&mut self, message: &str) -> Vec<SseEvent> {
         let mut r = self.response("failed", Vec::new(), None);
-        r["error"] = json!({"code": "server_error", "message": message});
+        r["error"] = json!({"code": Kind::Server.as_str(), "message": message});
         vec![self.event("response.failed", json!({"response": r}))]
     }
 
@@ -645,12 +643,12 @@ mod tests {
             stop: None,
             used: Used::default(),
         };
-        let cut = told(&[]).whole(&parts, end("length"));
+        let cut = told(&[]).whole(&parts, end(FinishReason::Length));
         assert_eq!(cut["status"], "incomplete");
         assert_eq!(cut["incomplete_details"]["reason"], "max_output_tokens");
         assert_eq!(cut["output"][1]["status"], "incomplete");
         assert_eq!(cut["output"][0]["encrypted_content"], sealed("Hm."));
-        let done = told(&[]).whole(&parts, end("stop"));
+        let done = told(&[]).whole(&parts, end(FinishReason::Stop));
         assert_eq!(done["status"], "completed");
         assert_eq!(done["output"][1]["status"], "completed");
         assert_eq!(done["incomplete_details"], Value::Null);

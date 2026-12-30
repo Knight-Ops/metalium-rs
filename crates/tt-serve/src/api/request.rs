@@ -11,9 +11,10 @@ use serde_json::{json, Value};
 use tracing::warn;
 use tt_models::generate::{check_sampler, Sampler};
 
-use super::{ApiError, AppState};
+use super::{ApiError, AppState, Code};
 use crate::grammar::{Choice, Rules};
 use crate::stuck::Circle;
+use crate::text::Suggested;
 
 /// `stop`: a string or a list of them.
 #[derive(Deserialize)]
@@ -69,8 +70,8 @@ pub(super) fn parse<T: for<'de> Deserialize<'de>>(body: Body) -> Result<T, ApiEr
 pub(super) struct Settings {
     /// As OpenAI's API has it: what is not given is 1.0, or keeps every token.
     pub(super) sampler: Sampler,
-    /// Which of the sampler's settings the request gave: temperature, `top_p`, `top_k`.
-    pub(super) given: [bool; 3],
+    /// What the request says of the sampler.
+    asked: Suggested,
     pub(super) max_tokens: usize,
     pub(super) stops: Vec<String>,
     pub(super) stream: bool,
@@ -85,6 +86,8 @@ pub(super) struct Settings {
     pub(super) one_call: bool,
     /// The calls the conversation ends in, made again and again.
     pub(super) circle: Option<Circle>,
+    /// The prompt is no chat: the reply is text and nothing in it is read.
+    pub(super) raw: bool,
 }
 
 impl Common {
@@ -96,13 +99,12 @@ impl Common {
         if self.model != state.model {
             return Err(ApiError {
                 status: StatusCode::NOT_FOUND,
-                kind: "invalid_request_error",
-                code: Some("model_not_found"),
+                code: Some(Code::ModelNotFound),
                 param: Some("model"),
-                message: format!(
+                ..ApiError::invalid(format!(
                     "the model `{}` is not served here; this server serves `{}`",
                     self.model, state.model
-                ),
+                ))
             });
         }
         if self.n.is_some_and(|n| n != 1) {
@@ -133,21 +135,16 @@ impl Common {
                 ));
             }
         }
-        let temperature = self.temperature.unwrap_or(1.0);
-        let sampler = if temperature == 0.0 {
-            Sampler::Greedy
-        } else {
-            Sampler::Sample {
-                temperature,
-                top_k: self.top_k,
-                top_p: self.top_p.filter(|&p| p < 1.0),
-                seed: self.seed.unwrap_or_else(|| {
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_or(0, |d| d.as_nanos() as u64)
-                }),
-            }
+        let asked = Suggested {
+            temperature: self.temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
         };
+        let seed = self.seed.unwrap_or_else(|| {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH);
+            now.map_or(0, |d| d.as_nanos() as u64)
+        });
+        let sampler = sampler(asked, seed);
         // `top_p` of exactly 1 keeps everything, as does no `top_p`; others are checked.
         if let Some(p) = self.top_p {
             if !(p > 0.0 && p <= 1.0) {
@@ -169,11 +166,7 @@ impl Common {
         };
         Ok(Settings {
             sampler,
-            given: [
-                self.temperature.is_some(),
-                self.top_p.is_some(),
-                self.top_k.is_some(),
-            ],
+            asked,
             max_tokens,
             stops,
             stream: self.stream,
@@ -186,6 +179,7 @@ impl Common {
             format: None,
             one_call: false,
             circle: None,
+            raw: false,
         })
     }
 }
@@ -289,25 +283,30 @@ impl Settings {
 
     /// What the request does not say of its sampler as the model's makers suggest it for `prompt`.
     pub(super) fn suggest(&mut self, state: &AppState, prompt: &[u32]) {
-        let s = state.text.suggested(prompt);
-        if let Sampler::Sample {
+        let Sampler::Sample { seed, .. } = self.sampler else {
+            return;
+        };
+        let (asked, s) = (self.asked, state.text.suggested(prompt));
+        let all = Suggested {
+            temperature: asked.temperature.or(s.temperature.filter(|&v| v > 0.0)),
+            top_p: asked.top_p.or(s.top_p.filter(|&v| v > 0.0 && v < 1.0)),
+            top_k: asked.top_k.or(s.top_k.filter(|&v| v > 0)),
+        };
+        self.sampler = sampler(all, seed);
+    }
+}
+
+/// The sampler of these settings, as OpenAI's API has them: a temperature of 0 is greedy and none is 1,
+/// and `top_p` of 1 keeps every token.
+fn sampler(s: Suggested, seed: u64) -> Sampler {
+    match s.temperature.unwrap_or(1.0) {
+        0.0 => Sampler::Greedy,
+        temperature => Sampler::Sample {
             temperature,
-            top_k,
-            top_p,
-            ..
-        } = &mut self.sampler
-        {
-            let [t, p, k] = self.given;
-            if let Some(v) = s.temperature.filter(|&v| !t && v > 0.0) {
-                *temperature = v;
-            }
-            if let Some(v) = s.top_p.filter(|&v| !p && v > 0.0 && v < 1.0) {
-                *top_p = Some(v);
-            }
-            if let Some(v) = s.top_k.filter(|&v| !k && v > 0) {
-                *top_k = Some(v);
-            }
-        }
+            top_k: s.top_k,
+            top_p: s.top_p.filter(|&p| p < 1.0),
+            seed,
+        },
     }
 }
 

@@ -17,6 +17,7 @@ use tower::ServiceExt;
 use tracing::{info, warn};
 
 use super::error::RETRY_AFTER_SECS;
+use super::{ApiError, Code};
 use crate::log::{logged, Why};
 use crate::stop::{Phase, Stop};
 
@@ -147,12 +148,15 @@ fn loading(r: &Request, model: &str, since: Instant) -> Response {
     let body = match r.uri().path() {
         "/health" => json!({"status": "loading", "model": model, "seconds": secs}),
         // As both OpenAI's API and Anthropic's say an error.
-        _ => json!({"type": "error", "error": {
-            "message": format!("{model} is loading, for {secs} s now: try again later"),
-            "type": "server_error",
-            "param": null,
-            "code": "model_loading",
-        }}),
+        _ => {
+            let message = format!("{model} is loading, for {secs} s now: try again later");
+            let code = Some(Code::ModelLoading);
+            let e = ApiError {
+                code,
+                ..ApiError::server(message)
+            };
+            json!({"type": "error", "error": e.body()})
+        }
     };
     let after = [(RETRY_AFTER, RETRY_AFTER_SECS)];
     let answer = (StatusCode::SERVICE_UNAVAILABLE, after, Json(body)).into_response();
@@ -186,7 +190,7 @@ impl Open {
         drop(self.rt);
         let ended = engine.join().expect("joining a thread does not panic");
         let ended = ended.map_err(|_| ServeError::Panicked)?;
-        served.map_err(io::Error::from)??;
+        served.map_err(io::Error::other)??;
         ended.map_err(|e| ServeError::Engine(e.into()))
     }
 }

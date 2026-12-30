@@ -37,6 +37,7 @@ use tokio::time::{sleep, timeout, Instant};
 use tokio_stream::StreamExt;
 use tracing::{info, warn, Instrument, Span};
 
+use crate::api::{anthropic_body, either_body, Kind};
 use crate::log::Why;
 use crate::service::NOT_STARTED;
 use crate::stop::{Phase, Stop};
@@ -91,7 +92,9 @@ pub enum KeeperError {
 }
 
 /// Leave to ask the server of the moment, which stays until this is dropped.
-struct Lease(#[allow(dead_code)] mpsc::UnboundedSender<()>);
+struct Lease {
+    _held: mpsc::UnboundedSender<()>,
+}
 
 struct Ask {
     model: String,
@@ -121,7 +124,7 @@ struct Running {
 impl Running {
     fn lease(&mut self) -> Lease {
         let (tx, _) = self.leases.get_or_insert_with(mpsc::unbounded_channel);
-        Lease(tx.clone())
+        Lease { _held: tx.clone() }
     }
 
     /// Whether it answers nobody; notes since when.
@@ -434,18 +437,13 @@ async fn metrics(State(f): State<Arc<Front>>) -> Response {
     let r = Request::get("/metrics").header(HOST, f.config.inner.to_string());
     match send(f.config.inner, r.body(Body::empty()).expect("a request")).await {
         Ok(r) => r,
-        Err(e) => fault(StatusCode::BAD_GATEWAY, "server_error", &e.to_string()),
+        Err(e) => fault(StatusCode::BAD_GATEWAY, Kind::Server, &e.to_string()),
     }
 }
 
-/// In a shape that is OpenAI's and Anthropic's both.
-fn said(kind: &str, message: &str) -> Value {
-    json!({"type": "error", "error": {
-        "type": kind, "message": message, "param": null, "code": null}})
-}
-
-fn fault(status: StatusCode, kind: &str, message: &str) -> Response {
-    Why(message.into()).of((status, Json(said(kind, message))).into_response())
+fn fault(status: StatusCode, kind: Kind, message: &str) -> Response {
+    let body = Json(either_body(kind, None, message));
+    Why(message.into()).of((status, body).into_response())
 }
 
 /// The largest request taken; a server's own limit goes by its context.
@@ -454,12 +452,8 @@ const BODY: usize = 64 << 20;
 async fn pass(State(f): State<Arc<Front>>, r: Request) -> Response {
     let (head, body) = r.into_parts();
     let Ok(body) = to_bytes(body, BODY).await else {
-        let kind = "invalid_request_error";
-        return fault(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            kind,
-            "the request is too long",
-        );
+        let message = "the request is too long";
+        return fault(StatusCode::PAYLOAD_TOO_LARGE, Kind::InvalidRequest, message);
     };
     let asked: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let model = asked["model"].as_str().unwrap_or_default().to_owned();
@@ -469,15 +463,15 @@ async fn pass(State(f): State<Arc<Front>>, r: Request) -> Response {
             "model {model:?} is not served here; there are {}",
             all.join(", ")
         );
-        return fault(StatusCode::NOT_FOUND, "not_found_error", &message);
+        return fault(StatusCode::NOT_FOUND, Kind::NotFound, &message);
     }
     if f.stop.phase() >= Phase::Stopping {
-        return fault(StatusCode::SERVICE_UNAVAILABLE, "server_error", STOPPING);
+        return fault(StatusCode::SERVICE_UNAVAILABLE, Kind::Server, STOPPING);
     }
     let (leave, answer) = oneshot::channel();
     let at = Instant::now();
     if f.asks.send(Ask { model, leave, at }).is_err() {
-        return fault(StatusCode::SERVICE_UNAVAILABLE, "server_error", STOPPING);
+        return fault(StatusCode::SERVICE_UNAVAILABLE, Kind::Server, STOPPING);
     }
     let path = head.uri.path().to_owned();
     let mut reply = Box::pin(answered(f.config.inner, head, body, answer));
@@ -540,7 +534,7 @@ async fn answered(
     body: Bytes,
     leave: oneshot::Receiver<Result<Lease, String>>,
 ) -> Response {
-    let unavailable = |why: &str| fault(StatusCode::SERVICE_UNAVAILABLE, "server_error", why);
+    let unavailable = |why: &str| fault(StatusCode::SERVICE_UNAVAILABLE, Kind::Server, why);
     let lease = match leave.await {
         Ok(Ok(lease)) => lease,
         Ok(Err(why)) => return unavailable(&why),
@@ -566,7 +560,7 @@ async fn answered(
         }
         Err(e) => {
             let why = format!("asking the model's server: {e}");
-            fault(StatusCode::BAD_GATEWAY, "server_error", &why)
+            fault(StatusCode::BAD_GATEWAY, Kind::Server, &why)
         }
     }
 }
@@ -585,16 +579,16 @@ fn failed(path: &str, why: &Value) -> String {
     let message = why["error"]["message"].as_str().unwrap_or("no reply");
     match path {
         "/v1/messages" => {
-            let e = json!({"type": "error", "error": {"type": "api_error", "message": message}});
+            let e = anthropic_body(Kind::Api, message);
             format!("event: error\ndata: {e}\n\n")
         }
         "/v1/responses" => {
             let e = json!({"type": "response.failed", "sequence_number": 0, "response": {
                 "id": "resp_0", "object": "response", "status": "failed", "output": [],
-                "error": {"code": "server_error", "message": message}}});
+                "error": {"code": Kind::Server.as_str(), "message": message}}});
             format!("event: response.failed\ndata: {e}\n\n")
         }
-        _ => format!("data: {}\n\n", said("server_error", message)),
+        _ => format!("data: {}\n\n", either_body(Kind::Server, None, message)),
     }
 }
 
