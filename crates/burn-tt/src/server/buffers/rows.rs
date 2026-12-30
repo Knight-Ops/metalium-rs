@@ -204,7 +204,7 @@ impl DramBuffers {
         indices: BufferId,
         block: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        // A BF16 table's rows through `SELECT_ROWS_BF16` (roadmap W1, the BF16 lookup); a BFP
+        // A BF16 table's rows through `SELECT_ROWS_BF16` (the BF16 lookup); a BFP
         // one's rows are not whole face-rows of their own.
         if self.is_bfp(table) {
             return Err(TtError::Device(

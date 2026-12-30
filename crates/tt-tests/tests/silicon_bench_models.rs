@@ -61,8 +61,8 @@ fn bench_config() -> Config {
 
 /// [`bench_config`], attached under the contract the bench's traces are captured under
 /// ([`bench_contract`]). A bench that compares a trace with the eager schedule needs it: the
-/// model's own contract is a scope on the calling thread, which the eager ops of `burn_tt::Tt` do
-/// not see (`burn_tt::with_numerics`), so they would run under the reference contract.
+/// model's own contract is a scope around the capture (`burn_tt::with_numerics`), and the eager
+/// steps outside it would run under the reference contract.
 fn contract_config() -> Config {
     Config {
         numerics: weight_storage_probe().is_none().then(|| bench_contract().0),

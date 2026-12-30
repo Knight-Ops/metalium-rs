@@ -106,24 +106,30 @@ mod tests {
         next: burn_tt::BufferId,
     }
 
-    impl burn_tt::Engine for Failing {
+    impl burn_tt::engine::EngineInfo for Failing {
         fn usable(&mut self) -> Result<(), TtError> {
             match self.stopped {
                 true => Err(TtError::Device("the senders stopped".into())),
                 false => Ok(()),
             }
         }
-        fn matmul(&mut self, _: &[f32], _: &[f32], _: [usize; 3]) -> Result<Vec<f32>, TtError> {
-            Err(TtError::Device("nothing staged here".into()))
-        }
         fn supports_dram(&self) -> bool {
             true
         }
+    }
+    impl burn_tt::engine::StagedOps for Failing {
+        fn matmul(&mut self, _: &[f32], _: &[f32], _: [usize; 3]) -> Result<Vec<f32>, TtError> {
+            Err(TtError::Device("nothing staged here".into()))
+        }
+    }
+    impl burn_tt::engine::BufferOps for Failing {
         fn upload(&mut self, _: &[f32], _: usize, _: usize) -> Result<burn_tt::BufferId, TtError> {
             self.next += 1;
             Ok(self.next)
         }
         fn free(&mut self, _: burn_tt::BufferId) {}
+    }
+    impl burn_tt::engine::MatmulOps for Failing {
         fn matmul_dram(
             &mut self,
             _: burn_tt::BufferId,
@@ -135,6 +141,10 @@ mod tests {
             Err(TtError::Device("the tile hung".into()))
         }
     }
+    burn_tt::engine_defaults!(Failing:
+        PlacementOps, AttentionOps, CacheOps, RowOps, RowWriteOps, ReduceOps, TopKOps, MoeOps,
+        EltwiseOps, RoundedOps, CaptureOps, ReplayOps, StateOps, ProfileOps, ProbeOps
+    );
 
     #[test]
     fn a_device_is_lost_once_an_op_failed_on_it_and_not_by_an_error_that_left_nothing() {

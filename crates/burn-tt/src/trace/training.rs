@@ -2,7 +2,7 @@
 
 use super::Capturing;
 use crate::error::TtError;
-use crate::server::{self, BufferId};
+use crate::server::{self, BufferId, EngineTrace};
 use crate::tensor::TtTensor;
 use crate::TtDevice;
 
@@ -23,7 +23,7 @@ pub struct StepTiming {
 #[derive(Debug)]
 pub struct TracedTrainingStep {
     device: TtDevice,
-    id: u64,
+    id: EngineTrace,
     inputs: Vec<BufferId>,
     loss: BufferId,
     _held: Vec<TtTensor>,

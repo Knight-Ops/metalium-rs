@@ -9,7 +9,7 @@
 //!
 //! The claim is the weakest a fix must meet: a stale tensor may be refused
 //! (a panic, or later a typed error), but it must never read, or free, a
-//! buffer that is not its own. Met since asynchronous dispatch (B8): callers
+//! buffer that is not its own. Met by asynchronous dispatch: callers
 //! name buffers by a process-wide number never reused, which the server of
 //! each attachment translates to its engine's -- a stale tensor's number is
 //! no buffer of the new attachment's, so reading it is refused and dropping
@@ -19,7 +19,8 @@ use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use burn_tensor::{Tensor, TensorData};
-use burn_tt::{attach, AttachGuard, BufferId, Engine, TtBackend, TtDevice, TtError};
+use burn_tt::engine::{BufferOps, EltwiseOps, EngineInfo, StagedOps};
+use burn_tt::{attach, AttachGuard, BufferId, TtBackend, TtDevice, TtError};
 use tt_kernels::kind;
 
 /// Keeps tensors on the host, numbered from 1 per engine as `DramBuffers`
@@ -43,13 +44,17 @@ impl HostDram {
     }
 }
 
-impl Engine for HostDram {
-    fn matmul(&mut self, _: &[f32], _: &[f32], _: [usize; 3]) -> Result<Vec<f32>, TtError> {
-        Err(TtError::Device("not used".into()))
-    }
+impl EngineInfo for HostDram {
     fn supports_dram(&self) -> bool {
         true
     }
+}
+impl StagedOps for HostDram {
+    fn matmul(&mut self, _: &[f32], _: &[f32], _: [usize; 3]) -> Result<Vec<f32>, TtError> {
+        Err(TtError::Device("not used".into()))
+    }
+}
+impl BufferOps for HostDram {
     fn upload(&mut self, v: &[f32], r: usize, c: usize) -> Result<BufferId, TtError> {
         Ok(self.insert(v.to_vec(), r, c))
     }
@@ -59,6 +64,8 @@ impl Engine for HostDram {
     fn free(&mut self, id: BufferId) {
         self.live.remove(&id);
     }
+}
+impl EltwiseOps for HostDram {
     fn eltwise(
         &mut self,
         k: u32,
@@ -74,6 +81,10 @@ impl Engine for HostDram {
         Ok((self.insert(out, r, c), [r, c]))
     }
 }
+burn_tt::engine_defaults!(HostDram:
+    PlacementOps, MatmulOps, AttentionOps, CacheOps, RowOps, RowWriteOps, ReduceOps, TopKOps,
+    MoeOps, RoundedOps, CaptureOps, ReplayOps, StateOps, ProfileOps, ProbeOps
+);
 
 fn host_dram(device: TtDevice) -> AttachGuard {
     attach(device, |serve| {

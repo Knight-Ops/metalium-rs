@@ -20,13 +20,12 @@ mod buffers;
 mod card;
 mod client;
 mod donation;
-mod engine;
+pub mod engine;
 mod ids;
 mod mesh;
 mod query;
 mod queue;
 mod serve;
-mod settings;
 
 pub use args::{
     one_card_unused, BlockArg, BoundedSegment, GenericTraceRun, GroupedFilter, InputPayload,
@@ -36,7 +35,7 @@ pub use attachments::{attach, attach_together, AttachGuard};
 pub use buffers::{DramBuffers, EngineSnapshot};
 pub use card::{CardEngine, KmdEngine, SessionBox, SessionSlot};
 pub use donation::copy_into;
-pub use engine::Engine;
+pub use engine::{Engine, SessionBacked};
 pub use mesh::MeshEngine;
 pub use query::{device_traffic, mesh_execution};
 pub use serve::Serve;
@@ -59,7 +58,6 @@ pub(crate) use query::{
     supports_dram, supports_exact_matmul,
 };
 pub(crate) use queue::{keep_past_capture, run, run_if_attached, try_run, try_sync};
-pub(crate) use settings::{configure_session, EAGER_SPREAD};
 
 use crate::error::TtError;
 
@@ -67,6 +65,24 @@ use crate::error::TtError;
 /// [`Engine`]; by a process-wide number, never reused, on the caller's side
 /// of the server (`server::Ids` translates).
 pub type BufferId = u64;
+
+/// A trace an engine holds, by the engine's own numbering. Not the trace's number in its session,
+/// which names its records ([`ReplayOps::trace_record_id`](engine::ReplayOps::trace_record_id)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EngineTrace(pub u64);
+
+impl EngineTrace {
+    /// The trace after this one.
+    pub(crate) fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+}
+
+impl std::fmt::Display for EngineTrace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 fn no_traces() -> TtError {
     TtError::unsupported("this engine does not capture traces")

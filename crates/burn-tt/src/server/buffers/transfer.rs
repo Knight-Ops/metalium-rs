@@ -2,7 +2,7 @@
 
 use crate::error::TtError;
 #[cfg(doc)]
-use crate::server::Engine;
+use crate::server::engine::BufferOps;
 use crate::server::{BlockArg, BufferId, DramBuffers};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::Elem;
@@ -242,7 +242,7 @@ impl DramBuffers {
         }
     }
 
-    /// [`Engine::random_dram`], for engines that serve these buffers.
+    /// [`BufferOps::random_dram`], for engines that serve these buffers.
     pub fn random<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,

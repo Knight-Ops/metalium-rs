@@ -7,7 +7,6 @@ use crate::server::{BlockArg, BufferId, PowArg};
 use crate::TtDevice;
 
 /// Element-wise on the device -- the whole op, both scalars, and a ternary
-/// Element-wise on the device -- the whole op, both scalars, and a ternary
 /// op's third operand -- without waiting: the result is `a`'s shape.
 pub(crate) fn eltwise_op(
     device: TtDevice,
@@ -20,7 +19,7 @@ pub(crate) fn eltwise_op(
 }
 
 /// [`eltwise_op`], its F32 result rounded once to BF16 on the card where `bf16`
-/// (`Engine::eltwise_op_as`), without waiting.
+/// (`RoundedOps::eltwise_op_as`), without waiting.
 pub(crate) fn eltwise_op_as(
     device: TtDevice,
     op: tt_kernels::tensor::Eltwise,
@@ -74,7 +73,7 @@ pub(crate) fn chain_op(
 
 /// [`eltwise_op`] over blocks of resident buffers, without waiting: the
 /// result is `a`'s block's dims, its F32 result rounded once to BF16 on the card where `bf16`
-/// (`Engine::eltwise_blocks_as`).
+/// (`RoundedOps::eltwise_blocks_as`).
 pub(crate) fn eltwise_blocks_as(
     device: TtDevice,
     op: tt_kernels::tensor::Eltwise,

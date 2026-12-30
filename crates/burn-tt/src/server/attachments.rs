@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
@@ -31,7 +31,7 @@ pub(super) struct Attached {
     epoch: u32,
     /// Whether the engine keeps tensors on the device, asked once.
     pub(super) supports_dram: Arc<OnceLock<bool>>,
-    /// Whether the engine takes `Engine::matmul_dram_batched_layout`, asked once.
+    /// Whether the engine takes `MatmulOps::matmul_dram_batched_layout`, asked once.
     pub(super) supports_layout: Arc<OnceLock<bool>>,
     pub(super) on_a_mesh: Arc<OnceLock<bool>>,
     /// This attachment's number, unique in the process: what a cache of
@@ -40,7 +40,45 @@ pub(super) struct Attached {
     serial: u64,
 }
 
+/// What the engine says of itself when it is ready to serve, or why it is not.
+type Ready = Receiver<Result<(ElementwiseMode, MatmulMode, bool), TtError>>;
+
 impl Attached {
+    /// An attachment of `device` whose engine is not there yet: what its server thread serves with,
+    /// and what tells that the engine is.
+    fn reserve(
+        device: TtDevice,
+        epoch: u32,
+        config: Option<crate::TtConfig>,
+        numerics: crate::Numerics,
+    ) -> (Self, Serve, Ready) {
+        let (jobs, served) = mpsc::channel::<Job>();
+        let (ready, told) = mpsc::channel();
+        let poison = Poison::default();
+        let attached = Attached {
+            jobs,
+            elementwise: ElementwiseMode::Sfpu,
+            matmul: MatmulMode::Fast,
+            exact_matmul_ok: true,
+            numerics,
+            poison: poison.clone(),
+            ready: false,
+            config,
+            epoch,
+            supports_dram: Arc::default(),
+            supports_layout: Arc::default(),
+            on_a_mesh: Arc::default(),
+            serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+        };
+        let serve = Serve {
+            ready,
+            jobs: served,
+            device,
+            poison,
+        };
+        (attached, serve, told)
+    }
+
     fn auto(&self) -> bool {
         self.config.is_some()
     }
@@ -280,34 +318,11 @@ where
             return Some(TtError::Device(format!("{d} is named twice")));
         }
         for &device in devices {
-            let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
-            let (ready_tx, ready_rx) = mpsc::channel();
-            let poison = Poison::default();
-            a.insert(
-                device,
-                Attached {
-                    jobs: jobs_tx,
-                    elementwise: ElementwiseMode::Sfpu,
-                    matmul: MatmulMode::Fast,
-                    exact_matmul_ok: true,
-                    numerics: crate::Numerics::Reference,
-                    poison: poison.clone(),
-                    ready: false,
-                    config: None,
-                    epoch,
-                    supports_dram: Arc::default(),
-                    supports_layout: Arc::default(),
-                    on_a_mesh: Arc::default(),
-                    serial: SERIAL.fetch_add(1, Ordering::Relaxed),
-                },
-            );
-            serves.push(Serve {
-                ready: ready_tx,
-                jobs: jobs_rx,
-                device,
-                poison,
-            });
-            readies.push(ready_rx);
+            let (attached, serve, ready) =
+                Attached::reserve(device, epoch, None, crate::Numerics::Reference);
+            a.insert(device, attached);
+            serves.push(serve);
+            readies.push(ready);
         }
         None
     });
@@ -324,10 +339,7 @@ where
                 .map_or("burn-tt".into(), |d| format!("burn-tt {d}")),
         )
         .spawn(move || {
-            let e = match factory(serves) {
-                Ok(()) => TtError::Device("the engine factory returned without serving".into()),
-                Err(e) => e,
-            };
+            let e = not_serving(factory(serves));
             for f in failed {
                 let _ = f.send(Err(e.clone()));
             }
@@ -353,24 +365,36 @@ where
         .collect();
     drop(shared);
     for (&device, ready) in devices.iter().zip(readies) {
-        match ready.recv() {
-            Ok(Ok((mode, matmul, exact_ok))) => with_attached(|a| {
-                let d = a.get_mut(&device).expect("reserved attachment");
-                d.elementwise = mode;
-                d.matmul = matmul;
-                d.exact_matmul_ok = exact_ok;
-                d.ready = true;
-            }),
-            // The guards detach every device and join the thread.
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                return Err(TtError::Device(
-                    "the server thread died before serving".into(),
-                ))
-            }
-        }
+        // On an error the guards detach every device and join the thread.
+        wait_ready(device, &ready)?;
     }
     Ok(guards)
+}
+
+/// Why a server thread whose factory returned `result` serves nothing: read only by an attach that
+/// still waits for the engine.
+fn not_serving(result: Result<(), TtError>) -> TtError {
+    match result {
+        Ok(()) => TtError::Device("the engine factory returned without serving".into()),
+        Err(e) => e,
+    }
+}
+
+/// Wait for `device`'s engine, and record how it computes.
+fn wait_ready(device: TtDevice, ready: &Ready) -> Result<(), TtError> {
+    let (elementwise, matmul, exact_matmul_ok) = ready
+        .recv()
+        .map_err(|_| TtError::Device("the server thread died before serving".into()))??;
+    with_attached(|a| {
+        let d = a
+            .get_mut(&device)
+            .expect("its guard is held, and alone removes it");
+        d.elementwise = elementwise;
+        d.matmul = matmul;
+        d.exact_matmul_ok = exact_matmul_ok;
+        d.ready = true;
+    });
+    Ok(())
 }
 
 /// Attach `device`: start its server thread and run `factory` on it.
@@ -414,80 +438,34 @@ where
 {
     note_forks();
     let epoch = FORKS.load(Ordering::SeqCst);
-    let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
-    let (ready_tx, ready_rx) = mpsc::channel();
-    let poison = Poison::default();
-    let served_poison = poison.clone();
+    let (attached, serve, ready) = Attached::reserve(device, epoch, config, numerics);
     let existing = with_attached(|a| match a.get(&device) {
         Some(d) if d.live() => Some(d.auto()),
         _ => {
             // Absent, or from before a fork: replaced.
-            a.insert(
-                device,
-                Attached {
-                    jobs: jobs_tx,
-                    elementwise: ElementwiseMode::Sfpu,
-                    matmul: MatmulMode::Fast,
-                    exact_matmul_ok: true,
-                    numerics,
-                    poison,
-                    ready: false,
-                    config,
-                    epoch,
-                    supports_dram: Arc::default(),
-                    supports_layout: Arc::default(),
-                    on_a_mesh: Arc::default(),
-                    serial: SERIAL.fetch_add(1, Ordering::Relaxed),
-                },
-            );
+            a.insert(device, attached);
             None
         }
     });
     if let Some(auto) = existing {
         return Err(TtError::AlreadyAttached { device, auto });
     }
-    let failed = ready_tx.clone();
+    let failed = serve.ready.clone();
     let thread = std::thread::Builder::new()
         .name(format!("burn-tt {device}"))
         .spawn(move || {
-            let serve = Serve {
-                ready: ready_tx,
-                jobs: jobs_rx,
-                device,
-                poison: served_poison,
-            };
-            match factory(serve) {
-                Ok(()) => {
-                    let _ = failed.send(Err(TtError::Device(
-                        "the engine factory returned without serving".into(),
-                    )));
-                }
-                Err(e) => {
-                    let _ = failed.send(Err(e));
-                }
-            }
+            let _ = failed.send(Err(not_serving(factory(serve))));
         })
-        .map_err(|e| TtError::Device(format!("could not start the server thread: {e}")))?;
+        .map_err(|e| {
+            with_attached(|a| a.remove(&device));
+            TtError::Device(format!("could not start the server thread: {e}"))
+        })?;
     let guard = AttachGuard {
         device,
         thread: Some(thread),
         shared: None,
         epoch,
     };
-    match ready_rx.recv() {
-        Ok(Ok((mode, matmul, exact_ok))) => {
-            with_attached(|a| {
-                let d = a.get_mut(&device).expect("reserved attachment");
-                d.elementwise = mode;
-                d.matmul = matmul;
-                d.exact_matmul_ok = exact_ok;
-                d.ready = true;
-            });
-            Ok(guard)
-        }
-        Ok(Err(e)) => Err(e),
-        Err(_) => Err(TtError::Device(
-            "the server thread died before serving".into(),
-        )),
-    }
+    wait_ready(device, &ready)?;
+    Ok(guard)
 }

@@ -80,7 +80,7 @@ answers is in [profiling.md](../learnings/profiling.md). Read in `crates/burn-tt
 
 | Variable | Values, default first | Effect |
 |---|---|---|
-| `TT_PROFILE` | unset, a directory, a `.json` path | A directory: the profile mode, written on detach under `chip<N>/`. A `.json` path: every raw timestamp of one card, as a Chrome trace. `{chip}` becomes the card's number. |
+| `TT_PROFILE` | unset, a directory, a `.json` path | A directory: the profile mode, written on detach under `chip<N>/`, `N` the card's number. A `.json` path: every raw timestamp of one card, as a Chrome trace. `{chip}` becomes the card's number. |
 | `TT_PROFILE_DETAIL` | ops, `full`, `pipeline`, `release` | What is stamped besides an op's phases. |
 | `TT_PROFILE_FROM` | the first op; an index, a label, a section | Where each trace's stamped windows start. |
 | `TT_PROFILE_PUSH` | on | The math role's pushing and its wait afterwards. |

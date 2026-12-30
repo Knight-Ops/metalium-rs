@@ -2,9 +2,12 @@
 
 mod engine;
 
+use crate::config::{ProfileTo, SessionConfig};
 use crate::error::TtError;
-use crate::server::settings::configure_session;
-use crate::server::{DramBuffers, Engine, Serve};
+#[cfg(doc)]
+use crate::server::engine::EngineInfo;
+use crate::server::engine::ProfileOps;
+use crate::server::{DramBuffers, Serve};
 use crate::{MatmulMode, TtDevice};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::matrix_eltwise::ElementwiseMode;
@@ -12,20 +15,20 @@ use tt_kernels::session::{Session, TileChoice};
 
 // --- Silicon ------------------------------------------------------------------
 
-/// The silicon engine: a [`Session`] on `/dev/tenstorrent/N`.
+/// The engine of one card: a [`Session`] on it, and the tensors kept in its GDDR.
 pub struct CardEngine<S> {
     /// The card's session: owned ([`SessionBox`], [`KmdEngine`]), or one card of a two-card
     /// mesh shared by several engines served on one thread (`crate::mesh_group`).
-    pub session: S,
-    pub route: SrcRoute,
-    pub fidelity: Fidelity,
+    session: S,
+    route: SrcRoute,
+    fidelity: Fidelity,
     /// Per-role budget for each run; on silicon, a floor of one second applies
     /// (`tt_kernels::runtime::run`).
-    pub budget: u64,
-    /// Tensors kept in GDDR, if the session has it enabled.
-    pub buffers: Option<DramBuffers>,
+    budget: u64,
+    /// Tensors kept in GDDR.
+    pub(crate) buffers: DramBuffers,
     /// How matmuls accumulate, fixed for the attachment.
-    pub matmul: MatmulMode,
+    matmul: MatmulMode,
 }
 
 /// The silicon engine: one card's session, owned.
@@ -54,7 +57,7 @@ pub trait SessionSlot {
     fn mesh_group(&mut self) -> Option<&mut dyn crate::mesh_group::GroupOps> {
         None
     }
-    /// Whether what the session is part of still works ([`Engine::usable`]).
+    /// Whether what the session is part of still works ([`EngineInfo::usable`]).
     fn usable(&mut self) -> Result<(), TtError> {
         Ok(())
     }
@@ -63,16 +66,29 @@ pub trait SessionSlot {
 impl<T: tt_device::Transport> SessionSlot for SessionBox<T> {}
 
 impl<S> CardEngine<S> {
-    /// Consuming builder for a factory, before Serve attaches this engine.
-    pub fn with_elementwise_mode(mut self, mode: ElementwiseMode) -> Result<Self, TtError> {
-        if let Some(buffers) = self.buffers.take() {
-            self.buffers = Some(buffers.with_elementwise_mode(mode));
-        } else if mode != ElementwiseMode::Sfpu {
-            return Err(TtError::unsupported(
-                "matrix elementwise requires resident storage",
-            ));
+    /// An engine on `session`, whose GDDR is enabled (`Session::enable_dram`): its products run on
+    /// `route` at `fidelity`, each role within `budget`, and accumulate as `matmul` says.
+    pub fn new(
+        session: S,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        matmul: MatmulMode,
+    ) -> Self {
+        Self {
+            session,
+            route,
+            fidelity,
+            budget,
+            buffers: DramBuffers::default(),
+            matmul,
         }
-        Ok(self)
+    }
+
+    /// The engine with its element-wise arithmetic in `mode`, before it holds any tensor.
+    pub fn with_elementwise_mode(mut self, mode: ElementwiseMode) -> Self {
+        self.buffers = self.buffers.with_elementwise_mode(mode);
+        self
     }
 }
 
@@ -92,52 +108,30 @@ pub(crate) fn card_engine_with_elementwise<O: crate::opener::CardOpener>(
         let mut session = opener
             .open(device.chip, tile)
             .map_err(|e| crate::error::open_error(device.chip, e))?;
-        // Tensors live in GDDR (Phase 9). Bit-identical to the host-staged path
+        // Tensors live in GDDR. Bit-identical to the host-staged path
         // (`step18_dram_matmul`), so on by default.
         session
             .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .map_err(TtError::from)?;
-        configure_session(&mut session)?;
-        // `TT_PROFILE=<path>`: a device-side profile of everything this
-        // attachment runs, written as Chrome trace JSON when it detaches
-        // (`tt_kernels::profile`). `{chip}` in the path becomes the card.
-        //
-        // `TT_PROFILE=<dir>`: the profile mode (`crate::profile`): every op's device time,
-        // eager and traced, by Burn op, written to `<dir>/chip<N>/` when it detaches.
-        // `TT_PROFILE_DETAIL=full` times data entries one by one.
-        let profile_to = std::env::var("TT_PROFILE")
-            .ok()
-            .map(|p| p.replace("{chip}", &device.chip.to_string()));
-        let (raw_profile, profile_dir) = match profile_to {
-            Some(p) if p.ends_with(".json") => (Some(p), None),
-            Some(p) => (None, Some(std::path::PathBuf::from(p))),
-            None => (None, None),
-        };
-        if raw_profile.is_some() {
-            session
-                .profile_start()
-                .map_err(|e| TtError::Device(format!("TT_PROFILE: {e}")))?;
+        let config = SessionConfig::from_env()?;
+        config.apply(&mut session);
+        let profile = ProfileTo::from_env();
+        let profile_error = |e: &dyn std::fmt::Display| TtError::Device(format!("TT_PROFILE: {e}"));
+        if let Some(ProfileTo::Timestamps(_)) = &profile {
+            session.profile_start().map_err(|e| profile_error(&e))?;
         }
-        let mut engine = CardEngine {
-            session: SessionBox(session),
-            route,
-            fidelity,
-            budget: 400_000,
-            buffers: Some(DramBuffers::default()),
-            matmul,
-        }
-        .with_elementwise_mode(elementwise)?;
-        if profile_dir.is_some() {
+        let mut engine = CardEngine::new(SessionBox(session), route, fidelity, 400_000, matmul)
+            .with_elementwise_mode(elementwise);
+        if let Some(ProfileTo::Mode(_)) = &profile {
             engine
-                .profile_mode(Some(crate::profile::options_from_env()))
-                .map_err(|e| TtError::Device(format!("TT_PROFILE: {e}")))?;
+                .profile_mode(Some(crate::profile::options_from_env()?))
+                .map_err(|e| profile_error(&e))?;
         }
         let served = std::time::Instant::now();
         serve.serve(&mut engine);
-        // `TT_HOST_TIMES=1`: where the server thread's time went queueing ops
-        // (`Session::host_times`), against the whole attachment, and how many lists
-        // each tile took, printed when it detaches.
-        if std::env::var("TT_HOST_TIMES").as_deref() == Ok("1") {
+        // Where the server thread's time went queueing ops (`Session::host_times`), against the
+        // whole attachment, and how many lists each tile took.
+        if config.host_times {
             let total = served.elapsed();
             let h = engine.session.host_times();
             eprintln!(
@@ -164,28 +158,22 @@ pub(crate) fn card_engine_with_elementwise<O: crate::opener::CardOpener>(
                 lists.iter().max().copied().unwrap_or(0)
             );
         }
-        if let Some(dir) = profile_dir {
-            let dir = dir.join(format!("chip{}", device.chip));
-            match engine.profile_mode(None) {
-                Ok(Some(profile)) => match profile.write(&dir) {
-                    Ok(()) => eprintln!("burn-tt: profile written to {}", dir.display()),
+        match profile {
+            Some(ProfileTo::Mode(dir)) => dir.write(device.chip, engine.profile_mode(None)),
+            Some(ProfileTo::Timestamps(path)) => {
+                let path = path.replace("{chip}", &device.chip.to_string());
+                let written = engine
+                    .session
+                    .profile_stop()
+                    .map_err(|e| e.to_string())
+                    .and_then(|p| p.to_chrome_trace().map_err(|e| e.to_string()))
+                    .and_then(|json| std::fs::write(&path, json).map_err(|e| e.to_string()));
+                match written {
+                    Ok(()) => eprintln!("burn-tt: device profile written to {path}"),
                     Err(e) => eprintln!("burn-tt: TT_PROFILE: {e}"),
-                },
-                Ok(None) => {}
-                Err(e) => eprintln!("burn-tt: TT_PROFILE: {e}"),
+                }
             }
-        }
-        if let Some(path) = raw_profile {
-            let written = engine
-                .session
-                .profile_stop()
-                .map_err(|e| e.to_string())
-                .and_then(|p| p.to_chrome_trace().map_err(|e| e.to_string()))
-                .and_then(|json| std::fs::write(&path, json).map_err(|e| e.to_string()));
-            match written {
-                Ok(()) => eprintln!("burn-tt: device profile written to {path}"),
-                Err(e) => eprintln!("burn-tt: TT_PROFILE: {e}"),
-            }
+            None => {}
         }
         Ok(())
     }

@@ -2,7 +2,7 @@
 
 use crate::error::TtError;
 #[cfg(doc)]
-use crate::server::Engine;
+use crate::server::engine::TopKOps;
 use crate::server::{BufferId, DramBuffers, SortedBuffers};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::Elem;
@@ -306,7 +306,7 @@ impl DramBuffers {
         Ok(self.insert(c))
     }
 
-    /// [`Engine::sort_planes`], for engines that serve these buffers.
+    /// [`TopKOps::sort_planes`], for engines that serve these buffers.
     pub fn sort_planes<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,

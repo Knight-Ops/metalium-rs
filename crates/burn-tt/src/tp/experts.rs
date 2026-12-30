@@ -11,13 +11,16 @@ use super::place::expert_extent;
 use super::probes::{EXPERT_IDS_OFF, HALVES_SWAPPED};
 use super::{intern, Experts, HalvesSum, Local, Pending, Placed, TpEngine};
 use crate::error::TtError;
-use crate::server::{BufferId, Engine};
+use crate::server::engine::BufferOps;
+#[cfg(doc)]
+use crate::server::engine::PlacementOps;
+use crate::server::BufferId;
 
 impl<T: Transport> TpEngine<T>
 where
     Session<T>: Send,
 {
-    /// [`Engine::place_experts`]: the matrix dealt as two halves of `held + 1`
+    /// [`PlacementOps::place_experts`]: the matrix dealt as two halves of `held + 1`
     /// blocks, each card its own (its experts, then its zero block), by [`TpEngine::place_parts`]
     /// (`gate`/`up`, dimension 1) or [`TpEngine::place_rows`] (`down`, dimension 0).
     pub(super) fn place_by_expert(

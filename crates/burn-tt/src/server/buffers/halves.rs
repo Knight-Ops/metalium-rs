@@ -2,13 +2,13 @@
 
 use crate::error::TtError;
 #[cfg(doc)]
-use crate::server::Engine;
+use crate::server::engine::PlacementOps;
 use crate::server::{BufferId, DramBuffers};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::BlockMove;
 
 impl DramBuffers {
-    /// [`Engine::place_split`] on one card: nothing, unless `TT_ROW_PARALLEL=halves`
+    /// [`PlacementOps::place_split`] on one card: nothing, unless `TT_ROW_PARALLEL=halves`
     /// (`crate::tp::set_row_parallel_halves`) and `dim` is 0 (a row-parallel projection, `o` or
     /// `down`): then the weight is held as two `K` row blocks split where two cards in the
     /// Megatron layout split it (`crate::tp::row_split`), and every product over it is the halves'

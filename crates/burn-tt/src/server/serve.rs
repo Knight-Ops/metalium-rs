@@ -11,28 +11,46 @@ use crate::server::{attach, AttachGuard};
 use crate::{MatmulMode, TtDevice};
 use tt_kernels::matrix_eltwise::ElementwiseMode;
 
-pub(super) type Job = Box<dyn FnOnce(&mut dyn Engine, &mut Ids) + Send>;
+/// What a job runs, on the server thread.
+type Run = dyn FnOnce(&mut dyn Engine, &mut Ids) + Send;
 
-/// `job`, charged to `op` on the server thread for the time it takes
-/// (`report::server_report`), and to the model code's `section` in a capture's records.
-pub(super) fn timed_job(op: &'static str, section: &'static str, job: Job) -> Job {
-    Box::new(move |engine, ids| {
-        engine.set_op_label(op);
-        engine.set_op_section(section);
-        let t0 = std::time::Instant::now();
-        job(engine, ids);
-        crate::report::served(op, t0.elapsed());
-    })
+/// A job on a device's queue: what to run, and what it is charged to.
+pub(super) struct Job {
+    /// The op that queued it: its time on the server thread (`report::server_report`) and the ops
+    /// it queues on the card are charged to this name.
+    op: &'static str,
+    /// The model code's section ([`crate::profile::section`]), for a capture's records.
+    section: &'static str,
+    run: Box<Run>,
 }
 
-/// `job`, counted against the innermost op on this thread (`OpStat::jobs`)
-/// and timed on the server thread under that op.
-pub(super) fn tagged(job: Job) -> Job {
-    timed_job(
-        crate::report::queued(),
-        crate::profile::current_section(),
-        job,
-    )
+impl Job {
+    /// `run`, counted against the innermost op on this thread (`OpStat::jobs`) and charged to it.
+    pub(super) fn new(run: impl FnOnce(&mut dyn Engine, &mut Ids) + Send + 'static) -> Self {
+        Self::charged(crate::report::queued(), run)
+    }
+
+    /// `run`, charged to `op` and counted against none.
+    pub(super) fn charged(
+        op: &'static str,
+        run: impl FnOnce(&mut dyn Engine, &mut Ids) + Send + 'static,
+    ) -> Self {
+        Self {
+            op,
+            section: crate::profile::current_section(),
+            run: Box::new(run),
+        }
+    }
+
+    fn run(self, engine: &mut dyn Engine, ids: &mut Ids) {
+        engine.set_op_label(self.op);
+        engine.set_op_section(self.section);
+        let started = crate::report::reporting().then(std::time::Instant::now);
+        (self.run)(engine, ids);
+        if let Some(started) = started {
+            crate::report::served(self.op, started.elapsed());
+        }
+    }
 }
 
 /// Handed to an [`attach`] factory: call [`Serve::serve`] with the engine once
@@ -103,7 +121,7 @@ impl Serve {
                 continue;
             }
             let _turn = turn(engine);
-            let _ = guarded(&self.poison, self.device, || job(engine, &mut ids));
+            let _ = guarded(&self.poison, self.device, || job.run(engine, &mut ids));
         }
     }
 
@@ -143,7 +161,7 @@ impl Serve {
             }
             let _ = guarded(poison, *device, || {
                 engine.claim_thread();
-                job(&mut **engine, ids)
+                job.run(&mut **engine, ids)
             });
         }
         for f in forwarders {

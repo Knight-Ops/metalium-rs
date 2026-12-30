@@ -3,7 +3,7 @@
 //! The first op that needs a [`TtDevice`] attaches it: the registry's default
 //! engine opens `/dev/tenstorrent/{chip}` with the configuration the environment
 //! gives (`TT_TOPOLOGY`, `TT_TILES`, `TT_MATH`, ...). [`init`] does the same
-//! eagerly and fallibly, with a [`TtConfig`] the caller chose; [`attach`] and
+//! eagerly and fallibly, with a [`TtConfig`] the caller chose; [`attach`](crate::attach) and
 //! [`attach_with`] keep the scoped, explicit forms for tests and benchmarks.
 //! [`set_default_engine`] replaces what the registry opens -- how the
 //! simulator, which `burn-tt` never depends on, serves a device lazily.
@@ -61,14 +61,14 @@ impl TtConfig {
             ("TT_EXACT_MATMUL", MatmulMode::Exact),
             ("TT_ACCURATE_MATMUL", MatmulMode::Accurate),
         ] {
-            match std::env::var(name).as_deref() {
-                Err(_) | Ok("0") => {}
-                Ok("1") if config.matmul != MatmulMode::Fast => return Err(TtError::Device(
+            match crate::config::env(name).as_deref() {
+                None | Some("0") => {}
+                Some("1") if config.matmul != MatmulMode::Fast => return Err(TtError::Device(
                     "TT_EXACT_MATMUL and TT_ACCURATE_MATMUL are both set: choose one matmul mode"
                         .into(),
                 )),
-                Ok("1") => config.matmul = mode,
-                Ok(v) => return Err(TtError::Device(format!("{name}={v}: expected 0 or 1"))),
+                Some("1") => config.matmul = mode,
+                Some(v) => return Err(TtError::Device(format!("{name}={v}: expected 0 or 1"))),
             }
         }
         if let Some(topology) = Topology::from_env() {

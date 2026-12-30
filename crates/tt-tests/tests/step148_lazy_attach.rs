@@ -20,9 +20,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use burn_flex::{Flex, FlexDevice};
 use burn_tensor::{Tensor, TensorData};
+use burn_tt::engine::StagedOps;
 use burn_tt::{
-    detach, refuse_default_engine, reset_default_engine, set_default_engine, Engine, EngineFactory,
-    Serve, TtBackend, TtDevice, TtError,
+    detach, refuse_default_engine, reset_default_engine, set_default_engine, EngineFactory, Serve,
+    TtBackend, TtDevice, TtError,
 };
 use tt_tests::burn_device::{register_simulator, Config};
 
@@ -107,7 +108,7 @@ fn a_registry_that_refuses_attaches_nothing() {
 /// Only the matmul, host-staged: enough to attach and compute in the parent.
 struct Host(Arc<AtomicUsize>);
 
-impl Engine for Host {
+impl StagedOps for Host {
     fn matmul(&mut self, a: &[f32], b: &[f32], [m, k, n]: [usize; 3]) -> Result<Vec<f32>, TtError> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok((0..m * n)
@@ -115,6 +116,7 @@ impl Engine for Host {
             .collect())
     }
 }
+burn_tt::engine_defaults!(Host);
 
 #[test]
 fn a_child_forked_from_an_attached_parent_attaches_its_own_engine() {

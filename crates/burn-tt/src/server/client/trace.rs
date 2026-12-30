@@ -1,16 +1,16 @@
 //! Traces replayed with their inputs written and outputs read.
 
 use crate::error::TtError;
-use crate::server::queue::run;
 #[cfg(doc)]
-use crate::server::Engine;
-use crate::server::{BufferId, GenericTraceRun, InputPayload, OutputKind};
+use crate::server::engine::ProfileOps;
+use crate::server::queue::run;
+use crate::server::{BufferId, EngineTrace, GenericTraceRun, InputPayload, OutputKind};
 use crate::TtDevice;
 
-/// [`run_generic_trace`] with the replay stamped ([`Engine::profile_generic_trace`]).
+/// [`run_generic_trace`] with the replay stamped ([`ProfileOps::profile_generic_trace`]).
 pub(crate) fn profile_generic_trace(
     device: TtDevice,
-    trace: u64,
+    trace: EngineTrace,
     inputs: Vec<(BufferId, InputPayload)>,
     outputs: Vec<(BufferId, OutputKind)>,
 ) -> Result<(GenericTraceRun, tt_kernels::profile::DeviceProfile), TtError> {
@@ -30,7 +30,7 @@ pub(crate) fn profile_generic_trace(
 
 pub fn run_generic_trace(
     device: TtDevice,
-    trace: u64,
+    trace: EngineTrace,
     inputs: Vec<(BufferId, InputPayload)>,
     outputs: Vec<(BufferId, OutputKind)>,
 ) -> Result<GenericTraceRun, TtError> {

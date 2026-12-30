@@ -2,11 +2,14 @@
 
 mod engine;
 
+use crate::config;
 use crate::error::TtError;
 #[cfg(doc)]
 use crate::server::attach;
-use crate::server::settings::refuse_retired_settings;
-use crate::server::{BufferId, DramBuffers, Engine, Serve};
+use crate::server::engine::BufferOps;
+#[cfg(doc)]
+use crate::server::engine::EngineInfo;
+use crate::server::{BufferId, DramBuffers, Serve};
 use crate::MatmulMode;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::matrix_eltwise::ElementwiseMode;
@@ -19,12 +22,12 @@ use tt_kernels::session::{Session, TileChoice};
 /// product. Attached as *one* Burn device -- the chips are how it computes, not
 /// something Burn sees.
 pub struct MeshEngine<T: tt_device::Transport> {
-    pub fabric: tt_kernels::shard::Fabric<T>,
-    pub route: SrcRoute,
-    pub fidelity: Fidelity,
-    pub budget: u64,
+    fabric: tt_kernels::shard::Fabric<T>,
+    route: SrcRoute,
+    fidelity: Fidelity,
+    budget: u64,
     buffers: DramBuffers,
-    /// The math mode every chip's session runs in ([`Engine::set_math_mode`]).
+    /// The math mode every chip's session runs in ([`EngineInfo::set_math_mode`]).
     mode: tt_kernels::sfpu::approx::MathMode,
 }
 
@@ -120,7 +123,7 @@ pub(crate) fn kmd_mesh_engine(
     use tt_device::tlb::WindowKind;
     use tt_kernels::shard::{Chip, Fabric};
     move |serve| {
-        refuse_retired_settings(|variable| std::env::var(variable).ok())?;
+        config::refuse_retired_settings(config::env)?;
         let mut chips = Vec::new();
         for &card in &cards {
             let s = Session::open_card(

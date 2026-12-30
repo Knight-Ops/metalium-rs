@@ -192,7 +192,6 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
 - [ ] **`Tt`'s bits depend on the ops around a sigmoid.** burn-fusion hands over Burn's composition, which runs as the
   native op only where the fuser sees all of it in one block. Always replace it, with a gate whose stream straddles
   blocks.
-- [ ] `with_numerics` and `with_matmul_mode` do not reach `Tt`'s ops, which run on another thread.
 - [ ] Native `scatter_add` for a row of indices: Burn's composes one op an index.
 - [ ] Gathers without host-named addresses: BFP and F16 tables, rank 3 and more, `select` on other dimensions,
   per-element `gather`, `deform_conv2d`'s corners.

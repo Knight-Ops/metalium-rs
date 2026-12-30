@@ -34,7 +34,7 @@ pub use training::{StepTiming, TracedTrainingStep};
 use burn_backend::TensorMetadata;
 
 use crate::error::TtError;
-use crate::server::{self, BufferId};
+use crate::server::{self, BufferId, EngineTrace};
 use crate::tensor::TtTensor;
 use crate::TtDevice;
 
@@ -42,7 +42,7 @@ use crate::TtDevice;
 #[derive(Debug)]
 pub struct Trace {
     device: TtDevice,
-    id: u64,
+    id: EngineTrace,
     input: BufferId,
     output: BufferId,
     /// The output as stored, `[rows, cols]`.

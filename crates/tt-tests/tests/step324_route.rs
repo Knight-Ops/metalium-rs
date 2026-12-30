@@ -412,7 +412,7 @@ mod products {
             let profile = std::env::var_os("TT_PROFILE").map(std::path::PathBuf::from);
             #[cfg(feature = "silicon")]
             if profile.is_some() {
-                s.profile_mode(Some(burn_tt::profile::options_from_env()))
+                s.profile_mode(Some(burn_tt::profile::options_from_env().unwrap()))
                     .unwrap();
             }
             let w = s.upload(&values(0, H * EXPERTS, 7), H, EXPERTS).unwrap();
@@ -592,7 +592,7 @@ fn the_traced_router_is_joined_bit_for_bit() {
 #[cfg(not(feature = "silicon"))]
 #[test]
 fn two_cards_run_the_router_as_the_composition() {
-    use burn_tt::Engine;
+    use burn_tt::engine::{BufferOps, EltwiseOps, ReduceOps, TopKOps};
     use tt_kernels::matmul::{Fidelity, SrcRoute};
     use tt_kernels::session::Session;
     use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
@@ -785,7 +785,7 @@ mod tail {
             let profile = std::env::var_os("TT_PROFILE").map(std::path::PathBuf::from);
             #[cfg(feature = "silicon")]
             if profile.is_some() {
-                s.profile_mode(Some(burn_tt::profile::options_from_env()))
+                s.profile_mode(Some(burn_tt::profile::options_from_env().unwrap()))
                     .unwrap();
             }
             let source = s.upload(&scores(0, 1, 128, 3), 1, 128).unwrap();

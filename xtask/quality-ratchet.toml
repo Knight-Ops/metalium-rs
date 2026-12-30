@@ -11,7 +11,7 @@
 
 [crates.burn-tt]
 clippy_allows = 8
-env_reads = 36
+env_reads = 12
 expects = 0
 many_arguments = 46
 panics = 0
