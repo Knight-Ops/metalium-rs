@@ -279,13 +279,16 @@ impl<K: Eq + Hash + Send, V: Clone + Send> KeptPrograms<K, V> {
     /// for each.
     #[cfg(debug_assertions)]
     fn check<E>(&'static self, made: &Made<V>, build: impl FnOnce() -> Result<V, E>) {
-        check::note(made.digest);
         use std::sync::atomic::Ordering::Relaxed;
+        check::note(made.digest);
         let found = made.found.fetch_add(1, Relaxed) + 1;
         if !check::ON.load(Relaxed) || (found > 4 && !found.is_power_of_two()) {
             return;
         }
+        // The build this is found in has noted it already.
+        let around = check::begin();
         let again = Self::make(build);
+        check::resume(around);
         let same =
             again.value.is_ok() && (again.digest, again.planned) == (made.digest, made.planned);
         assert!(
@@ -333,6 +336,11 @@ mod check {
     /// Start a build's own digest: the one it is nested in.
     pub(super) fn begin() -> u64 {
         DIGEST.replace(0)
+    }
+
+    /// Go on with `outer`, what came since left out.
+    pub(super) fn resume(outer: u64) {
+        DIGEST.set(outer);
     }
 
     /// A build's digest, `outer` going on with it.
@@ -460,6 +468,27 @@ mod tests {
         assert_eq!(first.id(), ask(3, 0.0).id());
         assert_ne!(first.id(), ask(3, -0.0).id());
         assert_ne!(first.id(), ask(4, 0.0).id());
+    }
+
+    /// Programs that take others from a cache of their own are the same whether those were made for them
+    /// or found, however often.
+    #[test]
+    fn kept_programs_of_kept_programs_are_found() {
+        let ask = |words| {
+            static OUTER: KeptPrograms<usize, [Programs; 2]> = KeptPrograms::new("test: outer");
+            OUTER.get_or_build(words, (), |keep, &words, ()| {
+                static INNER: KeptPrograms<(), Programs> = KeptPrograms::new("test: inner");
+                let inner = INNER.get_or_build((), (), |keep, (), ()| nops(keep, 9));
+                [nops(keep, words), inner]
+            })
+        };
+        let ids = |of: [Programs; 2]| of.map(|p| p.id());
+        for words in 1..4 {
+            let first = ids(ask(words));
+            for _ in 0..5 {
+                assert_eq!(ids(ask(words)), first);
+            }
+        }
     }
 
     /// What the check is for: a builder that reads a setting its key does not hold.

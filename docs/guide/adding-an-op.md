@@ -89,6 +89,9 @@ pay for that on every call.
 - **A number the caller may change on every call** (a scale, an epsilon, a clip's bound) is a `Scalar`, a part of its
   own in the key and among the builder's arguments. Leave it out where the programs do not hold it.
 - **What varies by job stays out of the programs**: an address in GDDR belongs in B's and NC's lists.
+- **The op's gate says so**: `tt_tests::kept::runs_again` runs it twice and refuses programs built again for the second
+  run, whatever the op (`session::rebuilt_programs` counts them where a program is encoded). An op of simple operands
+  is a line of `step485_kept_programs`.
 
 A cache starts again from empty past `memo::MOST` entries; `KeptPrograms::bounded` is for keys that do not come back
 (a random tile's seed). A test's hand-made kernel is `Programs::once`, which only a unit test can name.

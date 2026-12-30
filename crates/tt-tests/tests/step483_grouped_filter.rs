@@ -17,6 +17,7 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::kernel::Out;
 use tt_kernels::tensor::{self, DramTensor, Elem, Pad};
 use tt_tests::bfp8::round_trip;
+use tt_tests::kept::runs_again;
 use tt_ttsim::fork_scope;
 
 fn values(seed: u64, n: usize, scale: f32) -> Vec<f32> {
@@ -231,7 +232,7 @@ fn check<T: tt_device::Transport>(s: &mut Session<T>, cases: &[([usize; 2], usiz
     for &(shape, block) in cases {
         for elem in ELEMS {
             let mut case = Case::new(shape, block, elem);
-            let got = case.run(s).unwrap();
+            let got = runs_again(s, "a grouped filter", |s| case.run(s).unwrap());
             case.bf16 &= packs;
             let want = case.predicted();
             assert_eq!(bits(&got), bits(&want), "{shape:?} by {block}, {elem:?}");

@@ -40,6 +40,7 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Elem};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::kept::runs_again;
 use tt_ttsim::fork_scope;
 
 const D: usize = 64;
@@ -178,7 +179,7 @@ fn put<T: tt_device::Transport>(
 /// into `pieces`.
 fn run<T: tt_device::Transport>(s: &mut Session<T>, x: &Operands, kv: Elem, lb: usize) -> Vec<f32> {
     with_op(s, x, kv, [HEADS, lb], |s, q, op| {
-        let y = op(s, q);
+        let y = runs_again(s, "bounded attention", |s| op(s, q));
         let got = s.download(&y).unwrap();
         s.free(y).unwrap();
         got

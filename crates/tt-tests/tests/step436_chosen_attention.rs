@@ -22,6 +22,7 @@ use tt_kernels::chosen_attention::{Operands, Shape};
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem, Pad};
+use tt_tests::kept::runs_again;
 use tt_ttsim::fork_scope;
 
 #[cfg(not(feature = "silicon"))]
@@ -228,9 +229,10 @@ fn check(tiles: TileChoice, kv: Elem, cases: &[Case]) {
                 skip: &skip,
                 rows: &rows,
             };
-            let y = s
-                .attention_chosen(of, &x, Fidelity::HiFi4, 1 << 32)
-                .unwrap();
+            let y = runs_again(s, "chosen attention", |s| {
+                s.attention_chosen(of, &x, Fidelity::HiFi4, 1 << 32)
+                    .unwrap()
+            });
             let got = s.download(&y).unwrap();
             let want = c.want(&d, &d.ids, true);
             let (n, worst) = outside(&got, &want);

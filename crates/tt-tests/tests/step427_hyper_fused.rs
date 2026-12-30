@@ -26,6 +26,7 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Layout, TensorError};
 use tt_models::qwen4::hyper::{write, HyperConnection};
+use tt_tests::kept::runs_again;
 use tt_ttsim::fork_scope;
 
 #[cfg(not(feature = "silicon"))]
@@ -232,9 +233,10 @@ fn check_write_norm(
         let [x, y, w, scale] = write_norm_operands(s, tokens, streams, h, seed);
 
         probe_hyper_write_norm(probe.0, probe.1);
-        let (x_next_d, xn_d) = s
-            .hyper_write_norm(&x, &y, &w, &scale, streams, eps)
-            .unwrap();
+        let (x_next_d, xn_d) = runs_again(s, label, |s| {
+            s.hyper_write_norm(&x, &y, &w, &scale, streams, eps)
+                .unwrap()
+        });
         probe_hyper_write_norm(false, false);
         let got_next = s.download(&x_next_d).unwrap();
         let got_xn = s.download(&xn_d).unwrap();
@@ -282,9 +284,10 @@ fn check_read_mix(
             .unwrap();
 
         probe_hyper_read_mix(probe.0, probe.1);
-        let out = s
-            .hyper_read_mix(&m_low, &w_up, &xn, streams, Fidelity::HiFi4)
-            .unwrap();
+        let out = runs_again(s, label, |s| {
+            s.hyper_read_mix(&m_low, &w_up, &xn, streams, Fidelity::HiFi4)
+                .unwrap()
+        });
         probe_hyper_read_mix(false, false);
         let got = s.download(&out).unwrap();
 
