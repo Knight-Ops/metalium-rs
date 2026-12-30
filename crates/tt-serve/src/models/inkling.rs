@@ -3,8 +3,8 @@
 use burn_tt::{Numerics, Tt};
 use tt_models::inkling::{Inkling, InklingConfig, INKLING_2_MINI};
 
-use super::load::{on_one_device, unloaded, Serve};
-use super::{EngineConfig, Layouts, ModelSpec};
+use super::load::{on_one_device, Serve};
+use super::{EngineConfig, Layouts, ModelSpec, StartError};
 use crate::text::Family;
 
 pub(super) const SPEC: ModelSpec = ModelSpec {
@@ -28,7 +28,7 @@ pub(super) const SPEC: ModelSpec = ModelSpec {
 };
 
 /// As its benches and gates trace it: every chunk attending to the whole cache.
-fn load(config: &EngineConfig, serve: Serve<'_>) -> Result<(), String> {
+fn load(config: &EngineConfig, serve: Serve<'_>) -> Result<(), StartError> {
     on_one_device(config, &config.shapes().with_prefixes(&[]), serve, |d| {
         // Its experts in two halves, the layout two cards deal by expert and one card runs as
         // their oracle (`silicon_tp_inkling`).
@@ -42,11 +42,9 @@ fn load(config: &EngineConfig, serve: Serve<'_>) -> Result<(), String> {
             config.experts,
             d,
         )
-        .map_err(|e| unloaded(config, e))?;
-        let m = m
-            .place_experts()
-            .map_err(|e| format!("placing the experts: {e}"))?;
-        burn_tt::set_capture_reuse(*d, true).map_err(|e| e.to_string())?;
+        .map_err(StartError::loading(config, ""))?;
+        let m = m.place_experts().map_err(StartError::Experts)?;
+        burn_tt::set_capture_reuse(*d, true)?;
         Ok(m)
     })
 }

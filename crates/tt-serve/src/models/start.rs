@@ -6,8 +6,9 @@ use std::time::Duration;
 use burn_tt::{TtDevice, TtError};
 use tt_models::generate::GenerateError;
 
-use super::{with_decoder, EngineConfig, Ready};
+use super::{with_decoder, EngineConfig, Ready, StartError};
 use crate::engine::{self, Job};
+use crate::slots::CardsLost;
 use crate::stop::{Phase, Stop};
 
 /// A running engine: its queue (requests go in, each is run to its end in turn), what it
@@ -16,13 +17,13 @@ pub struct Engine {
     pub jobs: mpsc::Sender<Job>,
     pub ready: Ready,
     /// Ends when every sender of `jobs` is gone, or with the error that ended it.
-    pub thread: std::thread::JoinHandle<Result<(), String>>,
+    pub thread: std::thread::JoinHandle<Result<(), CardsLost>>,
 }
 
 /// Whether `e` means that no later call on `devices` can succeed, and why: a failed op's error stays
 /// with its attachment and a card that can run nothing more says so, where a refused request's or
 /// capture's error leaves nothing.
-fn lost(devices: &[TtDevice], e: &GenerateError) -> Option<String> {
+fn lost(devices: &[TtDevice], e: &GenerateError) -> Option<CardsLost> {
     use burn::tensor::backend::Backend;
     let GenerateError::Device(e) = e else {
         return None;
@@ -32,18 +33,19 @@ fn lost(devices: &[TtDevice], e: &GenerateError) -> Option<String> {
         e.root(),
         TtError::ServerPanicked { .. } | TtError::NotAttached { .. }
     ) {
-        return Some(e.to_string());
+        return Some(CardsLost(e.to_string()));
     }
     let synced = devices.iter().map(burn_tt::TtBackend::sync);
-    synced.filter_map(Result::err).next().map(|e| e.to_string())
+    let failed = synced.filter_map(Result::err).next();
+    failed.map(|e| CardsLost(e.to_string()))
 }
 
 /// Start the engine on its own thread, and wait until its traces are built. A `stop` before that ends
 /// the build after the step under way (a trace, a tensor's load), its cards closed, with an error.
-pub fn start(config: EngineConfig, stop: &Stop) -> Result<Engine, String> {
+pub fn start(config: EngineConfig, stop: &Stop) -> Result<Engine, StartError> {
     config.check()?;
     let (jobs, rx) = mpsc::channel();
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<Ready, String>>();
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<Ready, StartError>>();
     let thread = std::thread::Builder::new()
         .name("tt-serve engine".into())
         .spawn(move || {
@@ -57,12 +59,13 @@ pub fn start(config: EngineConfig, stop: &Stop) -> Result<Engine, String> {
                 let _ = ready_tx.send(Ok(ready));
                 engine::run(g, rx, config.policy, &is_lost)
             });
+            // One that did not start has no card to lose.
             served.unwrap_or_else(|e| {
-                let _ = ready_tx.send(Err(e.clone()));
-                Err(e)
+                let _ = ready_tx.send(Err(e));
+                Ok(())
             })
         })
-        .map_err(|e| format!("starting the engine thread: {e}"))?;
+        .map_err(StartError::Thread)?;
     let mut stopped = false;
     let ready = loop {
         if !stopped && stop.phase() >= Phase::Stopping {
@@ -73,9 +76,7 @@ pub fn start(config: EngineConfig, stop: &Stop) -> Result<Engine, String> {
         match ready_rx.recv_timeout(Duration::from_millis(200)) {
             Ok(r) => break r,
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => {
-                break Err("the engine thread ended before it was ready".to_string())
-            }
+            Err(RecvTimeoutError::Disconnected) => break Err(StartError::Ended),
         }
     };
     // A model that was ready all the same may still capture as it runs.
@@ -159,14 +160,17 @@ mod tests {
             let both = [well, sick];
             // As after a refused capture, whose failures are taken back: an error, and a device
             // that has none.
-            assert_eq!(lost(&both, &device_error()), None);
+            assert!(lost(&both, &device_error()).is_none());
             let a = burn::tensor::Tensor::<burn_tt::TtBackend, 2>::ones([2, 2], &sick);
             let product = a.clone().matmul(a);
             let why = lost(&both, &device_error()).expect("an op failed");
             let of = ["the tile hung", "the engine blew up"][usize::from(panics)];
-            assert!(why.contains(of), "{why}");
-            assert_eq!(lost(&both, &refused), None, "a refusal is the request's");
-            assert_eq!(lost(&[well], &device_error()), None, "the other device");
+            assert!(why.0.contains(of), "{why}");
+            assert!(
+                lost(&both, &refused).is_none(),
+                "a refusal is the request's"
+            );
+            assert!(lost(&[well], &device_error()).is_none(), "the other device");
             drop(product);
         }
         // A replay's failure is its caller's alone: the cards say that none can follow it.
@@ -181,7 +185,7 @@ mod tests {
         })
         .unwrap();
         let why = lost(&[stopped], &device_error()).expect("its cards stopped");
-        assert!(why.contains("the senders stopped"), "{why}");
+        assert!(why.0.contains("the senders stopped"), "{why}");
         let gone = TtError::NotAttached {
             device: TtDevice::new(399),
         };

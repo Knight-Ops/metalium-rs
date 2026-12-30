@@ -8,7 +8,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tt_models::generate::{GenerateError, Prompted, Sampler, Staging, TracedDecoder};
 
 use crate::grammar::Rules;
-use crate::slots::{self, IsLost, Pick, Policy, SlotDecoder};
+use crate::slots::{self, CardsLost, IsLost, Pick, Policy, SlotDecoder};
 
 /// Any traced decoder behind the scheduler: its one staging cache, or none and prompts read
 /// [in place](SlotDecoder::in_place). One slot without a staging cache is its own.
@@ -134,7 +134,7 @@ pub fn run(
     jobs: mpsc::Receiver<Job>,
     policy: Policy,
     is_lost: IsLost<'_>,
-) -> Result<(), String> {
+) -> Result<(), CardsLost> {
     slots::run(&Served(decoder), jobs, policy, is_lost)
 }
 
@@ -181,18 +181,25 @@ pub fn room(prompt: usize, max_len: usize) -> usize {
     (max_len + 1).saturating_sub(prompt)
 }
 
-/// How many tokens `job`'s reply may take in a cache of `max_len` positions, or why it is refused.
-pub(crate) fn budget(job: &Job, max_len: usize) -> Result<usize, String> {
-    let n = job.prompt.len();
-    if n == 0 {
-        return Err("an empty prompt".into());
-    }
-    match job.max_tokens.min(room(n, max_len)) {
-        0 if job.max_tokens == 0 => Err("max_tokens is 0".into()),
-        0 => Err(format!(
-            "a prompt of {n} tokens: the model's context holds {max_len} positions"
-        )),
-        budget => Ok(budget),
+/// Why a request is refused before it waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum Unfit {
+    #[error("an empty prompt")]
+    Empty,
+    #[error("max_tokens is 0")]
+    NoReply,
+    #[error("a prompt of {prompt} tokens: the model's context holds {max_len} positions")]
+    TooLong { prompt: usize, max_len: usize },
+}
+
+/// How many tokens `job`'s reply may take in a cache of `max_len` positions.
+pub(crate) fn budget(job: &Job, max_len: usize) -> Result<usize, Unfit> {
+    let prompt = job.prompt.len();
+    match (prompt, job.max_tokens, room(prompt, max_len)) {
+        (0, ..) => Err(Unfit::Empty),
+        (_, 0, _) => Err(Unfit::NoReply),
+        (.., 0) => Err(Unfit::TooLong { prompt, max_len }),
+        (_, asked, room) => Ok(asked.min(room)),
     }
 }
 

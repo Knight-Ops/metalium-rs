@@ -12,8 +12,8 @@ use tt_models::glimmer::traced::{card_storage, Plan, Traced, FIDELITY};
 use tt_models::glimmer::MUSE_GLIMMER_1_5;
 use tt_models::parallel::RingLink;
 
-use super::load::{devices, serve_built, unbuilt, unloaded, Built, Serve};
-use super::{EngineConfig, Layouts, ModelSpec};
+use super::load::{devices, serve_built, Built, Serve};
+use super::{EngineConfig, Layouts, ModelSpec, StartError};
 use crate::text::Family;
 
 /// 960 rows fill a card's 120 units evenly in a chunk's attention (`tt_models::glimmer`).
@@ -41,23 +41,23 @@ pub(super) const SPEC: ModelSpec = ModelSpec {
     load,
 };
 
-fn load(config: &EngineConfig, serve: Serve<'_>) -> Result<(), String> {
+fn load(config: &EngineConfig, serve: Serve<'_>) -> Result<(), StartError> {
     let devices = devices(&config.layout);
     let group = GroupConfig {
         fidelity: FIDELITY,
         ..GroupConfig::default()
     };
     let _attached = mesh_group::attach_kmd(&devices, TileChoice::All, group)
-        .map_err(|e| format!("attaching {devices:?} as shards: {e}"))?;
+        .map_err(StartError::attaching(&devices, "shards"))?;
     for &d in &devices {
-        burn_tt::set_capture_reuse(d, true).map_err(|e| e.to_string())?;
+        burn_tt::set_capture_reuse(d, true)?;
     }
     let t0 = Instant::now();
     let weights = match &config.quantized {
         Some(dir) => Checkpoint::muse_glimmer_1_5_quantized(dir, MUSE_GLIMMER_1_5.layers),
         None => Checkpoint::muse_glimmer_1_5(MUSE_GLIMMER_1_5.layers),
     };
-    let weights = weights.map_err(|e| unloaded(config, e))?;
+    let weights = weights.map_err(StartError::loading(config, ""))?;
     let model = ShardedGlimmer::<Tt>::new(
         &MUSE_GLIMMER_1_5,
         MUSE_GLIMMER_1_5.layers,
@@ -69,11 +69,12 @@ fn load(config: &EngineConfig, serve: Serve<'_>) -> Result<(), String> {
     let model = match config.guess {
         None => model,
         Some(_) => {
-            let weights = Checkpoint::muse_glimmer_1_5_draft().map_err(|e| {
-                format!(
-                    "loading what guesses {}'s tokens (or serve it with --guess off): {e}",
+            let weights = Checkpoint::muse_glimmer_1_5_draft().map_err(|why| StartError::Load {
+                what: format!(
+                    "what guesses {}'s tokens (or serve it with --guess off)",
                     config.model.name()
-                )
+                ),
+                why,
             })?;
             model.with_draft(&MUSE_GLIMMER_1_5_DFLASH, &weights, &card_storage())
         }
@@ -85,7 +86,7 @@ fn load(config: &EngineConfig, serve: Serve<'_>) -> Result<(), String> {
         rounds: config.guess.into_iter().collect(),
         ..Plan::for_context(config.max_len, config.slots, chunks)
     };
-    let g = Traced::new(&model, &plan).map_err(|e| unbuilt(config, &e.to_string()))?;
+    let g = Traced::new(&model, &plan).map_err(StartError::tracing(config))?;
     let built = Built {
         load_secs,
         build_secs: t0.elapsed().as_secs_f64(),

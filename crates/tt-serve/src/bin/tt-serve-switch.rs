@@ -37,7 +37,7 @@ OPTIONS:
   --help               this text
 ";
 
-fn run() -> Result<(), String> {
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (mut models, mut server, mut key, mut reset) = (None, None, None, None);
     let mut bind: SocketAddr = ([127, 0, 0, 1], 8000).into();
     let mut inner: SocketAddr = ([127, 0, 0, 1], 8010).into();
@@ -61,7 +61,7 @@ fn run() -> Result<(), String> {
             "--reset" => reset = Some(v),
             "--log" => log = v.parse().map_err(|e| format!("--log {e}"))?,
             "--server" => server = Some(PathBuf::from(v)),
-            _ => return Err(format!("unknown argument {a}\n\n{USAGE}")),
+            _ => return Err(format!("unknown argument {a}\n\n{USAGE}").into()),
         }
     }
     let models = models.ok_or(format!("--models is required\n\n{USAGE}"))?;
@@ -71,7 +71,7 @@ fn run() -> Result<(), String> {
         None => beside().map_err(|e| format!("finding tt-serve: {e}"))?,
     };
     if !server.is_file() {
-        return Err(format!("{}: no such program", server.display()));
+        return Err(format!("{}: no such program", server.display()).into());
     }
     log::start(log);
     if key.is_none() && !bind.ip().is_loopback() {
@@ -90,7 +90,7 @@ fn run() -> Result<(), String> {
     if let Some(key) = key {
         routes = service::guarded(routes, key);
     }
-    serve(bind, routes, keeper, stop)
+    Ok(serve(bind, routes, keeper, stop)?)
 }
 
 fn main() {

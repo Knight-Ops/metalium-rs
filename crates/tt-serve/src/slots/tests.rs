@@ -197,7 +197,7 @@ impl Script {
         jobs: mpsc::Receiver<Job>,
         policy: Policy,
         is_lost: IsLost<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<(), CardsLost> {
         run_by(self, jobs, policy, &|| self.clock.get(), is_lost)
     }
 

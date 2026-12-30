@@ -35,7 +35,7 @@ impl Request {
         let left = match budget(&job, max_len) {
             Ok(b) => b,
             Err(why) => {
-                let _ = job.events.send(Event::Failed(why));
+                let _ = job.events.send(Event::Failed(why.to_string()));
                 return None;
             }
         };

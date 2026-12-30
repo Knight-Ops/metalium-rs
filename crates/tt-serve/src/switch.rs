@@ -11,10 +11,12 @@
 //! switch was told how ([`Config::reset`]).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::error::Error;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body, Bytes};
@@ -77,6 +79,15 @@ impl Config {
             false => Ok(out),
         }
     }
+}
+
+/// Why the switch did not start, or its servers' keeper ended.
+#[derive(Debug, thiserror::Error)]
+pub enum KeeperError {
+    #[error("starting the servers' keeper: {0}")]
+    Start(#[from] std::io::Error),
+    #[error("waiting for {model} to stop: {why}")]
+    Stop { model: String, why: std::io::Error },
 }
 
 /// Leave to ask the server of the moment, which stays until this is dropped.
@@ -143,7 +154,7 @@ const LOOK: Duration = Duration::from_millis(100);
 const RESET: Duration = Duration::from_secs(300);
 
 impl Keeper {
-    async fn run(mut self) -> Result<(), String> {
+    async fn run(mut self) -> Result<(), KeeperError> {
         let mut running: Option<Running> = None;
         while self.stop.phase() < Phase::Stopping {
             self.take();
@@ -216,7 +227,7 @@ impl Keeper {
 
     /// `model`'s server, once it answers. `None` where it did not come to that; those who waited for it
     /// are told, and a stop is not waited out.
-    async fn start(&mut self, model: &str) -> Result<Option<Running>, String> {
+    async fn start(&mut self, model: &str) -> Result<Option<Running>, KeeperError> {
         let begun = Instant::now();
         info!("starting {model}");
         let mut child = match self.spawn(model) {
@@ -308,7 +319,7 @@ impl Keeper {
 }
 
 /// Ask `child` to stop, and wait until it has: its cards are then closed.
-async fn end(mut child: Child, model: &str) -> Result<ExitStatus, String> {
+async fn end(mut child: Child, model: &str) -> Result<ExitStatus, KeeperError> {
     let begun = Instant::now();
     info!("stopping {model}");
     // It is not waited for yet, so its number is still its own.
@@ -323,7 +334,10 @@ async fn end(mut child: Child, model: &str) -> Result<ExitStatus, String> {
     loop {
         match timeout(Duration::from_secs(60), child.wait()).await {
             Ok(r) => {
-                let status = r.map_err(|e| format!("waiting for {model} to stop: {e}"))?;
+                let status = r.map_err(|why| KeeperError::Stop {
+                    model: model.to_owned(),
+                    why,
+                })?;
                 let took = begun.elapsed().as_secs_f64();
                 info!("{model} stopped after {took:.0} s ({status})");
                 return Ok(status);
@@ -337,13 +351,12 @@ async fn end(mut child: Child, model: &str) -> Result<ExitStatus, String> {
 }
 
 /// Ask the server at `inner`.
-async fn send(inner: SocketAddr, r: Request) -> Result<Response, String> {
-    let s = TcpStream::connect(inner).await.map_err(|e| e.to_string())?;
+async fn send(inner: SocketAddr, r: Request) -> Result<Response, Box<dyn Error + Send + Sync>> {
+    let s = TcpStream::connect(inner).await?;
     let shaken = hyper::client::conn::http1::handshake(TokioIo::new(s)).await;
-    let (mut sender, connection) = shaken.map_err(|e| e.to_string())?;
+    let (mut sender, connection) = shaken?;
     tokio::spawn(connection);
-    let r = sender.send_request(r).await.map_err(|e| e.to_string())?;
-    Ok(r.map(Body::new))
+    Ok(sender.send_request(r).await?.map(Body::new))
 }
 
 async fn healthy(inner: SocketAddr) -> bool {
@@ -364,7 +377,7 @@ struct Front {
 pub fn switch(
     config: Config,
     stop: Stop,
-) -> Result<(Router, std::thread::JoinHandle<Result<(), String>>), String> {
+) -> Result<(Router, JoinHandle<Result<(), KeeperError>>), KeeperError> {
     let config = Arc::new(config);
     let (tx, asks) = mpsc::unbounded_channel();
     let (now_tx, now) = watch::channel(None);
@@ -375,15 +388,12 @@ pub fn switch(
         waiting: VecDeque::new(),
         now: now_tx,
     };
-    let failed = |e: std::io::Error| format!("starting the servers' keeper: {e}");
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()
-        .map_err(failed)?;
+        .build()?;
     let keeps = std::thread::Builder::new()
         .name("servers".into())
-        .spawn(move || rt.block_on(keeper.run()))
-        .map_err(failed)?;
+        .spawn(move || rt.block_on(keeper.run()))?;
     let front = Arc::new(Front {
         config,
         asks: tx,
@@ -424,7 +434,7 @@ async fn metrics(State(f): State<Arc<Front>>) -> Response {
     let r = Request::get("/metrics").header(HOST, f.config.inner.to_string());
     match send(f.config.inner, r.body(Body::empty()).expect("a request")).await {
         Ok(r) => r,
-        Err(e) => fault(StatusCode::BAD_GATEWAY, "server_error", &e),
+        Err(e) => fault(StatusCode::BAD_GATEWAY, "server_error", &e.to_string()),
     }
 }
 

@@ -41,7 +41,7 @@ OPTIONS:
   --bind <addr>     the address to listen on (default 127.0.0.1:8000)
 ";
 
-fn run() -> Result<(), String> {
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (mut model, mut script, mut record) = (None, None, None);
     let (mut max_len, mut pace) = (
         131_072,
@@ -80,18 +80,18 @@ fn run() -> Result<(), String> {
             "--write" => pace.write = speed()?,
             "--log" => log = v.parse().map_err(|e| format!("--log {e}"))?,
             "--bind" => bind = v.parse().map_err(|_| bad())?,
-            _ => return Err(format!("unknown argument {a}\n\n{USAGE}")),
+            _ => return Err(format!("unknown argument {a}\n\n{USAGE}").into()),
         }
     }
     let (Some(model), Some(script)) = (model, script) else {
-        return Err(format!("--model and --script are required\n\n{USAGE}"));
+        return Err(format!("--model and --script are required\n\n{USAGE}").into());
     };
     log::start(log);
     let written = std::fs::read(&script).map_err(|e| format!("{script}: {e}"))?;
     let rules: Vec<Rule> =
         serde_json::from_slice(&written).map_err(|e| format!("{script}: {e}"))?;
-    let open = || Text::open(&model.dir(), model.family()).map_err(|e| e.to_string());
-    let player = Player::new(open()?, &rules, max_len, pace).map_err(|e| e.to_string())?;
+    let open = || Text::open(&model.dir(), model.family());
+    let player = Player::new(open()?, &rules, max_len, pace)?;
     let stop = Stop::on_signals(Duration::from_secs(5))?;
     let loaded = Instant::now() + Duration::from_secs_f64(load);
     while Instant::now() < loaded && stop.phase() < Phase::Stopping {
@@ -113,7 +113,7 @@ fn run() -> Result<(), String> {
     if let Some(dir) = &record {
         routes = recorded(routes, dir)?;
     }
-    serve(bind, routes, engine, stop)
+    Ok(serve(bind, routes, engine, stop)?)
 }
 
 fn main() {

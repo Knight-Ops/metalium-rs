@@ -278,15 +278,10 @@ impl Policy {
 
     /// Decoding's share of the time while a prompt is being prefilled, 0 to
     /// [`Self::MAX_DECODE_SHARE`]. At 0 a single step runs between two prefill turns.
-    pub fn new(decode_share: f64) -> Result<Policy, String> {
-        if (0.0..=Self::MAX_DECODE_SHARE).contains(&decode_share) {
-            Ok(Policy { decode_share })
-        } else {
-            Err(format!(
-                "a decode share of {decode_share}: 0 to {}",
-                Self::MAX_DECODE_SHARE
-            ))
-        }
+    /// `None` for any other.
+    pub fn new(decode_share: f64) -> Option<Policy> {
+        let may = (0.0..=Self::MAX_DECODE_SHARE).contains(&decode_share);
+        may.then_some(Policy { decode_share })
     }
 
     /// The time steps are owed after a prefill turn of `t`.
@@ -305,8 +300,13 @@ impl Default for Policy {
 /// A prompt goes ahead of an earlier one with at most this part of what that one has left to read.
 const SHORTER: usize = 4;
 
-/// Whether a card call's error means that no later one can succeed, and why.
-pub type IsLost<'a> = &'a dyn Fn(&GenerateError) -> Option<String>;
+/// Why no later card call can succeed.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct CardsLost(pub String);
+
+/// Whether a card call's error means that no later one can succeed.
+pub type IsLost<'a> = &'a dyn Fn(&GenerateError) -> Option<CardsLost>;
 
 struct Scheduler<'d, D: SlotDecoder + ?Sized> {
     /// What [`run`] takes.
@@ -335,8 +335,7 @@ struct Scheduler<'d, D: SlotDecoder + ?Sized> {
     /// Steps are owed this much time before the next prefill turn, and at least one step.
     owed: Duration,
     step_due: bool,
-    /// Why no later card call can succeed.
-    lost: Option<String>,
+    lost: Option<CardsLost>,
 }
 
 impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
@@ -377,7 +376,7 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
     }
 
     /// Fail every request that is left, and those in `jobs`, where the cards are lost.
-    fn give_up(&mut self, why: &str, jobs: &Receiver<Job>) {
+    fn give_up(&mut self, why: &CardsLost, jobs: &Receiver<Job>) {
         let live = self.live.iter_mut().filter_map(Option::take);
         let prefills = self.prefills.iter_mut().filter_map(Option::take);
         let events = live
@@ -423,7 +422,7 @@ pub fn run<D: SlotDecoder + ?Sized>(
     jobs: Receiver<Job>,
     policy: Policy,
     is_lost: IsLost<'_>,
-) -> Result<(), String> {
+) -> Result<(), CardsLost> {
     let t0 = Instant::now();
     run_by(decoder, jobs, policy, &|| t0.elapsed(), is_lost)
 }
@@ -435,7 +434,7 @@ fn run_by<D: SlotDecoder + ?Sized>(
     policy: Policy,
     now: &dyn Fn() -> Duration,
     is_lost: IsLost<'_>,
-) -> Result<(), String> {
+) -> Result<(), CardsLost> {
     let max_len = decoder.max_len();
     assert!(
         decoder.slots() > 0

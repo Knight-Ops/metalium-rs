@@ -10,8 +10,8 @@ use tt_models::qwen4::model::Qwen4;
 use tt_models::qwen4::mtp::{Mtp, GUESSES};
 use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
 
-use super::load::{devices, serve_built, unbuilt, Built, Serve};
-use super::{EngineConfig, Layouts, ModelSpec};
+use super::load::{devices, serve_built, Built, Serve};
+use super::{EngineConfig, Layouts, ModelSpec, StartError};
 use crate::text::Family;
 
 pub(super) const SPEC: ModelSpec = ModelSpec {
@@ -51,16 +51,16 @@ fn default_chunks(_: &LayoutSpec, max_len: usize) -> Option<Vec<usize>> {
 
 /// As its bench loads it (`silicon_bench_models::qwen4_pipeline_generation_on_cards`) and traces it: every
 /// chunk and every step attending to the whole cache.
-fn load(config: &EngineConfig, serve: Serve<'_>) -> Result<(), String> {
+fn load(config: &EngineConfig, serve: Serve<'_>) -> Result<(), StartError> {
     let devices = devices(&config.layout);
     let _attached = mesh_group::attach_kmd(&devices, TileChoice::All, GroupConfig::default())
-        .map_err(|e| format!("attaching {devices:?} as a pipeline: {e}"))?;
+        .map_err(StartError::attaching(&devices, "a pipeline"))?;
     let t0 = Instant::now();
     let layers = vec![1.0; QWEN4_35B_A3B.mixer.layers];
     let spans = partition_layers(&layers, [0.0; 2], devices.len());
     let stage = |s: usize, d: TtDevice| {
         let span = spans[s].clone();
-        burn_tt::set_capture_reuse(d, true).map_err(|e| e.to_string())?;
+        burn_tt::set_capture_reuse(d, true)?;
         Qwen4::<Tt>::stage_for_inference(
             &QWEN4_35B_A3B,
             span.clone(),
@@ -71,20 +71,20 @@ fn load(config: &EngineConfig, serve: Serve<'_>) -> Result<(), String> {
             &d,
         )
         .map(|(stage, _)| stage)
-        .map_err(|e| format!("loading {}'s layers {span:?}: {e}", config.model.name()))
+        .map_err(StartError::loading(config, &format!("'s layers {span:?}")))
     };
     let mut stages = load_stages(&devices, stage)?;
     if let (Some(_), Some(last)) = (config.guess, devices.last()) {
         let (weights, files) = (QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
         Mtp::guess_for(&mut stages, &QWEN4_35B_A3B, weights, files, last)
-            .map_err(|e| format!("loading {}'s guessing layer: {e}", config.model.name()))?;
+            .map_err(StartError::loading(config, "'s guessing layer"))?;
     }
     let load_secs = t0.elapsed().as_secs_f64();
     let t0 = Instant::now();
     let stages: Vec<_> = stages.iter().collect();
     let shapes = config.shapes().with_prefixes(&[]).with_steps(&[]);
     let g = TracedPipeline::<_, Tt>::with_slots(&stages, &shapes, &devices, config.slots)
-        .map_err(|e| unbuilt(config, &e.to_string()))?;
+        .map_err(StartError::tracing(config))?;
     let built = Built {
         load_secs,
         build_secs: t0.elapsed().as_secs_f64(),

@@ -1178,7 +1178,7 @@ fn a_stop_ends_a_build_and_the_card_is_well_after() {
     signal.send(Phase::Stopping).unwrap();
     let (served, ended) = building.join().unwrap();
     let e = served.expect_err("the build went on to its end");
-    assert!(e.contains("was stopped"), "{e}");
+    assert!(e.to_string().contains("was stopped"), "{e}");
     let took = (ended - asked).as_secs_f64();
     println!(
         "MEASURE serve stop: asked {:.1} s into the build, over {took:.1} s later",

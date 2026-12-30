@@ -4,8 +4,8 @@ use burn_tt::{Numerics, Tt};
 use tt_models::llama::Precision;
 use tt_models::qwen35::{Qwen35, QWEN3_5_4B};
 
-use super::load::{on_one_device, unloaded, Serve};
-use super::{smollm2, EngineConfig, Layouts, ModelSpec};
+use super::load::{on_one_device, Serve};
+use super::{smollm2, EngineConfig, Layouts, ModelSpec, StartError};
 use crate::text::Family;
 
 pub(super) const SPEC: ModelSpec = ModelSpec {
@@ -24,10 +24,10 @@ pub(super) const SPEC: ModelSpec = ModelSpec {
 };
 
 /// As its benches and gates trace it: every chunk attending to the whole cache.
-fn load(config: &EngineConfig, serve: Serve<'_>) -> Result<(), String> {
+fn load(config: &EngineConfig, serve: Serve<'_>) -> Result<(), StartError> {
     on_one_device(config, &config.shapes().with_prefixes(&[]), serve, |d| {
         let (m, _) = Qwen35::<Tt>::qwen3_5_4b(QWEN3_5_4B.layers, Precision::F32, d)
-            .map_err(|e| unloaded(config, e))?;
+            .map_err(StartError::loading(config, ""))?;
         Ok(m.for_inference(Numerics::Performance, Default::default()))
     })
 }

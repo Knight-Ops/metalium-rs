@@ -5,16 +5,15 @@ use std::time::Instant;
 
 use burn_tt::{LayoutSpec, Topology, TtConfig, TtDevice};
 use tt_models::generate::{FixedShapeDecoder, Shapes, TracedDecoder, TracedGenerator};
-use tt_models::load::LoadError;
 
-use super::{EngineConfig, SPARE};
+use super::{EngineConfig, StartError, SPARE};
 
 /// What is done with a model once it is ready.
 pub(super) type Serve<'s> = Box<dyn FnOnce(&dyn TracedDecoder, Ready) + 's>;
 
 /// Attach a configuration's cards, load its model as its benches do and trace it, [`Serve`] it, and
 /// detach the cards.
-pub(super) type Load = fn(&EngineConfig, Serve<'_>) -> Result<(), String>;
+pub(super) type Load = fn(&EngineConfig, Serve<'_>) -> Result<(), StartError>;
 
 /// What a built engine reports.
 #[derive(Clone, Debug)]
@@ -38,7 +37,7 @@ pub struct Ready {
 pub fn with_decoder<R>(
     config: &EngineConfig,
     f: impl FnOnce(&dyn TracedDecoder, Ready) -> R,
-) -> Result<R, String> {
+) -> Result<R, StartError> {
     config.check()?;
     let mut served = None;
     let serve: Serve<'_> = Box::new(|g, ready| served = Some(f(g, ready)));
@@ -65,18 +64,21 @@ pub(super) fn on_one_device<M: FixedShapeDecoder<burn_tt::Tt>>(
     config: &EngineConfig,
     shapes: &Shapes,
     serve: Serve<'_>,
-    load: impl FnOnce(&TtDevice) -> Result<M, String>,
-) -> Result<(), String> {
+    load: impl FnOnce(&TtDevice) -> Result<M, StartError>,
+) -> Result<(), StartError> {
     let d = TtDevice::new(0);
     let topology = topology(&config.layout);
     let _attached = burn_tt::attach_with(d, TtConfig::default().topology(topology.clone()))
-        .map_err(|e| format!("attaching {topology:?}: {e}"))?;
+        .map_err(|why| StartError::Attach {
+            what: format!("{topology:?}"),
+            why,
+        })?;
     let t0 = Instant::now();
     let model = load(&d)?;
     let load_secs = t0.elapsed().as_secs_f64();
     let t0 = Instant::now();
     let g = TracedGenerator::<_, burn_tt::Tt>::new(&model, shapes, &d)
-        .map_err(|e| unbuilt(config, &e.to_string()))?;
+        .map_err(StartError::tracing(config))?;
     // Two cards that compute as one keep only the last conversation.
     let one_card = config.layout.tp == 1;
     let built = Built {
@@ -107,7 +109,7 @@ pub(super) fn serve_built(
     g: &dyn TracedDecoder,
     built: Built<'_>,
     serve: Serve<'_>,
-) -> Result<(), String> {
+) -> Result<(), StartError> {
     let kept = match built.keeps_on {
         [] => 0,
         cards => keep_on_cards(g, config, cards)?,
@@ -135,8 +137,7 @@ fn keep_on_cards(
     g: &dyn TracedDecoder,
     config: &EngineConfig,
     cards: &[TtDevice],
-) -> Result<usize, String> {
-    let failed = |e: String| format!("making room for earlier conversations: {e}");
+) -> Result<usize, StartError> {
     let bytes = match config.keep {
         Some(bytes) => bytes,
         None => {
@@ -144,13 +145,13 @@ fn keep_on_cards(
             for &d in cards {
                 // Tiles go round the eight channels, so the fullest one says what fits.
                 let (fullest, _) =
-                    burn_tt::gddr_free_bytes(d).map_err(|e| failed(e.to_string()))?;
+                    burn_tt::gddr_free_bytes(d).map_err(|e| StartError::Keep(e.into()))?;
                 free = free.min(8 * fullest);
             }
             free.saturating_sub(SPARE)
         }
     };
-    g.keep_sequences(bytes).map_err(|e| failed(e.to_string()))
+    g.keep_sequences(bytes).map_err(StartError::Keep)
 }
 
 /// [`keep_on_cards`] in the host's memory. A card without its DMA goes on without: said in the log.
@@ -161,56 +162,4 @@ fn keep_on_host(g: &dyn TracedDecoder, config: &EngineConfig) -> usize {
         tracing::warn!("no earlier conversations are kept in the host's memory: {e}");
         0
     })
-}
-
-/// Why `config`'s model did not load.
-pub(super) fn unloaded(config: &EngineConfig, e: LoadError) -> String {
-    format!("loading {}: {e}", config.model.name())
-}
-
-/// Why the traces of `config` were not built, and what needs less memory where that ran out.
-pub(super) fn unbuilt(config: &EngineConfig, why: &str) -> String {
-    let (slots, len) = (config.slots, config.max_len);
-    let less = match (why.contains("contiguous bytes left on channel"), slots) {
-        (false, _) => String::new(),
-        (true, 1) => format!("a context of {len} positions does not fit the cards: give a shorter --context\n"),
-        (true, _) => format!(
-            "{slots} slots of {len} positions each do not fit the cards: give fewer --slots or a shorter --context\n"
-        ),
-    };
-    format!("{less}building the traces: {why}")
-}
-
-#[cfg(test)]
-mod tests {
-    use tt_models::quant::Format;
-
-    use super::super::Model;
-    use super::*;
-    use crate::slots::Policy;
-
-    #[test]
-    fn a_model_that_does_not_fit_says_what_would_need_less() {
-        let mut config = EngineConfig {
-            model: Model::Inkling2Mini,
-            layout: LayoutSpec::single(0),
-            max_len: 512,
-            chunks: None,
-            experts: Format::Bfp8,
-            quantized: None,
-            slots: 1,
-            policy: Policy::default(),
-            keep: None,
-            keep_host: None,
-            guess: None,
-        };
-        (config.slots, config.max_len) = (2, 131_072);
-        let full = "device: the capture of Chunk: no 10362560 contiguous bytes left on channel 4: 1157952 free";
-        let said = unbuilt(&config, full);
-        assert!(said.starts_with("2 slots of 131072 positions each do not fit the cards"));
-        assert!(said.contains("fewer --slots") && said.ends_with(full));
-        config.slots = 1;
-        assert!(!unbuilt(&config, full).contains("--slots"));
-        assert_eq!(unbuilt(&config, "refused"), "building the traces: refused");
-    }
 }

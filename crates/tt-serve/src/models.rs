@@ -9,6 +9,7 @@ use tt_models::quant::{Format, QuantManifest};
 use crate::slots::Policy;
 use crate::text::Family;
 
+mod error;
 mod load;
 mod start;
 
@@ -18,6 +19,7 @@ mod qwen35;
 mod qwen4;
 mod smollm2;
 
+pub use error::{ConfigError, StartError};
 pub use load::{with_decoder, Ready};
 pub use start::{start, Engine};
 
@@ -118,33 +120,33 @@ impl Model {
     }
 
     /// Refuse a layout the model is not served in, before a card opens.
-    fn check_layout(self, layout: &LayoutSpec) -> Result<(), String> {
-        layout.check().map_err(|e| e.to_string())?;
+    fn check_layout(self, layout: &LayoutSpec) -> Result<(), ConfigError> {
+        layout.check().map_err(|e| ConfigError(e.to_string()))?;
         let (name, of) = (self.name(), &self.spec().layouts);
         let try_this = format!("its default is --layout {}", of.default);
         if layout.replicas != 1 {
-            return Err(format!(
+            return Err(ConfigError(format!(
                 "{} replicas: a server runs one; start one for each on its own cards",
                 layout.replicas
-            ));
+            )));
         }
         if !of.tp.contains(&layout.tp) || !of.pp.contains(&layout.pp) {
-            return Err(format!(
+            return Err(ConfigError(format!(
                 "{name} in {} stages of {} shards: it is served in {:?} stages of {:?} shards; {try_this}",
                 layout.pp, layout.tp, of.pp, of.tp
-            ));
+            )));
         }
         let a_card = of.weights / layout.cards.len() as u64;
         if a_card + WORKING > CARD {
             let gb = |bytes: u64| bytes as f64 / 1e9;
-            return Err(format!(
+            return Err(ConfigError(format!(
                 "{name} on {} card(s): {:.1} GB of weights a card, and at the least {:.1} GB for its cache and \
                  its traces, do not fit a card's {:.1} GB; {try_this}",
                 layout.cards.len(),
                 gb(a_card),
                 gb(WORKING),
                 gb(CARD)
-            ));
+            )));
         }
         Ok(())
     }
@@ -221,7 +223,7 @@ const SPARE: u64 = 2 << 30;
 impl EngineConfig {
     /// The manifest of the weights in fewer bits it is served with, if any; an error where they are not
     /// this model's.
-    pub fn quantized(&self) -> Result<Option<QuantManifest>, String> {
+    pub fn quantized(&self) -> Result<Option<QuantManifest>, ConfigError> {
         let Some(dir) = &self.quantized else {
             return Ok(None);
         };
@@ -229,18 +231,19 @@ impl EngineConfig {
         if !self.model.spec().quantized {
             let with = Model::ALL.map(Model::spec).into_iter();
             let with: Vec<_> = with.filter(|m| m.quantized).map(|m| m.name).collect();
-            return Err(format!(
+            return Err(ConfigError(format!(
                 "quantized weights: {} is served with them, not {name}",
                 with.join(", ")
-            ));
+            )));
         }
-        let manifest = QuantManifest::read(dir).map_err(|e| format!("quantized weights: {e}"))?;
+        let manifest =
+            QuantManifest::read(dir).map_err(|e| ConfigError(format!("quantized weights: {e}")))?;
         if manifest.base_model != name {
-            return Err(format!(
+            return Err(ConfigError(format!(
                 "quantized weights: {} has {}'s, not {name}'s",
                 dir.display(),
                 manifest.base_model
-            ));
+            )));
         }
         Ok(Some(manifest))
     }
@@ -269,18 +272,18 @@ impl EngineConfig {
     }
 
     /// The configurations that cannot work, refused by name before anything is loaded.
-    pub fn check(&self) -> Result<(), String> {
+    pub fn check(&self) -> Result<(), ConfigError> {
         let trained = self.model.trained_len();
         if self.max_len == 0 || self.max_len > trained {
-            return Err(format!(
+            return Err(ConfigError(format!(
                 "a context of {} tokens: {} takes 1 to {trained}",
                 self.max_len,
                 self.model.name()
-            ));
+            )));
         }
         let several = self.model.spec().several_slots;
         if self.slots == 0 || (self.slots > 1 && !several) {
-            return Err(format!(
+            return Err(ConfigError(format!(
                 "{} slots: {} serves {}",
                 self.slots,
                 self.model.name(),
@@ -288,16 +291,20 @@ impl EngineConfig {
                     true => "one or more",
                     false => "one request at a time",
                 }
-            ));
+            )));
         }
         self.model.check_layout(&self.layout)?;
         if let Some(rows) = self.guess {
             let (name, blocks) = (self.model.name(), self.model.blocks());
             if blocks.is_empty() {
-                return Err(format!("guessed tokens: {name} is served without them"));
+                return Err(ConfigError(format!(
+                    "guessed tokens: {name} is served without them"
+                )));
             }
             if !blocks.contains(&rows) {
-                return Err(format!("{name} in passes of {rows} tokens: of {blocks:?}"));
+                return Err(ConfigError(format!(
+                    "{name} in passes of {rows} tokens: of {blocks:?}"
+                )));
             }
         }
         self.quantized()?;
@@ -305,14 +312,17 @@ impl EngineConfig {
             && self.layout.cards.len() == 1
             && self.experts == Format::Bfp8
         {
-            return Err(format!(
+            return Err(ConfigError(format!(
                 "{} with BFP8 experts does not fit one card beside its traces: \
                  serve it on two cards (--layout tp:0,1), or with --experts bfp4",
                 self.model.name()
-            ));
+            )));
         }
         if !matches!(self.experts, Format::Bfp8 | Format::Bfp4) {
-            return Err(format!("experts in {:?}: bfp8 or bfp4", self.experts));
+            return Err(ConfigError(format!(
+                "experts in {:?}: bfp8 or bfp4",
+                self.experts
+            )));
         }
         Ok(())
     }

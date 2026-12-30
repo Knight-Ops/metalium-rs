@@ -15,7 +15,7 @@ use std::time::Duration;
 use burn_tt::LayoutSpec;
 use tracing::{error, info, warn};
 use tt_models::quant::Format;
-use tt_serve::api::{open, router, AppState, Open};
+use tt_serve::api::{open, router, AppState, Open, ServeError};
 use tt_serve::models::{self, EngineConfig, Model};
 use tt_serve::slots::Policy;
 use tt_serve::stop::{Phase, Stop};
@@ -186,7 +186,10 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
                 let share = v
                     .parse()
                     .map_err(|_| format!("--decode-share {v}: 0 to 0.9"))?;
-                policy = Policy::new(share)?;
+                policy = Policy::new(share).ok_or_else(|| {
+                    let most = Policy::MAX_DECODE_SHARE;
+                    format!("a decode share of {share}: 0 to {most}")
+                })?;
             }
             "--keep" | "--keep-host" => {
                 let v = value()?;
@@ -277,7 +280,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         guess: block,
     }
     .with_whole_chunks();
-    config.check()?;
+    config.check().map_err(|e| e.to_string())?;
     if config.max_len != asked {
         eprintln!(
             "tt-serve: a context of {asked} rounded up to {} tokens, whole prompt chunks",
@@ -311,29 +314,24 @@ fn main() {
         }
     };
     log::start(args.log.clone());
-    if let Err(e) = run(args) {
-        let (Failed::Before(why) | Failed::Cards(why)) = &e;
-        error!("{why}");
-        std::process::exit(match e {
-            Failed::Before(_) => tt_serve::service::NOT_STARTED,
-            Failed::Cards(_) => 1,
-        });
-    }
+    // A failure before a card is opened leaves the cards as they are; after, they may need a reset.
+    let (why, status) = match before(&args) {
+        Err(why) => (why, tt_serve::service::NOT_STARTED),
+        Ok(None) => return,
+        Ok(Some((text, open, stop))) => match serve(args, text, open, stop) {
+            Err(why) => (why, 1),
+            Ok(()) => return,
+        },
+    };
+    error!("{why}");
+    std::process::exit(status);
 }
 
-/// Why it ended: before it opened a card, or after, when they may need a reset.
-enum Failed {
-    Before(String),
-    Cards(String),
-}
+type Error = Box<dyn std::error::Error>;
 
-impl From<String> for Failed {
-    fn from(e: String) -> Self {
-        Self::Before(e)
-    }
-}
-
-fn run(args: Args) -> Result<(), Failed> {
+/// What can be found wrong before a card is opened, and what serving takes; `None` where that is all that
+/// was asked for (`--check`).
+fn before(args: &Args) -> Result<Option<(Text, Open, Stop)>, Error> {
     let model = args.config.model;
     // The text first: a missing tokenizer is found before minutes of loading.
     let text = Text::open(&model.dir(), model.family()).map_err(|e| {
@@ -347,7 +345,7 @@ fn run(args: Args) -> Result<(), Failed> {
         return match missing.is_empty() {
             true => {
                 info!("nothing is missing to serve {}", model.name());
-                Ok(())
+                Ok(None)
             }
             false => Err(missing.join("\nerror: ").into()),
         };
@@ -387,11 +385,11 @@ fn run(args: Args) -> Result<(), Failed> {
     if !held.is_empty() {
         return Err(held.join("\nerror: ").into());
     }
-    serve(args, text, open, stop).map_err(Failed::Cards)
+    Ok(Some((text, open, stop)))
 }
 
 /// Load the model, and serve it until the stop.
-fn serve(args: Args, text: Text, open: Open, stop: Stop) -> Result<(), String> {
+fn serve(args: Args, text: Text, open: Open, stop: Stop) -> Result<(), Error> {
     let model = args.config.model;
     let engine = match models::start(args.config, &stop) {
         Err(e) if stop.phase() >= Phase::Stopping => {
@@ -402,9 +400,7 @@ fn serve(args: Args, text: Text, open: Open, stop: Stop) -> Result<(), String> {
     };
     if stop.phase() >= Phase::Stopping {
         drop(engine.jobs);
-        let ended = engine.thread.join();
-        return ended
-            .map_err(|_| "the engine thread panicked: the cards may need a reset".to_string())?;
+        return Ok(engine.thread.join().map_err(|_| ServeError::Panicked)??);
     }
     info!(
         "loaded in {:.1} s, traces built in {:.1} s, {} positions",
@@ -429,7 +425,7 @@ fn serve(args: Args, text: Text, open: Open, stop: Stop) -> Result<(), String> {
     }
     if engine.ready.chooses_again {
         // Made now, not while the first request waits.
-        text.grammars().transpose().map_err(|e| e.to_string())?;
+        text.grammars().transpose()?;
     }
     let state = Arc::new(AppState {
         model: model.name().to_owned(),
@@ -451,7 +447,7 @@ fn serve(args: Args, text: Text, open: Open, stop: Stop) -> Result<(), String> {
     if let Some(key) = args.key {
         routes = service::guarded(routes, key);
     }
-    open.serve(routes, engine.thread)
+    Ok(open.serve(routes, engine.thread)?)
 }
 
 #[cfg(test)]

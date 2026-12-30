@@ -33,7 +33,7 @@ mod request;
 mod responses;
 
 pub use error::ApiError;
-pub use listen::{open, serve, Open};
+pub use listen::{open, serve, Open, ServeError};
 
 use completions::{chat_completions, completions};
 
