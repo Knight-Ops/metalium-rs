@@ -206,8 +206,7 @@ impl<T: Transport> Session<T> {
             self.restart_barriers();
             let _ = self.reset_barrier_words();
             self.apply_pending_frees();
-            self.staging_at = 0;
-            self.staging_busy = false;
+            self.staging.idle();
             if let Some(why) = &self.health.broken {
                 return Err(TensorError::Shape(why.clone()));
             }
@@ -215,8 +214,7 @@ impl<T: Transport> Session<T> {
         }
         self.apply_pending_frees();
         // Nothing queued reads host memory any more.
-        self.staging_at = 0;
-        self.staging_busy = false;
+        self.staging.idle();
         // Every list has run, so every barrier's units have arrived: no tile
         // has anything to catch up on.
         let target = self.barriers.arrivals;

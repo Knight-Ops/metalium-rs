@@ -501,18 +501,6 @@ impl<T: Transport> Session<T> {
         self.plans.settings_changed();
     }
 
-    /// Let the next captures reuse their own tensors' GDDR (`docs/guide/l1-residency.md`):
-    /// a tensor made during a capture (not uploaded or written by the host) and freed during it
-    /// gives its slots to the capture's later allocations, instead of the trace holding every
-    /// intermediate until it is released. Safe on the card because every captured op ends in a
-    /// barrier counting every earlier one, on more than one unit (with one unit it does nothing).
-    /// Off by default (`TT_CAPTURE_REUSE=1` turns it on). A capture that reuses is planned for L1
-    /// residency as one that does not: the planner finds the tensor an address held at each op
-    /// (`crate::residency::Index`, G2).
-    /// Whether traces captured from here on keep their programs in GDDR, so a replay's B movers
-    /// put back what another trace evicted (on by default; `TT_MOVER_RESTORE=0` off, when the
-    /// host writes them back over PCIe with the card idle, about 8 ms a MB on 120 units).
-    /// Roadmap item 1a.
     /// Cut every trace stored from now on into pieces of at most `bytes` (whole 64-entry chunks of a
     /// stream; a section or a program never cut), each on whichever channel has room, from the
     /// unit's own on: what a stream that does not fit one region on its channel gets anyway
@@ -522,6 +510,9 @@ impl<T: Transport> Session<T> {
         self.settings.trace_piece_bytes = bytes;
     }
 
+    /// Whether traces captured from here on keep their programs in GDDR, so a replay's B movers
+    /// put back what another trace evicted (on by default; `TT_MOVER_RESTORE=0` off, when the
+    /// host writes them back over PCIe with the card idle, about 8 ms a MB on 120 units).
     pub fn set_mover_restore(&mut self, on: bool) {
         self.settings.mover_restore = on;
     }
@@ -550,6 +541,14 @@ impl<T: Transport> Session<T> {
         self.settings.program_segments
     }
 
+    /// Let the next captures reuse their own tensors' GDDR (`docs/guide/l1-residency.md`):
+    /// a tensor made during a capture (not uploaded or written by the host) and freed during it
+    /// gives its slots to the capture's later allocations, instead of the trace holding every
+    /// intermediate until it is released. Safe on the card because every captured op ends in a
+    /// barrier counting every earlier one, on more than one unit (with one unit it does nothing).
+    /// Off by default (`TT_CAPTURE_REUSE=1` turns it on). A capture that reuses is planned for L1
+    /// residency as one that does not: the planner finds the tensor an address held at each op
+    /// (`crate::residency::Index`, G2).
     pub fn set_capture_reuse(&mut self, on: bool) {
         self.settings.capture_reuse = on;
     }
@@ -660,15 +659,6 @@ impl<T: Transport> Session<T> {
         self.settings.math
     }
 
-    /// Double-buffer GDDR matmuls from the next op on (checklist 9.15; on by
-    /// default): each block staged in half the data arena, a unit's
-    /// consecutive blocks in alternate halves, so its mover gathers the next
-    /// block and scatters the last while the roles compute one
-    /// (`tt_isa::dm::op::LAUNCH`, `KERNEL_WAIT`). Only where it pays
-    /// (`tensor::pipelining_pays`): two blocks a unit or more, and at most
-    /// twice the operand tiles gathered. The bits are the same. Captures retain
-    /// the selected schedule, and replays do not replan it. Streaming mode with
-    /// this disabled still uses NC, but waits for each output before slot reuse.
     /// How many of the session's units each op runs on ([`Spread`]); [`Spread::All`],
     /// every unit, by default. The results are the same bits whatever it is: a job runs
     /// the same wherever it runs, and an op's barrier involves the units it ran on
@@ -692,6 +682,15 @@ impl<T: Transport> Session<T> {
         self.settings.capture_spread = spread;
     }
 
+    /// Double-buffer GDDR matmuls from the next op on (on by
+    /// default): each block staged in half the data arena, a unit's
+    /// consecutive blocks in alternate halves, so its mover gathers the next
+    /// block and scatters the last while the roles compute one
+    /// (`tt_isa::dm::op::LAUNCH`, `KERNEL_WAIT`). Only where it pays
+    /// (`tensor::pipelining_pays`): two blocks a unit or more, and at most
+    /// twice the operand tiles gathered. The bits are the same. Captures retain
+    /// the selected schedule, and replays do not replan it. Streaming mode with
+    /// this disabled still uses NC, but waits for each output before slot reuse.
     pub fn set_pipeline(&mut self, on: bool) {
         self.settings.pipeline = on;
     }
@@ -707,14 +706,6 @@ impl<T: Transport> Session<T> {
         }
     }
 
-    /// Give the timestamper `bytes` of L1 at the top of the program cache instead of the
-    /// fixed 1,024-event buffer, the cache shrunk to what is left below them and emptied
-    /// ([`Session::limit_program_cache`]); `None` puts both back. For profiling a stretch
-    /// of ops the fixed buffer cannot hold, one stream to a [`Session::sync`] -- a trace
-    /// replay above all, which runs to its end with no sync inside
-    /// (`docs/learnings/profiling.md`). Refused while a capture is open, a trace
-    /// lives (it holds programs in the cache) or a profile runs.
-    #[doc(hidden)]
     /// Count what each op of every trace stored from here on moves through GDDR
     /// ([`trace::OpRecord::bytes`]), as the profile mode does, without the profile mode: host
     /// work at the trace's store, nothing on the card, so it runs on the simulator too.

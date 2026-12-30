@@ -67,7 +67,7 @@ impl<T: Transport> Session<T> {
         &mut self,
         f: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, TensorError> {
-        if (self.profiler.is_none() && self.profiling.is_none())
+        if (self.profiling.mode.is_none() && self.profiling.streams.is_none())
             || PROBE_PROFILED_MEASUREMENT.load(std::sync::atomic::Ordering::SeqCst)
         {
             return Ok(f(self));
@@ -77,54 +77,50 @@ impl<T: Transport> Session<T> {
             self.drain(u)?;
         }
         self.profile_collect();
-        let trace_word = self.trace_word();
-        let profiler = self.profiler.take();
-        let profiling = self.profiling.take();
-        let stamping = |s: &mut Self, on: bool| -> Result<(), TensorError> {
-            let (buffer, bytes) = s.profile_buffer;
-            let (roles, push, batches) = (
-                s.settings.profile_roles,
-                profiler.as_ref().is_some_and(|p| p.options.push),
-                profiler
-                    .as_ref()
-                    .is_some_and(|p| p.options.detail == crate::profile_mode::Detail::Pipeline),
-            );
-            let Session { dev, units, .. } = s;
-            for unit in units.iter_mut() {
-                let Some(r) = unit.resident.as_mut() else {
-                    continue;
-                };
-                r.set_profiling(on);
-                if on {
-                    dev.configure_trace(r.window(), unit.tile, buffer, bytes)?;
-                    r.set_profile_roles(roles);
-                    r.set_profile_push(push);
-                    r.set_profile_batches(batches);
-                }
-                if unit.mover.is_some() {
-                    dev.write32(
-                        r.window(),
-                        unit.tile,
-                        tt_isa::dm::TRACE,
-                        if on { trace_word } else { 0 },
-                    )?;
-                    dev.write32(r.window(), unit.tile, tt_isa::dm::TRACE_WINDOW, 0)?;
-                }
-            }
-            Ok(())
-        };
-        let off = stamping(self, false);
+        let mode = self.profiling.mode.take();
+        let streams = self.profiling.streams.take();
+        let off = self.stamp(false);
         let out = off.map(|()| f(self));
         // What `f` queued finishes before stamping resumes, and every unit started meanwhile
         // stamps too.
         let synced = self.sync();
-        let on = stamping(self, true);
-        self.profiler = profiler;
-        self.profiling = profiling;
+        self.profiling.mode = mode;
+        self.profiling.streams = streams;
+        let on = self.stamp(true);
         let out = out?;
         synced?;
         on?;
         Ok(out)
+    }
+
+    /// Have every started unit stamp what the profile asks, its stream empty, or nothing.
+    fn stamp(&mut self, on: bool) -> Result<(), TensorError> {
+        let Session {
+            dev,
+            units,
+            profiling,
+            settings,
+            ..
+        } = self;
+        let (buffer, bytes) = profiling.buffer;
+        let word = if on { profiling.trace_word() } else { 0 };
+        for unit in units.iter_mut() {
+            let Some(r) = unit.resident.as_mut() else {
+                continue;
+            };
+            match on {
+                true => {
+                    dev.configure_trace(r.window(), unit.tile, buffer, bytes)?;
+                    profiling.stamp_roles(r, settings.profile_roles);
+                }
+                false => r.set_profiling(false),
+            }
+            if unit.mover.is_some() {
+                dev.write32(r.window(), unit.tile, tt_isa::dm::TRACE, word)?;
+                dev.write32(r.window(), unit.tile, tt_isa::dm::TRACE_WINDOW, 0)?;
+            }
+        }
+        Ok(())
     }
 
     /// Run `f` with the capture in progress, if any, paused: what `f` runs is not captured, and

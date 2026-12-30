@@ -38,7 +38,7 @@ use tt_isa::noc::{Noc0, NocCoord};
 
 use crate::dm::DataMover;
 use crate::program_cache::ProgramCache;
-use crate::runtime::{self, Resident, RoleImages};
+use crate::runtime::{Resident, RoleImages};
 use crate::tensor::{self, DramAlloc, DramTensor};
 use crate::trace;
 
@@ -46,11 +46,14 @@ use barrier_wait::Barriers;
 use claim::Claim;
 use clears::Clears;
 use counters::Counters;
+use deferred::DeferredSync;
+use host_dma::Staging;
 use memory::PendingFrees;
 use mover_bounds::MoverBounds;
 use next_op::NextOp;
 use paused::PausedCaptures;
 use plan::Plans;
+use profiling::Profiling;
 use read_ahead::ReadAhead;
 use recovery::Health;
 use scratch_sharing::ScratchSharing;
@@ -65,6 +68,7 @@ mod claim;
 mod clears;
 mod counters;
 mod dataflow;
+mod deferred;
 mod enqueue;
 mod error;
 mod host_dma;
@@ -144,21 +148,6 @@ pub use tuning::{
     TRACE_PIECE_BYTES, WEIGHT_LAYOUT_PREFETCH_CAP,
 };
 
-/// What [`Session::finish_deferred`] owes ([`Session::defer_sync`]).
-#[derive(Clone, Debug)]
-enum Deferred {
-    /// A submission's sync (batching off, or the profile mode's bare profile).
-    Sync,
-    /// A profiled op's sync and collection.
-    Op,
-    /// A profiled replay's sync and timing.
-    Replay {
-        start: std::time::Instant,
-        restored: (u64, u64),
-        host: Box<crate::profile_mode::replays::ReplayHost>,
-    },
-}
-
 /// A chip opened for compute on one or more Tensix tiles, in the order the
 /// module documentation gives.
 pub struct Session<T: Transport> {
@@ -187,45 +176,10 @@ pub struct Session<T: Transport> {
     last_dense_dealt: Option<bool>,
     /// What a [`ProbeBackground`] reads, kept for the session's life once made.
     probe_scratch: Option<DramTensor>,
-    /// The next free byte of `staging`, used as a ring by queued uploads;
-    /// and whether anything queued may still read what is behind it.
-    staging_at: usize,
-    staging_busy: bool,
-    /// Every run's phases since the last [`Session::take_profile`].
-    profile: runtime::Profile,
+    profiling: Profiling,
     /// GDDR, once [`Session::enable_dram`] has been called.
     dram: Option<DramState>,
-    /// Each unit's timestamper stream so far, between
-    /// [`Session::profile_start`] and [`Session::profile_stop`].
-    profiling: Option<Vec<crate::profile::UnitProfile>>,
-    /// The profile mode ([`Session::profile_mode`]): what the stamps are attributed to, and each
-    /// unit's stamps since the last attribution.
-    profiler: Option<crate::profile_mode::Profiler>,
-    profile_drained: Vec<Vec<tt_device::trace::TraceEvent>>,
-    /// The host's time reading stamps back ([`Session::drain`]) since the profile mode last asked.
-    profile_drain_time: std::time::Duration,
-    /// The last counter table generation a probe set ([`Session::probe_counter_words`]).
-    probe_generation: u32,
-    /// While set ([`Session::defer_sync`]), a submission or replay that would sync at once (the
-    /// profile mode, or batching off) leaves the sync to [`Session::finish_deferred`]: a mesh
-    /// issues both cards' halves of an exchange before either waits, since each half waits for
-    /// the other card's data.
-    defer_sync: bool,
-    /// What [`Session::finish_deferred`] still owes: a deferred sync, and a profiled replay's
-    /// start and restored byte counts, or a profiled op's collection.
-    deferred: Option<Deferred>,
-    /// The profile mode's: the programs the replay being queued put back, and when the last
-    /// profiled replay ended.
-    reloads: Vec<crate::profile_mode::replays::Reload>,
-    /// The replay's units by how their programs went back: `[kept, moved, walked]`
-    /// ([`Records`]), for the profile.
-    ///
-    /// [`Records`]: self::program_store::Records
-    unit_records: [u32; 3],
-    replay_ended: Option<std::time::Instant>,
-    /// Where each unit's timestamper stream goes, and its bytes
-    /// ([`Session::set_profile_buffer`]): the fixed trace buffer unless moved.
-    profile_buffer: (u64, u64),
+    deferred: DeferredSync,
     pending_frees: PendingFrees,
     /// The trace being captured ([`Session::begin_trace`]).
     pub(crate) capture: Option<trace::Capture>,
@@ -234,11 +188,9 @@ pub struct Session<T: Transport> {
     /// first (on silicon, one driver file descriptor per tile: the driver keeps
     /// one cleanup write per descriptor).
     _cleanup: Vec<Box<dyn std::any::Any + Send>>,
-    /// Host memory the card moves tensors through ([`Session::host_dma`]),
-    /// pinned on first use; `Err` once it could not be, or was given up
-    /// ([`Session::abandon_staging`]), with why. The last field: a session dropped
-    /// with work queued frees it only once `_cleanup` has every mover held.
-    staging: Option<Result<Box<dyn tt_device::HostMemory>, String>>,
+    /// The last field: a session dropped with work queued frees its memory only once `_cleanup` has
+    /// every mover held.
+    staging: Staging,
 }
 
 /// One tile a session computes on.
@@ -265,11 +217,11 @@ struct Unit {
     /// The fixed NC writer, started for a compute region and restarted with B.
     nc: Option<DataMover<Noc0>>,
     /// The barrier target this tile last waited for, by arriving or by a
-    /// catch-up ([`Session::catch_up`]): behind [`Session::barriers`] while it
+    /// catch-up ([`Session::catch_up`]): behind [`Barriers::arrivals`] while it
     /// sits ops out.
     barrier_seen: u32,
     /// Restarted by a recovery ([`Session::recover`]) and not yet seen finishing a list: if its
-    /// first work since fails as well, the tile did not recover ([`Session::broken`]).
+    /// first work since fails as well, the tile did not recover ([`Health::broken`]).
     recovered: bool,
 }
 

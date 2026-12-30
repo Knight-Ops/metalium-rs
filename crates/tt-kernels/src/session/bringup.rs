@@ -17,7 +17,7 @@ use super::{
 };
 use crate::config::KernelConfig;
 use crate::program_cache::ProgramCache;
-use crate::runtime::{self, RoleImages, RunError};
+use crate::runtime::{RoleImages, RunError};
 use crate::tensor::{self, DramAlloc, TensorError};
 use crate::trace::TraceError;
 
@@ -199,7 +199,7 @@ impl<T: Transport> Session<T> {
             units: Vec::new(),
             grid,
             images,
-            profile: runtime::Profile::default(),
+            profiling: Default::default(),
             settings: Settings::new(&config, math),
             twins: Default::default(),
             barriers: Default::default(),
@@ -216,28 +216,13 @@ impl<T: Transport> Session<T> {
             host: HostTimes::new(),
             last_dense_dealt: None,
             probe_scratch: None,
-            staging_at: 0,
-            staging_busy: false,
+            staging: Default::default(),
             dram: None,
-            profiling: None,
-            profiler: None,
-            profile_drained: Vec::new(),
-            profile_drain_time: std::time::Duration::ZERO,
-            probe_generation: 0,
-            defer_sync: false,
-            deferred: None,
-            reloads: Vec::new(),
-            unit_records: [0; 3],
-            replay_ended: None,
-            profile_buffer: (
-                tt_isa::mailbox::TRACE_BUFFER,
-                tt_isa::mailbox::TRACE_BUFFER_BYTES,
-            ),
+            deferred: Default::default(),
             pending_frees: Default::default(),
             capture: None,
             health: Default::default(),
             _cleanup: Vec::new(),
-            staging: None,
         };
         let (_, wedged) = healthy_tiles(&candidates, want, |(x, y)| {
             let tile = NocCoord::new(x, y).expect("a grid tile is a NoC coordinate");
@@ -300,13 +285,13 @@ impl<T: Transport> Session<T> {
     }
 
     pub(super) fn prepare_unit(&mut self, u: usize) -> Result<(), RunError> {
-        let profile_roles = self.settings.profile_roles;
-        let profile_batches = self.profile_batches();
         let Session {
             dev,
             units,
             images,
             health,
+            profiling,
+            settings,
             ..
         } = self;
         let unit = &mut units[u];
@@ -347,15 +332,12 @@ impl<T: Transport> Session<T> {
             }
             other => other?,
         };
-        if self.profiling.is_some() {
+        if profiling.streams.is_some() {
             // What the stream held since the last drain belonged to the run
             // that failed; the profile goes on from an empty one.
-            r.set_profiling(true);
-            r.set_profile_roles(profile_roles);
-            r.set_profile_push(self.profiler.as_ref().is_some_and(|p| p.options.push));
-            r.set_profile_batches(profile_batches);
+            profiling.stamp_roles(&mut r, settings.profile_roles);
             // The buffer the profile reads (`set_profile_buffer` may have moved it).
-            let (buffer, bytes) = self.profile_buffer;
+            let (buffer, bytes) = profiling.buffer;
             dev.configure_trace(r.window(), unit.tile, buffer, bytes)?;
         }
         unit.resident = Some(r);
@@ -472,6 +454,7 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
+    /// The device, with every unit's role cores held again.
     pub fn into_device(mut self) -> Device<T> {
         let _ = self.sync();
         for u in &mut self.units {

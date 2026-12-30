@@ -1,19 +1,195 @@
 //! The profile mode and the timestamper streams: starting, draining and attributing the units' stamps.
 
-use tt_device::{Transport, TransportError};
+use tt_device::{Device, Transport, TransportError};
+use tt_isa::noc::Noc0;
 
 use super::dataflow::{clear_nc_log, nc_log_words, take_nc_log, take_totals, write_counter_table};
-use super::Session;
-use crate::runtime::{self, RunError};
+use super::{Session, Unit};
+use crate::profile_mode::{CounterTable, Detail, Profiler};
+use crate::runtime::{self, Resident, RunError};
 use crate::tensor::TensorError;
 use crate::trace::{self, TraceId};
 
+/// The timestamper streams, the profile mode over them, and what it was told of the replay being queued.
+pub(super) struct Profiling {
+    /// Every run's phases since the last [`Session::take_profile`].
+    pub(super) runs: runtime::Profile,
+    /// Each unit's timestamper stream so far, between
+    /// [`Session::profile_start`] and [`Session::profile_stop`].
+    pub(super) streams: Option<Vec<crate::profile::UnitProfile>>,
+    /// The profile mode ([`Session::profile_mode`]): what the stamps are attributed to.
+    pub(super) mode: Option<Profiler>,
+    /// Each unit's stamps since the profile mode's last attribution.
+    drained: Vec<Vec<tt_device::trace::TraceEvent>>,
+    /// The host's time reading stamps back ([`Profiling::drain`]) since the profile mode last asked.
+    pub(super) drain_time: std::time::Duration,
+    /// Where each unit's stream goes, and its bytes ([`Session::set_profile_buffer`]): the fixed
+    /// trace buffer unless moved.
+    pub(super) buffer: (u64, u64),
+    /// The last counter table generation a probe set ([`Session::probe_counter_words`]).
+    pub(super) counter_generation: u32,
+    /// The profile mode's: the programs the replay being queued put back.
+    pub(super) reloads: Vec<crate::profile_mode::replays::Reload>,
+    /// The replay's units by how their programs went back: `[kept, moved, walked]`
+    /// ([`Records`](super::program_store::Records)).
+    pub(super) unit_records: [u32; 3],
+    /// When the last profiled replay ended.
+    pub(super) replay_ended: Option<std::time::Instant>,
+}
+
+impl Default for Profiling {
+    fn default() -> Self {
+        Profiling {
+            runs: Default::default(),
+            streams: None,
+            mode: None,
+            drained: Vec::new(),
+            drain_time: Default::default(),
+            buffer: FIXED_BUFFER,
+            counter_generation: 0,
+            reloads: Vec::new(),
+            unit_records: [0; 3],
+            replay_ended: None,
+        }
+    }
+}
+
+/// The trace buffer's place in L1 and its bytes.
+const FIXED_BUFFER: (u64, u64) = (
+    tt_isa::mailbox::TRACE_BUFFER,
+    tt_isa::mailbox::TRACE_BUFFER_BYTES,
+);
+
+impl Profiling {
+    /// The mover's `tt_isa::dm::TRACE` word: the profile mode's detail, or every entry for a bare
+    /// [`Session::profile_start`].
+    pub(super) fn trace_word(&self) -> u32 {
+        self.mode
+            .as_ref()
+            .map_or(tt_isa::dm::trace_mode::FULL, |p| p.options.trace_mode())
+    }
+
+    /// The counter table every unit's NC samples and its generation, where the mode asks for one.
+    pub(super) fn counters(&self) -> Option<(CounterTable, u32)> {
+        let p = self.mode.as_ref().filter(|p| p.options.logs_nc())?;
+        Some((p.options.counters?, p.counter_generation))
+    }
+
+    /// Have `r`'s runs stamp what the mode asks of the roles: their events if `roles`, and T0's and
+    /// T2's batch tables in [`Detail::Pipeline`].
+    pub(super) fn stamp_roles(&self, r: &mut Resident<Noc0>, roles: bool) {
+        let options = self.mode.as_ref().map(|p| &p.options);
+        r.set_profiling(true);
+        r.set_profile_roles(roles);
+        r.set_profile_push(options.is_some_and(|o| o.push));
+        r.set_profile_batches(options.is_some_and(|o| o.detail == Detail::Pipeline));
+    }
+
+    /// Move the events of `unit`, unit `u`, into the profile and start its stream empty
+    /// again, so the 1024-event buffer bounds one operation, not a whole profile.
+    fn drain<T: Transport>(
+        &mut self,
+        dev: &mut Device<T>,
+        unit: &Unit,
+        u: usize,
+    ) -> Result<(), TransportError> {
+        let (Some(p), Some(r)) = (self.streams.as_mut(), unit.resident.as_ref()) else {
+            return Ok(());
+        };
+        let (buffer, bytes) = self.buffer;
+        let drain_start = std::time::Instant::now();
+        let tile = unit.tile;
+        let events = match (dev.read_trace(r.window(), tile, buffer), self.mode.as_mut()) {
+            // The profile mode never fails a run: an op whose stamps outran the buffer is reported as
+            // such, and the buffer starts again.
+            (
+                Err(TransportError::Hazard {
+                    reason: tt_device::trace::OVERFLOWED,
+                    ..
+                }),
+                Some(pr),
+            ) => {
+                pr.overflowed(u);
+                Vec::new()
+            }
+            (events, _) => events?,
+        };
+        // The pipeline detail's batch log (`dm::BATCH_LOG`), read with the stamps that name its
+        // records and emptied for the next; and NC's entry log, in that detail or with tile
+        // counters at the default one (whose `BATCH_LOG` holds B's sums instead).
+        let events = match self.mode.as_ref() {
+            Some(pr) if pr.options.logs_nc() && unit.mover.is_some() => {
+                let events = if pr.options.detail == Detail::Pipeline {
+                    let used = dev
+                        .read32(r.window(), tile, tt_isa::dm::BATCH_LOG)?
+                        .min(tt_isa::dm::BATCH_LOG_WORDS - 1);
+                    let mut bytes = vec![0u8; used as usize * 4];
+                    if used > 0 {
+                        dev.read(r.window(), tile, tt_isa::dm::BATCH_LOG + 4, &mut bytes)?;
+                        dev.write32(r.window(), tile, tt_isa::dm::BATCH_LOG, 0)?;
+                    }
+                    let log: Vec<u32> = bytes
+                        .chunks_exact(4)
+                        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                        .collect();
+                    crate::profile_mode::splice_batch_log(events, &log)
+                } else {
+                    events
+                };
+                // NC's entry log, placed on the counter as it reads now.
+                let (log, lost) = take_nc_log(dev, r.window(), tile)?;
+                if log.is_empty() && lost == 0 {
+                    events
+                } else {
+                    let now = dev.wall_clock(r.window(), tile)?;
+                    crate::profile_mode::splice_nc_log(events, &log, lost, now)
+                }
+            }
+            _ => events,
+        };
+        // B's own sums (`dm::b_totals`), in the same log under the other details.
+        if let Some(pr) = self.mode.as_mut() {
+            if pr.options.counts_totals() && unit.mover.is_some() {
+                let rows = take_totals(dev, r.window(), tile)?;
+                pr.rows(u, rows);
+            }
+        }
+        if self.mode.is_some() {
+            // The profile mode attributes them ([`Session::profile_collect`]) and keeps no raw stream.
+            if self.drained.len() <= u {
+                self.drained.resize(u + 1, Vec::new());
+            }
+            self.drained[u].extend(events);
+        } else {
+            p[u].events.extend(events);
+        }
+        let configured = dev.configure_trace(r.window(), tile, buffer, bytes);
+        let took = drain_start.elapsed();
+        self.drain_time += took;
+        crate::profile_mode::note_readback(took);
+        configured
+    }
+}
+
+/// The events unit stream `uc`'s entries `range` could stamp in the profile mode, at most, in
+/// [`crate::profile_mode::Detail::Ops`], `Full` and `Pipeline`: three a stamped entry (its begin and end and a
+/// `KICK` or `ROLES_DONE` inside), and for a `PAIR_CALL`, its reader section's entries (B runs them;
+/// NC, which runs the writer's, does not stamp). B also stamps each fetch of a chunk of the stream
+/// or of a reader section and the chunk's patch, an outer chunk's read ahead, a pair's start, its
+/// read ahead and its wait for its writer, and each prefetch `WAIT`
+/// (`tt_isa::dm::trace_mode::FETCH`, `PATCH`, `READ_AHEAD`, `PAIR_START`, `WRITER_WAIT`,
+/// `PREFETCH_WAIT`): two events each, and `range` may touch one chunk more than it fills. A prefetch `GATHER` adds its two `READ_BYTES` marks
+/// (`crate::profile_mode::PREFETCH_MARKS`), here though the second may fall under a later op.
+/// `Pipeline` stamps as `Ops` does and one base after a kernel
+/// ([`crate::profile_mode::ProfileOptions::stamps`]), and logs its batch tables in B's batch log:
+/// a header and the roles' run totals a kernel and six words a batch, one input `CB` reserve each,
+/// charged to the window at the log's rate ([`crate::profile_mode::batch_log_cost`]).
 pub(super) fn op_stamps(
     uc: &trace::UnitCapture,
     calls: &trace::CallIndex,
     range: core::ops::Range<usize>,
 ) -> [u32; crate::profile_mode::DETAILS] {
-    use crate::profile_mode::{Detail, ProfileOptions, DETAILS};
+    use crate::profile_mode::{ProfileOptions, DETAILS};
     let options = |detail| ProfileOptions {
         detail,
         ..ProfileOptions::default()
@@ -95,14 +271,6 @@ pub(super) fn op_stamps(
 }
 
 impl<T: Transport> Session<T> {
-    /// Whether the profile mode asks T0 and T2 for their batch tables
-    /// (`crate::profile_mode::Detail::Pipeline`).
-    pub(super) fn profile_batches(&self) -> bool {
-        self.profiler
-            .as_ref()
-            .is_some_and(|p| p.options.detail == crate::profile_mode::Detail::Pipeline)
-    }
-
     /// Record what every unit's data mover and role runners do from now on,
     /// through each tile's debug timestamper (`crate::profile`), until
     /// [`Session::profile_stop`]. Each unit's stream is drained after every
@@ -118,7 +286,7 @@ impl<T: Transport> Session<T> {
                 reason: "ttsim does not model the timestamper's event stream (divergence row 54)",
             }));
         }
-        if self.profiling.is_some() {
+        if self.profiling.streams.is_some() {
             return Ok(());
         }
         // Stamping is compiled into the firmware only with its `profile` feature; without it there
@@ -144,14 +312,9 @@ impl<T: Transport> Session<T> {
                          (`burn-tt/profile`, `tt-tests/profile`; `cargo xtask silicon --profile`)",
             }));
         }
-        self.profiling = Some(Vec::new());
-        let (buffer, bytes) = self.profile_buffer;
-        let trace_word = self.trace_word();
-        let counters = self
-            .profiler
-            .as_ref()
-            .filter(|p| p.options.logs_nc())
-            .and_then(|p| p.options.counters);
+        self.profiling.streams = Some(Vec::new());
+        let (buffer, bytes) = self.profiling.buffer;
+        let trace_word = self.profiling.trace_word();
         let profile_generation = (self.units[0]
             .resident
             .as_ref()
@@ -159,25 +322,26 @@ impl<T: Transport> Session<T> {
             .transpose()?
             .unwrap_or(0) as u32)
             | 1;
-        if let Some(p) = self.profiler.as_mut() {
+        if let Some(p) = self.profiling.mode.as_mut() {
             p.counter_generation = profile_generation;
         }
+        let counters = self.profiling.counters();
         let mut units = Vec::with_capacity(self.units.len());
         for u in 0..self.units.len() {
             if self.units[u].resident.is_none() {
                 self.prepare_unit(u)?;
             }
-            let profile_roles = self.settings.profile_roles;
-            let profile_push = self.profiler.as_ref().is_some_and(|p| p.options.push);
-            let profile_batches = self.profile_batches();
-            let Session { dev, units: us, .. } = self;
+            let Session {
+                dev,
+                units: us,
+                profiling,
+                settings,
+                ..
+            } = self;
             let unit = &mut us[u];
             let r = unit.resident.as_mut().expect("prepared above");
             dev.configure_trace(r.window(), unit.tile, buffer, bytes)?;
-            r.set_profiling(true);
-            r.set_profile_roles(profile_roles);
-            r.set_profile_push(profile_push);
-            r.set_profile_batches(profile_batches);
+            profiling.stamp_roles(r, settings.profile_roles);
             // A batch table left by an earlier process (L1 outlives one) is never stamped as
             // this profile's: the mover stamps a table whose count is not zero.
             for role in [0, 2] {
@@ -190,8 +354,8 @@ impl<T: Transport> Session<T> {
             clear_nc_log(dev, r.window(), unit.tile)?;
             // The counters NC samples at each logged pair: the table, then its generation, which
             // NC takes up at its next sample (the profile's start clock, odd, so never 0).
-            if let (Some(table), true) = (counters, unit.mover.is_some()) {
-                write_counter_table(dev, r.window(), unit.tile, &table, profile_generation)?;
+            if let (Some((table, generation)), true) = (counters, unit.mover.is_some()) {
+                write_counter_table(dev, r.window(), unit.tile, &table, generation)?;
             }
             if unit.mover.is_some() {
                 dev.write32(r.window(), unit.tile, tt_isa::dm::TRACE, trace_word)?;
@@ -205,7 +369,7 @@ impl<T: Transport> Session<T> {
                 host_at_start: std::time::Instant::now(),
             });
         }
-        self.profiling = Some(units);
+        self.profiling.streams = Some(units);
         Ok(())
     }
 
@@ -213,14 +377,14 @@ impl<T: Transport> Session<T> {
     /// [`Session::profile_start`], with the tiles' clock measured over it.
     pub fn profile_stop(&mut self) -> Result<crate::profile::DeviceProfile, RunError> {
         self.sync_run()?;
-        let Some(mut units) = self.profiling.take() else {
+        let Some(mut units) = self.profiling.streams.take() else {
             return Err(RunError::Transport(TransportError::Hazard {
                 address: 0,
                 reason: "profile_stop without profile_start",
             }));
         };
         let mut ticks_per_us = 0.0;
-        let (buffer, _) = self.profile_buffer;
+        let (buffer, _) = self.profiling.buffer;
         for (u, p) in units.iter_mut().enumerate() {
             let Session { dev, units: us, .. } = self;
             let unit = &mut us[u];
@@ -247,14 +411,6 @@ impl<T: Transport> Session<T> {
         })
     }
 
-    /// The mover's `tt_isa::dm::TRACE` word while profiling: the profile mode's detail, or every
-    /// entry for a bare [`Session::profile_start`].
-    pub(super) fn trace_word(&self) -> u32 {
-        self.profiler
-            .as_ref()
-            .map_or(tt_isa::dm::trace_mode::FULL, |p| p.options.trace_mode())
-    }
-
     /// Turn the profile mode on (`Some`) or off (`None`, returning what it recorded): where the
     /// device's time goes, op by op, for whatever runs, eager or traced (`crate::profile_mode`).
     /// While it is on, every op is synced and timed alone, and every replay stamps the next window
@@ -265,32 +421,36 @@ impl<T: Transport> Session<T> {
     ) -> Result<Option<crate::profile_mode::ProfileReport>, RunError> {
         match options {
             Some(options) => {
-                if self.profiler.is_some() || self.profiling.is_some() {
+                if self.profiling.mode.is_some() || self.profiling.streams.is_some() {
                     return Err(RunError::Transport(TransportError::Hazard {
                         address: 0,
                         reason: "the profile mode is already on, or a bare profile is running",
                     }));
                 }
                 self.settings.profile_roles = options.roles;
-                self.profiler = Some(crate::profile_mode::Profiler::new(options, 0));
+                self.profiling.mode = Some(Profiler::new(options, 0));
                 if let Err(e) = self.profile_start() {
-                    self.profiler = None;
+                    self.profiling.mode = None;
                     return Err(e);
                 }
                 let counter = self.unit0_clock()?;
                 // The counter table's generation `profile_start` chose stays: a unit started later
                 // is given the table under it, and NC takes up no table of generation 0.
-                let generation = self.profiler.as_ref().map_or(0, |p| p.counter_generation);
-                let mut profiler = crate::profile_mode::Profiler::new(options, counter);
+                let generation = self
+                    .profiling
+                    .mode
+                    .as_ref()
+                    .map_or(0, |p| p.counter_generation);
+                let mut profiler = Profiler::new(options, counter);
                 profiler.counter_generation = generation;
-                self.profiler = Some(profiler);
+                self.profiling.mode = Some(profiler);
                 Ok(None)
             }
             None => {
                 let report = self.profile_report()?;
-                self.profiler = None;
-                self.profile_drained.clear();
-                if self.profiling.is_some() {
+                self.profiling.mode = None;
+                self.profiling.drained.clear();
+                if self.profiling.streams.is_some() {
                     self.profile_stop()?;
                 }
                 Ok(report)
@@ -302,14 +462,15 @@ impl<T: Transport> Session<T> {
     pub fn profile_report(
         &mut self,
     ) -> Result<Option<crate::profile_mode::ProfileReport>, RunError> {
-        if self.profiler.is_none() {
+        if self.profiling.mode.is_none() {
             return Ok(None);
         }
         self.sync_run()?;
         self.profile_collect();
         let counter = self.unit0_clock()?;
         if self
-            .profiler
+            .profiling
+            .mode
             .as_ref()
             .is_some_and(|p| p.options.counters.is_some())
         {
@@ -324,11 +485,11 @@ impl<T: Transport> Session<T> {
                     status.push((u as u16, loaded, refused));
                 }
             }
-            if let Some(p) = self.profiler.as_mut() {
+            if let Some(p) = self.profiling.mode.as_mut() {
                 p.counter_status = status;
             }
         }
-        Ok(self.profiler.as_ref().map(|p| p.report(counter)))
+        Ok(self.profiling.mode.as_ref().map(|p| p.report(counter)))
     }
 
     fn unit0_clock(&mut self) -> Result<u64, RunError> {
@@ -345,10 +506,10 @@ impl<T: Transport> Session<T> {
     /// Hand the stamps drained since the last call to the profile mode, for what it was waiting
     /// to attribute (an eager op, or a replay).
     pub(super) fn profile_collect(&mut self) {
-        let Some(p) = self.profiler.as_mut() else {
+        let Some(p) = self.profiling.mode.as_mut() else {
             return;
         };
-        let drained = std::mem::take(&mut self.profile_drained);
+        let drained = std::mem::take(&mut self.profiling.drained);
         let was_replay = p.expecting_replay();
         p.drained(&drained);
         if was_replay {
@@ -362,100 +523,23 @@ impl<T: Transport> Session<T> {
         }
     }
 
-    /// Move unit `u`'s events into the profile and start its stream empty
-    /// again, so the 1024-event buffer bounds one operation, not a whole profile.
+    /// [`Profiling::drain`] of unit `u`.
     pub(super) fn drain(&mut self, u: usize) -> Result<(), TransportError> {
         let Session {
             dev,
             units,
             profiling,
-            profiler,
-            profile_drained,
-            profile_drain_time,
-            profile_buffer: (buffer, bytes),
             ..
         } = self;
-        let (Some(p), Some(r)) = (profiling.as_mut(), units[u].resident.as_ref()) else {
-            return Ok(());
-        };
-        let drain_start = std::time::Instant::now();
-        let tile = units[u].tile;
-        let events = match (dev.read_trace(r.window(), tile, *buffer), profiler.as_mut()) {
-            // The profile mode never fails a run: an op whose stamps outran the buffer is reported as
-            // such, and the buffer starts again.
-            (
-                Err(TransportError::Hazard {
-                    reason: tt_device::trace::OVERFLOWED,
-                    ..
-                }),
-                Some(pr),
-            ) => {
-                pr.overflowed(u);
-                Vec::new()
-            }
-            (events, _) => events?,
-        };
-        // The pipeline detail's batch log (`dm::BATCH_LOG`), read with the stamps that name its
-        // records and emptied for the next; and NC's entry log, in that detail or with tile
-        // counters at the default one (whose `BATCH_LOG` holds B's sums instead).
-        let events = match profiler.as_ref() {
-            Some(pr) if pr.options.logs_nc() && units[u].mover.is_some() => {
-                let events = if pr.options.detail == crate::profile_mode::Detail::Pipeline {
-                    let used = dev
-                        .read32(r.window(), tile, tt_isa::dm::BATCH_LOG)?
-                        .min(tt_isa::dm::BATCH_LOG_WORDS - 1);
-                    let mut bytes = vec![0u8; used as usize * 4];
-                    if used > 0 {
-                        dev.read(r.window(), tile, tt_isa::dm::BATCH_LOG + 4, &mut bytes)?;
-                        dev.write32(r.window(), tile, tt_isa::dm::BATCH_LOG, 0)?;
-                    }
-                    let log: Vec<u32> = bytes
-                        .chunks_exact(4)
-                        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-                        .collect();
-                    crate::profile_mode::splice_batch_log(events, &log)
-                } else {
-                    events
-                };
-                // NC's entry log, placed on the counter as it reads now.
-                let (log, lost) = take_nc_log(dev, r.window(), tile)?;
-                if log.is_empty() && lost == 0 {
-                    events
-                } else {
-                    let now = dev.wall_clock(r.window(), tile)?;
-                    crate::profile_mode::splice_nc_log(events, &log, lost, now)
-                }
-            }
-            _ => events,
-        };
-        // B's own sums (`dm::b_totals`), in the same log under the other details.
-        if let Some(pr) = profiler.as_mut() {
-            if pr.options.counts_totals() && units[u].mover.is_some() {
-                let rows = take_totals(dev, r.window(), tile)?;
-                pr.rows(u, rows);
-            }
-        }
-        if profiler.is_some() {
-            // The profile mode attributes them ([`Session::profile_collect`]) and keeps no raw stream.
-            if profile_drained.len() <= u {
-                profile_drained.resize(u + 1, Vec::new());
-            }
-            profile_drained[u].extend(events);
-        } else {
-            p[u].events.extend(events);
-        }
-        let configured = dev.configure_trace(r.window(), tile, *buffer, *bytes);
-        let took = drain_start.elapsed();
-        *profile_drain_time += took;
-        crate::profile_mode::note_readback(took);
-        configured
+        profiling.drain(dev, &units[u], u)
     }
 
     /// The window of trace `id`'s ops its next replay stamps (`tt_isa::dm::TRACE_WINDOW`), its ops
     /// made known to the profile mode on its first replay.
     pub(super) fn profile_window(&mut self, id: TraceId) -> u32 {
         let detail = self
-            .profiler
+            .profiling
+            .mode
             .as_ref()
             .map_or(0, |p| p.options.stamp_column());
         let (ops, unit_barriers) = self
@@ -463,7 +547,7 @@ impl<T: Transport> Session<T> {
             .get(&id.0)
             .map(|t| (&t.ops[..], &t.unit_barriers[..]))
             .unwrap_or((&[], &[]));
-        let Some(p) = self.profiler.as_mut() else {
+        let Some(p) = self.profiling.mode.as_mut() else {
             return 0;
         };
         p.know_trace(id.0, || {
@@ -506,7 +590,7 @@ impl<T: Transport> Session<T> {
 
     /// The phases of every run since the last call, and forget them.
     pub fn take_profile(&mut self) -> runtime::Profile {
-        std::mem::take(&mut self.profile)
+        std::mem::take(&mut self.profiling.runs)
     }
 
     /// Whether a profile records the roles' events as well as the mover's
@@ -516,27 +600,29 @@ impl<T: Transport> Session<T> {
         self.settings.profile_roles = on;
     }
 
+    /// Give the timestamper `bytes` of L1 at the top of the program cache instead of the
+    /// fixed 1,024-event buffer, the cache shrunk to what is left below them and emptied
+    /// ([`Session::limit_program_cache`]); `None` puts both back. For profiling a stretch
+    /// of ops the fixed buffer cannot hold, one stream to a [`Session::sync`] -- a trace
+    /// replay above all, which runs to its end with no sync inside
+    /// (`docs/learnings/profiling.md`). Refused while a capture is open, a trace
+    /// lives (it holds programs in the cache) or a profile runs.
+    #[doc(hidden)]
     pub fn set_profile_buffer(&mut self, bytes: Option<u64>) -> Result<(), TensorError> {
         let full = tt_isa::l1::PROGRAM_CACHE;
         let refuse = |why: &str| Err(TensorError::Shape(format!("set_profile_buffer: {why}")));
-        if self.capture.is_some() || !self.traces.is_empty() || self.profiling.is_some() {
+        if self.capture.is_some() || !self.traces.is_empty() || self.profiling.streams.is_some() {
             return refuse("a capture, a trace or a profile is live");
         }
         let (buffer, cache) = match bytes {
-            None => (
-                (
-                    tt_isa::mailbox::TRACE_BUFFER,
-                    tt_isa::mailbox::TRACE_BUFFER_BYTES,
-                ),
-                full.len(),
-            ),
+            None => (FIXED_BUFFER, full.len()),
             Some(b) if b % tt_isa::tensix::timestamper::EVENT_BYTES == 0 && b < full.len() => {
                 ((full.end - b, b), full.len() - b)
             }
             Some(_) => return refuse("whole 16-byte events, less than the program cache"),
         };
         self.limit_program_cache(cache)?;
-        self.profile_buffer = buffer;
+        self.profiling.buffer = buffer;
         Ok(())
     }
 }

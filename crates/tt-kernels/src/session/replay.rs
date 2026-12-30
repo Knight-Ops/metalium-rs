@@ -4,11 +4,12 @@ use std::sync::atomic::Ordering;
 
 use tt_device::Transport;
 
+use super::deferred::Deferred;
 use super::probes::{
     checking_replay_records, PROBE_SHARE_OUTPUTS, PROBE_UNFENCED_STORE, PROBE_WRONG_RECORDS,
 };
 use super::program_store::{keep_transition, record_copies, record_programs, Records, Walk};
-use super::{Deferred, HostStage, HostTimes, QueuedList, Session};
+use super::{HostStage, HostTimes, QueuedList, Session};
 use crate::tensor::TensorError;
 use crate::trace::{self, TraceError, TraceId};
 
@@ -39,11 +40,12 @@ impl<T: Transport> Session<T> {
         }
         // The profile mode's: the host's time so far, to tell this replay's from it.
         let began = self
-            .profiler
+            .profiling
+            .mode
             .is_some()
             .then(|| (std::time::Instant::now(), self.host.clone()));
         let mut lead: Option<(std::time::Instant, HostTimes)> = None;
-        self.reloads.clear();
+        self.profiling.reloads.clear();
         // A constant's twin written since (an input the host wrote): its new row packed first.
         let twins = self.mark();
         self.refresh_twins()?;
@@ -89,7 +91,7 @@ impl<T: Transport> Session<T> {
         );
         let runs: Vec<bool> = calls.iter().map(Option::is_some).collect();
         let mut records: Vec<Records> = runs.iter().map(|_| Records::Walked(None)).collect();
-        self.unit_records = [0; 3];
+        self.profiling.unit_records = [0; 3];
         let first = (began.is_some(), queued, &mut lead);
         let queued = self.queue_replay(id, calls, &mut records, check, first);
         if queued.is_err() {
@@ -115,10 +117,10 @@ impl<T: Transport> Session<T> {
         if window {
             // Profiled, a replay is timed alone, as an eager op is.
             let start = std::time::Instant::now();
-            self.profile_drain_time = std::time::Duration::ZERO;
+            self.profiling.drain_time = std::time::Duration::ZERO;
             let host = Box::new(self.replay_host(id, began, lead, start));
-            if self.defer_sync {
-                self.deferred = Some(Deferred::Replay {
+            if self.deferred.on {
+                self.deferred.owed = Some(Deferred::Replay {
                     start,
                     restored,
                     host,
@@ -177,7 +179,7 @@ impl<T: Transport> Session<T> {
         }
         let start_calls = self.mark();
         // The profile mode stamps a window of the trace's ops on every unit.
-        let window = match self.profiler.is_some() {
+        let window = match self.profiling.mode.is_some() {
             true => Some(self.profile_window(id)),
             false => None,
         };
@@ -229,7 +231,7 @@ impl<T: Transport> Session<T> {
             units,
             traces,
             counters,
-            unit_records,
+            profiling,
             ..
         } = self;
         let t = traces.get_mut(id).expect("a trace its replay found");
@@ -274,8 +276,8 @@ impl<T: Transport> Session<T> {
                         record_programs(&mut unit.programs, &ut.programs)?;
                         record_copies(&mut unit.programs, ut)?;
                         ut.walked = Some(unit.programs.edits());
-                        unit_records[1] -= 1;
-                        unit_records[2] += 1;
+                        profiling.unit_records[1] -= 1;
+                        profiling.unit_records[2] += 1;
                         continue;
                     }
                     let walked = checking_replay_records()
@@ -362,12 +364,12 @@ impl<T: Transport> Session<T> {
             lead: phases(&lead),
             ..Default::default()
         };
-        if let (Some((at, _)), Some(ended)) = (&began, self.replay_ended) {
+        if let (Some((at, _)), Some(ended)) = (&began, self.profiling.replay_ended) {
             host.phases[Phase::Between as usize] =
                 at.saturating_duration_since(ended).as_secs_f64() * 1e6;
         }
-        host.reloads = std::mem::take(&mut self.reloads);
-        host.unit_records = self.unit_records;
+        host.reloads = std::mem::take(&mut self.profiling.reloads);
+        host.unit_records = self.profiling.unit_records;
         host.room = self.reload_room(id, &host.reloads);
         host
     }
@@ -429,7 +431,7 @@ impl<T: Transport> Session<T> {
 
     /// A profiled replay's sync and timing, from `start`, with the restore counts `restored` it
     /// began from and what the host knew of it as it was queued.
-    fn finish_replay(
+    pub(super) fn finish_replay(
         &mut self,
         start: std::time::Instant,
         restored: (u64, u64),
@@ -440,45 +442,16 @@ impl<T: Transport> Session<T> {
         self.profile_collect();
         host.mover_bytes = self.counters.mover_restored_bytes - restored.0;
         host.host_bytes = self.counters.restored_bytes - restored.1;
-        host.drain = std::mem::take(&mut self.profile_drain_time);
+        host.drain = std::mem::take(&mut self.profiling.drain_time);
         host.host = start.elapsed();
         host.phases[Phase::Stamps as usize] = host.drain.as_secs_f64() * 1e6;
         host.phases[Phase::Card as usize] =
             host.host.saturating_sub(host.drain).as_secs_f64() * 1e6;
-        if let Some(p) = self.profiler.as_mut() {
+        if let Some(p) = self.profiling.mode.as_mut() {
             p.note_replay_host(*host);
         }
-        self.replay_ended = Some(std::time::Instant::now());
+        self.profiling.replay_ended = Some(std::time::Instant::now());
         Ok(())
-    }
-
-    /// Leave the sync a submission or replay would make at once (the profile mode, or batching
-    /// off) to [`Session::finish_deferred`] while `on`. For `crate::mesh`: an exchange's halves on
-    /// the two cards each wait for the other card's data, so neither card may wait for its own
-    /// before both are issued. Without it a profiled mesh replay waited on card 0 for data card
-    /// 1's unissued replay would send, until the list's deadline (runs `1795968219`, and the
-    /// data-parallel lane's, 2026-11-29).
-    pub(crate) fn defer_sync(&mut self, on: bool) {
-        self.defer_sync = on;
-    }
-
-    /// Run what [`Session::defer_sync`] deferred: the sync, and a profiled op's or replay's
-    /// collection. Nothing if nothing was deferred.
-    pub(crate) fn finish_deferred(&mut self) -> Result<(), TensorError> {
-        match self.deferred.take() {
-            None => Ok(()),
-            Some(Deferred::Sync) => self.sync(),
-            Some(Deferred::Op) => {
-                let synced = self.sync();
-                self.profile_collect();
-                synced
-            }
-            Some(Deferred::Replay {
-                start,
-                restored,
-                host,
-            }) => self.finish_replay(start, restored, host),
-        }
     }
 
     /// Give trace `id` back: once nothing queued runs it, its programs may be

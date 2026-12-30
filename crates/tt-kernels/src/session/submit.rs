@@ -3,7 +3,8 @@
 use tt_device::{Device, Transport};
 use tt_isa::noc::{Noc0, NocCoord};
 
-use super::{reset_thread_state, reset_tile, Deferred, Session, RESET_BUDGET};
+use super::deferred::Deferred;
+use super::{reset_thread_state, reset_tile, Session, RESET_BUDGET};
 use crate::dm::Throttle;
 use crate::matmul::{self, Fidelity, SrcRoute};
 use crate::runtime::{self, Kernel, RoleImages, RunError};
@@ -154,7 +155,7 @@ impl<T: Transport> Session<T> {
                 desc.parts.len()
             )));
         }
-        if self.profiler.is_some() {
+        if self.profiling.mode.is_some() {
             // The profile mode times this submission alone, under its label.
             self.profile_collect();
             let what = jobs
@@ -166,13 +167,13 @@ impl<T: Transport> Session<T> {
                 })
                 .unwrap_or("control kernel");
             let label = self.next_op.label;
-            if let Some(p) = self.profiler.as_mut() {
+            if let Some(p) = self.profiling.mode.as_mut() {
                 p.expect_eager(label, what);
             }
             let result = self.submit_jobs_inner(jobs, desc, units, budget);
-            if self.defer_sync && result.is_ok() {
+            if self.deferred.on && result.is_ok() {
                 // Collected once the deferred sync has run.
-                self.deferred = Some(Deferred::Op);
+                self.deferred.owed = Some(Deferred::Op);
                 return result;
             }
             self.profile_collect();
@@ -201,11 +202,14 @@ impl<T: Transport> Session<T> {
     ) -> Result<(), TensorError> {
         let queued = self.enqueue_work(jobs, desc, units, budget);
         let synced = match &queued {
-            Ok(()) if self.defer_sync && (self.profiling.is_some() || !self.settings.batching) => {
-                self.deferred.get_or_insert(Deferred::Sync);
+            Ok(())
+                if self.deferred.on
+                    && (self.profiling.streams.is_some() || !self.settings.batching) =>
+            {
+                self.deferred.owed.get_or_insert(Deferred::Sync);
                 Ok(())
             }
-            Ok(()) if self.profiling.is_some() || !self.settings.batching => self.sync(),
+            Ok(()) if self.profiling.streams.is_some() || !self.settings.batching => self.sync(),
             Ok(()) => Ok(()),
             Err(_) => {
                 let _ = self.sync();
@@ -228,7 +232,10 @@ impl<T: Transport> Session<T> {
         let r = self.units[0].resident.as_mut().expect("prepared above");
         let mut out = r.run(&mut self.dev, &self.images, kernel, budget);
         if let Ok(o) = &out {
-            self.profile.phases.extend_from_slice(&o.profile.phases);
+            self.profiling
+                .runs
+                .phases
+                .extend_from_slice(&o.profile.phases);
             if let Err(e) = self.drain(0) {
                 out = Err(e.into());
             }
@@ -291,8 +298,6 @@ impl<T: Transport> Session<T> {
         spread.units_for(work, self.units.len())
     }
 
-    /// The device, with every unit's role cores held again.
-    /// [`Session::sync`] for the paths that report a `RunError`.
     /// Wait for what is queued before a host-run kernel -- which no trace can
     /// capture, so one during a capture is refused.
     pub(super) fn sync_run(&mut self) -> Result<(), RunError> {

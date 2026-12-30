@@ -21,14 +21,6 @@ impl<T: Transport> Session<T> {
         if self.units[u].resident.is_none() {
             self.prepare_unit(u)?;
         }
-        let trace_word = self.trace_word();
-        // A unit that starts during a profile samples NC's counters as the others do: without the
-        // table its pairs would go unsampled, and the counts would be the first units' alone.
-        let counters = self
-            .profiler
-            .as_ref()
-            .filter(|p| p.options.logs_nc())
-            .and_then(|p| Some((p.options.counters?, p.counter_generation)));
         let Session {
             dev,
             units,
@@ -95,12 +87,19 @@ impl<T: Transport> Session<T> {
             for i in 0..tt_isa::dm::CREDIT_WORDS {
                 dev.write32(r.window(), unit.tile, tt_isa::dm::credit_word(i) as u64, 0)?;
             }
-            if profiling.is_some() {
+            if profiling.streams.is_some() {
                 clear_nc_log(dev, r.window(), unit.tile)?;
-                if let Some((table, generation)) = &counters {
-                    write_counter_table(dev, r.window(), unit.tile, table, *generation)?;
+                // It samples NC's counters as the units started before it do: without the table its
+                // pairs would go unsampled, and the counts would be the first units' alone.
+                if let Some((table, generation)) = profiling.counters() {
+                    write_counter_table(dev, r.window(), unit.tile, &table, generation)?;
                 }
-                dev.write32(r.window(), unit.tile, tt_isa::dm::TRACE, trace_word)?;
+                dev.write32(
+                    r.window(),
+                    unit.tile,
+                    tt_isa::dm::TRACE,
+                    profiling.trace_word(),
+                )?;
                 dev.write32(r.window(), unit.tile, tt_isa::dm::TRACE_WINDOW, 0)?;
             }
             // Unit 0's tile holds the barrier counter, and L1 keeps whatever

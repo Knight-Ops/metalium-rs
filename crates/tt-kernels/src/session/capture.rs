@@ -272,7 +272,7 @@ impl<T: Transport> Session<T> {
         // What was planned before the capture is no captured op's.
         crate::l1::take_planned_top();
         program_meter_reset();
-        tensor::count_products(self.profiler.is_some() || self.settings.count_trace_bytes);
+        tensor::count_products(self.profiling.mode.is_some() || self.settings.count_trace_bytes);
         self.next_op.begin_capture();
         let serial = self.traces.begin_capture();
         self.capture = Some(trace::Capture {
@@ -564,7 +564,7 @@ impl<T: Transport> Session<T> {
             .iter()
             .map(|u| (u.tile.x(), u.tile.y()))
             .collect();
-        let profiled = self.profiler.is_some();
+        let profiled = self.profiling.mode.is_some();
         // A planned capture's resident (and dropped) tensors are moved in L1, not GDDR: their
         // declarations are not checked against the moves (the L1 half, roadmap).
         let in_l1: std::collections::BTreeSet<crate::graph::TensorId> = match &capture.applied {

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use tt_device::Transport;
 
-use super::host_dma::{copy_words_le, ring_region, HOST_DMA_STAGING};
+use super::host_dma::{copy_words_le, HOST_DMA_STAGING};
 use super::probes::{
     checking_replay_records, replay_walk, PROBE_CORRUPT_STORE, PROBE_SKIP_RESTORE,
     PROBE_WRONG_RECORDS,
@@ -191,7 +191,7 @@ impl<T: Transport> Session<T> {
             let dma = len <= HOST_DMA_STAGING && self.staging().is_some();
             let wrote: Result<(), TensorError> = if dma {
                 (|| {
-                    if ring_region(self.staging_at, len).is_none() {
+                    if self.staging.wraps(len) {
                         // The ring wraps: what is encoded in it goes first.
                         self.flush_trace_writes(pending)?;
                     }
@@ -219,7 +219,7 @@ impl<T: Transport> Session<T> {
             }
         }
         if let Some(e) = failed {
-            if self.staging_busy {
+            if self.staging.busy {
                 let _ = self.sync();
             }
             if let Ok(d) = self.dram_state() {
@@ -280,7 +280,7 @@ impl<T: Transport> Session<T> {
         let mut t = match stored {
             Ok(t) => t,
             Err(e) => {
-                if self.staging_busy {
+                if self.staging.busy {
                     let _ = self.sync();
                 }
                 if let Ok(d) = self.dram_state() {
@@ -294,7 +294,7 @@ impl<T: Transport> Session<T> {
         t.program_store = region;
         if self.settings.mover_restore {
             if let Err(e) = self.store_restores(u, start_reads, &mut t, pending) {
-                if self.staging_busy {
+                if self.staging.busy {
                     let _ = self.sync();
                 }
                 if let Ok(d) = self.dram_state() {
@@ -366,8 +366,8 @@ impl<T: Transport> Session<T> {
             let start = self.mark();
             // Before the first is queued: a list that fails leaves the rest to be walked.
             *records = Records::Kept;
-            self.unit_records[0] += 1;
-            if self.profiler.is_some() {
+            self.profiling.unit_records[0] += 1;
+            if self.profiling.mode.is_some() {
                 let ut = self.traces.find(id)?.units[u].as_ref();
                 let ut = ut.expect("a kept record is of a captured unit");
                 let put_back = crate::profile_mode::replays::put_back(
@@ -376,14 +376,14 @@ impl<T: Transport> Session<T> {
                     &ut.restore_reads,
                     &ut.programs,
                 );
-                self.reloads.extend(put_back);
+                self.profiling.reloads.extend(put_back);
             }
             self.queue_program_copies(u, id, &reads)?;
             self.stage(HostStage::RestoreKept, start);
             self.stage(HostStage::Restore, start);
             return Ok(());
         }
-        let profiled = self.profiler.is_some();
+        let profiled = self.profiling.mode.is_some();
         let (generation, changes) = {
             let c = &self.units[u].programs;
             (c.generation(), c.changes())
@@ -444,10 +444,10 @@ impl<T: Transport> Session<T> {
             })
             .flatten();
         if let Some(i) = moved {
-            self.unit_records[1] += 1;
+            self.profiling.unit_records[1] += 1;
             return self.restore_moved(u, id, i, (segmented, idle, with), records);
         }
-        self.unit_records[2] += 1;
+        self.profiling.unit_records[2] += 1;
         let cache = &self.units[u].programs;
         let start = (recorded && !own).then(|| cache.start(with));
         let before = (segmented && !ut.restore_reads.is_empty() && !replay_walk())
@@ -475,11 +475,13 @@ impl<T: Transport> Session<T> {
                     false => unit.programs.restore(words, *hash, *at, idle),
                 };
                 if profiled && matches!(placed, Ok(Placed::Upload(_))) {
-                    self.reloads.push(crate::profile_mode::replays::Reload {
-                        unit: u as u16,
-                        hash: *hash,
-                        bytes: words.len() as u64 * 4,
-                    });
+                    self.profiling
+                        .reloads
+                        .push(crate::profile_mode::replays::Reload {
+                            unit: u as u16,
+                            hash: *hash,
+                            bytes: words.len() as u64 * 4,
+                        });
                 }
                 match placed {
                     Ok(Placed::Hit(_)) => break,
@@ -589,14 +591,14 @@ impl<T: Transport> Session<T> {
                 }
             }
         }
-        if self.profiler.is_some() {
+        if self.profiling.mode.is_some() {
             let put_back = crate::profile_mode::replays::put_back(
                 u as u16,
                 &reads,
                 &ut.restore_reads,
                 &ut.programs,
             );
-            self.reloads.extend(put_back);
+            self.profiling.reloads.extend(put_back);
         }
         self.queue_program_copies(u, id, &reads)?;
         *records = match segmented {

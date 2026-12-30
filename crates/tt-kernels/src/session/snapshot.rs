@@ -411,8 +411,8 @@ impl<T: Transport> Session<T> {
             ),
             ("scratch waits to be freed", self.sharing.owes()),
             ("a capture shares scratch", self.sharing.lent),
-            ("the profile mode is on", self.profiler.is_some()),
-            ("a profile is on", self.profiling.is_some()),
+            ("the profile mode is on", self.profiling.mode.is_some()),
+            ("a profile is on", self.profiling.streams.is_some()),
         ];
         if let Some((why, _)) = open.iter().find(|o| o.1) {
             return Err(refused(*why));
@@ -647,7 +647,7 @@ impl<T: Transport> Session<T> {
             })?;
             let units = self.spread_for(trip.len());
             let jobs = tensor::host_slot_jobs(trip, true, base, units);
-            self.staging_busy = true;
+            self.staging.busy = true;
             let desc = crate::graph::OpDesc::new("snapshot from host", [], []).writing_ranges(trip);
             self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
             at += bytes;

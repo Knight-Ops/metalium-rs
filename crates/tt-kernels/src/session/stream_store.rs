@@ -3,7 +3,7 @@
 use tt_device::Transport;
 
 use super::barrier_wait::barrier_entries;
-use super::host_dma::{ring_region, HOST_DMA_STAGING};
+use super::host_dma::{ring_end, HOST_DMA_STAGING};
 use super::probes::PROBE_FLIP_STAGED;
 use super::{Session, RESET_BUDGET, TRACE_PIECE_BYTES};
 use crate::tensor::{self, TensorError};
@@ -219,7 +219,7 @@ impl<T: Transport> Session<T> {
         let dma = len <= HOST_DMA_STAGING && self.staging().is_some();
         let wrote: Result<(), TensorError> = if dma {
             (|| {
-                if ring_region(self.staging_at, len).is_none() {
+                if self.staging.wraps(len) {
                     // The ring wraps: what is encoded in it goes first.
                     self.flush_trace_writes(pending)?;
                 }
@@ -252,7 +252,7 @@ impl<T: Transport> Session<T> {
             dev.dram_write(&d.w4, range, &bytes).map_err(Into::into)
         };
         if let Err(e) = wrote {
-            if self.staging_busy {
+            if self.staging.busy {
                 let _ = self.sync();
             }
             if let Ok(d) = self.dram_state() {
@@ -342,26 +342,18 @@ impl<T: Transport> Session<T> {
             .iter()
             .map(|(p, ..)| p.region().map_or(0, |r| r.len()))
             .sum();
-        let align = tt_isa::dram::ALIGN as usize;
-        let from_zero = pieces.iter().fold(0usize, |acc, (p, ..)| {
-            acc.next_multiple_of(align)
-                + p.region().expect("a one-channel placement").len() as usize
-        });
-        let all_staged = from_zero <= HOST_DMA_STAGING && self.staging().is_some();
+        let lens = || {
+            let lens = pieces.iter().map(|(p, ..)| p.region());
+            lens.map(|r| r.expect("a one-channel placement").len() as usize)
+        };
+        let all_staged = ring_end(0, lens()) <= HOST_DMA_STAGING && self.staging().is_some();
         let wrote: Result<(), TensorError> = if all_staged {
             (|| {
-                let sim = pieces.iter().fold(self.staging_at, |acc, (p, ..)| {
-                    acc.next_multiple_of(align)
-                        + p.region().expect("a one-channel placement").len() as usize
-                });
-                if sim > HOST_DMA_STAGING {
+                if self.staging.wraps_among(lens()) {
                     // Wrap cleanly to 0 before carving so every piece in this unit lies in
                     // strictly increasing staging order within one window.
                     self.flush_trace_writes(pending)?;
-                    if self.staging_busy {
-                        self.sync()?;
-                    }
-                    self.staging_at = 0;
+                    self.restart_staging()?;
                 }
                 let host_noc = self.staging().expect("checked above").noc_address();
                 let mut dests = Vec::with_capacity(pieces.len());
@@ -399,7 +391,7 @@ impl<T: Transport> Session<T> {
                 let dma = piece_len <= HOST_DMA_STAGING && self.staging().is_some();
                 result = if dma {
                     (|| {
-                        if ring_region(self.staging_at, piece_len).is_none() {
+                        if self.staging.wraps(piece_len) {
                             self.flush_trace_writes(pending)?;
                         }
                         let host = self.fill_staging(piece_len, &mut |buf| {
@@ -433,7 +425,7 @@ impl<T: Transport> Session<T> {
             result
         };
         if let Err(e) = wrote {
-            if self.staging_busy {
+            if self.staging.busy {
                 let _ = self.sync();
             }
             if let Ok(d) = self.dram_state() {
@@ -650,7 +642,7 @@ impl<T: Transport> Session<T> {
             .sum();
         let units = self.spread_for(pieces as usize);
         let jobs = tensor::host_bytes_upload_jobs(&runs, units);
-        self.staging_busy = true;
+        self.staging.busy = true;
         // From host memory, which is no tensor: the regions are only written.
         let mut desc = crate::graph::OpDesc::placed("store trace", [], []);
         desc.writes = (placements.iter().map(crate::graph::Declared::of)).collect();

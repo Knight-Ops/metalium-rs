@@ -117,7 +117,7 @@ impl<T: Transport> Session<T> {
             }
             let planned = crate::l1::take_planned();
             let (cost, mut programs) = op_programs_take();
-            if self.profiler.is_none() {
+            if self.profiling.mode.is_none() {
                 programs = Vec::new();
             }
             c.ops.push(trace::OpRecord {

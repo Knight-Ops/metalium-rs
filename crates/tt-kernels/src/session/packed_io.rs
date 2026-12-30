@@ -255,7 +255,7 @@ impl<T: Transport> Session<T> {
                     base,
                     units,
                 );
-                self.staging_busy = true;
+                self.staging.busy = true;
                 let desc = crate::graph::OpDesc::placed("upload packed", [], [&t.placement]);
                 self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
             }

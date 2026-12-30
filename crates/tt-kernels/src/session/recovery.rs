@@ -429,7 +429,7 @@ impl<T: Transport> Session<T> {
         }
     }
 
-    /// Refuse by name once a recovery did not take ([`Session::broken`]): further work would wait
+    /// Refuse by name once a recovery did not take ([`Health::broken`]): further work would wait
     /// out its deadline on the tile that did not recover, or worse.
     pub(super) fn refuse_if_broken(&self) -> Result<(), TensorError> {
         match &self.health.broken {

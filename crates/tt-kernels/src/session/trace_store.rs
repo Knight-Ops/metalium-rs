@@ -226,7 +226,7 @@ impl<T: Transport> Session<T> {
         }
         // In the profile mode, each unit's barriers in the order it runs them, so its stamps can be
         // told apart op by op.
-        let unit_barriers = match self.profiler {
+        let unit_barriers = match self.profiling.mode {
             Some(_) => units
                 .iter()
                 .enumerate()
@@ -236,7 +236,7 @@ impl<T: Transport> Session<T> {
         };
         // In the profile mode, what each op moves through GDDR: its records expanded on the host,
         // as the movers expand them. The streams are not kept once stored.
-        if self.profiler.is_some() || self.settings.count_trace_bytes {
+        if self.profiling.mode.is_some() || self.settings.count_trace_bytes {
             let tiles: Vec<(u32, u32)> = self
                 .units
                 .iter()
@@ -411,7 +411,7 @@ impl<T: Transport> Session<T> {
                     }
                     t.restored = Some((cache.generation(), cache.changes()));
                     if let Err(e) = self.store_programs(u, &mut t, &mut pending) {
-                        if self.staging_busy {
+                        if self.staging.busy {
                             let _ = self.sync();
                         }
                         if let Ok(d) = self.dram_state() {
@@ -436,7 +436,7 @@ impl<T: Transport> Session<T> {
             }
         }
         if let Some(e) = failure {
-            if self.staging_busy {
+            if self.staging.busy {
                 let _ = self.sync();
             }
             for t in stored.into_iter().flatten() {
