@@ -71,6 +71,7 @@ pub mod sandwich;
 mod scratch;
 pub mod session;
 pub mod sfpu;
+mod sfpu_roles;
 pub mod shard;
 pub mod shortlist;
 pub mod softmax;

@@ -1,23 +1,20 @@
 //! The kernels of the grouped norm: the sum of squares, then the scale.
 
-use tt_isa::backend::{self, set_gpr, Before};
 use tt_isa::dm::{TILE_DATA, TILE_SLOT};
-use tt_isa::isa::Instruction;
-use tt_isa::sync::{self, Unit};
+use tt_isa::tile::L1Format;
 
 use super::{
     ACC_ROW, A_GPR, B_FACE1_GPR, B_GPR, C_GPR, OUT_GPR, PACK_STRIDE_GPR, UNPACK_STRIDE_GPR,
 };
-use crate::code::{Loop, LoopedRoles, Programs};
-use crate::datapath::{
-    pack_dest_units, pack_tile_from_dst_gpr_as, state_id, tile_base_units, unpack_datums_to_dst_gpr,
-};
+use crate::code::{LoopedRoles, Programs};
+use crate::datapath::{pack_dest_units, tile_base_units, unpack_datums_to_dst_gpr};
 use crate::memo::{KeptPrograms, Scalar};
 use crate::sfpu::kernel::{bias_row, SfpuSemaphores, A_ROW, B_ROW, C_ROW, OUT_ROW};
 use crate::sfpu::norm::{self, Statistic};
 use crate::sfpu::op_kind::BinaryOp;
 use crate::sfpu::reduce::{self, Axis, ReduceOp};
 use crate::sfpu::{self, Format, LReg, LoopPolicy, Program};
+use crate::sfpu_roles::{Role, SfpuRoles};
 use crate::tensor::{Result, TensorError};
 
 /// Phase 0 math for one tile: `x_next = A + B * C` stored at `OUT_ROW`, and `sum_sq` accumulated
@@ -124,7 +121,9 @@ pub(crate) fn sum_sq_math(first: bool) -> crate::code::Code {
     p.finish_code()
 }
 
-/// What decides the programs of a Phase 0 strip ([`phase0_roles`]).
+/// What decides the programs of a Phase 0 strip: `cols` tiles at `x_at`, the row's sum started where
+/// `first` and the statistic made from it where `finalize`. With `inject` the strip's tiles are
+/// `x + w y`, packed back where `x` lay; without, `x`'s own, and only the statistic is packed.
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Phase0 {
     pub(super) x_at: u64,
@@ -138,23 +137,102 @@ pub(super) struct Phase0 {
     pub(super) skip_w: bool,
 }
 
-pub(super) fn phase0_programs(strip: Phase0) -> Result<Programs> {
-    static KEPT: KeptPrograms<Phase0, Programs> = KeptPrograms::new("streamed norm sum programs");
-    // Only a row's first strip lays the weights' column out.
-    let inject = strip.inject.map(|i| Inject {
-        stream: if strip.first { i.stream } else { 0 },
-        ..i
-    });
-    KEPT.get_or_try_build(Phase0 { inject, ..strip }, (), |keep, k, ()| {
-        let finalize = k.finalize.map(|(n, eps, live)| (n, eps.get(), live));
-        let roles = phase0_roles(
-            k.x_at, k.inject, k.stat_at, k.cols, k.first, finalize, k.sems, k.skip_w,
-        )?;
-        Ok(keep.programs(roles))
-    })
+impl Phase0 {
+    /// The strip whose programs this one's are: only a row's first lays the weights' column out.
+    pub(super) fn key(self) -> Self {
+        let inject = self.inject.map(|i| Inject {
+            stream: if self.first { i.stream } else { 0 },
+            ..i
+        });
+        Phase0 { inject, ..self }
+    }
+
+    pub(super) fn programs(self) -> Result<Programs> {
+        static KEPT: KeptPrograms<Phase0, Programs> =
+            KeptPrograms::new("streamed norm sum programs");
+        KEPT.get_or_try_build(self.key(), (), |keep, k, ()| Ok(keep.programs(k.roles()?)))
+    }
+
+    fn roles(&self) -> Result<LoopedRoles> {
+        let sems = self.sems;
+        // What a tile's sum ends in: its result to pack, or `Dst` free again (nothing to pack).
+        let summed = match self.inject {
+            Some(_) => sems.computed,
+            None => sems.free,
+        };
+        // The strip's tiles after its first, which brings the weights' with it where the row's.
+        let rest = Some(self.cols - 1);
+        let stride = tile_base_units(TILE_SLOT);
+        let mut roles = SfpuRoles::new(self.x_at, sems);
+
+        roles.unpack.set(UNPACK_STRIDE_GPR, stride);
+        roles.unpack.read_from(A_GPR, self.x_at, stride);
+        if let Some(i) = &self.inject {
+            roles.unpack.read_from(B_GPR, i.y_at, stride);
+            roles.unpack.read_at(C_GPR, i.w_at);
+        }
+        let next = |unpack: &mut Role| {
+            unpack.unpack(A_GPR, Some(UNPACK_STRIDE_GPR), A_ROW);
+            if self.inject.is_some() {
+                unpack.unpack(B_GPR, Some(UNPACK_STRIDE_GPR), B_ROW);
+            }
+        };
+        roles.unpacks(None, |unpack| {
+            if self.first && self.inject.is_some() {
+                unpack.unpack(C_GPR, None, C_ROW);
+            }
+            next(unpack);
+        });
+        roles.unpacks(rest, next);
+
+        roles.computes_between([sems.unpacked, summed], None, |math| {
+            if let (true, Some(i)) = (self.first, &self.inject) {
+                let mut bp = Program::with_policy(LoopPolicy::Unrolled);
+                bp.broadcast_col(C_ROW, i.stream);
+                math.extend(bp.finish());
+            }
+            math.code(&self.sum(self.first));
+        });
+        roles.computes_between([sems.unpacked, summed], rest, |math| {
+            math.code(&self.sum(false));
+        });
+        if let Some((h_cols, eps, live_rows)) = self.finalize {
+            roles.computes_between([sems.free, sems.computed], None, |math| {
+                math.code(&finish_rms_math(h_cols, eps.get(), live_rows));
+            });
+        }
+
+        if self.inject.is_some() {
+            roles.pack.set(PACK_STRIDE_GPR, stride);
+            roles.pack.write_from(OUT_GPR, self.x_at, stride);
+            roles.packs(Some(self.cols), |pack| {
+                pack.pack(OUT_GPR, Some(PACK_STRIDE_GPR), OUT_ROW, L1Format::Fp32);
+            });
+        }
+        if self.finalize.is_some() {
+            roles
+                .pack
+                .set(OUT_GPR, pack_dest_units(self.stat_at + TILE_DATA));
+            roles.packs(None, |pack| {
+                pack.pack(OUT_GPR, None, OUT_ROW, L1Format::Fp32);
+            });
+        }
+        roles
+            .finish("hyper_write_norm p0")
+            .map_err(TensorError::Shape)
+    }
+
+    /// One tile's part of the row's sum of squares, which the row's first tile starts.
+    fn sum(&self, starts: bool) -> crate::code::Code {
+        match self.inject {
+            Some(_) => write_sum_sq_math(starts, self.skip_w),
+            None => sum_sq_math(starts),
+        }
+    }
 }
 
-/// What decides the programs of a Phase 1 strip ([`phase1_roles`]).
+/// What decides the programs of a Phase 1 strip:
+/// `(x / broadcast_col0(stat)) * row_broadcast(scale)` into `out`.
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Phase1 {
     /// Where the strip, the scale, the statistic and the result lie.
@@ -164,329 +242,60 @@ pub(super) struct Phase1 {
     pub(super) skip_scale: bool,
 }
 
-pub(super) fn phase1_programs(strip: Phase1) -> Result<Programs> {
-    static KEPT: KeptPrograms<Phase1, Programs> = KeptPrograms::new("streamed norm scale programs");
-    KEPT.get_or_try_build(strip, (), |keep, k, ()| {
-        let [x, scale, stat, out] = k.at;
-        let roles = phase1_roles(x, scale, stat, out, k.cols, k.sems, k.skip_scale)?;
-        Ok(keep.programs(roles))
-    })
-}
-
-/// Roles for Phase 0 strip (`cols` tiles at `x_at`, the row's sum started where `first_strip` and
-/// `stat_at` made from it when `finalize`). With `inject` the strip's tiles are `x + w y`, packed
-/// back where `x` lay; without, `x`'s own, and only the statistic is packed.
-#[allow(clippy::too_many_arguments)]
-fn phase0_roles(
-    x_at: u64,
-    inject: Option<Inject>,
-    stat_at: u64,
-    cols: usize,
-    first_strip: bool,
-    finalize: Option<(usize, f32, u32)>,
-    sems: SfpuSemaphores,
-    skip_w: bool,
-) -> Result<LoopedRoles> {
-    let stride = tile_base_units(TILE_SLOT);
-    let back = |u: u32| u.checked_sub(stride).expect("slot below arena");
-    let set = |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(set_gpr(gpr, v).unwrap());
-
-    let mut unpack = crate::datapath::thread_config();
-    unpack.extend(crate::datapath::clear_unpacker0_adcs());
-    let mut words = backend::ConfigWords::new();
-    crate::datapath::tile_unpack_config(&mut words, x_at);
-    unpack.extend(crate::datapath::config_program(&words));
-    set(&mut unpack, UNPACK_STRIDE_GPR, stride);
-    set(&mut unpack, A_GPR, back(tile_base_units(x_at)));
-    if let Some(i) = &inject {
-        set(&mut unpack, B_GPR, back(tile_base_units(i.y_at)));
-        set(&mut unpack, C_GPR, tile_base_units(i.w_at));
-    }
-    let tile_in = |unpack: &mut Vec<Instruction>| {
-        unpack.extend(unpack_datums_to_dst_gpr(
-            A_GPR,
-            Some(UNPACK_STRIDE_GPR),
-            crate::datapath::TILE_DATUMS,
-            A_ROW,
-        ));
-        if inject.is_some() {
-            unpack.extend(unpack_datums_to_dst_gpr(
-                B_GPR,
-                Some(UNPACK_STRIDE_GPR),
-                crate::datapath::TILE_DATUMS,
-                B_ROW,
-            ));
-        }
-        unpack.extend(sync::post_after(Unit::Unpacker0, sems.unpacked));
-    };
-
-    let mut unpack_loops = Vec::new();
-    // Tile 0 (if `first_strip`, unpack `w_at` once into `C_ROW`).
-    unpack.extend(sync::take(sems.free, Before::UNPACKER));
-    if first_strip && inject.is_some() {
-        unpack.extend(unpack_datums_to_dst_gpr(
-            C_GPR,
-            None,
-            crate::datapath::TILE_DATUMS,
-            C_ROW,
-        ));
-    }
-    tile_in(&mut unpack);
-    if cols > 1 {
-        let blk = unpack.len() as u32;
-        unpack.extend(sync::take(sems.free, Before::UNPACKER));
-        tile_in(&mut unpack);
-        unpack_loops.push(Loop {
-            start: blk,
-            len: unpack.len() as u32 - blk,
-            count: (cols - 1) as u32,
-        });
-    }
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-
-    let mut math = vec![state_id()];
-    let mut math_loops = Vec::new();
-    let body = |first: bool| match inject {
-        Some(_) => write_sum_sq_math(first, skip_w),
-        None => sum_sq_math(first),
-    };
-    let (body_first, body_next) = (body(true), body(false));
-    // What a tile's sum ends in: its result to pack, or `Dst` free again (nothing to pack).
-    let done = match inject {
-        Some(_) => sems.computed,
-        None => sems.free,
-    };
-
-    // Tile 0.
-    math.extend(sync::take(sems.unpacked, Before::SFPU));
-    if let (true, Some(i)) = (first_strip, &inject) {
-        let mut bp = Program::with_policy(LoopPolicy::Unrolled);
-        bp.broadcast_col(C_ROW, i.stream);
-        math.extend(bp.finish());
-    }
-    let b0 = if first_strip { &body_first } else { &body_next };
-    let at0 = math.len() as u32;
-    math.extend_from_slice(&b0.ins);
-    math_loops.extend(b0.loops.iter().map(|l| Loop {
-        start: l.start + at0,
-        ..*l
-    }));
-    math.extend(sync::post_after(Unit::Sfpu, done));
-
-    if cols > 1 {
-        let blk = math.len() as u32;
-        math.extend(sync::take(sems.unpacked, Before::SFPU));
-        let at = math.len() as u32;
-        math.extend_from_slice(&body_next.ins);
-        math.extend(sync::post_after(Unit::Sfpu, done));
-        math_loops.push(Loop {
-            start: blk,
-            len: math.len() as u32 - blk,
-            count: (cols - 1) as u32,
-        });
-        math_loops.extend(body_next.loops.iter().map(|l| Loop {
-            start: l.start + at,
-            ..*l
-        }));
+impl Phase1 {
+    pub(super) fn programs(self) -> Result<Programs> {
+        static KEPT: KeptPrograms<Phase1, Programs> =
+            KeptPrograms::new("streamed norm scale programs");
+        KEPT.get_or_try_build(self, (), |keep, k, ()| Ok(keep.programs(k.roles()?)))
     }
 
-    if let Some((h_cols, eps, live_rows)) = finalize {
-        let fin = finish_rms_math(h_cols, eps, live_rows);
-        math.extend(sync::take(sems.free, Before::SFPU));
-        let at = math.len() as u32;
-        math.extend_from_slice(&fin.ins);
-        math_loops.extend(fin.loops.iter().map(|l| Loop {
-            start: l.start + at,
-            ..*l
-        }));
-        math.extend(sync::post_after(Unit::Sfpu, sems.computed));
-    }
+    fn roles(&self) -> Result<LoopedRoles> {
+        let [x_at, scale_at, stat_at, out_at] = self.at;
+        // The tiles after the first, which brings the statistic's with it.
+        let rest = Some(self.cols - 1);
+        let stride = tile_base_units(TILE_SLOT);
+        let mut roles = SfpuRoles::new(x_at, self.sems);
 
-    let mut pack = vec![state_id()];
-    let mut pack_loops = Vec::new();
-    if inject.is_some() {
-        set(&mut pack, PACK_STRIDE_GPR, stride);
-        set(&mut pack, OUT_GPR, back(pack_dest_units(x_at + TILE_DATA)));
-        let p_blk = pack.len() as u32;
-        pack.extend(sync::take(sems.computed, Before::PACKER));
-        pack.extend(pack_tile_from_dst_gpr_as(
-            OUT_GPR,
-            Some(PACK_STRIDE_GPR),
-            OUT_ROW,
-            tt_isa::tile::L1Format::Fp32,
-        ));
-        pack.extend(sync::post_after(Unit::Packer, sems.free));
-        pack_loops.push(Loop {
-            start: p_blk,
-            len: pack.len() as u32 - p_blk,
-            count: cols as u32,
-        });
-    }
-    if finalize.is_some() {
-        set(&mut pack, OUT_GPR, pack_dest_units(stat_at + TILE_DATA));
-        pack.extend(sync::take(sems.computed, Before::PACKER));
-        pack.extend(pack_tile_from_dst_gpr_as(
-            OUT_GPR,
-            None,
-            OUT_ROW,
-            tt_isa::tile::L1Format::Fp32,
-        ));
-        pack.extend(sync::post_after(Unit::Packer, sems.free));
-    }
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
-
-    let code = [unpack, math, pack];
-    let loops = [unpack_loops, math_loops, pack_loops];
-    for t in 0..3 {
-        crate::code::check(&loops[t], code[t].len() as u32)
-            .map_err(|e| TensorError::Shape(format!("hyper_write_norm p0 role {t}: {e}")))?;
-    }
-    Ok((code, loops))
-}
-
-/// Roles for Phase 1 strip: `(x_buf / broadcast_col0(stat_slot)) * row_broadcast(scale)` -> `out_at`.
-fn phase1_roles(
-    x_at: u64,
-    scale_at: u64,
-    stat_at: u64,
-    out_at: u64,
-    cols: usize,
-    sems: SfpuSemaphores,
-    skip_scale: bool,
-) -> Result<LoopedRoles> {
-    let stride = tile_base_units(TILE_SLOT);
-    let back = |u: u32| u.checked_sub(stride).expect("slot below arena");
-    let set = |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(set_gpr(gpr, v).unwrap());
-
-    let mut unpack = crate::datapath::thread_config();
-    unpack.extend(crate::datapath::clear_unpacker0_adcs());
-    let mut words = backend::ConfigWords::new();
-    crate::datapath::tile_unpack_config(&mut words, x_at);
-    unpack.extend(crate::datapath::config_program(&words));
-    set(&mut unpack, UNPACK_STRIDE_GPR, stride);
-    set(&mut unpack, A_GPR, back(tile_base_units(x_at)));
-    set(&mut unpack, B_GPR, back(tile_base_units(scale_at)));
-    set(
-        &mut unpack,
-        B_FACE1_GPR,
-        back(tile_base_units(scale_at + 4 * 256)),
-    );
-    set(&mut unpack, C_GPR, tile_base_units(stat_at));
-
-    let unpack_scale = |u: &mut Vec<Instruction>| {
-        for (face, gpr) in [(0, B_GPR), (1, B_FACE1_GPR)] {
-            for r in 0..4 {
-                let step = if r == 0 {
-                    Some(UNPACK_STRIDE_GPR)
-                } else {
-                    None
-                };
-                u.extend(unpack_datums_to_dst_gpr(
-                    gpr,
-                    step,
-                    16,
-                    B_ROW + 4 * face + r,
-                ));
+        roles.unpack.set(UNPACK_STRIDE_GPR, stride);
+        roles.unpack.read_from(A_GPR, x_at, stride);
+        roles.unpack.read_from(B_GPR, scale_at, stride);
+        roles
+            .unpack
+            .read_from(B_FACE1_GPR, scale_at + 4 * 256, stride);
+        roles.unpack.read_at(C_GPR, stat_at);
+        let next = |unpack: &mut Role| {
+            unpack.unpack(A_GPR, Some(UNPACK_STRIDE_GPR), A_ROW);
+            // The scale's one row, of each upper face, four times over.
+            for (face, gpr) in [(0, B_GPR), (1, B_FACE1_GPR)] {
+                for r in 0..4 {
+                    let step = (r == 0).then_some(UNPACK_STRIDE_GPR);
+                    let row = B_ROW + 4 * face + r;
+                    unpack.extend(unpack_datums_to_dst_gpr(gpr, step, 16, row));
+                }
             }
-        }
-    };
-
-    // Tile 0 unpacks `stat_at` once into `C_ROW`.
-    unpack.extend(sync::take(sems.free, Before::UNPACKER));
-    unpack.extend(unpack_datums_to_dst_gpr(
-        C_GPR,
-        None,
-        crate::datapath::TILE_DATUMS,
-        C_ROW,
-    ));
-    unpack.extend(unpack_datums_to_dst_gpr(
-        A_GPR,
-        Some(UNPACK_STRIDE_GPR),
-        crate::datapath::TILE_DATUMS,
-        A_ROW,
-    ));
-    unpack_scale(&mut unpack);
-    unpack.extend(sync::post_after(Unit::Unpacker0, sems.unpacked));
-
-    let mut unpack_loops = Vec::new();
-    if cols > 1 {
-        let blk = unpack.len() as u32;
-        unpack.extend(sync::take(sems.free, Before::UNPACKER));
-        unpack.extend(unpack_datums_to_dst_gpr(
-            A_GPR,
-            Some(UNPACK_STRIDE_GPR),
-            crate::datapath::TILE_DATUMS,
-            A_ROW,
-        ));
-        unpack_scale(&mut unpack);
-        unpack.extend(sync::post_after(Unit::Unpacker0, sems.unpacked));
-        unpack_loops.push(Loop {
-            start: blk,
-            len: unpack.len() as u32 - blk,
-            count: (cols - 1) as u32,
+        };
+        roles.unpacks(None, |unpack| {
+            unpack.unpack(C_GPR, None, C_ROW);
+            next(unpack);
         });
-    }
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+        roles.unpacks(rest, next);
 
-    let body = norm_scale_math(skip_scale);
-    let mut math = vec![state_id()];
-    let mut math_loops = Vec::new();
-    math.extend(sync::take(sems.unpacked, Before::SFPU));
-    let mut bp = Program::with_policy(LoopPolicy::Unrolled);
-    bp.broadcast_col0(C_ROW);
-    math.extend(bp.finish());
-    let at0 = math.len() as u32;
-    math.extend_from_slice(&body.ins);
-    math_loops.extend(body.loops.iter().map(|l| Loop {
-        start: l.start + at0,
-        ..*l
-    }));
-    math.extend(sync::post_after(Unit::Sfpu, sems.computed));
-    if cols > 1 {
-        let blk = math.len() as u32;
-        math.extend(sync::take(sems.unpacked, Before::SFPU));
-        let at = math.len() as u32;
-        math.extend_from_slice(&body.ins);
-        math.extend(sync::post_after(Unit::Sfpu, sems.computed));
-        math_loops.push(Loop {
-            start: blk,
-            len: math.len() as u32 - blk,
-            count: (cols - 1) as u32,
+        let body = norm_scale_math(self.skip_scale);
+        roles.computes(None, |math| {
+            let mut bp = Program::with_policy(LoopPolicy::Unrolled);
+            bp.broadcast_col0(C_ROW);
+            math.extend(bp.finish());
+            math.code(&body);
         });
-        math_loops.extend(body.loops.iter().map(|l| Loop {
-            start: l.start + at,
-            ..*l
-        }));
-    }
+        roles.computes(rest, |math| math.code(&body));
 
-    let mut pack = vec![state_id()];
-    set(&mut pack, PACK_STRIDE_GPR, stride);
-    set(
-        &mut pack,
-        OUT_GPR,
-        back(pack_dest_units(out_at + TILE_DATA)),
-    );
-    let p_blk = pack.len() as u32;
-    pack.extend(sync::take(sems.computed, Before::PACKER));
-    pack.extend(pack_tile_from_dst_gpr_as(
-        OUT_GPR,
-        Some(PACK_STRIDE_GPR),
-        OUT_ROW,
-        tt_isa::tile::L1Format::Fp32,
-    ));
-    pack.extend(sync::post_after(Unit::Packer, sems.free));
-    let pack_loops = vec![Loop {
-        start: p_blk,
-        len: pack.len() as u32 - p_blk,
-        count: cols as u32,
-    }];
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
-
-    let code = [unpack, math, pack];
-    let loops = [unpack_loops, math_loops, pack_loops];
-    for t in 0..3 {
-        crate::code::check(&loops[t], code[t].len() as u32)
-            .map_err(|e| TensorError::Shape(format!("hyper_write_norm p1 role {t}: {e}")))?;
+        roles.pack.set(PACK_STRIDE_GPR, stride);
+        roles.pack.write_from(OUT_GPR, out_at, stride);
+        roles.packs(Some(self.cols), |pack| {
+            pack.pack(OUT_GPR, Some(PACK_STRIDE_GPR), OUT_ROW, L1Format::Fp32);
+        });
+        roles
+            .finish("hyper_write_norm p1")
+            .map_err(TensorError::Shape)
     }
-    Ok((code, loops))
 }

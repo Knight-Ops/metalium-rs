@@ -8,16 +8,17 @@
 
 use std::sync::Arc;
 
-use tt_isa::dm::{TILE_DATA, TILE_SLOT};
+use tt_isa::dm::TILE_SLOT;
 use tt_isa::tile::L1Format;
 
 use super::raw::{check_raw, fits_raw, plan_raw_slots};
-use super::raw_kernels::{raw_kernels, unpack_one_tile, RAW_A_GPR, RAW_B_GPR, RAW_OUT_GPR};
-use super::{fits, kernels, plan_slots, shape_error, slices, write_rows, BLOCK};
+use super::raw_kernels::{raw_kernels, RAW_A_GPR, RAW_B_GPR, RAW_OUT_GPR};
+use super::{fits, kernels, plan_slots, shape_error, slices, write_rows, Slots, BLOCK};
 use crate::job::{read_tiles, write_tiles, Entry};
 use crate::matmul::Arithmetic;
 use crate::memo::{Keep, KeptPrograms};
 use crate::sfpu::kernel as sk;
+use crate::sfpu_roles::SfpuRoles;
 use crate::tensor::{DramAlloc, DramTensor, Result, Step, Work};
 
 /// `prep_g`, `masks`, `kbeta`, `rw`, `ru`, `qg`, `kd_tmp`, `ap`, `mask_a`, `mask_p`, `kdt` and the
@@ -86,109 +87,44 @@ fn decay_add_math() -> crate::code::Code {
     p.finish_code()
 }
 
-/// The three roles of [`decay_add_math`] over `tiles` tiles at `s_at` (read and written) and `d_at`.
-fn decay_add_step(
-    keep: &Keep,
-    s_at: u64,
-    d_at: u64,
-    gamma_at: u64,
-    tiles: usize,
-    sems: sk::SfpuSemaphores,
-    init: Vec<(tt_isa::sync::Semaphore, u8, u8)>,
-) -> Result<Step> {
-    use crate::code::Loop;
-    use crate::datapath::{
-        pack_dest_units, pack_tile_from_dst_gpr_as, state_id, tile_base_units,
-        unpack_datums_to_dst_gpr, TILE_DATUMS,
-    };
-    use tt_isa::backend::{self, set_gpr, Before};
-    use tt_isa::sync::{self, Unit};
+/// `S = S gamma + D` over `tiles` tiles, `D` the outer product's.
+fn decay_add_step(keep: &Keep, at: &Slots, tiles: usize) -> Result<Step> {
     const STRIDE_GPR: u32 = 36;
     const PACK_STRIDE_GPR: u32 = 38;
-    let stride = tile_base_units(TILE_SLOT);
-    let back = |u: u32| u.checked_sub(stride).expect("a slot below the arena");
-    let block = |at: usize, len: usize, count: usize| Loop {
-        start: at as u32,
-        len: (len - at) as u32,
-        count: count as u32,
-    };
+    let planned = sk::plan_layout(1, sk::Operands::Binary).map_err(shape_error)?;
+    let stride = crate::datapath::tile_base_units(TILE_SLOT);
+    let mut roles = SfpuRoles::new(at.s, planned.sems);
+    // One pass needs no loop.
+    let times = (tiles > 1).then_some(tiles);
 
-    let mut unpack = crate::datapath::thread_config();
-    unpack.extend(crate::datapath::clear_unpacker0_adcs());
-    let mut words = backend::ConfigWords::new();
-    crate::datapath::tile_unpack_config(&mut words, s_at);
-    unpack.extend(crate::datapath::config_program(&words));
-    for (gpr, v) in [
-        (STRIDE_GPR, stride),
-        (RAW_A_GPR, back(tile_base_units(s_at))),
-        (RAW_B_GPR, back(tile_base_units(d_at))),
-    ] {
-        unpack.extend(set_gpr(gpr, v).unwrap());
-    }
+    roles.unpack.set(STRIDE_GPR, stride);
+    roles.unpack.read_from(RAW_A_GPR, at.s, stride);
+    roles.unpack.read_from(RAW_B_GPR, at.outer, stride);
     // `gamma`'s tile once, with `Dst` free, then the tiles.
-    unpack.extend(sync::take(sems.free, Before::UNPACKER));
-    unpack_one_tile(&mut unpack, gamma_at, sk::C_ROW, RAW_OUT_GPR);
-    unpack.extend(sync::post_after(Unit::Unpacker0, sems.unpacked));
-    let at = unpack.len();
-    unpack.extend(sync::take(sems.free, Before::UNPACKER));
-    for (gpr, row) in [(RAW_A_GPR, sk::A_ROW), (RAW_B_GPR, sk::B_ROW)] {
-        unpack.extend(unpack_datums_to_dst_gpr(
-            gpr,
-            Some(STRIDE_GPR),
-            TILE_DATUMS,
-            row,
-        ));
-    }
-    unpack.extend(sync::post_after(Unit::Unpacker0, sems.unpacked));
-    let unpack_loops = vec![block(at, unpack.len(), tiles)];
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    roles.unpacks(None, |unpack| {
+        unpack.unpack_tile(RAW_OUT_GPR, at.gamma, sk::C_ROW);
+    });
+    roles.unpacks(times, |unpack| {
+        unpack.unpack(RAW_A_GPR, Some(STRIDE_GPR), sk::A_ROW);
+        unpack.unpack(RAW_B_GPR, Some(STRIDE_GPR), sk::B_ROW);
+    });
 
-    let mut math = vec![state_id()];
-    math.extend(sync::take(sems.unpacked, Before::SFPU));
-    let mut spread = crate::sfpu::Program::with_policy(crate::sfpu::LoopPolicy::Unrolled);
-    spread.broadcast_col0(sk::C_ROW);
-    math.extend(spread.finish());
-    math.extend(sync::post_after(Unit::Sfpu, sems.free));
-    let body = decay_add_math();
-    let at = math.len();
-    math.extend(sync::take(sems.unpacked, Before::SFPU));
-    let inner = math.len() as u32;
-    math.extend_from_slice(&body.ins);
-    math.extend(sync::post_after(Unit::Sfpu, sems.computed));
-    let mut math_loops = vec![block(at, math.len(), tiles)];
-    math_loops.extend(body.loops.iter().map(|l| Loop {
-        start: l.start + inner,
-        ..*l
-    }));
+    let of_gamma = [planned.sems.unpacked, planned.sems.free];
+    roles.computes_between(of_gamma, None, |math| {
+        let mut spread = crate::sfpu::Program::with_policy(crate::sfpu::LoopPolicy::Unrolled);
+        spread.broadcast_col0(sk::C_ROW);
+        math.extend(spread.finish());
+    });
+    roles.computes(times, |math| math.code(&decay_add_math()));
 
-    let mut pack = vec![state_id()];
-    pack.extend(set_gpr(PACK_STRIDE_GPR, stride).unwrap());
-    pack.extend(set_gpr(RAW_OUT_GPR, back(pack_dest_units(s_at + TILE_DATA))).unwrap());
-    let at = pack.len();
-    pack.extend(sync::take(sems.computed, Before::PACKER));
-    pack.extend(pack_tile_from_dst_gpr_as(
-        RAW_OUT_GPR,
-        Some(PACK_STRIDE_GPR),
-        sk::OUT_ROW,
-        L1Format::Fp32,
-    ));
-    pack.extend(sync::post_after(Unit::Packer, sems.free));
-    let pack_loops = vec![block(at, pack.len(), tiles)];
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
-
-    let roles = [unpack, math, pack];
-    let mut loops = [unpack_loops, math_loops, pack_loops];
-    if tiles == 1 {
-        // One pass needs no loop.
-        for l in &mut loops {
-            l.retain(|l| l.count > 1);
-        }
-    }
-    for t in 0..3 {
-        crate::code::check(&loops[t], roles[t].len() as u32)
-            .map_err(|e| shape_error(format!("decay_add role {t}: {e}")))?;
-    }
-    Ok(Step::kernel(keep.programs((roles, loops)), init, None))
+    roles.pack.set(PACK_STRIDE_GPR, stride);
+    roles.pack.write_from(RAW_OUT_GPR, at.s, stride);
+    roles.packs(times, |pack| {
+        let format = L1Format::Fp32;
+        pack.pack(RAW_OUT_GPR, Some(PACK_STRIDE_GPR), sk::OUT_ROW, format);
+    });
+    let roles = roles.finish("decay_add").map_err(shape_error)?;
+    Ok(Step::kernel(keep.programs(roles), planned.init, None))
 }
 
 /// The recurrence's kernels for `[kt, vt]`: `W S`, `V'`, the outputs, `Kd^T V'` and
@@ -208,16 +144,7 @@ fn build_recurrence(keep: &Keep, tiles: [usize; 2], how: Arithmetic) -> Result<V
     let [_solve, ws, sub, o, _decay, outer, _add] = &all[..] else {
         return Err(shape_error("not seven kernels a block"));
     };
-    let planned = sk::plan_layout(1, sk::Operands::Binary).map_err(shape_error)?;
-    let decay_add = decay_add_step(
-        keep,
-        at.s,
-        at.outer,
-        at.gamma,
-        kt * vt,
-        planned.sems,
-        planned.init,
-    )?;
+    let decay_add = decay_add_step(keep, &at, kt * vt)?;
     Ok(vec![
         ws.clone(),
         sub.clone(),

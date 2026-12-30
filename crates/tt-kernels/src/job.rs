@@ -4,8 +4,11 @@
 
 use tt_isa::dm::{op, record, TILE_DATA, TILE_SLOT};
 use tt_isa::dram::DramRange;
+use tt_isa::format::TileFormat;
+use tt_isa::tile::L1Format;
 
-use crate::tensor::{block_ref, DramTensor, Job, Result, Step};
+use crate::matmul::ResidentBlock;
+use crate::tensor::{block_ref, DramTensor, Elem, Job, Pad, Result, Step};
 
 /// One entry of a data-mover list, or one of a record's.
 pub(crate) type Entry = [u32; 8];
@@ -115,6 +118,11 @@ impl GatherB {
     /// The record reading `b`. It names an `A` that is never read, `unread`: a tensor of the format of
     /// `A`'s slot, which the mover checks against it.
     pub(crate) fn record(self, unread: [Entry; 2], b: [Entry; 2]) -> [Entry; 5] {
+        self.record_from(0, unread, b)
+    }
+
+    /// [`Self::record`] of `B`'s columns of tiles from `first`.
+    pub(crate) fn record_from(self, first: usize, unread: [Entry; 2], b: [Entry; 2]) -> [Entry; 5] {
         let head = [
             record::GATHER,
             (self.inner as u32) << 8 | record::GATHER_A_RESIDENT | self.flags,
@@ -122,11 +130,52 @@ impl GatherB {
             self.b as u32,
             0,
             1,
-            0,
+            first as u32,
             self.cols as u32,
         ];
         [head, unread[0], unread[1], b[0], b[1]]
     }
+}
+
+/// The gather of the `B` of `block` from its columns of tiles from `first`, `A` never named: a
+/// [`ResidentBlock`]'s kernel finds it where it lies.
+pub(crate) fn gather_of_block(
+    block: &ResidentBlock,
+    first: usize,
+    a: [Entry; 2],
+    b: &DramTensor,
+) -> [Entry; 5] {
+    let l1 = |packed: Option<TileFormat>| packed.map_or(L1Format::Fp32, |f| f.l1());
+    let formats = record::gather_a_format(l1(block.route.packed_a()))
+        .expect("supported gather A format")
+        | record::gather_b_format(l1(block.route.packed_b())).expect("supported gather B format");
+    let gather = GatherB {
+        a: 0,
+        b: block.b_at,
+        inner: block.kt,
+        cols: block.cols,
+        flags: formats,
+    };
+    let mut b = b.tensor_ref().encode();
+    if block.b_by_column {
+        b[0][4] |= record::REF_L1_BY_COLUMN;
+    }
+    gather.record_from(first, a, b)
+}
+
+/// The reference of a tile row of `cols` columns of `elem` where `like` lies, for an `A` that a gather
+/// names and never reads ([`GatherB::record`]).
+pub(crate) fn unread_row(like: &DramTensor, cols: usize, elem: Elem) -> [Entry; 2] {
+    let row = DramTensor {
+        placement: like.placement.clone(),
+        rows: 32,
+        cols,
+        elem,
+        pad: std::cell::Cell::new(Pad::Zero),
+    };
+    let mut reference = row.tensor_ref();
+    reference.first = 0;
+    reference.encode()
 }
 
 /// Bytes of one row of one face: what a tile's row is read and written in, two of them a tile.
