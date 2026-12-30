@@ -342,7 +342,7 @@ cargo run -p tt-serve --release --bin tt-serve-soak -- --model muse-glimmer-1.5 
 | `slots` | `SlotDecoder` and the loop: prompts a chunk at a time, one step for every slot, the policy between them, resuming. Its header has the rules |
 | `engine` | `Job`, `Event`, and `Served`: any `TracedDecoder` of `tt-models` as the loop drives it |
 | `models` | `Model`, a module each with all that is said of it (its `SPEC`) and how it is loaded, as its benches load it; `EngineConfig` (checked before loading); the engine thread that owns the cards |
-| `api` | Router; under it `listen` (the address, from before the engine to after it), `request` (settings, tools and formats, checked), `progress` (a request on the engine), `completions` (Chat Completions and Completions), `reply` (a reply as parts opened and closed in turn), `responses`, `messages` |
+| `api` | Router; under it `listen` (the address, from before the engine to after it), `request` (settings, tools and formats, checked), `error` (kinds, codes and their bodies), `progress` (a request on the engine), `completions` (Chat Completions and Completions), `reply` (`answer` runs a request and tells its reply whole or as events, whatever the endpoint; an agent's reply as parts opened and closed in turn), `responses`, `messages` |
 | `log` | What is said on standard error; the outermost layer, which numbers each request and says why one was refused |
 | `watch`, `stuck` | A reply's own log line, the counts, the queue's limit, a reply that repeats itself; an agent in a circle |
 | `record`, `score` | Requests and replies as files; how good a reply is (`tt-serve-replay`, `tt-serve-answers`) |
