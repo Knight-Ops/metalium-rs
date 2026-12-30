@@ -78,7 +78,7 @@ pub use ops::chosen::{
     block_rows, select_blocks, top_k_candidates, top_k_of_pairs, top_k_pairs, wide_top_k_ids,
     TOP_PAIRS,
 };
-pub use ops::delta_rule::{delta_rule, delta_wy, delta_wy_raw, delta_wy_raw_from};
+pub use ops::delta_rule::{delta_rule, delta_wy, delta_wy_raw, delta_wy_raw_from, DeltaWy};
 #[doc(hidden)]
 pub use ops::delta_rule::{delta_rule_one_op, set_delta_rule_one_op};
 pub use ops::grouped_filter::{grouped_filter, grouped_filter_on, FILTER_GROUP};
@@ -106,8 +106,8 @@ pub use ops::{
     route_pages, routed_rows_max, row_products, select_dense, set_accurate_matmul_slicing,
     set_argmax_row, set_attention_rows, set_exact_matmul_chunk_products, set_softmax_rows,
     set_softmax_rows_auto, set_softmax_short, sum_cards, top_k_ids, top_k_pick_normalize,
-    BoundedBias, BoundedKeys, DenseRows, Pages, ATTENTION_COMPOSED, ATTENTION_MAX_BLOCKS,
-    BOUNDED_MASKED,
+    BoundedBias, BoundedKeys, DenseRows, Pages, PartialAttention, ATTENTION_COMPOSED,
+    ATTENTION_MAX_BLOCKS, BOUNDED_MASKED,
 };
 #[doc(hidden)]
 pub use ops::{

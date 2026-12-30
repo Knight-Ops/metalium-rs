@@ -298,31 +298,51 @@ fn blocks_on_device(x: &[TtTensor; 8], [nb, vh, kd, vd]: [usize; 4]) -> Option<[
     ))
 }
 
+/// The chunkwise delta rule's wide part, what [`delta_wy`] solves and runs a chunk's blocks of
+/// [`tt_kernels::delta_blocks::BLOCK`] rows from: all F32, block `b` of head `h` its rows
+/// `b 32 .. b 32 + 32` of `[1, vh, nb 32, _]`.
+#[derive(Clone, Debug)]
+pub struct DeltaWy<B: burn_backend::Backend> {
+    /// `strictly_lower(beta K K^T exp(G_i - G_j))`, `[1, vh, nb 32, 32]`: zero on and above each
+    /// block's diagonal.
+    pub a: burn_tensor::Tensor<B, 4>,
+    /// `beta K exp(G)`, `[1, vh, nb 32, kd]`: `W`'s right-hand side.
+    pub rw: burn_tensor::Tensor<B, 4>,
+    /// `beta V`, `[1, vh, nb 32, vd]`: `U`'s right-hand side.
+    pub ru: burn_tensor::Tensor<B, 4>,
+    /// `[1, vh, nb 32, kd]`.
+    pub qg: burn_tensor::Tensor<B, 4>,
+    /// `[1, vh, nb 32, 32]`.
+    pub p: burn_tensor::Tensor<B, 4>,
+    /// Each block's `Kd^T` stacked, `[1, vh, nb kd, 32]`.
+    pub kdt: burn_tensor::Tensor<B, 4>,
+    /// `[1, vh, nb 32, 1]`: each block's value on its 32 rows.
+    pub gamma: burn_tensor::Tensor<B, 4>,
+}
+
 /// The chunkwise delta rule as one fused op a chunk (the WY form's `T` and its products in F32,
 /// `docs/learnings/prefill-prior-art.md` section 1), on `TtBackend` and `Tt`: for each value head and each
 /// block of [`tt_kernels::delta_blocks::BLOCK`] rows in order, `(I + A) [W | U] = [beta K exp(G) |
 /// beta V]` solved by forward substitution on the SFPU (`tt_kernels::sfpu::solve`), then
-/// `V' = U - W S`, `O = Qg S + P V'`, `S = gamma S + Kd^T V'`. From the WY form's wide part
-/// (`tt_models::qwen35::delta_wy_wide`), all F32: `s` is `[1, vh, kd, vd]`, `a` is `[1, vh, nb 32, 32]`, each block's `strictly_lower(beta K K^T exp(G_i - G_j))`
-/// (zero on and above its diagonal), `rw` `[1, vh, nb 32, kd]` and `ru` `[1, vh, nb 32, vd]` the
-/// right-hand sides, `qg` `[1, vh, nb 32, kd]`, `p` `[1, vh, nb 32, 32]`, `kdt` `[1, vh, nb kd,
-/// 32]` (each block's `Kd^T` stacked) and `gamma` `[1, vh, nb 32, 1]` (each block's value on its 32
-/// rows). Returns the outputs `[1, vh, nb 32, vd]` (head-major, as the operands) and the next state.
+/// `V' = U - W S`, `O = Qg S + P V'`, `S = gamma S + Kd^T V'`. From the state `s`, F32
+/// `[1, vh, kd, vd]`, and the WY form's wide part (`tt_models::qwen35::delta_wy_wide`). Returns the outputs `[1, vh, nb 32, vd]` (head-major, as the operands) and the next state.
 /// A head's value columns may be split over several jobs on the card
 /// (`tt_kernels::delta_blocks::slices`), bit for bit the same. `None` on another backend, with the
 /// one-op rule turned off ([`set_delta_rule_one_op`]) or for shapes or dtypes it does not take: the
 /// caller composes.
-#[allow(clippy::too_many_arguments)]
 pub fn delta_wy<B: burn_backend::Backend>(
     s: &burn_tensor::Tensor<B, 4>,
-    a: &burn_tensor::Tensor<B, 4>,
-    rw: &burn_tensor::Tensor<B, 4>,
-    ru: &burn_tensor::Tensor<B, 4>,
-    qg: &burn_tensor::Tensor<B, 4>,
-    p: &burn_tensor::Tensor<B, 4>,
-    kdt: &burn_tensor::Tensor<B, 4>,
-    gamma: &burn_tensor::Tensor<B, 4>,
+    x: &DeltaWy<B>,
 ) -> Option<(burn_tensor::Tensor<B, 4>, burn_tensor::Tensor<B, 4>)> {
+    let DeltaWy {
+        a,
+        rw,
+        ru,
+        qg,
+        p,
+        kdt,
+        gamma,
+    } = x;
     let rows = [a, rw, ru, qg, p, kdt, gamma];
     if s.dtype() != DType::F32
         || rows.iter().any(|x| x.dtype() != DType::F32)

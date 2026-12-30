@@ -1146,12 +1146,23 @@ fn qwen4_attention_core_at_a_chunk() {
                     AttentionModuleOptions::default(),
                 )]
             });
+            let flash = |q, mask: &Tensor<_, 4, _>, bias: &Tensor<_, 4>, blocks: Option<&_>| {
+                burn_tt::attention_partials(&burn_tt::PartialAttention::<TtBackend> {
+                    q,
+                    k: k.clone(),
+                    v: v.clone(),
+                    mask: mask.clone(),
+                    bias: bias.clone(),
+                    blocks: blocks.cloned(),
+                    scale,
+                    lb,
+                    t,
+                })
+            };
             // The flash op over every block.
             let bias = Tensor::<TtBackend, 4>::zeros([1, kv, m, l], (&d, DType::F32));
             let all = traced("qwen4/attention/partials[2,8192,256]x36x256", &|q| {
-                burn_tt::attention_partials(&q, &k, &v, &later, &bias, None, scale, lb, t)
-                    .expect("one op")
-                    .into()
+                flash(q, &later, &bias, None).expect("one op").into()
             });
             // The live blocks alone: the chunk's last row is at `at + t - 1`.
             let live = (at + t).div_ceil(lb);
@@ -1162,19 +1173,9 @@ fn qwen4_attention_core_at_a_chunk() {
             let some = traced(
                 &format!("qwen4/attention/partials[2,8192,256]x{live}x256 (live blocks)"),
                 &|q| {
-                    burn_tt::attention_partials(
-                        &q,
-                        &k,
-                        &v,
-                        &narrow_mask,
-                        &narrow_bias,
-                        Some(&blocks),
-                        scale,
-                        lb,
-                        t,
-                    )
-                    .expect("one op")
-                    .into()
+                    flash(q, &narrow_mask, &narrow_bias, Some(&blocks))
+                        .expect("one op")
+                        .into()
                 },
             );
             // The live blocks and their combine with no sink, as `forward_fixed` would take them
@@ -1183,18 +1184,8 @@ fn qwen4_attention_core_at_a_chunk() {
             let combined = traced(
                 &format!("qwen4/attention/flash[2,8192,256]x{live}x256 (live blocks + combine)"),
                 &|q| {
-                    let [o, mx, sm]: [Tensor<TtBackend, 4>; 3] = burn_tt::attention_partials(
-                        &q,
-                        &k,
-                        &v,
-                        &narrow_mask,
-                        &narrow_bias,
-                        Some(&blocks),
-                        scale,
-                        lb,
-                        t,
-                    )
-                    .expect("one op");
+                    let [o, mx, sm]: [Tensor<TtBackend, 4>; 3] =
+                        flash(q, &narrow_mask, &narrow_bias, Some(&blocks)).expect("one op");
                     let nb = o.dims()[1];
                     let slice = |x: &Tensor<TtBackend, 4>, j: usize| x.clone().narrow(1, j, 1);
                     let top = (1..nb).fold(slice(&mx, 0), |a, j| a.max_pair(slice(&mx, j)));

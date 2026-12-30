@@ -197,19 +197,18 @@ pub fn matmul_grouped_dense<B: burn_backend::Backend>(
 /// Fused L1-resident grouped MoE expert-page stage (`Session::moe_grouped_fused`): gathers each
 /// page's 32 token rows from `x` directly into L1, runs `gate`, `up`, `silu(g) * u * wp`, and
 /// `down` wholly in L1, writing dense output rows consumed unchanged by [`combine_dense`].
+/// `pages` names each slot's token row and each page's expert, `wp` (`[32 P, 1]`) weighs the slots,
+/// and pages that name `skip` or past it read nothing.
 /// `None` where the backend is not the card's or the shape does not fit the L1 arena.
-#[allow(clippy::too_many_arguments)]
 pub fn moe_grouped_fused<B: burn_backend::Backend>(
     x: &burn_tensor::Tensor<B, 2>,
-    page_rows: &burn_tensor::Tensor<B, 1, burn_tensor::Int>,
+    pages: &Pages<B>,
     wp: &burn_tensor::Tensor<B, 2>,
-    gate: &burn_tensor::Tensor<B, 2>,
-    up: &burn_tensor::Tensor<B, 2>,
-    down: &burn_tensor::Tensor<B, 2>,
-    pid: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
+    [gate, up, down]: [&burn_tensor::Tensor<B, 2>; 3],
     block: usize,
     skip: Option<usize>,
 ) -> Option<DenseRows<B>> {
+    let (page_rows, pid) = (&pages.rows, &pages.ids);
     let ([xr, xc], [p32], [wpr, wpc]) = (x.dims(), page_rows.dims(), wp.dims());
     let ([gr, gc], [ur, uc], [dr, dc], [pr, _]) = (gate.dims(), up.dims(), down.dims(), pid.dims());
     let ff = block.checked_mul(32)?;

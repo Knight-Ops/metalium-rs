@@ -138,31 +138,51 @@ pub fn attention_fallbacks_named() -> Vec<String> {
         .clone()
 }
 
+/// What the block part of a flash-style attention is asked for ([`attention_partials`]): each query
+/// row against each block of keys.
+#[derive(Clone, Debug)]
+pub struct PartialAttention<B: burn_backend::Backend> {
+    /// `[b, kv, m, d]`: a key/value head's `m = groups t` query rows folded.
+    pub q: Tensor<B, 4>,
+    /// `[b, kv, l, d]` and `[b, kv, l, dv]`: F32, or BF16 read as they lie.
+    pub k: Tensor<B, 4>,
+    pub v: Tensor<B, 4>,
+    /// `[1, 1, 1, l]` (one row for every row), `[1, 1, t, l]` (each head's row `r` its row `r`, a
+    /// chunk's causal ends) or `[1, 1, m, l]` (every folded row its own, the same for every
+    /// key/value head).
+    pub mask: Tensor<B, 4, Bool>,
+    /// `[b, kv, m, l]`.
+    pub bias: Tensor<B, 4>,
+    /// The blocks the card chooses (`[1, nb]`, I32): block `j` is `k`'s and `v`'s block
+    /// `blocks[j]` (`0..l / lb`), and `mask` and `bias` are `nb lb` columns wide, block `j`'s at
+    /// `j lb` (a sliding layer's window). Without them every block, `nb = l / lb`.
+    pub blocks: Option<Tensor<B, 2, Int>>,
+    pub scale: f64,
+    /// Keys a block.
+    pub lb: usize,
+    /// Query rows a query head.
+    pub t: usize,
+}
+
 /// A flash-style attention's block part (`tt_models::attention_sinks::attention_sinks_flash`) as
 /// one op on the card (`module::attention_partials_rows`), bit for bit its composition
-/// ([`attention_partials_folded`]): `q` `[b, kv, m, d]` (a key/value head's `m = groups t` query rows
-/// folded), `k`/`v` `[b, kv, l, d]`/`[b, kv, l, dv]` (F32, or BF16 read as they lie), `mask`
-/// `[1, 1, 1, l]` (one row for every row), `[1, 1, t, l]` (each head's row `r` its row `r`, a
-/// chunk's causal ends) or `[1, 1, m, l]` (every folded row its own, the same for every key/value
-/// head), `bias` `[b, kv, m, l]`, blocks of `lb` keys. With `blocks` (`[1, nb]`, I32), the blocks
-/// the card chooses: block `j` is `k`'s and `v`'s block `blocks[j]` (`0..l / lb`), and `mask` and
-/// `bias` are `nb lb` columns wide, block `j`'s at `j lb` (a sliding layer's window). The result
-/// `[o_b, m_b, l_b]`, each `[b kv groups, nb, t, _]` (`nb = l / lb` without `blocks`). `None` on
-/// another backend or with attention as one op turned off:
-/// the caller composes. In `Tt`'s fusion stream one custom op, its composition where the card's op
-/// does not take the layouts it finds.
-#[allow(clippy::too_many_arguments)]
+/// ([`attention_partials_folded`]). The result `[o_b, m_b, l_b]`, each `[b kv groups, nb, t, _]`.
+/// `None` on another backend or with attention as one op turned off: the caller composes. In `Tt`'s
+/// fusion stream one custom op, its composition where the card's op does not take the layouts it
+/// finds.
 pub fn attention_partials<B: burn_backend::Backend>(
-    q: &Tensor<B, 4>,
-    k: &Tensor<B, 4>,
-    v: &Tensor<B, 4>,
-    mask: &Tensor<B, 4, Bool>,
-    bias: &Tensor<B, 4>,
-    blocks: Option<&Tensor<B, 2, Int>>,
-    scale: f64,
-    lb: usize,
-    t: usize,
+    x: &PartialAttention<B>,
 ) -> Option<[Tensor<B, 4>; 3]> {
+    let PartialAttention {
+        q,
+        k,
+        v,
+        mask,
+        bias,
+        blocks,
+        ..
+    } = x;
+    let (scale, lb, t) = (x.scale, x.lb, x.t);
     if !ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
@@ -171,8 +191,8 @@ pub fn attention_partials<B: burn_backend::Backend>(
     if t == 0 || m % t != 0 || lb == 0 || l % lb != 0 {
         return None;
     }
-    let nb = blocks.map_or(l / lb, |x| x.dims()[1]);
-    if blocks.is_some_and(|x| x.dims()[0] != 1 || nb == 0) {
+    let nb = blocks.as_ref().map_or(l / lb, |x| x.dims()[1]);
+    if blocks.as_ref().is_some_and(|x| x.dims()[0] != 1 || nb == 0) {
         return None;
     }
     let rows = b * kv * (m / t);
@@ -183,7 +203,7 @@ pub fn attention_partials<B: burn_backend::Backend>(
         boolean(mask.clone()),
         float(bias.clone())?,
     ];
-    inputs.extend(blocks.map(|x| int(x.clone())));
+    inputs.extend(blocks.as_ref().map(|x| int(x.clone())));
     let made = card_op_or(
         "burn-tt:attention_partials",
         inputs,
@@ -219,7 +239,18 @@ pub fn attention_partials<B: burn_backend::Backend>(
             let [q, k, v] = std::array::from_fn(|_| burn_float(next()));
             let (mask, bias) = (burn_bool(next()), burn_float(next()));
             let blocks = x.next().map(burn_int);
-            attention_partials_folded(q, k, v, mask, bias, blocks, scale, lb, t).map(device_float)
+            let x = PartialAttention {
+                q,
+                k,
+                v,
+                mask,
+                bias,
+                blocks,
+                scale,
+                lb,
+                t,
+            };
+            attention_partials_folded(x).map(device_float)
         },
     );
     made.map(|ys| ys.map(|y| y.float()))
@@ -331,18 +362,20 @@ pub fn attention_online_folded<B: burn_backend::Backend>(
 /// block, its maximum clamped below at `-f32::MAX`, `exp(s - m_b)`, their sum and their product
 /// with the block's values (the keys and values widened to F32). With `blocks`, the keys and
 /// values are first those blocks' rows, in order.
-#[allow(clippy::too_many_arguments)]
 pub fn attention_partials_folded<B: burn_backend::Backend>(
-    q: Tensor<B, 4>,
-    k: Tensor<B, 4>,
-    v: Tensor<B, 4>,
-    mask: Tensor<B, 4, Bool>,
-    bias: Tensor<B, 4>,
-    blocks: Option<Tensor<B, 2, Int>>,
-    scale: f64,
-    lb: usize,
-    t: usize,
+    x: PartialAttention<B>,
 ) -> [Tensor<B, 4>; 3] {
+    let PartialAttention {
+        q,
+        k,
+        v,
+        mask,
+        bias,
+        blocks,
+        scale,
+        lb,
+        t,
+    } = x;
     let (k, v) = match blocks {
         Some(ix) => {
             let nb = ix.dims()[1];

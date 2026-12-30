@@ -294,25 +294,23 @@ fn every_row_its_own_mask_is_the_composition_bit_for_bit() {
             );
             let scale = (dim as f64).powf(-0.5);
             let bits3 = |x: [Tensor<TtBackend, 4>; 3]| x.map(bits);
-            let call = || {
-                burn_tt::attention_partials(&q, &k, &v, &mask, &bias, None, scale, 256, t)
-                    .expect("the op takes the shapes")
+            let asked = burn_tt::PartialAttention {
+                q,
+                k,
+                v,
+                mask,
+                bias,
+                blocks: None,
+                scale,
+                lb: 256,
+                t,
             };
+            let call = || burn_tt::attention_partials(&asked).expect("the op takes the shapes");
             let _ = bits3(call());
             let (fused, report) = burn_tt::with_report(call);
             assert_native_model(&report);
             assert!(report.op("attention/partials").is_some_and(|s| s.jobs > 0));
-            let composed = bits3(burn_tt::attention_partials_folded(
-                q.clone(),
-                k.clone(),
-                v.clone(),
-                mask.clone(),
-                bias.clone(),
-                None,
-                scale,
-                256,
-                t,
-            ));
+            let composed = bits3(burn_tt::attention_partials_folded(asked.clone()));
             let fused = bits3(fused);
             for (name, (a, b)) in ["o", "m", "l"].iter().zip(fused.iter().zip(&composed)) {
                 if let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) {
@@ -371,9 +369,21 @@ fn blocks_the_card_chooses_are_the_composition_bit_for_bit() {
             };
             let scale = (dim as f64).powf(-0.5);
             let bits3 = |x: [Tensor<TtBackend, 4>; 3]| x.map(bits);
+            let asked = |k: &Tensor<TtBackend, 4>, v: &Tensor<TtBackend, 4>, blocks| {
+                burn_tt::PartialAttention {
+                    q: q.clone(),
+                    k: k.clone(),
+                    v: v.clone(),
+                    mask: mask.clone(),
+                    bias: bias.clone(),
+                    blocks,
+                    scale,
+                    lb,
+                    t,
+                }
+            };
             let call = |p: &[i32]| {
-                let ix = index(p);
-                burn_tt::attention_partials(&q, &k, &v, &mask, &bias, Some(&ix), scale, lb, t)
+                burn_tt::attention_partials(&asked(&k, &v, Some(index(p))))
                     .expect("the op takes the shapes")
             };
             let _ = bits3(call(&pick));
@@ -381,17 +391,7 @@ fn blocks_the_card_chooses_are_the_composition_bit_for_bit() {
             assert_native_model(&report);
             assert!(report.op("attention/partials").is_some_and(|s| s.jobs > 0));
             let folded = |k: &Tensor<TtBackend, 4>, v: &Tensor<TtBackend, 4>, ix| {
-                bits3(burn_tt::attention_partials_folded(
-                    q.clone(),
-                    k.clone(),
-                    v.clone(),
-                    mask.clone(),
-                    bias.clone(),
-                    ix,
-                    scale,
-                    lb,
-                    t,
-                ))
+                bits3(burn_tt::attention_partials_folded(asked(k, v, ix)))
             };
             let composed = folded(&k_picked, &v_picked, None);
             if cfg!(feature = "silicon") {

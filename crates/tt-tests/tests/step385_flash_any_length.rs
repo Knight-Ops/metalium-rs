@@ -81,13 +81,23 @@ fn the_blocks_op_takes_any_number_of_blocks() {
                 &d,
             );
             let scale = (dim as f64).powf(-0.5);
+            let asked = burn_tt::PartialAttention {
+                q,
+                k,
+                v,
+                mask,
+                bias,
+                blocks: None,
+                scale,
+                lb,
+                t,
+            };
             burn_tt::report_reset();
-            let op: Vec<Vec<u32>> =
-                burn_tt::attention_partials(&q, &k, &v, &mask, &bias, None, scale, lb, t)
-                    .expect("on Tt one custom op")
-                    .into_iter()
-                    .map(bits)
-                    .collect();
+            let op: Vec<Vec<u32>> = burn_tt::attention_partials(&asked)
+                .expect("on Tt one custom op")
+                .into_iter()
+                .map(bits)
+                .collect();
             let report = burn_tt::report();
             let jobs = |name| report.op(name).map_or(0, |s| s.jobs);
             println!(
@@ -110,21 +120,12 @@ fn the_blocks_op_takes_any_number_of_blocks() {
                 burn_tt::attention_fallbacks_named()
             );
             let folded = |k: Tensor<Tt, 4>| -> Vec<Vec<u32>> {
-                burn_tt::attention_partials_folded(
-                    q.clone(),
-                    k,
-                    v.clone(),
-                    mask.clone(),
-                    bias.clone(),
-                    None,
-                    scale,
-                    lb,
-                    t,
-                )
-                .into_iter()
-                .map(bits)
-                .collect()
+                burn_tt::attention_partials_folded(burn_tt::PartialAttention { k, ..asked.clone() })
+                    .into_iter()
+                    .map(bits)
+                    .collect()
             };
+            let k = &asked.k;
             assert_eq!(op, folded(k.clone()), "{nb} blocks: the composition's bits");
             // The negative control: the last block's keys changed.
             let other = k

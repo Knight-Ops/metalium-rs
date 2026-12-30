@@ -216,17 +216,17 @@ fn flash<B: Backend>(x: SinkAttention<B>, blocks: Option<Tensor<B, 2, Int>>) -> 
     let nb = blocks.as_ref().map_or(lk / block, |x| x.dims()[1]);
     let (l, bh) = (nb * block, b * h);
     // The block part: one op on the card (each key/value head's query rows folded), or composed.
-    let folded = burn_tt::attention_partials(
-        &q.clone().reshape([b, kv, groups * t, d]),
-        &k,
-        &v,
-        &mask,
-        &bias.clone().reshape([b, kv, groups * t, l]),
-        blocks.as_ref(),
+    let folded = burn_tt::attention_partials(&burn_tt::PartialAttention {
+        q: q.clone().reshape([b, kv, groups * t, d]),
+        k: k.clone(),
+        v: v.clone(),
+        mask: mask.clone(),
+        bias: bias.clone().reshape([b, kv, groups * t, l]),
+        blocks: blocks.clone(),
         scale,
-        block,
+        lb: block,
         t,
-    );
+    });
     let [o, m, lb] = match folded {
         Some(parts) => parts,
         None => {

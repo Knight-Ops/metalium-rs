@@ -3,6 +3,7 @@
 
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Int, Tensor};
+use burn_tt::DeltaWy;
 
 /// The Gated DeltaNet's delta rule composed of Burn ops, token after token: for each token and
 /// value head `h` (its key head `h / (vh / kh)`), `S = S decay`, `d = (v - k S) beta`,
@@ -326,24 +327,6 @@ fn blocks_from<B: Backend>(x: Wide<B>) -> DeltaBlocks<B> {
     }
 }
 
-/// The chunkwise delta rule's wide part for the fused op ([`delta_wy_wide`]): [`DeltaBlocks`]'s
-/// `qg`, `p`, `kdt` and `gamma`, and instead of `W` and `U` what the op solves them from, all F32
-/// in the same layouts (block `b` of head `h` is rows `b 32 .. b 32 + 32` of `[n, vh, tp, _]`).
-#[derive(Clone, Debug)]
-pub struct DeltaWy<B: Backend> {
-    /// `strictly_lower(beta K K^T exp(G_i - G_j))`, `[n, vh, tp, 32]`: zero on and above each
-    /// block's diagonal.
-    pub a: Tensor<B, 4>,
-    /// `beta K exp(G)`, `[n, vh, tp, kd]`: `W`'s right-hand side.
-    pub rw: Tensor<B, 4>,
-    /// `beta V`, `[n, vh, tp, vd]`: `U`'s right-hand side.
-    pub ru: Tensor<B, 4>,
-    pub qg: Tensor<B, 4>,
-    pub p: Tensor<B, 4>,
-    pub kdt: Tensor<B, 4>,
-    pub gamma: Tensor<B, 4>,
-}
-
 /// The wide part's tensors before `T`: `a`, `rw` and `ru` per block (`[n, vh nb, 32, _]`), the
 /// rest in [`DeltaBlocks`]' layouts, and the value heads.
 #[derive(Clone)]
@@ -531,7 +514,7 @@ pub fn delta_rule_blocks<B: Backend>(s: &mut Tensor<B, 4>, x: DeltaTokens<B>) ->
     let [n, t, vh, vd] = x.v.dims();
     let wide = wy_wide(x);
     let x = wy_from(wide.clone());
-    let out = match burn_tt::delta_wy(s, &x.a, &x.rw, &x.ru, &x.qg, &x.p, &x.kdt, &x.gamma) {
+    let out = match burn_tt::delta_wy(s, &x) {
         Some((out, next)) => {
             *s = next;
             out

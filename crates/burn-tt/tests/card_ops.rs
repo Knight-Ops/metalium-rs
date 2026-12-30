@@ -731,13 +731,15 @@ fn cases<B: Backend<Device = TtDevice>>() -> Vec<Case> {
             let r = |x, rows, cols| real::<B, 4>(x, [1, 2, rows, cols], F, d);
             kept(burn_tt::delta_wy(
                 &r(1.0, 128, 128),
-                &r(2.0, 64, 32),
-                &r(3.0, 64, 128),
-                &r(4.0, 64, 128),
-                &r(5.0, 64, 128),
-                &r(6.0, 64, 32),
-                &r(7.0, 256, 32),
-                &r(8.0, 64, 1),
+                &burn_tt::DeltaWy {
+                    a: r(2.0, 64, 32),
+                    rw: r(3.0, 64, 128),
+                    ru: r(4.0, 64, 128),
+                    qg: r(5.0, 64, 128),
+                    p: r(6.0, 64, 32),
+                    kdt: r(7.0, 256, 32),
+                    gamma: r(8.0, 64, 1),
+                },
             ))
         }),
         ("delta_wy_raw", |d| {
@@ -801,14 +803,19 @@ fn cases<B: Backend<Device = TtDevice>>() -> Vec<Case> {
         }),
         ("moe_grouped_fused", |d| {
             let r = |x, dims| real::<B, 2>(x, dims, F, d);
+            let (ids, rows) = (whole([2, 1], d), whole([64], d));
+            let pages = burn_tt::Pages {
+                picks: rows.clone(),
+                slots: ids.clone(),
+                ids,
+                rows,
+                unused: None,
+            };
             kept(burn_tt::moe_grouped_fused(
                 &r(1.0, [40, 64]),
-                &whole([64], d),
+                &pages,
                 &r(2.0, [64, 1]),
-                &r(3.0, [64, 128]),
-                &r(4.0, [64, 128]),
-                &r(5.0, [128, 64]),
-                &whole([2, 1], d),
+                [&r(3.0, [64, 128]), &r(4.0, [64, 128]), &r(5.0, [128, 64])],
                 2,
                 Some(2),
             ))
@@ -1008,9 +1015,17 @@ fn cases<B: Backend<Device = TtDevice>>() -> Vec<Case> {
                 r(3.0, [1, 2, 64, 64]),
             );
             let (bias, mask) = (r(4.0, [1, 2, 32, 64]), flags([1, 1, 1, 64], d));
-            kept(burn_tt::attention_partials(
-                &q, &k, &v, &mask, &bias, None, 0.125, 32, 32,
-            ))
+            kept(burn_tt::attention_partials(&burn_tt::PartialAttention {
+                q,
+                k,
+                v,
+                mask,
+                bias,
+                blocks: None,
+                scale: 0.125,
+                lb: 32,
+                t: 32,
+            }))
         }),
         ("attention_partials of chosen blocks", |d| {
             let r = |x, dims| real::<B, 4>(x, dims, F, d);
@@ -1020,18 +1035,17 @@ fn cases<B: Backend<Device = TtDevice>>() -> Vec<Case> {
                 r(3.0, [1, 2, 128, 64]),
             );
             let (bias, mask) = (r(4.0, [1, 2, 32, 64]), flags([1, 1, 1, 64], d));
-            let ids = whole([1, 2], d);
-            kept(burn_tt::attention_partials(
-                &q,
-                &k,
-                &v,
-                &mask,
-                &bias,
-                Some(&ids),
-                0.125,
-                32,
-                32,
-            ))
+            kept(burn_tt::attention_partials(&burn_tt::PartialAttention {
+                q,
+                k,
+                v,
+                mask,
+                bias,
+                blocks: Some(whole([1, 2], d)),
+                scale: 0.125,
+                lb: 32,
+                t: 32,
+            }))
         }),
         ("attention_partials of short blocks", |d| {
             let r = |x, dims| real::<B, 4>(x, dims, F, d);
@@ -1041,9 +1055,17 @@ fn cases<B: Backend<Device = TtDevice>>() -> Vec<Case> {
                 r(3.0, [1, 2, 60, 48]),
             );
             let (bias, mask) = (r(4.0, [1, 2, 32, 60]), flags([1, 1, 1, 60], d));
-            kept(burn_tt::attention_partials(
-                &q, &k, &v, &mask, &bias, None, 0.125, 20, 32,
-            ))
+            kept(burn_tt::attention_partials(&burn_tt::PartialAttention {
+                q,
+                k,
+                v,
+                mask,
+                bias,
+                blocks: None,
+                scale: 0.125,
+                lb: 20,
+                t: 32,
+            }))
         }),
         ("attention_online", |d| {
             let r = |x, dims, dtype| real::<B, 4>(x, dims, dtype, d);

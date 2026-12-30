@@ -86,8 +86,8 @@ pub use routed_matmul::{matmul_routed, matmul_routed_pair, routed_rows_max};
 pub use router::{row_products, top_k_pick_normalize};
 pub use sink_attention::{
     attention_fallbacks_named, attention_online, attention_online_folded, attention_partials,
-    attention_partials_folded, attention_sinks, attention_sinks_folded, ATTENTION_COMPOSED,
-    ATTENTION_MAX_BLOCKS,
+    attention_partials_folded, attention_sinks, attention_sinks_folded, PartialAttention,
+    ATTENTION_COMPOSED, ATTENTION_MAX_BLOCKS,
 };
 pub use switches::{
     pick_normalize, route_joined, set_argmax_row, set_attention_rows, set_pick_normalize,
