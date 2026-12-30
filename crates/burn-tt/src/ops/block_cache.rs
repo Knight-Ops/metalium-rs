@@ -273,9 +273,7 @@ fn runs(device: crate::TtDevice, x: ChosenShape, cache: DType) -> bool {
     };
     super::ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed)
         && crate::numerics::reorders(device)
-        && crate::matmul_mode::effective(device) == crate::MatmulMode::Fast
-        && crate::matmul_mode::fidelity_override().is_none()
-        && crate::server::supports_batched_layout(device)
+        && super::module::has_attention_kernels(device)
         && tt_kernels::chosen_attention::fits(&shape, x.ids, elem)
 }
 

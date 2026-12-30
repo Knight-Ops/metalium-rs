@@ -3,9 +3,10 @@
 
 use super::*;
 use crate::server::{
-    AttentionOperands, BoundedAttention, OnlineAttention, PartialsAttention, PartialsOperands,
-    RowsAttention,
+    AttentionOperands, BoundedAttention, BufferName, OnlineAttention, PartialsAttention,
+    PartialsOperands, RowsAttention,
 };
+use tt_kernels::attention_bounded::{Bias, Block, Chain};
 
 /// [`attention_rows`] with an additive bias and sink logits (`attention::Softmax::BiasSink`):
 /// `query` `[b, h, m, d]` (a key/value head's query rows folded into `m`), `key`/`value`
@@ -24,16 +25,9 @@ pub(crate) fn attention_sinks_rows(
     scale: f64,
 ) -> Option<TtTensor> {
     use tt_kernels::attention::{fits_with, Item, Placement, Softmax};
-    use tt_kernels::tensor::Elem;
     let device = query.device;
-    let kv = match (key.dtype(), value.dtype()) {
-        (DType::F32, DType::F32) => Elem::F32,
-        (DType::BF16, DType::BF16) => Elem::BF16,
-        _ => return None,
-    };
-    if crate::matmul_mode::effective(device) != crate::MatmulMode::Fast
-        || crate::matmul_mode::fidelity_override().is_some()
-        || !crate::server::supports_batched_layout(device)
+    let kv = kv_elem(key, value)?;
+    if !has_attention_kernels(device)
         || query.dtype() != DType::F32
         || bias.dtype() != DType::F32
         || sink.dtype() != DType::F32
@@ -61,16 +55,9 @@ pub(crate) fn attention_sinks_rows(
     }
     // The queries, bias and sinks as stored, row for row: `[b h m, d]`, `[b h m, l]`, `[b h m, 1]`.
     let (dq, db, ds) = (plain_dram(query), plain_dram(bias), plain_dram(sink));
-    let words = |x: &crate::tensor::DramRef, cols: usize| {
-        x.buffer.storage == crate::storage::StorageFormat::F32
-            && !x.transposed
-            && [x.buffer.rows, x.buffer.cols] == [rows, cols]
-    };
     // The sinks a column, or a row (a projection's output, `[1, b h m]`).
-    let sink_row = ds.buffer.storage == crate::storage::StorageFormat::F32
-        && !ds.transposed
-        && [ds.buffer.rows, ds.buffer.cols] == [1, rows];
-    if !words(&dq, d) || !words(&db, l) || !(words(&ds, 1) || sink_row) {
+    let sinks = is_plain(&ds, [rows, 1]) || is_plain(&ds, [1, rows]);
+    if !is_plain(&dq, [rows, d]) || !is_plain(&db, [rows, l]) || !sinks {
         return None;
     }
     let key_t = float::float_transpose(key.clone());
@@ -97,7 +84,7 @@ pub(crate) fn attention_sinks_rows(
     if [mask_dram.buffer.rows, mask_dram.buffer.cols] != [1, l] {
         return None;
     }
-    let (id, out_dims) = crate::server::attention_rows(
+    let made = crate::server::attention_rows(
         device,
         AttentionOperands {
             q: qk.a,
@@ -113,18 +100,11 @@ pub(crate) fn attention_sinks_rows(
             scale: scale as f32,
         },
     );
-    let out = device_view(device, id, out_dims, None, DType::F32)
-        .to_dram()
-        .clone();
-    Some(TtTensor::view(
-        crate::views::Strided {
-            src: out,
-            base: [0, 0],
-            strides: vec![[0, qs[1] * m * dv], [0, m * dv], [0, dv], [0, 1]],
-        },
-        Shape::new([qs[0], qs[1], m, dv]),
-        DType::F32,
-        device,
+    Some(result_view(
+        result_dram(device, made),
+        [0, 0],
+        vec![[0, qs[1] * m * dv], [0, m * dv], [0, dv], [0, 1]],
+        [qs[0], qs[1], m, dv],
     ))
 }
 
@@ -158,18 +138,15 @@ pub(crate) fn attention_online_rows(
         ));
         None
     };
-    let kv_elem = match (key.dtype(), value.dtype()) {
-        (DType::F32, DType::F32) => tt_kernels::tensor::Elem::F32,
-        (DType::BF16, DType::BF16) => tt_kernels::tensor::Elem::BF16,
-        (a, b) => return refuse(&format!("keys and values of {a:?} and {b:?}")),
+    let Some(elem) = kv_elem(key, value) else {
+        let (a, b) = (key.dtype(), value.dtype());
+        return refuse(&format!("keys and values of {a:?} and {b:?}"));
     };
     // Its sums are another association than the composition's: the performance contract's.
     if !crate::numerics::reorders(device) {
         return refuse("the reference contract, which composes bit for bit");
     }
-    if crate::matmul_mode::effective(device) != crate::MatmulMode::Fast
-        || crate::matmul_mode::fidelity_override().is_some()
-        || !crate::server::supports_batched_layout(device)
+    if !has_attention_kernels(device)
         || query.dtype() != DType::F32
         || [key.device, value.device, mask.device] != [device; 3]
     {
@@ -196,7 +173,7 @@ pub(crate) fn attention_online_rows(
     let groups = m / t;
     let Some(g) = [4, 2, 1]
         .into_iter()
-        .find(|&g| groups % g == 0 && online_fits([d, lb, dv], g, kv_elem))
+        .find(|&g| groups % g == 0 && online_fits([d, lb, dv], g, elem))
     else {
         return refuse(&format!(
             "its heads and a block of {lb} keys do not fit L1 (head dims {d}, {dv})"
@@ -204,11 +181,7 @@ pub(crate) fn attention_online_rows(
     };
     let rows = b * kv * m;
     let (dq, dm) = (plain_dram(query), plain_dram(mask));
-    if dq.buffer.storage != crate::storage::StorageFormat::F32
-        || dq.transposed
-        || [dq.buffer.rows, dq.buffer.cols] != [rows, d]
-        || [dm.buffer.rows, dm.buffer.cols] != [ms[2], l]
-    {
+    if !is_plain(&dq, [rows, d]) || [dm.buffer.rows, dm.buffer.cols] != [ms[2], l] {
         return refuse("the queries or the mask not laid as plain F32 rows");
     }
     let Some((kb, key_blocks)) = float::operand_blocks(key, &[b, kv]) else {
@@ -238,7 +211,7 @@ pub(crate) fn attention_online_rows(
             }
         }
     }
-    let (id, out_dims) = crate::server::attention_online(
+    let made = crate::server::attention_online(
         device,
         AttentionOperands {
             q: dq.buffer.id,
@@ -253,19 +226,12 @@ pub(crate) fn attention_online_rows(
             scale: scale as f32,
         },
     );
-    debug_assert_eq!(out_dims, [rows, dv]);
-    let out = device_view(device, id, out_dims, None, DType::F32)
-        .to_dram()
-        .clone();
-    Some(TtTensor::view(
-        crate::views::Strided {
-            src: out,
-            base: [0, 0],
-            strides: vec![[kv * m, 0], [m, 0], [1, 0], [0, 1]],
-        },
-        Shape::new([b, kv, m, dv]),
-        DType::F32,
-        device,
+    debug_assert_eq!(made.1, [rows, dv]);
+    Some(result_view(
+        result_dram(device, made),
+        [0, 0],
+        vec![[kv * m, 0], [m, 0], [1, 0], [0, 1]],
+        [b, kv, m, dv],
     ))
 }
 
@@ -280,10 +246,9 @@ pub(crate) fn attention_bounded_rows(
     segments: &[BoundedTensors],
     scale: f64,
 ) -> Option<TtTensor> {
-    use tt_kernels::attention_bounded::{shape_of_rows, Bias, Block, Chain};
+    use tt_kernels::attention_bounded::shape_of_rows;
     /// A card's units, for the shape's estimate only: the session spreads over what there are.
     const UNITS: usize = 120;
-    use tt_kernels::tensor::Elem;
     let device = query.device;
     let qs = query.shape().to_vec();
     let refuse = |why: &str| {
@@ -300,7 +265,7 @@ pub(crate) fn attention_bounded_rows(
         return refuse("the reference contract");
     }
     let dtype = segments[0].0.dtype();
-    let kv_elem = match dtype {
+    let elem = match dtype {
         DType::F32 => Elem::F32,
         DType::BF16 => Elem::BF16,
         _ => return refuse("keys that are neither F32 nor BF16"),
@@ -309,9 +274,7 @@ pub(crate) fn attention_bounded_rows(
         .iter()
         .flat_map(|(k, v, b)| [Some(k), Some(v), b.as_ref().map(|(b, _)| b)])
         .flatten();
-    if crate::matmul_mode::effective(device) != crate::MatmulMode::Fast
-        || crate::matmul_mode::fidelity_override().is_some()
-        || !crate::server::supports_batched_layout(device)
+    if !has_attention_kernels(device)
         || query.dtype() != DType::F32
         || parts.any(|x| x.device != device || x.dtype() != dtype)
     {
@@ -353,91 +316,39 @@ pub(crate) fn attention_bounded_rows(
     let [stacks, deep] = if apart { [t / 32, 1] } else { [1, t / 32] };
     let lengths: Vec<_> = segments.iter().map(|(k, ..)| k.shape()[2]).collect();
     let rows = b * kv * stacks;
-    let shape = shape_of_rows([d, dv], [groups, deep], rows, &lengths, kv_elem, UNITS);
+    let shape = shape_of_rows([d, dv], [groups, deep], rows, &lengths, elem, UNITS);
     let Some((deep, g, lb)) = shape else {
         return refuse("no block of its keys fits L1");
     };
-    let (stacks, items) = (t / 32 / deep, groups * deep);
     let Some((queries, heads)) = float::operand_blocks(query, &[b, h]) else {
         return refuse("queries not in blocks it reads");
     };
-    let whole = |x: &crate::Block| !x.transposed && x.at.iter().all(|at| at % 32 == 0);
-    if !heads.iter().all(whole) {
+    if !heads.iter().all(is_whole_tiles) {
         return refuse("a head's queries not whole tiles");
     }
-    // Each segment's buffers, and where each key/value head's keys and values begin.
     let mut buffers = Vec::with_capacity(segments.len());
-    let mut starts = Vec::with_capacity(segments.len());
-    for (k, v, bias) in segments {
-        let (Some((kb, ks)), Some((vb, vs))) = (
-            float::operand_blocks(k, &[b, kv]),
-            float::operand_blocks(v, &[b, kv]),
-        ) else {
-            return refuse("keys or values not in blocks it reads");
-        };
-        if !ks.iter().chain(&vs).all(whole) {
-            return refuse("keys or values not whole tiles, or transposed");
-        }
-        let bias = match bias {
-            None => None,
-            Some((x, kind)) => match float::operand_blocks(x, &[]) {
-                Some((id, at)) if at.len() == 1 && !at[0].transposed && at[0].at == [0, 0] => {
-                    let by = match kind {
-                        BiasKind::Position | BiasKind::Tile => Bias::Each,
-                        BiasKind::Shared | BiasKind::Sequence => Bias::One,
-                    };
-                    Some((id, by))
-                }
-                _ => return refuse("a bias not laid as plain rows"),
-            },
-        };
-        buffers.push((kb, vb, bias));
-        let heads = ks.iter().zip(&vs).map(|(k, v)| (k.at, v.at));
-        starts.push(heads.collect::<Vec<_>>());
-    }
-    let mut chains = Vec::with_capacity(b * kv * stacks * (items / g));
-    for i in 0..b * kv {
-        for tr in (0..t).step_by(deep * 32) {
-            let mut blocks = Vec::new();
-            for (segment, (k, _, bias)) in segments.iter().enumerate() {
-                let (k0, v0) = starts[segment][i];
-                let l = k.shape()[2];
-                let col = match bias {
-                    Some((_, BiasKind::Position)) => tr,
-                    Some((_, BiasKind::Sequence)) => i / kv,
-                    Some((_, BiasKind::Tile)) => i / kv * 32,
-                    _ => 0,
-                };
-                blocks.extend((0..l).step_by(lb).map(|at| Block {
-                    segment,
-                    keys: lb.min(l - at),
-                    k: [k0[0] + at, k0[1]],
-                    v: [v0[0] + at, v0[1]],
-                    bias: [at, col],
-                }));
+    let mut placed = Vec::with_capacity(segments.len());
+    for segment in segments {
+        match PlacedSegment::of(segment, [b, kv]) {
+            Ok((of, segment)) => {
+                buffers.push(of);
+                placed.push(segment);
             }
-            for first in (0..items).step_by(g) {
-                let items = first..first + g;
-                // Item `n` of the chains here: its tile row, then its head.
-                let row_of = |n: usize| tr + n / groups * 32;
-                let query = |n: usize| {
-                    let [row, col] = heads[i * groups + n % groups].at;
-                    [row + row_of(n), col]
-                };
-                let result = |n: usize| {
-                    let head = i % kv * groups + n % groups;
-                    [i / kv * t + row_of(n), head * dv]
-                };
-                chains.push(Chain {
-                    q: items.clone().map(query).collect(),
-                    o: items.map(result).collect(),
-                    blocks: blocks.clone(),
-                    partial: None,
-                });
-            }
+            Err(why) => return refuse(why),
         }
     }
-    let (id, out_dims) = crate::server::attention_bounded(
+    let cut = ChainCut {
+        batch: b,
+        kv,
+        groups,
+        t,
+        dv,
+        deep,
+        items: g,
+        block: lb,
+    };
+    let chains = cut.chains(&heads, &placed);
+    let made = crate::server::attention_bounded(
         device,
         queries,
         buffers,
@@ -448,19 +359,131 @@ pub(crate) fn attention_bounded_rows(
             scale: scale as f32,
         },
     );
-    let out = device_view(device, id, out_dims, None, DType::F32)
-        .to_dram()
-        .clone();
-    Some(TtTensor::view(
-        crate::views::Strided {
-            src: out,
-            base: [0, 0],
-            strides: vec![[t, 0], [0, dv], [1, 0], [0, 1]],
-        },
-        Shape::new([b, h, t, dv]),
-        DType::F32,
-        device,
+    Some(result_view(
+        result_dram(device, made),
+        [0, 0],
+        vec![[t, 0], [0, dv], [1, 0], [0, 1]],
+        [b, h, t, dv],
     ))
+}
+
+/// Whether a head's block begins on a tile, its rows down the buffer's.
+fn is_whole_tiles(x: &crate::Block) -> bool {
+    !x.transposed && x.at.iter().all(|at| at % 32 == 0)
+}
+
+/// A segment's keys, values and bias as the server names them.
+type SegmentBuffers = (BufferName, BufferName, Option<(BufferName, Bias)>);
+
+/// Where a segment of a bounded attention lies in its buffers.
+struct PlacedSegment {
+    keys: usize,
+    bias: Option<BiasKind>,
+    /// Where each key/value head's keys and values begin.
+    heads: Vec<([usize; 2], [usize; 2])>,
+}
+
+impl PlacedSegment {
+    /// Of the segment's `heads` (`[b, kv]`), with its buffers; or why the op does not read them.
+    fn of(
+        (k, v, bias): &BoundedTensors,
+        heads: [usize; 2],
+    ) -> Result<(SegmentBuffers, Self), &'static str> {
+        let blocks = |x| float::operand_blocks(x, &heads);
+        let (Some((kb, ks)), Some((vb, vs))) = (blocks(k), blocks(v)) else {
+            return Err("keys or values not in blocks it reads");
+        };
+        if !ks.iter().chain(&vs).all(is_whole_tiles) {
+            return Err("keys or values not whole tiles, or transposed");
+        }
+        let laid = match bias {
+            None => None,
+            Some((x, kind)) => match float::operand_blocks(x, &[]) {
+                Some((id, at)) if at.len() == 1 && !at[0].transposed && at[0].at == [0, 0] => {
+                    let by = match kind {
+                        BiasKind::Position | BiasKind::Tile => Bias::Each,
+                        BiasKind::Shared | BiasKind::Sequence => Bias::One,
+                    };
+                    Some((id, by))
+                }
+                _ => return Err("a bias not laid as plain rows"),
+            },
+        };
+        let segment = PlacedSegment {
+            keys: k.shape()[2],
+            bias: bias.as_ref().map(|(_, kind)| *kind),
+            heads: ks.iter().zip(&vs).map(|(k, v)| (k.at, v.at)).collect(),
+        };
+        Ok(((kb, vb, laid), segment))
+    }
+}
+
+/// How a bounded attention over `batch` sequences of `t` positions is cut into chains.
+struct ChainCut {
+    batch: usize,
+    kv: usize,
+    /// Query heads a key/value head.
+    groups: usize,
+    t: usize,
+    dv: usize,
+    /// Tile rows of positions whose items share chains.
+    deep: usize,
+    /// Items a chain.
+    items: usize,
+    /// Keys a block.
+    block: usize,
+}
+
+impl ChainCut {
+    /// The chains over `segments`, `queries` where each query head's rows begin.
+    fn chains(&self, queries: &[crate::Block], segments: &[PlacedSegment]) -> Vec<Chain> {
+        let &Self {
+            kv, groups, t, dv, ..
+        } = self;
+        let (stacks, items) = (t / 32 / self.deep, groups * self.deep);
+        let mut chains = Vec::with_capacity(self.batch * kv * stacks * (items / self.items));
+        for i in 0..self.batch * kv {
+            for tr in (0..t).step_by(self.deep * 32) {
+                let mut blocks = Vec::new();
+                for (segment, of) in segments.iter().enumerate() {
+                    let (k0, v0) = of.heads[i];
+                    let col = match of.bias {
+                        Some(BiasKind::Position) => tr,
+                        Some(BiasKind::Sequence) => i / kv,
+                        Some(BiasKind::Tile) => i / kv * 32,
+                        Some(BiasKind::Shared) | None => 0,
+                    };
+                    blocks.extend((0..of.keys).step_by(self.block).map(|at| Block {
+                        segment,
+                        keys: self.block.min(of.keys - at),
+                        k: [k0[0] + at, k0[1]],
+                        v: [v0[0] + at, v0[1]],
+                        bias: [at, col],
+                    }));
+                }
+                for first in (0..items).step_by(self.items) {
+                    let items = first..first + self.items;
+                    // Item `n` of the chains here: its tile row, then its head.
+                    let row_of = |n: usize| tr + n / groups * 32;
+                    let query = |n: usize| {
+                        let [row, col] = queries[i * groups + n % groups].at;
+                        [row + row_of(n), col]
+                    };
+                    let result = |n: usize| {
+                        let head = i % kv * groups + n % groups;
+                        [i / kv * t + row_of(n), head * dv]
+                    };
+                    chains.push(Chain {
+                        q: items.clone().map(query).collect(),
+                        o: items.map(result).collect(),
+                        blocks: blocks.clone(),
+                        partial: None,
+                    });
+                }
+            }
+        }
+        chains
+    }
 }
 
 /// A flash-style attention's block part as one op (`Session::attention_partials`,
@@ -484,14 +507,8 @@ pub(crate) fn attention_partials_rows(
 ) -> Option<[TtTensor; 3]> {
     use tt_kernels::attention::{fits_with, BlockItem, Softmax, PARTIALS_EXTRA};
     let device = query.device;
-    let kv_elem = match (key.dtype(), value.dtype()) {
-        (DType::F32, DType::F32) => tt_kernels::tensor::Elem::F32,
-        (DType::BF16, DType::BF16) => tt_kernels::tensor::Elem::BF16,
-        _ => return None,
-    };
-    if crate::matmul_mode::effective(device) != crate::MatmulMode::Fast
-        || crate::matmul_mode::fidelity_override().is_some()
-        || !crate::server::supports_batched_layout(device)
+    let elem = kv_elem(key, value)?;
+    if !has_attention_kernels(device)
         || query.dtype() != DType::F32
         || bias.dtype() != DType::F32
         || [key.device, value.device, bias.device, mask.device] != [device; 4]
@@ -545,11 +562,11 @@ pub(crate) fn attention_partials_rows(
     let row_mask = tt_kernels::attention::partials_row_mask(ms[2], tiled);
     let softmax = Softmax::BiasPartials { row_mask, tiled };
     let per_job = if tiled {
-        fits_with([32, d, lb, dv], 0, kv_elem, softmax).then_some(32)
+        fits_with([32, d, lb, dv], 0, elem, softmax).then_some(32)
     } else {
         [m, t]
             .into_iter()
-            .find(|&r| fits_with([r, d, lb, dv], 0, kv_elem, softmax))
+            .find(|&r| fits_with([r, d, lb, dv], 0, elem, softmax))
     };
     let Some(per_job) = per_job else {
         fallback_named(format!(
@@ -567,13 +584,8 @@ pub(crate) fn attention_partials_rows(
         None => None,
     };
     let (dq, db, dm) = (plain_dram(query), plain_dram(bias), plain_dram(mask));
-    let words = |x: &crate::tensor::DramRef, r: usize, c: usize| {
-        x.buffer.storage == crate::storage::StorageFormat::F32
-            && !x.transposed
-            && [x.buffer.rows, x.buffer.cols] == [r, c]
-    };
-    if !words(&dq, rows, d)
-        || !words(&db, rows, l)
+    if !is_plain(&dq, [rows, d])
+        || !is_plain(&db, [rows, l])
         || [dm.buffer.rows, dm.buffer.cols] != [ms[2], l]
     {
         return None;
@@ -617,7 +629,7 @@ pub(crate) fn attention_partials_rows(
         }
     }
     let out_rows = b * kv * groups * nb * t;
-    let (id, out_dims) = crate::server::attention_partials(
+    let made = crate::server::attention_partials(
         device,
         PartialsOperands {
             of: AttentionOperands {
@@ -637,22 +649,12 @@ pub(crate) fn attention_partials_rows(
             scale: scale as f32,
         },
     );
-    debug_assert_eq!(out_dims, [out_rows, dv + PARTIALS_EXTRA]);
-    let out = device_view(device, id, out_dims, None, DType::F32)
-        .to_dram()
-        .clone();
-    let bh = b * kv * groups;
+    debug_assert_eq!(made.1, [out_rows, dv + PARTIALS_EXTRA]);
+    let out = result_dram(device, made);
     let view = |col: usize, cols: usize| {
-        TtTensor::view(
-            crate::views::Strided {
-                src: out.clone(),
-                base: [0, col],
-                strides: vec![[nb * t, 0], [t, 0], [1, 0], [0, 1]],
-            },
-            Shape::new([bh, nb, t, cols]),
-            DType::F32,
-            device,
-        )
+        let strides = vec![[nb * t, 0], [t, 0], [1, 0], [0, 1]];
+        let shape = [b * kv * groups, nb, t, cols];
+        result_view(out.clone(), [0, col], strides, shape)
     };
     Some([view(0, dv), view(dv, 1), view(dv + 32, 1)])
 }
