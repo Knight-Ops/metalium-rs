@@ -358,7 +358,7 @@ fn a_stream_s_sum_and_norms_are_its_programs_bit_for_bit() {
 #[test]
 fn on_tt_it_is_one_op_eager_and_traced() {
     use burn::tensor::{DType, Tensor, TensorData};
-    use burn_tt::{InputPayload, NormScale, Numerics, Tt};
+    use burn_tt::{InputPayload, NormScale, Numerics, StreamSum, Tt};
     const ROWS: usize = 37;
     const COLS: usize = 6656;
     let config = tt_tests::burn_device::Config {
@@ -407,21 +407,19 @@ fn on_tt_it_is_one_op_eager_and_traced() {
         let (want, want_other) = (predicted(&case), predicted(&other));
         assert_ne!(want, want_other, "the replay's inputs are others");
         burn_tt::with_numerics(Numerics::Performance, || {
-            let (y, n) = run(&a, &b, &x).expect("one op");
             let data = |t: Tensor<Tt, 3>| bits(&t.into_data().to_vec::<f32>().unwrap());
-            assert_eq!([data(y), data(n.unwrap())], want, "eager");
+            let made = |of: StreamSum<Tt>| [data(of.sum), data(of.normed.unwrap())];
+            assert_eq!(made(run(&a, &b, &x).expect("one op")), want, "eager");
             // Parts held in BFP8, which the op reads as they lie; one alone is widened.
             use burn_tt::storage::{StorageFormat, TensorStorageExt};
             let mut held = Case::new(ROWS, COLS);
             held.parts[0] = round_trip(&held.parts[0], ROWS, COLS);
             let sa = a.clone().with_storage(StorageFormat::Bfp8);
-            let (y, n) = run(&sa, &b, &x).expect("one op");
-            let got = [data(y), data(n.unwrap())];
+            let got = made(run(&sa, &b, &x).expect("one op"));
             assert_eq!(got, predicted(&held), "one part stored");
             held.parts[1] = round_trip(&held.parts[1], ROWS, COLS);
             let sb = b.clone().with_storage(StorageFormat::Bfp8);
-            let (y, n) = run(&sa, &sb, &x).expect("one op");
-            let got = [data(y), data(n.unwrap())];
+            let got = made(run(&sa, &sb, &x).expect("one op"));
             assert_eq!(got, predicted(&held), "both parts stored");
             let handle = |t: &Tensor<Tt, 3>| {
                 burn_tt::resolve_float_tensor(&t.clone().into_primitive().tensor())
@@ -429,8 +427,8 @@ fn on_tt_it_is_one_op_eager_and_traced() {
             let inputs = [handle(&a), handle(&b), handle(&x)];
             let (trace, captured) =
                 burn_tt::TracedInference::capture(&[&inputs[0], &inputs[1], &inputs[2]], || {
-                    let (y, n) = run(&a, &b, &x).expect("one op");
-                    vec![handle(&y), handle(&n.unwrap())]
+                    let made = run(&a, &b, &x).expect("one op");
+                    vec![handle(&made.sum), handle(&made.normed.unwrap())]
                 })
                 .expect("a trace of it");
             let of =

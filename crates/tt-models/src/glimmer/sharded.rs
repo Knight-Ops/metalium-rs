@@ -244,16 +244,11 @@ impl<B: Backend> ShardedGlimmer<B> {
         for ((parts, stream), shard) in all.into_iter().zip(streams).zip(&self.shards) {
             let norm = norm(shard);
             let next = next(shard).map(|n| (n, self.operand));
-            *stream = match norm.settle(&parts, &stream.x, next) {
-                Some((x, normed)) => Stream { x, normed },
-                None => {
-                    let sum = part.sum(parts);
-                    Stream {
-                        x: stream.x.clone() + norm.forward(sum, DType::F32),
-                        normed: None,
-                    }
-                }
-            };
+            let settled = norm.settle(&parts, &stream.x, next);
+            *stream = settled.unwrap_or_else(|| Stream {
+                x: stream.x.clone() + norm.forward(part.sum(parts), DType::F32),
+                normed: None,
+            });
         }
     }
 

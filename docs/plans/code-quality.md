@@ -171,9 +171,7 @@ release silicon bench non-regression.
 
 ### `W3.B` — `ops/*` cleanup
 - **Owned files:** `crates/burn-tt/src/ops.rs` (the root: device results, module list, re-exports) and `crates/burn-tt/src/ops/**`.
-- **Scope:**
-  - `sandwich.rs` has a `type_complexity`, which needs its callers in `tt-models` changed. The one `too_many_arguments`
-    left, `max_pool2d_with_indices_backward`, has Burn's own signature.
+- **Scope:** done. The one `too_many_arguments` left, `max_pool2d_with_indices_backward`, has Burn's own signature.
 - **Gate:** `cargo test -p burn-tt` + `cargo xtask conformance --release`.
 
 ### `W3.C` — `tp.rs`: compact `Placed` enum & feature-gated probes
