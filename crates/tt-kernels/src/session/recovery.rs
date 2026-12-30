@@ -174,6 +174,25 @@ pub fn unwedge_tile<T: Transport>(
     Ok(fed)
 }
 
+/// What the session has lost on the card, and whether it can go on.
+#[derive(Default)]
+pub(super) struct Health {
+    /// Moves on whenever a tile's state is lost -- a reset, a mover restart --
+    /// which every trace captured before is [`TraceError::Stale`] against.
+    ///
+    /// [`TraceError::Stale`]: crate::trace::TraceError::Stale
+    pub(super) epoch: u64,
+    /// The last failure on the card, and the epoch when it was reported, which its recovery moves on
+    /// then or as each mover starts again: what a capture open then reports ([`TraceError::Lost`]).
+    ///
+    /// [`TraceError::Lost`]: crate::trace::TraceError::Lost
+    pub(super) lost: Option<(u64, String)>,
+    /// Why the session refuses all further work: a tile a recovery restarted failed its first
+    /// work since, so the recovery did not take and only a card reset will
+    /// (`step244_operand_reuse::a_stalled_shared_product_then_an_upload`).
+    pub(super) broken: Option<String>,
+}
+
 impl<T: Transport> Session<T> {
     /// Every unit's movers, credit words and NoC interfaces, a line a tile on stderr, before the
     /// recovery resets them (`TT_STALL_DUMP=1`): which tile a hang began at, where the time-out
@@ -237,31 +256,25 @@ impl<T: Transport> Session<T> {
         if self.units[u].queued.is_empty() {
             return Ok(());
         }
-        self.drains += 1;
+        self.counters.drains += 1;
         let Session { dev, units, .. } = self;
-        // The units this one may wait for at a barrier: those with lists queued. One whose queue
-        // stopped on a refusal never arrives ([`DataMover::drain_watching`]).
         let (before, rest) = units.split_at_mut(u);
         let (unit, after) = rest.split_first_mut().expect("unit u");
-        let peers: Vec<_> = before
-            .iter()
-            .chain(after.iter())
-            .filter(|p| !p.queued.is_empty())
-            .filter_map(|p| {
-                Some((
-                    p.resident.as_ref()?,
-                    p.tile,
-                    p.mover.as_ref()?.queue_error_at(),
-                ))
-            })
-            .collect();
+        let (before, after) = (&*before, &*after);
         let (Some(r), Some(m)) = (unit.resident.as_mut(), unit.mover.as_mut()) else {
             unit.queued.clear();
             return Ok(());
         };
-        let mut peer_refused = |dev: &mut tt_device::Device<T>| {
-            peers.iter().any(|(r, tile, at)| {
-                dev.read32(r.window(), *tile, *at)
+        // Asked only of a queue that makes no progress. The units this one may wait for at a barrier:
+        // those with lists queued. One whose queue stopped on a refusal never arrives
+        // ([`DataMover::drain_watching`]).
+        let mut peer_refused = |dev: &mut Device<T>| {
+            let peers = before.iter().chain(after);
+            peers.filter(|p| !p.queued.is_empty()).any(|p| {
+                let (Some(r), Some(m)) = (p.resident.as_ref(), p.mover.as_ref()) else {
+                    return false;
+                };
+                dev.read32(r.window(), p.tile, m.queue_error_at())
                     .is_ok_and(|e| e != tt_isa::dm::error::NONE)
             })
         };
@@ -410,10 +423,10 @@ impl<T: Transport> Session<T> {
         }
     }
 
-    /// Refuse by name once a recovery did not take ([`Session::broken`]): further work would wait
+    /// Refuse by name once a recovery did not take ([`Health::broken`]): further work would wait
     /// out its deadline on the tile that did not recover, or worse.
     pub(super) fn refuse_if_broken(&self) -> Result<(), TensorError> {
-        match &self.broken {
+        match &self.health.broken {
             Some(why) => Err(TensorError::Shape(why.clone())),
             None => Ok(()),
         }
@@ -422,13 +435,13 @@ impl<T: Transport> Session<T> {
     /// Why the session refuses all work, if a recovery did not take: a tile a recovery
     /// restarted failed its first work since. Only a card reset clears it.
     pub fn broken(&self) -> Option<&str> {
-        self.broken.as_deref()
+        self.health.broken.as_deref()
     }
 
     /// After a failed queue: restart the mover of a unit whose list failed, and
     /// reset and restart the roles of a unit whose kernel did.
     pub(super) fn recover(&mut self, failed: &[(usize, bool)]) {
-        self.recoveries += 1;
+        self.counters.recoveries += 1;
         for &(u, kernel) in failed {
             if kernel {
                 self.units[u].resident = None;
@@ -462,6 +475,6 @@ impl<T: Transport> Session<T> {
     /// How many times units were recovered after a failed queue (`Session::recover`). Dev-facing.
     #[doc(hidden)]
     pub fn probe_recoveries(&self) -> u64 {
-        self.recoveries
+        self.counters.recoveries
     }
 }

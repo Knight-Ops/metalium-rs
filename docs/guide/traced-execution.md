@@ -224,8 +224,8 @@ posted BAR writes, about 0.9 us each, so a 120-unit replay takes ~0.1 ms to issu
 traces. burn-tt syncs before writing inputs and after each replay.
 
 **Failure.** A unit's error resets the movers and roles concerned. The session's epoch moves on, every trace captured
-before it is `Stale`, and its GDDR is returned when it is released. `Session::broken` says why a session refuses all
-work if the recovery itself did not take; only a card reset clears that. A server should then rebuild its traces or
+before it is `Stale`, and its GDDR is returned when it is released. If the recovery itself did not take, the
+session refuses all work and says why; only a card reset clears that. A server should then rebuild its traces or
 exit.
 
 **Two sessions on one thread** (a mesh pair): the L1 arena and the residency plan's position are the thread's, so the

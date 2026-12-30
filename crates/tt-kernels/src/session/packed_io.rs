@@ -255,7 +255,7 @@ impl<T: Transport> Session<T> {
                     base,
                     units,
                 );
-                self.staging_busy = true;
+                self.staging.busy = true;
                 let desc = crate::graph::OpDesc::placed("upload packed", [], [&t.placement]);
                 self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
             }
@@ -291,7 +291,7 @@ impl<T: Transport> Session<T> {
     ///
     /// [`WEIGHT_LAYOUT_PREFETCH_CAP`]: super::WEIGHT_LAYOUT_PREFETCH_CAP
     pub fn set_column_weights(&mut self, on: bool) -> Result<(), TensorError> {
-        self.column_weights = on;
+        self.settings.column_weights = on;
         self.push_prefetch_cap()
     }
 
@@ -304,13 +304,13 @@ impl<T: Transport> Session<T> {
     /// at open turns it off); a development probe's weights ([`tensor::probe_deal`]) take
     /// precedence.
     pub fn set_even_deal(&mut self, on: bool) {
-        self.even_deal = on;
+        self.settings.even_deal = on;
     }
 
     /// How a weight of `grid` tiles stored now is laid ([`Session::set_column_weights`];
     /// interleaved wherever by column would take more GDDR, [`tensor::Layout::for_weight`]).
     pub fn stored_layout(&mut self, grid: [usize; 2]) -> Result<tensor::Layout, TensorError> {
-        let wanted = match self.column_weights {
+        let wanted = match self.settings.column_weights {
             true => tensor::Layout::ByColumn,
             false => tensor::Layout::Interleaved,
         };
