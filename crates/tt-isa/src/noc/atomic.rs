@@ -24,7 +24,9 @@
 //! The compare and set values of CAS are four bits wide, as in the Tensix `ATCAS`
 //! instruction the page compares it to.
 
-use super::niu::{initiator::*, Endpoint, TxnId, CMD_AT, MMIO_START, RESP_MARKED, STATIC_VC_1};
+use super::niu::{
+    initiator::*, Endpoint, RequestError, TxnId, CMD_AT, MMIO_START, RESP_MARKED, STATIC_VC_1,
+};
 
 /// Opcode (`NOC_AT_LEN_BE[12..16]`) of each form.
 mod opcode {
@@ -144,16 +146,6 @@ pub enum AtomicOp {
     /// Add `data` (broadcast across lanes) to the target's 16-byte unit. The
     /// response word is undefined.
     Accumulate { fmt: AccFormat, data: u32 },
-}
-
-/// Why an [`AtomicRequest`] was refused.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum RequestError {
-    /// The target or return address is not a word in L1 (or, for an
-    /// accumulate, not 16-byte aligned).
-    Alignment,
-    /// `int_width` above 31, or a compare or set value above 15.
-    Operand,
 }
 
 /// An atomic against the L1 of another tile, with its response written to this

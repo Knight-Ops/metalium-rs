@@ -260,7 +260,9 @@ pub fn attention_rows_into(
                 softmax,
             )?;
             let gather_flags = |a_t: bool, b_t: bool, kk: usize| {
-                u32::from(a_t) | u32::from(b_t) << 1 | (kk as u32) << 8
+                let a = if a_t { record::GATHER_A_TRANSPOSED } else { 0 };
+                let b = if b_t { record::GATHER_B_TRANSPOSED } else { 0 };
+                a | b | (kk as u32) << 8
             };
             let mut gather = Vec::with_capacity(gather_entries(g, m, kt));
             let mut values = Vec::with_capacity(5 * g);

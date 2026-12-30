@@ -271,7 +271,7 @@ pub fn attention_online(
                 gather.extend([
                     [
                         record::GATHER,
-                        1 << 1
+                        record::GATHER_B_TRANSPOSED
                             | (kt as u32) << 8
                             | record::GATHER_A_RESIDENT
                             | b_format

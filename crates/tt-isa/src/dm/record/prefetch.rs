@@ -28,7 +28,7 @@ impl PrefetchCursor {
     /// The cursor of `rec`, or `None` for a record that is not a resident-`A` prefetch
     /// [`GATHER`] (it expands as any record does). The checks are [`expand_reads`]'s, in its
     /// order, up to its first read of `B`.
-    pub fn new(rec: &[[u32; 8]]) -> Result<Option<Self>, u32> {
+    pub fn new(rec: &[[u32; 8]]) -> Result<Option<Self>, MoverError> {
         let h = rec[0];
         if h[0] != GATHER
             || h[1] & GATHER_PREFETCH == 0
@@ -38,31 +38,33 @@ impl PrefetchCursor {
             return Ok(None);
         }
         let [_, flags, _, b_at, _, rows, j0, cols] = h;
-        let (a_t, b_t, kt) = (flags & 1 != 0, flags & 2 != 0, extent(gather_kt(flags))?);
+        let a_t = flags & GATHER_A_TRANSPOSED != 0;
+        let b_t = flags & GATHER_B_TRANSPOSED != 0;
+        let kt = extent(gather_kt(flags))?;
         if flags & GATHER_B_RESIDENT != 0 {
-            return Err(super::error::RANGE);
+            return Err(MoverError::RANGE);
         }
         let unpacked = flags & GATHER_B_UNPACK_TRANSPOSE != 0;
         if unpacked && !b_t {
-            return Err(super::error::RANGE);
+            return Err(MoverError::RANGE);
         }
         let slot = gather_b_slot(flags)? as u32;
         if gather_b_transpose_refused(flags) {
-            return Err(super::error::RANGE);
+            return Err(MoverError::RANGE);
         }
         gather_a_slot(flags)?;
         if (b_t && !unpacked) || flags & GATHER_STREAM != 0 {
-            return Err(super::error::RANGE);
+            return Err(MoverError::RANGE);
         }
         let (_, cols) = (extent(rows)?, extent(cols)?);
         let (_, b) = (tensor_any(rec, 1)?, tensor_any(rec, 3)?);
         if !slot_agrees(&b, slot as u64) {
-            return Err(super::error::RANGE);
+            return Err(MoverError::RANGE);
         }
         let span = gather_span(rec, &b, flags, b_at, kt, j0, cols, slot)?;
         let thin = (flags >> GATHER_ROWS_SHIFT) & 0x1f;
         if thin > 16 || (thin != 0 && a_t) {
-            return Err(super::error::RANGE);
+            return Err(MoverError::RANGE);
         }
         Ok(Some(PrefetchCursor {
             b,
@@ -111,7 +113,7 @@ impl Iterator for PrefetchCursor {
         } else {
             self.b.tile_in(kk, self.j0 + j, self.slot as u64)
         };
-        Some(at.map(|(ch, off)| {
+        Some(at.map_err(u32::from).map(|(ch, off)| {
             [
                 super::op::READ,
                 ch,

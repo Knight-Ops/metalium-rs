@@ -50,6 +50,7 @@ pub const STATE_RESET_EN_ADDR32: u16 = crate::cfg::generated::alu::STATE_RESET_E
 /// (`SETC16.md`: `if (CfgIndex >= THD_STATE_SIZE) UndefinedBehavior()`).
 pub const THREAD_CONFIG_INDEX_LIMIT: u32 = crate::cfg::THD_STATE_SIZE;
 
+/// Why a backend-configuration, wait or scalar-unit instruction was refused.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum EncodeError {
     /// Memory data registers must not alias address or offset registers.
@@ -102,29 +103,8 @@ pub enum EncodeError {
     },
     /// A `WRCFG` aimed at `STATE_RESET_EN`, which would zero most of `Config`.
     WouldResetConfig,
-    /// A field value too large for its bit width, as the generated layer saw it.
-    FieldTooLarge {
-        name: &'static str,
-        value: u32,
-        bits: u32,
-    },
-}
-
-impl EncodeError {
-    pub(crate) const fn from_isa(e: isa::EncodeError) -> Self {
-        match e {
-            isa::EncodeError::FieldTooLarge {
-                field,
-                value,
-                width,
-                ..
-            } => EncodeError::FieldTooLarge {
-                name: field,
-                value,
-                bits: width as u32,
-            },
-        }
-    }
+    /// A value too large for its field.
+    Field(isa::EncodeError),
 }
 
 impl core::fmt::Display for EncodeError {
@@ -180,12 +160,12 @@ impl core::fmt::Display for EncodeError {
                  GLOBAL_CFGREG_BASE_ADDR32 (BackendConfiguration.md), not just \
                  the field asked for"
             ),
-            EncodeError::FieldTooLarge { name, value, bits } => {
-                write!(f, "{name} = {value} does not fit in {bits} bits")
-            }
+            EncodeError::Field(e) => write!(f, "{e}"),
         }
     }
 }
+
+impl core::error::Error for EncodeError {}
 
 pub(crate) const fn check_gpr(index: u32) -> Result<(), EncodeError> {
     if index < GPR_COUNT {
@@ -206,11 +186,11 @@ pub const fn set_gpr(gpr: u32, value: u32) -> Result<[Instruction; 2], EncodeErr
     }
     let low = match encode::setdmareg_immediate(value & 0xFFFF, gpr * 2) {
         Ok(i) => i,
-        Err(e) => return Err(EncodeError::from_isa(e)),
+        Err(e) => return Err(EncodeError::Field(e)),
     };
     let high = match encode::setdmareg_immediate(value >> 16, gpr * 2 + 1) {
         Ok(i) => i,
-        Err(e) => return Err(EncodeError::from_isa(e)),
+        Err(e) => return Err(EncodeError::Field(e)),
     };
     Ok([low, high])
 }
@@ -263,7 +243,7 @@ pub const fn write_word(gpr: u32, addr32: u16) -> Result<Instruction, EncodeErro
     }
     match encode::wrcfg(gpr, 0, addr32 as u32) {
         Ok(i) => Ok(i),
-        Err(e) => Err(EncodeError::from_isa(e)),
+        Err(e) => Err(EncodeError::Field(e)),
     }
 }
 
@@ -287,7 +267,7 @@ pub const fn reset_config(gpr: u32) -> Result<[Instruction; 4], EncodeError> {
     };
     let reset = match encode::wrcfg(gpr, 0, STATE_RESET_EN_ADDR32 as u32) {
         Ok(i) => i,
-        Err(e) => return Err(EncodeError::from_isa(e)),
+        Err(e) => return Err(EncodeError::Field(e)),
     };
     let wait = match stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY) {
         Ok(i) => i,
@@ -323,7 +303,7 @@ pub const fn write_span(gpr: u32, span: ConfigSpan) -> Result<Instruction, Encod
     }
     match encode::wrcfg(gpr, 1, index) {
         Ok(i) => Ok(i),
-        Err(e) => Err(EncodeError::from_isa(e)),
+        Err(e) => Err(EncodeError::Field(e)),
     }
 }
 
@@ -373,7 +353,7 @@ pub const fn set_thread_entry(addr32: u16, value: u16) -> Result<Instruction, En
     }
     match encode::setc16(addr32 as u32, value as u32) {
         Ok(i) => Ok(i),
-        Err(e) => Err(EncodeError::from_isa(e)),
+        Err(e) => Err(EncodeError::Field(e)),
     }
 }
 
@@ -633,7 +613,7 @@ pub mod cond {
 pub const fn stallwait(block_mask: u32, condition_mask: u32) -> Result<Instruction, EncodeError> {
     match encode::stallwait(block_mask, condition_mask) {
         Ok(i) => Ok(i),
-        Err(e) => Err(EncodeError::from_isa(e)),
+        Err(e) => Err(EncodeError::Field(e)),
     }
 }
 
@@ -772,7 +752,7 @@ pub fn read_word(result_gpr: u32, addr32: u16) -> Result<[Instruction; 2], Encod
         });
     }
     Ok([
-        encode::rdcfg(result_gpr, addr32.into()).map_err(EncodeError::from_isa)?,
+        encode::rdcfg(result_gpr, addr32.into()).map_err(EncodeError::Field)?,
         stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY)?,
     ])
 }
@@ -816,7 +796,7 @@ pub fn modify_word(
             .mask_width(width - 1)
             .rotate_amt(rotation)
             .encode()
-            .map_err(EncodeError::from_isa)?,
+            .map_err(EncodeError::Field)?,
         stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY)?,
     ])
 }

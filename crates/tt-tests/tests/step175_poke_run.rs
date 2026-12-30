@@ -134,7 +134,7 @@ fn a_malformed_run_is_refused_by_the_host_and_by_the_tile() {
             let t = m.tile();
             let r = m.enqueue(d, &w, &rec);
             assert!(
-                matches!(r, Err(DmError::Invalid(c)) if c == code),
+                matches!(r, Err(DmError::Invalid(e)) if e.word() == code),
                 "the host took {what}: {r:?}"
             );
             // Past the host's check, with the words it names poisoned: the tile refuses
@@ -173,7 +173,10 @@ fn the_writer_refuses_a_run() {
         let rec = record::poke_run(at, &values);
         assert!(!Mover::NC.permits(record::POKE_RUN));
         let e = m.enqueue(d, &w, &rec).unwrap_err();
-        assert!(matches!(e, DmError::Invalid(dm::error::DIRECTION)), "{e}");
+        assert!(
+            matches!(e, DmError::Invalid(dm::MoverError::DIRECTION)),
+            "{e}"
+        );
         let n = m.enqueue_raw(d, &w, &rec).unwrap();
         let got = m.wait_for(d, &w, n);
         assert!(

@@ -1,16 +1,16 @@
 //! Op records: a whole op's mover work in a few list entries, expanded on the
 //! tile.
 //!
-//! A plain list entry ([`super::Entry`]) moves or computes one tile, so a list
-//! is as long as the op is big, and its bytes -- not the round trips -- were
-//! what a GDDR op spent its host time on (the host's MMIO is uncached here,
-//! `docs/learnings/ttsim-divergence.md` measurement M). A record names the tensors
-//! instead ([`TensorRef`]: a handful of words for any size) and what to do with
-//! them, and [`expand`] produces the entries the host used to send, one at a
-//! time, for the mover to run as it ran them. The host expands every record
+//! A plain list entry ([`super::Entry`]) moves or computes one tile, so a list is
+//! as long as the op is big, and writing its bytes, not the round trips, is what
+//! such a list costs the host (its MMIO is uncached,
+//! `docs/learnings/ttsim-divergence.md` measurement M). A record names the
+//! tensors instead ([`TensorRef`]: a handful of words for any size) and what to
+//! do with them, and [`expand`] produces the entries of the plain list, one at a
+//! time, for the mover to run as it runs any other. The host expands every record
 //! first too, so a record the mover would refuse is refused before it crosses
-//! PCIe -- and `tt_kernels::tensor`'s tests hold the expansion to the list
-//! builders it replaced, entry for entry.
+//! PCIe -- and `tt_kernels::tensor`'s tests hold the expansion to plain list
+//! builders, entry for entry.
 //!
 //! A record is a header entry, whose first word is one of the record ops
 //! below, followed by two entries per tensor; [`len`] says how many entries in
@@ -35,7 +35,7 @@ pub use rows::*;
 pub use runs::*;
 pub use tensor_ref::*;
 
-use super::{error, op, BF16_TILE_SLOT, TILE_DATA, TILE_SLOT};
+use super::{error, op, MoverError, BF16_TILE_SLOT, TILE_DATA, TILE_SLOT};
 #[cfg(test)]
 use super::{Entry, Mover};
 
@@ -62,9 +62,9 @@ pub enum Direction {
 /// for long.
 pub const MAX_EXTENT: u32 = 1 << 16;
 
-fn extent(v: u32) -> Result<u32, u32> {
+fn extent(v: u32) -> Result<u32, MoverError> {
     if v == 0 || v > MAX_EXTENT {
-        Err(super::error::LENGTH)
+        Err(MoverError::LENGTH)
     } else {
         Ok(v)
     }

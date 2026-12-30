@@ -1,7 +1,7 @@
 //! Why a mover's operation failed.
 
 use tt_device::TransportError;
-use tt_isa::dm::{self};
+use tt_isa::dm::{self, MoverError};
 
 use super::WriteNoc;
 
@@ -12,9 +12,8 @@ use super::DataMover;
 #[derive(Debug)]
 pub enum DmError {
     Transport(TransportError),
-    /// A descriptor the mover would refuse, refused here first, with its
-    /// `tt_isa::dm::error` code.
-    Invalid(u32),
+    /// A descriptor the mover would refuse, refused here first, as it would be.
+    Invalid(MoverError),
     /// The mover refused the descriptor with this code.
     Mover(u32),
     /// Not finished within the deadline. `stuck`: what the list it waited on held and the tile's
@@ -75,11 +74,7 @@ impl std::fmt::Display for DmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DmError::Transport(e) => write!(f, "{e}"),
-            DmError::Invalid(c) => write!(
-                f,
-                "descriptor refused before submission (code {c}, {})",
-                tt_isa::dm::error::name(*c)
-            ),
+            DmError::Invalid(e) => write!(f, "descriptor refused before submission ({e})"),
             DmError::Mover(c) => write!(
                 f,
                 "the data mover refused the descriptor (code {c}, {})",

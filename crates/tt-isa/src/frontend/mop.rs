@@ -57,6 +57,8 @@ impl core::fmt::Display for MopError {
     }
 }
 
+impl core::error::Error for MopError {}
+
 /// Template 1: `outer` times, `start`, then `inner` loop ops (alternating
 /// `loop_op` and `loop_op1` when there is one, which doubles the count), the
 /// last of them replaced by `last_of_last` on the final outer iteration and by

@@ -120,7 +120,7 @@ fn the_mover_tilizes_and_untilizes_a_ragged_band() {
         ] {
             let e = m.enqueue(d, &w, &[bad]).unwrap_err();
             assert!(
-                matches!(e, DmError::Invalid(c) if c == code),
+                matches!(e, DmError::Invalid(e) if e.word() == code),
                 "{bad:x?}: {e}"
             );
         }

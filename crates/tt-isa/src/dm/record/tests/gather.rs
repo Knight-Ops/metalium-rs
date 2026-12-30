@@ -266,7 +266,7 @@ fn a_prefetch_cursor_reads_what_the_expansion_does() {
                             Some(Err(code)) => break Err(code),
                         }
                     },
-                    Err(&mut code) => Err(code),
+                    Err(e) => Err(e.word()),
                 };
                 assert_eq!(walked, expanded, "{flags:#x} kt {kt} cols {cols}");
                 if expanded.is_ok() {
@@ -321,7 +321,7 @@ fn a_prefetch_cursor_reads_what_the_expansion_does() {
         ];
         let expanded = expand_reads(&rec, |_| 0, |_| Ok(()));
         assert!(expanded.is_err(), "{flags:#x}");
-        let walked = PrefetchCursor::new(&rec).and_then(|c| {
+        let walked = PrefetchCursor::new(&rec).map_err(u32::from).and_then(|c| {
             let mut c = c.expect("its");
             c.next().transpose().map(|_| ())
         });

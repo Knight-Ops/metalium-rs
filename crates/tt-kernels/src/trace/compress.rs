@@ -9,7 +9,7 @@ use super::op_record::Composition;
 
 /// Compress repeating B-mover sequences in `entries` into chunk-local `op::LOOP` blocks,
 /// calling `on_verbatim(old_entry_idx, new_entry_idx)` for each item emitted unlooped.
-/// Every emitted loop expands bit-for-bit to the original entries via `dm::expand_loop`.
+/// Every emitted loop expands bit-for-bit to the original entries ([`dm::LoopBlock::each`]).
 fn compress_loops_with(
     entries: &[[u32; 8]],
     mut on_verbatim: impl FnMut(usize, usize),
@@ -209,8 +209,8 @@ fn compress_loops_with(
             }
             out.extend_from_slice(&entries[start0..start0 + body_len]);
             debug_assert!(
-                dm::validate_loop(&out[block_start..]).is_ok(),
-                "compressed loop failed dm::validate_loop"
+                dm::LoopBlock::decode(&out[block_start..]).is_ok(),
+                "compressed loop is not one the mover runs"
             );
             idx += reps * k;
         } else {

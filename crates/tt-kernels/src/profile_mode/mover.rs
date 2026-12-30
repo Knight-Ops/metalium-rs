@@ -104,7 +104,7 @@ pub type Moves = [u32; Move::COUNT];
 pub enum Soft {
     /// Tiles read into the scratch slot, then rearranged value by value into theirs
     /// (`READ_TRANSPOSED`, `READ_BROADCAST_COL`, and what records expand to them: a `READ_RUN`
-    /// with bit 3, a gather's transposed F32 operand).
+    /// with `READ_RUN_TRANSPOSED`, a gather's transposed F32 operand).
     Rearranged,
     /// Words or halfwords copied one at a time (`COPY_WORDS`, `COPY_HALFWORDS`: their counts).
     Copied,

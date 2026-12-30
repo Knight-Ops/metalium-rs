@@ -111,8 +111,8 @@ impl Core {
     /// Each local data RAM appears twice. At `MEM_LOCAL_BASE` it is reachable
     /// only by its own core, with two-cycle loads and no contention. Here it is
     /// reachable from any core **and over the NoC**, at eight cycles or worse —
-    /// new in Blackhole, and explicitly intended so that "the host [can] more
-    /// easily initialize the local data RAM, and [debuggers can] more easily
+    /// new in Blackhole, and explicitly intended so that "the host \[can\] more
+    /// easily initialize the local data RAM, and \[debuggers can\] more easily
     /// inspect it" (`README.md`).
     ///
     /// For RISC-V memory ordering the two mappings are *separate memory
