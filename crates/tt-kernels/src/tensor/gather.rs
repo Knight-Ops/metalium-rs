@@ -1,11 +1,17 @@
 //! Rows gathered from tensors into a new one.
 
-use tt_isa::dm::TILE_SLOT;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tt_isa::dm::TILE_DATA;
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
-use super::work::{runs, staging, Step, TransferBatch, Work, TRANSFER_SIDE_MAX};
+use super::work::{runs, staging, Job, Step, TransferBatch, Work, TRANSFER_SIDE_MAX};
 use super::{DramTensor, Elem};
+use crate::job::{
+    face_row, read_bytes, read_face_row, read_part, slot, write_face_row, write_part, Entry,
+};
 
 /// [`gather_rows`]'s source for a row it leaves as its slot held it (nothing read).
 pub const GATHER_HOLE: usize = usize::MAX;
@@ -17,45 +23,46 @@ pub const GATHER_HOLE: usize = usize::MAX;
 /// over them finds nothing to refill (`Session::meet`'s `fill-pad list`). On (kept 2026-12-09:
 /// -2.55% one card, -2.4% two); off only for gates comparing the two paths.
 pub fn gather_pad_zero() -> bool {
-    GATHER_PAD_ZERO.load(std::sync::atomic::Ordering::Relaxed)
+    GATHER_PAD_ZERO.load(Ordering::Relaxed)
 }
 
 /// [`gather_pad_zero`] set for this process: gates comparing the two paths. Dev-facing.
 #[doc(hidden)]
 pub fn set_gather_pad_zero(on: bool) {
-    GATHER_PAD_ZERO.store(on, std::sync::atomic::Ordering::Relaxed);
+    GATHER_PAD_ZERO.store(on, Ordering::Relaxed);
 }
 
-static GATHER_PAD_ZERO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static GATHER_PAD_ZERO: AtomicBool = AtomicBool::new(true);
 
-static PROBE_GATHER_PAD_SKIP: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static PROBE_GATHER_PAD_SKIP: AtomicBool = AtomicBool::new(false);
 
 /// A negative control for gates: [`gather_rows`] reads no zeros into its padding rows, though the
 /// session still declares them zero ([`gather_pad_zero`]), so a product over the gathered rows
 /// sums what the slot held. **Results wrong.** Process-wide; never for real work.
 #[doc(hidden)]
 pub fn probe_gather_pad_skip(on: bool) {
-    PROBE_GATHER_PAD_SKIP.store(on, std::sync::atomic::Ordering::Relaxed);
+    PROBE_GATHER_PAD_SKIP.store(on, Ordering::Relaxed);
 }
 
-/// The padding of a tile whose first `rows` rows are data (`0 < rows < 32`), as byte ranges
-/// `(offset from TILE_DATA, length)`: a row is two 64-byte face-rows, 1,024 bytes apart, and a
-/// face's rows are contiguous, so rows `rows..32` are the tails of two faces and, below row 16,
-/// the whole of the lower two (one range: faces 2 and 3 are adjacent).
-fn pad_row_ranges(rows: usize) -> Vec<(u64, u32)> {
+/// The padding of a tile whose first `rows` rows are data (`0 < rows < 32`), as bytes of its slot: a
+/// row is two 64-byte face-rows, 1,024 bytes apart, and a face's rows are contiguous, so rows
+/// `rows..32` are the tails of two faces and, below row 16, the whole of the lower two (one range:
+/// faces 2 and 3 are adjacent).
+fn pad_row_ranges(rows: usize) -> Vec<Range<u64>> {
     debug_assert!(rows > 0 && rows < 32);
-    let (face, r) = if rows < 16 { (0, rows) } else { (2, rows - 16) };
-    let tail = (1024 - r * 64) as u32;
-    let mut ranges = vec![
-        ((face * 1024 + r * 64) as u64, tail),
-        (((face + 1) * 1024 + r * 64) as u64, tail),
-    ];
-    if face == 0 {
-        ranges.push((2048, 2048));
+    let half = |h| face_row(rows, h)..face_row(rows / 16 * 16, h) + FACE;
+    let mut ranges = vec![half(0), half(1)];
+    if rows < 16 {
+        ranges.push(face_row(16, 0)..face_row(16, 0) + 2 * FACE);
     }
     ranges
 }
+
+/// Bytes of a face: 16 rows of 16 datums.
+const FACE: u64 = 1024;
+
+/// The datums of a tile slot.
+const DATUMS: Range<u64> = TILE_DATA..TILE_DATA + 4 * FACE;
 
 /// The `sources` a row gather's `rows` read from, each once (a [`GATHER_HOLE`] reads none).
 fn row_sources<'a>(sources: &[&'a DramTensor], rows: &[(usize, usize)]) -> Vec<&'a DramTensor> {
@@ -106,53 +113,8 @@ pub fn gather_rows(
     units: usize,
     zero: Option<&DramTensor>,
 ) -> Result<Work> {
-    use tt_isa::dm::{op, TILE_DATA};
-    const GROUP: usize = 64;
-    let Some(first) = sources.first() else {
-        return Err(TensorError::Shape("a row gather with no source".into()));
-    };
-    let elem = first.elem;
-    for (k, t) in sources.iter().enumerate() {
-        if t.cols != cols || t.elem != elem {
-            return Err(TensorError::Shape(format!(
-                "a row gather's source {k} is [{}, {}] {:?}, not [_, {cols}] {elem:?}",
-                t.rows, t.cols, t.elem
-            )));
-        }
-    }
-    if rows.is_empty() || cols == 0 {
-        return Err(TensorError::Shape("a row gather of nothing".into()));
-    }
-    if let Some((i, &(k, r))) = rows
-        .iter()
-        .enumerate()
-        .find(|(_, &(k, r))| k != GATHER_HOLE && (k >= sources.len() || r >= sources[k].rows))
-    {
-        return Err(TensorError::Shape(format!(
-            "a row gather's row {i} names row {r} of source {k}, which has none"
-        )));
-    }
-    if let Some(z) = zero {
-        if z.cols != cols || z.elem != elem || z.rows != 1 || matches!(elem, Elem::Packed(_)) {
-            return Err(TensorError::Shape(format!(
-                "a row gather's zero row is [{}, {}] {:?}, not [1, {cols}] {elem:?}",
-                z.rows, z.cols, z.elem
-            )));
-        }
-    }
-    // The padding rows' ranges in an edge tile, read from `zero` (none: whole tiles, or no `zero`,
-    // or the negative control's skip).
-    let pad = match zero {
-        Some(_)
-            if rows.len() % 32 != 0
-                && !PROBE_GATHER_PAD_SKIP.load(std::sync::atomic::Ordering::Relaxed) =>
-        {
-            pad_row_ranges(rows.len() % 32)
-        }
-        _ => Vec::new(),
-    };
-    // What the padding is read from: only where there are ranges to read.
-    let zero = zero.filter(|_| !pad.is_empty());
+    let elem = check_gather(sources, rows, cols, zero)?;
+    let padding = zero.and_then(|z| Padding::of(rows.len(), z));
     let stage = staging("row gather slots", GROUP)?;
     if stage % tt_isa::dram::ALIGN != 0 {
         return Err(TensorError::Shape(
@@ -160,279 +122,359 @@ pub fn gather_rows(
         ));
     }
     let out = DramTensor::alloc_elem(alloc, rows.len(), cols, elem)?;
+    let gather = RowGather {
+        sources,
+        rows,
+        padding,
+        out: &out,
+        stage,
+    };
     let [ort, oct] = out.grid();
-    let face_row =
-        |r: usize, h: usize| TILE_DATA + (((r / 16) * 2 + h) * 1024 + (r % 16) * 64) as u64;
-    if ort * oct < units {
-        // Fewer output tiles than units (a stacked product's `[heads, n]`): a tile's 32 rows on
-        // one unit would cost it 64 entries. Dealt by rows instead, each a read of its two face
-        // rows (1,024 bytes apart in any tile, so one 1,088-byte read lands both where the
-        // output row's go) into a slot of its own, and two 64-byte writes into place.
-        // An item `(i, oj, k, sr)`; `k` `GATHER_HOLE` with `i` past the rows: the padding of
-        // column `oj`'s edge tile, zeroed after the column's rows.
-        let items: Vec<(usize, usize, usize, usize)> = (0..oct)
-            .flat_map(|oj| {
-                rows.iter()
-                    .enumerate()
-                    .filter(|(_, &(k, _))| k != GATHER_HOLE)
-                    .map(move |(i, &(k, sr))| (i, oj, k, sr))
-                    .chain(zero.map(|_| (rows.len(), oj, GATHER_HOLE, 0)))
+    let jobs = match ort * oct < units {
+        true => gather.jobs_by_row(units),
+        false => gather.jobs_by_tile(units),
+    };
+    let desc = gather_desc(sources, rows, gather.padding.map(|p| p.zero), &out);
+    Ok(Work { out, jobs, desc })
+}
+
+/// The staging slots of a unit.
+const GROUP: usize = 64;
+
+/// Refuse sources that are not of `cols` columns and one datum kind, rows they do not have, and a zero
+/// row of another shape or kind. The kind.
+fn check_gather(
+    sources: &[&DramTensor],
+    rows: &[(usize, usize)],
+    cols: usize,
+    zero: Option<&DramTensor>,
+) -> Result<Elem> {
+    let refuse = |why: String| Err(TensorError::Shape(why));
+    let Some(first) = sources.first() else {
+        return refuse("a row gather with no source".into());
+    };
+    let elem = first.elem;
+    for (k, t) in sources.iter().enumerate() {
+        if t.cols != cols || t.elem != elem {
+            return refuse(format!(
+                "a row gather's source {k} is [{}, {}] {:?}, not [_, {cols}] {elem:?}",
+                t.rows, t.cols, t.elem
+            ));
+        }
+    }
+    if rows.is_empty() || cols == 0 {
+        return refuse("a row gather of nothing".into());
+    }
+    let has = |k: usize, r: usize| k == GATHER_HOLE || sources.get(k).is_some_and(|t| r < t.rows);
+    if let Some((i, &(k, r))) = rows.iter().enumerate().find(|(_, &(k, r))| !has(k, r)) {
+        return refuse(format!(
+            "a row gather's row {i} names row {r} of source {k}, which has none"
+        ));
+    }
+    if let Some(z) = zero {
+        if z.cols != cols || z.elem != elem || z.rows != 1 || matches!(elem, Elem::Packed(_)) {
+            return refuse(format!(
+                "a row gather's zero row is [{}, {}] {:?}, not [1, {cols}] {elem:?}",
+                z.rows, z.cols, z.elem
+            ));
+        }
+    }
+    Ok(elem)
+}
+
+/// The zeros of the last tile row's padding rows.
+struct Padding<'a> {
+    /// What they are read from.
+    zero: &'a DramTensor,
+    /// Where they lie in an edge tile's slot.
+    parts: Vec<Range<u64>>,
+}
+
+impl<'a> Padding<'a> {
+    /// That of `rows` rows, if any are padding (and the negative control does not skip them).
+    fn of(rows: usize, zero: &'a DramTensor) -> Option<Self> {
+        let skipped = PROBE_GATHER_PAD_SKIP.load(Ordering::Relaxed);
+        (rows % 32 != 0 && !skipped).then(|| Padding {
+            zero,
+            parts: pad_row_ranges(rows % 32),
+        })
+    }
+
+    /// The zeros of an edge tile of column `column` read to its slot at `to`, the first of them the
+    /// `turn`-th read of its list.
+    fn read(&self, column: usize, turn: usize, to: u64) -> impl Iterator<Item = Entry> + '_ {
+        let from = self.zero.tile(0, column);
+        let parts = self.parts.iter().enumerate();
+        parts.map(move |(n, part)| read_part(from, part.clone(), turn + n, to))
+    }
+}
+
+/// One [`gather_rows`].
+struct RowGather<'a> {
+    sources: &'a [&'a DramTensor],
+    /// Each output row's source, and the row of it.
+    rows: &'a [(usize, usize)],
+    padding: Option<Padding<'a>>,
+    out: &'a DramTensor,
+    /// The first of [`GROUP`] slots.
+    stage: u64,
+}
+
+/// What a unit gathers of an output column where rows are dealt.
+#[derive(Clone, Copy)]
+enum Dealt<'a> {
+    /// Output row `to`, from a source's row.
+    Row { to: usize, from: (usize, usize) },
+    /// The zeros of the edge tile's padding.
+    Padding(&'a Padding<'a>),
+}
+
+impl RowGather<'_> {
+    /// Fewer output tiles than units (a stacked product's `[heads, n]`): a tile's 32 rows on one unit
+    /// would cost it 64 entries. Dealt by rows instead, a column's padding after its rows.
+    fn jobs_by_row(&self, units: usize) -> Vec<Job> {
+        let columns = self.out.grid()[1];
+        let items: Vec<(usize, Dealt)> = (0..columns)
+            .flat_map(|column| {
+                let rows = self.rows.iter().enumerate();
+                rows.filter(|(_, from)| from.0 != GATHER_HOLE)
+                    .map(|(to, &from)| Dealt::Row { to, from })
+                    .chain(self.padding.as_ref().map(Dealt::Padding))
+                    .map(move |item| (column, item))
             })
             .collect();
         let per = items.len().div_ceil(units).clamp(GATHER_DEAL_ROWS, GROUP);
-        let jobs = items
-            .chunks(per)
-            .map(|chunk| {
-                let (mut read, mut write) = (Vec::new(), Vec::new());
-                // The slot the unit's zeros are read into, once: every column's are alike.
-                let mut zeros: Option<u64> = None;
-                for (q, &(i, oj, k, sr)) in chunk.iter().enumerate() {
-                    if let (GATHER_HOLE, Some(zero)) = (k, zero) {
-                        let to = out.tile(ort - 1, oj);
-                        let slot = *zeros.get_or_insert_with(|| {
-                            let (from, slot) = (zero.tile(0, oj), stage + q as u64 * TILE_SLOT);
-                            for (z, &(off, len)) in pad.iter().enumerate() {
-                                read.push([
-                                    op::READ,
-                                    from.channel().index() as u32,
-                                    (z % tt_isa::dram::PORTS as usize) as u32,
-                                    (from.offset() + TILE_DATA + off) as u32,
-                                    (slot + TILE_DATA + off) as u32,
-                                    len,
-                                    0,
-                                    0,
-                                ]);
-                            }
-                            slot
-                        });
-                        for &(off, len) in &pad {
-                            write.push([
-                                op::WRITE,
-                                to.channel().index() as u32,
-                                0,
-                                (to.offset() + TILE_DATA + off) as u32,
-                                (slot + TILE_DATA + off) as u32,
-                                len,
-                                0,
-                                0,
-                            ]);
-                        }
-                        continue;
-                    }
-                    let (from, slot) = (sources[k].tile(sr / 32, oj), stage + q as u64 * TILE_SLOT);
-                    let r = i % 32;
-                    read.push([
-                        op::READ,
-                        from.channel().index() as u32,
-                        (q % tt_isa::dram::PORTS as usize) as u32,
-                        (from.offset() + face_row(sr % 32, 0)) as u32,
-                        (slot + face_row(r, 0)) as u32,
-                        1024 + 64,
-                        0,
-                        0,
-                    ]);
-                    let to = out.tile(i / 32, oj);
-                    for h in 0..2 {
-                        write.push([
-                            op::WRITE,
-                            to.channel().index() as u32,
-                            0,
-                            (to.offset() + face_row(r, h)) as u32,
-                            (slot + face_row(r, h)) as u32,
-                            64,
-                            0,
-                            0,
-                        ]);
-                    }
+        let jobs = items.chunks(per).map(|items| self.rows_job(items));
+        jobs.collect()
+    }
+
+    /// The job of `items`, each with its output column. A row is one read of its two face rows (1,024
+    /// bytes apart in any tile, so 1,088 bytes land both where the output row's go) into a slot of its
+    /// own, and two 64-byte writes into place.
+    fn rows_job(&self, items: &[(usize, Dealt)]) -> Job {
+        let (mut read, mut write) = (Vec::new(), Vec::new());
+        // The slot the unit's zeros are read into, once: every column's are alike.
+        let mut zeros: Option<u64> = None;
+        for (n, &(column, item)) in items.iter().enumerate() {
+            let at = slot(self.stage, n);
+            match item {
+                Dealt::Row { to, from: (k, r) } => {
+                    let from = self.sources[k].tile(r / 32, column);
+                    let both = face_row(r % 32, 0)..face_row(r % 32, 1) + 64;
+                    read.push(read_bytes(from, both, n, at + face_row(to % 32, 0)));
+                    let tile = self.out.tile(to / 32, column);
+                    write.extend([0, 1].map(|half| {
+                        let place = [to % 32, half];
+                        write_face_row(at + face_row(to % 32, half), tile, place)
+                    }));
                 }
+                Dealt::Padding(padding) => {
+                    let at = *zeros.get_or_insert_with(|| {
+                        read.extend(padding.read(column, 0, at));
+                        at
+                    });
+                    let to = self.out.tile(self.out.grid()[0] - 1, column);
+                    write.extend((padding.parts.iter()).map(|p| write_part(at, to, p.clone(), 0)));
+                }
+            }
+        }
+        vec![Step::Transfer {
+            what: "row gather list",
+            depth: 1,
+            batches: vec![TransferBatch { read, write }],
+        }]
+    }
+
+    /// Each output tile is built in a staging slot by B and written out by NC, a batch of tiles a
+    /// credit, two batches alternating halves of the staging so NC writes one out while B reads the
+    /// next ([`TileBatches`]).
+    fn jobs_by_tile(&self, units: usize) -> Vec<Job> {
+        let [ort, oct] = self.out.grid();
+        let tile_rows: Vec<TileRow> = self.tile_rows();
+        // Where tile rows repeat, a unit takes a column's tiles together, so its batches find them
+        // staged; else row by row, as the output lies.
+        let repeats = tile_rows.iter().enumerate().any(|(oi, r)| r.like != oi);
+        let tile_at = |t: usize| match repeats {
+            true => [t % ort, t / ort],
+            false => [t / oct, t % oct],
+        };
+        runs(ort * oct, units, GROUP)
+            .into_iter()
+            .map(|run| {
+                let mut batches = TileBatches::new(self, &tile_rows);
+                run.for_each(|t| batches.push(tile_at(t)));
                 vec![Step::Transfer {
                     what: "row gather list",
-                    depth: 1,
-                    batches: vec![TransferBatch { read, write }],
+                    depth: 2,
+                    batches: batches.finish(),
                 }]
             })
-            .collect();
-        let desc = gather_desc(sources, rows, zero, &out);
-        return Ok(Work { out, jobs, desc });
+            .collect()
     }
-    // Each output tile is built in a staging slot by B and written out by NC, a batch of tiles a
-    // credit, two batches alternating halves of the staging so NC writes one out while B reads the
-    // next. A tile takes the cheapest of three ways to the same bytes:
-    // - a slot of its batch already holds the same rows of the same tile column (a broadcast's
-    //   repeated tile): nothing is read, and NC writes that slot again;
-    // - its 32 rows are one aligned source tile's, in order (a broadcast of whole tiles): one read
-    //   of the tile's data brings all 64 face rows;
-    // - else a read a face row (two a row), and the edge tile's padding zeros.
-    // A batch's sides must each fit a packet's side, and its slots half the staging.
-    const SIDE: usize = TRANSFER_SIDE_MAX - 2;
-    const HALF: usize = GROUP / 2;
-    const _: () = assert!(64 + 3 <= SIDE);
-    // Packed tiles are not laid out as 32-bit face rows: their tiles are never read whole here.
-    let whole_tiles = !matches!(elem, Elem::Packed(_));
-    // Output tile rows whose rows are alike (the same sources, and both or neither the edge tile
-    // row), each named by the first such row: every column's tiles there are the same bytes.
-    let class: Vec<usize> = {
-        // A tile row's rows and whether it is the edge row: its key.
-        type TileRow<'a> = (&'a [(usize, usize)], bool);
-        let mut first: std::collections::HashMap<TileRow, usize> = Default::default();
+
+    /// The rows of output tile row `oi`.
+    fn rows_of(&self, oi: usize) -> &[(usize, usize)] {
+        &self.rows[oi * 32..(oi * 32 + 32).min(self.rows.len())]
+    }
+
+    /// The padding of output tile row `oi`, if it has any.
+    fn padding_of(&self, oi: usize) -> Option<&Padding<'_>> {
+        let edge = oi + 1 == self.out.grid()[0];
+        self.padding.as_ref().filter(|_| edge)
+    }
+
+    /// What the tiles of each output tile row have in common.
+    fn tile_rows(&self) -> Vec<TileRow> {
+        let ort = self.out.grid()[0];
+        // By a tile row's rows and whether it is the edge row.
+        let mut first = std::collections::HashMap::new();
         (0..ort)
-            .map(|oi| {
-                let key = (
-                    &rows[oi * 32..(oi * 32 + 32).min(rows.len())],
-                    oi == ort - 1,
-                );
-                *first.entry(key).or_insert(oi)
+            .map(|oi| TileRow {
+                like: *first.entry((self.rows_of(oi), oi + 1 == ort)).or_insert(oi),
+                whole: self.whole_source(oi),
             })
             .collect()
-    };
-    // The source tile output tile row `oi` reads whole, if its rows are one, in order:
-    // `(source, tile row)`.
-    let whole: Vec<Option<(usize, usize)>> = (0..ort)
-        .map(|oi| {
-            let tile = &rows[oi * 32..(oi * 32 + 32).min(rows.len())];
-            let (k, sr) = *tile.first()?;
-            (whole_tiles
-                && tile.len() == 32
-                && k != GATHER_HOLE
-                && sr % 32 == 0
-                && tile
-                    .iter()
-                    .enumerate()
-                    .all(|(r, &(kr, s))| kr == k && s == sr + r))
-            .then_some((k, sr / 32))
-        })
-        .collect();
-    // Where tile rows repeat, a unit takes a column's tiles together, so its batches find them
-    // staged; else row by row, as the output lies.
-    let distinct = class.iter().enumerate().filter(|&(oi, &c)| c == oi).count();
-    let by_column = distinct < ort;
-    let tile_at = |t: usize| {
-        if by_column {
-            (t % ort, t / ort)
-        } else {
-            (t / oct, t % oct)
-        }
-    };
-    let mut jobs = Vec::new();
-    for run in runs(ort * oct, units, GROUP) {
-        let mut batches: Vec<TransferBatch> = Vec::new();
-        // The open batch: its two sides, and what its slots hold, `(class, column)` in slot order.
-        let mut read = Vec::new();
-        let mut write = Vec::new();
-        let mut staged: Vec<(usize, usize)> = Vec::new();
-        let mut n = 0u32;
-        for t in run {
-            let (oi, oj) = tile_at(t);
-            let key = (class[oi], oj);
-            let held = staged.contains(&key);
-            let reads = match (held, whole[oi]) {
-                (true, _) => 0,
-                (false, Some(_)) => 1,
-                (false, None) => {
-                    let edge = if oi == ort - 1 && zero.is_some() {
-                        pad.len()
-                    } else {
-                        0
-                    };
-                    2 * 32usize.min(rows.len() - oi * 32) + edge
-                }
-            };
-            if !held && staged.len() == HALF || read.len() + reads > SIDE || write.len() + 1 > SIDE
-            {
-                batches.push(TransferBatch {
-                    read: std::mem::take(&mut read),
-                    write: std::mem::take(&mut write),
-                });
-                staged.clear();
-                n = 0;
-            }
-            let first_slot = stage + (batches.len() % 2 * HALF) as u64 * TILE_SLOT;
-            let at = match staged.iter().position(|&s| s == key) {
-                Some(at) => at,
-                None => {
-                    staged.push(key);
-                    let slot = first_slot + (staged.len() - 1) as u64 * TILE_SLOT;
-                    if let Some((src, ti)) = whole[oi] {
-                        let from = sources[src].tile(ti, oj);
-                        read.push([
-                            op::READ,
-                            from.channel().index() as u32,
-                            n % tt_isa::dram::PORTS as u32,
-                            (from.offset() + TILE_DATA) as u32,
-                            (slot + TILE_DATA) as u32,
-                            4096,
-                            0,
-                            0,
-                        ]);
-                        n += 1;
-                    } else {
-                        for r in 0..32.min(rows.len() - oi * 32) {
-                            let (src, sr) = rows[oi * 32 + r];
-                            if src == GATHER_HOLE {
-                                continue;
-                            }
-                            let from = sources[src].tile(sr / 32, oj);
-                            for h in 0..2 {
-                                read.push([
-                                    op::READ,
-                                    from.channel().index() as u32,
-                                    n % tt_isa::dram::PORTS as u32,
-                                    (from.offset() + face_row(sr % 32, h)) as u32,
-                                    (slot + face_row(r, h)) as u32,
-                                    64,
-                                    0,
-                                    0,
-                                ]);
-                                n += 1;
-                            }
-                        }
-                        if oi == ort - 1 {
-                            if let Some(zero) = zero {
-                                // The edge tile's padding rows, zeros from the kept row.
-                                let from = zero.tile(0, oj);
-                                for &(off, len) in &pad {
-                                    read.push([
-                                        op::READ,
-                                        from.channel().index() as u32,
-                                        n % tt_isa::dram::PORTS as u32,
-                                        (from.offset() + TILE_DATA + off) as u32,
-                                        (slot + TILE_DATA + off) as u32,
-                                        len,
-                                        0,
-                                        0,
-                                    ]);
-                                    n += 1;
-                                }
-                            }
-                        }
-                    }
-                    staged.len() - 1
-                }
-            };
-            let slot = first_slot + at as u64 * TILE_SLOT;
-            let to = out.tile(oi, oj);
-            write.push([
-                op::WRITE,
-                to.channel().index() as u32,
-                write.len() as u32 % tt_isa::dram::PORTS as u32,
-                (to.offset() + TILE_DATA) as u32,
-                (slot + TILE_DATA) as u32,
-                4096,
-                0,
-                0,
-            ]);
-        }
-        if !write.is_empty() {
-            batches.push(TransferBatch { read, write });
-        }
-        jobs.push(vec![Step::Transfer {
-            what: "row gather list",
-            depth: 2,
-            batches,
-        }]);
     }
-    let desc = gather_desc(sources, rows, zero, &out);
-    Ok(Work { out, jobs, desc })
+
+    /// The source, and its tile row, that output tile row `oi` is, if its rows are one, in order.
+    fn whole_source(&self, oi: usize) -> Option<(usize, usize)> {
+        let rows = self.rows_of(oi);
+        let (k, r) = *rows.first()?;
+        // Packed tiles are not laid out as 32-bit face rows: their tiles are never read whole here.
+        let tiles = !matches!(self.out.elem, Elem::Packed(_));
+        let in_order = |(n, &from): (usize, &(usize, usize))| from == (k, r + n);
+        (tiles
+            && rows.len() == 32
+            && k != GATHER_HOLE
+            && r % 32 == 0
+            && rows.iter().enumerate().all(in_order))
+        .then_some((k, r / 32))
+    }
+}
+
+/// An output tile row of a [`RowGather`].
+struct TileRow {
+    /// The first of the output tile rows whose rows are alike (the same sources, and both or neither
+    /// the edge tile row): every column's tiles there are the same bytes.
+    like: usize,
+    /// The source tile row it is a copy of ([`RowGather::whole_source`]).
+    whole: Option<(usize, usize)>,
+}
+
+/// The batches of one unit's output tiles. A tile takes the cheapest of three ways to the same bytes:
+/// - a slot of its batch already holds the same rows of the same tile column (a broadcast's repeated
+///   tile): nothing is read, and NC writes that slot again;
+/// - its 32 rows are one aligned source tile's, in order (a broadcast of whole tiles): one read of the
+///   tile's data brings all 64 face rows;
+/// - else a read a face row (two a row), and the edge tile's padding zeros.
+struct TileBatches<'a> {
+    gather: &'a RowGather<'a>,
+    tile_rows: &'a [TileRow],
+    done: Vec<TransferBatch>,
+    /// The open batch: its two sides, and what its slots hold, `(TileRow::like, column)` in slot order.
+    read: Vec<Entry>,
+    write: Vec<Entry>,
+    staged: Vec<(usize, usize)>,
+}
+
+impl<'a> TileBatches<'a> {
+    /// A batch's sides must each fit a packet's side, and its slots half the staging.
+    const SIDE: usize = TRANSFER_SIDE_MAX - 2;
+    const HALF: usize = GROUP / 2;
+
+    fn new(gather: &'a RowGather<'a>, tile_rows: &'a [TileRow]) -> Self {
+        // A tile read a face row at a time, with its padding, fits a side.
+        const { assert!(64 + 3 <= Self::SIDE) };
+        TileBatches {
+            gather,
+            tile_rows,
+            done: Vec::new(),
+            read: Vec::new(),
+            write: Vec::new(),
+            staged: Vec::new(),
+        }
+    }
+
+    /// Output tile `(oi, oj)` next.
+    fn push(&mut self, [oi, oj]: [usize; 2]) {
+        let key = (self.tile_rows[oi].like, oj);
+        let held = self.staged.contains(&key);
+        let reads = if held { 0 } else { self.reads(oi) };
+        if !held && self.staged.len() == Self::HALF
+            || self.read.len() + reads > Self::SIDE
+            || self.write.len() + 1 > Self::SIDE
+        {
+            self.close();
+        }
+        let at = match self.staged.iter().position(|&s| s == key) {
+            Some(n) => self.slot(n),
+            None => {
+                self.staged.push(key);
+                let at = self.slot(self.staged.len() - 1);
+                self.stage([oi, oj], at);
+                at
+            }
+        };
+        let to = self.gather.out.tile(oi, oj);
+        self.write
+            .push(write_part(at, to, DATUMS, self.write.len()));
+    }
+
+    /// The reads that build a tile of output tile row `oi`, at most.
+    fn reads(&self, oi: usize) -> usize {
+        match self.tile_rows[oi].whole {
+            Some(_) => 1,
+            None => {
+                let padding = self.gather.padding_of(oi).map_or(0, |p| p.parts.len());
+                2 * self.gather.rows_of(oi).len() + padding
+            }
+        }
+    }
+
+    /// Slot `n` of the open batch's half.
+    fn slot(&self, n: usize) -> u64 {
+        slot(self.gather.stage, self.done.len() % 2 * Self::HALF + n)
+    }
+
+    /// Build output tile `(oi, oj)` in the slot at `at`.
+    fn stage(&mut self, [oi, oj]: [usize; 2], at: u64) {
+        let sources = self.gather.sources;
+        if let Some((k, tile_row)) = self.tile_rows[oi].whole {
+            let from = sources[k].tile(tile_row, oj);
+            self.read.push(read_part(from, DATUMS, self.read.len(), at));
+            return;
+        }
+        for (to, &(k, r)) in self.gather.rows_of(oi).iter().enumerate() {
+            if k == GATHER_HOLE {
+                continue;
+            }
+            let from = sources[k].tile(r / 32, oj);
+            for half in 0..2 {
+                let turn = self.read.len();
+                let to = at + face_row(to, half);
+                self.read
+                    .push(read_face_row(from, [r % 32, half], turn, to));
+            }
+        }
+        if let Some(padding) = self.gather.padding_of(oi) {
+            self.read.extend(padding.read(oj, self.read.len(), at));
+        }
+    }
+
+    fn close(&mut self) {
+        self.done.push(TransferBatch {
+            read: std::mem::take(&mut self.read),
+            write: std::mem::take(&mut self.write),
+        });
+        self.staged.clear();
+    }
+
+    fn finish(mut self) -> Vec<TransferBatch> {
+        if !self.write.is_empty() {
+            self.close();
+        }
+        self.done
+    }
 }
 
 /// A row gather's node: the sources its rows read, and the zero row its padding is read from.
