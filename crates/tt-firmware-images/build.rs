@@ -51,6 +51,15 @@ const PROFILE_IMAGES: [&str; 2] = ["counter_probe_b", "dm_b_probe"];
 const TARGET: &str = "riscv32im-unknown-none-elf";
 
 fn main() {
+    // What cargo says of the crate being built: a feature, a `cfg`.
+    let is_set = |name| std::env::var_os(name).is_some();
+    // Miri runs the host's crates on a nightly toolchain, which need not have the firmware's target:
+    // the firmware is built by the pinned one (`rust-toolchain.toml`) all the same.
+    if is_set("CARGO_CFG_MIRI") {
+        for of_nightly in ["RUSTUP_TOOLCHAIN", "CARGO", "RUSTC"] {
+            std::env::remove_var(of_nightly);
+        }
+    }
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let firmware_dir = manifest.parent().unwrap().join("tt-firmware");
     println!("cargo:rerun-if-changed=build.rs");
@@ -65,7 +74,7 @@ fn main() {
     let target_dir = out_dir.join("firmware-target");
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
 
-    let experiment = std::env::var_os("CARGO_FEATURE_TTINSN_EXPERIMENT").is_some();
+    let experiment = is_set("CARGO_FEATURE_TTINSN_EXPERIMENT");
     let mut cmd = Command::new(&cargo);
     cmd.current_dir(&firmware_dir)
         .args(["build", "--release", "--target", TARGET])
@@ -76,7 +85,7 @@ fn main() {
         features.push("ttinsn-experiment");
     }
     // Stamping is compiled in only for profiling (`tt-firmware`'s `profile`).
-    let profile = std::env::var_os("CARGO_FEATURE_PROFILE").is_some();
+    let profile = is_set("CARGO_FEATURE_PROFILE");
     if profile {
         features.push("profile");
     }
