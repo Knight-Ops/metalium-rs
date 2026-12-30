@@ -45,14 +45,14 @@ use crate::job::Entry;
 use crate::tensor::{Job, Result, Reuse, Step, TensorError};
 
 /// The credit word in which a reader counts the strips of `A` its holder has gathered for it.
-pub const READY: u32 = 0;
+pub(crate) const READY: CreditSlot = CreditSlot::new(0);
 /// The credit words in which a holder of `A` counts its readers' copies, one for each slot range
 /// its strips land in (a chain's two halves).
-pub const FREED: [u32; 2] = [1, 2];
+pub(crate) const FREED: [CreditSlot; 2] = [CreditSlot::new(1), CreditSlot::new(2)];
 /// [`READY`] for `B`.
-pub const READY_B: u32 = 3;
+pub(crate) const READY_B: CreditSlot = CreditSlot::new(3);
 /// [`FREED`] for `B`.
-pub const FREED_B: [u32; 2] = [4, 5];
+pub(crate) const FREED_B: [CreditSlot; 2] = [CreditSlot::new(4), CreditSlot::new(5)];
 /// The credit words the pass counts in.
 const WORDS: usize = 6;
 
@@ -171,10 +171,7 @@ impl Operand {
             Operand::A => (READY, FREED),
             Operand::B => (READY_B, FREED_B),
         };
-        Words {
-            ready: CreditSlot::new(ready),
-            freed: freed.map(CreditSlot::new),
-        }
+        Words { ready, freed }
     }
 
     fn other(self) -> Self {
@@ -628,7 +625,7 @@ fn back_to_zero(at: At, total: &[u32; WORDS]) -> Vec<Entry> {
     let mut entries = Vec::new();
     for (word, &n) in (0..).zip(total).filter(|(_, &n)| n > 0) {
         let slot = CreditSlot::new(word);
-        if ![READY, READY_B].contains(&word) {
+        if ![READY, READY_B].contains(&slot) {
             entries.push(slot.wait(n));
         }
         entries.push(slot.take(at, n));

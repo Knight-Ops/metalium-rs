@@ -70,8 +70,8 @@ use workers::{fan, Worker};
 pub const BELL: u32 = 6;
 /// The credit word a neighbour's transfers are counted in, on that neighbour's unit.
 pub const ARRIVED: u32 = 7;
-const _: () = assert!(BELL > crate::tile_op::reuse::FREED_B[1]);
-const _: () = assert!(ARRIVED > crate::tile_op::reuse::FREED_B[1]);
+const _: () = assert!(BELL as usize > crate::tile_op::reuse::FREED_B[1].index());
+const _: () = assert!(ARRIVED as usize > crate::tile_op::reuse::FREED_B[1].index());
 const _: () = assert!(BELL < tt_isa::dm::CREDIT_WORDS && ARRIVED < tt_isa::dm::CREDIT_WORDS);
 
 struct Card<T: Transport> {

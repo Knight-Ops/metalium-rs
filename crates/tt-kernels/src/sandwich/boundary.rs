@@ -25,7 +25,7 @@ pub(super) const ROWS_A_UNIT: usize = 4;
 /// The credit word tile row `i` of a unit's counts its inverses in.
 pub(super) fn ready_word(i: usize) -> CreditSlot {
     use crate::tile_op::reuse::{FREED, READY, READY_B};
-    CreditSlot::new([READY, FREED[0], FREED[1], READY_B][i])
+    [READY, FREED[0], FREED[1], READY_B][i]
 }
 
 /// Hubs a norm has where the sums are sent to them: each half of a tile's rows ([`HALF_ROWS`]) its
@@ -41,7 +41,7 @@ pub(super) fn half_words(half: usize) -> [CreditSlot; 2] {
 /// The credit words a row's hub counts its parts' sums of squares in, the first norm's and the
 /// second's.
 pub(super) fn squares_word(norm: usize) -> CreditSlot {
-    CreditSlot::new(crate::tile_op::reuse::FREED_B[norm])
+    crate::tile_op::reuse::FREED_B[norm]
 }
 
 /// The tile rows each group of `parts` units takes, where `units` make a group at least: as many
