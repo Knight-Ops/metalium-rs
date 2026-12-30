@@ -9,6 +9,7 @@ use super::probes::{
     PROGRAMS_VERIFIED,
 };
 use super::program_bytes::{program_meters_put, program_meters_take};
+use super::unit::running;
 use super::{Session, UNREPAIRED_ROOM};
 use crate::program_cache::ProgramCache;
 use crate::tensor::{Slots, TensorError};
@@ -191,7 +192,7 @@ impl<T: Transport> Session<T> {
                     ))
                 })?;
                 if let crate::program_cache::Placed::Upload(at) = placed {
-                    let w = unit.resident.as_ref().unwrap().window();
+                    let w = running(&unit.resident, unit.tile)?.window();
                     let bytes: Vec<u8> = p.words.iter().flat_map(|w| w.to_le_bytes()).collect();
                     dev.l1_write(w, unit.tile, at, &bytes)?;
                 }
@@ -202,7 +203,7 @@ impl<T: Transport> Session<T> {
             let mut wrong = (!same).then_some("the cache's list of them");
             if verify && same {
                 for p in programs {
-                    let w = unit.resident.as_ref().unwrap().window();
+                    let w = running(&unit.resident, unit.tile)?.window();
                     let mut bytes = vec![0u8; p.words.len() * 4];
                     dev.l1_read(w, unit.tile, p.at, &mut bytes)?;
                     let words = bytes

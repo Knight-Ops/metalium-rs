@@ -35,7 +35,7 @@ impl<T: Transport> Session<T> {
         let mut setup = None;
         if let Some(kernel) = seg.kernel() {
             let Session { dev, units, .. } = self;
-            let r = units[u].resident.as_mut().unwrap();
+            let (r, _) = units[u].started()?;
             let mut d = Vec::with_capacity(3);
             for t in 0..3 {
                 d.push(r.queued_descriptor(dev, &kernel, t)?);
@@ -54,7 +54,7 @@ impl<T: Transport> Session<T> {
             }
             _ => None,
         };
-        let mut out = std::mem::take(&mut self.capture.as_mut().unwrap().units[u]);
+        let mut out = std::mem::take(&mut self.capture_mut()?.units[u]);
         let base = out.generation_base;
         // Where this segment's entries begin: a program segment's copies go there.
         let first = out.stream.len();
@@ -171,8 +171,14 @@ impl<T: Transport> Session<T> {
                 .extend(held.iter().map(|&(_, at)| (at, label, what)));
         }
         out.held_programs.extend(held);
-        self.capture.as_mut().unwrap().units[u] = out;
+        self.capture_mut()?.units[u] = out;
         result
+    }
+
+    /// The capture in progress, for what only a capture does.
+    pub(super) fn capture_mut(&mut self) -> Result<&mut trace::Capture, TensorError> {
+        let capture = self.capture.as_mut();
+        capture.ok_or_else(|| TraceError::NotCapturing.into())
     }
 
     pub(super) fn refuse_while_capturing(&self, what: &'static str) -> Result<(), TensorError> {
@@ -259,16 +265,16 @@ impl<T: Transport> Session<T> {
             .units
             .iter_mut()
             .map(|unit| {
-                let r = unit.resident.as_mut().expect("started above");
+                let (r, _) = unit.started()?;
                 r.forget_tile_state();
                 // A setup run before the capture is not the capture's.
                 let _ = r.take_setup_run();
-                trace::UnitCapture {
+                Ok(trace::UnitCapture {
                     generation_base: r.generation(),
                     ..Default::default()
-                }
+                })
             })
-            .collect();
+            .collect::<Result<_, TensorError>>()?;
         // What was planned before the capture is no captured op's.
         crate::l1::take_planned_top();
         program_meter_reset();

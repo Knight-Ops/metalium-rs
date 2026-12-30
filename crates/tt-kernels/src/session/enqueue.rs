@@ -448,11 +448,11 @@ impl<T: Transport> Session<T> {
                     let seg = q.pop_front().flatten().expect("a front segment");
                     let anchor = self.read_ahead.anchor(u);
                     let wait = self.barrier_wait(anchor);
-                    let c = self.capture.as_mut().unwrap();
-                    c.units[u].stream.push(wait);
-                    let at = c.units[u].stream.len();
+                    let stream = &mut self.capture_mut()?.units[u].stream;
+                    stream.push(wait);
+                    let at = stream.len();
                     self.enqueue_segment(u, &seg, budget)?;
-                    let end = self.capture.as_ref().unwrap().units[u].stream.len();
+                    let end = self.capture_mut()?.units[u].stream.len();
                     self.read_ahead.note_list(u, at..end, anchor);
                 }
             }
@@ -471,7 +471,7 @@ impl<T: Transport> Session<T> {
                         // sat out (which the profile mode's window counts as it counts
                         // arrivals).
                         let mut wait = self.barrier_wait(rel);
-                        let c = self.capture.as_mut().unwrap();
+                        let c = self.capture_mut()?;
                         wait[tt_isa::dm::BARRIER_STANDS_FOR] =
                             c.barrier_ops - c.units[u].barriers_accounted;
                         c.units[u].barriers_accounted = c.barrier_ops;
@@ -552,10 +552,7 @@ impl<T: Transport> Session<T> {
             {
                 let Session { dev, units, .. } = self;
                 let unit = &mut units[u];
-                let (r, m) = (
-                    unit.resident.as_ref().unwrap(),
-                    unit.mover.as_mut().unwrap(),
-                );
+                let (r, m) = unit.started()?;
                 let number = m.enqueue(dev, r.window(), &[entry])?;
                 unit.queued.push_back(QueuedList {
                     roles: false,
