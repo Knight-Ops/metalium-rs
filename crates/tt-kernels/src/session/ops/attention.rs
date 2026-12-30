@@ -46,7 +46,7 @@ impl<T: Transport> Session<T> {
         let units = self.spread_for(asked.pairs()).min(heads).max(1);
         let on = RowsJobs {
             units,
-            unpack_b: self.unpack_transposed_b,
+            unpack_b: self.settings.unpack_transposed_b,
             twin,
             into,
         };
@@ -107,7 +107,7 @@ impl<T: Transport> Session<T> {
         fidelity: Fidelity,
         budget: u64,
     ) -> Result<DramTensor, TensorError> {
-        if !self.unpack_transposed_b {
+        if !self.settings.unpack_transposed_b {
             return Err(TensorError::Shape(
                 "attention partials read their keys transposed by the unpacker, which is off"
                     .into(),
@@ -201,7 +201,7 @@ impl<T: Transport> Session<T> {
         fidelity: Fidelity,
         budget: u64,
     ) -> Result<DramTensor, TensorError> {
-        if !self.unpack_transposed_b {
+        if !self.settings.unpack_transposed_b {
             return Err(TensorError::Shape(
                 "an online attention reads its keys transposed by the unpacker, which is off"
                     .into(),
@@ -360,7 +360,7 @@ impl<T: Transport> Session<T> {
             }
         }
         let beside = pieces > bounded::MERGED_IN_TURN;
-        let pipelined = self.pipeline;
+        let pipelined = self.settings.pipeline;
         let tiles = self.reuse_tiles(units);
         let chains = if pieces > 1 { &cut } else { chains };
         let units = units.min(chains.len()).max(1);

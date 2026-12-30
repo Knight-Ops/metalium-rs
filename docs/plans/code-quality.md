@@ -127,14 +127,13 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 
 ## Wave 2 — `tt-kernels` god-file decomposition, borrow splitting & trait convergence (7 parallel agents)
 
-### `W2.A` — `Session`'s fields by use + `replay_inner` borrow-split alloc fix
+### `W2.A` — `Session`'s states, long functions and arguments
 - **Owned files:** `crates/tt-kernels/src/session.rs` (the struct, its modules and re-exports) and `crates/tt-kernels/src/session/**`.
 - **Scope:**
-  - Split 145-field `Session<T>` into owned sub-structs: `SessionConfig`, `TraceStore`, `HostIo`, `ResidencyState`, `TwinCache`, `AutotuneState`, `ProfileState`, `Units`.
-  - **Perf fix:** refactor `replay_inner` (`session/replay.rs`) to borrow `&self.traces` disjointly from `&mut self.units`/`&mut self.dev`, eliminating **~123 heap allocations per token replay** (`ut.calls.clone()` loop); direct-index `HostTimes::add` by `stage as usize`.
-  - Introduce active-unit typestate replacing ~100+ `resident`/`mover`/`capture`/`staging` `.unwrap()`/`.expect()` calls; replace nested `Result<Result<f64, String>, TensorError>` with `MeasurementOutcome`; fix poison-panicking `PROGRAM_METER`/`OP_PROGRAMS` locks.
-  - Migrate 24 `env::var` reads to `KernelConfig`; gate 52 `probe_*` fault injectors behind `#[cfg(any(test, feature = "test-probes"))]`.
-  - Replace 43 `too_many_arguments` with `*Params` structs; break up `store_trace` (357L), `end_trace_inner` (353L), `enqueue_work_inner` (344L), and `Session::open` (320L).
+  - `ProgramCache::transit` (`crates/tt-kernels/src/program_cache/transitions.rs`) builds a whole cache for every unit of a replay after another trace's: 28 of the 38 allocations a unit that such a replay makes (`crates/tt-dummy/tests/replay_allocations.rs`). Take the record's lists into the cache's own.
+  - `Unit::started` gives a unit's roles and mover or an error; the op path (`session/{enqueue,unit_queue,programs}.rs`), `paused.rs` and `capture.rs` still `unwrap()` them. The same for the open capture and the staging memory. Replace nested `Result<Result<f64, String>, TensorError>` (`measure.rs`) with one type; fix poison-panicking `PROGRAM_METER`/`OP_PROGRAMS` locks (`program_bytes.rs`).
+  - Gate the `probe_*` fault injectors behind `#[cfg(any(test, feature = "test-probes"))]`.
+  - Replace `too_many_arguments` with parameter structs where the operands have a meaning together; break up `store_trace`, `end_trace_inner`, `enqueue_work_inner` and `Session::open`.
 - **Gate:** Byte-identical `TT_PROBE_TRACE_DIGEST=1`, `cargo test -p tt-kernels`, silicon decode bench confirming reduced replay host time.
 
 ### `W2.B` — `tensor/`: `DramTensor` encapsulation & cache cleanup

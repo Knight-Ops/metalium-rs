@@ -56,7 +56,7 @@ impl<T: Transport> Session<T> {
             scalar: 0.0,
             scalar2: 0.0,
         }
-        .in_mode(self.math)
+        .in_mode(self.settings.math)
         .kind;
         let units = self.spread_for(a.dims[0].div_ceil(32) * a.dims[1].div_ceil(32));
         let overlap = self.overlap();

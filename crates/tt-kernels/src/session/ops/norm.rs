@@ -76,7 +76,7 @@ impl<T: Transport> Session<T> {
             && row_stat_apply_fits(a.rows, a.cols)
             && a.elem == tensor::Elem::F32
             && gamma.is_none_or(|g| (g.rows, g.cols, g.elem) == (1, a.cols, tensor::Elem::F32))
-            && div.in_mode(self.math).kind == div.kind
+            && div.in_mode(self.settings.math).kind == div.kind
     }
 
     /// [`tensor::row_statistic_apply`] run: each tile row's runs spread as a decode row's
@@ -162,7 +162,7 @@ impl<T: Transport> Session<T> {
                 a.cols
             )));
         }
-        if div.in_mode(self.math).kind != div.kind {
+        if div.in_mode(self.settings.math).kind != div.kind {
             return Err(TensorError::Shape(
                 "a grouped RMSNorm divides by its statistic: not in this math mode".into(),
             ));
@@ -235,7 +235,7 @@ impl<T: Transport> Session<T> {
                 "a grouped RMSNorm over {groups} blocks of {width} columns: whole tiles a group"
             )));
         }
-        if div.in_mode(self.math).kind != div.kind {
+        if div.in_mode(self.settings.math).kind != div.kind {
             return Err(TensorError::Shape(
                 "a grouped RMSNorm divides by its statistic: not in this math mode".into(),
             ));
@@ -284,13 +284,13 @@ impl<T: Transport> Session<T> {
             scalar2: 0.0,
         };
         let kt = a.cols / 32;
-        let fused = self.rms_divide
-            && self.packed_rms
+        let fused = self.settings.rms_divide
+            && self.settings.packed_rms
             && a.rows == 1
             && a.cols % 32 == 0
             && kt >= PACKED_A_K_TILES
             && a.elem == tensor::Elem::F32
-            && div.in_mode(self.math).kind == div.kind;
+            && div.in_mode(self.settings.math).kind == div.kind;
         if !fused {
             // A decode step's heads: the statistic, the division and the scale as one op.
             if !PROBE_NORM_TAIL.load(std::sync::atomic::Ordering::Relaxed)

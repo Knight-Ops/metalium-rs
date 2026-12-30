@@ -74,10 +74,10 @@ impl<T: Transport> Session<T> {
                 }
             })
             .collect();
-        self.unbarriered = true;
+        self.next_op.unbarriered = true;
         let desc = crate::graph::OpDesc::new("probe prefetch", [t], []);
         let r = self.submit_jobs_on(jobs, desc, units.end, RESET_BUDGET);
-        self.unbarriered = false;
+        self.next_op.unbarriered = false;
         r
     }
 
@@ -320,7 +320,7 @@ impl<T: Transport> Session<T> {
             self.set_l1_writes(crate::dm::L1Writes {
                 tiles: all.clone(),
                 window: region..data.end,
-                reads: self.l1_writes.reads.clone(),
+                reads: self.bounds.writes.reads.clone(),
             })?;
         }
         let reading: Vec<usize> = readers.clone().collect();
@@ -547,7 +547,7 @@ impl<T: Transport> Session<T> {
         self.set_l1_writes(crate::dm::L1Writes {
             tiles: all.clone(),
             window: region..data.end,
-            reads: self.l1_writes.reads.clone(),
+            reads: self.bounds.writes.reads.clone(),
         })?;
         // The sender's pattern, and the receivers' copies cleared.
         let pattern: Vec<u8> = (0..bytes)
