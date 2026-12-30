@@ -7,7 +7,9 @@ use tt_isa::dram::DramRange;
 use tt_isa::format::TileFormat;
 use tt_isa::tile::L1Format;
 
+use crate::code::Programs;
 use crate::matmul::ResidentBlock;
+use crate::runtime::SemaphoreInit;
 use crate::tensor::{block_ref, DramTensor, Elem, Job, Pad, Result, Step};
 
 /// One entry of a data-mover list, or one of a record's.
@@ -49,6 +51,20 @@ pub(crate) fn push_block(
             entries: writes.unwrap_or_default(),
         });
     }
+}
+
+/// One chunk at the end of `job`, whose kernels run in halves by turns: `programs`, on the semaphores that
+/// start as `init` says, after `reads` and before `writes`.
+pub(crate) fn push_chunk(
+    job: &mut Job,
+    names: ListNames,
+    reads: Vec<Entry>,
+    (programs, init): (Programs, &[SemaphoreInit]),
+    writes: Vec<Entry>,
+) {
+    let half = Some((job.len() / 3 % 2) as u8);
+    let kernel = Step::kernel(programs, init.to_vec(), half);
+    push_block(job, names, reads, std::iter::once(kernel), writes);
 }
 
 /// `lists[n]`, jobs that run in order on one unit, laid so that they run on unit `n % units`: the session

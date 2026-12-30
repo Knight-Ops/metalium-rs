@@ -77,6 +77,14 @@ pub(crate) fn copy_from((x, y): At, from: u32, to: u32, bytes: u32) -> impl Iter
     })
 }
 
+/// `bytes` at `from` in this unit's L1 copied to `to` in `unit`'s, a request an entry.
+pub(crate) fn copy_to((x, y): At, from: u32, to: u32, bytes: u32) -> impl Iterator<Item = Entry> {
+    requests(bytes).map(move |(off, len)| {
+        let (from, to) = (from + off, to + off);
+        [op::WRITE_L1, x as u32, y as u32, to, from, len, 0, 0]
+    })
+}
+
 /// `bytes` cut into requests the NoC takes: each one's offset and length.
 fn requests(bytes: u32) -> impl Iterator<Item = (u32, u32)> {
     let most = MAX_REQUEST_BYTES;
@@ -103,6 +111,11 @@ mod tests {
             panic!("{:?}", copies[0])
         };
         assert_eq!((f, t), (from, to));
+        let sent: Vec<Entry> = copy_to(unit, from, to, 64).collect();
+        let Decoded::L1Write { from: f, to: t, .. } = decode(sent[0]) else {
+            panic!("{:?}", sent[0])
+        };
+        assert_eq!((sent.len(), f, t), (1, from, to));
         for (entry, in_run) in [
             (multicast(((1, 2), (3, 4)), from, to, 64), false),
             (multicast_in_run(((1, 2), (3, 4)), from, to, 64), true),
