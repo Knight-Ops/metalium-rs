@@ -940,6 +940,12 @@ url    = "http://images.cocodataset.org/val2017/000000000632.jpg"
 bytes  = 155667
 sha256 = "a4cd7f45ac1ce27eaafb254b23af7c0b18a064be08870ceaaf03b2147f2ce550"
 
+[miri]
+# The nightly toolchain `cargo xtask miri` runs, and nothing else: the workspace is built with the one in
+# `rust-toolchain.toml`. Miri ships only with nightlies, and a newer one can accept or refuse other code, so a dated one
+# is named. `cargo xtask miri` prints the `rustup` line that installs it.
+toolchain = "nightly-2026-12-30"
+
 [tt-kmd]
 # The kernel driver's userspace ABI. Fetched by `cargo xtask fetch-kmd`.
 #

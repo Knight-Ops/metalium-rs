@@ -20,10 +20,13 @@
 //! so a run does not rebuild between tests and the per-test timeout measures the
 //! test rather than cargo.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::cli::{Args, Command};
+use crate::testrun::pool::{read_times, write_times};
 use crate::testrun::{build, list_all, run_one, targets, Built, Selected, Verdict};
 use crate::util::{unix_secs, workspace_root};
 
@@ -33,6 +36,7 @@ mod log;
 mod long;
 mod reset;
 mod smoke;
+mod split;
 
 pub use bench::{bench, COMMAND as BENCH_COMMAND};
 pub(crate) use lock::CardLock;
@@ -40,6 +44,7 @@ pub(crate) use log::{boot_id, claim_stamp, Log};
 use long::LONG;
 pub use reset::{card_reset, COMMAND as RESET_COMMAND};
 pub use smoke::SMOKE;
+use split::Dealt;
 
 struct Opts {
     devices: Vec<u16>,
@@ -57,6 +62,8 @@ struct Opts {
     profile: bool,
     /// `--device all` was given.
     device_all: bool,
+    /// `--split`: the selection's tests of one card dealt over both, those of both after them.
+    split: bool,
     /// `--dry-run`: select and check against the card lock, then stop before any card is touched.
     dry_run: bool,
 }
@@ -69,6 +76,7 @@ const fn command(name: &'static str, help: &'static str) -> Command {
         valued: &["--device", "--filter", "--timeout-secs", "--feature"],
         bare: &[
             "--smoke",
+            "--split",
             "--include-ignored",
             "--keep-going",
             "--release",
@@ -83,6 +91,12 @@ const fn command(name: &'static str, help: &'static str) -> Command {
 pub const COMMAND: Command = command("silicon", USAGE);
 
 fn parse(args: &Args) -> Result<Opts, String> {
+    let split = args.has("--split");
+    for other in ["--device", "--profile"] {
+        if split && args.has(other) {
+            return Err(args.wrong(&format!("--split uses both cards at once: no {other}")));
+        }
+    }
     let device = args.get("--device").unwrap_or("0");
     let device_all = device == "all";
     let timeout = args.number("--timeout-secs")?;
@@ -97,7 +111,9 @@ fn parse(args: &Args) -> Result<Opts, String> {
         features.push("profile".to_string());
     }
     Ok(Opts {
-        devices: if device_all {
+        devices: if split {
+            split::CARDS.to_vec()
+        } else if device_all {
             all_devices()?
         } else {
             vec![device.parse().map_err(|_| {
@@ -114,6 +130,7 @@ fn parse(args: &Args) -> Result<Opts, String> {
         timeout_given: timeout.is_some(),
         profile,
         device_all,
+        split,
         dry_run: args.has("--dry-run"),
     })
 }
@@ -138,6 +155,11 @@ usage: cargo xtask silicon [options]
   --smoke               the everyday smoke test: burn-tt against burn-flex,
                         from single ops up to the reduced training runs
                         (adds the filters in `SMOKE`, after any given)
+  --split               over cards 0 and 1 at once: each takes the next test that
+                        needs one card as soon as it is free, the longest first
+                        (Burn's own stay on card 0), and the tests that open both
+                        run last, alone. Needs the lock of both (tt-lock.sh all);
+                        --list shows where each test runs
   --include-ignored     also run #[ignore] tests (the exploratory probes)
   --keep-going          do not stop at the first failure
   --timeout-secs N      per-test wall-clock limit (default 120; the few gates listed
@@ -203,6 +225,7 @@ struct Finished {
     test: String,
     verdict: Verdict,
     /// What it printed.
+    secs: f64,
     out: PathBuf,
 }
 
@@ -212,7 +235,11 @@ fn run_opts(o: &Opts) -> Result<Option<(u64, Vec<Finished>)>, String> {
     // Refuse a job its card lock does not cover before building anything (a listing needs no lock).
     let lock = CardLock::from_env();
     if !o.list_only {
-        lock.covers(&o.devices, o.device_all)?;
+        if o.split {
+            lock.covers_split()?;
+        } else {
+            lock.covers(&o.devices, o.device_all)?;
+        }
     }
     let binaries = build(
         &root,
@@ -224,17 +251,27 @@ fn run_opts(o: &Opts) -> Result<Option<(u64, Vec<Finished>)>, String> {
         tests.extend(names.into_iter().map(|test| Selected::new(b, test)));
     }
     let selection = in_filter_order(tests, &o.filters)?;
+    let dir = root.join("target/silicon");
+    let where_each = || Dealt::of(&selection, &read_times(&dir.join(TIMES))).listing();
     if o.list_only {
-        for s in &selection {
-            println!("{}", s.full);
+        if o.split {
+            print!("{}", where_each());
+        } else {
+            for s in &selection {
+                println!("{}", s.full);
+            }
         }
         return Ok(None);
     }
 
     lock.covers_tests(&selection)?;
     if o.dry_run {
-        for s in &selection {
-            println!("would run on {:?}: {}", o.devices, s.full);
+        if o.split {
+            print!("{}", where_each());
+        } else {
+            for s in &selection {
+                println!("would run on {:?}: {}", o.devices, s.full);
+            }
         }
         println!(
             "dry run: the card lock (TT_LOCK_CARD={}) covers the job",
@@ -244,7 +281,7 @@ fn run_opts(o: &Opts) -> Result<Option<(u64, Vec<Finished>)>, String> {
     }
     preflight(&o.devices)?;
 
-    let (stamp, results) = run_selection(o, &selection, &root.join("target/silicon"))?;
+    let (stamp, results) = run_selection(o, &selection, &dir)?;
     let failures: Vec<_> = results
         .iter()
         .filter(|r| r.verdict != Verdict::Pass)
@@ -264,7 +301,40 @@ fn run_opts(o: &Opts) -> Result<Option<(u64, Vec<Finished>)>, String> {
             r.out.display()
         );
     }
+    if let Some(said) = left_out(o, &selection, &results)? {
+        println!("{said}");
+    }
     Ok(Some((stamp, results)))
+}
+
+/// What to say of the selected tests that did not run, on any card: those after a failure that ended the run, and Burn's own
+/// where card 0 is not among the run's. Any other is the runner's fault, and an error that names them.
+fn left_out(
+    o: &Opts,
+    selection: &[Selected],
+    results: &[Finished],
+) -> Result<Option<String>, String> {
+    let ran: BTreeSet<&str> = results.iter().map(|r| r.test.as_str()).collect();
+    let left: Vec<&Selected> = selection
+        .iter()
+        .filter(|s| !ran.contains(s.full.as_str()))
+        .collect();
+    let n = left.len();
+    if n == 0 {
+        return Ok(None);
+    }
+    if !o.keep_going && results.iter().any(|r| r.verdict != Verdict::Pass) {
+        return Ok(Some(format!(
+            "{n} selected tests not run: a failure ended the run"
+        )));
+    }
+    if !o.devices.contains(&0) && left.iter().all(|s| card0_only(&s.bin)) {
+        return Ok(Some(format!(
+            "{n} selected tests LEFT OUT: Burn's own run on card 0 only (--device 0, or --split)"
+        )));
+    }
+    let names: Vec<&str> = left.iter().map(|s| s.full.as_str()).collect();
+    Err(format!("{n} selected tests did not run: {names:?}"))
 }
 
 /// The tests that `filters` select, all without one. The filters' order is the order they run in, so a caller can have
@@ -296,71 +366,131 @@ fn in_filter_order(tests: Vec<Selected>, filters: &[String]) -> Result<Vec<Selec
     Ok(ordered)
 }
 
-/// Run `selection` on each card in turn, until a test fails unless `o` says to go on. The run's stamp is claimed in
-/// `dir`, which gets its log and the tests' output.
+/// Run `selection` as `o` says, until a test fails unless `o` says to go on. The run's stamp is claimed in `dir`, which
+/// gets its log and the tests' output.
 fn run_selection(
     o: &Opts,
     selection: &[Selected],
     dir: &Path,
 ) -> Result<(u64, Vec<Finished>), String> {
-    std::fs::create_dir_all(dir.join("out")).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let stamp = claim_stamp(dir)?;
-    let log_path = dir.join(format!("{stamp}.log"));
-    let mut log = Log::open(&log_path)?;
-    let boot = boot_id();
-    println!("logging to {}", log_path.display());
-    // A timing in the log is only comparable with one from the same profile.
-    let profile = if o.release { "release" } else { "dev" };
-    log.line(&format!("{} boot={boot} PROFILE {profile}", unix_secs()))?;
-
-    let mut results = Vec::new();
-    for &dev in &o.devices {
-        for Selected { full, bin, test } in selection {
-            if dev != 0 && card0_only(bin) {
-                println!("dev{dev} SKIP    {full}: runs on card 0 only");
-                continue;
-            }
-            log.line(&format!(
-                "{} boot={boot} dev={dev} START {full}",
-                unix_secs()
-            ))?;
-            let file = full.replace("::", "__");
-            let out = dir.join("out").join(format!("{stamp}-dev{dev}-{file}.txt"));
-            let mut env = vec![("TT_SILICON_DEVICE", dev.to_string())];
-            if o.profile {
-                let at = dir.join("profile").join(stamp.to_string()).join(&file);
-                println!("dev{dev} profile {}", at.display());
-                env.push(("TT_PROFILE", at.display().to_string()));
-            }
-            let started = Instant::now();
-            // `cargo test` runs a package's tests from its own directory.
-            let verdict = run_one(&bin.exe, test, &bin.dir, &env, limit(o, full), &out)?;
-            let secs = started.elapsed().as_secs_f64();
-            log.line(&format!(
-                "{} boot={boot} dev={dev} END {full} {verdict} {secs:.2}s",
-                unix_secs()
-            ))?;
-            println!("dev{dev} {verdict:<7} {secs:>7.2}s  {full}");
-            results.push(Finished {
-                dev,
-                test: full.clone(),
-                verdict,
-                out,
-            });
-            if verdict != Verdict::Pass && !o.keep_going {
-                return Ok((stamp, results));
-            }
-        }
+    let run = Run::open(o, dir)?;
+    let results = if o.split {
+        Dealt::of(selection, &read_times(&dir.join(TIMES))).run(&run)?
+    } else {
+        run.in_turn(&o.devices, selection)?
+    };
+    // For a split run's order: as the everyday runs are, optimised and not profiled.
+    if o.release && !o.profile {
+        write_times(
+            &dir.join(TIMES),
+            results.iter().map(|r| (r.test.as_str(), r.secs)),
+        );
     }
-    Ok((stamp, results))
+    Ok((run.stamp, results))
 }
 
-/// The time test `full` has: the run's, or its own of [`LONG`] where that is longer and none was asked for.
-fn limit(o: &Opts, full: &str) -> Duration {
-    match LONG.iter().find(|(name, _)| *name == full) {
-        Some(&(_, secs)) if !o.timeout_given => o.timeout.max(Duration::from_secs(secs)),
-        _ => o.timeout,
+/// The tests' last times, in the runner's directory.
+const TIMES: &str = "times.tsv";
+
+/// A run that has begun: where it writes, and its log, which the tests of both cards share.
+struct Run<'a> {
+    o: &'a Opts,
+    dir: &'a Path,
+    stamp: u64,
+    boot: String,
+    log: Mutex<Log>,
+}
+
+impl<'a> Run<'a> {
+    fn open(o: &'a Opts, dir: &'a Path) -> Result<Self, String> {
+        std::fs::create_dir_all(dir.join("out")).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let stamp = claim_stamp(dir)?;
+        let log_path = dir.join(format!("{stamp}.log"));
+        let run = Run {
+            o,
+            dir,
+            stamp,
+            boot: boot_id(),
+            log: Mutex::new(Log::open(&log_path)?),
+        };
+        println!("logging to {}", log_path.display());
+        // A timing in the log is only comparable with one from the same profile.
+        let profile = if o.release { "release" } else { "dev" };
+        run.line(&format!("PROFILE {profile}"))?;
+        Ok(run)
     }
+
+    fn line(&self, what: &str) -> Result<(), String> {
+        let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        log.line(&format!("{} boot={} {what}", unix_secs(), self.boot))
+    }
+
+    /// Run `selection` on each of `devices` in turn.
+    fn in_turn(&self, devices: &[u16], selection: &[Selected]) -> Result<Vec<Finished>, String> {
+        let mut results = Vec::new();
+        for &dev in devices {
+            for s in selection {
+                if dev != 0 && card0_only(&s.bin) {
+                    println!("dev{dev} SKIP    {}: runs on card 0 only", s.full);
+                    continue;
+                }
+                let finished = self.test(dev, s, &[])?;
+                let failed = finished.verdict != Verdict::Pass;
+                results.push(finished);
+                if failed && !self.o.keep_going {
+                    return Ok(results);
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Run one test on card `dev`, with `env` added to its environment.
+    fn test(
+        &self,
+        dev: u16,
+        s: &Selected,
+        env: &[(&'static str, String)],
+    ) -> Result<Finished, String> {
+        let (Selected { full, bin, test }, stamp) = (s, self.stamp);
+        self.line(&format!("dev={dev} START {full}"))?;
+        let file = full.replace("::", "__");
+        let out = self.dir.join("out");
+        let out = out.join(format!("{stamp}-dev{dev}-{file}.txt"));
+        let mut env = env.to_vec();
+        env.push(("TT_SILICON_DEVICE", dev.to_string()));
+        if self.o.profile {
+            let at = self.dir.join("profile").join(stamp.to_string()).join(&file);
+            println!("dev{dev} profile {}", at.display());
+            env.push(("TT_PROFILE", at.display().to_string()));
+        }
+        let started = Instant::now();
+        // `cargo test` runs a package's tests from its own directory.
+        let verdict = run_one(&bin.exe, test, &bin.dir, &env, limit(self.o, full), &out)?;
+        let secs = started.elapsed().as_secs_f64();
+        self.line(&format!("dev={dev} END {full} {verdict} {secs:.2}s"))?;
+        println!("dev{dev} {verdict:<7} {secs:>7.2}s  {full}");
+        Ok(Finished {
+            dev,
+            test: full.clone(),
+            verdict,
+            secs,
+            out,
+        })
+    }
+}
+
+/// The time test `full` has: the run's, or its own of [`LONG`] where that is longer and none was asked for. Twice that
+/// where the other card's test shares the host.
+fn limit(o: &Opts, full: &str) -> Duration {
+    if o.timeout_given {
+        return o.timeout;
+    }
+    let own = LONG.iter().find(|(name, _)| *name == full);
+    let own = own.map_or(o.timeout, |&(_, secs)| {
+        o.timeout.max(Duration::from_secs(secs))
+    });
+    own * if o.split { 2 } else { 1 }
 }
 
 /// The crates whose tests run on a card.

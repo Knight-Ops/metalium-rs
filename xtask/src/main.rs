@@ -21,6 +21,7 @@ mod gen_burn;
 mod gen_cfg;
 mod gen_isa;
 mod json;
+mod miri;
 mod pin;
 mod pipeline_report;
 mod plan;
@@ -110,6 +111,7 @@ const TASKS: &[Task] = &[
     simple("check-no-flex-in-backend", &[], |_| {
         ship::check_no_flex_in_backend()
     }),
+    task(miri::COMMAND, miri::run),
     task(sim::COMMAND, sim::run),
     task(silicon::COMMAND, silicon::run),
     task(silicon::BENCH_COMMAND, silicon::bench),
@@ -230,6 +232,8 @@ tasks:
                           undocumented unsafe and file lengths against the ceilings in
                           xtask/quality-ratchet.toml, and dead references in the
                           documentation; `cargo xtask check-quality --help`
+  miri [options]          the unit tests that prove the workspace's `unsafe` code,
+                          under Miri; `cargo xtask miri --help` for options
   sim [options]           run the workspace's tests on the simulator, many at a
                           time; `cargo xtask sim --help` for options
   silicon [options]       run the silicon suite one test per process, with an

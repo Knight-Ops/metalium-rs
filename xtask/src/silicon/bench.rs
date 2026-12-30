@@ -27,6 +27,11 @@ usage: cargo xtask bench [silicon options]
 /// collection of what the benchmarks reported.
 pub fn bench(args: &Args) -> Result<(), String> {
     let mut o = parse(args)?;
+    if o.split {
+        return Err(
+            args.wrong("a benchmark's times are taken with the other card idle: no --split")
+        );
+    }
     o.release = true;
     o.include_ignored = true;
     if !o.timeout_given {
@@ -71,6 +76,7 @@ fn collect(results: &[Finished]) -> (String, String) {
         test: full,
         verdict,
         out,
+        ..
     } in results
     {
         let text = std::fs::read_to_string(out).unwrap_or_default();
@@ -134,6 +140,7 @@ mod tests {
             dev: 1,
             test: "bin::path::test".to_string(),
             verdict: Verdict::Pass,
+            secs: 1.0,
             out,
         }];
         let (jsonl, md) = collect(&results);

@@ -7,6 +7,7 @@ Which harness a gate runs on, and why.
 | Validation | ttsim: `cargo xtask sim` | Encodings, single kernels and ops, mover and firmware records, residency, simulator refusals. Any risky instruction, before it reaches a card. | Model workloads: MNIST, pretrained or synthetic decoders, training loops, multi-step generation, multi-layer stacks |
 | Oracle | burn-flex on the CPU, inside the gates | The reference for model-scale checks | Being the thing under test |
 | Silicon | `cargo xtask silicon --release --device 0` | Every validation gate again, every model workload, all Burn ops through `--smoke` | Repeating a single-card gate on card 1 |
+| Miri | `cargo xtask miri` | The unit tests that prove `unsafe` host code: borrows, uninitialised memory, data races | Anything that needs a card, the simulator, a foreign function or a mapped file |
 | Plan | dummy cards: `cargo xtask plan` ([tt-dummy](../../crates/tt-dummy/README.md)) | A trace's structure without a card: ops, entries, programs, program-cache refusals | Any value or time: nothing computes |
 
 Neither compilation nor a simulator pass establishes silicon correctness; [ttsim-divergence.md](ttsim-divergence.md)
@@ -40,7 +41,8 @@ TT_BLESS=1 cargo xtask silicon --release --device 0 \
 | Where | What |
 |---|---|
 | `prek` on commit | By the files changed: formatting, clippy (workspace, silicon feature, firmware in both builds, conformance suite), firmware image sizes, generators' `--check`, the ship and no-Flex checks |
-| CI, every pull request | All of that whatever changed, the firmware's instruction gate, unit and doc tests without `tt-tests`, and five simulator binaries: `step1_harness`, `step4_tensix`, `step8_eltwise`, `step172_encoded_reads`, `step173_mover_differential` |
+| `prek` on push | `cargo xtask miri`, if a crate it proves something of changed and its toolchain, or any nightly with Miri, is installed |
+| CI, every pull request | All of that whatever changed, the firmware's instruction gate, unit and doc tests without `tt-tests`, Miri, and five simulator binaries: `step1_harness`, `step4_tensix`, `step8_eltwise`, `step172_encoded_reads`, `step173_mover_differential` |
 | CI on `main`, nightly and on request | All of `cargo xtask sim --package tt-tests`, and the conformance suite |
 
 CI has no card. Silicon gates are run by hand, for the layers a change touches.
@@ -55,7 +57,7 @@ together.
   the binaries a filter can select from are built. `--package` takes one crate. One binary's tests run as well under
   `cargo test -p tt-tests --test NAME`.
 - **The slowest start first**, by the times of the tree's last run (`target/sim/times.tsv`), or in a new tree by `SLOW` in
-  `xtask/src/sim.rs`: a run cannot be shorter than its slowest test. The summary names the ten slowest.
+  `xtask/src/sim/slow.rs`: a run cannot be shorter than its slowest test. The summary names the ten slowest.
 - **A test over a minute needs a reason.** Look for repeated work first: a shape that adds no case, a warm-up whose result
   nothing reads, a time taken on ttsim, which says nothing.
 - A failure is printed as it happens, and again at the end with the last lines the test wrote. All output is in
@@ -65,11 +67,21 @@ together.
 
 ## The silicon runner
 
-`cargo xtask silicon` runs one test a process, one at a time, and needs the card's lock
+`cargo xtask silicon` runs one test a process, one at a time a card, and needs the card's lock
 ([handling runs](silicon-operating-notes.md#handling-the-cards-and-runs)).
 
 - It builds only the binaries a filter can select from: the part of `--filter` before `::` must be in a binary's name.
   If it is in none, everything is built.
+- **`--split` runs a selection over both cards at once,** which the smoke set's length asks for. A test of one card runs on
+  whichever is free, so it must open the card it is told (`TT_SILICON_DEVICE`) and pass on either. Its process holds that
+  card's lock alone, so the driver's binding refuses it the other. Tests that open both cards are known by name (`TWO_CARD_BINARIES`
+  and `TWO_CARD_WORDS` in `xtask/src/silicon/lock.rs`) and run after the rest. A failure ends both cards' work.
+- **Burn's own tests run on card 0 only.** `--split` deals them there. `--device 1` leaves them out, and ends by saying how
+  many. Any other selected test that did not run fails the run, by name.
+- **`--split` is not for times:** the two tests share the host, and each gets twice its usual limit. Measure with the other card
+  idle.
+- A run's times are kept in `target/silicon/times.tsv` for the next split run's order (release runs, not profiled). A tree
+  without them starts with the tests in `LONG`.
 - Its time limit does not count time the runner itself was stopped.
 - **Where its time goes:** the median smoke test takes 0.8 s, of which about 0.7 s is opening and closing the card
   ([host side](silicon-operating-notes.md#host-side)). Many small tests cost far more than their work.
@@ -85,6 +97,20 @@ together.
   Use the name `fp16`, not LLVM's `fullfp16`, which sets no `cfg`.
 - `cargo xtask conformance` and `cargo xtask sim` run one test a CPU and so set `RAYON_NUM_THREADS=1`.
 
+## Miri
+
+`cargo xtask miri` interprets the unit tests in `PROVED` (`xtask/src/miri.rs`) and stops at the first undefined access. A
+test that passes on the machine says nothing of that: the compiler may use the broken rule in a later version.
+
+- **New `unsafe` code that keeps a pointer** past the expression that made it needs a unit test there. Stand in for the card with
+  plain values, and lend and return them in the order the real code does. A crate whose `unsafe` code cannot run under
+  Miri (a foreign function, a mapped file) is in `NOT_PROVED` with the reason.
+- **Each test runs under Stacked Borrows and under Tree Borrows,** as neither accepts all that the other does, and with
+  eight seeds, which order the threads differently.
+- **Keep such a test small:** Miri is hundreds of times slower than the machine. Use fewer rounds under `cfg!(miri)`.
+- Its toolchain is a dated nightly, pinned in `PINS.toml` and used for nothing else. The task prints the `rustup` line that
+  installs it. The firmware an embedding crate builds is still built by the workspace's toolchain.
+
 ## Forked children
 
 ttsim ends the process on any contract violation, and is a singleton. Simulator and silicon gates therefore do their
@@ -92,8 +118,9 @@ device work in `tt_ttsim::fork_scope`. A child gets one thread but every lock an
 
 - **rayon:** the child runs in a fresh pool with the forking thread as worker 0. The inherited pool has no threads.
 - **Locks held by other parent threads stay held for ever in the child.** Wrap library work in the parent that may
-  overlap another test's fork, such as a burn-flex reference, in `outside_fork`. Do not hold `stdout`'s or `stderr`'s
-  lock while calling it; `fork_scope` takes both for the fork.
+  overlap another test's fork in `outside_fork`: a burn-flex reference, or a plan or program of `tt-kernels`, whose caches
+  and settings are behind locks. Do not hold `stdout`'s or `stderr`'s lock while calling it; `fork_scope` takes both for
+  the fork. Under `cargo xtask sim` a test shares its process with no other.
 - **The standard library's thread-start lock** cannot be held off, so each child first starts a probe thread. If that
   does not run in 5 s the child exits with 102 and the parent forks again, 20 times at most (`ForkError::Inherited`).
 - **A child that hangs** is sent `SIGABRT` after `TT_FORK_TIMEOUT_SECS` (default 3,600; 0 waits for ever) and reported

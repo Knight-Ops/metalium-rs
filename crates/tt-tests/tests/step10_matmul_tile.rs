@@ -324,8 +324,10 @@ fn run_tile_at(a: &Tile, b: &Tile, in_fmt: L1Format, out_fmt: u32, fidelity: Fid
     // A matmul alone on the tile: its two semaphores, as a plan of nothing
     // else assigns them, and the setup that initialises them.
     let (sems, init) = matmul::MatmulSemaphores::alone();
-    let [unpack, math, pack] =
-        matmul::tile_roles(&[(A_AT, B_AT)], sems, in_fmt, out_fmt, fidelity, OUT);
+    // It reads the process's settings, which the first to ask makes under a lock.
+    let [unpack, math, pack] = tt_ttsim::outside_fork(|| {
+        matmul::tile_roles(&[(A_AT, B_AT)], sems, in_fmt, out_fmt, fidelity, OUT)
+    });
     let path = std::env::temp_dir().join(format!(
         "tttile-{}-{:?}.bin",
         std::process::id(),
@@ -653,7 +655,8 @@ fn hifi4_is_exact_across_k_where_lo_is_not() {
 fn a_matmul_larger_than_one_run_is_chunked() {
     let [m, k, n] = [64, 784, 128];
     let route = matmul::SrcRoute::Tf32FromFp32;
-    let shape = matmul::plan([m, k, n], route, Fidelity::HiFi4).unwrap();
+    // Its cache's lock, held while another test forks, would be held for ever in that test's child.
+    let shape = tt_ttsim::outside_fork(|| matmul::plan([m, k, n], route, Fidelity::HiFi4)).unwrap();
     let whole = [m.div_ceil(32), k.div_ceil(32), n.div_ceil(32)];
     assert_ne!(shape.tiles, whole, "the gate must need more than one run");
     let mut rng = Lcg(0xc4c4);

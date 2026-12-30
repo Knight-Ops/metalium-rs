@@ -112,6 +112,23 @@ impl CardLock {
         Ok(())
     }
 
+    /// Refuse a split job, whose tests of one card run on both at once, without the lock of both cards, and any topology:
+    /// each of those tests has one card.
+    pub(super) fn covers_split(&self) -> Result<(), String> {
+        if self.held.as_deref() != Some("all") {
+            return Err(format!(
+                "--split needs the lock of every card (tt-lock.sh all); this job holds {}",
+                self.held.as_deref().unwrap_or("none")
+            ));
+        }
+        match &self.topology {
+            None => Ok(()),
+            Some(t) => Err(format!(
+                "--split gives each test one card, or both by its name: unset TT_TOPOLOGY={t}"
+            )),
+        }
+    }
+
     /// Refuse, under one card's lock, those of the selected `tests` that open both cards. Burn's own
     /// run on card 0 and are named for what they test (`meshgrid`), so their names say nothing of cards.
     pub(super) fn covers_tests(&self, tests: &[Selected]) -> Result<(), String> {
