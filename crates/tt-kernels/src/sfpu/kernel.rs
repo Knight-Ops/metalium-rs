@@ -58,7 +58,7 @@ pub enum Operands {
     /// (`Program`s read them with [`bias_row`]).
     RowBroadcast,
     /// `A`, and `B`'s first column broadcast across every column: the mover
-    /// reads `B`'s tile as it lies (`record::READ_RUN_COL_AS_IT_LIES`), the
+    /// reads `B`'s tile as it lies (`record::ReadRunFlags::COL_AS_IT_LIES`), the
     /// kernel unpacks it as [`Operands::Binary`] does, and the program copies
     /// column 0 into every column first ([`crate::sfpu::Program::broadcast_col0`]).
     ColBroadcast,

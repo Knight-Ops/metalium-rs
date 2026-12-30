@@ -296,8 +296,9 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             let count = extent(count)?;
             let x = tensor_slotted(rec, 1)?;
             let read = READS && (!WRITES || h[0] == READ_RUN);
-            let row = read && flags & READ_RUN_BROADCAST_ROW != 0;
-            let col = read && flags & READ_RUN_BROADCAST_COL != 0;
+            let flags = ReadRunFlags::from_bits_retain(flags);
+            let row = read && flags.contains(ReadRunFlags::BROADCAST_ROW);
+            let col = read && flags.contains(ReadRunFlags::BROADCAST_COL);
             // The grid the run counts over: the output's for a broadcast, the
             // tensor's own otherwise (and for every older record, whose word
             // 5 is zero).
@@ -305,16 +306,16 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             if ct == 0 || x.ct == 0 || (row && col) {
                 return Err(super::error::LENGTH);
             }
-            let column_major = read && flags & READ_RUN_COLUMN_MAJOR != 0;
+            let column_major = read && flags.contains(ReadRunFlags::COLUMN_MAJOR);
             if column_major && grid_rt == 0 {
                 return Err(super::error::LENGTH);
             }
-            let transposed = read && flags & READ_RUN_TRANSPOSED != 0;
+            let transposed = read && flags.contains(ReadRunFlags::TRANSPOSED);
             if transposed && (row || col || column_major) {
                 return Err(super::error::LENGTH);
             }
             // The moves that work on FP32 datums take FP32 tiles only.
-            if x.slot != 0 && (transposed || (col && flags & READ_RUN_AS_IT_LIES == 0)) {
+            if x.slot != 0 && (transposed || (col && !flags.contains(ReadRunFlags::AS_IT_LIES))) {
                 return Err(super::error::RANGE);
             }
             let (whole, data) = (x.slot_bytes() as u32, x.data_bytes());
@@ -352,7 +353,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                         whole as u64,
                     )?,
                 };
-                let op = if col && flags & READ_RUN_AS_IT_LIES == 0 {
+                let op = if col && !flags.contains(ReadRunFlags::AS_IT_LIES) {
                     op::READ_BROADCAST_COL
                 } else if transposed {
                     op::READ_TRANSPOSED

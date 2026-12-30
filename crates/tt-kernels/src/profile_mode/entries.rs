@@ -424,9 +424,13 @@ mod tests {
             ct: 2,
             ..Default::default()
         };
-        let run = |flags: u32| {
+        let run = |flags: record::ReadRunFlags| {
             let [x0, x1] = x.encode();
-            [[record::READ_RUN, 0, 4, 0x2_0000, flags, 2, 0, 0], x0, x1]
+            [
+                [record::READ_RUN, 0, 4, 0x2_0000, flags.bits(), 2, 0, 0],
+                x0,
+                x1,
+            ]
         };
         let soft = |entries: &[[u32; 8]], core: Core| {
             let mut b = OpBytes::default();
@@ -434,9 +438,12 @@ mod tests {
             Entries::of(&[(0, b)], 1).soft.map(|s| s.max)
         };
         let at = |s: Soft| s as usize;
-        let transposed = soft(&run(8), Core::B);
+        let transposed = soft(&run(record::ReadRunFlags::TRANSPOSED), Core::B);
         assert_eq!(transposed[at(Soft::Rearranged)], 4);
-        assert_eq!(soft(&run(0), Core::B), [0; Soft::COUNT]);
+        assert_eq!(
+            soft(&run(record::ReadRunFlags::empty()), Core::B),
+            [0; Soft::COUNT]
+        );
         let plain = [
             [op::READ_TRANSPOSED, 0, 0, 0x1000, 0x2_0000, 4160, 0, 0],
             [op::COPY_WORDS, 0x2_0000, 0x3_0000, 48, 4, 4, 0, 0],

@@ -1,6 +1,7 @@
 //! Records that move whole tiles one way: a block's outputs, a run of tiles, a tensor's edge tiles for their padding.
 
 use super::*;
+use bitflags::bitflags;
 
 /// One matmul block's outputs, L1 -> GDDR: `[SCATTER, out_at, out_stride, i0,
 /// rows, j0, cols, 0]` + `C`. Output `(i, j)`'s datums are at `out_at + (i *
@@ -18,31 +19,37 @@ pub const SCATTER: u32 = 0x11;
 pub const FILL_PAD: u32 = 0x14;
 /// A run of whole tiles, GDDR -> L1: `[READ_RUN, first, count, at, flags, ct, rt, 0]` + `X`.
 /// Tiles `first..first + count`, row-major over a grid `ct` tiles wide (the output's; `X`'s own
-/// when `ct` is 0), each into the next tile slot from `at`. `flags`: 0, tile `(i, j)` of the grid
-/// is `X`'s own; else one of [`READ_RUN_BROADCAST_ROW`], [`READ_RUN_BROADCAST_COL`] (which
-/// [`READ_RUN_AS_IT_LIES`] may join) and [`READ_RUN_TRANSPOSED`]; [`READ_RUN_COLUMN_MAJOR`]
-/// joins any but the last. `rt` is the column-major grid's height, 0 without one.
+/// when `ct` is 0), each into the next tile slot from `at`. `flags` ([`ReadRunFlags`]): none, tile
+/// `(i, j)` of the grid is `X`'s own; else one of [`ReadRunFlags::BROADCAST_ROW`],
+/// [`ReadRunFlags::BROADCAST_COL`] (which [`ReadRunFlags::AS_IT_LIES`] may join) and
+/// [`ReadRunFlags::TRANSPOSED`]; [`ReadRunFlags::COLUMN_MAJOR`] joins any but the last. `rt` is the
+/// column-major grid's height, 0 without one.
 pub const READ_RUN: u32 = 0x15;
-/// [`READ_RUN`]: `X` is one tile row broadcast down, tile `(0, j)` read for every `(i, j)`: how a
-/// `[1, n]` bias meets a `[m, n]` tensor.
-pub const READ_RUN_BROADCAST_ROW: u32 = 1 << 0;
-/// [`READ_RUN`]: `X` is one tile column broadcast across, tile `(i, 0)` read and its column 0
-/// copied into every column ([`op::READ_BROADCAST_COL`]): how a `[m, 1]` tensor meets a `[m, n]`
-/// one.
-pub const READ_RUN_BROADCAST_COL: u32 = 1 << 1;
-/// [`READ_RUN`]: the run counts down a grid `rt` tiles tall, tile `n` being
-/// `((first + n) % rt, (first + n) / rt)`: the order a reduction over rows reads a column of
-/// tiles in.
-pub const READ_RUN_COLUMN_MAJOR: u32 = 1 << 2;
-/// [`READ_RUN`]: tile `(i, j)` is `X`'s tile `(j, i)` transposed ([`op::READ_TRANSPOSED`]): a
-/// block of `X` read as its transpose, for a block copy.
-pub const READ_RUN_TRANSPOSED: u32 = 1 << 3;
-/// [`READ_RUN`], with [`READ_RUN_BROADCAST_COL`]: tile `(i, 0)` is read plainly ([`op::READ`]),
-/// its column 0 left for the kernel to broadcast.
-pub const READ_RUN_AS_IT_LIES: u32 = 1 << 4;
-/// [`READ_RUN`]'s flags for a `[m, 1]` tensor met by a `[m, n]` one whose kernel broadcasts
-/// column 0 itself.
-pub const READ_RUN_COL_AS_IT_LIES: u32 = READ_RUN_BROADCAST_COL | READ_RUN_AS_IT_LIES;
+bitflags! {
+    /// [`READ_RUN`]'s word 4. Decoded with `from_bits_retain`: the mover passes over a bit that has no name here.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[repr(transparent)]
+    pub struct ReadRunFlags: u32 {
+        /// `X` is one tile row broadcast down, tile `(0, j)` read for every `(i, j)`: how a `[1, n]`
+        /// bias meets a `[m, n]` tensor.
+        const BROADCAST_ROW = 1 << 0;
+        /// `X` is one tile column broadcast across, tile `(i, 0)` read and its column 0 copied into
+        /// every column ([`op::READ_BROADCAST_COL`]): how a `[m, 1]` tensor meets a `[m, n]` one.
+        const BROADCAST_COL = 1 << 1;
+        /// The run counts down a grid `rt` tiles tall, tile `n` being
+        /// `((first + n) % rt, (first + n) / rt)`: the order a reduction over rows reads a column of
+        /// tiles in.
+        const COLUMN_MAJOR = 1 << 2;
+        /// Tile `(i, j)` is `X`'s tile `(j, i)` transposed ([`op::READ_TRANSPOSED`]): a block of `X`
+        /// read as its transpose, for a block copy.
+        const TRANSPOSED = 1 << 3;
+        /// With [`Self::BROADCAST_COL`]: tile `(i, 0)` is read plainly ([`op::READ`]), its column 0
+        /// left for the kernel to broadcast.
+        const AS_IT_LIES = 1 << 4;
+        /// A `[m, 1]` tensor met by a `[m, n]` one whose kernel broadcasts column 0 itself.
+        const COL_AS_IT_LIES = Self::BROADCAST_COL.bits() | Self::AS_IT_LIES.bits();
+    }
+}
 /// A run of whole tiles' datums, L1 -> GDDR: `[WRITE_RUN, first, count, at,
 /// 0, 0, 0, 0]` + `X`. Slot `n` from `at` (its datums, past the header) to
 /// tile `first + n` of `X`, row-major. What a kernel's packer wrote goes back.

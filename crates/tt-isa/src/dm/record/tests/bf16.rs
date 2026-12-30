@@ -77,16 +77,16 @@ fn a_run_steps_and_sizes_bf16_slots_as_their_own() {
         );
     }
     // A row broadcast and a column read as it lies are plain reads: taken.
-    for flags in [1, 2 | 16] {
+    for flags in [ReadRunFlags::BROADCAST_ROW, ReadRunFlags::COL_AS_IT_LIES] {
         let mut rec = run(&half, READ_RUN);
-        rec[0][4] = flags;
-        assert!(entries::<true>(&rec).is_ok(), "flags {flags}");
+        rec[0][4] = flags.bits();
+        assert!(entries::<true>(&rec).is_ok(), "{flags:?}");
     }
     // The moves on FP32 datums are not.
-    for flags in [2, 8] {
+    for flags in [ReadRunFlags::BROADCAST_COL, ReadRunFlags::TRANSPOSED] {
         let mut rec = run(&half, READ_RUN);
-        rec[0][4] = flags;
-        assert_eq!(entries::<true>(&rec), Err(RANGE), "flags {flags}");
+        rec[0][4] = flags.bits();
+        assert_eq!(entries::<true>(&rec), Err(RANGE), "{flags:?}");
     }
 }
 

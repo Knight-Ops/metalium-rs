@@ -189,9 +189,9 @@ fn a_record_and_a_credit_are_each_in_their_own_sum() {
         }
         .encode();
         // Four tiles of a row: as they lie, and (flag bit 3) as a transpose's, down a column.
-        let read = |flags: u32, ct: u32| {
+        let read = |flags: record::ReadRunFlags, ct: u32| {
             [
-                [record::READ_RUN, 0, TILES, DST, flags, ct, 0, 0],
+                [record::READ_RUN, 0, TILES, DST, flags.bits(), ct, 0, 0],
                 x[0],
                 x[1],
             ]
@@ -200,9 +200,9 @@ fn a_record_and_a_credit_are_each_in_their_own_sum() {
         let word = end as u32 - 64;
         let credit = [op::CREDIT, tx as u32, ty as u32, word, 1, 0, 0, 0];
         let mut list = vec![barrier(1)];
-        list.extend(read(0, TILES));
+        list.extend(read(record::ReadRunFlags::empty(), TILES));
         list.push(barrier(2));
-        list.extend(read(8, 1));
+        list.extend(read(record::ReadRunFlags::TRANSPOSED, 1));
         list.push(barrier(3));
         list.push(credit);
         list.push(barrier(4));
@@ -362,9 +362,9 @@ fn what_an_entry_costs_alone() {
             slot: 0,
         }
         .encode();
-        let read_run = |flags: u32, ct: u32| {
+        let read_run = |flags: record::ReadRunFlags, ct: u32| {
             vec![
-                [record::READ_RUN, 0, 4, DST, flags, ct, 0, 0],
+                [record::READ_RUN, 0, 4, DST, flags.bits(), ct, 0, 0],
                 tensor[0],
                 tensor[1],
             ]
@@ -375,12 +375,12 @@ fn what_an_entry_costs_alone() {
             (
                 "record: 4 tiles read as they lie (a move)",
                 4,
-                read_run(0, 4),
+                read_run(record::ReadRunFlags::empty(), 4),
             ),
             (
                 "record: 4 tiles read transposed (a move)",
                 4,
-                read_run(8, 1),
+                read_run(record::ReadRunFlags::TRANSPOSED, 1),
             ),
         ];
         let kinds: [Entry; 11] = [

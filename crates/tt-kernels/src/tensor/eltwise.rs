@@ -1,6 +1,6 @@
 //! Element-wise SFPU ops: operands, broadcasts, formats and jobs.
 
-use tt_isa::dm::record::TensorRef;
+use tt_isa::dm::record::{ReadRunFlags, TensorRef};
 use tt_isa::dm::{record, TILE_DATA};
 
 use super::alloc::DramAlloc;
@@ -410,14 +410,14 @@ fn sfpu_divide(
     let flags_at = layout.c_at.expect("declared domain status slots");
     let mut jobs = Vec::new();
     for tile in 0..rt * ct {
-        let read = |at: u64, flags: u32, reference: [[u32; 8]; 2]| {
+        let read = |at: u64, flags: ReadRunFlags, reference: [[u32; 8]; 2]| {
             vec![
                 [
                     record::READ_RUN,
                     tile as u32,
                     1,
                     at as u32,
-                    flags,
+                    flags.bits(),
                     ct as u32,
                     0,
                     0,
@@ -426,12 +426,12 @@ fn sfpu_divide(
                 reference[1],
             ]
         };
-        let mut gather = read(layout.a_at, 0, ra);
+        let mut gather = read(layout.a_at, ReadRunFlags::empty(), ra);
         if let Some(rb) = rb {
             let flags = match bcast {
-                Broadcast::None | Broadcast::Block => 0,
-                Broadcast::Row => record::READ_RUN_BROADCAST_ROW,
-                Broadcast::Col => record::READ_RUN_BROADCAST_COL,
+                Broadcast::None | Broadcast::Block => ReadRunFlags::empty(),
+                Broadcast::Row => ReadRunFlags::BROADCAST_ROW,
+                Broadcast::Col => ReadRunFlags::BROADCAST_COL,
             };
             gather.extend(read(b_at, flags, rb));
             if bcast == Broadcast::Row {

@@ -660,10 +660,14 @@ pub fn build(alloc: &mut DramAlloc, conv: &Conv<'_>, units: usize) -> Result<Wor
                 .entry((len, carried))
                 .or_insert_with(|| run_programs(&layout, &g, epilogue, len, carried))
                 .clone();
-            let read = |first: usize, count: usize, at: u64, flags: u32, r: [[u32; 8]; 2]| {
-                let (grid_ct, grid_rt) = match flags & record::READ_RUN_COLUMN_MAJOR {
-                    0 => (ct, 0),
-                    _ => (xct, rt),
+            let read = |first: usize,
+                        count: usize,
+                        at: u64,
+                        flags: record::ReadRunFlags,
+                        r: [[u32; 8]; 2]| {
+                let (grid_ct, grid_rt) = match flags.contains(record::ReadRunFlags::COLUMN_MAJOR) {
+                    false => (ct, 0),
+                    true => (xct, rt),
                 };
                 [
                     [
@@ -671,7 +675,7 @@ pub fn build(alloc: &mut DramAlloc, conv: &Conv<'_>, units: usize) -> Result<Wor
                         first as u32,
                         count as u32,
                         at as u32,
-                        flags,
+                        flags.bits(),
                         grid_ct as u32,
                         grid_rt as u32,
                         0,
@@ -683,14 +687,26 @@ pub fn build(alloc: &mut DramAlloc, conv: &Conv<'_>, units: usize) -> Result<Wor
             // Down the column: tile `n` of the run is `((first + n) % rt,
             // (first + n) / rt)`.
             let mut gather = Vec::new();
-            gather.extend(read(j, 1, layout.taps_at, 0, rw));
+            gather.extend(read(
+                j,
+                1,
+                layout.taps_at,
+                record::ReadRunFlags::empty(),
+                rw,
+            ));
             if carried {
-                gather.extend(read(j, 1, layout.window_at, 0, rs));
+                gather.extend(read(
+                    j,
+                    1,
+                    layout.window_at,
+                    record::ReadRunFlags::empty(),
+                    rs,
+                ));
                 gather.extend(read(
                     (x0 + j) * rt,
                     len,
                     layout.window_at + TILE_SLOT,
-                    record::READ_RUN_COLUMN_MAJOR,
+                    record::ReadRunFlags::COLUMN_MAJOR,
                     rx,
                 ));
             } else {
@@ -698,7 +714,7 @@ pub fn build(alloc: &mut DramAlloc, conv: &Conv<'_>, units: usize) -> Result<Wor
                     (x0 + j) * rt + a - 1,
                     len + 1,
                     layout.window_at,
-                    record::READ_RUN_COLUMN_MAJOR,
+                    record::ReadRunFlags::COLUMN_MAJOR,
                     rx,
                 ));
             }

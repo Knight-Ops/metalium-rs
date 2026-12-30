@@ -115,7 +115,16 @@ fn records_walk_rows_to_the_same_tiles_as_dividing_per_tile() {
     assert_eq!(got, want, "run");
     // Transposed, over a 3-wide grid: tile `(i, j)` is `(j, i)`, each
     // read through `READ_TRANSPOSED`.
-    let head = [READ_RUN, 1, 5, 0x2_0000, 8, 3, 0, 0];
+    let head = [
+        READ_RUN,
+        1,
+        5,
+        0x2_0000,
+        ReadRunFlags::TRANSPOSED.bits(),
+        3,
+        0,
+        0,
+    ];
     let mut got = Vec::new();
     expand(&[head, a0, a1], |e| {
         assert_eq!(e[0], op::READ_TRANSPOSED);
@@ -128,28 +137,41 @@ fn records_walk_rows_to_the_same_tiles_as_dividing_per_tile() {
     // A column broadcast over a 3-wide grid: tile `(i, 0)` for every
     // `(i, j)`, through `READ_BROADCAST_COL`, or read as it lies.
     for (flags, want_op) in [
-        (2, op::READ_BROADCAST_COL),
-        (READ_RUN_COL_AS_IT_LIES, op::READ),
+        (ReadRunFlags::BROADCAST_COL, op::READ_BROADCAST_COL),
+        (ReadRunFlags::COL_AS_IT_LIES, op::READ),
     ] {
-        let head = [READ_RUN, 1, 5, 0x2_0000, flags, 3, 0, 0];
+        let head = [READ_RUN, 1, 5, 0x2_0000, flags.bits(), 3, 0, 0];
         let mut got = Vec::new();
         expand(&[head, a0, a1], |e| {
-            assert_eq!(e[0], want_op, "flags {flags}");
+            assert_eq!(e[0], want_op, "{flags:?}");
             got.push((e[1], e[3]));
             Ok(())
         })
         .unwrap();
         let want: Vec<_> = (1..6).map(|n| a.tile(n / 3, 0).unwrap()).collect();
-        assert_eq!(got, want, "column run, flags {flags}");
+        assert_eq!(got, want, "column run, {flags:?}");
     }
     // Not with a broadcast or column-major order.
-    for flags in [9, 10, 12] {
+    for other in [
+        ReadRunFlags::BROADCAST_ROW,
+        ReadRunFlags::BROADCAST_COL,
+        ReadRunFlags::COLUMN_MAJOR,
+    ] {
+        let flags = (ReadRunFlags::TRANSPOSED | other).bits();
         let head = [READ_RUN, 0, 1, 0x2_0000, flags, 3, 2, 0];
-        assert!(
-            expand(&[head, a0, a1], |_| Ok(())).is_err(),
-            "flags {flags}"
-        );
+        assert!(expand(&[head, a0, a1], |_| Ok(())).is_err(), "{other:?}");
     }
+    // A bit without a name is passed over.
+    let reads = |flags| {
+        let mut got = Vec::new();
+        let head = [READ_RUN, 1, 5, 0x2_0000, flags, 3, 2, 0];
+        expand(&[head, a0, a1], |e| {
+            got.push(e);
+            Ok(())
+        })
+        .map(|()| got)
+    };
+    assert_eq!(reads(1 << 5), reads(0));
 }
 
 /// A gather told `A`'s last tile row has `r` rows reads that row's tiles

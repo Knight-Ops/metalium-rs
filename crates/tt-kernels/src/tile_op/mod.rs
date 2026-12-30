@@ -170,7 +170,7 @@ pub enum Dim {
     /// `by`): each of its tiles stands beside `by` consecutive tiles of one of the domain's tile
     /// rows. A per-row value for each block of `by` tile columns (a mixture-of-experts layer's
     /// weight for each expert's block, `tensor::spread_cols`'s layout), read as the mover's
-    /// column broadcast counts it over a grid `by` tiles wide (`record::READ_RUN_COL_AS_IT_LIES`).
+    /// column broadcast counts it over a grid `by` tiles wide (`record::ReadRunFlags::COL_AS_IT_LIES`).
     Blocks {
         by: usize,
     },
