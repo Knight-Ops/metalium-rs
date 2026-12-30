@@ -1,7 +1,10 @@
 //! Rows, or segments of rows, written in place where an index the card holds says.
 
+use std::ops::Range;
+
 use tt_isa::dm::{fill, op, record, TILE_DATA, TILE_SLOT};
 
+use crate::job::{read_tile, slot, Entry};
 use crate::tensor::{DramTensor, Elem, Job, Result, Step, TensorError, TransferBatch};
 
 /// Tile columns a [`scatter_rows_jobs`] batch stages, as [`SELECT_TILES`].
@@ -82,66 +85,8 @@ pub(crate) fn scatter_rows_jobs(
     repeats: Repeats,
     units: usize,
 ) -> Result<Vec<Job>> {
-    // The values' block: whole tiles of its tensor, each tile read where it lies.
-    if !crate::tensor::block_fits(values.tensor, values.at, values.dims) {
-        return Err(TensorError::Shape(format!(
-            "a row scatter's values: a [{}, {}] block at {:?} of a [{}, {}] tensor is not whole \
-             tiles",
-            values.dims[0], values.dims[1], values.at, values.tensor.rows, values.tensor.cols
-        )));
-    }
-    let (v0, vt) = ([values.at[0] / 32, values.at[1] / 32], values.tensor);
-    indices.expect("resident row scatter indices", Elem::I32)?;
-    let n = if column { indices.rows } else { indices.cols };
-    let one = if column { indices.cols } else { indices.rows };
-    if !dst.placement.owned() {
-        return Err(TensorError::Shape(
-            "a view's slots are another tensor's: write that one".into(),
-        ));
-    }
-    if n == 0
-        || one != 1
-        || dst.rows == 0
-        || dst.cols == 0
-        || dst.rows > i32::MAX as usize
-        || values.dims != [n, dst.cols]
-        || vt.elem != dst.elem
-    {
-        return Err(TensorError::Shape(format!(
-            "a resident row scatter needs [1, n] or [n, 1] indices and [n, {}] values of {:?}: \
-             got {:?} indices of [{}, {}] and [{}, {}] {:?} values",
-            dst.cols,
-            dst.elem,
-            [indices.rows, indices.cols],
-            indices.rows,
-            indices.cols,
-            values.dims[0],
-            values.dims[1],
-            vt.elem,
-        )));
-    }
-    let mut req = crate::l1::Requirements::new(1);
-    let idx = req.scratch("row scatter index tiles", 2 * TILE_SLOT, 64, 0..1);
-    let slots = req.scratch(
-        "row scatter staged tiles",
-        2 * SCATTER_TILES as u64 * TILE_SLOT,
-        64,
-        0..1,
-    );
-    let layout = req
-        .plan(crate::l1::arena())
-        .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let (idx, stage) = (layout.addr(idx), layout.addr(slots));
-    // The mover does not check that `SCATTER_ROWS`'s slots are in the data
-    // arena (`record::SCATTER_ROWS`); they come from this plan, and this is
-    // the check that says so.
-    if !tt_isa::l1::DATA.contains(idx, 2 * TILE_SLOT)
-        || !tt_isa::l1::DATA.contains(stage, 2 * SCATTER_TILES as u64 * TILE_SLOT)
-    {
-        return Err(TensorError::Shape(
-            "the row scatter's slots are outside the data arena".into(),
-        ));
-    }
+    let scatter = RowScatter::new(dst, indices, values, column)?;
+    let n = scatter.n;
     let ct = dst.grid()[1];
     // Column groups, as many as there are units to share them (each a job):
     // a job holds every index batch of its columns, in order.
@@ -153,113 +98,200 @@ pub(crate) fn scatter_rows_jobs(
     } else {
         1
     };
-    let ranges: Vec<std::ops::Range<usize>> = (0..parts)
-        .map(|p| p * n / parts..(p + 1) * n / parts)
-        .collect();
     // More batches: one job a group holds them all, in order, or runs of them dealt over the units.
     let total = n.div_ceil(32);
     let shares = match repeats {
         Repeats::Unordered => (units.max(1) / groups).clamp(1, total),
         Repeats::LastWins => 1,
     };
-    let shares: Vec<std::ops::Range<usize>> = (0..shares)
-        .map(|q| q * total / shares..(q + 1) * total / shares)
-        .collect();
-    let dst_ref = dst.tensor_ref().encode();
-    // A BF16 tensor's rows are 32-byte face-rows (a BF16 KV cache); no other packed one is taken.
-    let half = match dst.elem {
-        Elem::BF16 => record::SCATTER_ROWS_BF16,
-        Elem::Packed(_) => {
-            return Err(TensorError::Elem {
-                op: "a resident row scatter".into(),
-                got: dst.elem,
-                wants: Elem::F32,
-            })
+    let mut jobs = Vec::with_capacity(groups * shares * parts);
+    for g in 0..groups {
+        let columns = g * width..((g + 1) * width).min(ct);
+        for q in 0..shares {
+            let batches = q * total / shares..(q + 1) * total / shares;
+            for p in 0..parts {
+                let rows = (p * n / parts) as u32..((p + 1) * n / parts) as u32;
+                let range = if parts > 1 {
+                    record::scatter_rows_range(rows)
+                } else {
+                    0
+                };
+                jobs.push(scatter.job(&columns, batches.clone(), range));
+            }
         }
-        _ => 0,
-    };
-    let flags = half
-        | if column {
+    }
+    Ok(jobs)
+}
+
+/// What [`scatter_rows_jobs`] writes, and where its jobs stage it.
+struct RowScatter<'a> {
+    dst: &'a DramTensor,
+    indices: &'a DramTensor,
+    values: crate::tensor::BlockOperand<'a>,
+    column: bool,
+    /// How many indices there are.
+    n: usize,
+    /// The slots of two batches by turns: an index tile each, and [`SCATTER_TILES`] each.
+    idx: u64,
+    stage: u64,
+    /// The flags of every [`record::SCATTER_ROWS`].
+    flags: u32,
+}
+
+impl<'a> RowScatter<'a> {
+    fn new(
+        dst: &'a DramTensor,
+        indices: &'a DramTensor,
+        values: crate::tensor::BlockOperand<'a>,
+        column: bool,
+    ) -> Result<Self> {
+        // The values' block: whole tiles of its tensor, each tile read where it lies.
+        if !crate::tensor::block_fits(values.tensor, values.at, values.dims) {
+            return Err(TensorError::Shape(format!(
+                "a row scatter's values: a [{}, {}] block at {:?} of a [{}, {}] tensor is not whole \
+                 tiles",
+                values.dims[0], values.dims[1], values.at, values.tensor.rows, values.tensor.cols
+            )));
+        }
+        indices.expect("resident row scatter indices", Elem::I32)?;
+        let n = if column { indices.rows } else { indices.cols };
+        let one = if column { indices.cols } else { indices.rows };
+        if !dst.placement.owned() {
+            return Err(TensorError::Shape(
+                "a view's slots are another tensor's: write that one".into(),
+            ));
+        }
+        if n == 0
+            || one != 1
+            || dst.rows == 0
+            || dst.cols == 0
+            || dst.rows > i32::MAX as usize
+            || values.dims != [n, dst.cols]
+            || values.tensor.elem != dst.elem
+        {
+            return Err(TensorError::Shape(format!(
+                "a resident row scatter needs [1, n] or [n, 1] indices and [n, {}] values of {:?}: \
+                 got {:?} indices of [{}, {}] and [{}, {}] {:?} values",
+                dst.cols,
+                dst.elem,
+                [indices.rows, indices.cols],
+                indices.rows,
+                indices.cols,
+                values.dims[0],
+                values.dims[1],
+                values.tensor.elem,
+            )));
+        }
+        // A BF16 tensor's rows are 32-byte face-rows (a BF16 KV cache); no other packed one is taken.
+        let half = match dst.elem {
+            Elem::BF16 => record::SCATTER_ROWS_BF16,
+            Elem::Packed(_) => {
+                return Err(TensorError::Elem {
+                    op: "a resident row scatter".into(),
+                    got: dst.elem,
+                    wants: Elem::F32,
+                })
+            }
+            _ => 0,
+        };
+        let by_column = if column {
             record::SCATTER_ROWS_COLUMN
         } else {
             0
         };
-    let read = |range: tt_isa::dram::DramRange, at: u64, port: usize| {
-        [
-            op::READ,
-            range.channel().index() as u32,
-            (port % tt_isa::dram::PORTS as usize) as u32,
-            range.offset() as u32,
-            at as u32,
-            range.len() as u32,
-            0,
-            0,
-        ]
-    };
-    let jobs = (0..groups)
-        .flat_map(|g| shares.iter().map(move |q| (g, q.clone())))
-        .flat_map(|(g, q)| ranges.iter().map(move |r| (g, q.clone(), r.clone())))
-        .map(|(g, share, rows)| {
-            let (j0, j1) = (g * width, ((g + 1) * width).min(ct));
-            let flags = if parts > 1 {
-                flags | record::scatter_rows_range(rows.start as u32..rows.end as u32)
-            } else {
-                flags
-            };
-            let batches = share
-                .enumerate()
-                .map(|(i, b)| {
-                    let at = idx + (i % 2) as u64 * TILE_SLOT;
-                    let first = stage + (i % 2 * SCATTER_TILES) as u64 * TILE_SLOT;
-                    let index_tile = if column {
-                        indices.tile(b, 0)
-                    } else {
-                        indices.tile(0, b)
-                    };
-                    // Sixteen indices or fewer sit in face 0, which the record reads alone:
-                    // its row 0 (`[1, n]`), or its first rows' column 0 (`[n, 1]`), from
-                    // `TILE_DATA` on. A decode step's one position is 64 bytes, not the tile.
-                    let count = 32.min(n - b * 32) as u64;
-                    let read_index = if count <= 16 {
-                        let len = if column { count * 64 } else { 64 };
-                        let mut r = read(index_tile, at, 0);
-                        r[3] = (index_tile.offset() + TILE_DATA) as u32;
-                        r[4] = (at + TILE_DATA) as u32;
-                        r[5] = len as u32;
-                        r
-                    } else {
-                        read(index_tile, at, 0)
-                    };
-                    let mut read_side = vec![read_index];
-                    for j in j0..j1 {
-                        let slot = first + (j - j0) as u64 * TILE_SLOT;
-                        read_side.push(read(vt.tile(v0[0] + b, v0[1] + j), slot, j - j0 + 1));
-                    }
-                    let mut write = vec![[
-                        record::SCATTER_ROWS,
-                        at as u32,
-                        32.min(n - b * 32) as u32,
-                        dst.rows as u32,
-                        j0 as u32,
-                        (j1 - j0) as u32,
-                        first as u32,
-                        flags,
-                    ]];
-                    write.extend(dst_ref);
-                    TransferBatch {
-                        read: read_side,
-                        write,
-                    }
-                })
-                .collect();
-            vec![Step::Transfer {
-                what: "resident row scatter",
-                depth: 2,
-                batches,
-            }]
+        let [idx, stage] = scatter_slots()?;
+        Ok(RowScatter {
+            dst,
+            indices,
+            values,
+            column,
+            n,
+            idx,
+            stage,
+            flags: half | by_column,
         })
-        .collect();
-    Ok(jobs)
+    }
+
+    /// The `batches` of 32 indices written over `columns` of tiles, of each batch the indices that
+    /// `range` names ([`record::scatter_rows_range`]; 0: all).
+    fn job(&self, columns: &Range<usize>, batches: Range<usize>, range: u32) -> Job {
+        let batches = batches
+            .enumerate()
+            .map(|(i, b)| self.batch(b, i % 2, columns, range))
+            .collect();
+        vec![Step::Transfer {
+            what: "resident row scatter",
+            depth: 2,
+            batches,
+        }]
+    }
+
+    /// Batch `b` staged in the slots of `turn`.
+    fn batch(&self, b: usize, turn: usize, columns: &Range<usize>, range: u32) -> TransferBatch {
+        let count = 32.min(self.n - b * 32);
+        let at = slot(self.idx, turn);
+        let first = slot(self.stage, turn * SCATTER_TILES);
+        let [row, column] = self.values.at.map(|at| at / 32);
+        let mut read = vec![self.read_indices(b, count, at)];
+        read.extend(columns.clone().enumerate().map(|(k, j)| {
+            let tile = self.values.tensor.tile(row + b, column + j);
+            read_tile(tile, slot(first, k), k + 1)
+        }));
+        let head = [
+            record::SCATTER_ROWS,
+            at as u32,
+            count as u32,
+            self.dst.rows as u32,
+            columns.start as u32,
+            columns.len() as u32,
+            first as u32,
+            self.flags | range,
+        ];
+        let [r0, r1] = self.dst.tensor_ref().encode();
+        TransferBatch {
+            read,
+            write: vec![head, r0, r1],
+        }
+    }
+
+    /// The `count` indices of batch `b` read to the slot at `at`. Sixteen or fewer sit in face 0, which
+    /// the record reads alone: its row 0 (`[1, n]`), or its first rows' column 0 (`[n, 1]`), from
+    /// `TILE_DATA` on. A decode step's one position is 64 bytes, not the tile.
+    fn read_indices(&self, b: usize, count: usize, at: u64) -> Entry {
+        let tile = if self.column {
+            self.indices.tile(b, 0)
+        } else {
+            self.indices.tile(0, b)
+        };
+        let mut read = read_tile(tile, at, 0);
+        if count <= 16 {
+            read[3] = (tile.offset() + TILE_DATA) as u32;
+            read[4] = (at + TILE_DATA) as u32;
+            read[5] = if self.column { count as u32 * 64 } else { 64 };
+        }
+        read
+    }
+}
+
+/// Where [`scatter_rows_jobs`] stages: two index tiles, and two batches' tiles.
+fn scatter_slots() -> Result<[u64; 2]> {
+    let tiles = 2 * SCATTER_TILES as u64 * TILE_SLOT;
+    let mut req = crate::l1::Requirements::new(1);
+    let idx = req.scratch("row scatter index tiles", 2 * TILE_SLOT, 64, 0..1);
+    let slots = req.scratch("row scatter staged tiles", tiles, 64, 0..1);
+    let layout = req
+        .plan(crate::l1::arena())
+        .map_err(|e| TensorError::Shape(e.to_string()))?;
+    let (idx, stage) = (layout.addr(idx), layout.addr(slots));
+    // The mover does not check that `SCATTER_ROWS`'s slots are in the data
+    // arena (`record::SCATTER_ROWS`); they come from this plan, and this is
+    // the check that says so.
+    if !tt_isa::l1::DATA.contains(idx, 2 * TILE_SLOT) || !tt_isa::l1::DATA.contains(stage, tiles) {
+        return Err(TensorError::Shape(
+            "the row scatter's slots are outside the data arena".into(),
+        ));
+    }
+    Ok([idx, stage])
 }
 
 /// The tile columns of a segment a [`scatter_row_segments_jobs`] job takes, to deal its jobs by.
@@ -362,23 +394,11 @@ pub(crate) fn scatter_row_segments_jobs(
     let (tr, c0) = (a0 / 32, a1 / 32);
     let per_job = ct.div_ceil(units.max(1)).clamp(1, SCATTER_TILES);
     let dst_ref = dst.tensor_ref().encode();
-    let read = |range: tt_isa::dram::DramRange, at: u64, port: usize| {
-        [
-            op::READ,
-            range.channel().index() as u32,
-            (port % tt_isa::dram::PORTS as usize) as u32,
-            range.offset() as u32,
-            at as u32,
-            range.len() as u32,
-            0,
-            0,
-        ]
-    };
     // The index: its first face-row (64 bytes, the step's one index in word 0), then copied into
     // words `1..=r` of the slot as `SCATTER_ROWS` reads them (`(0, r)`: words `0..16`, then
     // `16..32` a face on).
     let index_tile = indices.tile(0, 0);
-    let mut index_read = read(index_tile, idx, 0);
+    let mut index_read = read_tile(index_tile, idx, 0);
     index_read[3] = (index_tile.offset() + TILE_DATA) as u32;
     index_read[4] = (idx + TILE_DATA) as u32;
     index_read[5] = 64;
@@ -407,7 +427,7 @@ pub(crate) fn scatter_row_segments_jobs(
             let mut read_side = index_side.clone();
             for j in j0..j1 {
                 let slot = stage + (j - j0) as u64 * TILE_SLOT;
-                read_side.push(read(vt.tile(tr, c0 + j), slot, j - j0 + 1));
+                read_side.push(read_tile(vt.tile(tr, c0 + j), slot, j - j0 + 1));
             }
             let mut write = Vec::new();
             for k in 0..g {

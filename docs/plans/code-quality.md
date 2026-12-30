@@ -156,18 +156,12 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 ### `W2.D` — `matmul/` + `tile_op/` convergence + encoder hygiene
 - **Owned files:** `crates/tt-kernels/src/{matmul.rs,matmul_order.rs,matmul/**,tile_op/**,datapath.rs,datapath/**,fpu.rs,source_banks.rs}`.
 - **Scope:**
-  - Break up `block_stream_kernel_subblocked` (`matmul/subblocked.rs`), `jobs` (`matmul/weight_stream/jobs.rs`) and `whole_pair_code` (`matmul/pair_order.rs`); deduplicate host tilize/detilize (`matmul/host_tilize.rs`) onto `tt-layout`.
-  - Adopt `MemoCache` (5 caches) and `KernelConfig` (removing `TT_PAIR_ORDER` panic and raw `u8` `PairOrder`/`DstMutation`/`DST_SUBBLOCKS`).
-  - Remove 13 `too_many_arguments` + `type_complexity` allows; replace `tile_op/reuse.rs` raw `u32` credit indices with `CreditSlot` enum.
-  - Replace ~330 repetitive encoder `.unwrap()` chains in `datapath/`, `fpu.rs` and `source_banks.rs` with a single infallible internal emit helper.
+  - `block_jobs` (`tile_op/lower.rs`, 354L), `diagnostic_impl` (`source_banks.rs`, 303L) and `eltwise_spread` (`tile_op/sfpu.rs`, 235L) are each still one function: cut them where a stage has a name.
+  - `matmul/host_tilize.rs` knows FP32's face order beside `tt-layout`, whose own path goes datum by datum: move the fast path (`tilize_serial`, `detilize_band`) there, and leave the threads here.
+  - `matmul/weight_stream/jobs.rs`'s `jobs` takes nine arguments for the two calls in `session/ops/matmul.rs`: call `Streamed::work` there and delete it. The credit words of `tile_op/reuse.rs` are `u32` for `barriers/access.rs` and `mesh.rs`: make them `between_units::CreditSlot`s with those files.
+  - `tile_op::matmul()` (ten arguments, its callers in `tensor/`) and `matmul::matmul` (nine) still allow `too_many_arguments`.
   - Converge matmul entry onto `TileOp`/`Microkernel` (retiring `matmul_on`'s host-staged path per `roadmap.md`).
 - **Gate:** `cargo test -p tt-kernels` + matmul simulator/silicon gates.
-
-### `W2.E` — Attention & fused-op family
-- **Owned files:** `crates/tt-kernels/src/{job.rs,laid.rs,sfpu_roles.rs,attention.rs,attention_bounded.rs,chosen_attention.rs,moe_fused.rs,hyper_fused.rs,delta_rule.rs,delta_blocks.rs,causal_conv.rs,softmax.rs,index.rs,sandwich.rs,block_cache.rs,matrix_eltwise.rs}` and the folders of the same names.
-- **Scope:**
-  - `sandwich::boundary::linked` (437L), `attention_chosen` and `build` of `chosen_attention.rs` (191L, 176L), and `scatter_rows_jobs` and `select_taps_jobs` of `index/` (187L, 181L) are each still one function: cut them where a stage has a name.
-- **Gate:** `cargo test -p tt-kernels` + attention/MoE/delta simulator gates.
 
 ### `W2.G` — `profile_mode`, `mesh` & `dm`/`link`/`channel`/`shard`/`runtime`
 - **Owned files:** `crates/tt-kernels/src/{profile_mode.rs,profile_mode/**,mesh.rs,mesh/**,mesh_trace.rs,dm.rs,dm/**,link.rs,link/**,shard.rs,channel.rs,channel/**,runtime.rs,runtime/**}`.

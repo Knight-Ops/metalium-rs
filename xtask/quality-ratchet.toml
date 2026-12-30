@@ -73,13 +73,13 @@ undocumented_unsafe = 0
 unwraps = 0
 
 [crates.tt-kernels]
-clippy_allows = 11
+clippy_allows = 5
 env_reads = 3
 expects = 0
-many_arguments = 53
+many_arguments = 51
 panics = 0
 undocumented_unsafe = 1
-unwraps = 780
+unwraps = 364
 
 [crates.tt-kmd]
 clippy_allows = 0

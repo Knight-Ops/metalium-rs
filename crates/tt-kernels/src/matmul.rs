@@ -17,6 +17,7 @@ mod live_rows;
 mod pair_order;
 mod prelude;
 mod probes;
+mod reload;
 mod resident_block;
 mod retarget;
 mod src_route;
@@ -34,6 +35,7 @@ use tt_isa::isa::Instruction;
 use tt_isa::sync::Semaphore;
 use tt_isa::tile::{L1Format, TileDescriptor};
 
+pub use crate::datapath::TILE_DST_ROWS;
 pub use block_stream::set_block_loops;
 pub(crate) use block_stream::{
     block_stream_bytes, block_stream_layout, block_stream_programs, block_stream_requirements,
@@ -79,14 +81,13 @@ pub use probes::{
     probe_fp32_row_strides, probe_half_whole_srcb, probe_one_b_column, probe_skip_reload,
     probe_throttle, probe_throttle_override,
 };
+pub(crate) use reload::{PriorLoad, ReloadSemaphores};
 pub(crate) use resident_block::{BlockKernel, ResidentBlock};
 pub use src_route::{SrcFormats, SrcRoute};
 pub use staging::{
     matmul, matmul_with, stage_matmul, stage_matmul_with, StagedMatmul, MATMUL_OUT, MATMUL_STAGE,
 };
-pub(crate) use subblocked::{
-    dst_row_plan, dst_tile_blocks, reload_switch, src_set_ovrd, subblock_init,
-};
+pub(crate) use subblocked::{dst_row_plan, dst_tile_blocks, subblock_init};
 pub use subblocked::{
     dst_subblocks, probe_dst_mutation, set_dst_subblocks, subblocked_built, DstMutation,
 };
@@ -183,12 +184,10 @@ pub fn tile_descriptor(format: L1Format) -> TileDescriptor {
 }
 
 /// `OutDataFormat` BF16 (divergence row H).
-pub const BF16_CODE: u32 = 5;
+pub const BF16_CODE: u32 = crate::datapath::bf16_code();
 
 /// Datums in one face.
 pub const FACE_DATUMS: u32 = 256;
-/// `Dst` rows one 32x32 FP32 output tile occupies: four faces of sixteen.
-pub const TILE_DST_ROWS: u32 = 64;
 
 /// The three role programs of one 32x32 output tile, `C = sum over k of
 /// A_k @ B_k`, for the `in_fmt` tile images at `pairs[k] = (A_k, B_k)`,
@@ -282,7 +281,7 @@ impl Fidelity {
 /// The math role clears `Dst` for each output tile only once the pack role has
 /// finished reading the last one (`sems.free`), and the pack role packs each
 /// only once the math role has finished writing it (`sems.ready`). One output
-/// tile is in `Dst` at a time; double-buffering it is Phase 9.
+/// tile is in `Dst` at a time.
 ///
 /// With more than one fidelity phase, each `SrcB` half gets one `MVMUL` per
 /// phase on the same banks, each with address modifier 1, whose only effect is

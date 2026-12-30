@@ -449,22 +449,22 @@ fn replays(reuse_: Reuse) {
 /// The negative control: copies that read 16 bytes past their strip change the product.
 #[test]
 fn a_misrouted_copy_changes_the_product() {
-    misrouted(None, reuse::probe_misroute);
+    misrouted(None, reuse::Operand::A);
 }
 
 /// The negative control for `B`: only `B`'s copies misrouted, with both operands shared.
 #[test]
 fn a_misrouted_copy_of_b_changes_the_product() {
-    misrouted(Some(1), reuse::probe_misroute_b);
+    misrouted(Some(1), reuse::Operand::B);
 }
 
-fn misrouted(b_holders: Option<usize>, probe: fn(bool)) {
+fn misrouted(b_holders: Option<usize>, operand: reuse::Operand) {
     with_session(4, |s| {
         s.set_block_stream(BlockStream::Fixed([2, 2, 3]));
         let a = s.upload(&values(96 * 256, 5), 96, 256).unwrap();
         let b = s.upload(&values(256 * 320, 6), 256, 320).unwrap();
         let (plain, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
-        probe(true);
+        reuse::probe_misroute(operand, true);
         let (shared, copies) = product(
             s,
             &a,
@@ -477,7 +477,7 @@ fn misrouted(b_holders: Option<usize>, probe: fn(bool)) {
                 b_holders,
             },
         );
-        probe(false);
+        reuse::probe_misroute(operand, false);
         assert!(copies > 0);
         assert!(
             plain
@@ -872,9 +872,9 @@ fn a_thin_product_s_misrouted_copy_changes_it() {
             holders: 3,
             b_holders: None,
         };
-        reuse::probe_misroute(true);
+        reuse::probe_misroute(reuse::Operand::A, true);
         let (wrong, copies) = product(s, &a, false, &b, false, Fidelity::HiFi4, pull);
-        reuse::probe_misroute(false);
+        reuse::probe_misroute(reuse::Operand::A, false);
         assert!(copies > 0);
         assert!(
             plain

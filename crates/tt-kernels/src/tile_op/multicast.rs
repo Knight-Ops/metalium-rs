@@ -7,7 +7,7 @@
 //! this pushes them, so no unit's L1 serves more than its own kernel.
 //!
 //! The pass works on a lowered product's `GATHER` records, as [`super::reuse::pull`] does, and
-//! pairs each reader's strips with its sender's in the same way ([`super::reuse::pair`]). Each
+//! pairs each reader's strips with its sender's in the same way (`Shares` of [`super::reuse`]). Each
 //! strip is credited both ways through the op-level credit words ([`tt_isa::dm::CREDITS`]):
 //! [`super::reuse::READY`] and [`super::reuse::FREED`] for `A`, [`super::reuse::READY_B`] and
 //! [`super::reuse::FREED_B`] for `B` (an op shares one way or the other, never both).
@@ -45,81 +45,72 @@
 //! reader's strips of that parity up to `i` means each reader of strip `i` has freed its half. The waits cannot cycle: a reader of `B` in grid row `k` waits for row 0, and a
 //! sender of `A` waits for its own row's readers, which never wait for it to receive.
 //!
-//! Each unit leaves its words at zero, in its last list ([`super::reuse::restore`]).
+//! Each unit leaves its words at zero, in its last list (`Rewrite::apply` of [`super::reuse`]).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tt_isa::dataflow::{Action, Stream};
-use tt_isa::dm::{self, credit_word, op, record};
+use tt_isa::dm::{op, record, MCAST_LEN_MAX};
 
 use super::distribute::Shared;
-use super::reuse::{self, Edit, Operand, WORDS};
+use super::reuse::{ByOperand, Operand, Place, Rewrite, Seats, Shares, Words};
+use crate::between_units::multicast_in_run;
 use crate::channel::Channel;
+use crate::job::Entry;
 use crate::tensor::{Job, Result, Step, TensorError};
 
 /// Strips this process has multicast: what a gate reads to know an op shared.
-static STRIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STRIPS: AtomicU64 = AtomicU64::new(0);
 
 /// How many strips [`push`] has multicast in this process.
 pub fn strips() -> u64 {
-    STRIPS.load(std::sync::atomic::Ordering::Relaxed)
+    STRIPS.load(Ordering::Relaxed)
 }
 
-/// A gate's negative control, by operand (bit 0 `A`, bit 1 `B`): each multicast of that operand
-/// writes 16 bytes past where its strip goes.
-static MISROUTE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// A gate's negative control: each multicast of the operand writes 16 bytes past where its strip goes.
+static MISROUTE: ByOperand = ByOperand::off();
 
-/// Whether [`push`]'s multicasts of `operand` (0 `A`, 1 `B`) land 16 bytes past their readers'
-/// slots (a gate's negative control: the product must then differ). Read as an op is built.
+/// Whether [`push`]'s multicasts of `operand` land 16 bytes past their readers' slots (a gate's
+/// negative control: the product must then differ). Read as an op is built.
 #[doc(hidden)]
-pub fn probe_misroute(operand: u8, on: bool) {
-    let bit = 1 << operand;
-    if on {
-        MISROUTE.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
-    } else {
-        MISROUTE.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
-    }
+pub fn probe_misroute(operand: Operand, on: bool) {
+    MISROUTE.set(operand, on);
 }
 
-/// A timing probe, by operand (bit 0 `A`, bit 1 `B`): each sender of that operand gathers its
-/// strips [`record::GATHER_A_RESIDENT`] (or `B_RESIDENT`), reading nothing of them from GDDR, and
-/// still multicasts them, credits and all. **The products are wrong**; only their time means
-/// anything: the bound on making a sender's reads free with its multicasts still sent.
-static SKIP_SENDER_READS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// A timing probe: each sender of the operand gathers its strips [`record::GATHER_A_RESIDENT`] (or
+/// `B_RESIDENT`), reading nothing of them from GDDR, and still multicasts them, credits and all. **The
+/// products are wrong**; only their time means anything: the bound on making a sender's reads free with
+/// its multicasts still sent.
+static SKIP_SENDER_READS: ByOperand = ByOperand::off();
 
-/// Whether [`push`]'s senders of `operand` (0 `A`, 1 `B`) skip their strips' GDDR reads, sending
-/// whatever their slots hold ([`SKIP_SENDER_READS`]). Read as an op is built. Dev-facing: a timing
-/// bound, never a result.
+/// Whether [`push`]'s senders of `operand` skip their strips' GDDR reads, sending whatever their slots
+/// hold ([`SKIP_SENDER_READS`]). Read as an op is built. Dev-facing: a timing bound, never a result.
 #[doc(hidden)]
-pub fn probe_skip_sender_reads(operand: u8, on: bool) {
-    let bit = 1 << operand;
-    if on {
-        SKIP_SENDER_READS.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
-    } else {
-        SKIP_SENDER_READS.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
-    }
+pub fn probe_skip_sender_reads(operand: Operand, on: bool) {
+    SKIP_SENDER_READS.set(operand, on);
 }
 
 /// A gate's negative control: each reader's last wait asks for one credit more than its sender
 /// sends, so the op stalls until its deadline.
-static OVERWAIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OVERWAIT: AtomicBool = AtomicBool::new(false);
 
 /// Whether [`push`]'s readers wait, at their last strip, for a credit that never comes (a gate's
 /// negative control: the op must fail, and the session must recover). Read as an op is built.
 #[doc(hidden)]
 pub fn probe_overwait(on: bool) {
-    OVERWAIT.store(on, std::sync::atomic::Ordering::Relaxed);
+    OVERWAIT.store(on, Ordering::Relaxed);
 }
 
 /// The transfer stream's credit `action`, two deep: a block-stream product's packet's capacity
 /// (`session::segments::streaming_segments`; its kernels are staged in halves).
-pub(crate) fn transfer(action: Action) -> [u32; 8] {
+pub(crate) fn transfer(action: Action) -> Entry {
     Channel::local(0, Stream::Transfer, 2).credit(action)
 }
 
 /// Whether `e` is the transfer stream's pop: where a sender's writer prefix ends
 /// (`session::segments::streaming_segments`).
-pub fn is_transfer_pop(e: &[u32; 8]) -> bool {
+pub fn is_transfer_pop(e: &Entry) -> bool {
     e[0] == op::CB && e[1] == Stream::Transfer.word() && e[2] == Action::Pop.word()
 }
 
@@ -133,8 +124,8 @@ pub fn is_transfer_pop(e: &[u32; 8]) -> bool {
 /// own B and its readers' frees, neither of which waits for this unit's output past chunk `c - 1`,
 /// so running it ahead adds no cycle (the interleaving test). `wait` and `pop` are the output
 /// stream's credits.
-pub fn writer_list(sections: Vec<Vec<[u32; 8]>>, wait: [u32; 8], pop: [u32; 8]) -> Vec<[u32; 8]> {
-    let split = |s: &[[u32; 8]]| s.iter().rposition(is_transfer_pop).map_or(0, |p| p + 1);
+pub fn writer_list(sections: Vec<Vec<Entry>>, wait: Entry, pop: Entry) -> Vec<Entry> {
+    let split = |s: &[Entry]| s.iter().rposition(is_transfer_pop).map_or(0, |p| p + 1);
     let mut out = Vec::with_capacity(sections.iter().map(|s| s.len() + 2).sum());
     if let Some(first) = sections.first() {
         out.extend_from_slice(&first[..split(first)]);
@@ -150,264 +141,218 @@ pub fn writer_list(sections: Vec<Vec<[u32; 8]>>, wait: [u32; 8], pop: [u32; 8]) 
     out
 }
 
-/// Rewrite `jobs` (job `j` on unit `(first + j) % units`, dealt by
-/// [`super::distribute::grid`]) so that each strip with readers is read from GDDR by its sender
-/// only and multicast into its readers' slots. `tiles` names each unit's tile. Refused where a
+/// Rewrite `jobs`, dealt to `seats` by [`super::distribute::grid`], so that each strip with readers is
+/// read from GDDR by its sender only and multicast into its readers' slots. Refused where a
 /// reader's strips are not its sender's, in order, a reader sits out two of its sender's blocks
 /// in a row, or a sender's chunk does not gather once.
-pub fn push(
-    jobs: &mut [Job],
-    units: usize,
-    first: usize,
-    shared: &Shared,
-    tiles: &[(u8, u8)],
-) -> Result<()> {
-    let units = units.max(1);
+pub fn push(jobs: &mut [Job], seats: Seats<'_>, shared: &Shared) -> Result<()> {
     #[cfg(test)]
-    if tests::SKIP_PUSH.load(std::sync::atomic::Ordering::Relaxed) {
+    if tests::SKIP_PUSH.load(Ordering::Relaxed) {
         return Ok(());
     }
-    if tiles.len() < units || shared.holder_of.len() < units || shared.b_holder_of.len() < units {
-        return Err(TensorError::Shape(format!(
-            "operand multicast: {} tiles and {} senders for {units} units",
-            tiles.len(),
-            shared.holder_of.len()
-        )));
-    }
-    let mut edits: HashMap<(usize, usize, usize), Edit> = HashMap::new();
-    // A sender's NC entries for a chunk, by the job and step of the gather that reads it.
-    let mut sends: HashMap<(usize, usize), Vec<[u32; 8]>> = HashMap::new();
-    // The units that multicast any strip: every gather of theirs is wrapped in the transfer
-    // token, and every chunk of theirs has a writer prefix, empty or not (module doc).
-    let mut senders = vec![false; units];
-    let mut totals = vec![[0u32; WORDS]; units];
-    // A strip a rectangle in one entry (NC issues its 16 KiB requests back to back): an entry
-    // a request cost NC ~0.47 us each (`silicon-operating-notes.md`, "Moving L1 between tiles").
-    let max = dm::MCAST_LEN_MAX;
-    for (operand, holder_of) in [
-        (Operand::A, &shared.holder_of),
-        (Operand::B, &shared.b_holder_of),
-    ] {
-        if holder_of.iter().all(Option::is_none) {
-            continue;
-        }
-        let (ready, freed) = operand.words();
-        let gathers = reuse::gathers(jobs, units, first, operand)?;
-        // Each sender's strips sent, and each strip's rank among them (0: not sent).
-        let mut sent = vec![0u32; units];
-        let mut rank: Vec<Vec<u32>> = gathers.iter().map(|g| vec![0; g.len()]).collect();
-        let (readers, paired) = reuse::pair(&gathers, holder_of, operand)?;
-        let bit = match operand {
-            Operand::A => 1,
-            Operand::B => 2,
-        };
-        let skew = 16 * u32::from(MISROUTE.load(std::sync::atomic::Ordering::Relaxed) & bit != 0);
-        let skip_reads = SKIP_SENDER_READS.load(std::sync::atomic::Ordering::Relaxed) & bit != 0;
-        // Each sender gather's block: its job's ordinal among the sender's jobs.
-        let blocks: Vec<Vec<usize>> = gathers
-            .iter()
-            .map(|g| {
-                let mut ordinal = 0;
-                let mut last = None;
-                g.iter()
-                    .map(|g| {
-                        if last.is_some_and(|j| j != g.job) {
-                            ordinal += 1;
-                        }
-                        last = Some(g.job);
-                        ordinal
-                    })
-                    .collect()
-            })
-            .collect();
-        for h in 0..units {
-            if holder_of[h].is_some() {
-                continue;
-            }
-            // Frees counted by the parity of the strip's block among the sender's; each strip
-            // with readers ranked among the sender's sends, from 1.
-            let mut granted = [0u32; 2];
-            let (sx, sy) = tiles[h];
-            for (i, g) in gathers[h].iter().enumerate() {
-                let to = &readers[h][i];
-                if to.is_empty() {
-                    continue;
-                }
-                let (from, bytes) = (g.slots, g.bytes);
-                let q = blocks[h][i] % 2;
-                granted[q] += to.len() as u32;
-                let nc = sends.entry((g.job, g.step)).or_default();
-                nc.push([
-                    op::WAIT_CREDIT,
-                    credit_word(freed[q]),
-                    granted[q],
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ]);
-                let receivers: Vec<(u8, u8)> = to.iter().map(|&r| tiles[r]).collect();
-                for (start, end) in crate::residency::rectangles(&receivers) {
-                    for off in (0..bytes).step_by(max as usize) {
-                        let at = from + off;
-                        nc.push([
-                            op::WRITE_L1_MCAST,
-                            dm::mcast_corners(start, end),
-                            0,
-                            at + skew,
-                            at,
-                            (bytes - off).min(max),
-                            dm::MCAST_RUN_ACKS,
-                            0,
-                        ]);
-                    }
-                }
-                // The rank in the sender's own ready word (the credit settles the multicasts
-                // first, so it follows the data), then that word into each reader's.
-                rank[h][i] = sent[h] + 1;
-                sent[h] += 1;
-                nc.push([
-                    op::CREDIT,
-                    sx as u32,
-                    sy as u32,
-                    credit_word(ready),
-                    1,
-                    0,
-                    0,
-                    0,
-                ]);
-                for (start, end) in crate::residency::rectangles(&receivers) {
-                    nc.push([
-                        op::WRITE_L1_MCAST,
-                        dm::mcast_corners(start, end),
-                        0,
-                        credit_word(ready),
-                        credit_word(ready),
-                        16,
-                        0,
-                        0,
-                    ]);
-                }
-                senders[h] = true;
-                if skip_reads {
-                    edits.entry((g.job, g.step, g.at)).or_default().resident |= operand.resident();
-                }
-                STRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            totals[h][freed[0] as usize] = granted[0];
-            totals[h][freed[1] as usize] = granted[1];
-            totals[h][ready as usize] = sent[h];
-        }
-        for r in 0..units {
-            let Some(h) = holder_of[r] else {
-                continue;
-            };
-            let (hx, hy) = tiles[h];
-            // Its strips, each with its index among its sender's.
-            let got: Vec<(usize, usize)> = paired[r].iter().copied().enumerate().collect();
-            // A reader never sits out two of its sender's blocks in a row, so it never frees a
-            // strip two blocks past the last it received: each parity's count is exact (module
-            // doc).
-            let own: Vec<usize> = got.iter().map(|&(_, i)| blocks[h][i]).collect();
-            if let Some(w) = own.windows(2).find(|w| w[1] > w[0] + 2) {
-                return Err(TensorError::Shape(format!(
-                    "operand multicast: unit {r} sits out its sender's blocks {} to {} of \
-                     {operand:?}",
-                    w[0] + 1,
-                    w[1] - 1
-                )));
-            }
-            if own.first().is_some_and(|&b| b > 1) {
-                return Err(TensorError::Shape(format!(
-                    "operand multicast: unit {r} sits out its sender's first blocks of \
-                     {operand:?}"
-                )));
-            }
-            let mut last = 0;
-            for (k, (&(n, i), &b)) in got.iter().zip(&own).enumerate() {
-                let g = &gathers[r][n];
-                let edit = edits.entry((g.job, g.step, g.at)).or_default();
-                edit.before.push([
-                    op::CREDIT,
-                    hx as u32,
-                    hy as u32,
-                    credit_word(freed[b % 2]),
-                    1,
-                    0,
-                    0,
-                    0,
-                ]);
-                let over =
-                    k + 1 == got.len() && OVERWAIT.load(std::sync::atomic::Ordering::Relaxed);
-                last = rank[h][i];
-                edit.after.push([
-                    op::WAIT_CREDIT,
-                    credit_word(ready),
-                    rank[h][i] + u32::from(over),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ]);
-            }
-            // What it receives it does not read.
-            for g in &gathers[r] {
-                edits.entry((g.job, g.step, g.at)).or_default().resident |= operand.resident();
-            }
-            // Its ready word ends at the rank of the last strip it received.
-            totals[r][ready as usize] = last;
-        }
-    }
-    // Each of a sender's gathers inside the transfer token: reserved before (the stream two deep,
-    // so NC is done with the half it multicast two chunks back), pushed after (the push waits for
-    // the gather's reads). A chunk it sends nothing from takes the token too: its gather may land
-    // on a half NC is still multicasting from.
-    for (j, job) in jobs.iter().enumerate() {
-        if !senders[(first + j) % units] {
-            continue;
-        }
-        for (s, step) in job.iter().enumerate() {
-            let Step::List { entries, .. } = step else {
-                continue;
-            };
-            if !matches!(job.get(s + 1), Some(Step::Kernel { .. })) {
-                continue;
-            }
-            let records: Vec<usize> = (0..entries.len())
-                .filter(|&at| entries[at][0] == record::GATHER)
-                .collect();
-            let &[at] = &records[..] else {
-                return Err(TensorError::Shape(format!(
-                    "operand multicast: a sender's chunk with {} gathers",
-                    records.len()
-                )));
-            };
-            let edit = edits.entry((j, s, at)).or_default();
-            edit.before.insert(0, transfer(Action::Reserve));
-            edit.after.insert(0, transfer(Action::Push));
-            sends.entry((j, s)).or_default();
-        }
-    }
-    reuse::apply(jobs, edits);
+    let mut push = Push {
+        seats,
+        rewrite: Rewrite::new(seats.units()),
+        sends: HashMap::new(),
+        senders: vec![false; seats.units()],
+    };
+    push.share(jobs, &shared.holder_of, Operand::A)?;
+    push.share(jobs, &shared.b_holder_of, Operand::B)?;
+    push.take_tokens(jobs)?;
+    push.rewrite.apply(jobs, seats)?;
     // Each chunk's sends at the head of its writer list, inside the token.
-    for ((j, s), entries) in sends {
-        let scatter = (s + 1..jobs[j].len())
-            .find(|&i| matches!(jobs[j][i], Step::List { .. }))
-            .filter(|&i| matches!(jobs[j][i - 1], Step::Kernel { .. }))
-            .ok_or_else(|| {
-                TensorError::Shape("operand multicast: a chunk without a writer list".into())
-            })?;
-        let Step::List { entries: list, .. } = &mut jobs[j][scatter] else {
-            unreachable!("found as a list");
-        };
+    for ((j, s), entries) in push.sends {
         let head = std::iter::once(transfer(Action::Wait))
             .chain(entries)
             .chain(std::iter::once(transfer(Action::Pop)));
-        list.splice(0..0, head);
+        writes_after(&mut jobs[j], s)?.splice(0..0, head);
     }
-    reuse::restore(jobs, units, first, tiles, &totals)
+    Ok(())
+}
+
+/// The writer's list of the chunk whose gather is step `s` of `job`: the first list after it, right
+/// behind a kernel.
+fn writes_after(job: &mut Job, s: usize) -> Result<&mut Vec<Entry>> {
+    let after = (s + 1..job.len()).find(|&i| matches!(job[i], Step::List { .. }));
+    let writes = after.filter(|&i| matches!(job[i - 1], Step::Kernel { .. }));
+    match writes.map(|i| &mut job[i]) {
+        Some(Step::List { entries, .. }) => Ok(entries),
+        _ => Err(TensorError::Shape(
+            "operand multicast: a chunk without a writer list".into(),
+        )),
+    }
+}
+
+/// [`push`] as it goes.
+struct Push<'a> {
+    seats: Seats<'a>,
+    rewrite: Rewrite,
+    /// A sender's NC entries for a chunk, by the job and step of the gather that reads it.
+    sends: HashMap<(usize, usize), Vec<Entry>>,
+    /// The units that multicast any strip: every gather of theirs is wrapped in the transfer
+    /// token, and every chunk of theirs has a writer prefix, empty or not (module doc).
+    senders: Vec<bool>,
+}
+
+/// What a sender sends of an operand, by its gathers.
+struct Sent {
+    /// Each gather's block: its job's place among the sender's jobs.
+    blocks: Vec<usize>,
+    /// Each strip's place among the sender's sends, from 1; 0 for one that nobody else reads.
+    ranks: Vec<u32>,
+}
+
+impl Push<'_> {
+    /// `operand`'s strips sent to the units that `holder_of` names a sender for.
+    fn share(&mut self, jobs: &[Job], holder_of: &[Option<usize>], operand: Operand) -> Result<()> {
+        self.seats.check_holders(holder_of)?;
+        if holder_of.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        let shares = Shares::of(jobs, self.seats, holder_of, operand)?;
+        let units = 0..self.seats.units();
+        let sent: Vec<Sent> = units.map(|h| self.send(h, &shares, operand)).collect();
+        for (r, sender) in holder_of.iter().enumerate().take(sent.len()) {
+            if let Some(h) = *sender {
+                self.receive([r, h], &shares, &sent[h], operand)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Unit `h`'s strips that others read, in its RISCV NC's lists.
+    fn send(&mut self, h: usize, shares: &Shares, operand: Operand) -> Sent {
+        let Words { ready, freed } = operand.words();
+        let (gathers, readers) = (&shares.gathers[h], &shares.readers[h]);
+        let mut jobs: Vec<usize> = gathers.iter().map(|g| g.at.job).collect();
+        jobs.dedup();
+        let block = |job: usize| jobs.partition_point(|&j| j < job);
+        let mut sent = Sent {
+            blocks: gathers.iter().map(|g| block(g.at.job)).collect(),
+            ranks: vec![0; gathers.len()],
+        };
+        let skew = 16 * u32::from(MISROUTE.of(operand));
+        // Frees counted by the parity of the strip's block among the sender's.
+        let mut granted = [0u32; 2];
+        let mut sends = 0;
+        for (i, (g, to)) in gathers.iter().zip(readers).enumerate() {
+            if to.is_empty() {
+                continue;
+            }
+            let q = sent.blocks[i] % 2;
+            granted[q] += to.len() as u32;
+            sends += 1;
+            sent.ranks[i] = sends;
+            let receivers: Vec<_> = to.iter().map(|&r| self.seats.tile(r)).collect();
+            let rects = crate::residency::rectangles(&receivers);
+            let nc = self.sends.entry((g.at.job, g.at.step)).or_default();
+            nc.push(freed[q].wait(granted[q]));
+            for &rect in &rects {
+                // A strip a rectangle in one entry (NC issues its 16 KiB requests back to back): an
+                // entry a request cost NC ~0.47 us each (`silicon-operating-notes.md`, "Moving L1
+                // between tiles").
+                for off in (0..g.bytes).step_by(MCAST_LEN_MAX as usize) {
+                    let (from, len) = (g.strip.slots + off, (g.bytes - off).min(MCAST_LEN_MAX));
+                    nc.push(multicast_in_run(rect, from, from + skew, len));
+                }
+            }
+            // The rank in the sender's own ready word (the credit settles the multicasts
+            // first, so it follows the data), then that word into each reader's.
+            nc.push(ready.add(self.seats.tile(h), 1));
+            nc.extend(rects.iter().map(|&rect| ready.show(rect)));
+            self.senders[h] = true;
+            if SKIP_SENDER_READS.of(operand) {
+                self.rewrite.edit(g.at).resident |= operand.resident();
+            }
+            STRIPS.fetch_add(1, Ordering::Relaxed);
+        }
+        if sends > 0 {
+            self.rewrite.count(h, freed[0], granted[0]);
+            self.rewrite.count(h, freed[1], granted[1]);
+            self.rewrite.count(h, ready, sends);
+        }
+        sent
+    }
+
+    /// Unit `r`'s part as a reader of `h`: each strip's slots credited free, then waited for.
+    fn receive(
+        &mut self,
+        [r, h]: [usize; 2],
+        shares: &Shares,
+        sent: &Sent,
+        operand: Operand,
+    ) -> Result<()> {
+        let Words { ready, freed } = operand.words();
+        let (gathers, held) = (&shares.gathers[r], &shares.held[r]);
+        // A reader never sits out two of its sender's blocks in a row, so it never frees a
+        // strip two blocks past the last it received: each parity's count is exact (module
+        // doc).
+        let blocks: Vec<usize> = held.iter().map(|&i| sent.blocks[i]).collect();
+        if let Some(w) = blocks.windows(2).find(|w| w[1] > w[0] + 2) {
+            return Err(TensorError::Shape(format!(
+                "operand multicast: unit {r} sits out its sender's blocks {} to {} of {operand:?}",
+                w[0] + 1,
+                w[1] - 1
+            )));
+        }
+        if blocks.first().is_some_and(|&b| b > 1) {
+            return Err(TensorError::Shape(format!(
+                "operand multicast: unit {r} sits out its sender's first blocks of {operand:?}"
+            )));
+        }
+        let mut last = 0;
+        for (n, ((g, &i), &block)) in gathers.iter().zip(held).zip(&blocks).enumerate() {
+            let over = n + 1 == gathers.len() && OVERWAIT.load(Ordering::Relaxed);
+            last = sent.ranks[i];
+            let edit = self.rewrite.edit(g.at);
+            edit.before
+                .push(freed[block % 2].add(self.seats.tile(h), 1));
+            edit.after.push(ready.wait(last + u32::from(over)));
+            // What it receives it does not read.
+            edit.resident |= operand.resident();
+        }
+        // Its ready word ends at the rank of the last strip it received.
+        self.rewrite.count(r, ready, last);
+        Ok(())
+    }
+
+    /// Each of a sender's gathers inside the transfer token: reserved before (the stream two deep,
+    /// so NC is done with the half it multicast two chunks back), pushed after (the push waits for
+    /// the gather's reads). A chunk it sends nothing from takes the token too: its gather may land
+    /// on a half NC is still multicasting from.
+    fn take_tokens(&mut self, jobs: &[Job]) -> Result<()> {
+        for (j, job) in jobs.iter().enumerate() {
+            if !self.senders[self.seats.unit_of(j)] {
+                continue;
+            }
+            for (s, step) in job.iter().enumerate() {
+                let Step::List { entries, .. } = step else {
+                    continue;
+                };
+                if !matches!(job.get(s + 1), Some(Step::Kernel { .. })) {
+                    continue;
+                }
+                let gathers = (0..entries.len()).filter(|&at| entries[at][0] == record::GATHER);
+                let gathers: Vec<usize> = gathers.collect();
+                let &[entry] = &gathers[..] else {
+                    return Err(TensorError::Shape(format!(
+                        "operand multicast: a sender's chunk with {} gathers",
+                        gathers.len()
+                    )));
+                };
+                let at = Place {
+                    job: j,
+                    step: s,
+                    entry,
+                };
+                let edit = self.rewrite.edit(at);
+                edit.before.insert(0, transfer(Action::Reserve));
+                edit.after.insert(0, transfer(Action::Push));
+                self.sends.entry((j, s)).or_default();
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -790,8 +735,9 @@ mod tests {
     }
 
     /// Shape, units, grid width, block, and which operands are multicast.
-    #[allow(clippy::type_complexity)]
-    const CASES: [([usize; 3], usize, usize, [usize; 3], bool, bool); 8] = [
+    type Case = ([usize; 3], usize, usize, [usize; 3], bool, bool);
+
+    const CASES: [Case; 8] = [
         // 2 x 4: two block rows a grid row, column blocks 2, 2, 1, 1 a unit.
         ([256, 256, 576], 8, 4, [2, 2, 3], true, true),
         ([256, 256, 576], 8, 4, [2, 2, 3], true, false),
@@ -943,16 +889,13 @@ mod tests {
     /// does not wait for its strip.
     #[test]
     fn a_missing_wait_is_caught() {
-        let freed = [
-            credit_word(super::super::reuse::FREED[0]),
-            credit_word(super::super::reuse::FREED[1]),
-            credit_word(super::super::reuse::FREED_B[0]),
-            credit_word(super::super::reuse::FREED_B[1]),
-        ];
-        let ready = [
-            credit_word(super::super::reuse::READY),
-            credit_word(super::super::reuse::READY_B),
-        ];
+        let words = [Operand::A, Operand::B].map(Operand::words);
+        let freed: Vec<u32> = words
+            .iter()
+            .flat_map(|w| w.freed)
+            .map(|w| w.address())
+            .collect();
+        let ready = words.map(|w| w.ready.address());
         // Each guard alone, on an operand multicast without the other (with both, each sender
         // also waits for the other operand's strips, which can hide one missing guard): the
         // freed waits and the ready waits for either operand; the transfer reserves for `B`'s
@@ -984,13 +927,13 @@ mod tests {
     fn a_misroute_and_an_overwait_are_caught() {
         let _probes = probes();
         let reuse = Reuse::Multicast { a: true, b: true };
-        for operand in [0, 1] {
+        for operand in [Operand::A, Operand::B] {
             super::probe_misroute(operand, true);
             let (jobs, tiles, expect) = shared_product([256, 256, 576], 8, 4, [2, 2, 3], reuse);
             super::probe_misroute(operand, false);
             assert!(
                 run(&jobs, &tiles, &expect, 0).is_err(),
-                "a misrouted operand {operand}"
+                "a misrouted {operand:?}"
             );
         }
         super::probe_overwait(true);

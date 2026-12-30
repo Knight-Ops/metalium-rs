@@ -2,6 +2,7 @@ use super::boundary::{
     deal, half_words, linked, ready_word, squares_word, Stream, HALVES, ROWS_A_UNIT,
 };
 use super::*;
+use crate::between_units::CreditSlot;
 
 #[test]
 fn parts_cover_a_row_and_share_a_chunk_evenly() {
@@ -70,8 +71,9 @@ fn a_step_s_stream_stays_below_the_next_product_s_weights() {
 
 #[test]
 fn a_linked_op_s_credit_words_are_distinct() {
-    let distinct = |mut words: Vec<u32>| {
+    let distinct = |words: Vec<CreditSlot>| {
         let n = words.len();
+        let mut words: Vec<u32> = words.into_iter().map(CreditSlot::address).collect();
         words.sort_unstable();
         words.dedup();
         assert_eq!(words.len(), n, "{words:?}");

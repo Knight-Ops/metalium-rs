@@ -1,7 +1,8 @@
 //! The unpackers' configuration and `UNPACR`s: a flat FP32 run into `Dst`, `SrcA` or `SrcB`.
 
-use super::DST_BASE;
-use tt_isa::backend::{ConfigWords, ThreadConfigEntry};
+use super::{fp32_code, DST_BASE};
+use crate::emit;
+use tt_isa::backend::ConfigWords;
 use tt_isa::cfg::generated::{thcon, thread, unpack1};
 use tt_isa::format::TileFormat;
 use tt_isa::isa::generated::encode;
@@ -12,22 +13,10 @@ pub fn thread_config() -> Vec<Instruction> {
     vec![
         // `SETC16.md`: after coming out of reset this must be executed for some
         // value before anything else relies on the configuration bank.
-        ThreadConfigEntry::zeroed(thread::CFG_STATE_ID_StateID.addr32())
-            .set(thread::CFG_STATE_ID_StateID, 0)
-            .unwrap()
-            .encode()
-            .unwrap(),
+        emit::thread_entry(&[(thread::CFG_STATE_ID_StateID, 0)]),
         // `UnpackToDst` with this set is `UndefinedBehavior` (`UNPACR_Regular.md`).
-        ThreadConfigEntry::zeroed(thread::SRCA_SET_SetOvrdWithAddr.addr32())
-            .set(thread::SRCA_SET_SetOvrdWithAddr, 0)
-            .unwrap()
-            .encode()
-            .unwrap(),
-        ThreadConfigEntry::zeroed(thread::UNPACK_MISC_CFG_CfgContextOffset_0.addr32())
-            .set(thread::UNPACK_MISC_CFG_CfgContextOffset_0, 0)
-            .unwrap()
-            .encode()
-            .unwrap(),
+        emit::thread_entry(&[(thread::SRCA_SET_SetOvrdWithAddr, 0)]),
+        emit::thread_entry(&[(thread::UNPACK_MISC_CFG_CfgContextOffset_0, 0)]),
     ]
 }
 
@@ -54,44 +43,25 @@ pub fn slot_base_units(format: L1Format, slot: u64) -> u32 {
 /// Unpacker configuration, as established by `probe_unpack.rs`.
 pub fn unpack_config(words: &mut ConfigWords, descriptor: TileDescriptor, l1_base: u64) {
     let base_units = tile_base_units(l1_base);
-    words
-        .set(thcon::THCON_SEC0_REG3_Base_address, base_units)
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG7_Offset_address, 0)
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG5_Tile_x_dim_cntx0, descriptor.x_dim())
-        .unwrap()
-        .set(
-            thcon::THCON_SEC0_REG2_Out_data_format,
-            L1Format::Fp32.code().unwrap(),
-        )
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG2_Ovrd_data_format, 0)
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG2_Unpack_if_sel_cntx0, 1)
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG2_Disable_zero_compress_cntx0, 1)
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG2_Haloize_mode, 0)
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG2_Tileize_mode, 0)
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG2_Throttle_mode, 0)
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG2_Upsample_rate, 0)
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG2_Upsample_and_interleave, 0)
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG2_Shift_amount_cntx0, 0)
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG2_Force_shared_exp, 0)
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG5_Dest_cntx0_address, DST_BASE)
-        .unwrap()
-        .set(unpack1::UNP0_ADDR_CTRL_XY_REG_1_Ystride, 0)
-        .unwrap()
-        .set(unpack1::UNP0_ADDR_CTRL_ZW_REG_1_Zstride, 0)
-        .unwrap();
+    emit::built(words.set_all(&[
+        (thcon::THCON_SEC0_REG3_Base_address, base_units),
+        (thcon::THCON_SEC0_REG7_Offset_address, 0),
+        (thcon::THCON_SEC0_REG5_Tile_x_dim_cntx0, descriptor.x_dim()),
+        (thcon::THCON_SEC0_REG2_Out_data_format, fp32_code()),
+        (thcon::THCON_SEC0_REG2_Ovrd_data_format, 0),
+        (thcon::THCON_SEC0_REG2_Unpack_if_sel_cntx0, 1),
+        (thcon::THCON_SEC0_REG2_Disable_zero_compress_cntx0, 1),
+        (thcon::THCON_SEC0_REG2_Haloize_mode, 0),
+        (thcon::THCON_SEC0_REG2_Tileize_mode, 0),
+        (thcon::THCON_SEC0_REG2_Throttle_mode, 0),
+        (thcon::THCON_SEC0_REG2_Upsample_rate, 0),
+        (thcon::THCON_SEC0_REG2_Upsample_and_interleave, 0),
+        (thcon::THCON_SEC0_REG2_Shift_amount_cntx0, 0),
+        (thcon::THCON_SEC0_REG2_Force_shared_exp, 0),
+        (thcon::THCON_SEC0_REG5_Dest_cntx0_address, DST_BASE),
+        (unpack1::UNP0_ADDR_CTRL_XY_REG_1_Ystride, 0),
+        (unpack1::UNP0_ADDR_CTRL_ZW_REG_1_Zstride, 0),
+    ]));
 
     // Words 0 and 1 always -- `Config` outlives the kernel that wrote it, and a
     // matmul's `ZDim` of 4 in word 1 left under a flat run's zero changes what
@@ -99,12 +69,10 @@ pub fn unpack_config(words: &mut ConfigWords, descriptor: TileDescriptor, l1_bas
     // models words 0 and 1 of the span and refuses 2 and 3 (divergence row 29).
     for (i, word) in descriptor.words().iter().enumerate() {
         if i < 2 || *word != 0 {
-            words
-                .seed(
-                    thcon::THCON_SEC0_REG0_TileDescriptor.addr32() + i as u16,
-                    *word,
-                )
-                .unwrap();
+            emit::built(words.seed(
+                thcon::THCON_SEC0_REG0_TileDescriptor.addr32() + i as u16,
+                *word,
+            ));
         }
     }
 }
@@ -124,21 +92,9 @@ pub enum Unpacker {
 /// shares entry 5 with `SRCA_SET_Base`, which stays zero.
 pub fn src_thread_config() -> Vec<Instruction> {
     vec![
-        ThreadConfigEntry::zeroed(thread::CFG_STATE_ID_StateID.addr32())
-            .set(thread::CFG_STATE_ID_StateID, 0)
-            .unwrap()
-            .encode()
-            .unwrap(),
-        ThreadConfigEntry::zeroed(thread::SRCA_SET_SetOvrdWithAddr.addr32())
-            .set(thread::SRCA_SET_SetOvrdWithAddr, 1)
-            .unwrap()
-            .encode()
-            .unwrap(),
-        ThreadConfigEntry::zeroed(thread::UNPACK_MISC_CFG_CfgContextOffset_0.addr32())
-            .set(thread::UNPACK_MISC_CFG_CfgContextOffset_0, 0)
-            .unwrap()
-            .encode()
-            .unwrap(),
+        emit::thread_entry(&[(thread::CFG_STATE_ID_StateID, 0)]),
+        emit::thread_entry(&[(thread::SRCA_SET_SetOvrdWithAddr, 1)]),
+        emit::thread_entry(&[(thread::UNPACK_MISC_CFG_CfgContextOffset_0, 0)]),
     ]
 }
 
@@ -163,41 +119,30 @@ pub fn unpack_src_config(
     let base_units = tile_base_units(l1_base);
     let descriptor_span = match unpacker {
         Unpacker::SrcA => {
-            words
-                .set(thcon::THCON_SEC0_REG3_Base_address, base_units)
-                .unwrap()
-                .set(thcon::THCON_SEC0_REG7_Offset_address, 0)
-                .unwrap()
-                .set(thcon::THCON_SEC0_REG5_Tile_x_dim_cntx0, descriptor.x_dim())
-                .unwrap()
-                .set(thcon::THCON_SEC0_REG2_Out_data_format, out)
-                .unwrap()
+            emit::built(words.set_all(&[
+                (thcon::THCON_SEC0_REG3_Base_address, base_units),
+                (thcon::THCON_SEC0_REG7_Offset_address, 0),
+                (thcon::THCON_SEC0_REG5_Tile_x_dim_cntx0, descriptor.x_dim()),
+                (thcon::THCON_SEC0_REG2_Out_data_format, out),
                 // `Src`, not `Dst`.
-                .set(thcon::THCON_SEC0_REG2_Unpack_if_sel_cntx0, 0)
-                .unwrap()
-                .set(thcon::THCON_SEC0_REG2_Disable_zero_compress_cntx0, 1)
-                .unwrap()
+                (thcon::THCON_SEC0_REG2_Unpack_if_sel_cntx0, 0),
+                (thcon::THCON_SEC0_REG2_Disable_zero_compress_cntx0, 1),
                 // With `UnpackToDst` clear this *replaces* the output address rather
                 // than adding to it (`UNPACR_Regular.md:333-338`); `SrcA` row 0 is
                 // `OutAddr / 16 - 4`, so 64 is row 0.
-                .set(thcon::THCON_SEC0_REG5_Dest_cntx0_address, DST_BASE)
-                .unwrap()
-                .set(unpack1::UNP0_ADDR_CTRL_XY_REG_1_Ystride, 0)
-                .unwrap()
-                .set(unpack1::UNP0_ADDR_CTRL_ZW_REG_1_Zstride, 0)
-                .unwrap();
+                (thcon::THCON_SEC0_REG5_Dest_cntx0_address, DST_BASE),
+                (unpack1::UNP0_ADDR_CTRL_XY_REG_1_Ystride, 0),
+                (unpack1::UNP0_ADDR_CTRL_ZW_REG_1_Zstride, 0),
+            ]));
             thcon::THCON_SEC0_REG0_TileDescriptor
         }
         Unpacker::SrcB => {
-            words
-                .set(thcon::THCON_SEC1_REG3_Base_address, base_units)
-                .unwrap()
-                .set(thcon::THCON_SEC1_REG2_Out_data_format, out)
-                .unwrap()
-                .set(thcon::THCON_SEC1_REG2_Disable_zero_compress_cntx0, 1)
-                .unwrap()
-                .set(unpack1::UNP1_ADDR_CTRL_ZW_REG_1_Zstride, 0)
-                .unwrap();
+            emit::built(words.set_all(&[
+                (thcon::THCON_SEC1_REG3_Base_address, base_units),
+                (thcon::THCON_SEC1_REG2_Out_data_format, out),
+                (thcon::THCON_SEC1_REG2_Disable_zero_compress_cntx0, 1),
+                (unpack1::UNP1_ADDR_CTRL_ZW_REG_1_Zstride, 0),
+            ]));
             thcon::THCON_SEC1_REG0_TileDescriptor
         }
     };
@@ -208,9 +153,7 @@ pub fn unpack_src_config(
     // Only the non-zero descriptor words: row 29.
     for (i, word) in descriptor.words().iter().enumerate() {
         if *word != 0 {
-            words
-                .seed(descriptor_span.addr32() + i as u16, *word)
-                .unwrap();
+            emit::built(words.seed(descriptor_span.addr32() + i as u16, *word));
         }
     }
 }
@@ -218,61 +161,65 @@ pub fn unpack_src_config(
 /// `SETADCXX` for either unpacker's channels.
 pub fn set_adc_x(unpacker: Unpacker, first: u32, last: u32) -> Instruction {
     let adc = encode::Setadcxx::ZERO.x0_val(first).x1_val(last);
-    match unpacker {
+    let adc = match unpacker {
         Unpacker::SrcA => adc.u0(1),
         Unpacker::SrcB => adc.u1(1),
-    }
-    .encode()
-    .unwrap()
+    };
+    emit::built(adc.encode())
 }
 
 /// `UNPACR` into `SrcA`/`SrcB`, handing the bank to the Matrix Unit if `flip`.
 pub fn unpack_src_instruction(unpacker: Unpacker, flip: bool) -> Instruction {
-    encode::UnpacrRegular::ZERO
-        .which_unpacker(unpacker as u32)
-        .multi_context_mode(1)
-        .flip_src(u32::from(flip))
-        .encode()
-        .unwrap()
+    emit::built(
+        encode::UnpacrRegular::ZERO
+            .which_unpacker(unpacker as u32)
+            .multi_context_mode(1)
+            .flip_src(u32::from(flip))
+            .encode(),
+    )
 }
 
 pub fn set_adc_x_unpack(first: u32, last: u32) -> Instruction {
-    encode::Setadcxx::ZERO
-        .u0(1)
-        .x0_val(first)
-        .x1_val(last)
-        .encode()
-        .unwrap()
+    emit::built(
+        encode::Setadcxx::ZERO
+            .u0(1)
+            .x0_val(first)
+            .x1_val(last)
+            .encode(),
+    )
 }
 
 pub fn unpack_instruction() -> Instruction {
-    encode::UnpacrRegular::ZERO
-        .which_unpacker(0)
-        .multi_context_mode(1)
-        .encode()
-        .unwrap()
+    emit::built(
+        encode::UnpacrRegular::ZERO
+            .which_unpacker(0)
+            .multi_context_mode(1)
+            .encode(),
+    )
 }
 
 /// Unpacker 0's address counters -- X, Y, Z and W of both channels -- back to
 /// zero, for the issuing thread (`SETADCXY`, `SETADCZW`).
 pub fn clear_unpacker0_adcs() -> [Instruction; 2] {
     [
-        encode::Setadcxy::ZERO
-            .u0(1)
-            .x0(1)
-            .y0(1)
-            .x1(1)
-            .y1(1)
-            .encode()
-            .unwrap(),
-        encode::Setadczw::ZERO
-            .u0(1)
-            .z0(1)
-            .w0(1)
-            .z1(1)
-            .w1(1)
-            .encode()
-            .unwrap(),
+        emit::built(
+            encode::Setadcxy::ZERO
+                .u0(1)
+                .x0(1)
+                .y0(1)
+                .x1(1)
+                .y1(1)
+                .encode(),
+        ),
+        emit::built(
+            encode::Setadczw::ZERO
+                .u0(1)
+                .z0(1)
+                .w0(1)
+                .z1(1)
+                .w1(1)
+                .encode(),
+        ),
     ]
 }
 

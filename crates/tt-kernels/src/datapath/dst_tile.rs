@@ -3,9 +3,9 @@
 use super::pack::{pack_config, pack_rows, PackStages};
 use super::unpack::{set_adc_x_unpack, tile_base_units, unpack_config, unpack_instruction};
 use super::{config_program, flat_descriptor, SCRATCH_GPR};
+use crate::emit;
 use tt_isa::backend::ConfigWords;
 use tt_isa::cfg::generated::{global, thcon};
-use tt_isa::isa::generated::encode;
 use tt_isa::isa::Instruction;
 use tt_isa::tile::{L1Format, TileDescriptor};
 
@@ -53,24 +53,17 @@ pub fn unpack_tile_to_dst(l1: u64, row: u32) -> Vec<Instruction> {
 pub fn unpack_datums_to_dst(l1: u64, first: u32, count: u32, row: u32) -> Vec<Instruction> {
     use tt_isa::backend::{self, Before};
     assert!(first % 4 == 0 && count > 0 && first + count <= TILE_DATUMS);
-    let mut p = vec![backend::wait_for_unpacker0(Before::CONFIG).unwrap()];
+    let mut p = vec![emit::wait_for_unpacker0(Before::CONFIG)];
     let mut words = ConfigWords::new();
-    words
-        .set(
+    emit::built(words.set_all(&[
+        (
             thcon::THCON_SEC0_REG3_Base_address,
             tile_base_units(l1 + 4 * first as u64),
-        )
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG5_Dest_cntx0_address, dst_address(row))
-        .unwrap();
+        ),
+        (thcon::THCON_SEC0_REG5_Dest_cntx0_address, dst_address(row)),
+    ]));
     p.extend(config_program(&words));
-    p.push(
-        backend::stallwait(
-            backend::block::UNPACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    p.push(emit::config_landed(backend::block::UNPACKER));
     p.push(set_adc_x_unpack(0, count - 1));
     p.push(unpack_instruction());
     p
@@ -91,25 +84,20 @@ pub fn unpack_datums_to_dst_gpr(
 ) -> Vec<Instruction> {
     use tt_isa::backend::{self, Before};
     assert!(count > 0 && count <= TILE_DATUMS);
-    let mut p = vec![backend::wait_for_unpacker0(Before::CONFIG).unwrap()];
+    let mut p = vec![emit::wait_for_unpacker0(Before::CONFIG)];
     if let Some(stride) = step {
         // `step38_gpr_add`, as the matmul's `gpr_step`.
-        p.push(encode::adddmareg(base_gpr, stride, base_gpr).unwrap());
+        p.push(emit::add_gprs(base_gpr, stride, base_gpr));
     }
     p.push(gpr_settled());
-    p.push(backend::write_word(base_gpr, thcon::THCON_SEC0_REG3_Base_address.addr32()).unwrap());
+    p.push(emit::config_from_gpr(
+        thcon::THCON_SEC0_REG3_Base_address,
+        base_gpr,
+    ));
     let mut words = ConfigWords::new();
-    words
-        .set(thcon::THCON_SEC0_REG5_Dest_cntx0_address, dst_address(row))
-        .unwrap();
+    emit::built(words.set(thcon::THCON_SEC0_REG5_Dest_cntx0_address, dst_address(row)));
     p.extend(config_program(&words));
-    p.push(
-        backend::stallwait(
-            backend::block::UNPACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    p.push(emit::config_landed(backend::block::UNPACKER));
     p.push(set_adc_x_unpack(0, count - 1));
     p.push(unpack_instruction());
     p
@@ -122,7 +110,7 @@ pub fn unpack_datums_to_dst_gpr(
 /// writes and the `WRCFG`s that read them (`STALLWAIT(STALL_CFG, THCON)`).
 pub fn gpr_settled() -> Instruction {
     use tt_isa::backend::{self, block, cond};
-    backend::stallwait(block::CONFIG, cond::SCALAR_OUTSTANDING).unwrap()
+    emit::built(backend::stallwait(block::CONFIG, cond::SCALAR_OUTSTANDING))
 }
 
 /// What `l1_dest` is in `THCON_SEC0_REG1_L1_Dest_addr` ([`pack_config`]): for
@@ -149,35 +137,28 @@ pub fn pack_tile_from_dst_gpr_as(
     out: L1Format,
 ) -> Vec<Instruction> {
     use tt_isa::backend::{self, Before};
-    let mut p = vec![backend::wait_for_packer(Before::CONFIG).unwrap()];
+    let mut p = vec![emit::wait_for_packer(Before::CONFIG)];
     if let Some(stride) = step {
-        p.push(encode::adddmareg(dest_gpr, stride, dest_gpr).unwrap());
+        p.push(emit::add_gprs(dest_gpr, stride, dest_gpr));
     }
     p.push(gpr_settled());
     let dest = thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32();
-    p.push(backend::write_word(dest_gpr, dest).unwrap());
+    p.push(emit::built(backend::write_word(dest_gpr, dest)));
     let mut words = ConfigWords::new();
     // Any address: its word is left out below, the GPR's written instead.
     pack_config(&mut words, 16);
-    words
-        .set(global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, row)
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG1_Out_data_format, pack_out_code(out))
-        .unwrap();
+    emit::built(words.set_all(&[
+        (global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, row),
+        (thcon::THCON_SEC0_REG1_Out_data_format, pack_out_code(out)),
+    ]));
     for &(addr32, value) in words.words() {
         if addr32 != dest {
-            p.extend(backend::set_gpr(SCRATCH_GPR, value).unwrap());
-            p.push(backend::write_word(SCRATCH_GPR, addr32).unwrap());
+            p.extend(emit::set_gpr(SCRATCH_GPR, value));
+            p.push(emit::built(backend::write_word(SCRATCH_GPR, addr32)));
         }
     }
     p.push(tt_isa::sfpu::nop());
-    p.push(
-        backend::stallwait(
-            backend::block::PACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    p.push(emit::config_landed(backend::block::PACKER));
     p.extend(pack_rows(TILE_DST_ROWS));
     p
 }
@@ -195,22 +176,15 @@ pub fn pack_tile_from_dst(l1_dest: u64, row: u32) -> Vec<Instruction> {
 /// [`pack_tile_from_dst`] writing `out` to L1 ([`pack_tile_from_dst_gpr_as`]).
 pub fn pack_tile_from_dst_as(l1_dest: u64, row: u32, out: L1Format) -> Vec<Instruction> {
     use tt_isa::backend::{self, Before};
-    let mut p = vec![backend::wait_for_packer(Before::CONFIG).unwrap()];
+    let mut p = vec![emit::wait_for_packer(Before::CONFIG)];
     let mut words = ConfigWords::new();
     pack_config(&mut words, l1_dest);
-    words
-        .set(global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, row)
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG1_Out_data_format, pack_out_code(out))
-        .unwrap();
+    emit::built(words.set_all(&[
+        (global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, row),
+        (thcon::THCON_SEC0_REG1_Out_data_format, pack_out_code(out)),
+    ]));
     p.extend(config_program(&words));
-    p.push(
-        backend::stallwait(
-            backend::block::PACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    p.push(emit::config_landed(backend::block::PACKER));
     p.extend(pack_rows(TILE_DST_ROWS));
     p
 }
@@ -232,21 +206,13 @@ pub fn pack_tile_from_dst_staged(
     stages: &PackStages,
 ) -> Result<Vec<Instruction>, tt_isa::packer::PackModeError> {
     use tt_isa::backend::{self, Before};
-    let mut p = vec![backend::wait_for_packer(Before::CONFIG).unwrap()];
+    let mut p = vec![emit::wait_for_packer(Before::CONFIG)];
     let mut words = ConfigWords::new();
     pack_config(&mut words, l1_dest);
-    words
-        .set(global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, row)
-        .unwrap();
+    emit::built(words.set(global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, row));
     stages.apply(&mut words)?;
     p.extend(config_program(&words));
-    p.push(
-        backend::stallwait(
-            backend::block::PACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    p.push(emit::config_landed(backend::block::PACKER));
     p.extend(pack_rows(TILE_DST_ROWS));
     Ok(p)
 }
