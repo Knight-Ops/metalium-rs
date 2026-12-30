@@ -126,7 +126,7 @@ impl ProfileReport {
                 share(m.starve, m.work),
             );
         }
-        let senders: Vec<SenderRow> = rows
+        let senders: Vec<SenderRow<'_>> = rows
             .iter()
             .map(|(l, r)| (*l, r.samples, r.units, &r.sum, r.sender_units, &r.senders))
             .collect();
@@ -187,7 +187,7 @@ impl ProfileReport {
     /// [`Detail::Pipeline`]'s units that send strips on (`tile_op::multicast`), and every unit's NC
     /// ([`NcStats`]), by label: the mean sender's B and NC, and the mean other unit's B credit waits
     /// and NC, each as a share of the mean unit's work.
-    fn sender_table(&self, out: &mut String, rows: &[SenderRow]) {
+    fn sender_table(&self, out: &mut String, rows: &[SenderRow<'_>]) {
         if rows.iter().all(|r| r.3.nc.records == 0 && r.4 == 0) {
             return;
         }

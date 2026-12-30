@@ -624,7 +624,7 @@ reads!(TracedPipeline, Attending);
 reads!(TracedGenerator, Attending);
 
 impl dyn Reads + '_ {
-    fn chosen(&self, tokens: &[i32], start: usize, pick: Pick) -> Result<i32, GenerateError> {
+    fn chosen(&self, tokens: &[i32], start: usize, pick: Pick<'_>) -> Result<i32, GenerateError> {
         match self.read(0, tokens, start, Some(pick), &|| true)? {
             Prompted::All(next) => Ok(next.expect("the prompt's last tokens")),
             Prompted::Part(n) => panic!("{n} tokens read, and none refused"),

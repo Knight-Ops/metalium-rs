@@ -556,7 +556,7 @@ type Card<'a> = Session<tt_ttsim::LibTtsim<'a>>;
 type Card = Session<tt_kmd::Kmd>;
 
 #[cfg(not(feature = "silicon"))]
-fn on(units: usize, check: impl FnOnce(&mut Card)) {
+fn on(units: usize, check: impl FnOnce(&mut Card<'_>)) {
     if let Err(e) = fork_scope(|| {
         let mut sim = tt_ttsim::Simulator::open().unwrap();
         let dev = tt_device::Device::open(sim.transport()).unwrap();

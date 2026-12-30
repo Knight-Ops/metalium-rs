@@ -114,8 +114,8 @@ struct Operand<'a> {
 /// `matmul_dram` on its blocks uploaded as plain matrices.
 fn check<T: tt_device::Transport>(
     s: &mut Session<T>,
-    a: &Operand,
-    b: &Operand,
+    a: &Operand<'_>,
+    b: &Operand<'_>,
     [m, k, n]: [usize; 3],
     what: &str,
 ) {

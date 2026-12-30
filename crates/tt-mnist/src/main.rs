@@ -192,7 +192,7 @@ fn infer_on_card(a: &Args, how: &Inference, test: &Split, init: &Init) -> Result
 }
 
 /// Training on one device, traced or op by op, and with `--host` the same on burn-flex.
-fn train_on_card(a: &Args, job: &Job) -> Result<(), String> {
+fn train_on_card(a: &Args, job: &Job<'_>) -> Result<(), String> {
     let device = open_card(a)?;
     let before = burn_tt::tensor_traffic();
     let report = |step: usize, loss: f32| println!("  step {step:>5}   loss {loss:.4}");

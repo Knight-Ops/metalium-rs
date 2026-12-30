@@ -44,7 +44,7 @@ impl Goal {
 }
 
 impl fmt::Display for Goal {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "PCC >= {}", self.pcc)?;
         if self.top1 > 0.0 {
             write!(f, ", top-1 >= {}", self.top1)?;

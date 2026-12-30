@@ -103,8 +103,7 @@ static_mut_refs = "deny"
 # `rust_2018_idioms` by its members, so that the one that fires does not hold the others back.
 explicit_outlives_requirements = "warn"
 unused_extern_crates = "warn"
-# Raise once the types with a hidden lifetime (`Formatter`, guards, leases) are written with `<'_>`.
-elided_lifetimes_in_paths = "allow"
+elided_lifetimes_in_paths = "warn"
 
 [workspace.lints.cargo]
 # Remove once a crate uses `bitflags`.

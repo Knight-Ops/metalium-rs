@@ -403,7 +403,7 @@ fn workflow_ops() {
                 .collect()
         };
         type Op<'a> = Box<dyn FnMut(&mut Session<tt_kmd::Kmd>) + 'a>;
-        let mut cases: Vec<(String, Op)> = Vec::new();
+        let mut cases: Vec<(String, Op<'_>)> = Vec::new();
         for (m, k, n) in [
             (32, 32, 32),
             (32, 256, 32),

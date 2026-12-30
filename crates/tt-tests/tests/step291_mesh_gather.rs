@@ -1046,7 +1046,7 @@ fn an_exchange_one_card_does_not_issue_releases_the_other() {
         let x = [fractions(72, 512), fractions(73, 512)];
         let sent = [0, 1].map(|c| mesh.card(c).upload(&x[c], 1, 512).unwrap());
         let into = [0, 1].map(|c| mesh.card(c).upload(&x[c], 1, 512).unwrap());
-        let exchange = |mesh: &mut Mesh<Deafened>| {
+        let exchange = |mesh: &mut Mesh<Deafened<'_>>| {
             mesh.exchange_into([&sent[0], &sent[1]], [&into[0], &into[1]])
         };
         exchange(&mut mesh).unwrap();

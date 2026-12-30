@@ -251,7 +251,7 @@ impl<T: Transport> Session<T> {
     /// [`Session::sum_norm_add`]'s ops: its two results, their padding not yet said.
     fn sum_norm_add_on(
         &mut self,
-        stream: &crate::sandwich::Stream,
+        stream: &crate::sandwich::Stream<'_>,
     ) -> Result<(DramTensor, Option<DramTensor>), TensorError> {
         use crate::sandwich;
         let &sandwich::Stream {

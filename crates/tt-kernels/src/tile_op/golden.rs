@@ -701,7 +701,7 @@ impl Product {
     }
 }
 
-fn reads_label(r: &Reads) -> String {
+fn reads_label(r: &Reads<'_>) -> String {
     format!(
         "thin {} resident {} unpack_b {} stream_k {} stream_prefetch {} prefetch_units {:?} block {:?}",
         r.thin as u8,

@@ -18,7 +18,7 @@ struct Tables {
 }
 
 impl Tables {
-    fn read(r: &mut Reader, of: &tt_kernels::lease::Restored) -> Option<Tables> {
+    fn read(r: &mut Reader<'_>, of: &tt_kernels::lease::Restored) -> Option<Tables> {
         use tt_kernels::{bf16::Bf16Tensor, route::RoutePlan, tensor::DramTensor, trace::TraceId};
         Some(Tables {
             next: r.u64()?,

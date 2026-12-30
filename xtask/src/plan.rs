@@ -178,7 +178,7 @@ struct Request<'a> {
 }
 
 /// Build the plan `r` asks for and print its summary.
-fn make(r: &Request) -> Result<(), String> {
+fn make(r: &Request<'_>) -> Result<(), String> {
     if std::env::var_os("TT_PROFILE").is_some() {
         return Err(
             "TT_PROFILE is set: profile mode on a dummy card reads its stamps back as zeros; \

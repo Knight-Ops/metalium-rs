@@ -60,7 +60,7 @@ fn bf16_outputs_capture_replay_and_are_their_ops_results() {
             Box<dyn Fn() -> Tensor<TtBackend, 2> + 'a>,
             Box<dyn Fn() -> Tensor<TtBackend, 2> + 'a>,
         );
-        let cases: Vec<Case> = vec![
+        let cases: Vec<Case<'_>> = vec![
             (
                 "exp BF16",
                 Box::new(|| xb.clone().exp()),
