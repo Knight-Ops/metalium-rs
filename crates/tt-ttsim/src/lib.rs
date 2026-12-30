@@ -252,6 +252,7 @@ impl Simulator {
                 let lo = unsafe {
                     (self.lib.pci_config_rd32)(chip_bdf(chip), bar.config_offset() as u32)
                 };
+                // SAFETY: as above: each of these BARs is 64 bits wide, and its high half is decoded too.
                 let hi = unsafe {
                     (self.lib.pci_config_rd32)(chip_bdf(chip), bar.config_offset_hi() as u32)
                 };

@@ -116,8 +116,7 @@ dbg_macro = "deny"
 large_enum_variant = "warn"
 todo = "warn"
 unimplemented = "warn"
-# Raise once every `unsafe` block and `unsafe impl` has its `// SAFETY:` comment.
-undocumented_unsafe_blocks = "allow"
+undocumented_unsafe_blocks = "deny"
 
 # Host dev builds keep file and line for backtraces, not full debug info: `cargo test --workspace --no-run`'s
 # target/debug was 107 GB with full debug info, 41 GB without (2026-12-18). The firmware workspace (crates/tt-firmware)

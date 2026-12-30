@@ -483,16 +483,20 @@ mod tests {
     fn hard_exit_in_child_is_reported() {
         // Stands in for libttsim's `_Exit` on a contract violation: no unwinding,
         // no destructors. The parent must survive and report it.
-        let err =
-            fork_scope(|| unsafe { libc::_exit(1) }).expect_err("a hard exit should be reported");
+        let err = fork_scope(|| {
+            // SAFETY: ends the forked child alone, with nothing of its own left to clean up.
+            unsafe { libc::_exit(1) }
+        })
+        .expect_err("a hard exit should be reported");
         assert!(matches!(err, ForkError::Exited(1)), "{err:?}");
         assert!(err.to_string().contains("libttsim"));
     }
 
     #[test]
     fn fatal_signal_in_child_is_reported() {
-        let err = fork_scope(|| unsafe {
-            libc::raise(libc::SIGKILL);
+        let err = fork_scope(|| {
+            // SAFETY: the signal goes to the calling thread's process, the forked child.
+            unsafe { libc::raise(libc::SIGKILL) };
         })
         .expect_err("a killed child should be reported");
         assert!(
