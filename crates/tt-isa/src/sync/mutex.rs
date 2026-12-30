@@ -106,6 +106,32 @@ pub enum ScopeError {
     BadIndex { index: u32, at: usize },
 }
 
+impl core::fmt::Display for ScopeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            ScopeError::AlreadyHeld { mutex, at } => write!(
+                f,
+                "instruction {at} acquires mutex {}, which the thread holds",
+                mutex.index()
+            ),
+            ScopeError::NotHeld { mutex, at } => write!(
+                f,
+                "instruction {at} releases mutex {}, which the thread does not hold",
+                mutex.index()
+            ),
+            ScopeError::HeldAtEnd { mutex } => {
+                write!(f, "the program ends holding mutex {}", mutex.index())
+            }
+            ScopeError::BadIndex { index, at } => write!(
+                f,
+                "instruction {at} names mutex {index}, which does not exist"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for ScopeError {}
+
 /// Check one thread's program for balanced, non-nested-on-itself mutex use:
 /// every `ATGETM` is of a mutex the thread does not hold, every `ATRELM` of one
 /// it does, and none is held at the end. Instructions that are neither are

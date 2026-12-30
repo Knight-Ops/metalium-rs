@@ -101,8 +101,10 @@ split one. For these burn-tt has explicit ops, called by the model: `rms_norm_as
 `matmul_stored`, `rope_as`, `sum_norm_add`, `grouped_filter`, the attention ops, the grouped and routed products, `moe_grouped_fused`, `hyper_read_mix`,
 `hyper_write_norm` and others (`crates/burn-tt/src/lib.rs` re-exports them).
 
-Each has a form for `Tt`, registered in the stream by `fusion::custom::register`. **A model runs on `Tt` only if every
-op it calls has one.** The `_as` forms round the result once, as the op packs it, which is how a BF16 activation is
+Each is one implementation over `TtBackend`'s tensors, handed to `ops::card_op::card_op` (or `card_op_or`, which also
+takes the composition the stream falls back to, or `card_op_always`): it runs there as it is called, and on `Tt` as a
+custom op when the stream reaches it. **A public op goes through one of them, or a model that calls it does not run on
+`Tt`.** The `_as` forms round the result once, as the op packs it, which is how a BF16 activation is
 made without a cast.
 
 **Write broadcasts as operands.** `x * w` with `w` of `[rows, 1]` or `[1, cols]` is broadcast by the kernel;

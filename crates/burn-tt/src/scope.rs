@@ -232,7 +232,7 @@ mod tests {
             let seen = seen.clone();
             let input = Tt::float_from_data(TensorData::from([0f32]), &device);
             crate::fusion::custom::register(
-                "burn-tt:test_scope",
+                "burn-tt:test_scope".into(),
                 vec![input],
                 &[(Shape::new([1]), DType::F32)],
                 Arc::new(move |desc, handles| {

@@ -17,12 +17,8 @@ pub fn q_to_device(
     }
 }
 
-pub fn q_into_data(
-    tensor: QuantizedTensor<TtBackend>,
-) -> impl Future<Output = Result<TensorData, ExecutionError>> + Send {
-    async move {
-        Err(ExecutionError::WithContext {
-            reason: format!("unsupported operation q_into_data: {}", context(&tensor)),
-        })
-    }
+pub async fn q_into_data(tensor: QuantizedTensor<TtBackend>) -> Result<TensorData, ExecutionError> {
+    Err(ExecutionError::WithContext {
+        reason: format!("unsupported operation q_into_data: {}", context(&tensor)),
+    })
 }

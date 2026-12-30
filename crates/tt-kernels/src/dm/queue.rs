@@ -1,7 +1,7 @@
 //! The queue: lists placed in the mover's ring, run behind one another, and waited for.
 
 use tt_device::{Device, Transport, Window};
-use tt_isa::dm::{self, op};
+use tt_isa::dm::{self, op, MoverError};
 use tt_isa::noc::NocId;
 
 use super::error::{DmError, Result};
@@ -69,7 +69,7 @@ impl<N: NocId> DataMover<N> {
             return Ok(());
         }
         if entries.len() > dm::LIST_MAX as usize {
-            return Err(DmError::Invalid(dm::error::LENGTH));
+            return Err(DmError::Invalid(MoverError::LENGTH));
         }
         // The mover's own checks, run first, so a bad entry costs no PCIe.
         self.check(entries)?;

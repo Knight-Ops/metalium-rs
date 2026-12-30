@@ -130,3 +130,27 @@ fn a_window_word_keeps_its_bounds_beside_its_flags() {
         (max, max, TRACE_WINDOW_LEAD_BARE | TRACE_WINDOW_BARE)
     );
 }
+
+/// A code's names and words agree both ways, and a word that is no code is still an error a report
+/// can print.
+#[test]
+fn an_error_word_and_its_code_are_one_value() {
+    extern crate std;
+    use std::string::ToString;
+    assert_eq!(MoverError::from_word(error::LAYOUT), MoverError::LAYOUT);
+    assert_eq!(u32::from(MoverError::ACKS), 14);
+    assert_eq!(MoverError::DIRECTION.to_string(), "code 10, DIRECTION");
+    // 12 is retired, and no later code may take it.
+    for (word, name) in [(error::NONE, "none"), (12, "unknown"), (15, "unknown")] {
+        assert_eq!(error::name(word), name);
+    }
+    use crate::eth::mover::{self, error::EthMoverError};
+    assert_eq!(
+        MoverError::from_word(mover::ANOMALY_ABORT).name(),
+        "E1_ANOMALY_ABORT"
+    );
+    assert_eq!(
+        EthMoverError::from_word(mover::error::ACK_SEQ).name(),
+        "ACK_SEQ"
+    );
+}

@@ -4,12 +4,26 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::json::Json;
-use crate::plan::{
-    align, arg, class_features, cost_classes, op_class, profile_ops, traces, FEATURES,
+use crate::cli::{Args, Command};
+use crate::json::{Json, Reading};
+use crate::plan::{align, class_features, cost_classes, op_class, profile_ops, traces, FEATURES};
+
+pub const COMMAND: Command = Command {
+    name: "plan-score",
+    takes: 0..=0,
+    valued: &[
+        "--plan",
+        "--profile",
+        "--pair",
+        "--model-of",
+        "--cost",
+        "--set",
+    ],
+    bare: &["--misses", "--record"],
+    help: Some(USAGE),
 };
 
-pub const USAGE: &str = "\
+const USAGE: &str = "\
 usage: cargo xtask plan-score --plan <dir> --profile <dir> [model] [--record]
        cargo xtask plan-score --misses [--pair <name>=<plan before>,<plan after>]... [model]
 
@@ -25,8 +39,8 @@ usage: cargo xtask plan-score --plan <dir> --profile <dir> [model] [--record]
   --set <name>=<value>,... (the prior with coefficients changed: op_us, <core>.<kind> and
   <core>.steps (b.read, nc.write, b.steps, ...), soft.<kind> (rearranged, copied, picked, laid,
   filled), card_kb_us, unit_kb_us, l1_kb_us, peak_tflops,
-  sfpu_tflops; a
-  plan made before 2026-12-22 priced entries alike: op_us, move_us, entry_us, barrier_us,
+  sfpu_tflops; an
+  older plan prices all entries alike: op_us, move_us, entry_us, barrier_us,
   unit_gbps, card_read_gbps, card_write_gbps, peak_tflops).";
 
 /// The kinds of entry slot a plan counts (`tt_kernels::profile_mode::entries::Kind`'s names).
@@ -52,8 +66,8 @@ pub enum Model {
 }
 
 impl Model {
-    /// The prior from a plan's `cost_model` line (`prior: op_us 1.07, b.read 0.213, ..`, or before
-    /// 2026-12-22 one price an entry, `prior: op_us 23.5, move_us 0.19, entry_us 0.33, ..`).
+    /// The prior from a plan's `cost_model` line (`prior: op_us 1.07, b.read 0.213, ..`, or in
+    /// an older plan one price an entry, `prior: op_us 23.5, move_us 0.19, entry_us 0.33, ..`).
     fn prior(text: &str) -> Result<Model, String> {
         let mut c = BTreeMap::new();
         for pair in text.strip_prefix("prior: ").unwrap_or("").split(", ") {
@@ -95,24 +109,24 @@ impl Model {
     }
 
     /// The model the options name, or the one `plan` was made with.
-    fn of(args: &[String], plan: Option<&Json>) -> Result<Model, String> {
-        if let Some(file) = arg(args, "--cost") {
-            return Model::fitted(Path::new(&file));
+    fn of(args: &Args, plan: Option<&Json>) -> Result<Model, String> {
+        if let Some(file) = args.get("--cost") {
+            return Model::fitted(Path::new(file));
         }
-        let other = match arg(args, "--model-of") {
-            Some(dir) => Some(crate::plan::read_plan(Path::new(&dir))?),
+        let other = match args.get("--model-of") {
+            Some(dir) => Some(crate::plan::read_plan(Path::new(dir))?),
             None => None,
         };
         let made = other
             .as_ref()
             .or(plan)
-            .map_or("", |p| p.get("cost_model").str());
-        if !made.starts_with("prior") && arg(args, "--set").is_none() {
+            .map_or("", |p| p["cost_model"].str());
+        if !made.starts_with("prior") && !args.has("--set") {
             let file = made.split(": ").next().unwrap_or("");
             return Model::fitted(Path::new(file));
         }
         let mut m = Model::prior(made)?;
-        if let (Some(set), Model::Prior(c)) = (arg(args, "--set"), &mut m) {
+        if let (Some(set), Model::Prior(c)) = (args.get("--set"), &mut m) {
             for pair in set.split(',') {
                 let (name, v) = pair
                     .split_once('=')
@@ -157,47 +171,42 @@ impl Model {
 
     /// An op's estimate, us: as `tt_tests::plan::CostModel::op_us`.
     pub fn op_us(&self, op: &Json) -> f64 {
-        let n = |k: &str| op.get(k).num();
+        let n = |k: &str| op[k].num();
         match self {
             Model::Fitted(_, classes) => {
                 let c = classes
-                    .get(op_class(op.get("what").str()))
+                    .get(op_class(op["what"].str()))
                     .unwrap_or(&classes["*"]);
                 class_features(op).iter().zip(c).map(|(f, c)| f * c).sum()
             }
             Model::Prior(c) if !c.contains_key("entry_us") => {
                 // Each entry slot on the busiest unit by its core and kind, and each step a core
                 // takes beyond them; the longest of those, the bytes and the arithmetic.
-                let load = op.get("load");
-                let kinds = load.get("kinds_busiest");
+                let load = &op["load"];
+                let kinds = &load["kinds_busiest"];
                 let mut entries = 0.0;
                 for core in ["b", "nc"] {
                     let mut slots = 0.0;
-                    if let Json::Obj(k) = kinds.get(core) {
+                    if let Some(k) = kinds[core].as_object() {
                         for (kind, n) in k {
                             slots += n.num();
                             entries += n.num() * c.get(&format!("{core}.{kind}")).unwrap_or(&0.0);
                         }
                     }
-                    let run = load.get(&format!("{core}_run")).arr();
+                    let run = load[format!("{core}_run")].arr();
                     let beyond = (run.get(1).map_or(0.0, Json::num) - slots).max(0.0);
                     entries += beyond * c.get(&format!("{core}.steps")).unwrap_or(&0.0);
                 }
-                // Core B's work value by value, on the unit with the most of each (a plan before
-                // 2026-12-22 counted none).
+                // Core B's work value by value, on the unit with the most of each (an older
+                // plan counts none).
                 for kind in SOFT_KINDS {
-                    let most = load
-                        .get("soft")
-                        .get(kind)
-                        .arr()
-                        .get(1)
-                        .map_or(0.0, Json::num);
+                    let most = load["soft"][kind].arr().get(1).map_or(0.0, Json::num);
                     entries += most * c.get(&format!("soft.{kind}")).unwrap_or(&0.0);
                 }
                 let bytes = c["card_kb_us"] * (n("gddr_read") + n("gddr_write")) / 1e3
                     + c["unit_kb_us"] * n("unit_bytes_busiest") / 1e3
                     + c["l1_kb_us"] * n("l1_bytes_busiest") / 1e3;
-                // A plan before 2026-12-22 counted no SFPU FLOPs apart: all at the peak.
+                // A plan that counts no SFPU FLOPs apart has them all at the peak.
                 let sfpu = n("sfpu_flops").min(n("flops"));
                 let compute = (n("flops") - sfpu) / (c["peak_tflops"] * 1e6)
                     + c.get("sfpu_tflops").map_or(0.0, |r| sfpu / (r * 1e6));
@@ -210,7 +219,7 @@ impl Model {
                     + n("gddr_write") / (c["card_write_gbps"] * 1e3);
                 c["op_us"]
                     + c["entry_us"] * n("entries_busiest")
-                    + if op.get("barrier") == &Json::Bool(true) {
+                    + if op["barrier"] == true {
                         c["barrier_us"]
                     } else {
                         0.0
@@ -320,7 +329,7 @@ fn known(checks: &[Check], model: &str, trace: &str) -> String {
 
 /// For a plan's summary: which model made its estimates and what each was checked at.
 pub fn trust(plan: &Json) -> String {
-    let made = plan.get("cost_model").str();
+    let made = plan["cost_model"].str();
     let (model, file) = if made.starts_with("prior") {
         let Ok(m) = Model::prior(made) else {
             return String::new();
@@ -335,8 +344,8 @@ pub fn trust(plan: &Json) -> String {
     };
     let kept = checks(&std::fs::read_to_string(file).unwrap_or_default());
     let mut s = format!("\nEstimates (`est us`) by the {model}.\n\n");
-    for t in plan.get("traces").arr() {
-        let trace = t.get("trace").str();
+    for t in plan["traces"].arr() {
+        let trace = t["trace"].str();
         s += &format!("- {trace}: {}.\n", known(&kept, &model, trace));
     }
     s
@@ -353,12 +362,12 @@ fn score(
     let mut unseen: BTreeMap<&str, usize> = BTreeMap::new();
     let mut by_trace = String::new();
     for (name, t) in plan {
-        let mut ops: Vec<&Json> = t.get("op_rows").arr().iter().collect();
-        ops.sort_by_key(|o| o.get("index").num() as u64);
+        let mut ops: Vec<&Json> = t["op_rows"].arr().iter().collect();
+        ops.sort_by_key(|o| o["index"].num() as u64);
         let prof = profile.get(name).map_or(&[][..], Vec::as_slice);
         let a: Vec<(&str, &str)> = ops
             .iter()
-            .map(|o| (o.get("label").str(), o.get("what").str()))
+            .map(|o| (o["label"].str(), o["what"].str()))
             .collect();
         let b: Vec<(&str, &str)> = prof
             .iter()
@@ -497,7 +506,7 @@ fn change(a: &Path, b: &Path, model: &Model, miss: &Miss) -> Result<f64, String>
         traces(dir)?
             .iter()
             .find(|(n, _)| n.starts_with(kind))
-            .map(|(_, t)| t.get("op_rows").arr().iter().map(|o| model.op_us(o)).sum())
+            .map(|(_, t)| t["op_rows"].arr().iter().map(|o| model.op_us(o)).sum())
             .ok_or_else(|| format!("{}: no {kind} trace", dir.display()))
     };
     let (x, y) = (of(a)?, of(b)?);
@@ -508,26 +517,24 @@ fn change(a: &Path, b: &Path, model: &Model, miss: &Miss) -> Result<f64, String>
 }
 
 /// `cargo xtask plan-score`.
-pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let args: Vec<String> = args.collect();
-    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
-        return Err(USAGE.into());
-    }
-    let has = |name: &str| args.iter().any(|a| a == name);
-    if has("--misses") {
+pub fn run(args: &Args) -> Result<(), String> {
+    if args.has("--misses") {
         let text = std::fs::read_to_string(MISSES).map_err(|e| format!("{MISSES}: {e}"))?;
         let misses = misses(&text).map_err(|e| format!("{MISSES}: {e}"))?;
         let mut now = BTreeMap::new();
-        for (i, _) in args.iter().enumerate().filter(|(_, a)| *a == "--pair") {
-            let pair = args.get(i + 1).ok_or(USAGE)?;
-            let (name, plans) = pair.split_once('=').ok_or(USAGE)?;
-            let (a, b) = plans.split_once(',').ok_or(USAGE)?;
+        for pair in args.all("--pair") {
+            let (name, (a, b)) = pair
+                .split_once('=')
+                .and_then(|(name, plans)| Some((name, plans.split_once(',')?)))
+                .ok_or_else(|| {
+                    args.wrong(&format!("--pair {pair}: <name>=<plan before>,<plan after>"))
+                })?;
             let miss = misses
                 .iter()
                 .find(|m| m.name == name)
                 .ok_or_else(|| format!("{MISSES} has no change `{name}`"))?;
             let made = crate::plan::read_plan(Path::new(a))?;
-            let model = Model::of(&args, Some(&made))?;
+            let model = Model::of(args, Some(&made))?;
             println!("{name}: by the {}", model.name());
             now.insert(
                 name.to_string(),
@@ -537,15 +544,15 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         print!("{}", misses_table(&misses, &now));
         return Ok(());
     }
-    let plan = PathBuf::from(arg(&args, "--plan").ok_or(USAGE)?);
-    let profile = PathBuf::from(arg(&args, "--profile").ok_or(USAGE)?);
-    let model = Model::of(&args, Some(&crate::plan::read_plan(&plan)?))?;
+    let plan = PathBuf::from(args.need("--plan")?);
+    let profile = PathBuf::from(args.need("--profile")?);
+    let model = Model::of(args, Some(&crate::plan::read_plan(&plan)?))?;
     let (out, kept) = score(&traces(&plan)?, &profile_ops(&profile)?, &model);
     print!("{out}");
     if kept.is_empty() {
         return Err("no op of the plan is in the profile: is it of the same build?".into());
     }
-    if has("--record") {
+    if args.has("--record") {
         let (file, mark) = match &model {
             Model::Prior(_) => (PathBuf::from(CHECKS), ""),
             Model::Fitted(f, _) => (f.clone(), "# "),
@@ -596,7 +603,7 @@ mod tests {
         let o = crate::json::parse(&op(0, "x", 100)).unwrap();
         assert!((m.op_us(&o) - (23.5 + 33.0 + 1.5)).abs() < 1e-9);
         let doc = crate::json::parse(&format!("{{\"cost_model\": \"{PRIOR}\"}}")).unwrap();
-        let args = |s: &str| ["--set", s].map(String::from).to_vec();
+        let args = |s: &str| COMMAND.parse(["--set", s].map(String::from)).unwrap();
         let less = Model::of(&args("op_us=4.67"), Some(&doc)).unwrap();
         assert!((less.op_us(&o) - (4.67 + 33.0 + 1.5)).abs() < 1e-9);
         assert_ne!(less.name(), m.name());
@@ -626,7 +633,7 @@ mod tests {
             m.op_us(&o)
         );
         let doc = crate::json::parse(&format!("{{\"cost_model\": \"{prior}\"}}")).unwrap();
-        let args = |s: &str| ["--set", s].map(String::from).to_vec();
+        let args = |s: &str| COMMAND.parse(["--set", s].map(String::from)).unwrap();
         let bytes = Model::of(
             &args("b.read=0,b.credit=0,b.steps=0,nc.write=0"),
             Some(&doc),
@@ -637,12 +644,7 @@ mod tests {
         assert!(Model::of(&args("b.nothing=1"), Some(&doc)).is_err());
         // 40 tiles transposed as they are read on the unit with the most, at 7.5 us each.
         let mut transposed = o.clone();
-        if let Json::Obj(top) = &mut transposed {
-            if let Some(Json::Obj(load)) = top.get_mut("load") {
-                let soft = crate::json::parse("{\"rearranged\": [80, 40, 20]}").unwrap();
-                load.insert("soft".into(), soft);
-            }
-        }
+        transposed["load"]["soft"] = serde_json::json!({"rearranged": [80, 40, 20]});
         let soft = Model::of(&args("soft.rearranged=7.5"), Some(&doc)).unwrap();
         assert!((soft.op_us(&transposed) - m.op_us(&o) - 300.0).abs() < 1e-9);
         assert!(Model::of(&args("soft.nothing=1"), Some(&doc)).is_err());

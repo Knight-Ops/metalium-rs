@@ -1,11 +1,11 @@
 //! The data mover on RISCV B: GDDR <-> Tensix L1, driven by descriptors.
 //!
-//! Phase 9 keeps tensors in DRAM, and a Tensix kernel can only read L1 (the
+//! Tensors live in DRAM, and a Tensix kernel can only read L1 (the
 //! unpackers take their operands from L1, `UNPACR_Regular.md:1`), so something
 //! on the tile has to pull tiles in and push results out. That is RISCV B's job
 //! here, as it is tt-metal's: the three T cores drive the coprocessor, and B is
 //! free. B's image is resident -- loaded once and left running -- and the host
-//! (later, the compute roles) hands it one descriptor at a time.
+//! hands it a descriptor or a list of entries at a time.
 //!
 //! The protocol, host side:
 //! 1. wait until [`DONE`] equals the last sequence number submitted;
@@ -59,9 +59,10 @@ mod tests;
 
 pub use descriptor::Descriptor;
 pub use entry::{index_pick_flags, Entry, Transform};
+pub use error::MoverError;
 pub use loops::{
-    entry_span, expand_loop, loop_delta_pos, loop_delta_unpack, loop_forbidden_in_body,
-    loop_header, loop_span, validate_loop, LOOP_DELTAS_PER_ENTRY, LOOP_DELTA_ENTRIES_MAX,
+    entry_span, loop_delta_pos, loop_delta_unpack, loop_forbidden_in_body, loop_header, loop_span,
+    LoopBlock, LOOP_DELTAS_PER_ENTRY, LOOP_DELTA_ENTRIES_MAX,
 };
 pub use mailbox::*;
 pub use read_plan::{ReadPlan, ReadTable};

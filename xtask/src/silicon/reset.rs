@@ -1,8 +1,30 @@
 //! `cargo xtask card-reset`.
 
 use std::path::Path;
+use std::process::Command;
 
+use crate::cli;
+use crate::cmd;
+use crate::silicon::CardLock;
 use crate::util::workspace_root;
+
+pub const COMMAND: cli::Command = cli::Command {
+    name: "card-reset",
+    takes: 0..=0,
+    valued: &[],
+    bare: &["--dry-run"],
+    help: Some(USAGE),
+};
+
+const USAGE: &str = "\
+usage: cargo xtask card-reset [--dry-run]
+
+  Resets the cards the job's card lock holds (TT_LOCK_PCI, set by tt-lock.sh
+  0|1|all), and no other, in one tt-smi call; under tt-lock.sh all it then checks
+  that every end of the two cards' links expects TT-link sequence 0, resetting
+  again at most twice more (card 0, then card 1, a call each).
+
+  --dry-run  print the calls and stop";
 
 /// `cargo xtask card-reset [--dry-run]` (also `reset-cards`): reset the cards the job's lock holds
 /// (`TT_LOCK_PCI`, set by tt-lock.sh) and no other, in ONE call of tt-smi (`TT_SMI`, else
@@ -15,21 +37,10 @@ use crate::util::workspace_root;
 /// not, the reset is repeated at most twice more as card 0, then card 1, a call each
 /// ([`crate::card_links::reset_calls`]), then refused by name. Under one card's lock the card is reset
 /// alone and its links are not read (the other card belongs to another job).
-pub fn card_reset(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let args: Vec<String> = args.collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") || args.iter().any(|a| a != "--dry-run") {
-        return Err(
-            "usage: cargo xtask card-reset [--dry-run]\n\n  Resets the cards the \
-                    job's card lock holds (TT_LOCK_PCI, set by tt-lock.sh 0|1|all), and no other, \
-                    in one tt-smi call;\n  under tt-lock.sh all it then checks that every end of \
-                    the two cards' links expects TT-link sequence 0,\n  resetting again at most \
-                    twice more (card 0, then card 1, a call each)."
-                .into(),
-        );
-    }
-    let lock = std::env::var("TT_LOCK_CARD").ok();
+pub fn card_reset(args: &cli::Args) -> Result<(), String> {
+    let lock = CardLock::from_env().held;
     let pci = std::env::var("TT_LOCK_PCI").ok();
-    let cmd = reset_command(lock.as_deref(), pci.as_deref())?;
+    let smi_args = reset_command(lock.as_deref(), pci.as_deref())?;
     let smi = std::env::var("TT_SMI").ok().unwrap_or_else(|| {
         let venv = std::env::var("HOME").unwrap_or_default() + "/.tenstorrent-venv/bin/tt-smi";
         if Path::new(&venv).exists() {
@@ -39,7 +50,7 @@ pub fn card_reset(args: impl Iterator<Item = String>) -> Result<(), String> {
         }
     });
     let both = lock.as_deref() == Some("all");
-    let bdfs: Vec<String> = cmd[1..].to_vec();
+    let bdfs: Vec<String> = smi_args[1..].to_vec();
     let build = [
         "build",
         "--release",
@@ -65,7 +76,7 @@ pub fn card_reset(args: impl Iterator<Item = String>) -> Result<(), String> {
     .map(|s| s.to_string())
     .chain(bdfs.iter().cloned())
     .collect();
-    println!("card-reset: first {smi} {}", cmd.join(" "));
+    println!("card-reset: first {smi} {}", smi_args.join(" "));
     if both {
         println!(
             "card-reset: then cargo {}; while an end does not expect 0, at most twice more: \
@@ -81,30 +92,19 @@ pub fn card_reset(args: impl Iterator<Item = String>) -> Result<(), String> {
              expect this card's old TT-link sequence numbers, and Mesh::new refuses the links"
         );
     }
-    if args.iter().any(|a| a == "--dry-run") {
+    if args.has("--dry-run") {
         return Ok(());
     }
     let root = workspace_root();
     if both {
-        let status = std::process::Command::new("cargo")
-            .args(build)
-            .current_dir(&root)
-            .status()
-            .map_err(|e| format!("cargo build of link_seq: {e}"))?;
-        if !status.success() {
-            return Err(format!("cargo {}: {status}", build.join(" ")));
-        }
+        cmd::run(cmd::cargo().args(build).current_dir(&root))
+            .map_err(|e| format!("building link_seq: {e}"))?;
     }
     let reset = |attempt: u32| {
         for call in crate::card_links::reset_calls(attempt, &bdfs) {
             println!("card-reset: reset {attempt}: {smi} {}", call.join(" "));
-            let status = std::process::Command::new(&smi)
-                .args(&call)
-                .status()
-                .map_err(|e| format!("{smi}: {e}"))?;
-            if !status.success() {
-                return Err(format!("{smi} {}: {status}", call.join(" ")));
-            }
+            cmd::run(Command::new(&smi).args(&call))
+                .map_err(|e| format!("{smi} {}: {e}", call.join(" ")))?;
         }
         Ok(())
     };
@@ -117,20 +117,8 @@ pub fn card_reset(args: impl Iterator<Item = String>) -> Result<(), String> {
         return Ok(());
     }
     let check = || {
-        let out = std::process::Command::new("cargo")
-            .args(&read)
-            .current_dir(&root)
-            .output()
-            .map_err(|e| format!("link_seq: {e}"))?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        if !out.status.success() {
-            return Err(format!(
-                "link_seq failed ({}): {}{}",
-                out.status,
-                text.trim(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
+        let text = cmd::text(cmd::cargo().args(&read).current_dir(&root))
+            .map_err(|e| format!("reading the links with link_seq: {e}"))?;
         let read = crate::card_links::parse(&text)?;
         println!(
             "card-reset: read: {} links up; {}",

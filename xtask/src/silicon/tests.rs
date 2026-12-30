@@ -1,0 +1,120 @@
+//! The runner on programs that stand in for test binaries: `/bin/true` passes whatever it is asked, `/bin/false` fails.
+
+use super::*;
+
+fn test(exe: &str, package: &str, name: &str) -> Selected {
+    let bin = Built {
+        name: "bin".into(),
+        exe: exe.into(),
+        dir: std::env::temp_dir().join(package),
+    };
+    Selected::new(&bin, name.into())
+}
+
+fn opts(line: &str) -> Opts {
+    parse(
+        &COMMAND
+            .parse(line.split_whitespace().map(String::from))
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+/// Run `tests` as `line` says: each result, and the log's lines without their times and boot.
+fn run(name: &str, line: &str, tests: &[Selected]) -> (Vec<(u16, String, Verdict)>, Vec<String>) {
+    let dir = std::env::temp_dir().join(format!("xtask-run-{name}-{}", std::process::id()));
+    for t in tests {
+        std::fs::create_dir_all(&t.bin.dir).unwrap();
+    }
+    let (stamp, results) = run_selection(&opts(line), tests, &dir).unwrap();
+    let log = std::fs::read_to_string(dir.join(format!("{stamp}.log"))).unwrap();
+    assert!(results
+        .iter()
+        .all(|r| r.out.starts_with(dir.join("out")) && r.out.exists()));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let log = log
+        .lines()
+        .map(|l| l.split(' ').skip(2).take(4).collect::<Vec<_>>().join(" "))
+        .collect();
+    let results = results
+        .into_iter()
+        .map(|r| (r.dev, r.test, r.verdict))
+        .collect();
+    (results, log)
+}
+
+#[test]
+fn a_run_stops_at_the_first_failure_unless_told_to_go_on() {
+    let tests = [
+        test("/bin/true", "tt-tests", "a"),
+        test("/bin/false", "tt-tests", "b"),
+        test("/bin/true", "tt-tests", "c"),
+    ];
+    let done = |t: &str, v: Verdict| (0, format!("bin::{t}"), v);
+    let (results, log) = run("stops", "", &tests);
+    assert!(results == [done("a", Verdict::Pass), done("b", Verdict::Fail)]);
+    assert_eq!(
+        log,
+        [
+            "PROFILE dev",
+            "dev=0 START bin::a",
+            "dev=0 END bin::a PASS",
+            "dev=0 START bin::b",
+            "dev=0 END bin::b FAIL"
+        ]
+    );
+    let (results, _) = run("goes-on", "--keep-going", &tests);
+    assert!(results.len() == 3 && results[2] == done("c", Verdict::Pass));
+}
+
+/// Burn's own tests always open card 0, so a run on another card leaves them out.
+#[test]
+fn a_test_that_runs_on_card_0_only_is_not_run_for_another() {
+    let tests = [
+        test("/bin/true", "burn-tt-conformance", "burns"),
+        test("/bin/true", "tt-tests", "ours"),
+    ];
+    let (results, log) = run("card1", "--device 1", &tests);
+    assert!(results == [(1, "bin::ours".to_string(), Verdict::Pass)]);
+    assert!(!log.iter().any(|l| l.contains("burns")), "{log:?}");
+    assert_eq!(run("card0", "--device 0", &tests).0.len(), 2);
+}
+
+#[test]
+fn filters_order_the_selection_and_must_each_match() {
+    let tests = || {
+        ["a::one", "a::two", "b::one"]
+            .map(|t| test("", "", t))
+            .to_vec()
+    };
+    let order = |filters: &[&str]| {
+        let filters: Vec<String> = filters.iter().map(|f| f.to_string()).collect();
+        in_filter_order(tests(), &filters)
+            .map(|s| s.into_iter().map(|s| s.test).collect::<Vec<_>>())
+    };
+    assert_eq!(order(&[]).unwrap(), ["a::one", "a::two", "b::one"]);
+    assert_eq!(order(&["b::", "one"]).unwrap(), ["b::one", "a::one"]);
+    let e = order(&["a::", "c::", "d::"]).unwrap_err();
+    assert_eq!(e, r#"no test matches the filter(s) ["c::", "d::"]"#);
+    assert!(in_filter_order(Vec::new(), &[]).is_err());
+}
+
+#[test]
+fn a_long_tests_own_limit_holds_unless_one_is_given() {
+    let (name, secs) = LONG[0];
+    assert_eq!(limit(&opts(""), name), Duration::from_secs(secs.max(120)));
+    assert_eq!(limit(&opts(""), "bin::other"), Duration::from_secs(120));
+    let given = opts("--timeout-secs 5");
+    assert_eq!(limit(&given, name), Duration::from_secs(5));
+}
+
+#[test]
+fn options_become_the_run_they_ask_for() {
+    let o = opts("--device 1 --filter a --filter b --profile --feature x --release");
+    assert_eq!((o.devices, o.device_all), (vec![1], false));
+    assert_eq!(o.filters, ["a", "b"]);
+    assert_eq!(o.features, ["x", "profile"]);
+    assert!(o.profile && o.release && !o.include_ignored && !o.timeout_given);
+    let smoke = opts("--filter a --smoke").filters;
+    assert_eq!((smoke.len(), smoke[0].as_str()), (SMOKE.len() + 1, "a"));
+}

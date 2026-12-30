@@ -10,13 +10,13 @@
 # On a merge conflict keep either side, then run `--tighten` on the merged tree.
 
 [crates.burn-tt]
-clippy_allows = 9
+clippy_allows = 8
 env_reads = 12
 expects = 0
 many_arguments = 46
 panics = 0
 undocumented_unsafe = 0
-unwraps = 38
+unwraps = 8
 
 [crates.burn-tt-conformance]
 clippy_allows = 26
@@ -67,10 +67,10 @@ unwraps = 10
 clippy_allows = 2
 env_reads = 0
 expects = 0
-many_arguments = 4
+many_arguments = 2
 panics = 0
 undocumented_unsafe = 0
-unwraps = 1
+unwraps = 0
 
 [crates.tt-kernels]
 clippy_allows = 19
@@ -164,12 +164,12 @@ unwraps = 0
 
 [crates.xtask]
 clippy_allows = 0
-env_reads = 16
+env_reads = 12
 expects = 0
 many_arguments = 0
 panics = 0
 undocumented_unsafe = 0
-unwraps = 79
+unwraps = 76
 
 # Names in backticks in the documentation that are no files of this repository, and where the files are. A name ends a
 # path; one that ends in `/` starts it.

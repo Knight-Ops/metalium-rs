@@ -198,7 +198,7 @@ pub(crate) fn contiguous_b_bytes(header: &[u32; 8]) -> Result<Option<(u64, u32)>
     if flags & record::GATHER_STREAM == 0 {
         return Ok(None);
     }
-    if flags & record::GATHER_A_RESIDENT == 0 || flags & 2 != 0 {
+    if flags & record::GATHER_A_RESIDENT == 0 || flags & record::GATHER_B_TRANSPOSED != 0 {
         return Err(TensorError::Shape(format!(
             "a weight stream that reads more than an untransposed `B` ({flags:#x})"
         )));

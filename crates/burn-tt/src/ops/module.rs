@@ -24,6 +24,7 @@ pub use dot_product_attention::attention;
 
 pub(crate) use biased_attention::{
     attention_bounded_rows, attention_online_rows, attention_partials_rows, attention_sinks_rows,
+    BoundedTensors,
 };
 
 /// Burn's own composition (`ModuleOps::embedding`'s default: a

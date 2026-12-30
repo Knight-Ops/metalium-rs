@@ -51,16 +51,16 @@ impl BSpan {
         cols: u32,
         slot: u32,
         piece: u32,
-    ) -> Result<Self, u32> {
+    ) -> Result<Self, MoverError> {
         if b.n == 0 || b.col_tiles == 0 || piece == 0 {
-            return Err(super::error::LAYOUT);
+            return Err(MoverError::LAYOUT);
         }
         let (r0, c0) = (b.first / b.ct, b.first % b.ct + j0);
-        let ends = |a: u32, n: u32| a.checked_add(n).ok_or(super::error::RANGE);
+        let ends = |a: u32, n: u32| a.checked_add(n).ok_or(MoverError::RANGE);
         if ends(c0, cols)? > b.ct || ends(r0, kt)? > b.col_tiles {
-            return Err(super::error::RANGE);
+            return Err(MoverError::RANGE);
         }
-        let bytes = kt.checked_mul(slot).ok_or(super::error::RANGE)?;
+        let bytes = kt.checked_mul(slot).ok_or(MoverError::RANGE)?;
         let (n, slot64) = (b.n as u32, slot as u64);
         let col_bytes = b.col_tiles as u64 * slot64;
         // Each channel's furthest byte is in its last column of the block.
@@ -71,7 +71,7 @@ impl BSpan {
                 + r0 as u64 * slot64
                 + bytes as u64;
             if end > u32::MAX as u64 + 1 {
-                return Err(super::error::RANGE);
+                return Err(MoverError::RANGE);
             }
         }
         Ok(BSpan {
@@ -134,14 +134,17 @@ pub(super) fn gather_span(
     j0: u32,
     cols: u32,
     slot: u32,
-) -> Result<Option<BSpan>, u32> {
-    let (b_t, b_resident) = (flags & 2 != 0, flags & GATHER_B_RESIDENT != 0);
+) -> Result<Option<BSpan>, MoverError> {
+    let (b_t, b_resident) = (
+        flags & GATHER_B_TRANSPOSED != 0,
+        flags & GATHER_B_RESIDENT != 0,
+    );
     if l1_by_column(rec, 1) || (b.col_tiles != 0 && laid_for_reader(rec, 3)) {
-        return Err(super::error::LAYOUT);
+        return Err(MoverError::LAYOUT);
     }
     if l1_by_column(rec, 3) {
         if b.col_tiles == 0 || b_t {
-            return Err(super::error::LAYOUT);
+            return Err(MoverError::LAYOUT);
         }
         // Resident, the mark names the order its slots already hold: nothing is read.
         if b_resident {
@@ -151,7 +154,7 @@ pub(super) fn gather_span(
         return BSpan::of_columns(b, b_at, kt, j0, cols, slot, piece).map(Some);
     }
     if b.col_tiles != 0 && flags & GATHER_PREFETCH != 0 {
-        return Err(super::error::LAYOUT);
+        return Err(MoverError::LAYOUT);
     }
     Ok(None)
 }
@@ -280,7 +283,8 @@ pub(super) fn gather_by_column(
 ) -> Result<(), u32> {
     // The header and the slots as its arm checked them.
     let [_, f, a_at, b_at, i0, rows, j0, cols] = rec[0];
-    let (a_t, b_t, kt) = (f & 1 != 0, f & 2 != 0, gather_kt(f));
+    let (a_t, b_t) = (f & GATHER_A_TRANSPOSED != 0, f & GATHER_B_TRANSPOSED != 0);
+    let kt = gather_kt(f);
     let span = gather_span(rec, b, f, b_at, kt, j0, cols, b_slot)?;
     if f & GATHER_A_RESIDENT == 0 {
         let walk = ColumnWalk {

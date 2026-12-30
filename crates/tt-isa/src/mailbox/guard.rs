@@ -1,5 +1,5 @@
 //! The role-side deadline, host-visible blocked status and release route that
-//! make a blocking instruction safe to run (`tt-firmware/src/corpus.rs`).
+//! make a blocking instruction safe to run (`tt-firmware/src/corpus/guarded.rs`).
 //!
 //! A Tensix thread parked in a Wait Gate (`ATGETM` behind a mutex that is held,
 //! an `ATCAS` whose compare never holds, an `ATINCGETPTR` on a full or empty

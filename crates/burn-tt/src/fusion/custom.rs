@@ -33,22 +33,26 @@ impl Operation<TtFusionRuntime> for Custom {
     }
 }
 
-/// `inputs` into the stream as one custom op named `id` (`burn-tt:<op>`), its outputs of
-/// `outputs`' shapes and dtypes made by `run` when the stream reaches it.
+/// `inputs` into the stream as one custom op named `id` (`burn-tt:<op>`, and what tells two of one
+/// name apart where that is not in their tensors), its outputs of `outputs`' shapes and dtypes made
+/// by `run` when the stream reaches it.
 pub(crate) fn register(
-    id: &'static str,
+    id: String,
     inputs: Vec<FusionTensor<TtFusionRuntime>>,
     outputs: &[(Shape, DType)],
     run: Run,
 ) -> Vec<FusionTensor<TtFusionRuntime>> {
     let client = inputs[0].client.clone();
     let streams = OperationStreams::with_inputs(inputs.iter());
-    let outs: Vec<TensorIr> = outputs
+    let outs = outputs
         .iter()
         .map(|(shape, dtype)| TensorIr::uninit(client.create_empty_handle(), shape.clone(), *dtype))
         .collect();
-    let ins: Vec<TensorIr> = inputs.into_iter().map(|t| t.into_ir()).collect();
-    let desc = CustomOpIr::new(id, &ins, &outs);
+    let desc = CustomOpIr {
+        id,
+        inputs: inputs.into_iter().map(|t| t.into_ir()).collect(),
+        outputs: outs,
+    };
     client.register(
         streams,
         OperationIr::Custom(desc.clone()),

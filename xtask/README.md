@@ -1,8 +1,8 @@
 # xtask
 
-Build and test tooling, run as `cargo xtask <task>` (an alias in `.cargo/config.toml`). Development only and without
-dependencies: it shells out to `curl`, `sha256sum`, `rustfmt` and `cargo`. `cargo xtask` with no task lists them, and
-`--help` after a task that takes options describes them.
+Build and test tooling, run as `cargo xtask <task>` (an alias in `.cargo/config.toml`). Development only, with
+`serde_json` as its one dependency: it runs `curl`, `sha256sum`, `rustfmt` and `cargo`. `cargo xtask` with no task lists them, and
+`--help` after a task describes it. An option a task does not take is refused.
 
 ## Pinned inputs
 
@@ -68,11 +68,11 @@ output is in `target/silicon/out/`. After a crash, the last `START` without an `
 and a changed `boot_id` proves a reboot. The stamp is the run id that documents quote. More on handling cards:
 [silicon-operating-notes.md](../docs/learnings/silicon-operating-notes.md).
 
-**The card lock.** `silicon` and `bench` refuse to run without a lock on the cards they use, except to `--list`. A
-wrapper that takes the lock runs the command with `TT_LOCK_CARD` (`0`, `1` or `all`) and `TT_LOCK_PCI` (the PCI
+**The card lock.** `silicon`, `bench` and `conformance --silicon` (card 0) refuse to run without a lock on the cards
+they use, except to `--list`. A wrapper that takes the lock runs the command with `TT_LOCK_CARD` (`0`, `1` or `all`) and `TT_LOCK_PCI` (the PCI
 addresses, for `card-reset`) set. The wrapper is the host's own (`tt-lock.sh 0|1|all cmd...`), not part of this
 repository. Under `0` or `1` the other card may be busy, so xtask refuses another `--device`, `--device all`, a
-`TT_TOPOLOGY` that names the other card, and tests known to open both (`TWO_CARD_BINARIES` and `TWO_CARD_WORDS` in
+`TT_TOPOLOGY` that names the other card, and tests of `silicon` known to open both (`TWO_CARD_BINARIES` and `TWO_CARD_WORDS` in
 `src/silicon/lock.rs`). A test those names miss is refused when it opens the other card, by `tt-kmd`'s development feature
 `dev-lock`.
 

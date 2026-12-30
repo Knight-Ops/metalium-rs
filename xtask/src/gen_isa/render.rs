@@ -50,7 +50,8 @@ pub struct Input<'a> {
     pub spec_rev: &'a str,
 }
 
-pub fn render(input: &Input<'_>) -> Result<String, String> {
+/// The encodings, one an opcode, and the layouts that are no instruction.
+fn entries<'a>(input: &Input<'a>) -> Result<(Vec<Entry<'a>>, Vec<&'a Diagram>), String> {
     let mut instructions: Vec<Entry<'_>> = Vec::new();
     let mut layouts = Vec::new();
     for d in input.diagrams {
@@ -100,13 +101,20 @@ pub fn render(input: &Input<'_>) -> Result<String, String> {
             Label::Named { .. } => return Err(format!("`{}`'s opcode field is an operand", d.key)),
         }
     }
+    Ok((instructions, layouts))
+}
 
+/// Each encoding's name here by its key, and whether Blackhole supersedes it.
+fn names<'a>(
+    input: &Input<'_>,
+    instructions: &'a [Entry<'_>],
+) -> Result<BTreeMap<&'a str, (String, bool)>, String> {
     // Blackhole's form of an instruction takes the plain name; the Wormhole form it
     // supersedes is reachable, but only through `wormhole::`. That way `sfpstore`
     // cannot accidentally mean the encoding with `AddrMod` in the wrong place.
     let mut names: BTreeMap<&str, (String, bool)> = BTreeMap::new();
     let mut taken: BTreeMap<String, &str> = BTreeMap::new();
-    for e in &instructions {
+    for e in instructions {
         let (prov, _) = &input.provenance[&e.diagram.key];
         let superseded = matches!(prov, Provenance::SupersededOnBlackhole { .. });
         let base = if superseded {
@@ -125,7 +133,12 @@ pub fn render(input: &Input<'_>) -> Result<String, String> {
         }
         names.insert(&e.key, (name, superseded));
     }
+    Ok(names)
+}
 
+pub fn render(input: &Input<'_>) -> Result<String, String> {
+    let (instructions, layouts) = entries(input)?;
+    let names = names(input, &instructions)?;
     let mut out = String::new();
     header(&mut out, input, instructions.len(), layouts.len());
 
@@ -314,38 +327,9 @@ fn field_expr(name: &str, f: &super::model::DrawnField) -> String {
     )
 }
 
-fn emit_def(out: &mut String, input: &Input<'_>, e: &Entry<'_>, name: &str, pad: &str) {
-    let d = e.diagram;
-    let (prov, page) = &input.provenance[&d.key];
-
-    let ops = operands(d);
-    let fields: Vec<String> = ops.iter().map(|(n, f)| field_expr(n, f)).collect();
-    let fixed: Vec<String> = d
-        .fields
-        .iter()
-        .filter_map(|f| match &f.label {
-            // The opcode is carried separately.
-            Label::Fixed { .. } if f.first_bit == 24 && f.width == 8 => None,
-            Label::Fixed { value } => Some(format!(
-                "(Field::new(\"\", {}, {}, false, None), {value})",
-                f.first_bit, f.width
-            )),
-            _ => None,
-        })
-        .collect();
-
-    // What the encoder leaves out has to be said where the encoding is looked up.
-    let withheld: String = WITHHELD
-        .iter()
-        .filter(|(k, ..)| *k == d.key)
-        .map(|(_, f, why)| format!(" The encoder does not offer `{f}`: {why}."))
-        .collect();
-    let corroborated = match input.corroborated.get(&d.key) {
-        Some(gates) => format!(" Measured the same on Blackhole by `{gates}`."),
-        None => String::new(),
-    };
-
-    let prov_expr = match prov {
+/// The `Provenance` of a definition, as Rust.
+fn provenance_expr(prov: &Provenance) -> String {
+    match prov {
         Provenance::SupersededOnBlackhole { by } => {
             format!("Provenance::SupersededOnBlackhole {{ by: \"{by}\" }}")
         }
@@ -370,9 +354,11 @@ fn emit_def(out: &mut String, input: &Input<'_>, e: &Entry<'_>, name: &str, pad:
             )
         }
         other => format!("Provenance::{}", other.variant_name()),
-    };
-    let mnemonic = &e.mnemonic;
+    }
+}
 
+/// What a definition's documentation says of where its layout is from.
+fn provenance_doc(key: &str, prov: &Provenance, page: &str) -> String {
     let doc = match prov {
         Provenance::Blackhole => format!("Documented for Blackhole in `{page}`."),
         Provenance::SharedWithWormhole => {
@@ -441,12 +427,48 @@ fn emit_def(out: &mut String, input: &Input<'_>, e: &Entry<'_>, name: &str, pad:
         }
     };
 
-    let doc = match (prov, e.key.as_str()) {
+    match (prov, key) {
         (Provenance::Measured { evidence, .. }, "UNPACR_NOP_SETDVALID_BH") => format!(
             "**`MEASURED`** on Blackhole silicon by `{evidence}`. Replaces Wormhole fixed mode 7 with the bounded non-clearing publication profile 0x1e9; only WhichUnpacker varies. C1/C2 retirement and C5/C6 ownership waits remain required. ttsim refuses this format-selector flavor. `{page}` describes it as measured (no datum written, the bank given to the Matrix Unit) and calls it `UnsupportedFunctionality`."
         ),
         _ => doc,
+    }
+}
+
+fn emit_def(out: &mut String, input: &Input<'_>, e: &Entry<'_>, name: &str, pad: &str) {
+    let d = e.diagram;
+    let (prov, page) = &input.provenance[&d.key];
+
+    let ops = operands(d);
+    let fields: Vec<String> = ops.iter().map(|(n, f)| field_expr(n, f)).collect();
+    let fixed: Vec<String> = d
+        .fields
+        .iter()
+        .filter_map(|f| match &f.label {
+            // The opcode is carried separately.
+            Label::Fixed { .. } if f.first_bit == 24 && f.width == 8 => None,
+            Label::Fixed { value } => Some(format!(
+                "(Field::new(\"\", {}, {}, false, None), {value})",
+                f.first_bit, f.width
+            )),
+            _ => None,
+        })
+        .collect();
+
+    // What the encoder leaves out has to be said where the encoding is looked up.
+    let withheld: String = WITHHELD
+        .iter()
+        .filter(|(k, ..)| *k == d.key)
+        .map(|(_, f, why)| format!(" The encoder does not offer `{f}`: {why}."))
+        .collect();
+    let corroborated = match input.corroborated.get(&d.key) {
+        Some(gates) => format!(" Measured the same on Blackhole by `{gates}`."),
+        None => String::new(),
     };
+
+    let prov_expr = provenance_expr(prov);
+    let mnemonic = &e.mnemonic;
+    let doc = provenance_doc(&e.key, prov, page);
 
     writeln!(out, "{pad}/// `{}`. {doc}{corroborated}{withheld}", e.key).unwrap();
     writeln!(

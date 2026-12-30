@@ -7,9 +7,6 @@
 //! that say or change which device a tensor is on, and the ones returning
 //! futures, which the generated dispatch awaits inside the operation report.
 
-// Keep explicit Send/lifetime bounds aligned with the pinned Burn signatures.
-#![allow(clippy::manual_async_fn)]
-
 use core::future::Future;
 
 use crate::host::HostBuffer;
@@ -29,8 +26,10 @@ pub mod activation;
 pub(crate) mod block_cache;
 pub mod bool;
 mod bounded_attention;
+pub(crate) mod card_op;
 pub(crate) mod chosen;
 mod conv;
+mod cross;
 mod ctc;
 mod deform_conv;
 pub(crate) mod delta_rule;
@@ -44,7 +43,9 @@ mod grouped_matmul;
 mod hyper_connections;
 pub(crate) mod index;
 pub mod int;
+mod int_matmul;
 mod interpolate;
+mod kinds;
 mod matmul;
 pub mod module;
 mod nhwc;

@@ -1,5 +1,8 @@
 //! A mixture-of-experts router: its scores, and its picks normalised to weights.
 
+use burn_tensor::{Int, Tensor};
+
+use super::card_op::{burn_float, card_op, card_op_or, device_float, float};
 use super::*;
 
 /// A router's choice and its weights as one op, `(ids, weights)`: the ascending indices of each
@@ -14,23 +17,12 @@ use super::*;
 /// than the top-k or the pick takes, not F32), for the caller to compose; on `Tt` the stream's
 /// op composes them itself where the card refuses (not stored F32, the matrix mode).
 pub fn top_k_pick_normalize<B: burn_backend::Backend>(
-    select: &burn_tensor::Tensor<B, 2>,
-    source: &burn_tensor::Tensor<B, 2>,
+    select: &Tensor<B, 2>,
+    source: &Tensor<B, 2>,
     k: usize,
     eps: Option<f64>,
     scale: Option<f64>,
-) -> Option<(
-    burn_tensor::Tensor<B, 2, burn_tensor::Int>,
-    burn_tensor::Tensor<B, 2>,
-)> {
-    use burn_tensor::{Int, Tensor, TensorPrimitive};
-    use std::any::{Any, TypeId};
-    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
-        (Box::new(x) as Box<dyn Any>)
-            .downcast::<T>()
-            .ok()
-            .map(|b| *b)
-    }
+) -> Option<(Tensor<B, 2, Int>, Tensor<B, 2>)> {
     let [rows, n] = select.dims();
     if !route_joined()
         || source.dims() != [rows, n]
@@ -40,103 +32,63 @@ pub fn top_k_pick_normalize<B: burn_backend::Backend>(
     {
         return None;
     }
-    // In `Tt`'s fusion stream: one custom op, run on `TtBackend` where the stream reaches it.
-    #[cfg(feature = "fusion")]
-    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
-        let float = |t: &Tensor<B, 2>| -> Option<_> {
-            let t: Tensor<crate::Tt, 2> = cast(t.clone())?;
-            match t.into_primitive() {
-                TensorPrimitive::Float(f) => Some(f),
-                _ => None,
+    let made = card_op_or(
+        "burn-tt:top_k_pick_normalize",
+        [float(select.clone())?, float(source.clone())?],
+        [(&[rows, k], DType::I32), (&[rows, k], DType::F32)],
+        move |[select, source]| {
+            let device = select.device;
+            if !route_joined()
+                || !select.is_stored_f32()
+                || !source.is_stored_f32()
+                || device != source.device
+                || !crate::server::supports_dram(device)
+                || !matches!(
+                    crate::server::elementwise_mode(device),
+                    crate::ElementwiseMode::Sfpu
+                )
+            {
+                return None;
             }
-        };
-        let (fs, fx) = (float(select)?, float(source)?);
-        let out = crate::fusion::custom::register(
-            "burn-tt:top_k_pick_normalize",
-            vec![fs, fx],
-            &[
-                (burn_backend::Shape::new([rows, k]), DType::I32),
-                (burn_backend::Shape::new([rows, k]), DType::F32),
-            ],
-            std::sync::Arc::new(move |desc, h| {
-                let ([s, x], [ids_out, w_out]) = desc.as_fixed::<2, 2>();
-                let s = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
-                    h.get_float_tensor::<crate::TtBackend>(s),
-                ));
-                let x = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
-                    h.get_float_tensor::<crate::TtBackend>(x),
-                ));
-                let (ids, w) = top_k_pick_normalize(&s, &x, k, eps, scale).unwrap_or_else(|| {
-                    // The composition, as the stream would run it.
-                    let ids = top_k_ids(&s, k).expect("a top-k the stream took");
-                    let picked = x.gather(1, ids.clone());
-                    let mut sum = picked.clone().sum_dim(1);
-                    if let Some(e) = eps {
-                        sum = sum.add_scalar(e);
-                    }
-                    let mut w = picked / sum;
-                    if let Some(c) = scale {
-                        w = w.mul_scalar(c);
-                    }
-                    (ids, w)
-                });
-                h.register_int_tensor::<crate::TtBackend>(&ids_out.id, ids.into_primitive());
-                let TensorPrimitive::Float(w) = w.into_primitive() else {
-                    unreachable!("a float tensor");
-                };
-                h.register_float_tensor::<crate::TtBackend>(&w_out.id, w);
-            }),
-        );
-        let mut out = out.into_iter();
-        let ids = Tensor::<crate::Tt, 2, Int>::from_primitive(out.next()?);
-        let w = Tensor::<crate::Tt, 2>::from_primitive(TensorPrimitive::Float(out.next()?));
-        return Some((cast(ids)?, cast(w)?));
-    }
-    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
-        return None;
-    }
-    let prim = |t: &Tensor<B, 2>| -> Option<TtTensor> {
-        let t: Tensor<crate::TtBackend, 2> = cast(t.clone())?;
-        match t.into_primitive() {
-            TensorPrimitive::Float(f) => Some(f),
-            _ => None,
-        }
-    };
-    let (ts, tx) = (prim(select)?, prim(source)?);
-    if !ts.is_stored_f32()
-        || !tx.is_stored_f32()
-        || ts.device != tx.device
-        || !crate::server::supports_dram(ts.device)
-        || !matches!(
-            crate::server::elementwise_mode(ts.device),
-            crate::ElementwiseMode::Sfpu
-        )
-    {
-        return None;
-    }
-    let device = ts.device;
-    let _op = crate::report::enter("topk/pick_normalize", true);
-    let (ds, dx) = (plain_dram(&ts), plain_dram(&tx));
-    // Converted as `float_add_scalar` and `float_mul_scalar` convert them.
-    let [(ids, idims), (w, wdims)] = crate::server::top_k_pick_normalize(
-        device,
-        ds.buffer.id,
-        dx.buffer.id,
-        k,
-        eps.map(|v| v as f32),
-        scale.map(|v| v as f32),
+            let _op = crate::report::enter("topk/pick_normalize", true);
+            let (ds, dx) = (plain_dram(select), plain_dram(source));
+            // Converted as `float_add_scalar` and `float_mul_scalar` convert them.
+            let [(ids, idims), (w, wdims)] = crate::server::top_k_pick_normalize(
+                device,
+                ds.buffer.id,
+                dx.buffer.id,
+                k,
+                eps.map(|v| v as f32),
+                scale.map(|v| v as f32),
+            );
+            drop((ds, dx));
+            crate::report::made(true);
+            let shape = burn_backend::Shape::new([rows, k]);
+            Some([
+                device_result_shaped(device, ids, idims, shape.clone(), DType::I32),
+                device_result_shaped(device, w, wdims, shape, DType::F32),
+            ])
+        },
+        // The composition, as the stream would run it.
+        move |[select, source]| {
+            let (select, source) = (burn_float::<2>(select), burn_float::<2>(source));
+            let ids = top_k_ids(&select, k).unwrap_or_else(|| {
+                let of = format_args!("the {k} largest of rows of {n}");
+                fail("top_k_pick_normalize", of)
+            });
+            let picked = source.gather(1, ids.clone());
+            let mut sum = picked.clone().sum_dim(1);
+            if let Some(e) = eps {
+                sum = sum.add_scalar(e);
+            }
+            let mut w = picked / sum;
+            if let Some(c) = scale {
+                w = w.mul_scalar(c);
+            }
+            [ids.into_primitive(), device_float(w)]
+        },
     );
-    drop((ds, dx));
-    crate::report::made(true);
-    let shape = burn_backend::Shape::new([rows, k]);
-    let ids = device_result_shaped(device, ids, idims, shape.clone(), DType::I32);
-    let w = device_result_shaped(device, w, wdims, shape, DType::F32);
-    Some((
-        cast(Tensor::<crate::TtBackend, 2, Int>::from_primitive(ids))?,
-        cast(Tensor::<crate::TtBackend, 2>::from_primitive(
-            TensorPrimitive::Float(w),
-        ))?,
-    ))
+    made.map(|[ids, w]| (ids.int(), w.float()))
 }
 
 /// `x.gather(last, ids)` normalised as a router does, as one op (`Session::pick_normalize`):
@@ -251,17 +203,9 @@ pub(crate) fn sum_products_native(x: &TtTensor, w: &TtTensor) -> Option<TtTensor
 /// router's joined ops off ([`set_route_joined`]), or where the one op does not take the shape
 /// (not F32, the matrix mode, `tt_kernels::tensor::sum_products_fits`): the caller composes.
 pub fn row_products<B: burn_backend::Backend>(
-    x: &burn_tensor::Tensor<B, 2>,
-    w: &burn_tensor::Tensor<B, 2>,
-) -> Option<burn_tensor::Tensor<B, 2>> {
-    use burn_tensor::{Int, Tensor, TensorPrimitive};
-    use std::any::{Any, TypeId};
-    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
-        (Box::new(x) as Box<dyn Any>)
-            .downcast::<T>()
-            .ok()
-            .map(|b| *b)
-    }
+    x: &Tensor<B, 2>,
+    w: &Tensor<B, 2>,
+) -> Option<Tensor<B, 2>> {
     // `TT_ROW_PRODUCTS=0`: off, the caller's composition (`docs/guide/matmul.md`).
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *OFF.get_or_init(|| std::env::var("TT_ROW_PRODUCTS").as_deref() == Ok("0")) {
@@ -278,55 +222,13 @@ pub fn row_products<B: burn_backend::Backend>(
         return None;
     }
     let rows = if t == 1 { 1 } else { 32 * t };
-    let out: Tensor<B, 2> = 'out: {
-        // In `Tt`'s fusion stream: one custom op, run on `TtBackend` where the stream reaches it.
-        #[cfg(feature = "fusion")]
-        if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
-            type F = burn_fusion::FusionTensor<crate::fusion::TtFusionRuntime>;
-            let prim = |t: &Tensor<B, 2>| -> Option<F> {
-                let t: Tensor<crate::Tt, 2> = cast(t.clone())?;
-                match t.into_primitive() {
-                    TensorPrimitive::Float(x) => Some(x),
-                    _ => None,
-                }
-            };
-            let out = crate::fusion::custom::register(
-                "burn-tt:row_products",
-                vec![prim(x)?, prim(w)?],
-                &[(burn_backend::Shape::new([rows, e]), DType::F32)],
-                std::sync::Arc::new(move |desc, h| {
-                    let ([x, w], [out]) = desc.as_fixed::<2, 1>();
-                    let x = h.get_float_tensor::<crate::TtBackend>(x);
-                    let w = h.get_float_tensor::<crate::TtBackend>(w);
-                    let y = row_products_tt(&x, &w).unwrap_or_else(|| {
-                        crate::unsupported::fail(
-                            "row_products",
-                            format_args!("{} by {}", context(&x), context(&w)),
-                        )
-                    });
-                    h.register_float_tensor::<crate::TtBackend>(&out.id, y);
-                }),
-            );
-            let y = Tensor::<crate::Tt, 2>::from_primitive(TensorPrimitive::Float(
-                out.into_iter().next()?,
-            ));
-            break 'out cast(y)?;
-        }
-        if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
-            return None;
-        }
-        let prim = |t: &Tensor<B, 2>| -> Option<TtTensor> {
-            let t: Tensor<crate::TtBackend, 2> = cast(t.clone())?;
-            match t.into_primitive() {
-                TensorPrimitive::Float(x) => Some(x),
-                _ => None,
-            }
-        };
-        let y = row_products_tt(&prim(x)?, &prim(w)?)?;
-        cast(Tensor::<crate::TtBackend, 2>::from_primitive(
-            TensorPrimitive::Float(y),
-        ))?
-    };
+    let made = card_op(
+        "burn-tt:row_products",
+        [float(x.clone())?, float(w.clone())?],
+        [(&[rows, e], DType::F32)],
+        |[x, w]| row_products_tt(x, w).map(|y| [y]),
+    );
+    let out = made.map(|[y]| y.float::<2>())?;
     Some(match t {
         1 => out,
         _ => out.select(

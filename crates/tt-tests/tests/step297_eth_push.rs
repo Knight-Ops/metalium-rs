@@ -219,7 +219,7 @@ fn the_host_refuses_what_no_ring_names() {
         let write = [op::WRITE_L1, ax, ay, ring::TX_SLOTS as u32, SRC, 64, 0, 0];
         let credit = [op::CREDIT, ax, ay, ring::READY as u32, 1, 0, 0, 0];
         let refused = |r: Result<(), DmError>, what: &str| match r {
-            Err(DmError::Invalid(code)) => code,
+            Err(DmError::Invalid(e)) => e.word(),
             other => panic!("the host took {what}: {other:?}"),
         };
         let mut nc = start(d, &w, Mover::NC);
@@ -252,7 +252,7 @@ fn the_host_refuses_what_no_ring_names() {
         let mut b_mover = start(d, &w, Mover::B);
         assert!(matches!(
             b_mover.set_eth_writes(EthWrites::of(&[a]).unwrap()),
-            Err(DmError::Invalid(c)) if c == dm::error::DIRECTION
+            Err(DmError::Invalid(e)) if e.word() == dm::error::DIRECTION
         ));
         assert_eq!(
             refused(b_mover.run_list(d, &w, &[credit]), "a credit on B"),

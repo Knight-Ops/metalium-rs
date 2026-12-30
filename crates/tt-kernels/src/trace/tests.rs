@@ -457,15 +457,19 @@ fn expand_all(entries: &[[u32; 8]]) -> Vec<[u32; 8]> {
     let mut i = 0;
     while i < entries.len() {
         if entries[i][0] == op::LOOP {
-            let consumed = dm::expand_loop(&entries[i..], |mut e, gen_off| {
-                if matches!(e[0], op::KERNEL | op::LAUNCH | op::KERNEL_WAIT) {
-                    e[1] = e[1].wrapping_add(gen_off);
-                }
-                out.push(e);
-                Ok(())
-            })
-            .unwrap();
-            i += consumed;
+            let block = dm::LoopBlock::decode(&entries[i..]).unwrap();
+            block
+                .each(|rep, body| {
+                    for mut e in body.iter().copied() {
+                        if matches!(e[0], op::KERNEL | op::LAUNCH | op::KERNEL_WAIT) {
+                            e[1] = e[1].wrapping_add(rep.wrapping_mul(block.gen_step));
+                        }
+                        out.push(e);
+                    }
+                    Ok::<_, std::convert::Infallible>(())
+                })
+                .unwrap();
+            i += block.span();
         } else {
             let n = dm::entry_span(entries[i]);
             out.extend_from_slice(&entries[i..i + n]);

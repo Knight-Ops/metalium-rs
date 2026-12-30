@@ -183,6 +183,31 @@ pub enum Error {
     Overlap,
 }
 
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Error::AddrTooWide { what, value } => {
+                write!(f, "{what} {value:#x} does not fit 17 bits")
+            }
+            Error::EndBeforeStart { what } => write!(f, "{what} ends before it starts"),
+            Error::OutsideL1 { what } => write!(f, "{what} is not inside L1"),
+            Error::TagTooWide { value, width } => {
+                write!(f, "tag {value:#x} does not fit {width:?}")
+            }
+            Error::TagsOverrunValidBits { tags, valid_bits } => {
+                write!(f, "{tags} tags have only {valid_bits} validity bits")
+            }
+            Error::OffsetTooWide { value } => {
+                write!(f, "Data_Valid_offset {value:#x} does not fit 24 bits")
+            }
+            Error::BitOutsideL1 => write!(f, "the queried bit is outside L1"),
+            Error::Overlap => write!(f, "the tags overlap their validity bits"),
+        }
+    }
+}
+
+impl core::error::Error for Error {}
+
 /// `Tag_Width`: the tag element size.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum TagWidth {

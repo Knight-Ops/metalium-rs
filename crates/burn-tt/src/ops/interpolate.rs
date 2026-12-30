@@ -364,21 +364,13 @@ fn apply(
 /// Validate an NCHW operand and return its extents; refuse by name what cannot be done. An empty
 /// tensor has nothing to store, so only a nonempty one must be resident.
 fn nchw(x: &TtTensor, op: &str) -> [usize; 4] {
-    let shape = x.shape().to_vec();
-    let nonempty = !shape.contains(&0);
-    if shape.len() != 4
-        || !matches!(x.dtype(), DType::F32 | DType::BF16 | DType::F16)
-        || (nonempty && !x.is_storable())
-    {
-        fail(
-            op,
-            format_args!(
-                "requires a resident F32, BF16 or F16 NCHW tensor: {}",
-                context(x)
-            ),
-        );
-    }
-    shape.try_into().unwrap()
+    let float = matches!(x.dtype(), DType::F32 | DType::BF16 | DType::F16);
+    let shape = <[usize; 4]>::try_from(x.shape().to_vec());
+    let resident = |shape: &[usize; 4]| float && (shape.contains(&0) || x.is_storable());
+    shape.ok().filter(resident).unwrap_or_else(|| {
+        let needs = "requires a resident F32, BF16 or F16 NCHW tensor";
+        fail(op, format_args!("{needs}: {}", context(x)))
+    })
 }
 
 /// The input plane of a resize must have something to sample (burn-flex asserts the same).

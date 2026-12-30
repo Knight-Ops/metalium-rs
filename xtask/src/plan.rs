@@ -7,10 +7,11 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use crate::json::{self, Json};
-use crate::util::workspace_root;
+use crate::cli::{Args, Command};
+use crate::cmd;
+use crate::json::{self, Fields, Json, Reading};
+use crate::util::{unix_secs, workspace_root};
 
 mod budget;
 mod diff;
@@ -20,15 +21,30 @@ mod nnls;
 mod profiled;
 mod summary;
 
-pub use budget::budget;
-pub use diff::diff;
+pub use budget::{budget, COMMAND as BUDGET_COMMAND};
+pub use diff::{diff, COMMAND as DIFF_COMMAND};
 pub(crate) use estimate::cost_classes;
-pub use estimate::estimate;
-pub use fit::fit;
+pub use estimate::{estimate, COMMAND as ESTIMATE_COMMAND};
+pub use fit::{fit, COMMAND as FIT_COMMAND};
 pub(crate) use profiled::{align, class_features, op_class, profile_ops, ProfiledOp, FEATURES};
 use summary::summary;
 
-pub const USAGE: &str = "\
+pub const COMMAND: Command = Command {
+    name: "plan",
+    takes: 0..=0,
+    valued: &[
+        "--filter",
+        "--run",
+        "--blocks",
+        "--card-runs",
+        "--fixture",
+        "--show",
+    ],
+    bare: &["--debug"],
+    help: Some(USAGE),
+};
+
+const USAGE: &str = "\
 usage: cargo xtask plan --filter <test> [--run <name>] [--blocks <file>|none]
                         [--card-runs <dir>] [--fixture <file>] [--debug]
        cargo xtask plan --show <dir>
@@ -63,13 +79,6 @@ usage: cargo xtask plan --filter <test> [--run <name>] [--blocks <file>|none]
 
   Profile mode is refused (TT_PROFILE): a dummy's stamps read back as zeros.";
 
-pub(crate) fn arg(args: &[String], name: &str) -> Option<String> {
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .cloned()
-}
-
 /// The fingerprint of the block file the newest card run of `test` used: the `block_cache` of
 /// the newest collection in `dir` with a record of a test whose name ends `test`.
 fn last_card_blocks(dir: &Path, test: &str) -> Option<(PathBuf, String)> {
@@ -82,13 +91,14 @@ fn last_card_blocks(dir: &Path, test: &str) -> Option<(PathBuf, String)> {
     for f in files.iter().rev() {
         let text = std::fs::read_to_string(f).ok()?;
         for line in text.lines().rev() {
-            let Some(t) = crate::silicon::json_field(line, "test") else {
+            let Ok(line) = Fields::parse(line) else {
                 continue;
             };
-            if !t.ends_with(test) {
+            if !line.text("test").is_some_and(|t| t.ends_with(test)) {
                 continue;
             }
-            if let Some(fp) = crate::silicon::json_field(line, "block_cache") {
+            let record = line.raw("record").and_then(|r| Fields::parse(r).ok());
+            if let Some(fp) = record.and_then(|r| r.text("block_cache")) {
                 return Some((f.clone(), fp));
             }
         }
@@ -97,23 +107,78 @@ fn last_card_blocks(dir: &Path, test: &str) -> Option<(PathBuf, String)> {
 }
 
 /// `cargo xtask plan`.
-pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let args: Vec<String> = args.collect();
-    if let Some(dir) = arg(&args, "--show") {
-        let dir = Path::new(&dir);
+pub fn run(args: &Args) -> Result<(), String> {
+    if let Some(dir) = args.get("--show") {
+        let dir = Path::new(dir);
         println!("{}", summary(&read_plan(dir)?, &traces(dir)?));
         return Ok(());
     }
-    run_with(args, &[])
+    let filter = args.need("--filter")?;
+    let test = filter.rsplit("::").next().unwrap_or(filter);
+    let blocks = match args.get("--blocks") {
+        Some("none") => None,
+        Some(file) => Some(PathBuf::from(file)),
+        None => Some(last_card_choices(test, args.get("--card-runs"))?),
+    };
+    make(&Request {
+        test,
+        run: args
+            .get("--run")
+            .map_or_else(|| unix_secs().to_string(), str::to_string),
+        blocks,
+        fixture: args.get("--fixture"),
+        debug: args.has("--debug"),
+        env: &[],
+    })
 }
 
-/// [`run`] with `env` set for the plan's process on top of this one's.
-fn run_with(args: Vec<String>, env: &[(String, String)]) -> Result<(), String> {
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        return Err(USAGE.into());
-    }
-    let filter = arg(&args, "--filter").ok_or_else(|| USAGE.to_string())?;
-    let test = filter.rsplit("::").next().unwrap_or(&filter).to_string();
+/// The block file the newest card run of `test` used. The runs are in `runs`, else where the environment or the
+/// runner puts them.
+fn last_card_choices(test: &str, runs: Option<&str>) -> Result<PathBuf, String> {
+    let runs = runs
+        .map(str::to_string)
+        .or_else(|| std::env::var("TT_PLAN_CARD_RUNS").ok())
+        .map_or_else(
+            || workspace_root().join("target/silicon/bench"),
+            PathBuf::from,
+        );
+    let cache = std::env::var("TT_PLAN_CARD_CACHE").map_or_else(
+        |_| {
+            PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                .join(".cache/metalium-rs/blocks")
+        },
+        PathBuf::from,
+    );
+    let (from, fp) = last_card_blocks(&runs, test).ok_or_else(|| {
+        format!(
+            "no card run of {test} with a `block_cache` in {}: name a block file with --blocks \
+             <file>, or --blocks none",
+            runs.display()
+        )
+    })?;
+    println!(
+        "plan: block choices {fp}, from the card run {}",
+        from.display()
+    );
+    Ok(cache.join(format!("{fp}.tsv")))
+}
+
+/// A plan to make.
+struct Request<'a> {
+    /// The test of `plan_models` that builds the traces.
+    test: &'a str,
+    /// The plan's directory under `target/plan`.
+    run: String,
+    /// The block file its choices are pinned to, if any.
+    blocks: Option<PathBuf>,
+    fixture: Option<&'a str>,
+    debug: bool,
+    /// Set for the plan's process on top of this one's environment.
+    env: &'a [(String, String)],
+}
+
+/// Build the plan `r` asks for and print its summary.
+fn make(r: &Request) -> Result<(), String> {
     if std::env::var_os("TT_PROFILE").is_some() {
         return Err(
             "TT_PROFILE is set: profile mode on a dummy card reads its stamps back as zeros; \
@@ -121,68 +186,36 @@ fn run_with(args: Vec<String>, env: &[(String, String)]) -> Result<(), String> {
                 .into(),
         );
     }
+    let test = r.test;
     let root = workspace_root();
-    let run_name = arg(&args, "--run").unwrap_or_else(|| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs())
-            .to_string()
-    });
-    let dir = root.join("target/plan").join(&run_name);
+    let dir = root.join("target/plan").join(&r.run);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    // The block choices: a copy, so nothing this run appends reaches the card's file.
-    let blocks = match arg(&args, "--blocks").as_deref() {
-        Some("none") => None,
-        Some(file) => Some(PathBuf::from(file)),
-        None => {
-            let runs = arg(&args, "--card-runs")
-                .or_else(|| std::env::var("TT_PLAN_CARD_RUNS").ok())
-                .map_or_else(|| root.join("target/silicon/bench"), PathBuf::from);
-            let cache = std::env::var("TT_PLAN_CARD_CACHE").map_or_else(
-                |_| {
-                    PathBuf::from(std::env::var("HOME").unwrap_or_default())
-                        .join(".cache/metalium-rs/blocks")
-                },
-                PathBuf::from,
-            );
-            let (from, fp) = last_card_blocks(&runs, &test).ok_or_else(|| {
-                format!(
-                    "no card run of {test} with a `block_cache` in {}: name a block file with \
-                     --blocks <file>, or --blocks none",
-                    runs.display()
-                )
-            })?;
-            let file = cache.join(format!("{fp}.tsv"));
-            println!(
-                "plan: block choices {fp}, from the card run {}",
-                from.display()
-            );
-            Some(file)
-        }
-    };
-    let mut cmd = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-    cmd.current_dir(&root)
+    let mut cargo = cmd::cargo();
+    cargo
+        .current_dir(&root)
         .args(["test", "-p", "tt-tests", "--test", "plan_models"]);
-    if !args.iter().any(|a| a == "--debug") {
-        cmd.arg("--release");
+    if !r.debug {
+        cargo.arg("--release");
     }
-    cmd.args(["--", "--ignored", "--nocapture", "--exact", &test])
+    cargo
+        .args(["--", "--ignored", "--nocapture", "--exact", test])
         .env("TT_DUMMY", "1")
         .env("TT_PROBE_TRACE_DIGEST", "1")
         .env("TT_PLAN_DIR", &dir)
-        .env("TT_PLAN_RUN", &run_name)
+        .env("TT_PLAN_RUN", &r.run)
         .env("TT_CACHE_DIR", dir.join("cache"));
-    if let Some(src) = &blocks {
+    // A copy, so nothing this run appends reaches the card's file.
+    if let Some(src) = &r.blocks {
         let copy = dir.join("blocks.tsv");
         std::fs::copy(src, &copy).map_err(|e| format!("{}: {e}", src.display()))?;
-        cmd.env("TT_BLOCK_CHOICES", &copy);
+        cargo.env("TT_BLOCK_CHOICES", &copy);
     } else {
-        cmd.env_remove("TT_BLOCK_CHOICES");
+        cargo.env_remove("TT_BLOCK_CHOICES");
     }
-    if let Some(f) = arg(&args, "--fixture") {
-        cmd.env("TT_DUMMY_FIXTURE", f);
+    if let Some(f) = r.fixture {
+        cargo.env("TT_DUMMY_FIXTURE", f);
     }
-    cmd.envs(env.iter().map(|(k, v)| (k, v)));
+    cargo.envs(r.env.iter().map(|(k, v)| (k, v)));
     let log = dir.join(format!("{test}.log"));
     println!(
         "plan: {test} into {} (log {})",
@@ -190,7 +223,7 @@ fn run_with(args: Vec<String>, env: &[(String, String)]) -> Result<(), String> {
         log.display()
     );
     let started = std::time::Instant::now();
-    let out = cmd
+    let out = cargo
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .output()
@@ -242,7 +275,7 @@ pub(crate) fn traces(dir: &Path) -> Result<BTreeMap<String, Json>, String> {
         }
         let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         let v = json::parse(&text).map_err(|e| format!("{}: {e}", p.display()))?;
-        out.insert(v.get("trace").str().to_string(), v);
+        out.insert(v["trace"].str().to_string(), v);
     }
     Ok(out)
 }

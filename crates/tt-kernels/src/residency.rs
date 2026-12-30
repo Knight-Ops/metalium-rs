@@ -158,10 +158,10 @@ pub mod access {
     pub const GATHER_A: u16 = 1 << 1;
     /// A product's `GATHER` reading its `B` operand (a weight stream's, or any other).
     pub const GATHER_B: u16 = 1 << 2;
-    /// A broadcasting read: a tile row or column met by a whole tensor (`READ_RUN` bits 0-1,
+    /// A broadcasting read: a tile row or column met by a whole tensor (`READ_RUN_BROADCAST_ROW` or `_COL`,
     /// `READ_BROADCAST_COL`).
     pub const BROADCAST: u16 = 1 << 3;
-    /// A transposing read (`READ_TRANSPOSED`, `READ_RUN` bit 3).
+    /// A transposing read (`READ_TRANSPOSED`, `READ_RUN_TRANSPOSED`).
     pub const TRANSPOSED: u16 = 1 << 4;
     /// A `READ_RUN` with other flags (a column of tiles for a reduction over rows).
     pub const COLUMN: u16 = 1 << 5;
@@ -197,8 +197,12 @@ pub mod access {
             Some(h) => match h[0] {
                 record::READ_RUN => match h[4] {
                     0 => PLAIN,
-                    f if f & 3 != 0 => BROADCAST,
-                    f if f & 8 != 0 => TRANSPOSED,
+                    f if f & (record::READ_RUN_BROADCAST_ROW | record::READ_RUN_BROADCAST_COL)
+                        != 0 =>
+                    {
+                        BROADCAST
+                    }
+                    f if f & record::READ_RUN_TRANSPOSED != 0 => TRANSPOSED,
                     _ => COLUMN,
                 },
                 record::WRITE_RUN | record::SCATTER => PLAIN,

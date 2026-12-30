@@ -73,6 +73,19 @@ pub enum RectError {
     NotTensix { x: u8, y: u8 },
 }
 
+impl core::fmt::Display for RectError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            RectError::Reversed => write!(f, "a rectangle must start before it ends on both axes"),
+            RectError::NotTensix { x, y } => {
+                write!(f, "({x}, {y}) is not a Tensix tile of this chip")
+            }
+        }
+    }
+}
+
+impl core::error::Error for RectError {}
+
 impl Rect {
     /// The rectangle `[x0, x1] x [y0, y1]`, every tile of which must be a Tensix
     /// tile of `grid` (discovered from the chip's ARC, never assumed).
@@ -230,7 +243,9 @@ pub fn full_grid(grid: &Tensix) -> [Option<Rect>; 2] {
             Some((a, _)) => Some((a, x)),
         };
     }
-    let mk = |c: Option<(u8, u8)>| c.map(|(a, b)| Rect::new(grid, a, y0, b, y1).unwrap());
+    let mk = |c: Option<(u8, u8)>| {
+        c.map(|(a, b)| Rect::new(grid, a, y0, b, y1).expect("the grid's own columns, in order"))
+    };
     [mk(left), mk(right)]
 }
 
@@ -283,6 +298,19 @@ pub enum MulticastError {
     /// recipient here (`NOC_CMD_BRCST_SRC_INCLUDE` is not exposed).
     ContainsInitiator,
 }
+
+impl core::fmt::Display for MulticastError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            MulticastError::Request(e) => write!(f, "{e}"),
+            MulticastError::ContainsInitiator => {
+                write!(f, "the sending tile is inside its own rectangle")
+            }
+        }
+    }
+}
+
+impl core::error::Error for MulticastError {}
 
 /// Write `len` bytes of this tile's L1 at `from_local` to L1 address `to_addr` of
 /// every tile of `rect`.

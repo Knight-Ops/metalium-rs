@@ -49,7 +49,7 @@ fn packed_weight_matmul(a: &TtTensor, b: &TtTensor) -> Option<TtTensor> {
 /// card reads as they lie (`a` widened is exact, and a product of BF16 `A` is its widened
 /// product bit for bit). `None` for any other.
 pub(crate) fn packed_weight_matmul_as(a: &TtTensor, b: &TtTensor, out: DType) -> Option<TtTensor> {
-    // An F32 `a` against a packed weight, an F32 result; or (roadmap W1) a BF16 `a` against a
+    // An F32 `a` against a packed weight, an F32 result; or a BF16 `a` against a
     // packed one, with a BF16 result; or a BF16 `a` against a logical F32 one
     // with an F32 result.
     let out = match (a.dtype(), b.dtype(), out) {
@@ -104,7 +104,7 @@ pub(crate) fn packed_weight_matmul_into(a: &TtTensor, b: &TtTensor, out: Elem) -
 /// `a @ b` over both operands' exact values -- each F32 or BF16, in its own slots -- with an F32
 /// result: one product reading `b` where it lies, a transposed view of a BF16 one included (the
 /// kernel's unpacker transposes it, `step272_transposed_bf16_b`): a tied table's head
-/// `last @ table^T` reads the table that its lookup reads (roadmap W1, one tied table). `None` for
+/// `last @ table^T` reads the table that its lookup reads. `None` for
 /// packed storage, a strided view, a `b` of another rank or `k`, or an engine without resident
 /// buffers.
 pub(crate) fn wide_matmul(a: &TtTensor, b: &TtTensor) -> Option<TtTensor> {
@@ -171,8 +171,8 @@ pub(crate) fn matrix_float_op(
         return None;
     }
     if b.is_some_and(|b| {
-        broadcast_shape(&a.shape().to_vec(), &b.shape().to_vec())
-            .is_none_or(|s| s != a.shape().to_vec())
+        let shape = a.shape();
+        broadcast_shape(&shape, &b.shape()).is_none_or(|s| s[..] != shape[..])
     }) {
         return None;
     }
@@ -220,9 +220,9 @@ pub(crate) fn bf16_matmul(lhs: &TtTensor, rhs: &TtTensor) -> Option<TtTensor> {
         return None;
     }
     // A packed `A` is read untransposed; a transposed BF16 `B` is read as it lies and transposed
-    // by the kernel's unpacker (`step272_transposed_bf16_b`). It was copied plain first, through a
-    // per-element map of 16 bytes an element on the host: 40 GB for Qwen3.5's tied head
-    // `last @ table^T` (roadmap W1, defect 1).
+    // by the kernel's unpacker (`step272_transposed_bf16_b`): a plain copy of it would need a
+    // per-element map of 16 bytes an element on the host, 40 GB for a large tied head
+    // `last @ table^T`.
     let a = plain_dram(lhs);
     let b = rhs.to_dram().clone();
     let inner = if b.transposed {
@@ -231,7 +231,7 @@ pub(crate) fn bf16_matmul(lhs: &TtTensor, rhs: &TtTensor) -> Option<TtTensor> {
         b.buffer.rows
     };
     assert_eq!(a.buffer.cols, inner, "BF16 matmul inner dimensions differ");
-    // A BF16 result: each output rounded once in `Dst` and packed as BF16 (roadmap W1), bit for
+    // A BF16 result: each output rounded once in `Dst` and packed as BF16, bit for
     // bit the F32 product narrowed.
     let (id, dims) = crate::server::matmul_dram_as(
         lhs.device,
@@ -318,7 +318,7 @@ pub(super) fn materialized_batched_matmul(lhs: &TtTensor, rhs: &TtTensor) -> Opt
         };
         let a = pack(lhs, &va, &ls, &la, [m, k]);
         let b = pack(rhs, &vb, &rs, &lb, [k, n]);
-        // F32 or BF16 operands alike: one product of their values (F1d).
+        // F32 or BF16 operands alike: one product of their values.
         let (id, dims) = crate::server::matmul_dram(
             device,
             a.to_dram().buffer.id,

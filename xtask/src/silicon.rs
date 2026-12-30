@@ -1,7 +1,7 @@
 //! `cargo xtask silicon`: run the silicon suite one test per process, with a log
 //! that survives the host dying.
 //!
-//! Every rule in here was paid for during Phase 1's bring-up
+//! What each rule in here prevents has happened
 //! (`docs/learnings/silicon-operating-notes.md`):
 //!
 //! * **One test per process, one thread.** All gates share one physical card, and
@@ -23,8 +23,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::testrun::{build, list_all, run_one, Built, Verdict};
-use crate::util::workspace_root;
+use crate::cli::{Args, Command};
+use crate::testrun::{build, list_all, run_one, Built, Selected, Verdict};
+use crate::util::{unix_secs, workspace_root};
 
 mod bench;
 mod lock;
@@ -33,13 +34,11 @@ mod long;
 mod reset;
 mod smoke;
 
-pub use bench::bench;
-pub(crate) use bench::json_field;
-use lock::{lock_guard, lock_guard_tests};
-use log::claim_stamp;
-pub(crate) use log::{boot_id, unix_secs, Log};
+pub use bench::{bench, COMMAND as BENCH_COMMAND};
+pub(crate) use lock::CardLock;
+pub(crate) use log::{boot_id, claim_stamp, Log};
 use long::LONG;
-pub use reset::card_reset;
+pub use reset::{card_reset, COMMAND as RESET_COMMAND};
 pub use smoke::SMOKE;
 
 struct Opts {
@@ -62,72 +61,64 @@ struct Opts {
     dry_run: bool,
 }
 
-fn parse(args: impl Iterator<Item = String>) -> Result<Opts, String> {
-    let mut o = Opts {
-        devices: vec![0],
-        filters: Vec::new(),
-        include_ignored: false,
-        keep_going: false,
-        list_only: false,
-        release: false,
-        features: Vec::new(),
-        timeout: Duration::from_secs(120),
-        timeout_given: false,
-        profile: false,
-        device_all: false,
-        dry_run: false,
-    };
-    let mut smoke = false;
-    let mut args = args.peekable();
-    while let Some(a) = args.next() {
-        let mut value = |name: &str| {
-            args.next()
-                .ok_or_else(|| format!("`{name}` needs a value\n\n{USAGE}"))
-        };
-        match a.as_str() {
-            "--device" => {
-                let v = value("--device")?;
-                o.device_all = v == "all";
-                o.devices = if v == "all" {
-                    all_devices()?
-                } else {
-                    vec![v
-                        .parse()
-                        .map_err(|_| format!("`--device {v}`: expected a number or `all`"))?]
-                };
-            }
-            "--filter" => o.filters.push(value("--filter")?),
-            "--feature" => o.features.push(value("--feature")?),
-            "--timeout-secs" => {
-                let v = value("--timeout-secs")?;
-                o.timeout = Duration::from_secs(
-                    v.parse()
-                        .map_err(|_| format!("`--timeout-secs {v}`: expected a number"))?,
-                );
-                o.timeout_given = true;
-            }
-            "--smoke" => smoke = true,
-            "--include-ignored" => o.include_ignored = true,
-            "--keep-going" => o.keep_going = true,
-            "--list" => o.list_only = true,
-            "--dry-run" => o.dry_run = true,
-            "--release" => o.release = true,
-            "--profile" => {
-                // The profile mode needs firmware that can stamp (`tt-tests`'s `profile`).
-                o.profile = true;
-                o.features.push("profile".to_string());
-            }
-            "--help" | "-h" => return Err(USAGE.to_string()),
-            other => return Err(format!("unknown option `{other}`\n\n{USAGE}")),
-        }
+/// What the runner takes, as `silicon` or with [`bench`]'s preset.
+const fn command(name: &'static str, help: &'static str) -> Command {
+    Command {
+        name,
+        takes: 0..=0,
+        valued: &["--device", "--filter", "--timeout-secs", "--feature"],
+        bare: &[
+            "--smoke",
+            "--include-ignored",
+            "--keep-going",
+            "--release",
+            "--profile",
+            "--dry-run",
+            "--list",
+        ],
+        help: Some(help),
     }
-    if smoke {
-        o.filters.extend(SMOKE.iter().map(|s| s.to_string()));
-    }
-    Ok(o)
 }
 
-pub const USAGE: &str = "\
+pub const COMMAND: Command = command("silicon", USAGE);
+
+fn parse(args: &Args) -> Result<Opts, String> {
+    let device = args.get("--device").unwrap_or("0");
+    let device_all = device == "all";
+    let timeout = args.number("--timeout-secs")?;
+    let profile = args.has("--profile");
+    let mut filters: Vec<String> = args.all("--filter").map(String::from).collect();
+    if args.has("--smoke") {
+        filters.extend(SMOKE.iter().map(|s| s.to_string()));
+    }
+    let mut features: Vec<String> = args.all("--feature").map(String::from).collect();
+    if profile {
+        // The profile mode needs firmware that can stamp (`tt-tests`'s `profile`).
+        features.push("profile".to_string());
+    }
+    Ok(Opts {
+        devices: if device_all {
+            all_devices()?
+        } else {
+            vec![device.parse().map_err(|_| {
+                args.wrong(&format!("--device {device}: expected a number or `all`"))
+            })?]
+        },
+        filters,
+        include_ignored: args.has("--include-ignored"),
+        keep_going: args.has("--keep-going"),
+        list_only: args.has("--list"),
+        release: args.has("--release"),
+        features,
+        timeout: Duration::from_secs(timeout.unwrap_or(120)),
+        timeout_given: timeout.is_some(),
+        profile,
+        device_all,
+        dry_run: args.has("--dry-run"),
+    })
+}
+
+const USAGE: &str = "\
 usage: cargo xtask silicon [options]
 
   Runs only under the shared hosts' card lock (tt-lock.sh 0|1|all, which sets
@@ -175,10 +166,12 @@ fn all_devices() -> Result<Vec<u16>, String> {
     Ok(v)
 }
 
-pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
+pub fn run(args: &Args) -> Result<(), String> {
     let o = parse(args)?;
-    let (_, results) = run_opts(&o)?;
-    if results.iter().all(|r| r.2 == Verdict::Pass) {
+    let Some((_, results)) = run_opts(&o)? else {
+        return Ok(());
+    };
+    if results.iter().all(|r| r.verdict == Verdict::Pass) {
         Ok(())
     } else {
         Err("silicon suite failed".into())
@@ -199,89 +192,119 @@ pub const BENCH: &[&str] = &[
     "silicon_perf::pcie_l1",
     "silicon_perf::pcie_dram",
     // `tt-mnist`'s training as the binary runs it (MNIST at both sizes, the transformer), beside
-    // burn-flex: the scoreboard's rows went stale for three weeks without it.
+    // burn-flex, for the scoreboard's rows.
     "bench_training::",
 ];
 
-type Results = Vec<(u16, String, Verdict, PathBuf)>;
+/// A test that was run.
+struct Finished {
+    dev: u16,
+    /// `binary::path::name`.
+    test: String,
+    verdict: Verdict,
+    /// What it printed.
+    out: PathBuf,
+}
 
-fn run_opts(o: &Opts) -> Result<(u64, Results), String> {
+/// Build, select and run what `o` asks for: the run's stamp and its tests, or None if `o` only lists or checks.
+fn run_opts(o: &Opts) -> Result<Option<(u64, Vec<Finished>)>, String> {
     let root = workspace_root();
     // Refuse a job its card lock does not cover before building anything (a listing needs no lock).
-    let lock = std::env::var("TT_LOCK_CARD").ok();
-    let topology = std::env::var("TT_TOPOLOGY").ok();
+    let lock = CardLock::from_env();
     if !o.list_only {
-        lock_guard(
-            lock.as_deref(),
-            &o.devices,
-            o.device_all,
-            topology.as_deref(),
-        )?;
+        lock.covers(&o.devices, o.device_all)?;
     }
     let binaries = build(
         &root,
         o.release,
         &select(&o.features, &targets(&root, &o.filters)),
     )?;
-
-    let mut selection = Vec::new();
-    for (b, tests) in binaries.iter().zip(list_all(&binaries, o.include_ignored)?) {
-        for test in tests {
-            let full = format!("{}::{test}", b.name);
-            selection.push((full, b.clone(), test));
-        }
+    let mut tests = Vec::new();
+    for (b, names) in binaries.iter().zip(list_all(&binaries, o.include_ignored)?) {
+        tests.extend(names.into_iter().map(|test| Selected::new(b, test)));
     }
-    if !o.filters.is_empty() {
-        // Filter order is run order, so a caller can say "Phase 2, then Phase 3"
-        // and have the riskier group gate the next one.
-        // A filter that matches nothing is a typo or a renamed test, and with
-        // `--smoke` a stale preset entry; either way, say so rather than run less.
-        let unmatched: Vec<&String> = o
-            .filters
-            .iter()
-            .filter(|f| !selection.iter().any(|s| s.0.contains(f.as_str())))
-            .collect();
-        if !unmatched.is_empty() {
-            return Err(format!("no test matches the filter(s) {unmatched:?}"));
-        }
-        let mut ordered = Vec::new();
-        for f in &o.filters {
-            for s in &selection {
-                if s.0.contains(f.as_str()) && !ordered.iter().any(|o: &(String, _, _)| o.0 == s.0)
-                {
-                    ordered.push(s.clone());
-                }
-            }
-        }
-        selection = ordered;
-    }
-    if selection.is_empty() {
-        return Err("no tests selected".into());
-    }
+    let selection = in_filter_order(tests, &o.filters)?;
     if o.list_only {
-        for (full, _, _) in &selection {
-            println!("{full}");
+        for s in &selection {
+            println!("{}", s.full);
         }
-        return Ok((0, Vec::new()));
+        return Ok(None);
     }
 
-    let names: Vec<String> = selection.iter().map(|s| s.0.clone()).collect();
-    lock_guard_tests(lock.as_deref(), &names)?;
+    lock.covers_tests(&selection)?;
     if o.dry_run {
-        for full in &names {
-            println!("would run on {:?}: {full}", o.devices);
+        for s in &selection {
+            println!("would run on {:?}: {}", o.devices, s.full);
         }
         println!(
             "dry run: the card lock (TT_LOCK_CARD={}) covers the job",
-            lock.as_deref().unwrap_or("-")
+            lock.held.as_deref().unwrap_or("-")
         );
-        return Ok((0, Vec::new()));
+        return Ok(None);
     }
     preflight(&o.devices)?;
 
-    let dir = root.join("target/silicon");
+    let (stamp, results) = run_selection(o, &selection, &root.join("target/silicon"))?;
+    let failures: Vec<_> = results
+        .iter()
+        .filter(|r| r.verdict != Verdict::Pass)
+        .collect();
+    println!(
+        "\n{} run, {} passed, {} failed",
+        results.len(),
+        results.len() - failures.len(),
+        failures.len()
+    );
+    for r in &failures {
+        println!(
+            "  dev{} {} {}\n    output: {}",
+            r.dev,
+            r.verdict,
+            r.test,
+            r.out.display()
+        );
+    }
+    Ok(Some((stamp, results)))
+}
+
+/// The tests that `filters` select, all without one. The filters' order is the order they run in, so a caller can have
+/// the riskier group gate the next one.
+fn in_filter_order(tests: Vec<Selected>, filters: &[String]) -> Result<Vec<Selected>, String> {
+    // A filter that matches nothing is a typo or a renamed test, and with `--smoke` a stale
+    // preset entry; either way, say so rather than run less.
+    let unmatched: Vec<&String> = filters
+        .iter()
+        .filter(|f| !tests.iter().any(|s| s.full.contains(f.as_str())))
+        .collect();
+    if !unmatched.is_empty() {
+        return Err(format!("no test matches the filter(s) {unmatched:?}"));
+    }
+    if tests.is_empty() {
+        return Err("no tests selected".into());
+    }
+    if filters.is_empty() {
+        return Ok(tests);
+    }
+    let mut ordered: Vec<Selected> = Vec::new();
+    for f in filters {
+        for s in &tests {
+            if s.full.contains(f.as_str()) && !ordered.iter().any(|o| o.full == s.full) {
+                ordered.push(s.clone());
+            }
+        }
+    }
+    Ok(ordered)
+}
+
+/// Run `selection` on each card in turn, until a test fails unless `o` says to go on. The run's stamp is claimed in
+/// `dir`, which gets its log and the tests' output.
+fn run_selection(
+    o: &Opts,
+    selection: &[Selected],
+    dir: &Path,
+) -> Result<(u64, Vec<Finished>), String> {
     std::fs::create_dir_all(dir.join("out")).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let stamp = claim_stamp(&dir)?;
+    let stamp = claim_stamp(dir)?;
     let log_path = dir.join(format!("{stamp}.log"));
     let mut log = Log::open(&log_path)?;
     let boot = boot_id();
@@ -291,8 +314,8 @@ fn run_opts(o: &Opts) -> Result<(u64, Results), String> {
     log.line(&format!("{} boot={boot} PROFILE {profile}", unix_secs()))?;
 
     let mut results = Vec::new();
-    'cards: for &dev in &o.devices {
-        for (full, bin, test) in &selection {
+    for &dev in &o.devices {
+        for Selected { full, bin, test } in selection {
             if dev != 0 && card0_only(bin) {
                 println!("dev{dev} SKIP    {full}: runs on card 0 only");
                 continue;
@@ -301,50 +324,43 @@ fn run_opts(o: &Opts) -> Result<(u64, Results), String> {
                 "{} boot={boot} dev={dev} START {full}",
                 unix_secs()
             ))?;
-            let out_path = dir
-                .join("out")
-                .join(format!("{stamp}-dev{dev}-{}.txt", full.replace("::", "__")));
-            let started = Instant::now();
-            // `cargo test` runs a package's tests from its own directory.
+            let file = full.replace("::", "__");
+            let out = dir.join("out").join(format!("{stamp}-dev{dev}-{file}.txt"));
             let mut env = vec![("TT_SILICON_DEVICE", dev.to_string())];
             if o.profile {
-                let at = dir
-                    .join("profile")
-                    .join(stamp.to_string())
-                    .join(full.replace("::", "__"));
+                let at = dir.join("profile").join(stamp.to_string()).join(&file);
                 println!("dev{dev} profile {}", at.display());
                 env.push(("TT_PROFILE", at.display().to_string()));
             }
-            let timeout = match LONG.iter().find(|(name, _)| *name == full) {
-                Some(&(_, secs)) if !o.timeout_given => o.timeout.max(Duration::from_secs(secs)),
-                _ => o.timeout,
-            };
-            let verdict = run_one(&bin.exe, test, &bin.dir, &env, timeout, &out_path)?;
+            let started = Instant::now();
+            // `cargo test` runs a package's tests from its own directory.
+            let verdict = run_one(&bin.exe, test, &bin.dir, &env, limit(o, full), &out)?;
             let secs = started.elapsed().as_secs_f64();
             log.line(&format!(
                 "{} boot={boot} dev={dev} END {full} {verdict} {secs:.2}s",
                 unix_secs()
             ))?;
             println!("dev{dev} {verdict:<7} {secs:>7.2}s  {full}");
-            let failed = verdict != Verdict::Pass;
-            results.push((dev, full.clone(), verdict, out_path));
-            if failed && !o.keep_going {
-                break 'cards;
+            results.push(Finished {
+                dev,
+                test: full.clone(),
+                verdict,
+                out,
+            });
+            if verdict != Verdict::Pass && !o.keep_going {
+                return Ok((stamp, results));
             }
         }
     }
-
-    let failures: Vec<_> = results.iter().filter(|r| r.2 != Verdict::Pass).collect();
-    println!(
-        "\n{} run, {} passed, {} failed",
-        results.len(),
-        results.len() - failures.len(),
-        failures.len()
-    );
-    for (dev, full, verdict, out) in &failures {
-        println!("  dev{dev} {verdict} {full}\n    output: {}", out.display());
-    }
     Ok((stamp, results))
+}
+
+/// The time test `full` has: the run's, or its own of [`LONG`] where that is longer and none was asked for.
+fn limit(o: &Opts, full: &str) -> Duration {
+    match LONG.iter().find(|(name, _)| *name == full) {
+        Some(&(_, secs)) if !o.timeout_given => o.timeout.max(Duration::from_secs(secs)),
+        _ => o.timeout,
+    }
 }
 
 /// The cargo selection for the silicon test binaries: `tt-tests` with its `silicon`
@@ -437,3 +453,6 @@ pub(crate) fn preflight(devices: &[u16]) -> Result<(), String> {
 
 #[cfg(test)]
 mod lock_tests;
+
+#[cfg(test)]
+mod tests;

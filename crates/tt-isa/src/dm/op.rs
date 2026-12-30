@@ -54,7 +54,7 @@ pub const CHECK_FLAGS: u32 = 0x48;
 pub const COMPACT: u32 = 0x51;
 /// B selects one datum per row using resident I32 indices. All three slots
 /// are in L1: `[INDEX_PICK, indices, source, output, bound, first, rows,
-/// flags]`, `flags` built by [`index_pick_flags`]: the datum's bytes (2 or 4),
+/// flags]`, `flags` built by [`super::index_pick_flags`]: the datum's bytes (2 or 4),
 /// the index columns `n` (column `c` of the indices picks into column `c` of
 /// the output; 0 is 1) and the source's tiles `t` (0 is 1), consecutive slots
 /// of the datum's tile holding columns `first..first + 32 t`. Indices outside
@@ -62,7 +62,7 @@ pub const COMPACT: u32 = 0x51;
 /// source's columns picks nothing.
 pub const INDEX_PICK: u32 = 0x49;
 /// Retired: `READ_ENCODED`, a GDDR read the host encoded and the card trusted on a checksum,
-/// deleted on 2026-11-28 with the fast read mode (`fast-reads`,
+/// deleted with the fast read mode (`fast-reads`,
 /// `docs/learnings/failed-approaches.md`). Never reused: every image refuses it as an unknown
 /// op, which `step172_encoded_reads` holds.
 pub const RETIRED_READ_ENCODED: u32 = 0x4A;
@@ -241,7 +241,7 @@ pub const BARRIER: u32 = 9;
 /// call is refused. Only in a list entry.
 pub const CALL: u32 = 10;
 // 0x4B was `CALL_BODY` (a layer body called from a trace's stream, layer
-// sub-traces, opt-in and slower; retired 2026-11-06 for B's image room).
+// sub-traces, slower and retired for B's image room).
 // Nothing emits it, and the decode refuses it as an unknown op.
 /// Write one word of a role's mailbox: `[POKE, address, value, 0, ...]`,
 /// the address a word of `crate::mailbox::role`'s three mailboxes. A
@@ -251,12 +251,12 @@ pub const POKE: u32 = 11;
 // 12 and 13 were `SIGNAL` and `WAIT_PEER`, the two movers' direct
 // handshake. Nothing emits them since a shared packet's credits carry
 // that ordering, and the decode refuses them.
-/// The first half of [`KERNEL`]: `[LAUNCH, generation, a0, l0, a1, l1,
-/// a2, l2]`. The mover waits for every move before it, points the roles
-/// at their programs and posts `generation`, as `KERNEL` does, and goes on
-/// to the next entry without waiting for the roles -- so it can move the
-/// next block in and the last one out while they compute (checklist
-/// 9.15). A [`KERNEL_WAIT`] collects it. Only in a list entry.
+/// The first half of [`KERNEL`]: `[LAUNCH, generation, a0, l0, a1, l1, a2,
+/// l2]`. The mover waits for every move before it, points the roles at their
+/// programs and posts `generation`, as `KERNEL` does, and goes on to the next
+/// entry without waiting for the roles -- so it can move the next block in
+/// and the last one out while they compute. A [`KERNEL_WAIT`] collects it.
+/// Only in a list entry.
 pub const LAUNCH: u32 = 14;
 /// The second half of [`KERNEL`]: `[KERNEL_WAIT, generation, 0, ...]`.
 /// Waits until each role has acknowledged `generation`, or reports

@@ -14,6 +14,9 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::cmd;
+use crate::json::{self, Reading};
+
 /// A test binary `cargo test --no-run` produced.
 #[derive(Clone)]
 pub struct Built {
@@ -24,58 +27,67 @@ pub struct Built {
     pub dir: PathBuf,
 }
 
+/// One test to run.
+#[derive(Clone)]
+pub struct Selected {
+    /// `binary::path::name`, as it is filtered and reported.
+    pub full: String,
+    pub bin: Built,
+    /// Its name in the binary.
+    pub test: String,
+}
+
+impl Selected {
+    pub fn new(bin: &Built, test: String) -> Self {
+        Selected {
+            full: format!("{}::{test}", bin.name),
+            bin: bin.clone(),
+            test,
+        }
+    }
+}
+
 /// Build test binaries and return what cargo reports.
 ///
 /// `select` is the package and feature selection, as `cargo test` arguments
-/// (`-p tt-tests --features tt-tests/silicon`). Parses cargo's JSON messages by
-/// hand, which is enough here: the fields wanted are simple strings, and `xtask`
-/// stays dependency-free.
+/// (`-p tt-tests --features tt-tests/silicon`).
 pub fn build(root: &Path, release: bool, select: &[String]) -> Result<Vec<Built>, String> {
-    let out = Command::new(env!("CARGO"))
+    let mut cargo = cmd::cargo();
+    cargo
         .arg("test")
         .args(select)
-        .args(["--no-run", "--message-format=json"])
+        // The artifacts come as JSON on stdout, what the compiler says as text on stderr.
+        .args(["--no-run", "--message-format=json-render-diagnostics"])
         .args(release.then_some("--release"))
         .current_dir(root)
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|e| format!("could not run cargo: {e}"))?;
-    if !out.status.success() {
-        return Err("building the test binaries failed".into());
-    }
+        .stderr(Stdio::inherit());
+    let messages = cmd::text(&mut cargo).map_err(|e| format!("building the test binaries: {e}"))?;
+    built(&messages)
+}
+
+/// The test binaries among cargo's messages. A program its package's tests run (`tt-mnist`) is built beside them and
+/// is none.
+fn built(messages: &str) -> Result<Vec<Built>, String> {
     let mut v = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if !line.contains("\"reason\":\"compiler-artifact\"") {
+    // What a build script or a macro prints can stand among cargo's own messages, which are objects.
+    for line in messages.lines().filter(|l| l.starts_with('{')) {
+        let message = json::parse(line).map_err(|e| format!("cargo printed {line:?}: {e}"))?;
+        if message["reason"] != "compiler-artifact" || message["profile"]["test"] != true {
             continue;
         }
-        let Some(exe) = json_str(line, "\"executable\":\"") else {
-            continue;
-        };
-        let Some(name) = line
-            .find("\"target\":{")
-            .and_then(|i| json_str(&line[i..], "\"name\":\""))
-        else {
-            continue;
-        };
-        let Some(dir) = json_str(line, "\"manifest_path\":\"")
-            .and_then(|m| Path::new(&m).parent().map(Path::to_path_buf))
-        else {
-            continue;
-        };
-        v.push(Built {
-            name,
-            exe: PathBuf::from(exe),
-            dir,
-        });
+        if let Some(exe) = message["executable"].as_str() {
+            v.push(Built {
+                name: message["target"]["name"].str().to_string(),
+                exe: PathBuf::from(exe),
+                dir: Path::new(message["manifest_path"].str())
+                    .parent()
+                    .ok_or_else(|| format!("cargo names no manifest: {line}"))?
+                    .to_path_buf(),
+            });
+        }
     }
     v.sort_by(|a, b| (&a.name, &a.exe).cmp(&(&b.name, &b.exe)));
     Ok(v)
-}
-
-fn json_str(s: &str, key: &str) -> Option<String> {
-    let start = s.find(key)? + key.len();
-    let end = s[start..].find('"')?;
-    Some(s[start..start + end].to_string())
 }
 
 /// The tests in a binary, without the `#[ignore]` ones unless `include_ignored`.
@@ -116,22 +128,21 @@ pub fn list_all(bins: &[Built], include_ignored: bool) -> Result<Vec<Vec<String>
 }
 
 fn run_list(exe: &Path, ignored_only: bool) -> Result<Vec<String>, String> {
-    let mut cmd = Command::new(exe);
-    cmd.args(["--list", "--format", "terse"]);
+    let mut binary = Command::new(exe);
+    binary.args(["--list", "--format", "terse"]);
     if ignored_only {
-        cmd.arg("--ignored");
+        binary.arg("--ignored");
     }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("{}: {e}", exe.display()))?;
-    Ok(String::from_utf8_lossy(&out.stdout)
+    let tests = cmd::text(&mut binary)
+        .map_err(|e| format!("listing the tests of {}: {e}", exe.display()))?;
+    Ok(tests
         .lines()
         .filter_map(|l| l.strip_suffix(": test"))
         .map(str::to_string)
         .collect())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Pass,
     Fail,
@@ -272,6 +283,40 @@ fn wait_group_gone(pgid: u32, most: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A binary that cannot list its tests is an error: taken for one without any, its tests would leave the
+    /// selection unseen.
+    #[test]
+    fn a_binary_that_cannot_list_its_tests_is_an_error() {
+        let this = std::env::current_exe().unwrap();
+        let name = "testrun::tests::a_binary_that_cannot_list_its_tests_is_an_error";
+        assert!(list(&this, false).unwrap().iter().any(|t| t == name));
+        let e = list(Path::new("/bin/false"), false).unwrap_err();
+        assert!(e.contains("/bin/false"), "{e}");
+    }
+
+    /// Of what cargo builds only the tests' binaries are run, not a program beside them.
+    #[test]
+    fn only_test_binaries_are_taken_from_cargos_messages() {
+        let artifact = |name: &str, test: bool, exe: &str| {
+            format!(
+                r#"{{"reason":"compiler-artifact","manifest_path":"/w/crates/a/Cargo.toml","target":{{"name":"{name}"}},"profile":{{"test":{test}}},"executable":{exe}}}"#
+            )
+        };
+        let messages = [
+            "a macro's own line".to_string(),
+            artifact("lib", false, "null"),
+            artifact("program", false, r#""/w/target/program""#),
+            artifact("step2", true, r#""/w/target/step2""#),
+            artifact("step1", true, r#""/w/target/step1""#),
+            r#"{"reason":"build-finished","success":true}"#.to_string(),
+        ];
+        let built = built(&messages.join("\n")).unwrap();
+        let names: Vec<&str> = built.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["step1", "step2"]);
+        assert_eq!(built[0].exe, Path::new("/w/target/step1"));
+        assert_eq!(built[0].dir, Path::new("/w/crates/a"));
+    }
 
     /// A wait counts in full while it runs, late wake-ups included, and a stop counts no more than one step.
     #[test]

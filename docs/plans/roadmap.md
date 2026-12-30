@@ -249,7 +249,6 @@ are scheduled in [code-quality.md](code-quality.md).
 ## Tooling and tests
 
 - [ ] `cargo xtask parity`: both stacks on one card, one table.
-- [ ] `cargo xtask conformance --silicon` does not check the card lock, as `silicon` and `bench` do.
 - [ ] The profile mode: refused on a mesh; prefill chunks replay too few times to be covered whole; a profile does not
   say which commit, card and settings it was run with.
 - [ ] Plans that predict time better: matrix products beyond `matmul_dram_inner`, and the changes in `plan-misses.tsv`.

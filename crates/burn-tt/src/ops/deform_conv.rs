@@ -104,10 +104,8 @@ impl Dims {
         };
         let rows = checked(&[n, groups, h, w]);
         let p = checked(&[n, groups, taps, cells]);
-        let staged = rows
-            .zip(p)
-            .and_then(|(rows, p)| checked(&[4, p, cg, rows + 1]));
-        if staged.is_none() {
+        let staged = |&(p, rows): &(usize, usize)| checked(&[4, p, cg, rows + 1]).is_some();
+        let Some((p, rows)) = p.zip(rows).filter(staged) else {
             fail(
                 op,
                 format_args!(
@@ -117,7 +115,7 @@ impl Dims {
                     context(x)
                 ),
             );
-        }
+        };
         Self {
             n,
             channels,
@@ -129,8 +127,8 @@ impl Dims {
             kw: g.w[3],
             ow: g.y[3],
             cells,
-            p: p.unwrap(),
-            rows: rows.unwrap(),
+            p,
+            rows,
             stride: options.stride,
             padding: options.padding,
             dilation: options.dilation,

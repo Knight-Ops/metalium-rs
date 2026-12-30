@@ -3,9 +3,20 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use super::{arg, class_features, op_class, traces, FEATURES};
+use crate::cli::{Args, Command};
+use crate::json::Reading;
 
-pub const ESTIMATE_USAGE: &str = "\
+use super::{class_features, op_class, traces, FEATURES};
+
+pub const COMMAND: Command = Command {
+    name: "plan-estimate",
+    takes: 1..=usize::MAX,
+    valued: &["--cost"],
+    bare: &[],
+    help: Some(USAGE),
+};
+
+const USAGE: &str = "\
 usage: cargo xtask plan-estimate --cost <file> <plan dir>...
 
   Each plan's traces estimated with a plan-fit file's classes (each op its class's
@@ -41,34 +52,29 @@ pub(crate) fn cost_classes(text: &str) -> Result<BTreeMap<String, [f64; FEATURES
     Ok(out)
 }
 
+/// One trace of one plan.
+#[derive(Clone)]
+struct Estimate {
+    us: f64,
+    ops: usize,
+    /// Its ops of classes the fit did not see.
+    unseen: usize,
+}
+
 /// `cargo xtask plan-estimate`.
-pub fn estimate(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let args: Vec<String> = args.collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        return Err(ESTIMATE_USAGE.into());
-    }
-    let cost = arg(&args, "--cost").ok_or_else(|| ESTIMATE_USAGE.to_string())?;
-    let classes =
-        cost_classes(&std::fs::read_to_string(&cost).map_err(|e| format!("{cost}: {e}"))?)
-            .map_err(|e| format!("{cost}: {e}"))?;
-    let dirs: Vec<&String> = args
-        .iter()
-        .enumerate()
-        .filter(|(i, a)| *a != "--cost" && (*i == 0 || args[i - 1] != "--cost"))
-        .map(|(_, a)| a)
-        .collect();
-    if dirs.is_empty() {
-        return Err(ESTIMATE_USAGE.into());
-    }
-    // Each trace's cell a plan: (us, ops, ops of classes the fit did not see).
-    type Cell = Option<(f64, usize, usize)>;
-    let mut table: BTreeMap<String, Vec<Cell>> = BTreeMap::new();
+pub fn estimate(args: &Args) -> Result<(), String> {
+    let cost = args.need("--cost")?;
+    let classes = cost_classes(&std::fs::read_to_string(cost).map_err(|e| format!("{cost}: {e}"))?)
+        .map_err(|e| format!("{cost}: {e}"))?;
+    let dirs = &args.own;
+    // Each trace's estimate a plan, where the plan has the trace.
+    let mut table: BTreeMap<String, Vec<Option<Estimate>>> = BTreeMap::new();
     for (k, d) in dirs.iter().enumerate() {
         for (name, t) in traces(Path::new(d))? {
             let (mut us, mut unseen) = (0.0, 0);
-            let ops = t.get("op_rows").arr();
+            let ops = t["op_rows"].arr();
             for op in ops {
-                let c = match classes.get(op_class(op.get("what").str())) {
+                let c = match classes.get(op_class(op["what"].str())) {
                     Some(c) => c,
                     None => {
                         unseen += 1;
@@ -81,12 +87,15 @@ pub fn estimate(args: impl Iterator<Item = String>) -> Result<(), String> {
                     .map(|(f, c)| f * c)
                     .sum::<f64>();
             }
-            table.entry(name).or_insert_with(|| vec![None; dirs.len()])[k] =
-                Some((us, ops.len(), unseen));
+            table.entry(name).or_insert_with(|| vec![None; dirs.len()])[k] = Some(Estimate {
+                us,
+                ops: ops.len(),
+                unseen,
+            });
         }
     }
     let mut out = format!("cost: {cost}\n\n| trace |");
-    for d in &dirs {
+    for d in dirs {
         out += &format!(" {d} |");
     }
     out += "\n|---|";
@@ -95,17 +104,15 @@ pub fn estimate(args: impl Iterator<Item = String>) -> Result<(), String> {
     for (name, cells) in &table {
         out += &format!("| {name} |");
         for (k, c) in cells.iter().enumerate() {
-            out += &match (c, cells[0]) {
-                (Some((us, n, unseen)), Some((base, ..))) if k > 0 => format!(
-                    " {:.3} ms ({:+.1}%), {n} ops, {unseen} unseen |",
-                    us / 1e3,
-                    (us - base) / base * 100.0
-                ),
-                (Some((us, n, unseen)), _) => {
-                    format!(" {:.3} ms, {n} ops, {unseen} unseen |", us / 1e3)
-                }
-                (None, _) => " - |".into(),
+            let Some(Estimate { us, ops, unseen }) = c else {
+                out += " - |";
+                continue;
             };
+            out += &format!(" {:.3} ms", us / 1e3);
+            if let (Some(base), true) = (&cells[0], k > 0) {
+                out += &format!(" ({:+.1}%)", (us - base.us) / base.us * 100.0);
+            }
+            out += &format!(", {ops} ops, {unseen} unseen |");
         }
         out += "\n";
     }

@@ -262,31 +262,15 @@ fn accesses_placed(
     while i < entries.len() {
         let head = entries[i];
         if head[0] == op::LOOP {
-            let Ok((reps, delta_entries, body_len, _)) = tt_isa::dm::validate_loop(&entries[i..])
-            else {
+            let Ok(block) = tt_isa::dm::LoopBlock::decode(&entries[i..]) else {
                 out.push(Access::Unknown);
                 return;
             };
-            let total = 1 + delta_entries + body_len;
-            let mut body = [[0u32; 8]; tt_isa::dm::TRACE_CHUNK_ENTRIES as usize];
-            body[..body_len].copy_from_slice(&entries[i + 1 + delta_entries..i + total]);
-            let deltas = &entries[i + 1..i + 1 + delta_entries];
-            for iter in 0..reps {
-                if iter > 0 {
-                    for d in deltas {
-                        for pair in d.chunks_exact(2) {
-                            let (pos, step) = (pair[0], pair[1]);
-                            if pos == 0 && step == 0 {
-                                continue;
-                            }
-                            let (ei, wi) = tt_isa::dm::loop_delta_unpack(pos);
-                            body[ei][wi] = body[ei][wi].wrapping_add(step);
-                        }
-                    }
-                }
-                accesses_placed(&body[..body_len], units, placed, out);
-            }
-            i += total;
+            let Ok(()) = block.each(|_, body| {
+                accesses_placed(body, units, placed, out);
+                Ok::<_, std::convert::Infallible>(())
+            });
+            i += block.span();
             continue;
         }
         let n = record::len(head[0]).max(1);

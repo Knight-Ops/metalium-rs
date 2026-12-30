@@ -1,5 +1,4 @@
-//! Chunk-free convolution and max pooling over NHWC tables (roadmap Track 2,
-//! item 2).
+//! Chunk-free convolution and max pooling over NHWC tables.
 //!
 //! A 2-D convolution's patch matrix `[P, taps x C]` -- row `p` an output
 //! position, each tap's `C` channels side by side, Flex's im2col order -- is

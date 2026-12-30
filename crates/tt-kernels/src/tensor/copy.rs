@@ -250,7 +250,11 @@ pub fn copy_blocks_with(
     let mut jobs = Vec::new();
     for (rs, ro, [r, c], transposed) in refs {
         let ct = c.div_ceil(32);
-        let flags = if transposed { 8 } else { 0 };
+        let flags = if transposed {
+            record::READ_RUN_TRANSPOSED
+        } else {
+            0
+        };
         for run in runs(r.div_ceil(32) * ct, per, group) {
             let (first, count) = (run.start as u32, run.len() as u32);
             jobs.push(vec![Step::Transfer {

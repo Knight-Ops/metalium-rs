@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use tt_device::core_control::CYCLES_PER_POLL;
 use tt_device::{Device, Transport, Window};
-use tt_isa::dm::{self, op, Descriptor, Mover};
+use tt_isa::dm::{self, op, Descriptor, Mover, MoverError};
 use tt_isa::dram::DramRange;
 use tt_isa::noc::niu::Niu;
 use tt_isa::noc::{NocCoord, NocId};
@@ -115,14 +115,14 @@ impl<N: NocId> DataMover<N> {
             .into_iter()
             .any(|w| !w.is_empty() && (w.start < listed.base || w.end > listed.end))
         {
-            return Err(DmError::Invalid(dm::error::RANGE));
+            return Err(DmError::Invalid(MoverError::RANGE));
         }
         if writes
             .tiles
             .iter()
             .any(|&(x, y)| !tt_isa::noc::grid::is_tensix_geometry(x, y))
         {
-            return Err(DmError::Invalid(dm::error::RANGE));
+            return Err(DmError::Invalid(MoverError::RANGE));
         }
         self.l1_writes = writes;
         Ok(())
@@ -135,7 +135,7 @@ impl<N: NocId> DataMover<N> {
     /// and base firmware on E0 uses NoC #0. Host state only.
     pub fn set_eth_writes(&mut self, writes: EthWrites) -> Result<()> {
         if self.mover != dm::Mover::NC && !writes.tiles.is_empty() {
-            return Err(DmError::Invalid(dm::error::DIRECTION));
+            return Err(DmError::Invalid(MoverError::DIRECTION));
         }
         self.eth_writes = writes;
         Ok(())
@@ -146,7 +146,7 @@ impl<N: NocId> DataMover<N> {
     /// only: what a list is checked against before it is queued.
     pub fn set_arena(&mut self, arena: tt_isa::l1::Region) -> Result<()> {
         if arena != tt_isa::l1::DATA && arena != tt_isa::l1::TRACE_ARENA {
-            return Err(DmError::Invalid(dm::error::RANGE));
+            return Err(DmError::Invalid(MoverError::RANGE));
         }
         self.arena = arena;
         Ok(())
@@ -318,9 +318,10 @@ impl<N: NocId> DataMover<N> {
         // The mover's own check, run first, so a bad descriptor costs no PCIe.
         let [(_, o), (_, c), (_, p), (_, off), (_, a), (_, n)] = words;
         if !self.mover.permits(o) {
-            return Err(DmError::Invalid(dm::error::DIRECTION));
+            return Err(DmError::Invalid(MoverError::DIRECTION));
         }
-        Descriptor::decode(self.usable as u32, o, c, p, off, a, n).map_err(DmError::Invalid)?;
+        Descriptor::decode(self.usable as u32, o, c, p, off, a, n)
+            .map_err(|word| DmError::Invalid(MoverError::from_word(word)))?;
         for (at, v) in words {
             d.write32(w, self.tile, at, v)?;
         }

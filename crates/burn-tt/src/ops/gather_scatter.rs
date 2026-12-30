@@ -296,7 +296,7 @@ pub(super) fn select_blocks_native(
     block: usize,
 ) -> Option<TtTensor> {
     let n = indices.shape().num_elements();
-    // A BF16 table in its own slots (roadmap W1): its rows moved as they are, with no staging
+    // A BF16 table in its own slots: its rows moved as they are, with no staging
     // (`gather_native`'s per-element repack of the table a token, 229 s for `step167`'s BF16 run).
     if tensor.shape().num_dims() != 2
         || (tensor.elem().is_none() && tensor.dtype() != DType::BF16)

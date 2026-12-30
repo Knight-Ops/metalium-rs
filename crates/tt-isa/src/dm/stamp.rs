@@ -54,7 +54,7 @@ pub const SPLIT_WAIT: u32 = op::CALL | 3 << 8;
 
 /// [`TRACE_WINDOW`]'s flag (a `profile` image's): the window's first op, `lo`, stamps its barrier
 /// alone (and B's deferred wait for it, [`SPLIT_WAIT`]). The op before the first one timed only
-/// bounds it, so an op too big to share a window with the next is no longer stamped whole as its
+/// bounds it, so an op too big to share a window with the next is not stamped whole as its
 /// lead. With the flags, `lo` and `hi` are [`TRACE_WINDOW_OPS`] wide.
 pub const TRACE_WINDOW_LEAD_BARE: u32 = 1 << 15;
 

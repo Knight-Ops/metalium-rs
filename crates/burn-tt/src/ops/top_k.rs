@@ -1,5 +1,6 @@
 //! Top-k picks of a row, and a long row folded for them.
 
+use super::card_op::{card_op, float, int};
 use super::*;
 
 /// The indices of each row's `k` largest elements of `x` (`[rows, n]`, F32), **ascending**, as
@@ -16,63 +17,28 @@ pub fn top_k_ids<B: burn_backend::Backend>(
     x: &burn_tensor::Tensor<B, 2>,
     k: usize,
 ) -> Option<burn_tensor::Tensor<B, 2, burn_tensor::Int>> {
-    use burn_tensor::{Int, Tensor, TensorPrimitive};
-    use std::any::{Any, TypeId};
-    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
-        (Box::new(x) as Box<dyn Any>)
-            .downcast::<T>()
-            .ok()
-            .map(|b| *b)
-    }
     let [rows, n] = x.dims();
     let fits = (1..=tt_kernels::sfpu::topk::MAX_K).contains(&k) && k <= n;
-    // In `Tt`'s fusion stream: one custom op, run on `TtBackend` where the stream reaches it.
-    #[cfg(feature = "fusion")]
-    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() && x.dtype() == DType::F32 && fits {
-        let x: Tensor<crate::Tt, 2> = cast(x.clone())?;
-        let TensorPrimitive::Float(fx) = x.into_primitive() else {
-            return None;
-        };
-        let out = crate::fusion::custom::register(
-            "burn-tt:top_k_ids",
-            vec![fx],
-            &[(burn_backend::Shape::new([rows, k]), DType::I32)],
-            std::sync::Arc::new(move |desc, h| {
-                let ([x], [out]) = desc.as_fixed::<1, 1>();
-                let x = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
-                    h.get_float_tensor::<crate::TtBackend>(x),
-                ));
-                let ids = top_k_ids(&x, k).expect("a top-k the stream took");
-                h.register_int_tensor::<crate::TtBackend>(&out.id, ids.into_primitive());
-            }),
-        );
-        return cast(Tensor::<crate::Tt, 2, Int>::from_primitive(
-            out.into_iter().next()?,
-        ));
-    }
-    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() || x.dtype() != DType::F32 {
+    if !fits || x.dtype() != DType::F32 {
         return None;
     }
-    let x: Tensor<crate::TtBackend, 2> = cast(x.clone())?;
-    let TensorPrimitive::Float(t) = x.into_primitive() else {
-        return None;
-    };
-    if !fits || !t.is_stored_f32() || !crate::server::supports_dram(t.device) {
-        return None;
-    }
-    let device = t.device;
-    let _op = crate::report::enter("topk/ids", true);
-    let d = plain_dram(&t);
-    let (id, dims) = crate::server::top_k_ids(device, d.buffer.id, rows, k);
-    crate::report::made(true);
-    let ids = device_result_shaped(
-        device,
-        id,
-        dims,
-        burn_backend::Shape::new([rows, k]),
-        DType::I32,
+    let made = card_op(
+        "burn-tt:top_k_ids",
+        [float(x.clone())?],
+        [(&[rows, k], DType::I32)],
+        move |[x]| {
+            if !x.is_stored_f32() || !crate::server::supports_dram(x.device) {
+                return None;
+            }
+            let _op = crate::report::enter("topk/ids", true);
+            let d = plain_dram(x);
+            let (id, dims) = crate::server::top_k_ids(x.device, d.buffer.id, rows, k);
+            crate::report::made(true);
+            let shape = burn_backend::Shape::new([rows, k]);
+            Some([device_result_shaped(x.device, id, dims, shape, DType::I32)])
+        },
     );
-    cast(Tensor::<crate::TtBackend, 2, Int>::from_primitive(ids))
+    made.map(|[ids]| ids.int())
 }
 
 /// The columns each row of `scores` (`[rows, cols]`, F32, each at least 0) leaves out when it keeps
@@ -86,14 +52,6 @@ pub fn leave_out<B: burn_backend::Backend>(
     limits: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
     k: usize,
 ) -> Option<burn_tensor::Tensor<B, 2, burn_tensor::Bool>> {
-    use burn_tensor::{Bool, Int, Tensor, TensorPrimitive};
-    use std::any::{Any, TypeId};
-    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
-        (Box::new(x) as Box<dyn Any>)
-            .downcast::<T>()
-            .ok()
-            .map(|b| *b)
-    }
     let [rows, cols] = scores.dims();
     let fits = cols % 32 == 0
         && cols > 0
@@ -106,55 +64,26 @@ pub fn leave_out<B: burn_backend::Backend>(
         return None;
     }
     let dtype = DType::Bool(burn_backend::BoolStore::Native);
-    // In `Tt`'s fusion stream: one custom op, run on `TtBackend` where the stream reaches it.
-    #[cfg(feature = "fusion")]
-    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
-        let x: Tensor<crate::Tt, 2> = cast(scores.clone())?;
-        let l: Tensor<crate::Tt, 2, Int> = cast(limits.clone())?;
-        let TensorPrimitive::Float(fx) = x.into_primitive() else {
-            return None;
-        };
-        let out = crate::fusion::custom::register(
-            "burn-tt:leave_out",
-            vec![fx, l.into_primitive()],
-            &[(burn_backend::Shape::new([rows, cols]), dtype)],
-            std::sync::Arc::new(move |desc, h| {
-                let ([x, l], [out]) = desc.as_fixed::<2, 1>();
-                let x = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
-                    h.get_float_tensor::<crate::TtBackend>(x),
-                ));
-                let l = Tensor::<crate::TtBackend, 2, Int>::from_primitive(
-                    h.get_int_tensor::<crate::TtBackend>(l),
-                );
-                let y = leave_out(&x, &l, k).expect("a choice the stream took");
-                h.register_bool_tensor::<crate::TtBackend>(&out.id, y.into_primitive());
-            }),
-        );
-        return cast(Tensor::<crate::Tt, 2, Bool>::from_primitive(
-            out.into_iter().next()?,
-        ));
-    }
-    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
-        return None;
-    }
-    let x: Tensor<crate::TtBackend, 2> = cast(scores.clone())?;
-    let l: Tensor<crate::TtBackend, 2, Int> = cast(limits.clone())?;
-    let TensorPrimitive::Float(tx) = x.into_primitive() else {
-        return None;
-    };
-    let tl = l.into_primitive();
-    if !tx.is_stored_f32() || tx.device != tl.device || !crate::server::supports_dram(tx.device) {
-        return None;
-    }
-    let device = tx.device;
-    let _op = crate::report::enter("leave_out", true);
-    let (dx, dl) = (plain_dram(&tx), plain_dram(&tl));
-    let (id, dims) = crate::server::leave_out(device, dx.buffer.id, dl.buffer.id, [rows, cols], k);
-    drop((dx, dl));
-    crate::report::made(true);
-    let shape = burn_backend::Shape::new([rows, cols]);
-    let out = device_result_shaped(device, id, dims, shape, dtype);
-    cast(Tensor::<crate::TtBackend, 2, Bool>::from_primitive(out))
+    let made = card_op(
+        "burn-tt:leave_out",
+        [float(scores.clone())?, int(limits.clone())],
+        [(&[rows, cols], dtype)],
+        move |[x, l]| {
+            let device = x.device;
+            if !x.is_stored_f32() || device != l.device || !crate::server::supports_dram(device) {
+                return None;
+            }
+            let _op = crate::report::enter("leave_out", true);
+            let (dx, dl) = (plain_dram(x), plain_dram(l));
+            let (id, dims) =
+                crate::server::leave_out(device, dx.buffer.id, dl.buffer.id, [rows, cols], k);
+            drop((dx, dl));
+            crate::report::made(true);
+            let shape = burn_backend::Shape::new([rows, cols]);
+            Some([device_result_shaped(device, id, dims, shape, dtype)])
+        },
+    );
+    made.map(|[out]| out.boolean())
 }
 
 /// `x` (`[1, n]`, F32) laid out `[ceil(n / cols), cols]` row-major (`cols` a multiple of 32), the
@@ -169,72 +98,30 @@ pub fn fold_row<B: burn_backend::Backend>(
     cols: usize,
     fill: f32,
 ) -> Option<burn_tensor::Tensor<B, 2>> {
-    use burn_tensor::{Tensor, TensorPrimitive};
-    use std::any::{Any, TypeId};
-    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
-        (Box::new(x) as Box<dyn Any>)
-            .downcast::<T>()
-            .ok()
-            .map(|b| *b)
-    }
     let [one, n] = x.dims();
     if one != 1 || n == 0 || cols == 0 || cols % 32 != 0 || x.dtype() != DType::F32 {
         return None;
     }
     let rows = n.div_ceil(cols);
-    // In `Tt`'s fusion stream: one custom op, run on `TtBackend` where the stream reaches it.
-    #[cfg(feature = "fusion")]
-    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
-        let x: Tensor<crate::Tt, 2> = cast(x.clone())?;
-        let TensorPrimitive::Float(fx) = x.into_primitive() else {
-            return None;
-        };
-        let out = crate::fusion::custom::register(
-            "burn-tt:fold_row",
-            vec![fx],
-            &[(burn_backend::Shape::new([rows, cols]), DType::F32)],
-            std::sync::Arc::new(move |desc, h| {
-                let ([x], [out]) = desc.as_fixed::<1, 1>();
-                let x = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
-                    h.get_float_tensor::<crate::TtBackend>(x),
-                ));
-                let folded = fold_row(&x, cols, fill).expect("a fold the stream took");
-                h.register_float_tensor::<crate::TtBackend>(
-                    &out.id,
-                    folded.into_primitive().tensor(),
-                );
-            }),
-        );
-        return cast(Tensor::<crate::Tt, 2>::from_primitive(
-            TensorPrimitive::Float(out.into_iter().next()?),
-        ));
-    }
-    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
-        return None;
-    }
-    let x: Tensor<crate::TtBackend, 2> = cast(x.clone())?;
-    let TensorPrimitive::Float(t) = x.into_primitive() else {
-        return None;
-    };
-    if !t.is_stored_f32() || !crate::server::supports_dram(t.device) {
-        return None;
-    }
-    let d = plain_dram(&t);
-    if [d.buffer.rows, d.buffer.cols] != [1, n] {
-        return None;
-    }
-    let device = t.device;
-    let _op = crate::report::enter("fold_row", true);
-    let (id, dims) = crate::server::fold_row(device, d.buffer.id, [rows, cols], fill.to_bits());
-    crate::report::made(true);
-    let out = device_result_shaped(
-        device,
-        id,
-        dims,
-        burn_backend::Shape::new([rows, cols]),
-        DType::F32,
+    let made = card_op(
+        "burn-tt:fold_row",
+        [float(x.clone())?],
+        [(&[rows, cols], DType::F32)],
+        move |[x]| {
+            if !x.is_stored_f32() || !crate::server::supports_dram(x.device) {
+                return None;
+            }
+            let d = plain_dram(x);
+            if [d.buffer.rows, d.buffer.cols] != [1, n] {
+                return None;
+            }
+            let _op = crate::report::enter("fold_row", true);
+            let (id, dims) =
+                crate::server::fold_row(x.device, d.buffer.id, [rows, cols], fill.to_bits());
+            crate::report::made(true);
+            let shape = burn_backend::Shape::new([rows, cols]);
+            Some([device_result_shaped(x.device, id, dims, shape, DType::F32)])
+        },
     );
-    cast(Tensor::<crate::TtBackend, 2>::from_primitive(
-        TensorPrimitive::Float(out),
-    ))
+    made.map(|[y]| y.float())
 }

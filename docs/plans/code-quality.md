@@ -80,16 +80,13 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
 
 ## Wave 1 — Low-level foundations, `tt-kernels` primitives & `xtask` (5 parallel agents)
 
-### `W1.A` — `tt-isa` typed protocols, enums, `core::error::Error` & module splits
-- **Owned files:** `crates/tt-isa/src/**` (excluding generated `isa/generated.rs` and `cfg/generated.rs`; retain additive compatibility aliases for symbols consumed by `tt-firmware` until Barrier 1).
-- **Scope:**
-  - Implement `core::error::Error` (stable in `no_std` since 1.81; MSRV 1.85) on all 20 error enums; unify duplicate `EncodeError` (`isa`, `sfpu`, `backend`) and `RequestError` (`noc::niu`, `noc::atomic`).
-  - Introduce zero-cost `#[repr(u32)] DmError` & `EthMoverError` (eliminating `Result<(), u32>` smuggling like `IS_CALL`), `#[repr(transparent)] L1Addr(u32)` with `From<L1Addr> for u64`, `MoverEntry([u32; 8])`, typed `dm::Op`/`mailbox::Status`/`eth::mover::Event`, and named flag newtypes for `dm/record/{gather,runs}.rs` (`GATHER`, `READ_RUN`, `WRITE_RUN`, `FILL_PAD` — naming missing bits `0..4`).
-  - Wire existing `sfpu::LReg` and mode enums into `sfpu.rs` encoders (`loadi`, `mul`, `mad`, `store`, `load`, `add`, `sub`, `load_f32`).
-  - `dm/entry.rs`: convert the 471-LOC `Entry::decode` `if`-chain to `match` and check `w[6] == 0 && w[7] == 0` on `READ | WRITE`.
-  - `dm/record/expand.rs`: break up the 452-LOC `expand_for` (preserve hot/cold `#[inline]` placement for RV32 `fw-size`).
-  - Remove 4 `too_many_arguments`, the doc comment written twice on `Entry::decode` (`dm/entry.rs`), and unused empty `profile` feature if dead.
-- **Gate:** `cargo test -p tt-isa`, `cargo clippy -p tt-isa --all-targets -- -D warnings`, `cargo xtask gen-isa --check`, `cargo xtask gen-cfg --check`.
+### `W1.A` — `tt-isa`: what waits for `tt-firmware`
+- **Owned files:** `crates/tt-isa/src/**` (excluding generated `isa/generated.rs` and `cfg/generated.rs`).
+- **Scope**, each once `tt-firmware` takes the type:
+  - `Descriptor::decode`, `record::Sink`, `record::expand*` and `PrefetchCursor`'s items refuse with a bare `u32`; give them `MoverError`, which is one word and compiles to the same code. The bare-word constants `dm::error::*` and `eth::mover::error::*` then go.
+  - Remove the empty `profile` feature, which `tt-firmware` and `tt-firmware-images` still pass on.
+- **Left on purpose:** `expand_for` (`dm/record/expand.rs`) stays one function: a function a record, all `#[inline(always)]`, made both movers' images larger and moved their hot code. `L1Addr`, `MoverEntry` and enums for op and status words have no user that they would make safer: the words are matched beside raw list and L1 words. The `u32` encoders of `sfpu.rs` stay beside the typed layer in `tt-kernels/src/sfpu`. A `READ` or `WRITE` with words 6 or 7 set is not refused: the check would sit on the movers' hottest path.
+- **Gate:** `cargo test -p tt-isa`, `cargo clippy -p tt-isa --all-targets -- -D warnings`, `cargo xtask gen-isa --check`, `cargo xtask gen-cfg --check`, `cargo xtask fw-size`.
 
 ### `W1.B` — `tt-firmware` & `tt-firmware-images` modularization, `LocalCell` & `SAFETY:` hygiene
 - **Owned files:** `crates/tt-firmware/src/**`, `crates/tt-firmware-images/src/**`, `crates/tt-firmware-images/build.rs`.
@@ -125,18 +122,11 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
   - `l1.rs`: document/audit `thread_local!` state, retire or gate unused `Requirements::fuse`, and replace library `panic!` calls (`L411,423,811`) with `Result`.
 - **Gate:** Unit tests for `KernelConfig`, `MemoCache` counting and its optional bound, `IntervalFreeList` coalescing, and `l1`.
 
-### `W1.E` — `xtask` structural refactoring & unified CLI/JSON/subprocess core
-- **Owned files:** `xtask/src/**` (excluding `quality/` and `ship.rs`).
-- **Scope:**
-  - Promote `profile/mod.rs`'s declarative `Command`/`Args` parser to `xtask/src/cli.rs` (new) and migrate all 8 manual CLI parsers (making `--help` exit `0` consistently).
-  - Add `cmd.rs` (new) unifying all 27 `Command::new` sites onto `env!("CARGO")`.
-  - Consolidate 3 JSON parsers (fixing the UTF-8 slice panic at `json.rs:195`) onto `serde_json`.
-  - Split, code only moved: `silicon.rs`, `plan.rs`, `conformance.rs`, `pipeline_report.rs`, `gen_burn.rs` and `profile/views.rs`, each beside a folder of
-    its name; `gen_isa/measured.rs` keeps its tables and rules, its tests are in `measured/tests.rs`. Still whole: the functions over 120 lines among them.
-  - Add card lock guard to `conformance --silicon` (`roadmap.md` item).
-  - Deduplicate `PEAK_GBPS = 512.0` (3 copies); replace `Results`/`OpKey`/`Cell` raw tuples with named structs.
-  - In `gen_isa/render.rs`, emit `pub const` instead of `pub static` for `InstructionDef` where compatible with `ALL` (avoids RV32 L1 static bloat).
-- **Gate:** `cargo test -p xtask`, `cargo xtask gen-isa --check`, `cargo xtask gen-cfg --check`, `cargo xtask gen-burn-ops --check`, `cargo xtask burn-coverage --check`.
+### `W1.E` — `xtask`: what other work's files still do by themselves
+- **Owned files:** `xtask/src/ship.rs`, `xtask/src/quality/**`.
+- **Scope:** `ship.rs` finds `cargo` on the `PATH` (two sites): onto `cmd.rs`, as is `quality/mod.rs`'s call of `git`. `ship.rs`'s comment that the crate has no
+  dependencies is wrong: it has `serde_json`.
+- **Gate:** `cargo test -p xtask`, `cargo xtask check-no-sim-in-ship`, `cargo xtask check-quality`.
 
 ### Wave 1 Barrier
 Merge `W1.A`–`W1.E`, wire `W1.D` module declarations in `tt-kernels/src/lib.rs`, remove `W1.A` compatibility shims
@@ -233,14 +223,13 @@ release silicon bench non-regression.
   - With `W3.B`, whose calls pass them: an element type for the `bf16`, `h_bf16` and `to_f16` flags, and named choices for `store`, `column` and `in_place`.
 - **Gate:** `cargo test -p burn-tt` + `cargo xtask conformance --release` + the queue's cost (`queue_cost_medians`, `crates/burn-tt/src/server/queue/tests.rs`).
 
-### `W3.B` — `ops/` after its split: `TtBackendExt` (killing 35× `Box<dyn Any>` `cast`) & `ops/*` cleanup
+### `W3.B` — `ops/*` cleanup
 - **Owned files:** `crates/burn-tt/src/ops.rs` (the root: device results, module list, re-exports) and `crates/burn-tt/src/ops/**`.
 - **Scope:**
-  - Introduce internal `trait TtBackendExt` (implemented for `TtBackend` & `Fusion<TtBackend>`) deleting all **35 copy-pasted `fn cast<F, T>` (`Box<dyn Any>`)** helpers (~1,000 LOC removed, zero heap allocs).
-  - Deduplicate `ops/{float,int,bool}.rs`' view/slice/swap/reshape/cat/index and `int_*` ops via generics/macros.
-  - Unify `ops/norm.rs` onto `fusion/custom.rs::register`; split `float_cross` and `int_matmul` out of `ops/index.rs`.
-  - Replace 14 bare `.unwrap()` in `ops/conv.rs` and `ops/views.rs` (`unfold_native`) with `unsupported::fail`/`Result`; adopt `SfpuOp` instead of `kind: u32`; remove 3× `.shape().to_vec()` allocs in `matrix_float_op` (`ops/matmul.rs`).
-  - Clear `ops/nhwc.rs::GEOMETRY` on `detach()`; remove `#![allow(clippy::manual_async_fn)]` and all `too_many_arguments`/`type_complexity` allows.
+  - Adopt `SfpuOp` (`W1.D`) instead of `kind: u32`.
+  - Remove the 8 `too_many_arguments` allows of `sink_attention.rs`, `grouped_matmul.rs`, `delta_rule.rs` and
+    `module/biased_attention.rs` with `W1.D`'s shared argument types, and `sandwich.rs`'s `type_complexity`, which needs
+    its callers in `tt-models` changed. The ninth, `max_pool2d_with_indices_backward`, has Burn's own signature.
 - **Gate:** `cargo test -p burn-tt` + `cargo xtask conformance --release`.
 
 ### `W3.C` — `tp.rs`: compact `Placed` enum & feature-gated probes

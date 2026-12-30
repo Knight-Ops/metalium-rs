@@ -293,7 +293,7 @@ pub fn prelu(
     )
 }
 
-// S4 (10.2e): one SFPU op each, as Flex's fused closures are.
+// One SFPU op each, as Flex's fused closures are.
 macro_rules! unary {
     ($name:ident, $kind:ident, $doc:literal) => {
         #[doc = $doc]

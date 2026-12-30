@@ -28,7 +28,7 @@ runner enables. Tests that Burn marks `#[ignore]` are not run.
 | `--filter S` | Tests whose `binary::test` name contains `S`; repeatable. A filtered run does not look for stale entries. |
 | `--accurate`, `--exact` | The matmul mode ([matmul contracts](../../docs/guide/burn-op-notes.md#matmul)). One or the other. |
 | `--fusion` | The base backend is `Fusion<TtBackend>` instead of `TtBackend`. |
-| `--silicon` | On card 0, one test at a time, 600 s a test by default. Where cards are shared, run it under the card lock: this task does not check for it. Logs to `target/silicon/<stamp>.log`. |
+| `--silicon` | On card 0, one test at a time, 600 s a test by default. Refused without the [card lock](../../xtask/README.md#running-on-cards) on card 0, except to `--list`. Logs to `target/silicon/<stamp>.log`. |
 | `--reference-flex` | The same tests on burn-flex, on the host ([below](#a-test-or-a-defect)). |
 | `--strict` | `TT_STRICT=1`: a download or a staged matmul fails the test. |
 | `--jobs N`, `--timeout-secs N` | Processes at a time (the CPU count); limit a test (120 s). |

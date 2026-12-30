@@ -100,6 +100,8 @@ impl core::fmt::Display for MmioError {
     }
 }
 
+impl core::error::Error for MmioError {}
+
 /// A word the Scalar Unit may read or write: `SW_INT_PC[28..=31]`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scratch {
@@ -183,15 +185,13 @@ impl Scratch {
 /// `LOADREG`: asynchronously read `target` into `result`. Drain C0 before use.
 pub fn load(result: u32, target: Scratch) -> Result<Instruction, MmioError> {
     backend::check_gpr(result)?;
-    encode::loadreg(result, target.addr_lo())
-        .map_err(|e| MmioError::Encode(EncodeError::from_isa(e)))
+    encode::loadreg(result, target.addr_lo()).map_err(|e| MmioError::Encode(EncodeError::Field(e)))
 }
 /// `STOREREG`: write `data` to `target`. Other clients do not observe the write
 /// until it reaches the PIC; use [`store_then_read_back`] before any external use.
 pub fn store(data: u32, target: Scratch) -> Result<Instruction, MmioError> {
     backend::check_gpr(data)?;
-    encode::storereg(data, target.addr_lo())
-        .map_err(|e| MmioError::Encode(EncodeError::from_isa(e)))
+    encode::storereg(data, target.addr_lo()).map_err(|e| MmioError::Encode(EncodeError::Field(e)))
 }
 /// `STOREREG`, drain, `LOADREG` of the same word into `scratch`, drain.
 ///
@@ -283,7 +283,7 @@ pub fn store_indirect(
         return Err(MmioError::Encode(EncodeError::MemoryRegisterAlias));
     }
     encode::storeind_mmio(offset.index(), increment as u32, data, address)
-        .map_err(|e| MmioError::Encode(EncodeError::from_isa(e)))
+        .map_err(|e| MmioError::Encode(EncodeError::Field(e)))
 }
 
 #[cfg(test)]
