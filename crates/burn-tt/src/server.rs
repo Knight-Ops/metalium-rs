@@ -23,6 +23,7 @@ mod donation;
 pub mod engine;
 mod ids;
 mod mesh;
+pub(crate) mod note;
 mod query;
 mod queue;
 mod serve;
@@ -57,7 +58,7 @@ pub(crate) use query::{
     attachable, cards, elementwise_mode, matmul_mode, numerics, on_a_mesh, supports_batched_layout,
     supports_dram, supports_exact_matmul,
 };
-pub(crate) use queue::{keep_past_capture, run, run_if_attached, try_run, try_sync};
+pub(crate) use queue::{ask, keep_past_capture, run, run_if_attached, try_run, try_sync, Reply};
 
 use crate::error::TtError;
 

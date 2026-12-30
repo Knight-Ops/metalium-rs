@@ -2,7 +2,7 @@
 
 use crate::error::TtError;
 use crate::server::{
-    no_traces, BufferId, EngineTrace, GenericTraceRun, InputPayload, OutputKind, TraceRun,
+    no_traces, BlockArg, BufferId, EngineTrace, GenericTraceRun, InputPayload, OutputKind, TraceRun,
 };
 
 /// Replaying a captured trace, and what one is made of.
@@ -41,6 +41,30 @@ pub trait ReplayOps {
         &mut self,
         _trace: EngineTrace,
     ) -> Result<Vec<Option<tt_kernels::trace::UnitFootprint>>, TtError> {
+        Err(no_traces())
+    }
+    /// Overwrite the inputs of a step whose ops run one by one.
+    fn write_inputs(&mut self, _inputs: &[(BufferId, InputPayload)]) -> Result<(), TtError> {
+        Err(no_traces())
+    }
+    /// `values` in one tensor, for the ops of a trace to read each its own (`Session::numbers`).
+    fn numbers(&mut self, _values: &[f32]) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(no_traces())
+    }
+    /// Overwrite the numbers that [`ReplayOps::numbers`] made, in one transfer.
+    fn write_numbers(&mut self, _numbers: BufferId, _values: &[f32]) -> Result<(), TtError> {
+        Err(no_traces())
+    }
+    /// `a (kind) n`, an element-wise op with a number, `n` read from `(numbers, index)`
+    /// (`Session::eltwise_with_number`): bit for bit the op with the number built in, its F32 result rounded
+    /// once to BF16 where `bf16`, or where `a` is BF16.
+    fn eltwise_with_number(
+        &mut self,
+        _kind: u32,
+        _a: BlockArg,
+        _n: (BufferId, usize),
+        _bf16: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(no_traces())
     }
     /// Overwrite multiple inputs, replay `trace`, and read multiple outputs back.

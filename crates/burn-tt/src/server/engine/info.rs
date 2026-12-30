@@ -63,6 +63,11 @@ pub trait EngineInfo {
     fn supports_dram(&self) -> bool {
         false
     }
+    /// Has it the ops that read their number from a tensor (`ReplayOps::eltwise_with_number`), and are they bit
+    /// for bit those with the number built in?
+    fn reads_numbers(&self) -> bool {
+        false
+    }
     /// How many cards this engine computes on as one device: 1, or 2 for a tensor-parallel
     /// engine (`crate::tp::TpEngine`).
     fn cards(&self) -> usize {

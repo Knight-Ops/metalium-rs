@@ -73,6 +73,9 @@ where
     fn supports_batched_layout(&self) -> bool {
         true
     }
+    fn reads_numbers(&self) -> bool {
+        self.buffers.elementwise_mode() == ElementwiseMode::Sfpu
+    }
     fn device_traffic(&mut self) -> Option<tt_device::Traffic> {
         Some(self.session.device().traffic())
     }
@@ -521,6 +524,26 @@ where
         trace: EngineTrace,
     ) -> Result<Vec<Option<tt_kernels::trace::UnitFootprint>>, TtError> {
         self.buffers.trace_footprint(&*self.session, trace)
+    }
+    fn write_inputs(&mut self, inputs: &[(BufferId, InputPayload)]) -> Result<(), TtError> {
+        self.buffers.write_trace_inputs(&mut *self.session, inputs)
+    }
+    fn numbers(&mut self, values: &[f32]) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.buffers.numbers(&mut *self.session, values)
+    }
+    fn write_numbers(&mut self, numbers: BufferId, values: &[f32]) -> Result<(), TtError> {
+        self.buffers
+            .write_numbers(&mut *self.session, numbers, values)
+    }
+    fn eltwise_with_number(
+        &mut self,
+        kind: u32,
+        a: BlockArg,
+        n: (BufferId, usize),
+        bf16: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.buffers
+            .eltwise_with_number(&mut *self.session, kind, a, n, bf16)
     }
     fn run_generic_trace(
         &mut self,

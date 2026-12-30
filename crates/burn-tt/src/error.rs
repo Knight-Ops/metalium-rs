@@ -51,7 +51,8 @@ pub enum TtError {
     /// The device is already attached; `auto` says by the registry rather than
     /// by an explicit [`attach`](crate::attach).
     AlreadyAttached { device: TtDevice, auto: bool },
-    /// A tensor that outlived the attachment it was made in.
+    /// A tensor that outlived the attachment it was made in, or the note of a traced training step
+    /// ([`TracedTrainingStep`](crate::TracedTrainingStep)), which computes nothing.
     StaleTensor { id: u64 },
     /// The device's server thread panicked while running a job.
     ServerPanicked { device: TtDevice, message: String },
@@ -77,6 +78,9 @@ pub enum TtError {
     /// (`TraceError::Outlived`): nothing was kept, and taken again it keeps them out of it
     /// (`TracedInference`'s captures do).
     Outlived { detail: String },
+    /// A traced training step refused before it ran: it is not the step that was captured, and a replay would
+    /// have done what the captured one did. [`crate::TracedTrainingStep::capture_again`] takes it anew.
+    StepChanged { how: String },
 }
 
 impl TtError {
@@ -138,6 +142,9 @@ impl std::fmt::Display for TtError {
                  smaller batch"
             ),
             TtError::Unsupported { what } => f.write_str(what),
+            TtError::StepChanged { how } => {
+                write!(f, "a traced training step is not the one that was captured: {how}")
+            }
             TtError::Device(text) => f.write_str(text),
             TtError::NotAttached { device } => write!(
                 f,
@@ -154,7 +161,8 @@ impl std::fmt::Display for TtError {
             TtError::StaleTensor { id } => write!(
                 f,
                 "buffer {id} is not one of this attachment's: a tensor that outlived the \
-                 attachment it was made in"
+                 attachment it was made in, or one that a traced training step kept outside its \
+                 state"
             ),
             TtError::ServerPanicked { device, message } => {
                 write!(f, "{device}'s server thread panicked: {message}")
