@@ -303,6 +303,54 @@ fn a_packed_bf16_a_is_read_in_k_over_1024_tiles() {
     }
 }
 
+/// A packed `A` beside a transposed `B` read a channel's run a request (`tensor::channel_runs`): the
+/// card takes the gather's record whatever the two formats, and reads `B`'s tiles whole.
+#[test]
+fn a_packed_a_is_gathered_beside_channel_runs_in_every_format() {
+    use crate::matmul::{Fidelity, SrcRoute};
+    use tt_isa::format::TileFormat;
+    let (k, kt) = (2048, 64);
+    let (fp32, bf16) = (TileFormat::FP32, TileFormat::BF16);
+    for [fa, fb] in [[fp32, fp32], [fp32, bf16], [bf16, bf16]] {
+        let route = SrcRoute::edges(fa, fb).unwrap();
+        let [ea, eb] = [route.packed_a(), route.packed_b()].map(Elem::of_operand);
+        let mut alloc = DramAlloc::new(&Dram::FULL);
+        let a = DramTensor::alloc_elem(&mut alloc, 1, k, ea).unwrap();
+        let b = DramTensor::alloc_elem(&mut alloc, 3, k, eb).unwrap();
+        let packed = DramTensor::alloc(&mut alloc, k / 32, 32).unwrap();
+        let reads = super::Reads {
+            thin: false,
+            resident_a: true,
+            unpack_b: true,
+            packed_a: Some(&packed),
+            ..PLAIN
+        };
+        let (a, b) = (
+            super::Operand::new(&a, false),
+            super::Operand::new(&b, true),
+        );
+        let product = super::Product::new(a, b, (route, Fidelity::HiFi4));
+        let on = super::ProductJobs::on(1, reads);
+        let work = super::matmul_dram(&mut alloc, product, on).unwrap().0;
+        let (mut runs, mut bytes) = (0, 0);
+        for step in work.jobs.iter().flatten() {
+            let Step::List { entries, .. } = step else {
+                continue;
+            };
+            for gather in crate::job::records(entries).filter(|r| r[0][0] == record::GATHER) {
+                runs += usize::from(gather[3][4] & record::REF_L1_BY_COLUMN != 0);
+                let read = |e: [u32; 8]| {
+                    bytes += u64::from(e[5]);
+                    Ok(())
+                };
+                let taken = record::expand_reads(gather, |_| 0, read);
+                assert_eq!(taken, Ok(()), "{fa:?} @ {fb:?}");
+            }
+        }
+        assert_eq!((runs, bytes), (1, kt * fb.slot_bytes()), "{fa:?} @ {fb:?}");
+    }
+}
+
 /// A product of four rows streamed in blocks of one tile row: each unit's first job, and only it,
 /// has its first two chunks' `B` read ahead, each chunk's record split in two (`B`'s ahead, `A`'s in
 /// place) with the first waiting for both; between them the records read what they read whole.

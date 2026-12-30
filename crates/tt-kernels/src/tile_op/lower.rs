@@ -546,9 +546,6 @@ fn channel_runs(
     let mut b = columns.encode();
     b[0][4] |= record::REF_L1_BY_COLUMN;
     crate::tensor::CHANNEL_RUN_GATHERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // `A`, never read, is named FP32.
-    let word = word.with_a_format(tt_isa::tile::L1Format::Fp32);
-    let word = word.expect("a gather reads FP32");
     Ok((word.without(unpacked).with_kt(run as u32), b))
 }
 
