@@ -1,5 +1,5 @@
 //! Building, listing and running test binaries one test per process: what
-//! `cargo xtask silicon` and `cargo xtask conformance` share.
+//! `cargo xtask sim`, `silicon` and `conformance` share.
 //!
 //! The binaries are built once and run directly, not through `cargo test`, so a
 //! run does not rebuild between tests and a per-test timeout measures the test
@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use crate::cmd;
 use crate::json::{self, Reading};
+
+pub mod pool;
 
 /// A test binary `cargo test --no-run` produced.
 #[derive(Clone)]
@@ -88,6 +90,41 @@ fn built(messages: &str) -> Result<Vec<Built>, String> {
     }
     v.sort_by(|a, b| (&a.name, &a.exe).cmp(&(&b.name, &b.exe)));
     Ok(v)
+}
+
+/// The test binaries of `crates` the filters can select from, so a filtered run builds only
+/// those (linking all of them takes minutes). A filter selects from the binaries
+/// whose name contains its first `::`-separated part. `None`, build everything,
+/// when there are no filters or a filter's first part is in no binary's name: it
+/// may be a test path, matched in any binary.
+pub fn targets(
+    root: &Path,
+    crates: &[impl AsRef<Path>],
+    filters: &[String],
+) -> Option<Vec<String>> {
+    if filters.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = crates
+        .iter()
+        .flat_map(|c| std::fs::read_dir(root.join("crates").join(c).join("tests")).into_iter())
+        .flatten()
+        .filter_map(|e| {
+            let p = e.ok()?.path();
+            (p.extension()? == "rs").then_some(())?;
+            Some(p.file_stem()?.to_str()?.to_string())
+        })
+        .collect();
+    let mut want = std::collections::BTreeSet::new();
+    for f in filters {
+        let bin = f.split("::").next().unwrap_or_default();
+        let hits: Vec<&String> = names.iter().filter(|n| n.contains(bin)).collect();
+        if bin.is_empty() || hits.is_empty() {
+            return None;
+        }
+        want.extend(hits.into_iter().cloned());
+    }
+    Some(want.into_iter().collect())
 }
 
 /// The tests in a binary, without the `#[ignore]` ones unless `include_ignored`.
@@ -185,6 +222,8 @@ pub fn run_one(
             "--nocapture",
         ])
         .envs(env.iter().map(|(k, v)| (*k, v)))
+        // As cargo sets it for a test; this program's own would name xtask.
+        .env("CARGO_MANIFEST_DIR", dir)
         .current_dir(dir)
         .stdout(out)
         .stderr(err)

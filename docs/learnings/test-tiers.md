@@ -4,7 +4,7 @@ Which harness a gate runs on, and why.
 
 | Tier | How it runs | For | Not for |
 |---|---|---|---|
-| Validation | ttsim: `cargo test -p tt-tests` | Encodings, single kernels and ops, mover and firmware records, residency, simulator refusals. Any risky instruction, before it reaches a card. | Model workloads: MNIST, pretrained or synthetic decoders, training loops, multi-step generation, multi-layer stacks |
+| Validation | ttsim: `cargo xtask sim` | Encodings, single kernels and ops, mover and firmware records, residency, simulator refusals. Any risky instruction, before it reaches a card. | Model workloads: MNIST, pretrained or synthetic decoders, training loops, multi-step generation, multi-layer stacks |
 | Oracle | burn-flex on the CPU, inside the gates | The reference for model-scale checks | Being the thing under test |
 | Silicon | `cargo xtask silicon --release --device 0` | Every validation gate again, every model workload, all Burn ops through `--smoke` | Repeating a single-card gate on card 1 |
 | Plan | dummy cards: `cargo xtask plan` ([tt-dummy](../../crates/tt-dummy/README.md)) | A trace's structure without a card: ops, entries, programs, program-cache refusals | Any value or time: nothing computes |
@@ -41,9 +41,27 @@ TT_BLESS=1 cargo xtask silicon --release --device 0 \
 |---|---|
 | `prek` on commit | By the files changed: formatting, clippy (workspace, silicon feature, firmware in both builds, conformance suite), firmware image sizes, generators' `--check`, the ship and no-Flex checks |
 | CI, every pull request | All of that whatever changed, the firmware's instruction gate, unit and doc tests without `tt-tests`, and five simulator binaries: `step1_harness`, `step4_tensix`, `step8_eltwise`, `step172_encoded_reads`, `step173_mover_differential` |
-| CI on `main`, nightly and on request | All of `cargo test -p tt-tests` |
+| CI on `main`, nightly and on request | All of `cargo xtask sim --package tt-tests`, and the conformance suite |
 
 CI has no card. Silicon gates are run by hand, for the layers a change touches.
+
+## The simulator runner
+
+`cargo xtask sim` runs the workspace's tests, the simulator's among them, one test a process and as many at a time as
+there are processors. `cargo test` runs one test binary after another, so its full run lasts as long as all of them
+together.
+
+- **For part of the suite** use `--filter` (`step245_`, `step332_attention_flash::blocks`), as with the silicon runner: only
+  the binaries a filter can select from are built. `--package` takes one crate. One binary's tests run as well under
+  `cargo test -p tt-tests --test NAME`.
+- **The slowest start first**, by the times of the tree's last run (`target/sim/times.tsv`), or in a new tree by `SLOW` in
+  `xtask/src/sim.rs`: a run cannot be shorter than its slowest test. The summary names the ten slowest.
+- **A test over a minute needs a reason.** Look for repeated work first: a shape that adds no case, a warm-up whose result
+  nothing reads, a time taken on ttsim, which says nothing.
+- A failure is printed as it happens, and again at the end with the last lines the test wrote. All output is in
+  `target/sim/<stamp>/`.
+- `RAYON_NUM_THREADS=1` is set for every test when several run. A hung child is aborted 30 s before the test's limit
+  (`--timeout-secs`, 1,800), so the failure says which fork hung ([Forked children](#forked-children)).
 
 ## The silicon runner
 
@@ -65,7 +83,7 @@ CI has no card. Silicon gates are run by hand, for the layers a change touches.
 - **`fp16` changes bits too.** On aarch64 the workspace needs `RUSTFLAGS="-C target-feature=+fp16"` to build
   `gemm-f16`, and bit-exact host tests are ignored there through `#[cfg_attr(target_feature = "fp16", ignore = ...)]`.
   Use the name `fp16`, not LLVM's `fullfp16`, which sets no `cfg`.
-- `cargo xtask conformance` runs one test a CPU and so sets `RAYON_NUM_THREADS=1`.
+- `cargo xtask conformance` and `cargo xtask sim` run one test a CPU and so set `RAYON_NUM_THREADS=1`.
 
 ## Forked children
 

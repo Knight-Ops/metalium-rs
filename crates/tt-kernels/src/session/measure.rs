@@ -54,15 +54,49 @@ pub(super) fn product_time(once: f64, twice: f64, copies: usize) -> Option<(f64,
     (d.is_finite() && d > once * 1e-3).then(|| (d / copies.max(1) as f64, believed))
 }
 
+/// [`product_time`] of the first pair of traces that resolves and is believed, of three: `pair` takes
+/// the times of a trace of `copies` products and of one of twice as many, or says why one did not
+/// capture, which ends it (`Err(cause)` inside, as where no pair resolves).
+///
+/// A difference that does not resolve (noise made the longer trace no slower) is timed
+/// again; still unresolved, the candidate is skipped and named, never taken as
+/// infinitely fast (it once won a 1.7B `qkv` at 256 rows, 0.0 us, 2026-11-26). So is one
+/// whose products take far less than the shorter trace did: a host held up
+/// during that trace alone timed Muse Glimmer's `down` at 3.6, 277 and 440 us for 1,150, and a
+/// chunk ran 5-17% slower for the blocks it chose (2026-12-23). Three such, and the longest
+/// stands, the least far off.
+pub(super) fn resolved_time<E>(
+    copies: usize,
+    mut pair: impl FnMut() -> Result<Result<(f64, f64), String>, E>,
+) -> Result<Result<f64, String>, E> {
+    let mut last = (0.0, 0.0);
+    let mut doubted: Option<f64> = None;
+    for _ in 0..3 {
+        let (once, twice) = match pair()? {
+            Ok(times) => times,
+            Err(cause) => return Ok(Err(cause)),
+        };
+        match product_time(once, twice, copies) {
+            Some((us, true)) => return Ok(Ok(us)),
+            Some((us, false)) => doubted = Some(doubted.map_or(us, |d| d.max(us))),
+            None => last = (once, twice),
+        }
+    }
+    Ok(doubted.ok_or_else(|| {
+        format!(
+            "its time did not resolve: {copies} copies {:.1} us, {} copies {:.1} us",
+            last.0,
+            2 * copies,
+            last.1
+        )
+    }))
+}
+
 /// What a replay costs whatever it holds, at most, us: starting every unit's stream, its programs put
 /// back and the sync (0.05-0.4 ms before the first unit starts, card 0, `1798032505`, `1798046670`).
 const REPLAY_MOST_US: f64 = 500.0;
 
 impl<T: Transport> Session<T> {
-    /// A gate's scores in place of the times [`tensor::BlockStream::Measured`] measures: each
-    /// candidate still runs (a capture is still paused for it), and `scores` maps its block,
-    /// reuse and measured time to what is compared, least first. With `Some`, candidates are
-    /// measured on ttsim too, whose times say nothing. `None`: the times.
     /// Whether a product the block cache has no answer for is measured
     /// ([`tensor::BlockStream::Measured`], on by default). Off, nothing is timed: the question is
     /// kept as unanswered ([`tensor::unanswered_questions`]) and the product runs what a failed
@@ -90,8 +124,19 @@ impl<T: Transport> Session<T> {
             .saturating_add(flops.saturating_mul(phases));
     }
 
+    /// A gate's scores in place of the times [`tensor::BlockStream::Measured`] measures: each
+    /// candidate still runs (a capture is still paused for it), and `scores` maps its block,
+    /// reuse and measured time to what is compared, least first. With `Some`, candidates are
+    /// measured on ttsim too, whose times say nothing: there each of a candidate's traces is
+    /// replayed once. `None`: the times.
     pub fn probe_block_scores(&mut self, scores: Option<BlockScores>) {
         self.block_scores = scores;
+    }
+
+    /// Whether a candidate is run only to see that it runs: a gate's scores decide, and the
+    /// simulator's times, which they are given, say nothing.
+    fn times_are_unused(&mut self) -> bool {
+        self.block_scores.is_some() && self.is_simulated()
     }
 
     /// The question `op(A) @ op(B)` asks of the block planner here ([`tensor::BlockQuestion`]): its
@@ -165,41 +210,20 @@ impl<T: Transport> Session<T> {
         let kept = (self.block_stream, self.reuse);
         self.block_stream = block;
         let copies = copies.max(1);
+        let unused = self.times_are_unused();
         let r = self.set_operand_reuse(reuse).and_then(|()| {
-            // A difference that does not resolve (noise made the longer trace no slower) is timed
-            // once more; still unresolved, the candidate is skipped and named, never taken as
-            // infinitely fast (it once won a 1.7B `qkv` at 256 rows, 0.0 us, 2026-11-26). So is one
-            // whose products take far less than the shorter trace did ([`product_time`]): a host held up
-            // during that trace alone timed Muse Glimmer's `down` at 3.6, 277 and 440 us for 1,150, and a
-            // chunk ran 5-17% slower for the blocks it chose (2026-12-23). Three such, and the longest
-            // stands, the least far off.
-            let mut last = (0.0, 0.0);
-            let mut doubted: Option<f64> = None;
-            for _ in 0..3 {
+            let mut pair = || {
                 let once = match self.replay_time(product, budget, copies)? {
                     Ok(us) => us,
                     Err(cause) => return Ok(Err(cause)),
                 };
-                let twice = match self.replay_time(product, budget, 2 * copies)? {
-                    Ok(us) => us,
-                    Err(cause) => return Ok(Err(cause)),
-                };
-                match product_time(once, twice, copies) {
-                    Some((us, true)) => return Ok(Ok(us)),
-                    Some((us, false)) => doubted = Some(doubted.map_or(us, |d| d.max(us))),
-                    None => last = (once, twice),
-                }
+                let twice = self.replay_time(product, budget, 2 * copies)?;
+                Ok::<_, TensorError>(twice.map(|twice| (once, twice)))
+            };
+            if unused {
+                return Ok(pair()?.map(|(once, _)| once));
             }
-            if let Some(us) = doubted {
-                return Ok(Ok(us));
-            }
-            Ok(Err(format!(
-                "its time did not resolve: {} copies {:.1} us, {} copies {:.1} us",
-                copies,
-                last.0,
-                2 * copies,
-                last.1
-            )))
+            resolved_time(copies, pair)
         });
         self.block_stream = kept.0;
         self.set_operand_reuse(kept.1)?;
@@ -251,12 +275,17 @@ impl<T: Transport> Session<T> {
                 return Ok(Err(cause));
             }
         };
-        let mut times = Vec::with_capacity(MEASURE_RUNS);
-        let ran = (0..MEASURE_WARMUPS + MEASURE_RUNS).try_for_each(|i| {
+        let (warmups, runs) = if self.times_are_unused() {
+            (0, 1)
+        } else {
+            (MEASURE_WARMUPS, MEASURE_RUNS)
+        };
+        let mut times = Vec::with_capacity(runs);
+        let ran = (0..warmups + runs).try_for_each(|i| {
             let start = std::time::Instant::now();
             self.replay(id)?;
             self.sync()?;
-            if i >= MEASURE_WARMUPS {
+            if i >= warmups {
                 times.push(start.elapsed().as_secs_f64() * 1e6);
             }
             Ok::<(), TensorError>(())
