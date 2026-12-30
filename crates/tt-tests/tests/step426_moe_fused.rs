@@ -16,7 +16,7 @@
 //! - BF16 `h_page` matches an unfused oracle whose `h` is rounded to BF16 before `down`.
 //! - End-to-end `tt_models::moe::routed_experts_swiglu` on `Tt` (Fusion) eager and traced replay
 //!   with two distinct inputs/routings.
-//! - Negative controls: `probe_moe_fused(true, false)`, `probe_moe_fused(false, true)`, swapped
+//! - Negative controls: each `MoeFault` (`probe_moe_fused`), swapped
 //!   `page_rows`, and L1-overflow refusal (`Err(TensorError::Shape)` / `None`).
 //! - Silicon Qwen4 shape (`H=2048, ff=512, T=1024, E=16, k=8`, BFP8 `ByColumn`, 120 units).
 
@@ -24,7 +24,7 @@ use burn::tensor::{Int, Tensor, TensorData};
 use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::Fidelity;
-use tt_kernels::moe_fused::probe_moe_fused;
+use tt_kernels::moe_fused::{probe_moe_fused, MoeFault};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Layout, Routed, TensorError};
@@ -157,7 +157,7 @@ struct Case {
 
 fn check_session_case(
     c: &Case,
-    probe: (bool, bool),
+    fault: Option<MoeFault>,
     swap_rows: bool,
     expect_equal: bool,
     label: &str,
@@ -224,7 +224,7 @@ fn check_session_case(
         if c.h_elem == Elem::BF16 {
             tt_kernels::tensor::probe_bf16_result(tt_kernels::matmul::Out::Bf16AsFp32);
         }
-        probe_moe_fused(probe.0, probe.1);
+        probe_moe_fused(fault);
         let d_fused = runs_again(s, "the experts", |s| {
             s.moe_grouped_fused(
                 &x,
@@ -241,7 +241,7 @@ fn check_session_case(
             )
             .unwrap()
         });
-        probe_moe_fused(false, false);
+        probe_moe_fused(None);
         #[cfg(not(feature = "silicon"))]
         if c.h_elem == Elem::BF16 {
             tt_kernels::tensor::probe_bf16_result(tt_kernels::matmul::Out::Bf16);
@@ -389,7 +389,7 @@ fn fused_moe_matches_unfused_bfp8_by_column() {
         h_elem: Elem::F32,
         units: 8,
     };
-    check_session_case(&c, (false, false), false, true, "BFP8 ByColumn fused MoE");
+    check_session_case(&c, None, false, true, "BFP8 ByColumn fused MoE");
 }
 
 #[test]
@@ -410,13 +410,7 @@ fn fused_moe_matches_unfused_f32_mixed_layouts() {
         h_elem: Elem::F32,
         units: 8,
     };
-    check_session_case(
-        &mixed,
-        (false, false),
-        false,
-        true,
-        "mixed layout BFP8 fused MoE",
-    );
+    check_session_case(&mixed, None, false, true, "mixed layout BFP8 fused MoE");
 
     // All Interleaved FP32 on the same second synthetic shape.
     let f32_case = Case {
@@ -428,13 +422,7 @@ fn fused_moe_matches_unfused_f32_mixed_layouts() {
         seed: 303,
         ..mixed
     };
-    check_session_case(
-        &f32_case,
-        (false, false),
-        false,
-        true,
-        "Interleaved F32 fused MoE",
-    );
+    check_session_case(&f32_case, None, false, true, "Interleaved F32 fused MoE");
 }
 
 #[test]
@@ -454,7 +442,7 @@ fn fused_moe_bf16_h_page_matches_quantized_oracle() {
         h_elem: Elem::BF16,
         units: 8,
     };
-    check_session_case(&c, (false, false), false, true, "BF16 h_page fused MoE");
+    check_session_case(&c, None, false, true, "BF16 h_page fused MoE");
 }
 
 #[test]
@@ -474,9 +462,9 @@ fn fused_moe_negative_controls_and_overflow() {
         h_elem: Elem::F32,
         units: 8,
     };
-    check_session_case(&base, (true, false), false, false, "skip_wp");
-    check_session_case(&base, (false, true), false, false, "drop_u");
-    check_session_case(&base, (false, false), true, false, "swapped page_rows");
+    check_session_case(&base, Some(MoeFault::SkipWeights), false, false, "skip_wp");
+    check_session_case(&base, Some(MoeFault::DropUp), false, false, "drop_u");
+    check_session_case(&base, None, true, false, "swapped page_rows");
 
     // Oversized shape must refuse cleanly with TensorError::Shape and `fits` returns false.
     assert!(!tt_kernels::moe_fused::fits(
@@ -662,7 +650,7 @@ fn fused_moe_qwen4_shape_f32_and_bf16() {
         };
         check_session_case(
             &c,
-            (false, false),
+            None,
             false,
             true,
             &format!("Qwen4 shape (h_elem={h_elem:?})"),

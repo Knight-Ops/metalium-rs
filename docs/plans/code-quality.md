@@ -165,12 +165,9 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 - **Gate:** `cargo test -p tt-kernels` + matmul simulator/silicon gates.
 
 ### `W2.E` — Attention & fused-op family
-- **Owned files:** `crates/tt-kernels/src/{attention.rs,attention_bounded.rs,chosen_attention.rs,moe_fused.rs,hyper_fused.rs,delta_rule.rs,delta_blocks.rs,causal_conv.rs,softmax.rs,index.rs,sandwich.rs,block_cache.rs,matrix_eltwise.rs}` and the folders of the same names.
+- **Owned files:** `crates/tt-kernels/src/{job.rs,laid.rs,sfpu_roles.rs,attention.rs,attention_bounded.rs,chosen_attention.rs,moe_fused.rs,hyper_fused.rs,delta_rule.rs,delta_blocks.rs,causal_conv.rs,softmax.rs,index.rs,sandwich.rs,block_cache.rs,matrix_eltwise.rs}` and the folders of the same names.
 - **Scope:**
-  - Unify the duplicated `Slots`/`plan_slots`/`fits`/`deal`/`kv_route` of `attention/plan.rs`, `attention_bounded.rs`, `attention_bounded/shape.rs` and `chosen_attention.rs`, and the 8 `shape_error`/`error`, which differ in their prefix.
-  - The split is in: `attention/{probe,plan,kernels,rows,partials,online}.rs`, `attention_bounded/{exp,shape,roles,share,merge,reference}.rs`, `delta_blocks/{raw,raw_kernels,split}.rs`, `hyper_fused/{norm_kernels,stream_norm,read_mix}.rs`, `index/{pick,select,dense,scatter}.rs`, `sandwich/{programs,boundary,reference}.rs`. The other owned files do one job each and stay whole.
-  - Decompose `moe_grouped_fused` (704L, 18 params), `build_kernels` (613L), `block_roles` (461L), `attention_rows_into` (456L, 16 params), `attention_partials` (393L, 14 params), `stream_norm` (334L), `hyper_read_mix` (328L), `attention_bounded` (286L, 14 params), `attention_online` (284L), and `delta_blocks_split` (261L).
-  - Replace all `too_many_arguments`/`type_complexity` allows and 3-`bool` `mix_accum_roles` with typed `*Spec` structs; replace raw `u8`/`u32` probe bitmasks with typed probes.
+  - `sandwich::boundary::linked` (437L), `attention_chosen` and `build` of `chosen_attention.rs` (191L, 176L), and `scatter_rows_jobs` and `select_taps_jobs` of `index/` (187L, 181L) are each still one function: cut them where a stage has a name.
 - **Gate:** `cargo test -p tt-kernels` + attention/MoE/delta simulator gates.
 
 ### `W2.F` — Compiler, graph, residency, barriers & program cache
@@ -291,15 +288,10 @@ Merge `W4.A`–`W4.E`; update `xtask/quality-ratchet.toml`; verify workspace bui
 - **Scope:** Make the sharded load (`glimmer/sharded`) end when builds are stopped; replace 17 prod `unwrap()`/`expect()` in `glimmer.rs` and 6 `too_many_arguments`/`type_complexity`.
 - **Gate:** `cargo test -p tt-models --lib` + Glimmer unit checks.
 
-### `W5.D` — `tt-serve` `ModelSpec` trait, typed errors & unified protocol envelopes
+### `W5.D` — `tt-serve`: what was left
 - **Owned files:** `crates/tt-serve/src/**`.
-- **Scope:**
-  - Replace 13+ `enum Model` switch sites and 4 `unreachable!()` in `models.rs` and `models/load.rs` with a cohesive `ModelSpec` descriptor/trait; consume `W4.B` `TracedDecoder`, collapsing `engine.rs`'s duplicate `Decoder` wrappers.
-  - Replace 49 `Result<_, String>` functions with `ServeError` (`thiserror`, mapping cleanly to `ApiError` and removing `why.contains("contiguous bytes left on channel")` string matching).
-  - Replace raw stringly error codes and finish reasons (`"invalid_request_error"`, `"stop"`, etc.) with typed enums and unify OpenAI/Anthropic/Responses JSON + SSE envelopes across `api/{error,completions,messages,responses}.rs`, `switch.rs`, and `service.rs`.
-  - Replace untyped `serde_json::Value` indexing/cloning with typed serde structs; replace `Settings::given: [bool; 3]` with `Option<f32>`/`SamplingOverrides`.
-  - Remove remaining `expect()`/`unreachable!()` in `slots/admission.rs`/`switch.rs` and `dead_code`/`type_complexity` allows.
-- **Gate:** `cargo test -p tt-serve` + switch/API integration tests.
+- **Left on purpose:** A message's blocks and items (`api/messages.rs`, `api/responses.rs`) stay `serde_json::Value`: they are rewritten as JSON for the chat template, and one that is not served is refused in words of its own, where a typed one would be refused in serde's. Errors that are only printed (options, the settings file, a server that did not start) stay text. The scheduler keeps its `SlotDecoder` beside `TracedDecoder`: its tests serve from several staging caches, which no `TracedDecoder` has.
+- **Gate:** `cargo test -p tt-serve --features weights`, whose `wire.txt` holds every byte of the answers.
 
 ### `W5.E1` — `tt-tests` ISA, firmware, NoC & SFPU simulator gates
 - **Owned files:** `crates/tt-tests/tests/{isa_fw,sfpu,noc_dm}/**` + migrated `step*`/`probe_*` files in that domain.

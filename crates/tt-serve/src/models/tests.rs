@@ -2,7 +2,13 @@ use burn_tt::{LayoutSpec, Topology, TtDevice};
 use tt_models::parallel::partition_layers;
 use tt_models::qwen4::QWEN4_35B_A3B;
 
+use super::load::{devices, topology};
 use super::*;
+
+/// Why `config` is refused.
+fn refusal(config: &EngineConfig) -> String {
+    config.check().unwrap_err().to_string()
+}
 
 #[test]
 fn names_round_trip() {
@@ -27,7 +33,7 @@ fn inkling_s_bfp8_experts_on_one_card_are_refused_by_name() {
         keep_host: None,
         guess: None,
     };
-    assert!(config.check().unwrap_err().contains("two cards"));
+    assert!(refusal(&config).contains("two cards"));
     let two = EngineConfig {
         layout: LayoutSpec::parse("tp:0,1").unwrap(),
         ..config
@@ -53,7 +59,7 @@ fn quantized_weights_are_refused_where_they_are_not_the_model_s() {
         guess: None,
     };
     let glimmer = config(Model::MuseGlimmer1_5);
-    assert!(glimmer.check().unwrap_err().contains(QuantManifest::FILE));
+    assert!(refusal(&glimmer).contains(QuantManifest::FILE));
     let mut manifest = QuantManifest {
         format_version: QuantManifest::VERSION,
         base_model: "smollm2-1.7b-instruct".into(),
@@ -63,12 +69,12 @@ fn quantized_weights_are_refused_where_they_are_not_the_model_s() {
         kept: None,
     };
     manifest.write(&dir).unwrap();
-    assert!(glimmer.check().unwrap_err().contains("smollm2"));
+    assert!(refusal(&glimmer).contains("smollm2"));
     manifest.base_model = Model::MuseGlimmer1_5.name().into();
     manifest.write(&dir).unwrap();
     assert_eq!(glimmer.quantized().unwrap(), Some(manifest));
     glimmer.check().unwrap();
-    let other = config(Model::Qwen4_35bA3b).check().unwrap_err();
+    let other = refusal(&config(Model::Qwen4_35bA3b));
     assert!(other.contains("not qwen4-35b-a3b"), "{other}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -95,10 +101,7 @@ fn a_context_is_whole_chunks_and_within_the_model_s() {
     assert_eq!(qwen4(9216).max_len, 9216);
     assert_eq!(qwen4(10_000).max_len, 10_240);
     assert!(qwen4(1 << 20).check().is_ok());
-    assert!(qwen4((1 << 20) + 1)
-        .check()
-        .unwrap_err()
-        .contains("1048576"));
+    assert!(refusal(&qwen4((1 << 20) + 1)).contains("1048576"));
     assert!(qwen4(0).check().is_err());
     // Up from the longest passes it: down.
     let glimmer = |n| config(Model::MuseGlimmer1_5, n, Some(vec![128, 960]));
@@ -139,9 +142,9 @@ fn each_model_is_served_in_its_own_layouts_and_the_rest_are_refused_by_name() {
             guess: model.blocks().first().copied(),
         }
     };
-    let said = |model, layout| config(model, layout).check().err();
+    let said = |model, layout| config(model, layout).check().err().map(|e| e.to_string());
     for model in Model::ALL {
-        assert_eq!(said(model, model.layouts().default), None);
+        assert_eq!(said(model, model.spec().layouts.default), None);
         let (staged, one) = (
             model == Model::Qwen4_35bA3b,
             !matches!(model, Model::Qwen4_35bA3b | Model::MuseGlimmer1_5),
@@ -161,7 +164,7 @@ fn each_model_is_served_in_its_own_layouts_and_the_rest_are_refused_by_name() {
             let said = said(model, layout);
             assert_eq!(said.is_none(), served, "{model:?} {layout}: {said:?}");
             if let Some(said) = said {
-                assert!(said.contains(model.name()) && said.contains(model.layouts().default));
+                assert!(said.contains(model.name()) && said.contains(model.spec().layouts.default));
             }
         }
         let twice = said(model, "cards=0,1;replicas=2").unwrap();
@@ -178,20 +181,14 @@ fn each_model_is_served_in_its_own_layouts_and_the_rest_are_refused_by_name() {
 
 #[test]
 fn a_layout_is_run_on_the_cards_it_names_in_their_order() {
-    let run = |model: Model, layout: &str| model.run(&LayoutSpec::parse(layout).unwrap());
-    let on = |cards: &[u16]| cards.iter().copied().map(TtDevice::new).collect();
-    let (small, qwen4) = (Model::Smollm2_1_7bInstruct, Model::Qwen4_35bA3b);
-    assert_eq!(run(small, "1"), Run::Device(Topology::single(1)));
-    assert_eq!(
-        run(small, "tp:1,0"),
-        Run::Device(Topology::TensorParallel { cards: [1, 0] })
-    );
-    assert_eq!(run(qwen4, "pp:1,0"), Run::Stages(on(&[1, 0])));
-    assert_eq!(run(qwen4, "pp:2,1,0"), Run::Stages(on(&[2, 1, 0])));
-    assert_eq!(
-        run(Model::MuseGlimmer1_5, "tp:1,0"),
-        Run::Shards(on(&[1, 0]))
-    );
+    let of = |layout: &str| LayoutSpec::parse(layout).unwrap();
+    let on = |cards: &[u16]| -> Vec<_> { cards.iter().copied().map(TtDevice::new).collect() };
+    assert_eq!(topology(&of("1")), Topology::single(1));
+    let both = Topology::TensorParallel { cards: [1, 0] };
+    assert_eq!(topology(&of("tp:1,0")), both);
+    assert_eq!(devices(&of("tp:1,0")), on(&[1, 0]));
+    assert_eq!(devices(&of("pp:1,0")), on(&[1, 0]));
+    assert_eq!(devices(&of("pp:2,1,0")), on(&[2, 1, 0]));
     // Two cards: as the stages were cut before there could be more.
     let layers = QWEN4_35B_A3B.mixer.layers;
     let halves = partition_layers(&vec![1.0; layers], [0.0; 2], 2);

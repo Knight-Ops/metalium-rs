@@ -3,6 +3,7 @@ use super::shape::{fits, leaves_room, shape, shape_of_rows, with_room};
 use super::share::{parts, restore, shared_reads, Counts, Part, Reads};
 use super::*;
 use tt_isa::dm::op;
+use tt_isa::dm::record;
 
 /// The exponential's relative error over its whole domain, for a few scales: the cubic's
 /// ([`EXP_ERROR`]), and the reduction's rounding of `x scale log2 e` (half an ulp of the

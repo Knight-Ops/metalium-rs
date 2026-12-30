@@ -287,7 +287,9 @@ fn a_refused_stream_block_names_what_the_channel_has_free() {
     let largest = total - 8 * TILE_SLOT;
     let free = total - 4 * TILE_SLOT;
     let ask = largest + TILE_SLOT;
-    let e = a.alloc_on(0, ask).unwrap_err().to_string();
+    let e = a.alloc_on(0, ask).unwrap_err();
+    assert!(matches!(e, TensorError::NoTraceRoom(_)), "{e:?}");
+    let e = e.to_string();
     assert!(
         e.contains(&format!("{free} free, largest block {largest}")),
         "{e}"

@@ -6,11 +6,10 @@
 //! - [`tools`]: tool calls, each model's own way of writing them a module;
 //! - [`slots`]: the generation loop on the thread that owns the card, for a decoder of one slot or
 //!   several (continuous batching);
-//! - [`engine`]: what it is given and answers with, and a generator of one sequence as a decoder of
-//!   one slot;
+//! - [`engine`]: what it is given and answers with, and any model's traced decoder as it drives it;
 //! - [`grammar`]: what a reply may say next, by the schemas of its tools;
 //! - [`log`]: what the server says as it runs, each request it refuses among it;
-//! - [`models`]: the models served, how each is loaded and traced;
+//! - [`models`]: the models served, a module each, and how they are loaded and traced;
 //! - [`api`]: the HTTP routes;
 //! - [`record`]: requests and replies kept as files, where asked;
 //! - [`score`]: how well a recorded or replayed reply does as an agent's;

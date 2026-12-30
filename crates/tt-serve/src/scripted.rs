@@ -10,10 +10,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use tt_models::generate::GenerateError;
+use tt_models::generate::{GenerateError, Pick, Prompted, TracedDecoder};
 
-use crate::engine::Decoder;
-use crate::slots::Pick;
 use crate::text::{Text, TextError};
 
 /// What is said, and to which prompts.
@@ -131,7 +129,7 @@ fn wait(tokens: usize, a_second: f64) {
     std::thread::sleep(Duration::from_secs_f64(tokens as f64 / a_second));
 }
 
-impl Decoder for Player {
+impl TracedDecoder for Player {
     fn max_len(&self) -> usize {
         self.max_len
     }
@@ -140,16 +138,18 @@ impl Decoder for Player {
         64
     }
 
-    fn resumes(&self, common: usize) -> usize {
+    fn resumes(&self, _slot: usize, _held: usize, common: usize) -> usize {
         common - common % self.chunk_rows()
     }
 
     fn read(
         &self,
+        _slot: usize,
         tokens: &[i32],
         start: usize,
         last: Option<Pick<'_>>,
-    ) -> Result<Option<i32>, GenerateError> {
+        _go_on: &dyn Fn() -> bool,
+    ) -> Result<Prompted<Option<i32>>, GenerateError> {
         wait(tokens.len(), self.pace.read);
         let mut held = self.held.borrow_mut();
         // A prompt whose client left is not read to its end: the next does not begin where it stopped.
@@ -159,20 +159,21 @@ impl Decoder for Player {
         held.extend(tokens.iter().map(|&t| t as u32));
         self.kept.set(last.is_none().then_some(kept));
         if last.is_none() {
-            return Ok(None);
+            return Ok(Prompted::All(None));
         }
         let reply = self.choose(&held);
         *self.reply.borrow_mut() = reply.map_err(|e| GenerateError::Refused(e.to_string()))?;
         self.prompt.set(held.len());
         let all = held.len();
         tracing::info!("a prompt of {all} tokens, {kept} of them held");
-        Ok(Some(self.played(0)))
+        Ok(Prompted::All(Some(self.played(0))))
     }
 
     /// The written reply gone on with from its next token that is allowed: a text before a call that must
     /// come first is not said.
     fn choose_again(
         &self,
+        _slot: usize,
         position: usize,
         allowed: &dyn Fn(usize) -> bool,
         _: Pick<'_>,
@@ -195,11 +196,17 @@ impl Decoder for Player {
         Ok(self.played(at))
     }
 
-    fn next(&self, token: i32, position: usize, _: Pick<'_>) -> Result<i32, GenerateError> {
+    fn step(
+        &self,
+        tokens: &[i32],
+        positions: &[usize],
+        _picks: &mut [Option<Pick<'_>>],
+    ) -> Result<Vec<Vec<i32>>, GenerateError> {
+        let (token, position) = (tokens[0], positions[0]);
         wait(1, self.pace.write);
         let mut held = self.held.borrow_mut();
         held.truncate(position);
         held.push(token as u32);
-        Ok(self.played(position + 1 - self.prompt.get()))
+        Ok(vec![vec![self.played(position + 1 - self.prompt.get())]])
     }
 }

@@ -35,8 +35,7 @@ impl<T: Transport> Session<T> {
                 items,
                 out_dims,
                 dims,
-                route,
-                fidelity,
+                (route, fidelity).into(),
             )
         })?;
         let units = units.min(work.jobs.len()).max(1);
@@ -86,8 +85,7 @@ impl<T: Transport> Session<T> {
                 items,
                 out_dims,
                 dims,
-                route,
-                fidelity,
+                (route, fidelity).into(),
             )
         })?;
         let units = units.min(work.jobs.len()).max(1);
@@ -179,8 +177,7 @@ impl<T: Transport> Session<T> {
                 operands,
                 s_out,
                 dims,
-                route,
-                fidelity,
+                (route, fidelity).into(),
                 spread,
             )
         })?;
@@ -227,8 +224,7 @@ impl<T: Transport> Session<T> {
                 operands,
                 s_out,
                 dims,
-                route,
-                fidelity,
+                (route, fidelity).into(),
                 spread,
             )
         })?;

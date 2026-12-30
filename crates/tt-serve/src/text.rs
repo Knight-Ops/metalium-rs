@@ -432,7 +432,8 @@ impl Text {
             .as_ref()
             .filter(|_| self.family == Family::ThinkLiteral)
         else {
-            let (messages, tools, hidden) = self.hide_controls(messages, tools)?;
+            let (mut messages, mut tools) = (messages.to_vec(), tools.to_vec());
+            let hidden = self.hide_controls(&mut messages, &mut tools)?;
             let declared = tools::normalized(&tools)?;
             let declared = (!declared.is_empty()).then(|| Json::from(declared));
             let messages = tools::with_objects(&messages)?;
@@ -465,32 +466,29 @@ impl Text {
         Ok(ids)
     }
 
-    /// `messages` and `tools` with each control token written in their text hidden from the tokenizer:
-    /// its `<` a character the request does not hold, which is given back, for
-    /// [`Self::encode_hidden`]. `None` where they write none, or the template sees to it itself.
+    /// Hide each control token written in the text of `messages` and `tools` from the tokenizer: its `<`
+    /// becomes a character the request does not hold, which is given back, for [`Self::encode_hidden`]. `None` where they write none, or the template sees to it itself.
     ///
     /// The `<think>` tags of an assistant's content are left: its template finds the reasoning by them in the reply of a
     /// client that keeps the two together.
-    #[allow(clippy::type_complexity)]
     fn hide_controls(
         &self,
-        messages: &[Json],
-        tools: &[Json],
-    ) -> Result<(Vec<Json>, Vec<Json>, Option<char>), TextError> {
-        let (mut messages, mut tools) = (messages.to_vec(), tools.to_vec());
+        messages: &mut [Json],
+        tools: &mut [Json],
+    ) -> Result<Option<char>, TextError> {
         if self.family == Family::Recipients {
-            return Ok((messages, tools, None));
+            return Ok(None);
         }
-        let held = [&messages, &tools].map(|j| Json::from(j.clone()).to_string());
+        let held = [&*messages, &*tools].map(|j| Json::from(j).to_string());
         let written = |t: &str| held.iter().any(|h| h.contains(t));
         let of: Vec<&str> = self.added.iter().map(|(t, _)| &t[..]).collect();
         let of: Vec<&str> = of.into_iter().filter(|t| written(t)).collect();
         if of.is_empty() {
-            return Ok((messages, tools, None));
+            return Ok(None);
         }
         let mark = ('\u{fdd0}'..='\u{fdef}').find(|&c| !written(&c.to_string()));
         let mark = mark.ok_or_else(|| err("a request that holds every one of U+FDD0 to U+FDEF"))?;
-        for m in &mut messages {
+        for m in messages {
             let own = m["role"] == "assistant" && self.family == Family::Think;
             for (key, v) in m.as_object_mut().into_iter().flatten() {
                 let think = |t: &&str| matches!(*t, "<think>" | "</think>");
@@ -500,7 +498,7 @@ impl Text {
             }
         }
         tools.iter_mut().for_each(|t| hide(t, &of, mark));
-        Ok((messages, tools, Some(mark)))
+        Ok(Some(mark))
     }
 
     /// The ids of a prompt whose text has [`Self::hide_controls`]' `mark`: its control tokens, and the

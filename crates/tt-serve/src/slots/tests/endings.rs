@@ -220,11 +220,11 @@ fn a_card_that_is_lost_fails_every_request_and_ends() {
         events.push(late);
         let sender = jobs.clone();
         d.at(at, move || sender.send(job).unwrap());
-        let is_lost = |e: &GenerateError| Some(format!("gone, says {e}"));
+        let is_lost = |e: &GenerateError| Some(CardsLost(format!("gone, says {e}")));
         let ended = d.serve_until(rx, Policy::default(), &is_lost);
         let why = ended.unwrap_err();
         assert!(
-            why.contains(&format!("call {at} was made to fail")),
+            why.0.contains(&format!("call {at} was made to fail")),
             "{why}"
         );
         assert_eq!(d.calls.borrow().len(), at + 1, "a call after the loss");

@@ -1,0 +1,1660 @@
+### /v1/chat/completions: two calls
+200 OK, application/json
+{"id":"chatcmpl-ID0","object":"chat.completion","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"message":{"role":"assistant","content":"I'll look at \"é\".","tool_calls":[{"id":"call-ID1","type":"function","function":{"name":"read_file","arguments":"{\"path\": \"x.rs\"}"}},{"id":"call-ID2","type":"function","function":{"name":"agents__wait","arguments":"{\"s\": 1}"}}],"reasoning_content":"Two files."},"logprobs":null,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":202,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens":62,"total_tokens":264}}
+
+### /v1/chat/completions: two calls, streamed
+200 OK, text/event-stream
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"reasoning_content":"Two"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"reasoning_content":" files"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"reasoning_content":"."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"I"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"'ll"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":" look"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":" at"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":" \""},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"é"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"\"."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"tool_calls":[{"id":"call-ID1","type":"function","function":{"name":"read_file","arguments":"{\"path\": \"x.rs\"}"},"index":0}]},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"tool_calls":[{"id":"call-ID2","type":"function","function":{"name":"agents__wait","arguments":"{\"s\": 1}"},"index":1}]},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+### /v1/chat/completions: one call
+200 OK, application/json
+{"id":"chatcmpl-ID0","object":"chat.completion","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"message":{"role":"assistant","content":"I'll look at \"é\".","tool_calls":[{"id":"call-ID1","type":"function","function":{"name":"read_file","arguments":"{\"path\": \"x.rs\"}"}}],"reasoning_content":"Two files."},"logprobs":null,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":202,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens":36,"total_tokens":238}}
+
+### /v1/chat/completions: one call, streamed
+200 OK, text/event-stream
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"reasoning_content":"Two"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"reasoning_content":" files"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"reasoning_content":"."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"I"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"'ll"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":" look"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":" at"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":" \""},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"é"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"\"."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"tool_calls":[{"id":"call-ID1","type":"function","function":{"name":"read_file","arguments":"{\"path\": \"x.rs\"}"},"index":0}]},"logprobs":null,"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+### /v1/chat/completions: a text
+200 OK, application/json
+{"id":"chatcmpl-ID0","object":"chat.completion","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"message":{"role":"assistant","content":"I'll look at \"é\".","reasoning_content":"Hm."},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":24,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens":11,"total_tokens":35}}
+
+### /v1/chat/completions: a text, streamed
+200 OK, text/event-stream
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"reasoning_content":"H"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"reasoning_content":"m"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"reasoning_content":"."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"I"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"'ll"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":" look"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":" at"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":" \""},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"é"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"\"."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"stop"}]}
+
+data: [DONE]
+
+### /v1/chat/completions: cut short
+200 OK, application/json
+{"id":"chatcmpl-ID0","object":"chat.completion","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"message":{"role":"assistant","content":"I'll look at \"é\".","reasoning_content":"Hm."},"logprobs":null,"finish_reason":"length"}],"usage":{"prompt_tokens":24,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens":11,"total_tokens":35}}
+
+### /v1/chat/completions: cut short, streamed
+200 OK, text/event-stream
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"reasoning_content":"H"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"reasoning_content":"m"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"reasoning_content":"."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"I"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"'ll"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":" look"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":" at"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":" \""},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"é"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"\"."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"length"}]}
+
+data: [DONE]
+
+### /v1/chat/completions: its own option
+200 OK, application/json
+{"id":"chatcmpl-ID0","object":"chat.completion","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"message":{"role":"assistant","content":"I'll look at \"é\".","reasoning_content":"Hm."},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":24,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens":11,"total_tokens":35}}
+
+### /v1/chat/completions: its own option, streamed
+200 OK, text/event-stream
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"reasoning_content":"H"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"reasoning_content":"m"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"reasoning_content":"."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"I"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"'ll"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":" look"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":" at"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":" \""},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"é"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"\"."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[],"usage":{"prompt_tokens":24,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens":11,"total_tokens":35}}
+
+data: [DONE]
+
+### /v1/chat/completions: failed
+500 Internal Server Error, application/json
+{"error":{"message":"device: the tile hung","type":"server_error","param":null,"code":null}}
+
+### /v1/chat/completions: failed, streamed
+200 OK, text/event-stream
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"reasoning_content":"H"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"reasoning_content":"m"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"reasoning_content":"."},"logprobs":null,"finish_reason":null}]}
+
+data: {"error":{"message":"device: the tile hung","type":"server_error","param":null,"code":null}}
+
+data: [DONE]
+
+### /v1/chat/completions: a stop string
+200 OK, application/json
+{"id":"chatcmpl-ID0","object":"chat.completion","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"message":{"role":"assistant","content":"I'll ","reasoning_content":"Hm."},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":24,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens":7,"total_tokens":31}}
+
+### /v1/chat/completions: a stop string, streamed
+200 OK, text/event-stream
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"reasoning_content":"H"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"reasoning_content":"m"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"reasoning_content":"."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"I"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"'l"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-ID0","object":"chat.completion.chunk","created":0,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"l "},"logprobs":null,"finish_reason":"stop"}]}
+
+data: [DONE]
+
+### /v1/responses: two calls
+200 OK, application/json
+{"id":"resp-ID0","object":"response","created_at":0,"status":"completed","model":"qwen4-35b-a3b","output":[{"type":"reasoning","id":"rs-ID1","summary":[],"content":[{"type":"reasoning_text","text":"Two files."}],"encrypted_content":"tt1.VHdvIGZpbGVzLg=="},{"type":"message","id":"msg-ID2","status":"completed","role":"assistant","content":[{"type":"output_text","text":"I'll look at \"é\".","annotations":[]}]},{"type":"function_call","id":"fc-ID3","status":"completed","call_id":"call_fc-ID3","name":"read_file","arguments":"{\"path\": \"x.rs\"}"},{"type":"function_call","id":"fc-ID4","status":"completed","call_id":"call_fc-ID4","name":"wait","arguments":"{\"s\": 1}","namespace":"agents"}],"error":null,"incomplete_details":null,"store":false,"usage":{"input_tokens":202,"input_tokens_details":{"cached_tokens":0},"output_tokens":62,"output_tokens_details":{"reasoning_tokens":4},"total_tokens":264}}
+
+### /v1/responses: two calls, streamed
+200 OK, text/event-stream
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp-ID0","object":"response","created_at":0,"status":"in_progress","model":"qwen4-35b-a3b","output":[],"error":null,"incomplete_details":null,"store":false,"usage":null}}
+
+event: response.in_progress
+data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"resp-ID0","object":"response","created_at":0,"status":"in_progress","model":"qwen4-35b-a3b","output":[],"error":null,"incomplete_details":null,"store":false,"usage":null}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"type":"reasoning","id":"rs-ID1","summary":[],"content":[]}}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","sequence_number":3,"item_id":"rs-ID1","output_index":0,"content_index":0,"part":{"type":"reasoning_text","text":""}}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","sequence_number":4,"item_id":"rs-ID1","output_index":0,"content_index":0,"delta":"Two"}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","sequence_number":5,"item_id":"rs-ID1","output_index":0,"content_index":0,"delta":" files"}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","sequence_number":6,"item_id":"rs-ID1","output_index":0,"content_index":0,"delta":"."}
+
+event: response.reasoning_text.done
+data: {"type":"response.reasoning_text.done","sequence_number":7,"item_id":"rs-ID1","output_index":0,"content_index":0,"text":"Two files."}
+
+event: response.content_part.done
+data: {"type":"response.content_part.done","sequence_number":8,"item_id":"rs-ID1","output_index":0,"content_index":0,"part":{"type":"reasoning_text","text":"Two files."}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":9,"output_index":0,"item":{"type":"reasoning","id":"rs-ID1","summary":[],"content":[{"type":"reasoning_text","text":"Two files."}],"encrypted_content":"tt1.VHdvIGZpbGVzLg=="}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":10,"output_index":1,"item":{"type":"message","id":"msg-ID2","status":"in_progress","role":"assistant","content":[]}}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","sequence_number":11,"item_id":"msg-ID2","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":12,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":"I"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":13,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":"'ll"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":14,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":" look"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":15,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":" at"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":16,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":" \""}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":17,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":"é"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":18,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":"\"."}
+
+event: response.output_text.done
+data: {"type":"response.output_text.done","sequence_number":19,"item_id":"msg-ID2","output_index":1,"content_index":0,"text":"I'll look at \"é\"."}
+
+event: response.content_part.done
+data: {"type":"response.content_part.done","sequence_number":20,"item_id":"msg-ID2","output_index":1,"content_index":0,"part":{"type":"output_text","text":"I'll look at \"é\".","annotations":[]}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":21,"output_index":1,"item":{"type":"message","id":"msg-ID2","status":"completed","role":"assistant","content":[{"type":"output_text","text":"I'll look at \"é\".","annotations":[]}]}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":22,"output_index":2,"item":{"type":"function_call","id":"fc-ID3","status":"in_progress","call_id":"call_fc-ID3","name":"read_file","arguments":""}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","sequence_number":23,"item_id":"fc-ID3","output_index":2,"delta":"{\"path\": \"x.rs\"}"}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","sequence_number":24,"item_id":"fc-ID3","output_index":2,"arguments":"{\"path\": \"x.rs\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":25,"output_index":2,"item":{"type":"function_call","id":"fc-ID3","status":"completed","call_id":"call_fc-ID3","name":"read_file","arguments":"{\"path\": \"x.rs\"}"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":26,"output_index":3,"item":{"type":"function_call","id":"fc-ID4","status":"in_progress","call_id":"call_fc-ID4","name":"wait","arguments":"","namespace":"agents"}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","sequence_number":27,"item_id":"fc-ID4","output_index":3,"delta":"{\"s\": 1}"}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","sequence_number":28,"item_id":"fc-ID4","output_index":3,"arguments":"{\"s\": 1}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":29,"output_index":3,"item":{"type":"function_call","id":"fc-ID4","status":"completed","call_id":"call_fc-ID4","name":"wait","arguments":"{\"s\": 1}","namespace":"agents"}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":30,"response":{"id":"resp-ID0","object":"response","created_at":0,"status":"completed","model":"qwen4-35b-a3b","output":[{"type":"reasoning","id":"rs-ID1","summary":[],"content":[{"type":"reasoning_text","text":"Two files."}],"encrypted_content":"tt1.VHdvIGZpbGVzLg=="},{"type":"message","id":"msg-ID2","status":"completed","role":"assistant","content":[{"type":"output_text","text":"I'll look at \"é\".","annotations":[]}]},{"type":"function_call","id":"fc-ID3","status":"completed","call_id":"call_fc-ID3","name":"read_file","arguments":"{\"path\": \"x.rs\"}"},{"type":"function_call","id":"fc-ID4","status":"completed","call_id":"call_fc-ID4","name":"wait","arguments":"{\"s\": 1}","namespace":"agents"}],"error":null,"incomplete_details":null,"store":false,"usage":{"input_tokens":202,"input_tokens_details":{"cached_tokens":0},"output_tokens":62,"output_tokens_details":{"reasoning_tokens":4},"total_tokens":264}}}
+
+### /v1/responses: one call
+200 OK, application/json
+{"id":"resp-ID0","object":"response","created_at":0,"status":"completed","model":"qwen4-35b-a3b","output":[{"type":"reasoning","id":"rs-ID1","summary":[],"content":[{"type":"reasoning_text","text":"Two files."}],"encrypted_content":"tt1.VHdvIGZpbGVzLg=="},{"type":"message","id":"msg-ID2","status":"completed","role":"assistant","content":[{"type":"output_text","text":"I'll look at \"é\".","annotations":[]}]},{"type":"function_call","id":"fc-ID3","status":"completed","call_id":"call_fc-ID3","name":"read_file","arguments":"{\"path\": \"x.rs\"}"}],"error":null,"incomplete_details":null,"store":false,"usage":{"input_tokens":202,"input_tokens_details":{"cached_tokens":0},"output_tokens":36,"output_tokens_details":{"reasoning_tokens":4},"total_tokens":238}}
+
+### /v1/responses: one call, streamed
+200 OK, text/event-stream
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp-ID0","object":"response","created_at":0,"status":"in_progress","model":"qwen4-35b-a3b","output":[],"error":null,"incomplete_details":null,"store":false,"usage":null}}
+
+event: response.in_progress
+data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"resp-ID0","object":"response","created_at":0,"status":"in_progress","model":"qwen4-35b-a3b","output":[],"error":null,"incomplete_details":null,"store":false,"usage":null}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"type":"reasoning","id":"rs-ID1","summary":[],"content":[]}}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","sequence_number":3,"item_id":"rs-ID1","output_index":0,"content_index":0,"part":{"type":"reasoning_text","text":""}}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","sequence_number":4,"item_id":"rs-ID1","output_index":0,"content_index":0,"delta":"Two"}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","sequence_number":5,"item_id":"rs-ID1","output_index":0,"content_index":0,"delta":" files"}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","sequence_number":6,"item_id":"rs-ID1","output_index":0,"content_index":0,"delta":"."}
+
+event: response.reasoning_text.done
+data: {"type":"response.reasoning_text.done","sequence_number":7,"item_id":"rs-ID1","output_index":0,"content_index":0,"text":"Two files."}
+
+event: response.content_part.done
+data: {"type":"response.content_part.done","sequence_number":8,"item_id":"rs-ID1","output_index":0,"content_index":0,"part":{"type":"reasoning_text","text":"Two files."}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":9,"output_index":0,"item":{"type":"reasoning","id":"rs-ID1","summary":[],"content":[{"type":"reasoning_text","text":"Two files."}],"encrypted_content":"tt1.VHdvIGZpbGVzLg=="}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":10,"output_index":1,"item":{"type":"message","id":"msg-ID2","status":"in_progress","role":"assistant","content":[]}}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","sequence_number":11,"item_id":"msg-ID2","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":12,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":"I"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":13,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":"'ll"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":14,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":" look"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":15,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":" at"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":16,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":" \""}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":17,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":"é"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":18,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":"\"."}
+
+event: response.output_text.done
+data: {"type":"response.output_text.done","sequence_number":19,"item_id":"msg-ID2","output_index":1,"content_index":0,"text":"I'll look at \"é\"."}
+
+event: response.content_part.done
+data: {"type":"response.content_part.done","sequence_number":20,"item_id":"msg-ID2","output_index":1,"content_index":0,"part":{"type":"output_text","text":"I'll look at \"é\".","annotations":[]}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":21,"output_index":1,"item":{"type":"message","id":"msg-ID2","status":"completed","role":"assistant","content":[{"type":"output_text","text":"I'll look at \"é\".","annotations":[]}]}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":22,"output_index":2,"item":{"type":"function_call","id":"fc-ID3","status":"in_progress","call_id":"call_fc-ID3","name":"read_file","arguments":""}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","sequence_number":23,"item_id":"fc-ID3","output_index":2,"delta":"{\"path\": \"x.rs\"}"}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","sequence_number":24,"item_id":"fc-ID3","output_index":2,"arguments":"{\"path\": \"x.rs\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":25,"output_index":2,"item":{"type":"function_call","id":"fc-ID3","status":"completed","call_id":"call_fc-ID3","name":"read_file","arguments":"{\"path\": \"x.rs\"}"}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":26,"response":{"id":"resp-ID0","object":"response","created_at":0,"status":"completed","model":"qwen4-35b-a3b","output":[{"type":"reasoning","id":"rs-ID1","summary":[],"content":[{"type":"reasoning_text","text":"Two files."}],"encrypted_content":"tt1.VHdvIGZpbGVzLg=="},{"type":"message","id":"msg-ID2","status":"completed","role":"assistant","content":[{"type":"output_text","text":"I'll look at \"é\".","annotations":[]}]},{"type":"function_call","id":"fc-ID3","status":"completed","call_id":"call_fc-ID3","name":"read_file","arguments":"{\"path\": \"x.rs\"}"}],"error":null,"incomplete_details":null,"store":false,"usage":{"input_tokens":202,"input_tokens_details":{"cached_tokens":0},"output_tokens":36,"output_tokens_details":{"reasoning_tokens":4},"total_tokens":238}}}
+
+### /v1/responses: a text
+200 OK, application/json
+{"id":"resp-ID0","object":"response","created_at":0,"status":"completed","model":"qwen4-35b-a3b","output":[{"type":"reasoning","id":"rs-ID1","summary":[],"content":[{"type":"reasoning_text","text":"Hm."}],"encrypted_content":"tt1.SG0u"},{"type":"message","id":"msg-ID2","status":"completed","role":"assistant","content":[{"type":"output_text","text":"I'll look at \"é\".","annotations":[]}]}],"error":null,"incomplete_details":null,"store":false,"usage":{"input_tokens":24,"input_tokens_details":{"cached_tokens":0},"output_tokens":11,"output_tokens_details":{"reasoning_tokens":4},"total_tokens":35}}
+
+### /v1/responses: a text, streamed
+200 OK, text/event-stream
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp-ID0","object":"response","created_at":0,"status":"in_progress","model":"qwen4-35b-a3b","output":[],"error":null,"incomplete_details":null,"store":false,"usage":null}}
+
+event: response.in_progress
+data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"resp-ID0","object":"response","created_at":0,"status":"in_progress","model":"qwen4-35b-a3b","output":[],"error":null,"incomplete_details":null,"store":false,"usage":null}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"type":"reasoning","id":"rs-ID1","summary":[],"content":[]}}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","sequence_number":3,"item_id":"rs-ID1","output_index":0,"content_index":0,"part":{"type":"reasoning_text","text":""}}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","sequence_number":4,"item_id":"rs-ID1","output_index":0,"content_index":0,"delta":"H"}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","sequence_number":5,"item_id":"rs-ID1","output_index":0,"content_index":0,"delta":"m"}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","sequence_number":6,"item_id":"rs-ID1","output_index":0,"content_index":0,"delta":"."}
+
+event: response.reasoning_text.done
+data: {"type":"response.reasoning_text.done","sequence_number":7,"item_id":"rs-ID1","output_index":0,"content_index":0,"text":"Hm."}
+
+event: response.content_part.done
+data: {"type":"response.content_part.done","sequence_number":8,"item_id":"rs-ID1","output_index":0,"content_index":0,"part":{"type":"reasoning_text","text":"Hm."}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":9,"output_index":0,"item":{"type":"reasoning","id":"rs-ID1","summary":[],"content":[{"type":"reasoning_text","text":"Hm."}],"encrypted_content":"tt1.SG0u"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":10,"output_index":1,"item":{"type":"message","id":"msg-ID2","status":"in_progress","role":"assistant","content":[]}}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","sequence_number":11,"item_id":"msg-ID2","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":12,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":"I"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":13,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":"'ll"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":14,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":" look"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":15,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":" at"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":16,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":" \""}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":17,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":"é"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":18,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":"\"."}
+
+event: response.output_text.done
+data: {"type":"response.output_text.done","sequence_number":19,"item_id":"msg-ID2","output_index":1,"content_index":0,"text":"I'll look at \"é\"."}
+
+event: response.content_part.done
+data: {"type":"response.content_part.done","sequence_number":20,"item_id":"msg-ID2","output_index":1,"content_index":0,"part":{"type":"output_text","text":"I'll look at \"é\".","annotations":[]}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":21,"output_index":1,"item":{"type":"message","id":"msg-ID2","status":"completed","role":"assistant","content":[{"type":"output_text","text":"I'll look at \"é\".","annotations":[]}]}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":22,"response":{"id":"resp-ID0","object":"response","created_at":0,"status":"completed","model":"qwen4-35b-a3b","output":[{"type":"reasoning","id":"rs-ID1","summary":[],"content":[{"type":"reasoning_text","text":"Hm."}],"encrypted_content":"tt1.SG0u"},{"type":"message","id":"msg-ID2","status":"completed","role":"assistant","content":[{"type":"output_text","text":"I'll look at \"é\".","annotations":[]}]}],"error":null,"incomplete_details":null,"store":false,"usage":{"input_tokens":24,"input_tokens_details":{"cached_tokens":0},"output_tokens":11,"output_tokens_details":{"reasoning_tokens":4},"total_tokens":35}}}
+
+### /v1/responses: cut short
+200 OK, application/json
+{"id":"resp-ID0","object":"response","created_at":0,"status":"incomplete","model":"qwen4-35b-a3b","output":[{"type":"reasoning","id":"rs-ID1","summary":[],"content":[{"type":"reasoning_text","text":"Hm."}],"encrypted_content":"tt1.SG0u"},{"type":"message","id":"msg-ID2","status":"incomplete","role":"assistant","content":[{"type":"output_text","text":"I'll look at \"é\".","annotations":[]}]}],"error":null,"incomplete_details":{"reason":"max_output_tokens"},"store":false,"usage":{"input_tokens":24,"input_tokens_details":{"cached_tokens":0},"output_tokens":11,"output_tokens_details":{"reasoning_tokens":4},"total_tokens":35}}
+
+### /v1/responses: cut short, streamed
+200 OK, text/event-stream
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp-ID0","object":"response","created_at":0,"status":"in_progress","model":"qwen4-35b-a3b","output":[],"error":null,"incomplete_details":null,"store":false,"usage":null}}
+
+event: response.in_progress
+data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"resp-ID0","object":"response","created_at":0,"status":"in_progress","model":"qwen4-35b-a3b","output":[],"error":null,"incomplete_details":null,"store":false,"usage":null}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"type":"reasoning","id":"rs-ID1","summary":[],"content":[]}}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","sequence_number":3,"item_id":"rs-ID1","output_index":0,"content_index":0,"part":{"type":"reasoning_text","text":""}}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","sequence_number":4,"item_id":"rs-ID1","output_index":0,"content_index":0,"delta":"H"}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","sequence_number":5,"item_id":"rs-ID1","output_index":0,"content_index":0,"delta":"m"}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","sequence_number":6,"item_id":"rs-ID1","output_index":0,"content_index":0,"delta":"."}
+
+event: response.reasoning_text.done
+data: {"type":"response.reasoning_text.done","sequence_number":7,"item_id":"rs-ID1","output_index":0,"content_index":0,"text":"Hm."}
+
+event: response.content_part.done
+data: {"type":"response.content_part.done","sequence_number":8,"item_id":"rs-ID1","output_index":0,"content_index":0,"part":{"type":"reasoning_text","text":"Hm."}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":9,"output_index":0,"item":{"type":"reasoning","id":"rs-ID1","summary":[],"content":[{"type":"reasoning_text","text":"Hm."}],"encrypted_content":"tt1.SG0u"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":10,"output_index":1,"item":{"type":"message","id":"msg-ID2","status":"in_progress","role":"assistant","content":[]}}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","sequence_number":11,"item_id":"msg-ID2","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":12,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":"I"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":13,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":"'ll"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":14,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":" look"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":15,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":" at"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":16,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":" \""}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":17,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":"é"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":18,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":"\"."}
+
+event: response.output_text.done
+data: {"type":"response.output_text.done","sequence_number":19,"item_id":"msg-ID2","output_index":1,"content_index":0,"text":"I'll look at \"é\"."}
+
+event: response.content_part.done
+data: {"type":"response.content_part.done","sequence_number":20,"item_id":"msg-ID2","output_index":1,"content_index":0,"part":{"type":"output_text","text":"I'll look at \"é\".","annotations":[]}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":21,"output_index":1,"item":{"type":"message","id":"msg-ID2","status":"completed","role":"assistant","content":[{"type":"output_text","text":"I'll look at \"é\".","annotations":[]}]}}
+
+event: response.incomplete
+data: {"type":"response.incomplete","sequence_number":22,"response":{"id":"resp-ID0","object":"response","created_at":0,"status":"incomplete","model":"qwen4-35b-a3b","output":[{"type":"reasoning","id":"rs-ID1","summary":[],"content":[{"type":"reasoning_text","text":"Hm."}],"encrypted_content":"tt1.SG0u"},{"type":"message","id":"msg-ID2","status":"incomplete","role":"assistant","content":[{"type":"output_text","text":"I'll look at \"é\".","annotations":[]}]}],"error":null,"incomplete_details":{"reason":"max_output_tokens"},"store":false,"usage":{"input_tokens":24,"input_tokens_details":{"cached_tokens":0},"output_tokens":11,"output_tokens_details":{"reasoning_tokens":4},"total_tokens":35}}}
+
+### /v1/responses: its own option
+200 OK, application/json
+{"id":"resp-ID0","object":"response","created_at":0,"status":"completed","model":"qwen4-35b-a3b","output":[{"type":"reasoning","id":"rs-ID1","summary":[],"content":[{"type":"reasoning_text","text":"Hm."}]},{"type":"message","id":"msg-ID2","status":"completed","role":"assistant","content":[{"type":"output_text","text":"I'll look at \"é\".","annotations":[]}]}],"error":null,"incomplete_details":null,"store":false,"usage":{"input_tokens":24,"input_tokens_details":{"cached_tokens":0},"output_tokens":11,"output_tokens_details":{"reasoning_tokens":4},"total_tokens":35}}
+
+### /v1/responses: its own option, streamed
+200 OK, text/event-stream
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp-ID0","object":"response","created_at":0,"status":"in_progress","model":"qwen4-35b-a3b","output":[],"error":null,"incomplete_details":null,"store":false,"usage":null}}
+
+event: response.in_progress
+data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"resp-ID0","object":"response","created_at":0,"status":"in_progress","model":"qwen4-35b-a3b","output":[],"error":null,"incomplete_details":null,"store":false,"usage":null}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"type":"reasoning","id":"rs-ID1","summary":[],"content":[]}}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","sequence_number":3,"item_id":"rs-ID1","output_index":0,"content_index":0,"part":{"type":"reasoning_text","text":""}}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","sequence_number":4,"item_id":"rs-ID1","output_index":0,"content_index":0,"delta":"H"}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","sequence_number":5,"item_id":"rs-ID1","output_index":0,"content_index":0,"delta":"m"}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","sequence_number":6,"item_id":"rs-ID1","output_index":0,"content_index":0,"delta":"."}
+
+event: response.reasoning_text.done
+data: {"type":"response.reasoning_text.done","sequence_number":7,"item_id":"rs-ID1","output_index":0,"content_index":0,"text":"Hm."}
+
+event: response.content_part.done
+data: {"type":"response.content_part.done","sequence_number":8,"item_id":"rs-ID1","output_index":0,"content_index":0,"part":{"type":"reasoning_text","text":"Hm."}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":9,"output_index":0,"item":{"type":"reasoning","id":"rs-ID1","summary":[],"content":[{"type":"reasoning_text","text":"Hm."}]}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":10,"output_index":1,"item":{"type":"message","id":"msg-ID2","status":"in_progress","role":"assistant","content":[]}}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","sequence_number":11,"item_id":"msg-ID2","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":12,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":"I"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":13,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":"'ll"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":14,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":" look"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":15,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":" at"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":16,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":" \""}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":17,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":"é"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":18,"item_id":"msg-ID2","output_index":1,"content_index":0,"delta":"\"."}
+
+event: response.output_text.done
+data: {"type":"response.output_text.done","sequence_number":19,"item_id":"msg-ID2","output_index":1,"content_index":0,"text":"I'll look at \"é\"."}
+
+event: response.content_part.done
+data: {"type":"response.content_part.done","sequence_number":20,"item_id":"msg-ID2","output_index":1,"content_index":0,"part":{"type":"output_text","text":"I'll look at \"é\".","annotations":[]}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":21,"output_index":1,"item":{"type":"message","id":"msg-ID2","status":"completed","role":"assistant","content":[{"type":"output_text","text":"I'll look at \"é\".","annotations":[]}]}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":22,"response":{"id":"resp-ID0","object":"response","created_at":0,"status":"completed","model":"qwen4-35b-a3b","output":[{"type":"reasoning","id":"rs-ID1","summary":[],"content":[{"type":"reasoning_text","text":"Hm."}]},{"type":"message","id":"msg-ID2","status":"completed","role":"assistant","content":[{"type":"output_text","text":"I'll look at \"é\".","annotations":[]}]}],"error":null,"incomplete_details":null,"store":false,"usage":{"input_tokens":24,"input_tokens_details":{"cached_tokens":0},"output_tokens":11,"output_tokens_details":{"reasoning_tokens":4},"total_tokens":35}}}
+
+### /v1/responses: failed
+500 Internal Server Error, application/json
+{"error":{"message":"device: the tile hung","type":"server_error","param":null,"code":null}}
+
+### /v1/responses: failed, streamed
+200 OK, text/event-stream
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp-ID0","object":"response","created_at":0,"status":"in_progress","model":"qwen4-35b-a3b","output":[],"error":null,"incomplete_details":null,"store":false,"usage":null}}
+
+event: response.in_progress
+data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"resp-ID0","object":"response","created_at":0,"status":"in_progress","model":"qwen4-35b-a3b","output":[],"error":null,"incomplete_details":null,"store":false,"usage":null}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"type":"reasoning","id":"rs-ID1","summary":[],"content":[]}}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","sequence_number":3,"item_id":"rs-ID1","output_index":0,"content_index":0,"part":{"type":"reasoning_text","text":""}}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","sequence_number":4,"item_id":"rs-ID1","output_index":0,"content_index":0,"delta":"H"}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","sequence_number":5,"item_id":"rs-ID1","output_index":0,"content_index":0,"delta":"m"}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","sequence_number":6,"item_id":"rs-ID1","output_index":0,"content_index":0,"delta":"."}
+
+event: response.failed
+data: {"type":"response.failed","sequence_number":7,"response":{"id":"resp-ID0","object":"response","created_at":0,"status":"failed","model":"qwen4-35b-a3b","output":[],"error":{"code":"server_error","message":"device: the tile hung"},"incomplete_details":null,"store":false,"usage":null}}
+
+### /v1/messages: two calls
+200 OK, application/json
+{"id":"msg-ID0","type":"message","role":"assistant","model":"qwen4-35b-a3b","content":[{"type":"thinking","thinking":"Two files.","signature":"tt1."},{"type":"text","text":"I'll look at \"é\"."},{"type":"tool_use","id":"toolu-ID1","name":"read_file","input":{"path":"x.rs"}},{"type":"tool_use","id":"toolu-ID2","name":"agents__wait","input":{"s":1}}],"stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":196,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":62}}
+
+### /v1/messages: two calls, streamed
+200 OK, text/event-stream
+event: message_start
+data: {"type":"message_start","message":{"id":"msg-ID0","type":"message","role":"assistant","model":"qwen4-35b-a3b","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":196,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Two"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":" files"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"."}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"tt1."}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"I"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"'ll"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" look"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" at"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" \""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"é"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"\"."}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu-ID1","name":"read_file","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\": \"x.rs\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":2}
+
+event: content_block_start
+data: {"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"toolu-ID2","name":"agents__wait","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"s\": 1}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":3}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":196,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":62}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+### /v1/messages: one call
+200 OK, application/json
+{"id":"msg-ID0","type":"message","role":"assistant","model":"qwen4-35b-a3b","content":[{"type":"thinking","thinking":"Two files.","signature":"tt1."},{"type":"text","text":"I'll look at \"é\"."},{"type":"tool_use","id":"toolu-ID1","name":"read_file","input":{"path":"x.rs"}}],"stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":196,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":36}}
+
+### /v1/messages: one call, streamed
+200 OK, text/event-stream
+event: message_start
+data: {"type":"message_start","message":{"id":"msg-ID0","type":"message","role":"assistant","model":"qwen4-35b-a3b","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":196,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Two"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":" files"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"."}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"tt1."}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"I"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"'ll"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" look"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" at"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" \""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"é"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"\"."}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu-ID1","name":"read_file","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\": \"x.rs\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":2}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":196,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":36}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+### /v1/messages: a text
+200 OK, application/json
+{"id":"msg-ID0","type":"message","role":"assistant","model":"qwen4-35b-a3b","content":[{"type":"thinking","thinking":"Hm.","signature":"tt1."},{"type":"text","text":"I'll look at \"é\"."}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":24,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":11}}
+
+### /v1/messages: a text, streamed
+200 OK, text/event-stream
+event: message_start
+data: {"type":"message_start","message":{"id":"msg-ID0","type":"message","role":"assistant","model":"qwen4-35b-a3b","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":24,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"H"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"m"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"."}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"tt1."}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"I"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"'ll"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" look"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" at"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" \""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"é"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"\"."}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":24,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":11}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+### /v1/messages: cut short
+200 OK, application/json
+{"id":"msg-ID0","type":"message","role":"assistant","model":"qwen4-35b-a3b","content":[{"type":"thinking","thinking":"Hm.","signature":"tt1."},{"type":"text","text":"I'll look at \"é\"."}],"stop_reason":"max_tokens","stop_sequence":null,"usage":{"input_tokens":24,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":11}}
+
+### /v1/messages: cut short, streamed
+200 OK, text/event-stream
+event: message_start
+data: {"type":"message_start","message":{"id":"msg-ID0","type":"message","role":"assistant","model":"qwen4-35b-a3b","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":24,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"H"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"m"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"."}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"tt1."}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"I"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"'ll"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" look"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" at"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" \""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"é"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"\"."}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"max_tokens","stop_sequence":null},"usage":{"input_tokens":24,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":11}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+### /v1/messages: its own option
+200 OK, application/json
+{"id":"msg-ID0","type":"message","role":"assistant","model":"qwen4-35b-a3b","content":[{"type":"thinking","thinking":"","signature":"tt1.SG0u"},{"type":"text","text":"I'll look at \"é\"."}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":24,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":11}}
+
+### /v1/messages: its own option, streamed
+200 OK, text/event-stream
+event: message_start
+data: {"type":"message_start","message":{"id":"msg-ID0","type":"message","role":"assistant","model":"qwen4-35b-a3b","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":24,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"tt1.SG0u"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"I"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"'ll"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" look"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" at"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" \""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"é"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"\"."}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":24,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":11}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+### /v1/messages: failed
+500 Internal Server Error, application/json
+{"type":"error","error":{"type":"api_error","message":"device: the tile hung"}}
+
+### /v1/messages: failed, streamed
+200 OK, text/event-stream
+event: message_start
+data: {"type":"message_start","message":{"id":"msg-ID0","type":"message","role":"assistant","model":"qwen4-35b-a3b","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":24,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"H"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"m"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"."}}
+
+event: error
+data: {"type":"error","error":{"type":"api_error","message":"device: the tile hung"}}
+
+### /v1/messages: a stop string
+200 OK, application/json
+{"id":"msg-ID0","type":"message","role":"assistant","model":"qwen4-35b-a3b","content":[{"type":"thinking","thinking":"Hm.","signature":"tt1."},{"type":"text","text":"I'll "}],"stop_reason":"stop_sequence","stop_sequence":"look","usage":{"input_tokens":24,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":7}}
+
+### /v1/messages: a stop string, streamed
+200 OK, text/event-stream
+event: message_start
+data: {"type":"message_start","message":{"id":"msg-ID0","type":"message","role":"assistant","model":"qwen4-35b-a3b","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":24,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"H"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"m"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"."}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"tt1."}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"I"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"'l"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"l "}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"stop_sequence","stop_sequence":"look"},"usage":{"input_tokens":24,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":7}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+### /v1/completions {} Says(Stop)
+200 OK, application/json
+{"id":"cmpl-ID0","object":"text_completion","created":0,"model":"smollm2-1.7b-instruct","choices":[{"index":0,"text":"I'll look at \"é\".","logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens":7,"total_tokens":9}}
+
+### /v1/completions {"stream":true} Says(Stop)
+200 OK, text/event-stream
+data: {"id":"cmpl-ID0","object":"text_completion","created":0,"model":"smollm2-1.7b-instruct","choices":[{"index":0,"text":"I","logprobs":null,"finish_reason":null}]}
+
+data: {"id":"cmpl-ID0","object":"text_completion","created":0,"model":"smollm2-1.7b-instruct","choices":[{"index":0,"text":"'ll","logprobs":null,"finish_reason":null}]}
+
+data: {"id":"cmpl-ID0","object":"text_completion","created":0,"model":"smollm2-1.7b-instruct","choices":[{"index":0,"text":" look","logprobs":null,"finish_reason":null}]}
+
+data: {"id":"cmpl-ID0","object":"text_completion","created":0,"model":"smollm2-1.7b-instruct","choices":[{"index":0,"text":" at","logprobs":null,"finish_reason":null}]}
+
+data: {"id":"cmpl-ID0","object":"text_completion","created":0,"model":"smollm2-1.7b-instruct","choices":[{"index":0,"text":" \"","logprobs":null,"finish_reason":null}]}
+
+data: {"id":"cmpl-ID0","object":"text_completion","created":0,"model":"smollm2-1.7b-instruct","choices":[{"index":0,"text":"é","logprobs":null,"finish_reason":null}]}
+
+data: {"id":"cmpl-ID0","object":"text_completion","created":0,"model":"smollm2-1.7b-instruct","choices":[{"index":0,"text":"\".","logprobs":null,"finish_reason":null}]}
+
+data: {"id":"cmpl-ID0","object":"text_completion","created":0,"model":"smollm2-1.7b-instruct","choices":[{"index":0,"text":"","logprobs":null,"finish_reason":"stop"}]}
+
+data: [DONE]
+
+### /v1/completions {"stream":true,"stream_options":{"include_usage":true}} Says(Stop)
+200 OK, text/event-stream
+data: {"id":"cmpl-ID0","object":"text_completion","created":0,"model":"smollm2-1.7b-instruct","choices":[{"index":0,"text":"I","logprobs":null,"finish_reason":null}]}
+
+data: {"id":"cmpl-ID0","object":"text_completion","created":0,"model":"smollm2-1.7b-instruct","choices":[{"index":0,"text":"'ll","logprobs":null,"finish_reason":null}]}
+
+data: {"id":"cmpl-ID0","object":"text_completion","created":0,"model":"smollm2-1.7b-instruct","choices":[{"index":0,"text":" look","logprobs":null,"finish_reason":null}]}
+
+data: {"id":"cmpl-ID0","object":"text_completion","created":0,"model":"smollm2-1.7b-instruct","choices":[{"index":0,"text":" at","logprobs":null,"finish_reason":null}]}
+
+data: {"id":"cmpl-ID0","object":"text_completion","created":0,"model":"smollm2-1.7b-instruct","choices":[{"index":0,"text":" \"","logprobs":null,"finish_reason":null}]}
+
+data: {"id":"cmpl-ID0","object":"text_completion","created":0,"model":"smollm2-1.7b-instruct","choices":[{"index":0,"text":"é","logprobs":null,"finish_reason":null}]}
+
+data: {"id":"cmpl-ID0","object":"text_completion","created":0,"model":"smollm2-1.7b-instruct","choices":[{"index":0,"text":"\".","logprobs":null,"finish_reason":null}]}
+
+data: {"id":"cmpl-ID0","object":"text_completion","created":0,"model":"smollm2-1.7b-instruct","choices":[{"index":0,"text":"","logprobs":null,"finish_reason":"stop"}]}
+
+data: {"id":"cmpl-ID0","object":"text_completion","created":0,"model":"smollm2-1.7b-instruct","choices":[],"usage":{"prompt_tokens":2,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens":7,"total_tokens":9}}
+
+data: [DONE]
+
+### /v1/completions {"stream":true} Fails
+200 OK, text/event-stream
+data: {"id":"cmpl-ID0","object":"text_completion","created":0,"model":"smollm2-1.7b-instruct","choices":[{"index":0,"text":"I","logprobs":null,"finish_reason":null}]}
+
+data: {"id":"cmpl-ID0","object":"text_completion","created":0,"model":"smollm2-1.7b-instruct","choices":[{"index":0,"text":"'ll","logprobs":null,"finish_reason":null}]}
+
+data: {"id":"cmpl-ID0","object":"text_completion","created":0,"model":"smollm2-1.7b-instruct","choices":[{"index":0,"text":" look","logprobs":null,"finish_reason":null}]}
+
+data: {"error":{"message":"device: the tile hung","type":"server_error","param":null,"code":null}}
+
+data: [DONE]
+
+### /v1/completions {} Fails
+500 Internal Server Error, application/json
+{"error":{"message":"device: the tile hung","type":"server_error","param":null,"code":null}}
+
+### /v1/chat/completions refuses {"model":"gpt-5"}
+404 Not Found, application/json
+{"error":{"message":"the model `gpt-5` is not served here; this server serves `smollm2-1.7b-instruct`","type":"invalid_request_error","param":"model","code":"model_not_found"}}
+
+### /v1/chat/completions refuses {"model":null}
+400 Bad Request, application/json
+{"error":{"message":"the request body: missing field `model` at line 1 column 48","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/chat/completions refuses {"model":7}
+400 Bad Request, application/json
+{"error":{"message":"the request body: invalid type: integer `7`, expected a string at line 1 column 58","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/chat/completions refuses {"stream":"yes"}
+400 Bad Request, application/json
+{"error":{"message":"the request body: invalid type: string \"yes\", expected a boolean at line 1 column 95","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/chat/completions refuses {"temperature":-1}
+400 Bad Request, application/json
+{"error":{"message":"refused: a temperature of -1: a sampler's is finite and above zero (greedy decoding is `Sampler::Greedy`)","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/chat/completions refuses {"temperature":"hot"}
+400 Bad Request, application/json
+{"error":{"message":"the request body: invalid type: string \"hot\", expected f32 at line 1 column 100","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/chat/completions refuses {"top_p":0}
+400 Bad Request, application/json
+{"error":{"message":"top_p of 0: in (0, 1]","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/chat/completions refuses {"top_p":1.5}
+400 Bad Request, application/json
+{"error":{"message":"top_p of 1.5: in (0, 1]","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/chat/completions refuses {"n":2}
+400 Bad Request, application/json
+{"error":{"message":"one choice a request (n = 1)","type":"invalid_request_error","param":"n","code":"unsupported_parameter"}}
+
+### /v1/chat/completions refuses {"logprobs":true}
+400 Bad Request, application/json
+{"error":{"message":"log probabilities are not served yet","type":"invalid_request_error","param":"logprobs","code":"unsupported_parameter"}}
+
+### /v1/chat/completions refuses {"top_logprobs":3}
+400 Bad Request, application/json
+{"error":{"message":"log probabilities are not served yet","type":"invalid_request_error","param":"logprobs","code":"unsupported_parameter"}}
+
+### /v1/chat/completions refuses {"presence_penalty":0.5}
+400 Bad Request, application/json
+{"error":{"message":"presence_penalty of 0.5 is not served: only 0, which changes nothing","type":"invalid_request_error","param":"presence_penalty","code":"unsupported_parameter"}}
+
+### /v1/chat/completions refuses {"frequency_penalty":1}
+400 Bad Request, application/json
+{"error":{"message":"frequency_penalty of 1 is not served: only 0, which changes nothing","type":"invalid_request_error","param":"frequency_penalty","code":"unsupported_parameter"}}
+
+### /v1/chat/completions refuses {"repetition_penalty":1.1}
+400 Bad Request, application/json
+{"error":{"message":"repetition_penalty of 1.1 is not served: only 1, which changes nothing","type":"invalid_request_error","param":"repetition_penalty","code":"unsupported_parameter"}}
+
+### /v1/chat/completions refuses {"min_p":0.1}
+400 Bad Request, application/json
+{"error":{"message":"min_p of 0.1 is not served: only 0, which changes nothing","type":"invalid_request_error","param":"min_p","code":"unsupported_parameter"}}
+
+### /v1/chat/completions refuses {"max_tokens":0}
+400 Bad Request, application/json
+{"error":{"message":"max_tokens is at least 1","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/chat/completions refuses {"top_k":0}
+400 Bad Request, application/json
+{"error":{"message":"refused: a top_k of 0: at least 1","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/chat/completions refuses {"stop":7}
+400 Bad Request, application/json
+{"error":{"message":"the request body: data did not match any variant of untagged enum StopField at line 1 column 89","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/chat/completions refuses {"messages":[]}
+400 Bad Request, application/json
+{"error":{"message":"messages is empty","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/chat/completions refuses {"messages":null}
+400 Bad Request, application/json
+{"error":{"message":"the request body: missing field `messages` at line 1 column 33","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/chat/completions refuses {"messages":"Hi"}
+400 Bad Request, application/json
+{"error":{"message":"the request body: invalid type: string \"Hi\", expected a sequence at line 1 column 48","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/chat/completions refuses {"messages":[7]}
+400 Bad Request, application/json
+{"error":{"message":"a message is an object","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/chat/completions refuses {"messages":[{"content":"Hi"}]}
+400 Bad Request, application/json
+{"error":{"message":"a message has a `role`","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/chat/completions refuses {"messages":[{"role":"user","content":[{"type":"image_url","image_url":{}}]}]}
+400 Bad Request, application/json
+{"error":{"message":"a content part of type image_url: only text is served","type":"invalid_request_error","param":"messages","code":"unsupported_parameter"}}
+
+### /v1/chat/completions refuses {"messages":[{"role":"user","content":[{"text":"Hi"}]}]}
+400 Bad Request, application/json
+{"error":{"message":"a content part of type (none): only text is served","type":"invalid_request_error","param":"messages","code":"unsupported_parameter"}}
+
+### /v1/chat/completions refuses {"tool_choice":"maybe"}
+400 Bad Request, application/json
+{"error":{"message":"tool_choice \"maybe\": \"auto\", \"none\", \"required\" or a function by name","type":"invalid_request_error","param":"tool_choice","code":"unsupported_parameter"}}
+
+### /v1/chat/completions refuses {"tool_choice":{"type":"function"}}
+400 Bad Request, application/json
+{"error":{"message":"a tool_choice of a function has its name","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/chat/completions refuses {"tool_choice":{"type":"custom","name":"x"}}
+400 Bad Request, application/json
+{"error":{"message":"tool_choice {\"type\":\"custom\",\"name\":\"x\"}: \"auto\", \"none\", \"required\" or a function by name","type":"invalid_request_error","param":"tool_choice","code":"unsupported_parameter"}}
+
+### /v1/chat/completions refuses {"tool_choice":"required"}
+400 Bad Request, application/json
+{"error":{"message":"a reply of this model cannot be held to a call or a format","type":"invalid_request_error","param":"tool_choice","code":"unsupported_parameter"}}
+
+### /v1/chat/completions refuses {"response_format":{"type":"yaml"}}
+400 Bad Request, application/json
+{"error":{"message":"a response_format of type \"yaml\": text, json_object or json_schema","type":"invalid_request_error","param":"response_format","code":"unsupported_parameter"}}
+
+### /v1/chat/completions refuses {"response_format":{"type":"json_schema"}}
+400 Bad Request, application/json
+{"error":{"message":"response_format of type json_schema has a schema","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/chat/completions refuses {"response_format":{"type":"json_object"}}
+400 Bad Request, application/json
+{"error":{"message":"a reply of this model cannot be held to a call or a format","type":"invalid_request_error","param":"response_format","code":"unsupported_parameter"}}
+
+### /v1/chat/completions refuses {"response_format":"json"}
+400 Bad Request, application/json
+{"error":{"message":"a response_format of type null: text, json_object or json_schema","type":"invalid_request_error","param":"response_format","code":"unsupported_parameter"}}
+
+### /v1/chat/completions refuses {"messages":[{"role":"user","content":"word word word word word word word word word word word word word word word word word word word word word word w
+400 Bad Request, application/json
+{"error":{"message":"a prompt of 631 tokens: this model's context holds 512 positions","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}}
+
+### /v1/chat/completions refuses no JSON
+400 Bad Request, application/json
+{"error":{"message":"the request body: EOF while parsing an object at line 1 column 1","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/chat/completions refuses tools
+400 Bad Request, application/json
+{"error":{"message":"tool calls are not served for this model","type":"invalid_request_error","param":"tools","code":"unsupported_parameter"}}
+
+### /v1/chat/completions is no GET
+405 Method Not Allowed, application/json
+{"error":{"message":"/v1/chat/completions does not take a GET","type":"invalid_request_error","param":null,"code":"method_not_allowed"}}
+
+### /v1/responses refuses {"model":"gpt-5"}
+404 Not Found, application/json
+{"error":{"message":"the model `gpt-5` is not served here; this server serves `smollm2-1.7b-instruct`","type":"invalid_request_error","param":"model","code":"model_not_found"}}
+
+### /v1/responses refuses {"model":null}
+400 Bad Request, application/json
+{"error":{"message":"the request body: missing field `model` at line 1 column 59","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/responses refuses {"model":7}
+400 Bad Request, application/json
+{"error":{"message":"the request body: invalid type: integer `7`, expected a string at line 1 column 10","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/responses refuses {"stream":"yes"}
+400 Bad Request, application/json
+{"error":{"message":"the request body: invalid type: string \"yes\", expected a boolean at line 1 column 105","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/responses refuses {"temperature":-1}
+400 Bad Request, application/json
+{"error":{"message":"refused: a temperature of -1: a sampler's is finite and above zero (greedy decoding is `Sampler::Greedy`)","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/responses refuses {"temperature":"hot"}
+400 Bad Request, application/json
+{"error":{"message":"the request body: invalid type: string \"hot\", expected f32 at line 1 column 110","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/responses refuses {"top_p":0}
+400 Bad Request, application/json
+{"error":{"message":"top_p of 0: in (0, 1]","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/responses refuses {"top_p":1.5}
+400 Bad Request, application/json
+{"error":{"message":"top_p of 1.5: in (0, 1]","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/responses refuses {"max_output_tokens":0}
+400 Bad Request, application/json
+{"error":{"message":"max_tokens is at least 1","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/responses refuses {"top_logprobs":3}
+400 Bad Request, application/json
+{"error":{"message":"log probabilities are not served yet","type":"invalid_request_error","param":"logprobs","code":"unsupported_parameter"}}
+
+### /v1/responses refuses {"previous_response_id":"resp_1"}
+400 Bad Request, application/json
+{"error":{"message":"previous_response_id: no response is stored here, a request holds its whole conversation","type":"invalid_request_error","param":"previous_response_id","code":"unsupported_parameter"}}
+
+### /v1/responses refuses {"conversation":{"id":"c"}}
+400 Bad Request, application/json
+{"error":{"message":"conversation: no response is stored here, a request holds its whole conversation","type":"invalid_request_error","param":"conversation","code":"unsupported_parameter"}}
+
+### /v1/responses refuses {"background":true}
+400 Bad Request, application/json
+{"error":{"message":"background: no response is stored here, a request holds its whole conversation","type":"invalid_request_error","param":"background","code":"unsupported_parameter"}}
+
+### /v1/responses refuses {"text":{"format":{"type":"yaml"}}}
+400 Bad Request, application/json
+{"error":{"message":"a text.format of type \"yaml\": text, json_object or json_schema","type":"invalid_request_error","param":"text.format","code":"unsupported_parameter"}}
+
+### /v1/responses refuses {"text":{"format":{"type":"json_schema","schema":7}}}
+400 Bad Request, application/json
+{"error":{"message":"text.format of type json_schema has a schema","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/responses refuses {"tools":[{"type":"custom","name":"apply_patch"}]}
+400 Bad Request, application/json
+{"error":{"message":"a tool of type \"custom\": only functions are served","type":"invalid_request_error","param":"tools","code":"unsupported_parameter"}}
+
+### /v1/responses refuses {"tools":[{"type":"function"}]}
+400 Bad Request, application/json
+{"error":{"message":"a tool of type \"function\": only functions are served","type":"invalid_request_error","param":"tools","code":"unsupported_parameter"}}
+
+### /v1/responses refuses {"tools":[7]}
+400 Bad Request, application/json
+{"error":{"message":"a tool of type null: only functions are served","type":"invalid_request_error","param":"tools","code":"unsupported_parameter"}}
+
+### /v1/responses refuses {"tool_choice":{"type":"function"}}
+400 Bad Request, application/json
+{"error":{"message":"a tool_choice of a function has its name","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/responses refuses {"tool_choice":"maybe"}
+400 Bad Request, application/json
+{"error":{"message":"tool_choice \"maybe\": \"auto\", \"none\", \"required\" or a function by name","type":"invalid_request_error","param":"tool_choice","code":"unsupported_parameter"}}
+
+### /v1/responses refuses {"input":null}
+400 Bad Request, application/json
+{"error":{"message":"the request body: missing field `input` at line 1 column 75","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/responses refuses {"input":7}
+400 Bad Request, application/json
+{"error":{"message":"input is a string or a list of items","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/responses refuses {"input":[]}
+400 Bad Request, application/json
+{"error":{"message":"input is empty","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/responses refuses {"input":[7]}
+400 Bad Request, application/json
+{"error":{"message":"a message's role is user, assistant, system or developer, not (none)","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/responses refuses {"input":[{"type":"computer_call"}]}
+400 Bad Request, application/json
+{"error":{"message":"an item of type computer_call","type":"invalid_request_error","param":"input","code":"unsupported_parameter"}}
+
+### /v1/responses refuses {"input":[{"role":"critic","content":"Hi"}]}
+400 Bad Request, application/json
+{"error":{"message":"a message's role is user, assistant, system or developer, not critic","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/responses refuses {"input":[{"role":"assistant","content":"He"}]}
+400 Bad Request, application/json
+{"error":{"message":"a conversation ends with a message or a call's output: a reply begun by the client is not gone on with","type":"invalid_request_error","param":"input","code":"unsupported_parameter"}}
+
+### /v1/responses refuses {"input":[{"role":"user","content":7}]}
+400 Bad Request, application/json
+{"error":{"message":"a content is a string or a list of parts","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/responses refuses {"input":[{"role":"user","content":[{"type":"smell"}]}]}
+400 Bad Request, application/json
+{"error":{"message":"a content part of type smell","type":"invalid_request_error","param":"input","code":"unsupported_parameter"}}
+
+### /v1/responses refuses {"input":[{"role":"user","content":[{"type":"input_text"}]}]}
+400 Bad Request, application/json
+{"error":{"message":"a content part of type input_text","type":"invalid_request_error","param":"input","code":"unsupported_parameter"}}
+
+### /v1/responses refuses {"input":[{"role":"user","content":["Hi"]}]}
+400 Bad Request, application/json
+{"error":{"message":"a content part of type (none)","type":"invalid_request_error","param":"input","code":"unsupported_parameter"}}
+
+### /v1/responses refuses {"input":[{"type":"function_call","call_id":"c"}]}
+400 Bad Request, application/json
+{"error":{"message":"a function_call item has a string `name`","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/responses refuses {"input":[{"type":"function_call","name":"f","call_id":"c"}]}
+400 Bad Request, application/json
+{"error":{"message":"a function_call item has a string `arguments`","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/responses refuses {"input":[{"type":"function_call","name":"f","arguments":"{}"}]}
+400 Bad Request, application/json
+{"error":{"message":"a function_call item has a string `call_id`","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/responses refuses {"input":[{"type":"function_call_output","output":"x"}]}
+400 Bad Request, application/json
+{"error":{"message":"a function_call_output item has a string `call_id`","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/responses refuses {"input":"word word word word word word word word word word word word word word word word word word word word word word word word word word word word
+400 Bad Request, application/json
+{"error":{"message":"a prompt of 631 tokens: this model's context holds 512 positions","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}}
+
+### /v1/responses refuses no JSON
+400 Bad Request, application/json
+{"error":{"message":"the request body: EOF while parsing an object at line 1 column 1","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/responses is no GET
+405 Method Not Allowed, application/json
+{"error":{"message":"/v1/responses does not take a GET","type":"invalid_request_error","param":null,"code":"method_not_allowed"}}
+
+### /v1/messages refuses {"model":"gpt-5"}
+404 Not Found, application/json
+{"type":"error","error":{"type":"not_found_error","message":"the model `gpt-5` is not served here; this server serves `smollm2-1.7b-instruct`"}}
+
+### /v1/messages refuses {"model":null}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"the request body: missing field `model` at line 1 column 65"}}
+
+### /v1/messages refuses {"model":7}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"the request body: invalid type: integer `7`, expected a string at line 1 column 10"}}
+
+### /v1/messages refuses {"stream":"yes"}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"the request body: invalid type: string \"yes\", expected a boolean at line 1 column 111"}}
+
+### /v1/messages refuses {"temperature":-1}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"refused: a temperature of -1: a sampler's is finite and above zero (greedy decoding is `Sampler::Greedy`)"}}
+
+### /v1/messages refuses {"temperature":"hot"}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"the request body: invalid type: string \"hot\", expected f32 at line 1 column 116"}}
+
+### /v1/messages refuses {"top_p":0}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"top_p of 0: in (0, 1]"}}
+
+### /v1/messages refuses {"top_p":1.5}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"top_p of 1.5: in (0, 1]"}}
+
+### /v1/messages refuses {"max_tokens":0}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens is at least 1"}}
+
+### /v1/messages refuses {"output_config":{"format":{"type":"yaml"}}}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"a output_config.format of type \"yaml\": text, json_object or json_schema"}}
+
+### /v1/messages refuses {"tools":[{"type":"web_search_20250305","name":"web_search"}]}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"the tool web_search of type web_search_20250305: only tools the client runs are served"}}
+
+### /v1/messages refuses {"tool_choice":{"type":"tool"}}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"a tool_choice of a tool has its name"}}
+
+### /v1/messages refuses {"tool_choice":{"type":"maybe"}}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"tool_choice maybe: auto, any, tool or none"}}
+
+### /v1/messages refuses {"messages":[]}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"messages is empty"}}
+
+### /v1/messages refuses {"messages":[7]}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"a message's role is user, assistant or system, not (none)"}}
+
+### /v1/messages refuses {"messages":[{"content":"Hi"}]}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"a message's role is user, assistant or system, not (none)"}}
+
+### /v1/messages refuses {"messages":[{"role":"critic","content":"Hi"}]}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"a message's role is user, assistant or system, not critic"}}
+
+### /v1/messages refuses {"messages":[{"role":"assistant","content":"He"}]}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"a conversation ends with a user's message: a reply begun by the client is not gone on with"}}
+
+### /v1/messages refuses {"messages":[{"role":"user","content":7}]}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"a content is a string or a list of blocks"}}
+
+### /v1/messages refuses {"messages":[{"role":"user","content":[{"type":"smell"}]}]}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"a content block of type smell"}}
+
+### /v1/messages refuses {"messages":[{"role":"user","content":[{"type":"text"}]}]}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"a text block has a string `text`"}}
+
+### /v1/messages refuses {"messages":[{"role":"user","content":["Hi"]}]}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"a content block of type (none)"}}
+
+### /v1/messages refuses {"messages":[{"role":"user","content":[{"type":"tool_result","content":"x"}]}]}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"a tool_result block has a string `tool_use_id`"}}
+
+### /v1/messages refuses {"messages":[{"role":"user","content":[{"type":"tool_reference"}]}]}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"a tool_reference block has a string `tool_name`"}}
+
+### /v1/messages refuses {"messages":[{"role":"user","content":[{"type":"document","source":{"type":"text"}}]}]}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"a text block has a string `data`"}}
+
+### /v1/messages refuses {"messages":[{"role":"assistant","content":[{"type":"thinking"}]}]}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"a thinking block has a string `thinking`"}}
+
+### /v1/messages refuses {"messages":[{"role":"assistant","content":[{"type":"tool_use","name":"f"}]}]}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"a tool_use block has a string `id`"}}
+
+### /v1/messages refuses {"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t"}]}]}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"a tool_use block has a string `name`"}}
+
+### /v1/messages refuses {"system":7}
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"a content is a string or a list of blocks"}}
+
+### /v1/messages refuses {"messages":[{"role":"user","content":"word word word word word word word word word word word word word word word word word word word word word word w
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 631 tokens > 512 maximum"}}
+
+### /v1/messages refuses no JSON
+400 Bad Request, application/json
+{"type":"error","error":{"type":"invalid_request_error","message":"the request body: EOF while parsing an object at line 1 column 1"}}
+
+### /v1/messages is no GET
+405 Method Not Allowed, application/json
+{"error":{"message":"/v1/messages does not take a GET","type":"invalid_request_error","param":null,"code":"method_not_allowed"}}
+
+### /v1/completions refuses {"model":"gpt-5"}
+404 Not Found, application/json
+{"error":{"message":"the model `gpt-5` is not served here; this server serves `smollm2-1.7b-instruct`","type":"invalid_request_error","param":"model","code":"model_not_found"}}
+
+### /v1/completions refuses {"model":null}
+400 Bad Request, application/json
+{"error":{"message":"the request body: missing field `model` at line 1 column 18","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/completions refuses {"model":7}
+400 Bad Request, application/json
+{"error":{"message":"the request body: invalid type: integer `7`, expected a string at line 1 column 28","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/completions refuses {"stream":"yes"}
+400 Bad Request, application/json
+{"error":{"message":"the request body: invalid type: string \"yes\", expected a boolean at line 1 column 65","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/completions refuses {"temperature":-1}
+400 Bad Request, application/json
+{"error":{"message":"refused: a temperature of -1: a sampler's is finite and above zero (greedy decoding is `Sampler::Greedy`)","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/completions refuses {"temperature":"hot"}
+400 Bad Request, application/json
+{"error":{"message":"the request body: invalid type: string \"hot\", expected f32 at line 1 column 70","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/completions refuses {"top_p":0}
+400 Bad Request, application/json
+{"error":{"message":"top_p of 0: in (0, 1]","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/completions refuses {"top_p":1.5}
+400 Bad Request, application/json
+{"error":{"message":"top_p of 1.5: in (0, 1]","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/completions refuses {"echo":true}
+400 Bad Request, application/json
+{"error":{"message":"echo is not served","type":"invalid_request_error","param":"echo","code":"unsupported_parameter"}}
+
+### /v1/completions refuses {"suffix":"x"}
+400 Bad Request, application/json
+{"error":{"message":"suffix is not served","type":"invalid_request_error","param":"suffix","code":"unsupported_parameter"}}
+
+### /v1/completions refuses {"best_of":2}
+400 Bad Request, application/json
+{"error":{"message":"best_of is not served","type":"invalid_request_error","param":"best_of","code":"unsupported_parameter"}}
+
+### /v1/completions refuses {"prompt":["a","b"]}
+400 Bad Request, application/json
+{"error":{"message":"one prompt a request, as a string","type":"invalid_request_error","param":"prompt","code":"unsupported_parameter"}}
+
+### /v1/completions refuses {"prompt":[1,2]}
+400 Bad Request, application/json
+{"error":{"message":"one prompt a request, as a string","type":"invalid_request_error","param":"prompt","code":"unsupported_parameter"}}
+
+### /v1/completions refuses {"prompt":null}
+400 Bad Request, application/json
+{"error":{"message":"the request body: missing field `prompt` at line 1 column 33","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/completions refuses no JSON
+400 Bad Request, application/json
+{"error":{"message":"the request body: EOF while parsing an object at line 1 column 1","type":"invalid_request_error","param":null,"code":null}}
+
+### /v1/completions is no GET
+405 Method Not Allowed, application/json
+{"error":{"message":"/v1/completions does not take a GET","type":"invalid_request_error","param":null,"code":"method_not_allowed"}}
+
+### GET /health
+200 OK, text/plain; charset=utf-8
+ok
+
+### GET /v1/models
+200 OK, application/json
+{"object":"list","data":[{"id":"smollm2-1.7b-instruct","object":"model","created":0,"owned_by":"tt-serve","max_model_len":512}]}
+
+### GET /chat/completions
+404 Not Found, application/json
+{"error":{"message":"there is no /chat/completions here: OpenAI's clients take the base URL with its /v1, Anthropic's without","type":"invalid_request_error","param":null,"code":"unknown_url"}}
+
+### a count
+200 OK, application/json
+{"input_tokens":32}
+
+### the switch at /v1/chat/completions: {"model":"a-model"}
+503 Service Unavailable, application/json
+{"type":"error","error":{"type":"server_error","message":"/no/such/server: No such file or directory (os error 2)","param":null,"code":null}}
+
+### the switch at /v1/chat/completions: {"model":"a-model","stream":true}
+200 OK, text/event-stream
+: waiting for the model
+
+data: {"type":"error","error":{"type":"server_error","message":"/no/such/server: No such file or directory (os error 2)","param":null,"code":null}}
+
+### the switch at /v1/chat/completions: {"model":"gpt-5"}
+404 Not Found, application/json
+{"type":"error","error":{"type":"not_found_error","message":"model \"gpt-5\" is not served here; there are a-model","param":null,"code":null}}
+
+### the switch at /v1/responses: {"model":"a-model"}
+503 Service Unavailable, application/json
+{"type":"error","error":{"type":"server_error","message":"/no/such/server: No such file or directory (os error 2)","param":null,"code":null}}
+
+### the switch at /v1/responses: {"model":"a-model","stream":true}
+200 OK, text/event-stream
+event: keepalive
+data: {"type":"keepalive"}
+
+event: response.failed
+data: {"type":"response.failed","sequence_number":0,"response":{"id":"resp_0","object":"response","status":"failed","output":[],"error":{"code":"server_error","message":"/no/such/server: No such file or directory (os error 2)"}}}
+
+### the switch at /v1/responses: {"model":"gpt-5"}
+404 Not Found, application/json
+{"type":"error","error":{"type":"not_found_error","message":"model \"gpt-5\" is not served here; there are a-model","param":null,"code":null}}
+
+### the switch at /v1/messages: {"model":"a-model"}
+503 Service Unavailable, application/json
+{"type":"error","error":{"type":"server_error","message":"/no/such/server: No such file or directory (os error 2)","param":null,"code":null}}
+
+### the switch at /v1/messages: {"model":"a-model","stream":true}
+200 OK, text/event-stream
+event: ping
+data: {"type":"ping"}
+
+event: error
+data: {"type":"error","error":{"type":"api_error","message":"/no/such/server: No such file or directory (os error 2)"}}
+
+### the switch at /v1/messages: {"model":"gpt-5"}
+404 Not Found, application/json
+{"type":"error","error":{"type":"not_found_error","message":"model \"gpt-5\" is not served here; there are a-model","param":null,"code":null}}
+
+### the switch, stopping
+503 Service Unavailable, application/json
+{"type":"error","error":{"type":"server_error","message":"the server is stopping","param":null,"code":null}}
+
+### no key
+401 Unauthorized, application/json
+{"type":"error","error":{"type":"authentication_error","message":"this server asks for its API key","param":null,"code":"invalid_api_key"}}

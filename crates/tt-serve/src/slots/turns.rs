@@ -55,9 +55,7 @@ impl<D: SlotDecoder + ?Sized> Scheduler<'_, D> {
         // What the cache holds past `p.at` is this prompt's from here on, once the chunk is written.
         self.held[staging].truncate(p.at);
         let go_on = || !client.is_closed();
-        let read = self
-            .decoder
-            .chunk_while(staging, &tokens, p.at, last, &go_on);
+        let read = self.decoder.chunk(staging, &tokens, p.at, last, &go_on);
         let first = match read {
             Ok(Prompted::All(t)) => t,
             // Nobody waits for the rest, but the next may go on from what was read.
