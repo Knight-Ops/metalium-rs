@@ -1,11 +1,13 @@
 //! Explicit resident block-float storage. Conversion runs on Tensix; movers
 //! only transfer bytes. Logical values are decoded F32, not a Burn dtype.
 use crate::{
+    code::Programs,
     datapath,
-    sfpu::kernel,
+    matmul::{late_math, LateMath},
+    memo::KeptPrograms,
+    sfpu::kernel::{self, LayoutKey},
     tensor::{DramAlloc, DramTensor, Elem, Job, Pad, Placement, Result, Step, TensorError, Work},
 };
-use std::sync::Arc;
 use tt_isa::{
     backend::{self, Before, ConfigWords},
     cfg::generated::{alu, thcon},
@@ -146,7 +148,12 @@ fn transfer(range: DramRange, read: bool, offset: u64, l1: u64, bytes: u32) -> [
     ]
 }
 
-fn roles(layout: &kernel::Layout, format: BfpFormat, compress: bool) -> [Vec<Instruction>; 3] {
+fn roles(
+    layout: &kernel::Layout,
+    format: BfpFormat,
+    compress: bool,
+    late: LateMath,
+) -> [Vec<Instruction>; 3] {
     let s = layout.sems;
     let mut unpack = if compress {
         datapath::thread_config()
@@ -156,7 +163,7 @@ fn roles(layout: &kernel::Layout, format: BfpFormat, compress: bool) -> [Vec<Ins
     unpack.extend(datapath::clear_unpacker0_adcs());
     unpack.extend(sync::take(s.free, Before::UNPACKER));
     let mut words = ConfigWords::new();
-    let mut math = crate::matmul::conversion_math(compress);
+    let mut math = crate::matmul::conversion_math(compress, late);
     math.extend(sync::take(s.unpacked, Before::MATRIX));
     if compress {
         datapath::tile_unpack_config(&mut words, layout.a_at);
@@ -219,14 +226,15 @@ fn roles(layout: &kernel::Layout, format: BfpFormat, compress: bool) -> [Vec<Ins
     [unpack, math, pack]
 }
 
-fn kernel_step(layout: &kernel::Layout, roles: &Arc<[Vec<Instruction>; 3]>) -> Step {
-    Step::Kernel {
-        roles: roles.clone(),
-        init: layout.init.clone(),
-        mop: Box::new([None; 3]),
-        loops: Default::default(),
-        half: None,
-    }
+/// [`roles`] as a kernel's programs.
+fn programs(layout: &kernel::Layout, format: BfpFormat, compress: bool) -> Programs {
+    static KEPT: KeptPrograms<(LayoutKey, BfpFormat, bool, LateMath), Programs> =
+        KeptPrograms::new("BFP conversion programs");
+    let key = (layout.key(), format, compress, late_math());
+    KEPT.get_or_build(key, layout, |keep, k, layout| {
+        let &(_, format, compress, late) = k;
+        keep.plain(roles(layout, format, compress, late))
+    })
 }
 
 pub(crate) fn compress(
@@ -243,7 +251,7 @@ pub(crate) fn compress(
     }
     let layout = kernel::plan_layout(1, kernel::Operands::Unary)
         .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let roles = Arc::new(roles(&layout, format, true));
+    let programs = programs(&layout, format, true);
     let stored = TileFormat::new(format.l1_format());
     let out = BfpTensor {
         rows: input.rows,
@@ -264,7 +272,7 @@ pub(crate) fn compress(
                         tt_isa::dm::TILE_SLOT as u32,
                     )],
                 },
-                kernel_step(&layout, &roles),
+                Step::kernel(programs.clone(), layout.init.clone(), None),
                 Step::List {
                     what: "BFP pack scatter",
                     entries: vec![transfer(
@@ -289,7 +297,7 @@ pub(crate) fn expand(alloc: &mut DramAlloc, input: &BfpTensor) -> Result<Work> {
     let scratch = layout.b_at.expect("declared exponent and datum scratch");
     let values = TileFormat::new(input.format.l1_format()).data_offset();
     let exponents = scratch + values;
-    let roles = Arc::new(roles(&layout, input.format, false));
+    let programs = programs(&layout, input.format, false);
     let out = DramTensor::alloc(alloc, input.rows, input.cols)?;
     let chunk_bytes = 128 * input.format.l1_format().datum_bits() / 8;
     let mut jobs = Vec::new();
@@ -332,7 +340,7 @@ pub(crate) fn expand(alloc: &mut DramAlloc, input: &BfpTensor) -> Result<Work> {
                     ],
                 ],
             });
-            job.push(kernel_step(&layout, &roles));
+            job.push(Step::kernel(programs.clone(), layout.init.clone(), None));
             job.push(Step::List {
                 what: "BFP unpack scatter",
                 entries: vec![transfer(
@@ -396,7 +404,7 @@ mod tests {
         let layout = crate::sfpu::kernel::plan_layout(1, crate::sfpu::kernel::Operands::Unary);
         let layout = layout.unwrap();
         let clear = tt_isa::isa::generated::encode::zeroacc(3, 0, 0, 0).unwrap();
-        assert!(!roles(&layout, BfpFormat::Bfp8, true)[1].contains(&clear));
-        assert!(roles(&layout, BfpFormat::Bfp8, false)[1].contains(&clear));
+        assert!(!roles(&layout, BfpFormat::Bfp8, true, Default::default())[1].contains(&clear));
+        assert!(roles(&layout, BfpFormat::Bfp8, false, Default::default())[1].contains(&clear));
     }
 }

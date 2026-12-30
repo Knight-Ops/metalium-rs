@@ -6,9 +6,9 @@ use tt_isa::dm::{TILE_DATA, TILE_SLOT};
 use tt_isa::tile::L1Format;
 
 use super::raw::{plan_raw_slots, probing_raw, raw_tiles_needed};
-use super::{build_kernels, shape_error, slot};
+use super::{kernels, shape_error, slot};
 use crate::matmul::{self, Fidelity, OutputTile, SrcRoute, Staging};
-use crate::memo::PlannedMemo;
+use crate::memo::{Keep, KeptPrograms};
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::Broadcast;
 use crate::tensor::{Result, Step, TensorError};
@@ -254,6 +254,7 @@ pub(crate) fn decay_masks_code(skip_decay: bool) -> crate::code::Code {
 /// Build the 3-role program for K0a (`prep_g_beta`).
 #[allow(clippy::too_many_arguments)]
 fn prep_g_beta_step(
+    keep: &Keep,
     g_at: u64,
     beta_at: u64,
     beta_col_at: u64,
@@ -310,17 +311,12 @@ fn prep_g_beta_step(
         crate::code::check(&loops[t], roles[t].len() as u32)
             .map_err(|e| shape_error(format!("prep_g_beta role {t}: {e}")))?;
     }
-    Ok(Step::Kernel {
-        roles: Arc::new(roles),
-        init,
-        mop: Box::new([None; 3]),
-        loops: Arc::new(loops),
-        half: None,
-    })
+    Ok(Step::kernel(keep.programs((roles, loops)), init, None))
 }
 
 /// Build the 3-role program for K0b (`decay_masks`).
 fn decay_masks_step(
+    keep: &Keep,
     g_scan_at: u64,
     strict_at: u64,
     lower_at: u64,
@@ -368,18 +364,13 @@ fn decay_masks_step(
         crate::code::check(&loops[t], roles[t].len() as u32)
             .map_err(|e| shape_error(format!("decay_masks role {t}: {e}")))?;
     }
-    Ok(Step::Kernel {
-        roles: Arc::new(roles),
-        init,
-        mop: Box::new([None; 3]),
-        loops: Arc::new(loops),
-        half: None,
-    })
+    Ok(Step::kernel(keep.programs((roles, loops)), init, None))
 }
 
 /// Hardware L1 tile transpose (`kt` tiles from `src` to `dst`) via `unpack_src_transposed_config`
 /// (`Haloize_mode = 1`, TF32 matching `outer`'s `SrcRoute::Tf32FromFp32`) + `MOVA2D(move8_rows=1)`.
 fn transpose_kdt_step(
+    keep: &Keep,
     src_base: u64,
     dst_base: u64,
     kt: usize,
@@ -469,36 +460,31 @@ fn transpose_kdt_step(
         crate::code::check(&loops[t], roles[t].len() as u32)
             .map_err(|e| shape_error(format!("transpose_kdt role {t}: {e}")))?;
     }
-    Ok(Step::Kernel {
-        roles: Arc::new(roles),
-        init,
-        mop: Box::new([None; 3]),
-        loops: Arc::new(loops),
-        half: None,
-    })
+    Ok(Step::kernel(keep.programs((roles, loops)), init, None))
 }
 
-/// Build the 17 `col`-independent kernels for [`delta_blocks_raw`] (memoized once per
-/// `(tiles, route, fidelity, arena.end, probing_solve, probing_raw)`).
+/// The 17 kernels of [`delta_blocks_raw`] that no head's column is in.
 ///
 /// [`delta_blocks_raw`]: super::delta_blocks_raw
 fn raw_shared_kernels(
     [kt, vt]: [usize; 2],
     route: SrcRoute,
     fidelity: Fidelity,
+    skip_decay: bool,
 ) -> Result<Arc<Vec<Step>>> {
-    type Key = ([usize; 2], SrcRoute, Fidelity, bool, bool);
-    static MEMO: PlannedMemo<Key, Arc<Vec<Step>>> = PlannedMemo::new("raw delta block kernels");
-    let probes = (crate::sfpu::solve::probing(), probing_raw());
-    MEMO.get_or_try_build(([kt, vt], route, fidelity, probes.0, probes.1), || {
+    type Key = ([usize; 2], SrcRoute, Fidelity, bool);
+    static KEPT: KeptPrograms<Key, Arc<Vec<Step>>> = KeptPrograms::new("raw delta block kernels");
+    let key = ([kt, vt], route, fidelity, skip_decay);
+    KEPT.get_or_try_build(key, (), |keep, k, ()| {
+        let &([kt, vt], route, fidelity, skip_decay) = k;
         let at =
             plan_raw_slots([kt, vt]).ok_or_else(|| shape_error("a raw job does not fit L1"))?;
         crate::l1::note_planned_top(
             crate::l1::arena().base + raw_tiles_needed([kt, vt]) as u64 * TILE_SLOT,
         );
-        let skip_decay = probing_raw();
         let planned_1 = sk::plan_layout(1, sk::Operands::Binary).map_err(shape_error)?;
         let masks = decay_masks_step(
+            keep,
             at.g_scan,
             at.strict,
             at.lower,
@@ -522,14 +508,8 @@ fn raw_shared_kernels(
                 sems: planned.sems,
                 init: planned.init,
             };
-            let (roles, loops) = sk::roles_code(&layout, operands, &code);
-            Ok::<_, TensorError>(Step::Kernel {
-                roles: Arc::new(roles),
-                init: layout.init,
-                mop: Box::new([None; 3]),
-                loops: Arc::new(loops),
-                half: None,
-            })
+            let programs = keep.programs(sk::roles_code(&layout, operands, &code));
+            Ok::<_, TensorError>(Step::kernel(programs, layout.init, None))
         };
 
         let kbeta = sfpu_on(
@@ -602,10 +582,9 @@ fn raw_shared_kernels(
             },
         );
         let ap_mm = Step::Kernel {
-            roles: Arc::new(ap_roles),
+            programs: keep.plain(ap_roles),
             init: ap_layout.init,
             mop: Box::new(ap_mop),
-            loops: Default::default(),
             half: None,
         };
 
@@ -626,6 +605,7 @@ fn raw_shared_kernels(
             at.inner.p,
         )?;
         let kdt = transpose_kdt_step(
+            keep,
             at.kd_tmp,
             at.inner.kdt,
             kt,
@@ -634,27 +614,29 @@ fn raw_shared_kernels(
             planned_1.init.clone(),
         )?;
 
-        let inner = build_kernels([kt, vt], route, fidelity)?;
+        let inner = kernels([kt, vt], route, fidelity)?;
         let mut all = vec![masks, kbeta, rw, ru, qg, kd_tmp, ap_mm, mask_a, mask_p, kdt];
-        all.extend(inner);
+        all.extend(inner.iter().cloned());
         Ok(Arc::new(all))
     })
 }
 
-/// Build the full per-block kernel sequence for [`delta_blocks_raw`], sharing the 17
-/// `col`-independent kernels by `Arc` across all `col` values.
+/// The kernels of a block of [`delta_blocks_raw`], in order, for a head in column `col` of the tiles
+/// of `g` and `beta`: the first is that column's own, the others [`raw_shared_kernels`].
 ///
 /// [`delta_blocks_raw`]: super::delta_blocks_raw
-pub(super) fn build_raw_kernels(
+fn build_raw_kernels(
+    keep: &Keep,
     [kt, vt]: [usize; 2],
     col: u32,
     route: SrcRoute,
     fidelity: Fidelity,
+    skip_decay: bool,
 ) -> Result<Vec<Step>> {
     let at = plan_raw_slots([kt, vt]).ok_or_else(|| shape_error("a raw job does not fit L1"))?;
-    let skip_decay = probing_raw();
     let planned_1 = sk::plan_layout(1, sk::Operands::Binary).map_err(shape_error)?;
     let prep_g = prep_g_beta_step(
+        keep,
         at.g_tile,
         at.beta_tile,
         at.beta_col,
@@ -667,7 +649,7 @@ pub(super) fn build_raw_kernels(
         planned_1.init,
         skip_decay,
     )?;
-    let shared = raw_shared_kernels([kt, vt], route, fidelity)?;
+    let shared = raw_shared_kernels([kt, vt], route, fidelity, skip_decay)?;
     let mut all = Vec::with_capacity(1 + shared.len());
     all.push(prep_g);
     all.extend(shared.iter().cloned());
@@ -680,12 +662,12 @@ pub(super) fn raw_kernels(
     route: SrcRoute,
     fidelity: Fidelity,
 ) -> Result<Arc<Vec<Step>>> {
-    type Key = ([usize; 2], u32, SrcRoute, Fidelity, bool, bool);
-    static MEMO: PlannedMemo<Key, Arc<Vec<Step>>> =
-        PlannedMemo::new("raw delta block kernels by column");
-    let probes = (crate::sfpu::solve::probing(), probing_raw());
-    let key = (tiles, col, route, fidelity, probes.0, probes.1);
-    MEMO.get_or_try_build(key, || {
-        build_raw_kernels(tiles, col, route, fidelity).map(Arc::new)
+    type Key = ([usize; 2], u32, SrcRoute, Fidelity, bool);
+    static KEPT: KeptPrograms<Key, Arc<Vec<Step>>> =
+        KeptPrograms::new("raw delta block kernels by column");
+    let key = (tiles, col, route, fidelity, probing_raw());
+    KEPT.get_or_try_build(key, (), |keep, k, ()| {
+        let &(tiles, col, route, fidelity, skip_decay) = k;
+        build_raw_kernels(keep, tiles, col, route, fidelity, skip_decay).map(Arc::new)
     })
 }

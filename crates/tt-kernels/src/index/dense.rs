@@ -3,6 +3,8 @@
 use tt_isa::dm::{fill, op, record, TILE_DATA, TILE_SLOT};
 
 use super::select::SELECT_BATCHES;
+use crate::code::Programs;
+use crate::memo::KeptPrograms;
 use crate::tensor::{runs, DramTensor, Elem, Job, Pad, Result, Step, TensorError, TransferBatch};
 
 /// Tile columns a [`select_dense_jobs`] batch gathers: each pick's are one 2 KB read.
@@ -130,7 +132,7 @@ const DENSE_DST_ROWS: [u32; 2] = [0, crate::datapath::TILE_DST_ROWS];
 /// a slot each) and its rows (`rows`: row 0's first datum, `TILE_DATA` mod 64 as a slot's
 /// datums are in GDDR, so that each row's write has its two ends congruent mod 64; rows `128 w`
 /// bytes apart).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct DenseHalf {
     tiles: u64,
     rows: u64,
@@ -342,6 +344,22 @@ pub(super) fn dense_roles(
     Ok(code)
 }
 
+/// [`dense_roles`] as a kernel's programs.
+fn dense_programs(
+    w: usize,
+    half: DenseHalf,
+    sems: [tt_isa::sync::Semaphore; 2],
+    shift: usize,
+) -> Result<Programs> {
+    type Key = (usize, DenseHalf, [tt_isa::sync::Semaphore; 2], usize);
+    static KEPT: KeptPrograms<Key, Programs> = KeptPrograms::new("dense rows programs");
+    KEPT.get_or_try_build(
+        (w, half, sems, shift),
+        (),
+        |keep, (w, half, sems, shift), ()| Ok(keep.plain(dense_roles(*w, half, sems, *shift)?)),
+    )
+}
+
 /// `table`'s rows laid dense: `[table.rows, s]` slots, `s = ceil(tile columns / 32)`, row `r`'s
 /// 32-bit datums in order in the slots of tile row `r`, 1,024 each (row `r`'s tile column `j` at
 /// slot `j / 32`, datums `32 (j % 32)..`). Its whole tile columns, so the padding past
@@ -387,10 +405,8 @@ pub(super) fn dense_rows_jobs_shifted(
         TensorError::Shape("a dense rows copy: one tile column's two halves do not fit".into())
     })?;
     let ports = tt_isa::dram::PORTS as u32;
-    // The packer form's programs, a half and a width each, built once.
-    type Roles = std::sync::Arc<[Vec<tt_isa::isa::Instruction>; 3]>;
-    let mut programs: std::collections::BTreeMap<(usize, usize), Roles> = Default::default();
-    let no_loops: std::sync::Arc<[Vec<crate::code::Loop>; 3]> = Default::default();
+    // The packer form's programs, by half and width.
+    let mut programs: std::collections::BTreeMap<(usize, usize), Programs> = Default::default();
     let mut jobs = Vec::new();
     for unit in dense_blocks([rt, ct], units, wmax) {
         let mut job = Vec::new();
@@ -449,10 +465,10 @@ pub(super) fn dense_rows_jobs_shifted(
                     batches.push(TransferBatch { read, write });
                 }
                 DenseBuild::Packer => {
-                    let roles = match programs.get(&(h, w)) {
+                    let programs = match programs.get(&(h, w)) {
                         Some(r) => r.clone(),
                         None => {
-                            let r = std::sync::Arc::new(dense_roles(w, &half, &plan.sems, shift)?);
+                            let r = dense_programs(w, half, plan.sems, shift)?;
                             programs.insert((h, w), r.clone());
                             r
                         }
@@ -462,13 +478,7 @@ pub(super) fn dense_rows_jobs_shifted(
                             what: "rows laid dense",
                             entries: read,
                         },
-                        Step::Kernel {
-                            roles,
-                            init: plan.init.clone(),
-                            mop: Box::new([None; 3]),
-                            loops: no_loops.clone(),
-                            half: Some(h as u8),
-                        },
+                        Step::kernel(programs, plan.init.clone(), Some(h as u8)),
                         Step::List {
                             what: "rows laid dense",
                             entries: write,

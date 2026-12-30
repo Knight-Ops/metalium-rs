@@ -167,6 +167,7 @@ pub use pick_normalize::{
 };
 pub use product::{Operand, Product};
 pub(crate) use programs::{reduce_group, reduce_programs, sfpu_group, sfpu_programs};
+pub(crate) use reduce::{chunk_programs, Chunk};
 pub use reduce::{
     reduce_split_partials, reduce_splits, reduce_then_fits, sfpu_reduce, sfpu_reduce_then,
     sum_rows, ReduceThen, SPLIT_ROWS,
@@ -181,10 +182,10 @@ pub use row_normalize::{
     rms_divide, row_statistic_apply, row_statistic_apply_from, row_statistic_apply_grouped,
     RowSource,
 };
-pub(crate) use row_statistic::statistic_jobs;
 pub use row_statistic::{
     row_statistic_of_parts, row_statistic_parts, sfpu_rms, sfpu_rms_packed, sfpu_row_statistic,
 };
+pub(crate) use row_statistic::{statistic_jobs, statistic_programs, StatisticOf};
 pub use row_twins::packed_twin_writes;
 pub(crate) use row_twins::{scatter_one_row_into_runs, twin_one_row_scatters};
 pub use scan::sfpu_scan;

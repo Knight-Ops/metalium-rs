@@ -1,7 +1,5 @@
 //! Element-wise SFPU ops: operands, broadcasts, formats and jobs.
 
-use std::sync::Arc;
-
 use tt_isa::dm::record::TensorRef;
 use tt_isa::dm::{record, TILE_DATA};
 
@@ -11,6 +9,8 @@ use super::matmul_dram::batched::block_ref;
 use super::padding::Pad;
 use super::work::{Step, Work};
 use super::{DramTensor, Elem};
+use crate::code::Programs;
+use crate::memo::{KeptPrograms, Scalar};
 use crate::tile_op::distribute::Overlap;
 
 /// What an element-wise op ([`sfpu_eltwise`]) computes: a `crate::kind` or
@@ -22,6 +22,13 @@ pub struct Eltwise {
     /// A second immediate, for the kinds that take two (`CLAMP`'s bounds,
     /// `HARD_SIGMOID`'s slope and offset); `0.0` for the rest.
     pub scalar2: f32,
+}
+
+impl Eltwise {
+    /// The kind, and the numbers the caller gives it, as parts of a key.
+    pub(crate) fn key(self) -> (u32, Scalar, Scalar) {
+        (self.kind, self.scalar.into(), self.scalar2.into())
+    }
 }
 
 /// What an element-wise op is once its operands' shapes are read: its kind
@@ -248,7 +255,7 @@ pub fn probe_bf16_result(out: crate::sfpu::kernel::Out) {
 /// mover scatters the outputs (`record::WRITE_RUN`). `None` when the op has no
 /// SFPU program.
 ///
-/// The roles' programs are memoised by op, scalar and run length, so a
+/// The programs are kept by op, scalar and run length, so a
 /// model's repeated ops reuse them, and so does the program cache.
 #[allow(clippy::too_many_arguments)]
 pub fn sfpu_eltwise(
@@ -378,11 +385,15 @@ fn sfpu_divide(
     // actual unary/binary role signature never gathers or unpacks a C input.
     let layout = kernel::plan_layout(1, kernel::Operands::Ternary)
         .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let (operands, code) = ops::code2(op.kind, [op.scalar, op.scalar2]).expect("integer division");
-    let (roles, loops) =
-        kernel::roles_code_validated(&layout, operands, &code, true, kernel::Formats::FP32);
-    let roles = Arc::new(roles);
-    let loops = Arc::new(loops);
+    static KEPT: KeptPrograms<(u32, Scalar, Scalar), Programs> =
+        KeptPrograms::new("integer division programs");
+    let programs = KEPT.get_or_build(op.key(), &layout, |keep, &(kind, a, b), layout| {
+        let (operands, code) = ops::code2(kind, [a.get(), b.get()]).expect("integer division");
+        let formats = kernel::Formats::FP32;
+        keep.programs(kernel::roles_code_validated(
+            layout, operands, &code, true, formats,
+        ))
+    });
     let out = DramTensor::alloc_elem(alloc, a.rows, a.cols, Elem::I32)?;
     let [rt, ct] = a.grid();
     let ra = a.tensor_ref().encode();
@@ -440,13 +451,7 @@ fn sfpu_divide(
                 what: "integer division gather",
                 entries: gather,
             },
-            Step::Kernel {
-                roles: roles.clone(),
-                init: layout.init.clone(),
-                mop: Box::new([None; 3]),
-                loops: loops.clone(),
-                half: None,
-            },
+            Step::kernel(programs.clone(), layout.init.clone(), None),
             Step::List {
                 what: "checked integer division scatter",
                 entries: vec![

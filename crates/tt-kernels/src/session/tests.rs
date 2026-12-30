@@ -83,7 +83,6 @@ use super::segments::{control_segments, streaming_segments, transfer_segments};
 use super::{SessionError, Spread};
 use crate::runtime::{self, RunError};
 use crate::tensor::Step;
-use tt_isa::isa::Instruction;
 
 #[test]
 fn a_spread_gives_an_op_between_one_unit_and_all_of_them() {
@@ -105,8 +104,19 @@ fn a_spread_gives_an_op_between_one_unit_and_all_of_them() {
         assert_eq!(work(64, 2).units_for(64 * 5, units), 5.min(units));
     }
 }
-use std::sync::Arc;
+use crate::code::{LoopedRoles, Programs};
 use tt_isa::dm::{op, LIST_MAX};
+
+/// A hand-made kernel's programs.
+fn once(roles: LoopedRoles) -> Programs {
+    Programs::once(roles)
+}
+
+/// A kernel whose unpack role is `words` `NOP`s.
+fn nops(words: usize) -> Programs {
+    let unpack = vec![tt_isa::sfpu::nop(); words];
+    once(([unpack, Vec::new(), Vec::new()], Default::default()))
+}
 
 fn list(n: usize, tag: u32) -> Step {
     Step::List {
@@ -142,13 +152,7 @@ fn capture_rebases_headers_without_treating_tensor_payloads_as_commands() {
 
 #[test]
 fn compute_without_a_resident_ownership_region_is_rejected() {
-    let kernel = |words| Step::Kernel {
-        roles: Arc::new([vec![tt_isa::sfpu::nop(); words], Vec::new(), Vec::new()]),
-        init: Vec::new(),
-        mop: Box::new([None; 3]),
-        loops: Default::default(),
-        half: None,
-    };
+    let kernel = |words| Step::kernel(nops(words), Vec::new(), None);
     let cache = tt_isa::l1::PROGRAM_CACHE.len();
     let message = |steps| match streaming_segments(steps, cache) {
         Err(crate::tensor::TensorError::Shape(message)) => message,
@@ -196,7 +200,7 @@ fn transfers_are_kernelless_packets_that_pass_the_ownership_rules() {
         ]);
         assert_eq!(segments.len(), 1, "both fit one packet");
         let packet = &segments[0];
-        assert!(packet.streaming && packet.kernels.is_empty() && packet.kernel_roles.is_empty());
+        assert!(packet.streaming && packet.kernels.is_empty() && packet.programs.is_empty());
         assert_eq!(packet.steps, 2);
         assert_eq!(packet.entries[0][3], depth as u32);
         assert_eq!(
@@ -399,13 +403,11 @@ fn streaming_launches_scale_with_regions_and_serialize_slot_reuse() {
         let mut steps = Vec::new();
         for index in 0..super::GROUP_MAX + 3 {
             steps.push(list(1, 1));
-            steps.push(Step::Kernel {
-                roles: Arc::new([Vec::new(), Vec::new(), Vec::new()]),
-                init: Vec::new(),
-                mop: Box::new([None; 3]),
-                loops: Default::default(),
-                half: (capacity == 2).then_some((index % 2) as u8),
-            });
+            steps.push(Step::kernel(
+                once(Default::default()),
+                Vec::new(),
+                (capacity == 2).then_some((index % 2) as u8),
+            ));
             steps.push(Step::List {
                 what: "scatter",
                 entries: vec![[op::WRITE, 0, 0, 0, 0, 0, 0, 0]],
@@ -431,14 +433,14 @@ fn streaming_launches_scale_with_regions_and_serialize_slot_reuse() {
                 .filter(|entry| entry[0] == op::RELEASED)
                 .map(|entry| [entry[1], entry[2]])
                 .collect();
-            let batches = region.kernel_roles.len();
+            let batches = region.programs.len();
             assert_eq!(waits.len(), batches.saturating_sub(capacity));
             for (index, wait) in waits.into_iter().enumerate() {
                 assert_eq!(wait, [index as u32 + 1, 0]);
             }
         }
-        assert_eq!(regions[0].kernel_roles.len(), super::GROUP_MAX);
-        assert_eq!(regions[1].kernel_roles.len(), 3);
+        assert_eq!(regions[0].programs.len(), super::GROUP_MAX);
+        assert_eq!(regions[1].programs.len(), 3);
     }
 }
 
@@ -472,13 +474,7 @@ fn a_sender_s_refill_waits_for_its_send_and_not_for_that_batch_s_results() {
                     what: "gather",
                     entries: strips.flat_map(refill).collect(),
                 },
-                Step::Kernel {
-                    roles: Arc::new([Vec::new(), Vec::new(), Vec::new()]),
-                    init: Vec::new(),
-                    mop: Box::new([None; 3]),
-                    loops: Default::default(),
-                    half: Some((c % 2) as u8),
-                },
+                Step::kernel(once(Default::default()), Vec::new(), Some((c % 2) as u8)),
                 Step::List {
                     what: "scatter",
                     entries: scatter,
@@ -552,13 +548,7 @@ fn slot_reuse_waits_for_release_only_where_a_gather_meets_a_scatter() {
             what: "gather",
             entries: vec![[op::READ, 0, 0, 0, input, 4096, 0, 0]],
         };
-        let kernel = Step::Kernel {
-            roles: Arc::new([Vec::new(), Vec::new(), Vec::new()]),
-            init: Vec::new(),
-            mop: Box::new([None; 3]),
-            loops: Default::default(),
-            half: None,
-        };
+        let kernel = Step::kernel(once(Default::default()), Vec::new(), None);
         let scatter = Step::List {
             what: "scatter",
             entries: vec![[op::WRITE, 0, 0, 0, output, 4096, 0, 0]],
@@ -609,13 +599,7 @@ fn slot_reuse_waits_for_release_only_where_a_gather_meets_a_scatter() {
 #[test]
 fn streamed_packet_words_are_pinned() {
     use std::fmt::Write;
-    let kernel = |half: Option<u8>| Step::Kernel {
-        roles: Arc::new([Vec::new(), Vec::new(), Vec::new()]),
-        init: Vec::new(),
-        mop: Box::new([None; 3]),
-        loops: Default::default(),
-        half,
-    };
+    let kernel = |half: Option<u8>| Step::kernel(once(Default::default()), Vec::new(), half);
     let block = |input: u32, output: u32, half: Option<u8>| {
         [
             Step::List {
@@ -713,23 +697,17 @@ fn separate_lists_share_one_with_a_wait_between_them() {
     let segs = control_segments(vec![list(2, 1), list(1, 2)]);
     assert_eq!(segs.len(), 1);
     assert_eq!(ops(&segs[0]), [op::READ, op::READ, op::WAIT, op::READ]);
-    assert!(segs[0].kernels.is_empty() && segs[0].roles.is_none());
+    assert!(segs[0].kernels.is_empty() && segs[0].programs.is_empty());
 }
 
 #[test]
 fn a_kernel_needs_no_wait_on_either_side_and_blocks_reuse_its_programs() {
-    let roles = Arc::new([Vec::new(), Vec::new(), Vec::new()]);
+    let programs = once(Default::default());
     let (_, init) = crate::matmul::MatmulSemaphores::alone();
     let block = || {
         vec![
             list(2, 1),
-            Step::Kernel {
-                roles: roles.clone(),
-                init: init.clone(),
-                mop: Box::new([None; 3]),
-                loops: Default::default(),
-                half: None,
-            },
+            Step::kernel(programs.clone(), init.clone(), None),
             list(1, 2),
         ]
     };
@@ -754,20 +732,16 @@ fn a_kernel_needs_no_wait_on_either_side_and_blocks_reuse_its_programs() {
 
 #[test]
 fn kernels_of_different_programs_share_a_list_when_resident() {
-    let a = Arc::new([vec![tt_isa::sfpu::nop()], Vec::new(), Vec::new()]);
-    let b = Arc::new([vec![tt_isa::sfpu::nop(); 2], Vec::new(), Vec::new()]);
+    let a = nops(1);
+    let b = nops(2);
     let (_, init) = crate::matmul::MatmulSemaphores::alone();
-    let k = |roles: &Arc<[Vec<Instruction>; 3]>, init: &Vec<runtime::SemaphoreInit>| Step::Kernel {
-        roles: roles.clone(),
-        init: init.clone(),
-        mop: Box::new([None; 3]),
-        loops: Default::default(),
-        half: None,
+    let k = |programs: &Programs, init: &Vec<runtime::SemaphoreInit>| {
+        Step::kernel(programs.clone(), init.clone(), None)
     };
     let segs = control_segments(vec![k(&a, &init), list(1, 1), k(&b, &init), k(&a, &init)]);
     assert_eq!(segs.len(), 1, "every program is resident: one list");
     assert!(segs[0].resident);
-    assert_eq!(segs[0].kernel_roles.len(), 3);
+    assert_eq!(segs[0].programs.len(), 3);
     // Two distinct program sets, counted once each.
     assert_eq!(segs[0].resident_bytes, 4 + 8);
     // Other semaphore starting values: another setup, so another list.
@@ -779,21 +753,14 @@ fn kernels_of_different_programs_share_a_list_when_resident() {
 #[test]
 fn programs_too_large_to_cache_take_the_fixed_slots_one_set_per_list() {
     let words = (tt_isa::l1::PROGRAM_CACHE.len() / 2 / 4 + 1) as usize;
-    let big = |n| Arc::new([vec![tt_isa::sfpu::nop(); n], Vec::new(), Vec::new()]);
-    let (a, b) = (big(words), big(words + 1));
+    let (a, b) = (nops(words), nops(words + 1));
     let (_, init) = crate::matmul::MatmulSemaphores::alone();
-    let k = |roles: &Arc<[Vec<Instruction>; 3]>| Step::Kernel {
-        roles: roles.clone(),
-        init: init.clone(),
-        mop: Box::new([None; 3]),
-        loops: Default::default(),
-        half: None,
-    };
+    let k = |programs: &Programs| Step::kernel(programs.clone(), init.clone(), None);
     let segs = control_segments(vec![k(&a), k(&a), k(&b)]);
     assert_eq!(segs.len(), 2);
     assert!(!segs[0].resident && segs[0].kernels.len() == 2);
     // A resident kernel does not join a fixed-slot list either.
-    let small = Arc::new([vec![tt_isa::sfpu::nop()], Vec::new(), Vec::new()]);
+    let small = nops(1);
     assert_eq!(control_segments(vec![k(&a), k(&small)]).len(), 2);
 }
 
@@ -801,16 +768,10 @@ fn programs_too_large_to_cache_take_the_fixed_slots_one_set_per_list() {
 fn a_list_holds_no_more_resident_programs_than_the_cache() {
     // Each just under the admission bound: two fit the region, three do not.
     let words = (tt_isa::l1::PROGRAM_CACHE.len() / 2 / 4) as usize - 16;
-    let p = |n: usize| Arc::new([vec![tt_isa::sfpu::nop(); words - n], Vec::new(), Vec::new()]);
+    let p = |n: usize| nops(words - n);
     let (_, init) = crate::matmul::MatmulSemaphores::alone();
     let steps = (0..3)
-        .map(|n| Step::Kernel {
-            roles: p(n),
-            init: init.clone(),
-            mop: Box::new([None; 3]),
-            loops: Default::default(),
-            half: None,
-        })
+        .map(|n| Step::kernel(p(n), init.clone(), None))
         .collect();
     let segs = control_segments(steps);
     assert_eq!(

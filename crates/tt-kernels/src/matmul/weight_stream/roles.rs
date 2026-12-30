@@ -1,7 +1,7 @@
 //! The three role programs of one chunk of a streamed product.
 
 use super::{ROWS, WIDTH};
-use crate::code::Loop;
+use crate::code::{Loop, Programs};
 use crate::datapath::{config_program, thread_entry};
 use crate::loops::Item;
 use crate::matmul::items::{finish_output, out_format, out_tile};
@@ -10,6 +10,7 @@ use crate::matmul::subblocked::{reload_switch, src_set_ovrd};
 use crate::matmul::{
     math_prelude, Fidelity, LiveRows, MatmulSemaphores, Out, SrcRoute, TILE_DST_ROWS,
 };
+use crate::memo::KeptPrograms;
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::cfg::generated::{alu, thcon, thread};
 use tt_isa::dm::TILE_SLOT;
@@ -51,6 +52,7 @@ pub(super) struct ChunkCode {
     pub(super) last: Option<(Out, u64)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Sems {
     pub(super) pack: MatmulSemaphores,
     pub(super) cleared: Semaphore,
@@ -354,4 +356,24 @@ pub(super) fn chunk_roles(
         [unpack.ins, math.ins, pack],
         [unpack.loops, math.loops, Vec::new()],
     )
+}
+
+/// [`chunk_roles`] as a kernel's programs, or, with no chunk, a kernel of none ([`Probe::empty`]).
+///
+/// [`Probe::empty`]: super::Probe::empty
+pub(super) fn chunk_programs(
+    chunk: Option<ChunkCode>,
+    sems: Sems,
+    route: SrcRoute,
+    fidelity: Fidelity,
+) -> Programs {
+    type Key = (Option<ChunkCode>, Sems, SrcRoute, Fidelity);
+    static KEPT: KeptPrograms<Key, Programs> = KeptPrograms::new("weight-stream programs");
+    KEPT.get_or_build((chunk, sems, route, fidelity), (), |keep, key, ()| {
+        let (chunk, sems, route, fidelity) = key;
+        keep.programs(match chunk {
+            Some(code) => chunk_roles(code, sems, *route, *fidelity),
+            None => Default::default(),
+        })
+    })
 }

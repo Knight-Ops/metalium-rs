@@ -1,7 +1,5 @@
 //! The indices of each row's largest `k` values, and the ops that take them.
 
-use std::sync::Arc;
-
 use tt_isa::dm::{record, TILE_SLOT};
 
 use super::alloc::DramAlloc;
@@ -10,6 +8,9 @@ use super::padding::{OpPadding, Pad, PadNeed};
 use super::pick_normalize::{pick_normalize_fits, pick_normalize_jobs, PICK_NORMALIZE_TILES};
 use super::work::{runs, share_semaphore_init, Job, Step, Work};
 use super::{DramTensor, Elem};
+use crate::code::Programs;
+use crate::memo::KeptPrograms;
+use crate::sfpu::reduce::{Layout, LayoutKey};
 
 /// [`top_k_ids`]' padding rules. It reads only each row's first `cols` columns (a column past the
 /// end is the smallest key, never chosen) and computes the padding rows apart from the real ones,
@@ -35,24 +36,63 @@ pub const TOP_K_RUN_MAX: usize = 32;
 /// choice; a wider one's fold in levels first.
 pub const TOP_K_FAN_IN: usize = 64;
 
+/// What the tiles of one top-k job hold.
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+enum Of {
+    /// Each row's columns from `first` on, the row's last being `last`.
+    Columns { first: usize, last: usize },
+    /// Partials of each row.
+    Partials,
+}
+
+/// A top-k job's choice: the `k` best of row group `group`, written as a partial or as their indices.
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+struct Choice {
+    of: Of,
+    group: usize,
+    k: usize,
+    partial: bool,
+}
+
+/// `choice`'s programs over the tiles of `layout`.
+fn top_k_programs(choice: Choice, layout: &Layout) -> Programs {
+    static KEPT: KeptPrograms<(Choice, LayoutKey), Programs> = KeptPrograms::new("top-k programs");
+    KEPT.get_or_build((choice, layout.key()), layout, |keep, &(c, _), layout| {
+        use crate::sfpu::topk;
+        let (first, body) = match c.of {
+            Of::Columns { first, last } => (first, topk::accumulate(c.group, last, c.k)),
+            Of::Partials => (0, topk::accumulate_pairs(c.group, c.k)),
+        };
+        let finish = if c.partial {
+            topk::partial_finish(c.group, c.k)
+        } else {
+            topk::finish(c.group, c.k)
+        };
+        let outs = &[crate::sfpu::kernel::OUT_ROW];
+        let prologue = topk::prologue(first, c.k);
+        keep.programs(topk::roles(
+            layout, layout.per, &prologue, &body, &finish, outs,
+        ))
+    })
+}
+
 /// One top-k job: row group `g` of tile row `tr` (which holds `rows` rows) of `input`, its tiles
-/// `tiles`, through `prologue`, `body` a tile and `finish`, written to tile `(tr, at)` of `out`: the
+/// `tiles`, whose `k` best it keeps, written to tile `(tr, at)` of `out`: the
 /// whole tile where the tile row has one row group (four rows or fewer: the residency planner takes
-/// such writes as it takes any op's), otherwise only the group's rows of the left face, and with
-/// `both` of the right too (a partial's indices), each 256 bytes of face-rows.
+/// such writes as it takes any op's), otherwise only the group's rows of the left face, and of
+/// the right too for a `partial` (its indices), each 256 bytes of face-rows.
 #[allow(clippy::too_many_arguments)]
 fn top_k_job(
     input: &DramTensor,
     group: [usize; 3],
     tiles: std::ops::Range<usize>,
-    parts: [Vec<tt_isa::isa::Instruction>; 2],
-    finish: &crate::code::Code,
+    (of, k): (Of, usize),
     out: &DramTensor,
     at: usize,
-    both: bool,
+    partial: bool,
 ) -> Result<Job> {
     let arena = crate::l1::arena();
-    top_k_job_in(input, group, tiles, parts, finish, out, at, both, arena).map(|(job, _)| job)
+    top_k_job_in(input, group, tiles, (of, k), out, at, partial, arena).map(|(job, _)| job)
 }
 
 /// [`top_k_job`] with its slots planned in `arena`, and where they were placed: its input tiles
@@ -62,25 +102,23 @@ fn top_k_job_in(
     input: &DramTensor,
     [tr, g, rows]: [usize; 3],
     tiles: std::ops::Range<usize>,
-    [prologue, body]: [Vec<tt_isa::isa::Instruction>; 2],
-    finish: &crate::code::Code,
+    (of, k): (Of, usize),
     out: &DramTensor,
     at: usize,
-    both: bool,
+    partial: bool,
     arena: tt_isa::l1::Region,
-) -> Result<(Job, crate::sfpu::reduce::Layout)> {
-    use crate::sfpu::{reduce, topk};
+) -> Result<(Job, Layout)> {
+    use crate::sfpu::reduce;
     use tt_isa::dm::{op, TILE_DATA};
     let layout = reduce::plan_layout_in(1, tiles.len(), arena)
         .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let (roles, loops) = topk::roles(
-        &layout,
-        tiles.len(),
-        &prologue,
-        &body,
-        finish,
-        &[crate::sfpu::kernel::OUT_ROW],
-    );
+    let choice = Choice {
+        of,
+        group: g,
+        k,
+        partial,
+    };
+    let programs = top_k_programs(choice, &layout);
     let ict = input.grid()[1];
     let ri = input.tensor_ref().encode();
     let gather = vec![
@@ -116,7 +154,7 @@ fn top_k_job_in(
         ]
     } else {
         let to = out.tile(tr, at);
-        (0..if both { 2 } else { 1 })
+        (0..if partial { 2 } else { 1 })
             .map(|h| {
                 let face_rows =
                     TILE_DATA + (((4 * g / 16) * 2 + h) * 1024 + (4 * g % 16) * 64) as u64;
@@ -138,13 +176,7 @@ fn top_k_job_in(
             what: "top-k gather",
             entries: gather,
         },
-        Step::Kernel {
-            roles: Arc::new(roles),
-            init: layout.init.clone(),
-            mop: Box::new([None; 3]),
-            loops: Arc::new(loops),
-            half: None,
-        },
+        Step::kernel(programs, layout.init.clone(), None),
         Step::List {
             what: "top-k write",
             entries: write,
@@ -182,7 +214,6 @@ fn top_k_check(a: &DramTensor, k: usize) -> Result<()> {
 /// MoE's router made the residency planner's capture take minutes, `residency::assign`; its one job
 /// writes the whole tile.)
 pub fn top_k_ids(alloc: &mut DramAlloc, a: &DramTensor, k: usize) -> Result<Work> {
-    use crate::sfpu::topk;
     top_k_check(a, k)?;
     let ct = a.grid()[1];
     if ct > TOP_K_RUN_MAX {
@@ -196,17 +227,11 @@ pub fn top_k_ids(alloc: &mut DramAlloc, a: &DramTensor, k: usize) -> Result<Work
     let out = DramTensor::alloc_elem(alloc, a.rows, k, Elem::I32)?;
     let jobs = top_k_groups(a.rows)
         .map(|[tr, g, n]| {
-            let parts = [topk::prologue(0, k), topk::accumulate(g, a.cols - 1, k)];
-            top_k_job(
-                a,
-                [tr, g, n],
-                0..ct,
-                parts,
-                &topk::finish(g, k),
-                &out,
-                0,
-                false,
-            )
+            let of = Of::Columns {
+                first: 0,
+                last: a.cols - 1,
+            };
+            top_k_job(a, [tr, g, n], 0..ct, (of, k), &out, 0, false)
         })
         .collect::<Result<Vec<_>>>();
     let jobs = jobs?;
@@ -249,8 +274,10 @@ pub fn leave_out_rows(
     }
     let layout = choose::plan_layout_in(n, crate::l1::arena())
         .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let (roles, loops) = choose::roles(&layout, cols, k);
-    let (roles, loops) = (Arc::new(roles), Arc::new(loops));
+    static KEPT: KeptPrograms<(usize, usize), Programs> = KeptPrograms::new("choice programs");
+    let programs = KEPT.get_or_build((cols, k), &layout, |keep, &(cols, k), layout| {
+        keep.programs(choose::roles(layout, cols, k))
+    });
     let out = DramTensor {
         elem: Elem::Bool,
         placement: alloc.alloc_slots(rows * n, TILE_SLOT)?,
@@ -286,13 +313,7 @@ pub fn leave_out_rows(
                     what: "choice gather",
                     entries: gather,
                 },
-                Step::Kernel {
-                    roles: roles.clone(),
-                    init: layout.init.clone(),
-                    mop: Box::new([None; 3]),
-                    loops: loops.clone(),
-                    half: None,
-                },
+                Step::kernel(programs.clone(), layout.init.clone(), None),
                 Step::List {
                     what: "choice write",
                     entries: run(record::WRITE_RUN, &out, r, layout.out_at).to_vec(),
@@ -332,7 +353,6 @@ pub fn top_k_pick_normalize(
     eps: Option<f32>,
     scale: Option<f32>,
 ) -> Result<(Work, DramTensor)> {
-    use crate::sfpu::topk;
     top_k_check(select, k)?;
     source.expect("a pick's normalisation", Elem::F32)?;
     if [source.rows, source.cols] != [select.rows, select.cols]
@@ -353,16 +373,15 @@ pub fn top_k_pick_normalize(
     let out = DramTensor::alloc_elem(alloc, select.rows, k, Elem::F32)?;
     let job = {
         let arena = crate::l1::arena();
-        let parts = [
-            topk::prologue(0, k),
-            topk::accumulate(0, select.cols - 1, k),
-        ];
+        let of = Of::Columns {
+            first: 0,
+            last: select.cols - 1,
+        };
         let (mut job, layout) = top_k_job_in(
             select,
             [0, 0, select.rows],
             0..ct,
-            parts,
-            &topk::finish(0, k),
+            (of, k),
             &ids,
             0,
             false,
@@ -438,7 +457,6 @@ pub fn top_k_partials(
     k: usize,
     units: usize,
 ) -> Result<Work> {
-    use crate::sfpu::topk;
     top_k_check(a, k)?;
     let all = runs(a.grid()[1], units, TOP_K_RUN_MAX);
     let out = DramTensor::alloc(alloc, a.rows, 32 * all.len())?;
@@ -449,20 +467,11 @@ pub fn top_k_partials(
                 .map(move |(j, run)| ([tr, g, n], j, run.clone()))
         })
         .map(|(trg, j, run)| {
-            let parts = [
-                topk::prologue(32 * run.start, k),
-                topk::accumulate(trg[1], a.cols - 1, k),
-            ];
-            top_k_job(
-                a,
-                trg,
-                run,
-                parts,
-                &topk::partial_finish(trg[1], k),
-                &out,
-                j,
-                true,
-            )
+            let of = Of::Columns {
+                first: 32 * run.start,
+                last: a.cols - 1,
+            };
+            top_k_job(a, trg, run, (of, k), &out, j, true)
         })
         .collect::<Result<Vec<_>>>();
     let jobs = jobs?;
@@ -492,19 +501,7 @@ pub fn top_k_fold(alloc: &mut DramAlloc, partials: &DramTensor, k: usize) -> Res
                 .enumerate()
                 .map(move |(j, run)| (trg, j, run.clone()))
         })
-        .map(|(trg, j, run)| {
-            let parts = [topk::prologue(0, k), topk::accumulate_pairs(trg[1], k)];
-            top_k_job(
-                partials,
-                trg,
-                run,
-                parts,
-                &topk::partial_finish(trg[1], k),
-                &out,
-                j,
-                true,
-            )
-        })
+        .map(|(trg, j, run)| top_k_job(partials, trg, run, (Of::Partials, k), &out, j, true))
         .collect::<Result<Vec<_>>>();
     let jobs = jobs?;
     let desc = crate::graph::OpDesc::new("top-k fold", [partials], [&out]);
@@ -514,7 +511,6 @@ pub fn top_k_fold(alloc: &mut DramAlloc, partials: &DramTensor, k: usize) -> Res
 /// A wide row's top-k, its choice: each row's partials (at most [`TOP_K_FAN_IN`];
 /// [`top_k_fold`] makes fewer) merged, the `k` chosen indices ascending as an I32 `[rows, k]`.
 pub fn top_k_choose(alloc: &mut DramAlloc, partials: &DramTensor, k: usize) -> Result<Work> {
-    use crate::sfpu::topk;
     let pt = partials.grid()[1];
     if pt == 0 || pt > TOP_K_FAN_IN {
         return Err(TensorError::Shape(format!(
@@ -523,30 +519,40 @@ pub fn top_k_choose(alloc: &mut DramAlloc, partials: &DramTensor, k: usize) -> R
     }
     let out = DramTensor::alloc_elem(alloc, partials.rows, k, Elem::I32)?;
     let jobs = top_k_groups(partials.rows)
-        .map(|trg| {
-            let parts = [topk::prologue(0, k), topk::accumulate_pairs(trg[1], k)];
-            top_k_job(
-                partials,
-                trg,
-                0..pt,
-                parts,
-                &topk::finish(trg[1], k),
-                &out,
-                0,
-                false,
-            )
-        })
+        .map(|trg| top_k_job(partials, trg, 0..pt, (Of::Partials, k), &out, 0, false))
         .collect::<Result<Vec<_>>>();
     let jobs = jobs?;
     let desc = crate::graph::OpDesc::new("top-k choose", [partials], [&out]);
     Ok(Work { out, jobs, desc })
 }
 
+/// The programs of run `run` of `runs` of [`top_k_candidates`] over its `tiles` tiles at `layout`, `last`
+/// the last column of a row that ends within a tile.
+fn candidates_programs(
+    tiles: usize,
+    [run, runs]: [usize; 2],
+    last: Option<usize>,
+    layout: &Layout,
+) -> Programs {
+    type Key = (usize, [usize; 2], Option<usize>, LayoutKey);
+    static KEPT: KeptPrograms<Key, Programs> = KeptPrograms::new("candidate programs");
+    let key = (tiles, [run, runs], last, layout.key());
+    KEPT.get_or_build(key, layout, |keep, k, layout| {
+        use crate::sfpu::{candidates, topk};
+        let &(tiles, [run, runs], last, _) = k;
+        let body = candidates::accumulate(last, runs);
+        let finish = crate::code::Code::plain(candidates::finish());
+        let prologue = candidates::prologue(run);
+        let outs = &candidates::OUT_ROWS;
+        keep.programs(topk::roles(layout, tiles, &prologue, &body, &finish, outs))
+    })
+}
+
 /// Each row of the F32 `a` as short lists that mostly hold its largest elements and tell when they do
 /// ([`crate::sfpu::candidates`]): an F32 `[rows, WIDTH runs]`, a job a run of a tile row, each
 /// reading its tiles once. The result's padding is undefined.
 pub fn top_k_candidates(alloc: &mut DramAlloc, a: &DramTensor) -> Result<Work> {
-    use crate::sfpu::{candidates, reduce, topk};
+    use crate::sfpu::{candidates, reduce};
     use tt_isa::dm::{op, TILE_SLOT};
     // An entry's place in its run is eight bits of a word.
     const { assert!(TOP_K_RUN_MAX * candidates::KEEP <= 256) };
@@ -554,8 +560,6 @@ pub fn top_k_candidates(alloc: &mut DramAlloc, a: &DramTensor) -> Result<Work> {
     let [rt, ct] = a.grid();
     let runs = candidates::runs(ct, TOP_K_RUN_MAX);
     let last = (a.cols % 32 != 0).then_some(a.cols - 1);
-    let body = candidates::accumulate(last, runs);
-    let finish = crate::code::Code::plain(candidates::finish());
     let out = DramTensor::alloc(alloc, a.rows, candidates::WIDTH * runs)?;
     let job = |tr: usize, j: usize| -> Result<Job> {
         let mine: Vec<usize> = (0..)
@@ -565,9 +569,7 @@ pub fn top_k_candidates(alloc: &mut DramAlloc, a: &DramTensor) -> Result<Work> {
         let outs = candidates::OUT_ROWS.len();
         let layout = reduce::plan_layout(outs, mine.len().div_ceil(outs))
             .map_err(|e| TensorError::Shape(e.to_string()))?;
-        let prologue = candidates::prologue(j);
-        let outs = &candidates::OUT_ROWS;
-        let (roles, loops) = topk::roles(&layout, mine.len(), &prologue, &body, &finish, outs);
+        let programs = candidates_programs(mine.len(), [j, runs], last, &layout);
         let gather = mine.iter().enumerate().map(|(n, &t)| {
             let from = a.tile(tr, t);
             [
@@ -598,13 +600,7 @@ pub fn top_k_candidates(alloc: &mut DramAlloc, a: &DramTensor) -> Result<Work> {
                 what: "candidates gather",
                 entries: gather.collect(),
             },
-            Step::Kernel {
-                roles: Arc::new(roles),
-                init: layout.init.clone(),
-                mop: Box::new([None; 3]),
-                loops: Arc::new(loops),
-                half: None,
-            },
+            Step::kernel(programs, layout.init.clone(), None),
             Step::List {
                 what: "candidates write",
                 entries: vec![write, to[0], to[1]],

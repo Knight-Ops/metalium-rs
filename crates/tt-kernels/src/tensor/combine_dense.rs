@@ -1,14 +1,14 @@
 //! Each row's picked dense rows summed into one tiled result.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::btree_map::{BTreeMap, Entry};
 
 use tt_isa::dm::{record, TILE_DATA, TILE_SLOT};
-use tt_isa::isa::Instruction;
 
 use super::error::{Result, TensorError};
 use super::work::{runs, Job, Step};
 use super::{DramTensor, Elem};
+use crate::code::Programs;
+use crate::memo::KeptPrograms;
 
 #[cfg(test)]
 mod tests;
@@ -22,7 +22,7 @@ const COMBINE_PICK_ROW: u32 = crate::sfpu::kernel::B_ROW;
 
 /// A [`combine_dense_jobs`] control ([`probe_combine_dense`]): negative controls for its gate.
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CombineProbe {
     /// The op as built.
     Off = 0,
@@ -53,7 +53,7 @@ fn probing_combine() -> CombineProbe {
 /// One half of [`combine_dense_jobs`]' double-buffered staging: the picks' index tile, its
 /// columns laid as rows, the picks' rows (`rows`: the first datum of pick 0's block, `TILE_DATA`
 /// mod 64 as a dense slot's datums are) and the sums' output slots.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct CombineHalf {
     idx: u64,
     by_pick: u64,
@@ -147,6 +147,28 @@ pub(super) fn combine_width(k: usize) -> Option<(usize, CombinePlan)> {
     (1..=32)
         .rev()
         .find_map(|w| combine_plan(k, w).map(|p| (w, p)))
+}
+
+/// [`combine_roles`] as a kernel's programs.
+fn combine_programs(
+    k: usize,
+    w: usize,
+    half: CombineHalf,
+    sems: [tt_isa::sync::Semaphore; 4],
+    probe: CombineProbe,
+) -> Result<Programs> {
+    type Key = (
+        usize,
+        usize,
+        CombineHalf,
+        [tt_isa::sync::Semaphore; 4],
+        CombineProbe,
+    );
+    static KEPT: KeptPrograms<Key, Programs> = KeptPrograms::new("dense combine programs");
+    KEPT.get_or_try_build((k, w, half, sems, probe), (), |keep, key, ()| {
+        let (k, w, half, sems, probe) = key;
+        Ok(keep.programs(combine_roles(*k, *w, half, sems, *probe)?))
+    })
 }
 
 /// The role programs of one [`combine_dense_jobs`] block of `w` tile columns of `k` picks staged
@@ -397,8 +419,7 @@ pub(crate) fn combine_dense_jobs(
         ))
     })?;
     let probe = probing_combine();
-    // Each half's programs, a block width each, built once.
-    type Programs = (Arc<[Vec<Instruction>; 3]>, Arc<[Vec<crate::code::Loop>; 3]>);
+    // Each half's programs, a block width each.
     let mut programs: BTreeMap<(usize, usize), Programs> = BTreeMap::new();
     let ports = tt_isa::dram::PORTS as u32;
     let dense_ref = dense.tensor_ref().encode();
@@ -486,27 +507,16 @@ pub(crate) fn combine_dense_jobs(
                     ]
                 })
                 .collect();
-            let (roles, loops) = match programs.get(&(h, w)) {
-                Some(p) => p.clone(),
-                None => {
-                    let (code, loops) = combine_roles(k, w, half, &plan.sems, probe)?;
-                    let p = (Arc::new(code), Arc::new(loops));
-                    programs.insert((h, w), p.clone());
-                    p
-                }
+            let programs = match programs.entry((h, w)) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => e.insert(combine_programs(k, w, *half, plan.sems, probe)?),
             };
             job.extend([
                 Step::List {
                     what: "dense combine gather",
                     entries: gather,
                 },
-                Step::Kernel {
-                    roles,
-                    init: plan.init.clone(),
-                    mop: Box::new([None; 3]),
-                    loops,
-                    half: Some(h as u8),
-                },
+                Step::kernel(programs.clone(), plan.init.clone(), Some(h as u8)),
                 Step::List {
                     what: "dense combine scatter",
                     entries: scatter,

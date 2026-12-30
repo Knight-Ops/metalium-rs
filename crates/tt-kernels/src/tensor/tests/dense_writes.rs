@@ -197,7 +197,8 @@ fn dense_rows_writes_put_each_row_in_its_slot() {
                                 }
                             }
                         }
-                        (Step::Kernel { roles: dr, .. }, Step::Kernel { roles: tr, .. }) => {
+                        (Step::Kernel { programs: d, .. }, Step::Kernel { programs: t, .. }) => {
+                            let (dr, tr) = (d.roles(), t.roles());
                             let same = match how {
                                 super::RowsWrite::FaceRows => 3,
                                 super::RowsWrite::Untilize => 2,

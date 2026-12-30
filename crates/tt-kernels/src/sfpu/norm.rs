@@ -32,6 +32,7 @@ use super::reduce::{
     accumulate_rows, accumulate_squares, accumulate_squares_in_order, finish_rows, Axis, ReduceOp,
 };
 use super::{Format, LReg, LoopPolicy, Program};
+use crate::memo::Scalar;
 
 /// Most tiles a row may have: its slots fit the data arena and its role programs a program
 /// slot (gate below).
@@ -64,14 +65,41 @@ pub enum Statistic {
     L2Clip { eps: f32, scale: f32, cap: f32 },
 }
 
-impl Statistic {
-    /// What tells one statistic from another, bit for bit: the kind, then its constants.
-    pub(crate) fn key(&self) -> [u32; 4] {
-        match *self {
-            Statistic::Rms { eps } => [0, eps.to_bits(), 0, 0],
-            Statistic::L2Clip { eps, scale, cap } => {
-                [1, eps.to_bits(), scale.to_bits(), cap.to_bits()]
-            }
+/// A [`Statistic`] as a part of a key: its numbers by their bits.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum StatisticKey {
+    Rms {
+        eps: Scalar,
+    },
+    L2Clip {
+        eps: Scalar,
+        scale: Scalar,
+        cap: Scalar,
+    },
+}
+
+impl From<Statistic> for StatisticKey {
+    fn from(stat: Statistic) -> Self {
+        match stat {
+            Statistic::Rms { eps } => StatisticKey::Rms { eps: eps.into() },
+            Statistic::L2Clip { eps, scale, cap } => StatisticKey::L2Clip {
+                eps: eps.into(),
+                scale: scale.into(),
+                cap: cap.into(),
+            },
+        }
+    }
+}
+
+impl StatisticKey {
+    pub(crate) fn get(self) -> Statistic {
+        match self {
+            StatisticKey::Rms { eps } => Statistic::Rms { eps: eps.get() },
+            StatisticKey::L2Clip { eps, scale, cap } => Statistic::L2Clip {
+                eps: eps.get(),
+                scale: scale.get(),
+                cap: cap.get(),
+            },
         }
     }
 }

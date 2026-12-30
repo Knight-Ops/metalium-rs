@@ -95,7 +95,7 @@ pub(crate) fn select_add_rows_jobs(
             c_at: None,
             out_at: o_at,
         };
-        let (layout, roles, loops) = placed_run(add, slots, Formats::FP32)?;
+        let (layout, programs) = placed_run(add, slots, Formats::FP32)?;
         let mut job = Vec::new();
         for j in 0..n {
             // Index `j` is row `q` of its tile: the records read it at `(0, 0)` of the slot that
@@ -144,13 +144,7 @@ pub(crate) fn select_add_rows_jobs(
                     what: "select-add gather",
                     entries: gather,
                 },
-                Step::Kernel {
-                    roles: roles.clone(),
-                    init: layout.init.clone(),
-                    mop: Box::new([None; 3]),
-                    loops: loops.clone(),
-                    half: None,
-                },
+                Step::kernel(programs.clone(), layout.init.clone(), None),
                 Step::List {
                     what: "select-add scatter",
                     entries: scatter,

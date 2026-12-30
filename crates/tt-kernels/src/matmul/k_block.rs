@@ -65,7 +65,7 @@ pub fn packed_a_pairs_from(
 }
 
 /// Continuation state: the prior FP32 tile and the two-way reset/load handshake.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Reload {
     pub prior: u64,
     pub cleared: Semaphore,

@@ -61,7 +61,8 @@ use tt_isa::isa::generated::encode;
 use tt_isa::isa::Instruction;
 use tt_isa::numerics::stochastic::advance;
 
-use crate::code::Loop;
+use crate::code::{Code, Programs};
+use crate::memo::KeptPrograms;
 use crate::session::Session;
 use crate::sfpu::kernel::{plan_layout, roles_code, Layout, Operands, OUT_ROW};
 use crate::sfpu::{Format, LReg, Program};
@@ -212,7 +213,7 @@ pub fn tile_units(seed: u32, target: Target) -> Vec<u32> {
 }
 
 /// What a draw's tile kernel stores.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Output {
     /// F32 uniforms, `k 2^-23`.
     Unit,
@@ -263,42 +264,42 @@ pub fn math(output: Output) -> crate::code::Code {
 
 const _: () = assert!(RIGHT[5] == RIGHT[2]);
 
-/// A seeded kernel's role programs and block repeats, as `Step::Kernel` holds them.
-pub type SeededRoles = (Arc<[Vec<Instruction>; 3]>, Arc<[Vec<Loop>; 3]>);
-
-/// The kernel's role programs for one tile, before a seed is added.
+/// The kernel of one tile, before a seed is added.
 pub struct Kernel {
     pub layout: Layout,
-    roles: [Vec<Instruction>; 3],
-    loops: [Vec<Loop>; 3],
+    programs: Programs,
 }
 
 impl Kernel {
-    pub fn new(output: Output) -> Result<Kernel, TensorError> {
-        let layout =
-            plan_layout(1, Operands::Unary).map_err(|e| TensorError::Shape(e.to_string()))?;
-        let (roles, loops) = roles_code(&layout, Operands::Unary, &math(output));
-        Ok(Kernel {
-            layout,
-            roles,
-            loops,
+    pub fn new(output: Output) -> Result<Arc<Kernel>, TensorError> {
+        static KEPT: KeptPrograms<Output, Arc<Kernel>> = KeptPrograms::new("random programs");
+        KEPT.get_or_try_build(output, (), |keep, &output, ()| {
+            let layout =
+                plan_layout(1, Operands::Unary).map_err(|e| TensorError::Shape(e.to_string()))?;
+            let programs = keep.programs(roles_code(&layout, Operands::Unary, &math(output)));
+            Ok(Arc::new(Kernel { layout, programs }))
         })
     }
 
-    /// The roles with a seed directive at the head of the math role: the
+    /// The programs with a seed directive at the head of the math role: the
     /// firmware restarts the PRNG from `seed` before pushing the rest. The two
     /// directive words are carried as NOPs in the host's instruction list
     /// (`Instruction::new` with `NOP`'s definition) and are never pushed.
-    pub fn seeded(&self, seed: u32) -> SeededRoles {
-        let directive = seed_program(seed);
-        let words = directive.len() as u32;
-        let mut roles = self.roles.clone();
-        roles[1].splice(0..0, directive);
-        let mut loops = self.loops.clone();
-        for l in &mut loops[1] {
-            l.start += words;
-        }
-        (Arc::new(roles), Arc::new(loops))
+    ///
+    /// Every tile of every draw has a seed of its own, which comes back only where a draw is
+    /// repeated from the same base: only the math role is made anew, and few are kept.
+    pub fn seeded(&self, output: Output, seed: u32) -> Programs {
+        const MOST: usize = 256;
+        static KEPT: KeptPrograms<(Output, u32), Programs> =
+            KeptPrograms::bounded("seeded random programs", MOST);
+        KEPT.get_or_build(
+            (output, seed),
+            &self.programs,
+            |keep, &(_, seed), unseeded| {
+                let head = Code::plain(seed_program(seed).to_vec());
+                keep.with_math(unseeded, head.then(unseeded.code(1)))
+            },
+        )
     }
 }
 
@@ -383,7 +384,7 @@ impl<T: Transport> Session<T> {
         let layout = &kernel.layout;
         let mut jobs = Vec::with_capacity(rt * ct);
         for tile in 0..rt * ct {
-            let (roles, loops) = kernel.seeded(tile_seed(base, tile as u64, stream));
+            let programs = kernel.seeded(output, tile_seed(base, tile as u64, stream));
             // The kernel unpacks an A tile it does not use: gather the (still
             // unwritten) output tile, so the streaming credits stay balanced.
             let gather = vec![
@@ -419,13 +420,7 @@ impl<T: Transport> Session<T> {
                     what: "random gather",
                     entries: gather,
                 },
-                Step::Kernel {
-                    roles,
-                    init: layout.init.clone(),
-                    mop: Box::new([None; 3]),
-                    loops,
-                    half: None,
-                },
+                Step::kernel(programs, layout.init.clone(), None),
                 Step::List {
                     what: "random scatter",
                     entries: scatter,
@@ -717,13 +712,15 @@ mod tests {
     #[test]
     fn the_seed_directive_heads_only_the_math_role() {
         let k = Kernel::new(Output::Unit).unwrap();
-        let (roles, loops) = k.seeded(0xabcd_1234);
+        let seeded = k.seeded(Output::Unit, 0xabcd_1234);
+        let (roles, loops) = (seeded.roles(), seeded.loops());
+        let (plain, plain_loops) = (k.programs.roles(), k.programs.loops());
         assert_eq!(roles[1][0].word(), tt_isa::dataflow::SEED_DIRECTIVE);
         assert_eq!(roles[1][1].word(), 0xabcd_1234);
-        assert_eq!(roles[0], k.roles[0]);
-        assert_eq!(roles[2], k.roles[2]);
-        assert_eq!(roles[1].len(), k.roles[1].len() + 2);
-        for (a, b) in loops[1].iter().zip(&k.loops[1]) {
+        assert_eq!(roles[0], plain[0]);
+        assert_eq!(roles[2], plain[2]);
+        assert_eq!(roles[1].len(), plain[1].len() + 2);
+        for (a, b) in loops[1].iter().zip(&plain_loops[1]) {
             assert_eq!(a.start, b.start + 2);
         }
         let stored = crate::code::Code {

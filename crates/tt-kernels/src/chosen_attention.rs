@@ -22,11 +22,14 @@
 //! B's reads are spread over the steps between two tileizes ([`spread`]), since a step's reads run
 //! while the step before computes.
 
+use std::sync::Arc;
+
 use tt_isa::dm::{op, record, TILE_DATA, TILE_SLOT};
 use tt_isa::tile::L1Format;
 
-use crate::block_cache::{blocks_fit, kernel, read_blocks, sizes, tile_step, TILE_VALUES};
+use crate::block_cache::{blocks_fit, read_blocks, sizes, tile_step, TILE_VALUES};
 use crate::matmul::{self, Fidelity, LiveRows, OutputTile, Staging};
+use crate::memo::{Keep, KeptPrograms, Scalar};
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::{kind_sfpu, Broadcast};
 use crate::sfpu::reduce::{self, ReduceOp};
@@ -57,7 +60,7 @@ pub struct Shape {
 }
 
 /// A job's slots in the data arena.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 struct Slots {
     /// Two halves of a run's blocks as read: `nt` tiles' rows each. One, where two do not fit.
     raw: [u64; 2],
@@ -169,26 +172,50 @@ enum Part {
     Other,
 }
 
-/// The kernels of one head, memoised by the caller: they name only L1 addresses.
-#[allow(clippy::too_many_arguments)]
-fn build(
-    x: &Shape,
+/// What decides the kernels of a head: they name only L1 addresses.
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+struct HeadOf {
+    /// [`Shape::d`] and [`Shape::per`].
+    d: usize,
+    per: usize,
+    /// Tiles of the row's keys, and of a run's.
     kt: usize,
     nt: usize,
-    at: &Slots,
+    at: Slots,
     kv: Elem,
     fidelity: Fidelity,
     halves: usize,
-) -> Result<Vec<(Part, Step)>> {
+    scale: Scalar,
+}
+
+/// The kernels of one head.
+fn kernels(head: HeadOf) -> Result<Arc<Vec<(Part, Step)>>> {
+    static KEPT: KeptPrograms<HeadOf, Arc<Vec<(Part, Step)>>> =
+        KeptPrograms::new("chosen attention kernels");
+    KEPT.get_or_try_build(head, (), |keep, head, ()| build(keep, head).map(Arc::new))
+}
+
+fn build(keep: &Keep, head: &HeadOf) -> Result<Vec<(Part, Step)>> {
+    let &HeadOf {
+        d,
+        per,
+        kt,
+        nt,
+        ref at,
+        kv,
+        fidelity,
+        halves,
+        scale,
+    } = head;
     let route =
         crate::attention::kv_route(kv).ok_or_else(|| shape_error(format!("{kv:?} keys")))?;
-    let dt = x.d / 32;
+    let dt = d / 32;
     let datum = if kv == Elem::BF16 { 2 } else { 4 };
-    let pitch = x.d * datum;
+    let pitch = d * datum;
     let slot = |base: u64, n: usize| base + n as u64 * TILE_SLOT;
     let tile = |n: usize| at.tiles + n as u64 * route.b_slot();
-    let live = LiveRows::for_rows(x.per);
-    let rows = x.per as u32;
+    let live = LiveRows::for_rows(per);
+    let rows = per as u32;
     let live_rows = Scope::rows(rows);
     crate::l1::note_planned_top(crate::l1::arena().base + at.bytes);
     let product = |outputs: Vec<OutputTile>, shape: [usize; 3], transposed: bool| {
@@ -206,7 +233,7 @@ fn build(
                 ..matmul::KernelForm::PLAIN
             },
         );
-        Ok::<_, TensorError>(kernel((roles, Default::default()), layout.init))
+        Ok::<_, TensorError>(Step::kernel(keep.plain(roles), layout.init, None))
     };
     let each_over = |scope: Scope,
                      kind: u32,
@@ -225,8 +252,8 @@ fn build(
             out_at: out,
             ..planned
         };
-        let roles = sk::roles_code(&layout, operands, &code);
-        Ok::<_, TensorError>(kernel(roles, layout.init))
+        let programs = keep.programs(sk::roles_code(&layout, operands, &code));
+        Ok::<_, TensorError>(Step::kernel(programs, layout.init, None))
     };
     let each =
         |kind: u32, scalars: [f32; 2], bcast: Broadcast, n: usize, a: u64, b: u64, out: u64| {
@@ -249,10 +276,8 @@ fn build(
             )
             .ok_or_else(|| shape_error("a reduction's clamp is no exact kind"))?,
         );
-        Ok::<_, TensorError>(kernel(
-            reduce::roles_code(&layout, &inputs, &fin),
-            layout.init,
-        ))
+        let programs = keep.programs(reduce::roles_code(&layout, &inputs, &fin));
+        Ok::<_, TensorError>(Step::kernel(programs, layout.init, None))
     };
     let runs: Vec<(usize, usize)> = (0..kt.div_ceil(nt))
         .map(|b| (b * nt, nt.min(kt - b * nt)))
@@ -283,7 +308,7 @@ fn build(
             Part::Mask { b },
             each(
                 kind_sfpu::SCALE_MASK_FILL,
-                [x.scale, f32::NEG_INFINITY],
+                [scale.get(), f32::NEG_INFINITY],
                 Broadcast::Row,
                 n,
                 s,
@@ -430,7 +455,17 @@ pub fn attention_chosen(
     let (dt, kt) = (x.d / 32, n * x.block / 32);
     let (nt, halves, at) =
         plan(dt, kt, n, k.elem).ok_or_else(|| shape_error("a job does not fit L1"))?;
-    let steps = build(x, kt, nt, &at, k.elem, fidelity, halves)?;
+    let steps = kernels(HeadOf {
+        d: x.d,
+        per: x.per,
+        kt,
+        nt,
+        at,
+        kv: k.elem,
+        fidelity,
+        halves,
+        scale: x.scale.into(),
+    })?;
     let out = DramTensor::alloc(alloc, q.rows, q.cols)?;
     let ports = tt_isa::dram::PORTS as u32;
     // Row `p` of tile `j` of an index tensor, to the first rows of a slot's two upper faces.

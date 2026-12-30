@@ -92,10 +92,9 @@ pub fn jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Vec<
                 entries: gather,
             },
             Step::Kernel {
-                roles: code.roles,
+                programs: code.programs,
                 init: code.init,
                 mop: Box::new([None; 3]),
-                loops: code.loops,
                 half,
             },
             Step::List {
@@ -193,10 +192,9 @@ pub fn chunked_jobs(op: &TileOp, chunk: usize) -> Result<Vec<Job>> {
                 entries: gather,
             });
             steps.push(Step::Kernel {
-                roles: code.roles,
+                programs: code.programs,
                 init: code.init,
                 mop: Box::new([None; 3]),
-                loops: code.loops,
                 half: None,
             });
             let mut scatter = Vec::with_capacity(3);
@@ -883,10 +881,9 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
                     entries: gather,
                 },
                 Step::Kernel {
-                    roles: code.roles,
+                    programs: code.programs,
                     init: code.init,
                     mop: Box::new(code.mop),
-                    loops: code.loops,
                     half,
                 },
                 Step::List {

@@ -94,17 +94,29 @@ pub fn probe_late_math(nops: u32, clear: bool) {
     PROBE_CLEAR.store(clear, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// What [`probe_late_math`] asks of a conversion's math role: a part of the key of its programs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct LateMath {
+    nops: u32,
+    clear: bool,
+}
+
+/// What [`probe_late_math`] last asked.
+pub(crate) fn late_math() -> LateMath {
+    LateMath {
+        nops: PROBE_LATE_MATH.load(std::sync::atomic::Ordering::Relaxed),
+        clear: PROBE_CLEAR.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
 /// The start of a one-tile conversion's math role: [`math_prelude`], or, where the unpacker writes
 /// `Dst` itself (`to_dst`), [`math_setup`].
-pub(crate) fn conversion_math(to_dst: bool) -> Vec<Instruction> {
-    let nops = PROBE_LATE_MATH.load(std::sync::atomic::Ordering::Relaxed);
-    let mut p = vec![tt_isa::sfpu::nop(); nops as usize];
-    p.extend(
-        match to_dst && !PROBE_CLEAR.load(std::sync::atomic::Ordering::Relaxed) {
-            true => math_setup(),
-            false => math_prelude(),
-        },
-    );
+pub(crate) fn conversion_math(to_dst: bool, late: LateMath) -> Vec<Instruction> {
+    let mut p = vec![tt_isa::sfpu::nop(); late.nops as usize];
+    p.extend(match to_dst && !late.clear {
+        true => math_setup(),
+        false => math_prelude(),
+    });
     p
 }
 

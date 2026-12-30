@@ -60,7 +60,7 @@ pub const fn fan_in(k: usize) -> usize {
 }
 
 /// One job's shape: jobs of the same shape are one program.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Node {
     /// The dense places it chooses among, 1 to [`SEGMENT`]; past the first level whole half tiles.
     pub places: usize,

@@ -36,7 +36,7 @@ use tt_isa::dm::{fill, op, record, TILE_DATA, TILE_SLOT};
 use tt_isa::tile::L1Format;
 
 use crate::matmul::{self, Fidelity, LiveRows, OutputTile, SrcRoute, Staging};
-use crate::memo::PlannedMemo;
+use crate::memo::{Keep, KeptPrograms};
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::Broadcast;
 use crate::tensor::{block_ref, DramAlloc, DramTensor, Elem, Result, Step, TensorError, Work};
@@ -143,17 +143,23 @@ pub fn fits([kd, vd]: [usize; 2]) -> bool {
         && matmul::plan_layout_in([kt, 1, vt], L1Format::Fp32, Staging::Slots).is_ok()
 }
 
-/// A job's kernels, memoised: they name only L1 addresses, so every head of every call with the
-/// same tiles, route and fidelity shares them.
+/// A job's kernels: they name only L1 addresses, so every head of every call with the same tiles,
+/// route and fidelity shares them.
 fn kernels(tiles: [usize; 2], route: SrcRoute, fidelity: Fidelity) -> Result<Arc<Vec<Step>>> {
-    static MEMO: PlannedMemo<([usize; 2], SrcRoute, Fidelity), Arc<Vec<Step>>> =
-        PlannedMemo::new("delta rule kernels");
-    MEMO.get_or_try_build((tiles, route, fidelity), || {
-        build_kernels(tiles, route, fidelity).map(Arc::new)
+    static KEPT: KeptPrograms<([usize; 2], SrcRoute, Fidelity), Arc<Vec<Step>>> =
+        KeptPrograms::new("delta rule kernels");
+    KEPT.get_or_try_build((tiles, route, fidelity), (), |keep, k, ()| {
+        let &(tiles, route, fidelity) = k;
+        build_kernels(keep, tiles, route, fidelity).map(Arc::new)
     })
 }
 
-fn build_kernels([kt, vt]: [usize; 2], route: SrcRoute, fidelity: Fidelity) -> Result<Vec<Step>> {
+fn build_kernels(
+    keep: &Keep,
+    [kt, vt]: [usize; 2],
+    route: SrcRoute,
+    fidelity: Fidelity,
+) -> Result<Vec<Step>> {
     let at = plan_slots([kt, vt]).ok_or_else(|| shape_error("a job does not fit L1"))?;
     // The job's slots, up to its last: what the op reaches in `DATA` (as `attention` notes its
     // own, so a busy unit's weight prefetch lands above them).
@@ -176,10 +182,9 @@ fn build_kernels([kt, vt]: [usize; 2], route: SrcRoute, fidelity: Fidelity) -> R
             },
         );
         Ok::<_, TensorError>(Step::Kernel {
-            roles: Arc::new(roles),
+            programs: keep.plain(roles),
             init: layout.init,
             mop: Box::new(mop),
-            loops: Default::default(),
             half: None,
         })
     };
@@ -200,14 +205,8 @@ fn build_kernels([kt, vt]: [usize; 2], route: SrcRoute, fidelity: Fidelity) -> R
             sems: planned.sems,
             init: planned.init,
         };
-        let (roles, loops) = sk::roles_code(&layout, operands, &code);
-        Ok::<_, TensorError>(Step::Kernel {
-            roles: Arc::new(roles),
-            init: layout.init,
-            mop: Box::new([None; 3]),
-            loops: Arc::new(loops),
-            half: None,
-        })
+        let programs = keep.programs(sk::roles_code(&layout, operands, &code));
+        Ok::<_, TensorError>(Step::kernel(programs, layout.init, None))
     };
     // A row (`kt` tiles at `row`) times the state's `[kt, vt]` tiles at `state`, into `vt` tiles.
     let row_by_state = |row: u64, state: u64, out: u64| -> Vec<OutputTile> {

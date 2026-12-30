@@ -416,15 +416,14 @@ impl Microkernel for Mma {
             live,
             out,
         };
-        let code = |a_at, b_at, out, init, roles, loops, prior, resident, mop| RunCode {
+        let code = |a_at, b_at, out, init, programs, prior, resident, mop| RunCode {
             operands: [Some(a_at), Some(b_at), None],
             prior,
             out,
             stride: TILE_SLOT,
             resident,
             init,
-            roles,
-            loops,
+            programs,
             mop,
         };
         match &self.schedule {
@@ -438,7 +437,7 @@ impl Microkernel for Mma {
                 let (chunk, _) = layout.chunk(c, tiles);
                 // The `Dst` pass: the block row's subblocks, half-sync (`tile_op::dst`).
                 let dst = matmul::dst_row_plan(cols);
-                let (roles, loops, held) =
+                let (programs, held) =
                     matmul::block_stream_programs(&layout, c, tiles, how, form, dst.as_ref());
                 let init = match held {
                     Some(plan) => matmul::subblock_init(&layout.init, layout.sems, plan),
@@ -449,8 +448,7 @@ impl Microkernel for Mma {
                     chunk.b_at,
                     layout.out_slot(c % 2, cols, 0, 0) + TILE_DATA,
                     init,
-                    roles,
-                    loops,
+                    programs,
                     None,
                     None,
                     [None; 3],
@@ -514,19 +512,9 @@ impl Microkernel for Mma {
                     | if self.b_by_column { 0x100 } else { 0 }
                     | runs.map_or(0, |n| 0x200 | (n as u32) << 12)
                     | if rows { 0x400 } else { 0 };
-                let pack = self.pack;
-                let (roles, mop) =
-                    matmul::kernel_programs(tiles, variant, how, sems, *allow_mop, form, || {
-                        matmul::matmul_kernel_as(
-                            &outputs,
-                            sems,
-                            route.src_formats(),
-                            how.fidelity,
-                            *allow_mop,
-                            form,
-                            pack,
-                        )
-                    });
+                let over = matmul::KernelOver::Slots(&outputs, self.pack);
+                let (programs, mop) =
+                    matmul::kernel_programs(tiles, variant, how, sems, *allow_mop, form, over);
                 // Only the datums go back: the packer writes nothing else, and the unpacker skips
                 // the header whatever it holds (`step18_dram_matmul`). The outputs sit one slot
                 // apart from the first (`matmul::slots_layout`).
@@ -535,17 +523,7 @@ impl Microkernel for Mma {
                     .iter()
                     .enumerate()
                     .all(|(k, o)| o.out == out + k as u64 * TILE_SLOT));
-                Ok(code(
-                    a_at,
-                    b_at,
-                    out,
-                    init,
-                    roles,
-                    Default::default(),
-                    None,
-                    None,
-                    mop,
-                ))
+                Ok(code(a_at, b_at, out, init, programs, None, None, mop))
             }
             Schedule::KBlocks { .. } => {
                 let (layout, reload) = matmul::k_block_placed(count, self.k_block_slot_sizes(), l1);
@@ -562,27 +540,16 @@ impl Microkernel for Mma {
                     false => layout,
                 };
                 let variant = if c > 0 { 0x81 } else { 0x80 } | if self.packed { 0x40 } else { 0 };
-                let (roles, _) = matmul::kernel_programs(
-                    [1, count, 1],
-                    variant,
-                    how,
-                    layout.sems,
-                    false,
-                    form,
-                    || {
-                        (
-                            matmul::k_block_kernel(&layout, (c > 0).then_some(reload), how, form),
-                            [None; 3],
-                        )
-                    },
-                );
+                let over = matmul::KernelOver::KBlock(&layout, (c > 0).then_some(reload));
+                let (sems, tiles) = (layout.sems, [1, count, 1]);
+                let (programs, _) =
+                    matmul::kernel_programs(tiles, variant, how, sems, false, form, over);
                 Ok(code(
                     layout.a_at,
                     layout.b_at,
                     layout.outputs[0].out,
                     layout.init,
-                    roles,
-                    Default::default(),
+                    programs,
                     Some(reload.prior),
                     None,
                     [None; 3],
@@ -594,22 +561,16 @@ impl Microkernel for Mma {
                 // The programs name this chunk's `K` range in the packed `A`, its half and the
                 // layout `A`'s slots fix.
                 let variant = 0x1_0000 | (tensor::packed_a_slots(self.kt) as u32) << 8 | c as u32;
-                let (roles, _) = matmul::kernel_programs(
-                    [1, count, 1],
-                    variant,
-                    how,
-                    chunk.sems,
-                    false,
-                    form,
-                    || (matmul::k_block_kernel(&chunk, reload, how, form), [None; 3]),
-                );
+                let over = matmul::KernelOver::KBlock(&chunk, reload);
+                let (sems, tiles) = (chunk.sems, [1, count, 1]);
+                let (programs, _) =
+                    matmul::kernel_programs(tiles, variant, how, sems, false, form, over);
                 Ok(code(
                     chunk.a_at,
                     chunk.b_at,
                     chunk.outputs[0].out,
                     chunk.init.clone(),
-                    roles,
-                    Default::default(),
+                    programs,
                     None,
                     // The packed `A` holds every term, read once a unit.
                     Some((0..self.kt, layout.a_at)),

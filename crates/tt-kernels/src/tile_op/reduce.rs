@@ -7,7 +7,7 @@ use super::{
     ReductionContract, RunCode, TileMap, TileOp,
 };
 use crate::l1::{Placed, Requirements};
-use crate::sfpu::reduce::{continuation_roles, Axis, ChunkLayout, ReduceOp};
+use crate::sfpu::reduce::{Axis, ChunkLayout, ReduceOp};
 use crate::tensor::{self, DramTensor, ReduceThen, Result, TensorError};
 use std::sync::Arc;
 
@@ -148,7 +148,7 @@ impl Microkernel for Reduce {
 
 impl Reduce {
     fn run(&self, len: usize, half: Option<u8>, l1: &Placed) -> Result<RunCode> {
-        let (layout, roles, loops) = tensor::reduce_programs(
+        let (layout, programs) = tensor::reduce_programs(
             self.op, self.axis, len, self.per, self.valid, half, self.then, l1,
         )?;
         Ok(RunCode {
@@ -159,15 +159,24 @@ impl Reduce {
             resident: None,
             mop: [None; 3],
             init: layout.init.clone(),
-            roles,
-            loops,
+            programs,
         })
     }
 
     fn chunk(&self, prior: bool, count: usize, last: bool, l1: &Placed) -> Result<RunCode> {
         let c = &ChunkLayout::placed(1, l1);
         let valid = if last { self.valid } else { 32 };
-        let (roles, loops) = continuation_roles(c, self.op, self.axis, prior, count, valid, last);
+        let programs = tensor::chunk_programs(
+            c,
+            tensor::Chunk {
+                op: self.op,
+                axis: self.axis,
+                prior,
+                tiles: count,
+                valid,
+                last,
+            },
+        );
         Ok(RunCode {
             operands: [Some(c.layout.in_at), None, None],
             prior: Some(c.prior_at),
@@ -176,8 +185,7 @@ impl Reduce {
             resident: None,
             mop: [None; 3],
             init: c.layout.init.clone(),
-            roles: Arc::new(roles),
-            loops: Arc::new(loops),
+            programs,
         })
     }
 }

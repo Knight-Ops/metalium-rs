@@ -17,6 +17,7 @@ use super::{
     fits, kernels, plan_slots, read_run, shape_error, slices, write_rows, write_run, BLOCK,
 };
 use crate::matmul::{Fidelity, SrcRoute};
+use crate::memo::{Keep, KeptPrograms};
 use crate::sfpu::kernel as sk;
 use crate::tensor::{DramAlloc, DramTensor, Result, Step, Work};
 
@@ -88,6 +89,7 @@ fn decay_add_math() -> crate::code::Code {
 
 /// The three roles of [`decay_add_math`] over `tiles` tiles at `s_at` (read and written) and `d_at`.
 fn decay_add_step(
+    keep: &Keep,
     s_at: u64,
     d_at: u64,
     gamma_at: u64,
@@ -187,18 +189,30 @@ fn decay_add_step(
         crate::code::check(&loops[t], roles[t].len() as u32)
             .map_err(|e| shape_error(format!("decay_add role {t}: {e}")))?;
     }
-    Ok(Step::Kernel {
-        roles: Arc::new(roles),
-        init,
-        mop: Box::new([None; 3]),
-        loops: Arc::new(loops),
-        half: None,
-    })
+    Ok(Step::kernel(keep.programs((roles, loops)), init, None))
 }
 
 /// The recurrence's kernels for `[kt, vt]`: `W S`, `V'`, the outputs, `Kd^T V'` and
 /// [`decay_add_step`], over [`plan_slots`]' slots.
-fn recurrence_kernels(tiles: [usize; 2], route: SrcRoute, fidelity: Fidelity) -> Result<Vec<Step>> {
+fn recurrence_kernels(
+    tiles: [usize; 2],
+    route: SrcRoute,
+    fidelity: Fidelity,
+) -> Result<Arc<Vec<Step>>> {
+    static KEPT: KeptPrograms<([usize; 2], SrcRoute, Fidelity), Arc<Vec<Step>>> =
+        KeptPrograms::new("delta block recurrence kernels");
+    KEPT.get_or_try_build((tiles, route, fidelity), (), |keep, k, ()| {
+        let &(tiles, route, fidelity) = k;
+        build_recurrence(keep, tiles, route, fidelity).map(Arc::new)
+    })
+}
+
+fn build_recurrence(
+    keep: &Keep,
+    tiles: [usize; 2],
+    route: SrcRoute,
+    fidelity: Fidelity,
+) -> Result<Vec<Step>> {
     let [kt, vt] = tiles;
     let at = plan_slots(tiles).ok_or_else(|| shape_error("a job does not fit L1"))?;
     let all = kernels(tiles, route, fidelity)?;
@@ -207,6 +221,7 @@ fn recurrence_kernels(tiles: [usize; 2], route: SrcRoute, fidelity: Fidelity) ->
     };
     let planned = sk::plan_layout(1, sk::Operands::Binary).map_err(shape_error)?;
     let decay_add = decay_add_step(
+        keep,
         at.s,
         at.outer,
         at.gamma,
@@ -309,28 +324,12 @@ pub fn delta_blocks_split(
                     [read, write]: [&'static str; 2],
                     gather: Vec<[u32; 8]>,
                     scatter: Vec<[u32; 8]>| {
-            let half = Some((job.len() / 3 % 2) as u8);
-            let Step::Kernel {
-                roles,
-                init,
-                mop,
-                loops,
-                ..
-            } = kernel
-            else {
-                unreachable!("a kernel step")
-            };
+            let half = (job.len() / 3 % 2) as u8;
             job.push(Step::List {
                 what: read,
                 entries: gather,
             });
-            job.push(Step::Kernel {
-                roles: roles.clone(),
-                init: init.clone(),
-                mop: mop.clone(),
-                loops: loops.clone(),
-                half,
-            });
+            job.push(kernel.clone().in_half(half));
             job.push(Step::List {
                 what: write,
                 entries: scatter,

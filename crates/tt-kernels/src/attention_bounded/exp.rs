@@ -28,7 +28,7 @@ const C3: ConfigLReg = ConfigLReg::L13;
 const FLOOR: ConfigLReg = ConfigLReg::L14;
 
 /// The role that exponentiates a block's scores. The results are the same bits.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ExpOn {
     /// The math role, after a subblock's products.
     Math,

@@ -5,8 +5,9 @@ use std::sync::Arc;
 use tt_isa::dataflow::Action;
 use tt_isa::dm::{self, credit_word, op, record, TILE_SLOT};
 
-use super::programs::{inverse_code, inverse_code_halves, HALF_BYTES, HALF_ROWS};
-use super::{error, part_reads, part_tiles, parts_input, takes, Entries, Made, Pass};
+use super::programs::{HALF_BYTES, HALF_ROWS};
+use super::{error, part_reads, part_tiles, parts_input, pass_programs, takes, Entries, Pass};
+use crate::code::Programs;
 use crate::l1::{Placed, Requirements};
 use crate::sfpu::kernel::{self as sk, Formats, Input, Out};
 use crate::sfpu::reduce;
@@ -247,8 +248,9 @@ pub(crate) fn linked(
         squares: then.is_some(),
     };
     // A program a pass, a row of a unit's, a length of run and rows held.
-    let mut made: std::collections::BTreeMap<(usize, usize, usize, u32), Made> = Default::default();
-    let mut pass = |which: usize, i: usize, n: usize, live: u32| -> Result<Made> {
+    let mut made: std::collections::BTreeMap<(usize, usize, usize, u32), Programs> =
+        Default::default();
+    let mut pass = |which: usize, i: usize, n: usize, live: u32| -> Result<Programs> {
         if let Some(m) = made.get(&(which, i, n, live)) {
             return Ok(m.clone());
         }
@@ -278,17 +280,14 @@ pub(crate) fn linked(
             sems,
             init: init.clone(),
         };
-        let formats = formats(pass)?;
-        let (roles, loops) = [live, 32]
-            .into_iter()
-            .find_map(|r| sk::roles_staged(&layout, pass.operands(), &pass.math(n, r), formats))
+        let m = pass_programs(pass, n, live, &layout, formats(pass)?)
             .ok_or_else(|| error(format!("a pass over {n} tiles has no program")))?;
-        let m: Made = (Arc::new(roles), Arc::new(loops));
         made.insert((which, i, n, live), m.clone());
         Ok(m)
     };
-    let mut inverses: std::collections::BTreeMap<(usize, usize, u32), Made> = Default::default();
-    let mut inverse = |norm: usize, i: usize, live: u32| -> Made {
+    let mut inverses: std::collections::BTreeMap<(usize, usize, u32), Programs> =
+        Default::default();
+    let mut inverse = |norm: usize, i: usize, live: u32| -> Programs {
         let eps = [Some(eps), then.map(|t| t.1)][norm].expect("a norm's epsilon");
         let make = || {
             let layout = reduce::Layout {
@@ -307,23 +306,12 @@ pub(crate) fn linked(
                 },
                 init: init.clone(),
             };
-            let of = |rows: u32| {
-                let (sums, fin) = match sent {
-                    true => inverse_code_halves(parts, cols, eps, rows),
-                    false => inverse_code(parts, cols, eps, rows),
-                };
-                reduce::roles_code(&layout, &sums, &fin)
+            let eps = eps.into();
+            let of = match sent {
+                true => tensor::StatisticOf::InverseOfHalves { parts, cols, eps },
+                false => tensor::StatisticOf::InverseOfParts { cols, eps },
             };
-            // Written out over a few rows' groups, a program can outgrow its slot
-            // ([`tensor::statistic_jobs`]).
-            let max = tt_isa::mailbox::PROGRAM_MAX as usize;
-            let limited = of(live);
-            let (roles, loops) = match limited.0.iter().all(|p| p.len() <= max) {
-                true => limited,
-                false if sent => of(HALF_ROWS),
-                false => of(32),
-            };
-            (Arc::new(roles), Arc::new(loops))
+            tensor::statistic_programs(of, gathered, live, &layout)
         };
         let made = inverses.entry((norm, i, live)).or_insert_with(make);
         made.clone()
@@ -367,20 +355,14 @@ pub(crate) fn linked(
             for p in 0..parts {
                 let (u, n, first) = (unit(p), long(p), p * widest);
                 let mut job: Job = Vec::new();
-                let mut chunk = |reads, (roles, loops): Made, writes| {
+                let mut chunk = |reads, programs: Programs, writes| {
                     let half = Some((job.len() / 3 % 2) as u8);
                     job.extend([
                         Step::List {
                             what: "stream gather",
                             entries: reads,
                         },
-                        Step::Kernel {
-                            roles,
-                            init: init.clone(),
-                            mop: Box::new([None; 3]),
-                            loops,
-                            half,
-                        },
+                        Step::kernel(programs, init.clone(), half),
                         Step::List {
                             what: "stream scatter",
                             entries: writes,
@@ -397,7 +379,7 @@ pub(crate) fn linked(
                 let mut invert =
                     |norm: usize,
                      ahead: &mut Entries,
-                     chunk: &mut dyn FnMut(Entries, Made, Entries)| {
+                     chunk: &mut dyn FnMut(Entries, Programs, Entries)| {
                         // Half a tile of the inverse, to its place on every unit of the group.
                         for (half, &rows) in halves.iter().enumerate() {
                             if half_hub(norm, half) != p {

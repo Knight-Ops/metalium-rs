@@ -5,11 +5,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tt_isa::dm::{op, TILE_SLOT};
-use tt_isa::isa::Instruction;
 
-use super::norm_kernels::{phase0_roles, phase1_roles, Inject};
+use super::norm_kernels::{phase0_programs, phase1_programs, Inject, Phase0, Phase1};
 use super::{pick_pow2_bw, read_run, write_tiles, WRITE_NORM_PROBE};
-use crate::code::Loop;
+use crate::code::Programs;
 use crate::graph::OpDesc;
 use crate::l1::{Placed, Requirements};
 use crate::sfpu::kernel::SfpuSemaphores;
@@ -294,29 +293,26 @@ fn stream_norm(
     let skip_w = probe & 1 != 0;
     let skip_scale = probe & 2 != 0;
 
-    // Role programs, one a distinct strip: `(weight column, first tile, tiles, live rows of the
+    // Programs, one a distinct strip: `(weight column, first tile, tiles, live rows of the
     // statistic made, slots)`, most jobs' alike; and Phase 1's by the addresses they name.
-    type CachedRoles = (Arc<[Vec<Instruction>; 3]>, Arc<[Vec<Loop>; 3]>);
     type P0Key = (u32, usize, usize, Option<u32>, u64);
-    let mut p0_cache: HashMap<P0Key, CachedRoles> = HashMap::new();
-    let mut p1_cache: HashMap<([u64; 4], usize), CachedRoles> = HashMap::new();
-    let mut phase1 = |at: [u64; 4], cols: usize| -> Result<CachedRoles> {
+    let mut p0_cache: HashMap<P0Key, Programs> = HashMap::new();
+    let mut p1_cache: HashMap<([u64; 4], usize), Programs> = HashMap::new();
+    let mut phase1 = |at: [u64; 4], cols: usize| -> Result<Programs> {
         if let Some(v) = p1_cache.get(&(at, cols)) {
             return Ok(v.clone());
         }
-        let [x_at, scale_at, stat_at, out_at] = at;
-        let (r, l) = phase1_roles(x_at, scale_at, stat_at, out_at, cols, sems, skip_scale)?;
-        let made = (Arc::new(r), Arc::new(l));
+        let made = phase1_programs(Phase1 {
+            at,
+            cols,
+            sems,
+            skip_scale,
+        })?;
         p1_cache.insert((at, cols), made.clone());
         Ok(made)
     };
-    let kernel = |(roles, loops): CachedRoles, batch: usize| Step::Kernel {
-        roles,
-        init: init.clone(),
-        mop: Box::new([None; 3]),
-        loops,
-        half: half_of(batch),
-    };
+    let kernel =
+        |programs: Programs, batch: usize| Step::kernel(programs, init.clone(), half_of(batch));
 
     let items = mt * groups;
     let all = units.max(1);
@@ -362,7 +358,7 @@ fn stream_norm(
                     let j0 = strip * bw;
                     let cols = bw.min(ht - j0);
                     let first = strip == 0;
-                    let fin = (strip + 1 == strips).then_some((h_cols, eps, live_rows));
+                    let fin = (strip + 1 == strips).then_some((h_cols, eps.into(), live_rows));
                     let x_at = x_buf + j0 as u64 * TILE_SLOT;
                     let inject = write.map(|_| Inject {
                         y_at: slot(y_ring, batch),
@@ -380,13 +376,19 @@ fn stream_norm(
                         fin.map(|_| live_rows),
                         inject.map_or(0, |i| i.y_at),
                     );
-                    let roles = match p0_cache.get(&key) {
+                    let programs = match p0_cache.get(&key) {
                         Some(v) => v.clone(),
                         None => {
-                            let (r, l) = phase0_roles(
-                                x_at, inject, stat_slot, cols, first, fin, sems, skip_w,
-                            )?;
-                            let made = (Arc::new(r), Arc::new(l));
+                            let made = phase0_programs(Phase0 {
+                                x_at,
+                                inject,
+                                stat_at: stat_slot,
+                                cols,
+                                first,
+                                finalize: fin,
+                                sems,
+                                skip_w,
+                            })?;
                             p0_cache.insert(key, made.clone());
                             made
                         }
@@ -423,7 +425,7 @@ fn stream_norm(
                         },
                         entries: gather,
                     });
-                    job.push(kernel(roles, batch));
+                    job.push(kernel(programs, batch));
                     job.push(Step::List {
                         what: "hc_wn p0 write x_next",
                         entries: scatter,

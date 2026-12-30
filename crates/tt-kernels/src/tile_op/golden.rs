@@ -77,20 +77,17 @@ fn job(out: &mut String, k: usize, job: &Job) {
                 }
             }
             Step::Kernel {
-                roles,
+                programs,
                 init,
                 mop,
-                loops,
                 half,
             } => {
                 for t in 0..3 {
-                    let code = crate::code::Code {
-                        ins: roles[t].clone(),
-                        loops: loops[t].clone(),
-                    };
-                    assert_eq!(code.unsettled(), None, "role {t}: `datapath::gpr_settled`");
+                    let unsettled = programs.code(t).unsettled();
+                    assert_eq!(unsettled, None, "role {t}: `datapath::gpr_settled`");
                 }
-                let roles: Vec<String> = roles
+                let roles: Vec<String> = programs
+                    .roles()
                     .iter()
                     .map(|r| format!("{}:{:016x}", r.len(), fnv(r.iter().map(|i| i.word()))))
                     .collect();
@@ -108,7 +105,8 @@ fn job(out: &mut String, k: usize, job: &Job) {
                         },
                     })
                     .collect();
-                let loops: Vec<String> = loops
+                let loops: Vec<String> = programs
+                    .loops()
                     .iter()
                     .map(|l| {
                         l.iter()

@@ -1,9 +1,9 @@
-//! An op's programs are built once a process, whoever builds them: asked for again, the op names
-//! the same allocations, which is what the session's stored programs are found by
-//! (`session::programs`). One that builds them afresh has each encoded, checked and hashed again on
-//! every call, a cost of the host's that no result shows.
-
-use std::sync::Arc;
+//! An op's programs are built once a process, whoever builds them (`memo::KeptPrograms`): asked for
+//! again, the op names the same ones, which is what the session's stored programs are found by
+//! (`session::programs`). A key with something in it that differs between two such calls would have
+//! each encoded, checked and hashed again on every call, a cost of the host's that no result shows.
+//! A build with tests also makes them again on every hit and refuses others than those kept, so a key
+//! that lacks something fails here too.
 
 use tt_isa::dram::Dram;
 
@@ -14,18 +14,11 @@ use crate::tensor::select_add::select_add_rows_jobs;
 use crate::tensor::work::{Job, Step, Work};
 use crate::tensor::{self, BlockOperand, DramTensor, Elem};
 
-/// The allocations the kernels of `jobs` name.
-fn named(jobs: &[Job]) -> Vec<[usize; 2]> {
+/// The programs the kernels of `jobs` name.
+fn named(jobs: &[Job]) -> Vec<u64> {
     let steps = jobs.iter().flatten();
     let kernels = steps.filter_map(|s| match s {
-        // No loops is one key, whichever allocation carries it.
-        Step::Kernel { roles, loops, .. } => Some([
-            Arc::as_ptr(roles) as usize,
-            match loops.iter().all(Vec::is_empty) {
-                true => 0,
-                false => Arc::as_ptr(loops) as usize,
-            },
-        ]),
+        Step::Kernel { programs, .. } => Some(programs.id()),
         _ => None,
     });
     kernels.collect()
