@@ -20,7 +20,7 @@ use tt_device::{Bar, ConfigOffset, HostMemory, Transport, TransportError};
 use tt_isa::noc::ChipId;
 
 use crate::fixture::Card;
-use crate::rules::{self, Effects};
+use crate::rules;
 
 /// Reads of one word, with no write between, after which a poll is declared unanswered.
 pub const POLL_LIMIT: u32 = 200_000;
@@ -82,6 +82,9 @@ impl Sparse {
     }
 }
 
+/// Every non-GDDR tile's memory, by coordinate.
+pub(crate) type Tiles = HashMap<(u8, u8), Sparse>;
+
 /// Is `(x, y)` a GDDR endpoint (translated: X 17 and 18, Y 12..24, `DramChannel::endpoint`)?
 pub fn is_gddr(x: u8, y: u8) -> bool {
     (x == 17 || x == 18) && (12..24).contains(&y)
@@ -112,8 +115,7 @@ pub struct DummyTransport {
     wires: rules::eth::Wires,
     /// Raw TLB configuration words, by window.
     tlb: HashMap<u16, [u32; 3]>,
-    /// Every non-GDDR tile's memory, by coordinate.
-    tiles: HashMap<(u8, u8), Sparse>,
+    tiles: Tiles,
     /// Reads of each word since the last write: the unanswered-poll watch.
     polls: HashMap<((u8, u8), u64), u32>,
     counters: Counters,
@@ -129,12 +131,12 @@ impl DummyTransport {
             cables: cables.to_vec(),
             wires,
             tlb: HashMap::new(),
-            tiles: HashMap::new(),
+            tiles: Tiles::new(),
             polls: HashMap::new(),
             counters: Counters::default(),
         };
-        rules::arc::install(&t.card.clone(), &mut t.tiles);
-        rules::eth::install(&t.card.clone(), cables, &mut t.tiles);
+        rules::arc::install(&t.card, &mut t.tiles);
+        rules::eth::install(&t.card, cables, &mut t.tiles);
         t
     }
 
@@ -177,11 +179,12 @@ impl DummyTransport {
         Ok(((x, y), (base << kind_shift(kind)) + offset % size))
     }
 
-    fn enabled_eth(&self) -> u32 {
-        let tags = &self.card.tags;
-        tags.get(&tt_isa::arc::tag::ENABLED_ETH)
-            .copied()
-            .unwrap_or(0)
+    /// What this card will not do, as the transport's error.
+    fn failed(&self, what: String) -> TransportError {
+        TransportError::Io(std::io::Error::other(format!(
+            "dummy card {}: {what}",
+            self.card.card
+        )))
     }
 
     fn data_read(&mut self, bar: Bar, offset: u64, dst: &mut [u8]) -> Result<(), TransportError> {
@@ -192,7 +195,7 @@ impl DummyTransport {
             return Ok(());
         }
         if rules::eth::is_eth_tile(tile) {
-            if let Some(ep) = rules::eth::endpoint(self.enabled_eth(), tile) {
+            if let Some(ep) = rules::eth::endpoint(self.card.enabled_eth(), tile) {
                 let m = self.tiles.entry(tile).or_default();
                 self.wires.receive((self.card.card, ep), m);
             }
@@ -208,17 +211,15 @@ impl DummyTransport {
             let n = self.polls.entry((tile, addr)).or_insert(0);
             *n += 1;
             if *n > POLL_LIMIT {
-                return Err(TransportError::Io(std::io::Error::other(format!(
-                    "dummy card {}: no rule answers the host's poll of {} at tile ({}, {}) \
-                     ({:#x} = {:#x}, read {POLL_LIMIT} times with no write between): add the \
+                return Err(self.failed(format!(
+                    "no rule answers the host's poll of {} at tile ({}, {}) \
+                     ({addr:#x} = {:#x}, read {POLL_LIMIT} times with no write between): add the \
                      firmware's reply to tt-dummy's rules",
-                    self.card.card,
                     rules::describe(tile, addr),
                     tile.0,
                     tile.1,
-                    addr,
-                    self.tiles.get(&tile).map_or(0, |m| m.r32(addr)),
-                ))));
+                    self.peek32(tile.0, tile.1, addr),
+                )));
             }
         }
         match self.tiles.get(&tile) {
@@ -243,26 +244,16 @@ impl DummyTransport {
         });
         m.write(addr, src);
         if let Some(before) = before {
-            let mut fx = Effects::default();
-            let eth_mask = self.enabled_eth();
-            rules::on_write(tile, addr, &before, src, &mut self.tiles, eth_mask, &mut fx)?;
+            let eth_mask = self.card.enabled_eth();
+            let (tiles, counters) = (&mut self.tiles, &mut self.counters);
+            rules::on_write(tile, addr, &before, src, tiles, eth_mask, counters)
+                .map_err(|e| self.failed(e))?;
             if addr == tt_isa::eth::mover::SEND_SEQ && rules::eth::is_eth_tile(tile) {
                 let (ep, m) = (rules::eth::endpoint(eth_mask, tile), self.tiles.get(&tile));
                 if let (Some(ep), Some(m)) = (ep, m) {
                     let seq = m.r32(addr);
                     self.wires.send(&self.cables, (self.card.card, ep), m, seq);
                 }
-            }
-            self.counters.lists += fx.lists;
-            self.counters.descriptors += fx.descriptors;
-            self.counters.arc_messages += fx.arc_messages;
-            self.counters.generations += fx.generations;
-            self.counters.credits += fx.credits;
-            if let Some(e) = fx.refused {
-                return Err(TransportError::Io(std::io::Error::other(format!(
-                    "dummy card {}: {e}",
-                    self.card.card
-                ))));
             }
         }
         Ok(())
@@ -311,14 +302,13 @@ impl Transport for DummyTransport {
     fn bar_write(&mut self, bar: Bar, offset: u64, src: &[u8]) -> tt_device::Result<()> {
         if bar == Bar::Bar0 && offset >= tlb::CONFIG_BASE {
             let reg = (offset - tlb::CONFIG_BASE) / 4;
-            if src.len() != 4 || offset % 4 != 0 {
-                return Err(TransportError::Misaligned {
-                    bar,
-                    offset,
-                    len: src.len() as u64,
-                    reason: "TLB configuration registers take aligned dwords",
-                });
-            }
+            let dword = src.try_into().ok().filter(|_| offset % 4 == 0);
+            let dword = dword.ok_or(TransportError::Misaligned {
+                bar,
+                offset,
+                len: src.len() as u64,
+                reason: "TLB configuration registers take aligned dwords",
+            })?;
             let (index, word) = ((reg / 3) as u16, (reg % 3) as usize);
             if index >= tlb::NUM_WINDOWS {
                 return Err(TransportError::OutOfBounds {
@@ -327,7 +317,7 @@ impl Transport for DummyTransport {
                     len: 4,
                 });
             }
-            self.tlb.entry(index).or_default()[word] = u32::from_le_bytes(src.try_into().unwrap());
+            self.tlb.entry(index).or_default()[word] = u32::from_le_bytes(dword);
             return Ok(());
         }
         self.data_write(bar, offset, src)
