@@ -75,7 +75,8 @@ const _: () = assert!(ARRIVED > crate::tile_op::reuse::FREED_B[1]);
 const _: () = assert!(BELL < tt_isa::dm::CREDIT_WORDS && ARRIVED < tt_isa::dm::CREDIT_WORDS);
 
 struct Card<T: Transport> {
-    session: Session<T>,
+    /// The mesh's, and that of an engine it is shared with ([`Mesh::share_card`]).
+    session: InTurns<Session<T>>,
     window: Window,
     /// The cards it has lanes to and from, at most two, in the order of the lanes. Neighbour `p`'s
     /// [`BELL`] and [`ARRIVED`] are unit `p`'s.
@@ -214,7 +215,7 @@ impl<T: Transport> Mesh<T> {
             }
             words.truncate(peers.len());
             Ok(Card {
-                session,
+                session: InTurns::new(session),
                 window,
                 peers,
                 words,
@@ -293,6 +294,17 @@ impl<T: Transport> Mesh<T> {
     pub fn card(&mut self, i: usize) -> &mut Session<T> {
         &mut self.cards[i].session
     }
+
+    /// Card `i`'s session, for an engine that also runs on that card alone.
+    ///
+    /// # Safety
+    ///
+    /// [`InTurns::share`]'s, every method of the mesh borrowing every card's session: none runs, and
+    /// nothing one gave is still borrowed, while the engine borrows its own.
+    pub unsafe fn share_card(&self, i: usize) -> InTurns<Session<T>> {
+        // SAFETY: this function's caller keeps the turns.
+        unsafe { self.cards[i].session.share() }
+    }
 }
 
 impl<T: Transport> Mesh<T>
@@ -312,7 +324,7 @@ where
             .cards
             .iter_mut()
             .any(|c| c.session.device().transport().is_simulated());
-        let sessions = self.cards.iter_mut().map(|c| &mut c.session);
+        let sessions = self.cards.iter_mut().map(|c| &mut *c.session);
         if simulated {
             return sessions.enumerate().map(|(c, s)| f(c, s)).collect();
         }

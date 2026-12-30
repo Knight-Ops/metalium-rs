@@ -234,7 +234,6 @@ release silicon bench non-regression.
 - **Scope:**
   - Extract a shared capture/retry orchestrator unifying `TracedInference`/`SharedStateTraces` with `GroupTrace`/`GroupStateTraces`.
   - Replace raw `EngineSend` tuple, `out: bool`/`write: bool`, and 5 `type_complexity` allows; move `TT_SCRATCH_SHARING` to `BurnTtConfig`.
-  - `MeshCard::session` (`crates/burn-tt/src/mesh_group/card.rs`) is a raw pointer into `Mesh`, which borrows its cards' sessions mutably again: share the session as the buffers are (`InTurns`).
 - **Gate:** `cargo test -p burn-tt` + trace/mesh-group sim tests.
 
 ### `W3.E` — `fusion/`, `tensor.rs`, `views.rs`, `storage.rs` & `generated/ops.rs` cleanup
