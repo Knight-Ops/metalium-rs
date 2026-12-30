@@ -106,7 +106,8 @@ A refused capture is ended cleanly and the attachment stays usable. The other `T
 
 A trace is a fixed graph: shapes, scalars, the contract and anything the host decided during the capture are
 constants. Work that depends on data has to be expressed as data (indices in tensors, masks, `*_routed` and
-`*_grouped` ops), or as one trace a shape.
+`*_grouped` ops), or as one trace a shape. Below Burn, `Session::eltwise_with_number` reads its number from a tensor that is
+written before a replay; Burn's scalar ops build theirs in.
 
 ## What a trace holds
 

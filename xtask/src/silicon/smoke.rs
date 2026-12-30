@@ -237,6 +237,8 @@ pub const SMOKE: &[&str] = &[
     "step481_leases::",
     // Ops run twice, whose second run builds no kernel program again.
     "step485_kept_programs::",
+    // An element-wise op whose number is read from GDDR, and a trace replayed at other numbers.
+    "step486_numbers_read::",
     // A captured graph's L1 residency plan, reported only.
     "step217_residency_plan::",
     // NC writing another tile's L1.
