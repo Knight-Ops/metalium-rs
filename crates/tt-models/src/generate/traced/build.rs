@@ -1,22 +1,35 @@
 //! Building a [`TracedGenerator`]: its traces captured, or put back from a snapshot.
 
-use burn::tensor::DType;
+use burn::tensor::{DType, Tensor};
 use burn_tt::{SharedStateTraces, TtDevice};
 
 use super::super::decoder::{FixedShapeCache, FixedShapeDecoder};
 use super::super::host_rows::host_tensor;
 use super::super::kept::{cache_over, CatchUp, Kept};
 use super::super::sampled_choices::SampledChoices;
-use super::super::sampler::{greedy, Sampler};
+use super::super::sampler::Sampler;
 #[cfg(doc)]
 use super::super::shapes::schedule;
 use super::super::shapes::{Shapes, PROBE_REFUSE_CHUNKS_FROM};
 use super::super::trace_io::{
-    clear_unprotected_programs, float, float_input, ids, index, input, snapshot_point,
-    with_chunk_reuse, TracedBackend,
+    chosen_on_card, clear_unprotected_programs, float_input, ids, index, input, landed,
+    native_state, snapshot_point, with_chunk_reuse, TracedBackend,
 };
-use super::super::{noted, try_read, GenerateError};
+use super::super::{names, noted, try_read, warming, GenerateError};
 use super::{Key, TracedGenerator};
+
+/// The warm-up pass of `key`, `run`, whose logits are read back; `what` it was, in an error.
+fn warm_pass<B: TracedBackend>(
+    key: Key,
+    what: &str,
+    run: impl FnOnce() -> Tensor<B, 2>,
+) -> Result<(), GenerateError> {
+    let _warm = warming()?;
+    noted(format!("warm-up {key:?}"), || match try_read(run()) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(GenerateError::Refused(format!("{what}: {e}"))),
+    })
+}
 
 impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     /// [`Self::build_under`] under the model's contract, if it was made for one.
@@ -31,8 +44,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             let (built, point) = Self::build_under(model, shapes, device, private, sampler)?;
             // Once what the build made in passing is gone from the card.
             if let Some(point) = point {
-                B::sync(device)
-                    .map_err(|e| GenerateError::Refused(format!("the traces' build: {e:?}")))?;
+                landed::<B>(&[*device], "the traces' build")?;
                 built.keep(point);
             }
             Ok(built)
@@ -68,7 +80,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         let set = &self.sets[0];
         let mut tensors = set.state().to_vec();
         tensors.extend(self.kept.borrow().tensors().cloned());
-        let traces = set.traces().map(|(key, t)| (format!("{key:?}"), t.into()));
+        let traces = set.traces().map(|(key, t)| (names::trace(key), t.into()));
         point.save(&tensors, &traces.collect::<Vec<_>>());
     }
 
@@ -91,7 +103,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             .map(fewer)
             .map(|s| (s.clone(), Self::keys(model, &s)))
             .collect();
-        let named = |keys: &Vec<Key>| keys.iter().map(|key| format!("{key:?}")).collect();
+        let named = |keys: &Vec<Key>| keys.iter().map(names::trace).collect();
         let sets: Vec<Vec<String>> = of.iter().map(|(_, keys)| named(keys)).collect();
         let Some(mut kept) = point.restore(&sets) else {
             return Ok(None);
@@ -110,7 +122,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             return Ok(None);
         }
         let traces = keys.iter().map(|&key| {
-            let trace = kept.traces.remove(&format!("{key:?}"));
+            let trace = kept.traces.remove(&names::trace(key));
             (key, trace.expect("restored by these names"))
         });
         let set = SharedStateTraces::new(state)?.with_traces(traces.collect::<Vec<_>>())?;
@@ -126,10 +138,9 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             choices: SampledChoices::new(),
             history: Default::default(),
             catch_up: vec![std::cell::RefCell::new(CatchUp::new(past))],
-            pending: Default::default(),
             chose: Default::default(),
             kept: std::cell::RefCell::new(own),
-            saved: Default::default(),
+            earlier: Default::default(),
         }))
     }
 
@@ -140,8 +151,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         private: bool,
         sampler: Sampler,
     ) -> Result<(Self, Option<burn_tt::snapshot::Point>), GenerateError> {
-        use burn_tt::startup::{span, Stage};
-        let _build = span(Stage::Build);
+        let _build = burn_tt::startup::span(burn_tt::startup::Stage::Build);
         let numerics = burn_tt::numerics(*device)?;
         let mut shapes = shapes.rounded(|l| model.length_block(l)).checked()?;
         let max_len = shapes.max_len;
@@ -149,7 +159,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             true => None,
             false => snapshot_point::<B>(
                 model.snapshot_identity(),
-                &format!("a card's, {shapes:?}"),
+                &names::card_build(&shapes),
                 &[*device],
             )?,
         };
@@ -164,156 +174,27 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             caches.push(model.new_cache(max_len, device));
         }
         for cache in &mut caches {
-            if let Some(t) = cache
-                .state()
-                .iter()
-                .find(|t| !matches!(t.dtype(), DType::F32 | DType::BF16))
-            {
-                return Err(GenerateError::Refused(format!(
-                    "a cache in {:?}: traced generation keeps an F32 or BF16 cache",
-                    t.dtype()
-                )));
-            }
-            // An eager step of each length and chunk of each size first, so what the model keeps
-            // between calls (a weight transposed once for its product, a zero row) is in place
-            // before the captures, which then read it rather than make it. Each one is needed even
-            // where nothing is kept beside a source (Qwen4's four layers,
-            // 2026-12-08): with none, the first capture refused a model table's first upload
-            // (run `1796692371`); with the first only, each chunk's plan pass made that chunk's
-            // state, Chunk(8)'s planned capture was refused for it, and every trace's words moved
-            // with the allocations (run `1796692421`). A shape the card refuses is returned by
-            // name, so a caller can choose a shorter cache.
-            for &len in &shapes.steps {
-                burn_tt::may_build()?;
-                let _warm = span(Stage::WarmUp);
-                noted(format!("warm-up {:?}", Key::Step(len)), || {
-                    let rows = host_tensor(model, &[], &[0], 1, device);
-                    let (l, state) =
-                        model.step_with(ids(&[0], device), index(0, device), rows, len, cache);
-                    cache.set_state(state);
-                    try_read(l).map_err(|e| {
-                        GenerateError::Refused(format!(
-                            "the step attending to {len} positions: {e}"
-                        ))
-                    })
-                })?;
-            }
-            for &len in shapes.steps.iter().filter(|_| model.held_rows() > 0) {
-                burn_tt::may_build()?;
-                let _warm = span(Stage::WarmUp);
-                noted(format!("warm-up {:?}", Key::Round(len)), || {
-                    let t = model.held_rows();
-                    let rows = host_tensor(model, &[], &vec![0; t], t, device);
-                    let (tokens, at) = (ids(&vec![0; t], device), index(1, device));
-                    let none = index(0, device);
-                    let (l, state) = model.round_with(tokens, at, none, rows, len, cache);
-                    cache.set_state(state);
-                    cache.set_state(model.settled(index(1, device), cache));
-                    try_read(l).map_err(|e| {
-                        GenerateError::Refused(format!(
-                            "the pass of {t} tokens attending to {len} positions: {e}"
-                        ))
-                    })
-                })?;
-            }
-            if model.has_fresh_state() {
-                burn_tt::may_build()?;
-                let _warm = span(Stage::WarmUp);
-                cache.set_state(model.fresh_state(cache));
-            }
-            for (c, len) in shapes.chunk_keys() {
-                burn_tt::may_build()?;
-                let _warm = span(Stage::WarmUp);
-                noted(format!("warm-up {:?}", Key::Chunk { c, len }), || {
-                    let rows = host_tensor(model, &[], &[0], c, device);
-                    let chunk = match model.has_fresh_state() {
-                        true => M::chunk_continued_with,
-                        false => M::chunk_with,
-                    };
-                    let (l, state) = chunk(
-                        model,
-                        ids(&vec![0; c], device),
-                        index(0, device),
-                        index(0, device),
-                        rows,
-                        len,
-                        cache,
-                    );
-                    cache.set_state(state);
-                    try_read(l).map_err(|e| {
-                        GenerateError::Refused(format!(
-                            "the chunk of {c} tokens attending to {len} positions: {e}"
-                        ))
-                    })
-                })?;
-            }
-            if model.catch_up_past(max_len).is_some() {
-                burn_tt::may_build()?;
-                let _warm = span(Stage::WarmUp);
-                cache.set_state(model.caught_up(cache));
-            }
+            Self::warm_up(model, &shapes, cache, device)?;
         }
         let mut sets = Vec::with_capacity(caches.len());
-        // Plans kept for this model's steps are this model's: another model's steps have the same
-        // keys and shapes (`SharedStateTraces::set_plan_scope`).
-        let scope = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            (
-                std::any::type_name::<M>(),
-                model as *const M as usize,
-                private,
-            )
-                .hash(&mut h);
-            h.finish()
-        };
         for cache in &caches {
-            let mut set = SharedStateTraces::new(cache.state().into_iter().map(float).collect())?;
-            set.set_plan_scope(scope);
+            let mut set = SharedStateTraces::new(native_state(cache.state()))?;
+            set.set_plan_scope(names::plan_scope(model, private));
             // Whether a prompt has a cache of its own is part of the name: the two builds' first
             // traces find the arena and the units' program caches as differently.
-            set.set_plan_name(format!("{}, private {private}", std::any::type_name::<M>()));
+            set.set_plan_name(names::plans::<M>(format_args!("private {private}")));
             sets.push(set);
         }
 
         let kept = Kept::new::<B, _>(&caches[caches.len() - 1], device);
 
-        // Each trace's outputs: its logits, then its greedy next token chosen on the card. A
-        // sampler draws on the card from the logits where the trace left them
-        // ([`Self::decode_token`]): its sort's programs, all held by a capture, would not fit the
-        // program cache beside a model's traces.
-        let cache = &caches[0];
-        for &len in &shapes.steps {
-            let token = ids::<B>(&[0], device);
-            let position = index::<B>(0, device);
-            let rows = host_tensor(model, &[], &[0], 1, device);
-            let (tp, pp) = (input(&token), input(&position));
-            let rp = rows.as_ref().map(float_input);
-            let mut inputs = vec![&tp, &pp];
-            inputs.extend(rp.as_ref());
-            // The step may be captured twice (a residency plan, then the plan applied: `burn_tt::
-            // set_residency`), each run over the same inputs.
-            noted(format!("capture {:?}", Key::Step(len)), || {
-                sets[0].capture(Key::Step(len), &inputs, || {
-                    let (y, state) =
-                        model.step_with(token.clone(), position.clone(), rows.clone(), len, cache);
-                    let next = greedy(y.clone());
-                    (
-                        vec![float(y), B::int_native(next.into_primitive())],
-                        state.into_iter().map(float).collect(),
-                    )
-                })
-            })?;
-        }
-
+        Self::capture_steps(model, &shapes, &mut sets[0], &caches[0], device)?;
         if model.held_rows() > 0 {
-            Self::capture_rounds(model, &shapes, &mut sets[0], cache, device)?;
+            Self::capture_rounds(model, &shapes, &mut sets[0], &caches[0], device)?;
         }
-
         let prefill = caches.len() - 1;
-        let cache = &caches[prefill];
         shapes.chunks = with_chunk_reuse(device, || {
-            Self::capture_chunks(model, &shapes, &mut sets[prefill], cache, device)
+            Self::capture_chunks(model, &shapes, &mut sets[prefill], &caches[prefill], device)
         })?;
         // The catch-up of each cache, last: its one input, a position (0), names the device.
         let past = model.catch_up_past(max_len);
@@ -323,8 +204,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                 let sp = input(&start);
                 noted(format!("capture {:?}", Key::CatchUp), || {
                     set.capture(Key::CatchUp, &[&sp], || {
-                        let state = model.caught_up(cache);
-                        (Vec::new(), state.into_iter().map(float).collect())
+                        (Vec::new(), native_state(model.caught_up(cache)))
                     })
                 })?;
             }
@@ -342,14 +222,113 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             sampler,
             numerics,
             choices: SampledChoices::new(),
-            history: std::sync::Mutex::new(Vec::new()),
+            history: Default::default(),
             catch_up,
-            pending: Default::default(),
             chose: Default::default(),
             kept: std::cell::RefCell::new(kept),
-            saved: Default::default(),
+            earlier: Default::default(),
         };
         Ok((built, point))
+    }
+
+    /// An eager pass of each kind over `cache`, a step of each length and a chunk of each size, so that
+    /// what the model keeps between calls (a weight transposed once for its product, a zero row) is in
+    /// place before the captures, which then read it rather than make it.
+    ///
+    /// Each one is needed even where nothing is kept beside a source (Qwen4's four layers): with none,
+    /// the first capture refused a model table's first upload (run `1796692371`); with the first only,
+    /// each chunk's plan pass made that chunk's state, Chunk(8)'s planned capture was refused for it, and
+    /// every trace's words moved with the allocations (run `1796692421`). A shape the card refuses is
+    /// returned by name, so a caller can choose a shorter cache.
+    fn warm_up(
+        model: &M,
+        shapes: &Shapes,
+        cache: &mut M::Cache,
+        device: &TtDevice,
+    ) -> Result<(), GenerateError> {
+        let kept = |t: &Tensor<B, 4>| matches!(t.dtype(), DType::F32 | DType::BF16);
+        if let Some(t) = cache.state().iter().find(|t| !kept(t)) {
+            return Err(GenerateError::Refused(format!(
+                "a cache in {:?}: traced generation keeps an F32 or BF16 cache",
+                t.dtype()
+            )));
+        }
+        for &len in &shapes.steps {
+            let what = format!("the step attending to {len} positions");
+            warm_pass(Key::Step(len), &what, || {
+                let rows = host_tensor(model, &[], &[0], 1, device);
+                let (l, state) =
+                    model.step_with(ids(&[0], device), index(0, device), rows, len, cache);
+                cache.set_state(state);
+                l
+            })?;
+        }
+        let t = model.held_rows();
+        for &len in shapes.steps.iter().filter(|_| t > 0) {
+            let what = format!("the pass of {t} tokens attending to {len} positions");
+            warm_pass(Key::Round(len), &what, || {
+                let rows = host_tensor(model, &[], &vec![0; t], t, device);
+                let (tokens, at) = (ids(&vec![0; t], device), index(1, device));
+                let none = index(0, device);
+                let (l, state) = model.round_with(tokens, at, none, rows, len, cache);
+                cache.set_state(state);
+                cache.set_state(model.settled(index(1, device), cache));
+                l
+            })?;
+        }
+        if model.has_fresh_state() {
+            let _warm = warming()?;
+            cache.set_state(model.fresh_state(cache));
+        }
+        for (c, len) in shapes.chunk_keys() {
+            let what = format!("the chunk of {c} tokens attending to {len} positions");
+            warm_pass(Key::Chunk { c, len }, &what, || {
+                let rows = host_tensor(model, &[], &[0], c, device);
+                let tokens = ids(&vec![0; c], device);
+                let (start, last) = (index(0, device), index(0, device));
+                let chunk = match model.has_fresh_state() {
+                    true => M::chunk_continued_with,
+                    false => M::chunk_with,
+                };
+                let (l, state) = chunk(model, tokens, start, last, rows, len, cache);
+                cache.set_state(state);
+                l
+            })?;
+        }
+        if model.catch_up_past(shapes.max_len).is_some() {
+            let _warm = warming()?;
+            cache.set_state(model.caught_up(cache));
+        }
+        Ok(())
+    }
+
+    /// Capture a step of each length the steps attend to.
+    fn capture_steps(
+        model: &M,
+        shapes: &Shapes,
+        set: &mut SharedStateTraces<Key>,
+        cache: &M::Cache,
+        device: &TtDevice,
+    ) -> Result<(), GenerateError> {
+        for &len in &shapes.steps {
+            let token = ids::<B>(&[0], device);
+            let position = index::<B>(0, device);
+            let rows = host_tensor(model, &[], &[0], 1, device);
+            let (tp, pp) = (input(&token), input(&position));
+            let rp = rows.as_ref().map(float_input);
+            let mut inputs = vec![&tp, &pp];
+            inputs.extend(rp.as_ref());
+            // The step may be captured twice (a residency plan, then the plan applied: `burn_tt::
+            // set_residency`), each run over the same inputs.
+            noted(format!("capture {:?}", Key::Step(len)), || {
+                set.capture(Key::Step(len), &inputs, || {
+                    let (token, position) = (token.clone(), position.clone());
+                    let (y, state) = model.step_with(token, position, rows.clone(), len, cache);
+                    (chosen_on_card(y), native_state(state))
+                })
+            })?;
+        }
+        Ok(())
     }
 
     /// Capture a round ([`Self::round`]) at each length the steps attend to, and [`Key::Settle`].
@@ -376,18 +355,14 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                     let (tokens, start) = (tokens.clone(), start.clone());
                     let (y, state) =
                         model.round_with(tokens, start, kept.clone(), rows.clone(), len, cache);
-                    let next = greedy(y.clone());
-                    (
-                        vec![float(y), B::int_native(next.into_primitive())],
-                        state.into_iter().map(float).collect(),
-                    )
+                    (chosen_on_card(y), native_state(state))
                 })
             })?;
         }
         noted(format!("capture {:?}", Key::Settle), || {
             set.capture(Key::Settle, &[&kp], || {
                 let state = model.settled(kept.clone(), cache);
-                (Vec::new(), state.into_iter().map(float).collect())
+                (Vec::new(), native_state(state))
             })
         })?;
         Ok(())
@@ -413,8 +388,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             let sp = input(&start);
             noted(format!("capture {:?}", Key::Fresh), || {
                 set.capture(Key::Fresh, &[&sp], || {
-                    let state = model.fresh_state(cache);
-                    (Vec::new(), state.into_iter().map(float).collect())
+                    (Vec::new(), native_state(model.fresh_state(cache)))
                 })
             })?;
         }
@@ -455,11 +429,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                         len,
                         cache,
                     );
-                    let next = greedy(y.clone());
-                    (
-                        vec![float(y), B::int_native(next.into_primitive())],
-                        state.into_iter().map(float).collect(),
-                    )
+                    (chosen_on_card(y), native_state(state))
                 })
             });
             if let Err(e) = got {

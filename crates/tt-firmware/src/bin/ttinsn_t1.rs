@@ -21,7 +21,7 @@
 //!
 //! Built only with the `ttinsn-experiment` feature, and the one image whose
 //! instruction-set gate admits `.ttinsn` words, and only in the `.ttinsn` section.
-//! Linked at T1's default reset PC like `role_t1`.
+//! Linked at T1's default reset PC: it does not fit a role's slot, and is never loaded beside the mover.
 
 #![no_std]
 #![no_main]
@@ -73,6 +73,8 @@ const CFG0_READBACK: u64 = SCRATCH + 52;
 /// `l1::Requirements`.)
 const CODE_BUFFER: u64 = tt_isa::tensix::L1_SIZE - 0x4000;
 const CODE_WORDS: usize = 0x4000 / 4;
+/// What the code called here gets in `a0..a3`: none of it takes arguments.
+const NO_ARGS: [u32; 4] = [0; 4];
 
 include!("../ttinsn_programs.in");
 
@@ -85,8 +87,10 @@ unsafe fn try_push(code: u64, code_len: u32, loops: &[(u32, u32, u32)]) -> bool 
     // SAFETY: fixed aligned scratch word.
     let word = unsafe { l1_read32(MODE) };
     match word & 0xff {
-        MODE_BAKED => baked(code, code_len, loops.len() as u32),
-        MODE_TRANSLATE => translated(code, code_len, loops, word),
+        // SAFETY: the runner's checked program, as this function's caller guarantees.
+        MODE_BAKED => unsafe { baked(code, code_len, loops.len() as u32) },
+        // SAFETY: as above.
+        MODE_TRANSLATE => unsafe { translated(code, code_len, loops, word) },
         MODE_SELFTEST => {
             selftest();
             true
@@ -102,12 +106,19 @@ unsafe fn try_push(code: u64, code_len: u32, loops: &[(u32, u32, u32)]) -> bool 
 /// events and must not be what is measured. The host then checks the whole
 /// program by comparing every row of its result against the same binary's own
 /// push.
+///
+/// # Safety
+///
+/// As [`try_push`].
 unsafe fn baked(code: u64, code_len: u32, loops: u32) -> bool {
     for p in PROGRAMS.iter() {
         if p.code_len != code_len || p.loops != loops || code_len == 0 {
             continue;
         }
-        let at = |k: usize| unsafe { l1_read32(code + 4 * k as u64) };
+        let at = |k: usize| {
+            // SAFETY: a word of the runner's checked program: below, `k` is under `code_len`.
+            unsafe { l1_read32(code + 4 * k as u64) }
+        };
         let n = code_len as usize;
         // The first and last (up to) four words.
         let same = (0..p.head.len()).all(|k| at(k) == p.head[k])
@@ -127,6 +138,10 @@ unsafe fn baked(code: u64, code_len: u32, loops: u32) -> bool {
 
 /// Translate the staged program into fused code, invalidate T1's instruction
 /// cache so the new code is what is fetched, and call it.
+///
+/// # Safety
+///
+/// As [`try_push`].
 unsafe fn translated(code: u64, code_len: u32, loops: &[(u32, u32, u32)], word: u32) -> bool {
     let timed = word & FLAG_TIME != 0;
     // SAFETY: a CSR read; only when the host says this is silicon.
@@ -159,7 +174,7 @@ unsafe fn translated(code: u64, code_len: u32, loops: &[(u32, u32, u32)], word: 
     }
     // SAFETY: valid code ending in a return, translated above; its cache lines
     // were invalidated after it was written.
-    unsafe { ttinsn::call(CODE_BUFFER) };
+    unsafe { ttinsn::call(CODE_BUFFER, NO_ARGS) };
     // SAFETY: a fixed aligned scratch word.
     unsafe { l1_write32(FUSED, 2) };
     true
@@ -169,17 +184,17 @@ unsafe fn translated(code: u64, code_len: u32, loops: &[(u32, u32, u32)], word: 
 /// (so its lines are cached); rewritten to `a0 = 2` and called *without*
 /// invalidating (a stale cache returns 1); then invalidated and called (must
 /// return 2). The three results go to the scratch block.
-unsafe fn selftest() {
+fn selftest() {
     // SAFETY: this image owns the buffer; the code is `a0 = value; ret`.
     unsafe {
         ttinsn::write_return_value(CODE_BUFFER, 1);
         ttinsn::invalidate_icache(CODE_BUFFER + 4, 4);
-        let first = ttinsn::call(CODE_BUFFER);
+        let first = ttinsn::call(CODE_BUFFER, NO_ARGS);
         ttinsn::write_return_value(CODE_BUFFER, 2);
         tt_firmware::publish();
-        let stale = ttinsn::call(CODE_BUFFER);
+        let stale = ttinsn::call(CODE_BUFFER, NO_ARGS);
         ttinsn::invalidate_icache(CODE_BUFFER + 4, 4);
-        let fresh = ttinsn::call(CODE_BUFFER);
+        let fresh = ttinsn::call(CODE_BUFFER, NO_ARGS);
         l1_write32(SELFTEST, first);
         l1_write32(SELFTEST + 4, stale);
         l1_write32(SELFTEST + 8, fresh);
@@ -233,17 +248,16 @@ fn enable_gathering() {
 
 #[no_mangle]
 pub extern "Rust" fn firmware_main() -> ! {
-    // SAFETY: fixed aligned scratch words; the hooks are set before the runner
-    // starts and never again.
+    // SAFETY: fixed aligned scratch words.
     unsafe {
         l1_write32(FUSED, 0);
         for band in 0..BANDS {
             l1_write32(CHECKSUMS + 4 * band as u64, 0);
         }
         l1_write32(STAMP, STAMP_VALUE);
-        experiment::TRY_PUSH = Some(try_push);
-        experiment::AFTER_RETIRE = Some(after_retire);
     }
+    experiment::TRY_PUSH.set(Some(try_push));
+    experiment::AFTER_RETIRE.set(Some(after_retire));
     publish();
     // SAFETY: a fixed aligned scratch word.
     if unsafe { l1_read32(MODE) } & FLAG_GATHERING_ON != 0 {
@@ -251,7 +265,7 @@ pub extern "Rust" fn firmware_main() -> ! {
         // run's bits across the core's reset (ttsim does), and a measurement
         // "with gathering on" must not depend on what ran before it.
         enable_gathering();
-        unsafe { experiment::KEEP_GATHERING = true };
+        experiment::KEEP_GATHERING.set(true);
     }
     corpus::run_role::<RiscvT1, Thread1>()
 }

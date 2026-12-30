@@ -86,8 +86,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use tt_models::generate::{Draws, GenerateError, Sampler};
-use tt_models::pipeline::Prompted;
+use tt_models::generate::{Draws, GenerateError, Prompted, Sampler};
 
 use crate::engine::{Event, Job};
 

@@ -1,4 +1,16 @@
-// Op records (`dm::record`), expanded on the tile into the entries they stand for.
+//! Op records (`dm::record`), expanded on the tile into the entries they stand for.
+
+use super::exec::exec;
+use super::list::entry_at;
+use super::prefetch::{pump, pump_finish, PUMP, PUMP_AT, PUMP_NEXT, READ_TXN};
+use super::reads::{read_general, read_table, PlannedReads};
+use super::stamps::{in_window, read_mark};
+use super::totals::land;
+use super::writes::issue;
+use super::{rd, reader_only, wr, IS_NC, PREFETCH_TXN, TXN};
+use crate::M;
+use tt_firmware::{noc, publish};
+use tt_isa::dm::{self, op, record, Descriptor};
 
 /// One entry of an expanded record: a plain read or write straight to the
 /// issue, decoded as a descriptor (`Descriptor::decode`, every refusal
@@ -8,10 +20,10 @@
 /// (checklist 9.14).
 #[link_section = ".text.hot"]
 #[inline(never)]
-fn record_entry(me: (u8, u8), usable: u32, e: [u32; 8]) -> Result<(), u32> {
+pub(super) fn record_entry(me: (u8, u8), usable: u32, e: [u32; 8]) -> Result<(), u32> {
     if !IS_NC {
         return if e[0] == op::READ {
-            read_general(me, usable, &e, read_txn())
+            read_general(me, usable, &e, READ_TXN.get())
         } else {
             exec(me, usable, e)
         };
@@ -30,7 +42,7 @@ fn record_entry(me: (u8, u8), usable: u32, e: [u32; 8]) -> Result<(), u32> {
 /// list loop, as the rest of the cold paths are, so the loop and [`exec`]'s
 /// move path sit together in `.text.hot` (`sections.x`).
 #[inline(never)]
-fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
+pub(super) fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
     let mut rec = [[0u32; 8]; 7];
     for (k, e) in rec[..n].iter_mut().enumerate() {
         *e = entry_at(at + k as u64 * dm::ENTRY_BYTES);
@@ -46,7 +58,11 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
             // waited on: make them visible to this core (as `CHECK_FLAGS`).
             publish();
         }
-        record::expand_writes(&rec[..n], |at| rd(at.into()), |e| record_entry(me, usable, e))
+        record::expand_writes(
+            &rec[..n],
+            |at| rd(at.into()),
+            |e| record_entry(me, usable, e),
+        )
     } else {
         let mut n = n;
         if matches!(rec[0][0], record::SELECT_ROWS | record::GATHER_INDEXED) {
@@ -66,19 +82,18 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
         if prefetch {
             // `B` alone: queued for the waits ahead, behind one prefetch at most.
             if let Some(c) = record::PrefetchCursor::new(&rec[..n])? {
-                if pump_slot().is_some() && pump_next().is_none() {
-                    *pump_next() = Some(c);
+                if PUMP.get().is_some() && PUMP_NEXT.get().is_none() {
+                    PUMP_NEXT.set(Some(c));
                     return Ok(());
                 }
                 pump_finish()?;
                 read_mark(in_window());
-                *pump_slot() = Some(c);
-                // SAFETY: as `pump_slot`.
-                unsafe { PUMP_AT = (me, usable) };
+                PUMP.set(Some(c));
+                PUMP_AT.set((me, usable));
                 pump(dm::TILE_IN_FLIGHT_CAP);
                 return Ok(());
             }
-            set_read_txn(PREFETCH_TXN);
+            READ_TXN.set(PREFETCH_TXN);
         }
         // A weight stream's reads at the stream cap, B's own cap again after (requests may be in
         // flight either way: the room is counted again).
@@ -87,10 +102,7 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
         if stream {
             noc::set_cap_in_flight(
                 TXN,
-                dm::stream_cap(
-                    rd(M.at(dm::STREAM_CAP)),
-                    record::gather_b_packed(rec[0][1]),
-                ),
+                dm::stream_cap(rd(M.at(dm::STREAM_CAP)), record::gather_b_packed(rec[0][1])),
             );
         }
         // A plain read of one request (each of a gather's tiles) goes from its entry straight to
@@ -98,18 +110,22 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
         let mut sink = PlannedReads {
             me,
             usable,
-            txn: read_txn(),
-            plan: dm::ReadPlan::new(usable, me, read_txn()),
+            txn: READ_TXN.get(),
+            plan: dm::ReadPlan::new(usable, me, READ_TXN.get()),
             table: read_table(usable),
             #[cfg(feature = "profile")]
-            probe: if GATHER_PROBE { dm::probe_gather::modes(rd(M.at(dm::PROBE_GATHER))) } else { 0 },
+            probe: if crate::GATHER_PROBE {
+                dm::probe_gather::modes(rd(M.at(dm::PROBE_GATHER)))
+            } else {
+                0
+            },
         };
         let result = record::expand_reads_into(&rec[..n], |at| rd(at.into()), &mut sink);
         if stream {
             noc::set_cap_in_flight(TXN, own);
         }
         if prefetch {
-            set_read_txn(TXN);
+            READ_TXN.set(TXN);
         }
         result
     }
@@ -149,7 +165,10 @@ fn poke_run(rec: &[[u32; 8]]) -> Result<(), u32> {
         return Err(dm::error::OP);
     }
     for k in 0..count {
-        wr((first + 4 * k) as u64, record::poke_run_word(rec, k as usize));
+        wr(
+            (first + 4 * k) as u64,
+            record::poke_run_word(rec, k as usize),
+        );
     }
     publish();
     Ok(())

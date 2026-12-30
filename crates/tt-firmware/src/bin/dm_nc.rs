@@ -13,4 +13,5 @@ const M: tt_isa::dm::Mover = tt_isa::dm::Mover::NC;
 /// goes to what every profile reads.
 const GATHER_PROBE: bool = false;
 
-include!("../mover.rs");
+#[path = "../mover.rs"]
+mod mover;

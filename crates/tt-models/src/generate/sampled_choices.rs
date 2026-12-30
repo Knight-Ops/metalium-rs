@@ -1,36 +1,44 @@
 //! Sampled choices made on the card from a trace's logits, each captured at its first pick.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
 use burn::tensor::{Tensor, TensorData, TensorPrimitive};
 use burn_tt::{InputPayload, TtBackend, TtTensor};
 
+use super::config::config;
 use super::sampler::{choose_with, cut_offs, gumbel_values, Draws, Sampler, SamplerInputs};
 use super::trace_io::token;
 #[cfg(doc)]
 use super::traced::TracedGenerator;
 use super::GenerateError;
 
-/// Sampler traces, by the trace whose logits they read (its address, fixed for the generator's
-/// life) and the cut-offs.
-type SamplerTraces =
-    std::collections::HashMap<(usize, bool, bool), Option<burn_tt::TracedInference>>;
+/// What a captured choice is of.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SamplerKey {
+    /// The trace whose logits it reads: its address, fixed for the generator's life.
+    trace: usize,
+    /// The cut-offs it applies ([`cut_offs`]).
+    top_k: bool,
+    top_p: bool,
+}
 
 /// The sampled choices ([`choose_with`]) made on the card from the logits a trace left in its first
 /// output: [`TracedGenerator`]'s, and a [`crate::pipeline::TracedPipeline`]'s last stage's.
 pub(crate) struct SampledChoices {
-    /// The choice captured after each trace, by the trace and the cut-offs its sampler applies
-    /// ([`cut_offs`]): reading the logits the trace leaves in its output, its inputs the noise and
-    /// the parameters, its output the token. Captured at a trace's first sampled pick; `None` where
-    /// the capture was refused, whose picks stay eager.
-    traces: std::cell::RefCell<SamplerTraces>,
+    /// The choice captured after each trace: reading the logits the trace leaves in its output, its
+    /// inputs the noise and the parameters, its output the token. Captured at a trace's first sampled
+    /// pick; `None` where the capture was refused, whose picks stay eager.
+    traces: RefCell<HashMap<SamplerKey, Option<burn_tt::TracedInference>>>,
     /// Whether sampled picks replay their captured choices.
-    capture: std::cell::Cell<bool>,
+    capture: Cell<bool>,
 }
 
 impl SampledChoices {
     pub(crate) fn new() -> Self {
         Self {
             traces: Default::default(),
-            capture: std::cell::Cell::new(true),
+            capture: Cell::new(true),
         }
     }
 
@@ -45,11 +53,11 @@ impl SampledChoices {
         (captured, s.len() - captured)
     }
 
-    /// The token `sampler`, which draws, chooses from the `logits` that the last replay of the trace
-    /// `of` left on the card, its noise read from `draws`. Only the token is read back.
+    /// The token `sampler`, which draws, chooses from the `logits` that the last replay of `trace`
+    /// left on the card, its noise read from `draws`. Only the token is read back.
     pub(crate) fn choose(
         &self,
-        (of, logits): (usize, TtTensor),
+        (trace, logits): (usize, TtTensor),
         sampler: &Sampler,
         draws: &mut Draws,
     ) -> Result<i32, GenerateError> {
@@ -57,8 +65,12 @@ impl SampledChoices {
         // choice holds their join, each of its replays joining this replay's columns.
         let x = Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(logits));
         let vocab = x.dims()[1];
-        let (k, p) = cut_offs(sampler, vocab);
-        let key = (of, k, p);
+        let (top_k, top_p) = cut_offs(sampler, vocab);
+        let key = SamplerKey {
+            trace,
+            top_k,
+            top_p,
+        };
         let (noise, layout) = gumbel_values(draws, vocab, sampler);
         let values = SamplerInputs::<TtBackend>::values(sampler, vocab);
         // A replay of the choice captured after this trace: the noise and the parameters written,
@@ -93,7 +105,7 @@ impl SampledChoices {
                     return token(out);
                 }
                 Err(e) => {
-                    if std::env::var_os("TT_MODELS_TRACE").is_some() {
+                    if config().trace {
                         eprintln!("the sampled choice stays eager: its capture was refused: {e}");
                     }
                     self.traces.borrow_mut().insert(key, None);

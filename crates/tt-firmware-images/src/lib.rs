@@ -2,7 +2,7 @@
 //!
 //! Built from `crates/tt-firmware` by this crate's `build.rs` and checked there
 //! for instructions Blackhole cannot execute. The role images are what
-//! `tt_kernels::runtime::run` loads; the rest serve the bring-up gates in
+//! `tt_kernels::runtime::run` loads; the rest serve the gates in
 //! `tt-tests`, and live here so that the firmware is built in one place.
 
 #![no_std]
@@ -64,11 +64,10 @@ pub const GUARDED_ROLES: [Image; 3] = [
     ),
 ];
 
-/// The step 3 heartbeat: increments a counter in L1 forever.
+/// Increments a counter in L1 forever.
 pub const HEARTBEAT: &[u8] = include_bytes!(env!("FIRMWARE_HEARTBEAT"));
 
-/// The step 4 gate: computes 3.0 x 2.0 on the Vector Unit and publishes the FP32
-/// bit pattern.
+/// Multiplies the mailbox's two operands on the Vector Unit and publishes the FP32 bit pattern.
 pub const SFPU_MUL: &[u8] = include_bytes!(env!("FIRMWARE_SFPU_MUL"));
 
 /// RISC-V seed-register diagnostic on T1, linked at [`LOAD_ADDRESS`].
@@ -92,7 +91,7 @@ pub const DM_B: Image = (
     tt_isa::dm::IMAGE_BASE,
 );
 
-/// RISCV NC's bring-up probe (`tt-firmware/src/bin/nc_probe.rs`), loaded at
+/// RISCV NC's probe (`tt-firmware/src/bin/nc_probe.rs`), loaded at
 /// NC's image base; NC reaches it through the stub at its reset PC
 /// (`tt_isa::dm::nc::stub`).
 pub const NC_PROBE: Image = (
@@ -181,13 +180,14 @@ pub const ICACHE_T: [Image; 3] = [
 
 /// The `.ttinsn` push-fusion experiment's T1 image
 /// (`docs/guide/kernel-fusion.md`): [`ROLES`]'s math image with two hooks,
-/// built with fused `.ttinsn` words for a few programs. Only with the
-/// `ttinsn-experiment` feature, which no shippable build turns on.
+/// built with fused `.ttinsn` words for a few programs, at T1's default reset PC: it does not
+/// fit a role's slot, and is never loaded beside the mover. Only with the `ttinsn-experiment`
+/// feature, which no shippable build turns on.
 #[cfg(feature = "ttinsn-experiment")]
 pub const TTINSN_T1: Image = (
     Core::T1,
     include_bytes!(env!("FIRMWARE_TTINSN_T1")),
-    tt_isa::l1::roles::BASE[1],
+    Core::T1.default_reset_pc() as u64,
 );
 
 /// The performance counters' probe for RISCV B (`tt-firmware/src/bin/counter_probe_b.rs`), at L1 0.
@@ -209,65 +209,13 @@ pub const DM_B_PROBE: Image = (
     tt_isa::dm::IMAGE_BASE,
 );
 
-/// The ELF entry points `build.rs` read, by image name.
-const ENTRIES: [(&str, &str); 25] = [
-    ("heartbeat", env!("FIRMWARE_HEARTBEAT_ENTRY")),
-    ("sfpu_mul", env!("FIRMWARE_SFPU_MUL_ENTRY")),
-    ("prng_seed", env!("FIRMWARE_PRNG_SEED_ENTRY")),
-    ("corpus", env!("FIRMWARE_CORPUS_ENTRY")),
-    ("corpus_t0", env!("FIRMWARE_CORPUS_T0_ENTRY")),
-    ("role_t0", env!("FIRMWARE_ROLE_T0_ENTRY")),
-    ("role_t1", env!("FIRMWARE_ROLE_T1_ENTRY")),
-    ("role_t2", env!("FIRMWARE_ROLE_T2_ENTRY")),
-    ("guarded_t0", env!("FIRMWARE_GUARDED_T0_ENTRY")),
-    ("guarded_t1", env!("FIRMWARE_GUARDED_T1_ENTRY")),
-    ("guarded_t2", env!("FIRMWARE_GUARDED_T2_ENTRY")),
-    ("eth_e1", env!("FIRMWARE_ETH_E1_ENTRY")),
-    ("dm_b", env!("FIRMWARE_DM_B_ENTRY")),
-    ("nc_probe", env!("FIRMWARE_NC_PROBE_ENTRY")),
-    ("dm_nc", env!("FIRMWARE_DM_NC_ENTRY")),
-    ("icache_b", env!("FIRMWARE_ICACHE_B_ENTRY")),
-    ("icache_nc", env!("FIRMWARE_ICACHE_NC_ENTRY")),
-    ("icache_alias_b", env!("FIRMWARE_ICACHE_ALIAS_B_ENTRY")),
-    ("icache_alias_nc", env!("FIRMWARE_ICACHE_ALIAS_NC_ENTRY")),
-    ("icache_t0", env!("FIRMWARE_ICACHE_T0_ENTRY")),
-    ("icache_t1", env!("FIRMWARE_ICACHE_T1_ENTRY")),
-    ("icache_t2", env!("FIRMWARE_ICACHE_T2_ENTRY")),
-    ("tag_search_b", env!("FIRMWARE_TAG_SEARCH_B_ENTRY")),
-    ("noc_probe_b", env!("FIRMWARE_NOC_PROBE_B_ENTRY")),
-    ("read_loop_b", env!("FIRMWARE_READ_LOOP_B_ENTRY")),
-];
+/// Every image built, by name, with the entry point `build.rs` read from its ELF: what an image is
+/// checked against, instead of a literal beside it.
+const ENTRIES: &[(&str, u32)] = &include!(concat!(env!("OUT_DIR"), "/entries.rs"));
 
 /// The entry point of the image called `name`, as linked.
 pub fn entry(name: &str) -> Option<u32> {
-    #[cfg(feature = "ttinsn-experiment")]
-    if name == "ttinsn_t1" {
-        return Some(
-            env!("FIRMWARE_TTINSN_T1_ENTRY")
-                .parse()
-                .expect("build.rs writes a decimal entry point"),
-        );
-    }
-    #[cfg(feature = "profile")]
-    if name == "counter_probe_b" {
-        return Some(
-            env!("FIRMWARE_COUNTER_PROBE_B_ENTRY")
-                .parse()
-                .expect("build.rs writes a decimal entry point"),
-        );
-    }
-    #[cfg(feature = "profile")]
-    if name == "dm_b_probe" {
-        return Some(
-            env!("FIRMWARE_DM_B_PROBE_ENTRY")
-                .parse()
-                .expect("build.rs writes a decimal entry point"),
-        );
-    }
-    ENTRIES
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, e)| e.parse().expect("build.rs writes a decimal entry point"))
+    ENTRIES.iter().find(|(n, _)| *n == name).map(|&(_, at)| at)
 }
 
 #[cfg(test)]
@@ -294,15 +242,16 @@ mod tests {
         }
     }
 
-    /// The experiment image is a T1 role image: loaded where `role_t1` is.
+    /// The experiment image is loaded at T1's default reset PC, below the next role's slot.
     #[cfg(feature = "ttinsn-experiment")]
     #[test]
     fn the_experiment_image_is_linked_where_it_is_loaded() {
         assert_eq!(
             entry("ttinsn_t1").map(u64::from),
             Some(TTINSN_T1.2),
-            "ttinsn_t1 is linked away from T1's slot"
+            "ttinsn_t1 is linked away from T1's reset PC"
         );
+        assert!(TTINSN_T1.2 + TTINSN_T1.1.len() as u64 <= tt_isa::l1::roles::BASE[0]);
     }
 
     /// The guarded role runners sit at their cores' default reset PCs, each

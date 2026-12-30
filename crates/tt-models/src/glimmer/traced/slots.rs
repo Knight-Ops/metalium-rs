@@ -1,11 +1,13 @@
 //! What a [`Traced`] model's sequences keep: prompts copied between the staging cache, the slots and the host,
 //! and where a prompt can go on from.
 
+use std::cell::Cell;
+
 use burn::tensor::TensorMetadata;
 use burn_tt::{SharedStateTraces, TtTensor};
 
 use super::{Staged, Traced};
-use crate::generate::{GenerateError, Key, TracedBackend};
+use crate::generate::{check_slot, GenerateError, Key, TracedBackend};
 use crate::saved::{Host, PageShapes};
 use crate::speculative::Rounds;
 
@@ -50,6 +52,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
     /// The staging cache's first `len` tokens, a prompt or whole largest chunks of one, copied into `slot`
     /// alone: [`Self::reload`] brings them back.
     pub fn park(&self, slot: usize, len: usize) -> Result<(), GenerateError> {
+        check_slot(slot, self.plan.slots)?;
         if self.sets.len() > 1 {
             let (staged, slots) = (self.sets[0].state(), self.sets[1].state());
             copy_block(&slots, slot, &staged, |_| true, Way::In)?;
@@ -84,7 +87,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         Ok(pages * chunk)
     }
 
-    fn largest(&self) -> usize {
+    pub(super) fn largest(&self) -> usize {
         self.plan.chunks.iter().copied().max().unwrap_or(1)
     }
 
@@ -150,7 +153,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
     }
 
     /// The positions a slot's pass writes: a step's one, or a round's.
-    fn step_rows(&self) -> usize {
+    pub(super) fn step_rows(&self) -> usize {
         self.plan.rounds.iter().copied().max().unwrap_or(1)
     }
 
@@ -162,13 +165,16 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             let config = self.model.config();
             self.plan.resumes(config, written, common)
         };
-        let prompt = self.prompts[slot].get();
+        let Some(prompt) = self.prompts.get(slot).map(Cell::get) else {
+            return 0;
+        };
         of(held + self.step_rows(), common).max(of(prompt, common.min(prompt)))
     }
 
     /// `slot`'s sequence of `held` tokens copied into the staging cache for a prompt that starts at
     /// `at`, which [`Self::resumes`] gave.
     pub fn reload(&self, slot: usize, held: usize, at: usize) -> Result<(), GenerateError> {
+        check_slot(slot, self.plan.slots)?;
         if self.sets.len() > 1 {
             *self.staged.borrow_mut() = Staged::default();
             let (staged, slots) = (self.sets[0].state(), self.sets[1].state());

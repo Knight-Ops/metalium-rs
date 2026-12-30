@@ -29,10 +29,7 @@ use ring_mode::ring_main;
 use transfer::{anomaly, descriptor, doorbell, entry, legacy, receive, send};
 use window_mode::Window;
 
-const TXN: TxnId = match TxnId::new(1) {
-    Some(t) => t,
-    None => panic!(),
-};
+const TXN: TxnId = noc::txn(1);
 
 fn rd(addr: u64) -> u32 {
     // SAFETY: every address used is a fixed, aligned word in customer L1 or an
@@ -69,20 +66,9 @@ fn phase(event: u32) {
 /// (`mover::TRACE`) and there is room. Stamped by this core's own counter.
 fn trace(event: u32, seq: u32) {
     phase(event);
-    if rd(mover::TRACE) == 0 {
-        return;
+    if rd(mover::TRACE) != 0 {
+        record(event, seq);
     }
-    let n = rd(mover::TRACE_COUNT);
-    if n >= mover::TRACE_EVENTS {
-        return;
-    }
-    let t = cycles();
-    let at = mover::TRACE_RING + n as u64 * mover::TRACE_RECORD_BYTES;
-    wr(at, event);
-    wr(at + 4, seq);
-    wr(at + 8, t);
-    wr(at + 12, 0);
-    wr(mover::TRACE_COUNT, n + 1);
 }
 
 fn fail(code: u32) -> ! {
@@ -101,15 +87,31 @@ fn reached(a: u32, b: u32) -> bool {
 fn stamp(tracing: bool, event: u32, seq: u32) {
     wr(queue::PHASE, event);
     if tracing {
-        let n = rd(mover::TRACE_COUNT);
-        if n < mover::TRACE_EVENTS {
-            let at = mover::TRACE_RING + n as u64 * mover::TRACE_RECORD_BYTES;
-            wr(at, event);
-            wr(at + 4, seq);
-            wr(at + 8, cycles());
-            wr(at + 12, 0);
-            wr(mover::TRACE_COUNT, n + 1);
-        }
+        record(event, seq);
+    }
+}
+
+/// `event` for `seq` in the trace ring, while there is room.
+fn record(event: u32, seq: u32) {
+    let n = rd(mover::TRACE_COUNT);
+    if n < mover::TRACE_EVENTS {
+        let at = mover::TRACE_RING + n as u64 * mover::TRACE_RECORD_BYTES;
+        wr(at, event);
+        wr(at + 4, seq);
+        wr(at + 8, cycles());
+        wr(at + 12, 0);
+        wr(mover::TRACE_COUNT, n + 1);
+    }
+}
+
+/// Nothing is in flight: say so, and do nothing more but beat.
+fn quiesced(mut beat: u32) -> ! {
+    wr(queue::QUIESCED, 1);
+    publish();
+    loop {
+        beat = beat.wrapping_add(1);
+        wr(mailbox_word(offset::HEARTBEAT), beat);
+        publish();
     }
 }
 
@@ -130,7 +132,7 @@ pub extern "Rust" fn firmware_main() -> ! {
     };
     // A count left on this NIU by an earlier image held in reset mid-request
     // would make every wait here wrong: wait for it to drain, or say so.
-    drain_or(me, mover::error::NOC_INHERITED);
+    drain_or(me, TXN, mover::error::NOC_INHERITED);
     if rd(ring::MODE) != 0 {
         ring_main(me);
     }
@@ -151,13 +153,7 @@ pub extern "Rust" fn firmware_main() -> ! {
             if let Some(w) = &window {
                 w.quiesce(me);
             }
-            wr(queue::QUIESCED, 1);
-            publish();
-            loop {
-                beat = beat.wrapping_add(1);
-                wr(mailbox_word(offset::HEARTBEAT), beat);
-                publish();
-            }
+            quiesced(beat);
         }
         let seq = rd(mover::SEND_SEQ);
         if seq != 0 && seq != posted {

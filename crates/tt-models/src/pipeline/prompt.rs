@@ -8,10 +8,10 @@ use super::decode::on_host;
 use super::decoder::ShardedDecoder;
 use super::schedule::{Schedule, Visit};
 use super::stage::chunk_payloads;
-use super::{Prompted, TracedPipeline};
+use super::TracedPipeline;
 use crate::generate::{
-    check_sampler, keeps, logits, schedule_from, sequence, token, Draws, GenerateError, Key,
-    Sampler, TracedBackend,
+    check_sampler, check_slot, keeps, logits, schedule_from, token, Draws, GenerateError, Key,
+    Prompted, Sampler, TracedBackend,
 };
 
 impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
@@ -143,13 +143,10 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
         plan: Option<Schedule>,
         go_on: &dyn Fn() -> bool,
     ) -> Result<Prompted<Vec<OutputPayload>>, GenerateError> {
-        // Until every token is fed, the sequence is the one before `start`.
-        let mut whole = {
-            let mut history = self.sequences[lane].history.lock().unwrap();
-            let whole = sequence(&history, tokens, start, &self.shapes)?;
-            history.truncate(start);
-            whole
-        };
+        check_slot(lane, self.slots())?;
+        let mut whole = self.sequences[lane]
+            .history
+            .begin(tokens, start, &self.shapes)?;
         let prompt = &whole[..];
         for e in self.under_way.borrow_mut().iter_mut() {
             e.take_if(|e| e.lane == lane);
@@ -238,14 +235,14 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
         if read < chunks.len() {
             let n = chunks[..read].iter().map(|c| c.n).sum();
             whole.truncate(start + n);
-            *self.sequences[lane].history.lock().unwrap() = whole;
+            self.sequences[lane].history.is_now(whole);
             return Ok(Prompted::Part(n));
         }
         self.sequences[lane].seen.set(Some((whole.len() - 1, 1)));
         let last = *chunks.last().expect("a prompt has a chunk");
         let (c, len) = (last.c, self.shapes.chunk_len(last));
         self.sequences[lane].chose.set(Some(Key::Chunk { c, len }));
-        *self.sequences[lane].history.lock().unwrap() = whole;
+        self.sequences[lane].history.is_now(whole);
         Ok(Prompted::All(out.expect("a prompt has a chunk")))
     }
 }

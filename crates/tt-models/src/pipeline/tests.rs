@@ -168,7 +168,7 @@ mod parallel_build {
     use burn_tt::{attach, AttachGuard, BufferId, Elem, EngineTrace, Numerics, TtBackend, TtError};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU16, Ordering};
-    use std::sync::{Arc, Condvar};
+    use std::sync::{Arc, Condvar, Mutex};
 
     static NEXT_CHIP: AtomicU16 = AtomicU16::new(200);
 

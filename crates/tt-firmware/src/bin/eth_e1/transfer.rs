@@ -2,7 +2,7 @@
 //! what the partner says of it.
 
 use super::link::tt_link;
-use super::requests::{drain, issue, noc_copy, noc_issue};
+use super::requests::{drain, endpoint, issue, noc_copy, noc_issue};
 use super::{fail, phase, rd, trace, wr, Nic};
 use tt_firmware::publish;
 use tt_isa::eth::mover::{event, queue};
@@ -50,27 +50,38 @@ pub(super) fn entry(i: u32) -> Transfer {
     }
 }
 
-/// One piece of a vectored entry: `(src (x, y, addr), stage_off, len, dst
-/// (x, y, addr))`, its words ([`queue::piece_words`]) read from `at`.
-#[allow(clippy::type_complexity)]
-pub(super) fn piece(at: u64) -> ((u8, u8, u32), u32, u32, (u8, u8, u32)) {
+/// One piece of a vectored entry: `len` bytes from `src`, by way of the stage and the landing
+/// buffer at `off`, to `dst`.
+pub(super) struct Piece {
+    pub(super) src: Endpoint,
+    pub(super) off: u32,
+    pub(super) len: u32,
+    pub(super) dst: Endpoint,
+}
+
+/// The piece whose words ([`queue::piece_words`]) lie at `at`.
+pub(super) fn piece(at: u64) -> Piece {
     let (sxy, sa, off, len, dxy, da) = queue::piece_of([
         rd(at + queue::PIECE_XY),
         rd(at + queue::PIECE_SRC_ADDR),
         rd(at + queue::PIECE_DST_ADDR),
         rd(at + queue::PIECE_SPAN),
     ]);
-    let xy = |w: u32| ((w & 0xFF) as u8, ((w >> 8) & 0xFF) as u8);
-    let ((sx, sy), (dx, dy)) = (xy(sxy), xy(dxy));
-    ((sx, sy, sa), off, len, (dx, dy, da))
+    Piece {
+        src: endpoint(sxy, sa),
+        off,
+        len,
+        dst: endpoint(dxy, da),
+    }
 }
 
 /// The checks every piece passes before any of its bytes move.
-pub(super) fn check_piece(off: u32, len: u32, room: u32, src: u32, dst: u32) {
+pub(super) fn check_piece(p: &Piece, room: u32) {
+    let (off, len) = (p.off, p.len);
     if len == 0 || len % 16 != 0 || off % 16 != 0 || off.checked_add(len).is_none_or(|e| e > room) {
         fail(mover::error::LENGTH);
     }
-    if src % 16 != 0 || dst % 16 != 0 {
+    if p.src.addr % 16 != 0 || p.dst.addr % 16 != 0 {
         fail(mover::error::ALIGNMENT);
     }
 }
@@ -97,13 +108,13 @@ fn send_vectored(me: Nic, seq: u32, t: &Transfer) {
     let mut in_flight = 0;
     for i in 0..n {
         let at = base + u64::from(first + i) * queue::PIECE_BYTES;
-        let (src, off, len, dst) = piece(at);
-        check_piece(off, len, data, src.2, dst.2);
+        let p = piece(at);
+        check_piece(&p, data);
         noc_issue(
             me,
-            src,
-            mover::TX_STAGE + u64::from(off),
-            len,
+            p.src,
+            mover::TX_STAGE + u64::from(p.off),
+            p.len,
             true,
             &mut in_flight,
         );
@@ -140,13 +151,13 @@ fn receive_vectored(me: Nic, seq: u32, total: u32) {
     let mut in_flight = 0;
     for i in 0..n {
         let at = mover::RX_LAND + u64::from(data) + u64::from(i) * queue::PIECE_BYTES;
-        let (src, off, len, dst) = piece(at);
-        check_piece(off, len, data, src.2, dst.2);
+        let p = piece(at);
+        check_piece(&p, data);
         noc_issue(
             me,
-            dst,
-            mover::RX_LAND + u64::from(off),
-            len,
+            p.dst,
+            mover::RX_LAND + u64::from(p.off),
+            p.len,
             false,
             &mut in_flight,
         );
@@ -169,7 +180,12 @@ pub(super) fn send(me: Nic, seq: u32, t: &Transfer) {
         if sa % 16 != 0 {
             fail(mover::error::ALIGNMENT);
         }
-        noc_copy(me, (sx as u8, sy as u8, sa), mover::TX_STAGE, len, true);
+        let from = Endpoint {
+            x: sx as u8,
+            y: sy as u8,
+            addr: sa,
+        };
+        noc_copy(me, from, mover::TX_STAGE, len, true);
         trace(event::NOC_IN_DONE, seq);
     }
     tt_link(mover::TX_STAGE, mover::RX_LAND, len);
@@ -231,34 +247,36 @@ pub(super) fn signal(me: Nic, word: u32, addr: u32) {
             fail(mover::error::SIGNAL);
         }
         wr(u64::from(addr), rd(u64::from(addr)).wrapping_add(1));
+        wr(queue::SIGNALLED, rd(queue::SIGNALLED).wrapping_add(1));
     } else {
         let cmd = Command::AtomicIncrement {
-            to: Endpoint {
-                x: (word & 0xFF) as u8,
-                y: ((word >> 8) & 0xFF) as u8,
-                addr,
-            },
+            to: endpoint(word, addr),
             value: 1,
             ret_local: queue::ATOMIC_RETURN as u32,
         };
         issue(me, &cmd, mover::error::SIGNAL);
         drain(me);
-        publish();
-        // The old value the increment returned: where this E1 is the word's
-        // only incrementer, each is the last plus one.
-        let old = rd(queue::ATOMIC_RETURN + u64::from(addr & 0xC));
-        let prev = rd(queue::LAST_OLD);
-        if rd(queue::SIGNALLED) != 0 && old != prev.wrapping_add(1) {
-            let n = rd(queue::ANOMALIES);
-            if n == 0 {
-                wr(queue::ANOMALY_PREV, prev);
-                wr(queue::ANOMALY_OLD, old);
-            }
-            wr(queue::ANOMALIES, n.wrapping_add(1));
-        }
-        wr(queue::LAST_OLD, old);
+        signalled(addr, 1);
     }
-    wr(queue::SIGNALLED, rd(queue::SIGNALLED).wrapping_add(1));
+}
+
+/// Count the `n` signals an answered increment of the word at `addr` carried, and check the old
+/// value it returned: where this E1 is the word's only incrementer, each is one past the last
+/// signal's.
+pub(super) fn signalled(addr: u32, n: u32) {
+    publish();
+    let old = rd(queue::ATOMIC_RETURN + u64::from(addr & 0xC));
+    let prev = rd(queue::LAST_OLD);
+    if rd(queue::SIGNALLED) != 0 && old != prev.wrapping_add(1) {
+        let anomalies = rd(queue::ANOMALIES);
+        if anomalies == 0 {
+            wr(queue::ANOMALY_PREV, prev);
+            wr(queue::ANOMALY_OLD, old);
+        }
+        wr(queue::ANOMALIES, anomalies.wrapping_add(1));
+    }
+    wr(queue::LAST_OLD, old.wrapping_add(n - 1));
+    wr(queue::SIGNALLED, rd(queue::SIGNALLED).wrapping_add(n));
 }
 
 /// A negative control's image: an anomaly taken as the image before the
@@ -289,11 +307,7 @@ pub(super) fn anomaly(me: Nic, code: u32, expected: u32, got: u32) -> ! {
         publish();
         let cmd = Command::Write {
             from_local: from,
-            to: Endpoint {
-                x: (tile & 0xFF) as u8,
-                y: ((tile >> 8) & 0xFF) as u8,
-                addr: at,
-            },
+            to: endpoint(tile, at),
             len: 4,
         };
         issue(me, &cmd, code);
@@ -333,7 +347,12 @@ pub(super) fn receive(me: Nic, seq: u32) {
         if da % 16 != 0 {
             fail(mover::error::ALIGNMENT);
         }
-        noc_copy(me, (dx as u8, dy as u8, da), mover::RX_LAND, len, false);
+        let to = Endpoint {
+            x: dx as u8,
+            y: dy as u8,
+            addr: da,
+        };
+        noc_copy(me, to, mover::RX_LAND, len, false);
         trace(event::NOC_OUT_DONE, seq);
     }
     // The data's writes have been acknowledged (`noc_copy` waits), so the

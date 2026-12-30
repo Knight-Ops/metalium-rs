@@ -10,8 +10,8 @@ use super::decoder::StagedDecoder;
 use super::stage::{one, Pass};
 use super::{Entered, TracedPipeline};
 use crate::generate::{
-    check_request, check_sampler, choose_on_host, logits, token, Choices, Draws, GenerateError,
-    Generation, Key, Sampler, Tokens, TracedBackend,
+    check_request, check_room, check_sampler, choose_on_host, logits, token, Choices, Draws,
+    GenerateError, Generation, Key, Sampler, Tokens, TracedBackend,
 };
 use crate::speculative::accept;
 
@@ -106,15 +106,8 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
         };
         let t0 = Instant::now();
         let mut chosen: Vec<u32> = {
-            let mut history = sequence.history.lock().unwrap();
-            if history.len() < position {
-                return Err(GenerateError::Refused(format!(
-                    "a round at position {position} after {} tokens",
-                    history.len()
-                )));
-            }
-            history.truncate(position);
-            history[start + 1..].iter().map(|&x| x as u32).collect()
+            let before = sequence.history.before(position)?;
+            before[start + 1..].iter().map(|&x| x as u32).collect()
         };
         chosen.push(fed as u32);
         chosen.resize(t, 0);
@@ -162,8 +155,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
             let token = of.choose(row, sampler, draws);
             token.expect("a round that draws reads its logits")
         });
-        let mut history = self.sequences[lane].history.lock().unwrap();
-        history.extend(&tokens[..next.len()]);
+        self.sequences[lane].history.extend(&tokens[..next.len()]);
         if t > 1 {
             self.rounds.set(self.rounds.get().and(next.len()));
         }
@@ -180,22 +172,18 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
         position: usize,
     ) -> Result<Vec<Vec<f32>>, GenerateError> {
         let t = self.guesses() + 1;
-        let history = self.sequences[0].history.lock().unwrap().len();
-        if t == 1 || tokens.len() != t || position == 0 || position > history {
+        let fed = &self.sequences[0].history;
+        if t == 1 || tokens.len() != t || position == 0 || position > fed.len() {
             return Err(GenerateError::Refused(format!(
-                "a round of {} tokens at position {position} of {history}: this model's take {t}",
-                tokens.len()
+                "a round of {} tokens at position {position} of {}: this model's take {t}",
+                tokens.len(),
+                fed.len()
             )));
         }
-        if position + t > self.shapes.max_len {
-            return Err(GenerateError::Capacity {
-                needed: position + t,
-                max_len: self.shapes.max_len,
-            });
-        }
-        self.sequences[0].history.lock().unwrap().truncate(position);
+        check_room(position + t, self.shapes.max_len)?;
+        drop(fed.before(position)?);
         let all = logits(self.pass(tokens, position, 0)?)?;
-        self.sequences[0].history.lock().unwrap().extend(tokens);
+        fed.extend(tokens);
         let vocab = all.len() / t;
         Ok(all.chunks(vocab).map(<[f32]>::to_vec).collect())
     }
@@ -254,7 +242,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
                 self.settle(lane, position)?;
                 None
             }
-            _ => Some(sequence.kept_before(position, self.guesses() + 1)?),
+            _ => Some(sequence.history.kept_before(position, self.guesses() + 1)?),
         };
         for stage in &self.stages {
             stage.lanes[lane].leave();
@@ -264,16 +252,8 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
         first.extend(kept.map(one));
         let model = self.stages[0].model;
         if model.host_rows() > 0 {
-            let mut history = sequence.history.lock().unwrap();
-            if history.len() < position {
-                return Err(GenerateError::Refused(format!(
-                    "a pass at position {position} after {} tokens: the host's rows need every \
-                     earlier token",
-                    history.len()
-                )));
-            }
-            history.truncate(position);
-            let rows = model.host_input(&history, &tokens, tokens.len());
+            let before = sequence.history.before(position)?;
+            let rows = model.host_input(&before, &tokens, tokens.len());
             first.extend(rows.map(|r| Some(InputPayload::F32(r))));
         }
         sequence.leave();
@@ -298,7 +278,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
     /// Every stage has run the pass that `entered`.
     pub(super) fn arrive(&self, entered: &Entered) {
         let (sequence, at) = (&self.sequences[entered.lane], entered.position);
-        sequence.pending.set(entered.kept.map(|_| at));
+        sequence.history.set_pending(entered.kept.map(|_| at));
         sequence.seen.set(Some((at, entered.tokens.len())));
         sequence.chose.set(Some(self.key_of(entered)));
     }
@@ -313,9 +293,8 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
 
     /// Before a step at `position` in `lane`: the pending round's tokens before it settled on every card.
     fn settle(&self, lane: usize, position: usize) -> Result<(), GenerateError> {
-        let sequence = &self.sequences[lane];
-        let kept = sequence.kept_before(position, self.guesses() + 1)?;
-        if sequence.pending.take().is_some() {
+        let fed = &self.sequences[lane].history;
+        if let Some(kept) = fed.settle(position, self.guesses() + 1)? {
             for stage in &self.stages {
                 let kept = vec![InputPayload::Bits(vec![kept as u32])];
                 stage.lanes[lane].set.replay(Key::Settle, kept, &[])?;
@@ -337,22 +316,9 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
     /// `steps` greedy tokens after `prompt`, only the tokens read back.
     pub fn generate_tokens(&self, prompt: &[i32], steps: usize) -> Result<Tokens, GenerateError> {
         check_request(prompt, steps, self.shapes.max_len)?;
-        let mut out = Tokens {
-            times: Vec::with_capacity(steps),
-            readback: Vec::with_capacity(steps),
-            tokens: Vec::with_capacity(steps),
-        };
-        let mut next = 0;
-        for step in 0..steps {
-            let (t0, r0) = (Instant::now(), burn_tt::profile::readback_took());
-            next = match step {
-                0 => self.prefill_token(prompt)?,
-                _ => self.decode_token(next, prompt.len() + step - 1)?,
-            };
-            out.times.push(t0.elapsed());
-            out.readback.push(burn_tt::profile::readback_took() - r0);
-            out.tokens.push(next);
-        }
-        Ok(out)
+        Tokens::timed(steps, |step, token| match step {
+            0 => self.prefill_token(prompt),
+            _ => self.decode_token(token, prompt.len() + step - 1),
+        })
     }
 }

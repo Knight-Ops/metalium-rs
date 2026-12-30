@@ -1,14 +1,14 @@
 //! Ring mode (`tt_isa::eth::mover::ring`, `docs/guide/multi-card.md`).
 
 use super::link::{txq_free, txq_idle, txq_send};
-use super::requests::{drain, drain_id, issue, issue_as, txn};
+use super::requests::{copy, drain, drain_id, endpoint, issue, issue_as, txn};
 use super::transfer::{doorbell, signal};
-use super::{fail, rd, reached, stamp, wr, Nic};
+use super::{fail, quiesced, rd, reached, stamp, wr, Nic};
 use tt_firmware::{cycles, mailbox_word, noc, publish};
 use tt_isa::eth::mover::{event, queue, ring};
 use tt_isa::eth::{self, mover};
 use tt_isa::mailbox::offset;
-use tt_isa::noc::niu::{Command, Endpoint, MAX_REQUEST_BYTES};
+use tt_isa::noc::niu::{Command, MAX_REQUEST_BYTES};
 
 /// The ring's geometry, checked: set by the host before E1 starts, read once.
 #[derive(Copy, Clone)]
@@ -116,6 +116,16 @@ struct Tx {
     probe: u32,
 }
 
+impl Tx {
+    /// Mark the span's end, once, when `pages` pages reach it.
+    fn end_span(&mut self, pages: u32) {
+        if !self.span_ended && self.span[1] != 0 && reached(pages, self.span[1]) {
+            wr(ring::SPAN_END, cycles());
+            self.span_ended = true;
+        }
+    }
+}
+
 /// The receiver's state: its tables, records seen, pages landed (their data
 /// in L1), write-outs issued, pages done, the last count acknowledged, and
 /// each slot's page as its record's check read it (`[first piece, pieces,
@@ -178,19 +188,12 @@ fn tx_fill(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) {
         rd(ring::TX_ACKED)
     };
     if acked != t.acked {
-        if !t.span_ended && t.span[1] != 0 && reached(acked, t.span[1]) {
-            wr(ring::SPAN_END, cycles());
-            t.span_ended = true;
-        }
+        t.end_span(acked);
         stamp(tracing, event::ACK_SEEN, acked);
         let [xy, addr] = t.freed;
         if xy & 0xFF != mover::NO_TILE {
             let cmd = Command::AtomicIncrement {
-                to: Endpoint {
-                    x: (xy & 0xFF) as u8,
-                    y: ((xy >> 8) & 0xFF) as u8,
-                    addr,
-                },
+                to: endpoint(xy, addr),
                 value: acked.wrapping_sub(t.acked),
                 ret_local: queue::ATOMIC_RETURN as u32,
             };
@@ -246,16 +249,8 @@ fn tx_fill(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) {
             let mut done = 0;
             while done < plen {
                 let n = (plen - done).min(MAX_REQUEST_BYTES);
-                let cmd = Command::Read {
-                    from: Endpoint {
-                        x: (xy & 0xFF) as u8,
-                        y: ((xy >> 8) & 0xFF) as u8,
-                        addr: addr + done,
-                    },
-                    to_local: (slot + u64::from(off + done)) as u32,
-                    len: n,
-                };
-                issue_as(me, &cmd, id);
+                let local = (slot + u64::from(off + done)) as u32;
+                issue_as(me, &copy(endpoint(xy, addr), done, local, n, true), id);
                 done += n;
             }
         }
@@ -324,10 +319,7 @@ fn tx_send(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) -> bool {
             t.sent = s.wrapping_add(n);
             t.acked = t.sent;
             wr(ring::TX_SENT, t.sent);
-            if !t.span_ended && t.span[1] != 0 && reached(t.sent, t.span[1]) {
-                wr(ring::SPAN_END, cycles());
-                t.span_ended = true;
-            }
+            t.end_span(t.sent);
             return true;
         }
     }
@@ -353,10 +345,7 @@ fn tx_send(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) -> bool {
         t.sent = s.wrapping_add(n);
         t.acked = t.sent;
         wr(ring::TX_SENT, t.sent);
-        if !t.span_ended && t.span[1] != 0 && reached(t.sent, t.span[1]) {
-            wr(ring::SPAN_END, cycles());
-            t.span_ended = true;
-        }
+        t.end_span(t.sent);
         return true;
     }
     // The slot's record stage: its last record (a batch from page s - depth
@@ -455,16 +444,8 @@ fn rx_step(me: Nic, g: Geometry, r: &mut Rx, tracing: bool) {
             let mut done = 0;
             while done < plen {
                 let n = (plen - done).min(MAX_REQUEST_BYTES);
-                let cmd = Command::Write {
-                    from_local: (slot + u64::from(off + done)) as u32,
-                    to: Endpoint {
-                        x: (xy & 0xFF) as u8,
-                        y: ((xy >> 8) & 0xFF) as u8,
-                        addr: addr + done,
-                    },
-                    len: n,
-                };
-                issue_as(me, &cmd, id);
+                let local = (slot + u64::from(off + done)) as u32;
+                issue_as(me, &copy(endpoint(xy, addr), done, local, n, false), id);
                 done += n;
             }
         }
@@ -554,13 +535,7 @@ pub(super) fn ring_main(me: Nic) -> ! {
         publish();
         if rd(queue::QUIESCE) != 0 {
             ring_quiesce(me);
-            wr(queue::QUIESCED, 1);
-            publish();
-            loop {
-                beat = beat.wrapping_add(1);
-                wr(mailbox_word(offset::HEARTBEAT), beat);
-                publish();
-            }
+            quiesced(beat);
         }
         let tracing = rd(mover::TRACE) != 0;
         tx_fill(me, g, &mut t, tracing);

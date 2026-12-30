@@ -17,7 +17,8 @@ What the cores do together is described in [architecture.md](../../docs/guide/ar
 | `role_t0`, `role_t1`, `role_t2` | T0, T1, T2 | `link_role_t<n>.x` | Unpack, math and pack: push the Tensix words they are pointed at, with block repeats and run-time arguments |
 | `eth_e1` | E1 of an Ethernet tile | `link_e1.x` | Moves data between cards (`tt_isa::eth::mover`) |
 
-`dm_b` and `dm_nc` are one source, `src/mover.rs` and the files of `src/mover/` it includes, compiled twice.
+`dm_b` and `dm_nc` are one source, the module `src/mover.rs` and its parts in `src/mover/`, compiled twice: each binary
+defines `M`, the mover it is, and the module reads it.
 `tt_isa::dm::Mover::permits` says which entries each may run; the other direction is compiled out, and an entry of it is
 refused by the host and again by the tile.
 

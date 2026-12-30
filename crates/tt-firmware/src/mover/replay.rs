@@ -1,20 +1,38 @@
-// A trace's replay from GDDR (`dm::op::CALL`), and the pairs RISCV B runs with NC in it.
+//! A trace's replay from GDDR (`dm::op::CALL`), and the pairs RISCV B runs with NC in it.
 
-static mut CALL_BASE: u32 = 0;
-static mut PAIR_ACTIVE: bool = false;
+use super::barrier::{
+    before_fetch, is_pending, poll_release, settle, NC_SEQ, PENDING, SPLIT_BUILT,
+};
+use super::exec::exec;
+use super::list::{run_entries, run_entries_based, DEAD};
+use super::nc_log::arm_nc_log;
+use super::prefetch::{pump, read_ahead, take_ahead, OUTER, PUMP_TURN, SCANNED};
+use super::stamps::{
+    begin_trace_scope, end_trace_scope, trace_mode, wait_begin, wait_end, IN_CALL, STAMPS,
+    TRACE_DEPTH,
+};
+use super::totals::{nc_clock, nc_waited};
+use super::writes::issue_via;
+use super::{rd, wr, IS_NC, TXN};
+use crate::M;
+use tt_firmware::{noc, publish, LocalCell};
+use tt_isa::dm::{self, op, Descriptor};
+use tt_isa::mailbox::{offset, status};
+use tt_isa::noc::niu::Niu;
+
+pub(super) static CALL_BASE: LocalCell<u32> = LocalCell::new(0);
+static PAIR_ACTIVE: LocalCell<bool> = LocalCell::new(false);
 
 fn begin_pair() -> Result<u32, u32> {
-    if unsafe { PAIR_ACTIVE }
+    if PAIR_ACTIVE.get()
         || rd(dm::Mover::NC.mailbox + offset::STATUS) != status::RUNNING
         || rd(dm::Mover::NC.at(dm::SEQ)) != rd(dm::Mover::NC.at(dm::DONE))
         || rd(dm::Mover::NC.at(dm::QUEUE_HEAD)) != rd(dm::Mover::NC.at(dm::QUEUE_DONE))
     {
         return Err(dm::error::PEER);
     }
-    unsafe {
-        PAIR_ACTIVE = true;
-        DEAD = false;
-    }
+    PAIR_ACTIVE.set(true);
+    DEAD.set(false);
     if STAMPS {
         arm_nc_log();
     }
@@ -30,12 +48,9 @@ fn never_told(result: Result<(), u32>) -> Result<(), u32> {
     if let Err(code) = result {
         tt_firmware::dataflow::abort_with(code);
     }
-    *pending_slot() = None;
-    // SAFETY: one core, no interrupts.
-    unsafe {
-        NC_SEQ = 0;
-        PAIR_ACTIVE = false;
-    }
+    PENDING.set(None);
+    NC_SEQ.set(0);
+    PAIR_ACTIVE.set(false);
     result
 }
 
@@ -48,8 +63,7 @@ fn finish_pair(me: (u8, u8), sequence: u32, result: Result<(), u32>) -> Result<(
     } else {
         result
     };
-    // SAFETY: one core, no interrupts.
-    if SPLIT_BUILT && unsafe { NC_SEQ } != 0 {
+    if SPLIT_BUILT && NC_SEQ.get() != 0 {
         return never_told(result);
     }
     let mut poll = tt_firmware::dataflow::Poll::new();
@@ -78,14 +92,12 @@ fn finish_pair(me: (u8, u8), sequence: u32, result: Result<(), u32>) -> Result<(
             spins += 1;
         }
     }
-    unsafe {
-        PAIR_ACTIVE = false;
-    }
+    PAIR_ACTIVE.set(false);
     result
 }
 
 #[cold]
-fn pair_shared(
+pub(super) fn pair_shared(
     me: (u8, u8),
     usable: u32,
     reader: u64,
@@ -108,7 +120,7 @@ fn pair_shared(
 }
 
 #[cold]
-fn pair_call(
+pub(super) fn pair_call(
     me: (u8, u8),
     usable: u32,
     reader: [u32; 3],
@@ -129,8 +141,7 @@ fn pair_call(
     if is_pending() {
         // Under a pending barrier NC starts only once B has waited ([`settle`]): its writes
         // reach what other units may still use.
-        // SAFETY: one core, no interrupts.
-        unsafe { NC_SEQ = sequence };
+        NC_SEQ.set(sequence);
     } else {
         wr(peer.at(dm::SEQ), sequence);
         publish();
@@ -160,7 +171,7 @@ fn pair_call(
 /// the capture let cross a chunk.
 #[cold]
 #[inline(never)]
-fn call(
+pub(super) fn call(
     me: (u8, u8),
     usable: u32,
     channel: u32,
@@ -171,19 +182,23 @@ fn call(
 ) -> Result<(), u32> {
     // The outermost call is one stamped scope, its own list begin and end around all its chunks
     // (a `PAIR_CALL`'s reader section runs as a call inside it).
-    let scope = trace_mode() != 0 && unsafe { !IN_CALL && TRACE_DEPTH == 0 };
+    let scope = trace_mode() != 0 && !IN_CALL.get() && TRACE_DEPTH.get() == 0;
     if scope {
         begin_trace_scope(count);
-        unsafe {
-            IN_CALL = true;
-        }
+        IN_CALL.set(true);
     }
-    let result = call_chunks(me, usable, channel, offset, count, generation_base, barrier_base);
+    let result = call_chunks(
+        me,
+        usable,
+        channel,
+        offset,
+        count,
+        generation_base,
+        barrier_base,
+    );
     if scope {
         let result = end_trace_scope(me, count, result);
-        unsafe {
-            IN_CALL = false;
-        }
+        IN_CALL.set(false);
         result
     } else {
         result
@@ -201,7 +216,7 @@ fn call_chunks(
     barrier_base: u32,
 ) -> Result<(), u32> {
     let mut done = 0u32;
-    let chunk = if M == dm::Mover::B && !unsafe { PAIR_ACTIVE } {
+    let chunk = if M == dm::Mover::B && !PAIR_ACTIVE.get() {
         tt_isa::dataflow::OUTER_CHUNK
     } else {
         M.trace_chunk
@@ -212,10 +227,7 @@ fn call_chunks(
         let since = nc_clock();
         // A pair's first reader chunk may have been read ahead ([`fetch_ahead`]): then only its
         // wait is left, and the `FETCH` stamp is that wait.
-        let ahead = !IS_NC
-            && done == 0
-            && unsafe { PAIR_ACTIVE }
-            && take_ahead([channel, offset, n]);
+        let ahead = !IS_NC && done == 0 && PAIR_ACTIVE.get() && take_ahead([channel, offset, n]);
         let chunk = if ahead {
             tt_isa::dataflow::AHEAD_CHUNK
         } else {
@@ -261,28 +273,25 @@ fn call_chunks(
             poll_release(me)?;
         }
         // An outer chunk: its first pair's first reader chunk read ahead now.
-        let outer = !IS_NC && !unsafe { PAIR_ACTIVE };
+        let outer = !IS_NC && !PAIR_ACTIVE.get();
         if outer {
-            unsafe {
-                OUTER = Some((chunk, n));
-                SCANNED = 0;
-            }
+            OUTER.set(Some((chunk, n)));
+            SCANNED.set(0);
             read_ahead(me, usable, None);
         }
-        let previous = unsafe { CALL_BASE };
-        unsafe {
-            CALL_BASE = generation_base;
-        }
+        let previous = CALL_BASE.get();
+        CALL_BASE.set(generation_base);
         let result = run_entries_based(me, usable, chunk, n, [generation_base, barrier_base]);
         if outer {
-            unsafe { OUTER = None };
+            OUTER.set(None);
         }
-        unsafe {
-            CALL_BASE = previous;
-        }
+        CALL_BASE.set(previous);
         result?;
         done += n;
-        wr(M.at(dm::TRACE_PROGRESS), rd(M.at(dm::TRACE_PROGRESS)).wrapping_add(1));
+        wr(
+            M.at(dm::TRACE_PROGRESS),
+            rd(M.at(dm::TRACE_PROGRESS)).wrapping_add(1),
+        );
     }
     Ok(())
 }

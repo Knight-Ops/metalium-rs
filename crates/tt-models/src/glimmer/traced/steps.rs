@@ -3,7 +3,7 @@
 use burn_tt::{InputPayload, OutputPayload};
 
 use super::{Chose, Traced, BEST, DRAFTED, LISTS, LOGITS};
-use crate::generate::{Draws, GenerateError, Key, Sampler, TracedBackend};
+use crate::generate::{check_room, GenerateError, Key, Pick, Sampler, TracedBackend};
 use crate::speculative::accept;
 
 impl<'m, B: TracedBackend> Traced<'m, B> {
@@ -16,10 +16,11 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         positions: &[usize],
         picks: &mut [Option<Pick<'_>>],
     ) -> Result<Vec<i32>, GenerateError> {
-        if picks.len() != self.plan.slots {
+        if picks.len() != self.plan.slots || positions.len() != self.plan.slots {
             return Err(GenerateError::Refused(format!(
-                "{} picks for {} slots",
+                "{} picks and {} positions for {} slots",
                 picks.len(),
+                positions.len(),
                 self.plan.slots
             )));
         }
@@ -65,7 +66,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         positions: &[usize],
         live: &[bool],
     ) -> Result<Vec<i32>, GenerateError> {
-        let r = tokens.len() / self.plan.slots;
+        let r = rows_a_slot(tokens.len(), self.plan.slots)?;
         let lasts = positions.iter().zip(live).filter(|&(_, &live)| live);
         let furthest = lasts.map(|(&p, _)| p + r - 1).max().unwrap_or(r - 1);
         let outs = self.run_step(tokens, positions, furthest, &BEST)?;
@@ -88,9 +89,9 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         picks: &mut [Option<Pick<'_>>],
     ) -> Result<Vec<Vec<i32>>, GenerateError> {
         let n = self.plan.slots;
-        if picks.len() != n || last.len() != n {
+        if picks.len() != n || last.len() != n || rows == 0 {
             return Err(GenerateError::Refused(format!(
-                "{} picks and {} tokens for {n} slots",
+                "{} picks and {} tokens for a round of {rows} in {n} slots",
                 picks.len(),
                 last.len()
             )));
@@ -160,7 +161,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         tokens: &[i32],
         positions: &[usize],
     ) -> Result<Vec<Vec<f32>>, GenerateError> {
-        let rows = tokens.len() / self.plan.slots;
+        let rows = rows_a_slot(tokens.len(), self.plan.slots)?;
         let furthest = positions.iter().copied().max().unwrap_or(0) + rows - 1;
         let outs = self.run_step(tokens, positions, furthest, &[LOGITS])?;
         self.rows(outs, tokens.len())
@@ -174,7 +175,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         furthest: usize,
         wanted: &[usize],
     ) -> Result<Vec<Vec<OutputPayload>>, GenerateError> {
-        let rows = tokens.len() / self.plan.slots;
+        let rows = rows_a_slot(tokens.len(), self.plan.slots)?;
         let key = |len| match rows {
             1 => Key::Step(len),
             _ => Key::Check { rows, len },
@@ -195,7 +196,8 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
     ) -> Result<Vec<Vec<OutputPayload>>, GenerateError> {
         *self.chose.borrow_mut() = None;
         let n = self.plan.slots;
-        if rows == 0 || tokens.is_empty() || tokens.len() % n != 0 || positions.len() != n {
+        let each = rows_a_slot(tokens.len(), n)?;
+        if positions.len() != n {
             return Err(GenerateError::Refused(format!(
                 "{} tokens at {} positions for {n} slots",
                 tokens.len(),
@@ -203,23 +205,15 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             )));
         }
         // An idle slot's position too must be a row of its own cache.
-        if let Some(p) = positions
-            .iter()
-            .map(|p| p + rows - 1)
-            .find(|&p| p >= self.plan.max_len)
-        {
-            return Err(GenerateError::Capacity {
-                needed: p + 1,
-                max_len: self.plan.max_len,
-            });
-        }
+        let mut needed = positions.iter().map(|p| p + rows);
+        needed.try_for_each(|needed| check_room(needed, self.plan.max_len))?;
         let len = self.plan.len_for(furthest + 1)?;
         let bits = |v: Vec<u32>| InputPayload::Bits(v);
         let inputs = vec![
             bits(tokens.iter().map(|&t| t as u32).collect()),
             bits(positions.iter().map(|&p| p as u32).collect()),
         ];
-        let each = tokens.chunks(tokens.len() / n);
+        let each = tokens.chunks(each);
         for ((fed, tokens), &p) in self.fed.borrow_mut().iter_mut().zip(each).zip(positions) {
             // Past a gap the rows are another sequence's.
             if p <= fed.len() {
@@ -232,8 +226,15 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
     }
 }
 
-/// How a row's next token is chosen: its sampler, and the draws it reads on.
-pub type Pick<'a> = (&'a Sampler, &'a mut Draws);
+/// The rows each of `slots` has of a pass of `tokens` in all: at least one, as many each.
+pub(super) fn rows_a_slot(tokens: usize, slots: usize) -> Result<usize, GenerateError> {
+    match (tokens / slots, tokens % slots) {
+        (rows @ 1.., 0) => Ok(rows),
+        _ => Err(GenerateError::Refused(format!(
+            "{tokens} tokens for {slots} slots"
+        ))),
+    }
+}
 
 /// The outputs `picks` choose from: the short lists where one draws, or every logit where one draws from
 /// more than those hold.
