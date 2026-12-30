@@ -123,29 +123,32 @@ fn expand_for<const READS: bool, const WRITES: bool>(
     }
     match h[0] {
         GATHER => {
-            let [_, flags, a_at, b_at, i0, rows, j0, cols] = h;
-            let a_t = flags & GATHER_A_TRANSPOSED != 0;
-            let b_t = flags & GATHER_B_TRANSPOSED != 0;
-            let kt = extent(gather_kt(flags))?;
-            let resident = flags & GATHER_A_RESIDENT != 0;
-            let b_resident = flags & GATHER_B_RESIDENT != 0;
+            let [_, word, a_at, b_at, i0, rows, j0, cols] = h;
+            let word = GatherWord::from_bits(word);
+            let a_t = word.contains(GatherFlags::A_TRANSPOSED);
+            let b_t = word.contains(GatherFlags::B_TRANSPOSED);
+            let kt = extent(word.kt())?;
+            let resident = word.contains(GatherFlags::A_RESIDENT);
+            let b_resident = word.contains(GatherFlags::B_RESIDENT);
             // A prefetch or a stream reads `B` with a cap of its own: it has `B` to read.
-            if b_resident && flags & (GATHER_PREFETCH | GATHER_STREAM) != 0 {
+            if b_resident && word.intersects(GatherFlags::PREFETCH | GatherFlags::STREAM) {
                 return Err(super::error::RANGE);
             }
-            let b_unpacked = flags & GATHER_B_UNPACK_TRANSPOSE != 0;
+            let b_unpacked = word.contains(GatherFlags::B_UNPACK_TRANSPOSE);
             if b_unpacked && !b_t {
                 return Err(super::error::RANGE);
             }
-            let b_slot = gather_b_slot(flags)?;
-            if gather_b_transpose_refused(flags) {
+            let b_slot = word.b_slot()?;
+            if word.b_transpose_refused() {
                 return Err(super::error::RANGE);
             }
-            let a_slot = gather_a_slot(flags)?;
+            let a_slot = word.a_slot()?;
             // A prefetch's reads stay in flight under the entries after it: plain reads only,
             // never a transposing move (through the scratch, after draining the mover's own ID).
-            if flags & GATHER_PREFETCH != 0
-                && ((a_t && !resident) || (b_t && !b_unpacked) || flags & GATHER_STREAM != 0)
+            if word.contains(GatherFlags::PREFETCH)
+                && ((a_t && !resident)
+                    || (b_t && !b_unpacked)
+                    || word.contains(GatherFlags::STREAM))
             {
                 return Err(super::error::RANGE);
             }
@@ -167,7 +170,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             // An untransposed operand's row is consecutive tiles: a cursor steps along it, each
             // tile a whole read in its slot, port `(i + j) % PORTS` ([`Sink::read`]). A
             // transposed one is read down a column.
-            let thin = (flags >> GATHER_ROWS_SHIFT) & 0x1f;
+            let thin = word.rows();
             if thin > 16 || (thin != 0 && a_t) {
                 return Err(super::error::RANGE);
             }
@@ -194,7 +197,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             }
             // Checked before anything is read; `Some` for a `B` read and marked.
             let span = match b_span {
-                true => gather_span(rec, &b, flags, b_at, kt, j0, cols, b_slot as u32)?,
+                true => gather_span(rec, &b, word, b_at, kt, j0, cols, b_slot as u32)?,
                 false => None,
             };
             for i in (0..rows).filter(|_| !resident) {

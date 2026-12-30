@@ -110,7 +110,8 @@ impl<T: Transport> Session<T> {
         ids.expect("probe_gather_indexed's ids", tensor::Elem::I32)?;
         let idx_slot = tt_isa::l1::DATA.end - TILE_SLOT;
         let b_at = idx_slot - TILE_SLOT;
-        let format = record::gather_b_format(b.format().l1()).ok_or_else(|| {
+        let word = record::GatherWord::new(1).with(record::GatherFlags::A_RESIDENT);
+        let word = word.with_b_format(b.format().l1()).ok_or_else(|| {
             TensorError::Shape(format!(
                 "probe_gather_indexed: no gather reads {:?}",
                 b.format()
@@ -134,7 +135,7 @@ impl<T: Transport> Session<T> {
             ri[1],
             [
                 record::GATHER_INDEXED,
-                record::GATHER_A_RESIDENT | 1 << 8 | format,
+                word.bits(),
                 b_at as u32,
                 b_at as u32,
                 0,

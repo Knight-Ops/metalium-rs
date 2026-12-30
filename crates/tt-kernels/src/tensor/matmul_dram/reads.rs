@@ -9,7 +9,7 @@ pub(crate) struct Reads<'a> {
     /// padding rows are then what `A`'s held).
     pub thin: bool,
     /// A unit's later blocks of the same `A` rows do not read it again
-    /// ([`record::GATHER_A_RESIDENT`]): with `K` whole under [`Staging::Slots`], `A` is at the
+    /// ([`record::GatherFlags::A_RESIDENT`]): with `K` whole under [`Staging::Slots`], `A` is at the
     /// same slots for every block.
     pub resident_a: bool,
     /// A transposed `B` is transposed by the kernel's unpacker (`tile_op::matmul::Plan::unpack_b`).
@@ -166,7 +166,7 @@ impl std::str::FromStr for BlockStream {
 }
 
 /// The rows of `op(A)`'s last tile row a matmul reads when it reads only what
-/// it uses ([`record::gather_rows`]): `m % 32` when that is 1..=16 and `A` is
+/// it uses ([`record::GatherWord::rows`]): `m % 32` when that is 1..=16 and `A` is
 /// not transposed, otherwise 0 (whole tiles). An `m = 1` decode product reads
 /// one row of each `A` tile instead of 32.
 pub fn thin_rows(m: usize, a_transposed: bool) -> u32 {

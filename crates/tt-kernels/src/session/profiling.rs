@@ -228,7 +228,8 @@ pub(super) fn op_stamps(
                 log_words += 1 + 3 * tt_isa::mailbox::ROLE_TOTAL_WORDS;
             }
             use tt_isa::dm::record;
-            if head == record::GATHER && entries[i][1] & record::GATHER_PREFETCH != 0 {
+            let word = record::GatherWord::from_bits(entries[i][1]);
+            if head == record::GATHER && word.contains(record::GatherFlags::PREFETCH) {
                 for c in &mut count {
                     *c += crate::profile_mode::PREFETCH_MARKS;
                 }

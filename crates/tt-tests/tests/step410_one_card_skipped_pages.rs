@@ -128,7 +128,7 @@ fn unused_pages_of_rows_read_no_weights() {
     check(Routed::Rows, 4, 96);
 }
 
-/// Several blocks a page, `A` held across them (`record::GATHER_A_RESIDENT`).
+/// Several blocks a page, `A` held across them (`record::GatherFlags::A_RESIDENT`).
 #[test]
 fn unused_pages_of_several_blocks_read_no_weights() {
     check(Routed::Columns, 16, 768);

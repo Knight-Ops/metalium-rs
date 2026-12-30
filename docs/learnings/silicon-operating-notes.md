@@ -380,7 +380,7 @@ unit's place among the units reading together, not on its row or channel: openin
 it.
 
 - **Two requests in flight a unit even it out**, and a product is faster for it because it waits for its slowest unit.
-  Weight streams use that cap (`record::GATHER_STREAM`, `dm::STREAM_CAP`); latency-bound reads lose about 3% and
+  Weight streams use that cap (`record::GatherFlags::STREAM`, `dm::STREAM_CAP`); latency-bound reads lose about 3% and
   keep 8.
 - Units that read whole columns laid one a channel stay in step, and at four columns a unit all of them ask channels 0
   and 4 at once. Reading the columns' pieces in turn spreads the same bytes (`1793763811`, `1793765738`).

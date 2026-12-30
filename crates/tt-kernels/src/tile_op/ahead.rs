@@ -6,7 +6,7 @@
 //! A read ahead is recognised by the mover's record alone (`record::GATHER` and its four
 //! reference words); which reads may go ahead, and where the list goes, is the schedule's.
 
-use tt_isa::dm::record;
+use tt_isa::dm::record::{self, GatherFlags, GatherWord};
 
 use crate::tensor::{Job, Step};
 
@@ -15,7 +15,7 @@ pub(super) const GATHER_ENTRIES: usize = 5;
 
 /// The first `n` gathers' contraction records split out of `job`'s lists, in order, each list
 /// keeping what came before its record (a packed operand's reads). With `prefetch`, each record
-/// reads ahead into its slots (`GATHER_PREFETCH` for `GATHER_STREAM`) for a later `WAIT_PREFETCH`.
+/// reads ahead into its slots (`GatherFlags::PREFETCH` for `GatherFlags::STREAM`) for a later `WAIT_PREFETCH`.
 pub fn take_reads(job: &mut Job, n: usize, prefetch: bool) -> Vec<[u32; 8]> {
     job.iter_mut()
         .filter_map(|step| match step {
@@ -28,7 +28,7 @@ pub fn take_reads(job: &mut Job, n: usize, prefetch: bool) -> Vec<[u32; 8]> {
 }
 
 /// [`take_reads`] with `prefetch`, pumped: the first `n` gathers' contraction records split out of
-/// `job`'s lists as `GATHER_PREFETCH` reads, and the first list that gave one ending with the
+/// `job`'s lists as `GatherFlags::PREFETCH` reads, and the first list that gave one ending with the
 /// `WAIT` that drains them (`dm::WAIT_PREFETCH`) before its kernel, as a unit's first run reads
 /// ahead (`tile_op::lower`). The mover queues a prefetch and issues its reads in its wait loops, so
 /// a list of these may run before a barrier without holding it (F4a.2, the idle units' lists).
@@ -77,7 +77,11 @@ pub fn split(entries: &mut Vec<[u32; 8]>, prefetch: bool) -> Option<Vec<[u32; 8]
     let mut reads = entries.split_off(at);
     debug_assert!(reads.len() >= GATHER_ENTRIES);
     if prefetch {
-        reads[0][1] = reads[0][1] & !record::GATHER_STREAM | record::GATHER_PREFETCH;
+        let word = GatherWord::from_bits(reads[0][1]);
+        reads[0][1] = word
+            .without(GatherFlags::STREAM)
+            .with(GatherFlags::PREFETCH)
+            .bits();
     }
     Some(reads)
 }
@@ -91,7 +95,7 @@ mod tests {
         let mut e = vec![[0u32; 8]; 1 + GATHER_ENTRIES];
         e[0][0] = tt_isa::dm::op::READ;
         e[1][0] = record::GATHER;
-        e[1][1] = record::GATHER_STREAM;
+        e[1][1] = GatherFlags::STREAM.bits();
         e[4][4] = b_marks;
         e
     }
@@ -108,7 +112,11 @@ mod tests {
             assert_eq!(early.is_some(), ahead, "marks {marks:#x}");
             if let Some(early) = early {
                 assert_eq!(entries.len(), 1, "the operand's read stays");
-                assert_eq!(early[0][1], record::GATHER_PREFETCH, "marks {marks:#x}");
+                assert_eq!(
+                    early[0][1],
+                    GatherFlags::PREFETCH.bits(),
+                    "marks {marks:#x}"
+                );
             } else {
                 assert_eq!(entries, list(marks), "left as it was");
             }

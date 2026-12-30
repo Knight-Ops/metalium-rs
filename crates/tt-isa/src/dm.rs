@@ -80,7 +80,7 @@ pub const IMAGE_MAX: u64 = crate::l1::roles::BASE[0] - IMAGE_BASE;
 /// and NC's: the mover's `TXN`.
 pub const TXN_B: u8 = 2;
 pub const TXN_NC: u8 = 4;
-/// The NoC transaction ID of RISCV B's prefetch reads ([`record::GATHER_PREFETCH`]): apart from
+/// The NoC transaction ID of RISCV B's prefetch reads ([`record::GatherFlags::PREFETCH`]): apart from
 /// [`TXN_B`], so the entries that drain B's moves -- a kernel's launch, a barrier, a chunk's end
 /// -- leave them in flight. Only an [`op::WAIT`] with [`WAIT_PREFETCH`] drains them, which the
 /// op that reads what they bring puts before its kernel (`docs/guide/matmul.md`).

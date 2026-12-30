@@ -156,13 +156,15 @@ const _: () = assert!(L1 + KT * FF * BFP8 <= IDX);
 pub fn indexed(card: &Placed, unit: usize) -> Work {
     let ct = EXPERTS * FF;
     let a = card.tensor(KT, 0).encode();
-    let flags =
-        KT << 8 | record::GATHER_A_RESIDENT | record::gather_b_format(L1Format::Bfp8).unwrap();
+    let word = record::GatherWord::new(KT)
+        .with(record::GatherFlags::A_RESIDENT)
+        .with_b_format(L1Format::Bfp8)
+        .expect("a gather reads BFP8");
     let mut list = Vec::new();
     for p in 0..PAGES {
         let b = card.tensor(ct, p % BLOCKS * KT * ct).encode();
         list.extend([
-            [record::GATHER_INDEXED, flags, L1, L1, 0, 1, 0, FF],
+            [record::GATHER_INDEXED, word.bits(), L1, L1, 0, 1, 0, FF],
             a[0],
             a[1],
             b[0],

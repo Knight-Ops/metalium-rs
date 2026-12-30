@@ -14,7 +14,7 @@
 //!
 //! - **A reader**, at its gather of a strip (its input half free: the session's `CB` reserve
 //!   comes first), credits its sender's freed word, gathers only what it does not receive
-//!   ([`record::GATHER_A_RESIDENT`], [`record::GATHER_B_RESIDENT`]), and then waits for its ready
+//!   ([`record::GatherFlags::A_RESIDENT`], [`record::GatherFlags::B_RESIDENT`]), and then waits for its ready
 //!   count before the kernel may read the half.
 //! - **A sender**'s RISCV B gathers each chunk's strips into its own half as it would unshared,
 //!   inside a reserve and a push of the tile's transfer stream
@@ -78,7 +78,7 @@ pub fn probe_misroute(operand: Operand, on: bool) {
     MISROUTE.set(operand, on);
 }
 
-/// A timing probe: each sender of the operand gathers its strips [`record::GATHER_A_RESIDENT`] (or
+/// A timing probe: each sender of the operand gathers its strips [`record::GatherFlags::A_RESIDENT`] (or
 /// `B_RESIDENT`), reading nothing of them from GDDR, and still multicasts them, credits and all. **The
 /// products are wrong**; only their time means anything: the bound on making a sender's reads free with
 /// its multicasts still sent.
@@ -362,6 +362,7 @@ mod tests {
     use crate::matmul::{Fidelity, SrcRoute};
     use crate::tensor::{self, BlockStream, DramAlloc, DramTensor, Elem, Reads, Reuse, Step};
     use tt_isa::dataflow::{Action, Stream};
+    use tt_isa::dm::record::{GatherFlags, GatherWord};
     use tt_isa::dm::{credit_word, op, record, CREDIT_WORDS};
     use tt_isa::dram::Dram;
 
@@ -426,14 +427,14 @@ mod tests {
     /// (`B`) and `K` tile, unless the record leaves that operand resident.
     fn tiles_read(e: &[[u32; 8]], at: usize, all: bool) -> Vec<(u32, Vec<u32>)> {
         let h = e[at];
-        let flags = h[1];
-        let kt = record::gather_kt(flags);
+        let word = GatherWord::from_bits(h[1]);
+        let kt = word.kt();
         let mut out = Vec::new();
         for (x, operand) in [Operand::A, Operand::B].into_iter().enumerate() {
-            if !all && flags & operand.resident() != 0 {
+            if !all && word.contains(operand.resident()) {
                 continue;
             }
-            let slot = operand.slot(flags).unwrap() as u32;
+            let slot = operand.slot(word).unwrap() as u32;
             let (_, reference) = operand.fields();
             let mut name = vec![x as u32];
             name.extend(e[at + reference]);
@@ -827,7 +828,7 @@ mod tests {
                 shared_product(shape, units, width, block, Reuse::Multicast { a, b });
             let kernels = super::super::kernels_of;
             assert_eq!(kernels(&plain), kernels(&shared), "{shape:?} {width}");
-            let count = |flag: u32| {
+            let count = |flag: GatherFlags| {
                 shared
                     .iter()
                     .flatten()
@@ -836,16 +837,18 @@ mod tests {
                         _ => None,
                     })
                     .flatten()
-                    .filter(|e| e[0] == record::GATHER && e[1] & flag != 0)
+                    .filter(|e| {
+                        e[0] == record::GATHER && GatherWord::from_bits(e[1]).contains(flag)
+                    })
                     .count()
             };
             assert_eq!(
-                count(record::GATHER_A_RESIDENT) > 0,
+                count(GatherFlags::A_RESIDENT) > 0,
                 a,
                 "{shape:?}: A as asked"
             );
             assert_eq!(
-                count(record::GATHER_B_RESIDENT) > 0,
+                count(GatherFlags::B_RESIDENT) > 0,
                 b,
                 "{shape:?}: B as asked"
             );

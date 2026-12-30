@@ -1,5 +1,6 @@
 //! What products read, and when.
 
+use tt_isa::dm::record::{GatherFlags, GatherWord};
 use tt_isa::dm::{record, TILE_SLOT};
 use tt_isa::dram::Dram;
 
@@ -370,8 +371,8 @@ fn a_units_first_block_reads_two_chunks_of_its_b_ahead() {
             let (whole, kept) = (&p[2 * c], &q[1 + 2 * c]);
             let g = whole.iter().position(|e| e[0] == record::GATHER).unwrap();
             let (mut b_only, mut a_only) = (whole[g], whole[g]);
-            b_only[1] |= record::GATHER_A_RESIDENT | record::GATHER_PREFETCH;
-            a_only[1] |= record::GATHER_B_RESIDENT;
+            crate::job::flag_gather(&mut b_only, GatherFlags::A_RESIDENT | GatherFlags::PREFETCH);
+            crate::job::flag_gather(&mut a_only, GatherFlags::B_RESIDENT);
             assert_eq!(early[5 * c], b_only, "job {j}, chunk {c}");
             assert_eq!(kept[g], a_only, "job {j}, chunk {c}");
             assert_eq!(early[5 * c + 1..5 * c + 5], whole[g + 1..g + 5]);
@@ -477,7 +478,8 @@ fn a_units_first_job_reads_its_b_ahead_where_the_ops_before_plan_below_it() {
         };
         assert_eq!(early.len(), 5, "the GATHER and its operands");
         assert_eq!(early[0][0], record::GATHER);
-        assert_ne!(early[0][1] & record::GATHER_PREFETCH, 0, "flagged");
+        let word = GatherWord::from_bits(early[0][1]);
+        assert!(word.contains(GatherFlags::PREFETCH), "flagged");
         assert_eq!(gather.last().unwrap()[..2], [op::WAIT, WAIT_PREFETCH]);
         assert!(gather.iter().all(|e| e[0] != record::GATHER));
         // `B`'s ring ends at the arena's end.
@@ -720,10 +722,11 @@ fn decode_products_jobs_rounds_and_bytes() {
                 };
                 counted.count(entries);
                 for e in entries.iter().filter(|e| e[0] == record::GATHER) {
-                    let kt = u64::from(record::gather_kt(e[1]));
+                    let word = GatherWord::from_bits(e[1]);
+                    let kt = u64::from(word.kt());
                     let [rows, cols] = [u64::from(e[5]), u64::from(e[7])];
                     // A thin last tile row reads through row `r` of face 1.
-                    let r = u64::from(e[1] >> record::GATHER_ROWS_SHIFT & 0x1f);
+                    let r = u64::from(word.rows());
                     let last = if r == 0 { TILE_SLOT } else { 1024 + 64 * r };
                     a_bytes += ((rows - 1) * TILE_SLOT + last) * kt;
                     a_whole += rows * TILE_SLOT * kt;

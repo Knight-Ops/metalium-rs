@@ -351,7 +351,7 @@ struct Round<'a> {
     /// [`Softmax::BiasPartials`]'.
     tiled: bool,
     row_mask: bool,
-    b_format: u32,
+    b_format: record::GatherWord,
     at: Slots,
 }
 

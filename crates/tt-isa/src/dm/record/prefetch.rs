@@ -3,8 +3,8 @@
 use super::by_column::{gather_span, BSpan};
 use super::*;
 
-/// A prefetch [`GATHER`]'s reads one at a time: a record with [`GATHER_PREFETCH`] and
-/// [`GATHER_A_RESIDENT`] reads only `B`, tile by tile, and a mover can issue them while it would
+/// A prefetch [`GATHER`]'s reads one at a time: a record with [`GatherFlags::PREFETCH`] and
+/// [`GatherFlags::A_RESIDENT`] reads only `B`, tile by tile, and a mover can issue them while it would
 /// otherwise wait (`docs/guide/matmul.md`, the prefetch pump). Its entries,
 /// in order, are exactly what [`expand_reads`] gives the record, and it refuses what that
 /// refuses, as soon as [`PrefetchCursor::new`] or the first [`PrefetchCursor::next`] would.
@@ -15,9 +15,9 @@ pub struct PrefetchCursor {
     kt: u32,
     cols: u32,
     j0: u32,
-    /// `B` read as it lies, transposed by the kernel ([`GATHER_B_UNPACK_TRANSPOSE`]).
+    /// `B` read as it lies, transposed by the kernel ([`GatherFlags::B_UNPACK_TRANSPOSE`]).
     unpacked: bool,
-    /// `B`'s slot in GDDR and L1, and each read's length ([`gather_b_format`]).
+    /// `B`'s slot in GDDR and L1, and each read's length ([`GatherWord::b_format`]).
     slot: u32,
     /// A one-channel `B`, read in large pieces ([`BSpan`]), as [`expand_reads`] reads it.
     span: Option<BSpan>,
@@ -30,30 +30,31 @@ impl PrefetchCursor {
     /// order, up to its first read of `B`.
     pub fn new(rec: &[[u32; 8]]) -> Result<Option<Self>, MoverError> {
         let h = rec[0];
+        let word = GatherWord::from_bits(h[1]);
         if h[0] != GATHER
-            || h[1] & GATHER_PREFETCH == 0
-            || h[1] & GATHER_A_RESIDENT == 0
+            || !word.contains(GatherFlags::PREFETCH)
+            || !word.contains(GatherFlags::A_RESIDENT)
             || rec.len() != len(GATHER)
         {
             return Ok(None);
         }
-        let [_, flags, _, b_at, _, rows, j0, cols] = h;
-        let a_t = flags & GATHER_A_TRANSPOSED != 0;
-        let b_t = flags & GATHER_B_TRANSPOSED != 0;
-        let kt = extent(gather_kt(flags))?;
-        if flags & GATHER_B_RESIDENT != 0 {
+        let [_, _, _, b_at, _, rows, j0, cols] = h;
+        let a_t = word.contains(GatherFlags::A_TRANSPOSED);
+        let b_t = word.contains(GatherFlags::B_TRANSPOSED);
+        let kt = extent(word.kt())?;
+        if word.contains(GatherFlags::B_RESIDENT) {
             return Err(MoverError::RANGE);
         }
-        let unpacked = flags & GATHER_B_UNPACK_TRANSPOSE != 0;
+        let unpacked = word.contains(GatherFlags::B_UNPACK_TRANSPOSE);
         if unpacked && !b_t {
             return Err(MoverError::RANGE);
         }
-        let slot = gather_b_slot(flags)? as u32;
-        if gather_b_transpose_refused(flags) {
+        let slot = word.b_slot()? as u32;
+        if word.b_transpose_refused() {
             return Err(MoverError::RANGE);
         }
-        gather_a_slot(flags)?;
-        if (b_t && !unpacked) || flags & GATHER_STREAM != 0 {
+        word.a_slot()?;
+        if (b_t && !unpacked) || word.contains(GatherFlags::STREAM) {
             return Err(MoverError::RANGE);
         }
         let (_, cols) = (extent(rows)?, extent(cols)?);
@@ -61,8 +62,8 @@ impl PrefetchCursor {
         if !slot_agrees(&b, slot as u64) {
             return Err(MoverError::RANGE);
         }
-        let span = gather_span(rec, &b, flags, b_at, kt, j0, cols, slot)?;
-        let thin = (flags >> GATHER_ROWS_SHIFT) & 0x1f;
+        let span = gather_span(rec, &b, word, b_at, kt, j0, cols, slot)?;
+        let thin = word.rows();
         if thin > 16 || (thin != 0 && a_t) {
             return Err(MoverError::RANGE);
         }

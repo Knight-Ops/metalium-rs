@@ -36,14 +36,12 @@
 //! its terms a step, each chunk after the first a link of one form ([`WAIT_FOR_PARTIAL`], its
 //! reads, then [`reload`]) reloading the partial the last wrote to the result.
 
-use tt_isa::dm::record::{self, ReadRunFlags};
-
-use tt_isa::format::TileFormat;
+use tt_isa::dm::record::{self, GatherFlags, GatherWord, ReadRunFlags};
 
 use super::allocate;
 use super::distribute::Deal;
 use super::{Access, At, Combine, Dim, IterKind, Layout, RunCode, TileMap, TileOp};
-use crate::job::IDLE;
+use crate::job::{flag_gather, IDLE};
 use crate::tensor::{self, Job, Result, Step, TensorError};
 
 pub fn jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Vec<Job>> {
@@ -494,16 +492,16 @@ fn contraction(op: &TileOp) -> Result<(Contraction, [usize; 3])> {
     }
 }
 
-/// `record::gather_a_format` or `gather_b_format` of an edge read in its own format, 0 for FP32.
-fn edge_format(a: &Access, of: fn(tt_isa::tile::L1Format) -> Option<u32>) -> Result<u32> {
-    let f = a.format();
-    if f == TileFormat::FP32 {
-        return Ok(0);
-    }
-    of(f.l1()).ok_or_else(|| TensorError::Shape(format!("no gather reads a {f:?} edge")))
+/// The word of a gather that reads the edges `a` and `b`, each in its own format.
+fn edge_formats(a: &Access, b: &Access) -> Result<GatherWord> {
+    let unread = |f| TensorError::Shape(format!("no gather reads a {f:?} edge"));
+    let (a, b) = (a.format(), b.format());
+    let word = GatherWord::default().with_a_format(a.l1());
+    let word = word.ok_or_else(|| unread(a))?;
+    word.with_b_format(b.l1()).ok_or_else(|| unread(b))
 }
 
-/// A gather's flags and `B` reference for a transposed `B` read a channel's run a request
+/// A gather's word and `B` reference for a transposed `B` read a channel's run a request
 /// ([`super::Microkernel::channel_runs`], `tensor::channel_runs`): `op(B)`'s one column is `B`'s
 /// tiles `first..first + count` (`br`, the record's), and an interleaved tensor over `n` channels
 /// is, slot for slot, the same tensor laid by column over a grid `n` tiles wide (`TensorRef`:
@@ -514,27 +512,27 @@ fn edge_format(a: &Access, of: fn(tt_isa::tile::L1Format) -> Option<u32>) -> Res
 /// the unpacker transposes them (so the record names `B` untransposed); `A` is the packed row's,
 /// read before the gather, never by it.
 fn channel_runs(
-    flags: u32,
+    word: GatherWord,
     br: tt_isa::dm::record::TensorRef,
     n: usize,
     count: usize,
     cols: std::ops::Range<usize>,
-) -> Result<(u32, [[u32; 8]; 2])> {
+) -> Result<(GatherWord, [[u32; 8]; 2])> {
     let first = br.first as usize;
+    let unpacked = GatherFlags::B_TRANSPOSED | GatherFlags::B_UNPACK_TRANSPOSE;
     if cols != (0..1)
         || br.col_tiles != 0
         || br.n as usize != n
         || n == 0
         || count % n != 0
         || first % n != 0
-        || flags & record::GATHER_A_RESIDENT == 0
-        || flags & record::GATHER_B_TRANSPOSED == 0
-        || flags & record::GATHER_B_UNPACK_TRANSPOSE == 0
+        || !word.contains(GatherFlags::A_RESIDENT | unpacked)
     {
         return Err(TensorError::Shape(format!(
             "a gather of `B` by channel runs takes one column of a transposed, interleaved `B` \
              whose {count} tiles from tile {first} make whole runs over its {n} channels, beside \
-             a resident `A` (columns {cols:?}, flags {flags:#x})"
+             a resident `A` (columns {cols:?}, flags {:#x})",
+            word.bits()
         )));
     }
     let run = count / n;
@@ -548,12 +546,10 @@ fn channel_runs(
     let mut b = columns.encode();
     b[0][4] |= record::REF_L1_BY_COLUMN;
     crate::tensor::CHANNEL_RUN_GATHERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // The count of `K` tiles is the run's, `B` untransposed: bits 8-24 and its transpose flags.
-    let kt_bits = ((1u32 << 25) - 1) & !0xff;
-    let flags =
-        (flags & !kt_bits & !record::GATHER_B_TRANSPOSED & !record::GATHER_B_UNPACK_TRANSPOSE)
-            | (run as u32) << 8;
-    Ok((flags, b))
+    // `A`, never read, is named FP32.
+    let word = word.with_a_format(tt_isa::tile::L1Format::Fp32);
+    let word = word.expect("a gather reads FP32");
+    Ok((word.without(unpacked).with_kt(run as u32), b))
 }
 
 /// The jobs of a contraction dealt in blocks: a job a block, three steps a chunk of its terms, the
@@ -566,7 +562,7 @@ fn channel_runs(
 ///
 /// A held first operand ([`Microkernel::holds`]) is not read again by a unit's run that needs
 /// the same tiles in the same slots: a packed one reads none, a tiled one is marked resident
-/// (`GATHER_A_RESIDENT`). A unit's first run, staged in place, reads its `STREAM`ed operand
+/// (`GatherFlags::A_RESIDENT`). A unit's first run, staged in place, reads its `STREAM`ed operand
 /// ahead where [`TileOp::ahead`] allows (a `BUSY_PREFETCH` list, the gather waiting for it); a unit's
 /// first block of one tile row reads its first two chunks' `B`, which fill both halves.
 fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Vec<Job>> {
@@ -591,8 +587,7 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
         .ok_or_else(|| TensorError::Shape("a contraction has no result".into()))?;
     let rc = tiles_of(result)?.encode();
     let [ta, tb] = pair.transposed;
-    let formats =
-        edge_format(a, record::gather_a_format)? | edge_format(b, record::gather_b_format)?;
+    let formats = edge_formats(a, b)?;
     let unpack_b = op.body.transposes(pair.b);
     let b_by_column = op.body.by_column(pair.b);
     if b_by_column && (pair.transposed[1] || rb.col_tiles == 0) {
@@ -728,31 +723,17 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
             let a0 = terms.start;
             ar.first += if ta { a0 * ar.ct as usize } else { a0 } as u32;
             br.first += if tb { k0 } else { k0 * br.ct as usize } as u32;
-            let flags = if ta { record::GATHER_A_TRANSPOSED } else { 0 }
-                | if tb { record::GATHER_B_TRANSPOSED } else { 0 }
-                | record::gather_rows(thin)
-                | (count as u32) << 8
-                | if skip_a || resident || row.is_some() || stacked.is_some() {
-                    record::GATHER_A_RESIDENT
-                } else {
-                    0
-                }
-                | if row.is_some() {
-                    record::GATHER_STREAM
-                } else {
-                    0
-                }
-                | if skip_b && row.is_none() {
-                    record::GATHER_B_RESIDENT
-                } else {
-                    0
-                }
-                | if unpack_b {
-                    record::GATHER_B_UNPACK_TRANSPOSE
-                } else {
-                    0
-                }
-                | formats;
+            let mut flags = GatherFlags::empty();
+            flags.set(GatherFlags::A_TRANSPOSED, ta);
+            flags.set(GatherFlags::B_TRANSPOSED, tb);
+            flags.set(GatherFlags::B_UNPACK_TRANSPOSE, unpack_b);
+            flags.set(GatherFlags::STREAM, row.is_some());
+            flags.set(
+                GatherFlags::A_RESIDENT,
+                skip_a || resident || row.is_some() || stacked.is_some(),
+            );
+            flags.set(GatherFlags::B_RESIDENT, skip_b && row.is_none());
+            let word = formats.with(flags).with_rows(thin).with_kt(count as u32);
             let (are, mut bre) = (ar.encode(), br.encode());
             // A body that takes a `B` laid by column into L1 by column (`Mma`'s one-row pairs,
             // its blocks) has its gathers read it so, a column a request (`record::BSpan`).
@@ -761,20 +742,20 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
             }
             // A body that takes a transposed `B` a channel's run after another has its gather
             // read the same tiles as a `B` laid by column, a run a request (`channel_runs`).
-            let (flags, cols_word) = match b_runs {
+            let (word, cols_word) = match b_runs {
                 Some(n) => {
-                    let (f, b) = channel_runs(flags, br, n, count, cols.clone())?;
+                    let (word, b) = channel_runs(word, br, n, count, cols.clone())?;
                     bre = b;
-                    (f, [0, n as u32])
+                    (word, [0, n as u32])
                 }
-                None => (flags, [cols.start as u32, cols.len() as u32]),
+                None => (word, [cols.start as u32, cols.len() as u32]),
             };
             let mut gather = tensor::probe_gather(
                 gather,
                 [
                     [
                         record::GATHER,
-                        flags,
+                        word.bits(),
                         a_at as u32,
                         b_at as u32,
                         rows.start as u32,
@@ -880,8 +861,11 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
             let record = gather.iter().position(|e| e[0] == record::GATHER);
             if let (true, Some(at)) = (block_ahead, record) {
                 let mut early = gather[at..at + super::ahead::GATHER_ENTRIES].to_vec();
-                early[0][1] |= record::GATHER_A_RESIDENT | record::GATHER_PREFETCH;
-                gather[at][1] |= record::GATHER_B_RESIDENT;
+                flag_gather(
+                    &mut early[0],
+                    GatherFlags::A_RESIDENT | GatherFlags::PREFETCH,
+                );
+                flag_gather(&mut gather[at], GatherFlags::B_RESIDENT);
                 if c == 0 {
                     // It drains both chunks' reads: they share the prefetch's transaction ID.
                     gather.push([

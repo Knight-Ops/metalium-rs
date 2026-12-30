@@ -4,6 +4,7 @@ use super::jobs::{freed, Streamed, SENT};
 use crate::job::Entry;
 use crate::matmul::{Fidelity, Out};
 use crate::tensor::{self, DramAlloc, DramTensor, Elem, Job, Step};
+use tt_isa::dm::record::{GatherFlags, GatherWord};
 use tt_isa::dm::{credit_word, op, record};
 use tt_isa::format::TileFormat;
 
@@ -77,7 +78,10 @@ fn lists(job: &Job) -> Vec<(&Vec<Entry>, &Vec<Entry>)> {
 /// The last gather of `B` in a list.
 fn last_gather(e: &[[u32; 8]]) -> usize {
     (0..e.len())
-        .rfind(|&i| e[i][0] == record::GATHER && e[i][1] & record::GATHER_A_RESIDENT != 0)
+        .rfind(|&i| {
+            e[i][0] == record::GATHER
+                && GatherWord::from_bits(e[i][1]).contains(GatherFlags::A_RESIDENT)
+        })
         .unwrap()
 }
 
@@ -256,7 +260,7 @@ fn run(units: &[Unit], tiles: &[(u8, u8)], seed: u64) -> std::result::Result<(),
                     partial[at(e[1], e[2])] = out[u];
                 }
             }
-            record::GATHER if e[1] & record::GATHER_A_RESIDENT != 0 => {
+            record::GATHER if GatherWord::from_bits(e[1]).contains(GatherFlags::A_RESIDENT) => {
                 let (slot, read) = read_of(&list[p..]);
                 slots[u].insert(slot, read);
             }

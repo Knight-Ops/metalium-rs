@@ -2,7 +2,7 @@
 //! `A` runs on read their first job's `B` ahead, as soon as the last such product is done and under
 //! the ops between (`Session::set_busy_prefetch`, `tensor::BUSY_PREFETCH`). The list is queued with
 //! the product, and the capture moves it back in the unit's stream to just after the last product;
-//! its reads are a prefetch (`record::GATHER_PREFETCH`), which the ops' drains leave in flight, and
+//! its reads are a prefetch (`record::GatherFlags::PREFETCH`), which the ops' drains leave in flight, and
 //! the job waits for them before its kernel. `B`'s ring sits at the top of `DATA`
 //! (`matmul::plan_layout_packed_a`), above what the element-wise ops between plan.
 //!
@@ -394,7 +394,7 @@ fn captured_idle<T: tt_device::Transport>(
 }
 
 /// The same for idle units: a unit idle since its own anchor product reads the next product's `B`
-/// with a pumped list (`record::GATHER_PREFETCH`, the job's gather ending with `WAIT_PREFETCH`). The
+/// with a pumped list (`record::GatherFlags::PREFETCH`, the job's gather ending with `WAIT_PREFETCH`). The
 /// claims: the same bits, fresh and replayed; and each list stays after the unit's arrival at its
 /// anchor's barrier, held by the product it reads for (moved before the arrival it was slower:
 /// `docs/learnings/failed-approaches.md`).

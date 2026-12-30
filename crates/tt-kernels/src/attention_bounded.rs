@@ -41,6 +41,7 @@ use crate::tensor::{
     block_ref, share_semaphore_init, DramAlloc, DramTensor, Elem, Job, Result, Step, TensorError,
     Work,
 };
+use tt_isa::dm::record::GatherWord;
 
 mod exp;
 mod merge;
@@ -553,7 +554,7 @@ struct ChainJobs<'a> {
     tiles: [usize; 3],
     g: usize,
     route: SrcRoute,
-    b_format: u32,
+    b_format: GatherWord,
     /// The queries' reference, which a gather names as its resident `A` and never reads.
     unread: [[u32; 8]; 2],
     divide: Step,
@@ -629,7 +630,7 @@ impl ChainJobs<'_> {
             b: slot,
             inner: n,
             cols: m,
-            flags: self.b_format,
+            word: self.b_format,
         };
         Ok(b.record(self.unread, r))
     }

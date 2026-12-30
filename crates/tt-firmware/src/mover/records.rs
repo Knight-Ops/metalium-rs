@@ -78,7 +78,9 @@ pub(super) fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result
             rec[..5].copy_from_slice(&g);
             n = 5;
         }
-        let prefetch = rec[0][0] == record::GATHER && rec[0][1] & record::GATHER_PREFETCH != 0;
+        let word = record::GatherWord::from_bits(rec[0][1]);
+        let prefetch =
+            rec[0][0] == record::GATHER && word.contains(record::GatherFlags::PREFETCH);
         if prefetch {
             // `B` alone: queued for the waits ahead, behind one prefetch at most.
             if let Some(c) = record::PrefetchCursor::new(&rec[..n])? {
@@ -97,12 +99,12 @@ pub(super) fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result
         }
         // A weight stream's reads at the stream cap, B's own cap again after (requests may be in
         // flight either way: the room is counted again).
-        let stream = rec[0][0] == record::GATHER && rec[0][1] & record::GATHER_STREAM != 0;
+        let stream = rec[0][0] == record::GATHER && word.contains(record::GatherFlags::STREAM);
         let own = noc::cap(TXN);
         if stream {
             noc::set_cap_in_flight(
                 TXN,
-                dm::stream_cap(rd(M.at(dm::STREAM_CAP)), record::gather_b_packed(rec[0][1])),
+                dm::stream_cap(rd(M.at(dm::STREAM_CAP)), word.b_packed()),
             );
         }
         // A plain read of one request (each of a gather's tiles) goes from its entry straight to

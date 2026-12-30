@@ -374,7 +374,7 @@ impl<T: Transport> Session<T> {
     /// between (on by default; `TT_BUSY_PREFETCH=0` turns it off;
     /// `docs/guide/matmul.md`). A unit does where every op it ran since planned `DATA` below that `B`'s ring (at
     /// the arena's end, `matmul::plan_layout_packed_a`): its reads are a prefetch
-    /// (`record::GATHER_PREFETCH`), which those ops' drains leave in flight, and the job waits for
+    /// (`record::GatherFlags::PREFETCH`), which those ops' drains leave in flight, and the job waits for
     /// them before its kernel (`tensor::BUSY_PREFETCH`). Off, those units read `B` in the job.
     pub fn set_busy_prefetch(&mut self, on: bool) {
         self.settings.busy_prefetch = on;
@@ -565,14 +565,14 @@ impl<T: Transport> Session<T> {
     }
 
     /// Whether a GDDR matmul's later blocks on a unit skip reading the `A` rows its previous block
-    /// there read to the same slots ([`tt_isa::dm::record::GATHER_A_RESIDENT`]; on by default).
+    /// there read to the same slots ([`tt_isa::dm::record::GatherFlags::A_RESIDENT`]; on by default).
     /// Off, every block reads its `A`: the gates compare the two.
     pub fn set_resident_matmul_a(&mut self, on: bool) {
         self.settings.resident_matmul_a = on;
     }
 
     /// Whether a matmul's transposed `B` (on the TF32 route) is transposed by the kernel's
-    /// unpacker (`record::GATHER_B_UNPACK_TRANSPOSE`): on by default. Off, the mover transposes
+    /// unpacker (`record::GatherFlags::B_UNPACK_TRANSPOSE`): on by default. Off, the mover transposes
     /// each tile as it reads it (`READ_TRANSPOSED`, ~10 us a tile on silicon), the same bits.
     pub fn set_unpack_transposed_b(&mut self, on: bool) {
         self.settings.unpack_transposed_b = on;

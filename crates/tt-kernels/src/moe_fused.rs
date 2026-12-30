@@ -4,14 +4,14 @@
 //! 1. **Phase 0 (gather `A`):** Read `pid[p]`, `wp[p]`, `page_rows[p]`, and gather page `p`'s 32
 //!    token rows from `dense_x` via `SELECT_ROWS_DENSE` + `op::TILIZE` directly into `a_page`
 //!    (eliminating the standalone `x.select(0, pages.rows)` op and its GDDR round-trip).
-//! 2. **Phase 1 (`gate`):** Multiply `a_page @ gate[e]` (`GATHER_INDEXED`, `GATHER_A_RESIDENT`)
+//! 2. **Phase 1 (`gate`):** Multiply `a_page @ gate[e]` (`GATHER_INDEXED`, `GatherFlags::A_RESIDENT`)
 //!    directly into `g_page` in L1 (zero GDDR writes).
-//! 3. **Phase 2 (`up`):** Multiply `a_page @ up[e]` (`GATHER_INDEXED`, `GATHER_A_RESIDENT`)
+//! 3. **Phase 2 (`up`):** Multiply `a_page @ up[e]` (`GATHER_INDEXED`, `GatherFlags::A_RESIDENT`)
 //!    directly into `u_page` in L1 (zero GDDR writes; `a_page` is still resident in L1).
 //! 4. **Phase 3 (`swiglu * wp`):** Compute `h_page[j] = (silu(g_page[j]) * u_page[j]) * wp_col0`
 //!    in L1 (zero GDDR reads or writes), packing `h_page` as F32 (bit-exact oracle) or BF16
 //!    (performance contract, rounded via [`crate::bf16::quantize_code`]).
-//! 5. **Phase 4 (`down`):** Multiply `h_page @ down[e]` (`GATHER_INDEXED`, `GATHER_A_RESIDENT`)
+//! 5. **Phase 4 (`down`):** Multiply `h_page @ down[e]` (`GATHER_INDEXED`, `GatherFlags::A_RESIDENT`)
 //!    and write dense output rows via [`tensor::dense_row_writes`] into the `DenseRows` table
 //!    consumed unchanged by [`Session::combine_dense`].
 //!

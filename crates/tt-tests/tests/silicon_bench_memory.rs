@@ -368,9 +368,10 @@ fn mover_gather_rate() {
                 ..tensor
             }
             .encode();
-            let flags = KT << 8
-                | record::gather_a_format(L1Format::Bf16).unwrap()
-                | record::gather_b_format(L1Format::Bf16).unwrap();
+            let word = record::GatherWord::new(KT)
+                .with_a_format(L1Format::Bf16)
+                .and_then(|word| word.with_b_format(L1Format::Bf16))
+                .unwrap();
             let (a_at, b_at) = (L1, L1 + 0x1_0000);
             assert!(b_at + KT * COLS * slot <= L1 + L1_SPAN);
             let records: Vec<Entry> = (0..RECORDS)
@@ -378,7 +379,7 @@ fn mover_gather_rate() {
                     [
                         [
                             record::GATHER,
-                            flags,
+                            word.bits(),
                             a_at,
                             b_at,
                             r * ROWS,
@@ -481,17 +482,17 @@ fn mover_gather_rate() {
             .encode();
             let mut marked = by_column;
             marked[0][4] |= record::REF_L1_BY_COLUMN;
-            let b_resident = flags | record::GATHER_B_RESIDENT;
+            let b_resident = word.with(record::GatherFlags::B_RESIDENT);
             let cases = [
                 (
                     "B by column, a tile a read",
-                    flags,
+                    word,
                     by_column,
                     ROWS * KT + KT * COLS,
                 ),
                 (
                     "B by column, a column a read",
-                    flags,
+                    word,
                     marked,
                     ROWS * KT + KT * COLS,
                 ),
@@ -503,13 +504,13 @@ fn mover_gather_rate() {
                 ),
                 ("B interleaved, resident (A only)", b_resident, b, ROWS * KT),
             ];
-            for (what, flags, b, tiles) in cases {
+            for (what, word, b, tiles) in cases {
                 let list: Vec<Entry> = (0..RECORDS)
                     .flat_map(|r| {
                         [
                             [
                                 record::GATHER,
-                                flags,
+                                word.bits(),
                                 a_at,
                                 b_at,
                                 r * ROWS,

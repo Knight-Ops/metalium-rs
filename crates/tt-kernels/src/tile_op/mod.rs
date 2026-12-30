@@ -236,7 +236,7 @@ pub struct Access {
     pub map: TileMap,
     pub elem: Elem,
     /// A ragged last tile row is read only to the rows that hold data, where the mover can
-    /// (`tt_isa::dm::record::gather_rows`); otherwise whole tiles.
+    /// (`tt_isa::dm::record::GatherWord::rows`); otherwise whole tiles.
     pub live_rows: bool,
 }
 

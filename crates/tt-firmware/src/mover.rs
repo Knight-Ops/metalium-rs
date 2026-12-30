@@ -62,7 +62,7 @@ const TXN: TxnId = noc::txn(if IS_NC { dm::TXN_NC } else { dm::TXN_B });
 const BARRIER_TXN: TxnId = noc::txn(3);
 /// A barrier release's multicasts: never waited on by ID (`noc::issue_multicast`).
 const RELEASE_TXN: TxnId = noc::txn(5);
-/// RISCV B's prefetch reads (`record::GATHER_PREFETCH`): drained only by a `WAIT` with
+/// RISCV B's prefetch reads (`record::GatherFlags::PREFETCH`): drained only by a `WAIT` with
 /// `dm::WAIT_PREFETCH`, and before a list is reported done.
 const PREFETCH_TXN: TxnId = noc::txn(dm::TXN_PREFETCH);
 

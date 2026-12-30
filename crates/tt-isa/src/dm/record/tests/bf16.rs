@@ -124,10 +124,10 @@ fn records_that_move_fp32_tiles_refuse_bf16_slots() {
         );
     }
     // A gather's operand: a BF16 slot needs the BF16 format flag.
-    let fp32 = b_gather(0, 2, 0, 2, &half, false);
+    let fp32 = b_gather(PLAIN, 2, 0, 2, &half, false);
     assert_eq!(expanded_reads(&fp32), Err(RANGE), "an FP32 B in BF16 slots");
-    let named = b_gather(GATHER_B_BF16, 2, 0, 2, &half, false);
-    let unnamed = b_gather(GATHER_B_BF16, 2, 0, 2, &t(2, 2), false);
+    let named = b_gather(bf16_b(), 2, 0, 2, &half, false);
+    let unnamed = b_gather(bf16_b(), 2, 0, 2, &t(2, 2), false);
     assert_eq!(expanded_reads(&named), expanded_reads(&unnamed));
     assert!(expanded_reads(&named).is_ok());
 }

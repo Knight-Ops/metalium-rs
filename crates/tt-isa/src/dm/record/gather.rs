@@ -1,79 +1,292 @@
 //! [`GATHER`], one matmul block's operands, and [`GATHER_INDEXED`], the same for a weight block an index chooses.
 
 use super::*;
+use bitflags::bitflags;
 
-/// One matmul block's operands, GDDR -> L1: `[GATHER, flags, a_at, b_at, i0,
-/// rows, j0, cols]` + `A` + `B`. Row `i` of the block's `A` tiles, `K` tile
+/// One matmul block's operands, GDDR -> L1: `[GATHER, word, a_at, b_at, i0,
+/// rows, j0, cols]` + `A` + `B`, `word` a [`GatherWord`]. Row `i` of the block's `A` tiles, `K` tile
 /// `kk`, goes to `a_at + (i * kt + kk) * TILE_SLOT`; `K` tile `kk` of its
-/// column `j` of `B` to `b_at + (kk * cols + j) * TILE_SLOT`. `flags`: bit 0
-/// [`GATHER_A_TRANSPOSED`], bit 1 [`GATHER_B_TRANSPOSED`], bits 8..=21 `kt` ([`gather_kt`]), bits 22-24 `A`'s format
-/// ([`gather_a_format`]), bit 25 [`GATHER_A_RESIDENT`], bit 26 [`GATHER_B_UNPACK_TRANSPOSE`], bit
-/// 27 [`GATHER_PREFETCH`], bit 28 [`GATHER_STREAM`], bits 29-31 `B`'s format ([`gather_b_format`]).
-/// Bit 2 [`GATHER_B_RESIDENT`]. A packed operand's tiles
-/// are slots of its format in GDDR and L1 alike: `B`'s ([`gather_b_format`]) at
-/// `b_at + (kk * cols + j) * slot`, `A`'s ([`gather_a_format`]) at `a_at + (i * kt + kk) * slot`.
-/// Bits 3-7 ([`gather_rows`], F32 or BF16, `A` untransposed): `r`, 1..=16, the rows of
-/// `A`'s last tile row of the block that the product uses, which is then read
-/// as its datums up to row `r` of face 1 (one read a tile, `1024 + 64 r` bytes of F32 and
-/// half that of BF16: face 0 whole, face 1's first `r` rows) instead of whole tiles. Its other
-/// rows in L1 keep whatever they held, and face 0's rows past `r` hold `A`'s
-/// padding; either reaches only the same rows of the output -- its padding,
-/// then undefined. 0: whole tiles.
+/// column `j` of `B` to `b_at + (kk * cols + j) * TILE_SLOT`. A packed operand's tiles
+/// are slots of its format in GDDR and L1 alike: `B`'s ([`GatherWord::b_format`]) at
+/// `b_at + (kk * cols + j) * slot`, `A`'s ([`GatherWord::a_format`]) at `a_at + (i * kt + kk) * slot`.
 pub const GATHER: u32 = 0x10;
-/// [`GATHER`]: `A` is read transposed.
-pub const GATHER_A_TRANSPOSED: u32 = 1 << 0;
-/// [`GATHER`]: `B` is read transposed.
-pub const GATHER_B_TRANSPOSED: u32 = 1 << 1;
-/// [`GATHER`]'s flag for a block whose `B` is already in its slots, [`GATHER_A_RESIDENT`]'s
-/// mirror: only `A` is read, and `B`'s slots keep what they hold (a strip copied there from
-/// another unit's L1 first, `tt_kernels::tile_op::reuse`). With [`GATHER_A_RESIDENT`] the record
-/// reads nothing. Not with [`GATHER_PREFETCH`] or [`GATHER_STREAM`], whose reads are `B`'s.
-pub const GATHER_B_RESIDENT: u32 = 1 << 2;
-/// [`GATHER`]'s flag for a block whose `A` is already in its slots: the same
-/// unit's previous gather of the op read the same `A` block to the same `a_at`,
-/// and nothing since wrote there (a product's later rounds on a unit, under one
-/// staging). Only `B` is read; `A`'s slots keep what they hold.
-pub const GATHER_A_RESIDENT: u32 = 1 << 25;
-/// [`GATHER`]'s flag for a transposed `B` (bit 1) whose tiles the kernel's unpacker transposes:
-/// tile `(kk, j)` of `op(B)` is `B`'s tile `(j, kk)` read as it lies (`op::READ`, not
-/// `op::READ_TRANSPOSED`), so the mover moves whole tiles and transposes nothing. Refused
-/// without bit 1. With a packed `B` only for BF16, each tile read whole from its own slot
-/// (a tied table's head `last @ table^T`, a BF16 cache's `q k^T`).
-pub const GATHER_B_UNPACK_TRANSPOSE: u32 = 1 << 26;
-/// [`GATHER`]'s flag for a prefetch: RISCV B issues the record's reads on
-/// [`crate::dm::TXN_PREFETCH`], not its own ID, so nothing but an [`super::op::WAIT`] with
-/// [`crate::dm::WAIT_PREFETCH`] waits for them, and they stay in flight under the ops queued after
-/// them on the unit. The reads are the record's as without it.
-pub const GATHER_PREFETCH: u32 = 1 << 27;
-/// [`GATHER`]'s flag for a weight stream: one of the many units of a product that streams its
-/// weights reads its share. RISCV B issues the record's reads at [`crate::dm::STREAM_CAP`] in flight,
-/// not its own cap: a low cap evens out the NoC's service between the units reading together
-/// (`docs/guide/matmul.md`). The reads are the
-/// record's as without it. Not with [`GATHER_PREFETCH`], whose reads have a cap of their own.
-pub const GATHER_STREAM: u32 = 1 << 28;
-/// [`GATHER`]'s bits 29-31: the format of a packed `B` beside an FP32 `A`, by code
-/// ([`GATHER_FORMATS`]). Code 0 is an FP32 `B` in [`TILE_SLOT`]s. Any other code names a
-/// weight stored in fewer bytes: `B`'s tiles are images of that format in GDDR slots of
-/// [`crate::format::TileFormat::slot_bytes`], each read whole into an L1 slot of the same size
-/// (`b_at + (kk * cols + j) * slot`: more tiles in a ring than an FP32 `B`'s,
-/// `docs/guide/storage-formats.md`), where the kernel unpacks it in its own format
-/// (`tt_kernels::matmul::SrcRoute::Tf32WithB`). A packed `B` is untransposed only (not bit 1),
-/// but for BF16 transposed by the kernel ([`GATHER_B_UNPACK_TRANSPOSE`]); with every other flag, and in a [`PrefetchCursor`], as an FP32 `B` is. Its tensor's padding is
-/// the writer's (zero for a stored weight): nothing is filled.
-pub const GATHER_B_FORMAT_SHIFT: u32 = 29;
-/// [`GATHER`]'s bits that hold `B`'s format code.
-pub const GATHER_B_FORMAT_MASK: u32 = 0b111 << GATHER_B_FORMAT_SHIFT;
-/// [`GATHER`]'s bits 22-24: the format of a packed `A`, by code ([`GATHER_FORMATS`]), as bits
-/// 29-31 name `B`'s. Code 0 is an FP32 `A` in [`TILE_SLOT`]s. Any other code names an operand
-/// stored in fewer bytes: `A`'s tiles are images of that format in GDDR slots of
-/// [`crate::format::TileFormat::slot_bytes`], each read whole into an L1 slot of the same size
-/// (`a_at + (i * kt + kk) * slot`), where the kernel unpacks it in its own format
-/// (`docs/learnings/dataflow-compiler.md` §4: one product for every edge format). A packed `A` is
-/// untransposed only (not bit 0), read as whole tiles (but BF16: [`gather_rows`]), and not with
-/// packed BF16 (bit 2). Its tensor's padding is the writer's: nothing is filled.
-pub const GATHER_A_FORMAT_SHIFT: u32 = 22;
-/// [`GATHER`]'s bits that hold `A`'s format code.
-pub const GATHER_A_FORMAT_MASK: u32 = 0b111 << GATHER_A_FORMAT_SHIFT;
+
+bitflags! {
+    /// The flags among a [`GatherWord`]'s fields.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[repr(transparent)]
+    pub struct GatherFlags: u32 {
+        /// `A` is read transposed.
+        const A_TRANSPOSED = 1 << 0;
+        /// `B` is read transposed.
+        const B_TRANSPOSED = 1 << 1;
+        /// `B` is already in its slots, [`Self::A_RESIDENT`]'s mirror: only `A` is read, and `B`'s
+        /// slots keep what they hold (a strip copied there from another unit's L1 first,
+        /// `tt_kernels::tile_op::reuse`). With [`Self::A_RESIDENT`] the record reads nothing. Not with
+        /// [`Self::PREFETCH`] or [`Self::STREAM`], whose reads are `B`'s.
+        const B_RESIDENT = 1 << 2;
+        /// `A` is already in its slots: the same unit's previous gather of the op read the same `A`
+        /// block to the same `a_at`, and nothing since wrote there (a product's later rounds on a
+        /// unit, under one staging). Only `B` is read; `A`'s slots keep what they hold.
+        const A_RESIDENT = 1 << 25;
+        /// The kernel's unpacker transposes a transposed `B`'s tiles: tile `(kk, j)` of `op(B)` is
+        /// `B`'s tile `(j, kk)` read as it lies (`op::READ`, not `op::READ_TRANSPOSED`), so the mover
+        /// moves whole tiles and transposes nothing. Refused without [`Self::B_TRANSPOSED`]. With a
+        /// packed `B` only for BF16, each tile read whole from its own slot (a tied table's head
+        /// `last @ table^T`, a BF16 cache's `q k^T`).
+        const B_UNPACK_TRANSPOSE = 1 << 26;
+        /// A prefetch: RISCV B issues the record's reads on [`crate::dm::TXN_PREFETCH`], not its own
+        /// ID, so nothing but an [`op::WAIT`] with [`crate::dm::WAIT_PREFETCH`] waits for
+        /// them, and they stay in flight under the ops queued after them on the unit. The reads are
+        /// the record's as without it.
+        const PREFETCH = 1 << 27;
+        /// A weight stream: one of the many units of a product that streams its weights reads its
+        /// share. RISCV B issues the record's reads at [`crate::dm::STREAM_CAP`] in flight, not its
+        /// own cap: a low cap evens out the NoC's service between the units reading together
+        /// (`docs/guide/matmul.md`). The reads are the record's as without it. Not with
+        /// [`Self::PREFETCH`], whose reads have a cap of their own.
+        const STREAM = 1 << 28;
+    }
+}
+
+/// A [`GATHER`]'s word 1: its [`GatherFlags`], `kt`, `A`'s last rows and each operand's format, packed
+/// and unpacked here alone. Every bit is a flag's or a field's, so any word decodes; a format code
+/// that names no format is refused where it is read ([`Self::a_format`]).
+///
+/// | Bits | |
+/// |---|---|
+/// | 0-2, 25-28 | [`GatherFlags`] |
+/// | 3-7 | [`Self::rows`] |
+/// | 8-21 | [`Self::kt`] |
+/// | 22-24 | [`Self::a_format`] |
+/// | 29-31 | [`Self::b_format`] |
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct GatherWord(u32);
+
+/// A field of a [`GatherWord`]: its first bit and its largest value.
+#[derive(Clone, Copy)]
+struct Field {
+    shift: u32,
+    max: u32,
+}
+
+impl Field {
+    const fn mask(self) -> u32 {
+        self.max << self.shift
+    }
+}
+
+impl GatherWord {
+    const ROWS: Field = Field {
+        shift: 3,
+        max: 0x1f,
+    };
+    const KT: Field = Field {
+        shift: 8,
+        max: 0x3fff,
+    };
+    const A_FORMAT: Field = Field {
+        shift: 22,
+        max: 0b111,
+    };
+    const B_FORMAT: Field = Field {
+        shift: 29,
+        max: 0b111,
+    };
+
+    /// A gather of `kt` terms of two FP32 operands, both read whole and as they lie.
+    pub const fn new(kt: u32) -> Self {
+        Self(0).with_kt(kt)
+    }
+
+    /// The word of a record's header.
+    pub const fn from_bits(word: u32) -> Self {
+        Self(word)
+    }
+
+    /// The word for a record's header.
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    const fn get(self, field: Field) -> u32 {
+        (self.0 & field.mask()) >> field.shift
+    }
+
+    const fn set(self, field: Field, value: u32) -> Self {
+        assert!(value <= field.max, "a gather's field holds its value");
+        Self(self.0 & !field.mask() | value << field.shift)
+    }
+
+    pub const fn flags(self) -> GatherFlags {
+        // The other bits are the other fields', not unknown flags.
+        GatherFlags::from_bits_retain(self.0 & GatherFlags::all().bits())
+    }
+
+    /// Whether all of `flags` are set.
+    pub const fn contains(self, flags: GatherFlags) -> bool {
+        self.flags().contains(flags)
+    }
+
+    /// Whether any of `flags` is set.
+    pub const fn intersects(self, flags: GatherFlags) -> bool {
+        self.flags().intersects(flags)
+    }
+
+    /// This word with `flags` set too.
+    pub const fn with(self, flags: GatherFlags) -> Self {
+        Self(self.0 | flags.bits())
+    }
+
+    /// This word with `flags` clear.
+    pub const fn without(self, flags: GatherFlags) -> Self {
+        Self(self.0 & !flags.bits())
+    }
+
+    /// The record's `K` tiles, at most 16,383.
+    pub const fn kt(self) -> u32 {
+        self.get(Self::KT)
+    }
+
+    /// This word with [`Self::kt`] `kt`.
+    pub const fn with_kt(self, kt: u32) -> Self {
+        self.set(Self::KT, kt)
+    }
+
+    /// The rows of `A`'s last tile row of the block that the product uses, `1..=16`; 0: whole tiles.
+    /// That tile row is then read as its datums up to this row `r` of face 1 (one read a tile,
+    /// `1024 + 64 r` bytes of F32 and half that of BF16: face 0 whole, face 1's first `r` rows). Its
+    /// other rows in L1 keep whatever they held, and face 0's rows past `r` hold `A`'s padding;
+    /// either reaches only the same rows of the output -- its padding, then undefined. For an `A` of
+    /// F32 or BF16, untransposed.
+    pub const fn rows(self) -> u32 {
+        self.get(Self::ROWS)
+    }
+
+    /// This word with [`Self::rows`] `r`.
+    pub const fn with_rows(self, r: u32) -> Self {
+        self.set(Self::ROWS, r)
+    }
+
+    /// `B`'s format, or a refusal for a code no format has. Code 0 is an FP32 `B` in [`TILE_SLOT`]s.
+    /// Any other code ([`GATHER_FORMATS`]) names a weight stored in fewer bytes beside an `A` of any
+    /// format: `B`'s tiles are images of that format in GDDR slots of
+    /// [`crate::format::TileFormat::slot_bytes`], each read whole into an L1 slot of the same size
+    /// (`b_at + (kk * cols + j) * slot`: more tiles in a ring than an FP32 `B`'s,
+    /// `docs/guide/storage-formats.md`), where the kernel unpacks it in its own format
+    /// (`tt_kernels::matmul::SrcRoute::Tf32WithB`). A packed `B` is untransposed only, but for BF16
+    /// transposed by the kernel ([`GatherFlags::B_UNPACK_TRANSPOSE`]); with every other flag, and in
+    /// a [`PrefetchCursor`], as an FP32 `B` is. Its tensor's padding is the writer's (zero for a
+    /// stored weight): nothing is filled.
+    pub const fn b_format(self) -> Result<crate::format::TileFormat, MoverError> {
+        gather_format(self.get(Self::B_FORMAT))
+    }
+
+    /// `A`'s format, or a refusal for a code no format has, as [`Self::b_format`] is `B`'s: `A`'s tiles
+    /// are read whole into L1 slots of its size (`a_at + (i * kt + kk) * slot`), where the kernel
+    /// unpacks them in its own format (`docs/learnings/dataflow-compiler.md` §4: one product for every
+    /// edge format). A packed `A` is untransposed only and read as whole tiles (but BF16:
+    /// [`Self::rows`]). Its tensor's padding is the writer's: nothing is filled.
+    pub const fn a_format(self) -> Result<crate::format::TileFormat, MoverError> {
+        gather_format(self.get(Self::A_FORMAT))
+    }
+
+    /// This word with a `B` of `format`, or `None` for a format a gather cannot read.
+    pub const fn with_b_format(self, format: crate::tile::L1Format) -> Option<Self> {
+        match gather_format_code(format) {
+            Some(code) => Some(self.set(Self::B_FORMAT, code)),
+            None => None,
+        }
+    }
+
+    /// This word with an `A` of `format`, or `None` for a format a gather cannot read.
+    pub const fn with_a_format(self, format: crate::tile::L1Format) -> Option<Self> {
+        match gather_format_code(format) {
+            Some(code) => Some(self.set(Self::A_FORMAT, code)),
+            None => None,
+        }
+    }
+
+    /// Whether `B` is packed (any format but FP32).
+    pub const fn b_packed(self) -> bool {
+        self.0 & Self::B_FORMAT.mask() != 0
+    }
+
+    /// Whether `A` is packed (any format but FP32).
+    pub const fn a_packed(self) -> bool {
+        self.0 & Self::A_FORMAT.mask() != 0
+    }
+
+    /// What of this word says which of `A`'s tiles are read and how, whether they are read or not:
+    /// transposed, `rows`, `kt` and its format. Gathers alike in it read alike.
+    pub const fn of_a(self) -> Self {
+        let fields = Self::ROWS.mask() | Self::KT.mask() | Self::A_FORMAT.mask();
+        Self(self.0 & (fields | GatherFlags::A_TRANSPOSED.bits()))
+    }
+
+    /// [`Self::of_a`] for `B`: transposed, transposed by the unpacker, `kt` and its format.
+    pub const fn of_b(self) -> Self {
+        let flags = GatherFlags::B_TRANSPOSED.union(GatherFlags::B_UNPACK_TRANSPOSE);
+        Self(self.0 & (Self::KT.mask() | Self::B_FORMAT.mask() | flags.bits()))
+    }
+
+    /// Whether this names a transposed packed `B` that a [`GATHER`] refuses: one is read only as
+    /// BF16, as it lies, for the kernel's unpacker to transpose ([`GatherFlags::B_UNPACK_TRANSPOSE`]; a
+    /// BF16 face is moved to `SrcA` as is and transposed there as an FP32 one is).
+    pub(super) const fn b_transpose_refused(self) -> bool {
+        self.b_packed()
+            && self.contains(GatherFlags::B_TRANSPOSED)
+            && (!self.contains(GatherFlags::B_UNPACK_TRANSPOSE)
+                || self.0 & Self::B_FORMAT.mask() != BF16_CODE << Self::B_FORMAT.shift)
+    }
+
+    /// `B`'s slot, in GDDR and L1 alike, and each read's length: its format's ([`Self::b_format`]),
+    /// [`TILE_SLOT`] for an FP32 `B`.
+    pub(super) const fn b_slot(self) -> Result<u64, MoverError> {
+        match self.b_format() {
+            Ok(format) => Ok(format.slot_bytes()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `A`'s slot, as [`Self::b_slot`] is `B`'s; and a refusal for a packed `A` with what only an FP32
+    /// `A` takes, a transposed read, or only an FP32 or a BF16 one, thin rows ([`Self::rows`]).
+    pub(super) const fn a_slot(self) -> Result<u64, MoverError> {
+        let thin = self.rows() != 0;
+        match self.a_format() {
+            Ok(format) => {
+                let slot = format.slot_bytes();
+                if self.a_packed()
+                    && (self.contains(GatherFlags::A_TRANSPOSED)
+                        || (thin && slot != BF16_TILE_SLOT))
+                {
+                    return Err(MoverError::RANGE);
+                }
+                Ok(slot)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+// The fields and the flags share no bit and leave none.
+const _: () = {
+    let fields = [
+        GatherWord::ROWS,
+        GatherWord::KT,
+        GatherWord::A_FORMAT,
+        GatherWord::B_FORMAT,
+    ];
+    let (mut named, mut i) = (GatherFlags::all().bits(), 0);
+    while i < fields.len() {
+        assert!(named & fields[i].mask() == 0);
+        named |= fields[i].mask();
+        i += 1;
+    }
+    assert!(named == u32::MAX);
+};
+
 /// The operand formats a [`GATHER`] names, by code, for `A` and `B` alike
 /// (`docs/learnings/dataflow-compiler.md` §4: a format is an edge's, and its slot is its
 /// descriptor's).
@@ -92,103 +305,23 @@ const fn gather_format_code(format: crate::tile::L1Format) -> Option<u32> {
     }
     None
 }
-/// The format [`GATHER_FORMATS`] gives the code in `flags` under `mask` at `shift`, or a refusal
-/// for a code no format has.
-const fn gather_tile_format(
-    flags: u32,
-    mask: u32,
-    shift: u32,
-) -> Result<crate::format::TileFormat, MoverError> {
-    let code = ((flags & mask) >> shift) as usize;
+/// The format of code `code`, or a refusal for a code no format has.
+const fn gather_format(code: u32) -> Result<crate::format::TileFormat, MoverError> {
+    let code = code as usize;
     if code >= GATHER_FORMATS.len() {
         return Err(MoverError::RANGE);
     }
     Ok(crate::format::TileFormat::new(GATHER_FORMATS[code]))
 }
-/// [`GATHER`]'s flags for a `B` of `format`, or `None` for a format a gather cannot read.
-pub const fn gather_b_format(format: crate::tile::L1Format) -> Option<u32> {
-    match gather_format_code(format) {
-        Some(code) => Some(code << GATHER_B_FORMAT_SHIFT),
-        None => None,
-    }
-}
-/// [`GATHER`]'s flags for an `A` of `format`, or `None` for a format a gather cannot read.
-pub const fn gather_a_format(format: crate::tile::L1Format) -> Option<u32> {
-    match gather_format_code(format) {
-        Some(code) => Some(code << GATHER_A_FORMAT_SHIFT),
-        None => None,
-    }
-}
-/// The format of [`GATHER`]'s `B` under `flags`, or a refusal for a code no format has.
-pub const fn gather_b_tile_format(flags: u32) -> Result<crate::format::TileFormat, MoverError> {
-    gather_tile_format(flags, GATHER_B_FORMAT_MASK, GATHER_B_FORMAT_SHIFT)
-}
-/// The format of [`GATHER`]'s `A` under `flags`, or a refusal for a code no format has.
-pub const fn gather_a_tile_format(flags: u32) -> Result<crate::format::TileFormat, MoverError> {
-    gather_tile_format(flags, GATHER_A_FORMAT_MASK, GATHER_A_FORMAT_SHIFT)
-}
-/// Whether [`GATHER`]'s `B` is packed (any format but FP32).
-pub const fn gather_b_packed(flags: u32) -> bool {
-    flags & GATHER_B_FORMAT_MASK != 0
-}
-/// Whether [`GATHER`]'s `A` is packed (any format but FP32).
-pub const fn gather_a_packed(flags: u32) -> bool {
-    flags & GATHER_A_FORMAT_MASK != 0
-}
-/// Whether `flags` name a transposed packed `B` that a [`GATHER`] refuses: one is read only as
-/// BF16, as it lies, for the kernel's unpacker to transpose ([`GATHER_B_UNPACK_TRANSPOSE`]; a BF16
-/// face is moved to `SrcA` as is and transposed there as an FP32 one is).
-pub(super) const fn gather_b_transpose_refused(flags: u32) -> bool {
-    gather_b_packed(flags)
-        && flags & GATHER_B_TRANSPOSED != 0
-        && (flags & GATHER_B_UNPACK_TRANSPOSE == 0 || flags & GATHER_B_FORMAT_MASK != GATHER_B_BF16)
-}
-/// [`GATHER`]'s flags for a `B` stored BF16 (a weight in half the bytes) beside an FP32 `A`:
-/// [`gather_b_format`] of BF16, code 1.
-pub const GATHER_B_BF16: u32 = 1 << GATHER_B_FORMAT_SHIFT;
+/// BF16's code, the one packed format of a transposed `B`.
+const BF16_CODE: u32 = 1;
 const _: () = assert!(matches!(
-    gather_b_format(crate::tile::L1Format::Bf16),
-    Some(GATHER_B_BF16)
+    gather_format_code(crate::tile::L1Format::Bf16),
+    Some(BF16_CODE)
 ));
-/// [`GATHER`]'s flag bits that are not `kt`.
-const GATHER_FLAG_BITS: u32 = GATHER_A_RESIDENT
-    | GATHER_B_UNPACK_TRANSPOSE
-    | GATHER_PREFETCH
-    | GATHER_STREAM
-    | GATHER_B_FORMAT_MASK
-    | GATHER_A_FORMAT_MASK
-    | 0xff;
-
-/// `B`'s slot under `flags`, in GDDR and L1 alike, and each read's length: its format's
-/// ([`gather_b_tile_format`]), [`TILE_SLOT`] for an FP32 `B`.
-pub(super) const fn gather_b_slot(flags: u32) -> Result<u64, MoverError> {
-    match gather_b_tile_format(flags) {
-        Ok(format) => Ok(format.slot_bytes()),
-        Err(e) => Err(e),
-    }
-}
-
-/// `A`'s slot under `flags`, as [`gather_b_slot`] is `B`'s; and a refusal for a packed `A` with
-/// what only an FP32 `A` takes, a transposed read (bit 0), or only an FP32 or a BF16 one, thin
-/// rows ([`gather_rows`]).
-pub(super) const fn gather_a_slot(flags: u32) -> Result<u64, MoverError> {
-    let thin = (flags >> GATHER_ROWS_SHIFT) & 0x1f != 0;
-    match gather_a_tile_format(flags) {
-        Ok(format) => {
-            let slot = format.slot_bytes();
-            if gather_a_packed(flags)
-                && (flags & GATHER_A_TRANSPOSED != 0 || (thin && slot != BF16_TILE_SLOT))
-            {
-                return Err(MoverError::RANGE);
-            }
-            Ok(slot)
-        }
-        Err(e) => Err(e),
-    }
-}
 
 /// The bytes of a tile's datums through row `r - 1` of face 1, in slots of `slot` bytes (FP32's
-/// or BF16's: [`gather_a_slot`]).
+/// or BF16's: [`GatherWord::a_slot`]).
 pub(super) const fn thin_bytes(slot: u32, r: u32) -> u32 {
     let bytes = 1024 + 64 * r;
     if slot == TILE_SLOT as u32 {
@@ -198,18 +331,6 @@ pub(super) const fn thin_bytes(slot: u32, r: u32) -> u32 {
     }
 }
 
-/// [`GATHER`]'s `kt`, from its flags: bits 8..=21, at most 16,383 tiles.
-pub const fn gather_kt(flags: u32) -> u32 {
-    (flags & !GATHER_FLAG_BITS) >> 8
-}
-/// Where [`GATHER`]'s `r` sits in its flags.
-pub const GATHER_ROWS_SHIFT: u32 = 3;
-
-/// [`GATHER`]'s flag bits for `A`'s last tile row read as its first `r` rows
-/// (`0`: whole tiles).
-pub const fn gather_rows(r: u32) -> u32 {
-    r << GATHER_ROWS_SHIFT
-}
 /// One matmul block's operands with `B` moved by an index already in L1, GDDR -> L1: a
 /// [`GATHER`]'s header, `A` and `B`, then `[idx_at, r, block, bound, mode, skip, 0, 0]`. The mover
 /// reads `v`, index `r` (`0..32`) of the I32 tile at `idx_at` (the datum at `(0, r)`, as
@@ -229,16 +350,16 @@ pub const fn gather_rows(r: u32) -> u32 {
 /// chose (a sliding layer's window, `docs/guide/attention.md`),
 /// the keys `B` transposed by the unpacker. Everything else is the [`GATHER`]'s: its flags, checks,
 /// reads and L1 slots. `B` is read from GDDR, and not by a prefetch (its reads are issued here,
-/// after the index is read): [`GATHER_B_RESIDENT`] and [`GATHER_PREFETCH`] are
-/// [`super::error::RANGE`], and so is bit 1 (`B` transposed) but with
-/// [`GATHER_B_UNPACK_TRANSPOSE`] (its tiles read as they lie) in [`GATHER_INDEXED_ROWS`]. As [`SELECT_ROWS`], the host's [`expand`] reads the index as `0`, and
+/// after the index is read): [`GatherFlags::B_RESIDENT`] and [`GatherFlags::PREFETCH`] are
+/// [`super::error::RANGE`], and so is [`GatherFlags::B_TRANSPOSED`] but with
+/// [`GatherFlags::B_UNPACK_TRANSPOSE`] (its tiles read as they lie) in [`GATHER_INDEXED_ROWS`]. As [`SELECT_ROWS`], the host's [`expand`] reads the index as `0`, and
 /// [`expand_reads`] reads it with the caller's reader.
 ///
 /// **Skipped blocks** (word 5 of the sixth row, `skip`; 0: none, every index below `bound` read;
 /// `docs/guide/mixture-of-experts.md`): an index at or past `skip` (`1..=bound`) names a block
 /// that holds no work -- a grouped product's page of no tokens -- and the record reads **nothing**,
-/// neither `A` nor `B` (the [`GATHER`] with [`GATHER_A_RESIDENT`] and [`GATHER_B_RESIDENT`],
-/// [`GATHER_STREAM`] cleared), refusing nothing: the slots keep whatever they hold, and the
+/// neither `A` nor `B` (the [`GATHER`] with [`GatherFlags::A_RESIDENT`] and [`GatherFlags::B_RESIDENT`],
+/// [`GatherFlags::STREAM`] cleared), refusing nothing: the slots keep whatever they hold, and the
 /// kernels that read them compute rows nobody reads. Its geometry is still checked as block 0's.
 /// A `skip` past `bound` is [`super::error::RANGE`].
 pub const GATHER_INDEXED: u32 = 0x1B;
@@ -268,13 +389,13 @@ pub fn indexed_gather(
     if skip > bound {
         return Err(MoverError::RANGE);
     }
-    let flags = rec[0][1];
+    let word = GatherWord::from_bits(rec[0][1]);
     // A transposed `B` only as the unpacker transposes it (its tiles read as they lie) and moved by
     // rows: its tile rows are op(B)'s columns, `j0..j0 + cols` (attention's keys, a block of
     // positions at the offset the index names).
-    let b_t = flags & GATHER_B_TRANSPOSED != 0;
-    if flags & (GATHER_B_RESIDENT | GATHER_PREFETCH) != 0
-        || b_t && (flags & GATHER_B_UNPACK_TRANSPOSE == 0 || mode != GATHER_INDEXED_ROWS)
+    let b_t = word.contains(GatherFlags::B_TRANSPOSED);
+    if word.intersects(GatherFlags::B_RESIDENT.union(GatherFlags::PREFETCH))
+        || b_t && (!word.contains(GatherFlags::B_UNPACK_TRANSPOSE) || mode != GATHER_INDEXED_ROWS)
     {
         return Err(MoverError::RANGE);
     }
@@ -306,7 +427,7 @@ pub fn indexed_gather(
         let rows = if b_t {
             g[0][6].checked_add(g[0][7]).ok_or(MoverError::RANGE)?
         } else {
-            gather_kt(flags)
+            word.kt()
         };
         if ct == 0 || (first / ct).checked_add(rows).is_none_or(|end| end > block) {
             return Err(MoverError::RANGE);
@@ -318,7 +439,8 @@ pub fn indexed_gather(
     }
     if skipped {
         // Nothing read: `A` and `B` both stand as their slots hold them.
-        g[0][1] = (flags | GATHER_A_RESIDENT | GATHER_B_RESIDENT) & !GATHER_STREAM;
+        let both = GatherFlags::A_RESIDENT.union(GatherFlags::B_RESIDENT);
+        g[0][1] = word.with(both).without(GatherFlags::STREAM).bits();
     }
     Ok(g)
 }
