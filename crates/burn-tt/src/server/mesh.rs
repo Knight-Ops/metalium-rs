@@ -14,6 +14,7 @@ use crate::MatmulMode;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::matrix_eltwise::ElementwiseMode;
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::tensor::Product;
 
 // --- Several chips --------------------------------------------------------------
 
@@ -52,12 +53,7 @@ impl<T: tt_device::Transport> MeshEngine<T> {
             let out = self
                 .fabric
                 .matmul_resident(
-                    &a,
-                    false,
-                    &b,
-                    false,
-                    SrcRoute::Bf16FromFp32,
-                    self.fidelity,
+                    Product::new(&a, &b, (SrcRoute::Bf16FromFp32, self.fidelity)),
                     self.budget,
                 )
                 .map_err(TtError::from)?;
