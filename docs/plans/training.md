@@ -24,8 +24,10 @@ Current numbers: [performance-scoreboard.md](../learnings/performance-scoreboard
   `relu`/`sigmoid`/`gelu`/`log_sigmoid` backwards, `interpolate_backward`, `deform_conv2d_backward`, and
   `ctc_loss_backward`.
 - **Traced single-card training.** `TracedTrainingStep` ([training.rs](../../crates/burn-tt/src/trace/training.rs)) captures
-  forward, loss, backward, SGD update, and in-place parameter writebacks (`copy_into`) into one replayable stream,
-  suppressing derived-tensor caches via `capturing_training()` so replays never read stale transposed or relaid weights.
+  forward, loss, backward, the optimizer's update, and the write-back of parameters and moments into one replayable
+  stream, notes each later step on the host for the numbers that change, and refuses a step that is not the captured one.
+  Gate: `step487_traced_training` (momentum SGD, Adam, AMSGrad, AdamW, RMSprop). It suppresses
+  derived-tensor caches via `capturing_training()` so replays never read stale transposed or relaid weights.
 - **Resident datasets.** `ResidentSet` ([resident.rs](../../crates/burn-tt/src/resident.rs)) keeps training columns in
   GDDR (budget-guarded) so a traced step writes only `I32` row indices per batch.
 - **Two-card Ethernet data parallel.** [dp.rs](../../crates/tt-mnist/src/dp.rs) and
@@ -65,12 +67,12 @@ are updated and exchanged.
 | GDDR capture reuse (`set_capture_reuse`) | On for chunks and served models | Off by default — intermediates stay allocated unless `TT_CAPTURE_REUSE=1` |
 | Cross-trace scratch sharing (`TT_SCRATCH_SHARING`) | On by default | Off |
 | Program-cache recovery (`ProgramsScattered` / `ProgramsCrowded`) | Clears refusing unit / retries with `set_spread_capture(true)` | None — fails immediately on fragmentation or crowding |
-| State write-back | One batched `server::copy_all_into` op | Loop of N `server::copy_into` ops (also in `GroupTrace`) |
+| State write-back | One batched `server::copy_all_into` op | The same; a loop of N `server::copy_into` ops in `GroupTrace` |
 | Numerics freeze & build cancel | Freezes `Numerics` (`numerics::Capture`), checks `may_build()` | Neither |
 | Introspection / profiling | `ops()`, `footprint()`, `set_name()`, `run_profiled()`, `numerics()` | Not exposed |
 | Burn fusion (`Tt`) | Default in `TracedGenerator` | Eager only (`tt-mnist --fusion`); `tt-mnist/src/trace.rs` hardcodes `InnerBackend = TtBackend` |
 | Custom LLM ops (`rms_norm`, `rope`, `silu_mul_as`, `matmul_as`, `attention_*`, ...) | Dispatched on `TtBackend` and `Tt` | Return `None` under `Autodiff`; no `attention_backward` override |
-| Stateful optimizers, learning-rate schedules | N/A | SGD without momentum at one learning rate only: moments, step counters and the learning rate stay the captured step's ([traced execution](../guide/traced-execution.md#training)) |
+| Stateful optimizers, learning-rate schedules | N/A | On one card; data parallel (`GroupTrace`, `capture_training`) takes SGD without momentum at one learning rate only ([traced execution](../guide/traced-execution.md#training)) |
 
 ## Implementation steps
 
@@ -85,12 +87,11 @@ are updated and exchanged.
 ### Phase 2: Modernize `TracedTrainingStep` and `GroupTrace` to `TracedInference` parity
 
 - [ ] **Share `TracedInference`'s capture plumbing** in [inference.rs](../../crates/burn-tt/src/trace/inference.rs). Route
-  `TracedTrainingStep::capture` through `may_build()`, `numerics::Capture`, and the
+  `TracedTrainingStep`'s capture through `may_build()`, `numerics::Capture`, and the
   `ProgramsScattered` / `ProgramsCrowded` retry loop. Support `set_capture_reuse` for training captures so freed
   forward/backward intermediates do not stay pinned for the trace's lifetime.
-- [ ] **Batch state write-backs.** Replace the per-parameter `server::copy_into` loop in `TracedTrainingStep::capture`
-  and `GroupTrace` ([trace.rs](../../crates/burn-tt/src/mesh_group/trace.rs)) with `server::copy_all_into` (measure the
-  copy cost before considering in-place parameter updates; drop in-place updates if under 3%).
+- [ ] **Batch state write-backs.** Replace the per-parameter `server::copy_into` loop in `GroupTrace`
+  ([trace.rs](../../crates/burn-tt/src/mesh_group/trace.rs)) with `server::copy_all_into` (measure the copy cost before considering in-place parameter updates; drop in-place updates if under 3%).
 - [ ] **Expose trace inspection APIs** on `TracedTrainingStep`: `ops()`, `footprint()`, `set_name()`,
   `run_profiled()`, and `numerics()`.
 - [ ] **Safe L1 residency planning for training.** Add multi-pass planning for `TracedTrainingStep` without
@@ -99,11 +100,18 @@ are updated and exchanged.
 
 ### Phase 3: Stateful optimizers and fused AdamW
 
-- [ ] **Carry optimizer state as trace state.** Extend `tt_mnist::trace` (or a shared `burn-tt` helper) to collect
-  `(new, old)` pairs for optimizer moment tensors (`m`, `v`) and step counters alongside parameters in both
-  `TracedTrainingStep` and `TracedDpMesh`.
-- [ ] **Add stateful optimizer gates.** Gate traced momentum SGD and AdamW (with F32 master weights) bit for bit
-  against eager execution over multiple steps on silicon.
+- [ ] **Changing numbers and moments in data-parallel traces.** `TracedDp` and `TracedDpMesh`
+  ([dp.rs](../../crates/tt-mnist/src/dp.rs)) capture on every card at once and take `(new, old)` pairs of parameters. Note
+  each replica's step (`server/note.rs` notes one device's), give each card its own numbers, and hold every card's capture
+  to its note. Gate as `step487_traced_training`, against the eager data-parallel step.
+- [ ] **Changing numbers op by op.** An eager operation has its number built in, so each new value (a learning rate, a bias
+  correction) makes new programs and sends them to every unit. Reading it (`Session::eltwise_with_number`) makes none, but
+  costs a write of the number and a read of its 8 tiles. On the dummy card, the host takes 0.05 and 1.06 ms for an
+  operation that reads its number at `[1, 256]` and `[2048, 2048]`, and 0.09 and 1.30 ms for one with a new number built
+  in; a number seen before costs the same either way. A card has to show, for the eager MNIST MLP step under Adam with a decaying
+  rate and in pairs turn about, that the whole step is faster with numbers read: after 1,000 new numbers and more, when
+  each new program evicts one, and with the writes counted (40 us each if every operation writes its own). A number that
+  does not change must cost no more than today. Only then route it, and only for numbers that change.
 - [ ] **Evaluate and fuse AdamW.** Profile Burn's composed AdamW under `Autodiff<Tt>` (`DagFuser`) first. If op count
   or GDDR traffic still binds, add a fused AdamW kernel with F32 master weights.
 
@@ -148,7 +156,7 @@ are updated and exchanged.
   ```
 - Silicon training gates (card 0; `--device all` only for `step294`/`step295`/`step296`):
   `step12_mnist`, `step40_burn_trace`, `step59_burn_transformer`, `step89_mnist_cnn`, `step96_mixed_bfp_mnist`,
-  `step294_dp_mnist`, `step295_dp_traced`, `step296_dp_ethernet`, `step300_resident_batch`, plus the new
+  `step487_traced_training`, `step294_dp_mnist`, `step295_dp_traced`, `step296_dp_ethernet`, `step300_resident_batch`, plus the new
   `Autodiff<Tt>`, stateful-optimizer, and LoRA gates.
 - Benchmarks: `cargo xtask bench --filter bench_training` (plus the new LoRA benchmark). Update
   [performance-scoreboard.md](../learnings/performance-scoreboard.md) and append conditions/run IDs to

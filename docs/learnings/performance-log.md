@@ -17494,3 +17494,7 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   3.03 ms after about 1,000 numbers, and to about 7 ms for `x / number` after 3,600. Each new program evicts one on
   every unit, and choosing it read all 2,046 resident programs, 14.8 us a unit. Off a list kept from one eviction to the
   next (`ProgramCache::least_used`), with the same choice, it stays at 1.39 and 1.89 ms.
+- **What noting a traced training step costs the host** (2026-12-30, the dummy card, release build, medians of 57 replays,
+  forward, backward and optimizer): MNIST's 784-512-256-10 at a batch of 64, 0.18 ms with SGD at a falling rate and
+  0.25 with Adam; the CNN with Adam about 2.7; 100 linear layers of 64 (200 parameters) 3.8 and 6.8. `tt-mnist` notes a
+  step while the card runs the one before. Not measured on a card.
