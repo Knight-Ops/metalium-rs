@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::server::{self, BufferId};
+use crate::storage::StorageFormat;
 use crate::TtDevice;
 
 /// A device buffer, read transposed or not.
@@ -25,11 +26,9 @@ pub(crate) struct Buffer {
     pub(crate) device: TtDevice,
     pub(crate) rows: usize,
     pub(crate) cols: usize,
-    /// For a view: the buffer whose slots it reads. Held, never read: the
-    /// parent's slots are freed only once every view of them has gone.
-    #[allow(dead_code)]
+    /// For a view: the buffer whose slots it reads, freed only once every view of them has gone.
     pub(crate) parent: Option<Arc<Buffer>>,
-    pub(crate) storage: crate::storage::StorageFormat,
+    pub(crate) storage: StorageFormat,
     /// This buffer as a plain matrix of its transpose, for a matmul that reads it
     /// transposed as `B` ([`DramRef::plain_for_matmul`]).
     pub(crate) plain: std::sync::Mutex<PlainTranspose>,
@@ -47,14 +46,24 @@ pub(crate) struct PlainTranspose {
 
 impl Buffer {
     /// The engine's F32 buffer `id` of `dims`, with this its owner.
-    pub(crate) fn owned(device: TtDevice, id: BufferId, [rows, cols]: [usize; 2]) -> Arc<Self> {
+    pub(crate) fn owned(device: TtDevice, id: BufferId, dims: [usize; 2]) -> Arc<Self> {
+        Self::stored(device, id, dims, StorageFormat::F32)
+    }
+
+    /// [`Buffer::owned`], of a buffer stored as `storage`.
+    pub(crate) fn stored(
+        device: TtDevice,
+        id: BufferId,
+        [rows, cols]: [usize; 2],
+        storage: StorageFormat,
+    ) -> Arc<Self> {
         Arc::new(Buffer {
             id,
             device,
             rows,
             cols,
             parent: None,
-            storage: crate::storage::StorageFormat::F32,
+            storage,
             plain: Default::default(),
         })
     }
@@ -115,8 +124,7 @@ impl DramRef {
     /// write the parameters), as `TtTensor::derived` decides.
     pub(crate) fn plain_for_matmul(&self, transpose: impl FnOnce() -> DramRef) -> DramRef {
         let b = &self.buffer;
-        if !self.transposed || b.parent.is_some() || b.storage != crate::storage::StorageFormat::F32
-        {
+        if !self.transposed || b.parent.is_some() || b.storage != StorageFormat::F32 {
             return self.clone();
         }
         let mut plain = b.plain.lock().unwrap_or_else(|p| p.into_inner());

@@ -13,6 +13,7 @@
 //! Serialization returns decoded F32; reapply a storage policy after loading.
 use crate::{
     tensor::{Buffer, DramRef},
+    unsupported::fail,
     TtBackend, TtTensor,
 };
 use burn_backend::{DType, TensorMetadata};
@@ -42,27 +43,18 @@ impl StorageFormat {
         }
     }
 }
+
+const ON_A_MESH: &str = "packed storage of a tensor on a mesh";
+
 impl TtTensor {
     /// The whole of the card's buffer `id`, `[rows, cols]` in `format`.
     fn stored_ref(
         id: crate::BufferId,
-        [rows, cols]: [usize; 2],
+        dims: [usize; 2],
         storage: StorageFormat,
         device: crate::TtDevice,
     ) -> DramRef {
-        DramRef {
-            buffer: Arc::new(Buffer {
-                id,
-                device,
-                rows,
-                cols,
-                parent: None,
-                storage,
-                plain: Default::default(),
-            }),
-            transposed: false,
-            generation: 0,
-        }
+        DramRef::of(Buffer::stored(device, id, dims, storage), false, 0)
     }
 
     /// The logical F32 tensor of `shape` the card's buffer `id`, `dims` in `format`, holds.
@@ -87,12 +79,15 @@ impl TtTensor {
         if self.dtype() == DType::BF16 {
             return self.bf16_with_storage(format);
         }
-        assert_eq!(self.dtype(), DType::F32, "BFP storage requires logical F32");
-
-        assert!(
-            crate::server::mesh_execution(self.device).is_none(),
-            "BFP mesh storage is not supported"
-        );
+        if self.dtype() != DType::F32 {
+            fail(
+                "with_storage",
+                format_args!("a {:?} tensor has no {format:?} storage", self.dtype()),
+            );
+        }
+        if crate::server::mesh_execution(self.device).is_some() {
+            fail("with_storage", ON_A_MESH);
+        }
         // Values still only on the host are packed there and uploaded packed (`Session::upload_bfp`,
         // the card's packer bit for bit): no F32 copy crosses PCIe or lands in GDDR.
         if let Some(packed) = format.packed() {
@@ -135,7 +130,7 @@ impl TtTensor {
             Some(p) => (p, [p.buffer.rows, p.buffer.cols]),
             None => (src, dims),
         };
-        let (id, [rows, cols]) = if from == StorageFormat::F32 && format == StorageFormat::F32 {
+        let (id, dims) = if from == StorageFormat::F32 && format == StorageFormat::F32 {
             let sources = (0..dims[0] * dims[1])
                 .map(|i| [i / dims[1], i % dims[1]])
                 .collect();
@@ -150,19 +145,8 @@ impl TtTensor {
         } else {
             crate::server::cast_bfp(input.device, src.buffer.id, dims, format.packed())
         };
-        let dram = DramRef {
-            buffer: Arc::new(Buffer {
-                id,
-                device: input.device,
-                rows,
-                cols,
-                parent: None,
-                storage: format,
-                plain: Default::default(),
-            }),
-            transposed: src.transposed && plain.is_none(),
-            generation: 0,
-        };
+        let buffer = Buffer::stored(input.device, id, dims, format);
+        let dram = DramRef::of(buffer, src.transposed && plain.is_none(), 0);
         Self::on_device(dram, input.shape(), DType::F32, input.device)
     }
 }
@@ -177,10 +161,9 @@ impl TtTensor {
     /// already is.
     fn bf16_with_storage(self, format: StorageFormat) -> Self {
         let (from, shape, device) = (self.storage_format(), self.shape(), self.device);
-        assert!(
-            format != StorageFormat::Bf16 && from != StorageFormat::Bf16,
-            "a BF16 tensor's storage is BFP or its own"
-        );
+        if format == StorageFormat::Bf16 || from == StorageFormat::Bf16 {
+            fail("with_storage", "a BF16 tensor's storage is BFP or its own");
+        }
         if from == format {
             return self;
         }
@@ -230,10 +213,9 @@ impl StorageBackend for TtBackend {
         let [rows, cols] = shape;
         match format.packed() {
             Some(packed) if rows * cols > 0 && crate::server::supports_dram(*device) => {
-                assert!(
-                    !crate::server::on_a_mesh(*device),
-                    "BFP mesh storage is not supported"
-                );
+                if crate::server::on_a_mesh(*device) {
+                    fail("from_source", ON_A_MESH);
+                }
                 let id = crate::server::upload_bfp_source(*device, source, packed);
                 let dram = TtTensor::stored_ref(id, shape, format, *device);
                 TtTensor::on_device(dram, shape.into(), DType::F32, *device)
@@ -335,13 +317,13 @@ pub trait TensorStorageExt: Sized {
 impl<B: StorageBackend, const D: usize> TensorStorageExt for Tensor<B, D> {
     fn with_storage(self, f: StorageFormat) -> Self {
         let TensorPrimitive::Float(t) = self.into_primitive() else {
-            panic!("BFP requires a logical float tensor")
+            fail("with_storage", "a quantized tensor")
         };
         Tensor::from_primitive(TensorPrimitive::Float(B::with_storage(t, f)))
     }
     fn storage_format(&self) -> StorageFormat {
         let TensorPrimitive::Float(t) = self.clone().into_primitive() else {
-            panic!("BFP requires a logical float tensor")
+            fail("storage_format", "a quantized tensor")
         };
         B::storage_format(&t)
     }
@@ -356,11 +338,12 @@ pub trait PrecisionPolicy<B: burn_backend::Backend> {
 pub struct F32Policy;
 impl<B: burn_backend::Backend> PrecisionPolicy<B> for F32Policy {
     fn apply<const D: usize>(&self, _name: &str, tensor: Tensor<B, D>) -> Tensor<B, D> {
-        assert_eq!(
-            tensor.dtype(),
-            DType::F32,
-            "ordinary F32 policy requires logical F32"
-        );
+        if tensor.dtype() != DType::F32 {
+            fail(
+                "F32Policy",
+                format_args!("a {:?} tensor; it takes F32 alone", tensor.dtype()),
+            );
+        }
         tensor
     }
 }

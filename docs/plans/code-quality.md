@@ -232,11 +232,8 @@ release silicon bench non-regression.
 
 ### `W3.E` — `fusion/`, `tensor.rs`, `views.rs`, `storage.rs` & `generated/ops.rs` cleanup
 - **Owned files:** `crates/burn-tt/src/{fusion/**,tensor.rs,tensor/**,views.rs,storage.rs,random.rs,unsupported.rs,lib.rs}`, `xtask/src/gen_burn.rs`, `crates/burn-tt/src/generated/ops.rs` (regenerated via `cargo xtask gen-burn-ops`).
-- **Scope:**
-  - Box `Dag(Box<DagMatch>)` and `Chain(Box<ChainMatch>)` in `TtOptimization`/`TtOptimizationState`; break up `execute_dag` (206L) and `execute_chain` (171L) (both in `crates/burn-tt/src/fusion/execute.rs`), and `ChainFuser::step` (201L); adopt `SfpuOp` in `DagLink`.
-  - Deduplicate 2× `fn transposed<T>` in `crates/burn-tt/src/tensor/transfer.rs`; replace stringly `Cell::derived` `String` keys with `enum DerivedKey`; remove unused `_v` param and `#[allow(dead_code)]` on `Buffer::parent` (`crates/burn-tt/src/tensor/buffer.rs`); move `TT_TRACE_FALLBACK` to `BurnTtConfig`.
-  - Replace `storage.rs` bare `assert!` with `unsupported::fail`.
-  - Update `xtask/src/gen_burn.rs` to eliminate all 30 `#[allow(unused_imports)]` in `generated/ops.rs`.
+- **Scope:** done but for `DagLink`'s `kind`, still a number: a graph's links are also row sums (`chain::SUM_ROWS`), which
+  no `SfpuOp` names, and `chain::Link` takes a number; the type belongs in `tt_kernels::sfpu::chain`.
 - **Gate:** `cargo xtask gen-burn-ops --check`, `cargo xtask burn-coverage --check`, `cargo test -p burn-tt`.
 
 ### Wave 3 Barrier

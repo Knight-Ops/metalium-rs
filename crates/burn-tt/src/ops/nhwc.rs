@@ -266,7 +266,7 @@ fn conv2d_f32(
     // tap `t`, zero in the columns a tap's channels do not fill.
     let k = tt_kernels::index::select_taps_cols(c, taps);
     let stride = c.div_ceil(32) * 32;
-    let weights = weight.derived(format!("conv2d nhwc [{k}, {o}]"), |weight| {
+    let weights = weight.derived(crate::tensor::DerivedKey::NhwcWeights([k, o]), |weight| {
         let weight = float_compute_input(weight.clone());
         let zero = super::conv::zero(device);
         let sources = (0..k * o)
