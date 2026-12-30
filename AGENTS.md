@@ -93,6 +93,7 @@ dead references in the Markdown. A change that lowers a count lowers its ceiling
 | Firmware | `cargo clippy --manifest-path crates/tt-firmware/Cargo.toml --target riscv32im-unknown-none-elf --bins --lib -- -D warnings`, with and without `--features profile`; `cargo xtask fw-size` |
 | `mover.rs`, `mover/` | `cargo test -p tt-tests --test step172_encoded_reads --test step173_mover_differential` |
 | Arithmetic, routing, execution order | `cargo xtask silicon --release --device 0 --filter step12_mnist` |
+| `unsafe` code that keeps a pointer | `cargo xtask miri`, with a unit test of it in that task's list ([test-tiers.md](docs/learnings/test-tiers.md#miri)) |
 | `burn-tt` operations or routing | `cargo xtask conformance --release`; the result must match `crates/burn-tt-conformance/expected-failures.toml` (a fixed test leaves the list); `cargo clippy -p burn-tt-conformance --all-targets --features run -- -D warnings` |
 
 **Test tiers** ([test-tiers.md](docs/learnings/test-tiers.md)). ttsim validates encodings, single kernels and ops, firmware

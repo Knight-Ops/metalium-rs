@@ -7,6 +7,7 @@ Which harness a gate runs on, and why.
 | Validation | ttsim: `cargo xtask sim` | Encodings, single kernels and ops, mover and firmware records, residency, simulator refusals. Any risky instruction, before it reaches a card. | Model workloads: MNIST, pretrained or synthetic decoders, training loops, multi-step generation, multi-layer stacks |
 | Oracle | burn-flex on the CPU, inside the gates | The reference for model-scale checks | Being the thing under test |
 | Silicon | `cargo xtask silicon --release --device 0` | Every validation gate again, every model workload, all Burn ops through `--smoke` | Repeating a single-card gate on card 1 |
+| Miri | `cargo xtask miri` | The unit tests that prove `unsafe` host code: borrows, uninitialised memory, data races | Anything that needs a card, the simulator, a foreign function or a mapped file |
 | Plan | dummy cards: `cargo xtask plan` ([tt-dummy](../../crates/tt-dummy/README.md)) | A trace's structure without a card: ops, entries, programs, program-cache refusals | Any value or time: nothing computes |
 
 Neither compilation nor a simulator pass establishes silicon correctness; [ttsim-divergence.md](ttsim-divergence.md)
@@ -40,7 +41,8 @@ TT_BLESS=1 cargo xtask silicon --release --device 0 \
 | Where | What |
 |---|---|
 | `prek` on commit | By the files changed: formatting, clippy (workspace, silicon feature, firmware in both builds, conformance suite), firmware image sizes, generators' `--check`, the ship and no-Flex checks |
-| CI, every pull request | All of that whatever changed, the firmware's instruction gate, unit and doc tests without `tt-tests`, and five simulator binaries: `step1_harness`, `step4_tensix`, `step8_eltwise`, `step172_encoded_reads`, `step173_mover_differential` |
+| `prek` on push | `cargo xtask miri`, if a crate it proves something of changed and its toolchain is installed |
+| CI, every pull request | All of that whatever changed, the firmware's instruction gate, unit and doc tests without `tt-tests`, Miri, and five simulator binaries: `step1_harness`, `step4_tensix`, `step8_eltwise`, `step172_encoded_reads`, `step173_mover_differential` |
 | CI on `main`, nightly and on request | All of `cargo xtask sim --package tt-tests`, and the conformance suite |
 
 CI has no card. Silicon gates are run by hand, for the layers a change touches.
@@ -84,6 +86,20 @@ together.
   `gemm-f16`, and bit-exact host tests are ignored there through `#[cfg_attr(target_feature = "fp16", ignore = ...)]`.
   Use the name `fp16`, not LLVM's `fullfp16`, which sets no `cfg`.
 - `cargo xtask conformance` and `cargo xtask sim` run one test a CPU and so set `RAYON_NUM_THREADS=1`.
+
+## Miri
+
+`cargo xtask miri` interprets the unit tests in `PROVED` (`xtask/src/miri.rs`) and stops at the first undefined access. A
+test that passes on the machine says nothing of that: the compiler may use the broken rule in a later version.
+
+- **New `unsafe` code that keeps a pointer** past the expression that made it needs a unit test there. Stand in for the card with
+  plain values, and lend and return them in the order the real code does. A crate whose `unsafe` code cannot run under
+  Miri (a foreign function, a mapped file) is in `NOT_PROVED` with the reason.
+- **Each test runs under Stacked Borrows and under Tree Borrows,** as neither accepts all that the other does, and with
+  eight seeds, which order the threads differently.
+- **Keep such a test small:** Miri is hundreds of times slower than the machine. Use fewer rounds under `cfg!(miri)`.
+- Its toolchain is a dated nightly, pinned in `PINS.toml` and used for nothing else. The task prints the `rustup` line that
+  installs it. The firmware an embedding crate builds is still built by the workspace's toolchain.
 
 ## Forked children
 

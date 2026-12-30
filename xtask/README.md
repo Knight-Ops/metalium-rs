@@ -33,6 +33,7 @@ output.
 | `check-no-sim-in-ship` | No `SHIPPABLE` crate (`src/ship.rs`) reaches the simulator, burn-flex (`tt-mnist` is exempt) or a dev-only feature (`dev-lock`, `ttinsn-experiment`), and every workspace crate is classified. |
 | `check-quality` | Each crate's Clippy allowances, functions with too many arguments, environment reads and `unwrap` outside tests, `expect` and panics where a request, a file or the hardware can be at fault, undocumented `unsafe` and files over 2,500 lines against the ceilings in `quality-ratchet.toml`; that `tt-isa` and `tt-firmware` have no external dependency; and that every relative link, anchor and file name in backticks in the tracked Markdown leads somewhere. `--list [CRATE]` prints every hit, `--tighten` lowers the ceilings to the present counts and never raises one. `--help` defines each count. |
 | `check-no-flex-in-backend` | `burn-tt` has no Flex dependency, its tests included. |
+| `miri` | The unit tests that prove the workspace's `unsafe` code, under Miri's two models of borrows and eight orders of the threads. `--package P` for one crate, `--list` for the tests and the crates without, `--toolchain NAME` for another installed nightly than the pinned one. How to add one: [test-tiers.md](../docs/learnings/test-tiers.md#miri). |
 
 ## Running on the simulator
 
