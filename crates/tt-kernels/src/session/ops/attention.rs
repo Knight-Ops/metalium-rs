@@ -248,19 +248,21 @@ impl<T: Transport> Session<T> {
     /// blocks cut into as many pieces as that leaves units for
     /// (`attention_bounded::cut`) and the pieces added up by a second op. Blocks longer than the arena
     /// holds now are cut first (`attention_bounded::shortened`).
-    #[allow(clippy::too_many_arguments)]
     pub fn attention_bounded(
         &mut self,
         q: &DramTensor,
         segments: &[crate::attention_bounded::Segment<'_>],
         chains: &[crate::attention_bounded::Chain],
-        dims: [usize; 3],
+        heads: &crate::attention::OnlineHeads,
         out_dims: [usize; 2],
-        scale: f32,
-        fidelity: Fidelity,
         budget: u64,
     ) -> Result<DramTensor, TensorError> {
         use crate::attention_bounded as bounded;
+        let &crate::attention::OnlineHeads {
+            dims,
+            scale,
+            fidelity,
+        } = heads;
         let [d, _, dv] = dims;
         let shorter = segments
             .first()

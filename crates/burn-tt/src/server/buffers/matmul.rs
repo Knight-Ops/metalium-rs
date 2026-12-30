@@ -4,7 +4,7 @@ use crate::error::TtError;
 use crate::server::{BufferId, DramBuffers};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{BatchedLayout, Session};
-use tt_kernels::tensor::{Block, Elem};
+use tt_kernels::tensor::{Block, Elem, Operand};
 
 impl DramBuffers {
     #[allow(clippy::too_many_arguments)]
@@ -71,12 +71,9 @@ impl DramBuffers {
         };
         let product = |s: &mut Session<T>, out| {
             s.matmul_dram_as(
-                &ta,
-                a_transposed,
-                &tb,
-                b_transposed,
-                route,
-                fidelity,
+                Operand::new(&ta, a_transposed),
+                Operand::new(&tb, b_transposed),
+                (route, fidelity),
                 budget,
                 out,
             )

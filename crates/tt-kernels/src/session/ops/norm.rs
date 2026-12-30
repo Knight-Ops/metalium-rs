@@ -213,12 +213,10 @@ impl<T: Transport> Session<T> {
     /// tensor read token-major), with no copy of them made first. The result `[rows, groups
     /// width]`, bit for bit what the norm of the copy gives (the same tiles into the same
     /// slots). `gamma` is `[1, groups width]` or `[1, width]` (every group's own scale).
-    #[allow(clippy::too_many_arguments)]
     pub fn rms_norm_grouped_blocks_as(
         &mut self,
         src: &DramTensor,
-        rows: usize,
-        width: usize,
+        [rows, width]: [usize; 2],
         at: &[[usize; 2]],
         gamma: Option<&DramTensor>,
         eps: f32,

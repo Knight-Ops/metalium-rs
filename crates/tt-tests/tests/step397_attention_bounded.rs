@@ -272,10 +272,12 @@ fn with_op<T: tt_device::Transport, R>(
             q,
             &segments,
             &chains,
-            [D, lb, DV],
+            &tt_kernels::attention::OnlineHeads {
+                dims: [D, lb, DV],
+                scale: 1.0,
+                fidelity: Fidelity::HiFi2,
+            },
             [HEADS * crate::T, DV],
-            1.0,
-            Fidelity::HiFi2,
             BUDGET,
         )
         .unwrap()

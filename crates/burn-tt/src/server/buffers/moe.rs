@@ -235,7 +235,19 @@ impl DramBuffers {
         let h_elem = if h_bf16 { Elem::BF16 } else { Elem::F32 };
         let dense = s
             .moe_grouped_fused(
-                &tx, &tpr, &twp, &tg, &tu, &td, &tp, block, fidelity, h_elem, skip,
+                &tx,
+                tt_kernels::moe_fused::Experts {
+                    page_rows: &tpr,
+                    wp: &twp,
+                    pid: &tp,
+                    gate: &tg,
+                    up: &tu,
+                    down: &td,
+                    block,
+                    skip,
+                },
+                fidelity,
+                h_elem,
             )
             .map_err(TtError::from)?;
         Ok(self.insert(dense.into_slots()))

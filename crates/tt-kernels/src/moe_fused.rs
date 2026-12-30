@@ -355,31 +355,37 @@ pub fn fits(
     sizes.gate_width(|_| true).and_then(planned).is_some()
 }
 
+/// Pages of 32 tokens, and the expert each goes through ([`crate::session::Session::moe_grouped_fused`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Experts<'a> {
+    /// `[1, 32 pages]` I32: the row of `x` in each row of the pages, and `[32 pages, 1]`, its weight.
+    pub page_rows: &'a DramTensor,
+    pub wp: &'a DramTensor,
+    /// A page a row: its expert (I32).
+    pub pid: &'a DramTensor,
+    /// The experts' weights side by side (`gate`, `up`) or one under another (`down`), each `block`
+    /// tiles of them.
+    pub gate: &'a DramTensor,
+    pub up: &'a DramTensor,
+    pub down: &'a DramTensor,
+    pub block: usize,
+    /// `pid`s from this one on name no expert: their pages hold no tokens, and read no weights
+    /// (`record::GATHER_INDEXED`).
+    pub skip: Option<usize>,
+}
+
 /// What [`moe_grouped_fused`] is asked for: pages of 32 rows of `x`, each through one expert.
 #[derive(Clone, Copy)]
 pub(crate) struct GroupedMoe<'a> {
     /// The `DenseRows::slots()` of `x` (`[x_rows, hidden]` F32).
     pub(crate) dense_x: &'a DramTensor,
     pub(crate) x_rows: usize,
-    /// `[1, 32 pages]` I32: the row of `x` in each row of the pages, and `[32 pages, 1]`, its weight.
-    pub(crate) page_rows: &'a DramTensor,
-    pub(crate) wp: &'a DramTensor,
-    /// A page a row: its expert (I32).
-    pub(crate) pid: &'a DramTensor,
-    /// The experts' weights side by side (`gate`, `up`) or one under another (`down`), each `block`
-    /// tiles of them.
-    pub(crate) gate: &'a DramTensor,
-    pub(crate) up: &'a DramTensor,
-    pub(crate) down: &'a DramTensor,
-    pub(crate) block: usize,
+    pub(crate) of: Experts<'a>,
     /// How `gate` and `up` are multiplied, and how `down` is.
     pub(crate) how_gu: Arithmetic,
     pub(crate) how_down: Arithmetic,
     /// What `silu(g) * u * wp` is packed as.
     pub(crate) h_out: Out,
-    /// `pid`s from this one on name no expert: their pages hold no tokens, and read no weights
-    /// (`record::GATHER_INDEXED`).
-    pub(crate) skip: Option<usize>,
     pub(crate) write: RowsWrite,
 }
 
@@ -393,18 +399,18 @@ impl GroupedMoe<'_> {
     }
 
     fn pages(&self) -> usize {
-        self.page_rows.cols / 32
+        self.of.page_rows.cols / 32
     }
 
     /// The experts there are.
     fn bound(&self) -> usize {
-        self.gate.grid()[1] / self.block.max(1)
+        self.of.gate.grid()[1] / self.of.block.max(1)
     }
 
     fn sizes(&self) -> Sizes {
         Sizes {
-            ht: self.gate.grid()[0],
-            ft: self.block,
+            ht: self.of.gate.grid()[0],
+            ft: self.of.block,
             h_slot: h_slot(self.h_elem()),
             b_slot_gu: self.how_gu.route.b_slot(),
             b_slot_down: self.how_down.route.b_slot(),
@@ -420,15 +426,19 @@ impl GroupedMoe<'_> {
     fn check_elements(&self) -> Result<()> {
         let (route_gu, route_down) = (self.how_gu.route, self.how_down.route);
         let edge = |p: Option<TileFormat>| p.map_or(Elem::F32, Elem::Packed);
-        self.gate
+        self.of
+            .gate
             .expect("moe_fused gate", edge(route_gu.packed_b()))?;
-        self.up.expect("moe_fused up", edge(route_gu.packed_b()))?;
-        self.down
+        self.of
+            .up
+            .expect("moe_fused up", edge(route_gu.packed_b()))?;
+        self.of
+            .down
             .expect("moe_fused down", edge(route_down.packed_b()))?;
         self.dense_x.expect("moe_fused dense_x", Elem::F32)?;
-        self.page_rows.expect("moe_fused page_rows", Elem::I32)?;
-        self.wp.expect("moe_fused wp", Elem::F32)?;
-        self.pid.expect("moe_fused pid", Elem::I32)?;
+        self.of.page_rows.expect("moe_fused page_rows", Elem::I32)?;
+        self.of.wp.expect("moe_fused wp", Elem::F32)?;
+        self.of.pid.expect("moe_fused pid", Elem::I32)?;
         if route_gu.packed_a().is_some() {
             return Err(TensorError::Shape(
                 "moe_fused expects F32 dense_x input (a_page is F32)".into(),
@@ -447,13 +457,17 @@ impl GroupedMoe<'_> {
         let &GroupedMoe {
             dense_x,
             x_rows,
-            page_rows,
-            wp,
-            pid,
-            gate,
-            up,
-            down,
-            block,
+            of:
+                Experts {
+                    page_rows,
+                    wp,
+                    pid,
+                    gate,
+                    up,
+                    down,
+                    block,
+                    ..
+                },
             ..
         } = self;
         let [gr, gc] = gate.grid();
@@ -489,7 +503,7 @@ impl GroupedMoe<'_> {
                 pid.grid()
             )));
         }
-        if let Some(s) = self.skip.filter(|&s| s == 0 || s > bound) {
+        if let Some(s) = self.of.skip.filter(|&s| s == 0 || s > bound) {
             return Err(TensorError::Shape(format!(
                 "moe_fused skip {s} outside 1..={bound}"
             )));
@@ -547,9 +561,9 @@ impl GroupedMoe<'_> {
         let base = crate::l1::arena().base;
         let Sizes { ht, ft, .. } = self.sizes();
         let (weights, how, kt) = match phase {
-            Phase::Gate => (self.gate, self.how_gu, ht),
-            Phase::Up => (self.up, self.how_gu, ht),
-            Phase::Down => (self.down, self.how_down, ft),
+            Phase::Gate => (self.of.gate, self.how_gu, ht),
+            Phase::Up => (self.of.up, self.how_gu, ht),
+            Phase::Down => (self.of.down, self.how_down, ft),
         };
         ResidentBlock {
             kt,
@@ -594,9 +608,9 @@ impl<'a> Product<'a> {
     fn new(asked: &GroupedMoe<'a>, at: &Layout, phase: Phase) -> Self {
         let Sizes { ht, ft, .. } = asked.sizes();
         let (weights, n, width, reads) = match phase {
-            Phase::Gate => (asked.gate, ft, at.nb_gu, "moe_fused gate"),
-            Phase::Up => (asked.up, ft, at.nb_gu, "moe_fused up"),
-            Phase::Down => (asked.down, ht, at.nb_down, "moe_fused down"),
+            Phase::Gate => (asked.of.gate, ft, at.nb_gu, "moe_fused gate"),
+            Phase::Up => (asked.of.up, ft, at.nb_gu, "moe_fused up"),
+            Phase::Down => (asked.of.down, ht, at.nb_down, "moe_fused down"),
         };
         let mut blocks: Vec<(usize, ResidentBlock, BlockKernel)> = Vec::new();
         for j0 in (0..n).step_by(width) {
@@ -683,12 +697,16 @@ pub(crate) fn moe_grouped_fused(
     }
     let &GroupedMoe {
         dense_x,
-        page_rows,
-        wp,
-        pid,
-        gate,
-        up,
-        down,
+        of:
+            Experts {
+                page_rows,
+                wp,
+                pid,
+                gate,
+                up,
+                down,
+                ..
+            },
         ..
     } = asked;
     let desc = crate::graph::OpDesc::new(
@@ -745,7 +763,7 @@ impl PageStages<'_> {
     /// `a_page`.
     fn gather_page(&self, p: usize) -> Vec<Entry> {
         let (asked, at, ht) = (self.asked, self.at, self.asked.sizes().ht);
-        let pid_ct = asked.pid.grid()[1];
+        let pid_ct = asked.of.pid.grid()[1];
         let mut reads = vec![[
             record::READ_RUN,
             ((p / 32) * pid_ct) as u32,
@@ -756,7 +774,7 @@ impl PageStages<'_> {
             0,
             0,
         ]];
-        reads.extend(asked.pid.tensor_ref().encode());
+        reads.extend(asked.of.pid.tensor_ref().encode());
         let tile = |t: tt_isa::dram::DramRange, port: u32, to: u64| {
             let (channel, from, len) = (t.channel().index(), t.offset(), t.len());
             [
@@ -770,8 +788,8 @@ impl PageStages<'_> {
                 0,
             ]
         };
-        reads.push(tile(asked.wp.tile(p, 0), 0, at.wp));
-        reads.push(tile(asked.page_rows.tile(0, p), 1, at.row_idx));
+        reads.push(tile(asked.of.wp.tile(p, 0), 0, at.wp));
+        reads.push(tile(asked.of.page_rows.tile(0, p), 1, at.row_idx));
         let of_x = asked.dense_x.tensor_ref().encode();
         let mut j0 = 0;
         while j0 < ht {
@@ -815,7 +833,7 @@ impl PageStages<'_> {
         writes: Vec<Entry>,
     ) {
         let (pages, bound) = (self.asked.pages(), self.asked.bound());
-        let skip = (self.asked.skip).filter(|&s| p + 1 < pages || s == bound);
+        let skip = (self.asked.of.skip).filter(|&s| p + 1 < pages || s == bound);
         // Where `pid`'s tile holds page `p`'s expert.
         let q = p % 32;
         let expert = self.at.pid as u32 + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
@@ -824,7 +842,7 @@ impl PageStages<'_> {
         reads.push([
             expert,
             0,
-            self.asked.block as u32,
+            self.asked.of.block as u32,
             bound as u32,
             match product.routed {
                 Routed::Columns => record::GATHER_INDEXED_COLUMNS,

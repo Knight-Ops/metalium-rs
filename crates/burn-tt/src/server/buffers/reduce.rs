@@ -211,7 +211,7 @@ impl DramBuffers {
             None => None,
         };
         let c = s
-            .rms_norm_grouped_blocks_as(&ta, rows, width, at, tg.as_ref(), eps, Elem::F32)
+            .rms_norm_grouped_blocks_as(&ta, [rows, width], at, tg.as_ref(), eps, Elem::F32)
             .map_err(TtError::from)?;
         Ok(self.insert_any(c))
     }

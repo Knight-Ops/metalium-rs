@@ -290,7 +290,18 @@ impl DramBuffers {
             })
             .collect();
         let c = s
-            .attention_bounded(&tq, &segments, chains, dims, out, scale, fidelity, budget)
+            .attention_bounded(
+                &tq,
+                &segments,
+                chains,
+                &tt_kernels::attention::OnlineHeads {
+                    dims,
+                    scale,
+                    fidelity,
+                },
+                out,
+                budget,
+            )
             .map_err(TtError::from)?;
         Ok(self.insert(c))
     }

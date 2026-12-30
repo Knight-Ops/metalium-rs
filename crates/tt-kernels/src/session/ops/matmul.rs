@@ -66,24 +66,19 @@ impl<T: Transport> Session<T> {
     /// arithmetic) -- each output tile rounded once its `K` chain is done, by the compress's
     /// quantize, and packed as BF16, bit for bit `bf16_from_f32` of the F32 product
     /// (`tile_op::matmul()`). A BF16 result has no K-blocked schedule and no packed twin.
-    #[allow(clippy::too_many_arguments)]
-    pub fn matmul_dram_as(
+    pub fn matmul_dram_as<'a>(
         &mut self,
-        a: &DramTensor,
-        a_transposed: bool,
-        b: &DramTensor,
-        b_transposed: bool,
-        route: SrcRoute,
-        fidelity: Fidelity,
+        a: impl Into<Operand<'a>>,
+        b: impl Into<Operand<'a>>,
+        how: impl Into<Arithmetic>,
         budget: u64,
         out_elem: tensor::Elem,
     ) -> Result<DramTensor, TensorError> {
-        let product = Product::new(
-            Operand::new(a, a_transposed),
-            Operand::new(b, b_transposed),
-            (route, fidelity),
-        );
-        self.product(product, budget, Destination::fresh(out_elem))
+        self.product(
+            Product::new(a, b, how),
+            budget,
+            Destination::fresh(out_elem),
+        )
     }
 
     /// A product whose partials stay in `Dst`, its weight streamed past resident strips of `A`
