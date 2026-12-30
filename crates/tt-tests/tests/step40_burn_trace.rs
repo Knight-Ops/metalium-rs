@@ -233,6 +233,113 @@ fn transformer_traced_training_runs_and_loss_decreases() {
     });
 }
 
+/// Two parameters multiplied along a ragged `K`, their updates leaving garbage in the padding
+/// (`x + 0.5` writes the scalar there): the captured product took both paddings to be zero, so
+/// every replay has to leave them zero again. Traced losses and parameters are the eager step's,
+/// bit for bit, with nothing between the replays and with an eager product of the parameters
+/// there, which repairs what padding it finds unclean.
+#[test]
+fn a_replay_starts_from_the_padding_its_capture_relied_on() {
+    use burn_tt::{InputPayload, TracedTrainingStep};
+    const K: usize = 8;
+    const REPLAYS: usize = 3;
+    with_device(Config::default(), |device| {
+        let t = |k: f32, r: usize, c: usize| -> T2 {
+            let v: Vec<f32> = (0..r * c).map(|i| ((i % 5) as f32 - 2.0) * k).collect();
+            Tensor::from_data(TensorData::new(v, [r, c]), &device)
+        };
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let held = |t: &T2| {
+            let data = primitive(t.clone()).download_device();
+            bits(&data.to_vec::<f32>().unwrap())
+        };
+        let x = t(1.0, M, M);
+        let step = |a: &T2, b: &T2| {
+            let loss = x.clone().matmul(a.clone().matmul(b.clone())).sum();
+            (loss, a.clone().add_scalar(0.5), b.clone().add_scalar(0.25))
+        };
+        let start = || (t(0.1, M, K), t(0.2, K, M));
+
+        let (mut a, mut b) = start();
+        let mut eager = Vec::new();
+        for _ in 0..=REPLAYS {
+            let (loss, next_a, next_b) = step(&a, &b);
+            eager.push(loss.into_scalar());
+            (a, b) = (next_a, next_b);
+        }
+        let want = (bits(&eager), held(&a), held(&b));
+
+        let xs = x.clone().into_data().to_vec::<f32>().unwrap();
+        for read_between in [false, true] {
+            let (a, b) = start();
+            for p in [&a, &b] {
+                primitive(p.clone()).ensure_resident();
+            }
+            let (trace, first) = TracedTrainingStep::capture(&[&primitive(x.clone())], || {
+                let (loss, next_a, next_b) = step(&a, &b);
+                let new = [next_a, next_b].map(primitive);
+                let old = [&a, &b].map(|p| primitive(p.clone()));
+                (primitive(loss), new.into_iter().zip(old).collect())
+            })
+            .unwrap();
+            let mut traced = vec![first];
+            for _ in 0..REPLAYS {
+                if read_between {
+                    let _ = a.clone().matmul(b.clone()).into_data();
+                }
+                let run = trace.step(vec![InputPayload::F32(xs.clone())]).unwrap();
+                traced.push(run.loss);
+            }
+            assert_eq!(
+                bits(&traced),
+                want.0,
+                "losses traced {traced:?}, eager {eager:?}, the parameters read between: \
+                 {read_between}"
+            );
+            assert!(held(&a) == want.1 && held(&b) == want.2, "the parameters");
+        }
+    });
+}
+
+/// A trace reads a weight, or a state, whose padding it takes to be zero, and new values with garbage
+/// there are put in the buffer between two replays: the next replay is the eager op on them.
+#[test]
+fn values_put_in_a_traced_buffer_bring_no_padding() {
+    use burn_tt::{SharedStateTraces, TracedInference};
+    const K: usize = 8;
+    with_device(Config::default(), |device| {
+        let old: T2 = Tensor::from_data(TensorData::new(values(1, M * K), [M, K]), &device);
+        let square = |t: &T2| t.clone().matmul(t.clone().transpose());
+        let new = || old.clone().add_scalar(0.5);
+        let want = square(&new()).into_data().to_vec::<f32>().unwrap();
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let x: T2 = Tensor::zeros([M, M], &device);
+        let input = [primitive(x.clone())];
+        let input = [&input[0]];
+        let zeros = || vec![burn_tt::InputPayload::F32(vec![0.0; M * M])];
+        // Not made of one another: each its own buffer.
+        let held = || old.clone().mul_scalar(1.0);
+
+        let weight = held();
+        let step = || vec![primitive(square(&weight) + x.clone())];
+        let (trace, _) = TracedInference::capture(&input, step).unwrap();
+        burn_tt::overwrite(&primitive(weight.clone()), &primitive(new())).unwrap();
+        let got = trace.run(zeros()).unwrap();
+        assert_eq!(bits(got[0].as_f32().unwrap()), bits(&want), "a weight");
+
+        let state = held();
+        let mut set = SharedStateTraces::new(vec![primitive(state.clone())]).unwrap();
+        let step = || {
+            let out = primitive(square(&state) + x.clone());
+            (vec![out], vec![primitive(state.clone())])
+        };
+        set.capture(0, &input, step).unwrap();
+        set.write_state(&[primitive(new())]).unwrap();
+        let got = set.get(0).unwrap().run(zeros()).unwrap();
+        assert_eq!(bits(got[0].as_f32().unwrap()), bits(&want), "a state");
+    });
+}
+
 /// Roadmap W1, the contract switch (ADR 0006): a trace records the numeric contract it was
 /// captured under -- the attachment's (the reference contract by default) or a
 /// `burn_tt::with_numerics` scope's -- and a capture that switches to another contract part way

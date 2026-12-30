@@ -200,6 +200,7 @@ impl<T: Transport> Session<T> {
         let out = self.execute_on(work, units, RESET_BUDGET)?;
         self.keep_twin(&out, twin);
         out.set_pad(match tensor::eltwise_rows(kind, a.rows) {
+            _ if !out.has_padding() => tensor::Pad::Zero,
             // A row sum's result is its row 0; the links after it compute the others too.
             _ if reduces => tensor::Pad::Undefined,
             // Rows past `a`'s are left as `Dst` held them.
@@ -273,6 +274,7 @@ impl<T: Transport> Session<T> {
             .collect();
         let (kind, _) = tensor::broadcast_of(op, &shapes[0], b.is_some().then(|| &shapes[1]))?;
         out.set_pad(match tensor::eltwise_rows(kind, a.dims[0]) {
+            _ if !out.has_padding() => tensor::Pad::Zero,
             // Rows past `a`'s are left as `Dst` held them.
             32 => op.produces(&shapes.iter().collect::<Vec<_>>()),
             _ => tensor::Pad::Undefined,
@@ -322,6 +324,7 @@ impl<T: Transport> Session<T> {
         };
         self.execute_on(work, units, RESET_BUDGET)?;
         into.set_pad(match tensor::eltwise_rows(kind, a.dims[0]) {
+            _ if !into.has_padding() => tensor::Pad::Zero,
             32 => op.produces(&shapes.iter().collect::<Vec<_>>()),
             _ => tensor::Pad::Undefined,
         });

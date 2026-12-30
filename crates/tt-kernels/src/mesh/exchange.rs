@@ -10,7 +10,7 @@ use super::{pair, ring, Mesh, ARRIVED, BELL};
 use crate::graph::OpDesc;
 use crate::link::{Entry, LinkError, RingShape, Signal};
 use crate::session::Session;
-use crate::tensor::{DramTensor, Step, TensorError};
+use crate::tensor::{DramTensor, Pad, PadNeed, Step, TensorError};
 
 #[cfg(doc)]
 use super::{meter, Lane};
@@ -87,8 +87,27 @@ impl<T: Transport> Mesh<T> {
     /// exchange's fixed cost is paid once, not once a tensor (the data-parallel lane's gradient
     /// exchanges). The mesh holds the tensors until they are across ([`Mesh::settle`], or a later
     /// exchange on their lane, which settles first): a caller may drop its own at once, but not
-    /// write to a sent one before that. No op but the exchange's own runs on any card.
+    /// write to a sent one before that. No op but the exchange's own runs on any card, unless a
+    /// tensor lands on one whose padding an op takes to be zero, and its own is not known to be: its
+    /// card makes it so first.
     pub fn move_into(&mut self, moves: &[Move]) -> Result<()> {
+        if let Some(met) = self.met(moves)? {
+            let sent: Vec<Vec<&DramTensor>> = met.iter().map(|ts| ts.iter().collect()).collect();
+            let each = moves.iter().zip(&sent);
+            let each = each.map(|(m, sent)| Move { sent, ..*m });
+            return self.move_into(&each.collect::<Vec<_>>());
+        }
+        self.send_across(moves)?;
+        for o in moves.iter().flat_map(|m| m.into) {
+            if o.claimed_pad() != Pad::Zero {
+                o.spoil_padding();
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Mesh::move_into`], the padding sent as it is: into tensors no op has read.
+    fn send_across(&mut self, moves: &[Move]) -> Result<()> {
         let mut lists: Vec<Vec<Entry>> = vec![Vec::new(); self.lanes.len()];
         let mut bytes = vec![0; self.lanes.len()];
         let mut tensors = vec![Vec::new(); self.lanes.len()];
@@ -171,6 +190,34 @@ impl<T: Transport> Mesh<T> {
         Ok(())
     }
 
+    /// What to send in place of `moves`' tensors where some land on padding that an op takes to be
+    /// zero and their own is not known to be ([`Session::meet`]): `None` where none does.
+    fn met(&mut self, moves: &[Move]) -> Result<Option<Vec<Vec<DramTensor>>>> {
+        let dirties =
+            |t: &DramTensor, o: &DramTensor| o.keeps_zero_padding() && t.claimed_pad() != Pad::Zero;
+        let mut all = moves.iter().flat_map(|m| m.sent.iter().zip(m.into));
+        if !all.any(|(t, o)| dirties(t, o)) {
+            return Ok(None);
+        }
+        let mut met = Vec::with_capacity(moves.len());
+        for m in moves {
+            let Some(card) = self.cards.get_mut(m.from) else {
+                // `move_into`'s to refuse.
+                return Ok(None);
+            };
+            let mut ready = |(i, &t): (usize, &&DramTensor)| {
+                let clean = match m.into.get(i).is_some_and(|o| dirties(t, o)) {
+                    true => card.session.meet(t, PadNeed::Zero).map_err(on(m.from))?,
+                    false => None,
+                };
+                Ok(clean.unwrap_or_else(|| t.clone()))
+            };
+            let sent = m.sent.iter().enumerate();
+            met.push(sent.map(&mut ready).collect::<Result<_>>()?);
+        }
+        Ok(Some(met))
+    }
+
     /// [`Mesh::move_into`] into new tensors: for each `(from, to, sent)`, the tensors made on card
     /// `to`, in order. Allocating them is an op on that card.
     pub fn moved(
@@ -197,7 +244,7 @@ impl<T: Transport> Mesh<T> {
             sent,
             into,
         });
-        self.move_into(&each.collect::<Vec<_>>())?;
+        self.send_across(&each.collect::<Vec<_>>())?;
         Ok(out)
     }
 
