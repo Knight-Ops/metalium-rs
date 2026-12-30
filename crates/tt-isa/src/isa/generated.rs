@@ -26,7 +26,7 @@
 #![allow(non_upper_case_globals)]
 #![allow(clippy::unreadable_literal)]
 
-use super::{DatumLayout, EncodeError, Field, Instruction, InstructionDef, Provenance};
+use super::{Bits, DatumLayout, EncodeError, Field, Instruction, InstructionDef, Provenance};
 
 /// Every instruction encoding, by name. Blackhole's form takes the plain
 /// name; the Wormhole form it supersedes is under [`defs::wormhole`].
@@ -3286,8 +3286,19 @@ pub static ALL_LAYOUTS: &[&DatumLayout] = &[
     &datum::NOC_AT_LEN_BE_ACC,
 ];
 
+/// `$value` as an operand of its field's width, or the refusal of the encoder it is in.
+macro_rules! fitted {
+    ($def:expr, $field:literal, $value:expr) => {
+        match $def.operand($field, $value) {
+            Ok(operand) => operand,
+            Err(e) => return Err(e),
+        }
+    };
+}
+
 /// One encoder per instruction, taking its operands from the high bits of
-/// the word down — the order the specification lists them in.
+/// the word down — the order the specification lists them in — as plain words, and
+/// refusing one that does not fit its field. [`typed`] has the encoders that cannot refuse.
 pub mod encode {
     use super::*;
 
@@ -3298,49 +3309,11 @@ pub mod encode {
         ofs: u32,
         addr_reg: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::ATCAS;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(set_val) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: set_val,
-                width: f.width(),
-            });
-        }
-        word |= f.place(set_val);
-        let f = def.fields()[1];
-        if !f.fits(cmp_val) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: cmp_val,
-                width: f.width(),
-            });
-        }
-        word |= f.place(cmp_val);
-        let f = def.fields()[2];
-        if !f.fits(ofs) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: ofs,
-                width: f.width(),
-            });
-        }
-        word |= f.place(ofs);
-        let f = def.fields()[3];
-        if !f.fits(addr_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: addr_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(addr_reg);
-        Ok(Instruction::new(word, def))
+        let set_val = fitted!(defs::ATCAS, 0, set_val);
+        let cmp_val = fitted!(defs::ATCAS, 1, cmp_val);
+        let ofs = fitted!(defs::ATCAS, 2, ofs);
+        let addr_reg = fitted!(defs::ATCAS, 3, addr_reg);
+        Ok(typed::atcas(set_val, cmp_val, ofs, addr_reg))
     }
 
     /// `ATSWAP`.
@@ -3350,49 +3323,11 @@ pub mod encode {
         data_reg: u32,
         addr_reg: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::ATSWAP;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(single_data_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: single_data_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(single_data_reg);
-        let f = def.fields()[1];
-        if !f.fits(mask) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mask,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mask);
-        let f = def.fields()[2];
-        if !f.fits(data_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: data_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(data_reg);
-        let f = def.fields()[3];
-        if !f.fits(addr_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: addr_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(addr_reg);
-        Ok(Instruction::new(word, def))
+        let single_data_reg = fitted!(defs::ATSWAP, 0, single_data_reg);
+        let mask = fitted!(defs::ATSWAP, 1, mask);
+        let data_reg = fitted!(defs::ATSWAP, 2, data_reg);
+        let addr_reg = fitted!(defs::ATSWAP, 3, addr_reg);
+        Ok(typed::atswap(single_data_reg, mask, data_reg, addr_reg))
     }
 
     /// `RMWCIB0`.
@@ -3401,39 +3336,10 @@ pub mod encode {
         new_value: u32,
         index4: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::RMWCIB0;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(mask) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mask,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mask);
-        let f = def.fields()[1];
-        if !f.fits(new_value) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: new_value,
-                width: f.width(),
-            });
-        }
-        word |= f.place(new_value);
-        let f = def.fields()[2];
-        if !f.fits(index4) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: index4,
-                width: f.width(),
-            });
-        }
-        word |= f.place(index4);
-        Ok(Instruction::new(word, def))
+        let mask = fitted!(defs::RMWCIB0, 0, mask);
+        let new_value = fitted!(defs::RMWCIB0, 1, new_value);
+        let index4 = fitted!(defs::RMWCIB0, 2, index4);
+        Ok(typed::rmwcib0(mask, new_value, index4))
     }
 
     /// `RMWCIB1`.
@@ -3442,39 +3348,10 @@ pub mod encode {
         new_value: u32,
         index4: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::RMWCIB1;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(mask) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mask,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mask);
-        let f = def.fields()[1];
-        if !f.fits(new_value) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: new_value,
-                width: f.width(),
-            });
-        }
-        word |= f.place(new_value);
-        let f = def.fields()[2];
-        if !f.fits(index4) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: index4,
-                width: f.width(),
-            });
-        }
-        word |= f.place(index4);
-        Ok(Instruction::new(word, def))
+        let mask = fitted!(defs::RMWCIB1, 0, mask);
+        let new_value = fitted!(defs::RMWCIB1, 1, new_value);
+        let index4 = fitted!(defs::RMWCIB1, 2, index4);
+        Ok(typed::rmwcib1(mask, new_value, index4))
     }
 
     /// `RMWCIB2`.
@@ -3483,39 +3360,10 @@ pub mod encode {
         new_value: u32,
         index4: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::RMWCIB2;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(mask) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mask,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mask);
-        let f = def.fields()[1];
-        if !f.fits(new_value) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: new_value,
-                width: f.width(),
-            });
-        }
-        word |= f.place(new_value);
-        let f = def.fields()[2];
-        if !f.fits(index4) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: index4,
-                width: f.width(),
-            });
-        }
-        word |= f.place(index4);
-        Ok(Instruction::new(word, def))
+        let mask = fitted!(defs::RMWCIB2, 0, mask);
+        let new_value = fitted!(defs::RMWCIB2, 1, new_value);
+        let index4 = fitted!(defs::RMWCIB2, 2, index4);
+        Ok(typed::rmwcib2(mask, new_value, index4))
     }
 
     /// `RMWCIB3`.
@@ -3524,39 +3372,10 @@ pub mod encode {
         new_value: u32,
         index4: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::RMWCIB3;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(mask) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mask,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mask);
-        let f = def.fields()[1];
-        if !f.fits(new_value) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: new_value,
-                width: f.width(),
-            });
-        }
-        word |= f.place(new_value);
-        let f = def.fields()[2];
-        if !f.fits(index4) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: index4,
-                width: f.width(),
-            });
-        }
-        word |= f.place(index4);
-        Ok(Instruction::new(word, def))
+        let mask = fitted!(defs::RMWCIB3, 0, mask);
+        let new_value = fitted!(defs::RMWCIB3, 1, new_value);
+        let index4 = fitted!(defs::RMWCIB3, 2, index4);
+        Ok(typed::rmwcib3(mask, new_value, index4))
     }
 
     /// `SETDMAREG_Immediate`.
@@ -3564,29 +3383,9 @@ pub mod encode {
         new_value: u32,
         result_half_reg: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SETDMAREG_Immediate;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(new_value) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: new_value,
-                width: f.width(),
-            });
-        }
-        word |= f.place(new_value);
-        let f = def.fields()[1];
-        if !f.fits(result_half_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: result_half_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(result_half_reg);
-        Ok(Instruction::new(word, def))
+        let new_value = fitted!(defs::SETDMAREG_Immediate, 0, new_value);
+        let result_half_reg = fitted!(defs::SETDMAREG_Immediate, 1, result_half_reg);
+        Ok(typed::setdmareg_immediate(new_value, result_half_reg))
     }
 
     /// `SETDMAREG_Special`, built field by field.
@@ -3637,60 +3436,22 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::SetdmaregSpecial, EncodeError> {
+            Ok(typed::SetdmaregSpecial {
+                result_size: fitted!(defs::SETDMAREG_Special, 0, self.result_size),
+                which_packers: fitted!(defs::SETDMAREG_Special, 1, self.which_packers),
+                input_source: fitted!(defs::SETDMAREG_Special, 2, self.input_source),
+                input_half_reg: fitted!(defs::SETDMAREG_Special, 3, self.input_half_reg),
+                result_half_reg: fitted!(defs::SETDMAREG_Special, 4, self.result_half_reg),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::SETDMAREG_Special;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.result_size) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.result_size,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.result_size);
-            let f = def.fields()[1];
-            if !f.fits(self.which_packers) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.which_packers,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.which_packers);
-            let f = def.fields()[2];
-            if !f.fits(self.input_source) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.input_source,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.input_source);
-            let f = def.fields()[3];
-            if !f.fits(self.input_half_reg) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.input_half_reg,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.input_half_reg);
-            let f = def.fields()[4];
-            if !f.fits(self.result_half_reg) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.result_half_reg,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.result_half_reg);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -3699,29 +3460,9 @@ pub mod encode {
         block_mask: u32,
         condition_mask: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::STALLWAIT;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(block_mask) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: block_mask,
-                width: f.width(),
-            });
-        }
-        word |= f.place(block_mask);
-        let f = def.fields()[1];
-        if !f.fits(condition_mask) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: condition_mask,
-                width: f.width(),
-            });
-        }
-        word |= f.place(condition_mask);
-        Ok(Instruction::new(word, def))
+        let block_mask = fitted!(defs::STALLWAIT, 0, block_mask);
+        let condition_mask = fitted!(defs::STALLWAIT, 1, condition_mask);
+        Ok(typed::stallwait(block_mask, condition_mask))
     }
 
     /// `SEMWAIT`.
@@ -3730,39 +3471,10 @@ pub mod encode {
         semaphore_mask: u32,
         condition_mask: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SEMWAIT;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(block_mask) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: block_mask,
-                width: f.width(),
-            });
-        }
-        word |= f.place(block_mask);
-        let f = def.fields()[1];
-        if !f.fits(semaphore_mask) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: semaphore_mask,
-                width: f.width(),
-            });
-        }
-        word |= f.place(semaphore_mask);
-        let f = def.fields()[2];
-        if !f.fits(condition_mask) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: condition_mask,
-                width: f.width(),
-            });
-        }
-        word |= f.place(condition_mask);
-        Ok(Instruction::new(word, def))
+        let block_mask = fitted!(defs::SEMWAIT, 0, block_mask);
+        let semaphore_mask = fitted!(defs::SEMWAIT, 1, semaphore_mask);
+        let condition_mask = fitted!(defs::SEMWAIT, 2, condition_mask);
+        Ok(typed::semwait(block_mask, semaphore_mask, condition_mask))
     }
 
     /// `STREAMWAIT`.
@@ -3772,49 +3484,16 @@ pub mod encode {
         condition_index: u32,
         stream_select: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::STREAMWAIT;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(block_mask) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: block_mask,
-                width: f.width(),
-            });
-        }
-        word |= f.place(block_mask);
-        let f = def.fields()[1];
-        if !f.fits(target_value_lo) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: target_value_lo,
-                width: f.width(),
-            });
-        }
-        word |= f.place(target_value_lo);
-        let f = def.fields()[2];
-        if !f.fits(condition_index) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: condition_index,
-                width: f.width(),
-            });
-        }
-        word |= f.place(condition_index);
-        let f = def.fields()[3];
-        if !f.fits(stream_select) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: stream_select,
-                width: f.width(),
-            });
-        }
-        word |= f.place(stream_select);
-        Ok(Instruction::new(word, def))
+        let block_mask = fitted!(defs::STREAMWAIT, 0, block_mask);
+        let target_value_lo = fitted!(defs::STREAMWAIT, 1, target_value_lo);
+        let condition_index = fitted!(defs::STREAMWAIT, 2, condition_index);
+        let stream_select = fitted!(defs::STREAMWAIT, 3, stream_select);
+        Ok(typed::streamwait(
+            block_mask,
+            target_value_lo,
+            condition_index,
+            stream_select,
+        ))
     }
 
     /// `REPLAY`.
@@ -3824,49 +3503,11 @@ pub mod encode {
         exec: u32,
         load: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::REPLAY;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(index) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: index,
-                width: f.width(),
-            });
-        }
-        word |= f.place(index);
-        let f = def.fields()[1];
-        if !f.fits(count) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: count,
-                width: f.width(),
-            });
-        }
-        word |= f.place(count);
-        let f = def.fields()[2];
-        if !f.fits(exec) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: exec,
-                width: f.width(),
-            });
-        }
-        word |= f.place(exec);
-        let f = def.fields()[3];
-        if !f.fits(load) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: load,
-                width: f.width(),
-            });
-        }
-        word |= f.place(load);
-        Ok(Instruction::new(word, def))
+        let index = fitted!(defs::REPLAY, 0, index);
+        let count = fitted!(defs::REPLAY, 1, count);
+        let exec = fitted!(defs::REPLAY, 2, exec);
+        let load = fitted!(defs::REPLAY, 3, load);
+        Ok(typed::replay(index, count, exec, load))
     }
 
     /// `PACR_BH`, built field by field.
@@ -3966,130 +3607,29 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Pacr, EncodeError> {
+            Ok(typed::Pacr {
+                cfg_context: fitted!(defs::PACR, 0, self.cfg_context),
+                row_pad_zero: fitted!(defs::PACR, 1, self.row_pad_zero),
+                dst_access_mode: fitted!(defs::PACR, 2, self.dst_access_mode),
+                addr_mod: fitted!(defs::PACR, 3, self.addr_mod),
+                addr_cnt_context: fitted!(defs::PACR, 4, self.addr_cnt_context),
+                zero_write: fitted!(defs::PACR, 5, self.zero_write),
+                read_intf_sel: fitted!(defs::PACR, 6, self.read_intf_sel),
+                ovrd_thread_id: fitted!(defs::PACR, 7, self.ovrd_thread_id),
+                concat: fitted!(defs::PACR, 8, self.concat),
+                ctxt_ctrl: fitted!(defs::PACR, 9, self.ctxt_ctrl),
+                flush: fitted!(defs::PACR, 10, self.flush),
+                last: fitted!(defs::PACR, 11, self.last),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::PACR;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.cfg_context) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.cfg_context,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.cfg_context);
-            let f = def.fields()[1];
-            if !f.fits(self.row_pad_zero) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.row_pad_zero,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.row_pad_zero);
-            let f = def.fields()[2];
-            if !f.fits(self.dst_access_mode) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_access_mode,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_access_mode);
-            let f = def.fields()[3];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[4];
-            if !f.fits(self.addr_cnt_context) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_cnt_context,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_cnt_context);
-            let f = def.fields()[5];
-            if !f.fits(self.zero_write) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.zero_write,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.zero_write);
-            let f = def.fields()[6];
-            if !f.fits(self.read_intf_sel) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.read_intf_sel,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.read_intf_sel);
-            let f = def.fields()[7];
-            if !f.fits(self.ovrd_thread_id) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.ovrd_thread_id,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.ovrd_thread_id);
-            let f = def.fields()[8];
-            if !f.fits(self.concat) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.concat,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.concat);
-            let f = def.fields()[9];
-            if !f.fits(self.ctxt_ctrl) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.ctxt_ctrl,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.ctxt_ctrl);
-            let f = def.fields()[10];
-            if !f.fits(self.flush) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flush,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.flush);
-            let f = def.fields()[11];
-            if !f.fits(self.last) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.last,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.last);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -4099,39 +3639,10 @@ pub mod encode {
         value10: u32,
         addr_mid: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::PACR_SETREG;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(addr_sel) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: addr_sel,
-                width: f.width(),
-            });
-        }
-        word |= f.place(addr_sel);
-        let f = def.fields()[1];
-        if !f.fits(value10) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: value10,
-                width: f.width(),
-            });
-        }
-        word |= f.place(value10);
-        let f = def.fields()[2];
-        if !f.fits(addr_mid) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: addr_mid,
-                width: f.width(),
-            });
-        }
-        word |= f.place(addr_mid);
-        Ok(Instruction::new(word, def))
+        let addr_sel = fitted!(defs::PACR_SETREG, 0, addr_sel);
+        let value10 = fitted!(defs::PACR_SETREG, 1, value10);
+        let addr_mid = fitted!(defs::PACR_SETREG, 2, addr_mid);
+        Ok(typed::pacr_setreg(addr_sel, value10, addr_mid))
     }
 
     /// `SFPSHFT2`.
@@ -4141,86 +3652,19 @@ pub mod encode {
         vd: u32,
         mod1: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPSHFT2;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vb) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vb,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vb);
-        let f = def.fields()[1];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[2];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[3];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let vb = fitted!(defs::SFPSHFT2, 0, vb);
+        let vc = fitted!(defs::SFPSHFT2, 1, vc);
+        let vd = fitted!(defs::SFPSHFT2, 2, vd);
+        let mod1 = fitted!(defs::SFPSHFT2, 3, mod1);
+        Ok(typed::sfpshft2(vb, vc, vd, mod1))
     }
 
     /// `SFPSHFT2b`.
     pub const fn sfpshft2b(imm12: u32, vd: u32, mod1: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPSHFT2b;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(imm12) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: imm12,
-                width: f.width(),
-            });
-        }
-        word |= f.place(imm12);
-        let f = def.fields()[1];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[2];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let imm12 = fitted!(defs::SFPSHFT2b, 0, imm12);
+        let vd = fitted!(defs::SFPSHFT2b, 1, vd);
+        let mod1 = fitted!(defs::SFPSHFT2b, 2, mod1);
+        Ok(typed::sfpshft2b(imm12, vd, mod1))
     }
 
     /// `SFPLUTFP32_BH`.
@@ -4229,39 +3673,10 @@ pub mod encode {
         vd: u32,
         mod1: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPLUTFP32;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(mod1_mirror) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1_mirror,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1_mirror);
-        let f = def.fields()[1];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[2];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let mod1_mirror = fitted!(defs::SFPLUTFP32, 0, mod1_mirror);
+        let vd = fitted!(defs::SFPLUTFP32, 1, vd);
+        let mod1 = fitted!(defs::SFPLUTFP32, 2, mod1);
+        Ok(typed::sfplutfp32(mod1_mirror, vd, mod1))
     }
 
     /// `REG2FLOP_Configuration`.
@@ -4270,39 +3685,14 @@ pub mod encode {
         th_con_cfg_index: u32,
         input_reg: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::REG2FLOP_Configuration;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(size_sel) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: size_sel,
-                width: f.width(),
-            });
-        }
-        word |= f.place(size_sel);
-        let f = def.fields()[1];
-        if !f.fits(th_con_cfg_index) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: th_con_cfg_index,
-                width: f.width(),
-            });
-        }
-        word |= f.place(th_con_cfg_index);
-        let f = def.fields()[2];
-        if !f.fits(input_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: input_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(input_reg);
-        Ok(Instruction::new(word, def))
+        let size_sel = fitted!(defs::REG2FLOP_Configuration, 0, size_sel);
+        let th_con_cfg_index = fitted!(defs::REG2FLOP_Configuration, 1, th_con_cfg_index);
+        let input_reg = fitted!(defs::REG2FLOP_Configuration, 2, input_reg);
+        Ok(typed::reg2_flop_configuration(
+            size_sel,
+            th_con_cfg_index,
+            input_reg,
+        ))
     }
 
     /// `REG2FLOP_ADC`, built field by field.
@@ -4381,108 +3771,32 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Reg2FlopAdc, EncodeError> {
+            Ok(typed::Reg2FlopAdc {
+                size_sel: fitted!(defs::REG2FLOP_ADC, 0, self.size_sel),
+                override_thread: fitted!(defs::REG2FLOP_ADC, 1, self.override_thread),
+                shift8: fitted!(defs::REG2FLOP_ADC, 2, self.shift8),
+                thread_sel: fitted!(defs::REG2FLOP_ADC, 3, self.thread_sel),
+                channel: fitted!(defs::REG2FLOP_ADC, 4, self.channel),
+                adc_sel: fitted!(defs::REG2FLOP_ADC, 5, self.adc_sel),
+                cr: fitted!(defs::REG2FLOP_ADC, 6, self.cr),
+                xyzw: fitted!(defs::REG2FLOP_ADC, 7, self.xyzw),
+                input_reg: fitted!(defs::REG2FLOP_ADC, 8, self.input_reg),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::REG2FLOP_ADC;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.size_sel) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.size_sel,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.size_sel);
-            let f = def.fields()[1];
-            if !f.fits(self.override_thread) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.override_thread,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.override_thread);
-            let f = def.fields()[2];
-            if !f.fits(self.shift8) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.shift8,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.shift8);
-            let f = def.fields()[3];
-            if !f.fits(self.thread_sel) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.thread_sel,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.thread_sel);
-            let f = def.fields()[4];
-            if !f.fits(self.channel) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.channel,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.channel);
-            let f = def.fields()[5];
-            if !f.fits(self.adc_sel) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.adc_sel,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.adc_sel);
-            let f = def.fields()[6];
-            if !f.fits(self.cr) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.cr,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.cr);
-            let f = def.fields()[7];
-            if !f.fits(self.xyzw) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.xyzw,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.xyzw);
-            let f = def.fields()[8];
-            if !f.fits(self.input_reg) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.input_reg,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.input_reg);
-            Ok(Instruction::new(word, def))
         }
     }
 
     /// `XMOV`.
     pub const fn xmov() -> Result<Instruction, EncodeError> {
-        let def = &defs::XMOV;
-        let word = def.skeleton();
-        Ok(Instruction::new(word, def))
+        Ok(typed::xmov())
     }
 
     /// `WRCFG`.
@@ -4491,93 +3805,24 @@ pub mod encode {
         is128_bit: u32,
         cfg_index: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::WRCFG;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(input_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: input_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(input_reg);
-        let f = def.fields()[1];
-        if !f.fits(is128_bit) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: is128_bit,
-                width: f.width(),
-            });
-        }
-        word |= f.place(is128_bit);
-        let f = def.fields()[2];
-        if !f.fits(cfg_index) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: cfg_index,
-                width: f.width(),
-            });
-        }
-        word |= f.place(cfg_index);
-        Ok(Instruction::new(word, def))
+        let input_reg = fitted!(defs::WRCFG, 0, input_reg);
+        let is128_bit = fitted!(defs::WRCFG, 1, is128_bit);
+        let cfg_index = fitted!(defs::WRCFG, 2, cfg_index);
+        Ok(typed::wrcfg(input_reg, is128_bit, cfg_index))
     }
 
     /// `RDCFG`.
     pub const fn rdcfg(result_reg: u32, cfg_index: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::RDCFG;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(result_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: result_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(result_reg);
-        let f = def.fields()[1];
-        if !f.fits(cfg_index) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: cfg_index,
-                width: f.width(),
-            });
-        }
-        word |= f.place(cfg_index);
-        Ok(Instruction::new(word, def))
+        let result_reg = fitted!(defs::RDCFG, 0, result_reg);
+        let cfg_index = fitted!(defs::RDCFG, 1, cfg_index);
+        Ok(typed::rdcfg(result_reg, cfg_index))
     }
 
     /// `SETC16`.
     pub const fn setc16(cfg_index: u32, new_value: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SETC16;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(cfg_index) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: cfg_index,
-                width: f.width(),
-            });
-        }
-        word |= f.place(cfg_index);
-        let f = def.fields()[1];
-        if !f.fits(new_value) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: new_value,
-                width: f.width(),
-            });
-        }
-        word |= f.place(new_value);
-        Ok(Instruction::new(word, def))
+        let cfg_index = fitted!(defs::SETC16, 0, cfg_index);
+        let new_value = fitted!(defs::SETC16, 1, new_value);
+        Ok(typed::setc16(cfg_index, new_value))
     }
 
     /// `STREAMWRCFG`.
@@ -4586,39 +3831,10 @@ pub mod encode {
         reg_index: u32,
         cfg_index: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::STREAMWRCFG;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(stream_select) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: stream_select,
-                width: f.width(),
-            });
-        }
-        word |= f.place(stream_select);
-        let f = def.fields()[1];
-        if !f.fits(reg_index) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: reg_index,
-                width: f.width(),
-            });
-        }
-        word |= f.place(reg_index);
-        let f = def.fields()[2];
-        if !f.fits(cfg_index) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: cfg_index,
-                width: f.width(),
-            });
-        }
-        word |= f.place(cfg_index);
-        Ok(Instruction::new(word, def))
+        let stream_select = fitted!(defs::STREAMWRCFG, 0, stream_select);
+        let reg_index = fitted!(defs::STREAMWRCFG, 1, reg_index);
+        let cfg_index = fitted!(defs::STREAMWRCFG, 2, cfg_index);
+        Ok(typed::streamwrcfg(stream_select, reg_index, cfg_index))
     }
 
     /// `CFGSHIFTMASK`, built field by field.
@@ -4676,70 +3892,23 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Cfgshiftmask, EncodeError> {
+            Ok(typed::Cfgshiftmask {
+                mask_mode: fitted!(defs::CFGSHIFTMASK, 0, self.mask_mode),
+                alu_mode: fitted!(defs::CFGSHIFTMASK, 1, self.alu_mode),
+                mask_width: fitted!(defs::CFGSHIFTMASK, 2, self.mask_width),
+                rotate_amt: fitted!(defs::CFGSHIFTMASK, 3, self.rotate_amt),
+                scratch_index: fitted!(defs::CFGSHIFTMASK, 4, self.scratch_index),
+                cfg_index: fitted!(defs::CFGSHIFTMASK, 5, self.cfg_index),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::CFGSHIFTMASK;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.mask_mode) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.mask_mode,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.mask_mode);
-            let f = def.fields()[1];
-            if !f.fits(self.alu_mode) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.alu_mode,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.alu_mode);
-            let f = def.fields()[2];
-            if !f.fits(self.mask_width) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.mask_width,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.mask_width);
-            let f = def.fields()[3];
-            if !f.fits(self.rotate_amt) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.rotate_amt,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.rotate_amt);
-            let f = def.fields()[4];
-            if !f.fits(self.scratch_index) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.scratch_index,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.scratch_index);
-            let f = def.fields()[5];
-            if !f.fits(self.cfg_index) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.cfg_index,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.cfg_index);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -4798,70 +3967,23 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Setadc, EncodeError> {
+            Ok(typed::Setadc {
+                pk: fitted!(defs::SETADC, 0, self.pk),
+                u1: fitted!(defs::SETADC, 1, self.u1),
+                u0: fitted!(defs::SETADC, 2, self.u0),
+                channel: fitted!(defs::SETADC, 3, self.channel),
+                xyzw: fitted!(defs::SETADC, 4, self.xyzw),
+                new_value: fitted!(defs::SETADC, 5, self.new_value),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::SETADC;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.pk) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.pk,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.pk);
-            let f = def.fields()[1];
-            if !f.fits(self.u1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.u1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.u1);
-            let f = def.fields()[2];
-            if !f.fits(self.u0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.u0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.u0);
-            let f = def.fields()[3];
-            if !f.fits(self.channel) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.channel,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.channel);
-            let f = def.fields()[4];
-            if !f.fits(self.xyzw) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.xyzw,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.xyzw);
-            let f = def.fields()[5];
-            if !f.fits(self.new_value) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.new_value,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.new_value);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -4962,130 +4084,29 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Setadcxy, EncodeError> {
+            Ok(typed::Setadcxy {
+                pk: fitted!(defs::SETADCXY, 0, self.pk),
+                u1: fitted!(defs::SETADCXY, 1, self.u1),
+                u0: fitted!(defs::SETADCXY, 2, self.u0),
+                thread_override: fitted!(defs::SETADCXY, 3, self.thread_override),
+                y1_val: fitted!(defs::SETADCXY, 4, self.y1_val),
+                x1_val: fitted!(defs::SETADCXY, 5, self.x1_val),
+                y0_val: fitted!(defs::SETADCXY, 6, self.y0_val),
+                x0_val: fitted!(defs::SETADCXY, 7, self.x0_val),
+                y1: fitted!(defs::SETADCXY, 8, self.y1),
+                x1: fitted!(defs::SETADCXY, 9, self.x1),
+                y0: fitted!(defs::SETADCXY, 10, self.y0),
+                x0: fitted!(defs::SETADCXY, 11, self.x0),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::SETADCXY;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.pk) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.pk,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.pk);
-            let f = def.fields()[1];
-            if !f.fits(self.u1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.u1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.u1);
-            let f = def.fields()[2];
-            if !f.fits(self.u0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.u0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.u0);
-            let f = def.fields()[3];
-            if !f.fits(self.thread_override) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.thread_override,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.thread_override);
-            let f = def.fields()[4];
-            if !f.fits(self.y1_val) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.y1_val,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.y1_val);
-            let f = def.fields()[5];
-            if !f.fits(self.x1_val) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.x1_val,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.x1_val);
-            let f = def.fields()[6];
-            if !f.fits(self.y0_val) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.y0_val,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.y0_val);
-            let f = def.fields()[7];
-            if !f.fits(self.x0_val) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.x0_val,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.x0_val);
-            let f = def.fields()[8];
-            if !f.fits(self.y1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.y1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.y1);
-            let f = def.fields()[9];
-            if !f.fits(self.x1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.x1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.x1);
-            let f = def.fields()[10];
-            if !f.fits(self.y0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.y0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.y0);
-            let f = def.fields()[11];
-            if !f.fits(self.x0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.x0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.x0);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -5158,90 +4179,25 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Incadcxy, EncodeError> {
+            Ok(typed::Incadcxy {
+                pk: fitted!(defs::INCADCXY, 0, self.pk),
+                u1: fitted!(defs::INCADCXY, 1, self.u1),
+                u0: fitted!(defs::INCADCXY, 2, self.u0),
+                thread_override: fitted!(defs::INCADCXY, 3, self.thread_override),
+                y1_inc: fitted!(defs::INCADCXY, 4, self.y1_inc),
+                x1_inc: fitted!(defs::INCADCXY, 5, self.x1_inc),
+                y0_inc: fitted!(defs::INCADCXY, 6, self.y0_inc),
+                x0_inc: fitted!(defs::INCADCXY, 7, self.x0_inc),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::INCADCXY;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.pk) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.pk,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.pk);
-            let f = def.fields()[1];
-            if !f.fits(self.u1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.u1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.u1);
-            let f = def.fields()[2];
-            if !f.fits(self.u0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.u0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.u0);
-            let f = def.fields()[3];
-            if !f.fits(self.thread_override) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.thread_override,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.thread_override);
-            let f = def.fields()[4];
-            if !f.fits(self.y1_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.y1_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.y1_inc);
-            let f = def.fields()[5];
-            if !f.fits(self.x1_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.x1_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.x1_inc);
-            let f = def.fields()[6];
-            if !f.fits(self.y0_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.y0_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.y0_inc);
-            let f = def.fields()[7];
-            if !f.fits(self.x0_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.x0_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.x0_inc);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -5342,130 +4298,29 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Addrcrxy, EncodeError> {
+            Ok(typed::Addrcrxy {
+                pk: fitted!(defs::ADDRCRXY, 0, self.pk),
+                u1: fitted!(defs::ADDRCRXY, 1, self.u1),
+                u0: fitted!(defs::ADDRCRXY, 2, self.u0),
+                thread_override: fitted!(defs::ADDRCRXY, 3, self.thread_override),
+                y1_inc: fitted!(defs::ADDRCRXY, 4, self.y1_inc),
+                x1_inc: fitted!(defs::ADDRCRXY, 5, self.x1_inc),
+                y0_inc: fitted!(defs::ADDRCRXY, 6, self.y0_inc),
+                x0_inc: fitted!(defs::ADDRCRXY, 7, self.x0_inc),
+                y1: fitted!(defs::ADDRCRXY, 8, self.y1),
+                x1: fitted!(defs::ADDRCRXY, 9, self.x1),
+                y0: fitted!(defs::ADDRCRXY, 10, self.y0),
+                x0: fitted!(defs::ADDRCRXY, 11, self.x0),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::ADDRCRXY;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.pk) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.pk,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.pk);
-            let f = def.fields()[1];
-            if !f.fits(self.u1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.u1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.u1);
-            let f = def.fields()[2];
-            if !f.fits(self.u0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.u0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.u0);
-            let f = def.fields()[3];
-            if !f.fits(self.thread_override) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.thread_override,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.thread_override);
-            let f = def.fields()[4];
-            if !f.fits(self.y1_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.y1_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.y1_inc);
-            let f = def.fields()[5];
-            if !f.fits(self.x1_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.x1_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.x1_inc);
-            let f = def.fields()[6];
-            if !f.fits(self.y0_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.y0_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.y0_inc);
-            let f = def.fields()[7];
-            if !f.fits(self.x0_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.x0_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.x0_inc);
-            let f = def.fields()[8];
-            if !f.fits(self.y1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.y1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.y1);
-            let f = def.fields()[9];
-            if !f.fits(self.x1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.x1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.x1);
-            let f = def.fields()[10];
-            if !f.fits(self.y0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.y0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.y0);
-            let f = def.fields()[11];
-            if !f.fits(self.x0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.x0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.x0);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -5566,130 +4421,29 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Setadczw, EncodeError> {
+            Ok(typed::Setadczw {
+                pk: fitted!(defs::SETADCZW, 0, self.pk),
+                u1: fitted!(defs::SETADCZW, 1, self.u1),
+                u0: fitted!(defs::SETADCZW, 2, self.u0),
+                thread_override: fitted!(defs::SETADCZW, 3, self.thread_override),
+                w1_val: fitted!(defs::SETADCZW, 4, self.w1_val),
+                z1_val: fitted!(defs::SETADCZW, 5, self.z1_val),
+                w0_val: fitted!(defs::SETADCZW, 6, self.w0_val),
+                z0_val: fitted!(defs::SETADCZW, 7, self.z0_val),
+                w1: fitted!(defs::SETADCZW, 8, self.w1),
+                z1: fitted!(defs::SETADCZW, 9, self.z1),
+                w0: fitted!(defs::SETADCZW, 10, self.w0),
+                z0: fitted!(defs::SETADCZW, 11, self.z0),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::SETADCZW;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.pk) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.pk,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.pk);
-            let f = def.fields()[1];
-            if !f.fits(self.u1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.u1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.u1);
-            let f = def.fields()[2];
-            if !f.fits(self.u0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.u0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.u0);
-            let f = def.fields()[3];
-            if !f.fits(self.thread_override) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.thread_override,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.thread_override);
-            let f = def.fields()[4];
-            if !f.fits(self.w1_val) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.w1_val,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.w1_val);
-            let f = def.fields()[5];
-            if !f.fits(self.z1_val) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.z1_val,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.z1_val);
-            let f = def.fields()[6];
-            if !f.fits(self.w0_val) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.w0_val,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.w0_val);
-            let f = def.fields()[7];
-            if !f.fits(self.z0_val) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.z0_val,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.z0_val);
-            let f = def.fields()[8];
-            if !f.fits(self.w1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.w1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.w1);
-            let f = def.fields()[9];
-            if !f.fits(self.z1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.z1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.z1);
-            let f = def.fields()[10];
-            if !f.fits(self.w0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.w0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.w0);
-            let f = def.fields()[11];
-            if !f.fits(self.z0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.z0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.z0);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -5699,39 +4453,10 @@ pub mod encode {
         resources: u32,
         op_class: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::RESOURCEDECL;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(linger_time) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: linger_time,
-                width: f.width(),
-            });
-        }
-        word |= f.place(linger_time);
-        let f = def.fields()[1];
-        if !f.fits(resources) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: resources,
-                width: f.width(),
-            });
-        }
-        word |= f.place(resources);
-        let f = def.fields()[2];
-        if !f.fits(op_class) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: op_class,
-                width: f.width(),
-            });
-        }
-        word |= f.place(op_class);
-        Ok(Instruction::new(word, def))
+        let linger_time = fitted!(defs::RESOURCEDECL, 0, linger_time);
+        let resources = fitted!(defs::RESOURCEDECL, 1, resources);
+        let op_class = fitted!(defs::RESOURCEDECL, 2, op_class);
+        Ok(typed::resourcedecl(linger_time, resources, op_class))
     }
 
     /// `INCADCZW`, built field by field.
@@ -5803,90 +4528,25 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Incadczw, EncodeError> {
+            Ok(typed::Incadczw {
+                pk: fitted!(defs::INCADCZW, 0, self.pk),
+                u1: fitted!(defs::INCADCZW, 1, self.u1),
+                u0: fitted!(defs::INCADCZW, 2, self.u0),
+                thread_override: fitted!(defs::INCADCZW, 3, self.thread_override),
+                w1_inc: fitted!(defs::INCADCZW, 4, self.w1_inc),
+                z1_inc: fitted!(defs::INCADCZW, 5, self.z1_inc),
+                w0_inc: fitted!(defs::INCADCZW, 6, self.w0_inc),
+                z0_inc: fitted!(defs::INCADCZW, 7, self.z0_inc),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::INCADCZW;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.pk) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.pk,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.pk);
-            let f = def.fields()[1];
-            if !f.fits(self.u1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.u1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.u1);
-            let f = def.fields()[2];
-            if !f.fits(self.u0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.u0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.u0);
-            let f = def.fields()[3];
-            if !f.fits(self.thread_override) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.thread_override,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.thread_override);
-            let f = def.fields()[4];
-            if !f.fits(self.w1_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.w1_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.w1_inc);
-            let f = def.fields()[5];
-            if !f.fits(self.z1_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.z1_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.z1_inc);
-            let f = def.fields()[6];
-            if !f.fits(self.w0_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.w0_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.w0_inc);
-            let f = def.fields()[7];
-            if !f.fits(self.z0_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.z0_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.z0_inc);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -5987,130 +4647,29 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Addrcrzw, EncodeError> {
+            Ok(typed::Addrcrzw {
+                pk: fitted!(defs::ADDRCRZW, 0, self.pk),
+                u1: fitted!(defs::ADDRCRZW, 1, self.u1),
+                u0: fitted!(defs::ADDRCRZW, 2, self.u0),
+                thread_override: fitted!(defs::ADDRCRZW, 3, self.thread_override),
+                w1_inc: fitted!(defs::ADDRCRZW, 4, self.w1_inc),
+                z1_inc: fitted!(defs::ADDRCRZW, 5, self.z1_inc),
+                w0_inc: fitted!(defs::ADDRCRZW, 6, self.w0_inc),
+                z0_inc: fitted!(defs::ADDRCRZW, 7, self.z0_inc),
+                w1: fitted!(defs::ADDRCRZW, 8, self.w1),
+                z1: fitted!(defs::ADDRCRZW, 9, self.z1),
+                w0: fitted!(defs::ADDRCRZW, 10, self.w0),
+                z0: fitted!(defs::ADDRCRZW, 11, self.z0),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::ADDRCRZW;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.pk) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.pk,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.pk);
-            let f = def.fields()[1];
-            if !f.fits(self.u1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.u1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.u1);
-            let f = def.fields()[2];
-            if !f.fits(self.u0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.u0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.u0);
-            let f = def.fields()[3];
-            if !f.fits(self.thread_override) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.thread_override,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.thread_override);
-            let f = def.fields()[4];
-            if !f.fits(self.w1_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.w1_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.w1_inc);
-            let f = def.fields()[5];
-            if !f.fits(self.z1_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.z1_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.z1_inc);
-            let f = def.fields()[6];
-            if !f.fits(self.w0_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.w0_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.w0_inc);
-            let f = def.fields()[7];
-            if !f.fits(self.z0_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.z0_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.z0_inc);
-            let f = def.fields()[8];
-            if !f.fits(self.w1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.w1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.w1);
-            let f = def.fields()[9];
-            if !f.fits(self.z1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.z1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.z1);
-            let f = def.fields()[10];
-            if !f.fits(self.w0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.w0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.w0);
-            let f = def.fields()[11];
-            if !f.fits(self.z0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.z0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.z0);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -6162,68 +4721,28 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Setadcxx, EncodeError> {
+            Ok(typed::Setadcxx {
+                pk: fitted!(defs::SETADCXX, 0, self.pk),
+                u1: fitted!(defs::SETADCXX, 1, self.u1),
+                u0: fitted!(defs::SETADCXX, 2, self.u0),
+                x1_val: fitted!(defs::SETADCXX, 3, self.x1_val),
+                x0_val: fitted!(defs::SETADCXX, 4, self.x0_val),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::SETADCXX;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.pk) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.pk,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.pk);
-            let f = def.fields()[1];
-            if !f.fits(self.u1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.u1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.u1);
-            let f = def.fields()[2];
-            if !f.fits(self.u0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.u0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.u0);
-            let f = def.fields()[3];
-            if !f.fits(self.x1_val) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.x1_val,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.x1_val);
-            let f = def.fields()[4];
-            if !f.fits(self.x0_val) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.x0_val,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.x0_val);
-            Ok(Instruction::new(word, def))
         }
     }
 
     /// `NOP`.
     pub const fn nop() -> Result<Instruction, EncodeError> {
-        let def = &defs::NOP;
-        let word = def.skeleton();
-        Ok(Instruction::new(word, def))
+        Ok(typed::nop())
     }
 
     /// `SEMINIT`.
@@ -6232,117 +4751,35 @@ pub mod encode {
         new_value: u32,
         semaphore_mask: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SEMINIT;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(new_max) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: new_max,
-                width: f.width(),
-            });
-        }
-        word |= f.place(new_max);
-        let f = def.fields()[1];
-        if !f.fits(new_value) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: new_value,
-                width: f.width(),
-            });
-        }
-        word |= f.place(new_value);
-        let f = def.fields()[2];
-        if !f.fits(semaphore_mask) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: semaphore_mask,
-                width: f.width(),
-            });
-        }
-        word |= f.place(semaphore_mask);
-        Ok(Instruction::new(word, def))
+        let new_max = fitted!(defs::SEMINIT, 0, new_max);
+        let new_value = fitted!(defs::SEMINIT, 1, new_value);
+        let semaphore_mask = fitted!(defs::SEMINIT, 2, semaphore_mask);
+        Ok(typed::seminit(new_max, new_value, semaphore_mask))
     }
 
     /// `SEMPOST`.
     pub const fn sempost(semaphore_mask: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SEMPOST;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(semaphore_mask) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: semaphore_mask,
-                width: f.width(),
-            });
-        }
-        word |= f.place(semaphore_mask);
-        Ok(Instruction::new(word, def))
+        let semaphore_mask = fitted!(defs::SEMPOST, 0, semaphore_mask);
+        Ok(typed::sempost(semaphore_mask))
     }
 
     /// `SEMGET`.
     pub const fn semget(semaphore_mask: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SEMGET;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(semaphore_mask) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: semaphore_mask,
-                width: f.width(),
-            });
-        }
-        word |= f.place(semaphore_mask);
-        Ok(Instruction::new(word, def))
+        let semaphore_mask = fitted!(defs::SEMGET, 0, semaphore_mask);
+        Ok(typed::semget(semaphore_mask))
     }
 
     /// `SETDVALID`.
     pub const fn setdvalid(flip_src_b: u32, flip_src_a: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SETDVALID;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(flip_src_b) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: flip_src_b,
-                width: f.width(),
-            });
-        }
-        word |= f.place(flip_src_b);
-        let f = def.fields()[1];
-        if !f.fits(flip_src_a) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: flip_src_a,
-                width: f.width(),
-            });
-        }
-        word |= f.place(flip_src_a);
-        Ok(Instruction::new(word, def))
+        let flip_src_b = fitted!(defs::SETDVALID, 0, flip_src_b);
+        let flip_src_a = fitted!(defs::SETDVALID, 1, flip_src_a);
+        Ok(typed::setdvalid(flip_src_b, flip_src_a))
     }
 
     /// `GATESRCRST`.
     pub const fn gatesrcrst(invalidate_src_b_cache: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::GATESRCRST;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(invalidate_src_b_cache) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: invalidate_src_b_cache,
-                width: f.width(),
-            });
-        }
-        word |= f.place(invalidate_src_b_cache);
-        Ok(Instruction::new(word, def))
+        let invalidate_src_b_cache = fitted!(defs::GATESRCRST, 0, invalidate_src_b_cache);
+        Ok(typed::gatesrcrst(invalidate_src_b_cache))
     }
 
     /// `MOVD2A_BH`, built field by field.
@@ -6393,60 +4830,22 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Movd2A, EncodeError> {
+            Ok(typed::Movd2A {
+                use_dst32b_lo: fitted!(defs::MOVD2A, 0, self.use_dst32b_lo),
+                src_row: fitted!(defs::MOVD2A, 1, self.src_row),
+                addr_mod: fitted!(defs::MOVD2A, 2, self.addr_mod),
+                move4_rows: fitted!(defs::MOVD2A, 3, self.move4_rows),
+                dst_row: fitted!(defs::MOVD2A, 4, self.dst_row),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::MOVD2A;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.use_dst32b_lo) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.use_dst32b_lo,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.use_dst32b_lo);
-            let f = def.fields()[1];
-            if !f.fits(self.src_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.src_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.src_row);
-            let f = def.fields()[2];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[3];
-            if !f.fits(self.move4_rows) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.move4_rows,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.move4_rows);
-            let f = def.fields()[4];
-            if !f.fits(self.dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_row);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -6498,60 +4897,22 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Movd2B, EncodeError> {
+            Ok(typed::Movd2B {
+                use_dst32b_lo: fitted!(defs::MOVD2B, 0, self.use_dst32b_lo),
+                src_row: fitted!(defs::MOVD2B, 1, self.src_row),
+                addr_mod: fitted!(defs::MOVD2B, 2, self.addr_mod),
+                move4_rows: fitted!(defs::MOVD2B, 3, self.move4_rows),
+                dst_row: fitted!(defs::MOVD2B, 4, self.dst_row),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::MOVD2B;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.use_dst32b_lo) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.use_dst32b_lo,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.use_dst32b_lo);
-            let f = def.fields()[1];
-            if !f.fits(self.src_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.src_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.src_row);
-            let f = def.fields()[2];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[3];
-            if !f.fits(self.move4_rows) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.move4_rows,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.move4_rows);
-            let f = def.fields()[4];
-            if !f.fits(self.dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_row);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -6562,49 +4923,11 @@ pub mod encode {
         move4_rows: u32,
         src_b_row: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::MOVB2A;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(src_a_row) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: src_a_row,
-                width: f.width(),
-            });
-        }
-        word |= f.place(src_a_row);
-        let f = def.fields()[1];
-        if !f.fits(addr_mod) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: addr_mod,
-                width: f.width(),
-            });
-        }
-        word |= f.place(addr_mod);
-        let f = def.fields()[2];
-        if !f.fits(move4_rows) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: move4_rows,
-                width: f.width(),
-            });
-        }
-        word |= f.place(move4_rows);
-        let f = def.fields()[3];
-        if !f.fits(src_b_row) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: src_b_row,
-                width: f.width(),
-            });
-        }
-        word |= f.place(src_b_row);
-        Ok(Instruction::new(word, def))
+        let src_a_row = fitted!(defs::MOVB2A, 0, src_a_row);
+        let addr_mod = fitted!(defs::MOVB2A, 1, addr_mod);
+        let move4_rows = fitted!(defs::MOVB2A, 2, move4_rows);
+        let src_b_row = fitted!(defs::MOVB2A, 3, src_b_row);
+        Ok(typed::movb2_a(src_a_row, addr_mod, move4_rows, src_b_row))
     }
 
     /// `MOVDBGA2D_BH`, built field by field.
@@ -6655,60 +4978,22 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Movdbga2D, EncodeError> {
+            Ok(typed::Movdbga2D {
+                use_dst32b_lo: fitted!(defs::MOVDBGA2D, 0, self.use_dst32b_lo),
+                src_row: fitted!(defs::MOVDBGA2D, 1, self.src_row),
+                addr_mod: fitted!(defs::MOVDBGA2D, 2, self.addr_mod),
+                move8_rows: fitted!(defs::MOVDBGA2D, 3, self.move8_rows),
+                dst_row: fitted!(defs::MOVDBGA2D, 4, self.dst_row),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::MOVDBGA2D;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.use_dst32b_lo) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.use_dst32b_lo,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.use_dst32b_lo);
-            let f = def.fields()[1];
-            if !f.fits(self.src_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.src_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.src_row);
-            let f = def.fields()[2];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[3];
-            if !f.fits(self.move8_rows) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.move8_rows,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.move8_rows);
-            let f = def.fields()[4];
-            if !f.fits(self.dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_row);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -6760,60 +5045,22 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Zerosrc, EncodeError> {
+            Ok(typed::Zerosrc {
+                negative_inf_src_a: fitted!(defs::ZEROSRC, 0, self.negative_inf_src_a),
+                single_bank_matrix_unit: fitted!(defs::ZEROSRC, 1, self.single_bank_matrix_unit),
+                both_banks: fitted!(defs::ZEROSRC, 2, self.both_banks),
+                clear_src_b: fitted!(defs::ZEROSRC, 3, self.clear_src_b),
+                clear_src_a: fitted!(defs::ZEROSRC, 4, self.clear_src_a),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::ZEROSRC;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.negative_inf_src_a) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.negative_inf_src_a,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.negative_inf_src_a);
-            let f = def.fields()[1];
-            if !f.fits(self.single_bank_matrix_unit) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.single_bank_matrix_unit,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.single_bank_matrix_unit);
-            let f = def.fields()[2];
-            if !f.fits(self.both_banks) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.both_banks,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.both_banks);
-            let f = def.fields()[3];
-            if !f.fits(self.clear_src_b) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.clear_src_b,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.clear_src_b);
-            let f = def.fields()[4];
-            if !f.fits(self.clear_src_a) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.clear_src_a,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.clear_src_a);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -6865,60 +5112,22 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Mova2D, EncodeError> {
+            Ok(typed::Mova2D {
+                use_dst32b_lo: fitted!(defs::MOVA2D, 0, self.use_dst32b_lo),
+                src_row: fitted!(defs::MOVA2D, 1, self.src_row),
+                addr_mod: fitted!(defs::MOVA2D, 2, self.addr_mod),
+                move8_rows: fitted!(defs::MOVA2D, 3, self.move8_rows),
+                dst_row: fitted!(defs::MOVA2D, 4, self.dst_row),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::MOVA2D;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.use_dst32b_lo) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.use_dst32b_lo,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.use_dst32b_lo);
-            let f = def.fields()[1];
-            if !f.fits(self.src_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.src_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.src_row);
-            let f = def.fields()[2];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[3];
-            if !f.fits(self.move8_rows) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.move8_rows,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.move8_rows);
-            let f = def.fields()[4];
-            if !f.fits(self.dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_row);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -6984,80 +5193,24 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Movb2D, EncodeError> {
+            Ok(typed::Movb2D {
+                use_dst32b_lo: fitted!(defs::MOVB2D, 0, self.use_dst32b_lo),
+                src_row: fitted!(defs::MOVB2D, 1, self.src_row),
+                addr_mod: fitted!(defs::MOVB2D, 2, self.addr_mod),
+                move4_rows: fitted!(defs::MOVB2D, 3, self.move4_rows),
+                broadcast1_row_to8: fitted!(defs::MOVB2D, 4, self.broadcast1_row_to8),
+                broadcast_col0: fitted!(defs::MOVB2D, 5, self.broadcast_col0),
+                dst_row: fitted!(defs::MOVB2D, 6, self.dst_row),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::MOVB2D;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.use_dst32b_lo) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.use_dst32b_lo,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.use_dst32b_lo);
-            let f = def.fields()[1];
-            if !f.fits(self.src_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.src_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.src_row);
-            let f = def.fields()[2];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[3];
-            if !f.fits(self.move4_rows) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.move4_rows,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.move4_rows);
-            let f = def.fields()[4];
-            if !f.fits(self.broadcast1_row_to8) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.broadcast1_row_to8,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.broadcast1_row_to8);
-            let f = def.fields()[5];
-            if !f.fits(self.broadcast_col0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.broadcast_col0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.broadcast_col0);
-            let f = def.fields()[6];
-            if !f.fits(self.dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_row);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -7116,70 +5269,23 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Elwmul, EncodeError> {
+            Ok(typed::Elwmul {
+                flip_src_b: fitted!(defs::ELWMUL, 0, self.flip_src_b),
+                flip_src_a: fitted!(defs::ELWMUL, 1, self.flip_src_a),
+                broadcast_src_b_row: fitted!(defs::ELWMUL, 2, self.broadcast_src_b_row),
+                broadcast_src_b_col0: fitted!(defs::ELWMUL, 3, self.broadcast_src_b_col0),
+                addr_mod: fitted!(defs::ELWMUL, 4, self.addr_mod),
+                dst_row: fitted!(defs::ELWMUL, 5, self.dst_row),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::ELWMUL;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.flip_src_b) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_b,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.flip_src_b);
-            let f = def.fields()[1];
-            if !f.fits(self.flip_src_a) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_a,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.flip_src_a);
-            let f = def.fields()[2];
-            if !f.fits(self.broadcast_src_b_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.broadcast_src_b_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.broadcast_src_b_row);
-            let f = def.fields()[3];
-            if !f.fits(self.broadcast_src_b_col0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.broadcast_src_b_col0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.broadcast_src_b_col0);
-            let f = def.fields()[4];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[5];
-            if !f.fits(self.dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_row);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -7245,80 +5351,24 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Elwadd, EncodeError> {
+            Ok(typed::Elwadd {
+                flip_src_b: fitted!(defs::ELWADD, 0, self.flip_src_b),
+                flip_src_a: fitted!(defs::ELWADD, 1, self.flip_src_a),
+                add_dst: fitted!(defs::ELWADD, 2, self.add_dst),
+                broadcast_src_b_row: fitted!(defs::ELWADD, 3, self.broadcast_src_b_row),
+                broadcast_src_b_col0: fitted!(defs::ELWADD, 4, self.broadcast_src_b_col0),
+                addr_mod: fitted!(defs::ELWADD, 5, self.addr_mod),
+                dst_row: fitted!(defs::ELWADD, 6, self.dst_row),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::ELWADD;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.flip_src_b) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_b,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.flip_src_b);
-            let f = def.fields()[1];
-            if !f.fits(self.flip_src_a) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_a,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.flip_src_a);
-            let f = def.fields()[2];
-            if !f.fits(self.add_dst) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.add_dst,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.add_dst);
-            let f = def.fields()[3];
-            if !f.fits(self.broadcast_src_b_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.broadcast_src_b_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.broadcast_src_b_row);
-            let f = def.fields()[4];
-            if !f.fits(self.broadcast_src_b_col0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.broadcast_src_b_col0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.broadcast_src_b_col0);
-            let f = def.fields()[5];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[6];
-            if !f.fits(self.dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_row);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -7384,80 +5434,24 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Elwsub, EncodeError> {
+            Ok(typed::Elwsub {
+                flip_src_b: fitted!(defs::ELWSUB, 0, self.flip_src_b),
+                flip_src_a: fitted!(defs::ELWSUB, 1, self.flip_src_a),
+                add_dst: fitted!(defs::ELWSUB, 2, self.add_dst),
+                broadcast_src_b_row: fitted!(defs::ELWSUB, 3, self.broadcast_src_b_row),
+                broadcast_src_b_col0: fitted!(defs::ELWSUB, 4, self.broadcast_src_b_col0),
+                addr_mod: fitted!(defs::ELWSUB, 5, self.addr_mod),
+                dst_row: fitted!(defs::ELWSUB, 6, self.dst_row),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::ELWSUB;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.flip_src_b) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_b,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.flip_src_b);
-            let f = def.fields()[1];
-            if !f.fits(self.flip_src_a) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_a,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.flip_src_a);
-            let f = def.fields()[2];
-            if !f.fits(self.add_dst) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.add_dst,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.add_dst);
-            let f = def.fields()[3];
-            if !f.fits(self.broadcast_src_b_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.broadcast_src_b_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.broadcast_src_b_row);
-            let f = def.fields()[4];
-            if !f.fits(self.broadcast_src_b_col0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.broadcast_src_b_col0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.broadcast_src_b_col0);
-            let f = def.fields()[5];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[6];
-            if !f.fits(self.dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_row);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -7509,60 +5503,22 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Gmpool, EncodeError> {
+            Ok(typed::Gmpool {
+                flip_src_b: fitted!(defs::GMPOOL, 0, self.flip_src_b),
+                flip_src_a: fitted!(defs::GMPOOL, 1, self.flip_src_a),
+                addr_mod: fitted!(defs::GMPOOL, 2, self.addr_mod),
+                arg_max: fitted!(defs::GMPOOL, 3, self.arg_max),
+                dst_row: fitted!(defs::GMPOOL, 4, self.dst_row),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::GMPOOL;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.flip_src_b) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_b,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.flip_src_b);
-            let f = def.fields()[1];
-            if !f.fits(self.flip_src_a) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_a,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.flip_src_a);
-            let f = def.fields()[2];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[3];
-            if !f.fits(self.arg_max) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.arg_max,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.arg_max);
-            let f = def.fields()[4];
-            if !f.fits(self.dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_row);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -7573,73 +5529,22 @@ pub mod encode {
         addr_mod: u32,
         imm10: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::ZEROACC;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(mode) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mode,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mode);
-        let f = def.fields()[1];
-        if !f.fits(use_dst32b) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: use_dst32b,
-                width: f.width(),
-            });
-        }
-        word |= f.place(use_dst32b);
-        let f = def.fields()[3];
-        if !f.fits(addr_mod) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: addr_mod,
-                width: f.width(),
-            });
-        }
-        word |= f.place(addr_mod);
-        let f = def.fields()[4];
-        if !f.fits(imm10) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: imm10,
-                width: f.width(),
-            });
-        }
-        word |= f.place(imm10);
-        Ok(Instruction::new(word, def))
+        let mode = fitted!(defs::ZEROACC, 0, mode);
+        let use_dst32b = fitted!(defs::ZEROACC, 1, use_dst32b);
+        let addr_mod = fitted!(defs::ZEROACC, 3, addr_mod);
+        let imm10 = fitted!(defs::ZEROACC, 4, imm10);
+        Ok(typed::zeroacc(mode, use_dst32b, addr_mod, imm10))
     }
 
     /// `TRNSPSRCB`.
     pub const fn trnspsrcb() -> Result<Instruction, EncodeError> {
-        let def = &defs::TRNSPSRCB;
-        let word = def.skeleton();
-        Ok(Instruction::new(word, def))
+        Ok(typed::trnspsrcb())
     }
 
     /// `SHIFTXA`.
     pub const fn shiftxa(direction: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SHIFTXA;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(direction) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: direction,
-                width: f.width(),
-            });
-        }
-        word |= f.place(direction);
-        Ok(Instruction::new(word, def))
+        let direction = fitted!(defs::SHIFTXA, 0, direction);
+        Ok(typed::shiftxa(direction))
     }
 
     /// `SHIFTXB_BH`.
@@ -7648,46 +5553,15 @@ pub mod encode {
         shift_in_zero: u32,
         src_row: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SHIFTXB;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(addr_mod) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: addr_mod,
-                width: f.width(),
-            });
-        }
-        word |= f.place(addr_mod);
-        let f = def.fields()[1];
-        if !f.fits(shift_in_zero) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: shift_in_zero,
-                width: f.width(),
-            });
-        }
-        word |= f.place(shift_in_zero);
-        let f = def.fields()[2];
-        if !f.fits(src_row) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: src_row,
-                width: f.width(),
-            });
-        }
-        word |= f.place(src_row);
-        Ok(Instruction::new(word, def))
+        let addr_mod = fitted!(defs::SHIFTXB, 0, addr_mod);
+        let shift_in_zero = fitted!(defs::SHIFTXB, 1, shift_in_zero);
+        let src_row = fitted!(defs::SHIFTXB, 2, src_row);
+        Ok(typed::shiftxb(addr_mod, shift_in_zero, src_row))
     }
 
     /// `CLREXPHIST`.
     pub const fn clrexphist() -> Result<Instruction, EncodeError> {
-        let def = &defs::CLREXPHIST;
-        let word = def.skeleton();
-        Ok(Instruction::new(word, def))
+        Ok(typed::clrexphist())
     }
 
     /// `MVMUL_BH`, built field by field.
@@ -7738,60 +5612,22 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Mvmul, EncodeError> {
+            Ok(typed::Mvmul {
+                flip_src_b: fitted!(defs::MVMUL, 0, self.flip_src_b),
+                flip_src_a: fitted!(defs::MVMUL, 1, self.flip_src_a),
+                broadcast_src_b_row: fitted!(defs::MVMUL, 2, self.broadcast_src_b_row),
+                addr_mod: fitted!(defs::MVMUL, 3, self.addr_mod),
+                dst_row: fitted!(defs::MVMUL, 4, self.dst_row),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::MVMUL;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.flip_src_b) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_b,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.flip_src_b);
-            let f = def.fields()[1];
-            if !f.fits(self.flip_src_a) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_a,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.flip_src_a);
-            let f = def.fields()[2];
-            if !f.fits(self.broadcast_src_b_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.broadcast_src_b_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.broadcast_src_b_row);
-            let f = def.fields()[3];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[4];
-            if !f.fits(self.dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_row);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -7802,49 +5638,11 @@ pub mod encode {
         addr_mod: u32,
         dst_row: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::DOTPV;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(flip_src_b) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: flip_src_b,
-                width: f.width(),
-            });
-        }
-        word |= f.place(flip_src_b);
-        let f = def.fields()[1];
-        if !f.fits(flip_src_a) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: flip_src_a,
-                width: f.width(),
-            });
-        }
-        word |= f.place(flip_src_a);
-        let f = def.fields()[2];
-        if !f.fits(addr_mod) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: addr_mod,
-                width: f.width(),
-            });
-        }
-        word |= f.place(addr_mod);
-        let f = def.fields()[3];
-        if !f.fits(dst_row) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: dst_row,
-                width: f.width(),
-            });
-        }
-        word |= f.place(dst_row);
-        Ok(Instruction::new(word, def))
+        let flip_src_b = fitted!(defs::DOTPV, 0, flip_src_b);
+        let flip_src_a = fitted!(defs::DOTPV, 1, flip_src_a);
+        let addr_mod = fitted!(defs::DOTPV, 2, addr_mod);
+        let dst_row = fitted!(defs::DOTPV, 3, dst_row);
+        Ok(typed::dotpv(flip_src_b, flip_src_a, addr_mod, dst_row))
     }
 
     /// `GAPOOL_BH`.
@@ -7854,49 +5652,11 @@ pub mod encode {
         addr_mod: u32,
         dst_row: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::GAPOOL;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(flip_src_b) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: flip_src_b,
-                width: f.width(),
-            });
-        }
-        word |= f.place(flip_src_b);
-        let f = def.fields()[1];
-        if !f.fits(flip_src_a) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: flip_src_a,
-                width: f.width(),
-            });
-        }
-        word |= f.place(flip_src_a);
-        let f = def.fields()[2];
-        if !f.fits(addr_mod) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: addr_mod,
-                width: f.width(),
-            });
-        }
-        word |= f.place(addr_mod);
-        let f = def.fields()[3];
-        if !f.fits(dst_row) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: dst_row,
-                width: f.width(),
-            });
-        }
-        word |= f.place(dst_row);
-        Ok(Instruction::new(word, def))
+        let flip_src_b = fitted!(defs::GAPOOL, 0, flip_src_b);
+        let flip_src_a = fitted!(defs::GAPOOL, 1, flip_src_a);
+        let addr_mod = fitted!(defs::GAPOOL, 2, addr_mod);
+        let dst_row = fitted!(defs::GAPOOL, 3, dst_row);
+        Ok(typed::gapool(flip_src_b, flip_src_a, addr_mod, dst_row))
     }
 
     /// `CLEARDVALID`.
@@ -7906,49 +5666,16 @@ pub mod encode {
         keep_reading_same_src: u32,
         reset: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::CLEARDVALID;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(flip_src_b) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: flip_src_b,
-                width: f.width(),
-            });
-        }
-        word |= f.place(flip_src_b);
-        let f = def.fields()[1];
-        if !f.fits(flip_src_a) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: flip_src_a,
-                width: f.width(),
-            });
-        }
-        word |= f.place(flip_src_a);
-        let f = def.fields()[2];
-        if !f.fits(keep_reading_same_src) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: keep_reading_same_src,
-                width: f.width(),
-            });
-        }
-        word |= f.place(keep_reading_same_src);
-        let f = def.fields()[3];
-        if !f.fits(reset) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: reset,
-                width: f.width(),
-            });
-        }
-        word |= f.place(reset);
-        Ok(Instruction::new(word, def))
+        let flip_src_b = fitted!(defs::CLEARDVALID, 0, flip_src_b);
+        let flip_src_a = fitted!(defs::CLEARDVALID, 1, flip_src_a);
+        let keep_reading_same_src = fitted!(defs::CLEARDVALID, 2, keep_reading_same_src);
+        let reset = fitted!(defs::CLEARDVALID, 3, reset);
+        Ok(typed::cleardvalid(
+            flip_src_b,
+            flip_src_a,
+            keep_reading_same_src,
+            reset,
+        ))
     }
 
     /// `SETRWC`, built field by field.
@@ -8055,140 +5782,30 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Setrwc, EncodeError> {
+            Ok(typed::Setrwc {
+                flip_src_b: fitted!(defs::SETRWC, 0, self.flip_src_b),
+                flip_src_a: fitted!(defs::SETRWC, 1, self.flip_src_a),
+                dst_cto_cr: fitted!(defs::SETRWC, 2, self.dst_cto_cr),
+                dst_cr: fitted!(defs::SETRWC, 3, self.dst_cr),
+                src_b_cr: fitted!(defs::SETRWC, 4, self.src_b_cr),
+                src_a_cr: fitted!(defs::SETRWC, 5, self.src_a_cr),
+                dst_val: fitted!(defs::SETRWC, 6, self.dst_val),
+                src_b_val: fitted!(defs::SETRWC, 7, self.src_b_val),
+                src_a_val: fitted!(defs::SETRWC, 8, self.src_a_val),
+                fidelity: fitted!(defs::SETRWC, 9, self.fidelity),
+                dst: fitted!(defs::SETRWC, 10, self.dst),
+                src_b: fitted!(defs::SETRWC, 11, self.src_b),
+                src_a: fitted!(defs::SETRWC, 12, self.src_a),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::SETRWC;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.flip_src_b) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_b,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.flip_src_b);
-            let f = def.fields()[1];
-            if !f.fits(self.flip_src_a) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src_a,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.flip_src_a);
-            let f = def.fields()[2];
-            if !f.fits(self.dst_cto_cr) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_cto_cr,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_cto_cr);
-            let f = def.fields()[3];
-            if !f.fits(self.dst_cr) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_cr,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_cr);
-            let f = def.fields()[4];
-            if !f.fits(self.src_b_cr) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.src_b_cr,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.src_b_cr);
-            let f = def.fields()[5];
-            if !f.fits(self.src_a_cr) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.src_a_cr,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.src_a_cr);
-            let f = def.fields()[6];
-            if !f.fits(self.dst_val) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_val,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_val);
-            let f = def.fields()[7];
-            if !f.fits(self.src_b_val) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.src_b_val,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.src_b_val);
-            let f = def.fields()[8];
-            if !f.fits(self.src_a_val) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.src_a_val,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.src_a_val);
-            let f = def.fields()[9];
-            if !f.fits(self.fidelity) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.fidelity,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.fidelity);
-            let f = def.fields()[10];
-            if !f.fits(self.dst) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst);
-            let f = def.fields()[11];
-            if !f.fits(self.src_b) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.src_b,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.src_b);
-            let f = def.fields()[12];
-            if !f.fits(self.src_a) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.src_a,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.src_a);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -8247,70 +5864,23 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Incrwc, EncodeError> {
+            Ok(typed::Incrwc {
+                dst_cr: fitted!(defs::INCRWC, 0, self.dst_cr),
+                src_b_cr: fitted!(defs::INCRWC, 1, self.src_b_cr),
+                src_a_cr: fitted!(defs::INCRWC, 2, self.src_a_cr),
+                dst_inc: fitted!(defs::INCRWC, 3, self.dst_inc),
+                src_b_inc: fitted!(defs::INCRWC, 4, self.src_b_inc),
+                src_a_inc: fitted!(defs::INCRWC, 5, self.src_a_inc),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::INCRWC;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.dst_cr) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_cr,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.dst_cr);
-            let f = def.fields()[1];
-            if !f.fits(self.src_b_cr) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.src_b_cr,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.src_b_cr);
-            let f = def.fields()[2];
-            if !f.fits(self.src_a_cr) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.src_a_cr,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.src_a_cr);
-            let f = def.fields()[3];
-            if !f.fits(self.dst_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.dst_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.dst_inc);
-            let f = def.fields()[4];
-            if !f.fits(self.src_b_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.src_b_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.src_b_inc);
-            let f = def.fields()[5];
-            if !f.fits(self.src_a_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.src_a_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.src_a_inc);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -8362,60 +5932,22 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Loadind, EncodeError> {
+            Ok(typed::Loadind {
+                size: fitted!(defs::LOADIND, 0, self.size),
+                offset_half_reg: fitted!(defs::LOADIND, 1, self.offset_half_reg),
+                offset_increment: fitted!(defs::LOADIND, 2, self.offset_increment),
+                result_reg: fitted!(defs::LOADIND, 3, self.result_reg),
+                addr_reg: fitted!(defs::LOADIND, 4, self.addr_reg),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::LOADIND;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.size) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.size,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.size);
-            let f = def.fields()[1];
-            if !f.fits(self.offset_half_reg) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.offset_half_reg,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.offset_half_reg);
-            let f = def.fields()[2];
-            if !f.fits(self.offset_increment) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.offset_increment,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.offset_increment);
-            let f = def.fields()[3];
-            if !f.fits(self.result_reg) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.result_reg,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.result_reg);
-            let f = def.fields()[4];
-            if !f.fits(self.addr_reg) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_reg,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_reg);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -8467,60 +5999,22 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::StoreindL1, EncodeError> {
+            Ok(typed::StoreindL1 {
+                size: fitted!(defs::STOREIND_L1, 0, self.size),
+                offset_half_reg: fitted!(defs::STOREIND_L1, 1, self.offset_half_reg),
+                offset_increment: fitted!(defs::STOREIND_L1, 2, self.offset_increment),
+                data_reg: fitted!(defs::STOREIND_L1, 3, self.data_reg),
+                addr_reg: fitted!(defs::STOREIND_L1, 4, self.addr_reg),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::STOREIND_L1;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.size) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.size,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.size);
-            let f = def.fields()[1];
-            if !f.fits(self.offset_half_reg) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.offset_half_reg,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.offset_half_reg);
-            let f = def.fields()[2];
-            if !f.fits(self.offset_increment) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.offset_increment,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.offset_increment);
-            let f = def.fields()[3];
-            if !f.fits(self.data_reg) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.data_reg,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.data_reg);
-            let f = def.fields()[4];
-            if !f.fits(self.addr_reg) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_reg,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_reg);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -8531,49 +6025,16 @@ pub mod encode {
         data_reg: u32,
         addr_reg: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::STOREIND_MMIO;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(offset_half_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: offset_half_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(offset_half_reg);
-        let f = def.fields()[1];
-        if !f.fits(offset_increment) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: offset_increment,
-                width: f.width(),
-            });
-        }
-        word |= f.place(offset_increment);
-        let f = def.fields()[2];
-        if !f.fits(data_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: data_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(data_reg);
-        let f = def.fields()[3];
-        if !f.fits(addr_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: addr_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(addr_reg);
-        Ok(Instruction::new(word, def))
+        let offset_half_reg = fitted!(defs::STOREIND_MMIO, 0, offset_half_reg);
+        let offset_increment = fitted!(defs::STOREIND_MMIO, 1, offset_increment);
+        let data_reg = fitted!(defs::STOREIND_MMIO, 2, data_reg);
+        let addr_reg = fitted!(defs::STOREIND_MMIO, 3, addr_reg);
+        Ok(typed::storeind_mmio(
+            offset_half_reg,
+            offset_increment,
+            data_reg,
+            addr_reg,
+        ))
     }
 
     /// `STOREIND_Src`, built field by field.
@@ -8624,139 +6085,48 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::StoreindSrc, EncodeError> {
+            Ok(typed::StoreindSrc {
+                store_to_src_b: fitted!(defs::STOREIND_Src, 0, self.store_to_src_b),
+                offset_half_reg: fitted!(defs::STOREIND_Src, 1, self.offset_half_reg),
+                offset_increment: fitted!(defs::STOREIND_Src, 2, self.offset_increment),
+                data_reg: fitted!(defs::STOREIND_Src, 3, self.data_reg),
+                addr_reg: fitted!(defs::STOREIND_Src, 4, self.addr_reg),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::STOREIND_Src;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.store_to_src_b) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.store_to_src_b,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.store_to_src_b);
-            let f = def.fields()[1];
-            if !f.fits(self.offset_half_reg) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.offset_half_reg,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.offset_half_reg);
-            let f = def.fields()[2];
-            if !f.fits(self.offset_increment) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.offset_increment,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.offset_increment);
-            let f = def.fields()[3];
-            if !f.fits(self.data_reg) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.data_reg,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.data_reg);
-            let f = def.fields()[4];
-            if !f.fits(self.addr_reg) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_reg,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_reg);
-            Ok(Instruction::new(word, def))
         }
     }
 
     /// `LOADREG`.
     pub const fn loadreg(result_reg: u32, addr_lo: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::LOADREG;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(result_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: result_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(result_reg);
-        let f = def.fields()[1];
-        if !f.fits(addr_lo) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: addr_lo,
-                width: f.width(),
-            });
-        }
-        word |= f.place(addr_lo);
-        Ok(Instruction::new(word, def))
+        let result_reg = fitted!(defs::LOADREG, 0, result_reg);
+        let addr_lo = fitted!(defs::LOADREG, 1, addr_lo);
+        Ok(typed::loadreg(result_reg, addr_lo))
     }
 
     /// `STOREREG`.
     pub const fn storereg(data_reg: u32, addr_lo: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::STOREREG;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(data_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: data_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(data_reg);
-        let f = def.fields()[1];
-        if !f.fits(addr_lo) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: addr_lo,
-                width: f.width(),
-            });
-        }
-        word |= f.place(addr_lo);
-        Ok(Instruction::new(word, def))
+        let data_reg = fitted!(defs::STOREREG, 0, data_reg);
+        let addr_lo = fitted!(defs::STOREREG, 1, addr_lo);
+        Ok(typed::storereg(data_reg, addr_lo))
     }
 
     /// `FLUSHDMA`.
     pub const fn flushdma(condition_mask: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::FLUSHDMA;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(condition_mask) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: condition_mask,
-                width: f.width(),
-            });
-        }
-        word |= f.place(condition_mask);
-        Ok(Instruction::new(word, def))
+        let condition_mask = fitted!(defs::FLUSHDMA, 0, condition_mask);
+        Ok(typed::flushdma(condition_mask))
     }
 
     /// `DMANOP`.
     pub const fn dmanop() -> Result<Instruction, EncodeError> {
-        let def = &defs::DMANOP;
-        let word = def.skeleton();
-        Ok(Instruction::new(word, def))
+        Ok(typed::dmanop())
     }
 
     /// `ADDDMAREG`.
@@ -8765,39 +6135,10 @@ pub mod encode {
         right_reg: u32,
         left_reg: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::ADDDMAREG;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(result_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: result_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(result_reg);
-        let f = def.fields()[1];
-        if !f.fits(right_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: right_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(right_reg);
-        let f = def.fields()[2];
-        if !f.fits(left_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: left_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(left_reg);
-        Ok(Instruction::new(word, def))
+        let result_reg = fitted!(defs::ADDDMAREG, 0, result_reg);
+        let right_reg = fitted!(defs::ADDDMAREG, 1, right_reg);
+        let left_reg = fitted!(defs::ADDDMAREG, 2, left_reg);
+        Ok(typed::adddmareg(result_reg, right_reg, left_reg))
     }
 
     /// `ADDDMAREGi`.
@@ -8806,39 +6147,10 @@ pub mod encode {
         right_imm6: u32,
         left_reg: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::ADDDMAREGi;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(result_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: result_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(result_reg);
-        let f = def.fields()[1];
-        if !f.fits(right_imm6) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: right_imm6,
-                width: f.width(),
-            });
-        }
-        word |= f.place(right_imm6);
-        let f = def.fields()[2];
-        if !f.fits(left_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: left_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(left_reg);
-        Ok(Instruction::new(word, def))
+        let result_reg = fitted!(defs::ADDDMAREGi, 0, result_reg);
+        let right_imm6 = fitted!(defs::ADDDMAREGi, 1, right_imm6);
+        let left_reg = fitted!(defs::ADDDMAREGi, 2, left_reg);
+        Ok(typed::adddmare_gi(result_reg, right_imm6, left_reg))
     }
 
     /// `SUBDMAREG`.
@@ -8847,39 +6159,10 @@ pub mod encode {
         right_reg: u32,
         left_reg: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SUBDMAREG;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(result_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: result_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(result_reg);
-        let f = def.fields()[1];
-        if !f.fits(right_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: right_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(right_reg);
-        let f = def.fields()[2];
-        if !f.fits(left_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: left_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(left_reg);
-        Ok(Instruction::new(word, def))
+        let result_reg = fitted!(defs::SUBDMAREG, 0, result_reg);
+        let right_reg = fitted!(defs::SUBDMAREG, 1, right_reg);
+        let left_reg = fitted!(defs::SUBDMAREG, 2, left_reg);
+        Ok(typed::subdmareg(result_reg, right_reg, left_reg))
     }
 
     /// `SUBDMAREGi`.
@@ -8888,39 +6171,10 @@ pub mod encode {
         right_imm6: u32,
         left_reg: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SUBDMAREGi;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(result_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: result_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(result_reg);
-        let f = def.fields()[1];
-        if !f.fits(right_imm6) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: right_imm6,
-                width: f.width(),
-            });
-        }
-        word |= f.place(right_imm6);
-        let f = def.fields()[2];
-        if !f.fits(left_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: left_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(left_reg);
-        Ok(Instruction::new(word, def))
+        let result_reg = fitted!(defs::SUBDMAREGi, 0, result_reg);
+        let right_imm6 = fitted!(defs::SUBDMAREGi, 1, right_imm6);
+        let left_reg = fitted!(defs::SUBDMAREGi, 2, left_reg);
+        Ok(typed::subdmare_gi(result_reg, right_imm6, left_reg))
     }
 
     /// `MULDMAREG`.
@@ -8929,39 +6183,10 @@ pub mod encode {
         right_reg: u32,
         left_reg: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::MULDMAREG;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(result_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: result_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(result_reg);
-        let f = def.fields()[1];
-        if !f.fits(right_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: right_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(right_reg);
-        let f = def.fields()[2];
-        if !f.fits(left_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: left_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(left_reg);
-        Ok(Instruction::new(word, def))
+        let result_reg = fitted!(defs::MULDMAREG, 0, result_reg);
+        let right_reg = fitted!(defs::MULDMAREG, 1, right_reg);
+        let left_reg = fitted!(defs::MULDMAREG, 2, left_reg);
+        Ok(typed::muldmareg(result_reg, right_reg, left_reg))
     }
 
     /// `MULDMAREGi`.
@@ -8970,39 +6195,10 @@ pub mod encode {
         right_imm6: u32,
         left_reg: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::MULDMAREGi;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(result_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: result_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(result_reg);
-        let f = def.fields()[1];
-        if !f.fits(right_imm6) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: right_imm6,
-                width: f.width(),
-            });
-        }
-        word |= f.place(right_imm6);
-        let f = def.fields()[2];
-        if !f.fits(left_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: left_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(left_reg);
-        Ok(Instruction::new(word, def))
+        let result_reg = fitted!(defs::MULDMAREGi, 0, result_reg);
+        let right_imm6 = fitted!(defs::MULDMAREGi, 1, right_imm6);
+        let left_reg = fitted!(defs::MULDMAREGi, 2, left_reg);
+        Ok(typed::muldmare_gi(result_reg, right_imm6, left_reg))
     }
 
     /// `BITWOPDMAREG`.
@@ -9012,49 +6208,11 @@ pub mod encode {
         right_reg: u32,
         left_reg: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::BITWOPDMAREG;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(mode) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mode,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mode);
-        let f = def.fields()[1];
-        if !f.fits(result_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: result_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(result_reg);
-        let f = def.fields()[2];
-        if !f.fits(right_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: right_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(right_reg);
-        let f = def.fields()[3];
-        if !f.fits(left_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: left_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(left_reg);
-        Ok(Instruction::new(word, def))
+        let mode = fitted!(defs::BITWOPDMAREG, 0, mode);
+        let result_reg = fitted!(defs::BITWOPDMAREG, 1, result_reg);
+        let right_reg = fitted!(defs::BITWOPDMAREG, 2, right_reg);
+        let left_reg = fitted!(defs::BITWOPDMAREG, 3, left_reg);
+        Ok(typed::bitwopdmareg(mode, result_reg, right_reg, left_reg))
     }
 
     /// `BITWOPDMAREGi`.
@@ -9064,49 +6222,13 @@ pub mod encode {
         right_imm6: u32,
         left_reg: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::BITWOPDMAREGi;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(mode) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mode,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mode);
-        let f = def.fields()[1];
-        if !f.fits(result_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: result_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(result_reg);
-        let f = def.fields()[2];
-        if !f.fits(right_imm6) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: right_imm6,
-                width: f.width(),
-            });
-        }
-        word |= f.place(right_imm6);
-        let f = def.fields()[3];
-        if !f.fits(left_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: left_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(left_reg);
-        Ok(Instruction::new(word, def))
+        let mode = fitted!(defs::BITWOPDMAREGi, 0, mode);
+        let result_reg = fitted!(defs::BITWOPDMAREGi, 1, result_reg);
+        let right_imm6 = fitted!(defs::BITWOPDMAREGi, 2, right_imm6);
+        let left_reg = fitted!(defs::BITWOPDMAREGi, 3, left_reg);
+        Ok(typed::bitwopdmare_gi(
+            mode, result_reg, right_imm6, left_reg,
+        ))
     }
 
     /// `SHIFTDMAREG`.
@@ -9116,49 +6238,11 @@ pub mod encode {
         right_reg: u32,
         left_reg: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SHIFTDMAREG;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(mode) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mode,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mode);
-        let f = def.fields()[1];
-        if !f.fits(result_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: result_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(result_reg);
-        let f = def.fields()[2];
-        if !f.fits(right_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: right_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(right_reg);
-        let f = def.fields()[3];
-        if !f.fits(left_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: left_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(left_reg);
-        Ok(Instruction::new(word, def))
+        let mode = fitted!(defs::SHIFTDMAREG, 0, mode);
+        let result_reg = fitted!(defs::SHIFTDMAREG, 1, result_reg);
+        let right_reg = fitted!(defs::SHIFTDMAREG, 2, right_reg);
+        let left_reg = fitted!(defs::SHIFTDMAREG, 3, left_reg);
+        Ok(typed::shiftdmareg(mode, result_reg, right_reg, left_reg))
     }
 
     /// `SHIFTDMAREGi`.
@@ -9168,49 +6252,11 @@ pub mod encode {
         right_imm5: u32,
         left_reg: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SHIFTDMAREGi;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(mode) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mode,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mode);
-        let f = def.fields()[1];
-        if !f.fits(result_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: result_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(result_reg);
-        let f = def.fields()[2];
-        if !f.fits(right_imm5) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: right_imm5,
-                width: f.width(),
-            });
-        }
-        word |= f.place(right_imm5);
-        let f = def.fields()[3];
-        if !f.fits(left_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: left_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(left_reg);
-        Ok(Instruction::new(word, def))
+        let mode = fitted!(defs::SHIFTDMAREGi, 0, mode);
+        let result_reg = fitted!(defs::SHIFTDMAREGi, 1, result_reg);
+        let right_imm5 = fitted!(defs::SHIFTDMAREGi, 2, right_imm5);
+        let left_reg = fitted!(defs::SHIFTDMAREGi, 3, left_reg);
+        Ok(typed::shiftdmare_gi(mode, result_reg, right_imm5, left_reg))
     }
 
     /// `CMPDMAREG`.
@@ -9220,49 +6266,11 @@ pub mod encode {
         right_reg: u32,
         left_reg: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::CMPDMAREG;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(mode) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mode,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mode);
-        let f = def.fields()[1];
-        if !f.fits(result_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: result_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(result_reg);
-        let f = def.fields()[2];
-        if !f.fits(right_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: right_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(right_reg);
-        let f = def.fields()[3];
-        if !f.fits(left_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: left_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(left_reg);
-        Ok(Instruction::new(word, def))
+        let mode = fitted!(defs::CMPDMAREG, 0, mode);
+        let result_reg = fitted!(defs::CMPDMAREG, 1, result_reg);
+        let right_reg = fitted!(defs::CMPDMAREG, 2, right_reg);
+        let left_reg = fitted!(defs::CMPDMAREG, 3, left_reg);
+        Ok(typed::cmpdmareg(mode, result_reg, right_reg, left_reg))
     }
 
     /// `CMPDMAREGi`.
@@ -9272,83 +6280,23 @@ pub mod encode {
         right_imm6: u32,
         left_reg: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::CMPDMAREGi;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(mode) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mode,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mode);
-        let f = def.fields()[1];
-        if !f.fits(result_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: result_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(result_reg);
-        let f = def.fields()[2];
-        if !f.fits(right_imm6) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: right_imm6,
-                width: f.width(),
-            });
-        }
-        word |= f.place(right_imm6);
-        let f = def.fields()[3];
-        if !f.fits(left_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: left_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(left_reg);
-        Ok(Instruction::new(word, def))
+        let mode = fitted!(defs::CMPDMAREGi, 0, mode);
+        let result_reg = fitted!(defs::CMPDMAREGi, 1, result_reg);
+        let right_imm6 = fitted!(defs::CMPDMAREGi, 2, right_imm6);
+        let left_reg = fitted!(defs::CMPDMAREGi, 3, left_reg);
+        Ok(typed::cmpdmare_gi(mode, result_reg, right_imm6, left_reg))
     }
 
     /// `ATGETM`.
     pub const fn atgetm(index: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::ATGETM;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(index) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: index,
-                width: f.width(),
-            });
-        }
-        word |= f.place(index);
-        Ok(Instruction::new(word, def))
+        let index = fitted!(defs::ATGETM, 0, index);
+        Ok(typed::atgetm(index))
     }
 
     /// `ATRELM`.
     pub const fn atrelm(index: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::ATRELM;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(index) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: index,
-                width: f.width(),
-            });
-        }
-        word |= f.place(index);
-        Ok(Instruction::new(word, def))
+        let index = fitted!(defs::ATRELM, 0, index);
+        Ok(typed::atrelm(index))
     }
 
     /// `ATINCGET`.
@@ -9358,49 +6306,11 @@ pub mod encode {
         in_out_reg: u32,
         addr_reg: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::ATINCGET;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(int_width) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: int_width,
-                width: f.width(),
-            });
-        }
-        word |= f.place(int_width);
-        let f = def.fields()[1];
-        if !f.fits(ofs) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: ofs,
-                width: f.width(),
-            });
-        }
-        word |= f.place(ofs);
-        let f = def.fields()[2];
-        if !f.fits(in_out_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: in_out_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(in_out_reg);
-        let f = def.fields()[3];
-        if !f.fits(addr_reg) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: addr_reg,
-                width: f.width(),
-            });
-        }
-        word |= f.place(addr_reg);
-        Ok(Instruction::new(word, def))
+        let int_width = fitted!(defs::ATINCGET, 0, int_width);
+        let ofs = fitted!(defs::ATINCGET, 1, ofs);
+        let in_out_reg = fitted!(defs::ATINCGET, 2, in_out_reg);
+        let addr_reg = fitted!(defs::ATINCGET, 3, addr_reg);
+        Ok(typed::atincget(int_width, ofs, in_out_reg, addr_reg))
     }
 
     /// `ATINCGETPTR`, built field by field.
@@ -9458,70 +6368,23 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Atincgetptr, EncodeError> {
+            Ok(typed::Atincgetptr {
+                no_incr: fitted!(defs::ATINCGETPTR, 0, self.no_incr),
+                incr_log2: fitted!(defs::ATINCGETPTR, 1, self.incr_log2),
+                int_width: fitted!(defs::ATINCGETPTR, 2, self.int_width),
+                ofs: fitted!(defs::ATINCGETPTR, 3, self.ofs),
+                result_reg: fitted!(defs::ATINCGETPTR, 4, self.result_reg),
+                addr_reg: fitted!(defs::ATINCGETPTR, 5, self.addr_reg),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::ATINCGETPTR;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.no_incr) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.no_incr,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.no_incr);
-            let f = def.fields()[1];
-            if !f.fits(self.incr_log2) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.incr_log2,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.incr_log2);
-            let f = def.fields()[2];
-            if !f.fits(self.int_width) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.int_width,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.int_width);
-            let f = def.fields()[3];
-            if !f.fits(self.ofs) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.ofs,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.ofs);
-            let f = def.fields()[4];
-            if !f.fits(self.result_reg) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.result_reg,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.result_reg);
-            let f = def.fields()[5];
-            if !f.fits(self.addr_reg) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_reg,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_reg);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -9532,49 +6395,11 @@ pub mod encode {
         addr_mod: u32,
         imm10: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPLOAD;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[1];
-        if !f.fits(mod0) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod0,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod0);
-        let f = def.fields()[2];
-        if !f.fits(addr_mod) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: addr_mod,
-                width: f.width(),
-            });
-        }
-        word |= f.place(addr_mod);
-        let f = def.fields()[3];
-        if !f.fits(imm10) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: imm10,
-                width: f.width(),
-            });
-        }
-        word |= f.place(imm10);
-        Ok(Instruction::new(word, def))
+        let vd = fitted!(defs::SFPLOAD, 0, vd);
+        let mod0 = fitted!(defs::SFPLOAD, 1, mod0);
+        let addr_mod = fitted!(defs::SFPLOAD, 2, addr_mod);
+        let imm10 = fitted!(defs::SFPLOAD, 3, imm10);
+        Ok(typed::sfpload(vd, mod0, addr_mod, imm10))
     }
 
     /// `SFPLOADMACRO_BH`, built field by field.
@@ -9632,70 +6457,23 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Sfploadmacro, EncodeError> {
+            Ok(typed::Sfploadmacro {
+                macro_index: fitted!(defs::SFPLOADMACRO, 0, self.macro_index),
+                vd_lo: fitted!(defs::SFPLOADMACRO, 1, self.vd_lo),
+                mod0: fitted!(defs::SFPLOADMACRO, 2, self.mod0),
+                addr_mod: fitted!(defs::SFPLOADMACRO, 3, self.addr_mod),
+                imm9: fitted!(defs::SFPLOADMACRO, 4, self.imm9),
+                vd_hi: fitted!(defs::SFPLOADMACRO, 5, self.vd_hi),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::SFPLOADMACRO;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.macro_index) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.macro_index,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.macro_index);
-            let f = def.fields()[1];
-            if !f.fits(self.vd_lo) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.vd_lo,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.vd_lo);
-            let f = def.fields()[2];
-            if !f.fits(self.mod0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.mod0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.mod0);
-            let f = def.fields()[3];
-            if !f.fits(self.addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mod);
-            let f = def.fields()[4];
-            if !f.fits(self.imm9) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.imm9,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.imm9);
-            let f = def.fields()[5];
-            if !f.fits(self.vd_hi) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.vd_hi,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.vd_hi);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -9706,140 +6484,33 @@ pub mod encode {
         addr_mod: u32,
         imm10: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPSTORE;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[1];
-        if !f.fits(mod0) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod0,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod0);
-        let f = def.fields()[2];
-        if !f.fits(addr_mod) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: addr_mod,
-                width: f.width(),
-            });
-        }
-        word |= f.place(addr_mod);
-        let f = def.fields()[3];
-        if !f.fits(imm10) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: imm10,
-                width: f.width(),
-            });
-        }
-        word |= f.place(imm10);
-        Ok(Instruction::new(word, def))
+        let vd = fitted!(defs::SFPSTORE, 0, vd);
+        let mod0 = fitted!(defs::SFPSTORE, 1, mod0);
+        let addr_mod = fitted!(defs::SFPSTORE, 2, addr_mod);
+        let imm10 = fitted!(defs::SFPSTORE, 3, imm10);
+        Ok(typed::sfpstore(vd, mod0, addr_mod, imm10))
     }
 
     /// `MOP`.
     pub const fn mop(template: u32, count1: u32, mask_lo: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::MOP;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(template) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: template,
-                width: f.width(),
-            });
-        }
-        word |= f.place(template);
-        let f = def.fields()[1];
-        if !f.fits(count1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: count1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(count1);
-        let f = def.fields()[2];
-        if !f.fits(mask_lo) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mask_lo,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mask_lo);
-        Ok(Instruction::new(word, def))
+        let template = fitted!(defs::MOP, 0, template);
+        let count1 = fitted!(defs::MOP, 1, count1);
+        let mask_lo = fitted!(defs::MOP, 2, mask_lo);
+        Ok(typed::mop(template, count1, mask_lo))
     }
 
     /// `MOP_CFG`.
     pub const fn mop_cfg(mask_hi: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::MOP_CFG;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(mask_hi) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mask_hi,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mask_hi);
-        Ok(Instruction::new(word, def))
+        let mask_hi = fitted!(defs::MOP_CFG, 0, mask_hi);
+        Ok(typed::mop_cfg(mask_hi))
     }
 
     /// `SFPLOADI`.
     pub const fn sfploadi(vd: u32, mod0: u32, imm16: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPLOADI;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[1];
-        if !f.fits(mod0) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod0,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod0);
-        let f = def.fields()[2];
-        if !f.fits(imm16) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: imm16,
-                width: f.width(),
-            });
-        }
-        word |= f.place(imm16);
-        Ok(Instruction::new(word, def))
+        let vd = fitted!(defs::SFPLOADI, 0, vd);
+        let mod0 = fitted!(defs::SFPLOADI, 1, mod0);
+        let imm16 = fitted!(defs::SFPLOADI, 2, imm16);
+        Ok(typed::sfploadi(vd, mod0, imm16))
     }
 
     /// `SFPIADD`.
@@ -9849,123 +6520,27 @@ pub mod encode {
         vd: u32,
         mod1: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPIADD;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(imm12) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: imm12,
-                width: f.width(),
-            });
-        }
-        word |= f.place(imm12);
-        let f = def.fields()[1];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[2];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[3];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let imm12 = fitted!(defs::SFPIADD, 0, imm12);
+        let vc = fitted!(defs::SFPIADD, 1, vc);
+        let vd = fitted!(defs::SFPIADD, 2, vd);
+        let mod1 = fitted!(defs::SFPIADD, 3, mod1);
+        Ok(typed::sfpiadd(imm12, vc, vd, mod1))
     }
 
     /// `SFPSWAP`.
     pub const fn sfpswap(vc: u32, vd: u32, mod1: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPSWAP;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[1];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[2];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let vc = fitted!(defs::SFPSWAP, 0, vc);
+        let vd = fitted!(defs::SFPSWAP, 1, vd);
+        let mod1 = fitted!(defs::SFPSWAP, 2, mod1);
+        Ok(typed::sfpswap(vc, vd, mod1))
     }
 
     /// `SFPCONFIG`.
     pub const fn sfpconfig(imm16: u32, vd: u32, mod1: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPCONFIG;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(imm16) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: imm16,
-                width: f.width(),
-            });
-        }
-        word |= f.place(imm16);
-        let f = def.fields()[1];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[2];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let imm16 = fitted!(defs::SFPCONFIG, 0, imm16);
+        let vd = fitted!(defs::SFPCONFIG, 1, vd);
+        let mod1 = fitted!(defs::SFPCONFIG, 2, mod1);
+        Ok(typed::sfpconfig(imm16, vd, mod1))
     }
 
     /// `SFPMAD`, built field by field.
@@ -10016,60 +6591,22 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Sfpmad, EncodeError> {
+            Ok(typed::Sfpmad {
+                va: fitted!(defs::SFPMAD, 0, self.va),
+                vb: fitted!(defs::SFPMAD, 1, self.vb),
+                vc: fitted!(defs::SFPMAD, 2, self.vc),
+                vd: fitted!(defs::SFPMAD, 3, self.vd),
+                mod1: fitted!(defs::SFPMAD, 4, self.mod1),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::SFPMAD;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.va) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.va,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.va);
-            let f = def.fields()[1];
-            if !f.fits(self.vb) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.vb,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.vb);
-            let f = def.fields()[2];
-            if !f.fits(self.vc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.vc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.vc);
-            let f = def.fields()[3];
-            if !f.fits(self.vd) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.vd,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.vd);
-            let f = def.fields()[4];
-            if !f.fits(self.mod1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.mod1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.mod1);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -10121,60 +6658,22 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Sfpadd, EncodeError> {
+            Ok(typed::Sfpadd {
+                va: fitted!(defs::SFPADD, 0, self.va),
+                vb: fitted!(defs::SFPADD, 1, self.vb),
+                vc: fitted!(defs::SFPADD, 2, self.vc),
+                vd: fitted!(defs::SFPADD, 3, self.vd),
+                mod1: fitted!(defs::SFPADD, 4, self.mod1),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::SFPADD;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.va) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.va,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.va);
-            let f = def.fields()[1];
-            if !f.fits(self.vb) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.vb,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.vb);
-            let f = def.fields()[2];
-            if !f.fits(self.vc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.vc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.vc);
-            let f = def.fields()[3];
-            if !f.fits(self.vd) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.vd,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.vd);
-            let f = def.fields()[4];
-            if !f.fits(self.mod1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.mod1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.mod1);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -10226,162 +6725,46 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Sfpmul, EncodeError> {
+            Ok(typed::Sfpmul {
+                va: fitted!(defs::SFPMUL, 0, self.va),
+                vb: fitted!(defs::SFPMUL, 1, self.vb),
+                vc: fitted!(defs::SFPMUL, 2, self.vc),
+                vd: fitted!(defs::SFPMUL, 3, self.vd),
+                mod1: fitted!(defs::SFPMUL, 4, self.mod1),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::SFPMUL;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.va) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.va,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.va);
-            let f = def.fields()[1];
-            if !f.fits(self.vb) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.vb,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.vb);
-            let f = def.fields()[2];
-            if !f.fits(self.vc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.vc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.vc);
-            let f = def.fields()[3];
-            if !f.fits(self.vd) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.vd,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.vd);
-            let f = def.fields()[4];
-            if !f.fits(self.mod1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.mod1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.mod1);
-            Ok(Instruction::new(word, def))
         }
     }
 
     /// `SFPLUT`.
     pub const fn sfplut(vd: u32, mod0: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPLUT;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[1];
-        if !f.fits(mod0) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod0,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod0);
-        Ok(Instruction::new(word, def))
+        let vd = fitted!(defs::SFPLUT, 0, vd);
+        let mod0 = fitted!(defs::SFPLUT, 1, mod0);
+        Ok(typed::sfplut(vd, mod0))
     }
 
     /// `SFPMULI`.
     pub const fn sfpmuli(imm16: u32, vd: u32, mod1: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPMULI;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(imm16) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: imm16,
-                width: f.width(),
-            });
-        }
-        word |= f.place(imm16);
-        let f = def.fields()[1];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[2];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let imm16 = fitted!(defs::SFPMULI, 0, imm16);
+        let vd = fitted!(defs::SFPMULI, 1, vd);
+        let mod1 = fitted!(defs::SFPMULI, 2, mod1);
+        Ok(typed::sfpmuli(imm16, vd, mod1))
     }
 
     /// `SFPADDI`.
     pub const fn sfpaddi(imm16: u32, vd: u32, mod1: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPADDI;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(imm16) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: imm16,
-                width: f.width(),
-            });
-        }
-        word |= f.place(imm16);
-        let f = def.fields()[1];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[2];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let imm16 = fitted!(defs::SFPADDI, 0, imm16);
+        let vd = fitted!(defs::SFPADDI, 1, vd);
+        let mod1 = fitted!(defs::SFPADDI, 2, mod1);
+        Ok(typed::sfpaddi(imm16, vd, mod1))
     }
 
     /// `SFPDIVP2`.
@@ -10391,123 +6774,27 @@ pub mod encode {
         vd: u32,
         mod1: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPDIVP2;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(imm8) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: imm8,
-                width: f.width(),
-            });
-        }
-        word |= f.place(imm8);
-        let f = def.fields()[1];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[2];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[3];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let imm8 = fitted!(defs::SFPDIVP2, 0, imm8);
+        let vc = fitted!(defs::SFPDIVP2, 1, vc);
+        let vd = fitted!(defs::SFPDIVP2, 2, vd);
+        let mod1 = fitted!(defs::SFPDIVP2, 3, mod1);
+        Ok(typed::sfpdivp2(imm8, vc, vd, mod1))
     }
 
     /// `SFPEXEXP`.
     pub const fn sfpexexp(vc: u32, vd: u32, mod1: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPEXEXP;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[1];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[2];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let vc = fitted!(defs::SFPEXEXP, 0, vc);
+        let vd = fitted!(defs::SFPEXEXP, 1, vd);
+        let mod1 = fitted!(defs::SFPEXEXP, 2, mod1);
+        Ok(typed::sfpexexp(vc, vd, mod1))
     }
 
     /// `SFPEXMAN`.
     pub const fn sfpexman(vc: u32, vd: u32, mod1: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPEXMAN;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[1];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[2];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let vc = fitted!(defs::SFPEXMAN, 0, vc);
+        let vd = fitted!(defs::SFPEXMAN, 1, vd);
+        let mod1 = fitted!(defs::SFPEXMAN, 2, mod1);
+        Ok(typed::sfpexman(vc, vd, mod1))
     }
 
     /// `SFPSHFT`.
@@ -10517,49 +6804,11 @@ pub mod encode {
         vd: u32,
         mod1: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPSHFT;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(imm12) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: imm12,
-                width: f.width(),
-            });
-        }
-        word |= f.place(imm12);
-        let f = def.fields()[1];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[2];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[3];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let imm12 = fitted!(defs::SFPSHFT, 0, imm12);
+        let vc = fitted!(defs::SFPSHFT, 1, vc);
+        let vd = fitted!(defs::SFPSHFT, 2, vd);
+        let mod1 = fitted!(defs::SFPSHFT, 3, mod1);
+        Ok(typed::sfpshft(imm12, vc, vd, mod1))
     }
 
     /// `SFPSETCC`.
@@ -10569,281 +6818,60 @@ pub mod encode {
         vd: u32,
         mod1: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPSETCC;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(imm1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: imm1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(imm1);
-        let f = def.fields()[1];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[2];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[3];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let imm1 = fitted!(defs::SFPSETCC, 0, imm1);
+        let vc = fitted!(defs::SFPSETCC, 1, vc);
+        let vd = fitted!(defs::SFPSETCC, 2, vd);
+        let mod1 = fitted!(defs::SFPSETCC, 3, mod1);
+        Ok(typed::sfpsetcc(imm1, vc, vd, mod1))
     }
 
     /// `SFPMOV`.
     pub const fn sfpmov(vc: u32, vd: u32, mod1: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPMOV;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[1];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[2];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let vc = fitted!(defs::SFPMOV, 0, vc);
+        let vd = fitted!(defs::SFPMOV, 1, vd);
+        let mod1 = fitted!(defs::SFPMOV, 2, mod1);
+        Ok(typed::sfpmov(vc, vd, mod1))
     }
 
     /// `SFPABS`.
     pub const fn sfpabs(vc: u32, vd: u32, mod1: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPABS;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[1];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[2];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let vc = fitted!(defs::SFPABS, 0, vc);
+        let vd = fitted!(defs::SFPABS, 1, vd);
+        let mod1 = fitted!(defs::SFPABS, 2, mod1);
+        Ok(typed::sfpabs(vc, vd, mod1))
     }
 
     /// `SFPAND_BH`.
     pub const fn sfpand(vb: u32, vc: u32, vd: u32, mod1: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPAND;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vb) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vb,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vb);
-        let f = def.fields()[1];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[2];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[3];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let vb = fitted!(defs::SFPAND, 0, vb);
+        let vc = fitted!(defs::SFPAND, 1, vc);
+        let vd = fitted!(defs::SFPAND, 2, vd);
+        let mod1 = fitted!(defs::SFPAND, 3, mod1);
+        Ok(typed::sfpand(vb, vc, vd, mod1))
     }
 
     /// `SFPOR_BH`.
     pub const fn sfpor(vb: u32, vc: u32, vd: u32, mod1: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPOR;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vb) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vb,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vb);
-        let f = def.fields()[1];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[2];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[3];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let vb = fitted!(defs::SFPOR, 0, vb);
+        let vc = fitted!(defs::SFPOR, 1, vc);
+        let vd = fitted!(defs::SFPOR, 2, vd);
+        let mod1 = fitted!(defs::SFPOR, 3, mod1);
+        Ok(typed::sfpor(vb, vc, vd, mod1))
     }
 
     /// `SFPNOT`.
     pub const fn sfpnot(vc: u32, vd: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPNOT;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[1];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        Ok(Instruction::new(word, def))
+        let vc = fitted!(defs::SFPNOT, 0, vc);
+        let vd = fitted!(defs::SFPNOT, 1, vd);
+        Ok(typed::sfpnot(vc, vd))
     }
 
     /// `SFPLZ`.
     pub const fn sfplz(vc: u32, vd: u32, mod1: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPLZ;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[1];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[2];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let vc = fitted!(defs::SFPLZ, 0, vc);
+        let vd = fitted!(defs::SFPLZ, 1, vd);
+        let mod1 = fitted!(defs::SFPLZ, 2, mod1);
+        Ok(typed::sfplz(vc, vd, mod1))
     }
 
     /// `SFPSETEXP`.
@@ -10853,49 +6881,11 @@ pub mod encode {
         vd: u32,
         mod1: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPSETEXP;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(imm8) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: imm8,
-                width: f.width(),
-            });
-        }
-        word |= f.place(imm8);
-        let f = def.fields()[1];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[2];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[3];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let imm8 = fitted!(defs::SFPSETEXP, 0, imm8);
+        let vc = fitted!(defs::SFPSETEXP, 1, vc);
+        let vd = fitted!(defs::SFPSETEXP, 2, vd);
+        let mod1 = fitted!(defs::SFPSETEXP, 3, mod1);
+        Ok(typed::sfpsetexp(imm8, vc, vd, mod1))
     }
 
     /// `SFPSETMAN`.
@@ -10905,103 +6895,25 @@ pub mod encode {
         vd: u32,
         mod1: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPSETMAN;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(imm12) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: imm12,
-                width: f.width(),
-            });
-        }
-        word |= f.place(imm12);
-        let f = def.fields()[1];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[2];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[3];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let imm12 = fitted!(defs::SFPSETMAN, 0, imm12);
+        let vc = fitted!(defs::SFPSETMAN, 1, vc);
+        let vd = fitted!(defs::SFPSETMAN, 2, vd);
+        let mod1 = fitted!(defs::SFPSETMAN, 3, mod1);
+        Ok(typed::sfpsetman(imm12, vc, vd, mod1))
     }
 
     /// `SFPPUSHC_BH`.
     pub const fn sfppushc(vd: u32, mod1: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPPUSHC;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[1];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let vd = fitted!(defs::SFPPUSHC, 0, vd);
+        let mod1 = fitted!(defs::SFPPUSHC, 1, mod1);
+        Ok(typed::sfppushc(vd, mod1))
     }
 
     /// `SFPPOPC`.
     pub const fn sfppopc(vd: u32, mod1: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPPOPC;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[1];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let vd = fitted!(defs::SFPPOPC, 0, vd);
+        let mod1 = fitted!(defs::SFPPOPC, 1, mod1);
+        Ok(typed::sfppopc(vd, mod1))
     }
 
     /// `SFPSETSGN`.
@@ -11011,147 +6923,38 @@ pub mod encode {
         vd: u32,
         mod1: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPSETSGN;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(imm1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: imm1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(imm1);
-        let f = def.fields()[1];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[2];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[3];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let imm1 = fitted!(defs::SFPSETSGN, 0, imm1);
+        let vc = fitted!(defs::SFPSETSGN, 1, vc);
+        let vd = fitted!(defs::SFPSETSGN, 2, vd);
+        let mod1 = fitted!(defs::SFPSETSGN, 3, mod1);
+        Ok(typed::sfpsetsgn(imm1, vc, vd, mod1))
     }
 
     /// `SFPENCC`.
     pub const fn sfpencc(imm2: u32, vd: u32, mod1: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPENCC;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(imm2) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: imm2,
-                width: f.width(),
-            });
-        }
-        word |= f.place(imm2);
-        let f = def.fields()[1];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[2];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let imm2 = fitted!(defs::SFPENCC, 0, imm2);
+        let vd = fitted!(defs::SFPENCC, 1, vd);
+        let mod1 = fitted!(defs::SFPENCC, 2, mod1);
+        Ok(typed::sfpencc(imm2, vd, mod1))
     }
 
     /// `SFPCOMPC`.
     pub const fn sfpcompc(vd: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPCOMPC;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        Ok(Instruction::new(word, def))
+        let vd = fitted!(defs::SFPCOMPC, 0, vd);
+        Ok(typed::sfpcompc(vd))
     }
 
     /// `SFPTRANSP`.
     pub const fn sfptransp(vd: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPTRANSP;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        Ok(Instruction::new(word, def))
+        let vd = fitted!(defs::SFPTRANSP, 0, vd);
+        Ok(typed::sfptransp(vd))
     }
 
     /// `SFPXOR`.
     pub const fn sfpxor(vc: u32, vd: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPXOR;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[1];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        Ok(Instruction::new(word, def))
+        let vc = fitted!(defs::SFPXOR, 0, vc);
+        let vd = fitted!(defs::SFPXOR, 1, vd);
+        Ok(typed::sfpxor(vc, vd))
     }
 
     /// `SFPSTOCHRND_BH`, built field by field.
@@ -11202,60 +7005,22 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Sfpstochrnd, EncodeError> {
+            Ok(typed::Sfpstochrnd {
+                rounding_mode: fitted!(defs::SFPSTOCHRND, 0, self.rounding_mode),
+                vb: fitted!(defs::SFPSTOCHRND, 1, self.vb),
+                vc: fitted!(defs::SFPSTOCHRND, 2, self.vc),
+                vd: fitted!(defs::SFPSTOCHRND, 3, self.vd),
+                mod1: fitted!(defs::SFPSTOCHRND, 4, self.mod1),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::SFPSTOCHRND;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.rounding_mode) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.rounding_mode,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.rounding_mode);
-            let f = def.fields()[1];
-            if !f.fits(self.vb) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.vb,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.vb);
-            let f = def.fields()[2];
-            if !f.fits(self.vc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.vc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.vc);
-            let f = def.fields()[3];
-            if !f.fits(self.vd) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.vd,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.vd);
-            let f = def.fields()[4];
-            if !f.fits(self.mod1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.mod1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.mod1);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -11321,199 +7086,54 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::SfpstochrnDi, EncodeError> {
+            Ok(typed::SfpstochrnDi {
+                rounding_mode: fitted!(defs::SFPSTOCHRNDi, 0, self.rounding_mode),
+                imm5: fitted!(defs::SFPSTOCHRNDi, 1, self.imm5),
+                vb: fitted!(defs::SFPSTOCHRNDi, 2, self.vb),
+                vc: fitted!(defs::SFPSTOCHRNDi, 3, self.vc),
+                vd: fitted!(defs::SFPSTOCHRNDi, 4, self.vd),
+                use_imm5: fitted!(defs::SFPSTOCHRNDi, 5, self.use_imm5),
+                mod1: fitted!(defs::SFPSTOCHRNDi, 6, self.mod1),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::SFPSTOCHRNDi;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.rounding_mode) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.rounding_mode,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.rounding_mode);
-            let f = def.fields()[1];
-            if !f.fits(self.imm5) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.imm5,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.imm5);
-            let f = def.fields()[2];
-            if !f.fits(self.vb) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.vb,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.vb);
-            let f = def.fields()[3];
-            if !f.fits(self.vc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.vc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.vc);
-            let f = def.fields()[4];
-            if !f.fits(self.vd) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.vd,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.vd);
-            let f = def.fields()[5];
-            if !f.fits(self.use_imm5) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.use_imm5,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.use_imm5);
-            let f = def.fields()[6];
-            if !f.fits(self.mod1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.mod1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.mod1);
-            Ok(Instruction::new(word, def))
         }
     }
 
     /// `SFPNOP`.
     pub const fn sfpnop() -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPNOP;
-        let word = def.skeleton();
-        Ok(Instruction::new(word, def))
+        Ok(typed::sfpnop())
     }
 
     /// `SFPCAST`.
     pub const fn sfpcast(vc: u32, vd: u32, mod1: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPCAST;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[1];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[2];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let vc = fitted!(defs::SFPCAST, 0, vc);
+        let vd = fitted!(defs::SFPCAST, 1, vd);
+        let mod1 = fitted!(defs::SFPCAST, 2, mod1);
+        Ok(typed::sfpcast(vc, vd, mod1))
     }
 
     /// `SFPLE`.
     pub const fn sfple(vc: u32, vd: u32, mod1: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPLE;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[1];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[2];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let vc = fitted!(defs::SFPLE, 0, vc);
+        let vd = fitted!(defs::SFPLE, 1, vd);
+        let mod1 = fitted!(defs::SFPLE, 2, mod1);
+        Ok(typed::sfple(vc, vd, mod1))
     }
 
     /// `SFPGT`.
     pub const fn sfpgt(vc: u32, vd: u32, mod1: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPGT;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[1];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[2];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let vc = fitted!(defs::SFPGT, 0, vc);
+        let vd = fitted!(defs::SFPGT, 1, vd);
+        let mod1 = fitted!(defs::SFPGT, 2, mod1);
+        Ok(typed::sfpgt(vc, vd, mod1))
     }
 
     /// `SFPMUL24`, built field by field.
@@ -11564,60 +7184,22 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::Sfpmul24, EncodeError> {
+            Ok(typed::Sfpmul24 {
+                va: fitted!(defs::SFPMUL24, 0, self.va),
+                vb: fitted!(defs::SFPMUL24, 1, self.vb),
+                vc: fitted!(defs::SFPMUL24, 2, self.vc),
+                vd: fitted!(defs::SFPMUL24, 3, self.vd),
+                mod1: fitted!(defs::SFPMUL24, 4, self.mod1),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::SFPMUL24;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.va) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.va,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.va);
-            let f = def.fields()[1];
-            if !f.fits(self.vb) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.vb,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.vb);
-            let f = def.fields()[2];
-            if !f.fits(self.vc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.vc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.vc);
-            let f = def.fields()[3];
-            if !f.fits(self.vd) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.vd,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.vd);
-            let f = def.fields()[4];
-            if !f.fits(self.mod1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.mod1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.mod1);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -11628,49 +7210,11 @@ pub mod encode {
         vd: u32,
         mod1: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::SFPARECIP;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(vb) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vb,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vb);
-        let f = def.fields()[1];
-        if !f.fits(vc) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vc,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vc);
-        let f = def.fields()[2];
-        if !f.fits(vd) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: vd,
-                width: f.width(),
-            });
-        }
-        word |= f.place(vd);
-        let f = def.fields()[3];
-        if !f.fits(mod1) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: mod1,
-                width: f.width(),
-            });
-        }
-        word |= f.place(mod1);
-        Ok(Instruction::new(word, def))
+        let vb = fitted!(defs::SFPARECIP, 0, vb);
+        let vc = fitted!(defs::SFPARECIP, 1, vc);
+        let vd = fitted!(defs::SFPARECIP, 2, vd);
+        let mod1 = fitted!(defs::SFPARECIP, 3, mod1);
+        Ok(typed::sfparecip(vb, vc, vd, mod1))
     }
 
     /// `UNPACR_Regular`, built field by field.
@@ -11770,130 +7314,29 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::UnpacrRegular, EncodeError> {
+            Ok(typed::UnpacrRegular {
+                which_unpacker: fitted!(defs::UNPACR_Regular, 0, self.which_unpacker),
+                ch1_y_inc: fitted!(defs::UNPACR_Regular, 1, self.ch1_y_inc),
+                ch1_z_inc: fitted!(defs::UNPACR_Regular, 2, self.ch1_z_inc),
+                ch0_y_inc: fitted!(defs::UNPACR_Regular, 3, self.ch0_y_inc),
+                ch0_z_inc: fitted!(defs::UNPACR_Regular, 4, self.ch0_z_inc),
+                context_number: fitted!(defs::UNPACR_Regular, 5, self.context_number),
+                context_adc: fitted!(defs::UNPACR_Regular, 6, self.context_adc),
+                multi_context_mode: fitted!(defs::UNPACR_Regular, 7, self.multi_context_mode),
+                flip_src: fitted!(defs::UNPACR_Regular, 8, self.flip_src),
+                all_datums_are_zero: fitted!(defs::UNPACR_Regular, 9, self.all_datums_are_zero),
+                use_context_counter: fitted!(defs::UNPACR_Regular, 10, self.use_context_counter),
+                row_search: fitted!(defs::UNPACR_Regular, 11, self.row_search),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::UNPACR_Regular;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.which_unpacker) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.which_unpacker,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.which_unpacker);
-            let f = def.fields()[1];
-            if !f.fits(self.ch1_y_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.ch1_y_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.ch1_y_inc);
-            let f = def.fields()[2];
-            if !f.fits(self.ch1_z_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.ch1_z_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.ch1_z_inc);
-            let f = def.fields()[3];
-            if !f.fits(self.ch0_y_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.ch0_y_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.ch0_y_inc);
-            let f = def.fields()[4];
-            if !f.fits(self.ch0_z_inc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.ch0_z_inc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.ch0_z_inc);
-            let f = def.fields()[5];
-            if !f.fits(self.context_number) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.context_number,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.context_number);
-            let f = def.fields()[6];
-            if !f.fits(self.context_adc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.context_adc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.context_adc);
-            let f = def.fields()[7];
-            if !f.fits(self.multi_context_mode) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.multi_context_mode,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.multi_context_mode);
-            let f = def.fields()[8];
-            if !f.fits(self.flip_src) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.flip_src,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.flip_src);
-            let f = def.fields()[9];
-            if !f.fits(self.all_datums_are_zero) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.all_datums_are_zero,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.all_datums_are_zero);
-            let f = def.fields()[10];
-            if !f.fits(self.use_context_counter) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.use_context_counter,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.use_context_counter);
-            let f = def.fields()[11];
-            if !f.fits(self.row_search) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.row_search,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.row_search);
-            Ok(Instruction::new(word, def))
         }
     }
 
@@ -11901,19 +7344,8 @@ pub mod encode {
     pub const fn unpacr_increment_context_counter(
         which_unpacker: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::UNPACR_IncrementContextCounter;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(which_unpacker) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: which_unpacker,
-                width: f.width(),
-            });
-        }
-        word |= f.place(which_unpacker);
-        Ok(Instruction::new(word, def))
+        let which_unpacker = fitted!(defs::UNPACR_IncrementContextCounter, 0, which_unpacker);
+        Ok(typed::unpacr_increment_context_counter(which_unpacker))
     }
 
     /// `UNPACR_FlushCache`.
@@ -11921,48 +7353,20 @@ pub mod encode {
         which_unpacker: u32,
         multi_context_mode: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::UNPACR_FlushCache;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(which_unpacker) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: which_unpacker,
-                width: f.width(),
-            });
-        }
-        word |= f.place(which_unpacker);
-        let f = def.fields()[1];
-        if !f.fits(multi_context_mode) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: multi_context_mode,
-                width: f.width(),
-            });
-        }
-        word |= f.place(multi_context_mode);
-        Ok(Instruction::new(word, def))
+        let which_unpacker = fitted!(defs::UNPACR_FlushCache, 0, which_unpacker);
+        let multi_context_mode = fitted!(defs::UNPACR_FlushCache, 1, multi_context_mode);
+        Ok(typed::unpacr_flush_cache(
+            which_unpacker,
+            multi_context_mode,
+        ))
     }
 
     /// `UNPACR_NOP_OverlayClear0`.
     pub const fn unpacr_nop_overlay_clear0(
         which_unpacker: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::UNPACR_NOP_OverlayClear0;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(which_unpacker) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: which_unpacker,
-                width: f.width(),
-            });
-        }
-        word |= f.place(which_unpacker);
-        Ok(Instruction::new(word, def))
+        let which_unpacker = fitted!(defs::UNPACR_NOP_OverlayClear0, 0, which_unpacker);
+        Ok(typed::unpacr_nop_overlay_clear0(which_unpacker))
     }
 
     /// `UNPACR_NOP_OverlayClear3`.
@@ -11971,56 +7375,20 @@ pub mod encode {
         which_stream: u32,
         clear_count: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::UNPACR_NOP_OverlayClear3;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(which_unpacker) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: which_unpacker,
-                width: f.width(),
-            });
-        }
-        word |= f.place(which_unpacker);
-        let f = def.fields()[1];
-        if !f.fits(which_stream) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: which_stream,
-                width: f.width(),
-            });
-        }
-        word |= f.place(which_stream);
-        let f = def.fields()[2];
-        if !f.fits(clear_count) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: clear_count,
-                width: f.width(),
-            });
-        }
-        word |= f.place(clear_count);
-        Ok(Instruction::new(word, def))
+        let which_unpacker = fitted!(defs::UNPACR_NOP_OverlayClear3, 0, which_unpacker);
+        let which_stream = fitted!(defs::UNPACR_NOP_OverlayClear3, 1, which_stream);
+        let clear_count = fitted!(defs::UNPACR_NOP_OverlayClear3, 2, clear_count);
+        Ok(typed::unpacr_nop_overlay_clear3(
+            which_unpacker,
+            which_stream,
+            clear_count,
+        ))
     }
 
     /// `UNPACR_NOP_Nop`.
     pub const fn unpacr_nop_nop(which_unpacker: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::UNPACR_NOP_Nop;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(which_unpacker) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: which_unpacker,
-                width: f.width(),
-            });
-        }
-        word |= f.place(which_unpacker);
-        Ok(Instruction::new(word, def))
+        let which_unpacker = fitted!(defs::UNPACR_NOP_Nop, 0, which_unpacker);
+        Ok(typed::unpacr_nop_nop(which_unpacker))
     }
 
     /// `UNPACR_NOP_SETREG`, built field by field.
@@ -12071,78 +7439,29 @@ pub mod encode {
             self
         }
 
+        /// The operands, each held to its field.
+        pub const fn checked(self) -> Result<typed::UnpacrNopSetreg, EncodeError> {
+            Ok(typed::UnpacrNopSetreg {
+                which_unpacker: fitted!(defs::UNPACR_NOP_SETREG, 0, self.which_unpacker),
+                addr_sel: fitted!(defs::UNPACR_NOP_SETREG, 1, self.addr_sel),
+                addr_mid: fitted!(defs::UNPACR_NOP_SETREG, 2, self.addr_mid),
+                value11: fitted!(defs::UNPACR_NOP_SETREG, 3, self.value11),
+                accumulate: fitted!(defs::UNPACR_NOP_SETREG, 4, self.accumulate),
+            })
+        }
+
         pub const fn encode(self) -> Result<Instruction, EncodeError> {
-            let def = &defs::UNPACR_NOP_SETREG;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(self.which_unpacker) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.which_unpacker,
-                    width: f.width(),
-                });
+            match self.checked() {
+                Ok(operands) => Ok(operands.encode()),
+                Err(e) => Err(e),
             }
-            word |= f.place(self.which_unpacker);
-            let f = def.fields()[1];
-            if !f.fits(self.addr_sel) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_sel,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_sel);
-            let f = def.fields()[2];
-            if !f.fits(self.addr_mid) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.addr_mid,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.addr_mid);
-            let f = def.fields()[3];
-            if !f.fits(self.value11) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.value11,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.value11);
-            let f = def.fields()[4];
-            if !f.fits(self.accumulate) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: self.accumulate,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(self.accumulate);
-            Ok(Instruction::new(word, def))
         }
     }
 
     /// `UNPACR_NOP_SETDVALID_BH`.
     pub const fn unpacr_nop_setdvalid(which_unpacker: u32) -> Result<Instruction, EncodeError> {
-        let def = &defs::UNPACR_NOP_SETDVALID;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(which_unpacker) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: which_unpacker,
-                width: f.width(),
-            });
-        }
-        word |= f.place(which_unpacker);
-        Ok(Instruction::new(word, def))
+        let which_unpacker = fitted!(defs::UNPACR_NOP_SETDVALID, 0, which_unpacker);
+        Ok(typed::unpacr_nop_setdvalid(which_unpacker))
     }
 
     /// `UNPACR_NOP_ZEROSRC_BH`.
@@ -12152,49 +7471,16 @@ pub mod encode {
         both_banks: u32,
         negative_inf_src_a: u32,
     ) -> Result<Instruction, EncodeError> {
-        let def = &defs::UNPACR_NOP_ZEROSRC;
-        let mut word = def.skeleton();
-        let f = def.fields()[0];
-        if !f.fits(which_unpacker) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: which_unpacker,
-                width: f.width(),
-            });
-        }
-        word |= f.place(which_unpacker);
-        let f = def.fields()[1];
-        if !f.fits(wait_like_unpacr) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: wait_like_unpacr,
-                width: f.width(),
-            });
-        }
-        word |= f.place(wait_like_unpacr);
-        let f = def.fields()[2];
-        if !f.fits(both_banks) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: both_banks,
-                width: f.width(),
-            });
-        }
-        word |= f.place(both_banks);
-        let f = def.fields()[3];
-        if !f.fits(negative_inf_src_a) {
-            return Err(EncodeError::FieldTooLarge {
-                instruction: def.key(),
-                field: f.name(),
-                value: negative_inf_src_a,
-                width: f.width(),
-            });
-        }
-        word |= f.place(negative_inf_src_a);
-        Ok(Instruction::new(word, def))
+        let which_unpacker = fitted!(defs::UNPACR_NOP_ZEROSRC, 0, which_unpacker);
+        let wait_like_unpacr = fitted!(defs::UNPACR_NOP_ZEROSRC, 1, wait_like_unpacr);
+        let both_banks = fitted!(defs::UNPACR_NOP_ZEROSRC, 2, both_banks);
+        let negative_inf_src_a = fitted!(defs::UNPACR_NOP_ZEROSRC, 3, negative_inf_src_a);
+        Ok(typed::unpacr_nop_zerosrc(
+            which_unpacker,
+            wait_like_unpacr,
+            both_banks,
+            negative_inf_src_a,
+        ))
     }
 
     /// Encoders for the forms Blackhole replaces. Reaching one has to be
@@ -12207,29 +7493,9 @@ pub mod encode {
             block_mask: u32,
             condition_mask: u32,
         ) -> Result<Instruction, EncodeError> {
-            let def = &defs::wormhole::STALLWAIT;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(block_mask) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: block_mask,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(block_mask);
-            let f = def.fields()[1];
-            if !f.fits(condition_mask) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: condition_mask,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(condition_mask);
-            Ok(Instruction::new(word, def))
+            let block_mask = fitted!(defs::wormhole::STALLWAIT, 0, block_mask);
+            let condition_mask = fitted!(defs::wormhole::STALLWAIT, 1, condition_mask);
+            Ok(typed::wormhole::stallwait(block_mask, condition_mask))
         }
 
         /// `PACR`, built field by field.
@@ -12294,108 +7560,32 @@ pub mod encode {
                 self
             }
 
+            /// The operands, each held to its field.
+            pub const fn checked(self) -> Result<typed::wormhole::Pacr, EncodeError> {
+                Ok(typed::wormhole::Pacr {
+                    addr_mod: fitted!(defs::wormhole::PACR, 0, self.addr_mod),
+                    zero_write: fitted!(defs::wormhole::PACR, 1, self.zero_write),
+                    packer_mask: fitted!(defs::wormhole::PACR, 2, self.packer_mask),
+                    ovrd_thread_id: fitted!(defs::wormhole::PACR, 3, self.ovrd_thread_id),
+                    concat: fitted!(defs::wormhole::PACR, 4, self.concat),
+                    flush: fitted!(defs::wormhole::PACR, 5, self.flush),
+                    last: fitted!(defs::wormhole::PACR, 6, self.last),
+                })
+            }
+
             pub const fn encode(self) -> Result<Instruction, EncodeError> {
-                let def = &defs::wormhole::PACR;
-                let mut word = def.skeleton();
-                let f = def.fields()[0];
-                if !f.fits(self.addr_mod) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.addr_mod,
-                        width: f.width(),
-                    });
+                match self.checked() {
+                    Ok(operands) => Ok(operands.encode()),
+                    Err(e) => Err(e),
                 }
-                word |= f.place(self.addr_mod);
-                let f = def.fields()[1];
-                if !f.fits(self.zero_write) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.zero_write,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.zero_write);
-                let f = def.fields()[2];
-                if !f.fits(self.packer_mask) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.packer_mask,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.packer_mask);
-                let f = def.fields()[3];
-                if !f.fits(self.ovrd_thread_id) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.ovrd_thread_id,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.ovrd_thread_id);
-                let f = def.fields()[4];
-                if !f.fits(self.concat) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.concat,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.concat);
-                let f = def.fields()[5];
-                if !f.fits(self.flush) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.flush,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.flush);
-                let f = def.fields()[6];
-                if !f.fits(self.last) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.last,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.last);
-                Ok(Instruction::new(word, def))
             }
         }
 
         /// `SFPLUTFP32`.
         pub const fn sfplutfp32(vd: u32, mod1: u32) -> Result<Instruction, EncodeError> {
-            let def = &defs::wormhole::SFPLUTFP32;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(vd) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: vd,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(vd);
-            let f = def.fields()[1];
-            if !f.fits(mod1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: mod1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(mod1);
-            Ok(Instruction::new(word, def))
+            let vd = fitted!(defs::wormhole::SFPLUTFP32, 0, vd);
+            let mod1 = fitted!(defs::wormhole::SFPLUTFP32, 1, mod1);
+            Ok(typed::wormhole::sfplutfp32(vd, mod1))
         }
 
         /// `MOVD2A`, built field by field.
@@ -12446,60 +7636,22 @@ pub mod encode {
                 self
             }
 
+            /// The operands, each held to its field.
+            pub const fn checked(self) -> Result<typed::wormhole::Movd2A, EncodeError> {
+                Ok(typed::wormhole::Movd2A {
+                    use_dst32b_lo: fitted!(defs::wormhole::MOVD2A, 0, self.use_dst32b_lo),
+                    src_row: fitted!(defs::wormhole::MOVD2A, 1, self.src_row),
+                    addr_mod: fitted!(defs::wormhole::MOVD2A, 2, self.addr_mod),
+                    move4_rows: fitted!(defs::wormhole::MOVD2A, 3, self.move4_rows),
+                    dst_row: fitted!(defs::wormhole::MOVD2A, 4, self.dst_row),
+                })
+            }
+
             pub const fn encode(self) -> Result<Instruction, EncodeError> {
-                let def = &defs::wormhole::MOVD2A;
-                let mut word = def.skeleton();
-                let f = def.fields()[0];
-                if !f.fits(self.use_dst32b_lo) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.use_dst32b_lo,
-                        width: f.width(),
-                    });
+                match self.checked() {
+                    Ok(operands) => Ok(operands.encode()),
+                    Err(e) => Err(e),
                 }
-                word |= f.place(self.use_dst32b_lo);
-                let f = def.fields()[1];
-                if !f.fits(self.src_row) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.src_row,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.src_row);
-                let f = def.fields()[2];
-                if !f.fits(self.addr_mod) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.addr_mod,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.addr_mod);
-                let f = def.fields()[3];
-                if !f.fits(self.move4_rows) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.move4_rows,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.move4_rows);
-                let f = def.fields()[4];
-                if !f.fits(self.dst_row) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.dst_row,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.dst_row);
-                Ok(Instruction::new(word, def))
             }
         }
 
@@ -12551,60 +7703,22 @@ pub mod encode {
                 self
             }
 
+            /// The operands, each held to its field.
+            pub const fn checked(self) -> Result<typed::wormhole::Movd2B, EncodeError> {
+                Ok(typed::wormhole::Movd2B {
+                    use_dst32b_lo: fitted!(defs::wormhole::MOVD2B, 0, self.use_dst32b_lo),
+                    src_row: fitted!(defs::wormhole::MOVD2B, 1, self.src_row),
+                    addr_mod: fitted!(defs::wormhole::MOVD2B, 2, self.addr_mod),
+                    move4_rows: fitted!(defs::wormhole::MOVD2B, 3, self.move4_rows),
+                    dst_row: fitted!(defs::wormhole::MOVD2B, 4, self.dst_row),
+                })
+            }
+
             pub const fn encode(self) -> Result<Instruction, EncodeError> {
-                let def = &defs::wormhole::MOVD2B;
-                let mut word = def.skeleton();
-                let f = def.fields()[0];
-                if !f.fits(self.use_dst32b_lo) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.use_dst32b_lo,
-                        width: f.width(),
-                    });
+                match self.checked() {
+                    Ok(operands) => Ok(operands.encode()),
+                    Err(e) => Err(e),
                 }
-                word |= f.place(self.use_dst32b_lo);
-                let f = def.fields()[1];
-                if !f.fits(self.src_row) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.src_row,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.src_row);
-                let f = def.fields()[2];
-                if !f.fits(self.addr_mod) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.addr_mod,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.addr_mod);
-                let f = def.fields()[3];
-                if !f.fits(self.move4_rows) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.move4_rows,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.move4_rows);
-                let f = def.fields()[4];
-                if !f.fits(self.dst_row) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.dst_row,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.dst_row);
-                Ok(Instruction::new(word, def))
             }
         }
 
@@ -12615,49 +7729,13 @@ pub mod encode {
             move4_rows: u32,
             src_b_row: u32,
         ) -> Result<Instruction, EncodeError> {
-            let def = &defs::wormhole::MOVB2A;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(src_a_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: src_a_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(src_a_row);
-            let f = def.fields()[1];
-            if !f.fits(addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(addr_mod);
-            let f = def.fields()[2];
-            if !f.fits(move4_rows) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: move4_rows,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(move4_rows);
-            let f = def.fields()[3];
-            if !f.fits(src_b_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: src_b_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(src_b_row);
-            Ok(Instruction::new(word, def))
+            let src_a_row = fitted!(defs::wormhole::MOVB2A, 0, src_a_row);
+            let addr_mod = fitted!(defs::wormhole::MOVB2A, 1, addr_mod);
+            let move4_rows = fitted!(defs::wormhole::MOVB2A, 2, move4_rows);
+            let src_b_row = fitted!(defs::wormhole::MOVB2A, 3, src_b_row);
+            Ok(typed::wormhole::movb2_a(
+                src_a_row, addr_mod, move4_rows, src_b_row,
+            ))
         }
 
         /// `MOVDBGA2D`, built field by field.
@@ -12708,60 +7786,22 @@ pub mod encode {
                 self
             }
 
+            /// The operands, each held to its field.
+            pub const fn checked(self) -> Result<typed::wormhole::Movdbga2D, EncodeError> {
+                Ok(typed::wormhole::Movdbga2D {
+                    use_dst32b_lo: fitted!(defs::wormhole::MOVDBGA2D, 0, self.use_dst32b_lo),
+                    src_row: fitted!(defs::wormhole::MOVDBGA2D, 1, self.src_row),
+                    addr_mod: fitted!(defs::wormhole::MOVDBGA2D, 2, self.addr_mod),
+                    move8_rows: fitted!(defs::wormhole::MOVDBGA2D, 3, self.move8_rows),
+                    dst_row: fitted!(defs::wormhole::MOVDBGA2D, 4, self.dst_row),
+                })
+            }
+
             pub const fn encode(self) -> Result<Instruction, EncodeError> {
-                let def = &defs::wormhole::MOVDBGA2D;
-                let mut word = def.skeleton();
-                let f = def.fields()[0];
-                if !f.fits(self.use_dst32b_lo) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.use_dst32b_lo,
-                        width: f.width(),
-                    });
+                match self.checked() {
+                    Ok(operands) => Ok(operands.encode()),
+                    Err(e) => Err(e),
                 }
-                word |= f.place(self.use_dst32b_lo);
-                let f = def.fields()[1];
-                if !f.fits(self.src_row) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.src_row,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.src_row);
-                let f = def.fields()[2];
-                if !f.fits(self.addr_mod) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.addr_mod,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.addr_mod);
-                let f = def.fields()[3];
-                if !f.fits(self.move8_rows) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.move8_rows,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.move8_rows);
-                let f = def.fields()[4];
-                if !f.fits(self.dst_row) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.dst_row,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.dst_row);
-                Ok(Instruction::new(word, def))
             }
         }
 
@@ -12813,60 +7853,22 @@ pub mod encode {
                 self
             }
 
+            /// The operands, each held to its field.
+            pub const fn checked(self) -> Result<typed::wormhole::Mova2D, EncodeError> {
+                Ok(typed::wormhole::Mova2D {
+                    use_dst32b_lo: fitted!(defs::wormhole::MOVA2D, 0, self.use_dst32b_lo),
+                    src_row: fitted!(defs::wormhole::MOVA2D, 1, self.src_row),
+                    addr_mod: fitted!(defs::wormhole::MOVA2D, 2, self.addr_mod),
+                    move8_rows: fitted!(defs::wormhole::MOVA2D, 3, self.move8_rows),
+                    dst_row: fitted!(defs::wormhole::MOVA2D, 4, self.dst_row),
+                })
+            }
+
             pub const fn encode(self) -> Result<Instruction, EncodeError> {
-                let def = &defs::wormhole::MOVA2D;
-                let mut word = def.skeleton();
-                let f = def.fields()[0];
-                if !f.fits(self.use_dst32b_lo) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.use_dst32b_lo,
-                        width: f.width(),
-                    });
+                match self.checked() {
+                    Ok(operands) => Ok(operands.encode()),
+                    Err(e) => Err(e),
                 }
-                word |= f.place(self.use_dst32b_lo);
-                let f = def.fields()[1];
-                if !f.fits(self.src_row) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.src_row,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.src_row);
-                let f = def.fields()[2];
-                if !f.fits(self.addr_mod) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.addr_mod,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.addr_mod);
-                let f = def.fields()[3];
-                if !f.fits(self.move8_rows) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.move8_rows,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.move8_rows);
-                let f = def.fields()[4];
-                if !f.fits(self.dst_row) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.dst_row,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.dst_row);
-                Ok(Instruction::new(word, def))
             }
         }
 
@@ -12932,80 +7934,24 @@ pub mod encode {
                 self
             }
 
+            /// The operands, each held to its field.
+            pub const fn checked(self) -> Result<typed::wormhole::Movb2D, EncodeError> {
+                Ok(typed::wormhole::Movb2D {
+                    use_dst32b_lo: fitted!(defs::wormhole::MOVB2D, 0, self.use_dst32b_lo),
+                    src_row: fitted!(defs::wormhole::MOVB2D, 1, self.src_row),
+                    addr_mod: fitted!(defs::wormhole::MOVB2D, 2, self.addr_mod),
+                    move4_rows: fitted!(defs::wormhole::MOVB2D, 3, self.move4_rows),
+                    broadcast1_row_to8: fitted!(defs::wormhole::MOVB2D, 4, self.broadcast1_row_to8),
+                    broadcast_col0: fitted!(defs::wormhole::MOVB2D, 5, self.broadcast_col0),
+                    dst_row: fitted!(defs::wormhole::MOVB2D, 6, self.dst_row),
+                })
+            }
+
             pub const fn encode(self) -> Result<Instruction, EncodeError> {
-                let def = &defs::wormhole::MOVB2D;
-                let mut word = def.skeleton();
-                let f = def.fields()[0];
-                if !f.fits(self.use_dst32b_lo) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.use_dst32b_lo,
-                        width: f.width(),
-                    });
+                match self.checked() {
+                    Ok(operands) => Ok(operands.encode()),
+                    Err(e) => Err(e),
                 }
-                word |= f.place(self.use_dst32b_lo);
-                let f = def.fields()[1];
-                if !f.fits(self.src_row) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.src_row,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.src_row);
-                let f = def.fields()[2];
-                if !f.fits(self.addr_mod) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.addr_mod,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.addr_mod);
-                let f = def.fields()[3];
-                if !f.fits(self.move4_rows) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.move4_rows,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.move4_rows);
-                let f = def.fields()[4];
-                if !f.fits(self.broadcast1_row_to8) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.broadcast1_row_to8,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.broadcast1_row_to8);
-                let f = def.fields()[5];
-                if !f.fits(self.broadcast_col0) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.broadcast_col0,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.broadcast_col0);
-                let f = def.fields()[6];
-                if !f.fits(self.dst_row) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.dst_row,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.dst_row);
-                Ok(Instruction::new(word, def))
             }
         }
 
@@ -13064,70 +8010,31 @@ pub mod encode {
                 self
             }
 
+            /// The operands, each held to its field.
+            pub const fn checked(self) -> Result<typed::wormhole::Elwmul, EncodeError> {
+                Ok(typed::wormhole::Elwmul {
+                    flip_src_b: fitted!(defs::wormhole::ELWMUL, 0, self.flip_src_b),
+                    flip_src_a: fitted!(defs::wormhole::ELWMUL, 1, self.flip_src_a),
+                    broadcast_src_b_row: fitted!(
+                        defs::wormhole::ELWMUL,
+                        2,
+                        self.broadcast_src_b_row
+                    ),
+                    broadcast_src_b_col0: fitted!(
+                        defs::wormhole::ELWMUL,
+                        3,
+                        self.broadcast_src_b_col0
+                    ),
+                    addr_mod: fitted!(defs::wormhole::ELWMUL, 4, self.addr_mod),
+                    dst_row: fitted!(defs::wormhole::ELWMUL, 5, self.dst_row),
+                })
+            }
+
             pub const fn encode(self) -> Result<Instruction, EncodeError> {
-                let def = &defs::wormhole::ELWMUL;
-                let mut word = def.skeleton();
-                let f = def.fields()[0];
-                if !f.fits(self.flip_src_b) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.flip_src_b,
-                        width: f.width(),
-                    });
+                match self.checked() {
+                    Ok(operands) => Ok(operands.encode()),
+                    Err(e) => Err(e),
                 }
-                word |= f.place(self.flip_src_b);
-                let f = def.fields()[1];
-                if !f.fits(self.flip_src_a) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.flip_src_a,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.flip_src_a);
-                let f = def.fields()[2];
-                if !f.fits(self.broadcast_src_b_row) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.broadcast_src_b_row,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.broadcast_src_b_row);
-                let f = def.fields()[3];
-                if !f.fits(self.broadcast_src_b_col0) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.broadcast_src_b_col0,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.broadcast_src_b_col0);
-                let f = def.fields()[4];
-                if !f.fits(self.addr_mod) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.addr_mod,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.addr_mod);
-                let f = def.fields()[5];
-                if !f.fits(self.dst_row) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.dst_row,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.dst_row);
-                Ok(Instruction::new(word, def))
             }
         }
 
@@ -13193,80 +8100,32 @@ pub mod encode {
                 self
             }
 
+            /// The operands, each held to its field.
+            pub const fn checked(self) -> Result<typed::wormhole::Elwadd, EncodeError> {
+                Ok(typed::wormhole::Elwadd {
+                    flip_src_b: fitted!(defs::wormhole::ELWADD, 0, self.flip_src_b),
+                    flip_src_a: fitted!(defs::wormhole::ELWADD, 1, self.flip_src_a),
+                    add_dst: fitted!(defs::wormhole::ELWADD, 2, self.add_dst),
+                    broadcast_src_b_row: fitted!(
+                        defs::wormhole::ELWADD,
+                        3,
+                        self.broadcast_src_b_row
+                    ),
+                    broadcast_src_b_col0: fitted!(
+                        defs::wormhole::ELWADD,
+                        4,
+                        self.broadcast_src_b_col0
+                    ),
+                    addr_mod: fitted!(defs::wormhole::ELWADD, 5, self.addr_mod),
+                    dst_row: fitted!(defs::wormhole::ELWADD, 6, self.dst_row),
+                })
+            }
+
             pub const fn encode(self) -> Result<Instruction, EncodeError> {
-                let def = &defs::wormhole::ELWADD;
-                let mut word = def.skeleton();
-                let f = def.fields()[0];
-                if !f.fits(self.flip_src_b) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.flip_src_b,
-                        width: f.width(),
-                    });
+                match self.checked() {
+                    Ok(operands) => Ok(operands.encode()),
+                    Err(e) => Err(e),
                 }
-                word |= f.place(self.flip_src_b);
-                let f = def.fields()[1];
-                if !f.fits(self.flip_src_a) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.flip_src_a,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.flip_src_a);
-                let f = def.fields()[2];
-                if !f.fits(self.add_dst) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.add_dst,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.add_dst);
-                let f = def.fields()[3];
-                if !f.fits(self.broadcast_src_b_row) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.broadcast_src_b_row,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.broadcast_src_b_row);
-                let f = def.fields()[4];
-                if !f.fits(self.broadcast_src_b_col0) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.broadcast_src_b_col0,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.broadcast_src_b_col0);
-                let f = def.fields()[5];
-                if !f.fits(self.addr_mod) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.addr_mod,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.addr_mod);
-                let f = def.fields()[6];
-                if !f.fits(self.dst_row) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.dst_row,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.dst_row);
-                Ok(Instruction::new(word, def))
             }
         }
 
@@ -13332,80 +8191,32 @@ pub mod encode {
                 self
             }
 
+            /// The operands, each held to its field.
+            pub const fn checked(self) -> Result<typed::wormhole::Elwsub, EncodeError> {
+                Ok(typed::wormhole::Elwsub {
+                    flip_src_b: fitted!(defs::wormhole::ELWSUB, 0, self.flip_src_b),
+                    flip_src_a: fitted!(defs::wormhole::ELWSUB, 1, self.flip_src_a),
+                    add_dst: fitted!(defs::wormhole::ELWSUB, 2, self.add_dst),
+                    broadcast_src_b_row: fitted!(
+                        defs::wormhole::ELWSUB,
+                        3,
+                        self.broadcast_src_b_row
+                    ),
+                    broadcast_src_b_col0: fitted!(
+                        defs::wormhole::ELWSUB,
+                        4,
+                        self.broadcast_src_b_col0
+                    ),
+                    addr_mod: fitted!(defs::wormhole::ELWSUB, 5, self.addr_mod),
+                    dst_row: fitted!(defs::wormhole::ELWSUB, 6, self.dst_row),
+                })
+            }
+
             pub const fn encode(self) -> Result<Instruction, EncodeError> {
-                let def = &defs::wormhole::ELWSUB;
-                let mut word = def.skeleton();
-                let f = def.fields()[0];
-                if !f.fits(self.flip_src_b) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.flip_src_b,
-                        width: f.width(),
-                    });
+                match self.checked() {
+                    Ok(operands) => Ok(operands.encode()),
+                    Err(e) => Err(e),
                 }
-                word |= f.place(self.flip_src_b);
-                let f = def.fields()[1];
-                if !f.fits(self.flip_src_a) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.flip_src_a,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.flip_src_a);
-                let f = def.fields()[2];
-                if !f.fits(self.add_dst) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.add_dst,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.add_dst);
-                let f = def.fields()[3];
-                if !f.fits(self.broadcast_src_b_row) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.broadcast_src_b_row,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.broadcast_src_b_row);
-                let f = def.fields()[4];
-                if !f.fits(self.broadcast_src_b_col0) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.broadcast_src_b_col0,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.broadcast_src_b_col0);
-                let f = def.fields()[5];
-                if !f.fits(self.addr_mod) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.addr_mod,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.addr_mod);
-                let f = def.fields()[6];
-                if !f.fits(self.dst_row) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.dst_row,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.dst_row);
-                Ok(Instruction::new(word, def))
             }
         }
 
@@ -13457,60 +8268,22 @@ pub mod encode {
                 self
             }
 
+            /// The operands, each held to its field.
+            pub const fn checked(self) -> Result<typed::wormhole::Gmpool, EncodeError> {
+                Ok(typed::wormhole::Gmpool {
+                    flip_src_b: fitted!(defs::wormhole::GMPOOL, 0, self.flip_src_b),
+                    flip_src_a: fitted!(defs::wormhole::GMPOOL, 1, self.flip_src_a),
+                    addr_mod: fitted!(defs::wormhole::GMPOOL, 2, self.addr_mod),
+                    arg_max: fitted!(defs::wormhole::GMPOOL, 3, self.arg_max),
+                    dst_row: fitted!(defs::wormhole::GMPOOL, 4, self.dst_row),
+                })
+            }
+
             pub const fn encode(self) -> Result<Instruction, EncodeError> {
-                let def = &defs::wormhole::GMPOOL;
-                let mut word = def.skeleton();
-                let f = def.fields()[0];
-                if !f.fits(self.flip_src_b) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.flip_src_b,
-                        width: f.width(),
-                    });
+                match self.checked() {
+                    Ok(operands) => Ok(operands.encode()),
+                    Err(e) => Err(e),
                 }
-                word |= f.place(self.flip_src_b);
-                let f = def.fields()[1];
-                if !f.fits(self.flip_src_a) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.flip_src_a,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.flip_src_a);
-                let f = def.fields()[2];
-                if !f.fits(self.addr_mod) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.addr_mod,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.addr_mod);
-                let f = def.fields()[3];
-                if !f.fits(self.arg_max) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.arg_max,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.arg_max);
-                let f = def.fields()[4];
-                if !f.fits(self.dst_row) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.dst_row,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.dst_row);
-                Ok(Instruction::new(word, def))
             }
         }
 
@@ -13562,60 +8335,22 @@ pub mod encode {
                 self
             }
 
+            /// The operands, each held to its field.
+            pub const fn checked(self) -> Result<typed::wormhole::Zeroacc, EncodeError> {
+                Ok(typed::wormhole::Zeroacc {
+                    use_dst32b: fitted!(defs::wormhole::ZEROACC, 0, self.use_dst32b),
+                    mode: fitted!(defs::wormhole::ZEROACC, 1, self.mode),
+                    revert: fitted!(defs::wormhole::ZEROACC, 2, self.revert),
+                    addr_mod: fitted!(defs::wormhole::ZEROACC, 3, self.addr_mod),
+                    imm10: fitted!(defs::wormhole::ZEROACC, 4, self.imm10),
+                })
+            }
+
             pub const fn encode(self) -> Result<Instruction, EncodeError> {
-                let def = &defs::wormhole::ZEROACC;
-                let mut word = def.skeleton();
-                let f = def.fields()[0];
-                if !f.fits(self.use_dst32b) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.use_dst32b,
-                        width: f.width(),
-                    });
+                match self.checked() {
+                    Ok(operands) => Ok(operands.encode()),
+                    Err(e) => Err(e),
                 }
-                word |= f.place(self.use_dst32b);
-                let f = def.fields()[1];
-                if !f.fits(self.mode) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.mode,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.mode);
-                let f = def.fields()[2];
-                if !f.fits(self.revert) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.revert,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.revert);
-                let f = def.fields()[3];
-                if !f.fits(self.addr_mod) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.addr_mod,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.addr_mod);
-                let f = def.fields()[4];
-                if !f.fits(self.imm10) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.imm10,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.imm10);
-                Ok(Instruction::new(word, def))
             }
         }
 
@@ -13625,39 +8360,10 @@ pub mod encode {
             shift_in_zero: u32,
             src_row: u32,
         ) -> Result<Instruction, EncodeError> {
-            let def = &defs::wormhole::SHIFTXB;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(addr_mod);
-            let f = def.fields()[1];
-            if !f.fits(shift_in_zero) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: shift_in_zero,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(shift_in_zero);
-            let f = def.fields()[2];
-            if !f.fits(src_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: src_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(src_row);
-            Ok(Instruction::new(word, def))
+            let addr_mod = fitted!(defs::wormhole::SHIFTXB, 0, addr_mod);
+            let shift_in_zero = fitted!(defs::wormhole::SHIFTXB, 1, shift_in_zero);
+            let src_row = fitted!(defs::wormhole::SHIFTXB, 2, src_row);
+            Ok(typed::wormhole::shiftxb(addr_mod, shift_in_zero, src_row))
         }
 
         /// `MVMUL`, built field by field.
@@ -13708,60 +8414,26 @@ pub mod encode {
                 self
             }
 
+            /// The operands, each held to its field.
+            pub const fn checked(self) -> Result<typed::wormhole::Mvmul, EncodeError> {
+                Ok(typed::wormhole::Mvmul {
+                    flip_src_b: fitted!(defs::wormhole::MVMUL, 0, self.flip_src_b),
+                    flip_src_a: fitted!(defs::wormhole::MVMUL, 1, self.flip_src_a),
+                    broadcast_src_b_row: fitted!(
+                        defs::wormhole::MVMUL,
+                        2,
+                        self.broadcast_src_b_row
+                    ),
+                    addr_mod: fitted!(defs::wormhole::MVMUL, 3, self.addr_mod),
+                    dst_row: fitted!(defs::wormhole::MVMUL, 4, self.dst_row),
+                })
+            }
+
             pub const fn encode(self) -> Result<Instruction, EncodeError> {
-                let def = &defs::wormhole::MVMUL;
-                let mut word = def.skeleton();
-                let f = def.fields()[0];
-                if !f.fits(self.flip_src_b) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.flip_src_b,
-                        width: f.width(),
-                    });
+                match self.checked() {
+                    Ok(operands) => Ok(operands.encode()),
+                    Err(e) => Err(e),
                 }
-                word |= f.place(self.flip_src_b);
-                let f = def.fields()[1];
-                if !f.fits(self.flip_src_a) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.flip_src_a,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.flip_src_a);
-                let f = def.fields()[2];
-                if !f.fits(self.broadcast_src_b_row) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.broadcast_src_b_row,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.broadcast_src_b_row);
-                let f = def.fields()[3];
-                if !f.fits(self.addr_mod) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.addr_mod,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.addr_mod);
-                let f = def.fields()[4];
-                if !f.fits(self.dst_row) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.dst_row,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.dst_row);
-                Ok(Instruction::new(word, def))
             }
         }
 
@@ -13772,49 +8444,13 @@ pub mod encode {
             addr_mod: u32,
             dst_row: u32,
         ) -> Result<Instruction, EncodeError> {
-            let def = &defs::wormhole::DOTPV;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(flip_src_b) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: flip_src_b,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(flip_src_b);
-            let f = def.fields()[1];
-            if !f.fits(flip_src_a) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: flip_src_a,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(flip_src_a);
-            let f = def.fields()[2];
-            if !f.fits(addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(addr_mod);
-            let f = def.fields()[3];
-            if !f.fits(dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(dst_row);
-            Ok(Instruction::new(word, def))
+            let flip_src_b = fitted!(defs::wormhole::DOTPV, 0, flip_src_b);
+            let flip_src_a = fitted!(defs::wormhole::DOTPV, 1, flip_src_a);
+            let addr_mod = fitted!(defs::wormhole::DOTPV, 2, addr_mod);
+            let dst_row = fitted!(defs::wormhole::DOTPV, 3, dst_row);
+            Ok(typed::wormhole::dotpv(
+                flip_src_b, flip_src_a, addr_mod, dst_row,
+            ))
         }
 
         /// `GAPOOL`.
@@ -13824,49 +8460,13 @@ pub mod encode {
             addr_mod: u32,
             dst_row: u32,
         ) -> Result<Instruction, EncodeError> {
-            let def = &defs::wormhole::GAPOOL;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(flip_src_b) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: flip_src_b,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(flip_src_b);
-            let f = def.fields()[1];
-            if !f.fits(flip_src_a) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: flip_src_a,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(flip_src_a);
-            let f = def.fields()[2];
-            if !f.fits(addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(addr_mod);
-            let f = def.fields()[3];
-            if !f.fits(dst_row) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: dst_row,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(dst_row);
-            Ok(Instruction::new(word, def))
+            let flip_src_b = fitted!(defs::wormhole::GAPOOL, 0, flip_src_b);
+            let flip_src_a = fitted!(defs::wormhole::GAPOOL, 1, flip_src_a);
+            let addr_mod = fitted!(defs::wormhole::GAPOOL, 2, addr_mod);
+            let dst_row = fitted!(defs::wormhole::GAPOOL, 3, dst_row);
+            Ok(typed::wormhole::gapool(
+                flip_src_b, flip_src_a, addr_mod, dst_row,
+            ))
         }
 
         /// `SFPLOAD`.
@@ -13876,49 +8476,11 @@ pub mod encode {
             addr_mod: u32,
             imm10: u32,
         ) -> Result<Instruction, EncodeError> {
-            let def = &defs::wormhole::SFPLOAD;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(vd) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: vd,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(vd);
-            let f = def.fields()[1];
-            if !f.fits(mod0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: mod0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(mod0);
-            let f = def.fields()[2];
-            if !f.fits(addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(addr_mod);
-            let f = def.fields()[3];
-            if !f.fits(imm10) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: imm10,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(imm10);
-            Ok(Instruction::new(word, def))
+            let vd = fitted!(defs::wormhole::SFPLOAD, 0, vd);
+            let mod0 = fitted!(defs::wormhole::SFPLOAD, 1, mod0);
+            let addr_mod = fitted!(defs::wormhole::SFPLOAD, 2, addr_mod);
+            let imm10 = fitted!(defs::wormhole::SFPLOAD, 3, imm10);
+            Ok(typed::wormhole::sfpload(vd, mod0, addr_mod, imm10))
         }
 
         /// `SFPLOADMACRO`, built field by field.
@@ -13976,70 +8538,23 @@ pub mod encode {
                 self
             }
 
+            /// The operands, each held to its field.
+            pub const fn checked(self) -> Result<typed::wormhole::Sfploadmacro, EncodeError> {
+                Ok(typed::wormhole::Sfploadmacro {
+                    macro_index: fitted!(defs::wormhole::SFPLOADMACRO, 0, self.macro_index),
+                    vd_lo: fitted!(defs::wormhole::SFPLOADMACRO, 1, self.vd_lo),
+                    mod0: fitted!(defs::wormhole::SFPLOADMACRO, 2, self.mod0),
+                    addr_mod: fitted!(defs::wormhole::SFPLOADMACRO, 3, self.addr_mod),
+                    imm9: fitted!(defs::wormhole::SFPLOADMACRO, 4, self.imm9),
+                    vd_hi: fitted!(defs::wormhole::SFPLOADMACRO, 5, self.vd_hi),
+                })
+            }
+
             pub const fn encode(self) -> Result<Instruction, EncodeError> {
-                let def = &defs::wormhole::SFPLOADMACRO;
-                let mut word = def.skeleton();
-                let f = def.fields()[0];
-                if !f.fits(self.macro_index) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.macro_index,
-                        width: f.width(),
-                    });
+                match self.checked() {
+                    Ok(operands) => Ok(operands.encode()),
+                    Err(e) => Err(e),
                 }
-                word |= f.place(self.macro_index);
-                let f = def.fields()[1];
-                if !f.fits(self.vd_lo) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.vd_lo,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.vd_lo);
-                let f = def.fields()[2];
-                if !f.fits(self.mod0) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.mod0,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.mod0);
-                let f = def.fields()[3];
-                if !f.fits(self.addr_mod) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.addr_mod,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.addr_mod);
-                let f = def.fields()[4];
-                if !f.fits(self.imm9) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.imm9,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.imm9);
-                let f = def.fields()[5];
-                if !f.fits(self.vd_hi) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.vd_hi,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.vd_hi);
-                Ok(Instruction::new(word, def))
             }
         }
 
@@ -14050,120 +8565,31 @@ pub mod encode {
             addr_mod: u32,
             imm10: u32,
         ) -> Result<Instruction, EncodeError> {
-            let def = &defs::wormhole::SFPSTORE;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(vd) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: vd,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(vd);
-            let f = def.fields()[1];
-            if !f.fits(mod0) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: mod0,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(mod0);
-            let f = def.fields()[2];
-            if !f.fits(addr_mod) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: addr_mod,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(addr_mod);
-            let f = def.fields()[3];
-            if !f.fits(imm10) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: imm10,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(imm10);
-            Ok(Instruction::new(word, def))
+            let vd = fitted!(defs::wormhole::SFPSTORE, 0, vd);
+            let mod0 = fitted!(defs::wormhole::SFPSTORE, 1, mod0);
+            let addr_mod = fitted!(defs::wormhole::SFPSTORE, 2, addr_mod);
+            let imm10 = fitted!(defs::wormhole::SFPSTORE, 3, imm10);
+            Ok(typed::wormhole::sfpstore(vd, mod0, addr_mod, imm10))
         }
 
         /// `SFPAND`.
         pub const fn sfpand(vc: u32, vd: u32) -> Result<Instruction, EncodeError> {
-            let def = &defs::wormhole::SFPAND;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(vc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: vc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(vc);
-            let f = def.fields()[1];
-            if !f.fits(vd) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: vd,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(vd);
-            Ok(Instruction::new(word, def))
+            let vc = fitted!(defs::wormhole::SFPAND, 0, vc);
+            let vd = fitted!(defs::wormhole::SFPAND, 1, vd);
+            Ok(typed::wormhole::sfpand(vc, vd))
         }
 
         /// `SFPOR`.
         pub const fn sfpor(vc: u32, vd: u32) -> Result<Instruction, EncodeError> {
-            let def = &defs::wormhole::SFPOR;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(vc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: vc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(vc);
-            let f = def.fields()[1];
-            if !f.fits(vd) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: vd,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(vd);
-            Ok(Instruction::new(word, def))
+            let vc = fitted!(defs::wormhole::SFPOR, 0, vc);
+            let vd = fitted!(defs::wormhole::SFPOR, 1, vd);
+            Ok(typed::wormhole::sfpor(vc, vd))
         }
 
         /// `SFPPUSHC`.
         pub const fn sfppushc(vd: u32) -> Result<Instruction, EncodeError> {
-            let def = &defs::wormhole::SFPPUSHC;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(vd) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: vd,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(vd);
-            Ok(Instruction::new(word, def))
+            let vd = fitted!(defs::wormhole::SFPPUSHC, 0, vd);
+            Ok(typed::wormhole::sfppushc(vd))
         }
 
         /// `SFPSTOCHRND`.
@@ -14173,49 +8599,11 @@ pub mod encode {
             vd: u32,
             mod1: u32,
         ) -> Result<Instruction, EncodeError> {
-            let def = &defs::wormhole::SFPSTOCHRND;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(rounding_mode) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: rounding_mode,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(rounding_mode);
-            let f = def.fields()[1];
-            if !f.fits(vc) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: vc,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(vc);
-            let f = def.fields()[2];
-            if !f.fits(vd) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: vd,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(vd);
-            let f = def.fields()[3];
-            if !f.fits(mod1) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: mod1,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(mod1);
-            Ok(Instruction::new(word, def))
+            let rounding_mode = fitted!(defs::wormhole::SFPSTOCHRND, 0, rounding_mode);
+            let vc = fitted!(defs::wormhole::SFPSTOCHRND, 1, vc);
+            let vd = fitted!(defs::wormhole::SFPSTOCHRND, 2, vd);
+            let mod1 = fitted!(defs::wormhole::SFPSTOCHRND, 3, mod1);
+            Ok(typed::wormhole::sfpstochrnd(rounding_mode, vc, vd, mod1))
         }
 
         /// `SFPSTOCHRNDi`, built field by field.
@@ -14280,80 +8668,24 @@ pub mod encode {
                 self
             }
 
+            /// The operands, each held to its field.
+            pub const fn checked(self) -> Result<typed::wormhole::SfpstochrnDi, EncodeError> {
+                Ok(typed::wormhole::SfpstochrnDi {
+                    rounding_mode: fitted!(defs::wormhole::SFPSTOCHRNDi, 0, self.rounding_mode),
+                    imm5: fitted!(defs::wormhole::SFPSTOCHRNDi, 1, self.imm5),
+                    vb: fitted!(defs::wormhole::SFPSTOCHRNDi, 2, self.vb),
+                    vc: fitted!(defs::wormhole::SFPSTOCHRNDi, 3, self.vc),
+                    vd: fitted!(defs::wormhole::SFPSTOCHRNDi, 4, self.vd),
+                    use_imm5: fitted!(defs::wormhole::SFPSTOCHRNDi, 5, self.use_imm5),
+                    mod1: fitted!(defs::wormhole::SFPSTOCHRNDi, 6, self.mod1),
+                })
+            }
+
             pub const fn encode(self) -> Result<Instruction, EncodeError> {
-                let def = &defs::wormhole::SFPSTOCHRNDi;
-                let mut word = def.skeleton();
-                let f = def.fields()[0];
-                if !f.fits(self.rounding_mode) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.rounding_mode,
-                        width: f.width(),
-                    });
+                match self.checked() {
+                    Ok(operands) => Ok(operands.encode()),
+                    Err(e) => Err(e),
                 }
-                word |= f.place(self.rounding_mode);
-                let f = def.fields()[1];
-                if !f.fits(self.imm5) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.imm5,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.imm5);
-                let f = def.fields()[2];
-                if !f.fits(self.vb) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.vb,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.vb);
-                let f = def.fields()[3];
-                if !f.fits(self.vc) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.vc,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.vc);
-                let f = def.fields()[4];
-                if !f.fits(self.vd) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.vd,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.vd);
-                let f = def.fields()[5];
-                if !f.fits(self.use_imm5) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.use_imm5,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.use_imm5);
-                let f = def.fields()[6];
-                if !f.fits(self.mod1) {
-                    return Err(EncodeError::FieldTooLarge {
-                        instruction: def.key(),
-                        field: f.name(),
-                        value: self.mod1,
-                        width: f.width(),
-                    });
-                }
-                word |= f.place(self.mod1);
-                Ok(Instruction::new(word, def))
             }
         }
 
@@ -14364,66 +8696,3534 @@ pub mod encode {
             both_banks: u32,
             negative_inf_src_a: u32,
         ) -> Result<Instruction, EncodeError> {
-            let def = &defs::wormhole::UNPACR_NOP_ZEROSRC;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(which_unpacker) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: which_unpacker,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(which_unpacker);
-            let f = def.fields()[1];
-            if !f.fits(wait_like_unpacr) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: wait_like_unpacr,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(wait_like_unpacr);
-            let f = def.fields()[2];
-            if !f.fits(both_banks) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: both_banks,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(both_banks);
-            let f = def.fields()[3];
-            if !f.fits(negative_inf_src_a) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: negative_inf_src_a,
-                    width: f.width(),
-                });
-            }
-            word |= f.place(negative_inf_src_a);
-            Ok(Instruction::new(word, def))
+            let which_unpacker = fitted!(defs::wormhole::UNPACR_NOP_ZEROSRC, 0, which_unpacker);
+            let wait_like_unpacr = fitted!(defs::wormhole::UNPACR_NOP_ZEROSRC, 1, wait_like_unpacr);
+            let both_banks = fitted!(defs::wormhole::UNPACR_NOP_ZEROSRC, 2, both_banks);
+            let negative_inf_src_a =
+                fitted!(defs::wormhole::UNPACR_NOP_ZEROSRC, 3, negative_inf_src_a);
+            Ok(typed::wormhole::unpacr_nop_zerosrc(
+                which_unpacker,
+                wait_like_unpacr,
+                both_banks,
+                negative_inf_src_a,
+            ))
         }
 
         /// `UNPACR_NOP_SETDVALID`.
         pub const fn unpacr_nop_setdvalid(which_unpacker: u32) -> Result<Instruction, EncodeError> {
-            let def = &defs::wormhole::UNPACR_NOP_SETDVALID;
-            let mut word = def.skeleton();
-            let f = def.fields()[0];
-            if !f.fits(which_unpacker) {
-                return Err(EncodeError::FieldTooLarge {
-                    instruction: def.key(),
-                    field: f.name(),
-                    value: which_unpacker,
-                    width: f.width(),
-                });
+            let which_unpacker = fitted!(defs::wormhole::UNPACR_NOP_SETDVALID, 0, which_unpacker);
+            Ok(typed::wormhole::unpacr_nop_setdvalid(which_unpacker))
+        }
+    }
+}
+
+/// The encoders of [`encode`] for operands their types already hold to their
+/// fields ([`Bits`]): there is nothing left to refuse, so each returns its instruction.
+pub mod typed {
+    use super::*;
+
+    /// `ATCAS`.
+    pub const fn atcas(
+        set_val: Bits<4>,
+        cmp_val: Bits<4>,
+        ofs: Bits<2>,
+        addr_reg: Bits<6>,
+    ) -> Instruction {
+        let def = &defs::ATCAS;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(set_val.get())
+                | def.fields()[1].place(cmp_val.get())
+                | def.fields()[2].place(ofs.get())
+                | def.fields()[3].place(addr_reg.get()),
+            def,
+        )
+    }
+
+    /// `ATSWAP`.
+    pub const fn atswap(
+        single_data_reg: Bits<1>,
+        mask: Bits<8>,
+        data_reg: Bits<6>,
+        addr_reg: Bits<6>,
+    ) -> Instruction {
+        let def = &defs::ATSWAP;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(single_data_reg.get())
+                | def.fields()[1].place(mask.get())
+                | def.fields()[2].place(data_reg.get())
+                | def.fields()[3].place(addr_reg.get()),
+            def,
+        )
+    }
+
+    /// `RMWCIB0`.
+    pub const fn rmwcib0(mask: Bits<8>, new_value: Bits<8>, index4: Bits<8>) -> Instruction {
+        let def = &defs::RMWCIB0;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(mask.get())
+                | def.fields()[1].place(new_value.get())
+                | def.fields()[2].place(index4.get()),
+            def,
+        )
+    }
+
+    /// `RMWCIB1`.
+    pub const fn rmwcib1(mask: Bits<8>, new_value: Bits<8>, index4: Bits<8>) -> Instruction {
+        let def = &defs::RMWCIB1;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(mask.get())
+                | def.fields()[1].place(new_value.get())
+                | def.fields()[2].place(index4.get()),
+            def,
+        )
+    }
+
+    /// `RMWCIB2`.
+    pub const fn rmwcib2(mask: Bits<8>, new_value: Bits<8>, index4: Bits<8>) -> Instruction {
+        let def = &defs::RMWCIB2;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(mask.get())
+                | def.fields()[1].place(new_value.get())
+                | def.fields()[2].place(index4.get()),
+            def,
+        )
+    }
+
+    /// `RMWCIB3`.
+    pub const fn rmwcib3(mask: Bits<8>, new_value: Bits<8>, index4: Bits<8>) -> Instruction {
+        let def = &defs::RMWCIB3;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(mask.get())
+                | def.fields()[1].place(new_value.get())
+                | def.fields()[2].place(index4.get()),
+            def,
+        )
+    }
+
+    /// `SETDMAREG_Immediate`.
+    pub const fn setdmareg_immediate(new_value: Bits<16>, result_half_reg: Bits<7>) -> Instruction {
+        let def = &defs::SETDMAREG_Immediate;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(new_value.get())
+                | def.fields()[1].place(result_half_reg.get()),
+            def,
+        )
+    }
+
+    /// `SETDMAREG_Special`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct SetdmaregSpecial {
+        pub result_size: Bits<2>,
+        pub which_packers: Bits<4>,
+        pub input_source: Bits<4>,
+        pub input_half_reg: Bits<3>,
+        pub result_half_reg: Bits<7>,
+    }
+
+    impl SetdmaregSpecial {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = SetdmaregSpecial {
+            result_size: Bits::ZERO,
+            which_packers: Bits::ZERO,
+            input_source: Bits::ZERO,
+            input_half_reg: Bits::ZERO,
+            result_half_reg: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::SETDMAREG_Special;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.result_size.get())
+                    | def.fields()[1].place(self.which_packers.get())
+                    | def.fields()[2].place(self.input_source.get())
+                    | def.fields()[3].place(self.input_half_reg.get())
+                    | def.fields()[4].place(self.result_half_reg.get()),
+                def,
+            )
+        }
+    }
+
+    /// `STALLWAIT_BH`.
+    pub const fn stallwait(block_mask: Bits<9>, condition_mask: Bits<13>) -> Instruction {
+        let def = &defs::STALLWAIT;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(block_mask.get())
+                | def.fields()[1].place(condition_mask.get()),
+            def,
+        )
+    }
+
+    /// `SEMWAIT`.
+    pub const fn semwait(
+        block_mask: Bits<9>,
+        semaphore_mask: Bits<8>,
+        condition_mask: Bits<2>,
+    ) -> Instruction {
+        let def = &defs::SEMWAIT;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(block_mask.get())
+                | def.fields()[1].place(semaphore_mask.get())
+                | def.fields()[2].place(condition_mask.get()),
+            def,
+        )
+    }
+
+    /// `STREAMWAIT`.
+    pub const fn streamwait(
+        block_mask: Bits<9>,
+        target_value_lo: Bits<10>,
+        condition_index: Bits<1>,
+        stream_select: Bits<2>,
+    ) -> Instruction {
+        let def = &defs::STREAMWAIT;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(block_mask.get())
+                | def.fields()[1].place(target_value_lo.get())
+                | def.fields()[2].place(condition_index.get())
+                | def.fields()[3].place(stream_select.get()),
+            def,
+        )
+    }
+
+    /// `REPLAY`.
+    pub const fn replay(
+        index: Bits<5>,
+        count: Bits<6>,
+        exec: Bits<1>,
+        load: Bits<1>,
+    ) -> Instruction {
+        let def = &defs::REPLAY;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(index.get())
+                | def.fields()[1].place(count.get())
+                | def.fields()[2].place(exec.get())
+                | def.fields()[3].place(load.get()),
+            def,
+        )
+    }
+
+    /// `PACR_BH`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Pacr {
+        pub cfg_context: Bits<2>,
+        pub row_pad_zero: Bits<3>,
+        pub dst_access_mode: Bits<1>,
+        pub addr_mod: Bits<2>,
+        pub addr_cnt_context: Bits<2>,
+        pub zero_write: Bits<1>,
+        pub read_intf_sel: Bits<4>,
+        pub ovrd_thread_id: Bits<1>,
+        pub concat: Bits<1>,
+        pub ctxt_ctrl: Bits<2>,
+        pub flush: Bits<1>,
+        pub last: Bits<1>,
+    }
+
+    impl Pacr {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Pacr {
+            cfg_context: Bits::ZERO,
+            row_pad_zero: Bits::ZERO,
+            dst_access_mode: Bits::ZERO,
+            addr_mod: Bits::ZERO,
+            addr_cnt_context: Bits::ZERO,
+            zero_write: Bits::ZERO,
+            read_intf_sel: Bits::ZERO,
+            ovrd_thread_id: Bits::ZERO,
+            concat: Bits::ZERO,
+            ctxt_ctrl: Bits::ZERO,
+            flush: Bits::ZERO,
+            last: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::PACR;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.cfg_context.get())
+                    | def.fields()[1].place(self.row_pad_zero.get())
+                    | def.fields()[2].place(self.dst_access_mode.get())
+                    | def.fields()[3].place(self.addr_mod.get())
+                    | def.fields()[4].place(self.addr_cnt_context.get())
+                    | def.fields()[5].place(self.zero_write.get())
+                    | def.fields()[6].place(self.read_intf_sel.get())
+                    | def.fields()[7].place(self.ovrd_thread_id.get())
+                    | def.fields()[8].place(self.concat.get())
+                    | def.fields()[9].place(self.ctxt_ctrl.get())
+                    | def.fields()[10].place(self.flush.get())
+                    | def.fields()[11].place(self.last.get()),
+                def,
+            )
+        }
+    }
+
+    /// `PACR_SETREG`.
+    pub const fn pacr_setreg(
+        addr_sel: Bits<1>,
+        value10: Bits<10>,
+        addr_mid: Bits<6>,
+    ) -> Instruction {
+        let def = &defs::PACR_SETREG;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(addr_sel.get())
+                | def.fields()[1].place(value10.get())
+                | def.fields()[2].place(addr_mid.get()),
+            def,
+        )
+    }
+
+    /// `SFPSHFT2`.
+    pub const fn sfpshft2(vb: Bits<4>, vc: Bits<4>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPSHFT2;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(vb.get())
+                | def.fields()[1].place(vc.get())
+                | def.fields()[2].place(vd.get())
+                | def.fields()[3].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPSHFT2b`.
+    pub const fn sfpshft2b(imm12: Bits<12>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPSHFT2b;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(imm12.get())
+                | def.fields()[1].place(vd.get())
+                | def.fields()[2].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPLUTFP32_BH`.
+    pub const fn sfplutfp32(mod1_mirror: Bits<4>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPLUTFP32;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(mod1_mirror.get())
+                | def.fields()[1].place(vd.get())
+                | def.fields()[2].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `REG2FLOP_Configuration`.
+    pub const fn reg2_flop_configuration(
+        size_sel: Bits<2>,
+        th_con_cfg_index: Bits<7>,
+        input_reg: Bits<6>,
+    ) -> Instruction {
+        let def = &defs::REG2FLOP_Configuration;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(size_sel.get())
+                | def.fields()[1].place(th_con_cfg_index.get())
+                | def.fields()[2].place(input_reg.get()),
+            def,
+        )
+    }
+
+    /// `REG2FLOP_ADC`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Reg2FlopAdc {
+        pub size_sel: Bits<2>,
+        pub override_thread: Bits<1>,
+        pub shift8: Bits<2>,
+        pub thread_sel: Bits<2>,
+        pub channel: Bits<1>,
+        pub adc_sel: Bits<2>,
+        pub cr: Bits<1>,
+        pub xyzw: Bits<2>,
+        pub input_reg: Bits<6>,
+    }
+
+    impl Reg2FlopAdc {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Reg2FlopAdc {
+            size_sel: Bits::ZERO,
+            override_thread: Bits::ZERO,
+            shift8: Bits::ZERO,
+            thread_sel: Bits::ZERO,
+            channel: Bits::ZERO,
+            adc_sel: Bits::ZERO,
+            cr: Bits::ZERO,
+            xyzw: Bits::ZERO,
+            input_reg: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::REG2FLOP_ADC;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.size_sel.get())
+                    | def.fields()[1].place(self.override_thread.get())
+                    | def.fields()[2].place(self.shift8.get())
+                    | def.fields()[3].place(self.thread_sel.get())
+                    | def.fields()[4].place(self.channel.get())
+                    | def.fields()[5].place(self.adc_sel.get())
+                    | def.fields()[6].place(self.cr.get())
+                    | def.fields()[7].place(self.xyzw.get())
+                    | def.fields()[8].place(self.input_reg.get()),
+                def,
+            )
+        }
+    }
+
+    /// `XMOV`.
+    pub const fn xmov() -> Instruction {
+        let def = &defs::XMOV;
+        Instruction::new(def.skeleton(), def)
+    }
+
+    /// `WRCFG`.
+    pub const fn wrcfg(input_reg: Bits<6>, is128_bit: Bits<1>, cfg_index: Bits<11>) -> Instruction {
+        let def = &defs::WRCFG;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(input_reg.get())
+                | def.fields()[1].place(is128_bit.get())
+                | def.fields()[2].place(cfg_index.get()),
+            def,
+        )
+    }
+
+    /// `RDCFG`.
+    pub const fn rdcfg(result_reg: Bits<6>, cfg_index: Bits<11>) -> Instruction {
+        let def = &defs::RDCFG;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(result_reg.get())
+                | def.fields()[1].place(cfg_index.get()),
+            def,
+        )
+    }
+
+    /// `SETC16`.
+    pub const fn setc16(cfg_index: Bits<8>, new_value: Bits<16>) -> Instruction {
+        let def = &defs::SETC16;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(cfg_index.get())
+                | def.fields()[1].place(new_value.get()),
+            def,
+        )
+    }
+
+    /// `STREAMWRCFG`.
+    pub const fn streamwrcfg(
+        stream_select: Bits<2>,
+        reg_index: Bits<10>,
+        cfg_index: Bits<11>,
+    ) -> Instruction {
+        let def = &defs::STREAMWRCFG;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(stream_select.get())
+                | def.fields()[1].place(reg_index.get())
+                | def.fields()[2].place(cfg_index.get()),
+            def,
+        )
+    }
+
+    /// `CFGSHIFTMASK`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Cfgshiftmask {
+        pub mask_mode: Bits<1>,
+        pub alu_mode: Bits<3>,
+        pub mask_width: Bits<5>,
+        pub rotate_amt: Bits<5>,
+        pub scratch_index: Bits<2>,
+        pub cfg_index: Bits<8>,
+    }
+
+    impl Cfgshiftmask {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Cfgshiftmask {
+            mask_mode: Bits::ZERO,
+            alu_mode: Bits::ZERO,
+            mask_width: Bits::ZERO,
+            rotate_amt: Bits::ZERO,
+            scratch_index: Bits::ZERO,
+            cfg_index: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::CFGSHIFTMASK;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.mask_mode.get())
+                    | def.fields()[1].place(self.alu_mode.get())
+                    | def.fields()[2].place(self.mask_width.get())
+                    | def.fields()[3].place(self.rotate_amt.get())
+                    | def.fields()[4].place(self.scratch_index.get())
+                    | def.fields()[5].place(self.cfg_index.get()),
+                def,
+            )
+        }
+    }
+
+    /// `SETADC`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Setadc {
+        pub pk: Bits<1>,
+        pub u1: Bits<1>,
+        pub u0: Bits<1>,
+        pub channel: Bits<1>,
+        pub xyzw: Bits<2>,
+        pub new_value: Bits<18>,
+    }
+
+    impl Setadc {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Setadc {
+            pk: Bits::ZERO,
+            u1: Bits::ZERO,
+            u0: Bits::ZERO,
+            channel: Bits::ZERO,
+            xyzw: Bits::ZERO,
+            new_value: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::SETADC;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.pk.get())
+                    | def.fields()[1].place(self.u1.get())
+                    | def.fields()[2].place(self.u0.get())
+                    | def.fields()[3].place(self.channel.get())
+                    | def.fields()[4].place(self.xyzw.get())
+                    | def.fields()[5].place(self.new_value.get()),
+                def,
+            )
+        }
+    }
+
+    /// `SETADCXY`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Setadcxy {
+        pub pk: Bits<1>,
+        pub u1: Bits<1>,
+        pub u0: Bits<1>,
+        pub thread_override: Bits<2>,
+        pub y1_val: Bits<3>,
+        pub x1_val: Bits<3>,
+        pub y0_val: Bits<3>,
+        pub x0_val: Bits<3>,
+        pub y1: Bits<1>,
+        pub x1: Bits<1>,
+        pub y0: Bits<1>,
+        pub x0: Bits<1>,
+    }
+
+    impl Setadcxy {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Setadcxy {
+            pk: Bits::ZERO,
+            u1: Bits::ZERO,
+            u0: Bits::ZERO,
+            thread_override: Bits::ZERO,
+            y1_val: Bits::ZERO,
+            x1_val: Bits::ZERO,
+            y0_val: Bits::ZERO,
+            x0_val: Bits::ZERO,
+            y1: Bits::ZERO,
+            x1: Bits::ZERO,
+            y0: Bits::ZERO,
+            x0: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::SETADCXY;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.pk.get())
+                    | def.fields()[1].place(self.u1.get())
+                    | def.fields()[2].place(self.u0.get())
+                    | def.fields()[3].place(self.thread_override.get())
+                    | def.fields()[4].place(self.y1_val.get())
+                    | def.fields()[5].place(self.x1_val.get())
+                    | def.fields()[6].place(self.y0_val.get())
+                    | def.fields()[7].place(self.x0_val.get())
+                    | def.fields()[8].place(self.y1.get())
+                    | def.fields()[9].place(self.x1.get())
+                    | def.fields()[10].place(self.y0.get())
+                    | def.fields()[11].place(self.x0.get()),
+                def,
+            )
+        }
+    }
+
+    /// `INCADCXY`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Incadcxy {
+        pub pk: Bits<1>,
+        pub u1: Bits<1>,
+        pub u0: Bits<1>,
+        pub thread_override: Bits<2>,
+        pub y1_inc: Bits<3>,
+        pub x1_inc: Bits<3>,
+        pub y0_inc: Bits<3>,
+        pub x0_inc: Bits<3>,
+    }
+
+    impl Incadcxy {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Incadcxy {
+            pk: Bits::ZERO,
+            u1: Bits::ZERO,
+            u0: Bits::ZERO,
+            thread_override: Bits::ZERO,
+            y1_inc: Bits::ZERO,
+            x1_inc: Bits::ZERO,
+            y0_inc: Bits::ZERO,
+            x0_inc: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::INCADCXY;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.pk.get())
+                    | def.fields()[1].place(self.u1.get())
+                    | def.fields()[2].place(self.u0.get())
+                    | def.fields()[3].place(self.thread_override.get())
+                    | def.fields()[4].place(self.y1_inc.get())
+                    | def.fields()[5].place(self.x1_inc.get())
+                    | def.fields()[6].place(self.y0_inc.get())
+                    | def.fields()[7].place(self.x0_inc.get()),
+                def,
+            )
+        }
+    }
+
+    /// `ADDRCRXY`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Addrcrxy {
+        pub pk: Bits<1>,
+        pub u1: Bits<1>,
+        pub u0: Bits<1>,
+        pub thread_override: Bits<2>,
+        pub y1_inc: Bits<3>,
+        pub x1_inc: Bits<3>,
+        pub y0_inc: Bits<3>,
+        pub x0_inc: Bits<3>,
+        pub y1: Bits<1>,
+        pub x1: Bits<1>,
+        pub y0: Bits<1>,
+        pub x0: Bits<1>,
+    }
+
+    impl Addrcrxy {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Addrcrxy {
+            pk: Bits::ZERO,
+            u1: Bits::ZERO,
+            u0: Bits::ZERO,
+            thread_override: Bits::ZERO,
+            y1_inc: Bits::ZERO,
+            x1_inc: Bits::ZERO,
+            y0_inc: Bits::ZERO,
+            x0_inc: Bits::ZERO,
+            y1: Bits::ZERO,
+            x1: Bits::ZERO,
+            y0: Bits::ZERO,
+            x0: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::ADDRCRXY;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.pk.get())
+                    | def.fields()[1].place(self.u1.get())
+                    | def.fields()[2].place(self.u0.get())
+                    | def.fields()[3].place(self.thread_override.get())
+                    | def.fields()[4].place(self.y1_inc.get())
+                    | def.fields()[5].place(self.x1_inc.get())
+                    | def.fields()[6].place(self.y0_inc.get())
+                    | def.fields()[7].place(self.x0_inc.get())
+                    | def.fields()[8].place(self.y1.get())
+                    | def.fields()[9].place(self.x1.get())
+                    | def.fields()[10].place(self.y0.get())
+                    | def.fields()[11].place(self.x0.get()),
+                def,
+            )
+        }
+    }
+
+    /// `SETADCZW`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Setadczw {
+        pub pk: Bits<1>,
+        pub u1: Bits<1>,
+        pub u0: Bits<1>,
+        pub thread_override: Bits<2>,
+        pub w1_val: Bits<3>,
+        pub z1_val: Bits<3>,
+        pub w0_val: Bits<3>,
+        pub z0_val: Bits<3>,
+        pub w1: Bits<1>,
+        pub z1: Bits<1>,
+        pub w0: Bits<1>,
+        pub z0: Bits<1>,
+    }
+
+    impl Setadczw {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Setadczw {
+            pk: Bits::ZERO,
+            u1: Bits::ZERO,
+            u0: Bits::ZERO,
+            thread_override: Bits::ZERO,
+            w1_val: Bits::ZERO,
+            z1_val: Bits::ZERO,
+            w0_val: Bits::ZERO,
+            z0_val: Bits::ZERO,
+            w1: Bits::ZERO,
+            z1: Bits::ZERO,
+            w0: Bits::ZERO,
+            z0: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::SETADCZW;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.pk.get())
+                    | def.fields()[1].place(self.u1.get())
+                    | def.fields()[2].place(self.u0.get())
+                    | def.fields()[3].place(self.thread_override.get())
+                    | def.fields()[4].place(self.w1_val.get())
+                    | def.fields()[5].place(self.z1_val.get())
+                    | def.fields()[6].place(self.w0_val.get())
+                    | def.fields()[7].place(self.z0_val.get())
+                    | def.fields()[8].place(self.w1.get())
+                    | def.fields()[9].place(self.z1.get())
+                    | def.fields()[10].place(self.w0.get())
+                    | def.fields()[11].place(self.z0.get()),
+                def,
+            )
+        }
+    }
+
+    /// `RESOURCEDECL`.
+    pub const fn resourcedecl(
+        linger_time: Bits<4>,
+        resources: Bits<10>,
+        op_class: Bits<5>,
+    ) -> Instruction {
+        let def = &defs::RESOURCEDECL;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(linger_time.get())
+                | def.fields()[1].place(resources.get())
+                | def.fields()[2].place(op_class.get()),
+            def,
+        )
+    }
+
+    /// `INCADCZW`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Incadczw {
+        pub pk: Bits<1>,
+        pub u1: Bits<1>,
+        pub u0: Bits<1>,
+        pub thread_override: Bits<2>,
+        pub w1_inc: Bits<3>,
+        pub z1_inc: Bits<3>,
+        pub w0_inc: Bits<3>,
+        pub z0_inc: Bits<3>,
+    }
+
+    impl Incadczw {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Incadczw {
+            pk: Bits::ZERO,
+            u1: Bits::ZERO,
+            u0: Bits::ZERO,
+            thread_override: Bits::ZERO,
+            w1_inc: Bits::ZERO,
+            z1_inc: Bits::ZERO,
+            w0_inc: Bits::ZERO,
+            z0_inc: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::INCADCZW;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.pk.get())
+                    | def.fields()[1].place(self.u1.get())
+                    | def.fields()[2].place(self.u0.get())
+                    | def.fields()[3].place(self.thread_override.get())
+                    | def.fields()[4].place(self.w1_inc.get())
+                    | def.fields()[5].place(self.z1_inc.get())
+                    | def.fields()[6].place(self.w0_inc.get())
+                    | def.fields()[7].place(self.z0_inc.get()),
+                def,
+            )
+        }
+    }
+
+    /// `ADDRCRZW`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Addrcrzw {
+        pub pk: Bits<1>,
+        pub u1: Bits<1>,
+        pub u0: Bits<1>,
+        pub thread_override: Bits<2>,
+        pub w1_inc: Bits<3>,
+        pub z1_inc: Bits<3>,
+        pub w0_inc: Bits<3>,
+        pub z0_inc: Bits<3>,
+        pub w1: Bits<1>,
+        pub z1: Bits<1>,
+        pub w0: Bits<1>,
+        pub z0: Bits<1>,
+    }
+
+    impl Addrcrzw {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Addrcrzw {
+            pk: Bits::ZERO,
+            u1: Bits::ZERO,
+            u0: Bits::ZERO,
+            thread_override: Bits::ZERO,
+            w1_inc: Bits::ZERO,
+            z1_inc: Bits::ZERO,
+            w0_inc: Bits::ZERO,
+            z0_inc: Bits::ZERO,
+            w1: Bits::ZERO,
+            z1: Bits::ZERO,
+            w0: Bits::ZERO,
+            z0: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::ADDRCRZW;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.pk.get())
+                    | def.fields()[1].place(self.u1.get())
+                    | def.fields()[2].place(self.u0.get())
+                    | def.fields()[3].place(self.thread_override.get())
+                    | def.fields()[4].place(self.w1_inc.get())
+                    | def.fields()[5].place(self.z1_inc.get())
+                    | def.fields()[6].place(self.w0_inc.get())
+                    | def.fields()[7].place(self.z0_inc.get())
+                    | def.fields()[8].place(self.w1.get())
+                    | def.fields()[9].place(self.z1.get())
+                    | def.fields()[10].place(self.w0.get())
+                    | def.fields()[11].place(self.z0.get()),
+                def,
+            )
+        }
+    }
+
+    /// `SETADCXX`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Setadcxx {
+        pub pk: Bits<1>,
+        pub u1: Bits<1>,
+        pub u0: Bits<1>,
+        pub x1_val: Bits<10>,
+        pub x0_val: Bits<10>,
+    }
+
+    impl Setadcxx {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Setadcxx {
+            pk: Bits::ZERO,
+            u1: Bits::ZERO,
+            u0: Bits::ZERO,
+            x1_val: Bits::ZERO,
+            x0_val: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::SETADCXX;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.pk.get())
+                    | def.fields()[1].place(self.u1.get())
+                    | def.fields()[2].place(self.u0.get())
+                    | def.fields()[3].place(self.x1_val.get())
+                    | def.fields()[4].place(self.x0_val.get()),
+                def,
+            )
+        }
+    }
+
+    /// `NOP`.
+    pub const fn nop() -> Instruction {
+        let def = &defs::NOP;
+        Instruction::new(def.skeleton(), def)
+    }
+
+    /// `SEMINIT`.
+    pub const fn seminit(
+        new_max: Bits<4>,
+        new_value: Bits<4>,
+        semaphore_mask: Bits<8>,
+    ) -> Instruction {
+        let def = &defs::SEMINIT;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(new_max.get())
+                | def.fields()[1].place(new_value.get())
+                | def.fields()[2].place(semaphore_mask.get()),
+            def,
+        )
+    }
+
+    /// `SEMPOST`.
+    pub const fn sempost(semaphore_mask: Bits<8>) -> Instruction {
+        let def = &defs::SEMPOST;
+        Instruction::new(
+            def.skeleton() | def.fields()[0].place(semaphore_mask.get()),
+            def,
+        )
+    }
+
+    /// `SEMGET`.
+    pub const fn semget(semaphore_mask: Bits<8>) -> Instruction {
+        let def = &defs::SEMGET;
+        Instruction::new(
+            def.skeleton() | def.fields()[0].place(semaphore_mask.get()),
+            def,
+        )
+    }
+
+    /// `SETDVALID`.
+    pub const fn setdvalid(flip_src_b: Bits<1>, flip_src_a: Bits<1>) -> Instruction {
+        let def = &defs::SETDVALID;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(flip_src_b.get())
+                | def.fields()[1].place(flip_src_a.get()),
+            def,
+        )
+    }
+
+    /// `GATESRCRST`.
+    pub const fn gatesrcrst(invalidate_src_b_cache: Bits<1>) -> Instruction {
+        let def = &defs::GATESRCRST;
+        Instruction::new(
+            def.skeleton() | def.fields()[0].place(invalidate_src_b_cache.get()),
+            def,
+        )
+    }
+
+    /// `MOVD2A_BH`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Movd2A {
+        pub use_dst32b_lo: Bits<1>,
+        pub src_row: Bits<6>,
+        pub addr_mod: Bits<3>,
+        pub move4_rows: Bits<1>,
+        pub dst_row: Bits<10>,
+    }
+
+    impl Movd2A {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Movd2A {
+            use_dst32b_lo: Bits::ZERO,
+            src_row: Bits::ZERO,
+            addr_mod: Bits::ZERO,
+            move4_rows: Bits::ZERO,
+            dst_row: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::MOVD2A;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.use_dst32b_lo.get())
+                    | def.fields()[1].place(self.src_row.get())
+                    | def.fields()[2].place(self.addr_mod.get())
+                    | def.fields()[3].place(self.move4_rows.get())
+                    | def.fields()[4].place(self.dst_row.get()),
+                def,
+            )
+        }
+    }
+
+    /// `MOVD2B_BH`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Movd2B {
+        pub use_dst32b_lo: Bits<1>,
+        pub src_row: Bits<6>,
+        pub addr_mod: Bits<3>,
+        pub move4_rows: Bits<1>,
+        pub dst_row: Bits<10>,
+    }
+
+    impl Movd2B {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Movd2B {
+            use_dst32b_lo: Bits::ZERO,
+            src_row: Bits::ZERO,
+            addr_mod: Bits::ZERO,
+            move4_rows: Bits::ZERO,
+            dst_row: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::MOVD2B;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.use_dst32b_lo.get())
+                    | def.fields()[1].place(self.src_row.get())
+                    | def.fields()[2].place(self.addr_mod.get())
+                    | def.fields()[3].place(self.move4_rows.get())
+                    | def.fields()[4].place(self.dst_row.get()),
+                def,
+            )
+        }
+    }
+
+    /// `MOVB2A_BH`.
+    pub const fn movb2_a(
+        src_a_row: Bits<6>,
+        addr_mod: Bits<3>,
+        move4_rows: Bits<1>,
+        src_b_row: Bits<6>,
+    ) -> Instruction {
+        let def = &defs::MOVB2A;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(src_a_row.get())
+                | def.fields()[1].place(addr_mod.get())
+                | def.fields()[2].place(move4_rows.get())
+                | def.fields()[3].place(src_b_row.get()),
+            def,
+        )
+    }
+
+    /// `MOVDBGA2D_BH`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Movdbga2D {
+        pub use_dst32b_lo: Bits<1>,
+        pub src_row: Bits<6>,
+        pub addr_mod: Bits<3>,
+        pub move8_rows: Bits<1>,
+        pub dst_row: Bits<10>,
+    }
+
+    impl Movdbga2D {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Movdbga2D {
+            use_dst32b_lo: Bits::ZERO,
+            src_row: Bits::ZERO,
+            addr_mod: Bits::ZERO,
+            move8_rows: Bits::ZERO,
+            dst_row: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::MOVDBGA2D;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.use_dst32b_lo.get())
+                    | def.fields()[1].place(self.src_row.get())
+                    | def.fields()[2].place(self.addr_mod.get())
+                    | def.fields()[3].place(self.move8_rows.get())
+                    | def.fields()[4].place(self.dst_row.get()),
+                def,
+            )
+        }
+    }
+
+    /// `ZEROSRC`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Zerosrc {
+        pub negative_inf_src_a: Bits<1>,
+        pub single_bank_matrix_unit: Bits<1>,
+        pub both_banks: Bits<1>,
+        pub clear_src_b: Bits<1>,
+        pub clear_src_a: Bits<1>,
+    }
+
+    impl Zerosrc {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Zerosrc {
+            negative_inf_src_a: Bits::ZERO,
+            single_bank_matrix_unit: Bits::ZERO,
+            both_banks: Bits::ZERO,
+            clear_src_b: Bits::ZERO,
+            clear_src_a: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::ZEROSRC;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.negative_inf_src_a.get())
+                    | def.fields()[1].place(self.single_bank_matrix_unit.get())
+                    | def.fields()[2].place(self.both_banks.get())
+                    | def.fields()[3].place(self.clear_src_b.get())
+                    | def.fields()[4].place(self.clear_src_a.get()),
+                def,
+            )
+        }
+    }
+
+    /// `MOVA2D_BH`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Mova2D {
+        pub use_dst32b_lo: Bits<1>,
+        pub src_row: Bits<6>,
+        pub addr_mod: Bits<3>,
+        pub move8_rows: Bits<1>,
+        pub dst_row: Bits<10>,
+    }
+
+    impl Mova2D {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Mova2D {
+            use_dst32b_lo: Bits::ZERO,
+            src_row: Bits::ZERO,
+            addr_mod: Bits::ZERO,
+            move8_rows: Bits::ZERO,
+            dst_row: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::MOVA2D;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.use_dst32b_lo.get())
+                    | def.fields()[1].place(self.src_row.get())
+                    | def.fields()[2].place(self.addr_mod.get())
+                    | def.fields()[3].place(self.move8_rows.get())
+                    | def.fields()[4].place(self.dst_row.get()),
+                def,
+            )
+        }
+    }
+
+    /// `MOVB2D_BH`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Movb2D {
+        pub use_dst32b_lo: Bits<1>,
+        pub src_row: Bits<6>,
+        pub addr_mod: Bits<3>,
+        pub move4_rows: Bits<1>,
+        pub broadcast1_row_to8: Bits<1>,
+        pub broadcast_col0: Bits<1>,
+        pub dst_row: Bits<10>,
+    }
+
+    impl Movb2D {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Movb2D {
+            use_dst32b_lo: Bits::ZERO,
+            src_row: Bits::ZERO,
+            addr_mod: Bits::ZERO,
+            move4_rows: Bits::ZERO,
+            broadcast1_row_to8: Bits::ZERO,
+            broadcast_col0: Bits::ZERO,
+            dst_row: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::MOVB2D;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.use_dst32b_lo.get())
+                    | def.fields()[1].place(self.src_row.get())
+                    | def.fields()[2].place(self.addr_mod.get())
+                    | def.fields()[3].place(self.move4_rows.get())
+                    | def.fields()[4].place(self.broadcast1_row_to8.get())
+                    | def.fields()[5].place(self.broadcast_col0.get())
+                    | def.fields()[6].place(self.dst_row.get()),
+                def,
+            )
+        }
+    }
+
+    /// `ELWMUL_BH`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Elwmul {
+        pub flip_src_b: Bits<1>,
+        pub flip_src_a: Bits<1>,
+        pub broadcast_src_b_row: Bits<1>,
+        pub broadcast_src_b_col0: Bits<1>,
+        pub addr_mod: Bits<3>,
+        pub dst_row: Bits<10>,
+    }
+
+    impl Elwmul {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Elwmul {
+            flip_src_b: Bits::ZERO,
+            flip_src_a: Bits::ZERO,
+            broadcast_src_b_row: Bits::ZERO,
+            broadcast_src_b_col0: Bits::ZERO,
+            addr_mod: Bits::ZERO,
+            dst_row: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::ELWMUL;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.flip_src_b.get())
+                    | def.fields()[1].place(self.flip_src_a.get())
+                    | def.fields()[2].place(self.broadcast_src_b_row.get())
+                    | def.fields()[3].place(self.broadcast_src_b_col0.get())
+                    | def.fields()[4].place(self.addr_mod.get())
+                    | def.fields()[5].place(self.dst_row.get()),
+                def,
+            )
+        }
+    }
+
+    /// `ELWADD_BH`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Elwadd {
+        pub flip_src_b: Bits<1>,
+        pub flip_src_a: Bits<1>,
+        pub add_dst: Bits<1>,
+        pub broadcast_src_b_row: Bits<1>,
+        pub broadcast_src_b_col0: Bits<1>,
+        pub addr_mod: Bits<3>,
+        pub dst_row: Bits<10>,
+    }
+
+    impl Elwadd {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Elwadd {
+            flip_src_b: Bits::ZERO,
+            flip_src_a: Bits::ZERO,
+            add_dst: Bits::ZERO,
+            broadcast_src_b_row: Bits::ZERO,
+            broadcast_src_b_col0: Bits::ZERO,
+            addr_mod: Bits::ZERO,
+            dst_row: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::ELWADD;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.flip_src_b.get())
+                    | def.fields()[1].place(self.flip_src_a.get())
+                    | def.fields()[2].place(self.add_dst.get())
+                    | def.fields()[3].place(self.broadcast_src_b_row.get())
+                    | def.fields()[4].place(self.broadcast_src_b_col0.get())
+                    | def.fields()[5].place(self.addr_mod.get())
+                    | def.fields()[6].place(self.dst_row.get()),
+                def,
+            )
+        }
+    }
+
+    /// `ELWSUB_BH`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Elwsub {
+        pub flip_src_b: Bits<1>,
+        pub flip_src_a: Bits<1>,
+        pub add_dst: Bits<1>,
+        pub broadcast_src_b_row: Bits<1>,
+        pub broadcast_src_b_col0: Bits<1>,
+        pub addr_mod: Bits<3>,
+        pub dst_row: Bits<10>,
+    }
+
+    impl Elwsub {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Elwsub {
+            flip_src_b: Bits::ZERO,
+            flip_src_a: Bits::ZERO,
+            add_dst: Bits::ZERO,
+            broadcast_src_b_row: Bits::ZERO,
+            broadcast_src_b_col0: Bits::ZERO,
+            addr_mod: Bits::ZERO,
+            dst_row: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::ELWSUB;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.flip_src_b.get())
+                    | def.fields()[1].place(self.flip_src_a.get())
+                    | def.fields()[2].place(self.add_dst.get())
+                    | def.fields()[3].place(self.broadcast_src_b_row.get())
+                    | def.fields()[4].place(self.broadcast_src_b_col0.get())
+                    | def.fields()[5].place(self.addr_mod.get())
+                    | def.fields()[6].place(self.dst_row.get()),
+                def,
+            )
+        }
+    }
+
+    /// `GMPOOL_BH`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Gmpool {
+        pub flip_src_b: Bits<1>,
+        pub flip_src_a: Bits<1>,
+        pub addr_mod: Bits<3>,
+        pub arg_max: Bits<1>,
+        pub dst_row: Bits<10>,
+    }
+
+    impl Gmpool {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Gmpool {
+            flip_src_b: Bits::ZERO,
+            flip_src_a: Bits::ZERO,
+            addr_mod: Bits::ZERO,
+            arg_max: Bits::ZERO,
+            dst_row: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::GMPOOL;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.flip_src_b.get())
+                    | def.fields()[1].place(self.flip_src_a.get())
+                    | def.fields()[2].place(self.addr_mod.get())
+                    | def.fields()[3].place(self.arg_max.get())
+                    | def.fields()[4].place(self.dst_row.get()),
+                def,
+            )
+        }
+    }
+
+    /// `ZEROACC_BH`.
+    pub const fn zeroacc(
+        mode: Bits<3>,
+        use_dst32b: Bits<1>,
+        addr_mod: Bits<3>,
+        imm10: Bits<10>,
+    ) -> Instruction {
+        let def = &defs::ZEROACC;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(mode.get())
+                | def.fields()[1].place(use_dst32b.get())
+                | def.fields()[3].place(addr_mod.get())
+                | def.fields()[4].place(imm10.get()),
+            def,
+        )
+    }
+
+    /// `TRNSPSRCB`.
+    pub const fn trnspsrcb() -> Instruction {
+        let def = &defs::TRNSPSRCB;
+        Instruction::new(def.skeleton(), def)
+    }
+
+    /// `SHIFTXA`.
+    pub const fn shiftxa(direction: Bits<2>) -> Instruction {
+        let def = &defs::SHIFTXA;
+        Instruction::new(def.skeleton() | def.fields()[0].place(direction.get()), def)
+    }
+
+    /// `SHIFTXB_BH`.
+    pub const fn shiftxb(
+        addr_mod: Bits<3>,
+        shift_in_zero: Bits<1>,
+        src_row: Bits<6>,
+    ) -> Instruction {
+        let def = &defs::SHIFTXB;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(addr_mod.get())
+                | def.fields()[1].place(shift_in_zero.get())
+                | def.fields()[2].place(src_row.get()),
+            def,
+        )
+    }
+
+    /// `CLREXPHIST`.
+    pub const fn clrexphist() -> Instruction {
+        let def = &defs::CLREXPHIST;
+        Instruction::new(def.skeleton(), def)
+    }
+
+    /// `MVMUL_BH`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Mvmul {
+        pub flip_src_b: Bits<1>,
+        pub flip_src_a: Bits<1>,
+        pub broadcast_src_b_row: Bits<1>,
+        pub addr_mod: Bits<3>,
+        pub dst_row: Bits<10>,
+    }
+
+    impl Mvmul {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Mvmul {
+            flip_src_b: Bits::ZERO,
+            flip_src_a: Bits::ZERO,
+            broadcast_src_b_row: Bits::ZERO,
+            addr_mod: Bits::ZERO,
+            dst_row: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::MVMUL;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.flip_src_b.get())
+                    | def.fields()[1].place(self.flip_src_a.get())
+                    | def.fields()[2].place(self.broadcast_src_b_row.get())
+                    | def.fields()[3].place(self.addr_mod.get())
+                    | def.fields()[4].place(self.dst_row.get()),
+                def,
+            )
+        }
+    }
+
+    /// `DOTPV_BH`.
+    pub const fn dotpv(
+        flip_src_b: Bits<1>,
+        flip_src_a: Bits<1>,
+        addr_mod: Bits<3>,
+        dst_row: Bits<10>,
+    ) -> Instruction {
+        let def = &defs::DOTPV;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(flip_src_b.get())
+                | def.fields()[1].place(flip_src_a.get())
+                | def.fields()[2].place(addr_mod.get())
+                | def.fields()[3].place(dst_row.get()),
+            def,
+        )
+    }
+
+    /// `GAPOOL_BH`.
+    pub const fn gapool(
+        flip_src_b: Bits<1>,
+        flip_src_a: Bits<1>,
+        addr_mod: Bits<3>,
+        dst_row: Bits<10>,
+    ) -> Instruction {
+        let def = &defs::GAPOOL;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(flip_src_b.get())
+                | def.fields()[1].place(flip_src_a.get())
+                | def.fields()[2].place(addr_mod.get())
+                | def.fields()[3].place(dst_row.get()),
+            def,
+        )
+    }
+
+    /// `CLEARDVALID`.
+    pub const fn cleardvalid(
+        flip_src_b: Bits<1>,
+        flip_src_a: Bits<1>,
+        keep_reading_same_src: Bits<1>,
+        reset: Bits<1>,
+    ) -> Instruction {
+        let def = &defs::CLEARDVALID;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(flip_src_b.get())
+                | def.fields()[1].place(flip_src_a.get())
+                | def.fields()[2].place(keep_reading_same_src.get())
+                | def.fields()[3].place(reset.get()),
+            def,
+        )
+    }
+
+    /// `SETRWC`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Setrwc {
+        pub flip_src_b: Bits<1>,
+        pub flip_src_a: Bits<1>,
+        pub dst_cto_cr: Bits<1>,
+        pub dst_cr: Bits<1>,
+        pub src_b_cr: Bits<1>,
+        pub src_a_cr: Bits<1>,
+        pub dst_val: Bits<4>,
+        pub src_b_val: Bits<4>,
+        pub src_a_val: Bits<4>,
+        pub fidelity: Bits<1>,
+        pub dst: Bits<1>,
+        pub src_b: Bits<1>,
+        pub src_a: Bits<1>,
+    }
+
+    impl Setrwc {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Setrwc {
+            flip_src_b: Bits::ZERO,
+            flip_src_a: Bits::ZERO,
+            dst_cto_cr: Bits::ZERO,
+            dst_cr: Bits::ZERO,
+            src_b_cr: Bits::ZERO,
+            src_a_cr: Bits::ZERO,
+            dst_val: Bits::ZERO,
+            src_b_val: Bits::ZERO,
+            src_a_val: Bits::ZERO,
+            fidelity: Bits::ZERO,
+            dst: Bits::ZERO,
+            src_b: Bits::ZERO,
+            src_a: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::SETRWC;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.flip_src_b.get())
+                    | def.fields()[1].place(self.flip_src_a.get())
+                    | def.fields()[2].place(self.dst_cto_cr.get())
+                    | def.fields()[3].place(self.dst_cr.get())
+                    | def.fields()[4].place(self.src_b_cr.get())
+                    | def.fields()[5].place(self.src_a_cr.get())
+                    | def.fields()[6].place(self.dst_val.get())
+                    | def.fields()[7].place(self.src_b_val.get())
+                    | def.fields()[8].place(self.src_a_val.get())
+                    | def.fields()[9].place(self.fidelity.get())
+                    | def.fields()[10].place(self.dst.get())
+                    | def.fields()[11].place(self.src_b.get())
+                    | def.fields()[12].place(self.src_a.get()),
+                def,
+            )
+        }
+    }
+
+    /// `INCRWC`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Incrwc {
+        pub dst_cr: Bits<1>,
+        pub src_b_cr: Bits<1>,
+        pub src_a_cr: Bits<1>,
+        pub dst_inc: Bits<4>,
+        pub src_b_inc: Bits<4>,
+        pub src_a_inc: Bits<4>,
+    }
+
+    impl Incrwc {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Incrwc {
+            dst_cr: Bits::ZERO,
+            src_b_cr: Bits::ZERO,
+            src_a_cr: Bits::ZERO,
+            dst_inc: Bits::ZERO,
+            src_b_inc: Bits::ZERO,
+            src_a_inc: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::INCRWC;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.dst_cr.get())
+                    | def.fields()[1].place(self.src_b_cr.get())
+                    | def.fields()[2].place(self.src_a_cr.get())
+                    | def.fields()[3].place(self.dst_inc.get())
+                    | def.fields()[4].place(self.src_b_inc.get())
+                    | def.fields()[5].place(self.src_a_inc.get()),
+                def,
+            )
+        }
+    }
+
+    /// `LOADIND`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Loadind {
+        pub size: Bits<2>,
+        pub offset_half_reg: Bits<7>,
+        pub offset_increment: Bits<2>,
+        pub result_reg: Bits<6>,
+        pub addr_reg: Bits<6>,
+    }
+
+    impl Loadind {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Loadind {
+            size: Bits::ZERO,
+            offset_half_reg: Bits::ZERO,
+            offset_increment: Bits::ZERO,
+            result_reg: Bits::ZERO,
+            addr_reg: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::LOADIND;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.size.get())
+                    | def.fields()[1].place(self.offset_half_reg.get())
+                    | def.fields()[2].place(self.offset_increment.get())
+                    | def.fields()[3].place(self.result_reg.get())
+                    | def.fields()[4].place(self.addr_reg.get()),
+                def,
+            )
+        }
+    }
+
+    /// `STOREIND_L1`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct StoreindL1 {
+        pub size: Bits<2>,
+        pub offset_half_reg: Bits<7>,
+        pub offset_increment: Bits<2>,
+        pub data_reg: Bits<6>,
+        pub addr_reg: Bits<6>,
+    }
+
+    impl StoreindL1 {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = StoreindL1 {
+            size: Bits::ZERO,
+            offset_half_reg: Bits::ZERO,
+            offset_increment: Bits::ZERO,
+            data_reg: Bits::ZERO,
+            addr_reg: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::STOREIND_L1;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.size.get())
+                    | def.fields()[1].place(self.offset_half_reg.get())
+                    | def.fields()[2].place(self.offset_increment.get())
+                    | def.fields()[3].place(self.data_reg.get())
+                    | def.fields()[4].place(self.addr_reg.get()),
+                def,
+            )
+        }
+    }
+
+    /// `STOREIND_MMIO`.
+    pub const fn storeind_mmio(
+        offset_half_reg: Bits<7>,
+        offset_increment: Bits<2>,
+        data_reg: Bits<6>,
+        addr_reg: Bits<6>,
+    ) -> Instruction {
+        let def = &defs::STOREIND_MMIO;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(offset_half_reg.get())
+                | def.fields()[1].place(offset_increment.get())
+                | def.fields()[2].place(data_reg.get())
+                | def.fields()[3].place(addr_reg.get()),
+            def,
+        )
+    }
+
+    /// `STOREIND_Src`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct StoreindSrc {
+        pub store_to_src_b: Bits<1>,
+        pub offset_half_reg: Bits<7>,
+        pub offset_increment: Bits<2>,
+        pub data_reg: Bits<6>,
+        pub addr_reg: Bits<6>,
+    }
+
+    impl StoreindSrc {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = StoreindSrc {
+            store_to_src_b: Bits::ZERO,
+            offset_half_reg: Bits::ZERO,
+            offset_increment: Bits::ZERO,
+            data_reg: Bits::ZERO,
+            addr_reg: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::STOREIND_Src;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.store_to_src_b.get())
+                    | def.fields()[1].place(self.offset_half_reg.get())
+                    | def.fields()[2].place(self.offset_increment.get())
+                    | def.fields()[3].place(self.data_reg.get())
+                    | def.fields()[4].place(self.addr_reg.get()),
+                def,
+            )
+        }
+    }
+
+    /// `LOADREG`.
+    pub const fn loadreg(result_reg: Bits<6>, addr_lo: Bits<18>) -> Instruction {
+        let def = &defs::LOADREG;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(result_reg.get())
+                | def.fields()[1].place(addr_lo.get()),
+            def,
+        )
+    }
+
+    /// `STOREREG`.
+    pub const fn storereg(data_reg: Bits<6>, addr_lo: Bits<18>) -> Instruction {
+        let def = &defs::STOREREG;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(data_reg.get())
+                | def.fields()[1].place(addr_lo.get()),
+            def,
+        )
+    }
+
+    /// `FLUSHDMA`.
+    pub const fn flushdma(condition_mask: Bits<4>) -> Instruction {
+        let def = &defs::FLUSHDMA;
+        Instruction::new(
+            def.skeleton() | def.fields()[0].place(condition_mask.get()),
+            def,
+        )
+    }
+
+    /// `DMANOP`.
+    pub const fn dmanop() -> Instruction {
+        let def = &defs::DMANOP;
+        Instruction::new(def.skeleton(), def)
+    }
+
+    /// `ADDDMAREG`.
+    pub const fn adddmareg(
+        result_reg: Bits<6>,
+        right_reg: Bits<6>,
+        left_reg: Bits<6>,
+    ) -> Instruction {
+        let def = &defs::ADDDMAREG;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(result_reg.get())
+                | def.fields()[1].place(right_reg.get())
+                | def.fields()[2].place(left_reg.get()),
+            def,
+        )
+    }
+
+    /// `ADDDMAREGi`.
+    pub const fn adddmare_gi(
+        result_reg: Bits<6>,
+        right_imm6: Bits<6>,
+        left_reg: Bits<6>,
+    ) -> Instruction {
+        let def = &defs::ADDDMAREGi;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(result_reg.get())
+                | def.fields()[1].place(right_imm6.get())
+                | def.fields()[2].place(left_reg.get()),
+            def,
+        )
+    }
+
+    /// `SUBDMAREG`.
+    pub const fn subdmareg(
+        result_reg: Bits<6>,
+        right_reg: Bits<6>,
+        left_reg: Bits<6>,
+    ) -> Instruction {
+        let def = &defs::SUBDMAREG;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(result_reg.get())
+                | def.fields()[1].place(right_reg.get())
+                | def.fields()[2].place(left_reg.get()),
+            def,
+        )
+    }
+
+    /// `SUBDMAREGi`.
+    pub const fn subdmare_gi(
+        result_reg: Bits<6>,
+        right_imm6: Bits<6>,
+        left_reg: Bits<6>,
+    ) -> Instruction {
+        let def = &defs::SUBDMAREGi;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(result_reg.get())
+                | def.fields()[1].place(right_imm6.get())
+                | def.fields()[2].place(left_reg.get()),
+            def,
+        )
+    }
+
+    /// `MULDMAREG`.
+    pub const fn muldmareg(
+        result_reg: Bits<6>,
+        right_reg: Bits<6>,
+        left_reg: Bits<6>,
+    ) -> Instruction {
+        let def = &defs::MULDMAREG;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(result_reg.get())
+                | def.fields()[1].place(right_reg.get())
+                | def.fields()[2].place(left_reg.get()),
+            def,
+        )
+    }
+
+    /// `MULDMAREGi`.
+    pub const fn muldmare_gi(
+        result_reg: Bits<6>,
+        right_imm6: Bits<6>,
+        left_reg: Bits<6>,
+    ) -> Instruction {
+        let def = &defs::MULDMAREGi;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(result_reg.get())
+                | def.fields()[1].place(right_imm6.get())
+                | def.fields()[2].place(left_reg.get()),
+            def,
+        )
+    }
+
+    /// `BITWOPDMAREG`.
+    pub const fn bitwopdmareg(
+        mode: Bits<3>,
+        result_reg: Bits<6>,
+        right_reg: Bits<6>,
+        left_reg: Bits<6>,
+    ) -> Instruction {
+        let def = &defs::BITWOPDMAREG;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(mode.get())
+                | def.fields()[1].place(result_reg.get())
+                | def.fields()[2].place(right_reg.get())
+                | def.fields()[3].place(left_reg.get()),
+            def,
+        )
+    }
+
+    /// `BITWOPDMAREGi`.
+    pub const fn bitwopdmare_gi(
+        mode: Bits<3>,
+        result_reg: Bits<6>,
+        right_imm6: Bits<6>,
+        left_reg: Bits<6>,
+    ) -> Instruction {
+        let def = &defs::BITWOPDMAREGi;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(mode.get())
+                | def.fields()[1].place(result_reg.get())
+                | def.fields()[2].place(right_imm6.get())
+                | def.fields()[3].place(left_reg.get()),
+            def,
+        )
+    }
+
+    /// `SHIFTDMAREG`.
+    pub const fn shiftdmareg(
+        mode: Bits<3>,
+        result_reg: Bits<6>,
+        right_reg: Bits<6>,
+        left_reg: Bits<6>,
+    ) -> Instruction {
+        let def = &defs::SHIFTDMAREG;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(mode.get())
+                | def.fields()[1].place(result_reg.get())
+                | def.fields()[2].place(right_reg.get())
+                | def.fields()[3].place(left_reg.get()),
+            def,
+        )
+    }
+
+    /// `SHIFTDMAREGi`.
+    pub const fn shiftdmare_gi(
+        mode: Bits<3>,
+        result_reg: Bits<6>,
+        right_imm5: Bits<5>,
+        left_reg: Bits<6>,
+    ) -> Instruction {
+        let def = &defs::SHIFTDMAREGi;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(mode.get())
+                | def.fields()[1].place(result_reg.get())
+                | def.fields()[2].place(right_imm5.get())
+                | def.fields()[3].place(left_reg.get()),
+            def,
+        )
+    }
+
+    /// `CMPDMAREG`.
+    pub const fn cmpdmareg(
+        mode: Bits<3>,
+        result_reg: Bits<6>,
+        right_reg: Bits<6>,
+        left_reg: Bits<6>,
+    ) -> Instruction {
+        let def = &defs::CMPDMAREG;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(mode.get())
+                | def.fields()[1].place(result_reg.get())
+                | def.fields()[2].place(right_reg.get())
+                | def.fields()[3].place(left_reg.get()),
+            def,
+        )
+    }
+
+    /// `CMPDMAREGi`.
+    pub const fn cmpdmare_gi(
+        mode: Bits<3>,
+        result_reg: Bits<6>,
+        right_imm6: Bits<6>,
+        left_reg: Bits<6>,
+    ) -> Instruction {
+        let def = &defs::CMPDMAREGi;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(mode.get())
+                | def.fields()[1].place(result_reg.get())
+                | def.fields()[2].place(right_imm6.get())
+                | def.fields()[3].place(left_reg.get()),
+            def,
+        )
+    }
+
+    /// `ATGETM`.
+    pub const fn atgetm(index: Bits<16>) -> Instruction {
+        let def = &defs::ATGETM;
+        Instruction::new(def.skeleton() | def.fields()[0].place(index.get()), def)
+    }
+
+    /// `ATRELM`.
+    pub const fn atrelm(index: Bits<16>) -> Instruction {
+        let def = &defs::ATRELM;
+        Instruction::new(def.skeleton() | def.fields()[0].place(index.get()), def)
+    }
+
+    /// `ATINCGET`.
+    pub const fn atincget(
+        int_width: Bits<5>,
+        ofs: Bits<2>,
+        in_out_reg: Bits<6>,
+        addr_reg: Bits<6>,
+    ) -> Instruction {
+        let def = &defs::ATINCGET;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(int_width.get())
+                | def.fields()[1].place(ofs.get())
+                | def.fields()[2].place(in_out_reg.get())
+                | def.fields()[3].place(addr_reg.get()),
+            def,
+        )
+    }
+
+    /// `ATINCGETPTR`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Atincgetptr {
+        pub no_incr: Bits<1>,
+        pub incr_log2: Bits<4>,
+        pub int_width: Bits<4>,
+        pub ofs: Bits<2>,
+        pub result_reg: Bits<6>,
+        pub addr_reg: Bits<6>,
+    }
+
+    impl Atincgetptr {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Atincgetptr {
+            no_incr: Bits::ZERO,
+            incr_log2: Bits::ZERO,
+            int_width: Bits::ZERO,
+            ofs: Bits::ZERO,
+            result_reg: Bits::ZERO,
+            addr_reg: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::ATINCGETPTR;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.no_incr.get())
+                    | def.fields()[1].place(self.incr_log2.get())
+                    | def.fields()[2].place(self.int_width.get())
+                    | def.fields()[3].place(self.ofs.get())
+                    | def.fields()[4].place(self.result_reg.get())
+                    | def.fields()[5].place(self.addr_reg.get()),
+                def,
+            )
+        }
+    }
+
+    /// `SFPLOAD_BH`.
+    pub const fn sfpload(
+        vd: Bits<4>,
+        mod0: Bits<4>,
+        addr_mod: Bits<3>,
+        imm10: Bits<10>,
+    ) -> Instruction {
+        let def = &defs::SFPLOAD;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(vd.get())
+                | def.fields()[1].place(mod0.get())
+                | def.fields()[2].place(addr_mod.get())
+                | def.fields()[3].place(imm10.get()),
+            def,
+        )
+    }
+
+    /// `SFPLOADMACRO_BH`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Sfploadmacro {
+        pub macro_index: Bits<2>,
+        pub vd_lo: Bits<2>,
+        pub mod0: Bits<4>,
+        pub addr_mod: Bits<3>,
+        pub imm9: Bits<9>,
+        pub vd_hi: Bits<1>,
+    }
+
+    impl Sfploadmacro {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Sfploadmacro {
+            macro_index: Bits::ZERO,
+            vd_lo: Bits::ZERO,
+            mod0: Bits::ZERO,
+            addr_mod: Bits::ZERO,
+            imm9: Bits::ZERO,
+            vd_hi: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::SFPLOADMACRO;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.macro_index.get())
+                    | def.fields()[1].place(self.vd_lo.get())
+                    | def.fields()[2].place(self.mod0.get())
+                    | def.fields()[3].place(self.addr_mod.get())
+                    | def.fields()[4].place(self.imm9.get())
+                    | def.fields()[5].place(self.vd_hi.get()),
+                def,
+            )
+        }
+    }
+
+    /// `SFPSTORE_BH`.
+    pub const fn sfpstore(
+        vd: Bits<4>,
+        mod0: Bits<4>,
+        addr_mod: Bits<3>,
+        imm10: Bits<10>,
+    ) -> Instruction {
+        let def = &defs::SFPSTORE;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(vd.get())
+                | def.fields()[1].place(mod0.get())
+                | def.fields()[2].place(addr_mod.get())
+                | def.fields()[3].place(imm10.get()),
+            def,
+        )
+    }
+
+    /// `MOP`.
+    pub const fn mop(template: Bits<1>, count1: Bits<7>, mask_lo: Bits<16>) -> Instruction {
+        let def = &defs::MOP;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(template.get())
+                | def.fields()[1].place(count1.get())
+                | def.fields()[2].place(mask_lo.get()),
+            def,
+        )
+    }
+
+    /// `MOP_CFG`.
+    pub const fn mop_cfg(mask_hi: Bits<16>) -> Instruction {
+        let def = &defs::MOP_CFG;
+        Instruction::new(def.skeleton() | def.fields()[0].place(mask_hi.get()), def)
+    }
+
+    /// `SFPLOADI`.
+    pub const fn sfploadi(vd: Bits<4>, mod0: Bits<4>, imm16: Bits<16>) -> Instruction {
+        let def = &defs::SFPLOADI;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(vd.get())
+                | def.fields()[1].place(mod0.get())
+                | def.fields()[2].place(imm16.get()),
+            def,
+        )
+    }
+
+    /// `SFPIADD`.
+    pub const fn sfpiadd(imm12: Bits<12>, vc: Bits<4>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPIADD;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(imm12.get())
+                | def.fields()[1].place(vc.get())
+                | def.fields()[2].place(vd.get())
+                | def.fields()[3].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPSWAP`.
+    pub const fn sfpswap(vc: Bits<4>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPSWAP;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(vc.get())
+                | def.fields()[1].place(vd.get())
+                | def.fields()[2].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPCONFIG`.
+    pub const fn sfpconfig(imm16: Bits<16>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPCONFIG;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(imm16.get())
+                | def.fields()[1].place(vd.get())
+                | def.fields()[2].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPMAD`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Sfpmad {
+        pub va: Bits<4>,
+        pub vb: Bits<4>,
+        pub vc: Bits<4>,
+        pub vd: Bits<4>,
+        pub mod1: Bits<4>,
+    }
+
+    impl Sfpmad {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Sfpmad {
+            va: Bits::ZERO,
+            vb: Bits::ZERO,
+            vc: Bits::ZERO,
+            vd: Bits::ZERO,
+            mod1: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::SFPMAD;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.va.get())
+                    | def.fields()[1].place(self.vb.get())
+                    | def.fields()[2].place(self.vc.get())
+                    | def.fields()[3].place(self.vd.get())
+                    | def.fields()[4].place(self.mod1.get()),
+                def,
+            )
+        }
+    }
+
+    /// `SFPADD`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Sfpadd {
+        pub va: Bits<4>,
+        pub vb: Bits<4>,
+        pub vc: Bits<4>,
+        pub vd: Bits<4>,
+        pub mod1: Bits<4>,
+    }
+
+    impl Sfpadd {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Sfpadd {
+            va: Bits::ZERO,
+            vb: Bits::ZERO,
+            vc: Bits::ZERO,
+            vd: Bits::ZERO,
+            mod1: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::SFPADD;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.va.get())
+                    | def.fields()[1].place(self.vb.get())
+                    | def.fields()[2].place(self.vc.get())
+                    | def.fields()[3].place(self.vd.get())
+                    | def.fields()[4].place(self.mod1.get()),
+                def,
+            )
+        }
+    }
+
+    /// `SFPMUL`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Sfpmul {
+        pub va: Bits<4>,
+        pub vb: Bits<4>,
+        pub vc: Bits<4>,
+        pub vd: Bits<4>,
+        pub mod1: Bits<4>,
+    }
+
+    impl Sfpmul {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Sfpmul {
+            va: Bits::ZERO,
+            vb: Bits::ZERO,
+            vc: Bits::ZERO,
+            vd: Bits::ZERO,
+            mod1: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::SFPMUL;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.va.get())
+                    | def.fields()[1].place(self.vb.get())
+                    | def.fields()[2].place(self.vc.get())
+                    | def.fields()[3].place(self.vd.get())
+                    | def.fields()[4].place(self.mod1.get()),
+                def,
+            )
+        }
+    }
+
+    /// `SFPLUT`.
+    pub const fn sfplut(vd: Bits<4>, mod0: Bits<4>) -> Instruction {
+        let def = &defs::SFPLUT;
+        Instruction::new(
+            def.skeleton() | def.fields()[0].place(vd.get()) | def.fields()[1].place(mod0.get()),
+            def,
+        )
+    }
+
+    /// `SFPMULI`.
+    pub const fn sfpmuli(imm16: Bits<16>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPMULI;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(imm16.get())
+                | def.fields()[1].place(vd.get())
+                | def.fields()[2].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPADDI`.
+    pub const fn sfpaddi(imm16: Bits<16>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPADDI;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(imm16.get())
+                | def.fields()[1].place(vd.get())
+                | def.fields()[2].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPDIVP2`.
+    pub const fn sfpdivp2(imm8: Bits<8>, vc: Bits<4>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPDIVP2;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(imm8.get())
+                | def.fields()[1].place(vc.get())
+                | def.fields()[2].place(vd.get())
+                | def.fields()[3].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPEXEXP`.
+    pub const fn sfpexexp(vc: Bits<4>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPEXEXP;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(vc.get())
+                | def.fields()[1].place(vd.get())
+                | def.fields()[2].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPEXMAN`.
+    pub const fn sfpexman(vc: Bits<4>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPEXMAN;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(vc.get())
+                | def.fields()[1].place(vd.get())
+                | def.fields()[2].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPSHFT`.
+    pub const fn sfpshft(imm12: Bits<12>, vc: Bits<4>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPSHFT;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(imm12.get())
+                | def.fields()[1].place(vc.get())
+                | def.fields()[2].place(vd.get())
+                | def.fields()[3].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPSETCC`.
+    pub const fn sfpsetcc(imm1: Bits<1>, vc: Bits<4>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPSETCC;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(imm1.get())
+                | def.fields()[1].place(vc.get())
+                | def.fields()[2].place(vd.get())
+                | def.fields()[3].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPMOV`.
+    pub const fn sfpmov(vc: Bits<4>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPMOV;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(vc.get())
+                | def.fields()[1].place(vd.get())
+                | def.fields()[2].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPABS`.
+    pub const fn sfpabs(vc: Bits<4>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPABS;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(vc.get())
+                | def.fields()[1].place(vd.get())
+                | def.fields()[2].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPAND_BH`.
+    pub const fn sfpand(vb: Bits<4>, vc: Bits<4>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPAND;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(vb.get())
+                | def.fields()[1].place(vc.get())
+                | def.fields()[2].place(vd.get())
+                | def.fields()[3].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPOR_BH`.
+    pub const fn sfpor(vb: Bits<4>, vc: Bits<4>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPOR;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(vb.get())
+                | def.fields()[1].place(vc.get())
+                | def.fields()[2].place(vd.get())
+                | def.fields()[3].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPNOT`.
+    pub const fn sfpnot(vc: Bits<4>, vd: Bits<4>) -> Instruction {
+        let def = &defs::SFPNOT;
+        Instruction::new(
+            def.skeleton() | def.fields()[0].place(vc.get()) | def.fields()[1].place(vd.get()),
+            def,
+        )
+    }
+
+    /// `SFPLZ`.
+    pub const fn sfplz(vc: Bits<4>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPLZ;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(vc.get())
+                | def.fields()[1].place(vd.get())
+                | def.fields()[2].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPSETEXP`.
+    pub const fn sfpsetexp(imm8: Bits<8>, vc: Bits<4>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPSETEXP;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(imm8.get())
+                | def.fields()[1].place(vc.get())
+                | def.fields()[2].place(vd.get())
+                | def.fields()[3].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPSETMAN`.
+    pub const fn sfpsetman(
+        imm12: Bits<12>,
+        vc: Bits<4>,
+        vd: Bits<4>,
+        mod1: Bits<4>,
+    ) -> Instruction {
+        let def = &defs::SFPSETMAN;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(imm12.get())
+                | def.fields()[1].place(vc.get())
+                | def.fields()[2].place(vd.get())
+                | def.fields()[3].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPPUSHC_BH`.
+    pub const fn sfppushc(vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPPUSHC;
+        Instruction::new(
+            def.skeleton() | def.fields()[0].place(vd.get()) | def.fields()[1].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPPOPC`.
+    pub const fn sfppopc(vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPPOPC;
+        Instruction::new(
+            def.skeleton() | def.fields()[0].place(vd.get()) | def.fields()[1].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPSETSGN`.
+    pub const fn sfpsetsgn(imm1: Bits<1>, vc: Bits<4>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPSETSGN;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(imm1.get())
+                | def.fields()[1].place(vc.get())
+                | def.fields()[2].place(vd.get())
+                | def.fields()[3].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPENCC`.
+    pub const fn sfpencc(imm2: Bits<2>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPENCC;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(imm2.get())
+                | def.fields()[1].place(vd.get())
+                | def.fields()[2].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPCOMPC`.
+    pub const fn sfpcompc(vd: Bits<4>) -> Instruction {
+        let def = &defs::SFPCOMPC;
+        Instruction::new(def.skeleton() | def.fields()[0].place(vd.get()), def)
+    }
+
+    /// `SFPTRANSP`.
+    pub const fn sfptransp(vd: Bits<4>) -> Instruction {
+        let def = &defs::SFPTRANSP;
+        Instruction::new(def.skeleton() | def.fields()[0].place(vd.get()), def)
+    }
+
+    /// `SFPXOR`.
+    pub const fn sfpxor(vc: Bits<4>, vd: Bits<4>) -> Instruction {
+        let def = &defs::SFPXOR;
+        Instruction::new(
+            def.skeleton() | def.fields()[0].place(vc.get()) | def.fields()[1].place(vd.get()),
+            def,
+        )
+    }
+
+    /// `SFPSTOCHRND_BH`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Sfpstochrnd {
+        pub rounding_mode: Bits<2>,
+        pub vb: Bits<4>,
+        pub vc: Bits<4>,
+        pub vd: Bits<4>,
+        pub mod1: Bits<3>,
+    }
+
+    impl Sfpstochrnd {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Sfpstochrnd {
+            rounding_mode: Bits::ZERO,
+            vb: Bits::ZERO,
+            vc: Bits::ZERO,
+            vd: Bits::ZERO,
+            mod1: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::SFPSTOCHRND;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.rounding_mode.get())
+                    | def.fields()[1].place(self.vb.get())
+                    | def.fields()[2].place(self.vc.get())
+                    | def.fields()[3].place(self.vd.get())
+                    | def.fields()[4].place(self.mod1.get()),
+                def,
+            )
+        }
+    }
+
+    /// `SFPSTOCHRNDi_BH`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct SfpstochrnDi {
+        pub rounding_mode: Bits<2>,
+        pub imm5: Bits<5>,
+        pub vb: Bits<4>,
+        pub vc: Bits<4>,
+        pub vd: Bits<4>,
+        pub use_imm5: Bits<1>,
+        pub mod1: Bits<3>,
+    }
+
+    impl SfpstochrnDi {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = SfpstochrnDi {
+            rounding_mode: Bits::ZERO,
+            imm5: Bits::ZERO,
+            vb: Bits::ZERO,
+            vc: Bits::ZERO,
+            vd: Bits::ZERO,
+            use_imm5: Bits::ZERO,
+            mod1: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::SFPSTOCHRNDi;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.rounding_mode.get())
+                    | def.fields()[1].place(self.imm5.get())
+                    | def.fields()[2].place(self.vb.get())
+                    | def.fields()[3].place(self.vc.get())
+                    | def.fields()[4].place(self.vd.get())
+                    | def.fields()[5].place(self.use_imm5.get())
+                    | def.fields()[6].place(self.mod1.get()),
+                def,
+            )
+        }
+    }
+
+    /// `SFPNOP`.
+    pub const fn sfpnop() -> Instruction {
+        let def = &defs::SFPNOP;
+        Instruction::new(def.skeleton(), def)
+    }
+
+    /// `SFPCAST`.
+    pub const fn sfpcast(vc: Bits<4>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPCAST;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(vc.get())
+                | def.fields()[1].place(vd.get())
+                | def.fields()[2].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPLE`.
+    pub const fn sfple(vc: Bits<4>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPLE;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(vc.get())
+                | def.fields()[1].place(vd.get())
+                | def.fields()[2].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPGT`.
+    pub const fn sfpgt(vc: Bits<4>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPGT;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(vc.get())
+                | def.fields()[1].place(vd.get())
+                | def.fields()[2].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `SFPMUL24`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct Sfpmul24 {
+        pub va: Bits<4>,
+        pub vb: Bits<4>,
+        pub vc: Bits<4>,
+        pub vd: Bits<4>,
+        pub mod1: Bits<4>,
+    }
+
+    impl Sfpmul24 {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = Sfpmul24 {
+            va: Bits::ZERO,
+            vb: Bits::ZERO,
+            vc: Bits::ZERO,
+            vd: Bits::ZERO,
+            mod1: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::SFPMUL24;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.va.get())
+                    | def.fields()[1].place(self.vb.get())
+                    | def.fields()[2].place(self.vc.get())
+                    | def.fields()[3].place(self.vd.get())
+                    | def.fields()[4].place(self.mod1.get()),
+                def,
+            )
+        }
+    }
+
+    /// `SFPARECIP`.
+    pub const fn sfparecip(vb: Bits<4>, vc: Bits<4>, vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+        let def = &defs::SFPARECIP;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(vb.get())
+                | def.fields()[1].place(vc.get())
+                | def.fields()[2].place(vd.get())
+                | def.fields()[3].place(mod1.get()),
+            def,
+        )
+    }
+
+    /// `UNPACR_Regular`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct UnpacrRegular {
+        pub which_unpacker: Bits<1>,
+        pub ch1_y_inc: Bits<2>,
+        pub ch1_z_inc: Bits<2>,
+        pub ch0_y_inc: Bits<2>,
+        pub ch0_z_inc: Bits<2>,
+        pub context_number: Bits<3>,
+        pub context_adc: Bits<2>,
+        pub multi_context_mode: Bits<1>,
+        pub flip_src: Bits<1>,
+        pub all_datums_are_zero: Bits<1>,
+        pub use_context_counter: Bits<1>,
+        pub row_search: Bits<1>,
+    }
+
+    impl UnpacrRegular {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = UnpacrRegular {
+            which_unpacker: Bits::ZERO,
+            ch1_y_inc: Bits::ZERO,
+            ch1_z_inc: Bits::ZERO,
+            ch0_y_inc: Bits::ZERO,
+            ch0_z_inc: Bits::ZERO,
+            context_number: Bits::ZERO,
+            context_adc: Bits::ZERO,
+            multi_context_mode: Bits::ZERO,
+            flip_src: Bits::ZERO,
+            all_datums_are_zero: Bits::ZERO,
+            use_context_counter: Bits::ZERO,
+            row_search: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::UNPACR_Regular;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.which_unpacker.get())
+                    | def.fields()[1].place(self.ch1_y_inc.get())
+                    | def.fields()[2].place(self.ch1_z_inc.get())
+                    | def.fields()[3].place(self.ch0_y_inc.get())
+                    | def.fields()[4].place(self.ch0_z_inc.get())
+                    | def.fields()[5].place(self.context_number.get())
+                    | def.fields()[6].place(self.context_adc.get())
+                    | def.fields()[7].place(self.multi_context_mode.get())
+                    | def.fields()[8].place(self.flip_src.get())
+                    | def.fields()[9].place(self.all_datums_are_zero.get())
+                    | def.fields()[10].place(self.use_context_counter.get())
+                    | def.fields()[11].place(self.row_search.get()),
+                def,
+            )
+        }
+    }
+
+    /// `UNPACR_IncrementContextCounter`.
+    pub const fn unpacr_increment_context_counter(which_unpacker: Bits<1>) -> Instruction {
+        let def = &defs::UNPACR_IncrementContextCounter;
+        Instruction::new(
+            def.skeleton() | def.fields()[0].place(which_unpacker.get()),
+            def,
+        )
+    }
+
+    /// `UNPACR_FlushCache`.
+    pub const fn unpacr_flush_cache(
+        which_unpacker: Bits<1>,
+        multi_context_mode: Bits<1>,
+    ) -> Instruction {
+        let def = &defs::UNPACR_FlushCache;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(which_unpacker.get())
+                | def.fields()[1].place(multi_context_mode.get()),
+            def,
+        )
+    }
+
+    /// `UNPACR_NOP_OverlayClear0`.
+    pub const fn unpacr_nop_overlay_clear0(which_unpacker: Bits<1>) -> Instruction {
+        let def = &defs::UNPACR_NOP_OverlayClear0;
+        Instruction::new(
+            def.skeleton() | def.fields()[0].place(which_unpacker.get()),
+            def,
+        )
+    }
+
+    /// `UNPACR_NOP_OverlayClear3`.
+    pub const fn unpacr_nop_overlay_clear3(
+        which_unpacker: Bits<1>,
+        which_stream: Bits<6>,
+        clear_count: Bits<11>,
+    ) -> Instruction {
+        let def = &defs::UNPACR_NOP_OverlayClear3;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(which_unpacker.get())
+                | def.fields()[1].place(which_stream.get())
+                | def.fields()[2].place(clear_count.get()),
+            def,
+        )
+    }
+
+    /// `UNPACR_NOP_Nop`.
+    pub const fn unpacr_nop_nop(which_unpacker: Bits<1>) -> Instruction {
+        let def = &defs::UNPACR_NOP_Nop;
+        Instruction::new(
+            def.skeleton() | def.fields()[0].place(which_unpacker.get()),
+            def,
+        )
+    }
+
+    /// `UNPACR_NOP_SETREG`'s operands, by name.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct UnpacrNopSetreg {
+        pub which_unpacker: Bits<1>,
+        pub addr_sel: Bits<1>,
+        pub addr_mid: Bits<6>,
+        pub value11: Bits<11>,
+        pub accumulate: Bits<1>,
+    }
+
+    impl UnpacrNopSetreg {
+        /// Every operand zero. Fixed bits are added by [`Self::encode`].
+        pub const ZERO: Self = UnpacrNopSetreg {
+            which_unpacker: Bits::ZERO,
+            addr_sel: Bits::ZERO,
+            addr_mid: Bits::ZERO,
+            value11: Bits::ZERO,
+            accumulate: Bits::ZERO,
+        };
+
+        pub const fn encode(self) -> Instruction {
+            let def = &defs::UNPACR_NOP_SETREG;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(self.which_unpacker.get())
+                    | def.fields()[1].place(self.addr_sel.get())
+                    | def.fields()[2].place(self.addr_mid.get())
+                    | def.fields()[3].place(self.value11.get())
+                    | def.fields()[4].place(self.accumulate.get()),
+                def,
+            )
+        }
+    }
+
+    /// `UNPACR_NOP_SETDVALID_BH`.
+    pub const fn unpacr_nop_setdvalid(which_unpacker: Bits<1>) -> Instruction {
+        let def = &defs::UNPACR_NOP_SETDVALID;
+        Instruction::new(
+            def.skeleton() | def.fields()[0].place(which_unpacker.get()),
+            def,
+        )
+    }
+
+    /// `UNPACR_NOP_ZEROSRC_BH`.
+    pub const fn unpacr_nop_zerosrc(
+        which_unpacker: Bits<1>,
+        wait_like_unpacr: Bits<1>,
+        both_banks: Bits<1>,
+        negative_inf_src_a: Bits<2>,
+    ) -> Instruction {
+        let def = &defs::UNPACR_NOP_ZEROSRC;
+        Instruction::new(
+            def.skeleton()
+                | def.fields()[0].place(which_unpacker.get())
+                | def.fields()[1].place(wait_like_unpacr.get())
+                | def.fields()[2].place(both_banks.get())
+                | def.fields()[3].place(negative_inf_src_a.get()),
+            def,
+        )
+    }
+
+    /// Encoders for the forms Blackhole replaces. Reaching one has to be
+    /// deliberate.
+    pub mod wormhole {
+        use super::super::*;
+
+        /// `STALLWAIT`.
+        pub const fn stallwait(block_mask: Bits<9>, condition_mask: Bits<15>) -> Instruction {
+            let def = &defs::wormhole::STALLWAIT;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(block_mask.get())
+                    | def.fields()[1].place(condition_mask.get()),
+                def,
+            )
+        }
+
+        /// `PACR`'s operands, by name.
+        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        pub struct Pacr {
+            pub addr_mod: Bits<2>,
+            pub zero_write: Bits<1>,
+            pub packer_mask: Bits<4>,
+            pub ovrd_thread_id: Bits<1>,
+            pub concat: Bits<1>,
+            pub flush: Bits<1>,
+            pub last: Bits<1>,
+        }
+
+        impl Pacr {
+            /// Every operand zero. Fixed bits are added by [`Self::encode`].
+            pub const ZERO: Self = Pacr {
+                addr_mod: Bits::ZERO,
+                zero_write: Bits::ZERO,
+                packer_mask: Bits::ZERO,
+                ovrd_thread_id: Bits::ZERO,
+                concat: Bits::ZERO,
+                flush: Bits::ZERO,
+                last: Bits::ZERO,
+            };
+
+            pub const fn encode(self) -> Instruction {
+                let def = &defs::wormhole::PACR;
+                Instruction::new(
+                    def.skeleton()
+                        | def.fields()[0].place(self.addr_mod.get())
+                        | def.fields()[1].place(self.zero_write.get())
+                        | def.fields()[2].place(self.packer_mask.get())
+                        | def.fields()[3].place(self.ovrd_thread_id.get())
+                        | def.fields()[4].place(self.concat.get())
+                        | def.fields()[5].place(self.flush.get())
+                        | def.fields()[6].place(self.last.get()),
+                    def,
+                )
             }
-            word |= f.place(which_unpacker);
-            Ok(Instruction::new(word, def))
+        }
+
+        /// `SFPLUTFP32`.
+        pub const fn sfplutfp32(vd: Bits<4>, mod1: Bits<4>) -> Instruction {
+            let def = &defs::wormhole::SFPLUTFP32;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(vd.get())
+                    | def.fields()[1].place(mod1.get()),
+                def,
+            )
+        }
+
+        /// `MOVD2A`'s operands, by name.
+        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        pub struct Movd2A {
+            pub use_dst32b_lo: Bits<1>,
+            pub src_row: Bits<6>,
+            pub addr_mod: Bits<2>,
+            pub move4_rows: Bits<1>,
+            pub dst_row: Bits<10>,
+        }
+
+        impl Movd2A {
+            /// Every operand zero. Fixed bits are added by [`Self::encode`].
+            pub const ZERO: Self = Movd2A {
+                use_dst32b_lo: Bits::ZERO,
+                src_row: Bits::ZERO,
+                addr_mod: Bits::ZERO,
+                move4_rows: Bits::ZERO,
+                dst_row: Bits::ZERO,
+            };
+
+            pub const fn encode(self) -> Instruction {
+                let def = &defs::wormhole::MOVD2A;
+                Instruction::new(
+                    def.skeleton()
+                        | def.fields()[0].place(self.use_dst32b_lo.get())
+                        | def.fields()[1].place(self.src_row.get())
+                        | def.fields()[2].place(self.addr_mod.get())
+                        | def.fields()[3].place(self.move4_rows.get())
+                        | def.fields()[4].place(self.dst_row.get()),
+                    def,
+                )
+            }
+        }
+
+        /// `MOVD2B`'s operands, by name.
+        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        pub struct Movd2B {
+            pub use_dst32b_lo: Bits<1>,
+            pub src_row: Bits<6>,
+            pub addr_mod: Bits<2>,
+            pub move4_rows: Bits<1>,
+            pub dst_row: Bits<10>,
+        }
+
+        impl Movd2B {
+            /// Every operand zero. Fixed bits are added by [`Self::encode`].
+            pub const ZERO: Self = Movd2B {
+                use_dst32b_lo: Bits::ZERO,
+                src_row: Bits::ZERO,
+                addr_mod: Bits::ZERO,
+                move4_rows: Bits::ZERO,
+                dst_row: Bits::ZERO,
+            };
+
+            pub const fn encode(self) -> Instruction {
+                let def = &defs::wormhole::MOVD2B;
+                Instruction::new(
+                    def.skeleton()
+                        | def.fields()[0].place(self.use_dst32b_lo.get())
+                        | def.fields()[1].place(self.src_row.get())
+                        | def.fields()[2].place(self.addr_mod.get())
+                        | def.fields()[3].place(self.move4_rows.get())
+                        | def.fields()[4].place(self.dst_row.get()),
+                    def,
+                )
+            }
+        }
+
+        /// `MOVB2A`.
+        pub const fn movb2_a(
+            src_a_row: Bits<6>,
+            addr_mod: Bits<2>,
+            move4_rows: Bits<1>,
+            src_b_row: Bits<6>,
+        ) -> Instruction {
+            let def = &defs::wormhole::MOVB2A;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(src_a_row.get())
+                    | def.fields()[1].place(addr_mod.get())
+                    | def.fields()[2].place(move4_rows.get())
+                    | def.fields()[3].place(src_b_row.get()),
+                def,
+            )
+        }
+
+        /// `MOVDBGA2D`'s operands, by name.
+        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        pub struct Movdbga2D {
+            pub use_dst32b_lo: Bits<1>,
+            pub src_row: Bits<6>,
+            pub addr_mod: Bits<2>,
+            pub move8_rows: Bits<1>,
+            pub dst_row: Bits<10>,
+        }
+
+        impl Movdbga2D {
+            /// Every operand zero. Fixed bits are added by [`Self::encode`].
+            pub const ZERO: Self = Movdbga2D {
+                use_dst32b_lo: Bits::ZERO,
+                src_row: Bits::ZERO,
+                addr_mod: Bits::ZERO,
+                move8_rows: Bits::ZERO,
+                dst_row: Bits::ZERO,
+            };
+
+            pub const fn encode(self) -> Instruction {
+                let def = &defs::wormhole::MOVDBGA2D;
+                Instruction::new(
+                    def.skeleton()
+                        | def.fields()[0].place(self.use_dst32b_lo.get())
+                        | def.fields()[1].place(self.src_row.get())
+                        | def.fields()[2].place(self.addr_mod.get())
+                        | def.fields()[3].place(self.move8_rows.get())
+                        | def.fields()[4].place(self.dst_row.get()),
+                    def,
+                )
+            }
+        }
+
+        /// `MOVA2D`'s operands, by name.
+        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        pub struct Mova2D {
+            pub use_dst32b_lo: Bits<1>,
+            pub src_row: Bits<6>,
+            pub addr_mod: Bits<2>,
+            pub move8_rows: Bits<1>,
+            pub dst_row: Bits<10>,
+        }
+
+        impl Mova2D {
+            /// Every operand zero. Fixed bits are added by [`Self::encode`].
+            pub const ZERO: Self = Mova2D {
+                use_dst32b_lo: Bits::ZERO,
+                src_row: Bits::ZERO,
+                addr_mod: Bits::ZERO,
+                move8_rows: Bits::ZERO,
+                dst_row: Bits::ZERO,
+            };
+
+            pub const fn encode(self) -> Instruction {
+                let def = &defs::wormhole::MOVA2D;
+                Instruction::new(
+                    def.skeleton()
+                        | def.fields()[0].place(self.use_dst32b_lo.get())
+                        | def.fields()[1].place(self.src_row.get())
+                        | def.fields()[2].place(self.addr_mod.get())
+                        | def.fields()[3].place(self.move8_rows.get())
+                        | def.fields()[4].place(self.dst_row.get()),
+                    def,
+                )
+            }
+        }
+
+        /// `MOVB2D`'s operands, by name.
+        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        pub struct Movb2D {
+            pub use_dst32b_lo: Bits<1>,
+            pub src_row: Bits<6>,
+            pub addr_mod: Bits<2>,
+            pub move4_rows: Bits<1>,
+            pub broadcast1_row_to8: Bits<1>,
+            pub broadcast_col0: Bits<1>,
+            pub dst_row: Bits<10>,
+        }
+
+        impl Movb2D {
+            /// Every operand zero. Fixed bits are added by [`Self::encode`].
+            pub const ZERO: Self = Movb2D {
+                use_dst32b_lo: Bits::ZERO,
+                src_row: Bits::ZERO,
+                addr_mod: Bits::ZERO,
+                move4_rows: Bits::ZERO,
+                broadcast1_row_to8: Bits::ZERO,
+                broadcast_col0: Bits::ZERO,
+                dst_row: Bits::ZERO,
+            };
+
+            pub const fn encode(self) -> Instruction {
+                let def = &defs::wormhole::MOVB2D;
+                Instruction::new(
+                    def.skeleton()
+                        | def.fields()[0].place(self.use_dst32b_lo.get())
+                        | def.fields()[1].place(self.src_row.get())
+                        | def.fields()[2].place(self.addr_mod.get())
+                        | def.fields()[3].place(self.move4_rows.get())
+                        | def.fields()[4].place(self.broadcast1_row_to8.get())
+                        | def.fields()[5].place(self.broadcast_col0.get())
+                        | def.fields()[6].place(self.dst_row.get()),
+                    def,
+                )
+            }
+        }
+
+        /// `ELWMUL`'s operands, by name.
+        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        pub struct Elwmul {
+            pub flip_src_b: Bits<1>,
+            pub flip_src_a: Bits<1>,
+            pub broadcast_src_b_row: Bits<1>,
+            pub broadcast_src_b_col0: Bits<1>,
+            pub addr_mod: Bits<2>,
+            pub dst_row: Bits<10>,
+        }
+
+        impl Elwmul {
+            /// Every operand zero. Fixed bits are added by [`Self::encode`].
+            pub const ZERO: Self = Elwmul {
+                flip_src_b: Bits::ZERO,
+                flip_src_a: Bits::ZERO,
+                broadcast_src_b_row: Bits::ZERO,
+                broadcast_src_b_col0: Bits::ZERO,
+                addr_mod: Bits::ZERO,
+                dst_row: Bits::ZERO,
+            };
+
+            pub const fn encode(self) -> Instruction {
+                let def = &defs::wormhole::ELWMUL;
+                Instruction::new(
+                    def.skeleton()
+                        | def.fields()[0].place(self.flip_src_b.get())
+                        | def.fields()[1].place(self.flip_src_a.get())
+                        | def.fields()[2].place(self.broadcast_src_b_row.get())
+                        | def.fields()[3].place(self.broadcast_src_b_col0.get())
+                        | def.fields()[4].place(self.addr_mod.get())
+                        | def.fields()[5].place(self.dst_row.get()),
+                    def,
+                )
+            }
+        }
+
+        /// `ELWADD`'s operands, by name.
+        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        pub struct Elwadd {
+            pub flip_src_b: Bits<1>,
+            pub flip_src_a: Bits<1>,
+            pub add_dst: Bits<1>,
+            pub broadcast_src_b_row: Bits<1>,
+            pub broadcast_src_b_col0: Bits<1>,
+            pub addr_mod: Bits<2>,
+            pub dst_row: Bits<10>,
+        }
+
+        impl Elwadd {
+            /// Every operand zero. Fixed bits are added by [`Self::encode`].
+            pub const ZERO: Self = Elwadd {
+                flip_src_b: Bits::ZERO,
+                flip_src_a: Bits::ZERO,
+                add_dst: Bits::ZERO,
+                broadcast_src_b_row: Bits::ZERO,
+                broadcast_src_b_col0: Bits::ZERO,
+                addr_mod: Bits::ZERO,
+                dst_row: Bits::ZERO,
+            };
+
+            pub const fn encode(self) -> Instruction {
+                let def = &defs::wormhole::ELWADD;
+                Instruction::new(
+                    def.skeleton()
+                        | def.fields()[0].place(self.flip_src_b.get())
+                        | def.fields()[1].place(self.flip_src_a.get())
+                        | def.fields()[2].place(self.add_dst.get())
+                        | def.fields()[3].place(self.broadcast_src_b_row.get())
+                        | def.fields()[4].place(self.broadcast_src_b_col0.get())
+                        | def.fields()[5].place(self.addr_mod.get())
+                        | def.fields()[6].place(self.dst_row.get()),
+                    def,
+                )
+            }
+        }
+
+        /// `ELWSUB`'s operands, by name.
+        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        pub struct Elwsub {
+            pub flip_src_b: Bits<1>,
+            pub flip_src_a: Bits<1>,
+            pub add_dst: Bits<1>,
+            pub broadcast_src_b_row: Bits<1>,
+            pub broadcast_src_b_col0: Bits<1>,
+            pub addr_mod: Bits<2>,
+            pub dst_row: Bits<10>,
+        }
+
+        impl Elwsub {
+            /// Every operand zero. Fixed bits are added by [`Self::encode`].
+            pub const ZERO: Self = Elwsub {
+                flip_src_b: Bits::ZERO,
+                flip_src_a: Bits::ZERO,
+                add_dst: Bits::ZERO,
+                broadcast_src_b_row: Bits::ZERO,
+                broadcast_src_b_col0: Bits::ZERO,
+                addr_mod: Bits::ZERO,
+                dst_row: Bits::ZERO,
+            };
+
+            pub const fn encode(self) -> Instruction {
+                let def = &defs::wormhole::ELWSUB;
+                Instruction::new(
+                    def.skeleton()
+                        | def.fields()[0].place(self.flip_src_b.get())
+                        | def.fields()[1].place(self.flip_src_a.get())
+                        | def.fields()[2].place(self.add_dst.get())
+                        | def.fields()[3].place(self.broadcast_src_b_row.get())
+                        | def.fields()[4].place(self.broadcast_src_b_col0.get())
+                        | def.fields()[5].place(self.addr_mod.get())
+                        | def.fields()[6].place(self.dst_row.get()),
+                    def,
+                )
+            }
+        }
+
+        /// `GMPOOL`'s operands, by name.
+        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        pub struct Gmpool {
+            pub flip_src_b: Bits<1>,
+            pub flip_src_a: Bits<1>,
+            pub addr_mod: Bits<2>,
+            pub arg_max: Bits<1>,
+            pub dst_row: Bits<10>,
+        }
+
+        impl Gmpool {
+            /// Every operand zero. Fixed bits are added by [`Self::encode`].
+            pub const ZERO: Self = Gmpool {
+                flip_src_b: Bits::ZERO,
+                flip_src_a: Bits::ZERO,
+                addr_mod: Bits::ZERO,
+                arg_max: Bits::ZERO,
+                dst_row: Bits::ZERO,
+            };
+
+            pub const fn encode(self) -> Instruction {
+                let def = &defs::wormhole::GMPOOL;
+                Instruction::new(
+                    def.skeleton()
+                        | def.fields()[0].place(self.flip_src_b.get())
+                        | def.fields()[1].place(self.flip_src_a.get())
+                        | def.fields()[2].place(self.addr_mod.get())
+                        | def.fields()[3].place(self.arg_max.get())
+                        | def.fields()[4].place(self.dst_row.get()),
+                    def,
+                )
+            }
+        }
+
+        /// `ZEROACC`'s operands, by name.
+        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        pub struct Zeroacc {
+            pub use_dst32b: Bits<1>,
+            pub mode: Bits<2>,
+            pub revert: Bits<1>,
+            pub addr_mod: Bits<2>,
+            pub imm10: Bits<10>,
+        }
+
+        impl Zeroacc {
+            /// Every operand zero. Fixed bits are added by [`Self::encode`].
+            pub const ZERO: Self = Zeroacc {
+                use_dst32b: Bits::ZERO,
+                mode: Bits::ZERO,
+                revert: Bits::ZERO,
+                addr_mod: Bits::ZERO,
+                imm10: Bits::ZERO,
+            };
+
+            pub const fn encode(self) -> Instruction {
+                let def = &defs::wormhole::ZEROACC;
+                Instruction::new(
+                    def.skeleton()
+                        | def.fields()[0].place(self.use_dst32b.get())
+                        | def.fields()[1].place(self.mode.get())
+                        | def.fields()[2].place(self.revert.get())
+                        | def.fields()[3].place(self.addr_mod.get())
+                        | def.fields()[4].place(self.imm10.get()),
+                    def,
+                )
+            }
+        }
+
+        /// `SHIFTXB`.
+        pub const fn shiftxb(
+            addr_mod: Bits<2>,
+            shift_in_zero: Bits<1>,
+            src_row: Bits<6>,
+        ) -> Instruction {
+            let def = &defs::wormhole::SHIFTXB;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(addr_mod.get())
+                    | def.fields()[1].place(shift_in_zero.get())
+                    | def.fields()[2].place(src_row.get()),
+                def,
+            )
+        }
+
+        /// `MVMUL`'s operands, by name.
+        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        pub struct Mvmul {
+            pub flip_src_b: Bits<1>,
+            pub flip_src_a: Bits<1>,
+            pub broadcast_src_b_row: Bits<1>,
+            pub addr_mod: Bits<2>,
+            pub dst_row: Bits<10>,
+        }
+
+        impl Mvmul {
+            /// Every operand zero. Fixed bits are added by [`Self::encode`].
+            pub const ZERO: Self = Mvmul {
+                flip_src_b: Bits::ZERO,
+                flip_src_a: Bits::ZERO,
+                broadcast_src_b_row: Bits::ZERO,
+                addr_mod: Bits::ZERO,
+                dst_row: Bits::ZERO,
+            };
+
+            pub const fn encode(self) -> Instruction {
+                let def = &defs::wormhole::MVMUL;
+                Instruction::new(
+                    def.skeleton()
+                        | def.fields()[0].place(self.flip_src_b.get())
+                        | def.fields()[1].place(self.flip_src_a.get())
+                        | def.fields()[2].place(self.broadcast_src_b_row.get())
+                        | def.fields()[3].place(self.addr_mod.get())
+                        | def.fields()[4].place(self.dst_row.get()),
+                    def,
+                )
+            }
+        }
+
+        /// `DOTPV`.
+        pub const fn dotpv(
+            flip_src_b: Bits<1>,
+            flip_src_a: Bits<1>,
+            addr_mod: Bits<2>,
+            dst_row: Bits<10>,
+        ) -> Instruction {
+            let def = &defs::wormhole::DOTPV;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(flip_src_b.get())
+                    | def.fields()[1].place(flip_src_a.get())
+                    | def.fields()[2].place(addr_mod.get())
+                    | def.fields()[3].place(dst_row.get()),
+                def,
+            )
+        }
+
+        /// `GAPOOL`.
+        pub const fn gapool(
+            flip_src_b: Bits<1>,
+            flip_src_a: Bits<1>,
+            addr_mod: Bits<2>,
+            dst_row: Bits<10>,
+        ) -> Instruction {
+            let def = &defs::wormhole::GAPOOL;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(flip_src_b.get())
+                    | def.fields()[1].place(flip_src_a.get())
+                    | def.fields()[2].place(addr_mod.get())
+                    | def.fields()[3].place(dst_row.get()),
+                def,
+            )
+        }
+
+        /// `SFPLOAD`.
+        pub const fn sfpload(
+            vd: Bits<4>,
+            mod0: Bits<4>,
+            addr_mod: Bits<2>,
+            imm10: Bits<10>,
+        ) -> Instruction {
+            let def = &defs::wormhole::SFPLOAD;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(vd.get())
+                    | def.fields()[1].place(mod0.get())
+                    | def.fields()[2].place(addr_mod.get())
+                    | def.fields()[3].place(imm10.get()),
+                def,
+            )
+        }
+
+        /// `SFPLOADMACRO`'s operands, by name.
+        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        pub struct Sfploadmacro {
+            pub macro_index: Bits<2>,
+            pub vd_lo: Bits<2>,
+            pub mod0: Bits<4>,
+            pub addr_mod: Bits<2>,
+            pub imm9: Bits<9>,
+            pub vd_hi: Bits<1>,
+        }
+
+        impl Sfploadmacro {
+            /// Every operand zero. Fixed bits are added by [`Self::encode`].
+            pub const ZERO: Self = Sfploadmacro {
+                macro_index: Bits::ZERO,
+                vd_lo: Bits::ZERO,
+                mod0: Bits::ZERO,
+                addr_mod: Bits::ZERO,
+                imm9: Bits::ZERO,
+                vd_hi: Bits::ZERO,
+            };
+
+            pub const fn encode(self) -> Instruction {
+                let def = &defs::wormhole::SFPLOADMACRO;
+                Instruction::new(
+                    def.skeleton()
+                        | def.fields()[0].place(self.macro_index.get())
+                        | def.fields()[1].place(self.vd_lo.get())
+                        | def.fields()[2].place(self.mod0.get())
+                        | def.fields()[3].place(self.addr_mod.get())
+                        | def.fields()[4].place(self.imm9.get())
+                        | def.fields()[5].place(self.vd_hi.get()),
+                    def,
+                )
+            }
+        }
+
+        /// `SFPSTORE`.
+        pub const fn sfpstore(
+            vd: Bits<4>,
+            mod0: Bits<4>,
+            addr_mod: Bits<2>,
+            imm10: Bits<10>,
+        ) -> Instruction {
+            let def = &defs::wormhole::SFPSTORE;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(vd.get())
+                    | def.fields()[1].place(mod0.get())
+                    | def.fields()[2].place(addr_mod.get())
+                    | def.fields()[3].place(imm10.get()),
+                def,
+            )
+        }
+
+        /// `SFPAND`.
+        pub const fn sfpand(vc: Bits<4>, vd: Bits<4>) -> Instruction {
+            let def = &defs::wormhole::SFPAND;
+            Instruction::new(
+                def.skeleton() | def.fields()[0].place(vc.get()) | def.fields()[1].place(vd.get()),
+                def,
+            )
+        }
+
+        /// `SFPOR`.
+        pub const fn sfpor(vc: Bits<4>, vd: Bits<4>) -> Instruction {
+            let def = &defs::wormhole::SFPOR;
+            Instruction::new(
+                def.skeleton() | def.fields()[0].place(vc.get()) | def.fields()[1].place(vd.get()),
+                def,
+            )
+        }
+
+        /// `SFPPUSHC`.
+        pub const fn sfppushc(vd: Bits<4>) -> Instruction {
+            let def = &defs::wormhole::SFPPUSHC;
+            Instruction::new(def.skeleton() | def.fields()[0].place(vd.get()), def)
+        }
+
+        /// `SFPSTOCHRND`.
+        pub const fn sfpstochrnd(
+            rounding_mode: Bits<1>,
+            vc: Bits<4>,
+            vd: Bits<4>,
+            mod1: Bits<3>,
+        ) -> Instruction {
+            let def = &defs::wormhole::SFPSTOCHRND;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(rounding_mode.get())
+                    | def.fields()[1].place(vc.get())
+                    | def.fields()[2].place(vd.get())
+                    | def.fields()[3].place(mod1.get()),
+                def,
+            )
+        }
+
+        /// `SFPSTOCHRNDi`'s operands, by name.
+        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        pub struct SfpstochrnDi {
+            pub rounding_mode: Bits<1>,
+            pub imm5: Bits<5>,
+            pub vb: Bits<4>,
+            pub vc: Bits<4>,
+            pub vd: Bits<4>,
+            pub use_imm5: Bits<1>,
+            pub mod1: Bits<3>,
+        }
+
+        impl SfpstochrnDi {
+            /// Every operand zero. Fixed bits are added by [`Self::encode`].
+            pub const ZERO: Self = SfpstochrnDi {
+                rounding_mode: Bits::ZERO,
+                imm5: Bits::ZERO,
+                vb: Bits::ZERO,
+                vc: Bits::ZERO,
+                vd: Bits::ZERO,
+                use_imm5: Bits::ZERO,
+                mod1: Bits::ZERO,
+            };
+
+            pub const fn encode(self) -> Instruction {
+                let def = &defs::wormhole::SFPSTOCHRNDi;
+                Instruction::new(
+                    def.skeleton()
+                        | def.fields()[0].place(self.rounding_mode.get())
+                        | def.fields()[1].place(self.imm5.get())
+                        | def.fields()[2].place(self.vb.get())
+                        | def.fields()[3].place(self.vc.get())
+                        | def.fields()[4].place(self.vd.get())
+                        | def.fields()[5].place(self.use_imm5.get())
+                        | def.fields()[6].place(self.mod1.get()),
+                    def,
+                )
+            }
+        }
+
+        /// `UNPACR_NOP_ZEROSRC`.
+        pub const fn unpacr_nop_zerosrc(
+            which_unpacker: Bits<1>,
+            wait_like_unpacr: Bits<1>,
+            both_banks: Bits<1>,
+            negative_inf_src_a: Bits<1>,
+        ) -> Instruction {
+            let def = &defs::wormhole::UNPACR_NOP_ZEROSRC;
+            Instruction::new(
+                def.skeleton()
+                    | def.fields()[0].place(which_unpacker.get())
+                    | def.fields()[1].place(wait_like_unpacr.get())
+                    | def.fields()[2].place(both_banks.get())
+                    | def.fields()[3].place(negative_inf_src_a.get()),
+                def,
+            )
+        }
+
+        /// `UNPACR_NOP_SETDVALID`.
+        pub const fn unpacr_nop_setdvalid(which_unpacker: Bits<1>) -> Instruction {
+            let def = &defs::wormhole::UNPACR_NOP_SETDVALID;
+            Instruction::new(
+                def.skeleton() | def.fields()[0].place(which_unpacker.get()),
+                def,
+            )
         }
     }
 }
