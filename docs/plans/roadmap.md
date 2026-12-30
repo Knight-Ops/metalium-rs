@@ -175,7 +175,8 @@ it is scheduled.
 
 The plan, with ordered phases and acceptance gates, is [training.md](training.md). Open items:
 
-- [ ] `TracedTrainingStep` with an optimizer that has moments: no gate covers one. Then a fused AdamW with F32 master
+- [ ] `TracedTrainingStep` with an optimizer that has moments, or a learning-rate schedule: neither is carried from one
+  replay to the next ([traced execution](../guide/traced-execution.md#training)). Then a fused AdamW with F32 master
   weights.
 - [ ] LoRA on the generic Llama loader, timed beside tt-train; then data parallel over the adapters only.
 - [ ] Fused forward and backward kernels: LayerNorm, cross-entropy, attention, SwiGLU.

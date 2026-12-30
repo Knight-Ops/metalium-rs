@@ -83,7 +83,8 @@ block.
 - **A job's result must not depend on its tile.** Ops are dealt over units, and every deal, depth and tile count must
   give the same bits under the reference contract.
 - **Declare padding.** Tiles past a tensor's edge are undefined unless its `Pad` says otherwise. Repairing a view does
-  not change its parent's claim.
+  not change its parent's claim. Once an op was told `Pad::Zero`, writes in place keep it so, for the traces that hold
+  the op ([adding an op](../../docs/guide/adding-an-op.md#padding-declared)).
 - **State survives.** Silicon keeps `Dst`, `Config` and mailboxes between programs and processes, so set everything a
   program reads and write whole descriptors.
 - Encoder `unwrap`s in the builders mark bugs in this crate. Failures on the device come back as `RunError` or
