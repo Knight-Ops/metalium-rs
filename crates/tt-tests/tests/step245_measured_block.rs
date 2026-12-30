@@ -204,9 +204,20 @@ const SHAPES: [[usize; 3]; 4] = [
     [64, 512, 512],
 ];
 
-/// [`chain`]'s product: blocked with four candidates on eight units, and the residency planner
+/// Products of few tiles with several candidates on eight units, for what is claimed of the choice
+/// rather than of a product: the second fastest listed (by the gate's order) of each has a
+/// neighbour that is none of the fastest's, the first's the same block with `A` pulled, the
+/// second's a lower block.
+const SMALL: [[usize; 3]; 2] = [[128, 128, 128], [300, 128, 128]];
+
+/// [`chain`]'s product: blocked with several candidates on eight units, and the residency planner
 /// keeps some of the chain in L1 (it keeps nothing of `SHAPES[0]`'s).
-const CHAIN: [usize; 3] = [128, 768, 512];
+const CHAIN: [usize; 3] = [128, 256, 128];
+
+/// [`CHAIN`] for a capture in segments, larger: in one of `CHAIN`, a unit that sets its state again
+/// after the pause also reads from GDDR once more (`op::READ`), which [`same_but_setup`] does not
+/// allow for.
+const SEGMENTED_CHAIN: [usize; 3] = [128, 768, 512];
 
 /// Who a capture of `a @ b` says chose its block.
 fn source<T: tt_device::Transport>(
@@ -238,7 +249,7 @@ fn source<T: tt_device::Transport>(
 #[test]
 fn a_product_says_who_chose_its_block() {
     with_session(|s| {
-        let [m, k, n] = SHAPES[0];
+        let [m, k, n] = SMALL[0];
         let a = s.upload(&values(m * k, m), m, k).unwrap();
         let b = s.upload(&values(k * n, n), k, n).unwrap();
         measuring(s, &a, &b).expect("a blocked product");
@@ -384,8 +395,7 @@ fn measured_under<T: tt_device::Transport>(
 #[test]
 fn a_measured_choice_climbs_from_more_than_the_fastest_listed() {
     with_session(|s| {
-        let mut tested = 0;
-        for [m, k, n] in SHAPES {
+        for [m, k, n] in SMALL {
             let what = format!("[{m},{k}]@[{k},{n}]");
             let a = s.upload(&values(m * k, m), m, k).unwrap();
             let b = s.upload(&values(k * n, n), k, n).unwrap();
@@ -393,30 +403,22 @@ fn a_measured_choice_climbs_from_more_than_the_fastest_listed() {
             let want = product(s, &a, &b);
             let (q, listed) = measuring(s, &a, &b).expect("a blocked product");
             let p = Some(pulled());
-            let far = match listed[..] {
-                [.., second, last] => {
-                    let by_last = tensor::block_stream_neighbours(&q, last, p);
-                    tensor::block_stream_neighbours(&q, second, p)
-                        .into_iter()
-                        .find(|n| !listed.contains(n) && !by_last.contains(n))
-                }
-                _ => None,
+            let [.., second, last] = listed[..] else {
+                panic!("{what}: two candidates wanted: {listed:?}");
             };
-            if let Some(far) = far {
-                // The fastest listed scores 10, the second 20; `far`, one step from the second
-                // and none from the fastest, 5.
-                let (choice, _) = measured_under(s, &a, &b, &want, vec![(far, vec![5.0])], &what);
-                eprintln!("{what}: chose {choice:?}, the far peak {far:?}");
-                assert_eq!(choice, Some(far), "{what}: the second start's peak");
-                tested += 1;
-            }
+            let by_last = tensor::block_stream_neighbours(&q, last, p);
+            let far = tensor::block_stream_neighbours(&q, second, p)
+                .into_iter()
+                .find(|n| !listed.contains(n) && !by_last.contains(n))
+                .unwrap_or_else(|| panic!("{what}: no peak one step from the second start alone"));
+            // The fastest listed scores 10, the second 20; `far`, one step from the second
+            // and none from the fastest, 5.
+            let (choice, _) = measured_under(s, &a, &b, &want, vec![(far, vec![5.0])], &what);
+            eprintln!("{what}: chose {choice:?}, the far peak {far:?}");
+            assert_eq!(choice, Some(far), "{what}: the second start's peak");
             s.free(a).unwrap();
             s.free(b).unwrap();
         }
-        assert!(
-            tested > 0,
-            "no shape had a peak one step from the second start alone"
-        );
     });
 }
 
@@ -425,7 +427,7 @@ fn a_measured_choice_climbs_from_more_than_the_fastest_listed() {
 #[test]
 fn a_near_tie_is_timed_again_and_the_median_decides() {
     with_session(|s| {
-        let [m, k, n] = SHAPES[0];
+        let [m, k, n] = SMALL[0];
         let what = format!("[{m},{k}]@[{k},{n}]");
         let a = s.upload(&values(m * k, m), m, k).unwrap();
         let b = s.upload(&values(k * n, n), k, n).unwrap();
@@ -846,7 +848,7 @@ fn a_measurement_in_a_full_cache_times_every_candidate() {
 fn a_measurement_in_a_segmented_capture_times_every_candidate() {
     use tt_kernels::session::{probe_unrepaired, UNREPAIRED_ROOM, UNREPAIRED_SEGMENTS};
     with_session(|s| {
-        let [m, k, n] = CHAIN;
+        let [m, k, n] = SEGMENTED_CHAIN;
         let a = s.upload(&values(m * k, 1), m, k).unwrap();
         let b = s.upload(&values(k * n, 2), k, n).unwrap();
         let x = s.upload(&values(256 * 256, 3), 256, 256).unwrap();
