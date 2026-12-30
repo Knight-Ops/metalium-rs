@@ -18,6 +18,8 @@
 //! printed by window, so that a server that slows down over hours shows it; the server's memory too,
 //! where `--pid` names it. Exits with 1 if anything failed.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

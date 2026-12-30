@@ -7,6 +7,8 @@
 //! cargo run -p tt-serve --release -- --model muse-glimmer-1.5 --slots 4 --context 256k
 //! ```
 
+#![forbid(unsafe_code)]
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

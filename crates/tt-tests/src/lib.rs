@@ -5,6 +5,8 @@
 //! the simulator binding, so cross-cutting gates cannot live there — and so that
 //! the gates can share one harness.
 
+#![forbid(unsafe_code)]
+
 pub mod backend;
 pub mod bench;
 pub mod bfp8;

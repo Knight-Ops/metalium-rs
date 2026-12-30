@@ -1,6 +1,8 @@
 //! `tt-serve-replay`: what `tt-serve --record` kept, scored, and asked again of a running server
 //! (`tt_serve::score`): how well a model does as an agent, before a change and after.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Instant;
