@@ -89,11 +89,11 @@ mod tests {
         }
     }
 
-    /// The engines and the group take turns, on a thread each, for many jobs. Run by Miri this
-    /// checks the borrows as well (`cargo miri test -p tt-kernels in_turns`).
+    /// The engines and the group take turns, on a thread each, for many jobs: under Miri this
+    /// checks the borrows as well.
     #[test]
     fn engines_and_their_group_reach_the_cards_in_turns() {
-        const JOBS: u32 = 20;
+        const JOBS: u32 = if cfg!(miri) { 20 } else { 1000 };
         let cards = (0..2).map(|_| InTurns::new(Vec::new())).collect();
         let group = InTurns::new(Group { cards, jobs: 0 });
         let engine = |c: usize| {

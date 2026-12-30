@@ -153,17 +153,12 @@ fn no_card(c: usize) -> TtError {
 pub struct MeshCard<T: Bus> {
     /// The group: every card's, borrowed by card 0's jobs with all cards held ([`MeshCard::all`]).
     group: InTurns<Group<T>>,
-    /// This card's session, in the group's mesh.
-    session: *mut Session<T>,
+    /// This card's session, shared with the group's mesh.
+    session: InTurns<Session<T>>,
     turns: Arc<Turns>,
     card: usize,
     devices: Arc<[TtDevice]>,
 }
-
-// SAFETY: `session` is followed only during a job of this card's, on whichever thread runs it: with
-// the card's turn held or on card 0's thread. What it points to is `Send` and outlives the engines
-// (`serve`).
-unsafe impl<T: Bus + Send> Send for MeshCard<T> {}
 
 impl<T: Bus> MeshCard<T> {
     /// The group, once the other cards' jobs have ended and until this is dropped. Card 0's to
@@ -181,16 +176,13 @@ impl<T: Bus> MeshCard<T> {
 impl<T: Bus> Deref for MeshCard<T> {
     type Target = Session<T>;
     fn deref(&self) -> &Session<T> {
-        // SAFETY: as the `Send` above: this card's jobs alone reach its session, or all the
-        // cards' while none has one.
-        unsafe { &*self.session }
+        &self.session
     }
 }
 
 impl<T: Bus> DerefMut for MeshCard<T> {
     fn deref_mut(&mut self) -> &mut Session<T> {
-        // SAFETY: as `deref`.
-        unsafe { &mut *self.session }
+        &mut self.session
     }
 }
 
@@ -573,34 +565,32 @@ pub fn serve<T: Bus + Send>(
         last: EngineTrace::default(),
     });
     let simulated = group.mesh.card(0).device().transport().is_simulated();
-    let cards = 0..group.mesh.len();
-    let sessions = cards.map(|c| group.mesh.card(c) as *mut Session<T>);
-    let sessions: Vec<_> = sessions.collect();
     let turns = Arc::new(Turns::default());
-    let mut engines = Vec::with_capacity(sessions.len());
-    for (card, session) in sessions.into_iter().enumerate() {
-        engines.push(
-            CardEngine::new(
-                MeshCard {
-                    // SAFETY: as the buffers below.
-                    group: unsafe { group.share() },
-                    session,
-                    turns: turns.clone(),
-                    card,
-                    devices: devices.clone(),
-                },
-                config.route,
-                config.fidelity,
-                config.budget,
-                config.matmul,
-            )
-            .with_elementwise_mode(config.elementwise),
+    let mut engines = Vec::with_capacity(group.mesh.len());
+    for card in 0..group.mesh.len() {
+        // SAFETY: an engine borrows its session and its buffers during its own jobs, and the group,
+        // whose mesh and buffers borrow every card's, only for a job of card 0's with every card
+        // held (`MeshCard::all`). The turns, a lock's, keep the two apart and in order; on a
+        // simulator one thread runs every job. Here, before the first job and after the last, each
+        // borrow ends before the next begins.
+        let (group, session) = unsafe { (group.share(), group.mesh.share_card(card)) };
+        let slot = MeshCard {
+            group,
+            session,
+            turns: turns.clone(),
+            card,
+            devices: devices.clone(),
+        };
+        let engine = CardEngine::new(
+            slot,
+            config.route,
+            config.fidelity,
+            config.budget,
+            config.matmul,
         );
+        engines.push(engine.with_elementwise_mode(config.elementwise));
     }
-    // SAFETY: an engine borrows its buffers during its own jobs, and the group is borrowed by card
-    // 0's with every card held (`MeshCard::all`): the turns, a lock's, keep the two apart and in
-    // order, and on a simulator one thread runs every job. Here, before the first job and after the
-    // last, each borrow ends before the next begins.
+    // SAFETY: as the sessions'.
     let buffers = engines.iter().map(|e| unsafe { e.buffers.share() });
     group.buffers = CardBuffers(buffers.collect());
     // `TT_PROFILE=<dir>`: the profile mode on every card, as on a card on its own.
@@ -733,6 +723,120 @@ mod tests {
             assert!(r.is_err());
             drop(turns.alone());
             drop(turns.all());
+        }
+    }
+    /// The cells, the turns and the buffers of a group, made and lent to threads in [`serve`]'s
+    /// order, with numbers in place of the sessions. Under Miri this checks every borrow of them.
+    mod in_turns {
+        use super::*;
+
+        /// [`Group`], its mesh's sessions stood in for.
+        struct Cards {
+            buffers: CardBuffers,
+            sessions: Vec<InTurns<u32>>,
+        }
+
+        /// [`CardEngine`] on a [`MeshCard`].
+        struct OneCard {
+            buffers: InTurns<DramBuffers>,
+            session: InTurns<u32>,
+            group: InTurns<Cards>,
+            turns: Arc<Turns>,
+        }
+
+        impl OneCard {
+            /// An op of this card's: its session and its buffers borrowed at once.
+            fn op(&mut self) {
+                let (buffers, session) = (&mut *self.buffers, &mut *self.session);
+                *buffers = std::mem::take(buffers).with_elementwise_mode(MATRIX);
+                *session += 1;
+            }
+
+            /// A job of all the cards, which borrows them each way that [`GroupOps`] does.
+            fn all(&mut self) {
+                let _turn = self.turns.all();
+                let group = &mut *self.group;
+                for (c, session) in group.sessions.iter_mut().enumerate() {
+                    let of = group.buffers.card(c).unwrap();
+                    **session += u32::from(of.elementwise_mode() == MATRIX);
+                }
+                let split = group.buffers.split();
+                let sessions: Vec<&mut u32> = group.sessions.iter_mut().map(|s| &mut **s).collect();
+                std::thread::scope(|scope| {
+                    for (c, session) in sessions.into_iter().enumerate() {
+                        let split = &split;
+                        scope.spawn(move || {
+                            *session += 1;
+                            let changed = split.with(c, |b| {
+                                *b = std::mem::take(b).with_elementwise_mode(MATRIX);
+                                Ok(())
+                            });
+                            changed.unwrap();
+                        });
+                    }
+                });
+                let own = group.buffers.card_mut(0).unwrap();
+                *own = std::mem::take(own).with_elementwise_mode(MATRIX);
+            }
+        }
+
+        const MATRIX: ElementwiseMode = ElementwiseMode::Matrix {
+            precision: tt_kernels::matrix_eltwise::SrcPrecision::Tf32,
+            fidelity: Fidelity::HiFi4,
+        };
+
+        #[test]
+        fn engines_and_their_group_reach_the_cards() {
+            const CARDS: usize = 3;
+            let jobs = if cfg!(miri) { 5 } else { 100 };
+            let mut group = InTurns::new(Cards {
+                buffers: CardBuffers::default(),
+                sessions: (0..CARDS).map(|_| InTurns::new(0)).collect(),
+            });
+            *group.sessions[0] += 1;
+            let turns = Arc::new(Turns::default());
+            let mut engines = Vec::new();
+            for c in 0..CARDS {
+                // SAFETY: a card's thread borrows its own in its turn, card 0's the group with all
+                // of them held, and this thread each in turn before they start and after they end.
+                let (group, session) = unsafe { (group.share(), group.sessions[c].share()) };
+                engines.push(OneCard {
+                    buffers: InTurns::new(DramBuffers::default()),
+                    session,
+                    group,
+                    turns: turns.clone(),
+                });
+            }
+            // SAFETY: as above.
+            let buffers = engines.iter().map(|e| unsafe { e.buffers.share() });
+            group.buffers = CardBuffers(buffers.collect());
+            for e in &mut engines {
+                e.op();
+            }
+            std::thread::scope(|scope| {
+                let mut lent = engines.iter_mut();
+                let first = lent.next().unwrap();
+                for e in lent {
+                    let turns = &turns;
+                    scope.spawn(move || {
+                        for _ in 0..jobs {
+                            let _turn = turns.alone();
+                            e.op();
+                        }
+                    });
+                }
+                for _ in 0..jobs {
+                    first.op();
+                    first.all();
+                    first.op();
+                }
+            });
+            for e in &mut engines {
+                e.op();
+            }
+            drop(engines);
+            let ran: Vec<u32> = group.sessions.iter().map(|s| **s).collect();
+            assert_eq!(ran, [3 + 4 * jobs, 2 + 3 * jobs, 2 + 3 * jobs]);
         }
     }
 }

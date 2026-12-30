@@ -20,10 +20,10 @@
 //! starting ([`Turns`]). Its caller has had the cards it is about answer first, so what was queued
 //! there before it is done. On a simulator, one library in the process, one thread serves them all.
 //!
-//! **Safety.** The engines and the group own the cards' buffers together, and the engines the
-//! group ([`InTurns`]): a card's buffers and session are its own thread's during its jobs, all of
-//! the group card 0's while it holds the other cards' turns. No reference into either outlives a
-//! job.
+//! **Safety.** An engine owns its session with the mesh, its buffers with the group and the group with
+//! the other engines ([`InTurns`]). A card's session and buffers are its own thread's during its
+//! jobs, and the whole group card 0's while it holds the other cards' turns. No reference into any
+//! of them outlives a job.
 
 mod card;
 mod collectives;
