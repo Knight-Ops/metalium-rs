@@ -368,6 +368,42 @@ impl std::fmt::Display for RunError {
 
 impl std::error::Error for RunError {}
 
+/// What one role is given for one run.
+struct RoleRun {
+    thread: usize,
+    /// Its program as the slot stores it, and the length word that names it.
+    program: (Vec<u32>, u32),
+    /// Its MOP Expander configuration ([`Kernel::mop`]).
+    mop: Option<[u32; 9]>,
+    /// `Dst` rows it copies out.
+    dump_rows: u32,
+}
+
+impl RoleRun {
+    /// The setup run that starts `kernel`'s semaphores, on thread 0: a program of its own, with
+    /// none of the unpack role's block repeats and no MOP configuration.
+    fn setup(program: &[Instruction]) -> Result<Self, RunError> {
+        let stored = crate::code::Code::plain(program.to_vec()).stored();
+        let program = stored.map_err(|reason| RunError::Loops { thread: 0, reason })?;
+        Ok(RoleRun {
+            thread: 0,
+            program,
+            mop: None,
+            dump_rows: 0,
+        })
+    }
+
+    /// Role `thread`'s part of `kernel`, `program` as [`Kernel::stored_program`] takes it.
+    fn of(kernel: &Kernel<'_>, thread: usize, program: &[Instruction]) -> Result<Self, RunError> {
+        Ok(RoleRun {
+            thread,
+            program: kernel.stored_program(thread, program)?,
+            mop: kernel.mop_words(thread)?,
+            dump_rows: if thread == 1 { kernel.dump_rows } else { 0 },
+        })
+    }
+}
+
 /// Zero `rows` of FP32 `Dst` through the SFPU, whose `Dst` writes read back
 /// correctly on both targets, then wait for it.
 fn dst_clear(rows: u32) -> Vec<Instruction> {
@@ -466,31 +502,26 @@ pub fn run<T: Transport, N: NocId>(
     } else {
         0
     };
-    let stage_role = |dev: &mut Device<T>,
-                      thread: usize,
-                      program: &[Instruction],
-                      dump: u32,
-                      traced: bool|
-     -> Result<(), RunError> {
-        let mb = Mailbox::of(thread as u32);
+    let stage_role = |dev: &mut Device<T>, role: RoleRun, traced: bool| -> Result<(), RunError> {
+        let mb = Mailbox::of(role.thread as u32);
         dev.write32(&w, tile, mb.status(), 0)?;
-        let (words, len) = kernel.stored_program(thread, program)?;
+        let (words, len) = role.program;
         let d = mailbox::Descriptor {
-            thread_index: thread as u32,
+            thread_index: role.thread as u32,
             dst_access_fmt: kernel.dst_fmt,
             program_len: len,
-            dump_row_count: dump,
+            dump_row_count: role.dump_rows,
             trace: u32::from(traced),
             push_window,
             unwedge: u32::from(kernel.unwedge),
-            mop_cfg: kernel.mop_words(thread)?,
+            mop_cfg: role.mop,
             ..Default::default()
         };
         for (at, v) in d.writes(mb) {
             dev.write32(&w, tile, at, v)?;
         }
         dev.write(&w, tile, mb.program(), &word_bytes(&words))?;
-        for row in 0..dump {
+        for row in 0..role.dump_rows {
             for col in 0..mailbox::DUMP_ROW_WORDS {
                 dev.write32(&w, tile, mb.dump_offset(row, col), DUMP_SENTINEL)?;
             }
@@ -515,7 +546,7 @@ pub fn run<T: Transport, N: NocId>(
     };
 
     if let Some(setup) = &setup {
-        stage_role(dev, 0, setup, 0, false)?;
+        stage_role(dev, RoleRun::setup(setup)?, false)?;
         let (core, image, at) = images[0];
         dev.load_and_start(&w, tile, core, image, at)?;
         if let Err(e) = wait(dev, 0)? {
@@ -525,8 +556,7 @@ pub fn run<T: Transport, N: NocId>(
         clock.lap(dev, Phase::Setup);
     }
     for (thread, program) in programs.iter().enumerate() {
-        let dump = if thread == 1 { kernel.dump_rows } else { 0 };
-        stage_role(dev, thread, program, dump, kernel.trace)?;
+        stage_role(dev, RoleRun::of(kernel, thread, program)?, kernel.trace)?;
     }
     if kernel.trace {
         dev.configure_trace(&w, tile, mailbox::TRACE_BUFFER, mailbox::TRACE_BUFFER_BYTES)?;
