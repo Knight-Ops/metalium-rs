@@ -116,8 +116,9 @@ device work in `tt_ttsim::fork_scope`. A child gets one thread but every lock an
 
 - **rayon:** the child runs in a fresh pool with the forking thread as worker 0. The inherited pool has no threads.
 - **Locks held by other parent threads stay held for ever in the child.** Wrap library work in the parent that may
-  overlap another test's fork, such as a burn-flex reference, in `outside_fork`. Do not hold `stdout`'s or `stderr`'s
-  lock while calling it; `fork_scope` takes both for the fork.
+  overlap another test's fork in `outside_fork`: a burn-flex reference, or a plan or program of `tt-kernels`, whose caches
+  and settings are behind locks. Do not hold `stdout`'s or `stderr`'s lock while calling it; `fork_scope` takes both for
+  the fork. Under `cargo xtask sim` a test shares its process with no other.
 - **The standard library's thread-start lock** cannot be held off, so each child first starts a probe thread. If that
   does not run in 5 s the child exits with 102 and the parent forks again, 20 times at most (`ForkError::Inherited`).
 - **A child that hangs** is sent `SIGABRT` after `TT_FORK_TIMEOUT_SECS` (default 3,600; 0 waits for ever) and reported
