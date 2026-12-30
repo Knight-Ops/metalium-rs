@@ -1,16 +1,12 @@
-//! Configuring the unpacker and the packer for a single flat run of FP32 datums.
+//! Configuring the unpacker and the packer, and the programs that move tiles between L1 and `Dst`.
 //!
-//! Shared by every datapath gate, because the configuration is long, fiddly and
-//! entirely determined by the functional models -- so a second copy would be a
-//! second thing to keep in step with `UNPACR_Regular.md` and the `Packers/` pages.
+//! The configuration is long, fiddly and entirely determined by the functional models, so every
+//! kernel and every gate shares this copy of it: a second one would have to be kept in step with
+//! `UNPACR_Regular.md` and the `Packers/` pages too.
 //!
-//! # What this deliberately does not do
-//!
-//! It configures **one flat run**, not a tiled 32x32 image: `XDim` datums in one
-//! row of one plane. That is enough to exercise the datapath and the numerics, and
-//! it keeps the address arithmetic small enough to check against the specification
-//! by hand. Driving a real `tt_layout::Layout` through it is Phase 6 work, and it
-//! is where the `Z`-plane-to-face convention finally gets settled.
+//! Most of it describes **one flat run**: `XDim` datums in one row of one plane, small enough to check
+//! against the specification by hand. A tile is such a run of 1024 datums ([`tile_descriptor`]), its
+//! faces one after another as `tt_layout` lays them.
 
 mod dst_tile;
 mod pack;

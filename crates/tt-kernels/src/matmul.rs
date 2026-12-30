@@ -35,6 +35,7 @@ use tt_isa::isa::Instruction;
 use tt_isa::sync::Semaphore;
 use tt_isa::tile::{L1Format, TileDescriptor};
 
+pub use crate::datapath::TILE_DST_ROWS;
 pub use block_stream::set_block_loops;
 pub(crate) use block_stream::{
     block_stream_bytes, block_stream_layout, block_stream_programs, block_stream_requirements,
@@ -183,12 +184,10 @@ pub fn tile_descriptor(format: L1Format) -> TileDescriptor {
 }
 
 /// `OutDataFormat` BF16 (divergence row H).
-pub const BF16_CODE: u32 = 5;
+pub const BF16_CODE: u32 = crate::datapath::bf16_code();
 
 /// Datums in one face.
 pub const FACE_DATUMS: u32 = 256;
-/// `Dst` rows one 32x32 FP32 output tile occupies: four faces of sixteen.
-pub const TILE_DST_ROWS: u32 = 64;
 
 /// The three role programs of one 32x32 output tile, `C = sum over k of
 /// A_k @ B_k`, for the `in_fmt` tile images at `pairs[k] = (A_k, B_k)`,
@@ -282,7 +281,7 @@ impl Fidelity {
 /// The math role clears `Dst` for each output tile only once the pack role has
 /// finished reading the last one (`sems.free`), and the pack role packs each
 /// only once the math role has finished writing it (`sems.ready`). One output
-/// tile is in `Dst` at a time; double-buffering it is Phase 9.
+/// tile is in `Dst` at a time.
 ///
 /// With more than one fidelity phase, each `SrcB` half gets one `MVMUL` per
 /// phase on the same banks, each with address modifier 1, whose only effect is

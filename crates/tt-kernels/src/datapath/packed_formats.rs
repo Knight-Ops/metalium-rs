@@ -105,7 +105,7 @@ fn src_chunk_tail(datums: u32, unpack: Instruction) -> Vec<Instruction> {
 // `step114_bf16_unpack_to_dst` is the gate.
 
 /// The `THCON_SEC*_REG*_*_data_format` code of BF16 (`L1Format::Bf16.code()`).
-pub fn bf16_code() -> u32 {
+pub const fn bf16_code() -> u32 {
     L1Format::Bf16.code().expect("BF16's code is measured")
 }
 
