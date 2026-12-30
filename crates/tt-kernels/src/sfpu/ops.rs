@@ -127,6 +127,19 @@ impl SfpuOp {
     }
 }
 
+/// The operation of two tensors that computes `kind`, an operation with a number built in, bit for bit
+/// where every datum of its second operand is that number (`tests::number`). `None` where the
+/// number has to stay in `kind`'s program.
+pub fn with_number_read(kind: u32) -> Option<u32> {
+    let read = match SfpuOp::try_from(kind).ok()? {
+        SfpuOp::AddScalar => BinaryOp::Add,
+        SfpuOp::MulScalar => BinaryOp::Mul,
+        SfpuOp::DivScalar => BinaryOp::Div,
+        _ => return None,
+    };
+    Some(SfpuOp::Binary(read).number())
+}
+
 /// How a binary op's second operand meets the first.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Broadcast {

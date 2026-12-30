@@ -16,7 +16,7 @@ type SenderRow<'a> = (&'a str, u64, u64, &'a PipeStats, u64, &'a PipeStats);
 
 impl ProfileReport {
     pub(super) fn pipeline_table(&self, out: &mut String, t: &TraceSamples) {
-        if t.pipes.iter().all(Vec::is_empty) {
+        if t.streams.iter().all(|s| s.samples.is_empty()) {
             return;
         }
         #[derive(Default)]
@@ -30,8 +30,8 @@ impl ProfileReport {
             senders: PipeStats,
         }
         let mut rows: Vec<(&str, Row)> = Vec::new();
-        for (o, samples) in t.ops.iter().zip(&t.pipes) {
-            if samples.is_empty() {
+        for (o, streams) in t.ops.iter().zip(&t.streams) {
+            if streams.samples.is_empty() {
                 continue;
             }
             let at = match rows.iter().position(|(l, _)| *l == o.label) {
@@ -43,7 +43,7 @@ impl ProfileReport {
             };
             let r = &mut rows[at].1;
             r.ops += 1;
-            for s in samples {
+            for s in &streams.samples {
                 r.samples += 1;
                 r.units += s.units;
                 r.slowest.add(&s.slowest);
@@ -60,7 +60,7 @@ impl ProfileReport {
             .map(|(why, n)| format!("{n} {why}"))
             .collect();
         let mut by_label: Vec<(&str, u32)> = Vec::new();
-        for (o, &n) in t.ops.iter().zip(&t.pipe_dropped_ops) {
+        for (o, n) in t.ops.iter().zip(t.streams.iter().map(|s| s.dropped)) {
             if n == 0 {
                 continue;
             }
@@ -261,9 +261,9 @@ impl ProfileReport {
         );
         for (&id, t) in &self.traces {
             let source = name(id);
-            for (i, (o, units)) in t.ops.iter().zip(&t.pipe_batches).enumerate() {
-                for (u, since, arrive, batches, nc) in units {
-                    let p = PipeStats::of(*since, *arrive, batches).with_nc(*nc);
+            for (i, (o, streams)) in t.ops.iter().zip(&t.streams).enumerate() {
+                for unit in &streams.first {
+                    let (u, nc, p) = (unit.unit, &unit.nc, unit.stats());
                     let _ = write!(
                         out,
                         "{source}\t{i}\t{}\t{}\t{u}\t{}\t{:.3}\t{}\t{}",
@@ -332,16 +332,17 @@ impl ProfileReport {
         out.push('\n');
         for (&id, t) in &self.traces {
             let source = name(id);
-            for (i, (o, units)) in t.ops.iter().zip(&t.pipe_batches).enumerate() {
-                for (u, since, arrive, batches, _) in units {
-                    let at = |c: u64| self.us(c) - self.us(*since);
-                    for (b, x) in batches.iter().enumerate() {
+            for (i, (o, streams)) in t.ops.iter().zip(&t.streams).enumerate() {
+                for unit in &streams.first {
+                    let (u, since) = (unit.unit, unit.since);
+                    let at = |c: u64| self.us(c) - self.us(since);
+                    for (b, x) in unit.batches.iter().enumerate() {
                         let _ = write!(
                             out,
                             "{source}\t{i}\t{}\t{}\t{u}\t{b}\t{:.3}",
                             o.label,
                             o.what,
-                            self.us(arrive.saturating_sub(*since)),
+                            self.us(unit.arrive.saturating_sub(since)),
                         );
                         for c in [x.reserve, x.granted, x.issued, x.landed]
                             .into_iter()

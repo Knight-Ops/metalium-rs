@@ -141,7 +141,8 @@ fn traced_training_step_updates_weights_in_place_and_reduces_loss() {
     use burn::module::Param;
     use burn::nn::Linear;
     use burn::optim::{GradientsParams, Optimizer, SgdConfig};
-    use burn_tt::{InputPayload, TracedTrainingStep};
+    use burn_tt::{InputPayload, TracedTrainingStep, TtTensor};
+    use tt_mnist::trace::{primitive_float, Trained};
 
     type AD = Autodiff<TtBackend>;
 
@@ -150,65 +151,36 @@ fn traced_training_step_updates_weights_in_place_and_reduces_loss() {
             weight: Param::from_tensor(Tensor::from_data([[0.5], [1.5]], &device)),
             bias: Some(Param::from_tensor(Tensor::from_data([0.0], &device))),
         };
-        let mut optim = SgdConfig::new().init();
-
-        let x_data = vec![1.0f32, 2.0]; // [1, 2]
-        let y_target = vec![10.0f32]; // [1, 1] target: want output to approach 10.0
-
-        let x = Tensor::<AD, 2>::from_data(TensorData::new(x_data.clone(), [1, 2]), &device);
-        let y = Tensor::<AD, 2>::from_data(TensorData::new(y_target.clone(), [1, 1]), &device);
-
-        let xp = primitive(x.clone().inner());
-        let yp = primitive(y.clone().inner());
-
-        let (traced_step, first_loss) = TracedTrainingStep::capture(&[&xp, &yp], || {
-            let pred = model.forward(x.clone());
-            let loss = (pred - y.clone()).square().mean();
-            let grads = GradientsParams::from_grads(loss.clone().backward(), &model);
-            let new_model = optim.step(0.05, model.clone(), grads);
-
-            let updates = vec![
-                (
-                    primitive(new_model.weight.val().inner()),
-                    primitive(model.weight.val().inner()),
-                ),
-                (
-                    primitive(new_model.bias.as_ref().unwrap().val().inner()),
-                    primitive(model.bias.as_ref().unwrap().val().inner()),
-                ),
-            ];
-            (primitive(loss.inner()), updates)
+        let start = Trained::new(model, SgdConfig::new().init());
+        let x: T2 = Tensor::zeros([1, 2], &device);
+        let y: T2 = Tensor::zeros([1, 1], &device);
+        let inputs = [primitive(x), primitive(y)];
+        let float = |t: &TtTensor| -> Tensor<AD, 2> {
+            Tensor::from_inner(T2::from_primitive(TensorPrimitive::Float(t.clone())))
+        };
+        let mut run = TracedTrainingStep::new(&[&inputs[0], &inputs[1]], start, |s, inputs, _| {
+            let pred = s.model.forward(float(&inputs[0]));
+            let loss = (pred - float(&inputs[1])).square().mean();
+            let grads = GradientsParams::from_grads(loss.backward(), &s.model);
+            s.model = s.optim.step(0.05, s.model.clone(), grads);
+            primitive_float(loss)
         })
         .unwrap();
 
-        assert!(first_loss > 0.0, "initial loss should be positive");
-        let mut prev_loss = first_loss;
-
-        // Replay several training steps and observe loss decrease
-        for step in 1..=5 {
-            let timing = traced_step
-                .step(vec![
-                    InputPayload::F32(x_data.clone()),
-                    InputPayload::F32(y_target.clone()),
-                ])
-                .unwrap();
-
-            assert!(
-                timing.loss < prev_loss,
-                "step {step}: loss should decrease (prev {prev_loss}, current {})",
-                timing.loss
-            );
-            prev_loss = timing.loss;
+        // The output should approach 10, from 1*0.5 + 2*1.5 = 3.5.
+        let mut last = f32::INFINITY;
+        for step in 0..8 {
+            let data = vec![
+                InputPayload::F32(vec![1.0, 2.0]),
+                InputPayload::F32(vec![10.0]),
+            ];
+            let loss = run.step(data).unwrap().loss;
+            assert!(loss < last, "step {step}: {loss} after {last}");
+            last = loss;
         }
-
-        // Verify the weight buffer held by model was actually modified in-place
-        let current_w = primitive(model.weight.val().inner())
-            .download_device()
-            .to_vec::<f32>()
-            .unwrap();
-        // Since y was 10.0 and initial output was 1*0.5 + 2*1.5 = 3.5, weights should have increased!
-        assert!(current_w[0] > 0.5, "weight 0 should have increased");
-        assert!(current_w[1] > 1.5, "weight 1 should have increased");
+        let w = run.state().model.weight.val().into_data();
+        let w = w.to_vec::<f32>().unwrap();
+        assert!(w[0] > 0.5 && w[1] > 1.5, "{w:?}");
     });
 }
 
@@ -220,9 +192,10 @@ fn traced_training_step_updates_weights_in_place_and_reduces_loss() {
 fn transformer_traced_training_runs_and_loss_decreases() {
     with_device(Config::default(), |device| {
         let weights = tt_mnist::transformer::init(59);
-        let run = tt_mnist::transformer::train_traced(&weights, 3, &device)
+        let run = tt_mnist::transformer::train_traced(&weights, 6, &device)
             .expect("train_traced should succeed on TinyTransformer");
-        assert_eq!(run.losses.len(), 3);
+        assert_eq!(run.losses.len(), 6);
+        assert!(run.warm < 6, "no step was replayed");
         assert!(run.losses[0] > 0.0);
         assert!(
             run.losses[2] < run.losses[0],
@@ -240,63 +213,66 @@ fn transformer_traced_training_runs_and_loss_decreases() {
 /// there, which repairs what padding it finds unclean.
 #[test]
 fn a_replay_starts_from_the_padding_its_capture_relied_on() {
-    use burn_tt::{InputPayload, TracedTrainingStep};
+    use burn_tt::{InputPayload, StepKind, TracedTrainingStep, TtTensor};
     const K: usize = 8;
-    const REPLAYS: usize = 3;
+    const STEPS: usize = 6;
     with_device(Config::default(), |device| {
         let t = |k: f32, r: usize, c: usize| -> T2 {
             let v: Vec<f32> = (0..r * c).map(|i| ((i % 5) as f32 - 2.0) * k).collect();
             Tensor::from_data(TensorData::new(v, [r, c]), &device)
         };
+        let float = |t: &TtTensor| T2::from_primitive(TensorPrimitive::Float(t.clone()));
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        let held = |t: &T2| {
-            let data = primitive(t.clone()).download_device();
-            bits(&data.to_vec::<f32>().unwrap())
-        };
+        let held = |t: &TtTensor| bits(&t.download_device().to_vec::<f32>().unwrap());
         let x = t(1.0, M, M);
-        let step = |a: &T2, b: &T2| {
-            let loss = x.clone().matmul(a.clone().matmul(b.clone())).sum();
-            (loss, a.clone().add_scalar(0.5), b.clone().add_scalar(0.25))
+        // The parameters, moved by numbers that change from step to step.
+        let step = |x: T2, [a, b]: [T2; 2], step: usize| {
+            let loss = x.matmul(a.clone().matmul(b.clone())).sum();
+            let by = 1.0 + step as f32;
+            (loss, [a.add_scalar(0.5 / by), b.add_scalar(0.25 * by)])
         };
-        let start = || (t(0.1, M, K), t(0.2, K, M));
+        let start = || [t(0.1, M, K), t(0.2, K, M)];
 
-        let (mut a, mut b) = start();
+        let mut params = start();
         let mut eager = Vec::new();
-        for _ in 0..=REPLAYS {
-            let (loss, next_a, next_b) = step(&a, &b);
+        for i in 0..STEPS {
+            let (loss, next) = step(x.clone(), params, i);
             eager.push(loss.into_scalar());
-            (a, b) = (next_a, next_b);
+            params = next;
         }
-        let want = (bits(&eager), held(&a), held(&b));
+        let want = params.map(|p| held(&primitive(p)));
 
         let xs = x.clone().into_data().to_vec::<f32>().unwrap();
         for read_between in [false, true] {
-            let (a, b) = start();
-            for p in [&a, &b] {
-                primitive(p.clone()).ensure_resident();
-            }
-            let (trace, first) = TracedTrainingStep::capture(&[&primitive(x.clone())], || {
-                let (loss, next_a, next_b) = step(&a, &b);
-                let new = [next_a, next_b].map(primitive);
-                let old = [&a, &b].map(|p| primitive(p.clone()));
-                (primitive(loss), new.into_iter().zip(old).collect())
+            let state = start().map(primitive).to_vec();
+            let input = primitive(x.clone());
+            let mut run = TracedTrainingStep::new(&[&input], state, |s: &mut Vec<_>, x, i| {
+                let (loss, next) = step(float(&x[0]), [float(&s[0]), float(&s[1])], i);
+                *s = next.map(primitive).to_vec();
+                primitive(loss)
             })
             .unwrap();
-            let mut traced = vec![first];
-            for _ in 0..REPLAYS {
+            let mut traced = Vec::new();
+            let mut replays = 0;
+            for _ in 0..STEPS {
                 if read_between {
-                    let _ = a.clone().matmul(b.clone()).into_data();
+                    let _ = float(&run.state()[0])
+                        .matmul(float(&run.state()[1]))
+                        .into_data();
                 }
-                let run = trace.step(vec![InputPayload::F32(xs.clone())]).unwrap();
-                traced.push(run.loss);
+                let took = run.step(vec![InputPayload::F32(xs.clone())]).unwrap();
+                replays += usize::from(took.kind == StepKind::Replayed);
+                traced.push(took.loss);
             }
+            assert!(replays >= 3, "{replays} replays");
             assert_eq!(
                 bits(&traced),
-                want.0,
+                bits(&eager),
                 "losses traced {traced:?}, eager {eager:?}, the parameters read between: \
                  {read_between}"
             );
-            assert!(held(&a) == want.1 && held(&b) == want.2, "the parameters");
+            let ended = [0, 1].map(|i| held(&run.state()[i]));
+            assert!(ended == want, "the parameters");
         }
     });
 }

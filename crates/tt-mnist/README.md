@@ -53,6 +53,7 @@ tt-mnist --data-parallel 0,1 --ethernet --resident-data
 | `--train-trace` | ask for the trace where it is not the default |
 | `--bf16` | parameters, data and activations in BF16; the loss stays F32. MNIST models on one card |
 | `--fusion` | Burn kernel fusion; trains op by op, with the bits of `--eager`. Gate: `step484_fusion_training`, a smaller network |
+| `--adam` | Adam, its learning rate falling linearly from 0.001 to 0 over the run, instead of SGD at 0.1; not with `--data-parallel` |
 | `--resident-data` | keep the training set on the card and write only row indices each step |
 | `--data-parallel 0,1` | a replica on each card ([below](#two-cards)) |
 | `--ethernet` | with `--data-parallel`, on two cards: exchange gradients over Ethernet |
@@ -63,9 +64,10 @@ tt-mnist --data-parallel 0,1 --ethernet --resident-data
 The binary ignores `TT_TILES` and `TT_TOPOLOGY`; use the flags. It prints the loss every 100 steps, then the time a step,
 where the host's time went, test accuracy, and the tensor data that crossed PCIe.
 
-**Traced training** (`burn_tt::TracedTrainingStep`) is the default on one card without `--fusion`: step 0 is captured, and
-the later steps replay it with new inputs. The first step is slow because it builds the programs and times each product's
-block choice on the card.
+**Traced training** (`burn_tt::TracedTrainingStep`) is the default on one card without `--fusion`: the first two steps run op by
+op, the third is captured, and the later ones replay it with new inputs. The first steps are slow because they build the
+programs and time each product's block choice on the card. With `--adam` the learning rate and Adam's bias corrections are
+others in every step, and each replay is given its own ([traced execution](../../docs/guide/traced-execution.md#training)).
 
 **Resident data** (`burn_tt::resident`) holds about 200 MB a card and needs a trace. A step then writes 256 bytes of
 indices instead of a 200 KB batch. It is refused above 512 MiB or half the free GDDR. MNIST models only.
@@ -107,7 +109,7 @@ The gates in `tt-tests` share these modules:
 |---|---|
 | `cnn`, `transformer` | the two models, their fixed initial weights and training loops |
 | `dp` | data-parallel training: `replicate`, `all_reduce_grads`, `step`, and the traced steps `TracedDp` (host) and `TracedDpMesh` (Ethernet), `TracedReplicas` being either |
-| `trace` | collects a module's parameters and their updates for a traced step |
+| `trace` | `Trained`, a model and its optimizer as the state of a traced step; a module's parameters and their updates, for the data-parallel ones |
 | `precision` | an MLP whose weights and activations take a storage format by name (`burn_tt::storage::NativeStoragePolicy`); see the module's example and [storage formats](../../docs/guide/storage-formats.md) |
 
 `cnn::Cnn::forward_with_precision` takes the same policies. Parameters, gradients and optimizer state stay F32; the policy

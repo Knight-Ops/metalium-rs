@@ -255,7 +255,11 @@ fn to_device_resident(tensor: TtTensor, device: &TtDevice) -> TtTensor {
 /// for the panic at the failing call.
 fn read_back(tensor: TtTensor) -> impl Future<Output = Result<TensorData, ExecutionError>> + Send {
     let strict = crate::report::strict_here();
+    let listed = crate::trace::listed(&tensor);
     async move {
+        if let Some(none) = listed {
+            return Ok(none);
+        }
         match tensor.try_into_host() {
             Ok(host) => Ok(host.into_data()),
             Err(e) if strict => panic!("{e}"),

@@ -10,7 +10,7 @@ use crate::session::Session;
 #[cfg(doc)]
 use super::ARRIVED;
 
-/// The code a failed streamed replay cancels every card's exchange waits with
+/// The code a failed replay cancels every card's exchange waits with
 /// (`crate::channel::cancel`, `tt_isa::dataflow::ABORT`).
 pub const STREAM_ABORT: u32 = 0x5E_E1_57;
 

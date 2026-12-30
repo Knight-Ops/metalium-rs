@@ -97,7 +97,8 @@ instead: opt-in, at reduced precision and without IEEE special values
 
 Building a model's operations costs the host far more than running them costs the card, so a repeated computation is
 captured once and replayed: `Trace` (one input, one output), `TracedInference` (several inputs, state such as a KV
-cache), `SharedStateTraces` (several traces over one state), `TracedTrainingStep`. What a capture refuses, and how
+cache), `SharedStateTraces` (several traces over one state), `TracedTrainingStep` (a training step with its optimizer,
+whose numbers may change from step to step). What a capture refuses, and how
 replays are fed, is in [traced-execution.md](../../docs/guide/traced-execution.md).
 
 ## Functions beyond Burn's traits

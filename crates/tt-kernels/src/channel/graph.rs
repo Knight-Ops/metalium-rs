@@ -152,9 +152,8 @@ fn repetitions(
             continue;
         }
         rate[start] = Some((1, 1));
-        let mut queue = vec![start];
-        while let Some(p) = queue.pop() {
-            let (n, d) = rate[p].unwrap();
+        let mut queue = vec![(start, (1, 1))];
+        while let Some((p, (n, d))) = queue.pop() {
             for &(c, from, to, made, taken, _) in adjacent[p].iter().map(|&e| &edges[e]) {
                 // q[to] = q[from] x made / taken, and the reverse.
                 let (other, num, den) = if from == p {
@@ -169,7 +168,7 @@ fn repetitions(
                 match rate[other] {
                     None => {
                         rate[other] = Some(r);
-                        queue.push(other);
+                        queue.push((other, r));
                     }
                     Some(q) if q.0 * r.1 == r.0 * q.1 => {}
                     Some(_) => return Err(ChannelError::Unbalanced { channel: c }),

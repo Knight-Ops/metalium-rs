@@ -250,7 +250,7 @@ impl<T: Transport> Session<T> {
     /// card 1.1 ms, host 0.5). Applies to the card's DMA
     /// ([`Session::set_host_dma`]); the BAR path always tilizes on the host.
     pub fn set_tilize(&mut self, at: Tilize) {
-        self.tilize = at;
+        self.settings.tilize = at;
     }
 
     /// Every datum of every tile of `t`, padding included, row-major

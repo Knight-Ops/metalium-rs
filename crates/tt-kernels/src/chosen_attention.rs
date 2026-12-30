@@ -24,11 +24,12 @@
 
 use std::sync::Arc;
 
-use tt_isa::dm::{op, record, TILE_DATA, TILE_SLOT};
-use tt_isa::tile::L1Format;
+use tt_isa::dm::{record, TILE_DATA, TILE_SLOT};
 
 use crate::block_cache::{blocks_fit, read_blocks, sizes, tile_step, TILE_VALUES};
-use crate::matmul::{self, Fidelity, LiveRows, OutputTile, Staging};
+use crate::job::{read_face_row, slot};
+use crate::laid::{self, Elementwise, TakesB};
+use crate::matmul::{Arithmetic, Fidelity, KernelForm, LiveRows, OutputTile};
 use crate::memo::{Keep, KeptPrograms, Scalar};
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::{kind_sfpu, Broadcast};
@@ -212,28 +213,19 @@ fn build(keep: &Keep, head: &HeadOf) -> Result<Vec<(Part, Step)>> {
     let dt = d / 32;
     let datum = if kv == Elem::BF16 { 2 } else { 4 };
     let pitch = d * datum;
-    let slot = |base: u64, n: usize| base + n as u64 * TILE_SLOT;
     let tile = |n: usize| at.tiles + n as u64 * route.b_slot();
     let live = LiveRows::for_rows(per);
     let rows = per as u32;
     let live_rows = Scope::rows(rows);
     crate::l1::note_planned_top(crate::l1::arena().base + at.bytes);
     let product = |outputs: Vec<OutputTile>, shape: [usize; 3], transposed: bool| {
-        let layout =
-            matmul::plan_layout_in(shape, L1Format::Fp32, Staging::Slots).map_err(shape_error)?;
-        let (roles, _) = matmul::matmul_kernel_with(
-            &outputs,
-            layout.sems,
-            route.src_formats(),
-            fidelity,
-            false,
-            matmul::KernelForm {
-                b_transposed: transposed,
-                live,
-                ..matmul::KernelForm::PLAIN
-            },
-        );
-        Ok::<_, TensorError>(Step::kernel(keep.plain(roles), layout.init, None))
+        let form = KernelForm {
+            b_transposed: transposed,
+            live,
+            ..KernelForm::PLAIN
+        };
+        laid::product(keep, &outputs, shape, Arithmetic { route, fidelity }, form)
+            .map_err(shape_error)
     };
     let each_over = |scope: Scope,
                      kind: u32,
@@ -241,19 +233,18 @@ fn build(keep: &Keep, head: &HeadOf) -> Result<Vec<(Part, Step)>> {
                      bcast: Broadcast,
                      n: usize,
                      [a, b, out]: [u64; 3]| {
-        let (operands, code) = crate::sfpu::ops::code_over(kind, scalars, bcast, scope)
-            .ok_or_else(|| shape_error(format!("no program for kind {kind:#x}")))?;
-        let planned = sk::plan_layout(n, operands).map_err(shape_error)?;
-        let layout = sk::Layout {
-            a_at: a,
-            b_at: Some(b),
-            b_once: bcast == Broadcast::Col,
-            b_per: None,
-            out_at: out,
-            ..planned
+        let (operands, code) = laid::code_of(kind, scalars, bcast, scope).map_err(shape_error)?;
+        let step = Elementwise {
+            operands,
+            code,
+            tiles: n,
+            a,
+            b: Some(b),
+            c: None,
+            out,
+            takes_b: TakesB::of(bcast),
         };
-        let programs = keep.programs(sk::roles_code(&layout, operands, &code));
-        Ok::<_, TensorError>(Step::kernel(programs, layout.init, None))
+        step.step(keep, None).map_err(shape_error)
     };
     let each =
         |kind: u32, scalars: [f32; 2], bcast: Broadcast, n: usize, a: u64, b: u64, out: u64| {
@@ -467,22 +458,12 @@ pub fn attention_chosen(
         scale: x.scale.into(),
     })?;
     let out = DramTensor::alloc(alloc, q.rows, q.cols)?;
-    let ports = tt_isa::dram::PORTS as u32;
     // Row `p` of tile `j` of an index tensor, to the first rows of a slot's two upper faces.
     let row_of = |y: &DramTensor, p: usize, j: usize, to: u64| {
         let range = y.tile(p / 32, j);
-        let (half, row) = (p % 32 / 16, p % 16);
         [0usize, 1].map(|f| {
-            [
-                op::READ,
-                range.channel().index() as u32,
-                (j * 2 + f) as u32 % ports,
-                (range.offset() + TILE_DATA + ((half * 2 + f) * 1024 + row * 64) as u64) as u32,
-                (to + TILE_DATA + f as u64 * 1024) as u32,
-                64,
-                0,
-                0,
-            ]
+            let to = to + TILE_DATA + f as u64 * 1024;
+            read_face_row(range, [p % 32, f], j * 2 + f, to)
         })
     };
     // Datum `n` of such a row, as a record names its first index.

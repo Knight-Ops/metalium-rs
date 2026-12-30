@@ -14,18 +14,6 @@ use super::Session;
 use crate::tensor::{self, TensorError};
 use crate::trace::{self, TraceError, TraceId};
 
-/// The next session's [`Session::claim_thread`] number; zero is no session's.
-pub(super) fn next_serial() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-std::thread_local! {
-    /// The session whose open capture this thread's layouts are planned for
-    /// ([`Session::claim_thread`]); zero: none yet.
-    static CLAIMED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
 impl<T: Transport> Session<T> {
     /// Add a segment about to be enqueued on unit `u` to the capture, as a
     /// replay will run it: before its kernel, the setup run [`Resident::reserve`]
@@ -112,7 +100,12 @@ impl<T: Transport> Session<T> {
                         if programs.roles()[role].is_empty() {
                             continue;
                         }
-                        let stored = stored_program(programs, role, self.ttinsn, self.op_label)?;
+                        let stored = stored_program(
+                            programs,
+                            role,
+                            self.settings.ttinsn,
+                            self.next_op.label,
+                        )?;
                         let address = match self.units[u]
                             .programs
                             .place_hashed(&stored.words, stored.hash)
@@ -173,7 +166,7 @@ impl<T: Transport> Session<T> {
             self.copy_programs(u, &mut out, first, &held);
         }
         if probing_space() {
-            let (label, what) = (self.op_label, seg.what);
+            let (label, what) = (self.next_op.label, seg.what);
             out.program_owners
                 .extend(held.iter().map(|&(_, at)| (at, label, what)));
         }
@@ -208,11 +201,11 @@ impl<T: Transport> Session<T> {
         // Once a planned capture has held, a plan pass keeps its region: the programs of the
         // traces kept name addresses planned below it, and a pass in the whole arena held a second
         // set beside them (a model on 12 tiles filled the program cache).
-        let base = match (self.l1_region_base(), self.planned_base) {
+        let base = match (self.l1_region_base(), self.plans.base) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        self.begin_capture(base, self.residency_region > 0)
+        self.begin_capture(base, self.settings.residency_region > 0)
     }
 
     /// [`Session::begin_trace_plan_pass`] for a caller that keeps the pass's trace only where it
@@ -230,47 +223,6 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
-    /// Make this thread's layouts this session's. Where an open capture's ops plan (the arena's
-    /// end, a ring's) and which op of its plan comes next are the thread's, not the session's, so a
-    /// thread that serves two sessions calls this before each one's work: otherwise a capture
-    /// opened or ended on one card moves the arena under the other's, whose ops then plan into
-    /// their own persistent region, or unlike their plan. Where the session has it already,
-    /// nothing changes. Between two ops only.
-    ///
-    /// A session worked on by several threads in turn (a mesh card's own, and the one that runs
-    /// what both cards take part in) is claimed again by each: what another thread queued or
-    /// opened since is not in this one's.
-    pub fn claim_thread(&mut self) {
-        let here = Some(std::thread::current().id());
-        let claimed = std::mem::replace(&mut self.claimed_by, here) == here;
-        if CLAIMED.with(|c| c.replace(self.serial)) == self.serial && claimed {
-            return;
-        }
-        crate::l1::take_planned();
-        crate::l1::set_ring_end(None);
-        crate::graph::leave_planned();
-        let data = tt_isa::l1::DATA.end;
-        let capture = self.capture.as_ref();
-        crate::l1::set_arena_end(
-            capture
-                .and_then(|c| c.region_base)
-                .unwrap_or(data)
-                .min(data),
-        );
-        if let Some(c) = capture.filter(|c| c.planned) {
-            if let Some(applied) = &c.applied {
-                crate::graph::enter_planned(applied.decisions.clone());
-                crate::graph::op_queued(c.ops.len());
-            }
-        }
-    }
-
-    /// This session was worked on without being claimed: whichever thread claims it next takes its
-    /// layouts anew ([`Session::claim_thread`]).
-    pub fn unclaim(&mut self) {
-        self.claimed_by = None;
-    }
-
     /// Begin a capture whose ops plan below `region_base` (none: the whole arena).
     pub(super) fn begin_capture(
         &mut self,
@@ -280,14 +232,14 @@ impl<T: Transport> Session<T> {
         if self.capture.is_some() {
             return Err(TraceError::Capturing.into());
         }
-        if !self.batching {
+        if !self.settings.batching {
             return Err(TraceError::NotBatching.into());
         }
         self.claim_thread();
         self.dram_state()?;
         // A constant's twin written since is its operand's again before the capture reads it.
         self.refresh_twins()?;
-        self.capture_twins.clear();
+        self.twins.begin_capture();
         self.sync()?;
         for u in 0..self.units.len() {
             self.ensure_unit(u)?;
@@ -320,16 +272,13 @@ impl<T: Transport> Session<T> {
         // What was planned before the capture is no captured op's.
         crate::l1::take_planned_top();
         program_meter_reset();
-        self.pending_flops = 0;
-        self.pending_flop_phases = 0;
-        self.pending_sfpu_flops = 0;
-        tensor::count_products(self.profiler.is_some() || self.count_trace_bytes);
-        self.captures_begun += 1;
-        self.deal_seed = None;
+        tensor::count_products(self.profiling.mode.is_some() || self.settings.count_trace_bytes);
+        self.next_op.begin_capture();
+        let serial = self.traces.begin_capture();
         self.capture = Some(trace::Capture {
-            epoch: self.epoch,
-            serial: self.captures_begun,
-            barriers_base: self.barriers,
+            epoch: self.health.epoch,
+            serial,
+            barriers_base: self.barriers.arrivals,
             barriers: 0,
             barrier_ops: 0,
             units,
@@ -354,9 +303,8 @@ impl<T: Transport> Session<T> {
             reuse: self.reuses_captures(),
             pooled: Vec::new(),
             pool: Default::default(),
-            within: !self.paused_protected.is_empty(),
+            within: self.paused.any(),
         });
-        self.captures += 1;
         if let Some(background) = probing_background() {
             if let Err(e) = self.push_probe_background(background) {
                 self.capture = None;
@@ -368,15 +316,16 @@ impl<T: Transport> Session<T> {
         self.dram_state()?.alloc.start_log();
         if self.capture.as_ref().is_some_and(|c| c.reuse) {
             // Within a paused capture nothing is shared: its tensors may lie in that scratch now.
-            let outer = self.paused_protected.is_empty();
-            let free = outer && self.left_in_scratch.is_empty();
-            let lend = self.lend.take().filter(|_| self.scratch_sharing && free);
+            let outer = !self.paused.any();
+            let lend = self
+                .sharing
+                .take_lend(self.settings.scratch_sharing && outer);
             let shared = match &lend {
                 Some(_) => self.shared_scratch(),
                 None => Default::default(),
             };
             if outer {
-                self.lent = shared.bytes() > 0;
+                self.sharing.lent = shared.bytes() > 0;
             }
             let alloc = &mut self.dram_state()?.alloc;
             alloc.start_pool_over(&shared, lend.unwrap_or_default());
@@ -415,20 +364,10 @@ impl<T: Transport> Session<T> {
     /// [`ProgramCache::protect`]: crate::program_cache::ProgramCache::protect
     pub fn end_trace(&mut self) -> Result<TraceId, TensorError> {
         let result = self.end_trace_inner();
-        self.cleared.clear();
-        if result.is_ok() {
-            self.scattered.clear();
-        }
-        self.uncleared = "a capture ended since the last clear";
-        for unit in &mut self.units {
+        self.clears.end_capture(result.is_ok());
+        for (u, unit) in self.units.iter_mut().enumerate() {
             unit.programs.unprotect_all();
-        }
-        for frame in &self.paused_protected {
-            for (unit, addresses) in self.units.iter_mut().zip(frame) {
-                for &at in addresses {
-                    unit.programs.protect(at);
-                }
-            }
+            self.paused.protect(u, &mut unit.programs);
         }
         result
     }
@@ -454,8 +393,7 @@ impl<T: Transport> Session<T> {
         let within = capture.within;
         let outlived = capture.pool.outlived.clone();
         // Not the allocator's to take back, whoever frees them.
-        self.left_in_scratch
-            .extend(outlived.iter().filter_map(|o| o.0));
+        self.sharing.leave(outlived.iter().filter_map(|o| o.0));
         // Ops after the capture plan in the whole arena again, their lists in `DATA`, and what the
         // capture's own run left in the program slots is not what the eager runtime last wrote there.
         crate::l1::set_arena_end(tt_isa::l1::DATA.end);
@@ -478,7 +416,7 @@ impl<T: Transport> Session<T> {
         let mut analysed = std::time::Duration::ZERO;
         // A unit that sat out the trace's last ops waits for its last barrier at the end of
         // its stream, so a replay leaves every unit it ran on past all of its barriers.
-        let last = self.barriers.wrapping_sub(capture.barriers_base);
+        let last = self.barriers.arrivals.wrapping_sub(capture.barriers_base);
         let ops = capture.barrier_ops;
         for u in 0..capture.units.len() {
             relocate_probe_background(&mut capture, u);
@@ -501,7 +439,7 @@ impl<T: Transport> Session<T> {
             self.space_report(&capture);
         }
         // With residency on, the plan reported is the one made below, which the capture applies.
-        if crate::residency::probing() && self.residency_region == 0 {
+        if crate::residency::probing() && self.settings.residency_region == 0 {
             crate::residency::probe(&capture, &allocs);
         }
         // The L2 graph (G0): a plan pass's, kept for the passes that decide over it; with
@@ -537,7 +475,7 @@ impl<T: Transport> Session<T> {
                 }
             }
             if capture.plan_pass {
-                self.last_graph = Some(std::sync::Arc::new(g));
+                self.plans.graph = Some(std::sync::Arc::new(g));
             }
         }
         // A planned capture is its plan's or refused; a plain one, with residency on, plans the
@@ -560,7 +498,7 @@ impl<T: Transport> Session<T> {
             ),
             _ => {
                 if capture.plan_pass {
-                    self.last_plan = if capture.failed.is_none() {
+                    self.plans.last = if capture.failed.is_none() {
                         let _span = crate::startup::span(crate::startup::Stage::Plan);
                         self.plan_of(&capture, &allocs)
                     } else {
@@ -589,7 +527,7 @@ impl<T: Transport> Session<T> {
             // does not.
             self.set_l1_writes(crate::dm::L1Writes {
                 window: 0..0,
-                ..self.l1_writes.clone()
+                ..self.bounds.writes.clone()
             })?;
         }
         let planned_base = capture
@@ -613,10 +551,10 @@ impl<T: Transport> Session<T> {
             capture.failed.is_some() || refused.is_some() || unordered.is_some() || refuse;
         // A plan pass whose trace is wanted only if it plans nothing, its plan made: neither
         // analysed nor stored ([`Session::begin_trace_planning`]).
-        let park = capture.discard_if_planned && !discarding && self.last_plan.is_some();
+        let park = capture.discard_if_planned && !discarding && self.plans.last.is_some();
         // Which of its barriers its data needs (`crate::barriers`): written out for
         // `TT_PROBE_BARRIERS`, and the rest dropped from its streams unless pruning is off.
-        let prune = self.barrier_prune
+        let prune = self.settings.barrier_prune
             && !park
             && !discarding
             && self.units.len() > 1
@@ -626,7 +564,7 @@ impl<T: Transport> Session<T> {
             .iter()
             .map(|u| (u.tile.x(), u.tile.y()))
             .collect();
-        let profiled = self.profiler.is_some();
+        let profiled = self.profiling.mode.is_some();
         // A planned capture's resident (and dropped) tensors are moved in L1, not GDDR: their
         // declarations are not checked against the moves (the L1 half, roadmap).
         let in_l1: std::collections::BTreeSet<crate::graph::TensorId> = match &capture.applied {
@@ -684,14 +622,14 @@ impl<T: Transport> Session<T> {
                     .collect();
             }
         }
-        self.last_prune = None;
+        self.barriers.last_prune = None;
         if let (true, Some(a)) = (prune, &barriers) {
             let at = std::time::Instant::now();
             let _span = crate::startup::span(crate::startup::Stage::Analyse);
             let _prune = crate::startup::span(crate::startup::Stage::Prune);
             let keep = crate::barriers::keep_from(a);
             if keep.iter().any(|&k| !k) {
-                self.last_prune = Some(crate::barriers::prune(&mut capture, &keep));
+                self.barriers.last_prune = Some(crate::barriers::prune(&mut capture, &keep));
             }
             analysed += at.elapsed();
         }
@@ -740,16 +678,15 @@ impl<T: Transport> Session<T> {
         if let Some((key, applied)) = cached {
             match (applied, &result) {
                 (Some(applied), Ok(_)) => {
-                    let new = self.plans.insert(key, applied.clone());
-                    if !new.is_some_and(|had| std::sync::Arc::ptr_eq(&had, &applied)) {
+                    if self.plans.keep(key, applied.clone()) {
                         if let Some((store, name)) = self.stored_plan(key) {
-                            store.write(&name, &applied, self.spread_capture);
+                            store.write(&name, &applied, self.settings.spread_capture);
                         }
                     }
                 }
                 // The plan holds: the same capture again, some of its tensors elsewhere.
                 (Some(applied), Err(TensorError::Trace(TraceError::Outlived(_)))) => {
-                    self.plans.insert(key, applied);
+                    self.plans.keep(key, applied);
                 }
                 _ => {
                     self.drop_plan(key);
@@ -764,16 +701,15 @@ impl<T: Transport> Session<T> {
             }
         }
         if let (Some(base), Ok(_), None) = (planned_base, &result, &refused) {
-            self.planned_base = Some(base);
+            self.plans.base = Some(base);
         }
         if !within {
             match &result {
                 // Taken again, it keeps these apart as well.
                 Err(TensorError::Trace(TraceError::Outlived(_))) => {
-                    self.outlived.0.extend(outlived.iter().map(|o| o.1));
-                    self.outlived.1 += 1;
+                    self.sharing.refused(outlived.iter().map(|o| o.1));
                 }
-                _ => self.outlived = Default::default(),
+                _ => self.sharing.held(),
             }
             self.end_sharing();
         }
@@ -785,32 +721,6 @@ impl<T: Transport> Session<T> {
             }
         }
         result
-    }
-
-    /// Name the ops queued from here on, for a capture's records
-    /// ([`trace::OpRecord::label`]): a caller's own name for what it is running
-    /// (burn-tt sets the Burn op whose job it is), so a replay's device time can be
-    /// charged back to it. Nothing else reads it.
-    pub fn set_op_label(&mut self, label: &'static str) {
-        self.op_label = label;
-    }
-
-    /// Name the model code's section the ops queued from here on belong to, for a capture's
-    /// records ([`trace::OpRecord::section`]): `burn_tt::profile::section`'s scope, so a
-    /// replay's device time, entries and GDDR bytes can be charged to the code that asked for
-    /// them. Nothing else reads it.
-    pub fn set_op_section(&mut self, section: &'static str) {
-        self.op_section = section;
-    }
-
-    /// The section [`Session::set_op_section`] last set (`""` before any).
-    pub fn op_section(&self) -> &'static str {
-        self.op_section
-    }
-
-    /// The label [`Session::set_op_label`] last set (`""` before any).
-    pub fn op_label(&self) -> &'static str {
-        self.op_label
     }
 
     /// Is a capture open?
@@ -828,6 +738,6 @@ impl<T: Transport> Session<T> {
     /// counting what a build captured ([`Session::begin_trace_cached`]).
     #[doc(hidden)]
     pub fn probe_captures(&self) -> u64 {
-        self.captures
+        self.traces.begun()
     }
 }

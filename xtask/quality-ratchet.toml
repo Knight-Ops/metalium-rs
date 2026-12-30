@@ -73,13 +73,13 @@ undocumented_unsafe = 0
 unwraps = 0
 
 [crates.tt-kernels]
-clippy_allows = 14
+clippy_allows = 11
 env_reads = 3
 expects = 0
-many_arguments = 78
+many_arguments = 53
 panics = 0
 undocumented_unsafe = 1
-unwraps = 825
+unwraps = 786
 
 [crates.tt-kmd]
 clippy_allows = 0
@@ -127,11 +127,11 @@ undocumented_unsafe = 0
 unwraps = 0
 
 [crates.tt-serve]
-clippy_allows = 1
+clippy_allows = 0
 env_reads = 0
-expects = 16
+expects = 6
 many_arguments = 0
-panics = 5
+panics = 0
 undocumented_unsafe = 0
 unwraps = 10
 
@@ -169,7 +169,7 @@ expects = 0
 many_arguments = 0
 panics = 0
 undocumented_unsafe = 0
-unwraps = 76
+unwraps = 75
 
 # Names in backticks in the documentation that are no files of this repository, and where the files are. A name ends a
 # path; one that ends in `/` starts it.

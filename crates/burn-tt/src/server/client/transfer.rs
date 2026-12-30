@@ -6,6 +6,7 @@ use crate::error::TtError;
 #[cfg(doc)]
 use crate::server::engine::{BufferOps, PlacementOps};
 use crate::server::ids::forget;
+use crate::server::note;
 use crate::server::queue::{send_free, submit, try_run};
 use crate::server::{BlockArg, BufferId};
 use crate::TtDevice;
@@ -71,8 +72,10 @@ pub(crate) fn upload(
     rows: usize,
     cols: usize,
 ) -> BufferId {
-    crate::traffic::uploaded(rows, cols);
-    crate::report::uploaded(rows, cols);
+    if !note::from_host(device, &values.bytes) {
+        crate::traffic::uploaded(rows, cols);
+        crate::report::uploaded(rows, cols);
+    }
     submit(
         "upload",
         device,
@@ -174,6 +177,7 @@ pub(crate) fn upload_bfp_source(
 }
 
 pub(crate) fn metadata(device: TtDevice, bits: Vec<u32>, dims: [usize; 2], elem: Elem) -> BufferId {
+    note::from_host(device, bytemuck::cast_slice(&bits));
     submit(
         "metadata",
         device,
@@ -190,8 +194,10 @@ pub(crate) fn upload_bf16(
     rows: usize,
     cols: usize,
 ) -> BufferId {
-    crate::traffic::uploaded_width(rows, cols, 2);
-    crate::report::uploaded_width(rows, cols, 2);
+    if !note::from_host(device, &values.bytes) {
+        crate::traffic::uploaded_width(rows, cols, 2);
+        crate::report::uploaded_width(rows, cols, 2);
+    }
     submit(
         "upload_bf16",
         device,
@@ -222,6 +228,9 @@ pub(crate) fn try_download_bf16(
     rows: usize,
     cols: usize,
 ) -> Result<Vec<u16>, TtError> {
+    if let Some(none) = note::read_on_host(rows, cols) {
+        return Ok(none);
+    }
     crate::traffic::downloaded_width(rows, cols, 2);
     crate::report::downloaded_width(rows, cols, 2);
     crate::traffic::timed("download_bf16", || {
@@ -305,8 +314,10 @@ pub(crate) fn upload_bits(
     cols: usize,
     elem: Elem,
 ) -> BufferId {
-    crate::traffic::uploaded(rows, cols);
-    crate::report::uploaded(rows, cols);
+    if !note::from_host(device, bytemuck::cast_slice(&bits)) {
+        crate::traffic::uploaded(rows, cols);
+        crate::report::uploaded(rows, cols);
+    }
     submit(
         "upload",
         device,
@@ -332,6 +343,9 @@ pub(crate) fn try_download_bits(
     rows: usize,
     cols: usize,
 ) -> Result<Vec<u32>, TtError> {
+    if let Some(none) = note::read_on_host(rows, cols) {
+        return Ok(none);
+    }
     let v = crate::traffic::timed("download", || {
         try_run(device, move |engine, ids| {
             ids.healthy()?;
@@ -358,6 +372,9 @@ pub(crate) fn try_download(
     rows: usize,
     cols: usize,
 ) -> Result<Vec<f32>, TtError> {
+    if let Some(none) = note::read_on_host(rows, cols) {
+        return Ok(none);
+    }
     let v = crate::traffic::timed("download", || {
         try_run(device, move |engine, ids| {
             ids.healthy()?;

@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use tt_isa::dm::{op, TILE_SLOT};
 
-use super::norm_kernels::{phase0_programs, phase1_programs, Inject, Phase0, Phase1};
-use super::{pick_pow2_bw, read_run, write_tiles, WRITE_NORM_PROBE};
+use super::norm_kernels::{Inject, Phase0, Phase1};
+use super::{pick_pow2_bw, read_run, write_norm_fault, write_tiles, WriteNormFault};
 use crate::code::Programs;
 use crate::graph::OpDesc;
+use crate::job::{push_block, slot, ListNames};
 use crate::l1::{Placed, Requirements};
 use crate::sfpu::kernel::SfpuSemaphores;
 use crate::tensor::{DramAlloc, DramTensor, Elem, Job, Result, Step, TensorError};
@@ -152,19 +153,25 @@ pub(crate) fn grouped_norm_takes(ht: usize) -> bool {
     wide && strip_width(ht, crate::l1::arena().len()).is_some()
 }
 
+/// A hyper-connection's write: `w_s y` for stream `s`, `y` as wide as a stream and `w` a column a stream.
+#[derive(Clone, Copy)]
+pub(crate) struct Residual<'a> {
+    pub(crate) y: &'a DramTensor,
+    pub(crate) w: &'a DramTensor,
+}
+
 /// Fused L1-resident `x_next = x + w_s * y`, `xn = norm(x_next) * scale` across all tile rows
 /// and streams ([`stream_norm`]).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn hyper_write_norm(
     alloc: &mut DramAlloc,
     x: &DramTensor,
-    y: &DramTensor,
-    w: &DramTensor,
+    write: Residual<'_>,
     scale: &DramTensor,
     streams: usize,
     eps: f32,
     units: usize,
 ) -> Result<NormWork> {
+    let Residual { y, w } = write;
     x.expect("hyper_write_norm x", Elem::F32)?;
     y.expect("hyper_write_norm y", Elem::F32)?;
     w.expect("hyper_write_norm w", Elem::F32)?;
@@ -188,7 +195,14 @@ pub(crate) fn hyper_write_norm(
             y.rows, y.cols, w.rows, w.cols, scale.rows, scale.cols
         )));
     }
-    stream_norm(alloc, x, Some((y, w)), scale, streams, eps, units)
+    let norm = Norm {
+        x,
+        write: Some(write),
+        scale,
+        groups: streams,
+        eps,
+    };
+    stream_norm(alloc, norm, units)
 }
 
 /// The grouped RMSNorm of `x` (`groups` groups of whole tiles a row) times `scale` (`[1, cols]`):
@@ -218,7 +232,25 @@ pub(crate) fn grouped_norm(
             x.rows, x.cols, scale.rows, scale.cols
         )));
     }
-    stream_norm(alloc, x, None, scale, groups, eps, units)
+    let norm = Norm {
+        x,
+        write: None,
+        scale,
+        groups,
+        eps,
+    };
+    stream_norm(alloc, norm, units)
+}
+
+/// What [`stream_norm`] computes: the RMSNorm of `x`, or of `x` and `write`'s sum, in `groups` groups a
+/// row, times `scale`.
+#[derive(Clone, Copy)]
+struct Norm<'a> {
+    x: &'a DramTensor,
+    write: Option<Residual<'a>>,
+    scale: &'a DramTensor,
+    groups: usize,
+    eps: f32,
 }
 
 /// `xn = norm(z) * scale` by group, `z` either `x` or, with `write` (`y`, `w`), `x + w_s y`, which
@@ -231,307 +263,61 @@ pub(crate) fn grouped_norm(
 /// last Phase 1 strips ([`tail_strips`]) to the work's `tail`, a second op that reads `z` and the
 /// statistics back and deals the strips over every unit. Every tile's arithmetic and every sum's
 /// order are the same with a tail or without.
-fn stream_norm(
-    alloc: &mut DramAlloc,
-    x: &DramTensor,
-    write: Option<(&DramTensor, &DramTensor)>,
-    scale: &DramTensor,
-    groups: usize,
-    eps: f32,
-    units: usize,
-) -> Result<NormWork> {
-    let (t_rows, width) = (x.rows, x.cols);
-    let h_cols = width / groups;
-    let ht = h_cols / 32;
+fn stream_norm(alloc: &mut DramAlloc, of: Norm<'_>, units: usize) -> Result<NormWork> {
+    let (t_rows, width) = (of.x.rows, of.x.cols);
+    let ht = width / of.groups / 32;
     let mt = t_rows.div_ceil(32);
+    let at = plan(ht)?;
 
-    let arena = crate::l1::arena();
-    let bw = strip_width(ht, arena.len()).ok_or_else(|| {
-        TensorError::Shape(format!(
-            "a streamed norm: {h_cols} columns do not fit the {}-byte arena",
-            arena.len()
-        ))
-    })?;
-    let strips = ht.div_ceil(bw);
-    // Two strips in flight, on alternating slots; a job of one strip has no other to alternate
-    // with (its row, weight and statistic slots are the next job's).
-    let buffers = if strips > 1 { 2 } else { 1 };
-
-    let mut req = Requirements::new(1);
-    let x_r = req.scratch("hc_wn x_buf", ht as u64 * TILE_SLOT, 64, 0..1);
-    let ring = buffers * bw as u64 * TILE_SLOT;
-    let y_r = req.scratch("hc_wn y_ring", ring, 64, 0..1);
-    let w_r = req.scratch("hc_wn w_slot", TILE_SLOT, 64, 0..1);
-    let stat_r = req.scratch("hc_wn stat_slot", TILE_SLOT, 64, 0..1);
-    let out_r = req.scratch("hc_wn out_ring", ring, 64, 0..1);
-    let unpacked = req.semaphore("hc_wn unpacked", 0, 0..1);
-    let computed = req.semaphore("hc_wn computed", 0, 0..1);
-    let free = req.semaphore("hc_wn free", 1, 0..1);
-    let plan = req
-        .plan(arena)
-        .map_err(|e| TensorError::Shape(format!("a streamed norm's L1 plan: {e}")))?;
-    let [x_buf, y_ring, w_slot, stat_slot, out_ring] =
-        [x_r, y_r, w_r, stat_r, out_r].map(|b| plan.addr(b));
-    let sems = SfpuSemaphores {
-        unpacked: plan.semaphore(unpacked),
-        computed: plan.semaphore(computed),
-        free: plan.semaphore(free),
-    };
-    let init = vec![
-        (sems.unpacked, 0, 15),
-        (sems.computed, 0, 15),
-        (sems.free, 1, 15),
-    ];
-    let _ = Placed::new(Arc::new(req), plan, 0);
-    let half_of = |batch: usize| (strips > 1).then_some((batch % 2) as u8);
-    let slot = |base: u64, batch: usize| base + (batch as u64 % buffers) * bw as u64 * TILE_SLOT;
-
-    let probe = match write {
-        Some(_) => WRITE_NORM_PROBE.load(std::sync::atomic::Ordering::Relaxed),
-        None => 0,
-    };
-    let skip_w = probe & 1 != 0;
-    let skip_scale = probe & 2 != 0;
-
-    // Programs, one a distinct strip: `(weight column, first tile, tiles, live rows of the
-    // statistic made, slots)`, most jobs' alike; and Phase 1's by the addresses they name.
-    type P0Key = (u32, usize, usize, Option<u32>, u64);
-    let mut p0_cache: HashMap<P0Key, Programs> = HashMap::new();
-    let mut p1_cache: HashMap<([u64; 4], usize), Programs> = HashMap::new();
-    let mut phase1 = |at: [u64; 4], cols: usize| -> Result<Programs> {
-        if let Some(v) = p1_cache.get(&(at, cols)) {
-            return Ok(v.clone());
-        }
-        let made = phase1_programs(Phase1 {
-            at,
-            cols,
-            sems,
-            skip_scale,
-        })?;
-        p1_cache.insert((at, cols), made.clone());
-        Ok(made)
-    };
-    let kernel =
-        |programs: Programs, batch: usize| Step::kernel(programs, init.clone(), half_of(batch));
-
-    let items = mt * groups;
+    let items = mt * of.groups;
     let all = units.max(1);
-    let deferred = tail_strips(items, all, ht, bw);
-    let least = items / all;
-    let units = all.min(items);
+    let deferred = tail_strips(items, all, ht, at.bw);
 
     let mut make = |rows: usize, cols: usize| DramTensor::alloc_elem(alloc, rows, cols, Elem::F32);
-    let x_next = match write {
+    let x_next = match of.write {
         Some(_) => Some(make(t_rows, width)?),
         None => None,
     };
     let xn = make(t_rows, width)?;
     let stats = match deferred {
         0 => None,
-        _ => Some(make(32 * mt, 32 * groups)?),
+        _ => Some(make(32 * mt, 32 * of.groups)?),
     };
-    let z = x_next.as_ref().unwrap_or(x);
-    let [x_ct, sc_ct] = [x.grid()[1], scale.grid()[1]];
-    debug_assert!(sc_ct >= groups * ht);
+    debug_assert!(of.scale.grid()[1] >= of.groups * ht);
 
-    let result = (|| -> Result<(Vec<Job>, Vec<Job>)> {
-        // Consecutive tile rows of a group go to one unit, so its Phase 0 programs repeat.
-        let mut per_unit: Vec<Vec<usize>> = vec![Vec::new(); units];
-        for item in 0..items {
-            per_unit[item * units / items].push(item);
-        }
-        let mut jobs: Vec<Job> = Vec::with_capacity(units);
-        // `(tile row, group, first tile, tiles)`.
-        let mut left: Vec<[usize; 4]> = Vec::new();
-        for mine in per_unit {
-            let mut keep = mine.len() * strips - if mine.len() > least { deferred } else { 0 };
-            let mut job: Job = Vec::new();
-            let mut batch = 0;
-            for item in mine {
-                let (s, tr) = (item / mt, item % mt);
-                let live_rows = (t_rows - tr * 32).min(32) as u32;
-                let kept = keep.min(strips);
-                keep -= kept;
+    let mut strips = Strips {
+        of,
+        at,
+        ht,
+        fault: of.write.and_then(|_| write_norm_fault()),
+        x_next: x_next.as_ref(),
+        xn: &xn,
+        stats: stats.as_ref(),
+        sums: HashMap::new(),
+        scales: HashMap::new(),
+    };
+    let (jobs, left) = strips.jobs([items, all, deferred])?;
+    let tail = match &stats {
+        Some(stats) => strips.tail(&left, stats, all)?,
+        None => Vec::new(),
+    };
 
-                // Phase 0: the strips into `x_buf` (and `x_next`), the statistic into its slot.
-                for strip in 0..strips {
-                    let j0 = strip * bw;
-                    let cols = bw.min(ht - j0);
-                    let first = strip == 0;
-                    let fin = (strip + 1 == strips).then_some((h_cols, eps.into(), live_rows));
-                    let x_at = x_buf + j0 as u64 * TILE_SLOT;
-                    let inject = write.map(|_| Inject {
-                        y_at: slot(y_ring, batch),
-                        w_at: w_slot,
-                        stream: s as u32,
-                    });
-                    let key = (
-                        if first && write.is_some() {
-                            s as u32
-                        } else {
-                            u32::MAX
-                        },
-                        j0,
-                        cols,
-                        fin.map(|_| live_rows),
-                        inject.map_or(0, |i| i.y_at),
-                    );
-                    let programs = match p0_cache.get(&key) {
-                        Some(v) => v.clone(),
-                        None => {
-                            let made = phase0_programs(Phase0 {
-                                x_at,
-                                inject,
-                                stat_at: stat_slot,
-                                cols,
-                                first,
-                                finalize: fin,
-                                sems,
-                                skip_w,
-                            })?;
-                            p0_cache.insert(key, made.clone());
-                            made
-                        }
-                    };
-                    let mut gather = Vec::new();
-                    if let (true, Some((_, w))) = (first, write) {
-                        let wt = w.tile(tr, 0);
-                        gather.push([
-                            op::READ,
-                            wt.channel().index() as u32,
-                            0,
-                            wt.offset() as u32,
-                            w_slot as u32,
-                            wt.len() as u32,
-                            0,
-                            0,
-                        ]);
-                    }
-                    gather.extend(read_run(x, tr * x_ct + s * ht + j0, cols, x_at));
-                    if let (Some((y, _)), Some(i)) = (write, inject) {
-                        gather.extend(read_run(y, tr * y.grid()[1] + j0, cols, i.y_at));
-                    }
-                    let mut scatter = match &x_next {
-                        Some(t) => write_tiles(t, tr, s * ht + j0, cols, x_at),
-                        None => Vec::new(),
-                    };
-                    if let (true, true, Some(t)) = (fin.is_some(), kept < strips, &stats) {
-                        scatter.extend(write_tiles(t, tr, s, 1, stat_slot));
-                    }
-                    job.push(Step::List {
-                        what: match write {
-                            Some(_) => "hc_wn p0 read",
-                            None => "grouped norm p0 read",
-                        },
-                        entries: gather,
-                    });
-                    job.push(kernel(programs, batch));
-                    job.push(Step::List {
-                        what: "hc_wn p0 write x_next",
-                        entries: scatter,
-                    });
-                    batch += 1;
-                }
-
-                // Phase 1: the strips kept, from `x_buf` and the statistic's slot. The job's last
-                // strips: the next job's first is read into its first slots while the kernel
-                // before runs.
-                for strip in 0..strips {
-                    let j0 = strip * bw;
-                    let cols = bw.min(ht - j0);
-                    if strip < strips - kept {
-                        left.extend(
-                            (0..cols)
-                                .step_by(TAIL_TILES)
-                                .map(|j| [tr, s, j0 + j, TAIL_TILES.min(cols - j)]),
-                        );
-                        continue;
-                    }
-                    let (scale_at, out_at) = (slot(y_ring, batch), slot(out_ring, batch));
-                    let x_at = x_buf + j0 as u64 * TILE_SLOT;
-                    job.push(Step::List {
-                        what: "hc_wn p1 read scale",
-                        entries: read_run(scale, s * ht + j0, cols, scale_at),
-                    });
-                    job.push(kernel(
-                        phase1([x_at, scale_at, stat_slot, out_at], cols)?,
-                        batch,
-                    ));
-                    job.push(Step::List {
-                        what: "hc_wn p1 write xn",
-                        entries: write_tiles(&xn, tr, s * ht + j0, cols, out_at),
-                    });
-                    batch += 1;
-                }
-            }
-            jobs.push(job);
-        }
-
-        // The tail: the strips left, in pieces, in runs over every unit.
-        let Some(stats) = &stats else {
-            return Ok((jobs, Vec::new()));
-        };
-        NORM_TAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let wrong = TAIL_WRONG_STATISTIC.load(std::sync::atomic::Ordering::Relaxed);
-        let width = all.min(left.len()).max(1);
-        let mut tail: Vec<Job> = vec![Vec::new(); width];
-        for (n, &[tr, s, j, cols]) in left.iter().enumerate() {
-            let job = &mut tail[n * width / left.len()];
-            let batch = job.len() / 3;
-            let (x_at, scale_at, out_at) = (
-                slot(x_buf, batch),
-                slot(y_ring, batch),
-                slot(out_ring, batch),
-            );
-            // The weight's slot is the second statistic's.
-            let stat_at = if batch as u64 % buffers == 0 {
-                stat_slot
-            } else {
-                w_slot
-            };
-            let mut gather = read_run(z, tr * x_ct + s * ht + j, cols, x_at);
-            let of = match wrong {
-                true => {
-                    left[(n + 1..left.len())
-                        .chain(0..n)
-                        .find(|&m| left[m][..2] != [tr, s])
-                        .unwrap_or(n)]
-                }
-                false => left[n],
-            };
-            gather.extend(read_run(stats, of[0] * stats.grid()[1] + of[1], 1, stat_at));
-            gather.extend(read_run(scale, s * ht + j, cols, scale_at));
-            job.push(Step::List {
-                what: "hc_wn tail read",
-                entries: gather,
-            });
-            job.push(kernel(
-                phase1([x_at, scale_at, stat_at, out_at], cols)?,
-                batch,
-            ));
-            job.push(Step::List {
-                what: "hc_wn tail write xn",
-                entries: write_tiles(&xn, tr, s * ht + j, cols, out_at),
-            });
-        }
-        Ok((jobs, tail))
-    })();
-    let (jobs, tail) = result?;
-
-    let name = match write {
+    let name = match of.write {
         Some(_) => "hyper_write_norm",
         None => "grouped_norm",
     };
     let desc = OpDesc::new(
         name,
-        [x].into_iter()
-            .chain(write.into_iter().flat_map(|(y, w)| [y, w]))
-            .chain([scale]),
+        [of.x]
+            .into_iter()
+            .chain(of.write.into_iter().flat_map(|r| [r.y, r.w]))
+            .chain([of.scale]),
         x_next.iter().chain([&xn]).chain(&stats),
     );
+    let z = x_next.as_ref().unwrap_or(of.x);
     let tail = stats.map(|stats| NormTail {
         jobs: tail,
-        desc: OpDesc::new("norm_tail", [z, &stats, scale], [&xn]),
+        desc: OpDesc::new("norm_tail", [z, &stats, of.scale], [&xn]),
         stats,
         planned: crate::l1::planned(),
     });
@@ -542,4 +328,316 @@ fn stream_norm(
         desc,
         tail,
     })
+}
+
+/// Where a job's tiles lie in L1, in strips of `bw` tiles.
+struct Slots {
+    bw: usize,
+    /// The strips of a job.
+    strips: usize,
+    /// The strips in flight, on alternating slots: two, but of a job of one strip, which has no other to
+    /// alternate with (its row, weight and statistic slots are the next job's).
+    buffers: u64,
+    x: u64,
+    y: u64,
+    w: u64,
+    stat: u64,
+    out: u64,
+    sems: SfpuSemaphores,
+}
+
+fn plan(ht: usize) -> Result<Slots> {
+    let arena = crate::l1::arena();
+    let bw = strip_width(ht, arena.len()).ok_or_else(|| {
+        TensorError::Shape(format!(
+            "a streamed norm: {} columns do not fit the {}-byte arena",
+            ht * 32,
+            arena.len()
+        ))
+    })?;
+    let strips = ht.div_ceil(bw);
+    let buffers = if strips > 1 { 2 } else { 1 };
+    let ring = buffers * bw as u64 * TILE_SLOT;
+    let mut req = Requirements::new(1);
+    let x = req.scratch("hc_wn x_buf", ht as u64 * TILE_SLOT, 64, 0..1);
+    let y = req.scratch("hc_wn y_ring", ring, 64, 0..1);
+    let w = req.scratch("hc_wn w_slot", TILE_SLOT, 64, 0..1);
+    let stat = req.scratch("hc_wn stat_slot", TILE_SLOT, 64, 0..1);
+    let out = req.scratch("hc_wn out_ring", ring, 64, 0..1);
+    let unpacked = req.semaphore("hc_wn unpacked", 0, 0..1);
+    let computed = req.semaphore("hc_wn computed", 0, 0..1);
+    let free = req.semaphore("hc_wn free", 1, 0..1);
+    let plan = req
+        .plan(arena)
+        .map_err(|e| TensorError::Shape(format!("a streamed norm's L1 plan: {e}")))?;
+    let slots = Slots {
+        bw,
+        strips,
+        buffers,
+        x: plan.addr(x),
+        y: plan.addr(y),
+        w: plan.addr(w),
+        stat: plan.addr(stat),
+        out: plan.addr(out),
+        sems: SfpuSemaphores {
+            unpacked: plan.semaphore(unpacked),
+            computed: plan.semaphore(computed),
+            free: plan.semaphore(free),
+        },
+    };
+    let _ = Placed::new(Arc::new(req), plan, 0);
+    Ok(slots)
+}
+
+impl Slots {
+    /// Batch `batch`'s strip of the ring at `ring`.
+    fn turn(&self, ring: u64, batch: usize) -> u64 {
+        slot(ring, (batch as u64 % self.buffers) as usize * self.bw)
+    }
+
+    /// The kernel of batch `batch`.
+    fn kernel(&self, programs: Programs, batch: usize) -> Step {
+        let sems = self.sems;
+        let init = [(sems.unpacked, 0), (sems.computed, 0), (sems.free, 1)];
+        let half = (self.strips > 1).then_some((batch % 2) as u8);
+        Step::kernel(programs, init.map(|(sem, n)| (sem, n, 15)).to_vec(), half)
+    }
+}
+
+/// Tiles of a job left to the tail.
+#[derive(Clone, Copy)]
+struct Left {
+    row: usize,
+    group: usize,
+    /// The first of them in the group, and how many.
+    first: usize,
+    tiles: usize,
+}
+
+/// The strips of a streamed norm's jobs. A job's batches are its kernels in order, each with its two lists.
+struct Strips<'a> {
+    of: Norm<'a>,
+    at: Slots,
+    ht: usize,
+    fault: Option<WriteNormFault>,
+    x_next: Option<&'a DramTensor>,
+    xn: &'a DramTensor,
+    /// The deferred jobs' statistics, tile `(tile row, group)`.
+    stats: Option<&'a DramTensor>,
+    /// The programs of each distinct strip: most jobs' are alike.
+    sums: HashMap<Phase0, Programs>,
+    scales: HashMap<Phase1, Programs>,
+}
+
+impl Strips<'_> {
+    /// `items` jobs over `all` units, a unit's in one, those with a job more than the others leaving their
+    /// last `deferred` Phase 1 strips; and what they leave.
+    fn jobs(&mut self, [items, all, deferred]: [usize; 3]) -> Result<(Vec<Job>, Vec<Left>)> {
+        let mt = items / self.of.groups;
+        let (units, strips) = (all.min(items), self.at.strips);
+        // Consecutive tile rows of a group go to one unit, so its Phase 0 programs repeat.
+        let mut per_unit: Vec<Vec<usize>> = vec![Vec::new(); units];
+        for item in 0..items {
+            per_unit[item * units / items].push(item);
+        }
+        let mut jobs = Vec::with_capacity(units);
+        let mut left = Vec::new();
+        for mine in per_unit {
+            let extra = mine.len() > items / all;
+            let mut keep = mine.len() * strips - if extra { deferred } else { 0 };
+            let mut job = Job::new();
+            for item in mine {
+                let (group, row) = (item / mt, item % mt);
+                let kept = keep.min(strips);
+                keep -= kept;
+                for strip in 0..strips {
+                    self.sum(&mut job, [row, group, strip], kept < strips)?;
+                }
+                // The strips kept are the job's last: the next job's first is read into its first slots
+                // while the kernel before runs.
+                for strip in 0..strips {
+                    if strip < strips - kept {
+                        left.extend(self.leave([row, group, strip]));
+                    } else {
+                        self.scale(&mut job, [row, group, strip])?;
+                    }
+                }
+            }
+            jobs.push(job);
+        }
+        Ok((jobs, left))
+    }
+
+    /// Strip `strip`'s first tile in its group, and its tiles.
+    fn tiles(&self, strip: usize) -> (usize, usize) {
+        let first = strip * self.at.bw;
+        (first, self.at.bw.min(self.ht - first))
+    }
+
+    /// Phase 0 of a strip: its tiles into L1 (and `x_next`), and after the last the statistic into its slot,
+    /// and to the tail where the job is `deferred`.
+    fn sum(&mut self, job: &mut Job, strip: [usize; 3], deferred: bool) -> Result<()> {
+        let ([row, group, n], at) = (strip, &self.at);
+        let (j0, cols) = self.tiles(n);
+        let batch = job.len() / 3;
+        let Norm { x, write, eps, .. } = self.of;
+        let live_rows = (x.rows - row * 32).min(32) as u32;
+        let last = n + 1 == at.strips;
+        let phase = Phase0 {
+            x_at: slot(at.x, j0),
+            inject: write.map(|_| Inject {
+                y_at: at.turn(at.y, batch),
+                w_at: at.w,
+                stream: group as u32,
+            }),
+            stat_at: at.stat,
+            cols,
+            first: n == 0,
+            finalize: last.then_some((self.ht * 32, eps.into(), live_rows)),
+            sems: at.sems,
+            skip_w: self.fault == Some(WriteNormFault::SkipWeight),
+        };
+        let key = phase.key();
+        let programs = match self.sums.get(&key) {
+            Some(made) => made.clone(),
+            None => {
+                let made = key.programs()?;
+                self.sums.insert(key, made.clone());
+                made
+            }
+        };
+
+        let first = group * self.ht + j0;
+        let mut gather = Vec::new();
+        if let (0, Some(Residual { w, .. })) = (n, write) {
+            let tile = w.tile(row, 0);
+            gather.push([
+                op::READ,
+                tile.channel().index() as u32,
+                0,
+                tile.offset() as u32,
+                at.w as u32,
+                tile.len() as u32,
+                0,
+                0,
+            ]);
+        }
+        gather.extend(read_run(x, row * x.grid()[1] + first, cols, phase.x_at));
+        if let (Some(Residual { y, .. }), Some(i)) = (write, phase.inject) {
+            gather.extend(read_run(y, row * y.grid()[1] + j0, cols, i.y_at));
+        }
+        let mut scatter = match self.x_next {
+            Some(t) => write_tiles(t, row, first, cols, phase.x_at),
+            None => Vec::new(),
+        };
+        if let (true, true, Some(t)) = (last, deferred, self.stats) {
+            scatter.extend(write_tiles(t, row, group, 1, at.stat));
+        }
+        let names = ListNames {
+            reads: match write {
+                Some(_) => "hc_wn p0 read",
+                None => "grouped norm p0 read",
+            },
+            writes: "hc_wn p0 write x_next",
+        };
+        let kernel = at.kernel(programs, batch);
+        push_block(job, names, gather, [kernel].into_iter(), scatter);
+        Ok(())
+    }
+
+    /// Phase 1 of a strip, from where Phase 0 left it and the statistic.
+    fn scale(&mut self, job: &mut Job, [row, group, n]: [usize; 3]) -> Result<()> {
+        let (j0, cols) = self.tiles(n);
+        let batch = job.len() / 3;
+        let at = &self.at;
+        let scale_at = at.turn(at.y, batch);
+        let slots = [slot(at.x, j0), scale_at, at.stat, at.turn(at.out, batch)];
+        let first = group * self.ht + j0;
+        let names = ListNames {
+            reads: "hc_wn p1 read scale",
+            writes: "hc_wn p1 write xn",
+        };
+        let reads = read_run(self.of.scale, first, cols, scale_at);
+        let writes = write_tiles(self.xn, row, first, cols, slots[3]);
+        let programs = self.scale_programs(slots, cols)?;
+        let kernel = self.at.kernel(programs, batch);
+        push_block(job, names, reads, [kernel].into_iter(), writes);
+        Ok(())
+    }
+
+    /// A strip's tiles for the tail, in pieces.
+    fn leave(&self, [row, group, n]: [usize; 3]) -> impl Iterator<Item = Left> {
+        let (j0, cols) = self.tiles(n);
+        (0..cols).step_by(TAIL_TILES).map(move |j| Left {
+            row,
+            group,
+            first: j0 + j,
+            tiles: TAIL_TILES.min(cols - j),
+        })
+    }
+
+    fn scale_programs(&mut self, at: [u64; 4], cols: usize) -> Result<Programs> {
+        let phase = Phase1 {
+            at,
+            cols,
+            sems: self.at.sems,
+            skip_scale: self.fault == Some(WriteNormFault::SkipScale),
+        };
+        if let Some(made) = self.scales.get(&phase) {
+            return Ok(made.clone());
+        }
+        let made = phase.programs()?;
+        self.scales.insert(phase, made.clone());
+        Ok(made)
+    }
+
+    /// The strips left, in pieces, in runs over every one of `all` units.
+    fn tail(&mut self, left: &[Left], stats: &DramTensor, all: usize) -> Result<Vec<Job>> {
+        NORM_TAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let z = self.x_next.unwrap_or(self.of.x);
+        let width = all.min(left.len()).max(1);
+        let mut jobs: Vec<Job> = vec![Vec::new(); width];
+        for (n, piece) in left.iter().enumerate() {
+            let job = &mut jobs[n * width / left.len()];
+            let (batch, at) = (job.len() / 3, &self.at);
+            // The weight's slot is the second statistic's.
+            let stat_at = match batch as u64 % at.buffers {
+                0 => at.stat,
+                _ => at.w,
+            };
+            let slots @ [x_at, scale_at, _, out_at] = [
+                at.turn(at.x, batch),
+                at.turn(at.y, batch),
+                stat_at,
+                at.turn(at.out, batch),
+            ];
+            let (row, first, cols) = (piece.row, piece.group * self.ht + piece.first, piece.tiles);
+            let of = statistic_of(left, n);
+            let mut reads = read_run(z, row * z.grid()[1] + first, cols, x_at);
+            let stat = of.row * stats.grid()[1] + of.group;
+            reads.extend(read_run(stats, stat, 1, stat_at));
+            reads.extend(read_run(self.of.scale, first, cols, scale_at));
+            let writes = write_tiles(self.xn, row, first, cols, out_at);
+            let names = ListNames {
+                reads: "hc_wn tail read",
+                writes: "hc_wn tail write xn",
+            };
+            let programs = self.scale_programs(slots, cols)?;
+            let kernel = self.at.kernel(programs, batch);
+            push_block(job, names, reads, [kernel].into_iter(), writes);
+        }
+        Ok(jobs)
+    }
+}
+
+/// Whose statistic piece `n` of `left` takes: its own, but in a gate's negative control
+/// ([`probe_norm_tail_wrong_statistic`]).
+fn statistic_of(left: &[Left], n: usize) -> Left {
+    if !TAIL_WRONG_STATISTIC.load(std::sync::atomic::Ordering::Relaxed) {
+        return left[n];
+    }
+    let own = (left[n].row, left[n].group);
+    let others = left[n + 1..].iter().chain(&left[..n]);
+    let other = others.copied().find(|l| (l.row, l.group) != own);
+    other.unwrap_or(left[n])
 }

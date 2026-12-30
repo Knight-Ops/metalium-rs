@@ -168,7 +168,7 @@ impl<T: Transport> Session<T> {
         use tensor::OpPadding;
         // The session's math mode picks the program: an Approx twin has a kind
         // of its own, so every memo and cache key below carries the mode.
-        let op = op.in_mode(self.math);
+        let op = op.in_mode(self.settings.math);
         let units = self.spread_for(tiles_of(a).max(b.map_or(0, tiles_of)));
         let overlap = self.overlap();
         let (kind, bcast) = tensor::broadcast_of(op, a, b)?;
@@ -234,7 +234,7 @@ impl<T: Transport> Session<T> {
         out: Option<tensor::Elem>,
     ) -> Result<DramTensor, TensorError> {
         use tensor::OpPadding;
-        let op = op.in_mode(self.math);
+        let op = op.in_mode(self.settings.math);
         let tiles = |x: &tensor::BlockOperand<'_>| x.dims[0].div_ceil(32) * x.dims[1].div_ceil(32);
         let units = self.spread_for(tiles(&a).max(b.as_ref().map_or(0, tiles)));
         let overlap = self.overlap();
@@ -297,7 +297,7 @@ impl<T: Transport> Session<T> {
     ) -> Result<(), TensorError> {
         use tensor::OpPadding;
         self.drop_twin(into)?;
-        let op = op.in_mode(self.math);
+        let op = op.in_mode(self.settings.math);
         let tiles = |x: &tensor::BlockOperand<'_>| x.dims[0].div_ceil(32) * x.dims[1].div_ceil(32);
         let units = self.spread_for(tiles(&a).max(b.as_ref().map_or(0, tiles)));
         let overlap = self.overlap();
@@ -371,7 +371,7 @@ impl<T: Transport> Session<T> {
         c: Option<&DramTensor>,
         spread: [usize; 2],
     ) -> Result<DramTensor, TensorError> {
-        let op = op.in_mode(self.math);
+        let op = op.in_mode(self.settings.math);
         let units = self.spread_for(tiles_of(a));
         let overlap = self.overlap();
         let twin = self.new_twin(a.rows, a.cols, tensor::output_elem(op.kind))?;

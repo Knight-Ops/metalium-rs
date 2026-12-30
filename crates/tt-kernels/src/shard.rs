@@ -21,9 +21,10 @@ use tt_device::{Device, Transport, TransportError, Window};
 use tt_isa::noc::{Noc0, NocCoord};
 
 use crate::link::{Dest, Dir, Link, LinkError, Mover, Source};
-use crate::matmul::{self, Fidelity, SrcRoute, MATMUL_OUT, MATMUL_STAGE};
+use crate::matmul::{self, Arithmetic, MATMUL_OUT, MATMUL_STAGE};
 use crate::runtime::{self, Kernel, RoleImages, RunError, Schedule};
-use crate::session::{reset_thread_state, reset_tile};
+use crate::session::{reset_thread_state, reset_tile, Session};
+use crate::tensor::{Operand, Product};
 
 /// Why a sharded matmul failed.
 #[derive(Debug)]
@@ -32,8 +33,13 @@ pub enum ShardError {
     Link(LinkError),
     /// A chip with no route to chip 0.
     Unreachable(usize),
-    /// A staged native operation does not fit the tile's L1 arena.
+    /// A request the fabric refuses: operands of the wrong length, a staged native operation that
+    /// does not fit the tile's L1 arena, links that join no two of its chips, a host-staged kernel
+    /// where the chips hold sessions.
     Shape(String),
+    /// Chip `.0` holds neither its device nor a session: its session did not open
+    /// ([`Fabric::enable_resident`]).
+    Lost(usize),
 }
 
 impl From<RunError> for ShardError {
@@ -59,6 +65,10 @@ impl std::fmt::Display for ShardError {
             ShardError::Link(e) => write!(f, "{e}"),
             ShardError::Unreachable(c) => write!(f, "chip {c} has no Ethernet route to chip 0"),
             ShardError::Shape(s) => write!(f, "{s}"),
+            ShardError::Lost(c) => write!(
+                f,
+                "chip {c}'s session did not open: open its device again in a new fabric"
+            ),
         }
     }
 }
@@ -69,16 +79,12 @@ impl std::error::Error for ShardError {}
 /// chip, in its relay tile; and where returning pieces land on chip 0.
 pub const RELAY_AT: u32 = 0x2_0000;
 
-/// How a fabric chip holds its device. `Empty` is only the instant
-/// `enable_resident` moves the device into a resident session; a chip is
-/// otherwise a bare device or the session that owns it.
-// A resident `Session` is much larger than a bare `Device`, but the enum is
-// still smaller than the `Option<Device>` + `Option<Session>` it replaced.
-#[allow(clippy::large_enum_variant)]
+/// How a fabric chip holds its device.
 enum Owner<T: Transport> {
-    Empty,
     Device(Device<T>),
-    Session(crate::session::Session<T>),
+    Session(Box<Session<T>>),
+    /// Not at all: [`Fabric::enable_resident`] gave it to a session that did not open.
+    Lost,
 }
 
 /// One chip of a fabric.
@@ -111,28 +117,35 @@ impl<T: Transport> Chip<T> {
         })
     }
 
+    /// Its device.
+    ///
+    /// # Panics
+    ///
+    /// After a failed [`Fabric::enable_resident`].
     pub fn device(&mut self) -> &mut Device<T> {
-        self.parts().0
+        self.parts().expect("no session failed to open on it").0
     }
 
-    fn parts(&mut self) -> (&mut Device<T>, &Window) {
+    /// Its device and the window it is reached through, unless it was lost.
+    fn parts(&mut self) -> Option<(&mut Device<T>, &Window)> {
         let dev = match &mut self.owner {
             Owner::Session(session) => session.device(),
             Owner::Device(dev) => dev,
-            Owner::Empty => panic!("chip owns its device"),
+            Owner::Lost => return None,
         };
-        (dev, &self.window)
+        Some((dev, &self.window))
     }
 
-    pub fn session(&mut self) -> &mut crate::session::Session<T> {
+    /// Its session.
+    ///
+    /// # Panics
+    ///
+    /// Unless [`Fabric::enable_resident`] succeeded.
+    pub fn session(&mut self) -> &mut Session<T> {
         match &mut self.owner {
             Owner::Session(session) => session,
-            _ => panic!("resident fabric initialized"),
+            _ => panic!("a chip's session before `enable_resident`, or after it failed"),
         }
-    }
-
-    fn is_resident(&self) -> bool {
-        matches!(&self.owner, Owner::Session(_))
     }
 }
 
@@ -183,11 +196,19 @@ impl<T: Transport> Fabric<T> {
         e1_image: &[u8],
     ) -> Result<Self, ShardError> {
         let mut hops = Vec::new();
+        let n = chips.len();
         for &(p, q, link) in links {
+            if p == q || p.max(q) >= n {
+                return Err(ShardError::Shape(format!(
+                    "a link between chips {p} and {q} of {n}"
+                )));
+            }
             let (a, b) = two_mut(&mut chips, p, q);
-            let (ad, aw) = a.parts();
-            let (bd, bw) = b.parts();
-            let mover = Mover::start((ad, aw), (bd, bw), link, e1_image)?;
+            let ends = (a.parts(), b.parts());
+            let (Some(a), Some(b)) = ends else {
+                return Err(ShardError::Lost(if ends.0.is_none() { p } else { q }));
+            };
+            let mover = Mover::start(a, b, link, e1_image)?;
             hops.push(Hop {
                 ends: (p, q),
                 mover,
@@ -230,23 +251,62 @@ impl<T: Transport> Fabric<T> {
         if self.is_empty() {
             return Err(ShardError::Unreachable(0));
         }
-        for chip in &mut self.chips {
-            if !chip.is_resident() {
-                let dev = match std::mem::replace(&mut chip.owner, Owner::Empty) {
-                    Owner::Device(dev) => dev,
-                    _ => panic!("chip device"),
-                };
-                let mut session = crate::session::Session::open(
-                    dev,
-                    self.images,
-                    crate::session::TileChoice::Exactly(chip.compute.x(), chip.compute.y()),
-                    |_, _| Ok(None),
-                )
+        for (c, chip) in self.chips.iter_mut().enumerate() {
+            let dev = match std::mem::replace(&mut chip.owner, Owner::Lost) {
+                Owner::Device(dev) => dev,
+                Owner::Session(open) => {
+                    chip.owner = Owner::Session(open);
+                    continue;
+                }
+                Owner::Lost => return Err(ShardError::Lost(c)),
+            };
+            let mut session = Session::open(
+                dev,
+                self.images,
+                crate::session::TileChoice::Exactly(chip.compute.x(), chip.compute.y()),
+                |_, _| Ok(None),
+            )
+            .map_err(|e| ShardError::Shape(e.to_string()))?;
+            session
+                .enable_dram(b, nc)
                 .map_err(|e| ShardError::Shape(e.to_string()))?;
-                session
-                    .enable_dram(b, nc)
-                    .map_err(|e| ShardError::Shape(e.to_string()))?;
-                chip.owner = Owner::Session(session);
+            chip.owner = Owner::Session(Box::new(session));
+        }
+        Ok(())
+    }
+
+    /// The first chip with no session, if any: where one is asked for, [`Fabric::enable_resident`]
+    /// was not called, or failed.
+    pub(crate) fn without_session(&self) -> Option<usize> {
+        let mut chips = self.chips.iter();
+        chips.position(|c| !matches!(c.owner, Owner::Session(_)))
+    }
+
+    /// Refused unless every chip holds a session.
+    fn resident(&self) -> Result<(), crate::tensor::TensorError> {
+        match self.without_session() {
+            None if self.is_empty() => Err(crate::tensor::TensorError::Shape(
+                "a fabric of no chips".into(),
+            )),
+            None => Ok(()),
+            Some(c) => Err(crate::tensor::TensorError::Shape(format!(
+                "chip {c} of the fabric has no session (Fabric::enable_resident)"
+            ))),
+        }
+    }
+
+    /// Refused unless every chip holds its bare device, which a host-staged kernel resets.
+    /// `instead` is what a resident fabric is asked for.
+    fn host_staged(&self, instead: &str) -> Result<(), ShardError> {
+        for (c, chip) in self.chips.iter().enumerate() {
+            match chip.owner {
+                Owner::Device(_) => {}
+                Owner::Lost => return Err(ShardError::Lost(c)),
+                Owner::Session(_) => {
+                    return Err(ShardError::Shape(format!(
+                        "resident fabric: use {instead}; legacy kernels would reset resident state"
+                    )))
+                }
             }
         }
         Ok(())
@@ -267,6 +327,7 @@ impl<T: Transport> Fabric<T> {
                 "resident transfer chip is outside the fabric".into(),
             ));
         }
+        self.resident()?;
         self.chips[from].session().sync()?;
         if from == to {
             return self.chips[to].session().copy(t);
@@ -365,20 +426,15 @@ impl<T: Transport> Fabric<T> {
 
     /// Split output columns across reachable chips, retaining inputs/results
     /// in GDDR. All copies, transposes and arithmetic execute on devices.
-    #[allow(clippy::too_many_arguments)]
     pub fn matmul_resident(
         &mut self,
-        a: &crate::tensor::DramTensor,
-        ta: bool,
-        b: &crate::tensor::DramTensor,
-        tb: bool,
-        route: SrcRoute,
-        fidelity: Fidelity,
+        product: Product<'_>,
         budget: u64,
     ) -> Result<crate::tensor::DramTensor, crate::tensor::TensorError> {
         use crate::tensor::{BlockMove, DramTensor, TensorError};
+        self.resident()?;
         fn transpose<T: Transport>(
-            session: &mut crate::session::Session<T>,
+            session: &mut Session<T>,
             t: &DramTensor,
         ) -> Result<DramTensor, TensorError> {
             session.copy_blocks(
@@ -394,20 +450,15 @@ impl<T: Transport> Fabric<T> {
         }
         let mut temps: Vec<(usize, DramTensor)> = Vec::new();
         let result = (|| {
-            let a = if ta {
-                let t = transpose(self.chips[0].session(), a)?;
+            let mut as_read = |x: Operand<'_>| -> Result<DramTensor, TensorError> {
+                if !x.transposed {
+                    return Ok(x.tensor.clone());
+                }
+                let t = transpose(self.chips[0].session(), x.tensor)?;
                 temps.push((0, t.clone()));
-                t
-            } else {
-                a.clone()
+                Ok(t)
             };
-            let b = if tb {
-                let t = transpose(self.chips[0].session(), b)?;
-                temps.push((0, t.clone()));
-                t
-            } else {
-                b.clone()
-            };
+            let (a, b) = (as_read(product.a)?, as_read(product.b)?);
             if a.cols != b.rows {
                 return Err(TensorError::Shape(
                     "mesh matmul inner dimensions differ".into(),
@@ -445,10 +496,9 @@ impl<T: Transport> Fabric<T> {
                     temps.push((peer, pb.clone()));
                     (pa, pb)
                 };
-                let c =
-                    self.chips[peer]
-                        .session()
-                        .matmul_dram(&pa, &pb, (route, fidelity), budget)?;
+                let c = self.chips[peer]
+                    .session()
+                    .matmul_dram(&pa, &pb, product.how, budget)?;
                 self.execution.completed_matmuls[peer] += 1;
                 self.mesh.note_matmul(peer);
                 temps.push((peer, c.clone()));
@@ -484,6 +534,20 @@ impl<T: Transport> Fabric<T> {
         self.routes[chip].as_deref()
     }
 
+    /// The mover between chips `p` and `q`, neighbours on a route, and the way it sends from `p`.
+    fn mover(hops: &mut [Hop], p: usize, q: usize) -> (&mut Mover, Dir) {
+        let hop = hops
+            .iter_mut()
+            .find(|h| h.ends == (p, q) || h.ends == (q, p))
+            .expect("routes only use existing hops");
+        let dir = if hop.ends.0 == p {
+            Dir::AToB
+        } else {
+            Dir::BToA
+        };
+        (&mut hop.mover, dir)
+    }
+
     /// One hop of `len <= mover::MAX_LEN` bytes from chip `p` to chip `q`.
     fn hop(
         &mut self,
@@ -493,18 +557,12 @@ impl<T: Transport> Fabric<T> {
         dst: Dest,
         len: u32,
     ) -> Result<(), ShardError> {
-        let h = self
-            .hops
-            .iter_mut()
-            .find(|h| h.ends == (p, q) || h.ends == (q, p))
-            .expect("routes only use existing hops");
-        let dir = if h.ends.0 == p { Dir::AToB } else { Dir::BToA };
-        let c = &mut self.chips[p];
+        let (mover, dir) = Self::mover(&mut self.hops, p, q);
         if let Source::Staged = src {
             unreachable!("staging goes through `send`")
         }
-        let (dev, window) = c.parts();
-        h.mover.send(dev, window, dir, src, dst, len)?;
+        let (dev, window) = self.chips[p].parts().ok_or(ShardError::Lost(p))?;
+        mover.send(dev, window, dir, src, dst, len)?;
         self.execution.acknowledged_ethernet_packets += 1;
         self.execution.acknowledged_ethernet_bytes += u64::from(len);
         Ok(())
@@ -532,16 +590,10 @@ impl<T: Transport> Fabric<T> {
             };
             {
                 let d = dst(self, q0, last == 1);
-                let h = self
-                    .hops
-                    .iter_mut()
-                    .find(|h| h.ends == (p0, q0) || h.ends == (q0, p0))
-                    .unwrap();
-                let dir = if h.ends.0 == p0 { Dir::AToB } else { Dir::BToA };
-                let c = &mut self.chips[p0];
-                let (dev, window) = c.parts();
-                h.mover.stage(dev, window, dir, piece)?;
-                h.mover.send(dev, window, dir, Source::Staged, d, len)?;
+                let (mover, dir) = Self::mover(&mut self.hops, p0, q0);
+                let (dev, window) = self.chips[p0].parts().ok_or(ShardError::Lost(p0))?;
+                mover.stage(dev, window, dir, piece)?;
+                mover.send(dev, window, dir, Source::Staged, d, len)?;
             }
             for k in 1..last {
                 let (p, q) = (route[k], route[k + 1]);
@@ -577,7 +629,7 @@ impl<T: Transport> Fabric<T> {
             }
             let c = &mut self.chips[0];
             let relay = c.relay;
-            let (dev, window) = c.parts();
+            let (dev, window) = c.parts().ok_or(ShardError::Lost(0))?;
             dev.read(
                 window,
                 relay,
@@ -589,15 +641,12 @@ impl<T: Transport> Fabric<T> {
     }
 
     /// One chunk (`[rows, inner, cols]`, fitting one run) on `chip`.
-    #[allow(clippy::too_many_arguments)]
     fn run_on(
         &mut self,
         chip: usize,
-        a: &[f32],
-        b: &[f32],
+        [a, b]: [&[f32]; 2],
         [m, k, n]: [usize; 3],
-        route: SrcRoute,
-        fidelity: Fidelity,
+        Arithmetic { route, fidelity }: Arithmetic,
         budget: u64,
     ) -> Result<Vec<f32>, ShardError> {
         let images = self.images;
@@ -638,24 +687,26 @@ impl<T: Transport> Fabric<T> {
     /// chunks as [`matmul::plan`] says. Bit-identical to the single-chip
     /// [`crate::session::matmul_on`] whenever `plan` keeps `K` whole for both,
     /// which it does for every shape a chip's share has if it does for the whole.
-    #[allow(clippy::too_many_arguments)]
     pub fn matmul(
         &mut self,
         a: &[f32],
         b: &[f32],
         [m, k, n]: [usize; 3],
-        route: SrcRoute,
-        fidelity: Fidelity,
+        how: impl Into<Arithmetic>,
         budget: u64,
     ) -> Result<Vec<f32>, ShardError> {
-        if self.chips.iter().any(|chip| chip.is_resident()) {
-            return Err(ShardError::Shape(
-                "resident fabric: use matmul_resident; legacy kernels would reset resident state"
-                    .into(),
-            ));
+        self.host_staged("matmul_resident")?;
+        if self.is_empty() {
+            return Err(ShardError::Unreachable(0));
         }
-        assert_eq!(a.len(), m * k, "A is not [m, k]");
-        assert_eq!(b.len(), k * n, "B is not [k, n]");
+        if (a.len(), b.len()) != (m * k, k * n) {
+            return Err(ShardError::Shape(format!(
+                "[{m}, {k}] @ [{k}, {n}] of {} and {} values",
+                a.len(),
+                b.len()
+            )));
+        }
+        let how: Arithmetic = how.into();
         let chips: Vec<usize> = (0..self.len())
             .filter(|&c| self.routes[c].is_some())
             .collect();
@@ -671,9 +722,10 @@ impl<T: Transport> Fabric<T> {
             let bj: Vec<f32> = (0..k)
                 .flat_map(|r| b[r * n + j0..r * n + j1].iter().copied())
                 .collect();
+            let Arithmetic { route, fidelity } = how;
             let cj =
                 matmul::matmul_chunked(a, &bj, [m, k, w], route, fidelity, |sa, sb, shape| {
-                    self.run_on(chip, sa, sb, shape, route, fidelity, budget)
+                    self.run_on(chip, [sa, sb], shape, how, budget)
                 })?;
             for r in 0..m {
                 c[r * n + j0..r * n + j1].copy_from_slice(&cj[r * w..(r + 1) * w]);
@@ -693,9 +745,7 @@ impl<T: Transport> Fabric<T> {
         mean: bool,
         budget: u64,
     ) -> Result<f32, ShardError> {
-        if self.chips.iter().any(|chip| chip.is_resident()) {
-            return Err(ShardError::Shape("resident fabric: use session reductions; legacy kernels would reset resident state".into()));
-        }
+        self.host_staged("session reductions")?;
         use crate::sfpu::reduce::Axis;
         if rows == 0 || cols == 0 || values.len() != rows * cols {
             return Err(ShardError::Shape(
@@ -804,7 +854,7 @@ fn bfs(n: usize, hops: &[Hop]) -> Vec<Option<Vec<usize>>> {
                 _ => continue,
             };
             if routes[q].is_none() {
-                let mut r = routes[p].clone().unwrap();
+                let mut r = routes[p].clone().expect("a chip is queued with its route");
                 r.push(q);
                 routes[q] = Some(r);
                 queue.push_back(q);
@@ -822,8 +872,7 @@ impl<T: Transport> Drop for Fabric<T> {
             let l = h.mover.link();
             for (chip, tile) in [(h.ends.0, l.a), (h.ends.1, l.b)] {
                 let c = &mut self.chips[chip];
-                if !matches!(&c.owner, Owner::Empty) {
-                    let (dev, window) = c.parts();
+                if let Some((dev, window)) = c.parts() {
                     let _ = dev.park_e1(window, tile);
                 }
             }

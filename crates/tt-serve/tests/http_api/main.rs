@@ -13,10 +13,10 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use tt_models::generate::{GenerateError, Sampler};
+use tt_models::generate::{GenerateError, Prompted, Sampler, TracedDecoder};
 use tt_models::prompt_sets::smollm2_1_7b::CASES;
 use tt_serve::api::{router, AppState};
-use tt_serve::engine::{self, Decoder, Event, Finish, Job};
+use tt_serve::engine::{self, Event, Finish, Job};
 use tt_serve::models::Model;
 use tt_serve::slots::{self, Pick, Policy, SlotDecoder};
 use tt_serve::stop::{Phase, Stop};
@@ -27,6 +27,7 @@ mod agents;
 mod completions;
 mod serving;
 mod tools;
+mod wire;
 
 const REPLY: &str = "Hello there! How can I help?";
 
@@ -41,7 +42,7 @@ struct Canned {
     prompt: Cell<usize>,
 }
 
-impl Decoder for Canned {
+impl TracedDecoder for Canned {
     fn max_len(&self) -> usize {
         self.max_len
     }
@@ -50,15 +51,23 @@ impl Decoder for Canned {
     }
     fn read(
         &self,
+        _: usize,
         tokens: &[i32],
         start: usize,
         last: Option<Pick<'_>>,
-    ) -> Result<Option<i32>, GenerateError> {
+        _: &dyn Fn() -> bool,
+    ) -> Result<Prompted<Option<i32>>, GenerateError> {
         assert_eq!(start, 0);
         self.prompt.set(tokens.len());
-        Ok(last.map(|_| self.reply[0]))
+        Ok(Prompted::All(last.map(|_| self.reply[0])))
     }
-    fn next(&self, token: i32, position: usize, _: Pick<'_>) -> Result<i32, GenerateError> {
+    fn step(
+        &self,
+        tokens: &[i32],
+        positions: &[usize],
+        _: &mut [Option<Pick<'_>>],
+    ) -> Result<Vec<Vec<i32>>, GenerateError> {
+        let (token, position) = (tokens[0], positions[0]);
         let i = position + 1 - self.prompt.get();
         assert_eq!(
             token,
@@ -66,7 +75,7 @@ impl Decoder for Canned {
             "fed back a token it did not choose"
         );
         assert!(position < self.max_len);
-        Ok(self.reply[i])
+        Ok(vec![vec![self.reply[i]]])
     }
 }
 
@@ -84,7 +93,7 @@ fn server(max_len: usize) -> (axum::Router, Vec<u32>) {
             max_len,
             prompt: Cell::new(0),
         };
-        engine::run(&d, rx, &|_| None)
+        engine::run(&d, rx, Policy::default(), &|_| None)
     });
     let state = Arc::new(AppState {
         model: m.name().into(),

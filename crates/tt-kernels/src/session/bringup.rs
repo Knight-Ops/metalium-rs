@@ -7,16 +7,17 @@ use tt_isa::noc::{Noc0, NocCoord};
 use tt_isa::tensix::{self, Core};
 
 use super::barrier_wait::release_rects;
-use super::capture::next_serial;
+use super::claim::Claim;
 use super::recovery::restart_roles_or_wedged;
+use super::settings::Settings;
 use super::submit::std_hash;
 use super::{
     reset_tile, restart_roles, unwedge_tile, DataflowStats, DramState, HostTimes, Session,
-    SessionError, Spread, Tilize, Unit, RESIDENCY_REGION,
+    SessionError, Unit,
 };
 use crate::config::KernelConfig;
 use crate::program_cache::ProgramCache;
-use crate::runtime::{self, RoleImages, RunError};
+use crate::runtime::{RoleImages, RunError};
 use crate::tensor::{self, DramAlloc, TensorError};
 use crate::trace::TraceError;
 
@@ -198,155 +199,30 @@ impl<T: Transport> Session<T> {
             units: Vec::new(),
             grid,
             images,
-            profile: runtime::Profile::default(),
-            pipeline: true,
-            spread: Spread::All,
-            capture_spread: None,
-            matmul_k_block_limit: None,
-            thin_matmul_reads: true,
-            packed_thin_a: true,
-            stacked_a: true,
-            packed_rms: true,
-            rms_divide: true,
-            prefetch_keeps_units: true,
-            packed_twins_on: true,
-            twins: Vec::new(),
-            constant_twins: Vec::new(),
-            stale_twins: Vec::new(),
-            volatile_twins: Vec::new(),
-            capture_twins: Vec::new(),
-            barrier_release: config.barrier_release,
-            weight_stream: config.weight_stream,
-            // B arrives at once and waits later (docs/learnings/streaming-dataflow-architecture.md).
-            split_barriers: crate::dm::SPLIT_BARRIERS_DEFAULT,
-            barrier_prune: config.barrier_prune,
-            last_prune: None,
-            release_rects: None,
-            streamed_k: true,
-            weight_prefetch: true,
-            prefetch_units: config.prefetch_units,
-            stream_prefetch: config.stream_prefetch,
-            softmax_mode: crate::softmax::Mode::default(),
-            block_stream: config.block_stream,
-            reuse: tensor::Reuse::Off,
-            block_scores: None,
-            measurement: true,
-            pending_flops: 0,
-            pending_flop_phases: 0,
-            pending_sfpu_flops: 0,
-            stream_prefetch_units: config.stream_prefetch_units,
-            anchor_mode: config.prefetch_anchor,
-            prefetch_anchor: Vec::new(),
-            busy_prefetch: config.busy_prefetch,
-            column_weights: config.column_weights,
-            even_deal: config.even_deal,
-            read_ahead_early: config.read_ahead_early,
-            busy_anchor: None,
-            busy_moves: Vec::new(),
-            prefetch_lists: Vec::new(),
-            prefetch_waits: Vec::new(),
-            l1_region: config.l1_region,
-            // Captures that can run twice are planned (`docs/guide/l1-residency.md`), each
-            // region what its plan uses, up to this.
-            residency_region: match config.residency {
-                true => config.residency_region.unwrap_or(RESIDENCY_REGION),
-                false => 0,
-            },
-            residency_fixed: config.residency_region.is_some(),
-            capture_reuse: config.capture_reuse,
-            scratch_sharing: false,
-            lend: None,
-            outlived: Default::default(),
-            left_in_scratch: Default::default(),
-            lent: false,
-            scratch_due: Default::default(),
-            mover_restore: config.mover_restore,
-            trace_piece_bytes: None,
-            program_segments: true,
-            cleared: Default::default(),
-            scattered: Default::default(),
-            uncleared: "no clear since the session opened",
-            paused_protected: Vec::new(),
-            mover_restored_bytes: 0,
-            kept_replays: 0,
-            moved_replays: 0,
-            stored_restores: 0,
-            probe_planned_region: None,
-            planned_base: None,
-            serial: next_serial(),
-            claimed_by: None,
-            residency_rows: config.residency_rows,
-            residency_drop: config.residency_drop,
-            last_plan: None,
-            last_graph: None,
+            profiling: Default::default(),
+            settings: Settings::new(&config, math),
+            twins: Default::default(),
+            barriers: Default::default(),
+            next_op: Default::default(),
+            read_ahead: Default::default(),
+            sharing: Default::default(),
+            clears: Default::default(),
+            paused: Default::default(),
+            counters: Default::default(),
             plans: Default::default(),
-            plan_store: None,
-            plan_names: Default::default(),
-            spread_by_plan: false,
-            captures: 0,
-            l1_writes: Default::default(),
-            trace_arena: config.trace_arena,
-            ttinsn: config.ttinsn,
-            mover_arena: tt_isa::l1::DATA,
-            pending_shape: 0,
-            pending_allocs: 0,
-            resident_matmul_a: true,
-            unpack_transposed_b: true,
-            derived_fidelity: config.derived_fidelity,
-            rows_write: None,
-            dense_build: None,
-            thin_stream_units: true,
-            thin_stream_count: config.thin_stream_units,
-            thin_stream_count_bf16: config.thin_stream_units_bf16,
+            claim: Claim::new(),
+            traces: Default::default(),
+            bounds: Default::default(),
             host: HostTimes::new(),
-            host_dma: true,
-            unbarriered: false,
             last_dense_dealt: None,
             probe_scratch: None,
-            op_label: "",
-            op_section: "",
-            pin_first: false,
-            deal_seed: None,
-            spread_capture: false,
-            staging_at: 0,
-            staging_busy: false,
-            tilize: Tilize::Host,
-            pipelined: 0,
-            profile_roles: true,
-            drains: 0,
-            restored_bytes: 0,
+            staging: Default::default(),
             dram: None,
-            profiling: None,
-            profiler: None,
-            count_trace_bytes: false,
-            profile_drained: Vec::new(),
-            profile_drain_time: std::time::Duration::ZERO,
-            probe_generation: 0,
-            defer_sync: false,
-            deferred: None,
-            reloads: Vec::new(),
-            unit_records: [0; 3],
-            replay_ended: None,
-            profile_buffer: (
-                tt_isa::mailbox::TRACE_BUFFER,
-                tt_isa::mailbox::TRACE_BUFFER_BYTES,
-            ),
-            batching: config.batching,
-            math,
-            barriers: 0,
-            pending_frees: Vec::new(),
-            paused_at: Vec::new(),
-            pending_bytes: 0,
+            deferred: Default::default(),
+            pending_frees: Default::default(),
             capture: None,
-            traces: Default::default(),
-            next_trace: 0,
-            captures_begun: 0,
-            epoch: 0,
-            lost: None,
-            recoveries: 0,
-            broken: None,
+            health: Default::default(),
             _cleanup: Vec::new(),
-            staging: None,
         };
         let (_, wedged) = healthy_tiles(&candidates, want, |(x, y)| {
             let tile = NocCoord::new(x, y).expect("a grid tile is a NoC coordinate");
@@ -380,7 +256,7 @@ impl<T: Transport> Session<T> {
             .iter()
             .map(|u| (u.tile.x(), u.tile.y()))
             .collect();
-        session.release_rects = release_rects(&session.grid, &tiles);
+        session.barriers.release_rects = release_rects(&session.grid, &tiles);
         let asked = if want == usize::MAX { 1 } else { want };
         if session.units.len() < asked {
             return Err(SessionError::TooFewHealthy {
@@ -409,19 +285,19 @@ impl<T: Transport> Session<T> {
     }
 
     pub(super) fn prepare_unit(&mut self, u: usize) -> Result<(), RunError> {
-        let profile_roles = self.profile_roles;
-        let profile_batches = self.profile_batches();
         let Session {
             dev,
             units,
             images,
-            epoch,
+            health,
+            profiling,
+            settings,
             ..
         } = self;
         let unit = &mut units[u];
         // The reset holds RISCV B too; GDDR contents survive, the mover does
         // not, and what L1 holds is no longer the host's to vouch for.
-        *epoch += 1;
+        health.epoch += 1;
         unit.mover = None;
         unit.nc = None;
         unit.programs.clear();
@@ -456,15 +332,12 @@ impl<T: Transport> Session<T> {
             }
             other => other?,
         };
-        if self.profiling.is_some() {
+        if profiling.streams.is_some() {
             // What the stream held since the last drain belonged to the run
             // that failed; the profile goes on from an empty one.
-            r.set_profiling(true);
-            r.set_profile_roles(profile_roles);
-            r.set_profile_push(self.profiler.as_ref().is_some_and(|p| p.options.push));
-            r.set_profile_batches(profile_batches);
+            profiling.stamp_roles(&mut r, settings.profile_roles);
             // The buffer the profile reads (`set_profile_buffer` may have moved it).
-            let (buffer, bytes) = self.profile_buffer;
+            let (buffer, bytes) = profiling.buffer;
             dev.configure_trace(r.window(), unit.tile, buffer, bytes)?;
         }
         unit.resident = Some(r);
@@ -565,7 +438,7 @@ impl<T: Transport> Session<T> {
             let lists = crate::cache::product("shortlists", crate::cache::SHORTLISTS_VERSION);
             crate::shortlist::use_file(firmware(lists));
             // The residency plans of the traces captured by name (`Session::keep_plan_as`).
-            self.plan_store = crate::plan_store::PlanStore::of(
+            let plans = crate::plan_store::PlanStore::of(
                 crate::cache::build("plans", crate::plan_store::PLANS_VERSION)
                     .with_str(&fp.hex())
                     // What a dummy card planned is never a card's.
@@ -576,10 +449,12 @@ impl<T: Transport> Session<T> {
                     })
                     .with(&std_hash().to_le_bytes()),
             );
+            self.set_plan_store(plans);
         }
         Ok(())
     }
 
+    /// The device, with every unit's role cores held again.
     pub fn into_device(mut self) -> Device<T> {
         let _ = self.sync();
         for u in &mut self.units {

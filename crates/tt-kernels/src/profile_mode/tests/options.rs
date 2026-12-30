@@ -2,21 +2,27 @@
 
 use super::*;
 
-/// Each named set takes one counter a bank, names every read, and refuses an unknown name.
+/// Each set takes one counter a bank and names every read; an unknown name is refused.
 #[test]
-fn named_counter_sets_name_their_reads() {
-    for (set, reads) in [("compute", 4), ("pack", 4), ("unpack", 4), ("noc", 6)] {
-        let t = CounterTable::named(set).unwrap();
-        assert_eq!(t.reads().len(), reads, "{set}");
-        assert_eq!(t.names().len(), reads, "{set}");
+fn counter_sets_name_their_reads() {
+    for (name, set, reads) in [
+        ("compute", CounterSet::Compute, 4),
+        ("pack", CounterSet::Pack, 4),
+        ("unpack", CounterSet::Unpack, 4),
+        ("noc", CounterSet::Noc, 6),
+    ] {
+        assert_eq!(name.parse(), Ok(set));
+        let t = CounterTable::of_set(set);
+        assert_eq!(t.reads().len(), reads, "{name}");
+        assert_eq!(t.names().len(), reads, "{name}");
         assert_eq!(t.names()[0], "cycles");
-        assert!(t.names().iter().all(|n| !n.is_empty()), "{set}");
+        assert!(t.names().iter().all(|n| !n.is_empty()), "{name}");
     }
     assert_eq!(
-        CounterTable::named("compute").unwrap().names()[1..],
+        CounterTable::of_set(CounterSet::Compute).names()[1..],
         ["FPU busy", "math had operands", "T1 held back"]
     );
-    assert!(CounterTable::named("l1").unwrap_err().contains("compute"));
+    assert!("l1".parse::<CounterSet>().unwrap_err().contains("compute"));
     // A table made from addresses has no names but the count of its reads.
     let raw = CounterTable::new(&[tt_isa::tensix::timestamper::WALL_CLOCK_L], &[]).unwrap();
     assert_eq!(raw.names(), [""]);
@@ -33,7 +39,7 @@ fn counters_at_the_default_detail_add_nc_log_alone() {
         counters,
         ..ProfileOptions::default()
     };
-    let table = CounterTable::named("compute").ok();
+    let table = Some(CounterTable::of_set(CounterSet::Compute));
     let ops = counted(Detail::Ops, table);
     assert_eq!(ops.trace_mode() & !m::TOTALS, m::OPS | m::NC_LOG);
     assert!(ops.logs_nc());

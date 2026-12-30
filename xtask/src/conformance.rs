@@ -24,16 +24,16 @@ use crate::burn_tests;
 use crate::cli::{Args, Command};
 use crate::pin;
 use crate::silicon::{boot_id, claim_stamp, preflight, CardLock, Log};
+use crate::sim::ttsim_is_fetched;
+use crate::testrun::pool::{read_times, slowest, slowest_first, write_times, Pool, Ran};
 use crate::testrun::{build, list, Built, Selected, Verdict};
 use crate::util::{unix_secs, workspace_root};
 
 mod compared;
 mod expected;
-mod runner;
 
 use compared::Compared;
 use expected::{expected_path, read_expected, write_expected, Group};
-use runner::{read_times, run_all, slowest_first, write_times, Ran};
 
 pub const COMMAND: Command = Command {
     name: "conformance",
@@ -249,16 +249,21 @@ pub fn run(args: &Args) -> Result<(), String> {
         .join(format!("times-{}.tsv", lane_name(&o, &features)));
     let order = slowest_first(&selection, &read_times(&times_path));
     let started = Instant::now();
-    let ran = run_all(
-        &o,
-        &selection,
-        &order,
-        &limits(&groups, o.timeout),
-        &dir.join("out"),
-        log.as_ref(),
-    );
+    let limits = limits(&groups, o.timeout);
+    let ran = Pool {
+        jobs: o.jobs,
+        env: env(&o),
+        limit: &|full| limits.get(full).copied().unwrap_or(o.timeout),
+        out_dir: &dir.join("out"),
+        log: log.as_ref(),
+        tell_failures: false,
+    }
+    .run(&selection, &order);
     let elapsed = started.elapsed();
-    write_times(&times_path, &ran);
+    write_times(&times_path, ran.iter().map(|r| (r.full.as_str(), r.secs)));
+    for r in slowest(&ran, 1) {
+        println!("slowest: {:.1}s {}", r.secs, r.full);
+    }
 
     if o.lane == Lane::ReferenceFlex {
         let summary = reference_summary(&ran);
@@ -302,10 +307,7 @@ fn check_inputs(o: &Opts, root: &Path) -> Result<(), String> {
     if o.lane != Lane::Sim {
         return Ok(());
     }
-    let sim = format!("vendor/{}", pin::ttsim_single_chip_filename());
-    if !root.join(&sim).exists() {
-        return Err(format!("{sim} is missing: run `cargo xtask fetch-ttsim`."));
-    }
+    ttsim_is_fetched(root)?;
     if let Some(s) = o
         .suites
         .iter()
@@ -331,6 +333,20 @@ fn features(o: &Opts) -> Vec<&'static str> {
         features.push("burn-tt-conformance/fusion");
     }
     features
+}
+
+/// What every test's environment gets.
+fn env(o: &Opts) -> Vec<(&'static str, String)> {
+    let mut env = vec!["TT_REPORT"];
+    if o.strict {
+        env.push("TT_STRICT");
+    }
+    match o.matmul {
+        Matmul::Default => {}
+        Matmul::Exact => env.push("TT_EXACT_MATMUL"),
+        Matmul::Accurate => env.push("TT_ACCURATE_MATMUL"),
+    }
+    env.into_iter().map(|name| (name, "1".into())).collect()
 }
 
 /// What this lane's times are kept under.

@@ -802,6 +802,60 @@ case 0x1f3 s 0.0/0.0 [[256, 512], [64, 512]] units 5 Captured twin false
   planned top 0x6f380 need 0x6f380
 case 0x1f3 s 0.0/0.0 [[256, 512], [64, 512]] units 4 Fresh twin false
   planned top 0x81800 need 0x81800
+case 0xb [1, 70] number read units 1 Off
+  planned top 0x29240 need 0x29240
+case 0xb [1, 70] number read units 5 Captured
+  planned top 0x230c0 need 0x230c0
+case 0xb [1, 70] number read units 4 Fresh
+  planned top 0x230c0 need 0x230c0
+case 0xb [37, 70] number read units 1 Off
+  planned top 0x32480 need 0x32480
+case 0xb [37, 70] number read units 5 Captured
+  planned top 0x26180 need 0x26180
+case 0xb [37, 70] number read units 4 Fresh
+  planned top 0x26180 need 0x26180
+case 0xb [256, 512] number read units 1 Off
+  planned top 0xe3000 need 0xe3000
+case 0xb [256, 512] number read units 5 Captured
+  planned top 0x6f380 need 0x6f380
+case 0xb [256, 512] number read units 4 Fresh
+  planned top 0x81800 need 0x81800
+case 0x4 [1, 70] number read units 1 Off
+  planned top 0x29240 need 0x29240
+case 0x4 [1, 70] number read units 5 Captured
+  planned top 0x230c0 need 0x230c0
+case 0x4 [1, 70] number read units 4 Fresh
+  planned top 0x230c0 need 0x230c0
+case 0x4 [37, 70] number read units 1 Off
+  planned top 0x32480 need 0x32480
+case 0x4 [37, 70] number read units 5 Captured
+  planned top 0x26180 need 0x26180
+case 0x4 [37, 70] number read units 4 Fresh
+  planned top 0x26180 need 0x26180
+case 0x4 [256, 512] number read units 1 Off
+  planned top 0xe3000 need 0xe3000
+case 0x4 [256, 512] number read units 5 Captured
+  planned top 0x6f380 need 0x6f380
+case 0x4 [256, 512] number read units 4 Fresh
+  planned top 0x81800 need 0x81800
+case 0x102 [1, 70] number read units 1 Off
+  planned top 0x29240 need 0x29240
+case 0x102 [1, 70] number read units 5 Captured
+  planned top 0x230c0 need 0x230c0
+case 0x102 [1, 70] number read units 4 Fresh
+  planned top 0x230c0 need 0x230c0
+case 0x102 [37, 70] number read units 1 Off
+  planned top 0x32480 need 0x32480
+case 0x102 [37, 70] number read units 5 Captured
+  planned top 0x26180 need 0x26180
+case 0x102 [37, 70] number read units 4 Fresh
+  planned top 0x26180 need 0x26180
+case 0x102 [256, 512] number read units 1 Off
+  planned top 0xe3000 need 0xe3000
+case 0x102 [256, 512] number read units 5 Captured
+  planned top 0x6f380 need 0x6f380
+case 0x102 [256, 512] number read units 4 Fresh
+  planned top 0x81800 need 0x81800
 case 0x1f1 s 0.0/0.0 [[1, 2048]] units 1 Fresh twin true
   planned top 0xd1000 need 0xd1000
 case 0x1f1 s 0.0/0.0 [[1, 2048]] units 8 Fresh twin true

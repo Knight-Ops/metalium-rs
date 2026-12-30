@@ -252,43 +252,32 @@ fn checkpointed_cast_backward_and_packed_parameter_copy_preserve_contracts() {
                 }
             );
             let original = Tensor::<TtBackend, 2>::ones([2, 2], &d).with_storage(f);
-            let input = Tensor::<TtBackend, 2>::ones([2, 2], &d).to_device(&d);
-            let TensorPrimitive::Float(ip) = input.clone().into_primitive() else {
-                panic!()
-            };
-            let TensorPrimitive::Float(op) = original.clone().into_primitive() else {
-                panic!()
-            };
-            let (trace, first) = burn_tt::TracedTrainingStep::capture(&[&ip], || {
-                let update = input.clone().mul_scalar(2.0).with_storage(f);
-                let loss = update.clone().with_storage(S::F32).sum();
-                let TensorPrimitive::Float(loss) = loss.into_primitive() else {
-                    panic!()
-                };
-                let TensorPrimitive::Float(update) = update.into_primitive() else {
-                    panic!()
-                };
-                (loss, vec![(update, op.clone())])
-            })
+            let input = Tensor::<TtBackend, 2>::ones([2, 2], &d);
+            let primitive = |t: Tensor<TtBackend, 2>| t.into_primitive().tensor();
+            let mut run = burn_tt::TracedTrainingStep::new(
+                &[&primitive(input)],
+                primitive(original),
+                |state, inputs, _| {
+                    let input = TensorPrimitive::Float(inputs[0].clone());
+                    let input = Tensor::<TtBackend, 2>::from_primitive(input);
+                    let update = input.mul_scalar(2.0).with_storage(f);
+                    let loss = update.clone().with_storage(S::F32).sum();
+                    *state = primitive(update);
+                    loss.into_primitive().tensor()
+                },
+            )
             .unwrap();
-            assert_eq!(first, 8.0);
-            assert_eq!(
-                original.clone().into_data().to_vec::<f32>().unwrap(),
-                vec![2.0; 4]
-            );
-            let _ = trace
-                .step(vec![burn_tt::InputPayload::F32(vec![2.0; 4])])
-                .unwrap();
-            assert_eq!(
-                original
-                    .clone()
-                    .into_primitive()
-                    .tensor()
-                    .download_device()
-                    .to_vec::<f32>()
-                    .unwrap(),
-                vec![4.0; 4]
-            );
+            let mut kinds = Vec::new();
+            for by in [1.0, 2.0, 1.0, 2.0, 4.0] {
+                let took = run
+                    .step(vec![burn_tt::InputPayload::F32(vec![by; 4])])
+                    .unwrap();
+                kinds.push(took.kind);
+                assert_eq!(took.loss, 8.0 * by);
+                let held = run.state().download_device();
+                assert_eq!(held.to_vec::<f32>().unwrap(), vec![2.0 * by; 4]);
+            }
+            assert_eq!(kinds.last(), Some(&burn_tt::StepKind::Replayed), "{f:?}");
         }
     });
 }

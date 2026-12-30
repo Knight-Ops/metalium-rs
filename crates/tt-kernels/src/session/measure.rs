@@ -54,15 +54,49 @@ pub(super) fn product_time(once: f64, twice: f64, copies: usize) -> Option<(f64,
     (d.is_finite() && d > once * 1e-3).then(|| (d / copies.max(1) as f64, believed))
 }
 
+/// [`product_time`] of the first pair of traces that resolves and is believed, of three: `pair` takes
+/// the times of a trace of `copies` products and of one of twice as many, or says why one did not
+/// capture, which ends it (`Err(cause)` inside, as where no pair resolves).
+///
+/// A difference that does not resolve (noise made the longer trace no slower) is timed
+/// again; still unresolved, the candidate is skipped and named, never taken as
+/// infinitely fast (it once won a 1.7B `qkv` at 256 rows, 0.0 us, 2026-11-26). So is one
+/// whose products take far less than the shorter trace did: a host held up
+/// during that trace alone timed Muse Glimmer's `down` at 3.6, 277 and 440 us for 1,150, and a
+/// chunk ran 5-17% slower for the blocks it chose (2026-12-23). Three such, and the longest
+/// stands, the least far off.
+pub(super) fn resolved_time<E>(
+    copies: usize,
+    mut pair: impl FnMut() -> Result<Result<(f64, f64), String>, E>,
+) -> Result<Result<f64, String>, E> {
+    let mut last = (0.0, 0.0);
+    let mut doubted: Option<f64> = None;
+    for _ in 0..3 {
+        let (once, twice) = match pair()? {
+            Ok(times) => times,
+            Err(cause) => return Ok(Err(cause)),
+        };
+        match product_time(once, twice, copies) {
+            Some((us, true)) => return Ok(Ok(us)),
+            Some((us, false)) => doubted = Some(doubted.map_or(us, |d| d.max(us))),
+            None => last = (once, twice),
+        }
+    }
+    Ok(doubted.ok_or_else(|| {
+        format!(
+            "its time did not resolve: {copies} copies {:.1} us, {} copies {:.1} us",
+            last.0,
+            2 * copies,
+            last.1
+        )
+    }))
+}
+
 /// What a replay costs whatever it holds, at most, us: starting every unit's stream, its programs put
 /// back and the sync (0.05-0.4 ms before the first unit starts, card 0, `1798032505`, `1798046670`).
 const REPLAY_MOST_US: f64 = 500.0;
 
 impl<T: Transport> Session<T> {
-    /// A gate's scores in place of the times [`tensor::BlockStream::Measured`] measures: each
-    /// candidate still runs (a capture is still paused for it), and `scores` maps its block,
-    /// reuse and measured time to what is compared, least first. With `Some`, candidates are
-    /// measured on ttsim too, whose times say nothing. `None`: the times.
     /// Whether a product the block cache has no answer for is measured
     /// ([`tensor::BlockStream::Measured`], on by default). Off, nothing is timed: the question is
     /// kept as unanswered ([`tensor::unanswered_questions`]) and the product runs what a failed
@@ -71,27 +105,22 @@ impl<T: Transport> Session<T> {
     /// `tt-dummy`), so that a build there takes the choices a pinned block file gives and no
     /// others.
     pub fn set_measurement(&mut self, on: bool) {
-        self.measurement = on;
+        self.settings.measurement = on;
     }
 
-    /// Count `flops` against the op being queued ([`trace::OpCost::flops`]): what a product path
-    /// calls as it builds a product. `fidelity` is the matrix unit's, `None` for arithmetic on the
-    /// SFPU.
-    ///
-    /// [`trace::OpCost::flops`]: crate::trace::OpCost::flops
-    pub(crate) fn note_flops(&mut self, flops: u64, fidelity: Option<Fidelity>) {
-        self.pending_flops = self.pending_flops.saturating_add(flops);
-        if fidelity.is_none() {
-            self.pending_sfpu_flops = self.pending_sfpu_flops.saturating_add(flops);
-        }
-        let phases = fidelity.map_or(0, |f| u64::from(f.phases()));
-        self.pending_flop_phases = self
-            .pending_flop_phases
-            .saturating_add(flops.saturating_mul(phases));
-    }
-
+    /// A gate's scores in place of the times [`tensor::BlockStream::Measured`] measures: each
+    /// candidate still runs (a capture is still paused for it), and `scores` maps its block,
+    /// reuse and measured time to what is compared, least first. With `Some`, candidates are
+    /// measured on ttsim too, whose times say nothing: there each of a candidate's traces is
+    /// replayed once. `None`: the times.
     pub fn probe_block_scores(&mut self, scores: Option<BlockScores>) {
-        self.block_scores = scores;
+        self.settings.block_scores = scores;
+    }
+
+    /// Whether a candidate is run only to see that it runs: a gate's scores decide, and the
+    /// simulator's times, which they are given, say nothing.
+    fn times_are_unused(&mut self) -> bool {
+        self.settings.block_scores.is_some() && self.is_simulated()
     }
 
     /// The question `op(A) @ op(B)` asks of the block planner here ([`tensor::BlockQuestion`]): its
@@ -125,7 +154,7 @@ impl<T: Transport> Session<T> {
             route,
             fidelity,
             units,
-            self.pipeline,
+            self.settings.pipeline,
         )
     }
 
@@ -162,46 +191,25 @@ impl<T: Transport> Session<T> {
         reuse: tensor::Reuse,
         copies: usize,
     ) -> Result<Result<f64, String>, TensorError> {
-        let kept = (self.block_stream, self.reuse);
-        self.block_stream = block;
+        let kept = (self.settings.block_stream, self.settings.reuse);
+        self.settings.block_stream = block;
         let copies = copies.max(1);
+        let unused = self.times_are_unused();
         let r = self.set_operand_reuse(reuse).and_then(|()| {
-            // A difference that does not resolve (noise made the longer trace no slower) is timed
-            // once more; still unresolved, the candidate is skipped and named, never taken as
-            // infinitely fast (it once won a 1.7B `qkv` at 256 rows, 0.0 us, 2026-11-26). So is one
-            // whose products take far less than the shorter trace did ([`product_time`]): a host held up
-            // during that trace alone timed Muse Glimmer's `down` at 3.6, 277 and 440 us for 1,150, and a
-            // chunk ran 5-17% slower for the blocks it chose (2026-12-23). Three such, and the longest
-            // stands, the least far off.
-            let mut last = (0.0, 0.0);
-            let mut doubted: Option<f64> = None;
-            for _ in 0..3 {
+            let mut pair = || {
                 let once = match self.replay_time(product, budget, copies)? {
                     Ok(us) => us,
                     Err(cause) => return Ok(Err(cause)),
                 };
-                let twice = match self.replay_time(product, budget, 2 * copies)? {
-                    Ok(us) => us,
-                    Err(cause) => return Ok(Err(cause)),
-                };
-                match product_time(once, twice, copies) {
-                    Some((us, true)) => return Ok(Ok(us)),
-                    Some((us, false)) => doubted = Some(doubted.map_or(us, |d| d.max(us))),
-                    None => last = (once, twice),
-                }
+                let twice = self.replay_time(product, budget, 2 * copies)?;
+                Ok::<_, TensorError>(twice.map(|twice| (once, twice)))
+            };
+            if unused {
+                return Ok(pair()?.map(|(once, _)| once));
             }
-            if let Some(us) = doubted {
-                return Ok(Ok(us));
-            }
-            Ok(Err(format!(
-                "its time did not resolve: {} copies {:.1} us, {} copies {:.1} us",
-                copies,
-                last.0,
-                2 * copies,
-                last.1
-            )))
+            resolved_time(copies, pair)
         });
-        self.block_stream = kept.0;
+        self.settings.block_stream = kept.0;
         self.set_operand_reuse(kept.1)?;
         r
     }
@@ -218,8 +226,8 @@ impl<T: Transport> Session<T> {
         self.begin_trace()?;
         // A candidate whose programs do not fit does not capture, and is skipped: in segments,
         // its time would hold their copies, and its replay could copy over a paused capture's.
-        let segments = self.program_segments;
-        self.program_segments = segments && unrepaired(UNREPAIRED_SEGMENTS);
+        let segments = self.settings.program_segments;
+        self.settings.program_segments = segments && unrepaired(UNREPAIRED_SEGMENTS);
         // Its own capture plans in the whole arena; the products, where they would.
         crate::l1::set_arena_end(arena_end);
         let mut outs = Vec::with_capacity(copies);
@@ -234,7 +242,7 @@ impl<T: Transport> Session<T> {
             }
         }
         let id = self.end_trace();
-        self.program_segments = segments;
+        self.settings.program_segments = segments;
         let id = match (made, id) {
             (Ok(()), Ok(id)) => id,
             (made, id) => {
@@ -251,12 +259,17 @@ impl<T: Transport> Session<T> {
                 return Ok(Err(cause));
             }
         };
-        let mut times = Vec::with_capacity(MEASURE_RUNS);
-        let ran = (0..MEASURE_WARMUPS + MEASURE_RUNS).try_for_each(|i| {
+        let (warmups, runs) = if self.times_are_unused() {
+            (0, 1)
+        } else {
+            (MEASURE_WARMUPS, MEASURE_RUNS)
+        };
+        let mut times = Vec::with_capacity(runs);
+        let ran = (0..warmups + runs).try_for_each(|i| {
             let start = std::time::Instant::now();
             self.replay(id)?;
             self.sync()?;
-            if i >= MEASURE_WARMUPS {
+            if i >= warmups {
                 times.push(start.elapsed().as_secs_f64() * 1e6);
             }
             Ok::<(), TensorError>(())
@@ -283,15 +296,15 @@ impl<T: Transport> Session<T> {
         let Some(q) = tensor::ThinQuestion::of(product, units) else {
             return;
         };
-        if self.reuse != tensor::Reuse::Auto
+        if self.settings.reuse != tensor::Reuse::Auto
             || tensor::thin_measured_choice(&q).is_some()
-            || !self.batching
-            || (self.block_scores.is_none() && self.is_simulated())
+            || !self.settings.batching
+            || (self.settings.block_scores.is_none() && self.is_simulated())
             || self.capture.as_ref().is_some_and(|c| c.planned)
         {
             return;
         }
-        if !self.measurement {
+        if !self.settings.measurement {
             tensor::note_unanswered(tensor::Question::Thin(q));
             tensor::note_thin_measured(q, None, Vec::new());
             return;
@@ -357,11 +370,11 @@ impl<T: Transport> Session<T> {
             ),
         };
         let was = tensor::thin_shortlisted(&q, &candidates);
-        let scores = self.block_scores;
+        let scores = self.settings.block_scores;
         let timed = self.paused_to_measure("a thin product's reuse", |s| {
             s.unprofiled(|s| {
-                let recoveries = s.recoveries;
-                let kept = s.reuse;
+                let recoveries = s.counters.recoveries;
+                let kept = s.settings.reuse;
                 let single = s
                     .set_operand_reuse(tensor::Reuse::Off)
                     .and_then(|()| s.replay_time(product, budget, 1));
@@ -382,7 +395,7 @@ impl<T: Transport> Session<T> {
                         for (c, us) in &mut times {
                             let (block, reuse) = mode_of(*c);
                             let t = s.time_candidate(product, budget, block, reuse, copies)?;
-                            if s.recoveries != recoveries {
+                            if s.counters.recoveries != recoveries {
                                 return Err(TensorError::Shape(format!(
                                     "{c:?}: a tile was reset ({t:?})"
                                 )));
@@ -486,8 +499,8 @@ impl<T: Transport> Session<T> {
             return;
         };
         if tensor::measured_choice(&q).is_some()
-            || !self.batching
-            || (self.block_scores.is_none() && self.is_simulated())
+            || !self.settings.batching
+            || (self.settings.block_scores.is_none() && self.is_simulated())
             || self.capture.as_ref().is_some_and(|c| c.planned)
         {
             return;
@@ -498,7 +511,7 @@ impl<T: Transport> Session<T> {
             return;
         }
         let _span = crate::startup::span(crate::startup::Stage::Measure);
-        let pull = match self.reuse {
+        let pull = match self.settings.reuse {
             tensor::Reuse::Off => None,
             tensor::Reuse::Auto => Some(tensor::Reuse::Pull {
                 holders: crate::tile_op::reuse::AUTO_HOLDERS,
@@ -511,12 +524,12 @@ impl<T: Transport> Session<T> {
             tensor::note_measured(q, None, None);
             return;
         };
-        if !self.measurement {
+        if !self.settings.measurement {
             tensor::note_unanswered(tensor::Question::Block(q));
             tensor::note_measured(q, Some(first), None);
             return;
         }
-        let scores = self.block_scores;
+        let scores = self.settings.block_scores;
         // Unprofiled: the profile mode's stamping and syncs would be what is timed.
         let what = format!("the {:?} product's blocks", q.tiles);
         let mut counted = (0, 0);
@@ -538,16 +551,16 @@ impl<T: Transport> Session<T> {
                     );
                     e
                 };
-                let kept = (s.block_stream, s.reuse);
-                let recoveries = s.recoveries;
-                s.block_stream = tensor::BlockStream::Fixed(first.block);
+                let kept = (s.settings.block_stream, s.settings.reuse);
+                let recoveries = s.counters.recoveries;
+                s.settings.block_stream = tensor::BlockStream::Fixed(first.block);
                 let single = s
                     .set_operand_reuse(first.reuse)
                     .and_then(|()| s.replay_time(product, budget, 1));
-                s.block_stream = kept.0;
+                s.settings.block_stream = kept.0;
                 s.set_operand_reuse(kept.1)?;
                 let single = single.map_err(|e| named(first, e))?;
-                if let (Err(cause), true) = (&single, s.recoveries != recoveries) {
+                if let (Err(cause), true) = (&single, s.counters.recoveries != recoveries) {
                     return Err(named(
                         first,
                         TensorError::Shape(format!("a tile was reset: {cause}")),
@@ -570,13 +583,13 @@ impl<T: Transport> Session<T> {
                 let mut refused: Vec<(tensor::BlockChoice, String)> = Vec::new();
                 let once = |s: &mut Self, c: tensor::BlockChoice| {
                     let fixed = tensor::BlockStream::Fixed(c.block);
-                    let recoveries = s.recoveries;
+                    let recoveries = s.counters.recoveries;
                     let us = s
                         .time_candidate(product, budget, fixed, c.reuse, copies)
                         .map_err(|e| named(c, e))?;
                     // A run that failed inside the capture comes back as one that did not
                     // capture, but its recovery reset tiles: a failure of the card, not a skip.
-                    if let (Err(cause), true) = (&us, s.recoveries != recoveries) {
+                    if let (Err(cause), true) = (&us, s.counters.recoveries != recoveries) {
                         return Err(named(
                             c,
                             TensorError::Shape(format!("a tile was reset: {cause}")),

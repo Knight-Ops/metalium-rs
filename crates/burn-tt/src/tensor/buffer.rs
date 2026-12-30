@@ -46,6 +46,19 @@ pub(crate) struct PlainTranspose {
 }
 
 impl Buffer {
+    /// The engine's F32 buffer `id` of `dims`, with this its owner.
+    pub(crate) fn owned(device: TtDevice, id: BufferId, [rows, cols]: [usize; 2]) -> Arc<Self> {
+        Arc::new(Buffer {
+            id,
+            device,
+            rows,
+            cols,
+            parent: None,
+            storage: crate::storage::StorageFormat::F32,
+            plain: Default::default(),
+        })
+    }
+
     /// The buffer whose slots this one reads: itself, or its parent's root for a view.
     pub(crate) fn root(&self) -> &Buffer {
         let mut b = self;
@@ -57,6 +70,11 @@ impl Buffer {
 }
 
 impl DramRef {
+    /// Drop the plain transpose kept beside the buffer ([`DramRef::plain_for_matmul`]).
+    pub(super) fn forget_plain(&self) {
+        *self.buffer.plain.lock().unwrap_or_else(|p| p.into_inner()) = PlainTranspose::default();
+    }
+
     /// A handle over `buffer` (`transposed` as it is read) that names `generation` of its
     /// contents: the handle it was made from's ([`DramRef::generation`]).
     pub(crate) fn of(buffer: Arc<Buffer>, transposed: bool, generation: u64) -> Self {

@@ -119,7 +119,7 @@ impl<T: Transport> Session<T> {
         }
         if route.packed_b().is_some()
             && items.iter().any(|(_, bb)| bb.transposed)
-            && !(self.unpack_transposed_b && route.unpacks_transposed_b())
+            && !(self.settings.unpack_transposed_b && route.unpacks_transposed_b())
         {
             return Err(TensorError::Shape(
                 "a batched product's packed `B` is read transposed only where the unpacker \
@@ -231,10 +231,10 @@ impl<T: Transport> Session<T> {
             let [a, b] = operands;
             let units =
                 self.spread_for(items.len() * m.div_ceil(32) * n.div_ceil(32) * k.div_ceil(32));
-            let pipeline = self.pipeline;
-            let max_k_tiles = self.matmul_k_block_limit;
-            let unpack_b = self.unpack_transposed_b;
-            let block_stream = self.block_stream;
+            let pipeline = self.settings.pipeline;
+            let max_k_tiles = self.settings.matmul_k_block_limit;
+            let unpack_b = self.settings.unpack_transposed_b;
+            let block_stream = self.settings.block_stream;
             let out = self
                 .dram_state()
                 .and_then(|d| {

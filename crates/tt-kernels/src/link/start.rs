@@ -73,6 +73,39 @@ fn window_starts() -> [u32; 2] {
     probe.unwrap_or_else(|| session_starts().map(|s| (s >> 1).max(1)))
 }
 
+/// How a mover runs, the same at both ends of its link.
+#[derive(Clone, Copy)]
+struct Mode {
+    niu: Niu,
+    /// Ring mode's slots.
+    ring: Option<RingGeometry>,
+    /// Transfers under way at once ([`mover::queue::WINDOW`]), 0 for one at a time.
+    window: u32,
+}
+
+/// [`start_end`] at both ends of `link`, `starts` each direction's (`[a -> b, b -> a]`). On an
+/// error neither end is left running: an E1 without its partner is no [`Mover`]'s to park.
+fn start_ends<T: Transport, U: Transport>(
+    a: LinkEnd<'_, T>,
+    b: LinkEnd<'_, U>,
+    link: Link,
+    image: &[u8],
+    mode: Mode,
+    starts: [u32; 2],
+) -> Result<()> {
+    let [there, back] = starts;
+    if let Err(e) = start_end((&mut *a.0, a.1), link.a, image, mode, [there, back]) {
+        let _ = park_quiesced(a.0, a.1, link.a);
+        return Err(e);
+    }
+    if let Err(e) = start_end((&mut *b.0, b.1), link.b, image, mode, [back, there]) {
+        let _ = park_quiesced(b.0, b.1, link.b);
+        let _ = park_quiesced(a.0, a.1, link.a);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Start `image` on E1 at `t`: its mailbox zeroed but for its identity and
 /// configuration, and, in queue mode, `seqs`: its sends' start (`SENT` and
 /// `ACKED`) and its partner's (`RECEIVED`).
@@ -80,11 +113,10 @@ fn start_end<T: Transport>(
     end: LinkEnd<'_, T>,
     t: EthTile,
     image: &[u8],
-    niu: Niu,
-    ring: Option<RingGeometry>,
+    mode: Mode,
     seqs: [u32; 2],
-    window: u32,
 ) -> Result<()> {
+    let Mode { niu, ring, window } = mode;
     let (d, w) = end;
     park_quiesced(d, w, t)?;
     let mut mb = vec![0u8; MAILBOX_SPAN];
@@ -231,8 +263,12 @@ impl Mover {
         niu: Niu,
     ) -> Result<Self> {
         let start = session_starts();
-        start_end(a, link.a, image, niu, None, start, 0)?;
-        start_end(b, link.b, image, niu, None, [start[1], start[0]], 0)?;
+        let mode = Mode {
+            niu,
+            ring: None,
+            window: 0,
+        };
+        start_ends(a, b, link, image, mode, start)?;
         Ok(Mover {
             link,
             seq: start,
@@ -272,9 +308,12 @@ impl Mover {
             a.0.transport().is_simulated() && b.0.transport().is_simulated(),
         )?;
         let start = window_starts();
-        start_end(a, link.a, image, niu, None, start, window)?;
-        let back = [start[1], start[0]];
-        start_end(b, link.b, image, niu, None, back, window)?;
+        let mode = Mode {
+            niu,
+            ring: None,
+            window,
+        };
+        start_ends(a, b, link, image, mode, start)?;
         Ok(Mover {
             link,
             seq: start,
@@ -300,9 +339,12 @@ impl Mover {
         geometry: RingGeometry,
     ) -> Result<Self> {
         geometry.check()?;
-        let zero = [0, 0];
-        start_end(a, link.a, image, Niu::Noc1, Some(geometry), zero, 0)?;
-        start_end(b, link.b, image, Niu::Noc1, Some(geometry), zero, 0)?;
+        let mode = Mode {
+            niu: Niu::Noc1,
+            ring: Some(geometry),
+            window: 0,
+        };
+        start_ends(a, b, link, image, mode, [0, 0])?;
         Ok(Mover {
             link,
             seq: [0, 0],

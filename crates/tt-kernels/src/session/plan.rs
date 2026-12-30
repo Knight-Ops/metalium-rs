@@ -1,16 +1,58 @@
 //! Captures that keep tensors in L1 by a residency plan (`docs/guide/l1-residency.md`): the plan's life, and the
 //! region it is applied to.
 
-use std::sync::atomic::Ordering;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use tt_device::Transport;
 
-use super::probes::PROBE_SHARE_OUTPUTS;
 use super::submit::shape_of;
 use super::tuning::region_top_of;
-use super::{Session, OUTLIVED_CAPTURES};
+use super::Session;
+use crate::plan_store::PlanStore;
+use crate::residency::Applied;
 use crate::tensor::{self, Step, TensorError};
 use crate::trace;
+
+/// The residency plans at hand: the last plan pass's, and those kept under their callers' keys.
+#[derive(Default)]
+pub(super) struct Plans {
+    /// The plan the last plain capture made, for a planned capture of the same graph to apply
+    /// ([`Session::begin_trace_planned`]).
+    pub(super) last: Option<Arc<Applied>>,
+    /// The L2 graph of the last plan pass ([`crate::graph`], G0): what later passes decide over.
+    pub(super) graph: Option<Arc<crate::graph::Graph>>,
+    /// Where the region of the last planned capture that held begins: later plan passes keep it
+    /// ([`Session::begin_trace_plan_pass`]).
+    pub(super) base: Option<u64>,
+    /// Plans whose planned captures were their plans', by the key their callers gave
+    /// ([`Session::begin_trace_cached`]).
+    kept: HashMap<u64, Arc<Applied>>,
+    /// Where the plans named by [`Session::keep_plan_as`] are kept for later processes: `None` on
+    /// the simulator or with caches off ([`Session::set_plan_store`]).
+    store: Option<PlanStore>,
+    /// The names later processes find plans under, by the key this one gives them.
+    names: HashMap<u64, String>,
+    /// A plan read from the store turned [`Session::set_spread_capture`] on: off again if its
+    /// capture is refused.
+    pub(super) spread_by_plan: bool,
+    /// [`Session::probe_planned_region`].
+    probe_region: Option<u64>,
+}
+
+impl Plans {
+    /// What plans are made by has changed: none of those kept holds, nor the region they agreed on.
+    pub(super) fn settings_changed(&mut self) {
+        self.kept.clear();
+        self.base = None;
+    }
+
+    /// Keep `applied` under `key`: whether it was not the one there.
+    pub(super) fn keep(&mut self, key: u64, applied: Arc<Applied>) -> bool {
+        let had = self.kept.insert(key, applied.clone());
+        !had.is_some_and(|had| Arc::ptr_eq(&had, &applied))
+    }
+}
 
 impl<T: Transport> Session<T> {
     /// Plan captures for L1 residency from now on, in a region of at most `bytes` a unit (0 turns
@@ -24,11 +66,10 @@ impl<T: Transport> Session<T> {
     ///
     /// [`RESIDENCY_REGION`]: super::RESIDENCY_REGION
     pub fn set_residency(&mut self, bytes: u64) {
-        self.residency_region = bytes;
-        self.plans.clear();
-        self.planned_base = None;
+        self.settings.residency_region = bytes;
+        self.plans.settings_changed();
         if bytes == 0 {
-            self.last_plan = None;
+            self.plans.last = None;
         }
     }
 
@@ -38,9 +79,8 @@ impl<T: Transport> Session<T> {
     /// restores the plan's own. Dev-facing.
     #[doc(hidden)]
     pub fn probe_planned_region(&mut self, bytes: Option<u64>) {
-        self.probe_planned_region = bytes;
-        self.plans.clear();
-        self.planned_base = None;
+        self.plans.probe_region = bytes;
+        self.plans.settings_changed();
     }
 
     /// Begin a capture that applies the plan the last capture made (`Session::set_residency`):
@@ -51,7 +91,7 @@ impl<T: Transport> Session<T> {
     ///
     /// [`TraceError::Planned`]: crate::trace::TraceError::Planned
     pub fn begin_trace_planned(&mut self) -> Result<bool, TensorError> {
-        let Some(applied) = self.last_plan.take() else {
+        let Some(applied) = self.plans.last.take() else {
             return Ok(false);
         };
         self.begin_applied(applied, None)
@@ -61,7 +101,7 @@ impl<T: Transport> Session<T> {
     /// `key` for [`Session::begin_trace_cached`]. `key` names the graph: the caller's, with
     /// whatever shapes it depends on (`docs/guide/l1-residency.md`).
     pub fn begin_trace_planned_as(&mut self, key: u64) -> Result<bool, TensorError> {
-        let Some(applied) = self.last_plan.take() else {
+        let Some(applied) = self.plans.last.take() else {
             if let Some((store, name)) = self.stored_plan(key) {
                 store.write_none(&name);
             }
@@ -78,13 +118,13 @@ impl<T: Transport> Session<T> {
     ///
     /// [`TraceError::Planned`]: crate::trace::TraceError::Planned
     pub fn begin_trace_cached(&mut self, key: u64) -> Result<bool, TensorError> {
-        if self.residency_region == 0 {
+        if self.settings.residency_region == 0 {
             return Ok(false);
         }
         if !self.has_plan(key) {
             return Ok(false);
         }
-        let applied = self.plans[&key].clone();
+        let applied = self.plans.kept[&key].clone();
         self.begin_applied(applied, Some(key))
     }
 
@@ -94,31 +134,31 @@ impl<T: Transport> Session<T> {
     /// every process, and another for another graph, whose capture would only refuse this one's
     /// plan. Nothing is read or kept without a store ([`Session::set_plan_store`]).
     pub fn keep_plan_as(&mut self, key: u64, name: &str) {
-        self.plan_names.insert(key, name.into());
+        self.plans.names.insert(key, name.into());
     }
 
     /// Keep named plans in `store`, or nowhere. On silicon a session opens with the cache root's
     /// (`crate::cache`), named by its build, knobs and firmware; on the simulator with none.
-    pub fn set_plan_store(&mut self, store: Option<crate::plan_store::PlanStore>) {
-        self.plan_store = store;
+    pub fn set_plan_store(&mut self, store: Option<PlanStore>) {
+        self.plans.store = store;
     }
 
     /// The store and the file's name of the plan captured under `key`, if it is kept
     /// ([`Session::keep_plan_as`]): the caller's name, and the settings that plan one graph
     /// differently, each a setter's, not a knob in the store's fingerprint.
-    pub(super) fn stored_plan(&self, key: u64) -> Option<(crate::plan_store::PlanStore, String)> {
-        let store = self.plan_store.clone()?;
-        let name = self.plan_names.get(&key)?;
-        if self.probe_planned_region.is_some() {
+    pub(super) fn stored_plan(&self, key: u64) -> Option<(PlanStore, String)> {
+        let store = self.plans.store.clone()?;
+        let name = self.plans.names.get(&key)?;
+        if self.plans.probe_region.is_some() {
             return None;
         }
         let settings = format!(
             "{} {} {:?} {} {} {:?} {:?}",
-            self.residency_region,
-            self.residency_fixed,
-            self.residency_rows,
-            self.residency_drop,
-            self.trace_arena,
+            self.settings.residency_region,
+            self.settings.residency_fixed,
+            self.settings.residency_rows,
+            self.settings.residency_drop,
+            self.settings.trace_arena,
             self.l1_region_base(),
             self.units
                 .iter()
@@ -172,10 +212,10 @@ impl<T: Transport> Session<T> {
     /// one's whose captures dealt their small ops spread turns that on, as the refusal that made
     /// them so did there ([`Session::set_spread_capture`]).
     pub fn has_plan(&mut self, key: u64) -> bool {
-        if self.residency_region == 0 {
+        if self.settings.residency_region == 0 {
             return false;
         }
-        if self.plans.contains_key(&key) {
+        if self.plans.kept.contains_key(&key) {
             return true;
         }
         let kept = self
@@ -184,11 +224,11 @@ impl<T: Transport> Session<T> {
         let Some(kept) = kept else {
             return false;
         };
-        if kept.spread && !self.spread_capture {
-            self.spread_capture = true;
-            self.spread_by_plan = true;
+        if kept.spread && !self.settings.spread_capture {
+            self.settings.spread_capture = true;
+            self.plans.spread_by_plan = true;
         }
-        self.plans.insert(key, kept.applied);
+        self.plans.kept.insert(key, kept.applied);
         true
     }
 
@@ -201,30 +241,23 @@ impl<T: Transport> Session<T> {
 
     /// Give up the plan [`Session::has_plan`] found for `key`, in this process.
     pub(crate) fn drop_plan(&mut self, key: u64) {
-        self.plans.remove(&key);
-        if std::mem::take(&mut self.spread_by_plan) {
-            self.spread_capture = false;
+        self.plans.kept.remove(&key);
+        if std::mem::take(&mut self.plans.spread_by_plan) {
+            self.settings.spread_capture = false;
         }
     }
 
     /// Begin a capture applying `applied`, cached under `key` if it holds.
     fn begin_applied(
         &mut self,
-        applied: std::sync::Arc<crate::residency::Applied>,
+        applied: Arc<Applied>,
         key: Option<u64>,
     ) -> Result<bool, TensorError> {
         // The region its plan sized (`plan_of`), whatever this session would keep now: an op the
         // region changed is laid out unlike the plan pass's, and refused by its shape.
         let base = applied.region_base;
-        self.lend = None;
-        if self.scratch_sharing && self.outlived.1 < OUTLIVED_CAPTURES {
-            let tensors = applied.graph.tensors.iter().enumerate();
-            let told = PROBE_SHARE_OUTPUTS.load(Ordering::Relaxed) == 0;
-            // What the other card reads or writes as well: it may still when the capture ends.
-            let outlive = tensors.filter(|(_, t)| told && (!t.internal || t.agent));
-            let outlive = outlive.map(|(i, _)| i);
-            self.lend = Some(outlive.chain(self.outlived.0.iter().copied()).collect());
-        }
+        self.sharing
+            .plan(self.settings.scratch_sharing, &applied.graph);
         self.begin_capture(Some(base), false)?;
         let writes = crate::dm::L1Writes {
             tiles: self
@@ -233,7 +266,7 @@ impl<T: Transport> Session<T> {
                 .map(|u| (u.tile.x(), u.tile.y()))
                 .collect(),
             window: base..region_top_of(base),
-            reads: self.l1_writes.reads.clone(),
+            reads: self.bounds.writes.reads.clone(),
         };
         self.set_l1_writes(writes)?;
         crate::graph::enter_planned(applied.decisions.clone());
@@ -245,8 +278,8 @@ impl<T: Transport> Session<T> {
     }
 
     /// The L2 graph of the last plan pass ([`crate::graph`], G0), if one ran.
-    pub fn last_graph(&self) -> Option<std::sync::Arc<crate::graph::Graph>> {
-        self.last_graph.clone()
+    pub fn last_graph(&self) -> Option<Arc<crate::graph::Graph>> {
+        self.plans.graph.clone()
     }
 
     /// The residency plan of capture `c`, ending, with `allocs` its tensors: every whole-move use
@@ -255,8 +288,8 @@ impl<T: Transport> Session<T> {
         &self,
         c: &trace::Capture,
         allocs: &[tensor::Slots],
-    ) -> Option<std::sync::Arc<crate::residency::Applied>> {
-        use crate::residency::{Applied, Graph, Plan};
+    ) -> Option<Arc<Applied>> {
+        use crate::residency::{Graph, Plan};
         let end = tt_isa::l1::DATA.end;
         // An op that did not plan its layout while captured cannot be shown to stay below a
         // region (`TraceError::IntoRegion`).
@@ -278,11 +311,15 @@ impl<T: Transport> Session<T> {
         let (end, budget) = match c.region_base {
             Some(kept) => (region_top_of(kept), region_top_of(kept) - kept),
             None => {
-                let in_data = crate::residency::cap(&g, end).min(self.residency_region);
+                let in_data = crate::residency::cap(&g, end).min(self.settings.residency_region);
                 let above = self
+                    .settings
                     .residency_region
                     .min(tt_isa::l1::TRACE_ARENA.end - tt_isa::l1::DATA.end);
-                if self.trace_arena && in_data < self.residency_region && above > in_data {
+                if self.settings.trace_arena
+                    && in_data < self.settings.residency_region
+                    && above > in_data
+                {
                     (tt_isa::l1::TRACE_ARENA.end, above)
                 } else {
                     (end, in_data)
@@ -294,9 +331,9 @@ impl<T: Transport> Session<T> {
         // of them by default, since every producer multicasting it to all of them serializes
         // (`docs/guide/l1-residency.md`).
         let mut plan = crate::startup::timed(crate::startup::Stage::Rows, || {
-            Plan::make_rows(&g, budget, self.residency_rows, |_, u| u.plain)
+            Plan::make_rows(&g, budget, self.settings.residency_rows, |_, u| u.plain)
         });
-        if !self.residency_drop {
+        if !self.settings.residency_drop {
             plan.dropped.clear();
         }
         if crate::residency::probing() {
@@ -309,7 +346,8 @@ impl<T: Transport> Session<T> {
         // what each plan used, each trace's were its own, and a model on 12 tiles filled the
         // cache (`docs/guide/l1-residency.md`).
         let region = self
-            .probe_planned_region
+            .plans
+            .probe_region
             .map_or(budget, |r| r.max(plan.region))
             .next_multiple_of(crate::residency::ALIGN);
         // Above `DATA`, the region never reaches into it.
@@ -325,7 +363,7 @@ impl<T: Transport> Session<T> {
             .iter()
             .map(|u| (u.tile.x(), u.tile.y()))
             .collect();
-        Applied::new(g, plan, shapes, base, coords).map(std::sync::Arc::new)
+        Applied::new(g, plan, shapes, base, coords).map(Arc::new)
     }
 
     /// Change the plan the next [`Session::begin_trace_planned`] applies, unchecked: a gate's
@@ -337,11 +375,11 @@ impl<T: Transport> Session<T> {
         f: impl FnOnce(&crate::residency::Graph, &mut crate::residency::Plan),
     ) -> bool {
         // What a gate changes is not what this graph plans: never a later process's.
-        self.plan_store = None;
-        let Some(applied) = self.last_plan.as_mut() else {
+        self.plans.store = None;
+        let Some(applied) = self.plans.last.as_mut() else {
             return false;
         };
-        let a = std::sync::Arc::make_mut(applied);
+        let a = Arc::make_mut(applied);
         f(&a.graph, &mut a.plan);
         a.forget_touches();
         true
@@ -349,61 +387,14 @@ impl<T: Transport> Session<T> {
 
     /// Whether the last plan pass made a plan for [`Session::begin_trace_planned`] to apply.
     pub fn has_pending_plan(&self) -> bool {
-        self.last_plan.is_some()
+        self.plans.last.is_some()
     }
 
     /// The plan the next [`Session::begin_trace_planned`] applies, if any: its graph, its plan and
     /// where its region begins. Dev-facing.
     #[doc(hidden)]
-    pub fn probe_last_plan(&self) -> Option<std::sync::Arc<crate::residency::Applied>> {
-        self.last_plan.clone()
-    }
-
-    /// Let every unit's movers' lists name `arena` in L1 (`DataMover::set_arena`), and each
-    /// started later.
-    pub(super) fn set_mover_arena(&mut self, arena: tt_isa::l1::Region) -> Result<(), TensorError> {
-        for unit in self.units.iter_mut() {
-            for m in [unit.mover.as_mut(), unit.nc.as_mut()]
-                .into_iter()
-                .flatten()
-            {
-                m.set_arena(arena)?;
-            }
-        }
-        self.mover_arena = arena;
-        Ok(())
-    }
-
-    /// Let every unit's movers write `writes` ([`crate::dm::L1Writes`]), and each started later.
-    pub(super) fn set_l1_writes(&mut self, writes: crate::dm::L1Writes) -> Result<(), TensorError> {
-        for unit in self.units.iter_mut() {
-            for m in [unit.mover.as_mut(), unit.nc.as_mut()]
-                .into_iter()
-                .flatten()
-            {
-                m.set_l1_writes(writes.clone())?;
-            }
-        }
-        self.l1_writes = writes;
-        Ok(())
-    }
-
-    /// `f`, which queues one op whose units write each other's L1 where the op's arena placed what
-    /// they write: the movers admit that while it is queued, and after it what they did before (a
-    /// planned capture's region, or nothing).
-    pub(super) fn writing_arena<R>(
-        &mut self,
-        f: impl FnOnce(&mut Self) -> Result<R, TensorError>,
-    ) -> Result<R, TensorError> {
-        let listed = tt_isa::l1::LISTED;
-        let before = self.l1_writes.clone();
-        self.set_l1_writes(crate::dm::L1Writes {
-            window: listed.base..listed.end,
-            ..before.clone()
-        })?;
-        let made = f(self);
-        self.set_l1_writes(before)?;
-        made
+    pub fn probe_last_plan(&self) -> Option<Arc<Applied>> {
+        self.plans.last.clone()
     }
 
     /// In a planned capture, rewrite the op being queued as its plan says (`Applied::rewrite`),
@@ -424,7 +415,7 @@ impl<T: Transport> Session<T> {
         }
         let mut rewritten = Vec::with_capacity(queues.len());
         let result = (|| -> Result<(), String> {
-            if applied.shapes.get(k) != Some(&self.pending_shape) {
+            if applied.shapes.get(k) != Some(&self.next_op.shape) {
                 return Err(format!("op {k} is laid out unlike the plan pass's"));
             }
             // Before it is queued: run, it would write over what the plan keeps there, and a later
@@ -508,12 +499,12 @@ impl<T: Transport> Session<T> {
     /// residency region: `TT_RESIDENCY_REGION`), if it keeps one.
     pub(super) fn l1_region_base(&self) -> Option<u64> {
         let data = tt_isa::l1::DATA;
-        let fixed = if self.residency_fixed {
-            self.residency_region
+        let fixed = if self.settings.residency_fixed {
+            self.settings.residency_region
         } else {
             0
         };
-        let bytes = self.l1_region.max(fixed);
+        let bytes = self.settings.l1_region.max(fixed);
         let bytes = bytes.div_ceil(tt_isa::dram::ALIGN) * tt_isa::dram::ALIGN;
         (bytes > 0).then(|| data.end.saturating_sub(bytes).max(data.base))
     }

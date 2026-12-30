@@ -10,8 +10,49 @@ use super::probes::{
 };
 use super::program_bytes::{program_meters_put, program_meters_take};
 use super::{Session, UNREPAIRED_ROOM};
-use crate::tensor::TensorError;
+use crate::program_cache::ProgramCache;
+use crate::tensor::{Slots, TensorError};
 use crate::trace::TraceError;
+
+/// The captures set aside, outermost first.
+#[derive(Default)]
+pub(super) struct PausedCaptures {
+    /// Each unit's program addresses each of them protects: a capture run while it is paused (a
+    /// measurement's) ends with [`ProgramCache::unprotect_all`], and these are protected again, so
+    /// nothing the paused capture still needs is evicted before it ends.
+    protected: Vec<Vec<Vec<u64>>>,
+    /// The serial the next tensor had when each paused, and the older ones dropped since, given
+    /// back when it goes on.
+    dropped: Vec<(u64, Vec<Slots>)>,
+}
+
+impl PausedCaptures {
+    /// Whether one is, and its programs are in the caches ([`Session::programs_aside`]).
+    pub(super) fn any(&self) -> bool {
+        !self.protected.is_empty()
+    }
+
+    /// Protect their programs again in `cache`, unit `u`'s.
+    pub(super) fn protect(&self, u: usize, cache: &mut ProgramCache) {
+        for frame in &self.protected {
+            for &at in frame.get(u).into_iter().flatten() {
+                cache.protect(at);
+            }
+        }
+    }
+
+    /// `p`, which no handle names, back unless it is older than the last pause: that capture's ops
+    /// may name whatever was there when it paused, so it is kept for it to give back.
+    pub(super) fn keep(&mut self, p: Slots) -> Option<Slots> {
+        match self.dropped.last_mut() {
+            Some((made, meanwhile)) if p.serial() < *made => {
+                meanwhile.push(p);
+                None
+            }
+            _ => Some(p),
+        }
+    }
+}
 
 impl<T: Transport> Session<T> {
     /// Run `f` with the profile mode, or a bare profile, suspended: nothing `f` runs is stamped,
@@ -26,7 +67,7 @@ impl<T: Transport> Session<T> {
         &mut self,
         f: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, TensorError> {
-        if (self.profiler.is_none() && self.profiling.is_none())
+        if (self.profiling.mode.is_none() && self.profiling.streams.is_none())
             || PROBE_PROFILED_MEASUREMENT.load(std::sync::atomic::Ordering::SeqCst)
         {
             return Ok(f(self));
@@ -36,54 +77,50 @@ impl<T: Transport> Session<T> {
             self.drain(u)?;
         }
         self.profile_collect();
-        let trace_word = self.trace_word();
-        let profiler = self.profiler.take();
-        let profiling = self.profiling.take();
-        let stamping = |s: &mut Self, on: bool| -> Result<(), TensorError> {
-            let (buffer, bytes) = s.profile_buffer;
-            let (roles, push, batches) = (
-                s.profile_roles,
-                profiler.as_ref().is_some_and(|p| p.options.push),
-                profiler
-                    .as_ref()
-                    .is_some_and(|p| p.options.detail == crate::profile_mode::Detail::Pipeline),
-            );
-            let Session { dev, units, .. } = s;
-            for unit in units.iter_mut() {
-                let Some(r) = unit.resident.as_mut() else {
-                    continue;
-                };
-                r.set_profiling(on);
-                if on {
-                    dev.configure_trace(r.window(), unit.tile, buffer, bytes)?;
-                    r.set_profile_roles(roles);
-                    r.set_profile_push(push);
-                    r.set_profile_batches(batches);
-                }
-                if unit.mover.is_some() {
-                    dev.write32(
-                        r.window(),
-                        unit.tile,
-                        tt_isa::dm::TRACE,
-                        if on { trace_word } else { 0 },
-                    )?;
-                    dev.write32(r.window(), unit.tile, tt_isa::dm::TRACE_WINDOW, 0)?;
-                }
-            }
-            Ok(())
-        };
-        let off = stamping(self, false);
+        let mode = self.profiling.mode.take();
+        let streams = self.profiling.streams.take();
+        let off = self.stamp(false);
         let out = off.map(|()| f(self));
         // What `f` queued finishes before stamping resumes, and every unit started meanwhile
         // stamps too.
         let synced = self.sync();
-        let on = stamping(self, true);
-        self.profiler = profiler;
-        self.profiling = profiling;
+        self.profiling.mode = mode;
+        self.profiling.streams = streams;
+        let on = self.stamp(true);
         let out = out?;
         synced?;
         on?;
         Ok(out)
+    }
+
+    /// Have every started unit stamp what the profile asks, its stream empty, or nothing.
+    fn stamp(&mut self, on: bool) -> Result<(), TensorError> {
+        let Session {
+            dev,
+            units,
+            profiling,
+            settings,
+            ..
+        } = self;
+        let (buffer, bytes) = profiling.buffer;
+        let word = if on { profiling.trace_word() } else { 0 };
+        for unit in units.iter_mut() {
+            let Some(r) = unit.resident.as_mut() else {
+                continue;
+            };
+            match on {
+                true => {
+                    dev.configure_trace(r.window(), unit.tile, buffer, bytes)?;
+                    profiling.stamp_roles(r, settings.profile_roles);
+                }
+                false => r.set_profiling(false),
+            }
+            if unit.mover.is_some() {
+                dev.write32(r.window(), unit.tile, tt_isa::dm::TRACE, word)?;
+                dev.write32(r.window(), unit.tile, tt_isa::dm::TRACE_WINDOW, 0)?;
+            }
+        }
+        Ok(())
     }
 
     /// Run `f` with the capture in progress, if any, paused: what `f` runs is not captured, and
@@ -133,9 +170,9 @@ impl<T: Transport> Session<T> {
             })
             .collect();
         // Nothing of a paused capture is in the caches to protect.
-        let frames = std::mem::take(&mut self.paused_protected);
+        let frames = std::mem::take(&mut self.paused.protected);
         let out = f(self);
-        self.paused_protected = frames;
+        self.paused.protected = frames;
         self.idle_to_evict()?;
         let verify = cfg!(debug_assertions) || PROBE_VERIFY_ASIDE.load(Ordering::Relaxed);
         for (u, (generation, programs)) in kept.iter().enumerate() {
@@ -254,16 +291,15 @@ impl<T: Transport> Session<T> {
         let planned = crate::graph::suspend_planned();
         let suspended = self.dram.as_mut().map(|d| d.alloc.suspend());
         let made = self.dram.as_ref().map_or(0, |d| d.alloc.next_serial());
-        self.paused_at.push((made, Vec::new()));
+        self.paused.dropped.push((made, Vec::new()));
         let arena_end = crate::l1::arena().end;
         let ring_end = crate::l1::set_ring_end(None);
-        let mover_arena = self.mover_arena;
+        let mover_arena = self.bounds.arena;
         // What `f` captures ends with captures of its own, and begins them with the program
         // meters afresh: the paused capture's are put back after it.
-        let (cleared, uncleared) = (self.cleared.clone(), self.uncleared);
-        let scattered = self.scattered.clone();
+        let clears = self.clears.clone();
         let meters = program_meters_take();
-        let barriers = self.barriers;
+        let barriers = self.barriers.arrivals;
         let generations: Vec<Option<u32>> = self
             .units
             .iter()
@@ -282,15 +318,14 @@ impl<T: Transport> Session<T> {
                     .collect()
             })
             .collect();
-        self.paused_protected.push(protected);
+        self.paused.protected.push(protected);
         let restored = self.set_mover_arena(tt_isa::l1::DATA);
         let out = restored.map(|()| crate::l1::unnoted(|| f(self)));
         // What `f` made and dropped is not the capture's.
         let reclaimed = self.reclaim();
-        let (_, meanwhile) = self.paused_at.pop().expect("pushed above");
-        self.paused_protected.pop();
-        (self.cleared, self.uncleared) = (cleared, uncleared);
-        self.scattered = scattered;
+        let (_, meanwhile) = self.paused.dropped.pop().expect("pushed above");
+        self.paused.protected.pop();
+        self.clears = clears;
         program_meters_put(meters);
         if let (Some(d), Some(s)) = (self.dram.as_mut(), suspended) {
             d.alloc.resume(s);
@@ -302,7 +337,7 @@ impl<T: Transport> Session<T> {
         if rebase {
             c.barriers_base = c
                 .barriers_base
-                .wrapping_add(self.barriers.wrapping_sub(barriers));
+                .wrapping_add(self.barriers.arrivals.wrapping_sub(barriers));
         }
         for ((unit, uc), before) in self.units.iter_mut().zip(&mut c.units).zip(generations) {
             if let (Some(r), Some(before), true) = (unit.resident.as_mut(), before, rebase) {

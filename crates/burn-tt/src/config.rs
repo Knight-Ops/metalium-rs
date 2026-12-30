@@ -215,7 +215,7 @@ pub(crate) fn profile_options(
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<ProfileOptions, TtError> {
     let counters = get("TT_PROFILE_COUNTERS")
-        .map(|set| CounterTable::named(&set))
+        .map(|set| set.parse().map(CounterTable::of_set))
         .transpose()
         .map_err(|e| TtError::Device(format!("TT_PROFILE_COUNTERS: {e}")))?;
     let detail = match get("TT_PROFILE_DETAIL").as_deref() {

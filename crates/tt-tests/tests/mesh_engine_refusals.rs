@@ -11,10 +11,14 @@ use burn_tt::{
     TtError,
 };
 use tt_dummy::{fixture::DEV_FIXTURE, DummyTransport, Fixture};
+use tt_isa::eth::Ethernet;
+use tt_isa::noc::{Noc0, NocCoord};
 use tt_kernels::attention::Placement;
 use tt_kernels::kind;
+use tt_kernels::link::Link;
+use tt_kernels::mesh_trace::MeshTraceError;
 use tt_kernels::session::BatchedLayout;
-use tt_kernels::shard::{Chip, Fabric};
+use tt_kernels::shard::{Chip, Fabric, ShardError};
 use tt_kernels::tensor::Eltwise;
 use tt_tests::harness::{relay_tile, tensix_tile};
 
@@ -168,4 +172,62 @@ fn a_mesh_answers_the_rest_without_its_first_card() {
     e.begin_trace_planning().expect("the mesh's own capture");
     let refused = e.begin_trace().expect_err("one capture at a time");
     assert!(!matches!(refused, TtError::Unsupported { .. }), "{refused}");
+}
+
+/// A fabric of one dummy card that computes on `compute`, joined by `links`.
+fn fabric(
+    compute: NocCoord<Noc0>,
+    links: &[(usize, usize, Link)],
+) -> Result<Fabric<DummyTransport>, ShardError> {
+    let fixture = Fixture::parse(DEV_FIXTURE, None).expect("the dummy's fixture");
+    let card = tt_dummy::open_device(&fixture, 0).expect("dummy card 0");
+    let chip = Chip::new(card, compute, relay_tile()).expect("a chip");
+    let (roles, e1) = (tt_firmware_images::ROLES, tt_firmware_images::ETH_E1);
+    Fabric::new(vec![chip], links, roles, e1)
+}
+
+/// A chip whose session does not open has lost its device to it: what is asked of the fabric
+/// after that is refused, and so is dropping it no panic.
+#[test]
+fn a_fabric_whose_session_did_not_open_refuses() {
+    // An Ethernet tile: a session computes on none.
+    let no_tensix = NocCoord::new(1, 1).expect("a coordinate");
+    let mut fabric = fabric(no_tensix, &[]).expect("a fabric of one card");
+    let (_, b, _) = tt_firmware_images::DM_B;
+    let (_, nc, _) = tt_firmware_images::DM_NC;
+    let failed = fabric.enable_resident(b, nc);
+    assert!(matches!(failed, Err(ShardError::Shape(_))), "{failed:?}");
+    let again = fabric.enable_resident(b, nc);
+    assert!(matches!(again, Err(ShardError::Lost(0))), "{again:?}");
+    let how = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
+    let product = fabric.matmul(&[1.0], &[1.0], [1; 3], how, 1);
+    assert!(matches!(product, Err(ShardError::Lost(0))), "{product:?}");
+    let sum = fabric.full_reduce(&[1.0], [1, 1], false, 1);
+    assert!(matches!(sum, Err(ShardError::Lost(0))), "{sum:?}");
+    let trace = fabric.begin_mesh_trace();
+    assert!(
+        matches!(trace, Err(MeshTraceError::NoSession(0))),
+        "{trace:?}"
+    );
+}
+
+/// A fabric refuses links that join no two of its chips, and operands that are not their shape.
+#[test]
+fn a_fabric_refuses_what_does_not_fit_it() {
+    let tile = |x| Ethernet::FULL.tile(x).expect("an Ethernet tile");
+    let link = Link {
+        a: tile(1),
+        b: tile(2),
+    };
+    for (p, q) in [(0, 0), (0, 1), (7, 0)] {
+        let joined = fabric(tensix_tile(), &[(p, q, link)]).map(drop);
+        assert!(
+            matches!(joined, Err(ShardError::Shape(_))),
+            "{p}-{q}: {joined:?}"
+        );
+    }
+    let mut fabric = fabric(tensix_tile(), &[]).expect("a fabric of one card");
+    let how = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
+    let product = fabric.matmul(&[1.0; 5], &[1.0; 6], [2, 3, 2], how, 1);
+    assert!(matches!(product, Err(ShardError::Shape(_))), "{product:?}");
 }

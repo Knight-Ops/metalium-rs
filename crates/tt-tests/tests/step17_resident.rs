@@ -185,3 +185,60 @@ fn a_failed_kernel_leaves_the_session_usable() {
         assert_bits(&got, &want, "after recovery");
     });
 }
+
+/// Tiles enough that the unpack role's tile loop is a block repeat longer than the setup run's
+/// whole program.
+const LOOPED_TILES: usize = 16;
+
+/// The block repeats of a kernel's roles are theirs alone: the setup run ahead of them, which starts
+/// their semaphores on the unpack role's thread, runs its own program once. One kernel, its images
+/// loaded for it ([`runtime::run`]) and on the resident roles, gives one answer.
+#[test]
+fn a_looped_unpack_role_runs_behind_its_setup() {
+    use tt_kernels::runtime;
+    use tt_kernels::sfpu::{kernel, ops};
+    with_session(|s| {
+        let layout = kernel::plan_layout(LOOPED_TILES, kernel::Operands::Unary).unwrap();
+        let (_, neg) = ops::code_for(ops::kind_sfpu::NEG, [0.0; 2], ops::Broadcast::None).unwrap();
+        let (roles, loops) = kernel::roles_code(&layout, kernel::Operands::Unary, &neg);
+        let reach = loops[0].iter().map(|l| l.start + l.len).max();
+        assert!(
+            reach.is_some_and(|r| r as usize > layout.init.len()),
+            "control: the unpack role has no repeat past the setup's {} words: {:?}",
+            layout.init.len(),
+            loops[0]
+        );
+        let input: Vec<u8> = (floats(17, LOOPED_TILES * 1024).iter())
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let (data, bytes) = (tt_isa::dm::TILE_DATA, 4096usize);
+        let at = |tiles: u64, n: usize| tiles + n as u64 * tt_isa::dm::TILE_SLOT + data;
+        let stage: Vec<(u64, &[u8])> = (input.chunks_exact(bytes).enumerate())
+            .map(|(n, t)| (at(layout.a_at, n), t))
+            .collect();
+        let read_back: Vec<_> = (0..LOOPED_TILES)
+            .map(|n| (at(layout.out_at, n), bytes))
+            .collect();
+        let k = Kernel {
+            stage: &stage,
+            read_back: &read_back,
+            loops: [&loops[0], &loops[1], &loops[2]],
+            ..Kernel::new(
+                [&roles[0], &roles[1], &roles[2]],
+                Schedule::Concurrent(&layout.init),
+            )
+        };
+        let (tile, images) = (s.tile(), *s.images());
+        let resident = s.run(&k, BUDGET).unwrap_or_else(|e| panic!("{e}"));
+        let loaded =
+            runtime::run(s.device(), tile, &images, &k, BUDGET).unwrap_or_else(|e| panic!("{e}"));
+        let out: Vec<u8> = loaded.l1.concat();
+        let negated = input
+            .chunks_exact(4)
+            .flat_map(|x| [x[0], x[1], x[2], x[3] ^ 0x80]);
+        assert!(out.iter().copied().eq(negated), "not the inputs, negated");
+        assert!(loaded.l1 == resident.l1, "the two paths' tiles differ");
+        // `run` leaves every core held; the session's roles are to be started again.
+        s.prepare().unwrap_or_else(|e| panic!("{e}"));
+    });
+}
