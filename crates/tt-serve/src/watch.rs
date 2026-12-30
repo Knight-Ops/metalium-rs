@@ -37,12 +37,60 @@ impl Default for Limits {
     }
 }
 
+/// Why a reply that is whole ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinishReason {
+    /// An end id, or one of the request's stop strings.
+    Stop,
+    /// The most tokens it may have, or the context's end.
+    Length,
+    /// It calls tools.
+    ToolCalls,
+}
+
+impl FinishReason {
+    /// OpenAI's name of it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FinishReason::Stop => "stop",
+            FinishReason::Length => "length",
+            FinishReason::ToolCalls => "tool_calls",
+        }
+    }
+}
+
+/// How a request ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    Whole(FinishReason),
+    /// With the server ([`Phase::Cut`](crate::stop::Phase::Cut)).
+    Cut,
+    Failed,
+    /// Its reply repeated itself ([`Echo`]).
+    Repeating,
+    /// Its client left.
+    Left,
+}
+
+impl Ended {
+    /// Its name in the log and the counts.
+    fn as_str(self) -> &'static str {
+        match self {
+            Ended::Whole(why) => why.as_str(),
+            Ended::Cut => "cut",
+            Ended::Failed => "failed",
+            Ended::Repeating => "repeating",
+            Ended::Left => "left",
+        }
+    }
+}
+
 /// The bounds of [`Counts::first`]'s buckets, in seconds.
 const BOUNDS: [f64; 10] = [0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0];
 
 #[derive(Debug, Default)]
 struct Counts {
-    /// By how they ended.
+    /// By [`Ended::as_str`].
     ended: BTreeMap<&'static str, u64>,
     refused: u64,
     circles: u64,
@@ -220,7 +268,7 @@ pub struct Running {
     begun: Instant,
     first: Option<Instant>,
     /// How it ended, once it has.
-    ended: Option<&'static str>,
+    ended: Option<Ended>,
     echo: Echo,
     /// The request's own, for the lines said of it later.
     span: Span,
@@ -259,30 +307,30 @@ impl Running {
                     within.for_each(|(n, _)| *n += 1);
                 }
                 if self.echo.push(t) {
-                    self.ended = Some("repeating");
+                    self.ended = Some(Ended::Repeating);
                     return Some(Event::End(Finish::Length));
                 }
             }
             Some(Event::Failed(ref why)) => {
                 // The client is told too, but a server's log must say it by itself.
                 warn!(parent: &self.span, "the reply failed: {why}");
-                self.ended = Some("failed");
+                self.ended = Some(Ended::Failed);
             }
-            None => self.ended = Some("failed"),
+            None => self.ended = Some(Ended::Failed),
             Some(Event::End(_)) => {}
         }
         event
     }
 
-    /// The reply ended, `how` its finish reason, or `cut` with the server.
-    pub fn end(&mut self, how: &'static str) {
+    /// The request ended, `how` unless it is known already to have ended otherwise.
+    pub fn end(&mut self, how: Ended) {
         self.ended.get_or_insert(how);
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let how = self.ended.unwrap_or("left");
+        let how = self.ended.unwrap_or(Ended::Left).as_str();
         let mut c = lock(&self.counts);
         *c.ended.entry(how).or_default() += 1;
         let total = self.begun.elapsed().as_secs_f64();
@@ -415,7 +463,7 @@ mod tests {
         has("tt_serve_first_token_seconds_bucket{le=\"0.25\"} 1");
         // One that is written to no longer waits: there is a place again.
         let (tx3, mut three) = enter().unwrap();
-        one.end("stop");
+        one.end(Ended::Whole(FinishReason::Stop));
         drop((one, two));
         drop(tx3);
         assert_eq!(three.recv().await, None);
@@ -441,7 +489,7 @@ mod tests {
             n += 1;
         }
         assert!((2_000..3_000).contains(&n), "{n}");
-        r.end("length");
+        r.end(Ended::Whole(FinishReason::Length));
         drop(r);
         assert!(tx.is_closed());
         assert!(watch.metrics().contains("{end=\"repeating\"} 1"));

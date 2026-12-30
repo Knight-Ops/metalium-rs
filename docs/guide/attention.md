@@ -6,7 +6,8 @@ to a long or a sparse context.
 Code: `burn_tt::ops::module::attention` (Burn's operation), `burn_tt::attention_*` (forms a model calls by name),
 `tt-kernels/src/{attention,attention_bounded,chosen_attention,softmax,block_cache}.rs` (the card's ops; the first two
 with a folder of parts each: `attention/{plan,kernels,rows,partials,online}.rs`,
-`attention_bounded/{shape,exp,roles,share,merge}.rs`),
+`attention_bounded/{shape,exp,roles,share,merge}.rs`; the lists around their kernels: `job.rs`; products and
+element-wise steps over a job's own slots: `laid.rs`),
 `tt_models::{kv_cache, attention_sinks, chosen_keys}` (what models use). The contracts are
 [ADR 0006](../adr/0006-two-numeric-contracts-reference-and-performance.md) and
 [ADR 0008](../adr/0008-the-performance-contract-is-held-to-the-base-model-not-to-bits.md).

@@ -5,6 +5,7 @@ use tt_device::Transport;
 
 use crate::matmul::{Fidelity, SrcRoute};
 use crate::session::probes::probing_stale_b;
+use crate::session::read_ahead::BusyAnchors;
 use crate::session::{HostStage, PrefetchAnchor, Session, PACKED_A_K_TILES, THIN_STREAM_K_TILES};
 use crate::tensor::{self, Arithmetic, DramTensor, Operand, Product, TensorError};
 
@@ -39,7 +40,7 @@ impl<T: Transport> Session<T> {
     /// ([`Session::set_derived_fidelity`]).
     pub(in crate::session) fn arithmetic(&self, route: SrcRoute, fidelity: Fidelity) -> Arithmetic {
         let how = Arithmetic { route, fidelity };
-        match self.derived_fidelity {
+        match self.settings.derived_fidelity {
             true => how.derived(),
             false => how,
         }
@@ -522,24 +523,25 @@ impl<T: Transport> Session<T> {
         // A one-tile-row product over a long `K` streams its weights: GDDR is saturated by
         // `THIN_STREAM_UNITS` units, and more only share it while each pays its own `A` reads and
         // the deal's last round (`silicon_probe_decode_stream`).
-        let units = if self.thin_stream_units && mt == 1 && kt >= THIN_STREAM_K_TILES {
+        let units = if self.settings.thin_stream_units && mt == 1 && kt >= THIN_STREAM_K_TILES {
             units.min(if route.packed_b().is_some() {
-                self.thin_stream_count_bf16
+                self.settings.thin_stream_count_bf16
             } else {
-                self.thin_stream_count
+                self.settings.thin_stream_count
             })
         } else {
             units
         };
-        let pipeline = self.pipeline;
-        let max_k_tiles = self.matmul_k_block_limit;
+        let pipeline = self.settings.pipeline;
+        let max_k_tiles = self.settings.matmul_k_block_limit;
         // A measured choice is a trace's: what is timed is a product inside a trace, which pays
         // its planning once. An eager product pays it every call, which nothing timed counts
         // (eager training ran 1.5-2.9x slower on measured blocks, F4b.2), so it runs `Auto`'s.
         let measuring =
-            self.block_stream == tensor::BlockStream::Measured && self.capture.is_some();
+            self.settings.block_stream == tensor::BlockStream::Measured && self.capture.is_some();
         let plain = !a_transposed && !b_transposed && runs.is_none() && dense.is_none();
-        let streamed = if self.weight_stream && measuring && plain && max_k_tiles.is_none() {
+        let streamed = if self.settings.weight_stream && measuring && plain && max_k_tiles.is_none()
+        {
             crate::matmul::weight_stream::choose(a, b, fidelity, units)
         } else {
             None
@@ -565,16 +567,16 @@ impl<T: Transport> Session<T> {
         let [m, k, n] = product.mkn();
         self.note_flops(2 * m as u64 * k as u64 * n as u64, Some(fidelity));
         // A block-float `A` is read as whole tiles: a face row of one is not read alone.
-        let thin = self.thin_matmul_reads
+        let thin = self.settings.thin_matmul_reads
             && matches!(route.packed_a(), None | Some(TileFormat::BF16))
             && tensor::thin_rows(m, a_transposed) != 0;
-        let resident_a = self.resident_matmul_a;
-        let unpack_b = self.unpack_transposed_b;
+        let resident_a = self.settings.resident_matmul_a;
+        let unpack_b = self.settings.unpack_transposed_b;
         // One row over a long `K`: every unit would read `A`'s `K / 32` tiles, an entry each,
         // so it is packed `[K / 32, 32]` once, spread over the product's units, and each unit
         // reads `K / 1024`. An FP32 or a BF16 `A` (a BF16 activation, roadmap W1): the packed row
         // keeps its format ([`tensor::pack_row`]).
-        let packs = self.packed_thin_a
+        let packs = self.settings.packed_thin_a
             && m == 1
             && !a_transposed
             && a.cols % 32 == 0
@@ -595,13 +597,7 @@ impl<T: Transport> Session<T> {
             t => t,
         };
         if let Some(t) = twin.as_ref().filter(|_| self.capture.is_some()) {
-            if self
-                .constant_twins
-                .iter()
-                .any(|(_, c)| c.placement == t.placement)
-            {
-                self.capture_twins.push((*t.placement).clone());
-            }
+            self.twins.note_read(t);
         }
         let mut packed = None;
         if packs && twin.is_none() {
@@ -630,9 +626,12 @@ impl<T: Transport> Session<T> {
         // A product of few rows over a long `K`, a batched step's: its units read their first
         // blocks' `B` ahead as a one-row product's do (`tile_op::lower`), under the ops since the last.
         let streams = packed_row || (mt == 1 && kt >= THIN_STREAM_K_TILES);
-        let stream_k = self.streamed_k;
-        let stream_prefetch = self.stream_prefetch;
-        let prefetch_units = [self.prefetch_units, self.stream_prefetch_units];
+        let stream_k = self.settings.streamed_k;
+        let stream_prefetch = self.settings.stream_prefetch;
+        let prefetch_units = [
+            self.settings.prefetch_units,
+            self.settings.stream_prefetch_units,
+        ];
         // `B` as the capture found it: a `B` it allocated or wrote in place may be written
         // after the point a prefetch would read it from, so it is read in the product only.
         let b_read = cb.as_ref().unwrap_or(b);
@@ -647,10 +646,10 @@ impl<T: Transport> Session<T> {
         // -- each with the barrier it waits for: each can read a job's `B` while the ops between
         // run.
         let spread = self.units.len();
-        let mode = self.anchor_mode;
+        let mode = self.settings.prefetch_anchor;
         let (prefetch, anchors): (Vec<usize>, Vec<Option<u32>>) = match &self.capture {
             Some(c)
-                if self.weight_prefetch
+                if self.settings.weight_prefetch
                     && packed_a.is_some()
                     && b_fresh
                     && !tensor::probing_skip_weights() =>
@@ -674,7 +673,11 @@ impl<T: Transport> Session<T> {
                             // Relative targets grow through a capture: the oldest anchor first.
                             idle.sort_by_key(|&(u, rel)| (rel, u));
                         }
-                        idle.truncate(self.prefetch_units.max(self.stream_prefetch_units));
+                        idle.truncate(
+                            self.settings
+                                .prefetch_units
+                                .max(self.settings.stream_prefetch_units),
+                        );
                         let mut anchors = vec![None; spread];
                         for &(u, rel) in &idle {
                             anchors[u] = Some(rel);
@@ -690,10 +693,12 @@ impl<T: Transport> Session<T> {
         // the highest `DATA` address the ops it ran since the last weight-streaming product
         // planned, if every one of them is known; and each unit's stream length after that
         // product and after its own anchor, between which its list moves ([`busy_start`]).
-        type BusyAnchor = Option<(Vec<usize>, Vec<usize>)>;
-        let (busy, busy_anchor): (Vec<Option<u64>>, BusyAnchor) = match &self.capture {
+        let (busy, busy_anchor): (Vec<Option<u64>>, Option<BusyAnchors>) = match &self.capture {
             Some(c)
-                if self.busy_prefetch && streams && b_fresh && !tensor::probing_skip_weights() =>
+                if self.settings.busy_prefetch
+                    && streams
+                    && b_fresh
+                    && !tensor::probing_skip_weights() =>
             {
                 match &c.weight_anchor {
                     Some((_, lens)) => (
@@ -709,9 +714,9 @@ impl<T: Transport> Session<T> {
                                     })
                             })
                             .collect(),
-                        Some((
-                            lens.clone(),
-                            (0..spread)
+                        Some(BusyAnchors {
+                            last: lens.clone(),
+                            own: (0..spread)
                                 .map(|u| match mode {
                                     PrefetchAnchor::Last => lens[u],
                                     _ => c
@@ -722,7 +727,7 @@ impl<T: Transport> Session<T> {
                                         .map_or(lens[u], |(_, len)| len.min(lens[u])),
                                 })
                                 .collect(),
-                        )),
+                        }),
                     ),
                     None => (Vec::new(), None),
                 }
@@ -733,11 +738,11 @@ impl<T: Transport> Session<T> {
         let before: Vec<usize> = self.capture.as_ref().map_or(Vec::new(), |c| {
             c.units.iter().map(|u| u.stream.len()).collect()
         });
-        let block_stream = match self.block_stream {
+        let block_stream = match self.settings.block_stream {
             tensor::BlockStream::Measured if !measuring => tensor::BlockStream::Auto,
             mode => mode,
         };
-        let (reuse, tiles) = (self.reuse, self.reuse_tiles(units));
+        let (reuse, tiles) = (self.settings.reuse, self.reuse_tiles(units));
         // A one-row output over a long `n` also writes its row packed, as an element-wise op's
         // does ([`Session::set_packed_twins`]): the norm after a residual sum reads it.
         let mut twin = None;
@@ -747,7 +752,7 @@ impl<T: Transport> Session<T> {
         let mut twinned = false;
         // X10: the in-span columns over the prefetching units too, evenly ([`Session::set_even_deal`])
         // or by a development probe's weights.
-        let deal = tensor::probing_deal().or_else(|| self.even_deal.then(Vec::new));
+        let deal = tensor::probing_deal().or_else(|| self.settings.even_deal.then(Vec::new));
         let built = self.mark();
         let unit_tiles: Vec<(u8, u8)> = self.units[..units]
             .iter()
@@ -827,11 +832,8 @@ impl<T: Transport> Session<T> {
                             work.desc = work.desc.writing(twin);
                         }
                     }
-                    self.prefetch_anchor = match dealt {
-                        Some(_) => anchors,
-                        None => Vec::new(),
-                    };
-                    self.busy_anchor = busy_anchor;
+                    self.read_ahead
+                        .begin(dealt.map_or(Vec::new(), |_| anchors), busy_anchor);
                     // A dense form of the result asked for ([`Session::matmul_dram_half_dense`]):
                     // each tile's rows packed by the job that wrote the tile, so on its unit.
                     let dense = dense.map(|d| {
@@ -841,9 +843,7 @@ impl<T: Transport> Session<T> {
                     });
                     let spread = dealt.unwrap_or(units);
                     let r = self.execute_on(work, spread, budget);
-                    self.prefetch_anchor = Vec::new();
-                    self.busy_anchor = None;
-                    self.busy_moves.clear();
+                    self.read_ahead.end();
                     let (out, (d, target, writers, jobs)) = match (r, dense) {
                         (Ok(out), Some(dense)) => (out, dense),
                         (r, _) => return r,
@@ -864,7 +864,7 @@ impl<T: Transport> Session<T> {
         // It is also the own anchor of each unit whose stream grew in it (a job, a list read
         // ahead), and of each unit that has none yet.
         if out.is_ok() && streams {
-            let rel = self.barriers;
+            let rel = self.barriers.arrivals;
             if let Some(c) = self.capture.as_mut() {
                 let rel = rel.wrapping_sub(c.barriers_base);
                 let lens: Vec<usize> = c.units.iter().map(|u| u.stream.len()).collect();

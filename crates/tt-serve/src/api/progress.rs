@@ -4,11 +4,11 @@ use tokio::sync::mpsc::unbounded_channel;
 use tracing::debug;
 
 use super::request::Settings;
-use super::{ApiError, AppState};
+use super::{ApiError, AppState, Code};
 use crate::engine::{room, Event, Finish, Job};
 use crate::stop::Phase;
 use crate::text::{Delta, Reply, StopStrings};
-use crate::watch::Running;
+use crate::watch::{FinishReason, Running};
 
 /// A request's reply as it arrives from the engine: text by field, OpenAI's finish reason, the
 /// tokens counted.
@@ -25,14 +25,14 @@ pub(super) struct Progress<'t> {
 
 pub(super) enum Step {
     More(Delta),
-    Done(Delta, &'static str),
+    Done(Delta, FinishReason),
     Failed(String),
 }
 
 impl<'t> Progress<'t> {
-    pub(super) fn new(state: &'t AppState, prompt: &[u32], raw: bool, settings: &Settings) -> Self {
+    pub(super) fn new(state: &'t AppState, prompt: &[u32], settings: &Settings) -> Self {
         Progress {
-            reply: match raw {
+            reply: match settings.raw {
                 true => state.text.reply_raw(),
                 false => state.text.reply_with(prompt, &settings.tools),
             },
@@ -57,11 +57,11 @@ impl<'t> Progress<'t> {
                 d.content = content;
                 self.called |= !d.calls.is_empty();
                 if hit {
-                    Step::Done(d, "stop")
+                    Step::Done(d, FinishReason::Stop)
                 } else if self.one_call && self.called {
                     d.calls.truncate(1);
                     d.content.push_str(&self.stops.finish());
-                    Step::Done(d, "tool_calls")
+                    Step::Done(d, FinishReason::ToolCalls)
                 } else {
                     Step::More(d)
                 }
@@ -81,9 +81,9 @@ impl<'t> Progress<'t> {
                 }
                 self.called |= !d.calls.is_empty();
                 let reason = match (hit, finish) {
-                    (false, Finish::Stop) if self.called => "tool_calls",
-                    (true, _) | (false, Finish::Stop) => "stop",
-                    (false, Finish::Length) => "length",
+                    (false, Finish::Stop) if self.called => FinishReason::ToolCalls,
+                    (true, _) | (false, Finish::Stop) => FinishReason::Stop,
+                    (false, Finish::Length) => FinishReason::Length,
                 };
                 Step::Done(d, reason)
             }
@@ -101,7 +101,7 @@ pub(super) fn submit(
 ) -> Result<Running, ApiError> {
     if room(prompt.len(), state.max_len) == 0 {
         return Err(ApiError {
-            code: Some("context_length_exceeded"),
+            code: Some(Code::ContextLengthExceeded),
             param: Some("messages"),
             ..ApiError::invalid(format!(
                 "a prompt of {} tokens: this model's context holds {} positions",
@@ -116,7 +116,7 @@ pub(super) fn submit(
     if let Some(c) = &settings.circle {
         if state.watch.circles(c) {
             return Err(ApiError {
-                code: Some("repeated_tool_calls"),
+                code: Some(Code::RepeatedToolCalls),
                 ..ApiError::invalid(format!(
                     "the same call ({}) was made {} times in a row with the same result: this server \
                      goes on for {} (--same-calls)",

@@ -59,9 +59,9 @@ fn a_prompt_with_nobody_decoding_is_not_held_up() {
 #[test]
 fn a_share_of_all_the_time_is_refused() {
     for bad in [-0.1, 0.95, 1.0, f64::NAN] {
-        assert!(Policy::new(bad).is_err(), "{bad}");
+        assert!(Policy::new(bad).is_none(), "{bad}");
     }
-    assert!(Policy::new(Policy::MAX_DECODE_SHARE).is_ok());
+    assert!(Policy::new(Policy::MAX_DECODE_SHARE).is_some());
 }
 
 #[test]

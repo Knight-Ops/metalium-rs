@@ -63,9 +63,9 @@ pub use layout::{
 };
 pub(crate) use layout::{matmul_requirements_placed, slots_layout};
 pub use live_rows::{set_trim_rows, LiveRows};
-pub(crate) use pair_order::pair_code;
 #[cfg(test)]
 pub(crate) use pair_order::ORDER_HERE;
+pub(crate) use pair_order::{pair_code, PairCode};
 pub use pair_order::{
     pair_order, set_pair_order, PairOrder, MATH_AM_NEXT_HALF, MATH_AM_NEXT_PHASE,
 };

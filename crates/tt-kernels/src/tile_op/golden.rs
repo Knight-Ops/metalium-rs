@@ -31,8 +31,8 @@ use crate::sfpu::kernel::Operands;
 use crate::sfpu::ops::{self, kind_sfpu};
 use crate::sfpu::reduce::{Axis, ReduceOp};
 use crate::tensor::{
-    self, Block, BlockOperand, BlockStream, DramAlloc, DramTensor, Elem, Eltwise, Job, Overlap,
-    Reads, Step, Work,
+    self, Block, BlockOperand, BlockStream, DramAlloc, DramTensor, Elem, Eltwise, Job, Number,
+    Overlap, Reads, Step, Work,
 };
 
 /// FNV-1a, 64 bits: a stable hash of words.
@@ -414,6 +414,29 @@ fn eltwise_jobs_are_pinned() {
                     ] {
                         eltwise_case(out, ew(kind, 0.0, 0.0), &[[r, c], b], units, overlap, false);
                     }
+                }
+            }
+        }
+        // A number read from GDDR, one of its tiles a run.
+        for kind in [kind::ADD_SCALAR, kind::MUL_SCALAR, kind_sfpu::DIV_SCALAR] {
+            for shape in [[1, 70], [37, 70], [256, 512]] {
+                for (units, overlap) in [
+                    (1, Overlap::Off),
+                    (5, Overlap::Captured),
+                    (4, Overlap::Fresh),
+                ] {
+                    let mut alloc = fresh();
+                    let a = operand(&mut alloc, shape, Elem::F32);
+                    let n = Number::of_filled(operand(&mut alloc, Number::DIMS, Elem::F32));
+                    let made = crate::tile_op::eltwise_with_number(
+                        kind,
+                        BlockOperand::whole(&a),
+                        &n,
+                        None,
+                    );
+                    let work = made.and_then(|mut o| o.build(&mut alloc, units, overlap));
+                    let name = format!("{kind:#x} {shape:?} number read units {units} {overlap:?}");
+                    case(out, &name, work.map(Some));
                 }
             }
         }

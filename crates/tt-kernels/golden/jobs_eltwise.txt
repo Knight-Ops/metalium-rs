@@ -1288,6 +1288,87 @@ case 0x1f3 s 0.0/0.0 [[256, 512], [64, 512]] units 5 Captured twin false
 case 0x1f3 s 0.0/0.0 [[256, 512], [64, 512]] units 4 Fresh twin false
   out 256x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [83200, 83200, 83200, 83200, 83200, 83200, 83200, 83200]] jobs 4
   jobs 31d026d6 528ec5d2 19f5f380 d95a6224
+case 0xb [1, 70] number read units 1 Off
+  out 1x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 1
+  jobs 1b4c6873
+case 0xb [1, 70] number read units 5 Captured
+  out 1x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 3
+  jobs 2f8c5b98 9bf31b86 a3075342
+case 0xb [1, 70] number read units 4 Fresh
+  out 1x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 3
+  jobs 2f8c5b98 9bf31b86 a3075342
+case 0xb [37, 70] number read units 1 Off
+  out 37x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 1
+  jobs d405fcd4
+case 0xb [37, 70] number read units 5 Captured
+  out 37x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 5
+  jobs 851f2c64 66a26d71 f512719d cc129651 538d6d62
+case 0xb [37, 70] number read units 4 Fresh
+  out 37x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 4
+  jobs 851f2c64 ca9eccab d6ee2747 394ebfbe
+case 0xb [256, 512] number read units 1 Off
+  out 256x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 2
+  jobs bb6c8aef d5899753
+case 0xb [256, 512] number read units 5 Captured
+  out 256x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 5
+  jobs b5df577e 8416a4f1 f2ae3936 a2139ab1 b9b645cc
+case 0xb [256, 512] number read units 4 Fresh
+  out 256x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 4
+  jobs e0dc1e6b a34f77d0 254d820a aecd2f66
+case 0x4 [1, 70] number read units 1 Off
+  out 1x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 1
+  jobs 93503a51
+case 0x4 [1, 70] number read units 5 Captured
+  out 1x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 3
+  jobs f48d45dc 42bab1a8 6559237c
+case 0x4 [1, 70] number read units 4 Fresh
+  out 1x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 3
+  jobs f48d45dc 42bab1a8 6559237c
+case 0x4 [37, 70] number read units 1 Off
+  out 37x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 1
+  jobs 3aeec0aa
+case 0x4 [37, 70] number read units 5 Captured
+  out 37x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 5
+  jobs c5ab75aa 5d23bbc9 f0d1e862 8bd55d44 08196ff9
+case 0x4 [37, 70] number read units 4 Fresh
+  out 37x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 4
+  jobs c5ab75aa e889b379 8ea58860 112f8c46
+case 0x4 [256, 512] number read units 1 Off
+  out 256x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 2
+  jobs affa1f6d 9892078c
+case 0x4 [256, 512] number read units 5 Captured
+  out 256x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 5
+  jobs 0503a3c2 9ddc8edb d9c568db 0a2e9d69 9901a7a7
+case 0x4 [256, 512] number read units 4 Fresh
+  out 256x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 4
+  jobs 884e6bca f76ee287 b05b9e46 b2885233
+case 0x102 [1, 70] number read units 1 Off
+  out 1x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 1
+  jobs a27a24bf
+case 0x102 [1, 70] number read units 5 Captured
+  out 1x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 3
+  jobs 0baefc94 ece8042e d29d5c72
+case 0x102 [1, 70] number read units 4 Fresh
+  out 1x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 3
+  jobs 0baefc94 ece8042e d29d5c72
+case 0x102 [37, 70] number read units 1 Off
+  out 37x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 1
+  jobs 94090f54
+case 0x102 [37, 70] number read units 5 Captured
+  out 37x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 5
+  jobs 991004c7 2c2ca01c 66b73678 04771eb3 4242d40c
+case 0x102 [37, 70] number read units 4 Fresh
+  out 37x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 4
+  jobs 991004c7 ba965f55 5f4a39a7 16b10b97
+case 0x102 [256, 512] number read units 1 Off
+  out 256x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 2
+  jobs d2385e88 1fdafaba
+case 0x102 [256, 512] number read units 5 Captured
+  out 256x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 5
+  jobs e0d783ac 47d08f5b 218c312c a3bafa63 b1764528
+case 0x102 [256, 512] number read units 4 Fresh
+  out 256x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 4
+  jobs 80586d61 1cad7b0f ad332e3f 7d99f963
 case 0x1f1 s 0.0/0.0 [[1, 2048]] units 1 Fresh twin true
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [37440, 37440, 37440, 37440, 37440, 37440, 37440, 37440]] jobs 2
   jobs de3e28da 1e4cb2e2

@@ -72,24 +72,43 @@ the traces.
 ### Training
 
 ```rust
-let (step, first_loss) = TracedTrainingStep::capture(&[&x, &y], || (loss, vec![(new_param, old_param), ..]))?;
-let timing = step.step(vec![InputPayload::F32(x), InputPayload::Bits(y)])?;
-// timing.loss, .write_inputs, .replay, .read_loss
+let state = Trained::new(model, optim); // tt_mnist::trace: any Burn module and optimizer
+let mut run = TracedTrainingStep::new(&[&x, &y], state, |s, inputs, step| {
+    let loss = loss_of(&s.model, inputs);
+    let grads = GradientsParams::from_grads(loss.backward(), &s.model);
+    s.model = s.optim.step(rate(step), s.model.clone(), grads);
+    primitive_float(loss)
+})?;
+let loss = run.step(vec![InputPayload::F32(x), InputPayload::Bits(y)])?.loss;
+let trained = run.state(); // the model and the optimizer after the last step
 ```
 
-- Forward, backward, the optimizer and a `copy_into` of each new parameter over the old one are one trace, so a replay
-  updates the parameters where they lie. `tt_mnist::trace::{ensure_resident, collect_parameter_updates}` produce the
-  pairs for any Burn module; `crates/tt-mnist` is the worked example (`--eager` turns its tracing off).
-- Parameters must be resident before the capture, and must not be transposed views.
-- **Only an optimizer that carries nothing from one step to the next is right in it: SGD without momentum, at one
-  learning rate.** Everything the step does not return as a pair is, in every replay, what it was in the captured step:
-  - the learning rate, and any other number the host computes for the step, such as Adam's bias corrections;
-  - the optimizer's state: a momentum, Adam's moments. Each replay reads the captured step's and none is written back.
+The closure takes the state one step on. It runs on the host for **every** step, but once there is a capture its
+operations are only noted: written down, compared with the captured step, and not computed. A replay is started only for a
+step that is still the captured one.
 
-  So traced momentum SGD, Adam and AdamW, and any learning-rate schedule, train wrongly, and nothing refuses them. The
-  captured loss and the first replay's are right; the first replay's update uses the captured step's moments again, so
-  every loss after it is wrong. Returning the parameters as pairs does not carry the moments, and the helpers above
-  collect the parameters only. Train with these eagerly.
+- **The first steps run op by op.** Step 0 does; from step 1 on the step is noted too, and once two steps in a row are the
+  same but for their numbers, the second is captured. A step that is another each time is refused after five.
+- **Numbers may change from step to step:** a learning rate, a loss scale, Adam's bias corrections, whether the closure or
+  the optimizer computes them. A number that was the same in every step noted is built into the capture. Each of the others
+  is written to the card before the replay, all in one transfer, and the operations read it there (`Session::numbers`).
+  Only a sum, a product and a quotient with a number can read one. Any other parameter is part of the step.
+- **The state is whatever the step carries on** (`StepState`): the parameters, the optimizer's moments, running statistics.
+  Every tensor of it that the step changes is written back at the end of the replay, all in one operation, and `state()`
+  has the card's own buffers with what the optimizer counts on the host. A record of it is a checkpoint like an eager
+  run's.
+- **A step that a replay would get wrong is refused** before it runs (`TtError::StepChanged`), and the state stays as it
+  was: another operation, shape or operand, another value of a number that is built in, a tensor made on the host with other
+  values. `capture_again()` drops the capture, and the next step is captured anew, with the numbers that moved read from the
+  card.
+- **It cannot** read a result on the host inside the step, draw random numbers (dropout), or run on a device of several
+  cards. Each is refused by name.
+- **A tensor taken from the state holds until the next step.** That step writes over it, and a later read is an error, not
+  the newer value. A view of a state tensor that is still held refuses the step. Read what is to last to the host.
+- `start` queues a step without waiting for its loss (`StartedStep::wait`), so the host notes a step while the card runs
+  the one before. Noting costs the host about as much as building the step's operations, without planning or queueing
+  them; `StepTiming::note` has the time.
+- `crates/tt-mnist` is the worked example (`--adam` for changing numbers and moments, `--eager` to turn tracing off).
 - **A replay finds the padding it relies on.** An operation that took a parameter's padding to be zero at the capture
   takes it so in every replay. Where one did, the write-back zeroes the padding of the edge tiles as it copies; so does
   every other write into a buffer a trace reads: a state's, a weight's (`overwrite`), an input sent from another card
@@ -97,7 +116,9 @@ let timing = step.step(vec![InputPayload::F32(x), InputPayload::Bits(y)])?;
 - A training capture keeps nothing derived from a parameter (a kept transpose, relaid convolution weights): a later
   replay writes the parameter and would read the copy stale. A data-parallel step split over several traces uses
   `capture_training` for the same reason.
-- The loss is read after the replay. Reading it inside the closure is a download, which a capture refuses.
+- A data-parallel step over traces (`capture_training`, `GroupTrace`) notes nothing: a number that changes, or an
+  optimizer's state that is not among the pairs it is given, stays what it was in the captured step, and nothing refuses
+  it. SGD without momentum at one learning rate is right in it.
 
 ## What a capture refuses
 
@@ -117,7 +138,8 @@ A refused capture is ended cleanly and the attachment stays usable. The other `T
 
 A trace is a fixed graph: shapes, scalars, the contract and anything the host decided during the capture are
 constants. Work that depends on data has to be expressed as data (indices in tensors, masks, `*_routed` and
-`*_grouped` ops), or as one trace a shape.
+`*_grouped` ops), or as one trace a shape. Below Burn, `Session::eltwise_with_number` reads its number from a tensor that is
+written before a replay; Burn's scalar ops build theirs in.
 
 ## What a trace holds
 
@@ -202,8 +224,8 @@ posted BAR writes, about 0.9 us each, so a 120-unit replay takes ~0.1 ms to issu
 traces. burn-tt syncs before writing inputs and after each replay.
 
 **Failure.** A unit's error resets the movers and roles concerned. The session's epoch moves on, every trace captured
-before it is `Stale`, and its GDDR is returned when it is released. `Session::broken` says why a session refuses all
-work if the recovery itself did not take; only a card reset clears that. A server should then rebuild its traces or
+before it is `Stale`, and its GDDR is returned when it is released. If the recovery itself did not take, the
+session refuses all work and says why; only a card reset clears that. A server should then rebuild its traces or
 exit.
 
 **Two sessions on one thread** (a mesh pair): the L1 arena and the residency plan's position are the thread's, so the

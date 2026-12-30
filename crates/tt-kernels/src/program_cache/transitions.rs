@@ -232,6 +232,7 @@ impl ProgramCache {
         let before: HashMap<u64, u64> = self.resident.iter().map(|r| (r.at, r.last_use)).collect();
         let mut end = ProgramCache {
             log: None,
+            least_used: Vec::new(),
             ..t.end.clone()
         };
         for r in &mut end.resident {

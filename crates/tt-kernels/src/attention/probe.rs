@@ -1,17 +1,63 @@
 //! What a gate or a probe may leave out of an attention job, or cap: process-wide, results mostly wrong.
 
-/// Which of a job's seven kernels run ([`probe_stages`]): bit `s` for kernel `s`.
+/// Which of a job's kernels run ([`probe_stages`]): bit `s` for kernel `s`.
 pub(super) static PROBE_STAGES: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(u32::MAX);
 
-/// Run only the kernels whose bit is set in `mask` (`qk`, scale and mask, maximum, `SUB_EXP`,
-/// sum, `DIV`, `pv`: bits 0-6), the reads and writes kept, so a probe can time each: the result
-/// is then wrong. The job's reads go with the first kernel kept and its writes with the last, so
-/// `qk` may be left out too (the reads alone beside one small kernel); a mask with none of the
-/// seven keeps `qk`. For `silicon_probe_attention_rows` only.
+/// The seven kernels of a job whose softmax clamps (`Softmax::Clamped`), in order.
 #[doc(hidden)]
-pub fn probe_stages(mask: u32) {
-    let mask = if mask & 0x7f == 0 { mask | 1 } else { mask };
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// `q k^T`.
+    Scores,
+    /// The scale and the mask.
+    ScaleMask,
+    Max,
+    SubExp,
+    Sum,
+    Div,
+    /// `p v`.
+    Context,
+}
+
+impl Stage {
+    pub const ALL: [Stage; 7] = [
+        Stage::Scores,
+        Stage::ScaleMask,
+        Stage::Max,
+        Stage::SubExp,
+        Stage::Sum,
+        Stage::Div,
+        Stage::Context,
+    ];
+
+    fn bit(self) -> u32 {
+        1 << self as u32
+    }
+}
+
+/// The kernels a job runs under [`probe_stages`].
+#[doc(hidden)]
+#[derive(Copy, Clone, Debug)]
+pub enum Stages<'a> {
+    All,
+    Without(Stage),
+    /// These alone, of which there must be one.
+    Only(&'a [Stage]),
+}
+
+/// Run only the kernels `kept`, the reads and writes kept, so a probe can time each: the result
+/// is then wrong. The job's reads go with the first kernel kept and its writes with the last, so
+/// [`Stage::Scores`] may be left out too (the reads alone beside one small kernel). For
+/// `silicon_probe_attention_rows` only.
+#[doc(hidden)]
+pub fn probe_stages(kept: Stages<'_>) {
+    let mask = match kept {
+        Stages::All => u32::MAX,
+        Stages::Without(stage) => !stage.bit(),
+        Stages::Only(stages) => stages.iter().fold(0, |mask, s| mask | s.bit()),
+    };
+    assert_ne!(mask, 0, "a job runs a kernel");
     PROBE_STAGES.store(mask, std::sync::atomic::Ordering::SeqCst);
 }
 

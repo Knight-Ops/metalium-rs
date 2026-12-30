@@ -1,144 +1,392 @@
-//! [`TracedTrainingStep`]: a training step whose replays write the parameters in place.
+//! [`TracedTrainingStep`]: a training step replayed on the card, its numbers and its state carried from step
+//! to step.
+//!
+//! The step is a closure that takes the state (a model and its optimizer, say) one step on. It runs on the
+//! host for every step. For the first steps its ops run on the card one by one. Then it is captured, and from
+//! there on it is only noted ([`crate::server::note`]): the note gives the numbers that this step computes with,
+//! which are written to the card, and shows that the step is still the captured one, which is then replayed.
+//!
+//! **Numbers.** An optimizer's formulas hold numbers that change from step to step: the learning rate, Adam's
+//! bias corrections, a loss scale. Numbers that were the same in every step noted so far are built into the
+//! capture. Each of the others is a slot in one small tensor that the ops read; numbers that changed alike share
+//! one.
+//!
+//! **State.** A replay leaves the new state in the buffers of the old one. The state that the noted step made is
+//! then given these buffers, so [`TracedTrainingStep::state`] is the real state: its tensors are the card's, and
+//! what an optimizer counts on the host is right.
+//!
+//! **What a replay cannot do is refused.** Before each replay the note is compared with the capture's: the ops,
+//! their shapes and parameters, where every operand comes from, and every number that has no slot.
+
+mod state;
+
+pub(crate) use state::listed;
+pub use state::{tensors_read_by, StepState};
+
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::Capturing;
+use burn_backend::TensorMetadata;
+
 use crate::error::TtError;
-use crate::server::{self, BufferId, EngineTrace};
-use crate::tensor::TtTensor;
+use crate::server::note::{self, Answers, Noted, Token};
+use crate::server::{self, BufferId, EngineTrace, InputPayload, OutputKind};
+use crate::tensor::{Buffer, DramRef, TtTensor};
 use crate::TtDevice;
 
-/// Detailed timing breakdown of a traced training step.
+/// Steps run op by op before the step has to be one that can be captured.
+const EAGER_STEPS: usize = 5;
+
+/// How a step ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StepKind {
+    /// Its ops one by one.
+    #[default]
+    Eager,
+    /// As the capture's first run.
+    Captured,
+    /// From the capture.
+    Replayed,
+}
+
+/// A step's loss, and where its time went.
 #[derive(Clone, Debug, Default)]
 pub struct StepTiming {
     pub loss: f32,
-    pub write_inputs: std::time::Duration,
-    pub replay: std::time::Duration,
-    pub read_loss: std::time::Duration,
+    pub kind: StepKind,
+    /// Running the closure for its numbers and comparing it with the capture, on the host.
+    pub note: Duration,
+    pub write_inputs: Duration,
+    pub replay: Duration,
+    pub read_loss: Duration,
 }
 
-/// A captured training step trace with automated in-place parameter writeback.
+/// A training step on its way ([`TracedTrainingStep::start`]).
+#[must_use = "a step that failed says so here"]
+pub struct StartedStep {
+    done: server::Reply<Result<StepTiming, TtError>>,
+    kind: StepKind,
+    note: Duration,
+}
+
+impl StartedStep {
+    /// Wait for the step: its loss, or why it failed.
+    pub fn wait(self) -> Result<StepTiming, TtError> {
+        let timing = self.done.wait()??;
+        Ok(StepTiming {
+            kind: self.kind,
+            note: self.note,
+            ..timing
+        })
+    }
+}
+
+/// A training step that is captured once and replayed. See the module's documentation.
 ///
-/// Packages forward pass, loss calculation, backward pass, optimizer parameter
-/// updates, and parameter buffer writebacks into a single hardware command
-/// stream. On replay, the host only streams new batch inputs and calls `Session::replay`.
-#[derive(Debug)]
-pub struct TracedTrainingStep {
+/// ```ignore
+/// let mut run = TracedTrainingStep::new(&inputs, Trained { model, optim }, |s, inputs, step| {
+///     let loss = loss_of(&s.model, inputs);
+///     let grads = GradientsParams::from_grads(loss.backward(), &s.model);
+///     s.model = s.optim.step(schedule(step), s.model.clone(), grads);
+///     primitive_float(loss)
+/// })?;
+/// for batch in batches {
+///     let loss = run.step(batch)?.loss;
+/// }
+/// let trained = run.state();
+/// ```
+pub struct TracedTrainingStep<S, F> {
     device: TtDevice,
-    id: EngineTrace,
-    inputs: Vec<BufferId>,
-    loss: BufferId,
-    _held: Vec<TtTensor>,
+    /// Over the caller's buffers, with no copy on the host: each step writes them.
+    inputs: Vec<TtTensor>,
+    state: S,
+    step: F,
+    /// Steps taken.
+    taken: usize,
+    /// Steps taken op by op since there was last a capture.
+    eager: usize,
+    answers: Answers,
+    /// The step last noted.
+    last: Option<Rc<Noted>>,
+    /// The numbers of the noted steps that were `last` but for them, each with the count of steps before it.
+    seen: Vec<(usize, Vec<u32>)>,
+    capture: Option<Captured>,
 }
 
-impl TracedTrainingStep {
-    /// Capture a training step.
+/// A captured step.
+struct Captured {
+    device: TtDevice,
+    trace: EngineTrace,
+    noted: Rc<Noted>,
+    loss: TtTensor,
+    /// The slot of each of the step's numbers; `None` for one that is built in.
+    slots: Vec<Option<usize>>,
+    /// The tensor that holds the slots, if there are any.
+    numbers: Option<Arc<Buffer>>,
+    /// The state's tensors that the step changes, by index, each with the capture's own name for its buffer.
+    changed: Vec<(usize, Arc<Buffer>)>,
+}
+
+impl Captured {
+    /// The value of each slot in a step with `numbers`; an error if a number that is built in has moved, or two
+    /// that share a slot have parted.
+    fn slot_values(&self, now: &Noted) -> Result<Vec<f32>, String> {
+        let count = self.slots.iter().flatten().max().map_or(0, |m| m + 1);
+        let mut values = vec![None; count];
+        for (i, (slot, n)) in self.slots.iter().zip(&now.numbers).enumerate() {
+            let built_in = self.noted.numbers[i].bits;
+            let expected = match slot {
+                Some(s) => *values[*s].get_or_insert(n.bits),
+                None => built_in,
+            };
+            if expected != n.bits {
+                let what = match slot {
+                    Some(_) => "shared its number with other ops, whose number is now",
+                    None => "has its number built into the capture,",
+                };
+                return Err(format!(
+                    "{} {what} {:?}, and computes with {:?}",
+                    now.name(n.op),
+                    f32::from_bits(expected),
+                    f32::from_bits(n.bits)
+                ));
+            }
+        }
+        let bits = values.into_iter().map(Option::unwrap_or_default);
+        Ok(bits.map(f32::from_bits).collect())
+    }
+}
+
+impl Drop for Captured {
+    fn drop(&mut self) {
+        let id = self.trace;
+        // A drop never opens a card, and never panics: a detached device has nothing left to release.
+        server::run_if_attached(self.device, move |e, _| e.release_trace(id));
+    }
+}
+
+/// For every number of a step, its slot: numbers that were the same in all of `seen` have none, and those that
+/// changed alike share one.
+fn slots_of(seen: &[(usize, Vec<u32>)]) -> Vec<Option<usize>> {
+    let Some((_, last)) = seen.last() else {
+        return Vec::new();
+    };
+    let mut slots: HashMap<Vec<u32>, usize> = HashMap::new();
+    let slot = |i: usize| {
+        let values: Vec<u32> = seen.iter().map(|(_, step)| step[i]).collect();
+        let changed = values.iter().any(|v| *v != values[0]);
+        changed.then(|| {
+            let next = slots.len();
+            *slots.entry(values).or_insert(next)
+        })
+    };
+    (0..last.len()).map(slot).collect()
+}
+
+/// A step noted: what it did, and the state it leaves, whose changed tensors have no buffer yet.
+struct NotedStep<S> {
+    noted: Rc<Noted>,
+    state: S,
+    before: Vec<TtTensor>,
+    after: Vec<TtTensor>,
+}
+
+/// The buffer of a tensor that has one.
+fn buffer_of(t: &TtTensor) -> Option<BufferId> {
+    t.on_card().map(|d| d.buffer.id)
+}
+
+/// A tensor of `noted.left`: the loss, then the state's.
+const LOSS: usize = 0;
+
+impl<S> NotedStep<S> {
+    /// Where the state's tensor `i` comes from.
+    fn token(&self, i: usize) -> Token {
+        self.noted.left[LOSS + 1 + i]
+    }
+
+    /// The state's tensors that the step changes, by index, each buffer once; or why no replay could leave them
+    /// in the buffers they had.
+    fn changed(&self) -> Result<Vec<usize>, String> {
+        if self.before.len() != self.after.len() {
+            return Err(format!(
+                "the state has {} tensors after it and {} before",
+                self.after.len(),
+                self.before.len()
+            ));
+        }
+        let mut into: HashMap<Token, BufferId> = HashMap::new();
+        let mut from: HashMap<BufferId, usize> = HashMap::new();
+        let mut kept = Vec::new();
+        let mut changed = Vec::new();
+        for i in 0..self.before.len() {
+            let old = self.before[i].on_card();
+            let token = self.token(i);
+            if self.before[i].is_same_as(&self.after[i]) {
+                kept.extend(old.map(|d| (i, d.buffer.root().id)));
+                continue;
+            }
+            let Some(old) = old else {
+                return Err(format!("tensor {i} of the state was not on the card"));
+            };
+            if !matches!(token, Token::Result(_)) {
+                return Err(format!("tensor {i} of the state becomes {token}"));
+            }
+            let id = old.buffer.id;
+            let first = !into.contains_key(&token) && !from.contains_key(&id);
+            if !first && into.get(&token) != Some(&id) {
+                return Err(format!(
+                    "tensor {i} of the state is one with another, and not before or after"
+                ));
+            }
+            into.insert(token, id);
+            from.insert(id, i);
+            self.fits(i)?;
+            if first {
+                changed.push(i);
+            }
+        }
+        match kept.iter().find(|(_, root)| from.contains_key(root)) {
+            Some((i, root)) => Err(format!(
+                "tensor {i} of the state stays, and is in the buffer of tensor {}, which does not",
+                from[root]
+            )),
+            None => Ok(changed),
+        }
+    }
+
+    /// Whether the new values of the state's tensor `i` can lie where the old ones do.
+    fn fits(&self, i: usize) -> Result<(), String> {
+        let (Some(old), Some(new)) = (self.before[i].on_card(), self.after[i].on_card()) else {
+            return Err(format!("tensor {i} of the state is not on the card"));
+        };
+        let laid = |d: &DramRef| (d.transposed, d.buffer.rows, d.buffer.cols, d.buffer.storage);
+        if laid(old) != laid(new) || !self.before[i].is_like(&self.after[i]) {
+            return Err(format!(
+                "tensor {i} of the state changes its shape or its layout"
+            ));
+        }
+        if old.buffer.parent.is_some() {
+            return Err(format!("tensor {i} of the state is a view of another"));
+        }
+        self.before[i].forget_derived();
+        match Arc::strong_count(&old.buffer) {
+            1 => Ok(()),
+            _ => Err(format!(
+                "a view of tensor {i} of the state is kept outside the step, which would see the next step's values"
+            )),
+        }
+    }
+
+    /// The new names of the tensors `changed`, each with the capture's for the buffer it is given.
+    fn names(&self, changed: &[(usize, Arc<Buffer>)]) -> Vec<(BufferId, BufferId)> {
+        let id = |i: &usize| buffer_of(&self.after[*i]);
+        let named = changed
+            .iter()
+            .filter_map(|(i, held)| Some((id(i)?, held.id)));
+        named.collect()
+    }
+}
+
+/// `t` as an input of a traced step: over its own buffer, with no copy on the host, which the first step's data
+/// would leave behind.
+fn on_card_alone(t: &TtTensor, device: TtDevice) -> Result<TtTensor, TtError> {
+    if t.device != device {
+        return Err(TtError::Device(
+            "all trace inputs must belong to the same device".into(),
+        ));
+    }
+    if !t.is_storable() || t.storage_format() != crate::storage::StorageFormat::F32 {
+        return Err(TtError::Device(
+            "a trace input must be a storable tensor".into(),
+        ));
+    }
+    let d = t.to_dram();
+    if d.transposed || d.buffer.parent.is_some() {
+        return Err(TtError::Device(
+            "a trace input must own its buffer: not a transposed or row view".into(),
+        ));
+    }
+    server::written_in_place(d.buffer.id);
+    Ok(TtTensor::on_device(d.clone(), t.shape(), t.dtype(), device))
+}
+
+impl<S, F> TracedTrainingStep<S, F>
+where
+    S: StepState,
+    F: FnMut(&mut S, &[TtTensor], usize) -> TtTensor,
+{
+    /// A training step that has not run yet: `step` takes `state` one step on, from `inputs` and the count of the
+    /// steps before it, and returns the loss.
     ///
-    /// `inputs`: batch input tensors resident on the device.
-    /// `f`: training step closure returning `(loss, updates)`, where `updates`
-    /// contains `(new_param, orig_param)` pairs. An on-device `copy_into`
-    /// is recorded for every pair before ending capture, ensuring hardware
-    /// replays update the original parameter buffers in-place.
-    pub fn capture(
-        inputs: &[&TtTensor],
-        f: impl FnOnce() -> (TtTensor, Vec<(TtTensor, TtTensor)>),
-    ) -> Result<(Self, f32), TtError> {
-        let Some(first_in) = inputs.first() else {
+    /// `inputs` are resident tensors that own their buffers, of the shapes that [`TracedTrainingStep::step`] is
+    /// given data for; each step writes its data over them.
+    ///
+    /// `step` depends on nothing but its arguments and what the caller sets between steps (a rate that follows
+    /// the last loss). It runs once for a replayed step and up to twice for another, so what it counts itself
+    /// belongs in the state. What it makes on the host is the same in every step (a mask), it reads nothing back
+    /// there, and it draws no random numbers.
+    pub fn new(inputs: &[&TtTensor], state: S, step: F) -> Result<Self, TtError> {
+        let Some(first) = inputs.first() else {
             return Err(TtError::Device(
                 "a training trace needs at least one input tensor".into(),
             ));
         };
-        let device = first_in.device;
-        let mut in_ids = Vec::with_capacity(inputs.len());
-        for &inp in inputs {
-            if inp.device != device {
-                return Err(TtError::Device(
-                    "all trace inputs must belong to the same device".into(),
-                ));
-            }
-            if !inp.is_storable() || inp.storage_format() != crate::storage::StorageFormat::F32 {
-                return Err(TtError::Device(
-                    "a trace input must be a storable tensor".into(),
-                ));
-            }
-            let d = inp.to_dram();
-            if d.transposed || d.buffer.parent.is_some() {
-                return Err(TtError::Device(
-                    "a trace input must own its buffer: not a transposed or row view".into(),
-                ));
-            }
-            in_ids.push(d.buffer.id);
-            // Each replay writes it.
-            server::written_in_place(d.buffer.id);
-        }
-
-        server::run(device, |e, _| e.begin_trace())?;
-        let mut guard = Capturing::new(device, true);
-
-        let (loss, updates) = f();
-
-        if loss.device != device {
-            return Err(TtError::Device(
-                "the loss tensor must belong to the trace device".into(),
+        let device = first.device;
+        if server::cards(device) != 1 || server::on_a_mesh(device) {
+            return Err(TtError::unsupported(
+                "a traced training step on a device of more than one card",
             ));
         }
-        let loss_dram = loss.dram().ok_or_else(|| {
-            TtError::Device("the loss tensor must be computed on the device".into())
-        })?;
-        if loss_dram.transposed {
-            return Err(TtError::Device(
-                "the loss tensor cannot be transposed".into(),
-            ));
-        }
-        let loss_id = loss_dram.buffer.id;
-
-        // Perform in-place copy_into for every parameter update before ending trace!
-        let mut held_params = Vec::with_capacity(updates.len() * 2);
-        for (new_param, orig_param) in updates {
-            if new_param.device != device || orig_param.device != device {
-                return Err(TtError::Device(
-                    "parameter update tensors must belong to the trace device".into(),
-                ));
-            }
-            let new_d = new_param.to_dram();
-            let orig_d = orig_param.to_dram();
-            if new_d.transposed || orig_d.transposed {
-                return Err(TtError::Device(
-                    "parameter tensors cannot be transposed views for copy_into".into(),
-                ));
-            }
-            let (new_id, orig_id) = (new_d.buffer.id, orig_d.buffer.id);
-            server::copy_into(device, new_id, orig_id)?;
-            held_params.push(new_param);
-            held_params.push(orig_param);
-        }
-
-        guard.open = false;
-        let id = server::run(device, |e, _| e.end_trace())?;
-
-        // Download step 0 loss scalar
-        let first_loss_data = server::run(device, move |e, ids| e.download(ids.get(loss_id)?))?;
-        let first_loss = *first_loss_data.first().unwrap_or(&f32::NAN);
-
-        let mut held = Vec::with_capacity(inputs.len() + 1 + held_params.len());
-        for inp in inputs {
-            held.push((*inp).clone());
-        }
-        held.push(loss);
-        held.extend(held_params);
-
-        Ok((
-            TracedTrainingStep {
-                device,
-                id,
-                inputs: in_ids,
-                loss: loss_id,
-                _held: held,
-            },
-            first_loss,
-        ))
+        let inputs = inputs.iter().map(|t| on_card_alone(t, device));
+        Ok(TracedTrainingStep {
+            device,
+            inputs: inputs.collect::<Result<_, _>>()?,
+            state,
+            step,
+            taken: 0,
+            eager: 0,
+            answers: server::run(device, |e, _| Answers::of(e)),
+            last: None,
+            seen: Vec::new(),
+            capture: None,
+        })
     }
 
-    /// Replay the entire training step with new batch inputs.
-    pub fn step(&self, inputs: Vec<server::InputPayload>) -> Result<StepTiming, TtError> {
+    /// The state after the steps taken so far. Its tensors are the card's own, which the next step writes over. A
+    /// tensor of it that is kept past that is refused where it is next read: read what is to last to the host (a
+    /// record does), or compute a copy.
+    pub fn state(&self) -> &S {
+        &self.state
+    }
+
+    /// The state, with the trace given back.
+    pub fn into_state(self) -> S {
+        self.state
+    }
+
+    /// Give the capture back, so that the next step is a new one: after a step that
+    /// [`TracedTrainingStep::step`] refused with [`TtError::StepChanged`]. The numbers that had moved have slots
+    /// in it.
+    pub fn capture_again(&mut self) {
+        self.capture = None;
+        self.eager = 0;
+    }
+
+    /// Take one step with `inputs`, one for each input, and wait for it.
+    ///
+    /// A step that is refused ([`TtError::StepChanged`], or one that cannot be traced) has not run, and the state
+    /// is as it was.
+    pub fn step(&mut self, inputs: Vec<InputPayload>) -> Result<StepTiming, TtError> {
+        self.start(inputs)?.wait()
+    }
+
+    /// [`TracedTrainingStep::step`] without the wait: a replay goes on while the host prepares the next step, and
+    /// notes it.
+    pub fn start(&mut self, inputs: Vec<InputPayload>) -> Result<StartedStep, TtError> {
         if inputs.len() != self.inputs.len() {
             return Err(TtError::Device(format!(
                 "expected {} inputs, got {}",
@@ -146,30 +394,253 @@ impl TracedTrainingStep {
                 inputs.len()
             )));
         }
-        let in_pairs: Vec<(BufferId, server::InputPayload)> =
-            self.inputs.iter().copied().zip(inputs).collect();
-        let out_pairs = vec![(self.loss, server::OutputKind::F32)];
-        let run = server::run_generic_trace(self.device, self.id, in_pairs, out_pairs)?;
-        let loss = run
-            .outputs
-            .first()
-            .and_then(|p| p.as_f32())
-            .and_then(|v| v.first().copied())
-            .unwrap_or(f32::NAN);
-        Ok(StepTiming {
-            loss,
-            write_inputs: run.write,
-            replay: run.replay,
-            read_loss: run.read,
+        let ids = self.inputs.iter().filter_map(buffer_of);
+        let inputs: Vec<(BufferId, InputPayload)> = ids.zip(inputs).collect();
+        match self.capture.is_some() {
+            true => self.replay(inputs),
+            false => self.first_steps(inputs),
+        }
+    }
+
+    /// Run the step on a copy of the state, on the host alone.
+    fn note(&mut self) -> Result<NotedStep<S>, TtError> {
+        let before = self.state.tensors();
+        // Of two that are one, the first names it.
+        let state = before.iter().enumerate().rev();
+        let known = state
+            .filter_map(|(i, t)| Some((buffer_of(t)?, Token::State(i))))
+            .chain(
+                self.inputs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, t)| Some((buffer_of(t)?, Token::Input(i)))),
+            );
+        let open = note::note(self.device, known, self.answers)?;
+        let _training = Capturing::noting(self.device);
+        let mut state = self.state.clone();
+        let loss = (self.step)(&mut state, &self.inputs, self.taken);
+        let after = state.tensors();
+        let left = left_by(&loss, &before, &after);
+        open.left(left);
+        let noted = open.noted()?;
+        if !matches!(noted.left[LOSS], Token::Result(_)) || OutputKind::of(&loss) != OutputKind::F32
+        {
+            return Err(TtError::Device(
+                "a training step's loss must be a float tensor that the step computes".into(),
+            ));
+        }
+        Ok(NotedStep {
+            noted: Rc::new(noted),
+            state,
+            before,
+            after,
+        })
+    }
+
+    /// Keep what `now` computes with. The same step noted twice counts once.
+    fn saw(&mut self, now: &Rc<Noted>) {
+        if self
+            .last
+            .as_ref()
+            .is_none_or(|last| last.differs(now).is_some())
+        {
+            self.seen.clear();
+        }
+        self.seen.retain(|(step, _)| *step != self.taken);
+        let bits = now.numbers.iter().map(|n| n.bits).collect();
+        self.seen.push((self.taken, bits));
+        self.last = Some(now.clone());
+    }
+
+    /// A step without a capture to replay: op by op, or as the capture once two steps were the same but for their
+    /// numbers.
+    fn first_steps(
+        &mut self,
+        inputs: Vec<(BufferId, InputPayload)>,
+    ) -> Result<StartedStep, TtError> {
+        let t0 = Instant::now();
+        // Not the first of all: it often is another than the rest (an optimizer has no moments yet), and it brings
+        // onto the card what the step keeps there.
+        let noted = match self.taken {
+            0 => None,
+            _ => Some(self.note()?),
+        };
+        let note = t0.elapsed();
+        let mut unsettled = "it was never noted".to_string();
+        let mut ready = None;
+        if let Some(now) = noted {
+            let other = self.last.as_ref().and_then(|last| last.differs(&now.noted));
+            self.saw(&now.noted);
+            match (other, now.changed()) {
+                (Some(how), _) | (None, Err(how)) => unsettled = how,
+                (None, Ok(changed)) if self.seen.len() > 1 => ready = Some((now, changed)),
+                (None, Ok(_)) => {}
+            }
+        }
+        if ready.is_none() && self.eager >= EAGER_STEPS {
+            return Err(TtError::Device(format!(
+                "a training step that is another each time cannot be traced: {unsettled}"
+            )));
+        }
+        let t1 = Instant::now();
+        server::try_run(self.device, move |e, ids| {
+            ids.healthy()?;
+            e.write_inputs(&server::inputs_known(ids, inputs)?)
+        })??;
+        let write_inputs = t1.elapsed();
+        let t2 = Instant::now();
+        let (loss, kind) = match ready {
+            Some((noted, changed)) => (self.captured(noted, changed)?, StepKind::Captured),
+            None => {
+                let mut state = self.state.clone();
+                let loss = (self.step)(&mut state, &self.inputs, self.taken);
+                self.state = state;
+                self.eager += 1;
+                self.taken += 1;
+                (loss, StepKind::Eager)
+            }
+        };
+        let id = loss.to_dram().buffer.id;
+        let done = server::ask(self.device, move |e, ids| {
+            ids.healthy()?;
+            let read = e.download(ids.get(id)?)?;
+            Ok(StepTiming {
+                loss: read.first().copied().unwrap_or(f32::NAN),
+                write_inputs,
+                replay: t2.elapsed(),
+                ..StepTiming::default()
+            })
+        })?;
+        Ok(StartedStep { done, kind, note })
+    }
+
+    /// Take the step `noted` and keep its ops as the capture, `changed` the state's tensors that it changes: the
+    /// loss.
+    fn captured(&mut self, noted: NotedStep<S>, changed: Vec<usize>) -> Result<TtTensor, TtError> {
+        let device = self.device;
+        let slots = slots_of(&self.seen);
+        let mut values = vec![0.0; slots.iter().flatten().max().map_or(0, |m| m + 1)];
+        for (slot, n) in slots.iter().zip(&noted.noted.numbers) {
+            if let Some(s) = slot {
+                values[*s] = f32::from_bits(n.bits);
+            }
+        }
+        let numbers = (!values.is_empty()).then(|| server::numbers(device, values));
+        let old = |i: usize| noted.before[i].on_card().map(|d| d.buffer.clone());
+        let held = changed.iter().filter_map(|&i| Some((i, old(i)?)));
+        let held = held.map(|(i, b)| Ok((i, server::named_again(&b)?)));
+        let changed = held.collect::<Result<Vec<(usize, Arc<Buffer>)>, TtError>>()?;
+
+        server::run(device, |e, _| e.begin_trace())?;
+        let mut guard = Capturing::new(device, true);
+        let numbers_id = numbers.as_ref().map(|n| n.id);
+        let open = note::follow(device, noted.noted.clone(), slots.clone(), numbers_id)?;
+        let mut state = self.state.clone();
+        let loss = (self.step)(&mut state, &self.inputs, self.taken);
+        let after = state.tensors();
+        left_by(&loss, &noted.before, &after);
+        open.followed()?;
+        let copies = changed
+            .iter()
+            .filter_map(|(i, held)| Some((buffer_of(&after[*i])?, held.id)));
+        server::copy_all_into(device, copies.collect())?;
+        // Inside the capture, as the rest of what it made: the trace has their GDDR, for its replays.
+        drop((state, after));
+        guard.open = false;
+        let ended = server::run(device, |e, _| e.end_trace());
+
+        // The capture's own run has written the state, whether there is a trace of it or not.
+        let names = noted.names(&changed);
+        let old = changed
+            .iter()
+            .filter_map(|(i, _)| buffer_of(&noted.before[*i]));
+        let old: Vec<BufferId> = old.collect();
+        server::run(device, move |_, ids| ids.renamed(&names, &old))?;
+        self.state = noted.state;
+        self.taken += 1;
+        self.capture = Some(Captured {
+            device,
+            trace: ended?,
+            noted: noted.noted,
+            loss: loss.clone(),
+            slots,
+            numbers,
+            changed,
+        });
+        Ok(loss)
+    }
+
+    /// Replay the capture for the next step, if that is still what the step does.
+    fn replay(&mut self, inputs: Vec<(BufferId, InputPayload)>) -> Result<StartedStep, TtError> {
+        let t0 = Instant::now();
+        let now = self.note()?;
+        let Some(capture) = &self.capture else {
+            unreachable!("`start` replays only with a capture");
+        };
+        let changed = capture.changed.iter().map(|(i, _)| *i);
+        let values = match capture.noted.differs(&now.noted) {
+            Some(how) => Err(how),
+            None => changed
+                .clone()
+                .try_for_each(|i| now.fits(i))
+                .and_then(|()| capture.slot_values(&now.noted)),
+        };
+        let values = match values {
+            Ok(values) => values,
+            Err(how) => {
+                self.saw(&now.noted);
+                return Err(TtError::StepChanged { how });
+            }
+        };
+        let note = t0.elapsed();
+        let names = now.names(&capture.changed);
+        let old: Vec<BufferId> = changed.filter_map(|i| buffer_of(&now.before[i])).collect();
+        let numbers = capture.numbers.as_ref().map(|n| n.id);
+        let (trace, loss) = (capture.trace, capture.loss.to_dram().buffer.id);
+        let done = server::ask(self.device, move |e, ids| {
+            ids.healthy()?;
+            ids.renamed(&names, &old)?;
+            let inputs = server::inputs_known(ids, inputs)?;
+            let out = [(ids.get(loss)?, OutputKind::F32)];
+            let mut run = || {
+                if let Some(n) = numbers {
+                    e.write_numbers(ids.get(n)?, &values)?;
+                }
+                e.run_generic_trace(trace, &inputs, &out)
+            };
+            let run = run().map_err(|cause| ids.state_lost(cause))?;
+            let loss = run
+                .outputs
+                .first()
+                .and_then(|p| p.as_f32()?.first().copied());
+            Ok(StepTiming {
+                loss: loss.unwrap_or(f32::NAN),
+                write_inputs: run.write,
+                replay: run.replay,
+                read_loss: run.read,
+                ..StepTiming::default()
+            })
+        })?;
+        self.state = now.state;
+        self.taken += 1;
+        Ok(StartedStep {
+            done,
+            kind: StepKind::Replayed,
+            note,
         })
     }
 }
 
-impl Drop for TracedTrainingStep {
-    fn drop(&mut self) {
-        let id = self.id;
-        // A drop never opens a card, and never panics: a detached device has
-        // nothing left to release.
-        server::run_if_attached(self.device, move |e, _| e.release_trace(id));
-    }
+/// The buffers of what a step leaves, `loss` first, then its state. Those of views are made here, as ops of the
+/// step.
+fn left_by(loss: &TtTensor, before: &[TtTensor], after: &[TtTensor]) -> Vec<BufferId> {
+    let of = |(i, t): (usize, &TtTensor)| match before.get(i) {
+        // Never on the card, if it has no buffer: a tensor that the step does not use.
+        Some(b) if b.is_same_as(t) => buffer_of(t).unwrap_or_default(),
+        _ => t.to_dram().buffer.id,
+    };
+    let loss = loss.to_dram().buffer.id;
+    std::iter::once(loss)
+        .chain(after.iter().enumerate().map(of))
+        .collect()
 }

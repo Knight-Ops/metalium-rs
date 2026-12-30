@@ -2,80 +2,51 @@
 
 use std::sync::Arc;
 
-use tt_isa::dm::{TILE_DATA, TILE_SLOT};
-use tt_isa::tile::L1Format;
+use tt_isa::dm::TILE_DATA;
 
-use super::online::{online_trim, OnlineTrim, ONLINE_STEPS};
-use super::plan::{bytes_needed, plan_slots};
+use super::online::{online_trim, OnlineTrim, TrimFault, ONLINE_STEPS};
+use super::plan::{bytes_needed, plan_slots, Slots};
 use super::{shape_error, Softmax};
-use crate::matmul::{self, Fidelity, LiveRows, OutputTile, SrcRoute, Staging};
+use crate::code::Code;
+use crate::job::slot;
+use crate::laid::{self, Elementwise, TakesB};
+use crate::matmul::{Arithmetic, KernelForm, LiveRows, OutputTile};
 use crate::memo::{Keep, KeptPrograms, Scalar};
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::{kind_sfpu, Broadcast};
 use crate::sfpu::reduce::{self, ReduceOp};
 use crate::sfpu::Scope;
-use crate::tensor::{Result, Step, TensorError};
+use crate::tensor::{Result, Step};
 
-/// What decides the kernels of a job of `heads` heads.
+/// What decides the kernels of a job of `heads` heads, beside the trim a gate may spoil
+/// ([`online_trim`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct JobKernels {
+pub(super) struct JobOf {
     /// The key's, the positions' and the values' tiles.
-    tiles: [usize; 3],
-    heads: usize,
-    rows: usize,
-    scale: Scalar,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    unpack_b: bool,
-    softmax: Softmax,
-    trim: OnlineTrim,
+    pub(super) tiles: [usize; 3],
+    pub(super) heads: usize,
+    /// The rows of each head's tile row that are queries.
+    pub(super) rows: usize,
+    pub(super) scale: Scalar,
+    pub(super) how: Arithmetic,
+    pub(super) unpack_b: bool,
+    pub(super) softmax: Softmax,
 }
 
 /// The kernels of a job of `heads` heads: they name only L1 addresses, so every job of
 /// every step with the same tiles, heads, rows and scale shares them.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn kernels(
-    tiles: [usize; 3],
-    heads: usize,
-    rows: usize,
-    scale: f32,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    unpack_b: bool,
-    softmax: Softmax,
-) -> Result<Arc<Vec<Step>>> {
-    static KEPT: KeptPrograms<JobKernels, Arc<Vec<Step>>> = KeptPrograms::new("attention kernels");
-    let job = JobKernels {
-        tiles,
-        heads,
-        rows,
-        scale: scale.into(),
-        route,
-        fidelity,
-        unpack_b,
-        softmax,
-        trim: online_trim(scale),
-    };
-    KEPT.get_or_try_build(job, (), |keep, job, ()| {
-        build_kernels(keep, job).map(Arc::new)
+pub(super) fn kernels(job: JobOf) -> Result<Arc<Vec<Step>>> {
+    static KEPT: KeptPrograms<(JobOf, OnlineTrim), Arc<Vec<Step>>> =
+        KeptPrograms::new("attention kernels");
+    let key = (job, online_trim(job.scale.get()));
+    KEPT.get_or_try_build(key, (), |keep, &(job, trim), ()| {
+        build_kernels(keep, &job, trim).map(Arc::new)
     })
 }
 
-fn build_kernels(keep: &Keep, job: &JobKernels) -> Result<Vec<Step>> {
-    let &JobKernels {
-        tiles: [kt, nt, dvt],
-        heads: g,
-        rows,
-        scale,
-        route,
-        fidelity,
-        unpack_b,
-        softmax,
-        trim,
-    } = job;
-    let scale = scale.get();
-    let kv_slot = route.b_slot();
-    let at = plan_slots([kt, nt, dvt], g, kv_slot, softmax)
+fn build_kernels(keep: &Keep, job: &JobOf, trim: OnlineTrim) -> Result<Vec<Step>> {
+    let kv_slot = job.how.route.b_slot();
+    let at = plan_slots(job.tiles, job.heads, kv_slot, job.softmax)
         .ok_or_else(|| shape_error("the job does not fit L1"))?;
     // The job's slots, up to its last: what the op reaches in `DATA` (`trace::OpRecord::l1_top`).
     // Its products' and reductions' own layouts note far less, and a busy unit's weight prefetch
@@ -83,532 +54,420 @@ fn build_kernels(keep: &Keep, job: &JobKernels) -> Result<Vec<Step>> {
     // out, a 1.7B step at 512 positions read `B` over its own `K` and `V` slots and chose other
     // tokens (found 2026-10-26, `silicon_bench_models::traced_generation`, 256-token prompt).
     crate::l1::note_planned_top(
-        crate::l1::arena().base + bytes_needed([kt, nt, dvt], g, kv_slot, softmax),
+        crate::l1::arena().base + bytes_needed(job.tiles, job.heads, kv_slot, job.softmax),
     );
-    let fmts = route.src_formats();
-    let live = LiveRows::for_rows(rows);
-    let slot = |base: u64, n: usize| base + n as u64 * TILE_SLOT;
-    let kv = |base: u64, n: usize| base + n as u64 * kv_slot;
-    let matmul_step = |outputs: Vec<OutputTile>, shape: [usize; 3], b_transposed: bool| {
-        let layout =
-            matmul::plan_layout_in(shape, L1Format::Fp32, Staging::Slots).map_err(shape_error)?;
-        let (roles, mop) = matmul::matmul_kernel_with(
-            &outputs,
-            layout.sems,
-            fmts,
-            fidelity,
-            false,
-            matmul::KernelForm {
-                b_transposed,
-                live,
-                ..matmul::KernelForm::PLAIN
-            },
-        );
-        Ok::<_, TensorError>(Step::Kernel {
-            programs: keep.plain(roles),
-            init: layout.init,
-            mop: Box::new(mop),
-            half: None,
-        })
-    };
-    // `S = q K^T`: head `i`'s output tile `j` accumulates `K` tile `kk` of its `q` row with its
-    // key tile `(kk, j)` of `K^T`, as `record::GATHER` lays them.
-    let qk = (0..g)
-        .flat_map(|i| {
-            (0..nt).map(move |j| OutputTile {
-                pairs: (0..kt)
-                    .map(|kk| (slot(at.q, i * kt + kk), kv(at.k, i * kt * nt + kk * nt + j)))
-                    .collect(),
-                out: slot(at.s, i * nt + j) + TILE_DATA,
-            })
-        })
-        .collect();
-    let qk = matmul_step(qk, [1, kt, g * nt], unpack_b)?;
-    // Over every head's `nt` scores in turn: a column (the maximum, the sum) one slot a head, the
-    // mask's run of `nt` the same for each.
-    let sfpu_step = |kind: u32, scalars: [f32; 2], bcast: Broadcast, a: u64, b: u64, out: u64| {
-        let (operands, code) =
-            crate::sfpu::ops::code_for_rows(kind, scalars, bcast, rows as u32)
-                .ok_or_else(|| shape_error(format!("no program for kind {kind:#x}")))?;
-        let planned = sk::plan_layout(g * nt, operands).map_err(shape_error)?;
-        let layout = sk::Layout {
-            tiles: g * nt,
-            a_at: a,
-            b_at: Some(b),
-            b_once: bcast == Broadcast::Col,
-            b_per: Some(nt),
-            c_at: None,
-            out_at: out,
-            sems: planned.sems,
-            init: planned.init,
+    let of = Builder { keep, job, at };
+    match job.softmax {
+        Softmax::Clamped => of.clamped(),
+        Softmax::BiasSink => of.with_sinks(),
+        Softmax::BiasPartials { row_mask, .. } => of.partials(mask_rows(row_mask)),
+        Softmax::Online { row_mask } => of.online(mask_rows(row_mask), trim),
+    }
+}
+
+/// How a mask of a row a query (`row_mask`), or of one row for all, meets the scores.
+fn mask_rows(row_mask: bool) -> Broadcast {
+    if row_mask {
+        Broadcast::None
+    } else {
+        Broadcast::Row
+    }
+}
+
+const NO_SCALARS: [f32; 2] = [0.0; 2];
+
+/// The steps the softmaxes are made of, over one job's slots.
+struct Builder<'a> {
+    keep: &'a Keep,
+    job: &'a JobOf,
+    at: Slots,
+}
+
+impl Builder<'_> {
+    /// What every step computes of a tile, unless it says otherwise: the heads' rows.
+    fn rows(&self) -> Scope {
+        Scope::rows(self.job.rows as u32)
+    }
+
+    fn product(
+        &self,
+        outputs: Vec<OutputTile>,
+        tiles: [usize; 3],
+        b_transposed: bool,
+    ) -> Result<Step> {
+        let form = KernelForm {
+            b_transposed,
+            live: LiveRows::for_rows(self.job.rows),
+            ..KernelForm::PLAIN
         };
-        let programs = keep.programs(sk::roles_code(&layout, operands, &code));
-        Ok::<_, TensorError>(Step::kernel(programs, layout.init, None))
-    };
-    // What every step computes of a tile: the head's rows.
-    let live_rows = Scope::rows(rows as u32);
-    // Any element-wise kind over `tiles` tiles of a job, computing `scope`: `a`, then `b` (a column held once where
-    // `bcast` is `Col`, an item's over each run of `per` tiles where given: `sk::Layout::b_per`) and `c` where the
-    // kind takes them.
-    let sfpu_over = |scope: Scope,
-                     kind: u32,
-                     scalars: [f32; 2],
-                     bcast: Broadcast,
-                     tiles: usize,
-                     [a, b, c]: [Option<u64>; 3],
-                     b_per: Option<usize>,
-                     out: u64| {
-        let (operands, code) = crate::sfpu::ops::code_over(kind, scalars, bcast, scope)
-            .ok_or_else(|| shape_error(format!("no program for kind {kind:#x}")))?;
-        let planned = sk::plan_layout(tiles, operands).map_err(shape_error)?;
-        let layout = sk::Layout {
-            tiles,
-            a_at: a.ok_or_else(|| shape_error("an element-wise step with no operand"))?,
-            b_at: b,
-            b_once: bcast == Broadcast::Col,
-            b_per,
-            c_at: c,
-            out_at: out,
-            sems: planned.sems,
-            init: planned.init,
-        };
-        let programs = keep.programs(sk::roles_code(&layout, operands, &code));
-        Ok::<_, TensorError>(Step::kernel(programs, layout.init, None))
-    };
-    // [`sfpu_over`] the head's rows, in a job of one head.
-    let sfpu_on =
-        |kind: u32,
-         scalars: [f32; 2],
-         bcast: Broadcast,
-         tiles: usize,
-         abc: [Option<u64>; 3],
-         out: u64| { sfpu_over(live_rows, kind, scalars, bcast, tiles, abc, None, out) };
-    // [`sfpu_over`] the head's rows, over runs of `per` tiles: a column a head where `bcast` is
-    // `Col`, else one run every head reads in turn.
-    let sfpu_per = |kind: u32,
-                    scalars: [f32; 2],
-                    bcast: Broadcast,
-                    tiles: usize,
-                    abc: [Option<u64>; 3],
-                    per: usize,
-                    out: u64| {
-        sfpu_over(live_rows, kind, scalars, bcast, tiles, abc, Some(per), out)
-    };
-    // An element-wise kernel of `operands` running `code` over `tiles` tiles: `b` held once (each
-    // item's, over runs of `per`, where `per` is given) or a tile each.
-    let kernel_of = |operands: sk::Operands,
-                     code: crate::code::Code,
-                     tiles: usize,
-                     [a, b, c]: [Option<u64>; 3],
-                     b_once: bool,
-                     b_per: Option<usize>,
-                     out: u64| {
-        let planned = sk::plan_layout(tiles, operands).map_err(shape_error)?;
-        let layout = sk::Layout {
-            tiles,
-            a_at: a.ok_or_else(|| shape_error("an element-wise step with no operand"))?,
-            b_at: b,
-            b_once,
-            b_per,
-            c_at: c,
-            out_at: out,
-            sems: planned.sems,
-            init: planned.init,
-        };
-        let programs = keep.programs(sk::roles_code(&layout, operands, &code));
-        Ok::<_, TensorError>(Step::kernel(programs, layout.init, None))
-    };
-    let program = |scope: Scope, kind: u32| {
-        crate::sfpu::ops::code_over(kind, [0.0, 0.0], Broadcast::None, scope)
-            .ok_or_else(|| shape_error(format!("no program for kind {kind:#x}")))
-    };
-    // A column step whose result is then copied from column 0 into every column
-    // ([`crate::sfpu::Program::broadcast_col0`], raw bits): a whole tile its readers need not
-    // broadcast again, tile by tile ([`OnlineTrim`]).
-    let col_whole = |scope: Scope, kind: u32, abc: [Option<u64>; 3], out: u64| {
-        let (operands, code) = program(scope, kind)?;
-        let mut p = crate::sfpu::Program::over(scope);
-        p.broadcast_col0(sk::OUT_ROW);
-        kernel_of(
-            operands,
-            code.then(p.finish_code()),
-            g,
-            abc,
-            false,
-            None,
-            out,
-        )
-    };
-    // The product of `a`, `tiles` of them a head, by its head's whole-tile `b` (from [`col_whole`]),
-    // held over the head's run; `per_item: false` (the trim's negative control) holds the first
-    // head's for every head.
-    let held = |scope: Scope, a: u64, b: u64, tiles: usize, per_item: bool, out: u64| {
-        let (operands, code) = program(scope, crate::kind::MUL)?;
-        kernel_of(
+        laid::product(self.keep, &outputs, tiles, self.job.how, form).map_err(shape_error)
+    }
+
+    /// The first tile of head `i`'s keys or values, of `tiles` a head: an online job's heads share one
+    /// block of them.
+    fn kv_from(&self, i: usize, tiles: usize) -> usize {
+        match self.job.softmax {
+            Softmax::Online { .. } => 0,
+            _ => i * tiles,
+        }
+    }
+
+    /// `S = q K^T` at `to`: head `i`'s output tile `j` accumulates `K` tile `kk` of its `q` row with its
+    /// key tile `(kk, j)` of `K^T`, as `record::GATHER` lays them.
+    fn scores(&self, to: u64) -> Result<Step> {
+        let [kt, nt, _] = self.job.tiles;
+        let (g, at, kv_slot) = (self.job.heads, &self.at, self.job.how.route.b_slot());
+        let mut outputs = Vec::with_capacity(g * nt);
+        for i in 0..g {
+            let keys = self.kv_from(i, kt * nt);
+            outputs.extend((0..nt).map(|j| {
+                OutputTile {
+                    pairs: (0..kt)
+                        .map(|kk| {
+                            let key = at.k + (keys + kk * nt + j) as u64 * kv_slot;
+                            (slot(at.q, i * kt + kk), key)
+                        })
+                        .collect(),
+                    out: slot(to, i * nt + j) + TILE_DATA,
+                }
+            }));
+        }
+        self.product(outputs, [1, kt, g * nt], self.job.unpack_b)
+    }
+
+    /// `O = P V`, `P` at `weights`: `K` tile `kk` of head `i`'s output tile `j` is its value tile
+    /// `(kk, j)`.
+    fn context(&self, weights: u64) -> Result<Step> {
+        let [_, nt, dvt] = self.job.tiles;
+        let (g, at, kv_slot) = (self.job.heads, &self.at, self.job.how.route.b_slot());
+        let mut outputs = Vec::with_capacity(g * dvt);
+        for i in 0..g {
+            let values = self.kv_from(i, nt * dvt);
+            outputs.extend((0..dvt).map(|j| {
+                OutputTile {
+                    pairs: (0..nt)
+                        .map(|kk| {
+                            let value = at.v + (values + kk * dvt + j) as u64 * kv_slot;
+                            (slot(weights, i * nt + kk), value)
+                        })
+                        .collect(),
+                    out: slot(at.o, i * dvt + j) + TILE_DATA,
+                }
+            }));
+        }
+        self.product(outputs, [1, nt, g * dvt], false)
+    }
+
+    /// `code` over `tiles` tiles: of one to three operands, `from` their first slots.
+    fn elementwise(
+        &self,
+        (operands, code): (sk::Operands, Code),
+        tiles: usize,
+        from: &[u64],
+        takes_b: TakesB,
+        out: u64,
+    ) -> Result<Step> {
+        let step = Elementwise {
             operands,
             code,
-            g * tiles,
-            [Some(a), Some(b), None],
-            true,
-            per_item.then_some(tiles),
+            tiles,
+            a: from[0],
+            b: from.get(1).copied(),
+            c: from.get(2).copied(),
             out,
-        )
-    };
-    // A head's `nt` scores into its own output slot.
-    let reduce_step = |op: ReduceOp, clamp: Option<f32>, input: u64, out: u64| {
-        let planned = reduce::plan_layout(g, nt).map_err(shape_error)?;
+            takes_b,
+        };
+        step.step(self.keep, None).map_err(shape_error)
+    }
+
+    /// Any kind over `tiles` tiles, computing the heads' rows.
+    fn each(
+        &self,
+        (kind, scalars): (u32, [f32; 2]),
+        bcast: Broadcast,
+        tiles: usize,
+        from: &[u64],
+        out: u64,
+    ) -> Result<Step> {
+        let code = laid::code_of(kind, scalars, bcast, self.rows()).map_err(shape_error)?;
+        self.elementwise(code, tiles, from, TakesB::of(bcast), out)
+    }
+
+    /// A kind over every head's `tiles` tiles in turn, computing `scope`: a column is one slot a head's,
+    /// any other `B` a run of `tiles` that every head reads (the mask).
+    fn each_head(
+        &self,
+        scope: Scope,
+        (kind, scalars): (u32, [f32; 2]),
+        bcast: Broadcast,
+        tiles: usize,
+        from: [u64; 2],
+        out: u64,
+    ) -> Result<Step> {
+        let code = laid::code_of(kind, scalars, bcast, scope).map_err(shape_error)?;
+        let takes_b = match bcast {
+            Broadcast::Col => TakesB::OneARun(tiles),
+            _ => TakesB::SameRun(tiles),
+        };
+        self.elementwise(code, self.job.heads * tiles, &from, takes_b, out)
+    }
+
+    /// A head's `nt` scores into its own output slot.
+    fn reduce(&self, op: ReduceOp, clamp: Option<f32>, from: u64, out: u64) -> Result<Step> {
+        let nt = self.job.tiles[1];
+        let planned = reduce::plan_layout(self.job.heads, nt).map_err(shape_error)?;
         let layout = reduce::Layout {
-            in_at: input,
+            in_at: from,
             out_at: out,
             ..planned
         };
         // Only the row groups of the head's rows: the reduction and its clamp leave the others.
-        let (inputs, mut fin) = reduce::math_programs_rows(op, nt, 32, rows as u32);
+        let (inputs, mut fin) = reduce::math_programs_rows(op, nt, 32, self.job.rows as u32);
         if let Some(clamp) = clamp {
             let clamp = crate::sfpu::ops::exact_in_place(
                 kind_sfpu::CLAMP_MIN,
                 [clamp, 0.0],
                 sk::OUT_ROW,
-                live_rows,
+                self.rows(),
             )
             .ok_or_else(|| shape_error("a reduction's clamp is no exact kind"))?;
             fin.extend(clamp);
         }
-        let programs = keep.plain(reduce::roles(&layout, &inputs, &fin));
-        Ok::<_, TensorError>(Step::kernel(programs, layout.init, None))
-    };
-    // `O = P V`: `P` is the division's output, `K` tile `kk` of head `i`'s output tile `j` its
-    // value tile `(kk, j)`.
-    let pv = (0..g)
-        .flat_map(|i| {
-            (0..dvt).map(move |j| OutputTile {
-                pairs: (0..nt)
-                    .map(|kk| {
-                        (
-                            slot(at.t, i * nt + kk),
-                            kv(at.v, i * nt * dvt + kk * dvt + j),
-                        )
-                    })
-                    .collect(),
-                out: slot(at.o, i * dvt + j) + TILE_DATA,
-            })
-        })
-        .collect();
-    let pv = matmul_step(pv, [1, nt, g * dvt], false)?;
-    if let Softmax::Online { row_mask } = softmax {
-        // [`ONLINE_STEPS`]' order: the block's part, each parity's combine, the state's start,
-        // each parity's result.
-        let mask_bcast = if row_mask {
-            Broadcast::None
-        } else {
-            Broadcast::Row
-        };
-        let none = None;
-        let gn = g * nt;
+        let programs = self.keep.plain(reduce::roles(&layout, &inputs, &fin));
+        Ok(Step::kernel(programs, layout.init, None))
+    }
+
+    /// [`Softmax::Clamped`]'s: the scores, scaled and masked, their maximum, exponentials, sum, quotient,
+    /// and the context.
+    fn clamped(&self) -> Result<Vec<Step>> {
+        let (at, nt, rows) = (&self.at, self.job.tiles[1], self.rows());
+        let scale_mask = (
+            kind_sfpu::SCALE_MASK_FILL,
+            [self.job.scale.get(), f32::NEG_INFINITY],
+        );
+        let (sub_exp, div) = (
+            (kind_sfpu::SUB_EXP, NO_SCALARS),
+            (kind_sfpu::DIV, NO_SCALARS),
+        );
+        let (row, col) = (Broadcast::Row, Broadcast::Col);
+        Ok(vec![
+            self.scores(at.s)?,
+            self.each_head(rows, scale_mask, row, nt, [at.s, at.mask], at.t)?,
+            self.reduce(ReduceOp::Max, Some(-f32::MAX), at.t, at.max)?,
+            self.each_head(rows, sub_exp, col, nt, [at.t, at.max], at.s)?,
+            self.reduce(ReduceOp::Sum, Some(f32::MIN_POSITIVE), at.s, at.sum)?,
+            self.each_head(rows, div, col, nt, [at.s, at.sum], at.t)?,
+            self.context(at.t)?,
+        ])
+    }
+
+    /// `s = q K^T * scale + bias`, masked, at `t`: one head's.
+    fn biased_scores(&self, mask: Broadcast) -> Result<[Step; 4]> {
+        let (at, nt) = (&self.at, self.job.tiles[1]);
+        let scaled = (crate::kind::MUL_SCALAR, [self.job.scale.get(), 0.0]);
+        let biased = (crate::kind::ADD, NO_SCALARS);
+        let masked = (kind_sfpu::MASK_FILL, [f32::NEG_INFINITY, 0.0]);
+        Ok([
+            self.scores(at.s)?,
+            self.each(scaled, Broadcast::None, nt, &[at.s], at.t)?,
+            self.each(biased, Broadcast::None, nt, &[at.t, at.bias], at.s)?,
+            self.each(masked, mask, nt, &[at.s, at.mask], at.t)?,
+        ])
+    }
+
+    /// [`Softmax::BiasPartials`]'s, one head: the steps
+    /// `tt_models::attention_sinks::attention_sinks_flash`'s block part runs, on the same values in the
+    /// same order; `P` is the exponentials, in `s`.
+    fn partials(&self, mask: Broadcast) -> Result<Vec<Step>> {
+        let (at, nt) = (&self.at, self.job.tiles[1]);
+        let sub_exp = (kind_sfpu::SUB_EXP, NO_SCALARS);
+        let mut steps = Vec::with_capacity(8);
+        steps.extend(self.biased_scores(mask)?);
+        steps.extend([
+            // The block's maximum, clamped below at `-f32::MAX` (a block all masked: `p` 0, not NaN).
+            self.reduce(ReduceOp::Max, Some(-f32::MAX), at.t, at.max)?,
+            self.each(sub_exp, Broadcast::Col, nt, &[at.t, at.max], at.s)?,
+            self.reduce(ReduceOp::Sum, None, at.s, at.sum)?,
+            self.context(at.s)?,
+        ]);
+        Ok(steps)
+    }
+
+    /// [`Softmax::BiasSink`]'s, one head (`plan_slots`): each step the op a model's composition runs, on
+    /// the same values in the same order.
+    fn with_sinks(&self) -> Result<Vec<Step>> {
+        let (at, nt) = (&self.at, self.job.tiles[1]);
+        let col =
+            |kind, from: &[u64], out| self.each((kind, NO_SCALARS), Broadcast::None, 1, from, out);
+        let (sub_exp, div) = (
+            (kind_sfpu::SUB_EXP, NO_SCALARS),
+            (kind_sfpu::DIV, NO_SCALARS),
+        );
+        let mut steps = Vec::with_capacity(13);
+        steps.extend(self.biased_scores(Broadcast::Row)?);
+        steps.extend([
+            // The row's maximum, then `max_pair` with the sink: `mask_where(max < sink, sink)`.
+            self.reduce(ReduceOp::Max, None, at.t, at.max)?,
+            col(kind_sfpu::LT, &[at.max, at.sink], at.lt)?,
+            col(kind_sfpu::MASK_WHERE, &[at.max, at.lt, at.sink], at.top)?,
+            // `e = exp(s - top)`, its sum, plus `exp(sink - top)`, then `e / denom`.
+            self.each(sub_exp, Broadcast::Col, nt, &[at.t, at.top], at.s)?,
+            self.reduce(ReduceOp::Sum, None, at.s, at.sum)?,
+            col(kind_sfpu::SUB_EXP, &[at.sink, at.top], at.se)?,
+            col(crate::kind::ADD, &[at.sum, at.se], at.max)?,
+            self.each(div, Broadcast::Col, nt, &[at.s, at.max], at.t)?,
+            self.context(at.t)?,
+        ]);
+        Ok(steps)
+    }
+
+    /// [`Softmax::Online`]'s, in [`ONLINE_STEPS`]' order: the block's part, each parity's combine, the
+    /// state's start, each parity's result.
+    fn online(&self, mask: Broadcast, trim: OnlineTrim) -> Result<Vec<Step>> {
+        let mut steps = self.online_part(mask, trim)?;
+        for parity in 0..2 {
+            steps.extend(self.online_combine(parity, trim)?);
+        }
+        steps.extend(self.online_start()?);
+        for parity in 0..2 {
+            steps.extend(self.online_result(parity)?);
+        }
+        debug_assert_eq!(steps.len(), ONLINE_STEPS.result[1] + 2);
+        Ok(steps)
+    }
+
+    /// A block's own part: its scores, maximum, exponentials, sum and context.
+    fn online_part(&self, mask: Broadcast, trim: OnlineTrim) -> Result<Vec<Step>> {
+        let (at, g, [kt, nt, _]) = (&self.at, self.job.heads, self.job.tiles);
+        let rows = self.rows();
+        let scaled = (crate::kind::MUL_SCALAR, [self.job.scale.get(), 0.0]);
+        let masked = (kind_sfpu::MASK_FILL, [f32::NEG_INFINITY, 0.0]);
+        let sub_exp = (kind_sfpu::SUB_EXP, NO_SCALARS);
         // The trim ([`OnlineTrim`]): with the scale folded into the queries, the products land in
-        // `t`, where the scale's step would have put the scaled scores.
-        let scores = if trim.fold_scale { at.t } else { at.s };
-        // One block of keys and values for every head.
-        let qk = (0..g)
-            .flat_map(|i| {
-                (0..nt).map(move |j| OutputTile {
-                    pairs: (0..kt)
-                        .map(|kk| (slot(at.q, i * kt + kk), kv(at.k, kk * nt + j)))
-                        .collect(),
-                    out: slot(scores, i * nt + j) + TILE_DATA,
-                })
-            })
-            .collect();
-        let pv = (0..g)
-            .flat_map(|i| {
-                (0..dvt).map(move |j| OutputTile {
-                    pairs: (0..nt)
-                        .map(|kk| (slot(at.t, i * nt + kk), kv(at.v, kk * dvt + j)))
-                        .collect(),
-                    out: slot(at.o, i * dvt + j) + TILE_DATA,
-                })
-            })
-            .collect();
-        // The combine's column steps compute column 0 alone, which is all their readers read (a column broadcast, or
-        // the next block's column steps), and the exponentials take arguments known `<= 0` ([`OnlineTrim`]).
-        let column = live_rows.column_zero();
-        let mut steps = vec![
-            matmul_step(qk, [1, kt, gn], unpack_b)?,
-            if trim.fold_scale {
-                // Not a block's step: the queries scaled in place once a chain, before its first
-                // block's products (`(q s) k = (q k) s` exactly for `s` a power of two).
-                sfpu_on(
-                    crate::kind::MUL_SCALAR,
-                    [scale, 0.0],
-                    Broadcast::None,
-                    g * kt,
-                    [Some(at.q), none, none],
-                    at.q,
-                )?
-            } else {
-                sfpu_on(
-                    crate::kind::MUL_SCALAR,
-                    [scale, 0.0],
-                    Broadcast::None,
-                    gn,
-                    [Some(at.s), none, none],
-                    at.t,
-                )?
-            },
-            sfpu_per(
-                kind_sfpu::MASK_FILL,
-                [f32::NEG_INFINITY, 0.0],
-                mask_bcast,
-                gn,
-                [Some(at.t), Some(at.mask), none],
-                nt,
-                at.s,
-            )?,
+        // `t`, where the scale's step would have put the scaled scores. That step is then not a block's:
+        // it scales the queries in place once a chain, before its first block's products
+        // (`(q s) k = (q k) s` exactly for `s` a power of two).
+        let (scores, tiles, from, to) = match trim.fold_scale {
+            true => (at.t, g * kt, at.q, at.q),
+            false => (at.s, g * nt, at.s, at.t),
+        };
+        // The exponentials take arguments known `<= 0`.
+        let of_nonpositive = rows.nonpositive_exponents();
+        Ok(vec![
+            self.scores(scores)?,
+            self.each(scaled, Broadcast::None, tiles, &[from], to)?,
+            self.each_head(rows, masked, mask, nt, [at.t, at.mask], at.s)?,
             // The block's maximum, clamped below at `-f32::MAX` (a block all masked: `p` 0).
-            reduce_step(ReduceOp::Max, Some(-f32::MAX), at.s, at.max)?,
-            sfpu_over(
-                live_rows.nonpositive_exponents(),
-                kind_sfpu::SUB_EXP,
-                [0.0, 0.0],
+            self.reduce(ReduceOp::Max, Some(-f32::MAX), at.s, at.max)?,
+            self.each_head(
+                of_nonpositive,
+                sub_exp,
                 Broadcast::Col,
-                gn,
-                [Some(at.s), Some(at.max), none],
-                Some(nt),
+                nt,
+                [at.s, at.max],
                 at.t,
             )?,
-            reduce_step(ReduceOp::Sum, None, at.t, at.sum)?,
-            matmul_step(pv, [1, nt, g * dvt], false)?,
-        ];
-        let col = |kind, abc, out| {
-            sfpu_over(column, kind, [0.0, 0.0], Broadcast::None, g, abc, None, out)
+            self.reduce(ReduceOp::Sum, None, at.t, at.sum)?,
+            self.context(at.t)?,
+        ])
+    }
+
+    /// The combine that reads the state of parity `p` and writes the other's. Its column steps compute
+    /// column 0 alone, which is all their readers read (a column broadcast, or the next block's column
+    /// steps), and its exponentials take arguments known `<= 0` ([`OnlineTrim`]).
+    fn online_combine(&self, p: usize, trim: OnlineTrim) -> Result<[Step; 10]> {
+        let (at, g, dvt) = (&self.at, self.job.heads, self.job.tiles[2]);
+        let rows = self.rows();
+        let column = rows.column_zero();
+        let col = |kind, from: &[u64], out| {
+            let code = laid::code_of(kind, NO_SCALARS, Broadcast::None, column);
+            self.elementwise(code.map_err(shape_error)?, g, from, TakesB::Each, out)
         };
-        let exp =
-            |abc, out| col_whole(column.nonpositive_exponents(), kind_sfpu::SUB_EXP, abc, out);
-        for p in 0..2 {
-            let (m_in, m_out) = (at.mm[p], at.mm[1 - p]);
-            steps.extend([
-                // `M' = max_pair(M, m_b)`: `mask_where(M < m_b, m_b)`.
-                col(kind_sfpu::LT, [Some(m_in), Some(at.max), none], at.lt)?,
-                col(
-                    kind_sfpu::MASK_WHERE,
-                    [Some(m_in), Some(at.lt), Some(at.max)],
-                    m_out,
-                )?,
-                // `a` and `c`, made whole tiles here, once a head.
-                exp([Some(m_in), Some(m_out), none], at.top)?,
-                exp([Some(at.max), Some(m_out), none], at.se)?,
-                // `O' = O a + o_b c` (the scores' runs free by now: `x` in `s`, `y` in `t`), each
-                // head's whole `c` and `a` held over its run. Every column is read: column 0 alone
-                // here is a negative control (`wrong`), as is the first head's `c` for every head
-                // (`wrong_head`).
-                held(
-                    if trim.wrong { column } else { live_rows },
-                    at.o,
-                    at.se,
-                    dvt,
-                    !trim.wrong_head,
-                    at.s,
-                )?,
-                held(live_rows, at.os[p], at.top, dvt, true, at.t)?,
-                sfpu_on(
-                    crate::kind::ADD,
-                    [0.0, 0.0],
-                    Broadcast::None,
-                    g * dvt,
-                    [Some(at.s), Some(at.t), none],
-                    at.os[1 - p],
-                )?,
-                // `L' = L a + l_b c`: column steps.
-                held(column, at.sum, at.se, 1, true, at.x1)?,
-                held(column, at.ls[p], at.top, 1, true, at.y1)?,
-                col(
-                    crate::kind::ADD,
-                    [Some(at.x1), Some(at.y1), none],
-                    at.ls[1 - p],
-                )?,
-            ]);
-        }
-        let fill = |value: f32, tiles: usize, out: u64| {
-            sfpu_on(
-                kind_sfpu::FILL,
-                [value, 0.0],
+        let (m_in, m_out) = (at.mm[p], at.mm[1 - p]);
+        // Every column of the `O` rescale is read, and every head has its own `c`: the two faults.
+        let (scope, c) = match trim.wrong {
+            Some(TrimFault::RescaleInOneColumn) => (column, TakesB::OneARun(dvt)),
+            Some(TrimFault::FirstHeadsRescale) => (rows, TakesB::One),
+            None => (rows, TakesB::OneARun(dvt)),
+        };
+        let own = TakesB::OneARun;
+        Ok([
+            // `M' = max_pair(M, m_b)`: `mask_where(M < m_b, m_b)`.
+            col(kind_sfpu::LT, &[m_in, at.max], at.lt)?,
+            col(kind_sfpu::MASK_WHERE, &[m_in, at.lt, at.max], m_out)?,
+            // `a` and `c`, made whole tiles here, once a head.
+            self.whole_exp([m_in, m_out], at.top)?,
+            self.whole_exp([at.max, m_out], at.se)?,
+            // `O' = O a + o_b c` (the scores' runs free by now: `x` in `s`, `y` in `t`), each
+            // head's whole `c` and `a` held over its run.
+            self.times_held(scope, dvt, [at.o, at.se], c, at.s)?,
+            self.times_held(rows, dvt, [at.os[p], at.top], own(dvt), at.t)?,
+            self.each(
+                (crate::kind::ADD, NO_SCALARS),
                 Broadcast::None,
-                tiles,
-                [Some(at.max), none, none],
-                out,
-            )
+                g * dvt,
+                &[at.s, at.t],
+                at.os[1 - p],
+            )?,
+            // `L' = L a + l_b c`: column steps.
+            self.times_held(column, 1, [at.sum, at.se], own(1), at.x1)?,
+            self.times_held(column, 1, [at.ls[p], at.top], own(1), at.y1)?,
+            col(crate::kind::ADD, &[at.x1, at.y1], at.ls[1 - p])?,
+        ])
+    }
+
+    /// `exp(a - b)` of a column a head, `a <= b`, its result then copied from column 0 into every column
+    /// ([`crate::sfpu::Program::broadcast_col0`], raw bits): a whole tile its readers need not broadcast
+    /// again, tile by tile ([`OnlineTrim`]).
+    fn whole_exp(&self, from: [u64; 2], out: u64) -> Result<Step> {
+        let scope = self.rows().column_zero().nonpositive_exponents();
+        let (operands, code) =
+            laid::code_of(kind_sfpu::SUB_EXP, NO_SCALARS, Broadcast::None, scope)
+                .map_err(shape_error)?;
+        let mut spread = crate::sfpu::Program::over(scope);
+        spread.broadcast_col0(sk::OUT_ROW);
+        let code = (operands, code.then(spread.finish_code()));
+        self.elementwise(code, self.job.heads, &from, TakesB::Each, out)
+    }
+
+    /// The product of `a`, `tiles` of them a head, by the whole tiles `b` (from [`Self::whole_exp`]),
+    /// each held over the tiles `takes_b` says.
+    fn times_held(
+        &self,
+        scope: Scope,
+        tiles: usize,
+        from: [u64; 2],
+        takes_b: TakesB,
+        out: u64,
+    ) -> Result<Step> {
+        let code = laid::code_of(crate::kind::MUL, NO_SCALARS, Broadcast::None, scope)
+            .map_err(shape_error)?;
+        self.elementwise(code, self.job.heads * tiles, &from, takes_b, out)
+    }
+
+    /// The state before a chain's first block: `M = -f32::MAX`, `O = L = 0`.
+    fn online_start(&self) -> Result<[Step; 3]> {
+        let (at, g, dvt) = (&self.at, self.job.heads, self.job.tiles[2]);
+        let fill = |value: f32, tiles: usize, out: u64| {
+            let fill = (kind_sfpu::FILL, [value, 0.0]);
+            self.each(fill, Broadcast::None, tiles, &[at.max], out)
         };
-        steps.extend([
+        Ok([
             fill(-f32::MAX, g, at.mm[0])?,
             fill(0.0, g * dvt, at.os[0])?,
             fill(0.0, g, at.ls[0])?,
-        ]);
-        for p in 0..2 {
-            steps.extend([
-                sfpu_on(
-                    kind_sfpu::CLAMP_MIN,
-                    [f32::MIN_POSITIVE, 0.0],
-                    Broadcast::None,
-                    g,
-                    [Some(at.ls[p]), none, none],
-                    at.x1,
-                )?,
-                sfpu_per(
-                    kind_sfpu::DIV,
-                    [0.0, 0.0],
-                    Broadcast::Col,
-                    g * dvt,
-                    [Some(at.os[p]), Some(at.x1), none],
-                    dvt,
-                    at.s,
-                )?,
-            ]);
-        }
-        debug_assert_eq!(steps.len(), ONLINE_STEPS.result[1] + 2);
-        return Ok(steps);
+        ])
     }
-    if let Softmax::BiasPartials { row_mask, .. } = softmax {
-        let mask_bcast = if row_mask {
-            Broadcast::None
-        } else {
-            Broadcast::Row
-        };
-        // One head: the steps `tt_models::attention_sinks::attention_sinks_flash`'s block part
-        // runs, on the same values in the same order; `P` is the exponentials, in `s`.
-        let one = |kind, scalars, bcast, a, out| sfpu_on(kind, scalars, bcast, nt, a, out);
-        let none = None;
-        let pv_s = (0..dvt)
-            .map(|j| OutputTile {
-                pairs: (0..nt)
-                    .map(|kk| (slot(at.s, kk), kv(at.v, kk * dvt + j)))
-                    .collect(),
-                out: slot(at.o, j) + TILE_DATA,
-            })
-            .collect();
-        return Ok(vec![
-            qk,
-            one(
-                crate::kind::MUL_SCALAR,
-                [scale, 0.0],
-                Broadcast::None,
-                [Some(at.s), none, none],
-                at.t,
-            )?,
-            one(
-                crate::kind::ADD,
-                [0.0, 0.0],
-                Broadcast::None,
-                [Some(at.t), Some(at.bias), none],
-                at.s,
-            )?,
-            one(
-                kind_sfpu::MASK_FILL,
-                [f32::NEG_INFINITY, 0.0],
-                mask_bcast,
-                [Some(at.s), Some(at.mask), none],
-                at.t,
-            )?,
-            // The block's maximum, clamped below at `-f32::MAX` (a block all masked: `p` 0, not NaN).
-            reduce_step(ReduceOp::Max, Some(-f32::MAX), at.t, at.max)?,
-            one(
-                kind_sfpu::SUB_EXP,
-                [0.0, 0.0],
-                Broadcast::Col,
-                [Some(at.t), Some(at.max), none],
-                at.s,
-            )?,
-            reduce_step(ReduceOp::Sum, None, at.s, at.sum)?,
-            matmul_step(pv_s, [1, nt, dvt], false)?,
-        ]);
+
+    /// `O / max(L, f32::MIN_POSITIVE)` of the state of parity `p`, into the scores' slots.
+    fn online_result(&self, p: usize) -> Result<[Step; 2]> {
+        let (at, g, dvt) = (&self.at, self.job.heads, self.job.tiles[2]);
+        let clamp = (kind_sfpu::CLAMP_MIN, [f32::MIN_POSITIVE, 0.0]);
+        let div = (kind_sfpu::DIV, NO_SCALARS);
+        let quotient = [at.os[p], at.x1];
+        Ok([
+            self.each(clamp, Broadcast::None, g, &[at.ls[p]], at.x1)?,
+            self.each_head(self.rows(), div, Broadcast::Col, dvt, quotient, at.s)?,
+        ])
     }
-    if softmax == Softmax::BiasSink {
-        // One head (`plan_slots`). Each step the op a model's composition runs, on the same
-        // values in the same order.
-        let one = |kind, scalars, bcast, a, out| sfpu_on(kind, scalars, bcast, nt, a, out);
-        let col = |kind, a, out| sfpu_on(kind, [0.0, 0.0], Broadcast::None, 1, a, out);
-        let none = None;
-        return Ok(vec![
-            qk,
-            // `s * scale`, `+ bias`, then the mask.
-            one(
-                crate::kind::MUL_SCALAR,
-                [scale, 0.0],
-                Broadcast::None,
-                [Some(at.s), none, none],
-                at.t,
-            )?,
-            one(
-                crate::kind::ADD,
-                [0.0, 0.0],
-                Broadcast::None,
-                [Some(at.t), Some(at.bias), none],
-                at.s,
-            )?,
-            one(
-                kind_sfpu::MASK_FILL,
-                [f32::NEG_INFINITY, 0.0],
-                Broadcast::Row,
-                [Some(at.s), Some(at.mask), none],
-                at.t,
-            )?,
-            // The row's maximum, then `max_pair` with the sink: `mask_where(max < sink, sink)`.
-            reduce_step(ReduceOp::Max, None, at.t, at.max)?,
-            col(kind_sfpu::LT, [Some(at.max), Some(at.sink), none], at.lt)?,
-            col(
-                kind_sfpu::MASK_WHERE,
-                [Some(at.max), Some(at.lt), Some(at.sink)],
-                at.top,
-            )?,
-            // `e = exp(s - top)`, its sum, plus `exp(sink - top)`, then `e / denom`.
-            one(
-                kind_sfpu::SUB_EXP,
-                [0.0, 0.0],
-                Broadcast::Col,
-                [Some(at.t), Some(at.top), none],
-                at.s,
-            )?,
-            reduce_step(ReduceOp::Sum, None, at.s, at.sum)?,
-            col(
-                kind_sfpu::SUB_EXP,
-                [Some(at.sink), Some(at.top), none],
-                at.se,
-            )?,
-            col(crate::kind::ADD, [Some(at.sum), Some(at.se), none], at.max)?,
-            one(
-                kind_sfpu::DIV,
-                [0.0, 0.0],
-                Broadcast::Col,
-                [Some(at.s), Some(at.max), none],
-                at.t,
-            )?,
-            pv,
-        ]);
-    }
-    let scale_mask = sfpu_step(
-        kind_sfpu::SCALE_MASK_FILL,
-        [scale, f32::NEG_INFINITY],
-        Broadcast::Row,
-        at.s,
-        at.mask,
-        at.t,
-    )?;
-    let max = reduce_step(ReduceOp::Max, Some(-f32::MAX), at.t, at.max)?;
-    let sub_exp = sfpu_step(
-        kind_sfpu::SUB_EXP,
-        [0.0, 0.0],
-        Broadcast::Col,
-        at.t,
-        at.max,
-        at.s,
-    )?;
-    let sum = reduce_step(ReduceOp::Sum, Some(f32::MIN_POSITIVE), at.s, at.sum)?;
-    let div = sfpu_step(
-        kind_sfpu::DIV,
-        [0.0, 0.0],
-        Broadcast::Col,
-        at.s,
-        at.sum,
-        at.t,
-    )?;
-    Ok(vec![qk, scale_mask, max, sub_exp, sum, div, pv])
 }

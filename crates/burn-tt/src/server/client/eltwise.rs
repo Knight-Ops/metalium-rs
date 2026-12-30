@@ -2,6 +2,7 @@
 
 use crate::error::TtError;
 use crate::server::ids::dims_of;
+use crate::server::note;
 use crate::server::queue::submit;
 use crate::server::{BlockArg, BufferId, PowArg};
 use crate::TtDevice;
@@ -28,15 +29,25 @@ pub(crate) fn eltwise_op_as(
     c: Option<BufferId>,
     bf16: bool,
 ) -> (BufferId, [usize; 2]) {
+    let slot = note::slot(&op, b.is_none() && c.is_none());
+    let dims = dims_of(a);
     submit(
         "eltwise",
         device,
-        dims_of(a),
+        dims,
         move || match bf16 {
             false => format!("element-wise {:#x}", op.kind),
             true => format!("element-wise {:#x}, a BF16 result", op.kind),
         },
         move |engine, ids| {
+            if let Some((numbers, i)) = slot {
+                let a = BlockArg {
+                    id: ids.get(a)?,
+                    at: [0, 0],
+                    dims,
+                };
+                return engine.eltwise_with_number(op.kind, a, (ids.get(numbers)?, i), bf16);
+            }
             let b = b.map(|b| ids.get(b)).transpose()?;
             let c = c.map(|c| ids.get(c)).transpose()?;
             match bf16 {
@@ -82,6 +93,7 @@ pub(crate) fn eltwise_blocks_as(
     c: Option<BlockArg>,
     bf16: bool,
 ) -> (BufferId, [usize; 2]) {
+    let slot = note::slot(&op, b.is_none() && c.is_none());
     submit(
         "eltwise",
         device,
@@ -97,6 +109,9 @@ pub(crate) fn eltwise_blocks_as(
                     ..x
                 })
             };
+            if let Some((numbers, i)) = slot {
+                return engine.eltwise_with_number(op.kind, get(a)?, (ids.get(numbers)?, i), bf16);
+            }
             let (b, c) = (b.map(get).transpose()?, c.map(get).transpose()?);
             match bf16 {
                 false => engine.eltwise_blocks(op, get(a)?, b, c),

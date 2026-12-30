@@ -3,7 +3,96 @@
 use tt_device::Transport;
 
 use super::{Session, PACKED_A_K_TILES, RESET_BUDGET};
-use crate::tensor::{self, DramTensor, TensorError};
+use crate::codec::{Reader, Writer};
+use crate::lease::Restored;
+use crate::tensor::{self, DramTensor, Slots, TensorError, WeakTensor};
+
+/// The packed copies the session keeps beside their operands.
+#[derive(Default)]
+pub(super) struct Twins {
+    /// One-row element-wise results and their packed twins ([`Session::set_packed_twins`]), by
+    /// the result's placement: dropped when the result is freed or written in place.
+    made: Vec<(Slots, DramTensor)>,
+    /// Constants' packed twins (`tensor::row_twins`): a product's one-row `A` that a capture
+    /// neither made nor wrote, packed once outside it ([`Session::constant_twin`]); each also in
+    /// `made`. By the operand, then its twin.
+    constants: Vec<(WeakTensor, DramTensor)>,
+    /// Constants' twins whose operand was written in place while a trace holds the twin: no
+    /// operand's twin until [`Session::refresh_twins`] packs the new row into it again, before
+    /// the next replay or capture (a replay reads it as the capture did).
+    stale: Vec<(WeakTensor, DramTensor)>,
+    /// Constants' twins whose operand a later capture writes in place (a training step's update):
+    /// packed again before every replay, while a trace holds them, and no operand's twin again.
+    volatile: Vec<(WeakTensor, DramTensor)>,
+    /// The constants' twins the capture in progress made or read: an in-place write of their
+    /// operand in it fails it ([`Session::drop_twin`]).
+    read_in_capture: Vec<Slots>,
+}
+
+impl Twins {
+    /// A capture begins: it has read none.
+    pub(super) fn begin_capture(&mut self) {
+        self.read_in_capture.clear();
+    }
+
+    /// The capture in progress reads `twin`: noted where it is a constant's.
+    pub(super) fn note_read(&mut self, twin: &DramTensor) {
+        let of = |(_, c): &(WeakTensor, DramTensor)| c.placement == twin.placement;
+        if self.constants.iter().any(of) {
+            self.read_in_capture.push((*twin.placement).clone());
+        }
+    }
+
+    /// The tensor at `p` is given back: its twins go with it.
+    pub(super) fn forget(&mut self, p: &Slots) {
+        let gone = |q: &Slots| q.same_serial(p);
+        while let Some(i) = self.made.iter().position(|(q, _)| gone(q)) {
+            let (_, twin) = self.made.swap_remove(i);
+            self.constants
+                .retain(|(_, c)| c.placement != twin.placement);
+        }
+        self.stale.retain(|(q, _)| !gone(&q.placement.slots));
+        self.volatile.retain(|(q, _)| !gone(&q.placement.slots));
+    }
+
+    /// Every twin kept, a constant's twice.
+    pub(super) fn tensors(&self) -> impl Iterator<Item = &DramTensor> {
+        let sources = [&self.constants, &self.stale, &self.volatile];
+        let made = self.made.iter().map(|(_, t)| t);
+        made.chain(sources.into_iter().flatten().map(|(_, t)| t))
+    }
+
+    /// As [`Twins::read_from`] reads. No capture is open.
+    pub(super) fn write_to(&self, w: &mut Writer) {
+        w.all(&self.made, |w, (p, t)| {
+            p.write_to(w);
+            t.write_to(w);
+        });
+        for list in [&self.constants, &self.stale, &self.volatile] {
+            w.all(list, |w, (a, b)| {
+                a.write_to(w);
+                b.write_to(w);
+            });
+        }
+    }
+
+    pub(super) fn read_from(r: &mut Reader, of: &Restored) -> Option<Self> {
+        let pair =
+            |r: &mut Reader| Some((WeakTensor::read_from(r, of)?, DramTensor::read_from(r, of)?));
+        Some(Twins {
+            made: r.all(|r| {
+                Some((
+                    Slots::read_from(r, of.channels())?,
+                    DramTensor::read_from(r, of)?,
+                ))
+            })?,
+            constants: r.all(pair)?,
+            stale: r.all(pair)?,
+            volatile: r.all(pair)?,
+            read_in_capture: Vec::new(),
+        })
+    }
+}
 
 impl<T: Transport> Session<T> {
     /// Whether a product of a few rows, measured fastest in one-tile-row blocks, reads its `A` from
@@ -15,10 +104,10 @@ impl<T: Transport> Session<T> {
         } = product.a;
         let tensor::Arithmetic { route, fidelity } = product.how;
         let q = tensor::ThinQuestion::of(product, units);
-        let Some(q) = q.filter(|_| self.stacked_a) else {
+        let Some(q) = q.filter(|_| self.settings.stacked_a) else {
             return false;
         };
-        let block = match (self.block_stream, self.reuse) {
+        let block = match (self.settings.block_stream, self.settings.reuse) {
             (tensor::BlockStream::Fixed(b), tensor::Reuse::Off | tensor::Reuse::Auto)
                 if b[0] == 1 =>
             {
@@ -47,10 +136,11 @@ impl<T: Transport> Session<T> {
 
     /// `t`'s packed twin, if it has one and twins are on ([`Session::set_packed_twins`]).
     pub fn packed_twin(&self, t: &DramTensor) -> Option<&DramTensor> {
-        if !self.packed_twins_on {
+        if !self.settings.packed_twins {
             return None;
         }
         self.twins
+            .made
             .iter()
             .find(|(p, _)| *p == *t.placement && t.rows == 1)
             .map(|(_, twin)| twin)
@@ -58,11 +148,11 @@ impl<T: Transport> Session<T> {
 
     /// `t`'s stack ([`tensor::stack_rows`]), if the op that made it wrote one.
     pub(super) fn stacked_twin(&self, t: &DramTensor) -> Option<&DramTensor> {
-        let on = self.packed_twins_on && self.stacked_a && t.rows > 1;
-        let own = |(p, twin): &&(tensor::Slots, DramTensor)| {
+        let on = self.settings.packed_twins && self.settings.stacked_a && t.rows > 1;
+        let own = |(p, twin): &&(Slots, DramTensor)| {
             on && *p == *t.placement && tensor::twin_stacks(twin)
         };
-        self.twins.iter().find(own).map(|(_, twin)| twin)
+        self.twins.made.iter().find(own).map(|(_, twin)| twin)
     }
 
     /// A twin for a `[rows, cols]` element-wise result of `elem`, when one is made.
@@ -74,8 +164,8 @@ impl<T: Transport> Session<T> {
     ) -> Result<Option<DramTensor>, TensorError> {
         // A few rows' stack, for a BF16 result a product may read ([`tensor::stack_rows`]).
         if let Some(height) = tensor::stack_height(rows).filter(|_| {
-            self.packed_twins_on
-                && self.stacked_a
+            self.settings.packed_twins
+                && self.settings.stacked_a
                 && elem == tensor::Elem::BF16
                 && cols % 32 == 0
                 && cols / 32 >= PACKED_A_K_TILES
@@ -83,7 +173,7 @@ impl<T: Transport> Session<T> {
             let alloc = &mut self.dram_state()?.alloc;
             return tensor::stack_tensor(alloc, cols / 32, height).map(Some);
         }
-        if !(self.packed_twins_on
+        if !(self.settings.packed_twins
             && rows == 1
             && cols % 32 == 0
             && cols / 32 >= PACKED_A_K_TILES
@@ -100,6 +190,7 @@ impl<T: Transport> Session<T> {
     /// Keep `twin`, if one was made, as `out`'s.
     pub(super) fn keep_twin(&mut self, out: &DramTensor, twin: Option<DramTensor>) {
         self.twins
+            .made
             .extend(twin.map(|twin| ((*out.placement).clone(), twin)));
     }
 
@@ -125,7 +216,7 @@ impl<T: Transport> Session<T> {
             .chain(self.dram.as_ref().map_or(&[][..], |d| d.alloc.logged()))
             .any(|p| p.same_allocation(&a.placement));
         if !(tensor::row_twins()
-            && self.packed_twins_on
+            && self.settings.packed_twins
             && !made_or_written
             && a.placement.owned()
             && a.rows == 1
@@ -140,8 +231,10 @@ impl<T: Transport> Session<T> {
             let work = tensor::pack_row(&mut s.dram_state()?.alloc, a, units)?;
             s.execute_on(work, units, budget)
         })??;
-        self.twins.push(((*a.placement).clone(), packed.clone()));
-        self.constant_twins.push((a.downgrade(), packed.clone()));
+        self.twins
+            .made
+            .push(((*a.placement).clone(), packed.clone()));
+        self.twins.constants.push((a.downgrade(), packed.clone()));
         Ok(Some(packed))
     }
 
@@ -150,8 +243,8 @@ impl<T: Transport> Session<T> {
     /// more: queued before a replay or a capture, after the write.
     pub(super) fn refresh_twins(&mut self) -> Result<(), TensorError> {
         // Those a capture writes: each replay may have written the operand.
-        let mut volatile = std::mem::take(&mut self.volatile_twins);
-        volatile.retain(|(_, twin)| self.traces.values().any(|tr| tr.holds(&twin.placement)));
+        let mut volatile = std::mem::take(&mut self.twins.volatile);
+        volatile.retain(|(_, twin)| self.traces.iter().any(|tr| tr.holds(&twin.placement)));
         for (src, twin) in &volatile {
             // Its operand dropped, and not given back yet: nothing reads the twin.
             let Some(src) = src.upgrade() else { continue };
@@ -160,22 +253,24 @@ impl<T: Transport> Session<T> {
             let work = tensor::pack_row_into(src, twin, units)?;
             let refreshed = self.submit_jobs_on(work.jobs, work.desc, units, RESET_BUDGET);
             if let Err(e) = refreshed {
-                self.volatile_twins.append(&mut volatile);
+                self.twins.volatile.append(&mut volatile);
                 return Err(e);
             }
         }
-        self.volatile_twins.append(&mut volatile);
-        while let Some((weak, twin)) = self.stale_twins.pop() {
+        self.twins.volatile.append(&mut volatile);
+        while let Some((weak, twin)) = self.twins.stale.pop() {
             let Some(src) = weak.upgrade() else { continue };
             let units = self.spread_for(src.cols / 32).max(1);
             let work = tensor::pack_row_into(&src, &twin, units)?;
             let refreshed = self.submit_jobs_on(work.jobs, work.desc, units, RESET_BUDGET);
             if let Err(e) = refreshed {
-                self.stale_twins.push((weak, twin));
+                self.twins.stale.push((weak, twin));
                 return Err(e);
             }
-            self.twins.push(((*src.placement).clone(), twin.clone()));
-            self.constant_twins.push((weak, twin));
+            self.twins
+                .made
+                .push(((*src.placement).clone(), twin.clone()));
+            self.twins.constants.push((weak, twin));
         }
         Ok(())
     }
@@ -191,21 +286,22 @@ impl<T: Transport> Session<T> {
     pub(crate) fn drop_twin(&mut self, t: &DramTensor) -> Result<(), TensorError> {
         self.note_written(t);
         // A write through a view ([`DramTensor::cols_view`]) changes its parent's row too.
-        while let Some(i) = self.twins.iter().position(|(p, _)| {
+        while let Some(i) = self.twins.made.iter().position(|(p, _)| {
             *p == *t.placement || (p.same_allocation(&t.placement) && p.same_serial(&t.placement))
         }) {
-            let (_, twin) = self.twins.swap_remove(i);
+            let (_, twin) = self.twins.made.swap_remove(i);
             if let Some(k) = self
-                .constant_twins
+                .twins
+                .constants
                 .iter()
                 .position(|(_, c)| c.placement == twin.placement)
             {
-                let (src, twin) = self.constant_twins.swap_remove(k);
-                let read_here = self.capture_twins.contains(&*twin.placement);
+                let (src, twin) = self.twins.constants.swap_remove(k);
+                let read_here = self.twins.read_in_capture.contains(&*twin.placement);
                 if self.capture.is_some() && !read_here {
                     // An earlier trace's constant that this capture writes: each replay may write
                     // it, so the twin is packed again before every replay.
-                    self.volatile_twins.push((src, twin));
+                    self.twins.volatile.push((src, twin));
                     continue;
                 }
                 if let Some(c) = self.capture.as_mut() {
@@ -217,8 +313,8 @@ impl<T: Transport> Session<T> {
                             t.rows, t.cols
                         )
                     });
-                } else if self.traces.values().any(|tr| tr.holds(&twin.placement)) {
-                    self.stale_twins.push((src, twin));
+                } else if self.traces.iter().any(|tr| tr.holds(&twin.placement)) {
+                    self.twins.stale.push((src, twin));
                     continue;
                 }
                 self.free(twin)?;
@@ -244,7 +340,7 @@ impl<T: Transport> Session<T> {
     /// ([`Session::set_operand_reuse`]) and the movers may copy from each other's arena; empty
     /// otherwise.
     pub(super) fn reuse_tiles(&self, units: usize) -> Vec<(u8, u8)> {
-        if self.reuse == tensor::Reuse::Off || self.l1_writes.reads.is_empty() {
+        if self.settings.reuse == tensor::Reuse::Off || self.bounds.writes.reads.is_empty() {
             return Vec::new();
         }
         self.units[..units.min(self.units.len())]

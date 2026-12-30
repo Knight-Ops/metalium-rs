@@ -302,130 +302,132 @@ impl TtTensor {
     /// [`TtTensor::is_matrix_f32`]).
     #[track_caller]
     pub(crate) fn to_dram(&self) -> &DramRef {
-        self.cell
-            .dram
-            .get_or_init(|| {
-                let [rows, cols] =
-                    stored_dims(&self.cell.shape.to_vec()).expect("callers check the rank");
-                if let Some(v) = &self.cell.strided {
-                    v.src.current();
-                    let shape = self.cell.shape.to_vec();
-                    let device = self.device;
-                    // A broadcast view: the tensor it repeats copied out as `expand` always did.
-                    if let Some(source) = self.as_broadcast() {
-                        let full = crate::ops::expanded(&source, self.cell.shape.clone(), "expand");
-                        return crate::ops::plain_dram(&full);
-                    }
-                    let owned = |(id, dims): (BufferId, [usize; 2])| DramRef {
-                        buffer: Arc::new(Buffer {
-                            id,
-                            device,
-                            rows: dims[0],
-                            cols: dims[1],
-                            parent: None,
-                            storage: crate::storage::StorageFormat::F32,
-                            plain: Default::default(),
-                        }),
-                        transposed: false,
-                        generation: 0,
-                    };
-                    // (`views::split_row_on`) A moved row or a read view where the view is one.
-                    let moves_rows = crate::views::split_row_on()
-                        && v.src.buffer.storage == crate::storage::StorageFormat::F32;
-                    if let Some((first, r, c)) = v.row_prefix(&shape).filter(|_| moves_rows) {
-                        // The same slots, nothing copied; the source kept alive by the view.
-                        let (id, dims) = server::read_view(device, v.src.buffer.id, first, r, c);
-                        return DramRef {
-                            buffer: Arc::new(Buffer {
-                                id,
-                                device,
-                                rows: dims[0],
-                                cols: dims[1],
-                                parent: Some(v.src.buffer.clone()),
-                                storage: crate::storage::StorageFormat::F32,
-                                plain: Default::default(),
-                            }),
-                            transposed: false,
-                            generation: v.src.generation,
-                        };
-                    }
-                    if let Some(moves) = v.tile_moves(&shape, &shape) {
-                        return owned(server::copy_blocks(
-                            device,
-                            v.src.buffer.id,
-                            moves,
-                            [rows, cols],
-                        ));
-                    }
-                    if let Some(s) = v.row_split(&shape, &shape).filter(|_| moves_rows) {
-                        return owned(server::split_row(device, v.src.buffer.id, s));
-                    }
-                    let sources = (0..self.cell.shape.num_elements())
-                        .map(|f| v.at(&shape, f))
-                        .collect();
-                    return owned(server::repack(
-                        device,
-                        v.src.buffer.id,
-                        sources,
-                        [rows, cols],
-                    ));
-                }
-                // Values are shared with the upload, which runs on the device's server thread, not
-                // copied; ints and bools become words here.
-                let span = crate::startup::span(crate::startup::Stage::HostCopy);
-                span.bytes((self.cell.shape.num_elements() * self.cell.dtype.size()) as u64);
-                let data = self.host().shared();
-                let id = if is_half(self.cell.dtype) {
-                    server::upload_bf16(self.device, data, rows, cols)
-                } else {
-                    match device_elem(self.cell.dtype) {
-                        Some(Elem::F32) => match self.deal() {
-                            // Dealt by expert as it goes up: each card its half, as F32.
-                            Some((dim, experts)) => server::store_experts(
-                                self.device,
-                                data,
-                                [rows, cols],
-                                dim,
-                                experts,
-                                None,
-                            ),
-                            None => server::upload(self.device, data, rows, cols),
-                        },
-                        Some(Elem::I32) => {
-                            let v = data
-                                .to_vec::<i32>()
-                                .expect("an I32 tensor reads back as i32");
-                            let bits = v.into_iter().map(|x| x as u32).collect();
-                            server::upload_bits(self.device, bits, rows, cols, Elem::I32)
-                        }
-                        Some(Elem::Bool) => {
-                            let v = burn_backend::TensorData::clone(&data)
-                                .convert_dtype(DType::Bool(burn_backend::BoolStore::Native))
-                                .to_vec::<bool>()
-                                .expect("a bool tensor reads back as bool");
-                            let bits = v.into_iter().map(u32::from).collect();
-                            server::upload_bits(self.device, bits, rows, cols, Elem::Bool)
-                        }
-                        Some(Elem::Packed(_)) | None => panic!(
-                            "callers check the dtype: {:?} is not stored",
-                            self.cell.dtype
-                        ),
-                    }
-                };
-                DramRef {
+        let make = || {
+            // A tensor from outside a noted step is put on the card for good, not as an op of the step.
+            match server::note::noting() && !self.cell.noted {
+                true => server::note::aside(|| self.made_dram()),
+                false => self.made_dram(),
+            }
+        };
+        self.cell.dram.get_or_init(make).current()
+    }
+
+    /// The device copy that [`TtTensor::to_dram`] keeps.
+    #[track_caller]
+    fn made_dram(&self) -> DramRef {
+        let [rows, cols] = stored_dims(&self.cell.shape.to_vec()).expect("callers check the rank");
+        if let Some(v) = &self.cell.strided {
+            v.src.current();
+            let shape = self.cell.shape.to_vec();
+            let device = self.device;
+            // A broadcast view: the tensor it repeats copied out as `expand` always did.
+            if let Some(source) = self.as_broadcast() {
+                let full = crate::ops::expanded(&source, self.cell.shape.clone(), "expand");
+                return crate::ops::plain_dram(&full);
+            }
+            let owned = |(id, dims): (BufferId, [usize; 2])| DramRef {
+                buffer: Arc::new(Buffer {
+                    id,
+                    device,
+                    rows: dims[0],
+                    cols: dims[1],
+                    parent: None,
+                    storage: crate::storage::StorageFormat::F32,
+                    plain: Default::default(),
+                }),
+                transposed: false,
+                generation: 0,
+            };
+            // (`views::split_row_on`) A moved row or a read view where the view is one.
+            let moves_rows = crate::views::split_row_on()
+                && v.src.buffer.storage == crate::storage::StorageFormat::F32;
+            if let Some((first, r, c)) = v.row_prefix(&shape).filter(|_| moves_rows) {
+                // The same slots, nothing copied; the source kept alive by the view.
+                let (id, dims) = server::read_view(device, v.src.buffer.id, first, r, c);
+                return DramRef {
                     buffer: Arc::new(Buffer {
                         id,
-                        device: self.device,
-                        rows,
-                        cols,
-                        parent: None,
+                        device,
+                        rows: dims[0],
+                        cols: dims[1],
+                        parent: Some(v.src.buffer.clone()),
                         storage: crate::storage::StorageFormat::F32,
                         plain: Default::default(),
                     }),
                     transposed: false,
-                    generation: 0,
+                    generation: v.src.generation,
+                };
+            }
+            if let Some(moves) = v.tile_moves(&shape, &shape) {
+                return owned(server::copy_blocks(
+                    device,
+                    v.src.buffer.id,
+                    moves,
+                    [rows, cols],
+                ));
+            }
+            if let Some(s) = v.row_split(&shape, &shape).filter(|_| moves_rows) {
+                return owned(server::split_row(device, v.src.buffer.id, s));
+            }
+            let sources = (0..self.cell.shape.num_elements())
+                .map(|f| v.at(&shape, f))
+                .collect();
+            return owned(server::repack(
+                device,
+                v.src.buffer.id,
+                sources,
+                [rows, cols],
+            ));
+        }
+        // Values are shared with the upload, which runs on the device's server thread, not
+        // copied; ints and bools become words here.
+        let span = crate::startup::span(crate::startup::Stage::HostCopy);
+        span.bytes((self.cell.shape.num_elements() * self.cell.dtype.size()) as u64);
+        let data = self.host().shared();
+        let id = if is_half(self.cell.dtype) {
+            server::upload_bf16(self.device, data, rows, cols)
+        } else {
+            match device_elem(self.cell.dtype) {
+                Some(Elem::F32) => match self.deal() {
+                    // Dealt by expert as it goes up: each card its half, as F32.
+                    Some((dim, experts)) => {
+                        server::store_experts(self.device, data, [rows, cols], dim, experts, None)
+                    }
+                    None => server::upload(self.device, data, rows, cols),
+                },
+                Some(Elem::I32) => {
+                    let v = data
+                        .to_vec::<i32>()
+                        .expect("an I32 tensor reads back as i32");
+                    let bits = v.into_iter().map(|x| x as u32).collect();
+                    server::upload_bits(self.device, bits, rows, cols, Elem::I32)
                 }
-            })
-            .current()
+                Some(Elem::Bool) => {
+                    let v = burn_backend::TensorData::clone(&data)
+                        .convert_dtype(DType::Bool(burn_backend::BoolStore::Native))
+                        .to_vec::<bool>()
+                        .expect("a bool tensor reads back as bool");
+                    let bits = v.into_iter().map(u32::from).collect();
+                    server::upload_bits(self.device, bits, rows, cols, Elem::Bool)
+                }
+                Some(Elem::Packed(_)) | None => panic!(
+                    "callers check the dtype: {:?} is not stored",
+                    self.cell.dtype
+                ),
+            }
+        };
+        DramRef {
+            buffer: Arc::new(Buffer {
+                id,
+                device: self.device,
+                rows,
+                cols,
+                parent: None,
+                storage: crate::storage::StorageFormat::F32,
+                plain: Default::default(),
+            }),
+            transposed: false,
+            generation: 0,
+        }
     }
 }

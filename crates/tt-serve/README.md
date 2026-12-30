@@ -340,9 +340,9 @@ cargo run -p tt-serve --release --bin tt-serve-soak -- --model muse-glimmer-1.5 
 | `tools` | Tool calls: what the APIs say of them, and each model's markup as a `Format` (`qwen`, `inkling`, `glimmer`) |
 | `grammar` | What a reply may say next (`Rules`): checked a token at a time, and only a token that is refused is chosen again under a mask |
 | `slots` | `SlotDecoder` and the loop: prompts a chunk at a time, one step for every slot, the policy between them, resuming. Its header has the rules |
-| `engine` | `Job`, `Event`, `Decoder` (a generator of one sequence), and the adapters that give one, or a pipeline of several slots, to the loop |
-| `models` | `Model`, `EngineConfig` (checked before loading), and each model loaded as its benches load it, on an engine thread that owns the cards |
-| `api` | Router; under it `listen` (the address, from before the engine to after it), `request` (settings, tools and formats, checked), `progress` (a request on the engine), `completions` (Chat Completions and Completions), `reply` (a reply as parts opened and closed in turn), `responses`, `messages` |
+| `engine` | `Job`, `Event`, and `Served`: any `TracedDecoder` of `tt-models` as the loop drives it |
+| `models` | `Model`, a module each with all that is said of it (its `SPEC`) and how it is loaded, as its benches load it; `EngineConfig` (checked before loading); the engine thread that owns the cards |
+| `api` | Router; under it `listen` (the address, from before the engine to after it), `request` (settings, tools and formats, checked), `error` (kinds, codes and their bodies), `progress` (a request on the engine), `completions` (Chat Completions and Completions), `reply` (`answer` runs a request and tells its reply whole or as events, whatever the endpoint; an agent's reply as parts opened and closed in turn), `responses`, `messages` |
 | `log` | What is said on standard error; the outermost layer, which numbers each request and says why one was refused |
 | `watch`, `stuck` | A reply's own log line, the counts, the queue's limit, a reply that repeats itself; an agent in a circle |
 | `record`, `score` | Requests and replies as files; how good a reply is (`tt-serve-replay`, `tt-serve-answers`) |
@@ -355,17 +355,19 @@ reading it.
 
 ### Adding a model
 
-Pin its `tokenizer.json` and chat template beside its weights. Then add its `Model` variant with every default in
-`src/models.rs` (family, cards, context, chunks, trained length), its loading in `with_decoder` or `with_slots`
-(`src/models/load.rs`), and its `Family` in `src/text.rs` if its replies are marked in a new way. For tools, a `Format`
-in `src/tools/`, what opens a call in `Text::open`, and its `Markup` in `src/grammar.rs`. Hold its chat template
-to the reference's ids (`reference/*.py`, `tests/text_against_huggingface.rs`) and give it a gate in `silicon_serve`.
+Pin its `tokenizer.json` and chat template beside its weights. Then give it a module in `src/models/` with its `SPEC`
+(family, cards, context, chunks, trained length) and its `load`, name both in `Model` (`src/models.rs`), and add its
+`Family` in `src/text.rs` if its replies are marked in a new way. `load` ends in a `TracedDecoder`, whichever of
+`tt-models`' runs it. For tools, a `Format` in `src/tools/`, what opens a call in `Text::open`, and its `Markup` in
+`src/grammar.rs`. Hold its chat template to the reference's ids (`reference/*.py`, `tests/text_against_huggingface.rs`)
+and give it a gate in `silicon_serve`.
 
 ## Tests
 
 | Where | What |
 |---|---|
 | `tests/http_api/`, the modules' own tests | The APIs and the loop over canned decoders and a clock |
+| `tests/http_api/wire.rs` | Every byte of each API's answers, whole, streamed and refused, against `wire.txt` (`--features weights`; `TT_BLESS=1` writes it anew, for a change that is meant) |
 | `tests/text_against_huggingface.rs`, `tests/grammar.rs` | Prompts to the reference's ids, replies routed; whatever a grammar allows is read as a call (`--features weights`) |
 | `tests/switch.rs`, `tests/signals.rs` | The switch over scripted servers; signals |
 | `tests/clients.rs` | The Codex, Claude Code and opencode installed here, each reading a file through a tool call (`-- --ignored --nocapture`) |

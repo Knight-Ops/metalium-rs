@@ -21,9 +21,6 @@
 //! counter (divergence row 71): there, rings are `None` and only the records and numbering are
 //! checked.
 
-// `s` names a sender: it indexes every per-sender array alike.
-#![allow(clippy::needless_range_loop)]
-
 use tt_device::Transport;
 use tt_isa::eth::mover::event as ev;
 
@@ -55,27 +52,21 @@ pub struct ExchangeRecord {
 impl ExchangeRecord {
     /// An exchange of `lists` (lane `l`'s sends in `lists[l]`), labelled `label`.
     pub(crate) fn of(label: &str, lists: &[Vec<Entry>], tensor_bytes: Vec<u64>) -> Self {
-        let n = lists.len();
-        let mut r = ExchangeRecord {
-            label: label.to_string(),
-            transfers: vec![0; n],
-            pieces: vec![0; n],
-            bytes: vec![0; n],
-            tensor_bytes,
+        let pieces = |e: &Entry| match e {
+            Entry::One(_) => 0,
+            Entry::Pieces { pieces, .. } => pieces.len() as u32,
         };
-        for s in 0..n {
-            r.transfers[s] = lists[s].len() as u32;
-            for e in &lists[s] {
-                match e {
-                    Entry::One(t) => r.bytes[s] += u64::from(t.len),
-                    Entry::Pieces { pieces, .. } => {
-                        r.pieces[s] += pieces.len() as u32;
-                        r.bytes[s] += pieces.iter().map(|p| u64::from(p.len)).sum::<u64>();
-                    }
-                }
-            }
+        let bytes = |e: &Entry| match e {
+            Entry::One(t) => u64::from(t.len),
+            Entry::Pieces { pieces, .. } => pieces.iter().map(|p| u64::from(p.len)).sum(),
+        };
+        ExchangeRecord {
+            label: label.to_string(),
+            transfers: lists.iter().map(|l| l.len() as u32).collect(),
+            pieces: lists.iter().map(|l| l.iter().map(pieces).sum()).collect(),
+            bytes: lists.iter().map(|l| l.iter().map(bytes).sum()).collect(),
+            tensor_bytes,
         }
-        r
     }
 }
 
@@ -136,8 +127,10 @@ impl MeteredReplay {
     /// Whether every sender's `ISSUED` advanced by exactly its transfers in the records: the
     /// numbering [`MeteredReplay::spans`] joins by.
     pub fn numbered(&self) -> bool {
-        (0..self.sent.len())
-            .all(|s| self.exchanges.iter().map(|e| e.transfers[s]).sum::<u32>() == self.sent[s])
+        self.sent.iter().enumerate().all(|(s, &sent)| {
+            let recorded: u32 = self.exchanges.iter().map(|e| e.transfers[s]).sum();
+            recorded == sent
+        })
     }
 
     /// Each exchange's stages, joined by transfer number.
@@ -153,15 +146,14 @@ impl MeteredReplay {
         let Some(rings) = &self.rings else {
             return out;
         };
-        for s in 0..self.sent.len() {
-            let (tx, rx) = (&rings[s][0], &rings[s][1]);
+        for (s, ([tx, rx], &first_seq)) in rings.iter().zip(&self.first_seq).enumerate() {
             let at = |t: &[EthEvent], e: u32, seq: u32| {
                 t.iter()
                     .find(|x| x.event == e && x.seq == seq)
                     .map(|x| x.cycles)
             };
             let span = |a: u32, b: u32| u64::from(b.wrapping_sub(a));
-            let mut seq = self.first_seq[s];
+            let mut seq = first_seq;
             let mut last_ack: Option<u32> = None;
             for x in &mut out {
                 let n = x.record.transfers[s];

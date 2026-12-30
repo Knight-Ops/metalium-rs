@@ -351,6 +351,7 @@ duplicate. The command checks all four ends and resets again if one is out of st
 | `MeshError::Anomaly`, then `Stopped` | an E1 stopped on a record or acknowledgement out of sequence; the message has the end, the number expected and the one that came | open a new mesh; if it comes again, `card-reset` |
 | a time-out whose wait names `credit 7` (`ARRIVED`) | the other card's data did not arrive | read the `Mesh::diagnose` text printed with it: each card's counts and the four ends |
 | `MeshError::Stream`, then `Stopped` | the host stopped refilling a streamed list for 10 s; both cards' waits were cancelled | open a new mesh; every later use of this one is refused |
+| a card's own error from a replay, then `Stopped` | that card did not issue its part of the replay; the other cards' waits were cancelled | mend what the card refused, open a new mesh; every later use of this one is refused |
 | `tensor parallelism: ... not by <op>` | the op has no form for that split | add one, or leave the buffer replicated |
 
 `tt-serve` ends when its mesh has stopped, so that a supervisor can restart it. A run killed while it builds traces can

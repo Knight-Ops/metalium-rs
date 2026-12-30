@@ -165,36 +165,35 @@ fn cnn_trace(dtype: DType) {
                 ..Config::default()
             },
             |d| {
-                use burn_tt::{InputPayload, TracedTrainingStep};
-                use tt_mnist::trace::{
-                    collect_parameter_updates, ensure_resident, primitive_float, primitive_int,
-                };
+                use burn::tensor::TensorPrimitive;
+                use burn_tt::{InputPayload, StepKind, TracedTrainingStep};
+                use tt_mnist::trace::{primitive_float, Trained};
                 type AD = Autodiff<TtBackend>;
+                const STEPS: usize = 5;
                 let init = Init::default();
-                let model = Cnn::<AD>::new(&init, dtype, &d);
                 let mut reference = Cnn::<AD>::new(&init, dtype, &d);
-                let mut optimizer = SgdConfig::new().init();
                 let mut reference_optimizer = SgdConfig::new().init();
                 let loss_fn = CrossEntropyLossConfig::new().init(&d);
-                ensure_resident(&model);
-                ensure_resident(&reference);
                 let image = |i: usize| split.images[i * PIXELS..(i + 1) * PIXELS].to_vec();
-                let x = Tensor::<AD, 2>::from_data(TensorData::new(image(0), [1, PIXELS]), &d);
-                let y = Tensor::<AD, 1, Int>::from_data([i32::from(split.labels[0])], &d);
-                let xp = primitive_float(x.clone());
-                let yp = primitive_int(y.clone());
-                let (trace, initial_loss) = TracedTrainingStep::capture(&[&xp, &yp], || {
-                    let loss =
-                        loss_fn.forward(model.forward(x.cast(dtype)).cast(FloatDType::F32), y);
-                    let grads = GradientsParams::from_grads(loss.clone().backward(), &model);
-                    let updated = optimizer.step(0.1, model.clone(), grads);
-                    (
-                        primitive_float(loss),
-                        collect_parameter_updates(&model, &updated),
-                    )
+                let x = Tensor::<TtBackend, 2>::zeros([1, PIXELS], &d);
+                let y = Tensor::<TtBackend, 1, Int>::zeros([1], &d);
+                let inputs = [x.into_primitive().tensor(), y.into_primitive()];
+                let start = Trained::new(Cnn::<AD>::new(&init, dtype, &d), SgdConfig::new().init());
+                let refs = [&inputs[0], &inputs[1]];
+                let mut run = TracedTrainingStep::new(&refs, start, |s, inputs, _| {
+                    let x = TensorPrimitive::Float(inputs[0].clone());
+                    let x = Tensor::<AD, 2>::from_inner(Tensor::from_primitive(x));
+                    let y = Tensor::from_primitive(inputs[1].clone());
+                    let y = Tensor::<AD, 1, Int>::from_inner(y);
+                    let logits = s.model.forward(x.cast(dtype));
+                    let loss = loss_fn.forward(logits.cast(FloatDType::F32), y);
+                    let grads = GradientsParams::from_grads(loss.backward(), &s.model);
+                    s.model = s.optim.step(0.1, s.model.clone(), grads);
+                    primitive_float(loss)
                 })
                 .unwrap();
-                for (i, &label) in split.labels.iter().enumerate().take(3) {
+                let mut replays = 0;
+                for (i, &label) in split.labels.iter().enumerate().take(STEPS) {
                     let x = Tensor::<AD, 2>::from_data(
                         TensorData::new(image(i), [1, PIXELS]),
                         (&d, dtype),
@@ -204,25 +203,22 @@ fn cnn_trace(dtype: DType) {
                     let expected = loss.clone().into_scalar().elem::<f32>();
                     let grads = GradientsParams::from_grads(loss.backward(), &reference);
                     reference = reference_optimizer.step(0.1, reference, grads);
-                    let actual = if i == 0 {
-                        initial_loss
-                    } else {
-                        trace
-                            .step(vec![
-                                InputPayload::F32(image(i)),
-                                InputPayload::Bits(vec![u32::from(label)]),
-                            ])
-                            .unwrap()
-                            .loss
-                    };
+                    let actual = run
+                        .step(vec![
+                            InputPayload::F32(image(i)),
+                            InputPayload::Bits(vec![u32::from(label)]),
+                        ])
+                        .unwrap();
+                    replays += usize::from(actual.kind == StepKind::Replayed);
                     assert_eq!(
-                        actual.to_bits(),
+                        actual.loss.to_bits(),
                         expected.to_bits(),
-                        "{dtype:?}, {tiles} tiles, changed-image step {i}"
+                        "{dtype:?}, {tiles} tiles, changed-image step {i}, {:?}",
+                        actual.kind
                     );
                 }
+                assert!(replays >= 2, "{replays} of {STEPS} steps replayed");
                 let weights = |m: Cnn<AD>| {
-                    // Read mutable resident buffers, not original creation data.
                     primitive_float(m.conv.weight.val())
                         .download_device()
                         .convert::<f32>()
@@ -230,7 +226,7 @@ fn cnn_trace(dtype: DType) {
                         .unwrap()
                 };
                 assert_eq!(
-                    weights(model),
+                    weights(run.state().model.clone()),
                     weights(reference),
                     "traced convolution SGD updates must equal fresh updates"
                 );

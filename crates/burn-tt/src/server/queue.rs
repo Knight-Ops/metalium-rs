@@ -7,6 +7,7 @@ use crate::server::attachments::{ensure_attached, is_attached, with_attached};
 #[cfg(doc)]
 use crate::server::engine::CaptureOps;
 use crate::server::ids::{name, Ids};
+use crate::server::note;
 use crate::server::serve::{guarded, Job, Poison};
 use crate::server::{BufferId, Engine};
 use crate::TtDevice;
@@ -24,6 +25,24 @@ pub(crate) fn run<R: Send + 'static>(
     job: impl FnOnce(&mut dyn Engine, &mut Ids) -> R + Send + 'static,
 ) -> R {
     try_run(device, job).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The answer to a job that is queued ([`ask`]).
+pub(crate) struct Reply<R> {
+    answer: mpsc::Receiver<Result<R, TtError>>,
+    device: TtDevice,
+    poison: Poison,
+}
+
+impl<R> Reply<R> {
+    /// Wait for the job: what it returned, or why the server cannot answer.
+    pub(crate) fn wait(self) -> Result<R, TtError> {
+        let _wait = crate::startup::span(crate::startup::Stage::Wait);
+        match self.answer.recv() {
+            Ok(reply) => reply,
+            Err(_) => Err(stopped(self.device, &self.poison)),
+        }
+    }
 }
 
 /// The queue to `device`'s server and the cell its panic is recorded in, if a server runs.
@@ -57,8 +76,19 @@ pub(crate) fn try_run<R: Send + 'static>(
     device: TtDevice,
     job: impl FnOnce(&mut dyn Engine, &mut Ids) -> R + Send + 'static,
 ) -> Result<R, TtError> {
+    if note::noting() {
+        return Ok(note::asked(job));
+    }
+    ask(device, job)?.wait()
+}
+
+/// [`try_run`] without the wait.
+pub(crate) fn ask<R: Send + 'static>(
+    device: TtDevice,
+    job: impl FnOnce(&mut dyn Engine, &mut Ids) -> R + Send + 'static,
+) -> Result<Reply<R>, TtError> {
     let (sender, poison) = handle(device)?;
-    let (tx, rx) = mpsc::channel();
+    let (tx, answer) = mpsc::channel();
     let caught = poison.clone();
     sender
         .send(Job::new(move |engine, ids| {
@@ -67,11 +97,11 @@ pub(crate) fn try_run<R: Send + 'static>(
             let _ = tx.send(guarded(&caught, device, || job(engine, ids)));
         }))
         .map_err(|_| stopped(device, &poison))?;
-    let _wait = crate::startup::span(crate::startup::Stage::Wait);
-    match rx.recv() {
-        Ok(reply) => reply,
-        Err(_) => Err(stopped(device, &poison)),
-    }
+    Ok(Reply {
+        answer,
+        device,
+        poison,
+    })
 }
 
 /// Queue `job` on `device`'s server, without waiting.
@@ -83,7 +113,7 @@ fn send(device: TtDevice, job: impl FnOnce(&mut dyn Engine, &mut Ids) + Send + '
 }
 
 /// [`run`] only if `device` already has an engine: `None` otherwise, and the
-/// registry is not asked. For cleanup that must never open a card.
+/// registry is not asked. For cleanup that must never open a card, and that happens in a noted step too.
 pub(crate) fn run_if_attached<R: Send + 'static>(
     device: TtDevice,
     job: impl FnOnce(&mut dyn Engine, &mut Ids) -> R + Send + 'static,
@@ -91,13 +121,16 @@ pub(crate) fn run_if_attached<R: Send + 'static>(
     if !is_attached(device) {
         return None;
     }
-    try_run(device, job).ok()
+    ask(device, job).and_then(Reply::wait).ok()
 }
 
 /// [`CaptureOps::keep_past_capture`] in the queue's order, without waiting: `on` holds for what is
 /// queued after it. Nothing for a device that is not attached or has stopped, whose next op says
 /// so.
 pub(crate) fn keep_past_capture(device: TtDevice, on: bool) {
+    if note::noting() {
+        return;
+    }
     if let Some((sender, _)) = live(device) {
         let _ = sender.send(Job::new(move |e, _| e.keep_past_capture(on)));
     }
@@ -106,11 +139,12 @@ pub(crate) fn keep_past_capture(device: TtDevice, on: bool) {
 /// Queue the free of the caller's buffer `id`, without waiting; nothing to do if the device has
 /// gone.
 pub(super) fn send_free(device: TtDevice, id: BufferId) {
+    if note::made_here(id) {
+        return;
+    }
     if let Some((sender, _)) = live(device) {
         let _ = sender.send(Job::charged(crate::report::FREE, move |engine, ids| {
-            // A buffer this attachment never made (a stale tensor's) is not anyone's here: nothing
-            // to free.
-            if let Some(Ok(e)) = ids.map.remove(&id) {
+            if let Some(e) = ids.let_go(id) {
                 engine.free(e);
             }
         }));
@@ -121,7 +155,7 @@ pub(super) fn send_free(device: TtDevice, id: BufferId) {
 /// there was one. Nothing to do, and no error, for a device that is not
 /// attached.
 pub(crate) fn try_sync(device: TtDevice) -> Result<(), TtError> {
-    if !is_attached(device) {
+    if !is_attached(device) || note::noting() {
         return Ok(());
     }
     try_run(device, |e, ids| ids.healthy().and_then(|()| e.usable()))?
@@ -149,6 +183,11 @@ pub(super) fn submit(
     what: impl FnOnce() -> String + Send + 'static,
     op: impl FnOnce(&mut dyn Engine, &Ids) -> Result<(BufferId, [usize; 2]), TtError> + Send + 'static,
 ) -> (BufferId, [usize; 2]) {
+    if note::noting() {
+        let noted = note::submitted(kind, device, &[dims], what, |e, ids| op(e, ids).map(drop));
+        return (noted[0], dims);
+    }
+    note::sent(device, kind, &[dims]);
     let id = name(dims);
     let job = move |engine: &mut dyn Engine, ids: &mut Ids| {
         let made = op(engine, ids).and_then(|(e, got)| {
@@ -180,6 +219,11 @@ pub(super) fn submit_many(
         + Send
         + 'static,
 ) -> Vec<(BufferId, [usize; 2])> {
+    if note::noting() {
+        let noted = note::submitted(kind, device, &dims, what, |e, ids| op(e, ids).map(drop));
+        return noted.into_iter().zip(dims).collect();
+    }
+    note::sent(device, kind, &dims);
     let named: Vec<(BufferId, [usize; 2])> = dims.iter().map(|&d| (name(d), d)).collect();
     let makes = named.clone();
     let job = move |engine: &mut dyn Engine, ids: &mut Ids| {

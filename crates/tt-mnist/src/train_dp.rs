@@ -93,6 +93,7 @@ fn train_dp<B: AutodiffBackend, R: Reducer<B::InnerBackend>>(
         preload,
         train,
         first,
+        warm: 1,
         steps,
     }
 }
@@ -172,6 +173,7 @@ fn train_dp_traced(
         preload,
         train,
         first,
+        warm: 1,
         steps,
     })
 }

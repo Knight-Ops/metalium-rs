@@ -15,7 +15,7 @@ use crate::server::{
 use tt_device::Transport;
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::Session;
-use tt_kernels::tensor::Block;
+use tt_kernels::tensor::{Block, Operand, Product};
 
 impl<T: Transport> SessionBacked for MeshEngine<T> {
     type Transport = T;
@@ -125,7 +125,14 @@ impl<T: Transport> MatmulOps for MeshEngine<T> {
         let b = self.buffers.get(b)?.clone();
         let out = self
             .fabric
-            .matmul_resident(&a, ta, &b, tb, self.route, self.fidelity, self.budget)
+            .matmul_resident(
+                Product::new(
+                    Operand::new(&a, ta),
+                    Operand::new(&b, tb),
+                    (self.route, self.fidelity),
+                ),
+                self.budget,
+            )
             .map_err(TtError::from)?;
         Ok(self.buffers.insert(out))
     }

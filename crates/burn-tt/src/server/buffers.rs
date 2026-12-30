@@ -46,6 +46,8 @@ pub struct DramBuffers {
     /// Route tables' constants by shape (`Session::route_plan`): uploaded the first time
     /// a chunk of that shape routes, kept for the traces that read them.
     route_plans: HashMap<tt_kernels::route::RouteShape, tt_kernels::route::RoutePlan>,
+    /// The numbers that traces' ops read ([`DramBuffers::numbers`]).
+    numbers: HashMap<BufferId, tt_kernels::tensor::Numbers>,
 }
 
 impl DramBuffers {
@@ -77,6 +79,7 @@ impl DramBuffers {
         if let Some(t) = self.live.remove(&id) {
             let _ = s.free(t);
         }
+        self.numbers.remove(&id);
         if let Some(t) = self.bf16.remove(&id) {
             let _ = s.free_bf16(t);
         }

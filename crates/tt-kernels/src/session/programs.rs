@@ -5,16 +5,14 @@ use std::sync::{Arc, Mutex};
 
 use tt_device::{Device, Transport};
 use tt_isa::isa::Instruction;
-use tt_isa::noc::{Noc0, NocCoord};
 
 use super::host_dma::with_words_le_bytes;
 use super::probes::PROBE_SKIP_STREAM_RESTORE;
 use super::program_bytes::{op_programs_charge, program_meter_charge};
 use super::segments::Segment;
-use super::{program_meter, Session};
+use super::{program_meter, Session, Unit};
 use crate::code::Programs;
 use crate::memo::MemoCache;
-use crate::program_cache::ProgramCache;
 use crate::runtime::RunError;
 use crate::tensor::TensorError;
 use crate::trace::{self, TraceError};
@@ -188,19 +186,20 @@ fn fused_form(code: &crate::code::Code) -> Option<Vec<u32>> {
 /// (`(0, 0)` for an empty one). Everything placed stays pinned until the list
 /// has finished. If fragmentation leaves no room beside what is pinned, the
 /// cache starts again from empty: ownership grouping keeps programs within
-/// the region, so they always fit a fresh one.
-#[allow(clippy::too_many_arguments)]
+/// the region, so they always fit a fresh one. With `fuse`, a program that has a fused form is
+/// placed as that; `label` names the op in the program meter and in a refusal.
 pub(super) fn place_programs<T: Transport>(
     dev: &mut Device<T>,
-    window: &tt_device::Window,
-    tile: NocCoord<Noc0>,
-    cache: &mut ProgramCache,
+    unit: &mut Unit,
     seg: &Segment,
-    in_flight: bool,
     fuse: bool,
     label: &'static str,
 ) -> Result<Vec<[(u32, u32); 3]>, PlaceError> {
     use crate::program_cache::{CacheError, Placed};
+    let in_flight = !unit.queued.is_empty();
+    let tile = unit.tile;
+    let window = unit.resident.as_ref().unwrap().window();
+    let cache = &mut unit.programs;
     let use_map = seg.programs.len() > 8;
     for attempt in 0..2 {
         let mut placed: Vec<[(u32, u32); 3]> = Vec::with_capacity(seg.programs.len());
@@ -575,46 +574,6 @@ impl<T: Transport> Session<T> {
             return Ok(at);
         }
         unreachable!("the last attempt returns")
-    }
-
-    /// Wait for everything queued, then evict from every unit's program cache all it holds, the
-    /// programs live traces hold too: each trace's replay puts its own back where it names them
-    /// (`ProgramCache::restore`). What a capture refused with [`TraceError::ProgramsScattered`]
-    /// is taken again after, so its programs pack from the cache's base. Refused while a capture
-    /// is open.
-    pub fn clear_unprotected_programs(&mut self) -> Result<(), TensorError> {
-        self.clear_programs_of((0..self.units.len()).collect())
-    }
-
-    /// [`Session::clear_unprotected_programs`] on the units alone that refused a capture as scattered
-    /// since the last one that was kept; whether there were any. The capture taken again then finds
-    /// on every other unit the programs it shares with live traces where they lie: cleared too, they
-    /// were packed elsewhere, and two traces replayed in turn put them back at every replay, on 120
-    /// units for one that had no room (Qwen4's round and guesses at 131,072 positions).
-    pub fn clear_scattered_programs(&mut self) -> Result<bool, TensorError> {
-        let units = self.scattered.clone();
-        let any = !units.is_empty();
-        if any {
-            self.clear_programs_of(units)?;
-        }
-        Ok(any)
-    }
-
-    fn clear_programs_of(
-        &mut self,
-        units: std::collections::BTreeSet<usize>,
-    ) -> Result<(), TensorError> {
-        if self.capture.is_some() {
-            return Err(TraceError::Capturing.into());
-        }
-        self.sync()?;
-        for &u in &units {
-            let programs = &mut self.units[u].programs;
-            programs.unpin_all();
-            programs.clear_unprotected();
-        }
-        self.cleared = units;
-        Ok(())
     }
 
     /// A gate's tool, never for use: wait for everything queued, then forget every unit's program

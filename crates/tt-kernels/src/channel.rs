@@ -310,11 +310,12 @@ impl Ring {
 
     /// The consumers' bounding rectangle.
     fn rectangle(&self) -> ((u8, u8), (u8, u8)) {
-        let xs = self.consumers.iter().map(|c| c.0);
-        let ys = self.consumers.iter().map(|c| c.1);
+        let corner = |xy: (u8, u8), pick: fn(u8, u8) -> u8| {
+            (self.consumers.iter()).fold(xy, |at, c| (pick(at.0, c.0), pick(at.1, c.1)))
+        };
         (
-            (xs.clone().min().unwrap(), ys.clone().min().unwrap()),
-            (xs.max().unwrap(), ys.max().unwrap()),
+            corner((u8::MAX, u8::MAX), u8::min),
+            corner((u8::MIN, u8::MIN), u8::max),
         )
     }
 

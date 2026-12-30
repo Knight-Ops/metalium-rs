@@ -31,7 +31,7 @@ In execution order:
 3. [prefill.md](prefill.md) — the 8,192-token prompt in 3 s or less.
 4. [glimmer-read-overlap.md](glimmer-read-overlap.md) — Muse Glimmer's round is at 2.2 times its memory floor: weight
    reads under the work before them, bounded before anything is built.
-5. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful optimizers, LLM
+5. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful data-parallel steps, LLM
    `Autodiff` ops, and LoRA fine-tuning.
 6. [code-quality.md](code-quality.md) — P0 soundness fixes, workspace lints and quality ratchets, parallel
    decomposition of god files (`tensor.rs`, `server.rs`, `ops.rs`, `mover.rs`, models), trait
@@ -175,8 +175,8 @@ it is scheduled.
 
 The plan, with ordered phases and acceptance gates, is [training.md](training.md). Open items:
 
-- [ ] `TracedTrainingStep` with an optimizer that has moments, or a learning-rate schedule: neither is carried from one
-  replay to the next ([traced execution](../guide/traced-execution.md#training)). Then a fused AdamW with F32 master
+- [ ] An optimizer with moments, or a learning-rate schedule, in a data-parallel traced step: neither is carried from one
+  replay to the next there ([traced execution](../guide/traced-execution.md#training)). Then a fused AdamW with F32 master
   weights.
 - [ ] LoRA on the generic Llama loader, timed beside tt-train; then data parallel over the adapters only.
 - [ ] Fused forward and backward kernels: LayerNorm, cross-entropy, attention, SwiGLU.

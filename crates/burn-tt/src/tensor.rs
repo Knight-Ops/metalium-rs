@@ -69,6 +69,8 @@ pub(crate) struct Cell {
     /// so a parameter reshaped on every forward pass (a bias) is uploaded
     /// once, by whichever of them meets the device first.
     dram: Arc<OnceLock<DramRef>>,
+    /// Whether it was made in a step that was only noted (`server::note`): its device copy is a name there.
+    noted: bool,
     /// For a view of another tensor's device buffer that is not a plain
     /// copy of it (`views`): where each element lies. The device copy is
     /// then made from it, on the card where it can be, when an op needs the
@@ -97,6 +99,7 @@ impl TtTensor {
             cell: Arc::new(Cell {
                 host,
                 dram: Arc::new(OnceLock::new()),
+                noted: server::note::noting(),
                 strided: None,
                 shape,
                 dtype,
@@ -121,6 +124,7 @@ impl TtTensor {
             cell: Arc::new(Cell {
                 host: OnceLock::new(),
                 dram: Arc::new(cell),
+                noted: server::note::noting(),
                 strided: None,
                 shape,
                 dtype,
@@ -143,6 +147,7 @@ impl TtTensor {
             cell: Arc::new(Cell {
                 host: OnceLock::new(),
                 dram: Arc::new(OnceLock::new()),
+                noted: server::note::noting(),
                 strided: Some(v),
                 shape,
                 dtype,
@@ -164,6 +169,7 @@ impl TtTensor {
             cell: Arc::new(Cell {
                 host: OnceLock::new(),
                 dram: Arc::new(OnceLock::new()),
+                noted: server::note::noting(),
                 strided: None,
                 shape,
                 dtype,
@@ -198,6 +204,30 @@ impl TtTensor {
             .dram
             .set(dram)
             .map_err(|_| TtError::Device("a pending tensor was fulfilled twice".into()))
+    }
+
+    /// The device copy, if there is one already: a view is not made one.
+    pub(crate) fn on_card(&self) -> Option<&DramRef> {
+        self.cell.dram.get()
+    }
+
+    /// Whether the two are clones of one tensor.
+    pub(crate) fn is_same_as(&self, other: &TtTensor) -> bool {
+        Arc::ptr_eq(&self.cell, &other.cell)
+    }
+
+    /// Whether the two are of one shape and dtype.
+    pub(crate) fn is_like(&self, other: &TtTensor) -> bool {
+        self.cell.shape == other.cell.shape && self.cell.dtype == other.cell.dtype
+    }
+
+    /// Drop what was derived from this tensor and kept beside it ([`TtTensor::derived`]).
+    pub(crate) fn forget_derived(&self) {
+        let mut kept = self.cell.derived.lock().unwrap_or_else(|p| p.into_inner());
+        kept.clear();
+        if let Some(d) = self.cell.dram.get() {
+            d.forget_plain();
+        }
     }
 
     /// The tensor `make` derives from this one, made once and kept beside it
@@ -353,6 +383,7 @@ impl TtTensor {
             cell: Arc::new(Cell {
                 host: h,
                 dram: self.cell.dram.clone(),
+                noted: self.cell.noted,
                 strided: None,
                 shape,
                 dtype: self.cell.dtype,
