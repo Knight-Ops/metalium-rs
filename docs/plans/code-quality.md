@@ -182,7 +182,6 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 - **Scope:**
   - `TraceSamples` (`profile_mode/samples.rs`) keeps eight more lists an op long side by side (`samples`, `units`, `releases`, `waits`, `entries`, `reads`, `whole`, `stamps`): one record an op, as `OpStreams` is.
   - An exchange that a later card does not issue (`Mesh::on_every`, `mesh/exchange.rs`) leaves the cards before it waiting out their deadline. `Mesh::replay` cancels their waits; do the same here, with a gate that makes one card's part fail.
-  - `Fabric::enable_resident` (`shard.rs`) does not park the E1s of a chip whose session does not open.
 - **Gate:** `cargo test -p tt-kernels`, the simulator gates of links and meshes (step290, step291, step296, step298, step388, step402, step477).
 
 ### Wave 2 Barrier
