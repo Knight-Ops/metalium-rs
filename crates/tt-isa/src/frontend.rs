@@ -14,8 +14,8 @@
 //! must not itself contain a `REPLAY`: while recording, the expander takes
 //! the next `Count` instructions whatever they are.
 
-use crate::isa::generated::{defs, encode};
-use crate::isa::Instruction;
+use crate::isa::generated::{defs, typed};
+use crate::isa::{Bits, Instruction};
 
 pub mod mop;
 
@@ -49,14 +49,17 @@ impl core::fmt::Display for ReplayError {
 
 impl core::error::Error for ReplayError {}
 
-fn check(index: u32, body_len: usize) -> Result<(), ReplayError> {
+/// `REPLAY`'s index and count: `body_len` instructions from slot `index`, which the buffer holds.
+fn range(index: u32, body_len: usize) -> Result<(Bits<5>, Bits<6>), ReplayError> {
+    let refused = ReplayError::Length {
+        index,
+        len: body_len,
+    };
     if body_len == 0 || index as usize + body_len > REPLAY_BUFFER as usize {
-        return Err(ReplayError::Length {
-            index,
-            len: body_len,
-        });
+        return Err(refused);
     }
-    Ok(())
+    let count = Bits::new(body_len as u32);
+    Bits::new(index).zip(count).ok_or(refused)
 }
 
 /// Record `body` into the buffer from slot `index`, executing it as it is
@@ -67,15 +70,14 @@ pub fn record(
     exec: bool,
     out: &mut impl Extend<Instruction>,
 ) -> Result<(), ReplayError> {
-    check(index, body.len())?;
+    let (index, count) = range(index, body.len())?;
     if let Some(at) = body
         .iter()
         .position(|i| core::ptr::eq(i.def(), &defs::REPLAY))
     {
         return Err(ReplayError::Nested { at });
     }
-    let r = encode::replay(index, body.len() as u32, u32::from(exec), 1)
-        .expect("index and count checked above");
+    let r = typed::replay(index, count, Bits::flag(exec), Bits::ONE);
     out.extend(core::iter::once(r));
     out.extend(body.iter().copied());
     Ok(())
@@ -83,8 +85,8 @@ pub fn record(
 
 /// Expand the `len` instructions recorded from slot `index`.
 pub fn replay(index: u32, len: usize) -> Result<Instruction, ReplayError> {
-    check(index, len)?;
-    Ok(encode::replay(index, len as u32, 0, 0).expect("index and count checked above"))
+    let (index, count) = range(index, len)?;
+    Ok(typed::replay(index, count, Bits::ZERO, Bits::ZERO))
 }
 
 #[cfg(test)]

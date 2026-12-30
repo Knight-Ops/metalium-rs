@@ -289,7 +289,7 @@ pub fn roles(layout: &Layout, node: Node) -> crate::code::LoopedRoles {
         }
     }
     unpack.extend(sync::post_after(Unit::Unpacker0, layout.unpacked));
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
 
     let (hand, taken) = match node.last {
         true => (Vec::new(), Vec::new()),
@@ -320,7 +320,7 @@ pub fn roles(layout: &Layout, node: Node) -> crate::code::LoopedRoles {
     }
     pack.extend(sync::take(layout.computed, Before::PACKER));
     tiles_to(&mut pack, layout.flags_at);
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     (
         [unpack, math.ins, pack],
         [Vec::new(), math.loops, Vec::new()],

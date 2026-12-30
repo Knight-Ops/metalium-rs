@@ -2,7 +2,7 @@
 //! Column boundaries are whole 16-datum faces; rows may start anywhere.
 use crate::{
     code::Programs,
-    datapath,
+    datapath, emit,
     memo::KeptPrograms,
     sfpu::kernel::{self, LayoutKey},
     tensor::{
@@ -125,7 +125,7 @@ fn roles(layout: &kernel::Layout, runs: &[Run]) -> [Vec<Instruction>; 3] {
     let mut math = vec![datapath::state_id()];
     math.extend(sync::take(sems.free, Before::MATRIX));
     let mut words = ConfigWords::new();
-    words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
+    emit::built(words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1));
     math.extend(datapath::config_program(&words));
     math.push(encode::Setrwc::ZERO.dst(1).dst_val(0).encode().unwrap());
     math.push(encode::zeroacc(3, 0, 0, 0).unwrap());
@@ -134,21 +134,19 @@ fn roles(layout: &kernel::Layout, runs: &[Run]) -> [Vec<Instruction>; 3] {
     let mut unpack = datapath::thread_config();
     unpack.extend(sync::take(sems.computed, Before::UNPACKER));
     for run in runs {
-        unpack.push(backend::wait_for_unpacker0(Before::CONFIG).unwrap());
+        unpack.push(backend::wait_for_unpacker0(Before::CONFIG));
         let mut words = ConfigWords::new();
         let at = layout.a_at + run.tile as u64 * TILE_SLOT + run.face as u64 * 1024;
         datapath::unpack_config(&mut words, datapath::flat_descriptor(16).with_y_dim(16), at);
         // Input is sixteen contiguous datums per source face row. Output
         // channel Y selects one sixteen-datum Dst row (byte stride 64).
-        words
-            .set(unpack1::UNP0_ADDR_CTRL_XY_REG_1_Ystride, 64)
-            .unwrap();
-        words
-            .set(
+        emit::built(words.set_all(&[
+            (unpack1::UNP0_ADDR_CTRL_XY_REG_1_Ystride, 64),
+            (
                 thcon::THCON_SEC0_REG5_Dest_cntx0_address,
                 datapath::DST_BASE,
-            )
-            .unwrap();
+            ),
+        ]));
         unpack.extend(datapath::config_program(&words));
         unpack.extend(datapath::clear_unpacker0_adcs());
         unpack.push(datapath::set_adc_x_unpack(0, 15));
@@ -159,7 +157,7 @@ fn roles(layout: &kernel::Layout, runs: &[Run]) -> [Vec<Instruction>; 3] {
             for r in 0..count {
                 unpack.push(datapath::unpack_instruction());
                 // Counter mutation must follow retirement, not merely issue.
-                unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+                unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
                 if r + 1 < count {
                     unpack.push(
                         adc::increment(
@@ -184,7 +182,7 @@ fn roles(layout: &kernel::Layout, runs: &[Run]) -> [Vec<Instruction>; 3] {
     }
     // Other Src programs reuse this thread's counters. Retire the final
     // unpack and restore the zero XY/ZW baseline before handing Dst off.
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     unpack.extend(datapath::clear_unpacker0_adcs());
     unpack.extend(sync::post_after(Unit::Unpacker0, sems.unpacked));
     let mut pack = vec![datapath::state_id()];
@@ -383,7 +381,7 @@ fn plane_roles(layout: &kernel::Layout) -> [Vec<Instruction>; 3] {
     let mut roles = roles(layout, &[]);
     let mut unpack = datapath::thread_config();
     unpack.extend(sync::take(layout.sems.computed, Before::UNPACKER));
-    unpack.push(backend::wait_for_unpacker0(Before::CONFIG).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::CONFIG));
     let mut words = ConfigWords::new();
     // Eight Z rows per W group. The descriptor supplies input byte strides;
     // output strides explicitly map the same microplanes to complete Dst rows.
@@ -404,7 +402,7 @@ fn plane_roles(layout: &kernel::Layout) -> [Vec<Instruction>; 3] {
     for w in 0..8 {
         for z in 0..8 {
             unpack.push(datapath::unpack_instruction());
-            unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+            unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
             if z != 7 {
                 unpack.push(
                     adc::increment_zw(

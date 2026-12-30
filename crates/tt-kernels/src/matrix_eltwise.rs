@@ -1,18 +1,23 @@
 //! Opt-in matrix-unit elementwise arithmetic with reduced Src precision.
 use crate::{
     code::Programs,
-    datapath::{self, Unpacker},
+    datapath::{self, Unpacker, UNPACK},
+    emit,
     matmul::Fidelity,
     memo::KeptPrograms,
     sfpu::kernel,
     tensor::{DramAlloc, DramTensor, Elem, Pad, Placement, Result, Step, TensorError, Work},
 };
 use tt_isa::{
-    backend::{self, Before, ConfigWords},
+    backend::{thread_entry, Before, ConfigWords},
     cfg::generated::{alu, thread},
+    constant,
     dm::{op, record},
-    isa::{generated::encode, Instruction},
-    matrix::Banks,
+    isa::{
+        generated::typed::{Elwadd, Elwmul, Elwsub, Movd2A, Movd2B, Setrwc},
+        Bits, Instruction,
+    },
+    matrix::{Banks, Empty, Loaded},
     sync::{self, Unit},
 };
 pub use tt_isa::{matrix::SrcBroadcast, numerics::MatrixEltwiseOp};
@@ -89,308 +94,306 @@ fn programs(config: Config) -> Programs {
 /// All state is established per invocation; each bank is released once per
 /// face, leaving bank pointers in lockstep. Multiplication starts with clear Dst.
 fn roles(config: Config) -> [Vec<Instruction>; 3] {
-    let Config {
-        packed,
-        simulated,
-        precision,
-        fidelity,
-        op,
-        broadcast,
-        tail,
-    } = config;
-    let l = kernel::plan_layout(1, kernel::Operands::Binary).unwrap();
-    let sems = l.sems;
+    let layout = kernel::plan_layout(1, kernel::Operands::Binary)
+        .expect("one tile of a binary op fits an empty arena");
+    let sems = layout.sems;
     let mut up = datapath::src_thread_config();
     up.extend(sync::take(sems.free, Before::UNPACKER));
-    // Word 7 also holds both CLR_DVALID disable bits: writing it whole
-    // establishes release behavior as well as the math Dst offset.
-    let mut math = vec![
-        datapath::state_id(),
-        datapath::thread_entry(thread::DEST_TARGET_REG_CFG_MATH_Offset, 0),
-    ];
-    let mut config = ConfigWords::new();
-    // ttsim refuses this register even at zero (divergence row 21)
-    // and implicitly models the reset base. Silicon must write it.
-    if !simulated {
-        config.set(alu::DEST_REGW_BASE_Base, 0).unwrap();
-    }
-    config.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
-    config
-        .set(alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 0)
-        .unwrap();
-    if tail.is_some() {
-        math.push(datapath::thread_entry(
-            thread::DISABLE_IMPLIED_SRCA_FMT_Base,
-            1,
-        ));
-        math.push(datapath::thread_entry(
-            thread::DISABLE_IMPLIED_SRCB_FMT_Base,
-            1,
-        ));
-        config
-            .set(alu::ALU_FORMAT_SPEC_REG_SrcA_override, 1)
-            .unwrap();
-        config
-            .set(alu::ALU_FORMAT_SPEC_REG_SrcA_val, precision.code())
-            .unwrap();
-        config
-            .set(alu::ALU_FORMAT_SPEC_REG_SrcB_override, 1)
-            .unwrap();
-        config
-            .set(alu::ALU_FORMAT_SPEC_REG_SrcB_val, precision.code())
-            .unwrap();
-    }
-    math.extend(datapath::config_program(&config));
-    math.extend(crate::matmul::math_prelude());
+    let mut math = config.math_setup();
     let mut empty = Banks::after_reset();
     for face in 0..4 {
-        up.push(
-            encode::Setadcxy::ZERO
-                .u0(1)
-                .u1(1)
-                .x0(1)
-                .x1(1)
-                .y0(1)
-                .y1(1)
-                .encode()
-                .unwrap(),
-        );
-        up.push(
-            encode::Setadczw::ZERO
-                .u0(1)
-                .u1(1)
-                .z0(1)
-                .z1(1)
-                .w0(1)
-                .w1(1)
-                .encode()
-                .unwrap(),
-        );
-        let bytes = if packed { 2 } else { 4 };
-        let mut words = ConfigWords::new();
-        for (unpacker, base) in [(Unpacker::SrcA, l.a_at), (Unpacker::SrcB, l.b_at.unwrap())] {
-            let source_face = if unpacker == Unpacker::SrcB {
-                match broadcast {
-                    SrcBroadcast::None => face,
-                    SrcBroadcast::Row => face % 2,
-                    SrcBroadcast::Column => face / 2 * 2,
-                    SrcBroadcast::Scalar => 0,
-                }
-            } else {
-                face
-            };
-            datapath::unpack_src_config(
-                &mut words,
-                unpacker,
-                datapath::flat_descriptor(256).with_in_data_format_raw(if packed { 5 } else { 0 }),
-                base + source_face * 256 * bytes,
-                precision.code(),
-            );
-        }
-        words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
-        words
-            .set(alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 0)
-            .unwrap();
-        up.extend(datapath::config_program(&words));
-        up.push(datapath::set_adc_x(Unpacker::SrcA, 0, 255));
-        up.push(datapath::set_adc_x(Unpacker::SrcB, 0, 255));
-        let (i, banks) = empty
-            .unpack_a(encode::UnpacrRegular::ZERO.multi_context_mode(1))
-            .unwrap();
-        up.push(i);
-        let (i, mut banks) = banks
-            .unpack_b(encode::UnpacrRegular::ZERO.multi_context_mode(1))
-            .unwrap();
-        up.push(i);
-        up.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+        let banks = config.unpack_face(&mut up, empty, &layout, face);
+        up.push(emit::wait_for_unpacker0(Before::EVERYTHING));
         up.extend(sync::post_after(Unit::Unpacker1, sems.unpacked));
         math.extend(sync::take(sems.unpacked, Before::MATRIX));
-        if let Some(tail) = tail {
-            for half in 0..2 {
-                let dst = face as u32 * 16 + half * 8;
-                math.push(chain_rwc(half));
-                banks = emit_stage(&mut math, banks, op, fidelity, dst);
-                for row in [0, 4] {
-                    let (i, next) = match tail {
-                        MatrixChainTail::WithRhs(_) => banks.movd2a(
-                            encode::Movd2A::ZERO
-                                .move4_rows(1)
-                                .src_row(row)
-                                .dst_row(dst + row),
-                        ),
-                        _ => banks.movd2b(
-                            encode::Movd2B::ZERO
-                                .move4_rows(1)
-                                .src_row(row)
-                                .dst_row(dst + row),
-                        ),
-                    }
-                    .unwrap();
-                    math.push(i);
-                    banks = next;
-                }
-                if tail == MatrixChainTail::Square {
-                    for row in [0, 4] {
-                        let (i, next) = banks.movb2a(row, 0, true, row).unwrap();
-                        math.push(i);
-                        banks = next;
-                    }
-                }
-                // Only this half is cleared: earlier final rows stay live
-                // until the packer consumes the entire tile.
-                // Sixteen physical rows are eight FP32 rows. Avoid
-                // one-row ZEROACC's silicon physical-address behavior
-                // (divergence 51) while preserving earlier final halves.
-                math.push(encode::zeroacc(1, 0, 0, dst / 8).unwrap());
-                math.push(chain_rwc(half));
-                let second = match tail {
-                    MatrixChainTail::WithRhs(op) | MatrixChainTail::WithLhs(op) => op,
-                    MatrixChainTail::Square => MatrixEltwiseOp::Mul,
-                };
-                banks = emit_stage(&mut math, banks, second, fidelity, dst);
-            }
-            let (i, next) = banks.release_a().unwrap();
-            math.push(i);
-            let (i, next) = next.release_b().unwrap();
-            math.push(i);
-            empty = next;
-        } else {
-            for half in 0..2 {
-                math.push(
-                    encode::Setrwc::ZERO
-                        .src_a(1)
-                        .src_a_val(half * 8)
-                        .src_b(1)
-                        .src_b_val(if broadcast.row() != 0 { 0 } else { half * 8 })
-                        .dst(1)
-                        .dst_val(0)
-                        .fidelity(1)
-                        .encode()
-                        .unwrap(),
-                );
-                let phases = if op == MatrixEltwiseOp::Mul {
-                    fidelity.phases()
-                } else {
-                    1
-                };
-                // The last consumer below releases both banks exactly once.
-                for _ in 0..phases - u32::from(half == 1) {
-                    let dst = face as u32 * 16 + half * 8;
-                    let (i, next) = match op {
-                        MatrixEltwiseOp::Add => {
-                            banks.elwadd(encode::Elwadd::ZERO.dst_row(dst), broadcast)
-                        }
-                        MatrixEltwiseOp::Sub => {
-                            banks.elwsub(encode::Elwsub::ZERO.dst_row(dst), broadcast)
-                        }
-                        MatrixEltwiseOp::Mul => banks.elwmul(
-                            encode::Elwmul::ZERO
-                                .dst_row(dst)
-                                .addr_mod(crate::matmul::MATH_AM_PHASE),
-                            broadcast,
-                        ),
-                    }
-                    .unwrap();
-                    math.push(i);
-                    banks = next;
-                }
-            }
-            let dst = face as u32 * 16 + 8;
-            let (i, next) = match op {
-                MatrixEltwiseOp::Add => {
-                    banks.elwadd_release_both(encode::Elwadd::ZERO.dst_row(dst), broadcast)
-                }
-                MatrixEltwiseOp::Sub => {
-                    banks.elwsub_release_both(encode::Elwsub::ZERO.dst_row(dst), broadcast)
-                }
-                MatrixEltwiseOp::Mul => banks.elwmul_release_both(
-                    encode::Elwmul::ZERO
-                        .dst_row(dst)
-                        .addr_mod(crate::matmul::MATH_AM_PHASE),
-                    broadcast,
-                ),
-            }
-            .unwrap();
-            math.push(i);
-            empty = next;
-        }
+        empty = match config.tail {
+            Some(tail) => config.chain_face(&mut math, banks, tail, face),
+            None => config.face(&mut math, banks, face),
+        };
     }
-    if tail.is_some() {
-        // Subsequent ordinary kernels use unpacker's implied formats.
-        // Source ownership is already released; restore format selection
-        // without changing DVALID or bank pointers.
-        math.push(datapath::thread_entry(
-            thread::DISABLE_IMPLIED_SRCA_FMT_Base,
-            0,
-        ));
-        math.push(datapath::thread_entry(
-            thread::DISABLE_IMPLIED_SRCB_FMT_Base,
-            0,
-        ));
+    if config.tail.is_some() {
+        math.extend(IMPLIED_FORMATS);
         let mut defaults = ConfigWords::new();
-        defaults
-            .set(alu::ALU_FORMAT_SPEC_REG_SrcA_override, 0)
-            .unwrap();
-        defaults
-            .set(alu::ALU_FORMAT_SPEC_REG_SrcB_override, 0)
-            .unwrap();
+        emit::built(defaults.set_all(&[
+            (alu::ALU_FORMAT_SPEC_REG_SrcA_override, 0),
+            (alu::ALU_FORMAT_SPEC_REG_SrcB_override, 0),
+        ]));
         math.extend(datapath::config_program(&defaults));
     }
     math.extend(sync::post_after(Unit::Matrix, sems.computed));
     let mut pack = vec![datapath::state_id()];
     pack.extend(sync::take(sems.computed, Before::PACKER));
     pack.extend(datapath::pack_tile_from_dst(
-        l.out_at + tt_isa::dm::TILE_DATA,
+        layout.out_at + tt_isa::dm::TILE_DATA,
         0,
     ));
     pack.extend(sync::post_after(Unit::Packer, sems.free));
     [up, math, pack]
 }
 
-fn chain_rwc(half: u32) -> Instruction {
-    encode::Setrwc::ZERO
-        .src_a(1)
-        .src_a_val(half * 8)
-        .src_b(1)
-        .src_b_val(half * 8)
-        .dst(1)
-        .dst_val(0)
-        .fidelity(1)
-        .encode()
-        .unwrap()
-}
+/// The math role takes `Src`'s formats from the configuration, where a chain names them as it moves
+/// `Dst` back to `Src`.
+const NAMED_FORMATS: [Instruction; 2] = [
+    constant!(thread_entry(&[(thread::DISABLE_IMPLIED_SRCA_FMT_Base, 1)])),
+    constant!(thread_entry(&[(thread::DISABLE_IMPLIED_SRCB_FMT_Base, 1)])),
+];
 
-fn emit_stage(
-    p: &mut Vec<Instruction>,
-    mut banks: Banks<tt_isa::matrix::Loaded, tt_isa::matrix::Loaded>,
-    op: MatrixEltwiseOp,
-    fidelity: Fidelity,
-    dst: u32,
-) -> Banks<tt_isa::matrix::Loaded, tt_isa::matrix::Loaded> {
-    for _ in 0..if op == MatrixEltwiseOp::Mul {
-        fidelity.phases()
-    } else {
-        1
-    } {
-        let (i, next) = match op {
+/// It takes them from the unpackers again, as ordinary kernels expect. Source ownership is already
+/// released by then, and DVALID and the bank pointers stay as they are.
+const IMPLIED_FORMATS: [Instruction; 2] = [
+    constant!(thread_entry(&[(thread::DISABLE_IMPLIED_SRCA_FMT_Base, 0)])),
+    constant!(thread_entry(&[(thread::DISABLE_IMPLIED_SRCB_FMT_Base, 0)])),
+];
+
+type BothLoaded = Banks<Loaded, Loaded>;
+
+impl Config {
+    /// The math role up to its first face.
+    fn math_setup(&self) -> Vec<Instruction> {
+        // Word 7 also holds both CLR_DVALID disable bits: writing it whole
+        // establishes release behavior as well as the math Dst offset.
+        let mut math = vec![
+            datapath::state_id(),
+            datapath::thread_entry(thread::DEST_TARGET_REG_CFG_MATH_Offset, 0),
+        ];
+        let mut words = ConfigWords::new();
+        // ttsim refuses this register even at zero (divergence row 21)
+        // and implicitly models the reset base. Silicon must write it.
+        if !self.simulated {
+            emit::built(words.set(alu::DEST_REGW_BASE_Base, 0));
+        }
+        emit::built(words.set_all(&[
+            (alu::ALU_ACC_CTRL_Fp32_enabled, 1),
+            (alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 0),
+        ]));
+        if self.tail.is_some() {
+            math.extend(NAMED_FORMATS);
+            let format = self.precision.code();
+            emit::built(words.set_all(&[
+                (alu::ALU_FORMAT_SPEC_REG_SrcA_override, 1),
+                (alu::ALU_FORMAT_SPEC_REG_SrcA_val, format),
+                (alu::ALU_FORMAT_SPEC_REG_SrcB_override, 1),
+                (alu::ALU_FORMAT_SPEC_REG_SrcB_val, format),
+            ]));
+        }
+        math.extend(datapath::config_program(&words));
+        math.extend(crate::matmul::math_prelude());
+        math
+    }
+
+    /// Face `face` of both operands into `Src`, `B`'s the one that is broadcast over it.
+    fn unpack_face(
+        &self,
+        up: &mut Vec<Instruction>,
+        empty: Banks<Empty, Empty>,
+        layout: &kernel::Layout,
+        face: u64,
+    ) -> BothLoaded {
+        up.extend(datapath::clear_unpackers_adcs());
+        let b_face = match self.broadcast {
+            SrcBroadcast::None => face,
+            SrcBroadcast::Row => face % 2,
+            SrcBroadcast::Column => face / 2 * 2,
+            SrcBroadcast::Scalar => 0,
+        };
+        let b_at = layout.b_at.expect("a binary op has a second operand");
+        let (bytes, l1_format) = if self.packed { (2, 5) } else { (4, 0) };
+        let mut words = ConfigWords::new();
+        for (unpacker, base, source_face) in [
+            (Unpacker::SrcA, layout.a_at, face),
+            (Unpacker::SrcB, b_at, b_face),
+        ] {
+            datapath::unpack_src_config(
+                &mut words,
+                unpacker,
+                datapath::flat_descriptor(256).with_in_data_format_raw(l1_format),
+                base + source_face * 256 * bytes,
+                self.precision.code(),
+            );
+        }
+        emit::built(words.set_all(&[
+            (alu::ALU_ACC_CTRL_Fp32_enabled, 1),
+            (alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 0),
+        ]));
+        up.extend(datapath::config_program(&words));
+        up.push(datapath::set_adc_x(Unpacker::SrcA, 0, 255));
+        up.push(datapath::set_adc_x(Unpacker::SrcB, 0, 255));
+        let (a, banks) = empty.unpack_a(UNPACK);
+        let (b, banks) = banks.unpack_b(UNPACK);
+        up.extend([a, b]);
+        banks
+    }
+
+    /// The passes over a half that `op` takes: a product's fidelity phases, one of a sum.
+    fn phases(&self, op: MatrixEltwiseOp) -> u32 {
+        match op {
+            MatrixEltwiseOp::Mul => self.fidelity.phases(),
+            MatrixEltwiseOp::Add | MatrixEltwiseOp::Sub => 1,
+        }
+    }
+
+    /// `op` of a face, handing both banks back with its last instruction.
+    fn face(
+        &self,
+        math: &mut Vec<Instruction>,
+        mut banks: BothLoaded,
+        face: u64,
+    ) -> Banks<Empty, Empty> {
+        for half in 0..2 {
+            let b_half = if self.broadcast.row() { 0 } else { half };
+            math.push(half_rwc(half, b_half));
+            // The last consumer below releases both banks exactly once.
+            for _ in 0..self.phases(self.op) - half {
+                banks = eltwise(math, banks, self.op, half_row(face, half), self.broadcast);
+            }
+        }
+        let dst_row = half_row(face, 1);
+        let (i, empty) = match self.op {
             MatrixEltwiseOp::Add => {
-                banks.elwadd(encode::Elwadd::ZERO.dst_row(dst), SrcBroadcast::None)
+                let add = Elwadd {
+                    dst_row,
+                    ..Elwadd::ZERO
+                };
+                banks.elwadd_release_both(add, self.broadcast)
             }
             MatrixEltwiseOp::Sub => {
-                banks.elwsub(encode::Elwsub::ZERO.dst_row(dst), SrcBroadcast::None)
+                let sub = Elwsub {
+                    dst_row,
+                    ..Elwsub::ZERO
+                };
+                banks.elwsub_release_both(sub, self.broadcast)
             }
-            MatrixEltwiseOp::Mul => banks.elwmul(
-                encode::Elwmul::ZERO
-                    .dst_row(dst)
-                    .addr_mod(crate::matmul::MATH_AM_PHASE),
-                SrcBroadcast::None,
-            ),
-        }
-        .unwrap();
-        p.push(i);
-        banks = next;
+            MatrixEltwiseOp::Mul => banks.elwmul_release_both(mul(dst_row), self.broadcast),
+        };
+        math.push(i);
+        empty
     }
-    banks
+
+    /// `op` of a face, taken back into `Src` as `tail` says, and `tail`'s op of that.
+    fn chain_face(
+        &self,
+        math: &mut Vec<Instruction>,
+        mut banks: BothLoaded,
+        tail: MatrixChainTail,
+        face: u64,
+    ) -> Banks<Empty, Empty> {
+        let stage = |math: &mut Vec<Instruction>, mut banks, op, half| {
+            math.push(half_rwc(half, half));
+            for _ in 0..self.phases(op) {
+                banks = eltwise(math, banks, op, half_row(face, half), SrcBroadcast::None);
+            }
+            banks
+        };
+        for half in 0..2 {
+            banks = stage(math, banks, self.op, half);
+            let dst = half_row(face, half).get();
+            for row in [0, 4] {
+                let (src_row, dst_row) = (emit::src_row(row), emit::dst_row(dst + row));
+                let (i, next) = match tail {
+                    MatrixChainTail::WithRhs(_) => banks.movd2a(Movd2A {
+                        move4_rows: Bits::ONE,
+                        src_row,
+                        dst_row,
+                        ..Movd2A::ZERO
+                    }),
+                    MatrixChainTail::WithLhs(_) | MatrixChainTail::Square => banks.movd2b(Movd2B {
+                        move4_rows: Bits::ONE,
+                        src_row,
+                        dst_row,
+                        ..Movd2B::ZERO
+                    }),
+                };
+                math.push(i);
+                banks = next;
+            }
+            if tail == MatrixChainTail::Square {
+                for row in [Bits::ZERO, Bits::of::<4>()] {
+                    let (i, next) = banks.movb2a(row, Bits::ZERO, true, row);
+                    math.push(i);
+                    banks = next;
+                }
+            }
+            // Only this half is cleared: earlier final rows stay live
+            // until the packer consumes the entire tile.
+            // Sixteen physical rows are eight FP32 rows. Avoid
+            // one-row ZEROACC's silicon physical-address behavior
+            // (divergence 51) while preserving earlier final halves.
+            math.push(datapath::clear_dst_block(dst / 8));
+            let second = match tail {
+                MatrixChainTail::WithRhs(op) | MatrixChainTail::WithLhs(op) => op,
+                MatrixChainTail::Square => MatrixEltwiseOp::Mul,
+            };
+            banks = stage(math, banks, second, half);
+        }
+        let (a, banks) = banks.release_a();
+        let (b, empty) = banks.release_b();
+        math.extend([a, b]);
+        empty
+    }
+}
+
+/// The first `Dst` row of half `half` of face `face`.
+fn half_row(face: u64, half: u32) -> Bits<10> {
+    emit::dst_row(face as u32 * 16 + half * 8)
+}
+
+/// The `Src` counters at those halves of a face, `Dst`'s and the fidelity phase at zero.
+fn half_rwc(a_half: u32, b_half: u32) -> Instruction {
+    let row = |half| {
+        if half == 0 {
+            Bits::ZERO
+        } else {
+            Bits::of::<8>()
+        }
+    };
+    Setrwc {
+        src_a: Bits::ONE,
+        src_a_val: row(a_half),
+        src_b: Bits::ONE,
+        src_b_val: row(b_half),
+        dst: Bits::ONE,
+        fidelity: Bits::ONE,
+        ..Setrwc::ZERO
+    }
+    .encode()
+}
+
+/// One pass of a product into `dst_row`, on to the next fidelity phase.
+fn mul(dst_row: Bits<10>) -> Elwmul {
+    Elwmul {
+        dst_row,
+        addr_mod: crate::matmul::MATH_AM_PHASE,
+        ..Elwmul::ZERO
+    }
+}
+
+/// One pass of `op` over eight rows from `dst_row`, both banks kept.
+fn eltwise(
+    math: &mut Vec<Instruction>,
+    banks: BothLoaded,
+    op: MatrixEltwiseOp,
+    dst_row: Bits<10>,
+    broadcast: SrcBroadcast,
+) -> BothLoaded {
+    let (i, next) = match op {
+        MatrixEltwiseOp::Add => {
+            let add = Elwadd {
+                dst_row,
+                ..Elwadd::ZERO
+            };
+            banks.elwadd(add, broadcast)
+        }
+        MatrixEltwiseOp::Sub => {
+            let sub = Elwsub {
+                dst_row,
+                ..Elwsub::ZERO
+            };
+            banks.elwsub(sub, broadcast)
+        }
+        MatrixEltwiseOp::Mul => banks.elwmul(mul(dst_row), broadcast),
+    };
+    math.push(i);
+    next
 }
 
 pub(crate) fn build(
@@ -635,8 +638,8 @@ mod tests {
                         assert_eq!(elw.iter().filter(|i| i.word() & (3 << 22) != 0).count(), 4);
                         assert!(math.iter().all(|i| !i.def().mnemonic().starts_with("SFP")));
                         for i in elw {
-                            assert_eq!((i.word() >> 19) & 1, broadcast.column());
-                            assert_eq!((i.word() >> 20) & 1, broadcast.row());
+                            assert_eq!((i.word() >> 19) & 1, u32::from(broadcast.column()));
+                            assert_eq!((i.word() >> 20) & 1, u32::from(broadcast.row()));
                         }
                         assert!(math.iter().any(|i| i.def().mnemonic() == "ZEROACC"));
                     }

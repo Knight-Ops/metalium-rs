@@ -17,16 +17,18 @@ mod tileize;
 mod unpack;
 
 use crate::emit;
-use tt_isa::backend::ConfigWords;
+use tt_isa::backend::{self, ConfigWords, Gpr};
 use tt_isa::cfg::generated::thread;
-use tt_isa::isa::Instruction;
+use tt_isa::constant;
+use tt_isa::isa::{Bits, Instruction};
 use tt_isa::tile::{L1Format, TileDescriptor, TileImage};
 
 pub use dst_tile::{
-    dst_address, gpr_settled, pack_dest_units, pack_tile_from_dst, pack_tile_from_dst_as,
-    pack_tile_from_dst_gpr, pack_tile_from_dst_gpr_as, pack_tile_from_dst_staged, tile_descriptor,
-    tile_unpack_config, unpack_datums_to_dst, unpack_datums_to_dst_gpr, unpack_tile_to_dst,
-    TILE_DATUMS, TILE_DST_ROWS,
+    clear_dst_block, dst_address, gpr_settled, pack_dest_units, pack_tile_from_dst,
+    pack_tile_from_dst_as, pack_tile_from_dst_gpr, pack_tile_from_dst_gpr_as,
+    pack_tile_from_dst_staged, tile_descriptor, tile_unpack_config, unpack_datums_to_dst,
+    unpack_datums_to_dst_gpr, unpack_tile_to_dst, CLEAR_DST, CLEAR_DST_RWC, TILE_DATUMS,
+    TILE_DST_ROWS,
 };
 pub use pack::{
     pack_config, pack_instruction, pack_rows, pack_rows_items, set_adc_x_pack, PackStages,
@@ -52,9 +54,10 @@ pub use tileize::{
     unpack_tileize_config, TileizeError, TileizeInto, TILEIZE_BLOCK_DATUMS,
 };
 pub use unpack::{
-    clear_unpacker0_adcs, set_adc_x, set_adc_x_unpack, slot_base_units, src_thread_config,
-    thread_config, tile_base_units, unpack_config, unpack_instruction, unpack_src_config,
-    unpack_src_instruction, unpack_src_transposed_config, Unpacker,
+    clear_adcs, clear_unpacker0_adcs, clear_unpackers_adcs, set_adc_x, set_adc_x_unpack,
+    slot_base_units, src_thread_config, thread_config, tile_base_units, unpack_config,
+    unpack_instruction, unpack_src_config, unpack_src_instruction, unpack_src_transposed_config,
+    Unpacker, UNPACK,
 };
 
 /// Where the input tile image is staged, and where the packer writes.
@@ -65,7 +68,7 @@ pub use unpack::{
 pub const STAGE: u64 = 0x2_0000;
 pub const OUT: u64 = 0x3_0000;
 
-pub const SCRATCH_GPR: u32 = 8;
+pub const SCRATCH_GPR: Gpr = Gpr::R8;
 /// See `probe_unpack.rs`: the smallest `REG5_Dest_cntx0_address` the unpacker
 /// accepts, which is `Dst` row 0.
 pub const DST_BASE: u32 = 64;
@@ -102,7 +105,7 @@ pub fn staged_image(descriptor: TileDescriptor, datums: u32) -> Vec<u8> {
 /// configuration state ID. Every role program starts with it, because each
 /// thread has its own.
 pub fn state_id() -> Instruction {
-    emit::thread_entry(&[(thread::CFG_STATE_ID_StateID, 0)])
+    constant!(backend::thread_entry(&[(thread::CFG_STATE_ID_StateID, 0)]))
 }
 
 /// The `ThreadConfig` increments of address modifier `entry` (0..8): what an
@@ -180,7 +183,7 @@ pub fn dst_round_trip_roles(
     descriptor: TileDescriptor,
     datums: u32,
     kernel: &[Instruction],
-    read_intf_sel: u32,
+    read_intf_sel: Bits<4>,
 ) -> [Vec<Instruction>; 3] {
     use tt_isa::backend::Before;
 

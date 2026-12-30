@@ -7,7 +7,7 @@
 //! forms (divergence rows 78-79), so the simulator gate records the refusals with
 //! surviving controls, and the semantic gates are silicon-only.
 use tt_isa::{
-    backend::{self, Before},
+    backend::{self, Before, Gpr},
     isa::generated::encode,
     scalar::mmio::{self as mmio, MmioError, Scratch},
     scalar::{OffsetHalf, OffsetIncrement as Inc},
@@ -141,7 +141,7 @@ fn encoded_words_carry_the_checked_operands() {
     for w in [seq[1], seq[3]] {
         assert_eq!(
             w.word(),
-            backend::wait_for_scalar(Before::EVERYTHING).unwrap().word()
+            backend::wait_for_scalar(Before::EVERYTHING).word()
         );
     }
     assert!(mmio::store_then_read_back(8, 8, Scratch::Irq29).is_err());
@@ -270,14 +270,14 @@ mod simulator {
     }
     fn setup() -> Vec<Instruction> {
         let mut p = vec![];
-        p.extend(backend::set_gpr(8, 0x123).unwrap());
-        p.extend(backend::set_gpr(6, Scratch::Irq31.window_offset()).unwrap());
-        p.extend(backend::set_gpr(7, 0).unwrap());
+        p.extend(backend::set_gpr(Gpr::R8, 0x123));
+        p.extend(backend::set_gpr(Gpr::R6, Scratch::Irq31.window_offset()));
+        p.extend(backend::set_gpr(Gpr::R7, 0));
         p
     }
     fn drained(mut p: Vec<Instruction>, i: Instruction) -> Vec<Instruction> {
         p.push(i);
-        p.push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
+        p.push(backend::wait_for_scalar(Before::EVERYTHING));
         p
     }
 
@@ -285,7 +285,7 @@ mod simulator {
     fn simulator_refuses_every_form_and_survives_the_controls() {
         // Control: the identical setup and drain without the instruction.
         let mut control = setup();
-        control.push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
+        control.push(backend::wait_for_scalar(Before::EVERYTHING));
         assert!(survives_program(&control));
 
         let t = Scratch::Irq31;
@@ -338,7 +338,7 @@ mod simulator {
             assert!(Scratch::from_address(a).is_err() || a == 0xFFB1_3118);
             let mut p = setup();
             p.push(encode::storereg(8, (a - 0xFFB0_0000) >> 2).unwrap());
-            p.push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
+            p.push(backend::wait_for_scalar(Before::EVERYTHING));
             assert!(!survives_program(&p), "{a:#x}");
         }
     }
@@ -409,8 +409,8 @@ mod silicon {
     }
     /// Store GPR `src` to `DST + 0` and drain.
     fn publish(p: &mut Vec<Instruction>, src: u32) {
-        p.extend(backend::set_gpr(13, (DST / 16) as u32).unwrap());
-        p.extend(backend::set_gpr(15, 0).unwrap());
+        p.extend(backend::set_gpr(Gpr::R13, (DST / 16) as u32));
+        p.extend(backend::set_gpr(Gpr::R15, 0));
         p.push(
             scalar::store_indirect_l1(
                 TransferWidth::Word,
@@ -421,7 +421,7 @@ mod silicon {
             )
             .unwrap(),
         );
-        p.push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
+        p.push(backend::wait_for_scalar(Before::EVERYTHING));
     }
 
     const WATCHED: [u32; 6] = [
@@ -491,9 +491,9 @@ mod silicon {
             let mut pic = Pic::open(dev);
             let t = Scratch::Irq31;
             let mut p = vec![];
-            p.extend(backend::set_gpr(8, 0x0000_0123).unwrap());
+            p.extend(backend::set_gpr(Gpr::R8, 0x0000_0123));
             p.push(mmio::store(8, t).unwrap());
-            p.push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
+            p.push(backend::wait_for_scalar(Before::EVERYTHING));
             run(pic.dev, &p, 0);
             let got = pic.read(t.address());
             let rest = pic.snapshot();
@@ -518,7 +518,7 @@ mod silicon {
             pic.write(t.address(), 0x0BAD_F00D);
             let mut p = vec![];
             p.push(mmio::load(9, t).unwrap());
-            p.push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
+            p.push(backend::wait_for_scalar(Before::EVERYTHING));
             publish(&mut p, 9);
             let l1 = run(pic.dev, &p, 0);
             let after = pic.read(t.address());
@@ -536,11 +536,11 @@ mod silicon {
             let t = Scratch::Irq29;
             let plan = mmio::plan_indirect(t, 0).unwrap();
             let mut p = vec![];
-            p.extend(backend::set_gpr(8, 0x0000_0456).unwrap());
-            p.extend(backend::set_gpr(6, plan.address_gpr).unwrap());
-            p.extend(backend::set_gpr(7, 0).unwrap());
+            p.extend(backend::set_gpr(Gpr::R8, 0x0000_0456));
+            p.extend(backend::set_gpr(Gpr::R6, plan.address_gpr));
+            p.extend(backend::set_gpr(Gpr::R7, 0));
             p.push(mmio::store_indirect(OffsetHalf::new(14).unwrap(), Inc::None, 8, 6).unwrap());
-            p.push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
+            p.push(backend::wait_for_scalar(Before::EVERYTHING));
             run(pic.dev, &p, 0);
             let got = pic.read(t.address());
             pic.restore();
@@ -557,8 +557,8 @@ mod silicon {
                 for (k, t) in Scratch::ALL.into_iter().enumerate() {
                     let value = 0x0010_0000 * (thread as u32 + 1) + 0x111 * (k as u32 + 1);
                     let mut p = vec![];
-                    p.extend(backend::set_gpr(8, value).unwrap());
-                    p.extend(backend::set_gpr(9, 0).unwrap());
+                    p.extend(backend::set_gpr(Gpr::R8, value));
+                    p.extend(backend::set_gpr(Gpr::R9, 0));
                     p.extend(mmio::store_then_read_back(8, 9, t).unwrap());
                     publish(&mut p, 9);
                     let before = pic.snapshot();
@@ -592,9 +592,9 @@ mod silicon {
                     let value = 0xA000_0000 | (thread as u32) << 8 | k as u32;
                     pic.write(t.address(), value);
                     let mut p = vec![];
-                    p.extend(backend::set_gpr(9, 0xFFFF_FFFF).unwrap());
+                    p.extend(backend::set_gpr(Gpr::R9, 0xFFFF_FFFF));
                     p.push(mmio::load(9, t).unwrap());
-                    p.push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
+                    p.push(backend::wait_for_scalar(Before::EVERYTHING));
                     publish(&mut p, 9);
                     let l1 = run(pic.dev, &p, thread);
                     assert_eq!(word(&l1, 0), value, "thread {thread} {t:?}");
@@ -638,19 +638,22 @@ mod silicon {
     ) -> Vec<Instruction> {
         let plan = mmio::plan_indirect(start, offset).unwrap();
         let mut p = vec![];
-        p.extend(backend::set_gpr(6, plan.address_gpr).unwrap());
+        p.extend(backend::set_gpr(Gpr::R6, plan.address_gpr));
         let reg = u32::from(offset) << (16 * (half % 2));
-        p.extend(backend::set_gpr(half / 2, reg).unwrap());
+        p.extend(backend::set_gpr(Gpr::new(half / 2).unwrap(), reg));
         for k in 0..n {
-            p.extend(backend::set_gpr(8 + k as u32, 0xC0DE_0000 + k as u32).unwrap());
+            p.extend(backend::set_gpr(
+                Gpr::new(8 + k as u32).unwrap(),
+                0xC0DE_0000 + k as u32,
+            ));
             p.push(
                 mmio::store_indirect(OffsetHalf::new(half).unwrap(), inc, 8 + k as u32, 6).unwrap(),
             );
         }
-        p.push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
+        p.push(backend::wait_for_scalar(Before::EVERYTHING));
         // Fence: read a word back through the same path before the program ends.
         p.push(mmio::load(20, start).unwrap());
-        p.push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
+        p.push(backend::wait_for_scalar(Before::EVERYTHING));
         p
     }
 

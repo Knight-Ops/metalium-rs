@@ -73,29 +73,31 @@ fn program(na: u32, nb: u32, body: Body) -> (Vec<Instruction>, Vec<Instruction>)
         nb,
         out: TF32_CODE,
     });
-    let unpack = encode::UnpacrRegular::ZERO.multi_context_mode(1);
+    let unpack = encode::UnpacrRegular::ZERO
+        .multi_context_mode(1)
+        .checked()
+        .unwrap();
     let banks = Banks::after_reset();
     up.push(set_adc_x(Unpacker::SrcA, 0, na - 1));
-    let (i, banks) = banks.unpack_a(unpack).unwrap();
+    let (i, banks) = banks.unpack_a(unpack);
     up.push(i);
     up.push(set_adc_x(Unpacker::SrcB, 0, nb - 1));
-    let (i, banks) = banks.unpack_b(unpack).unwrap();
+    let (i, banks) = banks.unpack_b(unpack);
     up.push(i);
-    up.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    up.push(backend::wait_for_unpacker1(Before::EVERYTHING).unwrap());
+    up.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    up.push(backend::wait_for_unpacker1(Before::EVERYTHING));
 
     let mut math = matmul::math_prelude();
     body(banks, &mut math);
-    math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+    math.push(backend::wait_for_matrix(Before::EVERYTHING));
     (up, math)
 }
 
 /// One `MVMUL` at `dst_row`, releasing both operands.
 fn once(dst_row: u32) -> Body {
     Box::new(move |banks, p| {
-        let (i, _) = banks
-            .mvmul_release_both(encode::Mvmul::ZERO.dst_row(dst_row))
-            .unwrap();
+        let (i, _) =
+            banks.mvmul_release_both(encode::Mvmul::ZERO.dst_row(dst_row).checked().unwrap());
         p.push(i);
     })
 }
@@ -128,7 +130,7 @@ fn run_and_pack(a: &MatA, b: &MatB, body: Body, pack_rows: u32) -> (Vec<u32>, Ve
         pack_config(&mut words, OUT);
         let mut p = config_program(&words);
         p.extend(datapath::pack_rows(pack_rows));
-        p.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+        p.push(backend::wait_for_packer(Before::EVERYTHING));
         p
     };
     let sentinel: Vec<u8> = L1_SENTINEL
@@ -327,9 +329,7 @@ fn a_program_longer_than_the_old_mailbox_limit_runs_to_the_end() {
     let model = mvmul_reference(&ZERO_DST, &b, &a, &[0]).expect("small integers are exact");
     let body: Body = Box::new(|banks, p| {
         p.extend(std::iter::repeat_n(sfpu::nop(), 2000));
-        let (i, _) = banks
-            .mvmul_release_both(encode::Mvmul::ZERO.dst_row(0))
-            .unwrap();
+        let (i, _) = banks.mvmul_release_both(encode::Mvmul::ZERO.dst_row(0).checked().unwrap());
         p.push(i);
     });
     let dst = run(&a, &b, body);
@@ -360,9 +360,9 @@ fn mvmul_accumulates_into_dst() {
         &a,
         &b,
         Box::new(|banks, p| {
-            let (i, banks) = banks.mvmul(encode::Mvmul::ZERO).unwrap();
+            let (i, banks) = banks.mvmul(encode::Mvmul::ZERO.checked().unwrap());
             p.push(i);
-            let (i, _) = banks.mvmul_release_both(encode::Mvmul::ZERO).unwrap();
+            let (i, _) = banks.mvmul_release_both(encode::Mvmul::ZERO.checked().unwrap());
             p.push(i);
         }),
     );
@@ -435,12 +435,12 @@ fn four_phases_through_fidelity_base_recover_the_exact_product() {
         Box::new(|mut banks, p| {
             for phase in 0..3 {
                 p.push(fidelity_base(phase));
-                let (i, next) = banks.mvmul(encode::Mvmul::ZERO).unwrap();
+                let (i, next) = banks.mvmul(encode::Mvmul::ZERO.checked().unwrap());
                 p.push(i);
                 banks = next;
             }
             p.push(fidelity_base(3));
-            let (i, _) = banks.mvmul_release_both(encode::Mvmul::ZERO).unwrap();
+            let (i, _) = banks.mvmul_release_both(encode::Mvmul::ZERO.checked().unwrap());
             p.push(i);
         }),
     );
@@ -460,13 +460,12 @@ fn four_phases_through_the_rwc_recover_the_exact_product() {
         &b,
         Box::new(|mut banks, p| {
             for _ in 0..3 {
-                let (i, next) = banks.mvmul(encode::Mvmul::ZERO.addr_mod(1)).unwrap();
+                let (i, next) = banks.mvmul(encode::Mvmul::ZERO.addr_mod(1).checked().unwrap());
                 p.push(i);
                 banks = next;
             }
-            let (i, _) = banks
-                .mvmul_release_both(encode::Mvmul::ZERO.addr_mod(1))
-                .unwrap();
+            let (i, _) =
+                banks.mvmul_release_both(encode::Mvmul::ZERO.addr_mod(1).checked().unwrap());
             p.push(i);
         }),
     );
@@ -514,9 +513,9 @@ fn mvmul_addr_mod_sits_one_bit_lower_on_blackhole() {
             ] {
                 p.push(thread_entry(f, 0));
             }
-            let (i, banks) = banks.mvmul(encode::Mvmul::ZERO).unwrap();
+            let (i, banks) = banks.mvmul(encode::Mvmul::ZERO.checked().unwrap());
             p.push(Instruction::new(i.word() | addr_mod_bits, i.def()));
-            let (i, _) = banks.mvmul_release_both(encode::Mvmul::ZERO).unwrap();
+            let (i, _) = banks.mvmul_release_both(encode::Mvmul::ZERO.checked().unwrap());
             p.push(i);
         })
     };
@@ -1275,16 +1274,20 @@ fn elw_broadcast_assignment_and_destination_fields() {
                 &a,
                 &b,
                 Box::new(move |banks, p| {
-                    let (i, _) =
-                        match op {
-                            MatrixEltwiseOp::Add => banks
-                                .elwadd_release_both(encode::Elwadd::ZERO.dst_row(8), broadcast),
-                            MatrixEltwiseOp::Sub => banks
-                                .elwsub_release_both(encode::Elwsub::ZERO.dst_row(8), broadcast),
-                            MatrixEltwiseOp::Mul => banks
-                                .elwmul_release_both(encode::Elwmul::ZERO.dst_row(8), broadcast),
-                        }
-                        .unwrap();
+                    let (i, _) = match op {
+                        MatrixEltwiseOp::Add => banks.elwadd_release_both(
+                            encode::Elwadd::ZERO.dst_row(8).checked().unwrap(),
+                            broadcast,
+                        ),
+                        MatrixEltwiseOp::Sub => banks.elwsub_release_both(
+                            encode::Elwsub::ZERO.dst_row(8).checked().unwrap(),
+                            broadcast,
+                        ),
+                        MatrixEltwiseOp::Mul => banks.elwmul_release_both(
+                            encode::Elwmul::ZERO.dst_row(8).checked().unwrap(),
+                            broadcast,
+                        ),
+                    };
                     p.push(i);
                 }),
             );
@@ -1317,8 +1320,7 @@ fn elw_oracles_reject_safe_instruction_mutants() {
         Box::new(|banks, p| {
             p.push(
                 banks
-                    .elwmul_release_both(encode::Elwmul::ZERO, B::None)
-                    .unwrap()
+                    .elwmul_release_both(encode::Elwmul::ZERO.checked().unwrap(), B::None)
                     .0,
             );
         }),
@@ -1338,14 +1340,14 @@ fn elw_oracles_reject_safe_instruction_mutants() {
             for _ in 0..2 {
                 for phase in 0..4 {
                     p.push(fidelity_base(phase));
-                    let (i, next) = banks.elwmul(encode::Elwmul::ZERO, B::None).unwrap();
+                    let (i, next) = banks.elwmul(encode::Elwmul::ZERO.checked().unwrap(), B::None);
                     p.push(i);
                     banks = next;
                 }
             }
-            let (i, banks) = banks.release_a().unwrap();
+            let (i, banks) = banks.release_a();
             p.push(i);
-            p.push(banks.release_b().unwrap().0);
+            p.push(banks.release_b().0);
         }),
     );
     assert_ne!(
@@ -1365,8 +1367,7 @@ fn elw_oracles_reject_safe_instruction_mutants() {
         Box::new(|banks, p| {
             p.push(
                 banks
-                    .elwsub_release_both(encode::Elwsub::ZERO, B::None)
-                    .unwrap()
+                    .elwsub_release_both(encode::Elwsub::ZERO.checked().unwrap(), B::None)
                     .0,
             );
         }),
@@ -1386,8 +1387,7 @@ fn elw_oracles_reject_safe_instruction_mutants() {
         Box::new(|banks, p| {
             p.push(
                 banks
-                    .elwadd_release_both(encode::Elwadd::ZERO, B::None)
-                    .unwrap()
+                    .elwadd_release_both(encode::Elwadd::ZERO.checked().unwrap(), B::None)
                     .0,
             );
         }),
@@ -1405,12 +1405,11 @@ fn elw_oracles_reject_safe_instruction_mutants() {
         &a,
         &b,
         Box::new(|banks, p| {
-            let (i, banks) = banks.elwadd(encode::Elwadd::ZERO, B::None).unwrap();
+            let (i, banks) = banks.elwadd(encode::Elwadd::ZERO.checked().unwrap(), B::None);
             p.push(i);
             p.push(
                 banks
-                    .elwadd_release_both(encode::Elwadd::ZERO, B::None)
-                    .unwrap()
+                    .elwadd_release_both(encode::Elwadd::ZERO.checked().unwrap(), B::None)
                     .0,
             );
         }),

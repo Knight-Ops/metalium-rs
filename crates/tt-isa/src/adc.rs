@@ -2,7 +2,10 @@
 //! and cursor anchors are thirteen bits; unpacker input addressing sees only
 //! the low eight bits. Counters are private to the issuing Tensix thread. The
 //! unsupported cross-thread override is deliberately absent from this API.
-use crate::isa::{generated::encode, EncodeError, Instruction};
+use crate::isa::{
+    generated::{encode, typed},
+    Bits, EncodeError, Instruction,
+};
 
 /// One or more counter owners. A zero target mask cannot be constructed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +19,10 @@ impl Targets {
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+
+    const fn names(self, target: Self) -> Bits<1> {
+        Bits::flag(self.0 & target.0 != 0)
     }
 }
 
@@ -40,6 +47,12 @@ pub struct Coordinates {
 }
 
 impl Coordinates {
+    pub const NONE: Self = Self {
+        x0: false,
+        y0: false,
+        x1: false,
+        y1: false,
+    };
     pub const ALL: Self = Self {
         x0: true,
         y0: true,
@@ -52,6 +65,36 @@ impl Coordinates {
         x1: false,
         y1: true,
     };
+}
+
+/// `SETADCXY`: the selected live counters and their cursor anchors, back to zero.
+pub const fn zero(targets: Targets, coordinates: Coordinates) -> Instruction {
+    typed::Setadcxy {
+        u0: targets.names(Targets::UNPACKER0),
+        u1: targets.names(Targets::UNPACKER1),
+        pk: targets.names(Targets::PACKERS),
+        x0: Bits::flag(coordinates.x0),
+        y0: Bits::flag(coordinates.y0),
+        x1: Bits::flag(coordinates.x1),
+        y1: Bits::flag(coordinates.y1),
+        ..typed::Setadcxy::ZERO
+    }
+    .encode()
+}
+
+/// `ADDRCRXY` advancing by nothing: the selected live counters, back to their cursor anchors.
+pub const fn restore(targets: Targets, coordinates: Coordinates) -> Instruction {
+    typed::Addrcrxy {
+        u0: targets.names(Targets::UNPACKER0),
+        u1: targets.names(Targets::UNPACKER1),
+        pk: targets.names(Targets::PACKERS),
+        x0: Bits::flag(coordinates.x0),
+        y0: Bits::flag(coordinates.y0),
+        x1: Bits::flag(coordinates.x1),
+        y1: Bits::flag(coordinates.y1),
+        ..typed::Addrcrxy::ZERO
+    }
+    .encode()
 }
 
 /// Increment live counters, leaving their cursor (`_Cr`) anchors unchanged.
@@ -113,6 +156,12 @@ pub struct ZwCoordinates {
 }
 
 impl ZwCoordinates {
+    pub const NONE: Self = Self {
+        z0: false,
+        w0: false,
+        z1: false,
+        w1: false,
+    };
     pub const ALL: Self = Self {
         z0: true,
         w0: true,
@@ -125,6 +174,36 @@ impl ZwCoordinates {
         z1: false,
         w1: true,
     };
+}
+
+/// `SETADCZW`: the selected live counters and their cursor anchors, back to zero.
+pub const fn zero_zw(targets: Targets, coordinates: ZwCoordinates) -> Instruction {
+    typed::Setadczw {
+        u0: targets.names(Targets::UNPACKER0),
+        u1: targets.names(Targets::UNPACKER1),
+        pk: targets.names(Targets::PACKERS),
+        z0: Bits::flag(coordinates.z0),
+        w0: Bits::flag(coordinates.w0),
+        z1: Bits::flag(coordinates.z1),
+        w1: Bits::flag(coordinates.w1),
+        ..typed::Setadczw::ZERO
+    }
+    .encode()
+}
+
+/// `ADDRCRZW` advancing by nothing: the selected live counters, back to their cursor anchors.
+pub const fn restore_zw(targets: Targets, coordinates: ZwCoordinates) -> Instruction {
+    typed::Addrcrzw {
+        u0: targets.names(Targets::UNPACKER0),
+        u1: targets.names(Targets::UNPACKER1),
+        pk: targets.names(Targets::PACKERS),
+        z0: Bits::flag(coordinates.z0),
+        w0: Bits::flag(coordinates.w0),
+        z1: Bits::flag(coordinates.z1),
+        w1: Bits::flag(coordinates.w1),
+        ..typed::Addrcrzw::ZERO
+    }
+    .encode()
 }
 
 /// Increment live counters, leaving their cursor (`_Cr`) anchors unchanged.
@@ -169,6 +248,29 @@ pub const fn advance_cursor_zw(
 mod tests {
     use super::*;
     use crate::isa::generated::defs;
+
+    #[test]
+    fn the_resets_are_the_encoders_with_every_value_zero() {
+        for bits in 1..8 {
+            let t = Targets(bits);
+            let [u0, u1, pk] = [1, 2, 4].map(|b| u32::from(bits & b != 0));
+            let y0 = Coordinates {
+                y0: true,
+                ..Coordinates::NONE
+            };
+            let set = encode::Setadcxy::ZERO.u0(u0).u1(u1).pk(pk);
+            assert_eq!(set.y0(1).encode(), Ok(zero(t, y0)));
+            let all = set.x0(1).y0(1).x1(1).y1(1).encode();
+            assert_eq!(all, Ok(zero(t, Coordinates::ALL)));
+            let set = encode::Setadczw::ZERO.u0(u0).u1(u1).pk(pk);
+            let all = set.z0(1).w0(1).z1(1).w1(1).encode();
+            assert_eq!(all, Ok(zero_zw(t, ZwCoordinates::ALL)));
+            let back = advance_cursor(t, Coordinates::ROWS, Xy::default());
+            assert_eq!(back, Ok(restore(t, Coordinates::ROWS)));
+            let back = advance_cursor_zw(t, ZwCoordinates::ROWS, Zw::default());
+            assert_eq!(back, Ok(restore_zw(t, ZwCoordinates::ROWS)));
+        }
+    }
 
     #[test]
     fn fields_are_checked_and_cross_thread_override_is_absent() {

@@ -663,7 +663,10 @@ mod tests {
     fn a_stepped_gpr_is_settled_before_the_configuration_reads_it() {
         use crate::isa::generated::encode;
         let step = encode::adddmareg(10, 11, 10).unwrap();
-        let write = |gpr| backend::write_word(gpr, 72).unwrap();
+        let write = |gpr| {
+            let word = backend::ConfigWord::new(72).unwrap();
+            backend::write_word(backend::Gpr::new(gpr).unwrap(), word)
+        };
         let settle = |holds| backend::stallwait(holds, cond::SCALAR_OUTSTANDING).unwrap();
         let flagged = |s: &[Instruction]| {
             misses(s, false)

@@ -7,6 +7,7 @@ use tt_isa::{
     matrix::{transpose_b_reference, Banks},
     tile::{bf16_to_fp32, fp32_to_bf16_truncate, fp32_to_tf32, L1Format, TileImage},
 };
+use tt_kernels::datapath::UNPACK;
 use tt_kernels::datapath::{
     config_program, flat_descriptor, set_adc_x, src_thread_config, unpack_src_config, Unpacker,
     STAGE,
@@ -39,28 +40,30 @@ fn run(datums: &[u32], format: u32, transposes: usize, base: u32, expected: &[u3
     words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
     up.extend(config_program(&words));
     up.push(set_adc_x(Unpacker::SrcB, 0, 511));
-    let (instruction, mut banks) = Banks::after_reset()
-        .unpack_b(encode::UnpacrRegular::ZERO.multi_context_mode(1))
-        .unwrap();
+    let (instruction, mut banks) = Banks::after_reset().unpack_b(UNPACK);
     up.push(instruction);
-    up.push(backend::wait_for_unpacker1(Before::EVERYTHING).unwrap());
+    up.push(backend::wait_for_unpacker1(Before::EVERYTHING));
     let mut math = tt_kernels::matmul::math_prelude();
     for _ in 0..transposes {
-        let (instruction, next) = banks.transpose_b().unwrap();
+        let (instruction, next) = banks.transpose_b();
         math.push(instruction);
         banks = next;
     }
     for r in 0..16 {
-        let (instruction, next) = banks
-            .movb2d(encode::Movb2D::ZERO.src_row(base + r).dst_row(r))
-            .unwrap();
+        let (instruction, next) = banks.movb2d(
+            encode::Movb2D::ZERO
+                .src_row(base + r)
+                .dst_row(r)
+                .checked()
+                .unwrap(),
+        );
         math.push(instruction);
         banks = next;
     }
-    math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-    let (release, _) = banks.release_b().unwrap();
+    math.push(backend::wait_for_matrix(Before::EVERYTHING));
+    let (release, _) = banks.release_b();
     math.push(release);
-    math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+    math.push(backend::wait_for_matrix(Before::EVERYTHING));
     harness::in_device(|dev| {
         let out = harness::run(
             dev,

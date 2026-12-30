@@ -20,7 +20,7 @@
 //! so its blocks begin a new packet (`session::linking::execution_groups` joins only alternating halves):
 //! B starts it only once NC has written the last pass's output, which pass 2 and 3 read back.
 
-use tt_isa::backend::{self, Before, ConfigWords};
+use tt_isa::backend::{self, Before, ConfigWords, Gpr};
 use tt_isa::dm::{record, TILE_DATA, TILE_SLOT};
 use tt_isa::isa::Instruction;
 use tt_isa::sync::{self, Semaphore, Unit};
@@ -188,11 +188,11 @@ fn shape_error(what: impl std::fmt::Display) -> TensorError {
 /// GPRs the roles keep their addresses in, as `sfpu::kernel`'s looped roles do (clear of
 /// `datapath::SCRATCH_GPR`, the matmul's 24..28, `local_movement`'s 12..16 and the guard's
 /// 61..64).
-const X_GPR: u32 = 32;
-const MASK_GPR: u32 = 33;
-const UNPACK_STRIDE_GPR: u32 = 36;
-const OUT_GPR: u32 = 37;
-const PACK_STRIDE_GPR: u32 = 39;
+const X_GPR: Gpr = Gpr::R32;
+const MASK_GPR: Gpr = Gpr::R33;
+const UNPACK_STRIDE_GPR: Gpr = Gpr::R36;
+const OUT_GPR: Gpr = Gpr::R37;
+const PACK_STRIDE_GPR: Gpr = Gpr::R39;
 
 /// The role programs of one chunk: `pass` over `tiles` tiles staged in half `h`; `first` the
 /// pass's first chunk (no accumulator to carry in), `last` its last (the statistic folded and
@@ -210,8 +210,7 @@ pub fn roles(
     let s = l.sems;
     let stride = tile_base_units(TILE_SLOT);
     let back = |units: u32| units - stride;
-    let set =
-        |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(backend::set_gpr(gpr, v).unwrap());
+    let set = |p: &mut Vec<Instruction>, gpr: Gpr, v: u32| p.extend(backend::set_gpr(gpr, v));
     let repeat = |loops: &mut Vec<Loop>, start: usize, end: usize, count: usize| {
         if count > 1 {
             loops.push(Loop {
@@ -259,7 +258,7 @@ pub fn roles(
     }
     unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
     repeat(&mut unpack_loops, block, unpack.len(), tiles);
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
 
     let mut m = vec![state_id()];
     let mut math_loops = Vec::new();
@@ -342,7 +341,7 @@ pub fn roles(
         pack.extend(pack_tile_from_dst(to + TILE_DATA, OUT_ROW));
         pack.extend(sync::post_after(Unit::Packer, s.free));
     }
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
 
     let code = [unpack, m, pack];
     let loops = [unpack_loops, math_loops, pack_loops];

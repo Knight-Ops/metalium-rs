@@ -3,13 +3,14 @@
 
 use crate::datapath::{
     config_program, flat_descriptor, src_thread_config, state_id, thread_entry, unpack_src_config,
-    Unpacker,
+    Unpacker, CLEAR_DST,
 };
 use crate::emit;
 use tt_isa::backend::ConfigWords;
 use tt_isa::cfg::generated::{alu, thread};
+use tt_isa::constant;
 use tt_isa::isa::generated::encode;
-use tt_isa::isa::Instruction;
+use tt_isa::isa::{Bits, Instruction};
 use tt_isa::tile::{L1Format, TileImage};
 
 /// Datums in one `Src` or `Dst` row.
@@ -124,9 +125,7 @@ pub(crate) fn conversion_math(to_dst: bool, late: LateMath) -> Vec<Instruction> 
 /// the start of a run, and a math role a few cycles late clears what was just unpacked.
 pub fn math_prelude() -> Vec<Instruction> {
     let mut p = math_setup();
-    // All of `Dst`: mode 3 is `CLR_ALL` in LLK's encoding too (row 40).
-    // (mode, use_dst32b, addr_mod, imm10)
-    p.push(emit::built(encode::zeroacc(3, 0, 0, 0)));
+    p.push(CLEAR_DST);
     p
 }
 
@@ -148,17 +147,15 @@ pub(crate) fn math_setup() -> Vec<Instruction> {
     // `SrcAVal` is four bits; a row of 16 or more would take a second
     // `SETRWC` with `SrcACr` (`SETRWC.md`: `if (SrcACr) SrcAVal += RWC.SrcA_Cr`).
     const _: () = assert!(SRC_A_ROW < 16 && SRC_B_ROW < 16);
-    p.push(emit::built(
-        encode::Setrwc::ZERO
-            .src_a(1)
-            .src_a_val(SRC_A_ROW as u32)
-            .src_b(1)
-            .src_b_val(SRC_B_ROW as u32)
-            .dst(1)
-            .dst_val(0)
-            .fidelity(1)
-            .encode(),
-    ));
+    p.push(constant!(encode::Setrwc::ZERO
+        .src_a(1)
+        .src_a_val(SRC_A_ROW as u32)
+        .src_b(1)
+        .src_b_val(SRC_B_ROW as u32)
+        .dst(1)
+        .dst_val(0)
+        .fidelity(1)
+        .encode()));
     p
 }
 
@@ -176,10 +173,10 @@ pub(crate) fn math_setup() -> Vec<Instruction> {
 ///   `Dst` on 32 rows (two faces), the next `fi`'s base.
 ///
 /// 0 moves nothing, as before.
-pub const MATH_AM_PHASE: u32 = 1;
-pub const MATH_AM_HALF: u32 = 2;
-pub const MATH_AM_GROUP: u32 = 3;
-pub const MATH_AM_FI: u32 = 4;
+pub const MATH_AM_PHASE: Bits<3> = Bits::ONE;
+pub const MATH_AM_HALF: Bits<3> = Bits::of::<2>();
+pub const MATH_AM_GROUP: Bits<3> = Bits::of::<3>();
+pub const MATH_AM_FI: Bits<3> = Bits::of::<4>();
 
 fn math_addr_mods() -> Vec<Instruction> {
     use thread::*;

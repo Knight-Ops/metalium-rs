@@ -380,7 +380,7 @@ pub fn roles(layout: &Layout, cols: usize, k: usize) -> crate::code::LoopedRoles
         At::of(n).limit,
     ));
     unpack.extend(sync::post_after(Unit::Unpacker0, layout.unpacked));
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     let mut first = vec![state_id()];
     first.extend(sync::take(layout.unpacked, Before::SFPU));
     let mut math = Code::plain(first).then(math(cols, k));
@@ -394,7 +394,7 @@ pub fn roles(layout: &Layout, cols: usize, k: usize) -> crate::code::LoopedRoles
             64 * t as u32,
         ));
     }
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     (
         [unpack, math.ins, pack],
         [Vec::new(), math.loops, Vec::new()],

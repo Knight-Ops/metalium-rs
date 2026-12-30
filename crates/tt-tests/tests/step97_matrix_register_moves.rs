@@ -173,7 +173,7 @@ fn instruction_roundtrip(four: bool, address_case: u32) {
     use tt_isa::{
         backend::{self, Before, ConfigWords},
         cfg::generated::{alu, thread},
-        isa::generated::encode,
+        isa::{generated::encode, Bits},
         matrix::Banks,
         sfpu,
     };
@@ -235,15 +235,18 @@ fn instruction_roundtrip(four: bool, address_case: u32) {
                                     .encode()
                                     .unwrap(),
                             );
-                            let base = encode::UnpacrRegular::ZERO.multi_context_mode(1);
+                            let base = encode::UnpacrRegular::ZERO
+                                .multi_context_mode(1)
+                                .checked()
+                                .unwrap();
                             up.push(d::set_adc_x(d::Unpacker::SrcA, 0, 255));
                             up.push(d::set_adc_x(d::Unpacker::SrcB, 0, 255));
-                            let (i, banks) = Banks::after_reset().unpack_a(base).unwrap();
+                            let (i, banks) = Banks::after_reset().unpack_a(base);
                             up.push(i);
-                            let (i, mut banks) = banks.unpack_b(base).unwrap();
+                            let (i, mut banks) = banks.unpack_b(base);
                             up.push(i);
-                            up.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-                            up.push(backend::wait_for_unpacker1(Before::EVERYTHING).unwrap());
+                            up.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+                            up.push(backend::wait_for_unpacker1(Before::EVERYTHING));
                             let mut math = matmul::math_prelude();
                             math.push(d::thread_entry(thread::DISABLE_IMPLIED_SRCA_FMT_Base, 1));
                             math.push(d::thread_entry(thread::DISABLE_IMPLIED_SRCB_FMT_Base, 1));
@@ -280,33 +283,46 @@ fn instruction_roundtrip(four: bool, address_case: u32) {
                                     sfpu::store(1, sfpu::store_format::INT32, 0, cols).unwrap(),
                                 );
                             }
-                            math.push(backend::wait_for_sfpu(Before::EVERYTHING).unwrap());
+                            math.push(backend::wait_for_sfpu(Before::EVERYTHING));
                             for row in [0, 4, 8, 12] {
-                                let (i, next) = banks
-                                    .movd2a(encode::Movd2A::ZERO.move4_rows(1).src_row(row))
-                                    .unwrap();
+                                let (i, next) = banks.movd2a(
+                                    encode::Movd2A::ZERO
+                                        .move4_rows(1)
+                                        .src_row(row)
+                                        .checked()
+                                        .unwrap(),
+                                );
                                 math.push(i);
                                 banks = next;
-                                let (i, next) = banks
-                                    .movd2b(encode::Movd2B::ZERO.move4_rows(1).src_row(row))
-                                    .unwrap();
+                                let (i, next) = banks.movd2b(
+                                    encode::Movd2B::ZERO
+                                        .move4_rows(1)
+                                        .src_row(row)
+                                        .checked()
+                                        .unwrap(),
+                                );
                                 math.push(i);
                                 banks = next;
                             }
-                            math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-                            let (i, next) = banks
-                                .movb2d(encode::Movb2D::ZERO.move4_rows(1).src_row(4).dst_row(12))
-                                .unwrap();
+                            math.push(backend::wait_for_matrix(Before::EVERYTHING));
+                            let (i, next) = banks.movb2d(
+                                encode::Movb2D::ZERO
+                                    .move4_rows(1)
+                                    .src_row(4)
+                                    .dst_row(12)
+                                    .checked()
+                                    .unwrap(),
+                            );
                             math.push(i);
                             banks = next;
-                            math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+                            math.push(backend::wait_for_matrix(Before::EVERYTHING));
                             math.extend(sfpu::load_f32(0, x).unwrap());
                             for cols in [0, sfpu::DST_ODD_COLUMNS] {
                                 math.push(
                                     sfpu::store(0, sfpu::store_format::INT32, 0, 8 | cols).unwrap(),
                                 );
                             }
-                            math.push(backend::wait_for_sfpu(Before::EVERYTHING).unwrap());
+                            math.push(backend::wait_for_sfpu(Before::EVERYTHING));
                             // Effective Dst row 11 aligns to 8; effective Src row
                             // 71 wraps to 7. Silicon does not align a write-side
                             // Src address; the read side of B2A aligns to 4.
@@ -327,33 +343,41 @@ fn instruction_roundtrip(four: bool, address_case: u32) {
                             );
                             math.push(encode::sfpconfig(mask << 9, 15, 1).unwrap());
                             math.extend([encode::sfpnop().unwrap(); 4]);
-                            math.push(backend::wait_for_sfpu(Before::EVERYTHING).unwrap());
+                            math.push(backend::wait_for_sfpu(Before::EVERYTHING));
                             let (i, next) = if which == 0 {
                                 banks.movd2a(
                                     encode::Movd2A::ZERO
                                         .move4_rows(u32::from(four))
                                         .src_row(src_arg)
-                                        .dst_row(dst_arg),
+                                        .dst_row(dst_arg)
+                                        .checked()
+                                        .unwrap(),
                                 )
                             } else {
                                 banks.movd2b(
                                     encode::Movd2B::ZERO
                                         .move4_rows(u32::from(four))
                                         .src_row(src_arg)
-                                        .dst_row(dst_arg),
+                                        .dst_row(dst_arg)
+                                        .checked()
+                                        .unwrap(),
                                 )
-                            }
-                            .unwrap();
+                            };
                             math.push(i);
                             banks = next;
                             if which == 2 {
-                                let (i, next) = banks.movb2a(src_arg, 0, four, src_arg).unwrap();
+                                let (i, next) = banks.movb2a(
+                                    Bits::new(src_arg).unwrap(),
+                                    Bits::ZERO,
+                                    four,
+                                    Bits::new(src_arg).unwrap(),
+                                );
                                 math.push(i);
                                 banks = next;
                             }
                             // The Matrix and SFPU queues run independently. Keep
                             // masks and formats stable until the move completes.
-                            math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+                            math.push(backend::wait_for_matrix(Before::EVERYTHING));
                             let mut readback_config = ConfigWords::new();
                             readback_config
                                 .set(alu::ALU_ACC_CTRL_Fp32_enabled, 1)
@@ -364,7 +388,7 @@ fn instruction_roundtrip(four: bool, address_case: u32) {
                             math.extend(d::config_program(&readback_config));
                             math.push(encode::sfpconfig(0, 15, 1).unwrap());
                             math.extend([encode::sfpnop().unwrap(); 4]);
-                            math.push(backend::wait_for_sfpu(Before::EVERYTHING).unwrap());
+                            math.push(backend::wait_for_sfpu(Before::EVERYTHING));
                             math.push(d::thread_entry(thread::DEST_TARGET_REG_CFG_MATH_Offset, 0));
                             math.push(
                                 encode::Setrwc::ZERO
@@ -388,41 +412,45 @@ fn instruction_roundtrip(four: bool, address_case: u32) {
                                     );
                                 }
                             }
-                            math.push(backend::wait_for_sfpu(Before::EVERYTHING).unwrap());
+                            math.push(backend::wait_for_sfpu(Before::EVERYTHING));
                             if which == 1 {
                                 for row in [0, 4, 8].into_iter().take(if src_edge { 3 } else { 2 })
                                 {
-                                    let (i, next) = banks
-                                        .movb2d(
-                                            encode::Movb2D::ZERO
-                                                .move4_rows(1)
-                                                .src_row(row)
-                                                .dst_row(row),
-                                        )
-                                        .unwrap();
+                                    let (i, next) = banks.movb2d(
+                                        encode::Movb2D::ZERO
+                                            .move4_rows(1)
+                                            .src_row(row)
+                                            .dst_row(row)
+                                            .checked()
+                                            .unwrap(),
+                                    );
                                     math.push(i);
                                     banks = next;
                                 }
                             } else {
-                                let (i, next) =
-                                    banks.mova2d(encode::Mova2D::ZERO.move8_rows(1)).unwrap();
+                                let (i, next) = banks
+                                    .mova2d(encode::Mova2D::ZERO.move8_rows(1).checked().unwrap());
                                 math.push(i);
                                 banks = next;
                                 if src_edge {
                                     for row in 8..12 {
-                                        let (i, next) = banks
-                                            .mova2d(encode::Mova2D::ZERO.src_row(row).dst_row(row))
-                                            .unwrap();
+                                        let (i, next) = banks.mova2d(
+                                            encode::Mova2D::ZERO
+                                                .src_row(row)
+                                                .dst_row(row)
+                                                .checked()
+                                                .unwrap(),
+                                        );
                                         math.push(i);
                                         banks = next;
                                     }
                                 }
                             }
-                            let (i, next) = banks.release_a().unwrap();
+                            let (i, next) = banks.release_a();
                             math.push(i);
-                            let (i, _) = next.release_b().unwrap();
+                            let (i, _) = next.release_b();
                             math.push(i);
-                            math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+                            math.push(backend::wait_for_matrix(Before::EVERYTHING));
                             let result = harness::run(
                                 dev,
                                 &Run::roles(Roles {
@@ -677,15 +705,18 @@ fn safe_negative_controls_detect_register_reuse_errors() {
                 nb: 256,
                 out: 4,
             });
-            let unpack = encode::UnpacrRegular::ZERO.multi_context_mode(1);
+            let unpack = encode::UnpacrRegular::ZERO
+                .multi_context_mode(1)
+                .checked()
+                .unwrap();
             up.push(d::set_adc_x(d::Unpacker::SrcA, 0, 255));
             up.push(d::set_adc_x(d::Unpacker::SrcB, 0, 255));
-            let (i, banks) = Banks::after_reset().unpack_a(unpack).unwrap();
+            let (i, banks) = Banks::after_reset().unpack_a(unpack);
             up.push(i);
-            let (i, mut banks) = banks.unpack_b(unpack).unwrap();
+            let (i, mut banks) = banks.unpack_b(unpack);
             up.push(i);
-            up.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-            up.push(backend::wait_for_unpacker1(Before::EVERYTHING).unwrap());
+            up.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+            up.push(backend::wait_for_unpacker1(Before::EVERYTHING));
             let mut math = matmul::math_prelude();
             math.push(d::thread_entry(thread::DISABLE_IMPLIED_SRCA_FMT_Base, 1));
             math.push(d::thread_entry(thread::DISABLE_IMPLIED_SRCB_FMT_Base, 1));
@@ -702,9 +733,8 @@ fn safe_negative_controls_detect_register_reuse_errors() {
             #[cfg(feature = "silicon")]
             config.set(alu::DEST_REGW_BASE_Base, 0).unwrap();
             math.extend(d::config_program(&config));
-            let (i, next) = banks
-                .elwadd(encode::Elwadd::ZERO, SrcBroadcast::None)
-                .unwrap();
+            let (i, next) =
+                banks.elwadd(encode::Elwadd::ZERO.checked().unwrap(), SrcBroadcast::None);
             math.push(i);
             banks = next;
             if mutation != 1 {
@@ -712,16 +742,24 @@ fn safe_negative_controls_detect_register_reuse_errors() {
                 for row in [0, 4] {
                     let (i, next) = if mutation == 2 {
                         // swapped destination
-                        banks.movd2b(encode::Movd2B::ZERO.move4_rows(1).src_row(row).dst_row(row))
+                        banks.movd2b(
+                            encode::Movd2B::ZERO
+                                .move4_rows(1)
+                                .src_row(row)
+                                .dst_row(row)
+                                .checked()
+                                .unwrap(),
+                        )
                     } else {
                         banks.movd2a(
                             encode::Movd2A::ZERO
                                 .move4_rows(1)
                                 .src_row(row + if mutation == 3 { 8 } else { 0 })
-                                .dst_row(row),
+                                .dst_row(row)
+                                .checked()
+                                .unwrap(),
                         )
-                    }
-                    .unwrap();
+                    };
                     math.push(i);
                     banks = next;
                 }
@@ -734,10 +772,9 @@ fn safe_negative_controls_detect_register_reuse_errors() {
             }
             math.push(encode::Setrwc::ZERO.fidelity(1).encode().unwrap());
             let (i, _) = banks
-                .elwmul_release_both(encode::Elwmul::ZERO, SrcBroadcast::None)
-                .unwrap();
+                .elwmul_release_both(encode::Elwmul::ZERO.checked().unwrap(), SrcBroadcast::None);
             math.push(i);
-            math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+            math.push(backend::wait_for_matrix(Before::EVERYTHING));
             let result = harness::run(
                 dev,
                 &Run::roles(Roles {

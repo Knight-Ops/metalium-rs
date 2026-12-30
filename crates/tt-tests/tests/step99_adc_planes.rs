@@ -272,7 +272,7 @@ fn check_zw_masks(masks: std::ops::Range<u32>) {
                         .unwrap();
                     unpack.extend(dp::config_program(&words));
                     unpack.push(tt_isa::isa::generated::encode::zeroacc(3, 0, 0, 0).unwrap());
-                    unpack.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+                    unpack.push(backend::wait_for_matrix(Before::EVERYTHING));
                     unpack.extend(dp::clear_unpacker0_adcs());
                     unpack.push(dp::set_adc_x_unpack(0, 15));
                     unpack.push(
@@ -310,7 +310,7 @@ fn check_zw_masks(masks: std::ops::Range<u32>) {
                         model.apply(true, selected, [1, 2, 3, 4]);
                     }
                     unpack.push(dp::unpack_instruction());
-                    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+                    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
                     let pack = dp::pack_tile_from_dst(dp::OUT, 0);
                     let output = harness::run(
                         dev,
@@ -494,18 +494,20 @@ fn zw_unpacker1_and_packer_targets_select_their_own_counters() {
                 )
                 .unwrap(),
             );
-            let (i, banks) = Banks::after_reset()
-                .unpack_b(encode::UnpacrRegular::ZERO.multi_context_mode(1))
-                .unwrap();
+            let (i, banks) = Banks::after_reset().unpack_b(dp::UNPACK);
             unpack.push(i);
-            unpack.push(backend::wait_for_unpacker1(Before::EVERYTHING).unwrap());
+            unpack.push(backend::wait_for_unpacker1(Before::EVERYTHING));
             let mut math = tt_kernels::matmul::math_prelude();
-            let (i, banks) = banks
-                .movb2d(encode::Movb2D::ZERO.src_row(0).dst_row(0))
-                .unwrap();
+            let (i, banks) = banks.movb2d(
+                encode::Movb2D::ZERO
+                    .src_row(0)
+                    .dst_row(0)
+                    .checked()
+                    .unwrap(),
+            );
             math.push(i);
-            math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-            let (i, _) = banks.release_b().unwrap();
+            math.push(backend::wait_for_matrix(Before::EVERYTHING));
+            let (i, _) = banks.release_b();
             math.push(i);
             let pack = dp::pack_tile_from_dst(dp::OUT, 0);
             let out = harness::run(
@@ -550,7 +552,7 @@ fn zw_unpacker1_and_packer_targets_select_their_own_counters() {
             unpack.extend(dp::config_program(&words));
             unpack.extend(dp::clear_unpacker0_adcs());
             unpack.extend(dp::unpack_tile_to_dst(dp::STAGE, 0));
-            unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+            unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
             let mut pack = vec![
                 dp::state_id(),
                 encode::Setadczw::ZERO
@@ -599,7 +601,7 @@ fn zw_unpacker1_and_packer_targets_select_their_own_counters() {
                 .unwrap(),
             );
             pack.push(last);
-            pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+            pack.push(backend::wait_for_packer(Before::EVERYTHING));
             let out = harness::run(
                 dev,
                 &Run::roles(Roles {
@@ -803,7 +805,7 @@ fn input_masks_eight_bits_but_output_uses_thirteen_bits() {
                     .unwrap();
                 unpack.extend(dp::config_program(&words));
                 unpack.push(tt_isa::isa::generated::encode::zeroacc(3, 0, 0, 0).unwrap());
-                unpack.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+                unpack.push(backend::wait_for_matrix(Before::EVERYTHING));
                 unpack.extend(dp::clear_unpacker0_adcs());
                 unpack.push(dp::set_adc_x_unpack(0, 15));
                 let mut left = increments;
@@ -826,7 +828,7 @@ fn input_masks_eight_bits_but_output_uses_thirteen_bits() {
                     left -= n;
                 }
                 unpack.push(dp::unpack_instruction());
-                unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+                unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
                 let pack = dp::pack_tile_from_dst(dp::OUT, 0);
                 let output = harness::run(
                     dev,
@@ -895,14 +897,14 @@ fn traversal_negative_controls_disagree_with_oracle() {
                 .unwrap();
             unpack.extend(dp::config_program(&words));
             unpack.push(tt_isa::isa::generated::encode::zeroacc(3, 0, 0, 0).unwrap());
-            unpack.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+            unpack.push(backend::wait_for_matrix(Before::EVERYTHING));
             unpack.extend(dp::clear_unpacker0_adcs());
             unpack.push(dp::set_adc_x_unpack(0, 15));
             // Fill four complete rows, traversing two Z rows in each W group.
             for w in 0..2 {
                 for z in 0..2 {
                     unpack.push(dp::unpack_instruction());
-                    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+                    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
                     if z == 0 && mutant != 1 {
                         unpack.push(
                             adc::increment_zw(

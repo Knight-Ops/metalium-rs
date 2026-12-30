@@ -7,13 +7,13 @@ use tt_isa::{
     cfg::generated::{global, thcon},
     dm::{op, TILE_DATA},
     dram::DramRange,
-    isa::Instruction,
+    isa::{generated::typed, Bits, Instruction},
     sync::{self, Unit},
 };
 
 use crate::{
     code::Programs,
-    datapath,
+    datapath, emit,
     matmul::{late_math, LateMath},
     memo::KeptPrograms,
     sfpu::{
@@ -205,33 +205,27 @@ fn roles(layout: &kernel::Layout, compress: bool, late: LateMath) -> [Vec<Instru
                 layout.a_at + chunk * 256,
                 5,
             );
-            words
-                .set(tt_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled, 1)
-                .unwrap();
-            words
-                .set(
+            emit::built(words.set_all(&[
+                (tt_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled, 1),
+                (
                     tt_isa::cfg::generated::alu::ALU_ACC_CTRL_Zero_Flag_disabled_src,
                     1,
-                )
-                .unwrap();
+                ),
+            ]));
             unpack.extend(datapath::config_program(&words));
             unpack.push(datapath::set_adc_x(datapath::Unpacker::SrcA, 0, 127));
-            let (i, banks) = empty
-                .unpack_a(tt_isa::isa::generated::encode::UnpacrRegular::ZERO.multi_context_mode(1))
-                .unwrap();
+            let (i, banks) = empty.unpack_a(datapath::UNPACK);
             unpack.push(i);
             unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
             math.extend(sync::take(s.unpacked, Before::MATRIX));
-            let (i, banks) = banks
-                .mova2d(
-                    tt_isa::isa::generated::encode::Mova2D::ZERO
-                        .move8_rows(1)
-                        .dst_row(chunk as u32 * 8),
-                )
-                .unwrap();
+            let (i, banks) = banks.mova2d(typed::Mova2D {
+                move8_rows: Bits::ONE,
+                dst_row: emit::dst_row(chunk as u32 * 8),
+                ..typed::Mova2D::ZERO
+            });
             math.push(i);
-            math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-            let (i, next) = banks.release_a().unwrap();
+            math.push(backend::wait_for_matrix(Before::EVERYTHING));
+            let (i, next) = banks.release_a();
             empty = next;
             math.push(i);
             math.extend(sync::post_after(
@@ -242,22 +236,18 @@ fn roles(layout: &kernel::Layout, compress: bool, late: LateMath) -> [Vec<Instru
     }
     let mut pack = vec![datapath::state_id()];
     pack.extend(sync::take(s.computed, Before::PACKER));
-    pack.push(backend::wait_for_packer(Before::CONFIG).unwrap());
+    pack.push(backend::wait_for_packer(Before::CONFIG));
     let mut words = ConfigWords::new();
     datapath::pack_config(&mut words, layout.out_at + TILE_DATA);
     if compress {
-        words
-            .set(thcon::THCON_SEC0_REG1_Out_data_format, 5)
-            .unwrap();
+        emit::built(words.set(thcon::THCON_SEC0_REG1_Out_data_format, 5));
     }
-    words
-        .set(global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, 0)
-        .unwrap();
+    emit::built(words.set(global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, 0));
     pack.extend(datapath::config_program(&words));
     pack.extend(datapath::pack_rows(64));
     pack.extend(sync::post_after(Unit::Packer, s.free));
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     [unpack, math, pack]
 }
 
@@ -628,7 +618,7 @@ mod tests {
     fn a_math_role_whose_tile_is_unpacked_to_dst_does_not_clear_it() {
         let layout = crate::sfpu::kernel::plan_layout(1, crate::sfpu::kernel::Operands::Unary);
         let layout = layout.unwrap();
-        let clear = tt_isa::isa::generated::encode::zeroacc(3, 0, 0, 0).unwrap();
+        let clear = crate::datapath::CLEAR_DST;
         assert!(!super::roles(&layout, true, Default::default())[1].contains(&clear));
     }
 

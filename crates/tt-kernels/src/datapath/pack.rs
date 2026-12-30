@@ -2,10 +2,11 @@
 
 use super::{fp32_code, state_id, thread_entry};
 use crate::emit;
+use tt_isa::adc::{self, Coordinates, Targets};
 use tt_isa::backend::ConfigWords;
 use tt_isa::cfg::generated::{alu, global, pack0, thcon, thread};
-use tt_isa::isa::generated::encode;
-use tt_isa::isa::Instruction;
+use tt_isa::isa::generated::{encode, typed};
+use tt_isa::isa::{Bits, Instruction};
 
 /// Packer configuration: read `Dst` as 32-bit data, write FP32 to `l1_dest`.
 pub fn pack_config(words: &mut ConfigWords, l1_dest: u64) {
@@ -97,7 +98,7 @@ pub fn set_adc_x_pack(first: u32, last: u32) -> Instruction {
 pub const DST_ROW_BYTES: u32 = 16 * 4;
 
 /// The pack `AddrMod` entry [`pack_rows`] uses to step ADC Y by four rows.
-pub const PACK_ADDR_MOD_NEXT_GROUP: u32 = 1;
+pub const PACK_ADDR_MOD_NEXT_GROUP: Bits<2> = Bits::ONE;
 
 /// Pack `rows` rows of FP32 `Dst`, from row 0, to the L1 run [`pack_config`]
 /// set up, contiguously.
@@ -126,45 +127,48 @@ pub fn pack_rows_items(rows: u32) -> Vec<crate::loops::Item> {
         thread_entry(thread::ADDR_MOD_PACK_SEC1_YsrcIncr, 4),
         set_adc_x_pack(0, 15),
         // From row 0, whatever an earlier `pack_rows` on this thread left Y at.
-        emit::built(encode::Setadcxy::ZERO.pk(1).y0(1).y0_val(0).encode()),
+        adc::zero(
+            Targets::PACKERS,
+            Coordinates {
+                y0: true,
+                ..Coordinates::NONE
+            },
+        ),
     ]
     .into_iter()
     .map(Item::I)
     .collect();
-    let pacr = |mask: u32, last: bool| {
-        emit::built(
-            encode::Pacr::ZERO
-                .read_intf_sel(mask)
-                .addr_mod(if last { 0 } else { PACK_ADDR_MOD_NEXT_GROUP })
-                .last(u32::from(last))
-                .encode(),
-        )
-    };
     // Every group but the last is whole (rows are packed from row 0).
     if groups > 1 {
         p.push(Item::Repeat {
             times: groups - 1,
-            body: vec![Item::I(pacr(0b1111, false))],
+            body: vec![Item::I(pacr(Bits::MAX, PACK_ADDR_MOD_NEXT_GROUP, false))],
         });
     }
     let remaining = rows - 4 * (groups - 1);
-    let mask = if remaining >= 4 {
-        0b1111
-    } else {
-        (1 << remaining) - 1
-    };
-    p.push(Item::I(pacr(mask, true)));
+    p.push(Item::I(pacr(
+        Bits::low((1 << remaining) - 1),
+        Bits::ZERO,
+        true,
+    )));
     p
 }
 
+/// One `PACR` of the rows that the read interfaces in `mask` give, stepping the counters by address
+/// modifier `addr_mod`.
+pub(super) fn pacr(mask: Bits<4>, addr_mod: Bits<2>, last: bool) -> Instruction {
+    typed::Pacr {
+        read_intf_sel: mask,
+        addr_mod,
+        last: Bits::flag(last),
+        ..typed::Pacr::ZERO
+    }
+    .encode()
+}
+
 /// One `PACR` enabling `read_intf_sel` read interfaces.
-pub fn pack_instruction(read_intf_sel: u32, last: bool) -> Instruction {
-    emit::built(
-        encode::Pacr::ZERO
-            .read_intf_sel(read_intf_sel)
-            .last(u32::from(last))
-            .encode(),
-    )
+pub fn pack_instruction(read_intf_sel: Bits<4>, last: bool) -> Instruction {
+    pacr(read_intf_sel, Bits::ZERO, last)
 }
 
 /// The optional packer stages of [`tt_isa::packer`], staged together with

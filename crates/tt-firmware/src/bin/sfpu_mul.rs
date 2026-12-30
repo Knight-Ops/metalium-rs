@@ -108,9 +108,7 @@ pub extern "Rust" fn firmware_main() -> ! {
     let Ok(store) = sfpu::store(2, store_format::FP32, 0, 0) else {
         fail(panic_code::EXPLICIT)
     };
-    let Ok(sfpu_barrier) = backend::wait_for_sfpu(backend::Before::EVERYTHING) else {
-        fail(panic_code::EXPLICIT)
-    };
+    let sfpu_barrier = backend::wait_for_sfpu(backend::Before::EVERYTHING);
 
     // SAFETY: `Riscv` may push to `Thread` -- the type system checked it; the host
     // released the Tensix

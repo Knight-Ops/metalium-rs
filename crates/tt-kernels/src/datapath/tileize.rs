@@ -147,7 +147,7 @@ pub fn unpack_tileize_block_to_srca(
     first: u64,
     hand_over: bool,
 ) -> Result<Vec<Instruction>, TileizeError> {
-    use tt_isa::backend::{self, Before};
+    use tt_isa::backend::Before;
     let l1_base = tileize_first(first)?;
     let mut p = vec![emit::wait_for_unpacker0(Before::CONFIG)];
     let mut words = ConfigWords::new();
@@ -159,7 +159,7 @@ pub fn unpack_tileize_block_to_srca(
         (thcon::THCON_SEC0_REG5_Dest_cntx0_address, DST_BASE),
     ]));
     p.extend(config_program(&words));
-    p.push(emit::config_landed(backend::block::UNPACKER));
+    p.push(emit::wait_for_config(Before::UNPACKER));
     p.push(set_adc_x(Unpacker::SrcA, 0, TILEIZE_BLOCK_DATUMS - 1));
     p.push(unpack_src_instruction(Unpacker::SrcA, hand_over));
     Ok(p)

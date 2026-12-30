@@ -298,7 +298,7 @@ pub(super) fn dense_roles(
         ));
         unpack.extend(sync::post_after(Unit::Unpacker0, unpacked));
     }
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
 
     let math = vec![dp::state_id()];
 
@@ -331,7 +331,7 @@ pub(super) fn dense_roles(
         ));
         pack.extend(sync::post_after(Unit::Packer, free));
     }
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     let code = [unpack, math, pack];
     for (t, c) in code.iter().enumerate() {
         if c.len() > tt_isa::mailbox::PROGRAM_MAX as usize {

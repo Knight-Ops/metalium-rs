@@ -4,15 +4,17 @@
 use std::sync::Arc;
 
 use crate::{
+    emit,
     l1::{Buf, Plan, Requirements},
     memo::KeptPrograms,
     tensor::{Job, Placement, Result, Step, TensorError},
 };
 use tt_isa::{
-    backend::{self, Before, ConfigWords},
-    cfg::generated::{thcon, thread},
+    backend::{self, Before, ConfigWords, Gpr},
+    cfg::generated::thcon,
+    constant,
     dm::{op, TILE_DATA},
-    isa::{generated::encode, Instruction},
+    isa::{generated::typed, Instruction},
     scalar::{self, OffsetHalf, OffsetIncrement, TransferWidth},
     sync::{self, Semaphore},
 };
@@ -62,9 +64,19 @@ impl Local {
         let ready = plan.semaphore(ready);
         let done = plan.semaphore(done);
         let mut program = sync::take(ready, Before::EVERYTHING).to_vec();
-        program.push(backend::set_thread_entry(thread::CFG_STATE_ID_StateID.addr32(), 0).unwrap());
-        for r in [0, 8, 9, 10, 11, 12, 13, 14, 15] {
-            program.extend(backend::set_gpr(r, 0).unwrap());
+        program.push(crate::datapath::state_id());
+        for gpr in [
+            Gpr::R0,
+            Gpr::R8,
+            Gpr::R9,
+            Gpr::R10,
+            Gpr::R11,
+            Gpr::R12,
+            Gpr::R13,
+            Gpr::R14,
+            Gpr::R15,
+        ] {
+            program.extend(backend::set_gpr(gpr, 0));
         }
         Ok(Self {
             plan,
@@ -93,40 +105,34 @@ impl Local {
         // None, so neither a final update nor a long transfer can wrap a half.
         if let Some(src) = src {
             self.program
-                .extend(backend::set_gpr(12, (src / 16) as u32).unwrap());
+                .extend(backend::set_gpr(Gpr::R12, (src / 16) as u32));
             self.program
-                .extend(backend::set_gpr(14, (src % 16) as u32).unwrap());
-            self.program.push(
-                scalar::load_indirect(
-                    width,
-                    OffsetHalf::new(28).unwrap(),
-                    OffsetIncrement::None,
-                    8,
-                    12,
-                )
-                .unwrap(),
-            );
-            self.program
-                .push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
-        } else {
-            self.program.extend(backend::set_gpr(8, 0).unwrap());
-        }
-        self.program
-            .extend(backend::set_gpr(13, (dst / 16) as u32).unwrap());
-        self.program
-            .extend(backend::set_gpr(15, (dst % 16) as u32).unwrap());
-        self.program.push(
-            scalar::store_indirect_l1(
+                .extend(backend::set_gpr(Gpr::R14, (src % 16) as u32));
+            self.program.push(emit::built(scalar::load_indirect(
                 width,
-                OffsetHalf::new(30).unwrap(),
+                constant!(OffsetHalf::new(28)),
                 OffsetIncrement::None,
                 8,
-                13,
-            )
-            .unwrap(),
-        );
+                12,
+            )));
+            self.program
+                .push(backend::wait_for_scalar(Before::EVERYTHING));
+        } else {
+            self.program.extend(backend::set_gpr(Gpr::R8, 0));
+        }
         self.program
-            .push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
+            .extend(backend::set_gpr(Gpr::R13, (dst / 16) as u32));
+        self.program
+            .extend(backend::set_gpr(Gpr::R15, (dst % 16) as u32));
+        self.program.push(emit::built(scalar::store_indirect_l1(
+            width,
+            constant!(OffsetHalf::new(30)),
+            OffsetIncrement::None,
+            8,
+            13,
+        )));
+        self.program
+            .push(backend::wait_for_scalar(Before::EVERYTHING));
     }
     fn transfer(&mut self, src: Option<(Buf, u64)>, dest: (Buf, u64), length: u64) -> Result<()> {
         let dst = self.at(dest.0, dest.1, length)?;
@@ -150,34 +156,31 @@ impl Local {
         if bulk != 0 {
             // C9 precedes any configuration mutation; C12 precedes XMOV.
             self.program
-                .push(backend::wait_for_mover(Before::EVERYTHING).unwrap());
+                .push(backend::wait_for_mover(Before::EVERYTHING));
             let mut cfg = ConfigWords::new();
-            cfg.set(
-                thcon::THCON_SEC0_REG6_Source_address,
-                (src.unwrap_or(0) / 16) as u32,
-            )
-            .unwrap();
-            cfg.set(
-                thcon::THCON_SEC0_REG6_Destination_address,
-                (dst / 16) as u32,
-            )
-            .unwrap();
-            cfg.set(thcon::THCON_SEC0_REG6_Buffer_size, (bulk / 16) as u32)
-                .unwrap();
-            cfg.set(
-                thcon::THCON_SEC0_REG6_Transfer_direction,
-                if src.is_some() { 3 } else { 0 },
-            )
-            .unwrap();
+            emit::built(cfg.set_all(&[
+                (
+                    thcon::THCON_SEC0_REG6_Source_address,
+                    (src.unwrap_or(0) / 16) as u32,
+                ),
+                (
+                    thcon::THCON_SEC0_REG6_Destination_address,
+                    (dst / 16) as u32,
+                ),
+                (thcon::THCON_SEC0_REG6_Buffer_size, (bulk / 16) as u32),
+                (
+                    thcon::THCON_SEC0_REG6_Transfer_direction,
+                    if src.is_some() { 3 } else { 0 },
+                ),
+            ]));
             let mut words = vec![backend::nop(); cfg.program_len()];
-            let n = cfg.program(0, &mut words).unwrap();
+            let n = emit::built(cfg.program(Gpr::R0, &mut words));
             self.program.extend(words.into_iter().take(n));
-            self.program.push(
-                backend::stallwait(Before::EVERYTHING.mask(), backend::cond::CONFIG_BUSY).unwrap(),
-            );
-            self.program.push(encode::xmov().unwrap());
             self.program
-                .push(backend::wait_for_mover(Before::EVERYTHING).unwrap());
+                .push(backend::wait_for_config(Before::EVERYTHING));
+            self.program.push(typed::xmov());
+            self.program
+                .push(backend::wait_for_mover(Before::EVERYTHING));
         }
         let mut offset = bulk;
         while offset < length {
@@ -202,9 +205,9 @@ impl Local {
     }
     fn finish(mut self) -> [Vec<Instruction>; 3] {
         self.program
-            .push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
+            .push(backend::wait_for_scalar(Before::EVERYTHING));
         self.program
-            .push(backend::wait_for_mover(Before::EVERYTHING).unwrap());
+            .push(backend::wait_for_mover(Before::EVERYTHING));
         self.program.push(sync::post(self.done));
         // The streaming T2 runner reserves output before this shell. Hand that
         // ownership to T0, then block publication until T0 drained both engines.

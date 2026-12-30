@@ -17,12 +17,13 @@
 #![cfg_attr(feature = "silicon", allow(dead_code, unused_imports))]
 
 use tt_isa::backend;
+use tt_isa::backend::{ConfigWord, ConfigWords, Gpr};
 use tt_isa::cfg::generated::{ALL_CONFIG_FIELDS, ALL_THREAD_CONFIG_FIELDS};
 use tt_isa::isa::Instruction;
 use tt_isa::sfpu;
 use tt_tests::harness::{self, survives, Run};
 
-const SCRATCH_GPR: u32 = 8;
+const SCRATCH_GPR: Gpr = Gpr::R8;
 
 /// `Config` fields the `Src` path and `MVMUL` read.
 const CONFIG_PREFIXES: &[&str] = &[
@@ -61,8 +62,11 @@ fn tail(program: &mut Vec<Instruction>) {
 
 fn write_config(dev: &mut harness::Dev<'_>, addr32: u16, word: u32) {
     let mut program = Vec::new();
-    program.extend(backend::set_gpr(SCRATCH_GPR, word).unwrap());
-    program.push(backend::write_word(SCRATCH_GPR, addr32).unwrap());
+    program.extend(backend::set_gpr(SCRATCH_GPR, word));
+    program.push(backend::write_word(
+        SCRATCH_GPR,
+        ConfigWord::new(addr32).unwrap(),
+    ));
     tail(&mut program);
     harness::run(dev, &Run::new(&program));
 }
@@ -122,7 +126,6 @@ fn map_the_src_path_configuration_surface() {
 // bit pattern of the TF32 value. That is what makes a `Src` datum readable at all.
 // ---------------------------------------------------------------------------
 
-use tt_isa::backend::ConfigWords;
 use tt_isa::cfg::generated::alu;
 use tt_isa::isa::generated::encode;
 use tt_isa::tile::{bf16_to_fp32, fp32_to_bf16_truncate, fp32_to_tf32, L1Format, TileImage};
@@ -181,8 +184,8 @@ fn src_program_of(unpacker: Unpacker, in_code: u32, out: u32, flip: bool, n: usi
     unpack.push(set_adc_x(unpacker, 0, n as u32 - 1));
     unpack.push(unpack_src_instruction(unpacker, flip));
     unpack.push(match unpacker {
-        Unpacker::SrcA => backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap(),
-        Unpacker::SrcB => backend::wait_for_unpacker1(backend::Before::EVERYTHING).unwrap(),
+        Unpacker::SrcA => backend::wait_for_unpacker0(backend::Before::EVERYTHING),
+        Unpacker::SrcB => backend::wait_for_unpacker1(backend::Before::EVERYTHING),
     });
 
     // The Matrix Unit waits for the bank by itself (`MOVA2D.md`: the Wait Gate
@@ -207,7 +210,7 @@ fn src_program_of(unpacker: Unpacker, in_code: u32, out: u32, flip: bool, n: usi
             }
         }
     }
-    math.push(backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap());
+    math.push(backend::wait_for_matrix(backend::Before::EVERYTHING));
     SrcProgram { unpack, math }
 }
 

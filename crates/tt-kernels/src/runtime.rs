@@ -425,7 +425,7 @@ fn dst_clear(rows: u32) -> Vec<Instruction> {
             );
         }
     }
-    p.push(backend::wait_for_sfpu(Before::EVERYTHING).expect("named bits"));
+    p.push(backend::wait_for_sfpu(Before::EVERYTHING));
     p
 }
 

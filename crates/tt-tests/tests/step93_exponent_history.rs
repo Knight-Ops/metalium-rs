@@ -2,7 +2,7 @@
 //! Pinned ttsim refuses ENABLE_ACC_STATS (SETC16 register 45).
 #![cfg(feature = "silicon")]
 use tt_isa::{
-    backend::{self, Before, ConfigWords},
+    backend::{self, Before, ConfigWord, ConfigWords, Gpr},
     cfg::generated::{thcon, thread},
     isa::generated::encode,
     matrix, tensix,
@@ -28,18 +28,18 @@ fn clear_resets_histogram_and_maximum() {
             datapath::tile_unpack_config(&mut words, layout.a_at);
             up.extend(datapath::config_program(&words));
             up.extend(datapath::unpack_tile_to_dst(layout.a_at, 0));
-            up.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+            up.push(backend::wait_for_unpacker0(Before::EVERYTHING));
             let mut pack = vec![
                 datapath::state_id(),
                 datapath::thread_entry(thread::ENABLE_ACC_STATS_Enable, 1),
                 matrix::clear_exponent_history(),
-                backend::wait_for_matrix(Before::EVERYTHING).unwrap(),
+                backend::wait_for_matrix(Before::EVERYTHING),
             ];
             let mut words = ConfigWords::new();
             datapath::pack_config(&mut words, layout.out_at + 16);
             pack.extend(datapath::config_program(&words));
             pack.extend(datapath::pack_rows(rows));
-            pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+            pack.push(backend::wait_for_packer(Before::EVERYTHING));
             // Store state snapshots in unused unpacker configuration after its last
             // read. No subsequent instruction consumes these addresses as geometry.
             let fields = [
@@ -51,7 +51,7 @@ fn clear_resets_histogram_and_maximum() {
             for (n, field) in fields.iter().enumerate() {
                 if n == 2 {
                     pack.push(matrix::clear_exponent_history());
-                    pack.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+                    pack.push(backend::wait_for_matrix(Before::EVERYTHING));
                 }
                 pack.push(
                     encode::SetdmaregSpecial::ZERO
@@ -63,7 +63,10 @@ fn clear_resets_histogram_and_maximum() {
                         .unwrap(),
                 );
                 pack.push(backend::nop());
-                pack.push(backend::write_word(8, field.addr32()).unwrap());
+                pack.push(backend::write_word(
+                    Gpr::R8,
+                    ConfigWord::of(*field).unwrap(),
+                ));
                 pack.push(backend::nop());
             }
             harness::run(

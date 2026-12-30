@@ -33,8 +33,8 @@
 pub mod mutex;
 
 use crate::backend::{self, Before, EncodeError};
-use crate::isa::generated::encode;
-use crate::isa::Instruction;
+use crate::isa::generated::typed;
+use crate::isa::{Bits, Instruction};
 
 /// One of the Sync Unit's eight semaphores.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -59,40 +59,28 @@ impl Semaphore {
 
     /// The instruction field's one-hot selection of this semaphore.
     pub const fn mask(self) -> u32 {
-        1 << self.0
+        self.selection().get()
+    }
+
+    const fn selection(self) -> Bits<8> {
+        Bits::low(1 << self.0)
     }
 }
 
 /// The largest `Value` or `Max` a semaphore holds: both are four bits.
 pub const MAX_VALUE: u8 = 15;
 
-const fn ok(r: Result<Instruction, crate::isa::EncodeError>) -> Instruction {
-    match r {
-        Ok(i) => i,
-        // Every operand below is in range by construction: a one-hot mask of an
-        // index below 8, four-bit values checked by the callers, and block and
-        // condition masks built from named bits.
-        Err(_) => panic!("semaphore operands are in range by construction"),
-    }
-}
-
 /// `SEMINIT`: set `sem`'s `Value` to `value` and its `Max` to `max`.
 ///
 /// A four-bit field each; anything larger is refused.
 pub const fn init(sem: Semaphore, value: u8, max: u8) -> Result<Instruction, EncodeError> {
-    if value > MAX_VALUE {
-        return Err(EncodeError::ValueTooLarge {
-            value: value as u32,
+    match (Bits::new(max as u32), Bits::new(value as u32)) {
+        (Some(new_max), Some(new_value)) => Ok(typed::seminit(new_max, new_value, sem.selection())),
+        (_, new_value) => Err(EncodeError::ValueTooLarge {
+            value: if new_value.is_none() { value } else { max } as u32,
             max: MAX_VALUE as u32,
-        });
+        }),
     }
-    if max > MAX_VALUE {
-        return Err(EncodeError::ValueTooLarge {
-            value: max as u32,
-            max: MAX_VALUE as u32,
-        });
-    }
-    Ok(ok(encode::seminit(max as u32, value as u32, sem.mask())))
 }
 
 /// `SEMPOST`: increment `sem`, saturating at 15.
@@ -100,18 +88,18 @@ pub const fn init(sem: Semaphore, value: u8, max: u8) -> Result<Instruction, Enc
 /// Issued bare, it can run as soon as the Sync Unit sees it -- before the work it
 /// announces has finished. [`post_after`] is almost always what is wanted.
 pub const fn post(sem: Semaphore) -> Instruction {
-    ok(encode::sempost(sem.mask()))
+    typed::sempost(sem.selection())
 }
 
 /// `SEMGET`: decrement `sem`, saturating at 0.
 pub const fn get(sem: Semaphore) -> Instruction {
-    ok(encode::semget(sem.mask()))
+    typed::semget(sem.selection())
 }
 
 /// Announce, through `sem`, that this thread's `unit` work has *finished*:
 /// a `STALLWAIT` on the unit's busy condition blocking the Sync Unit (B1), so
 /// the `SEMPOST` behind it waits (`SEMPOST.md`, "Instruction scheduling").
-pub fn post_after(unit: Unit, sem: Semaphore) -> [Instruction; 2] {
+pub const fn post_after(unit: Unit, sem: Semaphore) -> [Instruction; 2] {
     let before = Before::EVERYTHING;
     let wait = match unit {
         Unit::Unpacker0 => backend::wait_for_unpacker0(before),
@@ -120,7 +108,7 @@ pub fn post_after(unit: Unit, sem: Semaphore) -> [Instruction; 2] {
         Unit::Matrix => backend::wait_for_matrix(before),
         Unit::Sfpu => backend::wait_for_sfpu(before),
     };
-    [wait.expect("the wait helpers take named bits"), post(sem)]
+    [wait, post(sem)]
 }
 
 /// The backend units a [`post_after`] can wait for.
@@ -138,26 +126,26 @@ pub enum Unit {
 /// The consumer's half of a hand-off: follow it with [`get`] to take what was
 /// posted, which the B1 block holds until the wait clears.
 pub const fn wait_nonzero(sem: Semaphore, before: Before) -> Instruction {
-    ok(encode::semwait(
-        before.mask() | backend::block::SYNC,
-        sem.mask(),
+    typed::semwait(
+        before.and(Before::SYNC).operand(),
+        sem.selection(),
         COND_ZERO,
-    ))
+    )
 }
 
 /// Hold back `before` and B1 until `sem`'s `Value` is below its `Max` (C1).
 pub const fn wait_below_max(sem: Semaphore, before: Before) -> Instruction {
-    ok(encode::semwait(
-        before.mask() | backend::block::SYNC,
-        sem.mask(),
+    typed::semwait(
+        before.and(Before::SYNC).operand(),
+        sem.selection(),
         COND_AT_MAX,
-    ))
+    )
 }
 
 /// `SEMWAIT` C0: keep waiting while any selected semaphore has `Value == 0`.
-const COND_ZERO: u32 = 1 << 0;
+const COND_ZERO: Bits<2> = Bits::of::<{ 1 << 0 }>();
 /// `SEMWAIT` C1: keep waiting while any selected semaphore has `Value >= Max`.
-const COND_AT_MAX: u32 = 1 << 1;
+const COND_AT_MAX: Bits<2> = Bits::of::<{ 1 << 1 }>();
 
 /// Wait for `sem` to be non-zero, then take one: the consumer's whole half of a
 /// hand-off, with `before` held until it has happened.

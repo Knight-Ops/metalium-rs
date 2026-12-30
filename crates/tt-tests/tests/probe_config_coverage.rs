@@ -19,19 +19,23 @@
 #![cfg(not(feature = "silicon"))]
 
 use tt_isa::backend;
+use tt_isa::backend::{ConfigWord, Gpr};
 use tt_isa::isa::Instruction;
 use tt_isa::sfpu;
 use tt_tests::harness::{self, survives, Run};
 
 /// A scratch GPR well clear of anything the firmware touches.
-const SCRATCH_GPR: u32 = 8;
+const SCRATCH_GPR: Gpr = Gpr::R8;
 
 /// Write `value` to `Config` word `addr32` through the instruction path, with a
 /// tail that computes so a surviving run has also done work.
 fn write_raw(dev: &mut harness::Dev<'_>, addr32: u16, value: u32) {
     let mut program: Vec<Instruction> = Vec::new();
-    program.extend(backend::set_gpr(SCRATCH_GPR, value).unwrap());
-    program.push(backend::write_word(SCRATCH_GPR, addr32).unwrap());
+    program.extend(backend::set_gpr(SCRATCH_GPR, value));
+    program.push(backend::write_word(
+        SCRATCH_GPR,
+        ConfigWord::new(addr32).unwrap(),
+    ));
     program.push(backend::nop());
     program.extend(sfpu::load_f32(0, 1.5f32.to_bits()).unwrap());
     program.push(sfpu::store(0, sfpu::store_format::FP32, 0, 0).unwrap());

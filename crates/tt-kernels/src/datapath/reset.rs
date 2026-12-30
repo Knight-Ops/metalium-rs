@@ -2,11 +2,13 @@
 //! values: silicon keeps them between programs.
 
 use super::unpack::{
-    set_adc_x, src_thread_config, unpack_src_config, unpack_src_instruction, Unpacker,
+    clear_adcs, set_adc_x, src_thread_config, unpack_src_config, unpack_src_instruction, Unpacker,
 };
 use super::{flat_descriptor, SCRATCH_GPR, STAGE};
 use crate::emit;
+use tt_isa::adc::Targets;
 use tt_isa::backend::{Before, ConfigWords, ThreadConfigEntry};
+use tt_isa::constant;
 use tt_isa::isa::generated::{defs, encode};
 use tt_isa::isa::Instruction;
 use tt_isa::tile::L1Format;
@@ -87,7 +89,7 @@ pub fn thread_state_reset() -> Vec<Instruction> {
         .collect();
     // `Config` first: it is shared, and tt-metal (or an earlier gate) may have
     // left any of it set (`backend::reset_config`).
-    let mut p: Vec<Instruction> = emit::built(tt_isa::backend::reset_config(SCRATCH_GPR)).to_vec();
+    let mut p: Vec<Instruction> = tt_isa::backend::reset_config(SCRATCH_GPR).to_vec();
     p.extend(
         entries
             .into_iter()
@@ -95,37 +97,14 @@ pub fn thread_state_reset() -> Vec<Instruction> {
     );
     // RWCs: set each counter (and its carry register) to zero, and the fidelity
     // phase; no bank flips (`SETRWC.md`).
-    p.push(emit::built(
-        encode::Setrwc::ZERO
-            .src_a(1)
-            .src_b(1)
-            .dst(1)
-            .fidelity(1)
-            .encode(),
-    ));
+    p.push(constant!(encode::Setrwc::ZERO
+        .src_a(1)
+        .src_b(1)
+        .dst(1)
+        .fidelity(1)
+        .encode()));
     // ADCs: X, Y, Z, W of both channels, for both unpackers and the packers.
-    p.push(emit::built(
-        encode::Setadcxy::ZERO
-            .u0(1)
-            .u1(1)
-            .pk(1)
-            .x0(1)
-            .y0(1)
-            .x1(1)
-            .y1(1)
-            .encode(),
-    ));
-    p.push(emit::built(
-        encode::Setadczw::ZERO
-            .u0(1)
-            .u1(1)
-            .pk(1)
-            .z0(1)
-            .w0(1)
-            .z1(1)
-            .w1(1)
-            .encode(),
-    ));
+    p.extend(clear_adcs(Targets::ALL));
     p
 }
 
@@ -153,11 +132,11 @@ pub fn vector_unit_registers() -> Vec<Instruction> {
     const LANE_CONFIG: u32 = 15;
     // What an earlier program scheduled, then every lane enabled: `SFPCONFIG` heeds the flags.
     let mut p = load_macro::drain().to_vec();
-    p.push(emit::built(encode::sfpencc(2, 0, 2 | 8)));
+    p.push(constant!(encode::sfpencc(2, 0, 2 | 8)));
     // `LaneConfig` first, from the instruction's own zero: its `ROW_MASK` could keep a value
     // loaded into `LReg[0]` out of the lanes `SFPCONFIG` reads.
     p.extend([
-        emit::built(encode::sfpconfig(0, LANE_CONFIG, VALUE)),
+        constant!(encode::sfpconfig(0, LANE_CONFIG, VALUE)),
         sfpu::nop(),
     ]);
     p.extend_from_slice(emit::built(load_macro::MacroConfig::teardown()).as_slice());
@@ -205,17 +184,17 @@ pub fn empty_flag_stack() -> Vec<Instruction> {
     const VALUE: u32 = 1; // `MOD1_IMM16_IS_VALUE`
     const DISABLE_BACKDOOR_LOAD: u32 = 1 << 1;
     let lane_config = |v| [emit::built(encode::sfpconfig(v, 15, VALUE)), sfpu::nop()];
-    let every_lane = emit::built(encode::sfpencc(2, 0, 2 | 8));
+    let every_lane = constant!(encode::sfpencc(2, 0, 2 | 8));
     // Flags clear and heeded: every lane off.
-    let mut p = vec![emit::built(encode::sfpencc(1, 0, 2 | 8))];
-    p.extend([emit::built(encode::sfppushc(0, 0)); 8]);
+    let mut p = vec![constant!(encode::sfpencc(1, 0, 2 | 8))];
+    p.extend([constant!(encode::sfppushc(0, 0)); 8]);
     // At most 15 entries: the count's largest value.
     for _ in 0..15 {
         p.push(every_lane);
         p.extend(lane_config(DISABLE_BACKDOOR_LOAD));
-        p.push(emit::built(encode::sfppopc(0, 1))); // the flags of the top entry, which stays
+        p.push(constant!(encode::sfppopc(0, 1))); // the flags of the top entry, which stays
         p.extend(lane_config(0));
-        p.push(emit::built(encode::sfppopc(12, 0)));
+        p.push(constant!(encode::sfppopc(12, 0)));
     }
     p.push(every_lane);
     p.extend(lane_config(0));

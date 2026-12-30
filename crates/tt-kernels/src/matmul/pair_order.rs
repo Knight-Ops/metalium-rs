@@ -6,14 +6,16 @@ use super::probes::{half_whole_srcb, PROBE_THROTTLE};
 use super::src_route::SrcFormats;
 use super::{tile_descriptor, Fidelity, FACE_DATUMS};
 use crate::choice::Choice;
-use crate::datapath::{config_program, src_thread_config, unpack_src_config, Unpacker};
+use crate::datapath::{config_program, src_thread_config, unpack_src_config, Unpacker, UNPACK};
 use crate::emit;
 use crate::loops::Item;
 use tt_isa::backend::ConfigWords;
 use tt_isa::cfg::generated::{alu, thcon, thread};
+use tt_isa::constant;
 use tt_isa::format::{Src, SrcType, TileFormat};
 use tt_isa::isa::generated::encode;
-use tt_isa::isa::Instruction;
+use tt_isa::isa::generated::typed::Mvmul;
+use tt_isa::isa::{Bits, Instruction};
 use tt_isa::matrix::{Banks, Loaded};
 use tt_isa::tile::L1Format;
 
@@ -60,16 +62,16 @@ impl PairCode {
             panic!("the tiles order's pair is two unpacks, a reset, its unit and a release")
         };
         let loaded = || {
-            let (_, a) = emit::built(Banks::after_reset().unpack_b(UNPACK));
-            emit::built(a.unpack_a(UNPACK)).1
+            let (_, a) = Banks::after_reset().unpack_b(UNPACK);
+            a.unpack_a(UNPACK).1
         };
         TilesPair {
             unpack_a,
             unpack_b,
             reset: *reset,
             unit: unit.clone(),
-            release_b: emit::built(loaded().release_a()).0,
-            release_a: emit::built(loaded().release_b()).0,
+            release_b: loaded().release_a().0,
+            release_a: loaded().release_b().0,
             release_both: *release_both,
         }
     }
@@ -191,8 +193,8 @@ pub fn set_pair_order(order: PairOrder) {
 
 /// Address modifiers of [`PairOrder::PhasesOuter`], beside [`math_prelude`]'s: the next `SrcB`
 /// half at the same phase, and back to the first half at the next phase.
-pub const MATH_AM_NEXT_HALF: u32 = 5;
-pub const MATH_AM_NEXT_PHASE: u32 = 6;
+pub const MATH_AM_NEXT_HALF: Bits<3> = Bits::of::<5>();
+pub const MATH_AM_NEXT_PHASE: Bits<3> = Bits::of::<6>();
 
 fn phases_outer_mods() -> Vec<Instruction> {
     use thread::*;
@@ -296,8 +298,6 @@ struct Pair {
     b_transposed: bool,
 }
 
-const UNPACK: encode::UnpacrRegular = encode::UnpacrRegular::ZERO.multi_context_mode(1);
-
 /// `u`'s next unpack starts at face `face` of its tile.
 fn from_face(u: Unpacker, face: u32) -> Instruction {
     let z = encode::Setadczw::ZERO.z0(1).z0_val(face);
@@ -314,15 +314,15 @@ fn from_face(u: Unpacker, face: u32) -> Instruction {
 struct Turns {
     turns: u32,
     rows: u32,
-    next: u32,
+    next: Bits<3>,
 }
 
 /// The `MVMUL`s of `loops`, outermost first, from `Dst` row `row`: each one's row, and the address
 /// modifier that ends it, of the innermost loop that has a turn left. The last one's is `end`.
-fn nest(loops: &[Turns], row: u32, end: u32) -> Vec<encode::Mvmul> {
+fn nest(loops: &[Turns], row: u32, end: Bits<3>) -> Vec<Mvmul> {
     let mut at = vec![(row, end)];
     for l in loops {
-        let turn = |(row, after): (u32, u32)| {
+        let turn = |(row, after): (u32, Bits<3>)| {
             (0..l.turns).map(move |t| {
                 let last = t + 1 == l.turns;
                 (row + t * l.rows, if last { after } else { l.next })
@@ -331,7 +331,11 @@ fn nest(loops: &[Turns], row: u32, end: u32) -> Vec<encode::Mvmul> {
         at = at.into_iter().flat_map(turn).collect();
     }
     at.into_iter()
-        .map(|(row, am)| encode::Mvmul::ZERO.dst_row(row).addr_mod(am))
+        .map(|(row, addr_mod)| Mvmul {
+            dst_row: emit::dst_row(row),
+            addr_mod,
+            ..Mvmul::ZERO
+        })
         .collect()
 }
 
@@ -339,10 +343,10 @@ fn nest(loops: &[Turns], row: u32, end: u32) -> Vec<encode::Mvmul> {
 fn mvmuls(
     out: &mut Vec<Instruction>,
     mut loaded: Banks<Loaded, Loaded>,
-    all: &[encode::Mvmul],
+    all: &[Mvmul],
 ) -> Banks<Loaded, Loaded> {
     for &mv in all {
-        let (i, next) = emit::built(loaded.mvmul(mv));
+        let (i, next) = loaded.mvmul(mv);
         out.push(i);
         loaded = next;
     }
@@ -350,7 +354,7 @@ fn mvmuls(
 }
 
 /// A group's `MVMUL`s but its last, which hands a bank back.
-fn but_last(group: &[encode::Mvmul]) -> (encode::Mvmul, &[encode::Mvmul]) {
+fn but_last(group: &[Mvmul]) -> (Mvmul, &[Mvmul]) {
     let (&last, rest) = group.split_last().expect("a group has an `MVMUL`");
     (last, rest)
 }
@@ -426,25 +430,25 @@ impl Pair {
             for k in 0..2u32 {
                 // `A` is in0 and goes to `SrcB`: its face `(fi, k)`.
                 ub.push(from_face(Unpacker::SrcB, 2 * fi + k));
-                let (u, with_a) = emit::built(banks.unpack_b(UNPACK));
+                let (u, with_a) = banks.unpack_b(UNPACK);
                 ub.push(u);
                 // `B` is in1 and goes to `SrcA`: its faces `(k, fj)`.
                 ub.push(from_face(Unpacker::SrcA, self.b_face(k, 0)));
-                let (u, both) = emit::built(with_a.unpack_a(UNPACK));
+                let (u, both) = with_a.unpack_a(UNPACK);
                 ub.push(u);
                 let muls = nest(&group, 0, MATH_AM_GROUP);
                 let (last, rest) = but_last(&muls);
                 let loaded = mvmuls(&mut mb, both, rest);
-                let (m, only_a) = emit::built(loaded.mvmul_release_a(last));
+                let (m, only_a) = loaded.mvmul_release_a(last);
                 mb.push(m);
                 ub.push(from_face(Unpacker::SrcA, self.b_face(k, 1)));
-                let (u, both) = emit::built(only_a.unpack_a(UNPACK));
+                let (u, both) = only_a.unpack_a(UNPACK);
                 ub.push(u);
                 let end = if k == 0 { MATH_AM_GROUP } else { MATH_AM_FI };
                 let muls = nest(&group, 16, end);
                 let (last, rest) = but_last(&muls);
                 let loaded = mvmuls(&mut mb, both, rest);
-                let (m, empty) = emit::built(loaded.mvmul_release_both(last));
+                let (m, empty) = loaded.mvmul_release_both(last);
                 mb.push(m);
                 banks = empty;
             }
@@ -454,15 +458,10 @@ impl Pair {
             }
         }
         // `Dst`, its base, `SrcB` and the phase back to zero, then the unit for each `fi`.
-        let reset = encode::Setrwc::ZERO
-            .src_b(1)
-            .src_b_val(0)
-            .dst(1)
-            .dst_val(0)
-            .fidelity(1);
+        let reset = constant!(encode::Setrwc::ZERO.src_b(1).dst(1).fidelity(1).encode());
         let unit = unit.expect("two units");
         let math = vec![
-            Item::I(emit::built(reset.encode())),
+            Item::I(reset),
             Item::Repeat {
                 times: self.face_rows,
                 body: unit.into_iter().map(Item::I).collect(),
@@ -480,11 +479,11 @@ impl Pair {
 /// The address modifiers of the orders that hold a tile whole in its `Src`, by what each takes the
 /// counters on to: the next half of a `SrcB` face, face row, face column, phase, and `K` tile's face
 /// row. All of them are written, one an order has no use for as it leaves the counters alone.
-const NEXT_HALF: u32 = 1;
-const NEXT_FI: u32 = 2;
-const NEXT_FJ: u32 = 3;
-const NEXT_PHASE: u32 = 4;
-const NEXT_K: u32 = 5;
+const NEXT_HALF: Bits<3> = Bits::ONE;
+const NEXT_FI: Bits<3> = Bits::of::<2>();
+const NEXT_FJ: Bits<3> = Bits::of::<3>();
+const NEXT_PHASE: Bits<3> = Bits::of::<4>();
+const NEXT_K: Bits<3> = Bits::of::<5>();
 
 /// What an address modifier does to one counter of the math role (`RWCs.md`, `ApplyAddrMod`).
 #[derive(Clone, Copy, Default)]
@@ -625,8 +624,8 @@ impl Pair {
                 ..Default::default()
             },
         ];
-        let (unpack_a, banks) = emit::built(Banks::after_reset().unpack_b(UNPACK));
-        let (unpack_b, loaded) = emit::built(banks.unpack_a(UNPACK));
+        let (unpack_a, banks) = Banks::after_reset().unpack_b(UNPACK);
+        let (unpack_b, loaded) = banks.unpack_a(UNPACK);
         let loops = [
             self.phases_turn(),
             Self::FACE_COLUMNS,
@@ -635,7 +634,7 @@ impl Pair {
         ];
         let mut unit = Vec::new();
         let loaded = mvmuls(&mut unit, loaded, &nest(&loops, 0, NEXT_K));
-        let (release, _) = emit::built(loaded.release_both());
+        let (release, _) = loaded.release_both();
         held_whole(vec![unpack_a, unpack_b], mods, 2, unit, release)
     }
 
@@ -673,18 +672,18 @@ impl Pair {
             },
         ];
         let loops = [self.phases_turn(), Self::FACE_COLUMNS, self.halves_turn()];
-        let (u, mut held) = emit::built(Banks::after_reset().unpack_a(UNPACK));
+        let (u, mut held) = Banks::after_reset().unpack_a(UNPACK);
         let (mut ub, mut unit) = (vec![u], Vec::new());
         for fi in 0..self.face_rows {
             for (k, end) in [(0, NEXT_K), (1, NEXT_FI)] {
                 ub.push(from_face(Unpacker::SrcB, 2 * fi + k));
-                let (u, loaded) = emit::built(held.unpack_b(UNPACK));
+                let (u, loaded) = held.unpack_b(UNPACK);
                 ub.push(u);
                 let muls = nest(&loops, 0, end);
                 let (last, rest) = but_last(&muls);
                 let mut group = Vec::new();
                 let loaded = mvmuls(&mut group, loaded, rest);
-                let (i, next) = emit::built(loaded.mvmul_release_b(last));
+                let (i, next) = loaded.mvmul_release_b(last);
                 group.push(i);
                 held = next;
                 if fi == 0 {
@@ -692,7 +691,7 @@ impl Pair {
                 }
             }
         }
-        let (release, _) = emit::built(held.release_a());
+        let (release, _) = held.release_a();
         held_whole(ub, mods, self.face_rows, unit, release)
     }
 
@@ -731,18 +730,18 @@ impl Pair {
             self.face_rows_turn(),
             self.halves_turn(),
         ];
-        let (u, mut held) = emit::built(Banks::after_reset().unpack_b(UNPACK));
+        let (u, mut held) = Banks::after_reset().unpack_b(UNPACK);
         let (mut ub, mut unit) = (vec![u], Vec::new());
         for k in 0..2 {
             for (fj, end) in [(0, NEXT_FJ), (1, NEXT_K)] {
                 ub.push(from_face(Unpacker::SrcA, self.b_face(k, fj)));
-                let (u, loaded) = emit::built(held.unpack_a(UNPACK));
+                let (u, loaded) = held.unpack_a(UNPACK);
                 ub.push(u);
                 let muls = nest(&loops, 0, end);
                 let (last, rest) = but_last(&muls);
                 let mut group = Vec::new();
                 let loaded = mvmuls(&mut group, loaded, rest);
-                let (i, next) = emit::built(loaded.mvmul_release_a(last));
+                let (i, next) = loaded.mvmul_release_a(last);
                 group.push(i);
                 held = next;
                 if k == 0 {
@@ -750,7 +749,7 @@ impl Pair {
                 }
             }
         }
-        let (release, _) = emit::built(held.release_b());
+        let (release, _) = held.release_b();
         held_whole(ub, mods, 2, unit, release)
     }
 }
@@ -764,25 +763,23 @@ fn held_whole(
     unit: Vec<Instruction>,
     release: Instruction,
 ) -> PairOps {
-    let reset = encode::Setrwc::ZERO
+    let reset = constant!(encode::Setrwc::ZERO
         .src_a(1)
-        .src_a_val(0)
         .src_b(1)
-        .src_b_val(0)
         .dst(1)
-        .dst_val(0)
-        .fidelity(1);
+        .fidelity(1)
+        .encode());
     PairOps {
         ub,
         math: vec![
-            Item::I(emit::built(reset.encode())),
+            Item::I(reset),
             Item::Repeat {
                 times,
                 body: unit.into_iter().map(Item::I).collect(),
             },
             Item::I(release),
         ],
-        mods: (NEXT_HALF..)
+        mods: (NEXT_HALF.get()..)
             .zip(mods)
             .flat_map(|(entry, m)| m.words(entry))
             .collect(),

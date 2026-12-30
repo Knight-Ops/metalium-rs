@@ -65,14 +65,14 @@ fn hardware_precision_modes_match_documented_bugs_and_actual_prng_state() {
                 tile_unpack_config(&mut words, layout.a_at);
                 up.extend(datapath::config_program(&words));
                 up.extend(unpack_tile_to_dst(layout.a_at, 0));
-                up.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+                up.push(backend::wait_for_unpacker0(Before::EVERYTHING));
                 let mut math = vec![state_id()];
                 math.extend(p.finish());
-                math.push(backend::wait_for_sfpu(Before::EVERYTHING).unwrap());
+                math.push(backend::wait_for_sfpu(Before::EVERYTHING));
                 let mut pack = vec![state_id()];
                 pack.extend(pack_tile_from_dst(layout.out_at + 16, kernel::OUT_ROW));
                 pack.extend(pack_tile_from_dst(snapshot + 16, 0));
-                pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+                pack.push(backend::wait_for_packer(Before::EVERYTHING));
                 let sentinel = vec![0xa5u8; 4096];
                 let out = harness::run(
                     dev,

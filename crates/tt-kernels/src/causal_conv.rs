@@ -22,9 +22,10 @@
 //! is a run of tiles down one tile column, its length chosen so the units are evenly loaded, and
 //! the first run of each column takes its previous rows from the state.
 use std::sync::Arc;
+use tt_isa::constant;
 
 use tt_isa::{
-    backend::{self, set_gpr, Before, ConfigWords},
+    backend::{self, set_gpr, Before, ConfigWord, ConfigWords, Gpr},
     cfg::generated::{thcon, unpack1},
     dm::{record, TILE_DATA, TILE_SLOT},
     isa::{generated::encode, Instruction},
@@ -68,10 +69,10 @@ pub const MAX_RUN: usize = 128;
 
 /// GPRs: the unpacker's tile pair base and its step, the packer's output and its step (as
 /// `sfpu::kernel`'s looped roles number them).
-const BASE_GPR: u32 = 32;
-const UNPACK_STRIDE_GPR: u32 = 36;
-const OUT_GPR: u32 = 37;
-const PACK_STRIDE_GPR: u32 = 39;
+const BASE_GPR: Gpr = Gpr::R32;
+const UNPACK_STRIDE_GPR: Gpr = Gpr::R36;
+const OUT_GPR: Gpr = Gpr::R37;
+const PACK_STRIDE_GPR: Gpr = Gpr::R39;
 
 /// What follows the sum, each the composition's own op on it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -424,7 +425,7 @@ pub fn roles(
     let s = layout.sems;
     let stride = tile_base_units(TILE_SLOT);
     let past = g.past();
-    let set = |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(set_gpr(gpr, v).unwrap());
+    let set = |p: &mut Vec<Instruction>, gpr: Gpr, v: u32| p.extend(set_gpr(gpr, v));
 
     // T0: the flat descriptor a slot wide, `Dst` rows 64 bytes apart for channel 1's `Y`; the
     // taps once; then a tile at a time, the pair's base a slot on.
@@ -460,19 +461,14 @@ pub fn roles(
         p.extend(sync::take(s.free, Before::UNPACKER));
         // The pair's base a slot on, once the unpacks from the last have read it
         // (`datapath::unpack_datums_to_dst_gpr`'s sequence).
-        p.push(backend::wait_for_unpacker0(Before::CONFIG).unwrap());
-        p.push(encode::adddmareg(BASE_GPR, UNPACK_STRIDE_GPR, BASE_GPR).unwrap());
+        p.push(backend::wait_for_unpacker0(Before::CONFIG));
+        p.push(backend::add_gprs(BASE_GPR, UNPACK_STRIDE_GPR, BASE_GPR));
         p.push(gpr_settled());
-        p.push(
-            backend::write_word(BASE_GPR, thcon::THCON_SEC0_REG3_Base_address.addr32()).unwrap(),
-        );
-        p.push(
-            backend::stallwait(
-                backend::block::UNPACKER | backend::block::CONFIG,
-                backend::cond::CONFIG_BUSY,
-            )
-            .unwrap(),
-        );
+        p.push(backend::write_word(
+            BASE_GPR,
+            constant!(ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address)),
+        ));
+        p.push(backend::wait_for_config(Before::UNPACKER));
         for j in 0..g.kernel {
             for r in runs(g.shift(j), past, carried, 64 * j as u32) {
                 p.extend(run_words(r));
@@ -498,7 +494,7 @@ pub fn roles(
         });
     }
     // Other programs reuse this thread's counters: retire the last unpack and leave them zero.
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     unpack.extend(clear_unpacker0_adcs());
 
     // T1: a tile's sums and epilogue, repeated.
@@ -540,7 +536,7 @@ pub fn roles(
         len: pack.len() as u32 - pack_block,
         count: tiles as u32,
     };
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
 
     let code = [unpack, m, pack];
     let loops = [unpack_loops, math_loops, vec![pack_loop]];
