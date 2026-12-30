@@ -435,8 +435,9 @@ impl<T: Transport> Session<T> {
                     false => Vec::new(),
                 })
                 .collect();
-            // L1 to L1 only: no GDDR tensor.
-            let desc = crate::graph::OpDesc::new("probe row relay", [], []);
+            // L1 to L1 only, but it forwards what the producers put in the gatherer's own L1, which
+            // `barriers` does not track. A declared tensor that no move reaches keeps the barrier.
+            let desc = crate::graph::OpDesc::new("probe row relay", [twin], []);
             self.submit_jobs_on(jobs, desc, g + 1, RESET_BUDGET)?;
         }
         let reader = |u: usize| -> Vec<[u32; 8]> {
