@@ -1,12 +1,13 @@
-//! The callers' buffer numbers, and the engine's behind each ([`Ids`]).
+//! The numbers of buffers and traces: the callers' ([`BufferName`]), and the engine's behind each ([`Ids`]).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::error::TtError;
-use crate::server::{BlockArg, BufferId, Engine, MatmulArg, RowGroup};
+use crate::server::{BlockArg, Engine, MatmulArg, RowGroup};
 use crate::TtDevice;
+use tt_kernels::codec::{Reader, Writer};
 
 /// A tensor kept on a device, as its callers name it: a process-wide number, never reused, so that
 /// a stale tensor can never name another attachment's buffer. The engine's own number for it is a
@@ -30,6 +31,99 @@ impl BufferName {
 }
 
 impl std::fmt::Display for BufferName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// A tensor kept on the device, by the numbering of the [`Engine`] that holds it. Its callers have
+/// a [`BufferName`], which [`Ids`] translates. An engine numbers its buffers by [`BufferId::next`], from
+/// [`BufferId::NONE`]; no other code makes one, but what reads a snapshot.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct BufferId(u64);
+
+impl BufferId {
+    /// No buffer's: the number before an engine's first.
+    pub const NONE: Self = Self(0);
+
+    /// The number after this one.
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+
+    /// The number, for a note, which keeps its tokens as one (`server::note::Token`).
+    pub(crate) fn number(self) -> u64 {
+        self.0
+    }
+
+    /// The buffer of that [`BufferId::number`].
+    pub(crate) const fn of_number(number: u64) -> Self {
+        Self(number)
+    }
+
+    /// As [`BufferId::read_from`] reads it: a snapshot's bytes.
+    pub(crate) fn write_to(self, w: &mut Writer) {
+        w.u64(self.0);
+    }
+
+    pub(crate) fn read_from(r: &mut Reader) -> Option<Self> {
+        r.u64().map(Self)
+    }
+}
+
+impl std::fmt::Display for BufferId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// The bare number: a note (`server::note`) writes an op's arguments so, and finds its tokens by their digits.
+impl std::fmt::Debug for BufferId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// A trace an engine holds, by the engine's own numbering: from [`EngineTrace::NONE`] by
+/// [`EngineTrace::next`]. Not the trace's number in its session, which names its records
+/// ([`ReplayOps::trace_record_id`](crate::server::engine::ReplayOps::trace_record_id)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct EngineTrace(u64);
+
+impl EngineTrace {
+    /// No trace's: the number before an engine's first.
+    pub const NONE: Self = Self(0);
+
+    /// The trace after this one.
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+
+    /// The number, for a mesh of cards, whose traces the fabric numbers (`server::MeshEngine`).
+    pub(crate) fn number(self) -> u64 {
+        self.0
+    }
+
+    /// The trace of that [`EngineTrace::number`].
+    pub(crate) const fn of_number(number: u64) -> Self {
+        Self(number)
+    }
+
+    /// As [`EngineTrace::read_from`] reads it: a snapshot's bytes.
+    pub(crate) fn write_to(self, w: &mut Writer) {
+        w.u64(self.0);
+    }
+
+    pub(crate) fn read_from(r: &mut Reader) -> Option<Self> {
+        r.u64().map(Self)
+    }
+}
+
+impl std::fmt::Display for EngineTrace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
     }
@@ -185,7 +279,7 @@ impl Ids {
         &self,
         names: [BufferName; N],
     ) -> Result<[BufferId; N], TtError> {
-        let mut engine = [0; N];
+        let mut engine = [BufferId::NONE; N];
         for (engine, name) in engine.iter_mut().zip(names) {
             *engine = self.get(name)?;
         }
@@ -297,11 +391,28 @@ mod tests {
         assert_eq!(why.to_string(), "an earlier op");
     }
 
+    /// A saved snapshot holds a number as the codec writes any `u64`, and a note finds a token by its digits.
+    #[test]
+    fn a_number_is_written_as_a_bare_one() {
+        use super::*;
+        let mut bare = Writer::default();
+        bare.u64(1 << 40);
+        let mut w = Writer::default();
+        let (id, trace) = (BufferId(1 << 40), EngineTrace(1 << 40));
+        id.write_to(&mut w);
+        trace.write_to(&mut w);
+        assert_eq!(w.0, [bare.0.clone(), bare.0].concat());
+        let mut r = Reader(&w.0);
+        assert_eq!(BufferId::read_from(&mut r), Some(id));
+        assert_eq!(EngineTrace::read_from(&mut r), Some(trace));
+        assert_eq!(format!("{id} {id:?}"), format!("{0} {0}", 1u64 << 40));
+    }
+
     /// A buffer of two names is freed with the last, and a state that moves on leaves no old name to it.
     #[test]
     fn a_buffer_s_names_are_counted_and_the_state_s_old_ones_refused() {
         use super::*;
-        const ENGINE: BufferId = 70;
+        const ENGINE: BufferId = BufferId::of_number(70);
         let mut ids = Ids::default();
         let [first, held, second, third] = [1, 2, 3, 4].map(BufferName::of_number);
         ids.bind(first, ENGINE);

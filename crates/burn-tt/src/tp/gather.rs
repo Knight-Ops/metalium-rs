@@ -32,7 +32,7 @@ where
     pub(super) fn gather_for(&mut self, id: BufferId, reader: &'static str) -> Result<(), TtError> {
         if let Some(Placed::Halves(h)) = self.placed.get(&id).cloned() {
             // A sum not yet made: made on both cards, the same bits, then replicated.
-            let mut ids = [BufferId::MAX; 2];
+            let mut ids = [BufferId::NONE; 2];
             for c in 0..2 {
                 let t = self.bufs[c].operand(h.ids[c])?;
                 let made = self.mesh.card(c).halves_sum_as(&t, h.at, h.n, h.out);
@@ -131,8 +131,8 @@ where
             return Ok(false);
         }
         self.left_split = left;
-        self.next_capture += 1;
-        self.capturing = Some(self.next_capture);
+        self.last_capture = self.last_capture.next();
+        self.capturing = Some(self.last_capture);
         Ok(true)
     }
 

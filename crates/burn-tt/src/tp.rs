@@ -110,7 +110,7 @@ use crate::error::TtError;
 use crate::server::engine::ProfileOps;
 #[cfg(doc)]
 use crate::server::engine::{CaptureOps, PlacementOps};
-use crate::server::{BufferId, DramBuffers};
+use crate::server::{BufferId, DramBuffers, EngineTrace};
 
 /// Tiles a card's gather reserve grows by at least, of each element (F32, BF16), unless
 /// `TT_TP_RESERVE_TILES` says otherwise: 1,024 F32 tiles are ~4 MB a card. It grows by a gather's
@@ -294,7 +294,7 @@ pub struct TpEngine<T: Transport> {
     fidelity: Fidelity,
     budget: u64,
     placed: HashMap<BufferId, Placed>,
-    next: BufferId,
+    newest: BufferId,
     reserves: Vec<Reserve>,
     /// Each reserve's chunks on each card, never freed.
     parents: Vec<Vec<[DramTensor; 2]>>,
@@ -306,20 +306,20 @@ pub struct TpEngine<T: Transport> {
     /// Exchanges enqueued so far, eager and captured.
     exchanges: u64,
     /// The capture open, by its number.
-    capturing: Option<u64>,
-    next_capture: u64,
-    traces: HashMap<u64, MeshTrace>,
+    capturing: Option<EngineTrace>,
+    last_capture: EngineTrace,
+    traces: HashMap<EngineTrace, MeshTrace>,
     /// Each trace's results left split at its capture's end: each replay rewrites each card's
     /// columns of them, so they are split again after it.
-    split_outputs: HashMap<u64, Vec<(BufferId, Pending)>>,
+    split_outputs: HashMap<EngineTrace, Vec<(BufferId, Pending)>>,
     /// While a capture is open: other traces' split results its start left split
     /// ([`CaptureOps::begin_trace`]), joined inside it if an op of it reads them.
     left_split: Vec<(BufferId, Pending)>,
     /// Each trace's joins of other traces' split results: whole after each replay of it.
-    joins: HashMap<u64, Vec<(BufferId, [BufferId; 2])>>,
+    joins: HashMap<EngineTrace, Vec<(BufferId, [BufferId; 2])>>,
     /// Traces' names (`ReplayOps::set_trace_name`), by the engine's number and by each card's
     /// session trace (the profile mode's key), kept past a release.
-    trace_names: HashMap<u64, String>,
+    trace_names: HashMap<EngineTrace, String>,
     card_names: [std::collections::BTreeMap<u64, String>; 2],
     /// While the profile mode is on: each card's replays' input write, replay and output read,
     /// by its session trace.
@@ -367,7 +367,7 @@ where
             fidelity,
             budget,
             placed: HashMap::new(),
-            next: 0,
+            newest: BufferId::NONE,
             reserves,
             parents: vec![Vec::new(), Vec::new()],
             step: reserve_tiles,
@@ -375,7 +375,7 @@ where
             mode: Default::default(),
             exchanges: 0,
             capturing: None,
-            next_capture: 0,
+            last_capture: EngineTrace::NONE,
             traces: HashMap::new(),
             split_outputs: HashMap::new(),
             left_split: Vec::new(),
@@ -481,9 +481,9 @@ where
     }
 
     fn name(&mut self, p: Placed) -> BufferId {
-        self.next += 1;
-        self.placed.insert(self.next, p);
-        self.next
+        self.newest = self.newest.next();
+        self.placed.insert(self.newest, p);
+        self.newest
     }
 }
 

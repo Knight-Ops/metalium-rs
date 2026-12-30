@@ -67,7 +67,7 @@ where
                         transposed: false,
                     });
                     cards[c].push(Part {
-                        id: BufferId::MAX,
+                        id: BufferId::NONE,
                         col0,
                         cols: w,
                     });
@@ -141,7 +141,7 @@ where
             return Ok(());
         };
         let k = [(0, h), (h, rows - h)];
-        let mut parts = [BufferId::MAX; 2];
+        let mut parts = [BufferId::NONE; 2];
         let made = (|| -> Result<(), TtError> {
             for c in 0..2 {
                 let (k0, kc) = k[c];

@@ -28,7 +28,7 @@ struct HostCard {
 
 impl HostCard {
     fn insert(&mut self, v: Vec<f32>, r: usize, c: usize) -> BufferId {
-        self.next += 1;
+        self.next = self.next.next();
         self.live.insert(self.next, (v, r, c));
         self.next
     }

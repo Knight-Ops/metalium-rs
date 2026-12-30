@@ -9,7 +9,7 @@ use tt_kernels::session::Session;
 
 /// [`DramBuffers`]' own state, as a snapshot holds it.
 struct Tables {
-    next: BufferId,
+    newest: BufferId,
     live: HashMap<BufferId, tt_kernels::tensor::DramTensor>,
     bf16: HashMap<BufferId, tt_kernels::bf16::Bf16Tensor>,
     last_trace: EngineTrace,
@@ -21,15 +21,15 @@ impl Tables {
     fn read(r: &mut Reader, of: &tt_kernels::lease::Restored) -> Option<Tables> {
         use tt_kernels::{bf16::Bf16Tensor, route::RoutePlan, tensor::DramTensor, trace::TraceId};
         Some(Tables {
-            next: r.u64()?,
-            live: (r.all(|r| Some((r.u64()?, DramTensor::read_from(r, of)?)))?)
+            newest: BufferId::read_from(r)?,
+            live: (r.all(|r| Some((BufferId::read_from(r)?, DramTensor::read_from(r, of)?)))?)
                 .into_iter()
                 .collect(),
-            bf16: (r.all(|r| Some((r.u64()?, Bf16Tensor::read_from(r, of)?)))?)
+            bf16: (r.all(|r| Some((BufferId::read_from(r)?, Bf16Tensor::read_from(r, of)?)))?)
                 .into_iter()
                 .collect(),
-            last_trace: EngineTrace(r.u64()?),
-            traces: (r.all(|r| Some((EngineTrace(r.u64()?), TraceId::from_raw(r.u64()?))))?)
+            last_trace: EngineTrace::read_from(r)?,
+            traces: (r.all(|r| Some((EngineTrace::read_from(r)?, TraceId::from_raw(r.u64()?))))?)
                 .into_iter()
                 .collect(),
             route_plans: (r.all(|r| RoutePlan::read_from(r, of))?)
@@ -173,7 +173,7 @@ impl DramBuffers {
     ) -> Result<(), TtError> {
         let ReadEngine { session, tables } = read;
         s.put_read(session, contents)?;
-        self.next = tables.next;
+        self.newest = tables.newest;
         self.live = tables.live;
         self.bf16 = tables.bf16;
         self.last_trace = tables.last_trace;
@@ -194,18 +194,18 @@ impl DramBuffers {
             all.sort_unstable_by_key(|(&id, _)| id);
             all
         }
-        w.u64(self.next);
+        self.newest.write_to(w);
         w.all(&sorted(&self.live), |w, (&id, t)| {
-            w.u64(id);
+            id.write_to(w);
             t.write_to(w);
         });
         w.all(&sorted(&self.bf16), |w, (&id, t)| {
-            w.u64(id);
+            id.write_to(w);
             t.write_to(w);
         });
-        w.u64(self.last_trace.0);
+        self.last_trace.write_to(w);
         w.all(&sorted(&self.traces), |w, (&id, t)| {
-            w.u64(id.0);
+            id.write_to(w);
             w.u64(t.raw());
         });
         let mut plans: Vec<_> = self.route_plans.values().collect();

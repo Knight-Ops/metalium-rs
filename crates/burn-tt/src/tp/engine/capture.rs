@@ -123,6 +123,6 @@ where
         self.traces.insert(k, t);
         self.split_outputs.insert(k, split);
         self.joins.insert(k, joins);
-        Ok(EngineTrace(k))
+        Ok(k)
     }
 }

@@ -7,9 +7,9 @@
 
 use burn_tt::engine::*;
 use burn_tt::{
-    AttentionOperands, BlockArg, BoundedAttention, DeltaJobs, Elem, ElementwiseMode, EngineTrace,
-    Fidelity, Float, HalfCast, MatmulMode, MeshEngine, OnlineAttention, PartialsAttention,
-    PartialsOperands, Rounding, RowsAttention, SrcRoute, TtError, Update,
+    AttentionOperands, BlockArg, BoundedAttention, BufferId, DeltaJobs, Elem, ElementwiseMode,
+    EngineTrace, Fidelity, Float, HalfCast, MatmulMode, MeshEngine, OnlineAttention,
+    PartialsAttention, PartialsOperands, Rounding, RowsAttention, SrcRoute, TtError, Update,
 };
 use tt_dummy::{fixture::DEV_FIXTURE, DummyTransport, Fixture};
 use tt_isa::eth::Ethernet;
@@ -23,16 +23,17 @@ use tt_kernels::shard::{Chip, Fabric, ShardError};
 use tt_kernels::tensor::Eltwise;
 use tt_tests::harness::{relay_tile, tensix_tile};
 
-/// Buffers nothing holds.
+/// A buffer nothing holds.
+const NONE: BufferId = BufferId::NONE;
 const OPERANDS: AttentionOperands = AttentionOperands {
-    q: 0,
-    k: 0,
-    v: 0,
-    mask: 0,
+    q: NONE,
+    k: NONE,
+    v: NONE,
+    mask: NONE,
 };
 
 /// A trace nothing holds.
-const NO_TRACE: EngineTrace = EngineTrace(0);
+const NO_TRACE: EngineTrace = EngineTrace::NONE;
 
 fn mesh() -> MeshEngine<DummyTransport> {
     let fixture = Fixture::parse(DEV_FIXTURE, None).expect("the dummy's fixture");
@@ -61,16 +62,16 @@ macro_rules! calls {
 fn a_mesh_refuses_what_only_a_card_does() {
     let mut mesh = mesh();
     let refused = calls! {
-        cast_bfp(0, None);
-        cast_bf16_storage(0, HalfCast::Narrow);
-        matmul_dram_at(0.into(), 0.into(), Fidelity::Lo);
-        matmul_dram_batched_at(0, 0, &[], [32, 32, 32], Fidelity::Lo);
+        cast_bfp(NONE, None);
+        cast_bf16_storage(NONE, HalfCast::Narrow);
+        matmul_dram_at(NONE.into(), NONE.into(), Fidelity::Lo);
+        matmul_dram_batched_at(NONE, NONE, &[], [32, 32, 32], Fidelity::Lo);
         matmul_dram_batched_layout(
-            0, 0, &[], [32, 32, 32], BatchedLayout { lhs_padded: false, stacked: true }
+            NONE, NONE, &[], [32, 32, 32], BatchedLayout { lhs_padded: false, stacked: true }
         );
-        delta_rule([0; 6], Update::Fresh, &DeltaJobs { items: vec![], out: [32, 32], dims: [32, 32] });
-        delta_blocks([0; 8], Update::Fresh, &DeltaJobs { items: vec![], out: [32, 32], dims: [32, 32] });
-        delta_blocks_raw([0; 6], Update::Fresh, [32; 4]);
+        delta_rule([NONE; 6], Update::Fresh, &DeltaJobs { items: vec![], out: [32, 32], dims: [32, 32] });
+        delta_blocks([NONE; 8], Update::Fresh, &DeltaJobs { items: vec![], out: [32, 32], dims: [32, 32] });
+        delta_blocks_raw([NONE; 6], Update::Fresh, [32; 4]);
         attention_rows(OPERANDS, None, &RowsAttention {
             items: vec![],
             place: Placement { q_step: [0, 0], o_step: [0, 0], out: [32, 32] },
@@ -78,11 +79,11 @@ fn a_mesh_refuses_what_only_a_card_does() {
             scale: 1.0,
         });
         attention_online(OPERANDS, &OnlineAttention { chains: vec![], dims: [32; 3], rows: 32, scale: 1.0 });
-        attention_bounded(0, &[], &BoundedAttention {
+        attention_bounded(NONE, &[], &BoundedAttention {
             chains: vec![], dims: [32; 3], out: [32, 32], scale: 1.0
         });
         attention_partials(
-            PartialsOperands { of: OPERANDS, bias: 0, index: None },
+            PartialsOperands { of: OPERANDS, bias: NONE, index: None },
             &PartialsAttention {
                 items: vec![], dims: [32; 4], heads: [32, 32], rows: 32, scale: 1.0
             }
@@ -95,8 +96,8 @@ fn a_mesh_refuses_what_only_a_card_does() {
         snapshot_state();
         take_snapshot(&[]);
         put_snapshot(&[], &[], &[]);
-        copy_into(0, 0);
-        copy_all_into(&[(0, 0)]);
+        copy_into(NONE, NONE);
+        copy_all_into(&[(NONE, NONE)]);
         rows_to_host(&[]);
         rows_from_host(&[], &[]);
         set_profile_buffer(None);
@@ -136,7 +137,7 @@ fn a_mesh_answers_the_rest_without_its_first_card() {
     assert_eq!(e.elementwise_mode(), ElementwiseMode::Sfpu);
     assert_eq!(e.matmul_mode(), MatmulMode::Fast);
     assert!(e.mesh_group().is_none() && !e.supports_batched_layout());
-    e.place_split(0, 1, &[(0, 0)])
+    e.place_split(NONE, 1, &[(0, 0)])
         .expect("a weight stays whole");
 
     // Plans, program placement and names are the first card's session's: none is kept or asked.
