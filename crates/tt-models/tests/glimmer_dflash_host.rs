@@ -19,7 +19,7 @@ use burn::tensor::{DType, Tensor};
 use burn_flex::{Flex, FlexDevice};
 use tt_models::acceptance::{agreeing, replay};
 use tt_models::glimmer::dflash::{DFlash, DFlashConfig, DFlashDrafter, MUSE_GLIMMER_1_5_DFLASH};
-use tt_models::glimmer::{Glimmer, MUSE_GLIMMER_1_5};
+use tt_models::glimmer::{Glimmer, Streamed, MUSE_GLIMMER_1_5};
 use tt_models::llama::Precision;
 use tt_models::prompt_sets::muse_glimmer_1_5::CASES;
 use tt_models::speculative::Drafter;
@@ -687,16 +687,15 @@ fn the_pretrained_draft_proposes_what_the_reference_does() {
 
     let (shell, _) = Glimmer::<Flex>::muse_glimmer_1_5(0, Precision::F32, &device).unwrap();
     let ids: Vec<&[i32]> = sequences.iter().map(Vec::as_slice).collect();
+    let read = Streamed {
+        depth: MUSE_GLIMMER_1_5.layers,
+        taps: MUSE_GLIMMER_1_5_DFLASH.taps,
+        rows: 512,
+    };
+    let layer =
+        |i| Glimmer::<Flex>::muse_glimmer_1_5_layer(i, Precision::F32, &device).map(|(l, _)| l);
     let mut taps: Vec<_> = shell
-        .streamed_with_taps(
-            &ids,
-            MUSE_GLIMMER_1_5.layers,
-            MUSE_GLIMMER_1_5_DFLASH.taps,
-            512,
-            DType::F32,
-            &device,
-            |i| Glimmer::<Flex>::muse_glimmer_1_5_layer(i, Precision::F32, &device).map(|(l, _)| l),
-        )
+        .streamed_with_taps(&ids, read, DType::F32, &device, layer)
         .unwrap()
         .into_iter()
         .map(|(_, taps)| taps)
