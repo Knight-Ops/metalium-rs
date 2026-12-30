@@ -16,7 +16,7 @@ implies. The usual 32x32 tile of four 16x16 faces is `Layout::tt_metal_32x32`.
 | `TensorView`, `TensorViewMut` | Strided views of host bytes, the shape in which Burn hands tensors over |
 | `HostDtype` | `F32`, `Bf16`, `F16` |
 | `PadValue` | What fills a ragged edge. Only `Zero`: right for a sum, wrong for a minimum |
-| `bfp::{pack_tile, pack_tiles}` | FP32 to BFP8, BFP4 or BFP2, bit for bit as the card's packer does it, so that a weight can be uploaded packed |
+| `bfp::{pack_tiles, pack_source}` | FP32 to BFP8, BFP4 or BFP2, bit for bit as the card's packer does it, so that a weight can be uploaded packed |
 
 There is no host BFP *unpacking* here: packed tensors are widened on the card. Formats and slot sizes:
 [storage-formats.md](../../docs/guide/storage-formats.md).

@@ -387,14 +387,13 @@ fn session_open_breakdown() {
         println!("MEASURE open: Kmd::open {:>10.2?} each", t.elapsed() / 4);
         drop(extra);
         let (x, y) = tt_tests::backend::GATE_TILE;
+        let gate = tt_isa::noc::NocCoord::<tt_isa::noc::Noc0>::new(x, y).unwrap();
         let t = Instant::now();
         let held: Vec<_> = (0..4)
             .map(|_| {
                 tt_kmd::CleanupWrite::register(
                     card,
-                    x,
-                    y,
-                    0,
+                    gate,
                     tt_isa::tensix::SOFT_RESET_0,
                     tt_kernels::session::ALL_BABIES_HELD,
                 )

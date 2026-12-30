@@ -69,7 +69,8 @@ tt-serve --model muse-glimmer-1.5 --quantized <dir>                             
 - Its layers norm what they add to the stream, so an error in a matrix's overall size costs nothing.
 
 Another model needs `Stages` (`src/stages.rs`): its layers one at a time, the activation each matrix reads, and which matrices
-inference fuses. A model a host can hold whole also gets `bench`, `refine` and the host's `solve` and `export` from `Whole`.
+inference fuses. A model a host can hold whole also gets `bench`, `refine` and the host's `solve` and `export` from `Whole`. A
+Llama the host holds needs only its entry in `src/models.rs`.
 
 | Command | What it does |
 |---|---|

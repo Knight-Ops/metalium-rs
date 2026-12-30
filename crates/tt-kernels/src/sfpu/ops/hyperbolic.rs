@@ -3,7 +3,7 @@
 use super::super::{Cond, Format, LReg, Program};
 use super::binary::divide;
 use super::exp_log::{exp_program, expm1_program, log1p_program, EXP_BOUND, LOG1P_BOUND};
-use super::power::sqrt_program;
+use super::power::{sqrt_program, Root};
 
 /// [`sigmoid_program`]'s derived bound, relative.
 pub const SIGMOID_BOUND: f64 = EXP_BOUND + 4.0 / 16_777_216.0;
@@ -87,7 +87,20 @@ pub const SINH_BOUND: f64 = 12.5 / 16_777_216.0;
 /// The same for `cosh`.
 pub const COSH_BOUND: f64 = SINH_BOUND;
 
-/// `sinh x` (or `cosh x` where `cosh`) of `x` (in `L0`, raw bits, spilled at
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Hyperbolic {
+    Sinh,
+    Cosh,
+}
+
+/// The inverses of [`Hyperbolic`]'s.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AreaHyperbolic {
+    Asinh,
+    Acosh,
+}
+
+/// `sinh x` or `cosh x` of `x` (in `L0`, raw bits, spilled at
 /// `spill`) into `L7`, from one [`expm1_program`] of `a = |x|`: `t = e^a - 1`,
 /// `e = t + 1`, `sinh a = (t + t/e)/2` (no cancellation near zero) and `cosh a
 /// = (e + 1/e)/2`. From `a = 88`, where `e^a` nears `f32::MAX`, the argument
@@ -107,7 +120,7 @@ pub const COSH_BOUND: f64 = SINH_BOUND;
 /// below `1e-13`) included. Below `|x| = 2^-12` `sinh x` is `x` itself (`x^2/6
 /// < 2^-26`), bits and all; `±inf` give `±inf` (`cosh`: `+inf`), a NaN stays
 /// one.
-pub fn sinh_cosh_program(p: &mut Program, spill: u32, cosh: bool) {
+pub fn sinh_cosh_program(p: &mut Program, spill: u32, f: Hyperbolic) {
     use LReg as R;
     let (x, a) = (R::L0, R::L1);
     // `expm1` keeps only its input and output: `x` waits in `Dst`.
@@ -125,7 +138,7 @@ pub fn sinh_cosh_program(p: &mut Program, spill: u32, cosh: bool) {
     p.add(t, R::ONE, e);
     p.loadi_bits(R::L6, f32::MAX.to_bits());
     p.recip(e, y, R::L1, R::L5, R::L6);
-    if cosh {
+    if f == Hyperbolic::Cosh {
         p.add(e, y, q);
     } else {
         p.loadi_bits(R::L6, 0x7f80_0000);
@@ -143,7 +156,7 @@ pub fn sinh_cosh_program(p: &mut Program, spill: u32, cosh: bool) {
         p.mul(e, R::L5, y);
         p.mul(e, y, q);
     });
-    if cosh {
+    if f == Hyperbolic::Cosh {
         p.mov(q, R::L7);
     } else {
         p.copy_sign(q, x, R::L7);
@@ -159,7 +172,7 @@ pub const ASINH_BOUND: f64 = 16.2 / 16_777_216.0;
 /// The same for `acosh`.
 pub const ACOSH_BOUND: f64 = ASINH_BOUND;
 
-/// `asinh x` (or `acosh x` where `acosh`) of `x` (in `L0`, raw bits) into
+/// `asinh x` or `acosh x` of `x` (in `L0`, raw bits) into
 /// `L7`, as one [`log1p_program`] of an argument `w` chosen per lane, `a =
 /// |x|`: `asinh a = log1p(a + a^2/(1 + sqrt(1 + a^2)))` and, with `t = a - 1`
 /// (exact below `2^24`), `acosh a = log1p(t + sqrt(t (t + 2)))` -- neither
@@ -178,21 +191,21 @@ pub const ACOSH_BOUND: f64 = ASINH_BOUND;
 /// sum's: under `12.2u`. Under [`ASINH_BOUND`] `= 16.2u`. `asinh` is `x`
 /// itself below `2^-12` (`x^2/6 < 2^-26`), odd, `±inf` for `±inf`; `acosh(1) =
 /// +0`, below `1` NaN, `+inf` for `+inf`; a NaN stays one.
-pub fn asinh_acosh_program(p: &mut Program, spill: u32, acosh: bool) {
+pub fn asinh_acosh_program(p: &mut Program, spill: u32, f: AreaHyperbolic) {
     use LReg as R;
     let (x, a) = (R::L0, R::L1);
     let (sx, sv) = (spill + 64, spill + 128);
     p.store(x, Format::Int32, sx);
     p.loadi_bits(R::L5, 0x7fff_ffff);
     p.and(x, R::L5, a);
-    if acosh {
+    if f == AreaHyperbolic::Acosh {
         // `t = a - 1`; `w = t + sqrt(t (t + 2))`.
         p.sub(a, R::ONE, a);
         p.store(a, Format::Int32, sv);
         p.loadi(R::L5, 2.0);
         p.add(a, R::L5, R::L2);
         p.mul(R::L2, a, R::L2);
-        sqrt_program(p, R::L2, R::L3, false);
+        sqrt_program(p, R::L2, R::L3, Root::Square);
         p.load(R::L1, Format::Int32, sv);
         p.add(R::L1, R::L3, R::L0);
     } else {
@@ -200,7 +213,7 @@ pub fn asinh_acosh_program(p: &mut Program, spill: u32, acosh: bool) {
         p.mul(a, a, R::L2);
         p.store(R::L2, Format::Int32, sv);
         p.add(R::L2, R::ONE, R::L2);
-        sqrt_program(p, R::L2, R::L3, false);
+        sqrt_program(p, R::L2, R::L3, Root::Square);
         let (m, den, y, q) = (R::L1, R::L2, R::L3, R::L4);
         p.add(R::L3, R::ONE, den);
         p.load(m, Format::Int32, sv);
@@ -228,7 +241,7 @@ pub fn asinh_acosh_program(p: &mut Program, spill: u32, acosh: bool) {
         p.loadi(R::L5, std::f32::consts::LN_2);
         p.add(R::L7, R::L5, R::L7);
     });
-    if acosh {
+    if f == AreaHyperbolic::Acosh {
         // Below `1` in the total order: everything negative too.
         p.if_(Cond::Less(x, R::ONE), |p| p.loadi_bits(R::L7, 0x7fc0_0000));
     } else {

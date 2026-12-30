@@ -5,6 +5,8 @@
 
 use std::os::fd::{AsRawFd, BorrowedFd};
 
+use tt_isa::noc::{NocCoord, NocId};
+
 use crate::abi;
 
 /// `ioctl`'s request argument, as the libc declares it: `c_ulong` in glibc,
@@ -157,50 +159,36 @@ pub fn free_tlb(fd: BorrowedFd<'_>, id: u32) -> std::io::Result<()> {
 /// configuration words directly, so that the encoder the simulator gates cover is
 /// also the encoder silicon runs. This exists so the two can be compared, which
 /// is the only way that encoder gets silicon evidence.
-#[allow(clippy::too_many_arguments)]
 pub fn configure_tlb(
     fd: BorrowedFd<'_>,
     id: u32,
-    addr: u64,
-    x_end: u16,
-    y_end: u16,
-    noc: u8,
-    ordering: u8,
+    config: abi::NocTlbConfig,
 ) -> std::io::Result<()> {
     let mut arg = abi::ConfigureTlb {
         in_id: id,
-        in_config: abi::NocTlbConfig {
-            addr,
-            x_end,
-            y_end,
-            noc,
-            ordering,
-            ..Default::default()
-        },
+        in_config: config,
         ..Default::default()
     };
     call(fd, abi::CONFIGURE_TLB, &mut arg)
 }
 
-/// Register a NoC write for the driver to perform when this fd is closed.
+/// Register a NoC write, of `data` to `addr` of `tile`, for the driver to
+/// perform when this fd is closed.
 ///
 /// The only cleanup that survives a segfault or the OOM killer, because it does
 /// not depend on this process running any more code.
-pub fn set_noc_cleanup(
+pub fn set_noc_cleanup<N: NocId>(
     fd: BorrowedFd<'_>,
-    enabled: bool,
-    x: u8,
-    y: u8,
-    noc: u8,
+    tile: NocCoord<N>,
     addr: u64,
     data: u32,
 ) -> std::io::Result<()> {
     let mut arg = abi::SetNocCleanup {
         argsz: std::mem::size_of::<abi::SetNocCleanup>() as u32,
-        enabled: enabled as u8,
-        x,
-        y,
-        noc,
+        enabled: 1,
+        x: tile.x(),
+        y: tile.y(),
+        noc: N::INDEX,
         addr,
         data: data as u64,
         ..Default::default()

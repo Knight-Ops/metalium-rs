@@ -50,7 +50,8 @@ fn the_mover_reads_and_writes_host_memory() {
         {
             // Host -> L1.
             let data = pattern(len, k as u32 * 2 + 1);
-            host.write(offset, &data);
+            // SAFETY: the mover has finished every list it was given.
+            unsafe { host.with_bytes(offset..offset + len, &mut |b| b.copy_from_slice(&data)) };
             d.l1_write(&w, t, L1_AT as u64, &vec![0u8; len]).unwrap();
             let n = m
                 .enqueue(
@@ -71,7 +72,8 @@ fn the_mover_reads_and_writes_host_memory() {
             // L1 -> host.
             let data = pattern(len, k as u32 * 2 + 2);
             d.l1_write(&w, t, L1_AT as u64, &data).unwrap();
-            host.write(offset, &vec![0u8; len]);
+            // SAFETY: as above.
+            unsafe { host.with_bytes(offset..offset + len, &mut |b| b.fill(0)) };
             let n = m
                 .enqueue(
                     d,
@@ -85,9 +87,12 @@ fn the_mover_reads_and_writes_host_memory() {
                 )
                 .unwrap();
             m.wait_for(d, &w, n).unwrap();
-            let mut back = vec![0u8; len];
-            host.read(offset, &mut back);
-            assert!(back == data, "{len} B at +{offset}: the write did not land");
+            // SAFETY: waited for above.
+            unsafe {
+                host.with_bytes(offset..offset + len, &mut |b| {
+                    assert!(b == data, "{len} B at +{offset}: the write did not land")
+                })
+            };
             println!("{len} B at +{offset}: read and write landed");
         }
         // Refused on the host: the PCIe controller's DBI window, and a host

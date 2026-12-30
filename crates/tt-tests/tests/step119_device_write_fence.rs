@@ -223,12 +223,13 @@ mod model {
             assert_eq!(agent_sees(dev, &agent, 0x203, 37), b, "l1_write_fenced");
 
             // A batch: every write is visible, in order (the later one wins).
-            FencedWrite::new(&host, tile())
-                .word(ADDR + 0x300, 1)
-                .word(ADDR + 0x304, 2)
-                .word(ADDR + 0x300, 3)
-                .commit(dev)
-                .unwrap();
+            let words = [1u32, 2, 3].map(u32::to_le_bytes);
+            let batch: [(u64, &[u8]); 3] = [
+                (ADDR + 0x300, &words[0]),
+                (ADDR + 0x304, &words[1]),
+                (ADDR + 0x300, &words[2]),
+            ];
+            FencedWrite::new(&host, tile(), &batch).commit(dev).unwrap();
             assert_eq!(dev.transport().held(), 0);
             assert_eq!(agent_sees(dev, &agent, 0x300, 8), [3, 0, 0, 0, 2, 0, 0, 0]);
         });

@@ -3,7 +3,7 @@
 use tt_device::Transport;
 
 use super::barrier_wait::barrier_entries;
-use super::host_dma::HOST_DMA_STAGING;
+use super::host_dma::{ring_region, HOST_DMA_STAGING};
 use super::probes::PROBE_FLIP_STAGED;
 use super::{Session, RESET_BUDGET, TRACE_PIECE_BYTES};
 use crate::tensor::{self, TensorError};
@@ -33,6 +33,19 @@ enum StagedEncode {
         /// `staging_at` order.
         dests: Vec<(usize, usize, usize, usize)>,
     },
+}
+
+impl StagedEncode {
+    /// The bytes of the staging ring from its first region to the end of its last.
+    fn staged(&self) -> std::ops::Range<usize> {
+        match self {
+            StagedEncode::Single { at, len, .. } => *at..at + len,
+            StagedEncode::Pieces { dests, .. } => {
+                let start = dests.first().map_or(0, |&(_, _, at, _)| at);
+                start..dests.last().map_or(0, |&(_, _, at, len)| at + len)
+            }
+        }
+    }
 }
 
 /// Trace regions encoded into the staging ring and not yet queued
@@ -206,11 +219,11 @@ impl<T: Transport> Session<T> {
         let dma = len <= HOST_DMA_STAGING && self.staging().is_some();
         let wrote: Result<(), TensorError> = if dma {
             (|| {
-                if self.staging_at.next_multiple_of(64) + len > HOST_DMA_STAGING {
+                if ring_region(self.staging_at, len).is_none() {
                     // The ring wraps: what is encoded in it goes first.
                     self.flush_trace_writes(pending)?;
                 }
-                let at = self.staging_region_aligned(len)?;
+                let at = self.staging_region(len)?;
                 let host_noc = self.staging().expect("checked above").noc_address();
                 pending.encodes.push(StagedEncode::Single {
                     uc,
@@ -354,7 +367,7 @@ impl<T: Transport> Session<T> {
                 let mut dests = Vec::with_capacity(pieces.len());
                 for ((p, start, e), &(channel, base, ..)) in pieces.iter().zip(&at) {
                     let piece_len = p.region().expect("a one-channel placement").len() as usize;
-                    let staging_at = self.staging_region_aligned(piece_len)?;
+                    let staging_at = self.staging_region(piece_len)?;
                     dests.push((*start as usize, *e as usize, staging_at, piece_len));
                     pending.runs.push(tensor::HostBytes {
                         channel,
@@ -386,20 +399,18 @@ impl<T: Transport> Session<T> {
                 let dma = piece_len <= HOST_DMA_STAGING && self.staging().is_some();
                 result = if dma {
                     (|| {
-                        if self.staging_at.next_multiple_of(64) + piece_len > HOST_DMA_STAGING {
+                        if ring_region(self.staging_at, piece_len).is_none() {
                             self.flush_trace_writes(pending)?;
                         }
-                        let staging_at = self.staging_region_aligned(piece_len)?;
-                        let host = self.staging().expect("checked above");
-                        host.with_bytes(&mut |buf| {
-                            buf[staging_at..staging_at + src.len()].copy_from_slice(src);
-                            buf[staging_at + src.len()..staging_at + piece_len].fill(0);
-                        });
+                        let host = self.fill_staging(piece_len, &mut |buf| {
+                            buf[..src.len()].copy_from_slice(src);
+                            buf[src.len()..].fill(0);
+                        })?;
                         pending.runs.push(tensor::HostBytes {
                             channel,
                             offset: base,
                             len: piece_len as u64,
-                            host: host.noc_address() + staging_at as u64,
+                            host,
                         });
                         pending.placements.push(p.clone());
                         Ok(())
@@ -464,10 +475,12 @@ impl<T: Transport> Session<T> {
     /// Encode every deferred unit stream in `encodes` into its pre-carved disjoint slice(s) of
     /// the staging ring, in parallel across CPU cores when substantial.
     fn encode_pending(&mut self, encodes: &mut Vec<StagedEncode>) {
-        if encodes.is_empty() {
-            return;
-        }
         let tasks = std::mem::take(encodes);
+        // In the order they were claimed, which is the ring's.
+        let (Some(first), Some(last)) = (tasks.first(), tasks.last()) else {
+            return;
+        };
+        let region = first.staged().start..last.staged().end;
         let total_bytes: u64 = tasks
             .iter()
             .map(|t| match t {
@@ -481,7 +494,7 @@ impl<T: Transport> Session<T> {
         let host = self
             .staging()
             .expect("staged encodes are only queued with DMA staging");
-        host.with_bytes(&mut |buf| {
+        let mut encode = |buf: &mut [u8]| {
             enum Work<'a> {
                 Single {
                     uc: &'a trace::UnitCapture,
@@ -499,7 +512,7 @@ impl<T: Transport> Session<T> {
                 },
             }
             let mut rest: &mut [u8] = buf;
-            let mut cursor = 0usize;
+            let mut cursor = region.start;
             let mut work: Vec<Work<'_>> = Vec::with_capacity(tasks.len());
             for task in &tasks {
                 match task {
@@ -610,7 +623,11 @@ impl<T: Transport> Session<T> {
                     }
                 });
             }
-        });
+        };
+        // SAFETY: from the first to the last region claimed since the ring was last flushed. What was
+        // claimed since is queued only after this (`flush_trace_writes`), and a claim is of bytes
+        // nothing queued names (`Session::staging_region`).
+        unsafe { host.with_bytes(region.clone(), &mut encode) };
     }
 
     /// Queue what [`Session::store_stream`] and [`Session::store_program_words`] left in the

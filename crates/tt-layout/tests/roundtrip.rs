@@ -8,7 +8,7 @@
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 use tt_isa::tile::L1Format;
-use tt_layout::{detilize, tilize, HostDtype, Layout, TensorView, TensorViewMut};
+use tt_layout::{detilize, tilize, HostDtype, Layout, LayoutError, TensorView, TensorViewMut};
 
 /// A deterministic runner.
 ///
@@ -219,4 +219,37 @@ fn a_mismatched_view_is_refused() {
     let mut out = vec![0u8; data.len()];
     let mut dst = TensorViewMut::contiguous(&mut out, dtype, [1, 8, 8]);
     assert!(detilize(&tiled[..tiled.len() - 1], &layout, &mut dst).is_err());
+}
+
+/// Strides that leave the buffer, at either end or by one element, are refused before anything is
+/// read or written; the same strides inside it are not.
+#[test]
+fn a_view_that_leaves_its_buffer_is_refused() {
+    let dtype = HostDtype::F32;
+    let shape = [1, 4, 3];
+    let layout = Layout::tt_metal_32x32(L1Format::Fp32, dtype, shape).unwrap();
+    let data = fill(dtype, 12, 3);
+    let tiled = tilize(&TensorView::contiguous(&data, dtype, shape), &layout).unwrap();
+    for (strides, offset, outside) in [
+        ([12, 3, 1], 0, None),
+        ([12, 3, 1], 1, Some(12)),
+        ([12, 4, 1], 0, Some(14)),
+        ([12, -3, -1], 11, None),
+        ([12, -3, -1], 10, Some(-1)),
+        ([0, isize::MAX, 0], 0, Some(3 * isize::MAX as i128)),
+    ] {
+        let refused = |r: Result<(), LayoutError>| {
+            let index = outside.map(|index| LayoutError::OutsideBuffer {
+                index,
+                elements: 12,
+            });
+            assert_eq!(r.err(), index, "strides {strides:?} from {offset}");
+        };
+        let src = TensorView::strided(&data, dtype, shape, strides, offset);
+        refused(tilize(&src, &layout).map(|_| ()));
+        let mut out = vec![0xa5u8; data.len()];
+        let mut dst = TensorViewMut::strided(&mut out, dtype, shape, strides, offset);
+        refused(detilize(&tiled, &layout, &mut dst));
+        assert_eq!(outside.is_some(), out.iter().all(|&b| b == 0xa5));
+    }
 }
