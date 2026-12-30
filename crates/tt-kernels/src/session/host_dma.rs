@@ -21,6 +21,13 @@ pub(super) fn ring_region(at: usize, bytes: usize) -> Option<usize> {
     (at + bytes <= HOST_DMA_STAGING).then_some(at)
 }
 
+/// Where the ring stands once each of `pieces`, in order, lies in it from `at` on.
+pub(super) fn ring_end(at: usize, pieces: impl Iterator<Item = usize>) -> usize {
+    pieces.fold(at, |at, bytes| {
+        at.next_multiple_of(tt_isa::dram::ALIGN as usize) + bytes
+    })
+}
+
 /// Tiles of several groups that cross in one trip: their slots, whose placements they are of (group,
 /// index), and each group's bytes among them, `(group, from, to)`, in their order.
 #[derive(Default)]
@@ -116,6 +123,37 @@ pub(super) fn advise_huge<T>(v: &[T]) {
     }
 }
 
+/// The host memory the card moves tensors through ([`Session::set_host_dma`]), used as a ring.
+#[derive(Default)]
+pub(super) struct Staging {
+    /// Pinned on first use ([`Session::staging`]); `Err` once it could not be, or was given up
+    /// ([`Session::abandon_staging`]), with why.
+    memory: Option<Result<Box<dyn tt_device::HostMemory>, String>>,
+    /// Its next free byte.
+    at: usize,
+    /// Whether anything queued may still use what is behind it.
+    pub(super) busy: bool,
+}
+
+impl Staging {
+    /// Whether `bytes` more do not fit before the ring's end: [`Session::staging_region`] then
+    /// starts again at its beginning.
+    pub(super) fn wraps(&self, bytes: usize) -> bool {
+        ring_region(self.at, bytes).is_none()
+    }
+
+    /// [`Staging::wraps`] of `pieces` one after another.
+    pub(super) fn wraps_among(&self, pieces: impl Iterator<Item = usize>) -> bool {
+        ring_end(self.at, pieces) > HOST_DMA_STAGING
+    }
+
+    /// Everything queued has run: nothing uses the memory any more.
+    pub(super) fn idle(&mut self) {
+        self.at = 0;
+        self.busy = false;
+    }
+}
+
 impl<T: Transport> Session<T> {
     /// Move tensors between the host and GDDR by the card's own DMA, through
     /// pinned host memory (`Transport::host_memory`, one 1 GiB hugepage on
@@ -125,16 +163,16 @@ impl<T: Transport> Session<T> {
     /// host memory can be pinned, transfers take the BAR and the reason is
     /// said once.
     pub fn set_host_dma(&mut self, on: bool) {
-        self.host_dma = on;
+        self.settings.host_dma = on;
     }
 
     /// The pinned staging buffer, pinned on first use; `None` (said once) if
     /// it cannot be, or host DMA is off.
     pub(super) fn staging(&mut self) -> Option<&mut Box<dyn tt_device::HostMemory>> {
-        if !self.host_dma {
+        if !self.settings.host_dma {
             return None;
         }
-        if self.staging.is_none() {
+        if self.staging.memory.is_none() {
             let got = self
                 .dev
                 .transport()
@@ -146,16 +184,16 @@ impl<T: Transport> Session<T> {
                      no host memory for it ({e})"
                 );
             }
-            self.staging = Some(got);
+            self.staging.memory = Some(got);
         }
-        self.staging.as_mut().and_then(|s| s.as_mut().ok())
+        self.staging.memory.as_mut().and_then(|s| s.as_mut().ok())
     }
 
     /// Never touch or free the staging memory again: a mover that could not be held (`why`) may still
     /// read and write it. Transfers take the BAR from here on.
     pub(super) fn abandon_staging(&mut self, why: &str) {
         let given_up = Err(format!("a mover may still be using it: {why}"));
-        if let Some(Ok(memory)) = self.staging.replace(given_up) {
+        if let Some(Ok(memory)) = self.staging.memory.replace(given_up) {
             eprintln!("session: the card's host memory is given up ({why})");
             std::mem::forget(memory);
         }
@@ -181,7 +219,7 @@ impl<T: Transport> Session<T> {
             return Ok(None);
         }
         let stride = tensor::row_major_stride(t.cols);
-        if self.tilize == Tilize::Card && t.rows * stride <= HOST_DMA_STAGING {
+        if self.settings.tilize == Tilize::Card && t.rows * stride <= HOST_DMA_STAGING {
             // Row-major into the pinned memory; the card makes the tiles.
             let base = self.fill_staging(t.rows * stride, &mut |buf| {
                 copy_rows(values.bytes(), t.rows, t.cols * 4, buf, stride)
@@ -189,7 +227,7 @@ impl<T: Transport> Session<T> {
             let units = self.spread_for(tiles);
             let jobs =
                 tensor::row_major_dma_jobs(t.tensor_ref(), [t.rows, t.cols], true, base, units);
-            self.staging_busy = true;
+            self.staging.busy = true;
             // From host memory, which is no tensor: `t` is only written.
             let desc = crate::graph::OpDesc::new("upload", [], [t]);
             self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
@@ -207,7 +245,7 @@ impl<T: Transport> Session<T> {
             })?;
             let units = self.spread_for(n);
             let jobs = tensor::host_dma_jobs(t.tensor_ref(), first..first + n, true, base, units);
-            self.staging_busy = true;
+            self.staging.busy = true;
             // From host memory, which is no tensor: `t` is only written.
             let desc = crate::graph::OpDesc::new("upload", [], [t]);
             self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
@@ -218,12 +256,10 @@ impl<T: Transport> Session<T> {
     /// `bytes` of the staging ring from its next free byte on, syncing first if they would wrap onto
     /// memory a queued transfer may still use: bytes nothing queued names.
     pub(super) fn staging_region(&mut self, bytes: usize) -> Result<usize, TensorError> {
-        let at = match ring_region(self.staging_at, bytes) {
+        let at = match ring_region(self.staging.at, bytes) {
             Some(at) => at,
             None => {
-                if self.staging_busy {
-                    self.sync()?;
-                }
+                self.restart_staging()?;
                 ring_region(0, bytes).ok_or_else(|| {
                     TensorError::Shape(format!(
                         "{bytes} bytes in one transfer: the host memory for them holds \
@@ -232,8 +268,17 @@ impl<T: Transport> Session<T> {
                 })?
             }
         };
-        self.staging_at = at + bytes;
+        self.staging.at = at + bytes;
         Ok(at)
+    }
+
+    /// The staging ring from its beginning, once nothing queued uses it.
+    pub(super) fn restart_staging(&mut self) -> Result<(), TensorError> {
+        if self.staging.busy {
+            self.sync()?;
+        }
+        self.staging.idle();
+        Ok(())
     }
 
     /// `bytes` of the staging ring as `fill` leaves them, for a transfer queued after this: their NoC
@@ -280,9 +325,9 @@ impl<T: Transport> Session<T> {
         desc: crate::graph::OpDesc,
         units: usize,
     ) -> Result<(), TensorError> {
-        self.unbarriered = true;
+        self.next_op.unbarriered = true;
         let r = self.submit_jobs_on(jobs, desc, units, RESET_BUDGET);
-        self.unbarriered = false;
+        self.next_op.unbarriered = false;
         r?;
         self.sync()
     }
@@ -310,7 +355,9 @@ impl<T: Transport> Session<T> {
         // vocabulary of 202,048 (12 rows: 2.5 ms, the card 2.8), though not yet for one of
         // 49,152 (0.9 against 0.7) (`silicon_bench_host_dma::wide_downloads`).
         let mostly_padding = 4 * t.rows <= 32 * rt;
-        if (self.tilize == Tilize::Card || mostly_padding) && t.rows * stride <= HOST_DMA_STAGING {
+        if (self.settings.tilize == Tilize::Card || mostly_padding)
+            && t.rows * stride <= HOST_DMA_STAGING
+        {
             // The card untilizes; the rows come back as they are. A unit for every 96
             // tiles: each unit is a list and a drain for the host, so past that more of
             // them cost more than their untilizing saves (the `[1, 49152]` logits on card
@@ -421,7 +468,7 @@ impl<T: Transport> Session<T> {
             })?;
             let units = self.spread_for(trip.slots.len());
             let jobs = tensor::host_slot_jobs(&trip.slots, true, base, units);
-            self.staging_busy = true;
+            self.staging.busy = true;
             let to = trip.of.iter().map(|&(g, i)| &groups[g][i]);
             // From host memory, which is no tensor: the slots are only written.
             let desc = crate::graph::OpDesc::placed("slots from host", [], to);

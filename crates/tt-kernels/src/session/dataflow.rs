@@ -38,19 +38,6 @@ pub struct DataflowProgress {
 /// is some 27M cycles; one pair's block on ttsim can outlast 1M.
 pub(super) const SETTLE_CYCLES: u64 = 5_000_000;
 
-/// The events unit stream `uc`'s entries `range` could stamp in the profile mode, at most, in
-/// [`crate::profile_mode::Detail::Ops`], `Full` and `Pipeline`: three a stamped entry (its begin and end and a
-/// `KICK` or `ROLES_DONE` inside), and for a `PAIR_CALL`, its reader section's entries (B runs them;
-/// NC, which runs the writer's, does not stamp). B also stamps each fetch of a chunk of the stream
-/// or of a reader section and the chunk's patch, an outer chunk's read ahead, a pair's start, its
-/// read ahead and its wait for its writer, and each prefetch `WAIT`
-/// (`tt_isa::dm::trace_mode::FETCH`, `PATCH`, `READ_AHEAD`, `PAIR_START`, `WRITER_WAIT`,
-/// `PREFETCH_WAIT`): two events each, and `range` may touch one chunk more than it fills. A prefetch `GATHER` adds its two `READ_BYTES` marks
-/// (`crate::profile_mode::PREFETCH_MARKS`), here though the second may fall under a later op.
-/// `Pipeline` stamps as `Ops` does and one base after a kernel
-/// ([`crate::profile_mode::ProfileOptions::stamps`]), and logs its batch tables in B's batch log:
-/// a header and the roles' run totals a kernel and six words a batch, one input `CB` reserve each,
-/// charged to the window at the log's rate ([`crate::profile_mode::batch_log_cost`]).
 /// Empty RISCV NC's entry log (`tt_isa::dm::nc_log`) on `tile` and disarm it, with no counter
 /// table (`tt_isa::dm::nc_counters`: L1 outlives a process, so a stale one is never taken up).
 pub(super) fn clear_nc_log<T: Transport>(
@@ -242,7 +229,7 @@ impl<T: Transport> Session<T> {
     #[doc(hidden)]
     pub fn probe_nc_log(&mut self, on: bool) -> Result<(), TensorError> {
         self.sync()?;
-        if self.profiling.is_some() {
+        if self.profiling.streams.is_some() {
             return Err(TensorError::Run(RunError::Transport(
                 TransportError::Hazard {
                     address: tt_isa::dm::TRACE,
@@ -287,7 +274,7 @@ impl<T: Transport> Session<T> {
     pub fn probe_counter_words(&mut self, words: &[u32]) -> Result<u32, TensorError> {
         use tt_isa::dm::nc_counters as c;
         self.sync()?;
-        if self.profiling.is_some() {
+        if self.profiling.streams.is_some() {
             return Err(TensorError::Run(RunError::Transport(
                 TransportError::Hazard {
                     address: c::GENERATION,
@@ -303,11 +290,11 @@ impl<T: Transport> Session<T> {
                 },
             )));
         }
-        self.probe_generation = self.probe_generation.wrapping_add(2) | 1;
+        self.profiling.counter_generation = self.profiling.counter_generation.wrapping_add(2) | 1;
         let generation = if words.is_empty() {
             0
         } else {
-            self.probe_generation
+            self.profiling.counter_generation
         };
         let Session { dev, units, .. } = self;
         for unit in units.iter() {

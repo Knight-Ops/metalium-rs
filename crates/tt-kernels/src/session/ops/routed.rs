@@ -294,9 +294,9 @@ impl<T: Transport> Session<T> {
         let units = self
             .spread_for_product(nt * kt)
             .min(if route.packed_b().is_some() {
-                self.thin_stream_count_bf16
+                self.settings.thin_stream_count_bf16
             } else {
-                self.thin_stream_count
+                self.settings.thin_stream_count
             });
         let units = units.max(1);
         // One row packed as it always was -- or its packed twin read, where the element-wise op
