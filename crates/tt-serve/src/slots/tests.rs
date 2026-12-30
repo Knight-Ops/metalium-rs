@@ -7,6 +7,8 @@ use std::sync::mpsc;
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
+use tt_models::generate::{Draws, Sampler};
+
 use super::*;
 use crate::engine::Finish;
 
@@ -29,13 +31,13 @@ const STOP: u32 = 7;
 const UNWRITTEN: i32 = -1;
 
 /// The token after the sequence in `rows`, and the draw it takes where it is sampled.
-fn next_token(rows: &[i32], pick: &mut Pick<'_>) -> i32 {
+fn next_token(rows: &[i32], (sampler, draws): &mut Pick<'_>) -> i32 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let mut mix = |x: u64| h = (h ^ x).wrapping_mul(0x0100_0000_01b3).rotate_left(23);
     rows.iter().for_each(|&t| mix(t as u32 as u64));
-    if let Sampler::Sample { temperature, .. } = pick.sampler {
+    if let Sampler::Sample { temperature, .. } = sampler {
         mix(u64::from(temperature.to_bits()));
-        mix(u64::from(pick.draws.draw().to_bits()));
+        mix(u64::from(draws.draw().to_bits()));
     }
     ((h >> 17) % VOCAB) as i32
 }
@@ -195,13 +197,51 @@ impl Script {
         jobs: mpsc::Receiver<Job>,
         policy: Policy,
         is_lost: IsLost<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<(), CardsLost> {
         run_by(self, jobs, policy, &|| self.clock.get(), is_lost)
     }
 
     fn serve(&self, jobs: mpsc::Receiver<Job>, policy: Policy) {
         self.serve_until(jobs, policy, &|_| None).unwrap();
         assert!(self.acts.borrow().is_empty(), "an act never happened");
+    }
+
+    fn one_chunk(
+        &self,
+        staging: usize,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+    ) -> Result<Option<i32>, GenerateError> {
+        let call = Call::Chunk {
+            staging,
+            start,
+            tokens: tokens.to_vec(),
+            last: last.is_some(),
+        };
+        if let Err(e) = self.call(call, CHUNK) {
+            // Nothing is known of a staging cache after a chunk that failed.
+            self.read_into()[staging].fill(UNWRITTEN);
+            return Err(e);
+        }
+        assert_eq!(start % self.chunk_rows, 0);
+        assert!(!tokens.is_empty() && tokens.len() <= self.chunk_rows);
+        assert!(last.is_some() || tokens.len() == self.chunk_rows);
+        if let (true, Some(under_way)) = (self.in_place, &self.under_way) {
+            // Nobody waits for the pass of the sequence that was there.
+            under_way.borrow_mut().take_if(|(s, _)| *s == staging);
+        }
+        let mut caches = self.read_into();
+        let rows = &mut caches[staging];
+        // Padded to a whole chunk, as a trace's fixed shape is.
+        for i in 0..self.chunk_rows.min(rows.len() - start) {
+            rows[start + i] = tokens.get(i).copied().unwrap_or(0);
+        }
+        let whole = &rows[..start + tokens.len()];
+        if let (Some(kept), Some(_)) = (&self.recalls, &last) {
+            kept.borrow_mut().push(whole.to_vec());
+        }
+        Ok(last.map(|mut p| next_token(whole, &mut p)))
     }
 }
 
@@ -222,7 +262,7 @@ impl SlotDecoder for Script {
             false => self.chunk_rows,
         }
     }
-    fn chunk_while(
+    fn chunk(
         &self,
         staging: usize,
         tokens: &[i32],
@@ -237,7 +277,7 @@ impl SlotDecoder for Script {
                 return Ok(Prompted::Part(i * self.chunk_rows));
             }
             let pick = last.take_if(|_| i + 1 == chunks);
-            next = self.chunk(staging, chunk, start + i * self.chunk_rows, pick)?;
+            next = self.one_chunk(staging, chunk, start + i * self.chunk_rows, pick)?;
         }
         Ok(Prompted::All(next))
     }
@@ -306,44 +346,6 @@ impl SlotDecoder for Script {
         failed?;
         caches[staging][..at].copy_from_slice(&slots[slot][..at]);
         Ok(())
-    }
-
-    fn chunk(
-        &self,
-        staging: usize,
-        tokens: &[i32],
-        start: usize,
-        last: Option<Pick<'_>>,
-    ) -> Result<Option<i32>, GenerateError> {
-        let call = Call::Chunk {
-            staging,
-            start,
-            tokens: tokens.to_vec(),
-            last: last.is_some(),
-        };
-        if let Err(e) = self.call(call, CHUNK) {
-            // Nothing is known of a staging cache after a chunk that failed.
-            self.read_into()[staging].fill(UNWRITTEN);
-            return Err(e);
-        }
-        assert_eq!(start % self.chunk_rows, 0);
-        assert!(!tokens.is_empty() && tokens.len() <= self.chunk_rows);
-        assert!(last.is_some() || tokens.len() == self.chunk_rows);
-        if let (true, Some(under_way)) = (self.in_place, &self.under_way) {
-            // Nobody waits for the pass of the sequence that was there.
-            under_way.borrow_mut().take_if(|(s, _)| *s == staging);
-        }
-        let mut caches = self.read_into();
-        let rows = &mut caches[staging];
-        // Padded to a whole chunk, as a trace's fixed shape is.
-        for i in 0..self.chunk_rows.min(rows.len() - start) {
-            rows[start + i] = tokens.get(i).copied().unwrap_or(0);
-        }
-        let whole = &rows[..start + tokens.len()];
-        if let (Some(kept), Some(_)) = (&self.recalls, &last) {
-            kept.borrow_mut().push(whole.to_vec());
-        }
-        Ok(last.map(|mut p| next_token(whole, &mut p)))
     }
 
     fn commit(&self, staging: usize, slot: usize, len: usize) -> Result<(), GenerateError> {
@@ -511,9 +513,9 @@ impl Script {
                 // An idle slot's choice: a token that would show, were it used.
                 None => 1_000_000,
                 Some(p) if self.bug == Some(Bug::SharedDraws) => {
-                    let draws = shared.get_or_insert_with(|| p.draws.clone());
-                    let sampler = p.sampler;
-                    next_token(&caches[s][..=positions[s]], &mut Pick { sampler, draws })
+                    let draws = shared.get_or_insert_with(|| p.1.clone());
+                    let sampler = p.0;
+                    next_token(&caches[s][..=positions[s]], &mut (sampler, draws))
                 }
                 Some(p) => next_token(&caches[s][..=positions[s]], p),
             });
@@ -574,10 +576,7 @@ fn alone(ask: &Ask, max_len: usize) -> Vec<Event> {
     });
     let mut events = Vec::new();
     while events.len() < ask.max_tokens && rows.len() <= max_len {
-        let mut pick = Pick {
-            sampler: &ask.sampler,
-            draws: &mut draws,
-        };
+        let mut pick = (&ask.sampler, &mut draws);
         let t = next_token(&rows, &mut pick);
         if t as u32 == STOP {
             events.push(Event::End(Finish::Stop));

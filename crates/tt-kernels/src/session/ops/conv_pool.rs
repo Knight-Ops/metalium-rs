@@ -83,16 +83,15 @@ impl<T: Transport> Session<T> {
     ) -> Result<DramTensor, TensorError> {
         let cols = x_cols.map_or(x.cols, |w| w.cols);
         let units = self.spread_for(x.rows.div_ceil(32) * cols.div_ceil(32));
-        let work = crate::causal_conv::build(
-            &mut self.dram_state()?.alloc,
+        let conv = crate::causal_conv::Conv {
             x,
             x_cols,
             state,
             taps,
             dilation,
             epilogue,
-            units,
-        )?;
+        };
+        let work = crate::causal_conv::build(&mut self.dram_state()?.alloc, &conv, units)?;
         self.execute_on(work, units, RESET_BUDGET)
     }
 

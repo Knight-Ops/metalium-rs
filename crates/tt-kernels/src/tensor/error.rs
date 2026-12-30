@@ -19,6 +19,9 @@ pub enum TensorError {
         free: u64,
         largest: u64,
     },
+    /// No room for one of a trace's stored regions, which lie each on one channel: what the channel
+    /// that refused it has free.
+    NoTraceRoom(String),
     /// Shapes that do not compose, or an op this path does not support.
     Shape(String),
     /// A trace refused (`crate::trace`).
@@ -70,7 +73,7 @@ impl std::fmt::Display for TensorError {
                 "no room in GDDR for {slots} tile slots per channel: the channel that refused \
                  them has {free} bytes free, the largest run {largest}"
             ),
-            TensorError::Shape(s) => write!(f, "{s}"),
+            TensorError::NoTraceRoom(s) | TensorError::Shape(s) => write!(f, "{s}"),
             TensorError::Trace(e) => write!(f, "{e}"),
             TensorError::Elem { op, got, wants } => write!(
                 f,

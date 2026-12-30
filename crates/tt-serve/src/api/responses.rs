@@ -15,11 +15,12 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::reply::{lines, not_shown, prompt_ids, sealed, unsealed};
-use super::reply::{Change, End, Part, Protocol, Used};
-use super::request::{json_format, parse, tool_choice, Body, Common, Settings};
-use super::{reply, response_id, unix_now, ApiError, AppState};
+use super::reply::{answer, lines, not_shown, prompt_ids, sealed, unsealed};
+use super::reply::{Change, End, Listed, Part, Protocol, Used};
+use super::request::{json_format, lenient, parse, tool_choice, Body, Common, Settings};
+use super::{response_id, unix_now, ApiError, AppState, Kind};
 use crate::stuck::circle;
+use crate::watch::FinishReason;
 
 #[derive(Deserialize)]
 pub(super) struct Request {
@@ -35,12 +36,27 @@ pub(super) struct Request {
     tools: Option<Vec<Value>>,
     tool_choice: Option<Value>,
     parallel_tool_calls: Option<bool>,
-    reasoning: Option<Value>,
-    text: Option<Value>,
+    #[serde(default, deserialize_with = "lenient")]
+    reasoning: Reasoning,
+    #[serde(default, deserialize_with = "lenient")]
+    text: TextConfig,
     include: Option<Vec<String>>,
     previous_response_id: Option<Value>,
     conversation: Option<Value>,
     background: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Reasoning {
+    /// As the chat template is given it.
+    effort: Option<Value>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct TextConfig {
+    format: Option<Value>,
 }
 
 /// Between a namespace and a tool's name in it, in the one name the model is given.
@@ -259,19 +275,21 @@ fn read(state: &AppState, r: &Request) -> Result<(Vec<u32>, Settings, Responses)
             ));
         }
     }
-    let format = r.text.as_ref().map(|t| &t["format"]);
-    settings.format = json_format("text.format", format, |f| &f["schema"])?;
+    settings.format = json_format("text.format", r.text.format.as_ref(), |f| &f["schema"])?;
     let (declared, namespaces) = tools(r)?;
     let named = |c: &Value| Some(joined(c["namespace"].as_str(), c["name"].as_str()?));
     if let Some(choice) = tool_choice(r.tool_choice.as_ref(), named)? {
         (settings.tools, settings.choice) = (declared, choice);
     }
     settings.one_call = r.parallel_tool_calls == Some(false);
-    let effort = r.reasoning.as_ref().and_then(|v| v.get("effort"));
-    let effort = effort.filter(|e| !e.is_null());
     let messages = conversation(r)?;
     settings.circle = circle(&messages);
-    let prompt = prompt_ids(state, &messages, &settings.tools, effort)?;
+    let prompt = prompt_ids(
+        state,
+        &messages,
+        &settings.tools,
+        r.reasoning.effort.as_ref(),
+    )?;
     settings.suggest(state, &prompt);
     let sealed = r.include.iter().flatten();
     let told = Responses {
@@ -290,10 +308,7 @@ pub(super) async fn create(State(state): State<Arc<AppState>>, body: Body) -> Re
     async {
         let r: Request = parse(body)?;
         let (prompt, settings, told) = read(&state, &r)?;
-        match settings.stream {
-            true => reply::streamed(state, told, prompt, settings),
-            false => reply::whole(state, told, prompt, settings).await,
-        }
+        answer(state, Listed::new(told), prompt, settings).await
     }
     .await
     .unwrap_or_else(IntoResponse::into_response)
@@ -391,7 +406,7 @@ impl Responses {
 
     /// The response ended, its last item cut short where the reply was.
     fn ended(&self, parts: &[Part], end: &End) -> (&'static str, Value) {
-        let cut = end.finish == "length";
+        let cut = end.finish == FinishReason::Length;
         let status = if cut { "incomplete" } else { "completed" };
         let last = parts.len().saturating_sub(1);
         let items = parts.iter().enumerate().map(|(i, p)| {
@@ -510,7 +525,7 @@ impl Protocol for Responses {
 
     fn failed(&mut self, message: &str) -> Vec<SseEvent> {
         let mut r = self.response("failed", Vec::new(), None);
-        r["error"] = json!({"code": "server_error", "message": message});
+        r["error"] = json!({"code": Kind::Server.as_str(), "message": message});
         vec![self.event("response.failed", json!({"response": r}))]
     }
 
@@ -645,12 +660,12 @@ mod tests {
             stop: None,
             used: Used::default(),
         };
-        let cut = told(&[]).whole(&parts, end("length"));
+        let cut = told(&[]).whole(&parts, end(FinishReason::Length));
         assert_eq!(cut["status"], "incomplete");
         assert_eq!(cut["incomplete_details"]["reason"], "max_output_tokens");
         assert_eq!(cut["output"][1]["status"], "incomplete");
         assert_eq!(cut["output"][0]["encrypted_content"], sealed("Hm."));
-        let done = told(&[]).whole(&parts, end("stop"));
+        let done = told(&[]).whole(&parts, end(FinishReason::Stop));
         assert_eq!(done["status"], "completed");
         assert_eq!(done["output"][1]["status"], "completed");
         assert_eq!(done["incomplete_details"], Value::Null);

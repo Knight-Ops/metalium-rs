@@ -86,7 +86,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use tt_models::generate::{Draws, GenerateError, Prompted, Sampler};
+use tt_models::generate::{GenerateError, Prompted};
 
 use crate::engine::{Event, Job};
 
@@ -98,15 +98,12 @@ use request::{Live, Prefill, Request};
 use turns::Turn;
 
 /// How one sequence's next token is chosen: its request's sampler, and that request's own draws. A
-/// decoder takes noise for a sequence from its `draws` and from nowhere else, and as much for each
+/// decoder takes noise for a sequence from its draws and from nowhere else, and as much for each
 /// token whatever the other slots hold. The logits it chooses from can differ in their last bits with
 /// the company: a decoder may run every slot at the length the furthest one needs, whose sums are
 /// grouped otherwise. So a seed gives the same reply beside the same lengths, and nearly always beside
 /// any.
-pub struct Pick<'a> {
-    pub sampler: &'a Sampler,
-    pub draws: &'a mut Draws,
-}
+pub use tt_models::generate::Pick;
 
 /// A decoder of several sequences: prompts go through a staging cache into a slot, and a step feeds
 /// a token to every slot at once.
@@ -212,28 +209,17 @@ pub trait SlotDecoder {
     }
     /// Write a prompt's `tokens` into `staging` from position `start` on; with `last`, they are the
     /// prompt's last, and the token after them is chosen and returned. A prompt's first chunk is at 0,
-    /// whatever the staging cache held, or where [`Self::resumes`] said.
+    /// whatever the staging cache held, or where [`Self::resumes`] said. A decoder that takes several
+    /// chunks in a call ([`Self::turn_rows`]) asks `go_on` between two, and once it says no, the rest are
+    /// not read. What was is in the cache, as after a call of those tokens alone.
     fn chunk(
         &self,
         staging: usize,
         tokens: &[i32],
         start: usize,
         last: Option<Pick<'_>>,
-    ) -> Result<Option<i32>, GenerateError>;
-    /// [`Self::chunk`] as long as `go_on` says so, by a decoder that takes several chunks in a call
-    /// ([`Self::turn_rows`]): asked between two, and once it does not, the rest are not read. What was is
-    /// in the cache, as after a call of those tokens alone.
-    fn chunk_while(
-        &self,
-        staging: usize,
-        tokens: &[i32],
-        start: usize,
-        last: Option<Pick<'_>>,
         go_on: &dyn Fn() -> bool,
-    ) -> Result<Prompted<Option<i32>>, GenerateError> {
-        let _ = go_on;
-        self.chunk(staging, tokens, start, last).map(Prompted::All)
-    }
+    ) -> Result<Prompted<Option<i32>>, GenerateError>;
     /// Copy the `len` positions prefilled into `staging` to `slot`. Nothing `slot` held before
     /// may be seen by a later step: idle slots have been written to ([`Self::step`]).
     ///
@@ -266,12 +252,10 @@ pub trait SlotDecoder {
         pick: Pick<'_>,
     ) -> Result<i32, GenerateError> {
         let _ = (slot, position, allowed, pick);
-        Err(no_second_choice())
+        Err(GenerateError::Refused(
+            "this model's decoder cannot choose again among some tokens".into(),
+        ))
     }
-}
-
-pub(crate) fn no_second_choice() -> GenerateError {
-    GenerateError::Refused("this model's decoder cannot choose again among some tokens".into())
 }
 
 /// Where an idle slot's dummy token is written. An idle slot is retired, or reserved for a prompt
@@ -294,15 +278,10 @@ impl Policy {
 
     /// Decoding's share of the time while a prompt is being prefilled, 0 to
     /// [`Self::MAX_DECODE_SHARE`]. At 0 a single step runs between two prefill turns.
-    pub fn new(decode_share: f64) -> Result<Policy, String> {
-        if (0.0..=Self::MAX_DECODE_SHARE).contains(&decode_share) {
-            Ok(Policy { decode_share })
-        } else {
-            Err(format!(
-                "a decode share of {decode_share}: 0 to {}",
-                Self::MAX_DECODE_SHARE
-            ))
-        }
+    /// `None` for any other.
+    pub fn new(decode_share: f64) -> Option<Policy> {
+        let may = (0.0..=Self::MAX_DECODE_SHARE).contains(&decode_share);
+        may.then_some(Policy { decode_share })
     }
 
     /// The time steps are owed after a prefill turn of `t`.
@@ -321,8 +300,13 @@ impl Default for Policy {
 /// A prompt goes ahead of an earlier one with at most this part of what that one has left to read.
 const SHORTER: usize = 4;
 
-/// Whether a card call's error means that no later one can succeed, and why.
-pub type IsLost<'a> = &'a dyn Fn(&GenerateError) -> Option<String>;
+/// Why no later card call can succeed.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct CardsLost(pub String);
+
+/// Whether a card call's error means that no later one can succeed.
+pub type IsLost<'a> = &'a dyn Fn(&GenerateError) -> Option<CardsLost>;
 
 struct Scheduler<'d, D: SlotDecoder + ?Sized> {
     /// What [`run`] takes.
@@ -351,8 +335,7 @@ struct Scheduler<'d, D: SlotDecoder + ?Sized> {
     /// Steps are owed this much time before the next prefill turn, and at least one step.
     owed: Duration,
     step_due: bool,
-    /// Why no later card call can succeed.
-    lost: Option<String>,
+    lost: Option<CardsLost>,
 }
 
 impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
@@ -393,7 +376,7 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
     }
 
     /// Fail every request that is left, and those in `jobs`, where the cards are lost.
-    fn give_up(&mut self, why: &str, jobs: &Receiver<Job>) {
+    fn give_up(&mut self, why: &CardsLost, jobs: &Receiver<Job>) {
         let live = self.live.iter_mut().filter_map(Option::take);
         let prefills = self.prefills.iter_mut().filter_map(Option::take);
         let events = live
@@ -439,7 +422,7 @@ pub fn run<D: SlotDecoder + ?Sized>(
     jobs: Receiver<Job>,
     policy: Policy,
     is_lost: IsLost<'_>,
-) -> Result<(), String> {
+) -> Result<(), CardsLost> {
     let t0 = Instant::now();
     run_by(decoder, jobs, policy, &|| t0.elapsed(), is_lost)
 }
@@ -451,7 +434,7 @@ fn run_by<D: SlotDecoder + ?Sized>(
     policy: Policy,
     now: &dyn Fn() -> Duration,
     is_lost: IsLost<'_>,
-) -> Result<(), String> {
+) -> Result<(), CardsLost> {
     let max_len = decoder.max_len();
     assert!(
         decoder.slots() > 0

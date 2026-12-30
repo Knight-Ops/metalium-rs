@@ -605,20 +605,28 @@ pub fn pieces(rt: usize, ct: usize, units: usize, max_run: usize) -> usize {
         .unwrap_or(1)
 }
 
-/// The op's work for `units` units: `y` (`[t, c]`) from `x` (`[t, c]`, or the column window
-/// `x_cols` of a wider `x`) after `state` (`[past, c]`) with `taps` (`[k, c]`) at `dilation`, then
-/// `epilogue`.
-#[allow(clippy::too_many_arguments)]
-pub fn build(
-    alloc: &mut DramAlloc,
-    x: &DramTensor,
-    x_cols: Option<Cols>,
-    state: &DramTensor,
-    taps: &DramTensor,
-    dilation: usize,
-    epilogue: Epilogue,
-    units: usize,
-) -> Result<Work> {
+/// A causal convolution: `y` (`[t, c]`) from `x` (`[t, c]`, or the column window `x_cols` of a wider
+/// `x`) after `state` (`[past, c]`) with `taps` (`[k, c]`) at `dilation`, then `epilogue`.
+#[derive(Clone, Copy)]
+pub struct Conv<'a> {
+    pub x: &'a DramTensor,
+    pub x_cols: Option<Cols>,
+    pub state: &'a DramTensor,
+    pub taps: &'a DramTensor,
+    pub dilation: usize,
+    pub epilogue: Epilogue,
+}
+
+/// The op's work for `units` units.
+pub fn build(alloc: &mut DramAlloc, conv: &Conv<'_>, units: usize) -> Result<Work> {
+    let &Conv {
+        x,
+        x_cols,
+        state,
+        taps,
+        dilation,
+        epilogue,
+    } = conv;
     let (x0, cols) = Cols::of(x_cols, x)?;
     let g = geometry(x, cols, state, taps, dilation)?;
     let rt = g.t.div_ceil(32);
@@ -941,7 +949,15 @@ mod tests {
         let x = DramTensor::alloc_elem(&mut alloc, 1000, 70, Elem::F32).unwrap();
         let state = DramTensor::alloc_elem(&mut alloc, 9, 70, Elem::F32).unwrap();
         let taps = DramTensor::alloc_elem(&mut alloc, 4, 70, Elem::F32).unwrap();
-        let work = build(&mut alloc, &x, None, &state, &taps, 3, Epilogue::Silu, 8).unwrap();
+        let conv = Conv {
+            x: &x,
+            x_cols: None,
+            state: &state,
+            taps: &taps,
+            dilation: 3,
+            epilogue: Epilogue::Silu,
+        };
+        let work = build(&mut alloc, &conv, 8).unwrap();
         let (rt, ct) = (32, 3);
         let mut written = vec![0; rt * ct];
         for job in &work.jobs {
@@ -960,7 +976,12 @@ mod tests {
             }
         }
         assert!(written.iter().all(|&n| n == 1));
-        assert!(build(&mut alloc, &x, None, &taps, &taps, 3, Epilogue::None, 8).is_err());
+        let short = Conv {
+            state: &taps,
+            epilogue: Epilogue::None,
+            ..conv
+        };
+        assert!(build(&mut alloc, &short, 8).is_err());
     }
 
     /// The carry's index tile: the picks `c + 32` for a row from `x`, `c` for one from the state,

@@ -33,7 +33,8 @@ mod request;
 mod responses;
 
 pub use error::ApiError;
-pub use listen::{open, serve, Open};
+pub(crate) use error::{anthropic_body, either_body, Code, Kind};
+pub use listen::{open, serve, Open, ServeError};
 
 use completions::{chat_completions, completions};
 
@@ -81,7 +82,7 @@ pub fn router(state: Arc<AppState>) -> Router {
 async fn no_route(uri: Uri) -> ApiError {
     ApiError {
         status: StatusCode::NOT_FOUND,
-        code: Some("unknown_url"),
+        code: Some(Code::UnknownUrl),
         ..ApiError::invalid(format!(
             "there is no {} here: OpenAI's clients take the base URL with its /v1, Anthropic's without",
             uri.path()
@@ -92,7 +93,7 @@ async fn no_route(uri: Uri) -> ApiError {
 async fn no_method(method: Method, uri: Uri) -> ApiError {
     ApiError {
         status: StatusCode::METHOD_NOT_ALLOWED,
-        code: Some("method_not_allowed"),
+        code: Some(Code::MethodNotAllowed),
         ..ApiError::invalid(format!("{} does not take a {method}", uri.path()))
     }
 }

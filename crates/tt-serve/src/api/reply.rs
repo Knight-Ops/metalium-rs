@@ -1,4 +1,7 @@
-//! A reply as the agents' protocols tell it: a list of parts (reasoning, text, a tool call), each opened,
+//! A request run to the end of its reply, which is told whole or as server-sent events as it comes
+//! ([`answer`]), in the words of its endpoint ([`Telling`]).
+//!
+//! The agents' protocols tell a reply as a list of parts (reasoning, text, a tool call), each opened,
 //! written and closed in turn. [`Parts`] makes that list of the engine's tokens; a [`Protocol`] writes it
 //! as its own events, or whole. Anthropic's Messages ([`super::messages`]) and OpenAI's Responses
 //! ([`super::responses`]) are the two.
@@ -21,7 +24,7 @@ use crate::engine::Event;
 use crate::stop::Phase;
 use crate::text::Delta;
 use crate::tools::ToolCall;
-use crate::watch::Running;
+use crate::watch::{Ended, FinishReason, Running};
 
 /// One part of a reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,8 +96,7 @@ impl Parts {
 
 /// How a reply ended.
 pub(super) struct End {
-    /// As [`Step::Done`] says it: `stop`, `length` or `tool_calls`.
-    pub finish: &'static str,
+    pub finish: FinishReason,
     /// The stop string that ended it, if one did.
     pub stop: Option<String>,
     pub used: Used,
@@ -111,17 +113,85 @@ pub(super) struct Used {
     pub reasoning: usize,
 }
 
-/// A protocol's way of telling a reply: as events, in order, or whole.
+/// An endpoint's way of telling a reply. A stream is `begin`, `more` for each piece and `end`, or `failed`;
+/// a whole reply is `add` for each piece, then `whole`.
+pub(super) trait Telling: Send + 'static {
+    /// The events before the first token.
+    fn begin(&mut self, used: Used) -> Vec<SseEvent>;
+    fn more(&mut self, d: Delta) -> Vec<SseEvent>;
+    /// The events of the last piece and of the reply's end.
+    fn end(&mut self, d: Delta, end: End) -> Vec<SseEvent>;
+    fn failed(&mut self, message: &str, used: Used) -> Vec<SseEvent>;
+    /// What is sent while there is nothing to say, for a client that gives up on a silent stream: a
+    /// prompt is read, or waits its turn, for minutes.
+    fn idle() -> KeepAlive;
+
+    fn add(&mut self, d: Delta);
+    fn whole(&mut self, end: End) -> Value;
+}
+
+/// How a protocol tells a reply's parts: as events, in order, or whole.
 pub(super) trait Protocol: Send + 'static {
     /// The events before the first token.
     fn begin(&mut self, used: Used) -> Vec<SseEvent>;
     fn change(&mut self, c: Change<'_>) -> Vec<SseEvent>;
     fn end(&mut self, parts: &[Part], end: End) -> Vec<SseEvent>;
     fn failed(&mut self, message: &str) -> Vec<SseEvent>;
-    /// An event that says nothing, for a client that gives up on a silent stream: a prompt is read, or
-    /// waits its turn, for minutes.
+    /// An event that says nothing.
     fn idle() -> SseEvent;
     fn whole(&mut self, parts: &[Part], end: End) -> Value;
+}
+
+/// A reply told as a list of parts.
+pub(super) struct Listed<P> {
+    protocol: P,
+    parts: Parts,
+}
+
+impl<P> Listed<P> {
+    pub(super) fn new(protocol: P) -> Self {
+        Listed {
+            protocol,
+            parts: Parts::default(),
+        }
+    }
+}
+
+impl<P: Protocol> Telling for Listed<P> {
+    fn begin(&mut self, used: Used) -> Vec<SseEvent> {
+        self.protocol.begin(used)
+    }
+
+    fn more(&mut self, d: Delta) -> Vec<SseEvent> {
+        let mut out = Vec::new();
+        self.parts
+            .push(d, &mut |c| out.extend(self.protocol.change(c)));
+        out
+    }
+
+    fn end(&mut self, d: Delta, end: End) -> Vec<SseEvent> {
+        let mut out = self.more(d);
+        self.parts
+            .close(&mut |c| out.extend(self.protocol.change(c)));
+        out.extend(self.protocol.end(&self.parts.list, end));
+        out
+    }
+
+    fn failed(&mut self, message: &str, _: Used) -> Vec<SseEvent> {
+        self.protocol.failed(message)
+    }
+
+    fn idle() -> KeepAlive {
+        KeepAlive::new().event(P::idle())
+    }
+
+    fn add(&mut self, d: Delta) {
+        self.parts.push(d, &mut |_| ());
+    }
+
+    fn whole(&mut self, end: End) -> Value {
+        self.protocol.whole(&self.parts.list, end)
+    }
 }
 
 fn used(prompt: &[u32], rx: &Running, p: &Progress<'_>) -> Used {
@@ -133,7 +203,7 @@ fn used(prompt: &[u32], rx: &Running, p: &Progress<'_>) -> Used {
     }
 }
 
-fn ended(prompt: &[u32], rx: &Running, p: &Progress<'_>, finish: &'static str) -> End {
+fn ended(prompt: &[u32], rx: &Running, p: &Progress<'_>, finish: FinishReason) -> End {
     End {
         finish,
         stop: p.stops.hit().map(str::to_owned),
@@ -141,47 +211,60 @@ fn ended(prompt: &[u32], rx: &Running, p: &Progress<'_>, finish: &'static str) -
     }
 }
 
-/// Run a request to its end, for the whole reply.
-pub(super) async fn whole<P: Protocol>(
+/// Run a request, and answer with its reply as `told` tells it: as events if it asked for a stream.
+pub(super) async fn answer<T: Telling>(
     state: Arc<AppState>,
-    mut protocol: P,
+    told: T,
     prompt: Vec<u32>,
     settings: Settings,
 ) -> Result<Response, ApiError> {
-    let mut rx = submit(&state, &prompt, &settings)?;
-    let mut p = Progress::new(&state, &prompt, false, &settings);
-    let mut parts = Parts::default();
+    let rx = submit(&state, &prompt, &settings)?;
+    match settings.stream {
+        true => Ok(streamed(state, rx, told, prompt, settings)),
+        false => whole(&state, rx, told, &prompt, &settings).await,
+    }
+}
+
+/// The whole reply, once it has ended.
+async fn whole<T: Telling>(
+    state: &AppState,
+    mut rx: Running,
+    mut told: T,
+    prompt: &[u32],
+    settings: &Settings,
+) -> Result<Response, ApiError> {
+    let mut p = Progress::new(state, prompt, settings);
     let finish = loop {
         // Returning drops `rx`, which ends the engine's run.
         let event = tokio::select! {
             e = rx.recv() => e,
             () = state.stop.reached(Phase::Cut) => {
-                rx.end("cut");
+                rx.end(Ended::Cut);
                 return Err(ApiError::stopping());
             }
         };
         match p.on(event) {
-            Step::More(d) => parts.push(d, &mut |_| ()),
+            Step::More(d) => told.add(d),
             Step::Done(d, finish) => {
-                parts.push(d, &mut |_| ());
-                rx.end(finish);
+                told.add(d);
                 break finish;
             }
             Step::Failed(e) => return Err(ApiError::server(e)),
         }
     };
-    let end = ended(&prompt, &rx, &p, finish);
-    Ok(Json(protocol.whole(&parts.list, end)).into_response())
+    rx.end(Ended::Whole(finish));
+    let end = ended(prompt, &rx, &p, finish);
+    Ok(Json(told.whole(end)).into_response())
 }
 
-/// Run a request, answering with its reply as `protocol`'s events.
-pub(super) fn streamed<P: Protocol>(
+/// The reply as `told`'s events, while it is made.
+fn streamed<T: Telling>(
     state: Arc<AppState>,
-    mut protocol: P,
+    mut rx: Running,
+    mut told: T,
     prompt: Vec<u32>,
     settings: Settings,
-) -> Result<Response, ApiError> {
-    let mut rx = submit(&state, &prompt, &settings)?;
+) -> Response {
     let (tx, events) = unbounded_channel::<Result<SseEvent, Infallible>>();
     tokio::spawn(async move {
         // Whether the client is still there: dropping `rx` where it is not ends the engine's run.
@@ -189,48 +272,40 @@ pub(super) fn streamed<P: Protocol>(
             let sent = events.into_iter().all(|e| tx.send(Ok(e)).is_ok());
             sent && !tx.is_closed()
         };
-        let mut p = Progress::new(&state, &prompt, false, &settings);
-        let mut parts = Parts::default();
-        if !send(protocol.begin(used(&prompt, &rx, &p))) {
+        let mut p = Progress::new(&state, &prompt, &settings);
+        if !send(told.begin(used(&prompt, &rx, &p))) {
             return;
         }
-        loop {
+        let last = loop {
+            // The client may leave before a token comes (in the queue, during a long prefill).
             let event = tokio::select! {
                 e = rx.recv() => e,
                 () = tx.closed() => return,
                 () = state.stop.reached(Phase::Cut) => {
-                    rx.end("cut");
+                    rx.end(Ended::Cut);
                     Some(Event::Failed(STOPPING.into()))
                 }
             };
-            let (d, finish) = match p.on(event) {
-                Step::More(d) => (d, None),
+            match p.on(event) {
+                Step::More(d) => {
+                    if !send(told.more(d)) {
+                        return;
+                    }
+                }
                 Step::Done(d, finish) => {
-                    rx.end(finish);
-                    (d, Some(finish))
+                    rx.end(Ended::Whole(finish));
+                    break told.end(d, ended(&prompt, &rx, &p, finish));
                 }
-                Step::Failed(e) => {
-                    send(protocol.failed(&e));
-                    return;
-                }
-            };
-            let mut out = Vec::new();
-            let mut tell = |c: Change<'_>| out.extend(protocol.change(c));
-            parts.push(d, &mut tell);
-            if finish.is_some() {
-                parts.close(&mut tell);
+                Step::Failed(e) => break told.failed(&e, used(&prompt, &rx, &p)),
             }
-            if let Some(finish) = finish {
-                out.extend(protocol.end(&parts.list, ended(&prompt, &rx, &p, finish)));
-            }
-            if !send(out) || finish.is_some() {
-                return;
-            }
-        }
+        };
+        // Counted before its client knows that it has ended.
+        drop(rx);
+        send(last);
     });
-    Ok(Sse::new(UnboundedReceiverStream::new(events))
-        .keep_alive(KeepAlive::new().event(P::idle()))
-        .into_response())
+    Sse::new(UnboundedReceiverStream::new(events))
+        .keep_alive(T::idle())
+        .into_response()
 }
 
 /// `texts` as one: a line each, where they do not end their own.

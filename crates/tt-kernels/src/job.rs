@@ -1,0 +1,267 @@
+//! What the builders of ops with several kernels a job write alike: the lists around the kernels, the
+//! entries that move whole tiles and single rows between GDDR and a job's L1 slots, and jobs dealt to
+//! units in rounds.
+
+use tt_isa::dm::{op, record, TILE_DATA, TILE_SLOT};
+use tt_isa::dram::DramRange;
+use tt_isa::format::TileFormat;
+use tt_isa::tile::L1Format;
+
+use crate::matmul::ResidentBlock;
+use crate::tensor::{block_ref, DramTensor, Elem, Job, Pad, Result, Step};
+
+/// One entry of a data-mover list, or one of a record's.
+pub(crate) type Entry = [u32; 8];
+
+/// What an op's lists are called ([`Step::List`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ListNames {
+    pub(crate) reads: &'static str,
+    pub(crate) writes: &'static str,
+}
+
+/// `kernels` in order at the end of `job`, the first after `reads` and the last before `writes`. Every
+/// kernel has a list on both sides, the ones between two kernels empty: a block of a job is a gather, a
+/// kernel and a scatter.
+pub(crate) fn push_block(
+    job: &mut Job,
+    names: ListNames,
+    reads: Vec<Entry>,
+    kernels: impl ExactSizeIterator<Item = Step>,
+    writes: Vec<Entry>,
+) {
+    let last = kernels.len() - 1;
+    let (mut reads, mut writes) = (Some(reads), Some(writes));
+    job.reserve(3 * kernels.len());
+    for (i, kernel) in kernels.enumerate() {
+        job.push(Step::List {
+            what: names.reads,
+            entries: reads.take().unwrap_or_default(),
+        });
+        job.push(kernel);
+        let writes = if i == last { writes.take() } else { None };
+        job.push(Step::List {
+            what: names.writes,
+            entries: writes.unwrap_or_default(),
+        });
+    }
+}
+
+/// `lists[n]`, jobs that run in order on one unit, laid so that they run on unit `n % units`: the session
+/// gives job `j` to unit `j % units`, so each round has a job a unit, empty where a unit has fewer.
+pub(crate) fn in_rounds(lists: Vec<Vec<Job>>, units: usize) -> Vec<Job> {
+    let units = units.max(1);
+    let mut per_unit: Vec<Vec<Job>> = vec![Vec::new(); units];
+    for (n, jobs) in lists.into_iter().enumerate() {
+        per_unit[n % units].extend(jobs);
+    }
+    let depth = per_unit.iter().map(Vec::len).max().unwrap_or(0);
+    let mut laid: Vec<Job> = vec![Vec::new(); depth * units];
+    for (u, jobs) in per_unit.into_iter().enumerate() {
+        for (r, job) in jobs.into_iter().enumerate() {
+            laid[r * units + u] = job;
+        }
+    }
+    laid
+}
+
+/// The `n`-th FP32 slot from `base`.
+pub(crate) fn slot(base: u64, n: usize) -> u64 {
+    base + n as u64 * TILE_SLOT
+}
+
+/// The tiles of the block of `extent` at `at` of `t`, row-major, read to consecutive slots from `to`.
+/// `what` names the block where it is refused.
+pub(crate) fn read_tiles(
+    t: &DramTensor,
+    at: [usize; 2],
+    extent: [usize; 2],
+    to: u64,
+    what: &str,
+) -> Result<[Entry; 3]> {
+    let block = block_ref(t, at, extent, what)?.encode();
+    let [rows, cols] = extent.map(|x| x.div_ceil(32) as u32);
+    let head = [record::READ_RUN, 0, rows * cols, to as u32, 0, cols, 0, 0];
+    Ok([head, block[0], block[1]])
+}
+
+/// Consecutive slots from `from` written to the tiles of the block of `extent` at `at` of `t`: one tile
+/// row, or whole tile rows as wide as `t`. A write names no width, so a block of several tile rows
+/// narrower than `t` is a run a tile row.
+pub(crate) fn write_tiles(
+    t: &DramTensor,
+    at: [usize; 2],
+    extent: [usize; 2],
+    from: u64,
+    what: &str,
+) -> Result<[Entry; 3]> {
+    let block = block_ref(t, at, extent, what)?.encode();
+    let count = extent[0].div_ceil(32) * extent[1].div_ceil(32);
+    let head = [record::WRITE_RUN, 0, count as u32, from as u32, 0, 0, 0, 0];
+    Ok([head, block[0], block[1]])
+}
+
+/// A `GATHER` that reads a product's `B` alone: its `A` lies in L1 already.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GatherB {
+    /// The slots of `A` and `B`.
+    pub(crate) a: u64,
+    pub(crate) b: u64,
+    /// The product's inner tiles, and `B`'s columns of tiles.
+    pub(crate) inner: usize,
+    pub(crate) cols: usize,
+    /// `B`'s format, and how it is read transposed if it is (`record::GATHER_B_*`).
+    pub(crate) flags: u32,
+}
+
+impl GatherB {
+    /// The record reading `b`. It names an `A` that is never read, `unread`: a tensor of the format of
+    /// `A`'s slot, which the mover checks against it.
+    pub(crate) fn record(self, unread: [Entry; 2], b: [Entry; 2]) -> [Entry; 5] {
+        self.record_from(0, unread, b)
+    }
+
+    /// [`Self::record`] of `B`'s columns of tiles from `first`.
+    pub(crate) fn record_from(self, first: usize, unread: [Entry; 2], b: [Entry; 2]) -> [Entry; 5] {
+        let head = [
+            record::GATHER,
+            (self.inner as u32) << 8 | record::GATHER_A_RESIDENT | self.flags,
+            self.a as u32,
+            self.b as u32,
+            0,
+            1,
+            first as u32,
+            self.cols as u32,
+        ];
+        [head, unread[0], unread[1], b[0], b[1]]
+    }
+}
+
+/// The gather of the `B` of `block` from its columns of tiles from `first`, `A` never named: a
+/// [`ResidentBlock`]'s kernel finds it where it lies.
+pub(crate) fn gather_of_block(
+    block: &ResidentBlock,
+    first: usize,
+    a: [Entry; 2],
+    b: &DramTensor,
+) -> [Entry; 5] {
+    let l1 = |packed: Option<TileFormat>| packed.map_or(L1Format::Fp32, |f| f.l1());
+    let formats = record::gather_a_format(l1(block.route.packed_a()))
+        .expect("supported gather A format")
+        | record::gather_b_format(l1(block.route.packed_b())).expect("supported gather B format");
+    let gather = GatherB {
+        a: 0,
+        b: block.b_at,
+        inner: block.kt,
+        cols: block.cols,
+        flags: formats,
+    };
+    let mut b = b.tensor_ref().encode();
+    if block.b_by_column {
+        b[0][4] |= record::REF_L1_BY_COLUMN;
+    }
+    gather.record_from(first, a, b)
+}
+
+/// The reference of a tile row of `cols` columns of `elem` where `like` lies, for an `A` that a gather
+/// names and never reads ([`GatherB::record`]).
+pub(crate) fn unread_row(like: &DramTensor, cols: usize, elem: Elem) -> [Entry; 2] {
+    let row = DramTensor {
+        placement: like.placement.clone(),
+        rows: 32,
+        cols,
+        elem,
+        pad: std::cell::Cell::new(Pad::Zero),
+    };
+    let mut reference = row.tensor_ref();
+    reference.first = 0;
+    reference.encode()
+}
+
+/// Bytes of one row of one face: what a tile's row is read and written in, two of them a tile.
+const FACE_ROW: u32 = 64;
+
+/// Where the half `half` (16 columns) of row `row` of a tile lies, from the slot's base.
+pub(crate) fn face_row(row: usize, half: usize) -> u64 {
+    TILE_DATA + ((2 * (row / 16) + half) * 1024 + row % 16 * FACE_ROW as usize) as u64
+}
+
+/// Half `half` of row `row` (0..32) of the tile at `tile` read to `to`. `turn` counts such reads: they
+/// take the channel's ports in turn.
+pub(crate) fn read_face_row(
+    tile: DramRange,
+    [row, half]: [usize; 2],
+    turn: usize,
+    to: u64,
+) -> Entry {
+    [
+        op::READ,
+        tile.channel().index() as u32,
+        (turn % tt_isa::dram::PORTS as usize) as u32,
+        (tile.offset() + face_row(row, half)) as u32,
+        to as u32,
+        FACE_ROW,
+        0,
+        0,
+    ]
+}
+
+/// The 64 bytes at `from` written to half `half` of row `row` of the tile at `tile`.
+pub(crate) fn write_face_row(from: u64, tile: DramRange, [row, half]: [usize; 2]) -> Entry {
+    [
+        op::WRITE,
+        tile.channel().index() as u32,
+        0,
+        (tile.offset() + face_row(row, half)) as u32,
+        from as u32,
+        FACE_ROW,
+        0,
+        0,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn named(what: &'static str) -> Job {
+        vec![Step::List {
+            what,
+            entries: Vec::new(),
+        }]
+    }
+
+    fn names(jobs: &[Job]) -> Vec<&'static str> {
+        let name = |job: &Job| match job.first() {
+            Some(Step::List { what, .. }) => what,
+            _ => "",
+        };
+        jobs.iter().map(name).collect()
+    }
+
+    /// Five chains on two units: chain `n`'s jobs in order on unit `n % 2`, the shorter unit's round
+    /// filled with an empty job.
+    #[test]
+    fn a_chain_stays_on_its_unit() {
+        let lists = vec![
+            vec![named("a0"), named("a1")],
+            vec![named("b0")],
+            vec![named("c0")],
+        ];
+        assert_eq!(
+            names(&in_rounds(lists, 2)),
+            ["a0", "b0", "a1", "", "c0", ""]
+        );
+        assert!(in_rounds(Vec::new(), 4).is_empty());
+    }
+
+    #[test]
+    fn a_face_row_is_where_the_tile_has_it() {
+        for row in [0, 15, 16, 31] {
+            for half in [0, 1] {
+                let datum = tt_isa::dm::face_index(row, 16 * half) as u64;
+                assert_eq!(face_row(row, half), TILE_DATA + 4 * datum);
+            }
+        }
+    }
+}

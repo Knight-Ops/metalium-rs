@@ -28,11 +28,12 @@ impl SlotDecoder for CannedSlots {
         tokens: &[i32],
         start: usize,
         last: Option<Pick<'_>>,
-    ) -> Result<Option<i32>, GenerateError> {
+        _: &dyn Fn() -> bool,
+    ) -> Result<Prompted<Option<i32>>, GenerateError> {
         // Long enough for the other requests to arrive.
         std::thread::sleep(std::time::Duration::from_millis(20));
         self.staged.set(start + tokens.len());
-        Ok(last.map(|_| self.reply[0]))
+        Ok(Prompted::All(last.map(|_| self.reply[0])))
     }
     fn commit(&self, _: usize, slot: usize, len: usize) -> Result<(), GenerateError> {
         assert_eq!(len, self.staged.get());
