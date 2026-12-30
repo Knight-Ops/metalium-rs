@@ -4,13 +4,29 @@ use tt_isa::dm::{record, TILE_DATA, TILE_SLOT};
 use tt_isa::format::TileFormat;
 
 use super::k_blocks::k_block_size;
-use super::routed::{holds_a, route_gathers, Routed};
-use crate::matmul::{self, Fidelity, SrcRoute, Staging};
+use super::routed::{holds_a, route_gathers, IndexedJobs, Routed};
+use crate::matmul::{self, Arithmetic, Staging};
 use crate::tensor::alloc::DramAlloc;
 use crate::tensor::error::{Result, TensorError};
 use crate::tensor::layout::Layout;
 use crate::tensor::work::{blocks, Job, Step, Work};
 use crate::tensor::{DramTensor, Elem};
+
+/// What a grouped product ([`crate::session::Session::matmul_grouped`]) is of: `a`'s pages of rows,
+/// each multiplied by the block of `b` (`block` tiles of its columns or rows, `mode`) that the page's
+/// row of `pid` names.
+#[derive(Copy, Clone, Debug)]
+pub struct Grouped<'a> {
+    pub a: &'a DramTensor,
+    pub b: &'a DramTensor,
+    /// I32 `[pages, 1]`.
+    pub pid: &'a DramTensor,
+    pub block: usize,
+    pub mode: Routed,
+    /// The pages that name this block or one past it hold no tokens: they read nothing and their rows
+    /// are undefined, but the last page's (the slot a pick not on the card reads).
+    pub skip: Option<usize>,
+}
 
 /// A **grouped** product (`docs/guide/mixture-of-experts.md`):
 /// `a`'s tile rows are pages, each up to 32 tokens routed to one expert, and page `p` is multiplied
@@ -41,26 +57,14 @@ use crate::tensor::{DramTensor, Elem};
 /// are the tiled product's, so the bits are its own. Face rows also narrow the runs to
 /// [`FACE_ROWS_RUN`] tile columns, the same datums (`K` whole). An FP32 result with `K` whole in
 /// `Dst` only.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn matmul_grouped(
     alloc: &mut DramAlloc,
-    a: &DramTensor,
-    b: &DramTensor,
-    pid: &DramTensor,
-    block: usize,
-    mode: Routed,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    units: usize,
-    idx_slot: u64,
-    out: matmul::Out,
-    skip: Option<usize>,
+    of: &Grouped<'_>,
+    on: IndexedJobs,
     dense: Option<RowsWrite>,
 ) -> Result<Work> {
     let narrow = (dense == Some(RowsWrite::FaceRows)).then_some(FACE_ROWS_RUN);
-    grouped_runs(
-        alloc, a, b, pid, block, mode, route, fidelity, units, idx_slot, out, skip, dense, narrow,
-    )
+    grouped_runs(alloc, of, on, dense, narrow)
 }
 
 /// The most tile columns a run of a grouped product written as face rows
@@ -70,23 +74,27 @@ pub(crate) fn matmul_grouped(
 pub(crate) const FACE_ROWS_RUN: usize = 4;
 
 /// [`matmul_grouped`] with its runs at most `narrow` tile columns wide.
-#[allow(clippy::too_many_arguments)]
 pub(in crate::tensor) fn grouped_runs(
     alloc: &mut DramAlloc,
-    a: &DramTensor,
-    b: &DramTensor,
-    pid: &DramTensor,
-    block: usize,
-    mode: Routed,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    units: usize,
-    idx_slot: u64,
-    out: matmul::Out,
-    skip: Option<usize>,
+    of: &Grouped<'_>,
+    on: IndexedJobs,
     dense: Option<RowsWrite>,
     narrow: Option<usize>,
 ) -> Result<Work> {
+    let &Grouped {
+        a,
+        b,
+        pid,
+        block,
+        mode,
+        skip,
+    } = of;
+    let IndexedJobs {
+        how: Arithmetic { route, fidelity },
+        out,
+        units,
+        slot,
+    } = on;
     let edge = |packed: Option<TileFormat>| packed.map_or(Elem::F32, Elem::Packed);
     a.expect("a grouped matmul", edge(route.packed_a()))?;
     b.expect("a grouped matmul", edge(route.packed_b()))?;
@@ -222,7 +230,7 @@ pub(in crate::tensor) fn grouped_runs(
                 }
                 let skip = skip.filter(|&s| p + 1 < pages || s == bound);
                 let of = [p, block, bound];
-                let page = route_gathers(page, pid, of, mode, idx_slot, skip, by_column)?;
+                let page = route_gathers(page, pid, of, mode, slot, skip, by_column)?;
                 per_unit[page_unit(p, pages, units)].extend(page.into_iter().map(|job| (p, job)));
                 Ok(tile)
             });

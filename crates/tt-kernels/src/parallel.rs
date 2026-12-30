@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread::ScopedJoinHandle;
 
 /// The host's cores, asked once: `available_parallelism` reads the cgroup's CPU quota files on
@@ -84,6 +84,21 @@ pub(crate) fn par_queue<T: Sync, R: Send>(
     done.into_iter().map(|(_, r)| r).collect()
 }
 
+/// `f` given each of `items` to keep, each thread taking the next one left: for work that writes where
+/// its item says and has no result.
+pub(crate) fn par_take<T: Send>(items: Vec<T>, threads: usize, f: impl Fn(T) + Sync) {
+    if threads <= 1 {
+        return items.into_iter().for_each(f);
+    }
+    let left = Mutex::new(items.into_iter());
+    // Its own function: the lock is given back before the item is worked on.
+    let next = || left.lock().unwrap_or_else(PoisonError::into_inner).next();
+    let take = || std::iter::from_fn(next).for_each(&f);
+    std::thread::scope(|scope| {
+        join((0..threads).map(|_| scope.spawn(take)).collect());
+    });
+}
+
 /// What each thread returned, in the order they were spawned.
 fn join<R>(threads: Vec<ScopedJoinHandle<'_, R>>) -> Vec<R> {
     let threads = threads.into_iter();
@@ -119,6 +134,30 @@ mod tests {
                 let (least, most) = (sizes.clone().min(), sizes.max());
                 assert!(most.unwrap() - least.unwrap() <= 1, "{what}: even");
             }
+        }
+    }
+
+    /// Each item waits until another is worked on: one after another, none ever would be.
+    #[test]
+    fn items_to_keep_are_worked_on_at_once() {
+        let (at_once, both) = (Mutex::new(0), std::sync::Condvar::new());
+        let met = AtomicUsize::new(0);
+        par_take(vec![(); 2], 2, |()| {
+            *at_once.lock().unwrap() += 1;
+            both.notify_all();
+            let long = std::time::Duration::from_secs(10);
+            let n = at_once.lock().unwrap();
+            let (n, _) = both.wait_timeout_while(n, long, |n| *n < 2).unwrap();
+            met.fetch_add(usize::from(*n == 2), Ordering::Relaxed);
+        });
+        assert_eq!(met.into_inner(), 2);
+        for threads in [0, 1, 3] {
+            let sum = AtomicUsize::new(0);
+            let add = |i| {
+                sum.fetch_add(i, Ordering::Relaxed);
+            };
+            par_take((0..100).collect(), threads, add);
+            assert_eq!(sum.into_inner(), 4950, "{threads} threads");
         }
     }
 

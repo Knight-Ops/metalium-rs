@@ -27,7 +27,7 @@ use tt_kernels::matmul::Fidelity;
 use tt_kernels::moe_fused::{probe_moe_fused, MoeFault};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
-use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Layout, Routed, TensorError};
+use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Grouped, Layout, Routed, TensorError};
 use tt_models::moe::{
     routed_experts_swiglu, set_grouped_rows, DenseExperts, ExpertLayout, Routing,
 };
@@ -228,16 +228,18 @@ fn check_session_case(
         let d_fused = runs_again(s, "the experts", |s| {
             s.moe_grouped_fused(
                 &x,
-                &page_rows,
-                &wp,
-                &gate,
-                &up,
-                &down,
-                &pages.page_ids,
-                block,
+                tt_kernels::moe_fused::Experts {
+                    page_rows: &page_rows,
+                    wp: &wp,
+                    pid: &pages.page_ids,
+                    gate: &gate,
+                    up: &up,
+                    down: &down,
+                    block,
+                    skip,
+                },
                 Fidelity::HiFi4,
                 c.h_elem,
-                skip,
             )
             .unwrap()
         });
@@ -254,27 +256,31 @@ fn check_session_case(
         // --- Unfused oracle ---
         let xp = s.select_rows(&x, &pages.page_rows).unwrap();
         let g = s
-            .matmul_grouped_skipping(
-                &xp,
-                &gate,
-                &pages.page_ids,
-                block,
-                Routed::Columns,
+            .matmul_grouped(
+                &Grouped {
+                    a: &xp,
+                    b: &gate,
+                    pid: &pages.page_ids,
+                    block,
+                    mode: Routed::Columns,
+                    skip,
+                },
                 Fidelity::HiFi4,
                 Elem::F32,
-                skip,
             )
             .unwrap();
         let u = s
-            .matmul_grouped_skipping(
-                &xp,
-                &up,
-                &pages.page_ids,
-                block,
-                Routed::Columns,
+            .matmul_grouped(
+                &Grouped {
+                    a: &xp,
+                    b: &up,
+                    pid: &pages.page_ids,
+                    block,
+                    mode: Routed::Columns,
+                    skip,
+                },
                 Fidelity::HiFi4,
                 Elem::F32,
-                skip,
             )
             .unwrap();
         let su = s
@@ -334,13 +340,15 @@ fn check_session_case(
         };
         let d_ref = s
             .matmul_grouped_dense(
-                &h,
-                &down,
-                &pages.page_ids,
-                block,
-                Routed::Rows,
+                &Grouped {
+                    a: &h,
+                    b: &down,
+                    pid: &pages.page_ids,
+                    block,
+                    mode: Routed::Rows,
+                    skip,
+                },
                 Fidelity::HiFi4,
-                skip,
             )
             .unwrap();
         let y_ref = s.combine_dense(&d_ref, &pages.slot_of).unwrap();
@@ -489,16 +497,18 @@ fn fused_moe_negative_controls_and_overflow() {
         let err = s
             .moe_grouped_fused(
                 &x,
-                &pr,
-                &wp,
-                &g,
-                &u,
-                &d,
-                &pid,
-                ff / 32,
+                tt_kernels::moe_fused::Experts {
+                    page_rows: &pr,
+                    wp: &wp,
+                    pid: &pid,
+                    gate: &g,
+                    up: &u,
+                    down: &d,
+                    block: ff / 32,
+                    skip: None,
+                },
                 Fidelity::HiFi4,
                 Elem::F32,
-                None,
             )
             .expect_err("oversized shape must refuse");
         assert!(

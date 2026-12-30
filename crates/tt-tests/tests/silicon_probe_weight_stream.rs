@@ -98,7 +98,7 @@ fn weight_stream_products() {
                 let b = s.store_bfp(&w, BfpFormat::of(stored).unwrap()).unwrap();
                 s.free(w).unwrap();
                 let product = |s: &mut Session<tt_kmd::Kmd>| {
-                    s.matmul_dram_as(&a, false, &b, false, SrcRoute::Tf32FromFp32, Fidelity::HiFi2, BUDGET, Elem::F32)
+                    s.matmul_dram_as(&a, &b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi2), BUDGET, Elem::F32)
                         .unwrap()
                 };
                 let c = product(&mut s);
@@ -117,7 +117,7 @@ fn weight_stream_products() {
             if auto {
                 let run = |s: &mut Session<tt_kmd::Kmd>| {
                     let route = SrcRoute::Tf32FromFp32;
-                    s.matmul_dram_as(a, false, b, false, route, Fidelity::HiFi2, BUDGET, Elem::F32)
+                    s.matmul_dram_as(a, b, (route, Fidelity::HiFi2), BUDGET, Elem::F32)
                         .unwrap()
                 };
                 s.set_weight_stream(true);
@@ -288,11 +288,8 @@ fn what_bounds_a_stream() {
                 let c = s
                     .matmul_dram_as(
                         &a,
-                        false,
                         &b,
-                        false,
-                        SrcRoute::Tf32FromFp32,
-                        Fidelity::HiFi2,
+                        (SrcRoute::Tf32FromFp32, Fidelity::HiFi2),
                         BUDGET,
                         Elem::F32,
                     )

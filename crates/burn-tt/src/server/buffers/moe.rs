@@ -6,7 +6,7 @@ use crate::server::engine::MoeOps;
 use crate::server::{BufferId, DramBuffers, GroupedFilter};
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::Session;
-use tt_kernels::tensor::Elem;
+use tt_kernels::tensor::{Elem, Grouped, Routes};
 
 impl DramBuffers {
     #[allow(clippy::too_many_arguments)]
@@ -27,7 +27,19 @@ impl DramBuffers {
             self.get(ids)?.clone(),
         );
         let c = s
-            .matmul_routed(&ta, &tb, &ti, row_k, block, mode, fidelity, Elem::F32)
+            .matmul_routed(
+                &ta,
+                &tb,
+                &Routes {
+                    ids: &ti,
+                    row: row_k[0],
+                    k: row_k[1],
+                    block,
+                    mode,
+                },
+                fidelity,
+                Elem::F32,
+            )
             .map_err(TtError::from)?;
         Ok(self.insert(c))
     }
@@ -51,7 +63,19 @@ impl DramBuffers {
             .collect::<Result<Vec<_>, _>>()?;
         let refs: Vec<&tt_kernels::tensor::DramTensor> = tbs.iter().collect();
         let cs = s
-            .matmul_routed_many(&ta, &refs, &ti, row_k, block, mode, fidelity, Elem::F32)
+            .matmul_routed_many(
+                &ta,
+                &refs,
+                &Routes {
+                    ids: &ti,
+                    row: row_k[0],
+                    k: row_k[1],
+                    block,
+                    mode,
+                },
+                fidelity,
+                Elem::F32,
+            )
             .map_err(TtError::from)?;
         Ok(cs.into_iter().map(|c| self.insert(c)).collect())
     }
@@ -134,7 +158,18 @@ impl DramBuffers {
             self.get(pid)?.clone(),
         );
         let c = s
-            .matmul_grouped_skipping(&ta, &tb, &tp, block, mode, fidelity, Elem::F32, skip)
+            .matmul_grouped(
+                &Grouped {
+                    a: &ta,
+                    b: &tb,
+                    pid: &tp,
+                    block,
+                    mode,
+                    skip,
+                },
+                fidelity,
+                Elem::F32,
+            )
             .map_err(TtError::from)?;
         Ok(self.insert(c))
     }
@@ -157,7 +192,17 @@ impl DramBuffers {
             self.get(pid)?.clone(),
         );
         let dense = s
-            .matmul_grouped_dense(&ta, &tb, &tp, block, mode, fidelity, skip)
+            .matmul_grouped_dense(
+                &Grouped {
+                    a: &ta,
+                    b: &tb,
+                    pid: &tp,
+                    block,
+                    mode,
+                    skip,
+                },
+                fidelity,
+            )
             .map_err(TtError::from)?;
         Ok(self.insert(dense.into_slots()))
     }
@@ -190,7 +235,19 @@ impl DramBuffers {
         let h_elem = if h_bf16 { Elem::BF16 } else { Elem::F32 };
         let dense = s
             .moe_grouped_fused(
-                &tx, &tpr, &twp, &tg, &tu, &td, &tp, block, fidelity, h_elem, skip,
+                &tx,
+                tt_kernels::moe_fused::Experts {
+                    page_rows: &tpr,
+                    wp: &twp,
+                    pid: &tp,
+                    gate: &tg,
+                    up: &tu,
+                    down: &td,
+                    block,
+                    skip,
+                },
+                fidelity,
+                h_elem,
             )
             .map_err(TtError::from)?;
         Ok(self.insert(dense.into_slots()))

@@ -1,8 +1,6 @@
 //! What a trace's replay leaves of the cache, kept once and put back whole.
 
-use std::collections::HashMap;
-
-use super::{CacheStats, ProgramCache};
+use super::{CacheStats, ProgramCache, Resident};
 use crate::free_list::IntervalFreeList;
 
 /// What one replay of a segmented trace does to a cache that the same trace's last replay left, with
@@ -229,26 +227,64 @@ impl ProgramCache {
     /// this cache last used it.
     pub fn transit(&mut self, t: &Transition, with: u64) {
         assert_eq!(self.key(with), t.from, "a transition from another cache");
-        let before: HashMap<u64, u64> = self.resident.iter().map(|r| (r.at, r.last_use)).collect();
-        let mut end = ProgramCache {
-            log: None,
-            least_used: Vec::new(),
-            ..t.end.clone()
-        };
-        for r in &mut end.resident {
-            r.last_use = match r.last_use > t.start {
-                true => self.clock + (r.last_use - t.start),
-                // Untouched, so resident before at the same fingerprint; a wrong record may name
-                // what was not, which the check against the walk tells.
-                false => before.get(&r.at).copied().unwrap_or_default(),
-            };
+        // Named one by one: a field of the cache that is not said here does not compile.
+        let ProgramCache {
+            region,
+            free,
+            resident,
+            by_hash,
+            clock,
+            stats: _,
+            clears,
+            changes: _,
+            edits: _,
+            idle,
+            any_protected,
+            log: _,
+            fenced,
+            reserving,
+            any_reserved,
+            least_used: _,
+        } = &t.end;
+        let resident: Vec<Resident> = resident
+            .iter()
+            .map(|r| Resident {
+                last_use: match r.last_use > t.start {
+                    true => self.clock + (r.last_use - t.start),
+                    // Untouched, so resident before at the same fingerprint; a wrong record may name
+                    // what was not, which the check against the walk tells.
+                    false => self.last_use(r.hash, r.at).unwrap_or_default(),
+                },
+                ..r.clone()
+            })
+            .collect();
+        self.resident = resident;
+        // In place: the two caches have most of their programs in common.
+        self.by_hash.retain(|hash, _| by_hash.contains_key(hash));
+        for (&hash, at) in by_hash {
+            self.by_hash.entry(hash).or_default().clone_from(at);
         }
-        end.clock = self.clock + (t.end.clock - t.start);
-        end.changes = self.changes + t.changes;
-        end.edits = self.edits + t.edits;
-        end.stats = self.stats;
-        end.stats.add(t.stats);
-        *self = end;
+        self.region = *region;
+        self.free.clone_from(free);
+        self.fenced.clone_from(fenced);
+        self.clock += clock - t.start;
+        self.changes += t.changes;
+        self.edits += t.edits;
+        self.stats.add(t.stats);
+        self.clears = *clears;
+        self.idle = *idle;
+        self.any_protected = *any_protected;
+        self.reserving = *reserving;
+        self.any_reserved = *any_reserved;
+        self.log = None;
+        self.least_used.clear();
+    }
+
+    /// When the program of `hash` at `at` was last used, if it is resident.
+    fn last_use(&self, hash: u64, at: u64) -> Option<u64> {
+        let same = self.by_hash.get(&hash)?;
+        let mut same = same.iter().map(|&i| &self.resident[i]);
+        same.find(|r| r.at == at).map(|r| r.last_use)
     }
 
     /// Everything placement reads, hashed: the region, the free ranges and fences, the clears, the

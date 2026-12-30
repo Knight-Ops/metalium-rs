@@ -3,7 +3,7 @@
 use tt_device::Transport;
 
 use crate::attention::{Operands, Rows, RowsJobs};
-use crate::matmul::{Fidelity, SrcRoute};
+use crate::matmul::Fidelity;
 use crate::session::submit::tiles_of;
 use crate::session::{Session, RESET_BUDGET};
 use crate::tensor::{self, DramTensor, TensorError};
@@ -58,53 +58,12 @@ impl<T: Transport> Session<T> {
         self.execute_on(work, units, budget)
     }
 
-    /// [`Session::attention_rows`], its arguments one by one (`burn-tt`'s card server).
-    #[allow(clippy::too_many_arguments)]
-    pub fn attention_rows_with(
-        &mut self,
-        q: &DramTensor,
-        k: &DramTensor,
-        v: &DramTensor,
-        mask: &DramTensor,
-        items: &[crate::attention::Item],
-        place: crate::attention::Placement,
-        dims: [usize; 4],
-        scale: f32,
-        route: SrcRoute,
-        fidelity: Fidelity,
-        budget: u64,
-        sinks: Option<crate::attention::Sinks<'_>>,
-    ) -> Result<DramTensor, TensorError> {
-        let asked = Rows {
-            of: Operands { q, k, v, mask },
-            items,
-            place,
-            dims,
-            scale,
-            how: (route, fidelity).into(),
-            sinks,
-        };
-        self.attention_rows(&asked, budget)
-    }
-
     /// A flash-style attention's block part (`attention::attention_partials`): each item a key/value
     /// head's query rows against one block of keys, its `o_b`, `m_b` and `l_b` written as
     /// `attention::PARTIALS_EXTRA` documents, the blocks spread over the grid.
-    #[allow(clippy::too_many_arguments)]
     pub fn attention_partials(
         &mut self,
-        q: &DramTensor,
-        k: &DramTensor,
-        v: &DramTensor,
-        mask: &DramTensor,
-        bias: &DramTensor,
-        items: &[crate::attention::BlockItem],
-        index: Option<(&DramTensor, usize)>,
-        dims: [usize; 4],
-        layout: [usize; 2],
-        rows: usize,
-        scale: f32,
-        fidelity: Fidelity,
+        asked: &crate::attention::Partials<'_>,
         budget: u64,
     ) -> Result<DramTensor, TensorError> {
         if !self.settings.unpack_transposed_b {
@@ -113,23 +72,12 @@ impl<T: Transport> Session<T> {
                     .into(),
             ));
         }
-        let [_, d, lb, dv] = dims;
-        let work = items.len() * (d / 32 + dv / 32) * lb.div_ceil(32);
-        let units = self.spread_for(work).min(items.len()).max(1);
-        let work = self.dram_state().and_then(|s| {
-            let asked = crate::attention::Partials {
-                of: Operands { q, k, v, mask },
-                bias,
-                items,
-                index,
-                dims,
-                heads: layout,
-                rows,
-                scale,
-                fidelity,
-            };
-            crate::attention::attention_partials(&mut s.alloc, &asked, units)
-        });
+        let [_, d, lb, dv] = asked.dims;
+        let work = asked.items.len() * (d / 32 + dv / 32) * lb.div_ceil(32);
+        let units = self.spread_for(work).min(asked.items.len()).max(1);
+        let work = self
+            .dram_state()
+            .and_then(|s| crate::attention::attention_partials(&mut s.alloc, asked, units));
         let out = self.execute_on(work?, units, budget)?;
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
@@ -187,18 +135,12 @@ impl<T: Transport> Session<T> {
 
     /// A flash-style attention's whole rows as one op (`attention::attention_online`): each chain's
     /// heads against its blocks in order on one unit, the running state in L1, `O / L` written.
-    #[allow(clippy::too_many_arguments)]
     pub fn attention_online(
         &mut self,
-        q: &DramTensor,
-        k: &DramTensor,
-        v: &DramTensor,
-        mask: &DramTensor,
+        of: Operands<'_>,
         chains: &[crate::attention::OnlineChain],
-        dims: [usize; 3],
         rows: usize,
-        scale: f32,
-        fidelity: Fidelity,
+        heads: &crate::attention::OnlineHeads,
         budget: u64,
     ) -> Result<DramTensor, TensorError> {
         if !self.settings.unpack_transposed_b {
@@ -207,7 +149,7 @@ impl<T: Transport> Session<T> {
                     .into(),
             ));
         }
-        let [d, lb, dv] = dims;
+        let [d, lb, dv] = heads.dims;
         let blocks: usize = chains.iter().map(|c| c.blocks.len() * c.q.len()).sum();
         let work = blocks * (d / 32 + dv / 32) * lb.div_ceil(32);
         let units = self.spread_for(work).min(chains.len()).max(1);
@@ -261,19 +203,14 @@ impl<T: Transport> Session<T> {
                 crate::attention::online_partial_cols(dv),
             )?),
         };
-        let heads = crate::attention::OnlineHeads {
-            dims,
-            scale,
-            fidelity,
-        };
         let result = (|| {
             let work = self.dram_state().and_then(|s| {
                 crate::attention::attention_online(
                     &mut s.alloc,
-                    Operands { q, k, v, mask },
+                    of,
                     &chains,
                     partials.as_ref(),
-                    &heads,
+                    heads,
                     rows,
                     units,
                 )
@@ -286,8 +223,8 @@ impl<T: Transport> Session<T> {
                     &out,
                     &merges,
                     g,
-                    k.elem,
-                    &heads,
+                    of.k.elem,
+                    heads,
                     merge_units,
                 )
                 .and_then(|(jobs, desc)| self.submit_jobs_on(jobs, desc, merge_units, budget));
@@ -311,19 +248,21 @@ impl<T: Transport> Session<T> {
     /// blocks cut into as many pieces as that leaves units for
     /// (`attention_bounded::cut`) and the pieces added up by a second op. Blocks longer than the arena
     /// holds now are cut first (`attention_bounded::shortened`).
-    #[allow(clippy::too_many_arguments)]
     pub fn attention_bounded(
         &mut self,
         q: &DramTensor,
         segments: &[crate::attention_bounded::Segment<'_>],
         chains: &[crate::attention_bounded::Chain],
-        dims: [usize; 3],
+        heads: &crate::attention::OnlineHeads,
         out_dims: [usize; 2],
-        scale: f32,
-        fidelity: Fidelity,
         budget: u64,
     ) -> Result<DramTensor, TensorError> {
         use crate::attention_bounded as bounded;
+        let &crate::attention::OnlineHeads {
+            dims,
+            scale,
+            fidelity,
+        } = heads;
         let [d, _, dv] = dims;
         let shorter = segments
             .first()

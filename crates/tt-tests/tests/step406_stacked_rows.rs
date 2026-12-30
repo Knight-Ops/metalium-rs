@@ -154,16 +154,7 @@ fn a_product_of_stacked_rows_is_the_product_bit_for_bit() {
                 tensor::probe_stack_shift(shifted);
                 let read = tensor::stacks_read();
                 let y = s
-                    .matmul_dram_as(
-                        &a,
-                        false,
-                        &b,
-                        false,
-                        route,
-                        Fidelity::HiFi2,
-                        BUDGET * 40,
-                        out,
-                    )
+                    .matmul_dram_as(&a, &b, (route, Fidelity::HiFi2), BUDGET * 40, out)
                     .unwrap();
                 let v = download(s, &y);
                 s.free(y).unwrap();
@@ -172,16 +163,7 @@ fn a_product_of_stacked_rows_is_the_product_bit_for_bit() {
                 let zeros = vec![0u32; rows * k];
                 s.begin_trace().unwrap();
                 let y = s
-                    .matmul_dram_as(
-                        &a,
-                        false,
-                        &b,
-                        false,
-                        route,
-                        Fidelity::HiFi2,
-                        BUDGET * 40,
-                        out,
-                    )
+                    .matmul_dram_as(&a, &b, (route, Fidelity::HiFi2), BUDGET * 40, out)
                     .unwrap();
                 let id = s.end_trace().unwrap();
                 let bits = |v: Vec<f32>| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
@@ -249,16 +231,7 @@ fn a_result_s_own_stack_is_what_its_product_reads() {
                 }
             };
             let out = s
-                .matmul_dram_as(
-                    &a,
-                    false,
-                    &b,
-                    false,
-                    route,
-                    Fidelity::HiFi2,
-                    BUDGET * 40,
-                    Elem::BF16,
-                )
+                .matmul_dram_as(&a, &b, (route, Fidelity::HiFi2), BUDGET * 40, Elem::BF16)
                 .unwrap();
             tensor::probe_stack_shift(false);
             assert_eq!(tensor::stacks_read() - read, u64::from(stacked));

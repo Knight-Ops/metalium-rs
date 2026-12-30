@@ -138,7 +138,14 @@ fn check<T: tt_device::Transport>(
         .zip(b.blocks.iter().copied())
         .collect();
     let out = s
-        .matmul_dram_batched(&da, &db, &items, [m, k, n], ROUTE, Fidelity::HiFi4, BUDGET)
+        .matmul_dram_batched(
+            &da,
+            &db,
+            &items,
+            [m, k, n],
+            (ROUTE, Fidelity::HiFi4).into(),
+            BUDGET,
+        )
         .unwrap_or_else(|e| panic!("{what}: {e}"));
     assert_eq!([out.rows, out.cols], [items.len() * m, n], "{what}");
     let got = s.download(&out).unwrap();
@@ -336,7 +343,14 @@ fn padding_off_k_is_used_as_it_is() {
             let run = |s: &mut Session<_>, a: &tt_kernels::tensor::DramTensor| {
                 let before = s.host_times().ops;
                 let out = s
-                    .matmul_dram_batched(a, &kk, &items, [1, dk, t], ROUTE, Fidelity::HiFi4, BUDGET)
+                    .matmul_dram_batched(
+                        a,
+                        &kk,
+                        &items,
+                        [1, dk, t],
+                        (ROUTE, Fidelity::HiFi4).into(),
+                        BUDGET,
+                    )
                     .unwrap();
                 let ops = s.host_times().ops - before;
                 let v = s.download(&out).unwrap();

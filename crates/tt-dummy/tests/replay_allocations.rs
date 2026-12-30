@@ -133,7 +133,7 @@ fn trace(s: &mut Session<Uncounted>, x: &DramTensor, ops: Ops) -> (TraceId, Dram
 }
 
 /// A replay copies none of the lists its trace keeps for each unit (its stream's calls, its programs and
-/// the reads that put them back): a list enqueued is one allocation, its words as bytes.
+/// the reads that put them back), and a list enqueued is written from bytes its mover keeps.
 #[test]
 fn a_replay_copies_no_list_of_its_trace() {
     // The check walks every replay beside its record, on copies of the caches.
@@ -187,9 +187,10 @@ fn a_replay_copies_no_list_of_its_trace() {
 
     let found = format!("{units} units: alone {alone:?}, in turns {turns:?}, kept {kept:?}");
     eprintln!("{found}");
-    // Its `CALL` a unit. In turns, also the cache each unit's record is put back in, whose size is
-    // the programs'; kept, the list that puts its first programs back and the free ranges it leaves.
-    assert!(alone.iter().all(|&n| n <= 2 * units), "{found}");
-    assert!(kept.last().is_some_and(|&n| n <= 5 * units), "{found}");
+    // None on any unit. Kept, the fences and free ranges each unit's cache is left with; in turns, what
+    // finds the unit's record and puts its cache as that leaves it, whatever the programs it holds.
+    assert!(alone.iter().all(|&n| n < units), "{found}");
+    assert!(kept.last().is_some_and(|&n| n <= 3 * units), "{found}");
+    assert!(turns[8..].iter().all(|&n| n <= 13 * units), "{found}");
     assert_eq!(turns[10..], turns[8..10], "{found}");
 }

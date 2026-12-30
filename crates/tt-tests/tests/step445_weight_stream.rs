@@ -198,16 +198,7 @@ fn check<T: tt_device::Transport>(
     what: &str,
 ) {
     let want = s
-        .matmul_dram_as(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            fidelity,
-            BUDGET * 40,
-            out,
-        )
+        .matmul_dram_as(a, b, (SrcRoute::Tf32FromFp32, fidelity), BUDGET * 40, out)
         .unwrap();
     let got = runs_again(s, what, |s| {
         s.matmul_weight_stream(a, b, shape, fidelity, out, feed, BUDGET * 40)
@@ -370,11 +361,8 @@ fn captured(cases: &[([usize; 3], Elem, TileFormat)]) {
                 let c = s
                     .matmul_dram_as(
                         &a,
-                        false,
                         &b,
-                        false,
-                        SrcRoute::Tf32FromFp32,
-                        Fidelity::HiFi2,
+                        (SrcRoute::Tf32FromFp32, Fidelity::HiFi2),
                         BUDGET,
                         out,
                     )
@@ -457,11 +445,8 @@ fn a_bfp8_result_is_the_f32_products_values_packed() {
                 let c = s
                     .matmul_dram_as(
                         &a,
-                        false,
                         &b,
-                        false,
-                        SrcRoute::Tf32FromFp32,
-                        Fidelity::HiFi2,
+                        (SrcRoute::Tf32FromFp32, Fidelity::HiFi2),
                         BUDGET,
                         out,
                     )
@@ -543,17 +528,8 @@ fn streams_among_ops_without_barriers_between_them_replay_bit_for_bit() {
             s.begin_trace().unwrap();
             let product = |s: &mut Session<_>, b: &DramTensor| {
                 let route = SrcRoute::Tf32FromFp32;
-                s.matmul_dram_as(
-                    &a,
-                    false,
-                    b,
-                    false,
-                    route,
-                    Fidelity::HiFi2,
-                    BUDGET,
-                    Elem::F32,
-                )
-                .unwrap()
+                s.matmul_dram_as(&a, b, (route, Fidelity::HiFi2), BUDGET, Elem::F32)
+                    .unwrap()
             };
             let op = |s: &mut Session<_>, kind: u32| {
                 let op = Eltwise {

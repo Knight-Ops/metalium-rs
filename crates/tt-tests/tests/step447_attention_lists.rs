@@ -99,10 +99,12 @@ fn a_long_attention_s_lists_stay_short() {
                 &q,
                 &segments,
                 &chains,
-                [D, lb, D],
+                &tt_kernels::attention::OnlineHeads {
+                    dims: [D, lb, D],
+                    scale: 1.0,
+                    fidelity: Fidelity::HiFi2,
+                },
                 [ROWS, HEADS * D],
-                1.0,
-                Fidelity::HiFi2,
                 u64::MAX,
             )
             .unwrap();
@@ -213,10 +215,12 @@ fn only_a_chunk_exponentiates_as_it_packs() {
                 &q,
                 &segments,
                 &chains,
-                [D, lb, D],
+                &tt_kernels::attention::OnlineHeads {
+                    dims: [D, lb, D],
+                    scale: 1.0,
+                    fidelity: Fidelity::HiFi2,
+                },
                 [len, D],
-                1.0,
-                Fidelity::HiFi2,
                 u64::MAX,
             )
             .unwrap();

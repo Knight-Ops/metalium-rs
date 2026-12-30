@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tt_device::{Device, Transport};
 
 use super::counters::Counters;
-use super::host_dma::{copy_words_le, HOST_DMA_STAGING};
+use super::host_dma::copy_words_le;
 use super::probes::{
     checking_replay_records, replay_walk, PROBE_CORRUPT_STORE, PROBE_SKIP_RESTORE,
     PROBE_WRONG_RECORDS,
@@ -172,19 +172,17 @@ impl<T: Transport> Session<T> {
         let pieces = self.place_pieces(u, end, &cuts)?;
         let corrupt = PROBE_CORRUPT_STORE.load(std::sync::atomic::Ordering::Relaxed);
         let mut reads = Vec::with_capacity(programs.len());
-        let mut failed: Option<TensorError> = None;
         let mut next = 0;
-        for (p, start, e) in &pieces {
-            let range = p.region().expect("a one-channel placement");
-            let (channel, base) = (range.channel().index() as u32, range.offset());
-            let len = range.len() as usize;
+        for piece in &pieces {
+            let (channel, base) = (piece.channel(), piece.range.offset());
+            let len = piece.range.len() as usize;
             let written = crate::startup::span(crate::startup::Stage::ProgramWrite);
             written.bytes(len as u64);
             let mut encode_piece = |dst: &mut [u8]| {
                 let mut filled = 0usize;
-                while next < programs.len() && offsets[next] < *e {
+                while next < programs.len() && offsets[next] < piece.holds.end {
                     let (at, words, _) = &programs[next];
-                    let o = (offsets[next] - start) as usize;
+                    let o = (offsets[next] - piece.holds.start) as usize;
                     if !corrupt {
                         dst[filled..o].fill(0);
                         let nbytes = 4 * words.len();
@@ -205,48 +203,14 @@ impl<T: Transport> Session<T> {
                 }
                 dst[filled..len].fill(0);
             };
-            let dma = len <= HOST_DMA_STAGING && self.staging().is_some();
-            let wrote: Result<(), TensorError> = if dma {
-                (|| {
-                    if self.staging.wraps(len) {
-                        // The ring wraps: what is encoded in it goes first.
-                        self.flush_trace_writes(pending)?;
-                    }
-                    let host = self.fill_staging(len, &mut encode_piece)?;
-                    pending.runs.push(tensor::HostBytes {
-                        channel,
-                        offset: base,
-                        len: len as u64,
-                        host,
-                    });
-                    pending.placements.push(p.clone());
-                    Ok(())
-                })()
-            } else {
-                let mut bytes = vec![0u8; len];
-                encode_piece(&mut bytes);
-                let Session { dev, dram, .. } = self;
-                let d = dram.as_mut().expect("placed above");
-                dev.dram_write(&d.w4, range, &bytes).map_err(Into::into)
-            };
+            let wrote = self.store_piece(piece, &mut encode_piece, pending);
             drop(written);
-            if let Err(err) = wrote {
-                failed = Some(err);
-                break;
+            if let Err(e) = wrote {
+                self.undo_store(pieces.iter().map(|p| &p.region));
+                return Err(e);
             }
         }
-        if let Some(e) = failed {
-            if self.staging.busy {
-                let _ = self.sync();
-            }
-            if let Ok(d) = self.dram_state() {
-                for (p, ..) in &pieces {
-                    d.alloc.free(p);
-                }
-            }
-            return Err(e);
-        }
-        Ok((pieces.into_iter().map(|(p, ..)| p).collect(), reads))
+        Ok((pieces.into_iter().map(|p| p.region).collect(), reads))
     }
 
     /// Unit `u`'s share of a program-segmented capture (`trace::UnitCapture::program_segments`)
@@ -280,45 +244,19 @@ impl<T: Transport> Session<T> {
             i += n;
         }
         let checked: Vec<[u32; 8]> = copies.iter().map(|&k| copy_reads[k as usize]).collect();
-        let check = match checked.is_empty() {
-            true => Ok(()),
-            false => checked
-                .chunks(tt_isa::dm::LIST_MAX as usize)
-                .try_for_each(|list| {
-                    self.units[u]
-                        .mover
-                        .as_ref()
-                        .expect("a captured unit's mover")
-                        .check_program_restore(list)
-                })
-                .map_err(TensorError::from),
-        };
+        let check = self.units[u].check_restore(&checked);
         let stored = check.and_then(|()| self.store_stream(u, uc, generations, pending));
         let mut t = match stored {
             Ok(t) => t,
             Err(e) => {
-                if self.staging.busy {
-                    let _ = self.sync();
-                }
-                if let Ok(d) = self.dram_state() {
-                    for p in &region {
-                        d.alloc.free(p);
-                    }
-                }
+                self.undo_store(&region);
                 return Err(e);
             }
         };
         t.program_store = region;
         if self.settings.mover_restore {
             if let Err(e) = self.store_restores(u, start_reads, &mut t, pending) {
-                if self.staging.busy {
-                    let _ = self.sync();
-                }
-                if let Ok(d) = self.dram_state() {
-                    for p in t.stream.iter().chain(&t.program_store) {
-                        d.alloc.free(p);
-                    }
-                }
+                self.undo_store(t.stream.iter().chain(&t.program_store));
                 return Err(e);
             }
         }
@@ -343,11 +281,7 @@ impl<T: Transport> Session<T> {
         if !trace::stored_restores_pay(reads.len(), reads.len()) {
             return Ok(());
         }
-        let mover = self.units[u].mover.as_ref();
-        let mover = mover.expect("a captured unit's mover");
-        for list in reads.chunks(tt_isa::dm::LIST_MAX as usize) {
-            mover.check_program_restore(list)?;
-        }
+        self.units[u].check_restore(reads)?;
         let list = trace::UnitCapture {
             stream: reads.to_vec(),
             ..Default::default()

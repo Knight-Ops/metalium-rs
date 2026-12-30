@@ -66,24 +66,19 @@ impl<T: Transport> Session<T> {
     /// arithmetic) -- each output tile rounded once its `K` chain is done, by the compress's
     /// quantize, and packed as BF16, bit for bit `bf16_from_f32` of the F32 product
     /// (`tile_op::matmul()`). A BF16 result has no K-blocked schedule and no packed twin.
-    #[allow(clippy::too_many_arguments)]
-    pub fn matmul_dram_as(
+    pub fn matmul_dram_as<'a>(
         &mut self,
-        a: &DramTensor,
-        a_transposed: bool,
-        b: &DramTensor,
-        b_transposed: bool,
-        route: SrcRoute,
-        fidelity: Fidelity,
+        a: impl Into<Operand<'a>>,
+        b: impl Into<Operand<'a>>,
+        how: impl Into<Arithmetic>,
         budget: u64,
         out_elem: tensor::Elem,
     ) -> Result<DramTensor, TensorError> {
-        let product = Product::new(
-            Operand::new(a, a_transposed),
-            Operand::new(b, b_transposed),
-            (route, fidelity),
-        );
-        self.product(product, budget, Destination::fresh(out_elem))
+        self.product(
+            Product::new(a, b, how),
+            budget,
+            Destination::fresh(out_elem),
+        )
     }
 
     /// A product whose partials stay in `Dst`, its weight streamed past resident strips of `A`
@@ -374,13 +369,11 @@ impl<T: Transport> Session<T> {
     /// (`[m, 2 np]`, half 0 at column 0 and half 1 at `np`, `n` rounded up to a tile column, as a
     /// tensor-parallel card's destination lies), then the halves added, half 0 first, and rounded
     /// once at the pack to `out` ([`Session::halves_sum_as`]). Anything else is refused by name.
-    #[allow(clippy::too_many_arguments)]
     pub fn matmul_dram_halves_as(
         &mut self,
         a: &DramTensor,
         halves: [&DramTensor; 2],
-        route: SrcRoute,
-        fidelity: Fidelity,
+        how: Arithmetic,
         budget: u64,
         out: tensor::Elem,
     ) -> Result<DramTensor, TensorError> {
@@ -402,7 +395,7 @@ impl<T: Transport> Session<T> {
         let made = (|| {
             for (c, half) in halves.into_iter().enumerate() {
                 let into = partials.run_view(c * np, m, n)?;
-                self.matmul_dram_half_into(a, c * h, half, (route, fidelity), budget, &into)?;
+                self.matmul_dram_half_into(a, c * h, half, how, budget, &into)?;
             }
             self.halves_sum_as(&partials, [0, np], n, out)
         })();

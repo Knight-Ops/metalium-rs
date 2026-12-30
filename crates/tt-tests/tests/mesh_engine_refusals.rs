@@ -186,24 +186,21 @@ fn fabric(
     Fabric::new(vec![chip], links, roles, e1)
 }
 
-/// A chip whose session does not open has lost its device to it: what is asked of the fabric
-/// after that is refused, and so is dropping it no panic.
+/// A chip whose session does not open keeps its device and has no session: a trace of the fabric is
+/// refused, and another try opens it no more than the first.
 #[test]
-fn a_fabric_whose_session_did_not_open_refuses() {
+fn a_fabric_whose_session_did_not_open_keeps_its_device() {
     // An Ethernet tile: a session computes on none.
     let no_tensix = NocCoord::new(1, 1).expect("a coordinate");
     let mut fabric = fabric(no_tensix, &[]).expect("a fabric of one card");
     let (_, b, _) = tt_firmware_images::DM_B;
     let (_, nc, _) = tt_firmware_images::DM_NC;
-    let failed = fabric.enable_resident(b, nc);
-    assert!(matches!(failed, Err(ShardError::Shape(_))), "{failed:?}");
-    let again = fabric.enable_resident(b, nc);
-    assert!(matches!(again, Err(ShardError::Lost(0))), "{again:?}");
-    let how = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
-    let product = fabric.matmul(&[1.0], &[1.0], [1; 3], how, 1);
-    assert!(matches!(product, Err(ShardError::Lost(0))), "{product:?}");
-    let sum = fabric.full_reduce(&[1.0], [1, 1], false, 1);
-    assert!(matches!(sum, Err(ShardError::Lost(0))), "{sum:?}");
+    for _ in 0..2 {
+        let failed = fabric.enable_resident(b, nc);
+        assert!(matches!(failed, Err(ShardError::Shape(_))), "{failed:?}");
+    }
+    let grid = tt_kernels::session::tensix_grid(fabric.chips[0].device());
+    assert!(grid.is_ok(), "{grid:?}");
     let trace = fabric.begin_mesh_trace();
     assert!(
         matches!(trace, Err(MeshTraceError::NoSession(0))),
