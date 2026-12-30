@@ -68,26 +68,19 @@ are updated and exchanged.
 | State write-back | One batched `server::copy_all_into` op | Loop of N `server::copy_into` ops (also in `GroupTrace`) |
 | Numerics freeze & build cancel | Freezes `Numerics` (`numerics::Capture`), checks `may_build()` | Neither |
 | Introspection / profiling | `ops()`, `footprint()`, `set_name()`, `run_profiled()`, `numerics()` | Not exposed |
-| Burn fusion (`Tt`) | Default in `TracedGenerator` | Broken (`ElementWiseFuser` liveness bug); `tt-mnist/src/trace.rs` hardcodes `InnerBackend = TtBackend` |
+| Burn fusion (`Tt`) | Default in `TracedGenerator` | Eager only (`tt-mnist --fusion`); `tt-mnist/src/trace.rs` hardcodes `InnerBackend = TtBackend` |
 | Custom LLM ops (`rms_norm`, `rope`, `silu_mul_as`, `matmul_as`, `attention_*`, ...) | Dispatched on `TtBackend` and `Tt` | Return `None` under `Autodiff`; no `attention_backward` override |
 | Stateful optimizers | N/A | Stateless SGD only; optimizer moments/step counters are not carried as trace state |
 
 ## Implementation steps
 
-### Phase 1: Unblock Burn fusion (`Autodiff<Tt>`) for training
+### Phase 1: Burn fusion (`Autodiff<Tt>`) in traced training
 
-- [ ] **Fix `ElementWiseFuser` liveness checks** in [eltwise.rs](../../crates/burn-tt/src/fusion/eltwise.rs). Unlike
-  `ChainFuser` and `DagFuser`, `ElementWiseFuser::fuse` never checks `TensorStatus::ReadWrite` on `add_out` or `mask`.
-  Under `Autodiff<Tt>`, Burn decomposes `relu` into `lower_equal_elem` + `mask_fill` and keeps `mask` alive
-  (`ReadOnly`) for the backward pass; fusing them drops `mask`'s handle and panics in `burn-fusion`
-  (`Should have handle for tensor` in `tt-mnist --fusion`). Require `ReadWrite` on consumed intermediates so live
-  backward tensors remain registered.
 - [ ] **Generalize trace helpers beyond `TtBackend`** in [trace.rs](../../crates/tt-mnist/src/trace.rs). Parameterize
   `ParamCollector`, `collect_parameter_updates`, `ensure_resident`, and primitive extractors over `Autodiff<Tt>` using
   `burn_tt::resolve_float_tensor` / `burn_tt::resolve_int_tensor`.
-- [ ] **Add fusion training gates.** Add a unit/simulator gate covering `Autodiff<Tt>` backward through `relu` and
-  `add`+`relu` (with live `mask` as the negative control), plus a silicon smoke entry verifying `tt-mnist --fusion`
-  completes and matches unfused loss curves.
+- [ ] **Fuse a layer's `relu` in training.** After an `add` whose sum the backward pass keeps, `relu` runs as two ops on
+  `Tt`, where `TtBackend` runs one. Measure what that costs before writing a fused form that keeps the sum.
 
 ### Phase 2: Modernize `TracedTrainingStep` and `GroupTrace` to `TracedInference` parity
 
