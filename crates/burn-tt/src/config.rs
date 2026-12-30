@@ -37,6 +37,12 @@ pub(crate) struct BurnTtConfig {
     /// `TT_SCRATCH_SHARING=0` clears it: a device's traces share their scratch where they reuse it
     /// (`Session::set_scratch_sharing`).
     pub(crate) scratch_sharing: bool,
+    /// `TT_TRACE_FALLBACK`, set: say where a tensor is downloaded for a host op.
+    pub(crate) trace_fallback: bool,
+    /// `TT_CHAIN_FUSION=0` clears it: element-wise graphs fuse (`crate::fusion::dag`).
+    pub(crate) chain_fusion: bool,
+    /// `TT_CHAIN_REACH=0` clears it: element-wise graphs reach past one shape.
+    pub(crate) chain_reach: bool,
 }
 
 impl BurnTtConfig {
@@ -54,6 +60,9 @@ impl BurnTtConfig {
             strict: one("TT_STRICT"),
             sections: get("TT_SECTIONS").is_some_and(|v| v != "0"),
             scratch_sharing: unless_zero("TT_SCRATCH_SHARING"),
+            trace_fallback: get("TT_TRACE_FALLBACK").is_some(),
+            chain_fusion: unless_zero("TT_CHAIN_FUSION"),
+            chain_reach: unless_zero("TT_CHAIN_REACH"),
         }
     }
 }
@@ -272,6 +281,9 @@ mod tests {
                 strict: false,
                 sections: false,
                 scratch_sharing: true,
+                trace_fallback: false,
+                chain_fusion: true,
+                chain_reach: true,
             }
         );
         assert_eq!(
@@ -300,8 +312,14 @@ mod tests {
         ]));
         assert!(all.report && all.strict && all.sections);
         assert!(!BurnTtConfig::read(only(&[("TT_SECTIONS", "0")])).sections);
-        let off = BurnTtConfig::read(only(&[("TT_SCRATCH_SHARING", "0")]));
-        assert!(!off.scratch_sharing);
+        let off = BurnTtConfig::read(only(&[
+            ("TT_SCRATCH_SHARING", "0"),
+            ("TT_CHAIN_FUSION", "0"),
+            ("TT_CHAIN_REACH", "0"),
+            ("TT_TRACE_FALLBACK", ""),
+        ]));
+        assert!(!off.scratch_sharing && !off.chain_fusion && !off.chain_reach);
+        assert!(off.trace_fallback);
 
         let session = SessionConfig::read(only(&[
             ("TT_PIPELINE", "0"),

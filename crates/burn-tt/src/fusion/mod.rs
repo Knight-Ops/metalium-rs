@@ -9,6 +9,7 @@ mod execute;
 
 use execute::{chain_runs, execute_chain, execute_dag, global, run_unfused};
 
+use crate::config::BurnTtConfig;
 use crate::{TtBackend, TtDevice, TtHandle};
 use burn_backend::tensor::FloatTensor;
 use burn_backend::DType;
@@ -321,17 +322,9 @@ impl Optimization<TtFusionRuntime> for TtOptimization {
     }
 }
 
-/// Whether element-wise graphs reach past one shape ([`dag`], G2.2): on,
-/// `TT_CHAIN_REACH=0` off (G2.1's graphs; an A/B in one build).
+/// Whether element-wise graphs reach past one shape ([`dag`]): `TT_CHAIN_REACH=0` keeps them to one.
 pub(crate) fn chain_reach() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TT_CHAIN_REACH").map_or(true, |v| v != "0"))
-}
-
-/// Whether element-wise graphs fuse ([`dag`]): on, `TT_CHAIN_FUSION=0` off (an A/B in one build).
-fn chain_fusion() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TT_CHAIN_FUSION").map_or(true, |v| v != "0"))
+    BurnTtConfig::get().chain_reach
 }
 
 #[derive(Debug)]
@@ -358,7 +351,7 @@ impl FusionRuntime for TtFusionRuntime {
             Box::new(ChainFuser::new(&chain::PICK_RENORMALIZE)),
             Box::new(ChainFuser::new(&chain::SUM_PRODUCTS)),
         ];
-        if chain_fusion() {
+        if BurnTtConfig::get().chain_fusion {
             fusers.push(Box::new(DagFuser::default()));
         }
         fusers

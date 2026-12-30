@@ -6,6 +6,7 @@ use burn_backend::{DType, TensorData};
 
 use super::buffer::{Buffer, DramRef};
 use super::{device_elem, is_half, stored_dims, TtTensor};
+use crate::config::BurnTtConfig;
 use crate::error::TtError;
 use crate::host::HostBuffer;
 use crate::server::{self, BufferId, Elem};
@@ -106,7 +107,7 @@ impl TtTensor {
         let d = self
             .dram()
             .expect("a tensor with no host copy has a device copy");
-        if std::env::var_os("TT_TRACE_FALLBACK").is_some() {
+        if BurnTtConfig::get().trace_fallback {
             eprintln!(
                 "burn-tt: downloading {:?}{} for a host op\n{}",
                 self.cell.shape.to_vec(),
@@ -275,7 +276,7 @@ impl TtTensor {
     /// read through the strides.
     fn gathered(&self, v: &Strided) -> Result<HostBuffer, TtError> {
         let b = &v.src.buffer;
-        if std::env::var_os("TT_TRACE_FALLBACK").is_some() {
+        if BurnTtConfig::get().trace_fallback {
             eprintln!(
                 "burn-tt: downloading [{}, {}] to read a {:?} view of it on the host\n{}",
                 b.rows,
