@@ -939,6 +939,8 @@ fn nc_write_rate() {
                 let t = tile(s.a, x, y);
                 s.a.write_fenced(&s.wa, t, 0x4_0000, &pattern(16384, u32::from(x)))
                     .unwrap();
+                // No session has cleared the abort word the mover's wait at its gate reads.
+                tt_kernels::channel::prepare(s.a, &s.wa, t, &[]).unwrap();
                 let mut nc = DataMover::start_on(
                     s.a,
                     &s.wa,
