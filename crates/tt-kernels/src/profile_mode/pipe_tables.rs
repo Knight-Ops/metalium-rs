@@ -16,7 +16,7 @@ type SenderRow<'a> = (&'a str, u64, u64, &'a PipeStats, u64, &'a PipeStats);
 
 impl ProfileReport {
     pub(super) fn pipeline_table(&self, out: &mut String, t: &TraceSamples) {
-        if t.streams.iter().all(|s| s.samples.is_empty()) {
+        if t.by_op.iter().all(|op| op.streams.samples.is_empty()) {
             return;
         }
         #[derive(Default)]
@@ -30,7 +30,8 @@ impl ProfileReport {
             senders: PipeStats,
         }
         let mut rows: Vec<(&str, Row)> = Vec::new();
-        for (o, streams) in t.ops.iter().zip(&t.streams) {
+        for (o, op) in t.ops.iter().zip(&t.by_op) {
+            let streams = &op.streams;
             if streams.samples.is_empty() {
                 continue;
             }
@@ -60,7 +61,8 @@ impl ProfileReport {
             .map(|(why, n)| format!("{n} {why}"))
             .collect();
         let mut by_label: Vec<(&str, u32)> = Vec::new();
-        for (o, n) in t.ops.iter().zip(t.streams.iter().map(|s| s.dropped)) {
+        for (o, op) in t.ops.iter().zip(&t.by_op) {
+            let n = op.streams.dropped;
             if n == 0 {
                 continue;
             }
@@ -261,7 +263,8 @@ impl ProfileReport {
         );
         for (&id, t) in &self.traces {
             let source = name(id);
-            for (i, (o, streams)) in t.ops.iter().zip(&t.streams).enumerate() {
+            for (i, (o, op)) in t.ops.iter().zip(&t.by_op).enumerate() {
+                let streams = &op.streams;
                 for unit in &streams.first {
                     let (u, nc, p) = (unit.unit, &unit.nc, unit.stats());
                     let _ = write!(
@@ -332,7 +335,8 @@ impl ProfileReport {
         out.push('\n');
         for (&id, t) in &self.traces {
             let source = name(id);
-            for (i, (o, streams)) in t.ops.iter().zip(&t.streams).enumerate() {
+            for (i, (o, op)) in t.ops.iter().zip(&t.by_op).enumerate() {
+                let streams = &op.streams;
                 for unit in &streams.first {
                     let (u, since) = (unit.unit, unit.since);
                     let at = |c: u64| self.us(c) - self.us(since);

@@ -23,19 +23,19 @@ impl ProfileReport {
         );
         for (&id, t) in &self.traces {
             let source = name(id);
-            for (i, (o, costs)) in t.ops.iter().zip(&t.entries).enumerate() {
-                let n = t.samples[i].len();
+            for (i, (o, op)) in t.ops.iter().zip(&t.by_op).enumerate() {
+                let n = op.times.len();
                 if n == 0 {
                     continue;
                 }
-                for (&op, c) in costs {
+                for (&kind, c) in &op.entries {
                     let _ = writeln!(
                         out,
-                        "{source}\t{i}\t{}\t{}\t{}\t{n}\t{op:#x}\t{}\t{:.2}\t{:.3}\t{:.3}",
+                        "{source}\t{i}\t{}\t{}\t{}\t{n}\t{kind:#x}\t{}\t{:.2}\t{:.3}\t{:.3}",
                         o.label,
                         o.what,
                         o.units,
-                        crate::profile::op_name(op),
+                        crate::profile::op_name(kind),
                         c.count as f64 / n as f64,
                         self.us(c.cycles) / n as f64,
                         self.us(c.gap) / n as f64,
@@ -124,8 +124,8 @@ impl ProfileReport {
                 t.ops
                     .iter()
                     .zip(&parts)
-                    .zip(&t.samples)
-                    .filter_map(|((o, b), s)| Some((o.label, (*b)?, s.len()))),
+                    .zip(&t.by_op)
+                    .filter_map(|((o, b), op)| Some((o.label, (*b)?, op.times.len()))),
             );
             self.left_out_line(
                 &mut out,
@@ -398,7 +398,7 @@ impl ProfileReport {
             // begin and its first, or of an end with nothing open, is in no part, so it is in the
             // remainder.
             let _ = write!(out, "\t{}\t{:.3}", t.unmatched, self.us(t.dropped));
-            // `whole`: timed by its barriers alone (`TraceSamples::whole`), its span and nothing of
+            // `whole`: timed by its barriers alone (`OpSamples::whole`), its span and nothing of
             // its parts; `parts` otherwise.
             out.push_str(if whole { "\twhole\n" } else { "\tparts\n" });
         };
@@ -434,7 +434,7 @@ impl ProfileReport {
                         span,
                         ..OpTime::default()
                     };
-                    let n = t.whole[i].len();
+                    let n = t.by_op[i].whole.len();
                     let parts = breakdown::Breakdown::default();
                     row(&source, i, o, &parts, n, &time, (0, 0, 0), None, None, true);
                 }
@@ -448,7 +448,7 @@ impl ProfileReport {
                         i,
                         o,
                         parts,
-                        t.samples[i].len(),
+                        t.by_op[i].times.len(),
                         &m,
                         totals,
                         reads[i].map(|r| r.iter().sum()),
@@ -463,7 +463,7 @@ impl ProfileReport {
 
     /// A Perfetto/Chrome trace: eager ops one after another on one track, and each trace's ops one
     /// after another at their median spans on a track of its own, each span named by its label,
-    /// with the card's GDDR read rate as a counter beside them ([`TraceSamples::reads`]).
+    /// with the card's GDDR read rate as a counter beside them ([`OpSamples::reads`]).
     pub fn chrome_trace(&self, name: &dyn Fn(u64) -> String) -> String {
         type Op<'a> = (&'a str, &'a str, &'a OpTime, Option<[u64; READ_BINS]>);
         let mut events = Vec::new();

@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 
 use tt_device::trace::TraceEvent;
 
-use super::attribute::{attribute_eager, attribute_entries, attribute_replay, EntryCosts};
+use super::attribute::{attribute_eager, attribute_entries, attribute_replay};
 use super::barriers::{unit_times, ReleaseSample, UnitBarrier, UnitTime};
 use super::options::{Detail, ProfileOptions};
 use super::reads::{card_reads, unit_reads, UnitReads};
-use super::samples::{replay_wall, EagerSample, OpInfo, OpStreams, ReplayRecord, TraceSamples};
+use super::samples::{replay_wall, EagerSample, OpInfo, ReplayRecord, TraceSamples};
 use super::windows::{bare_strays, window_at, Window, PROBE_WINDOW_UNFLAGGED};
 use super::{replays, waits, ProfileReport};
 
@@ -92,19 +92,10 @@ impl Profiler {
             TraceSamples {
                 cursor: from,
                 from,
-                samples: vec![Vec::new(); ops.len()],
-                whole: vec![Vec::new(); ops.len()],
-                units: vec![Vec::new(); ops.len()],
-                releases: vec![Vec::new(); ops.len()],
-                waits: vec![waits::OpWork::default(); ops.len()],
-                reads: vec![Vec::new(); ops.len()],
-                streams: vec![OpStreams::default(); ops.len()],
-                entries: vec![EntryCosts::new(); ops.len()],
-                ops,
                 stamps,
                 segmented,
                 unit_barriers,
-                ..Default::default()
+                ..TraceSamples::of(ops)
             }
         });
     }
@@ -323,8 +314,8 @@ impl Profiler {
                     // lie one after another within its wall.
                     let ops = attribute_replay(unit0, lo, detail);
                     let span = ops.get(lead).map(|o| o.span);
-                    if let (Some(span), Some(w)) = (span, t.whole.get_mut(first)) {
-                        w.push(span);
+                    if let (Some(span), Some(op)) = (span, t.by_op.get_mut(first)) {
+                        op.whole.push(span);
                         if let Some(r) = t.replay_records.last_mut() {
                             r.spans = ops.iter().map(|o| o.span).sum();
                             r.ops = ops.len() as u32;
@@ -338,11 +329,11 @@ impl Profiler {
                     let mut timed = 0usize;
                     let timed_ops = attribute_replay(unit0, lo, detail).into_iter().skip(lead);
                     for (k, time) in timed_ops.enumerate() {
-                        if let Some(s) = t.samples.get_mut(first + k) {
+                        if let Some(op) = t.by_op.get_mut(first + k) {
                             ops += 1;
                             timed = k + 1;
                             spans += time.span;
-                            s.push(time);
+                            op.times.push(time);
                         }
                     }
                     if let Some(r) = t.replay_records.last_mut() {
@@ -352,9 +343,9 @@ impl Profiler {
                     if detail == Detail::Full {
                         let costs = attribute_entries(unit0, lo).into_iter().skip(lead);
                         for (k, costs) in costs.enumerate() {
-                            if let Some(sum) = t.entries.get_mut(first + k) {
-                                for (op, c) in costs {
-                                    let s = sum.entry(op).or_default();
+                            if let Some(op) = t.by_op.get_mut(first + k) {
+                                for (kind, c) in costs {
+                                    let s = op.entries.entry(kind).or_default();
                                     s.count += c.count;
                                     s.cycles += c.cycles;
                                     s.gap += c.gap;
@@ -375,8 +366,8 @@ impl Profiler {
                         .collect();
                     if let Some(seq0) = t.unit_barriers.first() {
                         for (k, bins) in card_reads(&marks, seq0, first, lo) {
-                            if let Some(s) = t.reads.get_mut(k) {
-                                s.push(bins);
+                            if let Some(op) = t.by_op.get_mut(k) {
+                                op.reads.push(bins);
                             }
                         }
                     }
@@ -392,8 +383,8 @@ impl Profiler {
                         match unit_times(events, seq, u as u16, lo, hi) {
                             Some(times) => {
                                 for (k, time) in times {
-                                    if let Some(s) = t.units.get_mut(k) {
-                                        s.push(time);
+                                    if let Some(op) = t.by_op.get_mut(k) {
+                                        op.units.push(time);
                                         replay.entry(k).or_default().push(time);
                                     }
                                 }
@@ -407,28 +398,27 @@ impl Profiler {
                             continue;
                         }
                         if (first..first + timed).contains(&k) {
-                            if let Some(s) = t.samples[k].last_mut() {
+                            if let Some(s) = t.by_op[k].times.last_mut() {
                                 s.release = times.iter().map(|u| u.wait).min();
                             }
                         }
                         if detail != Detail::Release {
                             continue;
                         }
-                        if let (Some(r), Some(s)) =
-                            (ReleaseSample::of(&times), t.releases.get_mut(k))
+                        if let (Some(r), Some(op)) = (ReleaseSample::of(&times), t.by_op.get_mut(k))
                         {
-                            s.push(r);
+                            op.releases.push(r);
                         }
                     }
-                } else if let (Some(time), Some(s)) =
-                    (attribute_eager(unit0, detail), t.samples.first_mut())
+                } else if let (Some(time), Some(op)) =
+                    (attribute_eager(unit0, detail), t.by_op.first_mut())
                 {
                     // One unit and no barriers: the replay as a whole, charged to its first op.
                     if let Some(r) = t.replay_records.last_mut() {
                         r.ops = 1;
                         r.spans = time.span;
                     }
-                    s.push(time);
+                    op.times.push(time);
                 }
             }
             None => {}

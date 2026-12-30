@@ -182,7 +182,6 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 ### `W2.G` — `profile_mode`, `mesh` & `dm`/`link`/`channel`/`shard`/`runtime`
 - **Owned files:** `crates/tt-kernels/src/{profile_mode.rs,profile_mode/**,mesh.rs,mesh/**,mesh_trace.rs,dm.rs,dm/**,link.rs,link/**,shard.rs,channel.rs,channel/**,runtime.rs,runtime/**}`.
 - **Scope:**
-  - `TraceSamples` (`profile_mode/samples.rs`) keeps eight more lists an op long side by side (`samples`, `units`, `releases`, `waits`, `entries`, `reads`, `whole`, `stamps`): one record an op, as `OpStreams` is.
   - `Fabric::enable_resident` (`shard.rs`) does not park the E1s of a chip whose session does not open: `Session::open` drops the device it was given with its error, and only that device reaches them. It has to give it back.
 - **Gate:** `cargo test -p tt-kernels`, the simulator gates of links and meshes (step290, step291, step296, step298, step388, step402, step477).
 

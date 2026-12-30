@@ -120,14 +120,10 @@ mod tests {
             },
             ..OpInfo::default()
         };
-        let t = TraceSamples {
-            ops: vec![
-                op("linear[3/30].deltanet.in", 1_536_000_000),
-                op("", 512_000_000),
-            ],
-            samples: vec![Vec::new(), Vec::new()],
-            ..TraceSamples::default()
-        };
+        let t = TraceSamples::of(vec![
+            op("linear[3/30].deltanet.in", 1_536_000_000),
+            op("", 512_000_000),
+        ]);
         let mut out = String::new();
         ProfileReport::default().layers_table(&mut out, &t);
         assert!(

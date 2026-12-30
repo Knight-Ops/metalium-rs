@@ -142,14 +142,18 @@ fn spans(s: &mut Card, scheme: RowScheme, p: usize, r: usize, twin: &DramTensor)
     s.release_trace(id).unwrap();
     let t = &report.traces[&id.raw()];
     let mut by = [Vec::new(), Vec::new(), Vec::new()];
-    for (op, samples) in t.ops.iter().zip(&t.samples) {
+    for (op, told) in t.ops.iter().zip(&t.by_op) {
         let k = match op.what {
             "probe row writes" => 0,
             "probe row relay" => 1,
             "probe row reads" => 2,
             other => panic!("an op of the probe's named {other}"),
         };
-        by[k].extend(samples.iter().map(|o| o.span as f64 / report.ticks_per_us));
+        by[k].extend(
+            told.times
+                .iter()
+                .map(|o| o.span as f64 / report.ticks_per_us),
+        );
     }
     by.map(|mut v| {
         if v.is_empty() {
