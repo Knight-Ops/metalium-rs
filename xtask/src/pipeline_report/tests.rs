@@ -142,7 +142,7 @@ fn the_even_and_rate_weighted_deals_follow_from_the_units_line() {
         what: "gu".into(),
         units: vec![unit(0, 45.0, 2.0), unit(1, 25.0, 2.0), unit(2, 5.0, 0.0)],
     };
-    let f = fit(&op, PEAK_GBPS, None); // works 45, 25, 5 at 2, 2, 0 MB
+    let f = fit(&op, CARD_READ_GBPS, None); // works 45, 25, 5 at 2, 2, 0 MB
     assert_eq!((f.slowest, f.slowest_unit), (45.0, 0));
     assert!((f.mean - 25.0).abs() < 1e-9);
     // The line: x = 2, 2, 0 and y = 45, 25, 5: b = 15 us a MB, a = 5 us.
@@ -163,7 +163,7 @@ fn the_even_and_rate_weighted_deals_follow_from_the_units_line() {
     // A card that reads 0.1 GB/s takes 4 MB in 40 ms, not 25 us.
     assert!((fit(&op, 0.1, None).ideal - 40_000.0).abs() < 1e-6);
     // A column of 4 MB named: one column, on unit 1 (5 + 4 x 10 = 45 us).
-    let named = fit(&op, PEAK_GBPS, Some(4.0));
+    let named = fit(&op, CARD_READ_GBPS, Some(4.0));
     assert_eq!(named.granule, Some(4.0));
     assert!((named.whole.unwrap() - 45.0).abs() < 1e-9, "{named:?}");
     assert_eq!(f.modal, [0, 1]);
@@ -175,7 +175,7 @@ fn the_report_names_the_slow_unit_and_its_saving_and_lists_a_class() {
     let ops = parse(&skew(), None, "Step(64)").unwrap();
     let names = ["o".to_string(), "gate|up".to_string()];
     let model = Model {
-        peak_gbps: PEAK_GBPS,
+        peak_gbps: CARD_READ_GBPS,
         columns: BTreeMap::new(),
     };
     let r = report(&ops, &names, Some("gate|up"), &model);

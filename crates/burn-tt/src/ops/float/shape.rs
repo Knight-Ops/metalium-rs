@@ -2,8 +2,11 @@
 
 use super::*;
 
-pub fn float_expand(tensor: TtTensor, shape: burn_backend::Shape) -> TtTensor {
-    broadcast_view(&tensor, &shape).unwrap_or_else(|| expanded(&tensor, shape, "float_expand"))
+kinds::moves_words! {
+    empty: float_empty, swap_dims: float_swap_dims;
+    float_device, float_to_device, float_into_data, float_expand, float_flip, float_unfold,
+    float_transpose, float_repeat_dim, float_slice, float_slice_assign, float_gather, float_select,
+    float_scatter_add, float_select_add,
 }
 
 /// `tensor` with dimensions `dim1` and `dim2` swapped, as a view of its
@@ -99,33 +102,12 @@ pub fn float_swap_dims(
     {
         tensor.to_dram();
     }
-    if let Some(v) = swapped_strided(&tensor, dim1, dim2) {
-        return v;
-    }
-    if let Some(v) = swapped_view(&tensor, dim1, dim2) {
-        return v;
-    }
-    let device = tensor.device;
-    {
-        if tensor.computed_on_device() {
-            fail("float_swap_dims", context(&tensor));
-        }
-        TtTensor::new(tensor.into_host().swap_dims(dim1, dim2), device)
-    }
+    kinds::swap_dims(tensor, dim1, dim2, "float_swap_dims")
 }
 
 /// Reorder dimensions as existing strided views or host staging layouts.
 pub fn float_permute(tensor: TtTensor, axes: &[usize]) -> TtTensor {
     permute_with(tensor, axes, "float_permute", float_swap_dims)
-}
-
-/// The last two dimensions swapped; see [`float_swap_dims`].
-pub fn float_transpose(tensor: FloatTensor<TtBackend>) -> FloatTensor<TtBackend> {
-    let n = tensor.shape().num_dims();
-    if n < 2 {
-        return tensor;
-    }
-    float_swap_dims(tensor, n - 2, n - 1)
 }
 
 /// A view of the same slots when the new shape is stored as the same
@@ -149,26 +131,7 @@ pub fn float_reshape(
     } else {
         tensor
     };
-    if let Some(t) = reshaped_strided(&tensor, &shape) {
-        return t;
-    }
-    reshaped(tensor, shape)
-}
-
-/// Whole tile rows, all columns, of a matrix on the device: a view of the
-/// same slots, nothing copied -- how a batch is taken from a dataset
-/// uploaded once. Unsupported inputs fail with metadata.
-/// Reverse selected logical axes through native bit-preserving copies.
-pub fn float_flip(tensor: TtTensor, axes: &[usize]) -> TtTensor {
-    flip_native(tensor, axes, "float_flip")
-}
-
-pub fn float_slice_assign(
-    tensor: TtTensor,
-    slices: &[burn_backend::Slice],
-    value: TtTensor,
-) -> TtTensor {
-    slice_assign_native(tensor, slices, value)
+    kinds::reshape(tensor, shape)
 }
 
 /// One device job (`region`): a row gather off the last dimension, else one element
@@ -189,19 +152,6 @@ pub fn float_cat(tensors: Vec<TtTensor>, dim: usize) -> TtTensor {
     })
 }
 
-/// `times` copies along `dim`, as one `cat` (`region`).
-pub fn float_repeat_dim(tensor: TtTensor, dim: usize, times: usize) -> TtTensor {
-    let (device, dtype) = (tensor.device, tensor.dtype());
-    region::repeat_dim(tensor, dim, times, |shape| {
-        float_empty(shape, &device, dtype.into())
-    })
-}
-
-/// Sliding logical windows: preserve payloads and append the window axis.
-pub fn float_unfold(tensor: TtTensor, dim: usize, size: usize, step: usize) -> TtTensor {
-    unfold_native(tensor, dim, size, step)
-}
-
 /// Burn's default bilinear `grid_sample_2d`, composed of this backend's primitives.
 ///
 /// Overridden only so that a half-precision operand takes the generated wrapper's path: widen to F32,
@@ -216,25 +166,8 @@ pub fn float_grid_sample_2d(
     burn_backend::ops::grid_sample::float_grid_sample_2d_ref::<TtBackend>(tensor, grid, options)
 }
 
-pub fn float_slice(
-    tensor: FloatTensor<TtBackend>,
-    slices: &[burn_backend::Slice],
-) -> FloatTensor<TtBackend> {
-    let device = tensor.device;
-    if let Some(view) = row_view(&tensor, slices) {
-        return view;
-    }
-    if let Some(t) = sliced_native(&tensor, slices) {
-        return t;
-    }
-    {
-        if tensor.computed_on_device() {
-            fail("float_slice", context(&tensor));
-        }
-        TtTensor::new(tensor.into_host().slice(slices), device)
-    }
-}
-
+/// Whole tile rows, all columns, of a matrix on the card: a view of the same slots, nothing copied.
+/// How a batch is taken from a dataset uploaded once.
 pub(crate) fn row_view(tensor: &TtTensor, slices: &[burn_backend::Slice]) -> Option<TtTensor> {
     if !tensor.is_storable_matrix() || slices.is_empty() || slices.len() > 2 {
         return None;
@@ -272,45 +205,7 @@ pub(crate) fn row_view(tensor: &TtTensor, slices: &[burn_backend::Slice]) -> Opt
     ))
 }
 
-/// Select raw datums on B with checked resident indices along any logical axis.
-pub fn float_gather(
-    dim: usize,
-    tensor: FloatTensor<TtBackend>,
-    indices: IntTensor<TtBackend>,
-) -> FloatTensor<TtBackend> {
-    gather_native(dim, tensor, indices)
-}
-
 /// Pooling uses the same bit-preserving resident selection.
 pub(crate) fn float_gather_bits(dim: usize, tensor: TtTensor, indices: TtTensor) -> TtTensor {
     gather_native(dim, tensor, indices)
-}
-
-/// Fold duplicate indices in logical axis order; additions stay on Tensix.
-pub fn float_scatter_add(
-    dim: usize,
-    tensor: FloatTensor<TtBackend>,
-    indices: IntTensor<TtBackend>,
-    value: FloatTensor<TtBackend>,
-) -> FloatTensor<TtBackend> {
-    scatter_add_native(dim, tensor, indices, value)
-}
-
-/// Select slices with resident indices along any logical axis.
-pub fn float_select(
-    tensor: FloatTensor<TtBackend>,
-    dim: usize,
-    indices: IntTensor<TtBackend>,
-) -> FloatTensor<TtBackend> {
-    select_native(tensor, dim, indices)
-}
-
-/// Add selected slices in index order without downloading indices.
-pub fn float_select_add(
-    tensor: FloatTensor<TtBackend>,
-    dim: usize,
-    indices: IntTensor<TtBackend>,
-    value: FloatTensor<TtBackend>,
-) -> FloatTensor<TtBackend> {
-    select_add_native(tensor, dim, indices, value)
 }

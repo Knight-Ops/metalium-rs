@@ -166,7 +166,7 @@ fn scatter_rows_writes_dense_rows_in_one_piece() {
     }
 }
 
-/// A BF16 table's rows (roadmap W1, the BF16 lookup): what the expansion's reads and copies
+/// A BF16 table's rows (the BF16 lookup): what the expansion's reads and copies
 /// do, run against a GDDR and an L1 of bytes, puts every datum of each index's row in its
 /// output row, bit for bit, where the face layout (`face_index`) says, independently of
 /// `expand`'s arithmetic, and touches no row past `count`. Every read is 32 bytes, congruent

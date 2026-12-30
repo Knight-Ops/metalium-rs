@@ -602,6 +602,10 @@ pub fn build(
                 })
                 .clone();
             let read = |first: usize, count: usize, at: u64, flags: u32, r: [[u32; 8]; 2]| {
+                let (grid_ct, grid_rt) = match flags & record::READ_RUN_COLUMN_MAJOR {
+                    0 => (ct, 0),
+                    _ => (xct, rt),
+                };
                 [
                     [
                         record::READ_RUN,
@@ -609,15 +613,15 @@ pub fn build(
                         count as u32,
                         at as u32,
                         flags,
-                        if flags & 4 != 0 { xct } else { ct } as u32,
-                        if flags & 4 != 0 { rt as u32 } else { 0 },
+                        grid_ct as u32,
+                        grid_rt as u32,
                         0,
                     ],
                     r[0],
                     r[1],
                 ]
             };
-            // Down the column (`READ_RUN` bit 2): tile `n` of the run is `((first + n) % rt,
+            // Down the column: tile `n` of the run is `((first + n) % rt,
             // (first + n) / rt)`.
             let mut gather = Vec::new();
             gather.extend(read(j, 1, layout.taps_at, 0, rw));
@@ -627,7 +631,7 @@ pub fn build(
                     (x0 + j) * rt,
                     len,
                     layout.window_at + TILE_SLOT,
-                    4,
+                    record::READ_RUN_COLUMN_MAJOR,
                     rx,
                 ));
             } else {
@@ -635,7 +639,7 @@ pub fn build(
                     (x0 + j) * rt + a - 1,
                     len + 1,
                     layout.window_at,
-                    4,
+                    record::READ_RUN_COLUMN_MAJOR,
                     rx,
                 ));
             }

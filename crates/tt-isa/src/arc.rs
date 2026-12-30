@@ -127,7 +127,7 @@ pub const TELEMETRY_MAX_MAJOR_VERSION: u32 = 1;
 ///
 /// Only the tags this workspace reads are listed. The driver's own enumeration
 /// (`telemetry.h:20-46`) is a strict subset of UMD's and omits every tag here
-/// except [`TIMER_HEARTBEAT`], which is why the driver's sysfs cannot answer the
+/// except [`tag::TIMER_HEARTBEAT`], which is why the driver's sysfs cannot answer the
 /// harvesting question: `tt_telemetry_probe` builds its address cache only for
 /// tags backing a sysfs or hwmon attribute (`telemetry.c:42-77`), so a lookup of
 /// any other tag returns `TELEM_ADDR_INVALID`.

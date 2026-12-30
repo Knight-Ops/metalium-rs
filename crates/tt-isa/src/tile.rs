@@ -486,6 +486,8 @@ impl core::fmt::Display for TileImageError {
     }
 }
 
+impl core::error::Error for TileImageError {}
+
 impl TileImage {
     /// Bytes the datum region is aligned and padded to, and the unit the tile base
     /// address is expressed in (`UNPACR_Regular.md:126`).

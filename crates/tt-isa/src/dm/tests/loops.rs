@@ -19,14 +19,15 @@ fn loop_record_validates_expands_and_refuses_malformed() {
     let block = [header, deltas, body];
     let mut seen = [(0u32, 0u32, 0u32); 3];
     let mut idx = 0usize;
-    assert_eq!(
-        expand_loop(&block, |e, g| {
-            seen[idx] = (e[1], e[2], g);
+    let checked = LoopBlock::decode(&block).unwrap();
+    assert_eq!(checked.span(), 3);
+    checked
+        .each(|rep, body| {
+            seen[idx] = (body[0][1], body[0][2], rep * checked.gen_step);
             idx += 1;
-            Ok(())
-        }),
-        Ok(3)
-    );
+            Ok::<_, MoverError>(())
+        })
+        .unwrap();
     assert_eq!(idx, 3);
     assert_eq!(
         seen,
@@ -46,17 +47,17 @@ fn loop_record_validates_expands_and_refuses_malformed() {
     for bad_reps in [0, 1, record::MAX_EXTENT + 1] {
         let mut b = block;
         b[0][1] = bad_reps;
-        assert_eq!(validate_loop(&b), Err(error::RANGE));
+        assert_eq!(LoopBlock::decode(&b), Err(MoverError::RANGE));
     }
     let mut bad_res = block;
     bad_res[0][5] = 1;
-    assert_eq!(validate_loop(&bad_res), Err(error::OP));
+    assert_eq!(LoopBlock::decode(&bad_res), Err(MoverError::OP));
     let mut bad_w0 = block;
     bad_w0[1][0] = loop_delta_pos(0, 0);
-    assert_eq!(validate_loop(&bad_w0), Err(error::RANGE));
+    assert_eq!(LoopBlock::decode(&bad_w0), Err(MoverError::RANGE));
     let mut bad_idx = block;
     bad_idx[1][0] = loop_delta_pos(1, 1);
-    assert_eq!(validate_loop(&bad_idx), Err(error::RANGE));
+    assert_eq!(LoopBlock::decode(&bad_idx), Err(MoverError::RANGE));
     for forbidden in [
         op::LOOP,
         op::CALL,
@@ -66,14 +67,29 @@ fn loop_record_validates_expands_and_refuses_malformed() {
         op::SKIP_IF,
     ] {
         let b = [loop_header(2, 1, 0, 0), [forbidden, 0, 0, 0, 0, 0, 0, 0]];
-        assert_eq!(validate_loop(&b), Err(error::OP));
+        assert_eq!(LoopBlock::decode(&b), Err(MoverError::OP));
     }
     let nc_write = [loop_header(2, 1, 0, 0), [op::WRITE, 0, 0, 0, 0, 0, 0, 0]];
-    assert_eq!(validate_loop(&nc_write), Err(error::DIRECTION));
-    assert_eq!(validate_loop(&block[..2]), Err(error::LENGTH));
+    assert_eq!(LoopBlock::decode(&nc_write), Err(MoverError::DIRECTION));
+    assert_eq!(LoopBlock::decode(&block[..2]), Err(MoverError::LENGTH));
     let trunc_rec = [
         loop_header(2, 1, 0, 0),
         [record::GATHER, 0, 0, 0, 0, 0, 0, 0],
     ];
-    assert_eq!(validate_loop(&trunc_rec), Err(error::LENGTH));
+    assert_eq!(LoopBlock::decode(&trunc_rec), Err(MoverError::LENGTH));
+}
+
+/// A header's length is a word of the list: one that no list holds is a malformed header, not a
+/// span that wraps.
+#[test]
+fn a_loop_too_long_for_a_list_has_no_span() {
+    use super::*;
+    for body in [TRACE_CHUNK_ENTRIES, u32::MAX - 1, u32::MAX] {
+        assert_eq!(loop_span(loop_header(2, body, 0, 0)), None, "{body}");
+        assert_eq!(entry_span(loop_header(2, body, 1, 0)), 1, "{body}");
+    }
+    assert_eq!(
+        loop_span(loop_header(2, TRACE_CHUNK_ENTRIES - 1, 0, 0)),
+        Some(TRACE_CHUNK_ENTRIES as usize)
+    );
 }

@@ -35,12 +35,16 @@ fn a_tensor_ref_names_its_slot_and_refuses_any_other() {
     for bad in [1, 2048, TILE_SLOT as u32, 1088] {
         let mut w = x.encode();
         w[0][6] = bad;
-        assert_eq!(TensorRef::decode(w), Err(RANGE), "slot {bad}");
+        assert_eq!(TensorRef::decode(w), Err(MoverError::RANGE), "slot {bad}");
     }
     let mut by_col = x.encode();
     by_col[0][4] = REF_BY_COLUMN;
     by_col[0][5] = 2;
-    assert_eq!(TensorRef::decode(by_col), Err(RANGE), "BF16 laid by column");
+    assert_eq!(
+        TensorRef::decode(by_col),
+        Err(MoverError::RANGE),
+        "BF16 laid by column"
+    );
 }
 
 #[test]

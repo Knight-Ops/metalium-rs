@@ -1,6 +1,12 @@
 //! Attention with an additive bias and sink logits, whole or in parts over blocks of keys,
 //! each as one op beside its composition.
 
+use burn_tensor::{Bool, Int, Tensor};
+
+use super::card_op::{
+    boolean, burn_bool, burn_float, burn_int, callers_numerics, card_op_or, device_float, float,
+    int, under,
+};
 use super::*;
 
 /// Attention with an additive bias and sink logits, a decode step's rows, as one op on the card
@@ -19,91 +25,53 @@ use super::*;
 /// one op turned off, or where the op does not take the shapes or layouts: the caller composes.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_sinks<B: burn_backend::Backend>(
-    q: &burn_tensor::Tensor<B, 4>,
-    k: &burn_tensor::Tensor<B, 4>,
-    v: &burn_tensor::Tensor<B, 4>,
-    mask: &burn_tensor::Tensor<B, 4, burn_tensor::Bool>,
-    bias: &burn_tensor::Tensor<B, 4>,
-    sink: &burn_tensor::Tensor<B, 4>,
+    q: &Tensor<B, 4>,
+    k: &Tensor<B, 4>,
+    v: &Tensor<B, 4>,
+    mask: &Tensor<B, 4, Bool>,
+    bias: &Tensor<B, 4>,
+    sink: &Tensor<B, 4>,
     scale: f64,
-) -> Option<burn_tensor::Tensor<B, 4>> {
-    use burn_tensor::{Bool, Tensor, TensorPrimitive};
-    use std::any::{Any, TypeId};
-    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
-        (Box::new(x) as Box<dyn Any>)
-            .downcast::<T>()
-            .ok()
-            .map(|b| *b)
-    }
+) -> Option<Tensor<B, 4>> {
     if !ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
-    // In `Tt`'s fusion stream: one custom op, run on `TtBackend` where the stream reaches it: the
-    // op where it takes the layouts it finds, else the same composition over the folded rows.
-    #[cfg(feature = "fusion")]
-    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
-        let f = |t: &Tensor<B, 4>| -> Option<burn_fusion::FusionTensor<crate::fusion::TtFusionRuntime>> {
-            let t: Tensor<crate::Tt, 4> = cast(t.clone())?;
-            match t.into_primitive() {
-                TensorPrimitive::Float(x) => Some(x),
-                _ => None,
+    let ([b, h, m, _], [_, _, _, dv]) = (q.dims(), v.dims());
+    let made = card_op_or(
+        "burn-tt:attention_sinks",
+        [
+            float(q.clone())?,
+            float(k.clone())?,
+            float(v.clone())?,
+            boolean(mask.clone()),
+            float(bias.clone())?,
+            float(sink.clone())?,
+        ],
+        [(&[b, h, m, dv], DType::F32)],
+        move |[q, k, v, mask, bias, sink]| {
+            if !runs_on(q) {
+                return None;
             }
-        };
-        let (fq, fk, fv, fb, fs) = (f(q)?, f(k)?, f(v)?, f(bias)?, f(sink)?);
-        let fm: Tensor<crate::Tt, 4, Bool> = cast(mask.clone())?;
-        let out = crate::fusion::custom::register(
-            "burn-tt:attention_sinks",
-            vec![fq, fk, fv, fm.into_primitive(), fb, fs],
-            &[(
-                burn_backend::Shape::new([q.dims()[0], q.dims()[1], q.dims()[2], v.dims()[3]]),
-                DType::F32,
-            )],
-            std::sync::Arc::new(move |desc, h| {
-                let ([q, k, v, mask, bias, sink], [out]) = desc.as_fixed::<6, 1>();
-                type T4 = Tensor<crate::TtBackend, 4>;
-                let mut g = |t| {
-                    T4::from_primitive(TensorPrimitive::Float(
-                        h.get_float_tensor::<crate::TtBackend>(t),
-                    ))
-                };
-                let (q, k, v, bias, sink) = (g(q), g(k), g(v), g(bias), g(sink));
-                let mask = Tensor::<crate::TtBackend, 4, Bool>::from_primitive(
-                    h.get_bool_tensor::<crate::TtBackend>(mask),
-                );
-                let y = attention_sinks(&q, &k, &v, &mask, &bias, &sink, scale)
-                    .unwrap_or_else(|| attention_sinks_folded(q, k, v, mask, bias, sink, scale));
-                let TensorPrimitive::Float(y) = y.into_primitive() else {
-                    unreachable!("a float attention")
-                };
-                h.register_float_tensor::<crate::TtBackend>(&out.id, y);
-            }),
-        );
-        return cast(Tensor::<crate::Tt, 4>::from_primitive(
-            TensorPrimitive::Float(out.into_iter().next()?),
-        ));
-    }
-    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
-        return None;
-    }
-    let f = |t: &Tensor<B, 4>| -> Option<TtTensor> {
-        let t: Tensor<crate::TtBackend, 4> = cast(t.clone())?;
-        match t.into_primitive() {
-            TensorPrimitive::Float(x) => Some(x),
-            _ => None,
-        }
-    };
-    let (tq, tk, tv, tb, ts) = (f(q)?, f(k)?, f(v)?, f(bias)?, f(sink)?);
-    let tm: Tensor<crate::TtBackend, 4, Bool> = cast(mask.clone())?;
-    let tm = tm.into_primitive();
-    if !crate::server::supports_dram(tq.device) {
-        return None;
-    }
-    let _op = crate::report::enter("attention/sinks", true);
-    let out = module::attention_sinks_rows(&tq, &tk, &tv, &tm, &tb, &ts, scale)?;
-    crate::report::made(true);
-    cast(Tensor::<crate::TtBackend, 4>::from_primitive(
-        TensorPrimitive::Float(out),
-    ))
+            let _op = crate::report::enter("attention/sinks", true);
+            let y = module::attention_sinks_rows(q, k, v, mask, bias, sink, scale)?;
+            crate::report::made(true);
+            Some([y])
+        },
+        move |[q, k, v, mask, bias, sink]| {
+            let [q, k, v, bias, sink] = [q, k, v, bias, sink].map(burn_float);
+            let mask = burn_bool(mask);
+            [device_float(attention_sinks_folded(
+                q, k, v, mask, bias, sink, scale,
+            ))]
+        },
+    );
+    made.map(|[y]| y.float())
+}
+
+/// Whether attention as one op is on, and runs on `x`'s device.
+fn runs_on(x: &TtTensor) -> bool {
+    ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed)
+        && crate::server::supports_dram(x.device)
 }
 
 /// [`attention_sinks`]' composition over its folded rows (`q` `[b, h, m, d]` against `k`/`v`
@@ -111,14 +79,14 @@ pub fn attention_sinks<B: burn_backend::Backend>(
 /// its query heads, each row's arithmetic the same (a product's output row is its query row's
 /// alone; the reductions are a row's), the keys and values widened to F32.
 pub fn attention_sinks_folded<B: burn_backend::Backend>(
-    q: burn_tensor::Tensor<B, 4>,
-    k: burn_tensor::Tensor<B, 4>,
-    v: burn_tensor::Tensor<B, 4>,
-    mask: burn_tensor::Tensor<B, 4, burn_tensor::Bool>,
-    bias: burn_tensor::Tensor<B, 4>,
-    sink: burn_tensor::Tensor<B, 4>,
+    q: Tensor<B, 4>,
+    k: Tensor<B, 4>,
+    v: Tensor<B, 4>,
+    mask: Tensor<B, 4, Bool>,
+    bias: Tensor<B, 4>,
+    sink: Tensor<B, 4>,
     scale: f64,
-) -> burn_tensor::Tensor<B, 4> {
+) -> Tensor<B, 4> {
     let [b, h, m, _] = q.dims();
     let l = k.dims()[2];
     let (k, v) = (k.cast(DType::F32), v.cast(DType::F32));
@@ -180,24 +148,16 @@ pub fn attention_fallbacks_named() -> Vec<String> {
 /// does not take the layouts it finds.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_partials<B: burn_backend::Backend>(
-    q: &burn_tensor::Tensor<B, 4>,
-    k: &burn_tensor::Tensor<B, 4>,
-    v: &burn_tensor::Tensor<B, 4>,
-    mask: &burn_tensor::Tensor<B, 4, burn_tensor::Bool>,
-    bias: &burn_tensor::Tensor<B, 4>,
-    blocks: Option<&burn_tensor::Tensor<B, 2, burn_tensor::Int>>,
+    q: &Tensor<B, 4>,
+    k: &Tensor<B, 4>,
+    v: &Tensor<B, 4>,
+    mask: &Tensor<B, 4, Bool>,
+    bias: &Tensor<B, 4>,
+    blocks: Option<&Tensor<B, 2, Int>>,
     scale: f64,
     lb: usize,
     t: usize,
-) -> Option<[burn_tensor::Tensor<B, 4>; 3]> {
-    use burn_tensor::{Bool, Int, Tensor, TensorPrimitive};
-    use std::any::{Any, TypeId};
-    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
-        (Box::new(x) as Box<dyn Any>)
-            .downcast::<T>()
-            .ok()
-            .map(|b| *b)
-    }
+) -> Option<[Tensor<B, 4>; 3]> {
     if !ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
@@ -210,108 +170,47 @@ pub fn attention_partials<B: burn_backend::Backend>(
     if blocks.is_some_and(|x| x.dims()[0] != 1 || nb == 0) {
         return None;
     }
-    let shapes = |cols: usize| burn_backend::Shape::new([b * kv * (m / t), nb, t, cols]);
-    #[cfg(feature = "fusion")]
-    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
-        let f = |x: &Tensor<B, 4>| -> Option<burn_fusion::FusionTensor<crate::fusion::TtFusionRuntime>> {
-            let x: Tensor<crate::Tt, 4> = cast(x.clone())?;
-            match x.into_primitive() {
-                TensorPrimitive::Float(x) => Some(x),
-                _ => None,
+    let rows = b * kv * (m / t);
+    let mut inputs = vec![
+        float(q.clone())?,
+        float(k.clone())?,
+        float(v.clone())?,
+        boolean(mask.clone()),
+        float(bias.clone())?,
+    ];
+    inputs.extend(blocks.map(|x| int(x.clone())));
+    let made = card_op_or(
+        "burn-tt:attention_partials",
+        inputs,
+        [
+            (&[rows, nb, t, dv], DType::F32),
+            (&[rows, nb, t, 1], DType::F32),
+            (&[rows, nb, t, 1], DType::F32),
+        ],
+        move |x| {
+            let [q, k, v, mask, bias, blocks @ ..] = &x[..] else {
+                unreachable!("five operands, and the blocks if they are chosen")
+            };
+            if !runs_on(q) {
+                return None;
             }
-        };
-        let (fq, fk, fv, fb) = (f(q)?, f(k)?, f(v)?, f(bias)?);
-        let fm: Tensor<crate::Tt, 4, Bool> = cast(mask.clone())?;
-        let mut inputs = vec![fq, fk, fv, fm.into_primitive(), fb];
-        if let Some(x) = blocks {
-            let x: Tensor<crate::Tt, 2, Int> = cast(x.clone())?;
-            inputs.push(x.into_primitive());
-        }
-        let indexed = blocks.is_some();
-        let outs = crate::fusion::custom::register(
-            "burn-tt:attention_partials",
-            inputs,
-            &[
-                (shapes(dv), DType::F32),
-                (shapes(1), DType::F32),
-                (shapes(1), DType::F32),
-            ],
-            std::sync::Arc::new(move |desc, h| {
-                let (ins, outs) = (&desc.inputs, &desc.outputs);
-                let [q, k, v, mask, bias] = [&ins[0], &ins[1], &ins[2], &ins[3], &ins[4]];
-                let ix = indexed.then(|| {
-                    Tensor::<crate::TtBackend, 2, Int>::from_primitive(
-                        h.get_int_tensor::<crate::TtBackend>(&ins[5]),
-                    )
-                });
-                type T4 = Tensor<crate::TtBackend, 4>;
-                let mut g = |x| {
-                    T4::from_primitive(TensorPrimitive::Float(
-                        h.get_float_tensor::<crate::TtBackend>(x),
-                    ))
-                };
-                let (q, k, v, bias) = (g(q), g(k), g(v), g(bias));
-                let mask = Tensor::<crate::TtBackend, 4, Bool>::from_primitive(
-                    h.get_bool_tensor::<crate::TtBackend>(mask),
-                );
-                let ys = attention_partials(&q, &k, &v, &mask, &bias, ix.as_ref(), scale, lb, t)
-                    .unwrap_or_else(|| {
-                        let _charged = crate::report::charge(ATTENTION_COMPOSED);
-                        attention_partials_folded(q, k, v, mask, bias, ix, scale, lb, t)
-                    });
-                for (y, out) in ys.into_iter().zip(outs) {
-                    let TensorPrimitive::Float(y) = y.into_primitive() else {
-                        unreachable!("a float partial")
-                    };
-                    h.register_float_tensor::<crate::TtBackend>(&out.id, y);
-                }
-            }),
-        );
-        let mut outs = outs.into_iter().map(|x| {
-            cast::<_, Tensor<B, 4>>(Tensor::<crate::Tt, 4>::from_primitive(
-                TensorPrimitive::Float(x),
-            ))
-        });
-        return Some([outs.next()??, outs.next()??, outs.next()??]);
-    }
-    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
-        return None;
-    }
-    let f = |x: &Tensor<B, 4>| -> Option<TtTensor> {
-        let x: Tensor<crate::TtBackend, 4> = cast(x.clone())?;
-        match x.into_primitive() {
-            TensorPrimitive::Float(x) => Some(x),
-            _ => None,
-        }
-    };
-    let (tq, tk, tv, tb) = (f(q)?, f(k)?, f(v)?, f(bias)?);
-    let tm: Tensor<crate::TtBackend, 4, Bool> = cast(mask.clone())?;
-    let ti = match blocks {
-        Some(x) => Some(cast::<_, Tensor<crate::TtBackend, 2, Int>>(x.clone())?.into_primitive()),
-        None => None,
-    };
-    if !crate::server::supports_dram(tq.device) {
-        return None;
-    }
-    let _op = crate::report::enter("attention/partials", true);
-    let ys = module::attention_partials_rows(
-        &tq,
-        &tk,
-        &tv,
-        &tm.into_primitive(),
-        &tb,
-        ti.as_ref(),
-        scale,
-        lb,
-        t,
-    )?;
-    crate::report::made(true);
-    let [o, mm, ll] = ys.map(|y| {
-        cast::<_, Tensor<B, 4>>(Tensor::<crate::TtBackend, 4>::from_primitive(
-            TensorPrimitive::Float(y),
-        ))
-    });
-    Some([o?, mm?, ll?])
+            let _op = crate::report::enter("attention/partials", true);
+            let blocks = blocks.first();
+            let ys = module::attention_partials_rows(q, k, v, mask, bias, blocks, scale, lb, t)?;
+            crate::report::made(true);
+            Some(ys)
+        },
+        move |x| {
+            let _charged = crate::report::charge(ATTENTION_COMPOSED);
+            let mut x = x.into_iter();
+            let mut next = || x.next().expect("five operands");
+            let [q, k, v] = std::array::from_fn(|_| burn_float(next()));
+            let (mask, bias) = (burn_bool(next()), burn_float(next()));
+            let blocks = x.next().map(burn_int);
+            attention_partials_folded(q, k, v, mask, bias, blocks, scale, lb, t).map(device_float)
+        },
+    );
+    made.map(|ys| ys.map(|y| y.float()))
 }
 
 /// A flash-style attention's whole rows as one op on the card (`module::attention_online_rows`,
@@ -326,22 +225,14 @@ pub fn attention_partials<B: burn_backend::Backend>(
 /// the caller composes. In `Tt`'s fusion stream one custom op, its composition where the card's op
 /// does not take the layouts it finds.
 pub fn attention_online<B: burn_backend::Backend>(
-    q: &burn_tensor::Tensor<B, 4>,
-    k: &burn_tensor::Tensor<B, 4>,
-    v: &burn_tensor::Tensor<B, 4>,
-    mask: &burn_tensor::Tensor<B, 4, burn_tensor::Bool>,
+    q: &Tensor<B, 4>,
+    k: &Tensor<B, 4>,
+    v: &Tensor<B, 4>,
+    mask: &Tensor<B, 4, Bool>,
     scale: f64,
     lb: usize,
     t: usize,
-) -> Option<burn_tensor::Tensor<B, 4>> {
-    use burn_tensor::{Bool, Tensor, TensorPrimitive};
-    use std::any::{Any, TypeId};
-    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
-        (Box::new(x) as Box<dyn Any>)
-            .downcast::<T>()
-            .ok()
-            .map(|b| *b)
-    }
+) -> Option<Tensor<B, 4>> {
     if !ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
@@ -356,75 +247,38 @@ pub fn attention_online<B: burn_backend::Backend>(
         ));
         return None;
     }
-    #[cfg(feature = "fusion")]
-    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
-        let dev: &dyn Any = &q.device();
-        let caller_numerics = dev
-            .downcast_ref::<crate::TtDevice>()
-            .and_then(|&d| crate::numerics::numerics(d).ok())
-            .unwrap_or(crate::Numerics::Reference);
-        let f = |x: &Tensor<B, 4>| -> Option<burn_fusion::FusionTensor<crate::fusion::TtFusionRuntime>> {
-            let x: Tensor<crate::Tt, 4> = cast(x.clone())?;
-            match x.into_primitive() {
-                TensorPrimitive::Float(x) => Some(x),
-                _ => None,
+    let numerics = callers_numerics::<B>(&q.device());
+    let made = card_op_or(
+        "burn-tt:attention_online",
+        [
+            float(q.clone())?,
+            float(k.clone())?,
+            float(v.clone())?,
+            boolean(mask.clone()),
+        ],
+        [(&[b, kv, m, dv], DType::F32)],
+        move |[q, k, v, mask]| {
+            if !runs_on(q) {
+                return None;
             }
-        };
-        let (fq, fk, fv) = (f(q)?, f(k)?, f(v)?);
-        let fm: Tensor<crate::Tt, 4, Bool> = cast(mask.clone())?;
-        let outs = crate::fusion::custom::register(
-            "burn-tt:attention_online",
-            vec![fq, fk, fv, fm.into_primitive()],
-            &[(burn_backend::Shape::new([b, kv, m, dv]), DType::F32)],
-            std::sync::Arc::new(move |desc, h| {
-                let (ins, outs) = (&desc.inputs, &desc.outputs);
-                type T4 = Tensor<crate::TtBackend, 4>;
-                let mut g = |x| {
-                    T4::from_primitive(TensorPrimitive::Float(
-                        h.get_float_tensor::<crate::TtBackend>(x),
-                    ))
-                };
-                let (q, k, v) = (g(&ins[0]), g(&ins[1]), g(&ins[2]));
-                let mask = Tensor::<crate::TtBackend, 4, Bool>::from_primitive(
-                    h.get_bool_tensor::<crate::TtBackend>(&ins[3]),
-                );
-                let y = crate::numerics::with_numerics(caller_numerics, || {
-                    attention_online(&q, &k, &v, &mask, scale, lb, t).unwrap_or_else(|| {
-                        let _charged = crate::report::charge(ATTENTION_COMPOSED);
-                        attention_online_folded(q, k, v, mask, scale, t)
-                    })
-                });
-                let TensorPrimitive::Float(y) = y.into_primitive() else {
-                    unreachable!("a float attention")
-                };
-                h.register_float_tensor::<crate::TtBackend>(&outs[0].id, y);
-            }),
-        );
-        return cast::<_, Tensor<B, 4>>(Tensor::<crate::Tt, 4>::from_primitive(
-            TensorPrimitive::Float(outs.into_iter().next()?),
-        ));
-    }
-    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
-        return None;
-    }
-    let f = |x: &Tensor<B, 4>| -> Option<TtTensor> {
-        let x: Tensor<crate::TtBackend, 4> = cast(x.clone())?;
-        match x.into_primitive() {
-            TensorPrimitive::Float(x) => Some(x),
-            _ => None,
-        }
-    };
-    let (tq, tk, tv) = (f(q)?, f(k)?, f(v)?);
-    let tm: Tensor<crate::TtBackend, 4, Bool> = cast(mask.clone())?;
-    if !crate::server::supports_dram(tq.device) {
-        return None;
-    }
-    let _op = crate::report::enter("attention/online", true);
-    let y = module::attention_online_rows(&tq, &tk, &tv, &tm.into_primitive(), scale, lb, t)?;
-    crate::report::made(true);
-    cast::<_, Tensor<B, 4>>(Tensor::<crate::TtBackend, 4>::from_primitive(
-        TensorPrimitive::Float(y),
-    ))
+            under(numerics, || {
+                let _op = crate::report::enter("attention/online", true);
+                let y = module::attention_online_rows(q, k, v, mask, scale, lb, t)?;
+                crate::report::made(true);
+                Some([y])
+            })
+        },
+        move |[q, k, v, mask]| {
+            under(numerics, || {
+                let _charged = crate::report::charge(ATTENTION_COMPOSED);
+                let ([q, k, v], mask) = ([q, k, v].map(burn_float), burn_bool(mask));
+                [device_float(attention_online_folded(
+                    q, k, v, mask, scale, t,
+                ))]
+            })
+        },
+    );
+    made.map(|[y]| y.float())
 }
 
 /// [`attention_online`]'s composition: each query head's `t` rows against the mask's (one row, or
@@ -432,13 +286,13 @@ pub fn attention_online<B: burn_backend::Backend>(
 /// clamped below at `f32::MIN_POSITIVE`, the product with the values over the sum (the keys and
 /// values widened to F32). Its rounding is not the op's: the op sums its blocks as they come.
 pub fn attention_online_folded<B: burn_backend::Backend>(
-    q: burn_tensor::Tensor<B, 4>,
-    k: burn_tensor::Tensor<B, 4>,
-    v: burn_tensor::Tensor<B, 4>,
-    mask: burn_tensor::Tensor<B, 4, burn_tensor::Bool>,
+    q: Tensor<B, 4>,
+    k: Tensor<B, 4>,
+    v: Tensor<B, 4>,
+    mask: Tensor<B, 4, Bool>,
     scale: f64,
     t: usize,
-) -> burn_tensor::Tensor<B, 4> {
+) -> Tensor<B, 4> {
     let [b, kv, m, _] = q.dims();
     let [l, dv] = [k.dims()[2], v.dims()[3]];
     let groups = m / t;
@@ -462,22 +316,22 @@ pub fn attention_online_folded<B: burn_backend::Backend>(
 /// values are first those blocks' rows, in order.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_partials_folded<B: burn_backend::Backend>(
-    q: burn_tensor::Tensor<B, 4>,
-    k: burn_tensor::Tensor<B, 4>,
-    v: burn_tensor::Tensor<B, 4>,
-    mask: burn_tensor::Tensor<B, 4, burn_tensor::Bool>,
-    bias: burn_tensor::Tensor<B, 4>,
-    blocks: Option<burn_tensor::Tensor<B, 2, burn_tensor::Int>>,
+    q: Tensor<B, 4>,
+    k: Tensor<B, 4>,
+    v: Tensor<B, 4>,
+    mask: Tensor<B, 4, Bool>,
+    bias: Tensor<B, 4>,
+    blocks: Option<Tensor<B, 2, Int>>,
     scale: f64,
     lb: usize,
     t: usize,
-) -> [burn_tensor::Tensor<B, 4>; 3] {
+) -> [Tensor<B, 4>; 3] {
     let (k, v) = match blocks {
         Some(ix) => {
             let nb = ix.dims()[1];
             let device = ix.device();
             let at = ix.reshape([nb, 1]).mul_scalar(lb as i64).expand([nb, lb])
-                + burn_tensor::Tensor::<B, 1, burn_tensor::Int>::arange(0..lb as i64, &device)
+                + Tensor::<B, 1, Int>::arange(0..lb as i64, &device)
                     .reshape([1, lb])
                     .expand([nb, lb]);
             let at = at.reshape([nb * lb]);
@@ -508,7 +362,7 @@ pub fn attention_partials_folded<B: burn_backend::Backend>(
     let ll = p.clone().sum_dim(3);
     let o = p.matmul(vb);
     // `[b kv, nb, groups t, _]` -> `[b kv groups, nb, t, _]`.
-    let unfold = |x: burn_tensor::Tensor<B, 4>, c: usize| {
+    let unfold = |x: Tensor<B, 4>, c: usize| {
         x.reshape([n, nb, groups, t * c])
             .swap_dims(1, 2)
             .reshape([n * groups, nb, t, c])

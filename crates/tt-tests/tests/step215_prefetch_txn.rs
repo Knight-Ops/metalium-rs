@@ -396,7 +396,7 @@ fn a_refusal_in_the_second_prefetch_is_reported() {
         list.extend(columns(&bad, 2..4, at, record::GATHER_PREFETCH));
         list.push([op::WAIT, dm::WAIT_PREFETCH, 0, 0, 0, 0, 0, 0]);
         let host = match m.run_list(d, w, &list) {
-            Err(DmError::Invalid(code)) => code,
+            Err(DmError::Invalid(e)) => e.word(),
             r => panic!("the host answered {r:?}"),
         };
         // Sent past the host's check (`enqueue_raw` trusts its caller).

@@ -122,9 +122,9 @@ pub enum Refusal {
 }
 
 /// Write `code`'s fused form to `out`, its block repeats `loops` (`(start, len, count)` as
-/// `crate::mailbox::loops::decode` gives them) as counted loops, walked as the runner walks
-/// them (`tt_firmware::corpus::Pusher::span`): the earliest repeat first, the longest on a tie.
-/// Returns the words written. What it writes [`validate`] accepts.
+/// `crate::mailbox::loops::decode` gives them) as counted loops, walked as the runner walks them
+/// (`Pusher::span` in `tt-firmware/src/corpus/pusher.rs`): the earliest repeat first, the longest
+/// on a tie. Returns the words written. What it writes [`validate`] accepts.
 pub fn emit(code: &[u32], loops: &[(u32, u32, u32)], out: &mut [u32]) -> Result<usize, Refusal> {
     let n = code.len() as u32;
     for (k, a) in loops.iter().enumerate() {

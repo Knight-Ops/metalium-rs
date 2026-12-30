@@ -16,7 +16,7 @@
 //! | outer parallel, wrapped | inner parallel | the wrapped rows, a `READ_RUN` a wrap (`tensor::block_reads`) |
 //! | column blocks of `by` tiles | none | tile row `t / by` for item `t`, as it lies (`READ_RUN_COL_AS_IT_LIES` over a grid `by` wide) |
 //! | parallel | reduction | each item's tiles in turn, row-major |
-//! | reduction | parallel | each item's tiles in turn, column-major (`flags` 4) |
+//! | reduction | parallel | each item's tiles in turn, column-major (`READ_RUN_COLUMN_MAJOR`) |
 //!
 //! A domain of two parallel iterators and one reduction iterator, its runs blocks
 //! ([`super::distribute::Deal::blocks`]), reads its **contraction pair** as one `GATHER`: the
@@ -281,7 +281,14 @@ fn read(
                         iter: c,
                         wrap: None,
                     },
-                ) if c == *inner => push(run_record(run.start, len, at, 1, ct, 0)),
+                ) if c == *inner => push(run_record(
+                    run.start,
+                    len,
+                    at,
+                    record::READ_RUN_BROADCAST_ROW,
+                    ct,
+                    0,
+                )),
                 // A column-block operand: item `t` (row-major over the domain) reads tile row
                 // `t / by` of the operand's one tile column, the column broadcast's count over a
                 // grid `by` tiles wide, its tile read as it lies.
@@ -342,7 +349,7 @@ fn read(
                 span.start,
                 span.len(),
                 at,
-                4,
+                record::READ_RUN_COLUMN_MAJOR,
                 tiles(*p),
                 tiles(*k) as u32,
             )),
@@ -496,7 +503,7 @@ fn channel_runs(
         || count % n != 0
         || first % n != 0
         || flags & record::GATHER_A_RESIDENT == 0
-        || flags & 2 == 0
+        || flags & record::GATHER_B_TRANSPOSED == 0
         || flags & record::GATHER_B_UNPACK_TRANSPOSE == 0
     {
         return Err(TensorError::Shape(format!(
@@ -516,9 +523,11 @@ fn channel_runs(
     let mut b = columns.encode();
     b[0][4] |= record::REF_L1_BY_COLUMN;
     crate::tensor::CHANNEL_RUN_GATHERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // The count of `K` tiles is the run's, `B` untransposed: bits 8-24 and bit 1.
+    // The count of `K` tiles is the run's, `B` untransposed: bits 8-24 and its transpose flags.
     let kt_bits = ((1u32 << 25) - 1) & !0xff;
-    let flags = (flags & !kt_bits & !2 & !record::GATHER_B_UNPACK_TRANSPOSE) | (run as u32) << 8;
+    let flags =
+        (flags & !kt_bits & !record::GATHER_B_TRANSPOSED & !record::GATHER_B_UNPACK_TRANSPOSE)
+            | (run as u32) << 8;
     Ok((flags, b))
 }
 
@@ -694,8 +703,8 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
             let a0 = terms.start;
             ar.first += if ta { a0 * ar.ct as usize } else { a0 } as u32;
             br.first += if tb { k0 } else { k0 * br.ct as usize } as u32;
-            let flags = u32::from(ta)
-                | u32::from(tb) << 1
+            let flags = if ta { record::GATHER_A_TRANSPOSED } else { 0 }
+                | if tb { record::GATHER_B_TRANSPOSED } else { 0 }
                 | record::gather_rows(thin)
                 | (count as u32) << 8
                 | if skip_a || resident || row.is_some() || stacked.is_some() {

@@ -5,7 +5,7 @@ use crate::dm::record::tests::*;
 extern crate std;
 use std::vec::Vec;
 
-/// The retired mark of X9's two-copy layout ([`REF_LAID_FOR_READER`]) costs the hot arm
+/// The retired mark of the two-copy layout ([`REF_LAID_FOR_READER`]) costs the hot arm
 /// nothing and changes nothing: a one-channel `B` carrying it, interleaved, is read a tile at a
 /// time, exactly the bytes to exactly the slots the record defines (the oracle: tile
 /// `(kk, j0 + j)` of a tensor `ct` wide at `base + (first + kk * ct + j0 + j) * slot`, into
@@ -160,10 +160,10 @@ fn a_tensor_laid_by_column_puts_each_column_in_one_channel() {
     // A mark with no length, or over no columns, names nothing.
     let mut w = by_column(8, 4, 2, 0).encode();
     w[0][5] = 0;
-    assert_eq!(TensorRef::decode(w), Err(super::super::error::RANGE));
+    assert_eq!(TensorRef::decode(w), Err(MoverError::RANGE));
     let mut w = by_column(8, 4, 2, 0).encode();
     w[0][3] = 0;
-    assert_eq!(TensorRef::decode(w), Err(super::super::error::RANGE));
+    assert_eq!(TensorRef::decode(w), Err(MoverError::RANGE));
 }
 
 /// A block over a `B` laid by column, read by row as today's kernels read it: a read a
@@ -197,8 +197,8 @@ fn a_block_reads_a_b_laid_by_column_a_tile_at_a_time() {
             assert_eq!(reads, oracle, "{what}");
             let mut ahead = rec.clone();
             ahead[0][1] |= GATHER_PREFETCH;
-            let layout = super::super::error::LAYOUT;
-            assert_eq!(expanded_reads(&ahead), Err(layout), "{what}: ahead");
+            let layout = MoverError::LAYOUT;
+            assert_eq!(expanded_reads(&ahead), Err(layout.word()), "{what}: ahead");
             let pump = PrefetchCursor::new(&ahead).map(|_| ());
             assert_eq!(pump, Err(layout), "{what}: pump");
             // One column past the row's end.
@@ -550,7 +550,7 @@ fn what_a_layout_by_column_cannot_take_is_refused() {
             r[0][1] = r[0][1] & !GATHER_STREAM | GATHER_PREFETCH;
             r
         }),
-        Err(LAYOUT)
+        Err(MoverError::LAYOUT)
     );
     // Transposed, on `A`, or marked laid for its reader too. Resident, the mark names the
     // order the slots hold: nothing is read.

@@ -18,13 +18,12 @@
 //! the documented Tensix tile count. Three independent figures agreeing is what
 //! makes this a fact rather than a guess.
 //!
-//! It is nonetheless a *measured* fact about one simulator build, not a quoted one,
-//! and the first silicon gate found the mismatch the warning that used to sit here
-//! predicted: ttsim models an *unharvested* chip, so 140 is the population of a
-//! full Blackhole and not of any particular one. Tenstorrent fuses off Tensix
-//! columns for yield, so a p150a commonly presents 120. Which columns are gone
-//! varies per ASIC and cannot be measured by probing, because probing a fused-off
-//! tile is the hang described in [`crate::arc`].
+//! It is nonetheless a *measured* fact about one simulator build, not a quoted
+//! one: ttsim models an *unharvested* chip, so 140 is the population of a full
+//! Blackhole and not of any particular one. Tenstorrent fuses off Tensix columns
+//! for yield, so a p150a commonly presents 120. Which columns are gone varies per
+//! ASIC and cannot be measured by probing, because probing a fused-off tile is
+//! the hang described in [`crate::arc`].
 //!
 //! The geometry below is therefore split in two. [`is_tensix_geometry`] answers
 //! "could this coordinate ever hold a Tensix tile", which is a property of the

@@ -1,16 +1,19 @@
 //! Build orchestration: fetching pinned specification inputs, generating the
 //! tables `tt-isa` is built from, and the checks that keep those pins honest.
 //!
-//! Deliberately dependency-free — it shells out to `curl`, `sha256sum` and
-//! `rustfmt` rather than pulling an HTTP stack, a hash crate and a formatter into
-//! the workspace for a handful of calls.
+//! `serde_json` is the one dependency. For a handful of calls it runs `curl`, `sha256sum` and `rustfmt` rather
+//! than pulling an HTTP stack, a hash crate and a formatter into the workspace.
 
 use std::process::ExitCode;
+
+use cli::{Args, Command};
 
 mod bench_diff;
 mod burn_coverage;
 mod burn_tests;
 mod card_links;
+mod cli;
+mod cmd;
 mod conformance;
 mod fetch;
 mod fw_size;
@@ -31,49 +34,101 @@ mod spec;
 mod testrun;
 mod util;
 
+/// A task: what it accepts and what it does.
+struct Task {
+    command: Command,
+    run: fn(&Args) -> Result<(), String>,
+}
+
+/// A task the overview describes in full: it takes no arguments, and the options `bare`.
+const fn simple(
+    name: &'static str,
+    bare: &'static [&'static str],
+    run: fn(&Args) -> Result<(), String>,
+) -> Task {
+    Task {
+        command: Command {
+            name,
+            takes: 0..=0,
+            valued: &[],
+            bare,
+            help: None,
+        },
+        run,
+    }
+}
+
+const fn task(command: Command, run: fn(&Args) -> Result<(), String>) -> Task {
+    Task { command, run }
+}
+
+/// Every task but the two that read their own arguments ([`run`]): `profile`, which has commands, and
+/// `check-quality`, whose `--list` may have values.
+const TASKS: &[Task] = &[
+    simple("fetch-ttsim", &["--force"], |a| {
+        fetch::fetch_ttsim(a.has("--force"))
+    }),
+    simple("fetch-spec", &["--force"], |a| {
+        fetch::fetch_spec(a.has("--force"))
+    }),
+    simple("fetch-kmd", &["--force"], |a| {
+        fetch::fetch_kmd(a.has("--force"))
+    }),
+    simple("fetch-mnist", &["--force"], |a| {
+        fetch::fetch_mnist(a.has("--force"))
+    }),
+    task(
+        Command {
+            name: "fetch-weights",
+            takes: 0..=0,
+            valued: &["--model"],
+            bare: &["--force"],
+            help: None,
+        },
+        |a| fetch::fetch_weights(a.get("--model"), a.has("--force")),
+    ),
+    simple("fetch-burn-tests", &["--force"], |a| {
+        fetch::fetch_burn_tests(a.has("--force"))
+    }),
+    simple("gen-cfg", &["--check"], |a| {
+        gen_cfg::gen_cfg(a.has("--check"))
+    }),
+    simple("gen-isa", &["--check"], |a| {
+        gen_isa::generate(a.has("--check"))
+    }),
+    simple("gen-burn-ops", &["--check"], |a| {
+        gen_burn::generate(a.has("--check"))
+    }),
+    simple("burn-coverage", &["--check"], |a| {
+        burn_coverage::run(a.has("--check"))
+    }),
+    simple("check-isa-sources", &[], |_| gen_isa::check_sources()),
+    simple("check-no-sim-in-ship", &[], |_| {
+        ship::check_no_sim_in_ship()
+    }),
+    simple("check-no-flex-in-backend", &[], |_| {
+        ship::check_no_flex_in_backend()
+    }),
+    task(silicon::COMMAND, silicon::run),
+    task(silicon::BENCH_COMMAND, silicon::bench),
+    task(silicon::RESET_COMMAND, silicon::card_reset),
+    task(conformance::COMMAND, conformance::run),
+    task(bench_diff::COMMAND, bench_diff::run),
+    task(plan::COMMAND, plan::run),
+    task(plan::DIFF_COMMAND, plan::diff),
+    task(plan::BUDGET_COMMAND, plan::budget),
+    task(plan::FIT_COMMAND, plan::fit),
+    task(plan::ESTIMATE_COMMAND, plan::estimate),
+    task(plan_score::COMMAND, plan_score::run),
+    task(profile_diff::COMMAND, profile_diff::run),
+    task(fw_size::COMMAND, fw_size::run),
+    task(pipeline_report::COMMAND, pipeline_report::run),
+];
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
-    let cmd = args.next();
-    let result = match cmd.as_deref() {
-        Some("fetch-ttsim") => fetch::fetch_ttsim(args.any(|a| a == "--force")),
-        Some("check-no-sim-in-ship") => ship::check_no_sim_in_ship(),
-        Some("check-no-flex-in-backend") => ship::check_no_flex_in_backend(),
-        Some("check-quality") => quality::run(args),
-        Some("gen-cfg") => gen_cfg::gen_cfg(args.any(|a| a == "--check")),
-        Some("fetch-spec") => fetch::fetch_spec(args.any(|a| a == "--force")),
-        Some("fetch-kmd") => fetch::fetch_kmd(args.any(|a| a == "--force")),
-        Some("fetch-mnist") => fetch::fetch_mnist(args.any(|a| a == "--force")),
-        Some("fetch-weights") => {
-            let rest: Vec<String> = args.collect();
-            let force = rest.iter().any(|a| a == "--force");
-            let model = rest
-                .iter()
-                .position(|a| a == "--model")
-                .and_then(|i| rest.get(i + 1))
-                .map(String::as_str);
-            fetch::fetch_weights(model, force)
-        }
-        Some("fetch-burn-tests") => fetch::fetch_burn_tests(args.any(|a| a == "--force")),
-        Some("check-isa-sources") => gen_isa::check_sources(),
-        Some("gen-isa") => gen_isa::generate(args.any(|a| a == "--check")),
-        Some("gen-burn-ops") => gen_burn::generate(args.any(|a| a == "--check")),
-        Some("burn-coverage") => burn_coverage::run(args.any(|a| a == "--check")),
-        Some("silicon") => silicon::run(args),
-        Some("conformance") => conformance::run(args),
-        Some("bench") => silicon::bench(args),
-        Some("card-reset" | "reset-cards") => silicon::card_reset(args),
-        Some("bench-diff") => bench_diff::run(args),
-        Some("plan") => plan::run(args),
-        Some("plan-diff") => plan::diff(args),
-        Some("plan-budget") => plan::budget(args),
-        Some("plan-fit") => plan::fit(args),
-        Some("plan-score") => plan_score::run(args),
-        Some("plan-estimate") => plan::estimate(args),
-        Some("profile") => profile::run(args),
-        Some("profile-diff") => profile_diff::run(args),
-        Some("fw-size") => fw_size::run(args),
-        Some("pipeline-report") => pipeline_report::run(args),
-        Some(other) => Err(format!("unknown task `{other}`\n\n{USAGE}")),
+    let result = match args.next() {
+        Some(name) => run(&name, args.collect()),
         None => Err(USAGE.to_string()),
     };
     match result {
@@ -85,8 +140,45 @@ fn main() -> ExitCode {
     }
 }
 
+fn run(name: &str, args: Vec<String>) -> Result<(), String> {
+    let name = match name {
+        "--help" | "-h" => return cli::print(&format!("{USAGE}\n")),
+        "check-quality" => return quality::run(args.into_iter()),
+        "profile" => return profile::run(args),
+        "reset-cards" => "card-reset",
+        name => name,
+    };
+    let task = TASKS
+        .iter()
+        .find(|t| t.command.name == name)
+        .ok_or_else(|| format!("unknown task `{name}`\n\n{USAGE}"))?;
+    if cli::asks_for_help(&args) {
+        let help = task.command.help.unwrap_or_else(|| about(name));
+        return cli::print(&format!("{}\n", help.trim_end()));
+    }
+    (task.run)(&task.command.parse(args)?)
+}
+
+/// The overview's lines on the task `name`.
+fn about(name: &str) -> &'static str {
+    let starts = |line: &str| line.starts_with("  ") && !line.starts_with("   ");
+    let named = |line: &str| starts(line) && line.split_whitespace().next() == Some(name);
+    let mut at = 0;
+    let mut from = None;
+    for line in USAGE.split_inclusive('\n') {
+        if from.is_some() && starts(line) {
+            break;
+        }
+        if named(line) {
+            from = Some(at);
+        }
+        at += line.len();
+    }
+    from.map_or("", |from| &USAGE[from..at])
+}
+
 const USAGE: &str = "\
-usage: cargo xtask <task>
+usage: cargo xtask <task>       `cargo xtask <task> --help` says what it takes
 
 tasks:
   fetch-ttsim [--force]   download the pinned libttsim builds into vendor/
@@ -95,8 +187,8 @@ tasks:
   fetch-kmd [--force]     download the pinned tt-kmd ioctl.h into vendor/; this is
                           the driver ABI tt-kmd binds, not a specification
   fetch-mnist [--force]   download MNIST into vendor/mnist/, decompressed and
-                          verified against the pinned hashes; the Phase 7
-                          training gate reads it
+                          verified against the pinned hashes; tt-mnist and
+                          the training gates read it
   fetch-weights [--model <name>] [--force]
                           download the pinned pretrained weights (resnet18,
                           vit-tiny, smollm2-135m, smollm2-1.7b-instruct) and test
@@ -168,6 +260,10 @@ tasks:
                           got wrong, and whether a model does better
   plan-estimate --cost <file> <plan>...
                           plans' traces estimated with a plan-fit file, side by side
+  profile <command> [options]
+                          questions to a TT_PROFILE profile: its traces, the ops
+                          that take longest, one op, or rows of its files;
+                          `cargo xtask profile --help` for its commands
   profile-diff <A dir> <B dir>
                           two TT_PROFILE profiles, trace by trace: the time a
                           replay takes with the time before it, where the
@@ -180,3 +276,42 @@ tasks:
                           TT_PROFILE_DETAIL=pipeline profile: slowest and mean
                           unit, an even and a rate-weighted re-deal, and what
                           explains the spread; `cargo xtask pipeline-report --help`";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The overview lists the tasks there are, each once, and no other.
+    #[test]
+    fn the_overview_is_of_every_task() {
+        let mut have: Vec<&str> = TASKS.iter().map(|t| t.command.name).collect();
+        have.extend(["profile", "check-quality"]);
+        let mut told: Vec<&str> = USAGE
+            .lines()
+            .filter(|l| l.starts_with("  ") && !l.starts_with("   "))
+            .filter_map(|l| l.split_whitespace().next())
+            .collect();
+        have.sort_unstable();
+        told.sort_unstable();
+        assert_eq!(have, told);
+    }
+
+    /// Every option a task takes is in what its `--help` prints, or in the help that one names.
+    #[test]
+    fn help_names_every_option() {
+        for t in TASKS {
+            let c = &t.command;
+            let help = c.help.unwrap_or_else(|| about(c.name));
+            assert!(help.contains(c.name), "{}: {help}", c.name);
+            let named = TASKS
+                .iter()
+                .filter(|t| help.contains(&format!("xtask {} --help`", t.command.name)))
+                .filter_map(|t| t.command.help);
+            let help: String = named.chain([help]).collect();
+            for option in c.valued.iter().chain(c.bare) {
+                assert!(help.contains(option), "{} {option}: {help}", c.name);
+            }
+        }
+        assert!(about("gen-cfg").ends_with("rather than rewriting it\n"));
+    }
+}

@@ -1,6 +1,6 @@
 //! Phase 10 gate (milestone 10.2, Burn routing): what 10.2 puts on the device,
 //! through Burn, against `burn-flex`, on resident tensors, downloading
-//! nothing. In the silicon smoke tier (`xtask/src/silicon.rs`, `SMOKE`).
+//! nothing. In the silicon smoke tier (`xtask/src/silicon/smoke.rs`, `SMOKE`).
 //!
 //! - D3: `Int` (`i32`) and `Bool` tensors live on the card. `to_device`
 //!   uploads them; reshapes that keep the stored matrix, whole-tile-row

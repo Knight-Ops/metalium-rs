@@ -35,8 +35,8 @@ pub const PREFETCH_WAIT: u32 = super::op::WAIT;
 pub const PAIR_START: u32 = super::op::PAIR_CALL | 1 << 8;
 /// What B stamped, in `OPS` mode, as an entry headed by `CALL` with argument 1 around a trace
 /// chunk's patch pass (a replay's generation and barrier bases written into the chunk).
-/// No firmware stamps it since 2026-12-18: the mover adds the bases to each entry as it runs
-/// it, and the pass is gone. Kept so the profile mode still reads older dumps.
+/// No firmware stamps it: the mover adds the bases to each entry as it runs it. Kept so that
+/// the profile mode reads older dumps.
 pub const PATCH: u32 = super::op::CALL | 1 << 8;
 /// What B stamps, in `OPS` mode, as an entry headed by `CALL` with argument 2 around issuing
 /// the next pair's first reader chunk ahead of it (the mover's `fetch_ahead`): once an outer

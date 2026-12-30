@@ -3,7 +3,8 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::util::unix_secs;
 
 pub(crate) struct Log(File);
 
@@ -35,7 +36,7 @@ pub(crate) fn boot_id() -> String {
 /// file is created exclusively, so two runs that finish building in the same second (one job per
 /// card, in parallel) take different IDs instead of sharing a log and overwriting each other's
 /// collected benchmark files.
-pub(super) fn claim_stamp(dir: &Path) -> Result<u64, String> {
+pub(crate) fn claim_stamp(dir: &Path) -> Result<u64, String> {
     let mut stamp = unix_secs();
     loop {
         let path = dir.join(format!("{stamp}.log"));
@@ -47,9 +48,23 @@ pub(super) fn claim_stamp(dir: &Path) -> Result<u64, String> {
     }
 }
 
-pub(crate) fn unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two runs that start in the same second have a log each.
+    #[test]
+    fn a_stamp_is_claimed_once() {
+        let dir = std::env::temp_dir().join(format!("xtask-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let [a, b] = [claim_stamp(&dir).unwrap(), claim_stamp(&dir).unwrap()];
+        assert!(a < b);
+        Log::open(&dir.join(format!("{b}.log")))
+            .unwrap()
+            .line("START")
+            .unwrap();
+        let first = std::fs::read_to_string(dir.join(format!("{a}.log"))).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(first, "", "the other run's line");
+    }
 }

@@ -33,7 +33,7 @@ pub const fn loop_span(header: [u32; 8]) -> Option<usize> {
     if body_len == 0 || delta_entries > LOOP_DELTA_ENTRIES_MAX {
         return None;
     }
-    let total = 1u32 + delta_entries + body_len;
+    let total = body_len.saturating_add(1 + delta_entries);
     if total > TRACE_CHUNK_ENTRIES {
         return None;
     }
@@ -66,90 +66,94 @@ pub const fn loop_forbidden_in_body(op: u32) -> bool {
     )
 }
 
-/// Validate an [`op::LOOP`] block at the front of `entries` (header, deltas, and body alignment /
-/// permitted ops). Returns `(reps, delta_entries, body_len, gen_step)`.
-pub fn validate_loop(entries: &[[u32; 8]]) -> Result<(u32, usize, usize, u32), u32> {
-    let header = *entries.first().ok_or(error::LENGTH)?;
-    if header[0] != op::LOOP {
-        return Err(error::OP);
-    }
-    if header[5..].iter().any(|&v| v != 0) {
-        return Err(error::OP);
-    }
-    let reps = header[1];
-    let body_len = header[2] as usize;
-    let delta_entries = header[3] as usize;
-    let gen_step = header[4];
-    if !(2..=record::MAX_EXTENT).contains(&reps) {
-        return Err(error::RANGE);
-    }
-    if header[3] > LOOP_DELTA_ENTRIES_MAX || body_len == 0 {
-        return Err(error::LENGTH);
-    }
-    let total = 1 + delta_entries + body_len;
-    if total > TRACE_CHUNK_ENTRIES as usize || total > entries.len() {
-        return Err(error::LENGTH);
-    }
-    for d in &entries[1..1 + delta_entries] {
-        for pair in d.chunks_exact(2) {
-            let (pos, step) = (pair[0], pair[1]);
-            if pos == 0 && step == 0 {
-                continue;
-            }
-            let (entry_idx, word_idx) = loop_delta_unpack(pos);
-            if word_idx == 0 || entry_idx >= body_len {
-                return Err(error::RANGE);
-            }
-        }
-    }
-    let body = &entries[1 + delta_entries..total];
-    let mut k = 0;
-    while k < body_len {
-        let head = body[k][0];
-        if loop_forbidden_in_body(head) {
-            return Err(error::OP);
-        }
-        if !Mover::B.permits(head) {
-            return Err(error::DIRECTION);
-        }
-        let n = record::len(head).max(1);
-        if k + n > body_len {
-            return Err(error::LENGTH);
-        }
-        k += n;
-    }
-    Ok((reps, delta_entries, body_len, gen_step))
+/// A checked [`op::LOOP`] block, borrowed from the list it is in.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LoopBlock<'a> {
+    /// How many times the body runs, at least 2.
+    pub reps: u32,
+    /// What each repeat adds to the generations its kernel entries name.
+    pub gen_step: u32,
+    /// Entries of `(position, step)` pairs ([`loop_delta_pos`]), added to the body between repeats.
+    pub deltas: &'a [[u32; 8]],
+    /// Whole entries and records, each permitted on [`Mover::B`] and in a body.
+    pub body: &'a [[u32; 8]],
 }
 
-/// Expand an [`op::LOOP`] block at the front of `entries` iteration by iteration, calling
-/// `emit(entry, gen_offset)` for each body entry across all `reps` iterations. Returns the total
-/// entries consumed (`1 + delta_entries + body_len`).
-pub fn expand_loop(
-    entries: &[[u32; 8]],
-    mut emit: impl FnMut([u32; 8], u32) -> Result<(), u32>,
-) -> Result<usize, u32> {
-    let (reps, delta_entries, body_len, gen_step) = validate_loop(entries)?;
-    let total = 1 + delta_entries + body_len;
-    let mut body = [[0u32; 8]; TRACE_CHUNK_ENTRIES as usize];
-    body[..body_len].copy_from_slice(&entries[1 + delta_entries..total]);
-    let deltas = &entries[1..1 + delta_entries];
-    for iter in 0..reps {
-        if iter > 0 {
-            for d in deltas {
-                for pair in d.chunks_exact(2) {
-                    let (pos, step) = (pair[0], pair[1]);
-                    if pos == 0 && step == 0 {
-                        continue;
-                    }
-                    let (entry_idx, word_idx) = loop_delta_unpack(pos);
-                    body[entry_idx][word_idx] = body[entry_idx][word_idx].wrapping_add(step);
-                }
+impl<'a> LoopBlock<'a> {
+    /// The block at the front of `entries`; a refusal for a header, a delta or a body the mover
+    /// does not run.
+    pub fn decode(entries: &'a [[u32; 8]]) -> Result<Self, MoverError> {
+        let header = *entries.first().ok_or(MoverError::LENGTH)?;
+        if header[0] != op::LOOP || header[5..].iter().any(|&v| v != 0) {
+            return Err(MoverError::OP);
+        }
+        let [_, reps, _, delta_entries, gen_step, ..] = header;
+        if !(2..=record::MAX_EXTENT).contains(&reps) {
+            return Err(MoverError::RANGE);
+        }
+        let block = loop_span(header)
+            .and_then(|span| entries.get(1..span))
+            .ok_or(MoverError::LENGTH)?;
+        let (deltas, body) = block.split_at(delta_entries as usize);
+        for (pos, _) in steps(deltas) {
+            let (entry_idx, word_idx) = loop_delta_unpack(pos);
+            if word_idx == 0 || entry_idx >= body.len() {
+                return Err(MoverError::RANGE);
             }
         }
-        let gen_off = iter.wrapping_mul(gen_step);
-        for e in &body[..body_len] {
-            emit(*e, gen_off)?;
+        let mut k = 0;
+        while k < body.len() {
+            let head = body[k][0];
+            if loop_forbidden_in_body(head) {
+                return Err(MoverError::OP);
+            }
+            if !Mover::B.permits(head) {
+                return Err(MoverError::DIRECTION);
+            }
+            k += record::len(head).max(1);
         }
+        if k > body.len() {
+            return Err(MoverError::LENGTH);
+        }
+        Ok(LoopBlock {
+            reps,
+            gen_step,
+            deltas,
+            body,
+        })
     }
-    Ok(total)
+
+    /// The entries of the list the block takes: its header, its deltas and its body.
+    pub const fn span(&self) -> usize {
+        1 + self.deltas.len() + self.body.len()
+    }
+
+    /// Hand `run` each repeat's number and its body, the deltas of the repeats before it added,
+    /// up to the first error.
+    pub fn each<E>(&self, mut run: impl FnMut(u32, &[[u32; 8]]) -> Result<(), E>) -> Result<(), E> {
+        let mut body = [[0u32; 8]; TRACE_CHUNK_ENTRIES as usize];
+        let body = &mut body[..self.body.len()];
+        body.copy_from_slice(self.body);
+        for rep in 0..self.reps {
+            if rep > 0 {
+                for (pos, step) in steps(self.deltas) {
+                    let (entry_idx, word_idx) = loop_delta_unpack(pos);
+                    let word = &mut body[entry_idx][word_idx];
+                    *word = word.wrapping_add(step);
+                }
+            }
+            run(rep, body)?;
+        }
+        Ok(())
+    }
+}
+
+/// The `(position, step)` pairs of a loop's delta entries, without the empty ones that fill the
+/// last entry.
+fn steps(deltas: &[[u32; 8]]) -> impl Iterator<Item = (u32, u32)> + '_ {
+    deltas
+        .iter()
+        .flat_map(|d| d.chunks_exact(2))
+        .map(|pair| (pair[0], pair[1]))
+        .filter(|&pair| pair != (0, 0))
 }

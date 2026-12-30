@@ -208,7 +208,7 @@ fn the_host_refuses_what_its_session_does_not_own() {
         let to = window().start as u32;
         let e = |x: u8, y: u8, to: u32| [op::WRITE_L1, x as u32, y as u32, to, SRC, 4160, 0, 0];
         let refused = |r: Result<(), DmError>, what: &str| match r {
-            Err(DmError::Invalid(code)) => code,
+            Err(DmError::Invalid(e)) => e.word(),
             other => panic!("the host took {what}: {other:?}"),
         };
         // No tiles named yet: every write refused.
@@ -496,7 +496,7 @@ fn a_multicast_lands_in_every_tile_of_its_rectangle() {
         ] {
             let r = nc.run_list(d, &w, &[[op::WRITE_L1_MCAST, c, 0, to, SRC, 64, 0, 0]]);
             assert!(
-                matches!(r, Err(DmError::Invalid(code)) if code == dm::error::RANGE),
+                matches!(r, Err(DmError::Invalid(e)) if e.word() == dm::error::RANGE),
                 "the host took {what}: {r:?}"
             );
         }
@@ -735,7 +735,7 @@ fn the_host_refuses_a_read_its_session_does_not_own() {
         let from = window().start as u32;
         let e = |x: u8, y: u8, from: u32| [op::READ_L1, x as u32, y as u32, from, DST, 4160, 0, 0];
         let refused = |r: Result<(), DmError>, what: &str| match r {
-            Err(DmError::Invalid(code)) => code,
+            Err(DmError::Invalid(e)) => e.word(),
             other => panic!("the host took {what}: {other:?}"),
         };
         let r = b.run_list(d, &w, &[e(PEERS[0].0, PEERS[0].1, from)]);

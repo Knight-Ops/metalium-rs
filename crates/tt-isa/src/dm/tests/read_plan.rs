@@ -16,13 +16,13 @@ fn a_plain_read_entry_is_what_the_general_path_makes() {
     use std::{format, vec::Vec};
     let txn = TxnId::new(TXN_B).unwrap();
     let me = (3u8, 4u8);
-    let general = |usable: u32, w: [u32; 8]| -> Result<Vec<niu::DramRequest>, u32> {
+    let general = |usable: u32, w: [u32; 8]| -> Result<Vec<niu::DramRequest>, MoverError> {
         let Entry::Move { descriptor: d, .. } = Entry::decode(usable, w)? else {
             panic!("a READ decodes to a move: {w:x?}");
         };
         let port = d.range.channel().port_for(Niu::Noc0, d.port);
         let mv = DramMove::new(d.range, port, d.l1, false, me, txn, Niu::Noc0)
-            .map_err(|_| error::ALIGNMENT)?;
+            .map_err(|_| MoverError::ALIGNMENT)?;
         Ok(mv.words().collect())
     };
     let end = crate::dram::CHANNEL_BYTES as u32;
@@ -81,7 +81,7 @@ fn a_plain_read_entry_is_what_the_general_path_makes() {
                                 (Ok(None), Err(refused)) => {
                                     assert!(len == 0 || len > niu::MAX_REQUEST_BYTES, "{case}");
                                     if len == 0 {
-                                        assert_eq!(*refused, error::LENGTH, "{case}");
+                                        assert_eq!(*refused, MoverError::LENGTH, "{case}");
                                     }
                                     seen[3] += 1;
                                 }
@@ -166,21 +166,21 @@ fn one_read_table_serves_every_tile_and_id_of_its_chip() {
     let plan = ReadPlan::new(0xFF, (3, 4), TxnId::new(TXN_B).unwrap());
     assert_eq!(
         plan.read_from(&ReadTable::new(0b0000_0001), 5, 0, 0x4000, 0x2_0000, 2112),
-        Err(error::RANGE),
+        Err(MoverError::RANGE),
         "a channel the table's chip lacks"
     );
     assert_eq!(ReadTable::EMPTY, ReadTable::new(0));
     for channel in 0..8u32 {
         assert_eq!(
             plan.read_from(&ReadTable::EMPTY, channel, 0, 0x4000, 0x2_0000, 2112),
-            Err(error::RANGE)
+            Err(MoverError::RANGE)
         );
     }
 }
 
 /// [`ReadPlan::request`] is the mover's general path for every read of one request: an entry
 /// decoded ([`Descriptor::decode`]), its port the one B's NoC owns, its move made
-/// ([`crate::noc::niu::DramMove::new`], a refusal [`error::ALIGNMENT`]) and that move's one
+/// ([`crate::noc::niu::DramMove::new`], a refusal [`MoverError::ALIGNMENT`]) and that move's one
 /// request -- word for word, refusal for refusal, over entries at and past every edge the
 /// checks draw (channels the chip lacks, ports, a channel's end, L1's end, congruence,
 /// request size) on chips with channels missing.
@@ -222,10 +222,11 @@ fn a_read_plan_makes_what_the_general_path_makes() {
         if e[0] != op::READ || e[5] == 0 || e[5] > niu::MAX_REQUEST_BYTES {
             return Ok(None);
         }
-        let d = Descriptor::decode(usable, e[0], e[1], e[2], e[3], e[4], e[5])?;
+        let d = Descriptor::decode(usable, e[0], e[1], e[2], e[3], e[4], e[5])
+            .map_err(MoverError::from_word)?;
         let port = d.range.channel().port_for(Niu::Noc0, d.port);
         let mv = DramMove::new(d.range, port, d.l1, false, me, txn, Niu::Noc0)
-            .map_err(|_| error::ALIGNMENT)?;
+            .map_err(|_| MoverError::ALIGNMENT)?;
         let mut words = mv.words();
         let r = words
             .next()

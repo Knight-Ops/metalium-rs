@@ -62,6 +62,25 @@ pub enum PackModeError {
     Encode(EncodeError),
 }
 
+impl core::fmt::Display for PackModeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            PackModeError::NegativeThreshold { bits } => {
+                write!(f, "ReLU threshold {bits:#06x} has its sign bit set")
+            }
+            PackModeError::NanThreshold { bits } => {
+                write!(f, "ReLU threshold {bits:#06x} is a NaN")
+            }
+            PackModeError::SetOutOfRange { what, value } => {
+                write!(f, "{what} {value} is not in 0..4")
+            }
+            PackModeError::Encode(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl core::error::Error for PackModeError {}
+
 impl From<EncodeError> for PackModeError {
     fn from(e: EncodeError) -> Self {
         PackModeError::Encode(e)

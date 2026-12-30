@@ -1,5 +1,8 @@
 //! Non-negative least squares, for the cost fits.
 
+/// The most columns [`nnls`] takes.
+pub const MOST_COLUMNS: usize = 12;
+
 /// Non-negative least squares, exactly, for small `n`: `x >= 0` minimising `|A x - b|`, `a`
 /// row-major with `n` columns. Every subset of the columns is solved unconstrained and the best
 /// solution with no negative coefficient kept (2^n solves of at most n unknowns): the optimum's
@@ -12,7 +15,7 @@ pub fn nnls(a: &[Vec<f64>], b: &[f64], n: usize) -> Vec<f64> {
 
 /// [`nnls`] with at most `terms` nonzero coefficients: the best subset of that size or less.
 pub fn nnls_at_most(a: &[Vec<f64>], b: &[f64], n: usize, terms: usize) -> Vec<f64> {
-    assert!(n <= 12, "nnls enumerates 2^n subsets: n = {n}");
+    assert!(n <= MOST_COLUMNS, "nnls enumerates 2^n subsets: n = {n}");
     // The normal equations once: `A^T A` and `A^T b`.
     let mut ata = vec![vec![0.0; n]; n];
     let mut atb = vec![0.0; n];

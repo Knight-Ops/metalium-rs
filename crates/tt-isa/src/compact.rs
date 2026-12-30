@@ -13,7 +13,7 @@
 //! **In place.** The `q`th kept datum comes from a place at or past `q`, and a place is read before it
 //! is written, so each region is its own output.
 
-use crate::dm::{error, face_index, TILE_DATA, TILE_SLOT};
+use crate::dm::{face_index, MoverError, TILE_DATA, TILE_SLOT};
 
 /// What fills the keys' places past the kept: the least in the hardware's order, no score's key
 /// (`tt_kernels::sfpu::choose`).
@@ -65,7 +65,7 @@ impl Compact {
     }
 
     /// The entry `w` spells, its three regions within what a list may name in L1.
-    pub fn decode(w: [u32; 8]) -> Result<Self, u32> {
+    pub fn decode(w: [u32; 8]) -> Result<Self, MoverError> {
         let c = Compact {
             flags: w[1],
             keys: w[2],
@@ -81,7 +81,7 @@ impl Compact {
             || c.keep > PLACES_MAX
             || c.keep % RUN != 0
         {
-            return Err(error::LENGTH);
+            return Err(MoverError::LENGTH);
         }
         let places = if c.count > c.keep { c.count } else { c.keep };
         let bytes = places.div_ceil(1024) as u64 * TILE_SLOT;
@@ -93,7 +93,7 @@ impl Compact {
                 || (at as u64) < crate::l1::LISTED.base
                 || at as u64 + bytes > crate::l1::LISTED.end
             {
-                return Err(error::ALIGNMENT);
+                return Err(MoverError::ALIGNMENT);
             }
         }
         Ok(c)
@@ -106,7 +106,7 @@ impl Compact {
         &self,
         read: impl Fn(u32) -> u32,
         mut write: impl FnMut(u32, u32),
-    ) -> Result<u32, u32> {
+    ) -> Result<u32, MoverError> {
         let (mut kept, mut to) = (0, run_at(0));
         let mut place = 0;
         while place < self.count {
@@ -132,7 +132,7 @@ impl Compact {
                 }
                 if four[(i % 4) as usize] == 1 {
                     if kept == self.keep {
-                        return Err(error::DOMAIN);
+                        return Err(MoverError::DOMAIN);
                     }
                     let id = match self.ids {
                         0 => self.first.wrapping_add(place + i),
@@ -186,7 +186,11 @@ mod tests {
         run_at(c / 16) + c % 16 * 4
     }
 
-    fn run(c: Compact, flags: &[u32], ids: Option<&[u32]>) -> (Result<u32, u32>, Vec<[u32; 2]>) {
+    fn run(
+        c: Compact,
+        flags: &[u32],
+        ids: Option<&[u32]>,
+    ) -> (Result<u32, MoverError>, Vec<[u32; 2]>) {
         let l1 = RefCell::new(BTreeMap::new());
         for (i, &f) in flags.iter().enumerate() {
             let i = i as u32;
@@ -270,7 +274,10 @@ mod tests {
 
     #[test]
     fn more_than_fit_is_refused_and_without_keys_none_are_touched() {
-        assert_eq!(run(entry(64, 16), &[1; 64], None).0, Err(error::DOMAIN));
+        assert_eq!(
+            run(entry(64, 16), &[1; 64], None).0,
+            Err(MoverError::DOMAIN)
+        );
         let c = Compact {
             keys: 0,
             ..entry(64, 64)
@@ -289,14 +296,14 @@ mod tests {
             f(&mut c);
             Compact::decode(c.encode())
         };
-        assert_eq!(bad(&|c| c.count = 0), Err(error::LENGTH));
-        assert_eq!(bad(&|c| c.count = PLACES_MAX + 1), Err(error::LENGTH));
-        assert_eq!(bad(&|c| c.keep = 0), Err(error::LENGTH));
-        assert_eq!(bad(&|c| c.keep = 24), Err(error::LENGTH));
-        assert_eq!(bad(&|c| c.flags = 0), Err(error::ALIGNMENT));
-        assert_eq!(bad(&|c| c.keys += 4), Err(error::ALIGNMENT));
+        assert_eq!(bad(&|c| c.count = 0), Err(MoverError::LENGTH));
+        assert_eq!(bad(&|c| c.count = PLACES_MAX + 1), Err(MoverError::LENGTH));
+        assert_eq!(bad(&|c| c.keep = 0), Err(MoverError::LENGTH));
+        assert_eq!(bad(&|c| c.keep = 24), Err(MoverError::LENGTH));
+        assert_eq!(bad(&|c| c.flags = 0), Err(MoverError::ALIGNMENT));
+        assert_eq!(bad(&|c| c.keys += 4), Err(MoverError::ALIGNMENT));
         // A region's last slot must fit too.
         let end = crate::l1::LISTED.end as u32;
-        assert_eq!(bad(&|c| c.ids = end - 0x1040), Err(error::ALIGNMENT));
+        assert_eq!(bad(&|c| c.ids = end - 0x1040), Err(MoverError::ALIGNMENT));
     }
 }

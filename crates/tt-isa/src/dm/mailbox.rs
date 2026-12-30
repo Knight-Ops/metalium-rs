@@ -107,7 +107,7 @@ pub const BARRIER_RECTS: u64 = MAILBOX_BASE + 0x120;
 pub const BARRIER_RECTS_MAX: u32 = 8;
 const _: () = assert!(BARRIER_RECTS + 4 + BARRIER_RECTS_MAX as u64 * 8 <= RESERVED_ENDPOINTS);
 /// Reserved: 512 bytes of B's mailbox page that held the endpoint bitmap of the host-encoded reads'
-/// card-side guard, retired on 2026-11-28 with the fast read mode (`fast-reads`,
+/// card-side guard, retired with the fast read mode (`fast-reads`,
 /// `docs/learnings/failed-approaches.md`). Left in place so that nothing after it moves; its first
 /// word is [`SPLIT_EARLY`], the rest free for a new use.
 pub const RESERVED_ENDPOINTS: u64 = MAILBOX_BASE + 0x200;
@@ -205,8 +205,7 @@ const _: () = assert!(TRACE_PROGRESS + 4 <= CAPS);
 /// start (a pair's start, its reader chunk's fetch and patch, the roles' descriptors and launch)
 /// runs under the barrier's release. The coordinator checks its counter between those entries and
 /// releases as soon as it can. Anything else is off. Read at the start of every list; NC and the
-/// gather probe ignore it; a `profile` image stamps the deferred wait ([`SPLIT_WAIT`]). (Until
-/// 2026-11-28 the word was the key of the host-encoded reads' checksum.)
+/// gather probe ignore it; a `profile` image stamps the deferred wait ([`SPLIT_WAIT`]).
 pub const SPLIT_BARRIERS: u64 = MAILBOX_BASE + 0xF0;
 const _: () = assert!(CAPS + 4 <= SPLIT_BARRIERS);
 
@@ -282,7 +281,7 @@ const _: () = assert!(STREAM_CAP + 4 <= MAILBOX_BASE + 0x100);
 /// 19.99), its products' units served evenly (`docs/learnings/performance-log.md`).
 pub const STREAM_CAP_DEFAULT: u32 = 2;
 /// [`STREAM_CAP_DEFAULT`] for a stream of BF16 weights (`TT_STREAM_CAP_BF16`): three in flight, half
-/// the bytes each. SmolLM2-1.7B with its weights stored BF16, 96 stream units (card 0, 2026-10-26):
+/// the bytes each. SmolLM2-1.7B with its weights stored BF16, 96 stream units (card 0):
 /// 11.91 / 13.14 ms at 2, 11.77 / 12.99 at 3, 11.70 / 12.93 at 4 (32 / 256-token prompts), where an
 /// FP32 stream at 3 is slower (16.82 -> 17.15 ms).
 pub const STREAM_CAP_BF16_DEFAULT: u32 = 3;
@@ -294,7 +293,7 @@ pub mod caps {
     /// The word has been written (every image sets it, so zero means "not yet").
     pub const VALID: u32 = 1 << 31;
     // Bits 0 and 1 are retired, never to be reused: the fast read mode (`fast-reads`, host-encoded
-    // reads) and its card-side guard (`encoded-guard`), deleted on 2026-11-28.
+    // reads) and its card-side guard (`encoded-guard`).
     /// The image stamps its work through the tile's timestamper when [`super::TRACE`] asks (the
     /// `profile` feature). Without it the stamping code is not in the image at all, so a run that
     /// does not profile pays nothing for it, and the host refuses to profile.

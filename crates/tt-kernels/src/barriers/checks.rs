@@ -119,30 +119,16 @@ pub(crate) fn landing(entries: &[[u32; 8]]) -> Option<std::ops::Range<u64>> {
     while i < entries.len() {
         let head = entries[i];
         if head[0] == op::LOOP {
-            let (reps, delta_entries, body_len, _) =
-                tt_isa::dm::validate_loop(&entries[i..]).ok()?;
-            let total = 1 + delta_entries + body_len;
-            let mut body = [[0u32; 8]; tt_isa::dm::TRACE_CHUNK_ENTRIES as usize];
-            body[..body_len].copy_from_slice(&entries[i + 1 + delta_entries..i + total]);
-            let deltas = &entries[i + 1..i + 1 + delta_entries];
-            for iter in 0..reps {
-                if iter > 0 {
-                    for d in deltas {
-                        for pair in d.chunks_exact(2) {
-                            let (pos, step) = (pair[0], pair[1]);
-                            if pos == 0 && step == 0 {
-                                continue;
-                            }
-                            let (ei, wi) = tt_isa::dm::loop_delta_unpack(pos);
-                            body[ei][wi] = body[ei][wi].wrapping_add(step);
-                        }
-                    }
-                }
-                let r = landing(&body[..body_len])?;
-                lo = lo.min(r.start);
-                hi = hi.max(r.end);
-            }
-            i += total;
+            let block = tt_isa::dm::LoopBlock::decode(&entries[i..]).ok()?;
+            block
+                .each(|_, body| {
+                    let r = landing(body).ok_or(())?;
+                    lo = lo.min(r.start);
+                    hi = hi.max(r.end);
+                    Ok::<_, ()>(())
+                })
+                .ok()?;
+            i += block.span();
             continue;
         }
         let n = record::len(head[0]).max(1);

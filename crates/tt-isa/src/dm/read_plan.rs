@@ -13,8 +13,7 @@ use crate::dram::Dram;
 ///
 /// A matmul block's gather issues one such read a tile; through the path that decodes each into
 /// a [`Descriptor`] and a `DramMove` first it cost ~386 cycles a 2,112-byte tile on card 0,
-/// against ~99 for a host-encoded read in a tight loop (`silicon_bench_memory::mover_gather_rate`,
-/// roadmap W2: a multicast sender's strip).
+/// against ~99 for a host-encoded read in a tight loop (`silicon_bench_memory::mover_gather_rate`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ReadPlan {
     usable: u8,
@@ -41,7 +40,10 @@ impl ReadPlan {
     /// `e`'s request, or `None` for an entry this does not make (the general path makes it, or
     /// refuses it), or the code the mover refuses `e` with.
     #[inline(always)]
-    pub fn request(&self, e: &[u32; 8]) -> Result<Option<crate::noc::niu::DramRequest>, u32> {
+    pub fn request(
+        &self,
+        e: &[u32; 8],
+    ) -> Result<Option<crate::noc::niu::DramRequest>, MoverError> {
         let [what, channel, port, offset, l1, len, ..] = *e;
         if what != op::READ {
             return Ok(None);
@@ -59,32 +61,32 @@ impl ReadPlan {
         offset: u32,
         l1: u32,
         len: u32,
-    ) -> Result<Option<crate::noc::niu::DramRequest>, u32> {
+    ) -> Result<Option<crate::noc::niu::DramRequest>, MoverError> {
         use crate::noc::niu::{self, Niu};
         if len == 0 || len > niu::MAX_REQUEST_BYTES {
             return Ok(None);
         }
         // `Descriptor::decode`'s checks, in its order.
         if port >= crate::dram::PORTS as u32 {
-            return Err(error::PORT);
+            return Err(MoverError::PORT);
         }
         let channel = match u8::try_from(channel)
             .ok()
             .and_then(|c| Dram::from_usable_mask(self.usable).channel(c))
         {
             Some(c) if offset as u64 + len as u64 <= crate::dram::CHANNEL_BYTES => c,
-            _ => return Err(error::RANGE),
+            _ => return Err(MoverError::RANGE),
         };
         if (offset ^ l1) as u64 % crate::dram::ALIGN != 0
             || l1 as u64 + len as u64 > crate::tensix::L1_SIZE
         {
-            return Err(error::ALIGNMENT);
+            return Err(MoverError::ALIGNMENT);
         }
         // `DramMove::new`'s, on the port B's NoC owns: the endpoint always exists, and both
         // ends lie below `MMIO_START` (a channel's bytes and L1 both do).
         let at = match channel.endpoint(Niu::Noc0, channel.port_for(Niu::Noc0, port as u8)) {
             Some(at) => at,
-            None => return Err(error::ALIGNMENT),
+            None => return Err(MoverError::ALIGNMENT),
         };
         Ok(Some(niu::DramRequest {
             targ: offset,
@@ -120,27 +122,27 @@ impl ReadPlan {
         offset: u32,
         l1: u32,
         len: u32,
-    ) -> Result<Option<crate::noc::niu::DramRequest>, u32> {
+    ) -> Result<Option<crate::noc::niu::DramRequest>, MoverError> {
         use crate::noc::niu;
         if len == 0 || len > niu::MAX_REQUEST_BYTES {
             return Ok(None);
         }
         if port >= crate::dram::PORTS as u32 {
-            return Err(error::PORT);
+            return Err(MoverError::PORT);
         }
         let hi = match table.hi.get(channel as usize) {
             Some(ports) if offset as u64 + len as u64 <= crate::dram::CHANNEL_BYTES => {
                 ports[port as usize]
             }
-            _ => return Err(error::RANGE),
+            _ => return Err(MoverError::RANGE),
         };
         if hi == 0 {
-            return Err(error::RANGE);
+            return Err(MoverError::RANGE);
         }
         if (offset ^ l1) as u64 % crate::dram::ALIGN != 0
             || l1 as u64 + len as u64 > crate::tensix::L1_SIZE
         {
-            return Err(error::ALIGNMENT);
+            return Err(MoverError::ALIGNMENT);
         }
         Ok(Some(niu::DramRequest {
             targ: offset,

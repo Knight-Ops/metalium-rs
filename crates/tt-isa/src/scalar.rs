@@ -63,7 +63,7 @@ pub fn sub(result: u32, left: u32, right: Operand) -> Result<Instruction, Encode
         Operand::Register(_) => encode::subdmareg(result, r, left),
         Operand::Immediate(_) => encode::subdmare_gi(result, r, left),
     }
-    .map_err(EncodeError::from_isa)
+    .map_err(EncodeError::Field)
 }
 /// Full unsigned product of the low 16 bits of each operand.
 pub fn mul_u16(result: u32, left: u32, right: Operand) -> Result<Instruction, EncodeError> {
@@ -72,7 +72,7 @@ pub fn mul_u16(result: u32, left: u32, right: Operand) -> Result<Instruction, En
         Operand::Register(_) => encode::muldmareg(result, r, left),
         Operand::Immediate(_) => encode::muldmare_gi(result, r, left),
     }
-    .map_err(EncodeError::from_isa)
+    .map_err(EncodeError::Field)
 }
 /// Unsigned comparison; produces exactly zero or one.
 pub fn compare(
@@ -86,7 +86,7 @@ pub fn compare(
         Operand::Register(_) => encode::cmpdmareg(mode as u32, result, r, left),
         Operand::Immediate(_) => encode::cmpdmare_gi(mode as u32, result, r, left),
     }
-    .map_err(EncodeError::from_isa)
+    .map_err(EncodeError::Field)
 }
 /// Logical shift. Register counts use only their low five bits.
 pub fn shift(
@@ -100,7 +100,7 @@ pub fn shift(
         Operand::Register(_) => encode::shiftdmareg(direction as u32, result, r, left),
         Operand::Immediate(_) => encode::shiftdmare_gi(direction as u32, result, r, left),
     }
-    .map_err(EncodeError::from_isa)
+    .map_err(EncodeError::Field)
 }
 pub fn bitwise(
     result: u32,
@@ -113,7 +113,7 @@ pub fn bitwise(
         Operand::Register(_) => encode::bitwopdmareg(mode as u32, result, r, left),
         Operand::Immediate(_) => encode::bitwopdmare_gi(mode as u32, result, r, left),
     }
-    .map_err(EncodeError::from_isa)
+    .map_err(EncodeError::Field)
 }
 
 /// L1 transfer size. Partial loads preserve the remaining high result bits.
@@ -210,7 +210,7 @@ pub fn load_indirect(
         .result_reg(result)
         .addr_reg(base)
         .encode()
-        .map_err(EncodeError::from_isa)
+        .map_err(EncodeError::Field)
 }
 /// Asynchronously store low data bits to declared L1. Drain C0 before publishing.
 /// Blackhole STOREIND size values are 0=16, 1=2, 2=4, 3=1 bytes, unlike
@@ -236,7 +236,7 @@ pub fn store_indirect_l1(
         .data_reg(data)
         .addr_reg(base)
         .encode()
-        .map_err(EncodeError::from_isa)
+        .map_err(EncodeError::Field)
 }
 /// Diagnostic no-op; never a substitute for a memory completion barrier.
 pub fn dma_nop() -> Instruction {

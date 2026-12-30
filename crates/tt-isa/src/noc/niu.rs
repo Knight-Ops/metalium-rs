@@ -330,11 +330,13 @@ pub enum Command {
     },
 }
 
-/// Why a [`Command`] was refused.
+/// Why a request ([`Command`], or an atomic's
+/// [`AtomicRequest`](crate::noc::atomic::AtomicRequest)) was refused.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum RequestError {
     /// An L1 copy whose two addresses are not congruent mod 16, or not both L1
-    /// (WH `NoC/Alignment.md`: `UndefinedBehavior`).
+    /// (WH `NoC/Alignment.md`: `UndefinedBehavior`); or an atomic's target or return
+    /// address that is not a word in L1 (for an accumulate, a 16-byte unit).
     Alignment,
     /// Zero, or more than [`MAX_REQUEST_BYTES`].
     Length,
@@ -346,7 +348,24 @@ pub enum RequestError {
     /// (`crate::dram::DramChannel::owns`): both NoCs on one endpoint is
     /// the SYS-1419 hang.
     PortNoc,
+    /// An atomic's `int_width` above 31, or a compare or set value above 15.
+    Operand,
 }
+
+impl core::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            RequestError::Alignment => "an address is misaligned or is not in L1",
+            RequestError::Length => "the length is zero or more than one request's",
+            RequestError::InlineToL1 => "an inline write must name an aligned MMIO word, not L1",
+            RequestError::Port => "a DRAM channel has no such port",
+            RequestError::PortNoc => "the DRAM endpoint belongs to the other NoC",
+            RequestError::Operand => "an atomic's operand does not fit its field",
+        })
+    }
+}
+
+impl core::error::Error for RequestError {}
 
 pub(crate) const CMD_WR: u32 = 2;
 pub(crate) const CMD_RD: u32 = 0;
@@ -465,7 +484,7 @@ impl Command {
 /// The mover's per-entry path builds one per descriptor rather than
 /// checking each request through [`Command::registers`]: on card 0 the
 /// per-request checks were ~110 of a 4 KiB read entry's ~350 cycles
-/// (`docs/learnings/performance-log.md`, checklist 9.14).
+/// (`docs/learnings/performance-log.md`).
 #[derive(Copy, Clone, Debug)]
 pub struct DramMove {
     /// The DRAM endpoint, as `TARG`/`RET_ADDR_HI` take it.
@@ -599,7 +618,6 @@ impl DramMove {
     }
 
     /// [`Command::registers`] for a move of at most one request.
-    #[allow(clippy::too_many_arguments)]
     fn single(
         range: crate::dram::DramRange,
         port: u8,

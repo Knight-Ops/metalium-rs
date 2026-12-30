@@ -7,6 +7,7 @@ use tt_kernels::tensor::BlockMove;
 use super::layout::{deal_units, row_split};
 use super::{Part, Parts, Placed, RowParts, TpEngine};
 use crate::error::TtError;
+use crate::ops::card_op::{float, on_card};
 use crate::server::BufferId;
 
 impl<T: Transport> TpEngine<T>
@@ -322,31 +323,11 @@ pub fn place_heads<B: burn_backend::Backend, const D: usize>(
 fn primitive<B: burn_backend::Backend, const D: usize>(
     tensor: &burn_tensor::Tensor<B, D>,
 ) -> Result<Option<crate::TtTensor>, TtError> {
-    use burn_tensor::TensorPrimitive;
-    use std::any::{Any, TypeId};
-    fn cast<F: 'static, X: 'static>(x: F) -> Option<X> {
-        (Box::new(x) as Box<dyn Any>)
-            .downcast::<X>()
-            .ok()
-            .map(|b| *b)
+    if !on_card::<B>() {
+        return Ok(None);
     }
-    let quantized =
-        || TtError::unsupported("tensor parallelism: a quantized tensor split over the cards");
-    if TypeId::of::<B>() == TypeId::of::<crate::TtBackend>() {
-        let w: burn_tensor::Tensor<crate::TtBackend, D> =
-            cast(tensor.clone()).expect("checked above");
-        return match w.into_primitive() {
-            TensorPrimitive::Float(t) => Ok(Some(t)),
-            TensorPrimitive::QFloat(_) => Err(quantized()),
-        };
-    }
-    #[cfg(feature = "fusion")]
-    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
-        let w: burn_tensor::Tensor<crate::Tt, D> = cast(tensor.clone()).expect("checked above");
-        return match w.into_primitive() {
-            TensorPrimitive::Float(t) => Ok(Some(crate::fusion::resolve_float_tensor(&t))),
-            TensorPrimitive::QFloat(_) => Err(quantized()),
-        };
-    }
-    Ok(None)
+    let x = float(tensor.clone()).ok_or_else(|| {
+        TtError::unsupported("tensor parallelism: a quantized tensor split over the cards")
+    })?;
+    Ok(x.resolved())
 }

@@ -60,7 +60,10 @@ fn a_poke_run_is_refused_for_a_count_or_a_stray_word_the_pokes_would_not_have() 
 fn a_poke_run_outside_a_role_mailbox_is_refused_word_by_word() {
     let usable = 0xFF;
     let decode = |rec: &[[u32; 8]; 2]| -> Result<(), u32> {
-        expand(rec, |e| super::super::Entry::decode(usable, e).map(|_| ()))
+        expand(rec, |e| {
+            super::super::Entry::decode(usable, e)?;
+            Ok(())
+        })
     };
     // The last word of role 2's mailbox: in, and one word past it: out.
     let last =

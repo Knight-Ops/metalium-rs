@@ -160,7 +160,7 @@ pub const TRACE: Region = Region {
     end: mailbox::TRACE_BUFFER + mailbox::TRACE_BUFFER_BYTES,
 };
 
-/// The rest of L1, kept for resident kernel programs (Phase 9.7c).
+/// The rest of L1, kept for resident kernel programs.
 pub const PROGRAM_CACHE: Region = Region {
     name: "program cache",
     base: mailbox::TRACE_BUFFER + mailbox::TRACE_BUFFER_BYTES,

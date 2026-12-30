@@ -177,6 +177,22 @@ pub enum Fp16EncodeError {
     WouldBeDenormal,
 }
 
+impl core::fmt::Display for Fp16EncodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Fp16EncodeError::NoNanEncoding => write!(f, "FP16 has no NaN here"),
+            Fp16EncodeError::NoInfinityEncoding => write!(f, "FP16 has no infinity here"),
+            Fp16EncodeError::Overflow => write!(f, "the value is too large for FP16"),
+            Fp16EncodeError::WouldBeDenormal => write!(
+                f,
+                "the value would be an FP16 denormal, which units read differently"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for Fp16EncodeError {}
+
 /// Narrow FP32 to the FP16 the coprocessor reads, rounding to nearest, ties to even.
 ///
 /// Refuses rather than approximates wherever the coprocessor's reading would differ

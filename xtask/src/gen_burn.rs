@@ -4,8 +4,9 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
+use crate::cmd;
+use crate::json::{self, Reading};
 use crate::util::{rustfmt, workspace_root};
 
 mod parse;
@@ -29,7 +30,7 @@ const TRAITS: &[(&str, &str)] = &[
     ("TransactionOps", "ops/transaction.rs"),
 ];
 
-/// The override list: every method implemented by hand in `burn-tt/src/ops.rs`.
+/// The override list: every method implemented by hand in `burn-tt/src/ops/`.
 pub fn overridden() -> &'static [(&'static str, &'static [&'static str])] {
     OVERRIDDEN
 }
@@ -43,7 +44,7 @@ pub(crate) fn hand_methods<'a>(overridden: &[(&str, &'a [&'a str])], tr: &str) -
         .collect()
 }
 
-/// Methods implemented by hand in `burn-tt/src/ops.rs`, by trait: the ones that
+/// Methods implemented by hand in `burn-tt/src/ops/`, by trait: the ones that
 /// run on the device, the ones that say which device a tensor is on or move it,
 /// and the ones returning futures.
 pub const OVERRIDDEN: &[(&str, &[&str])] = &[
@@ -421,24 +422,18 @@ pub fn selected(tr: &str, methods: Vec<Method>) -> Vec<Method> {
 
 /// A pinned crate's source directory, from `cargo metadata`.
 fn crate_source(root: &Path, krate: &str) -> Result<PathBuf, String> {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let out = Command::new(cargo)
+    let mut metadata = cmd::cargo();
+    metadata
         .args(["metadata", "--format-version", "1", "--locked"])
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("could not run cargo metadata: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    let json = String::from_utf8_lossy(&out.stdout);
+        .current_dir(root);
+    let graph = cmd::text(&mut metadata)
+        .and_then(|text| json::parse(&text))
+        .map_err(|e| format!("cargo metadata: {e}"))?;
     let needle = format!("{krate}-{BURN_VERSION}/Cargo.toml");
-    let hit = json
-        .split("\"manifest_path\":\"")
-        .skip(1)
-        .map(|rest| &rest[..rest.find('"').unwrap_or(0)])
+    let hit = graph["packages"]
+        .arr()
+        .iter()
+        .map(|package| package["manifest_path"].str())
         .find(|p| p.ends_with(&needle))
         .ok_or_else(|| format!("{krate} {BURN_VERSION} is not in the dependency graph"))?;
     Ok(Path::new(hit)

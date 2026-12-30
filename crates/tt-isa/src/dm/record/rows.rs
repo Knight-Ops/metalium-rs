@@ -21,7 +21,7 @@ use super::*;
 /// each output tile are left as the slot held them.
 ///
 /// `flags` is `0` for 32-bit datums (F32, I32, Bool), or [`SELECT_ROWS_BF16`] with an aside
-/// region for a table of BF16 slots (roadmap W1, the BF16 embedding lookup). A BF16 face-row is 32
+/// region for a table of BF16 slots. A BF16 face-row is 32
 /// bytes, so a source row and its output row are congruent mod 64 (what a GDDR read needs) only
 /// when their face-rows have the same parity, which the index decides: such a row is read where it
 /// goes, and any other into the aside region, at `aside + ((j * count + r) * 2 + h) * 64 +
@@ -221,11 +221,11 @@ pub(super) fn select_bf16_rows(
 
 /// The indices a [`SCATTER_ROWS`] with these flags writes: a range of them, or (none given) all.
 #[inline(always)]
-pub(super) fn scattered_range(flags: u32) -> Result<(u32, u32), u32> {
+pub(super) fn scattered_range(flags: u32) -> Result<(u32, u32), MoverError> {
     match (flags >> 8 & 0x3f, flags >> 16 & 0x3f) {
         (0, 0) => Ok((0, 32)),
         (first, end) if first < end && end <= 32 => Ok((first, end)),
-        _ => Err(super::error::RANGE),
+        _ => Err(MoverError::RANGE),
     }
 }
 
@@ -250,9 +250,9 @@ pub(super) fn indexed_rows(
     [bound, log]: [u32; 2],
     [j0, cols]: [u32; 2],
     half: bool,
-) -> Result<TensorRef, u32> {
+) -> Result<TensorRef, MoverError> {
     if count == 0 || count > 32 || bound == 0 || bound > i32::MAX as u32 {
-        return Err(super::error::LENGTH);
+        return Err(MoverError::LENGTH);
     }
     let cols = extent(cols)?;
     let x = tensor_slotted(rec, 1)?;
@@ -267,7 +267,7 @@ pub(super) fn indexed_rows(
         || j0.checked_add(cols).is_none_or(|end| end > x.ct)
         || half != (x.slot != 0)
     {
-        return Err(super::error::RANGE);
+        return Err(MoverError::RANGE);
     }
     Ok(x)
 }

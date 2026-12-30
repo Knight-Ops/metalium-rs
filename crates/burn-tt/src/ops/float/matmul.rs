@@ -32,7 +32,7 @@ pub fn float_matmul(
     if let Some(t) = super::accurate_matmul::accurate_matmul(&lhs, &rhs) {
         return t;
     }
-    // Phase 9: two matrices on an engine that keeps tensors on the device
+    // Two matrices on an engine that keeps tensors on the device
     // stay there -- operands uploaded once, the result never downloaded
     // unless a host op asks for it (`tensor/transfer.rs`).
     if lhs.is_matrix_f32() && rhs.is_matrix_f32() && crate::server::supports_dram(device) {

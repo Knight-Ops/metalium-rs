@@ -203,7 +203,7 @@ impl TileFormat {
     ///   measured on card 1);
     /// - BFP8, BFP4 and BFP2 into `SrcA`, hypothesis H7 of `docs/learnings/dataflow-compiler.md`
     ///   (`step239`, ttsim and card 0 `1793160473`);
-    /// - BF16, BFP8, BFP4 and BFP2 into `SrcB` (a packed `A`, roadmap W1), the whole tile or its
+    /// - BF16, BFP8, BFP4 and BFP2 into `SrcB` (a packed `A`), the whole tile or its
     ///   first face row alone (`step241::whole_tile_orders_give_every_packed_a_its_bits` and its
     ///   control, `probe_pair_src_rows`; ttsim, and card 0 `1794328961`-`1794328978`).
     ///

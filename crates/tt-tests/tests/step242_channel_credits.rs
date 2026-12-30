@@ -390,7 +390,7 @@ fn a_malformed_credit_is_refused() {
         let outside = [op::CREDIT, x, y, window().start as u32 - 16, 1, 0, 0, 0];
         for e in [not_ours, outside] {
             match rig.producer.enqueue(d, &w, &[e]) {
-                Err(DmError::Invalid(code)) => assert_eq!(code, dm::error::RANGE, "{e:x?}"),
+                Err(DmError::Invalid(code)) => assert_eq!(code, dm::MoverError::RANGE, "{e:x?}"),
                 other => panic!("the host took {e:x?}: {other:?}"),
             }
         }

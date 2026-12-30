@@ -28,11 +28,11 @@ fn a_barrier_arrives_or_only_waits_and_nothing_else() {
             release: false,
         })
     );
-    assert_eq!(decode(2, 0), Err(error::OP));
+    assert_eq!(decode(2, 0), Err(MoverError::OP));
     // A wait may say how many barriers it stands for; an arrival may not.
     assert!(decode(1, 3).is_ok());
-    assert_eq!(decode(1, 0x1_0000), Err(error::OP));
-    assert_eq!(decode(0, 1), Err(error::OP));
+    assert_eq!(decode(1, 0x1_0000), Err(MoverError::OP));
+    assert_eq!(decode(0, 1), Err(MoverError::OP));
     // Word 6: 1 waits for the coordinator's release; nothing else, and word 7 zero.
     let word = |w6: u32, w7: u32| Entry::decode(0xFF, [op::BARRIER, 7, 1, 2, 0, 0, w6, w7]);
     assert_eq!(
@@ -45,8 +45,8 @@ fn a_barrier_arrives_or_only_waits_and_nothing_else() {
             release: true,
         })
     );
-    assert_eq!(word(2, 0), Err(error::OP));
-    assert_eq!(word(0, 1), Err(error::OP));
+    assert_eq!(word(2, 0), Err(MoverError::OP));
+    assert_eq!(word(0, 1), Err(MoverError::OP));
 }
 
 /// Every entry that names L1 may name the trace arena -- `DATA`, the capture-only arena and
@@ -94,7 +94,7 @@ fn entries_name_the_trace_arena_and_not_the_mailboxes() {
         }
     }
     for e in entries(MAILBOXES.base as u32) {
-        assert_eq!(Entry::decode(0xFF, e), Err(error::ALIGNMENT), "{e:x?}");
+        assert_eq!(Entry::decode(0xFF, e), Err(MoverError::ALIGNMENT), "{e:x?}");
     }
 }
 
@@ -131,14 +131,14 @@ fn resident_index_selection_checks_every_slot_and_geometry() {
         ] {
             let mut invalid = valid;
             invalid[field] = value;
-            assert_eq!(Entry::decode(0xff, invalid), Err(error::LENGTH));
+            assert_eq!(Entry::decode(0xff, invalid), Err(MoverError::LENGTH));
         }
         for field in 1..=3 {
             let mut invalid = valid;
             invalid[field] += 1;
-            assert_eq!(Entry::decode(0xff, invalid), Err(error::ALIGNMENT));
+            assert_eq!(Entry::decode(0xff, invalid), Err(MoverError::ALIGNMENT));
             invalid[field] = crate::l1::LISTED.end as u32 - 64;
-            assert_eq!(Entry::decode(0xff, invalid), Err(error::ALIGNMENT));
+            assert_eq!(Entry::decode(0xff, invalid), Err(MoverError::ALIGNMENT));
         }
     }
     assert!(Mover::B.permits(op::INDEX_PICK));
@@ -199,10 +199,10 @@ fn local_word_copies_are_checked_and_reader_owned() {
     // Misaligned rep step and overflow past LISTED are refused.
     let mut bad_align = rep;
     bad_align[7] = op::copy_rep_strides(258, 64);
-    assert_eq!(Entry::decode(0xff, bad_align), Err(error::ALIGNMENT));
+    assert_eq!(Entry::decode(0xff, bad_align), Err(MoverError::ALIGNMENT));
     let mut bad_end = rep;
     bad_end[2] = crate::l1::LISTED.end as u32 - 64;
-    assert_eq!(Entry::decode(0xff, bad_end), Err(error::ALIGNMENT));
+    assert_eq!(Entry::decode(0xff, bad_end), Err(MoverError::ALIGNMENT));
 }
 
 #[test]
@@ -238,27 +238,27 @@ fn host_moves_decode_only_inside_the_host_windows() {
     ] {
         assert_eq!(
             e(op::HOST_WRITE, host, 0x2_0000, 64),
-            Err(error::OP),
+            Err(MoverError::OP),
             "{host:#x}"
         );
     }
-    assert_eq!(e(op::HOST_READ, iatu, 0x2_0000, 0), Err(error::LENGTH));
+    assert_eq!(e(op::HOST_READ, iatu, 0x2_0000, 0), Err(MoverError::LENGTH));
     assert_eq!(
         e(op::HOST_READ, iatu + 16, 0x2_0000, 64),
-        Err(error::ALIGNMENT)
+        Err(MoverError::ALIGNMENT)
     );
     assert_eq!(
         e(op::HOST_READ, iatu, crate::tensix::L1_SIZE as u32 - 64, 128),
-        Err(error::ALIGNMENT)
+        Err(MoverError::ALIGNMENT)
     );
     // Across a 4 GiB boundary of the host address.
     assert_eq!(
         e(op::HOST_READ, iatu + 0xFFFF_FFC0, 0x2_0000, 128),
-        Err(error::ALIGNMENT)
+        Err(MoverError::ALIGNMENT)
     );
     let mut extra = [op::HOST_READ, 0, 0x1000_0000, 0, 0x2_0000, 64, 0, 0];
     extra[3] = 1;
-    assert_eq!(Entry::decode(0xFF, extra), Err(error::OP));
+    assert_eq!(Entry::decode(0xFF, extra), Err(MoverError::OP));
 }
 
 #[test]
@@ -280,19 +280,19 @@ fn launch_and_kernel_wait_decode_as_kernel_halves() {
     // Generation 0 is "not resident"; a wait carries nothing else.
     let mut zero = launch;
     zero[1] = 0;
-    assert_eq!(Entry::decode(0xFF, zero), Err(error::GENERATION));
+    assert_eq!(Entry::decode(0xFF, zero), Err(MoverError::GENERATION));
     assert_eq!(
         Entry::decode(0xFF, [op::KERNEL_WAIT, 0, 0, 0, 0, 0, 0, 0]),
-        Err(error::GENERATION)
+        Err(MoverError::GENERATION)
     );
     assert_eq!(
         Entry::decode(0xFF, [op::KERNEL_WAIT, 7, 1, 0, 0, 0, 0, 0]),
-        Err(error::OP)
+        Err(MoverError::OP)
     );
     // A launch's programs are checked as a kernel's.
     let mut bad = launch;
     bad[2] = 8;
-    assert_eq!(Entry::decode(0xFF, bad), Err(error::PROGRAM));
+    assert_eq!(Entry::decode(0xFF, bad), Err(MoverError::PROGRAM));
 }
 
 #[test]
@@ -322,17 +322,20 @@ fn credits_decode_only_whole() {
         e[k] = v;
         Entry::decode(ALL, e)
     };
-    assert_eq!(with(4, 0), Err(error::LENGTH), "a credit of nothing");
+    assert_eq!(with(4, 0), Err(MoverError::LENGTH), "a credit of nothing");
     assert!(matches!(with(4, u32::MAX), Ok(Entry::Credit { .. })));
-    assert_eq!(with(1, 8), Err(error::RANGE), "the non-memory column");
-    assert_eq!(with(1, 0x40), Err(error::RANGE));
-    assert_eq!(with(3, word + 2), Err(error::ALIGNMENT));
+    assert_eq!(with(1, 8), Err(MoverError::RANGE), "the non-memory column");
+    assert_eq!(with(1, 0x40), Err(MoverError::RANGE));
+    assert_eq!(with(3, word + 2), Err(MoverError::ALIGNMENT));
     assert_eq!(
         with(3, MAILBOX_BASE as u32 + 0x60),
-        Err(error::ALIGNMENT),
+        Err(MoverError::ALIGNMENT),
         "a mover's own mailbox, the barrier's counter"
     );
-    assert_eq!(with(3, crate::l1::LISTED.end as u32), Err(error::ALIGNMENT));
+    assert_eq!(
+        with(3, crate::l1::LISTED.end as u32),
+        Err(MoverError::ALIGNMENT)
+    );
     // The op-level credit words, each of them and nothing either side.
     for i in 0..CREDIT_WORDS {
         assert!(matches!(with(3, credit_word(i)), Ok(Entry::Credit { .. })));
@@ -342,11 +345,11 @@ fn credits_decode_only_whole() {
             Ok(Entry::WaitCredit { .. })
         ));
     }
-    assert_eq!(with(3, CREDITS as u32 - 4), Err(error::ALIGNMENT));
-    assert_eq!(with(3, CREDITS_END as u32), Err(error::ALIGNMENT));
-    assert_eq!(with(3, credit_word(0) + 2), Err(error::ALIGNMENT));
+    assert_eq!(with(3, CREDITS as u32 - 4), Err(MoverError::ALIGNMENT));
+    assert_eq!(with(3, CREDITS_END as u32), Err(MoverError::ALIGNMENT));
+    assert_eq!(with(3, credit_word(0) + 2), Err(MoverError::ALIGNMENT));
     for k in 5..8 {
-        assert_eq!(with(k, 1), Err(error::OP));
+        assert_eq!(with(k, 1), Err(MoverError::OP));
     }
     let wait = [op::WAIT_CREDIT, word, u32::MAX, 0, 0, 0, 0, 0];
     assert_eq!(
@@ -358,17 +361,17 @@ fn credits_decode_only_whole() {
     );
     let mut misaligned = wait;
     misaligned[1] = word + 1;
-    assert_eq!(Entry::decode(ALL, misaligned), Err(error::ALIGNMENT));
+    assert_eq!(Entry::decode(ALL, misaligned), Err(MoverError::ALIGNMENT));
     let mut mailbox = wait;
     mailbox[1] = crate::dataflow::INPUT as u32;
     assert_eq!(
         Entry::decode(ALL, mailbox),
-        Err(error::ALIGNMENT),
+        Err(MoverError::ALIGNMENT),
         "the streams' counters are not a channel's credit word"
     );
     let mut extra = wait;
     extra[3] = 1;
-    assert_eq!(Entry::decode(ALL, extra), Err(error::OP));
+    assert_eq!(Entry::decode(ALL, extra), Err(MoverError::OP));
 }
 
 /// `SKIP_IF` decodes its word and bound, and refuses a word outside the listed arena, a
@@ -385,14 +388,14 @@ fn skip_if_decodes_refuses_and_skips_only_data() {
     for bad in [at + 2, 0x10, crate::l1::LISTED.end as u32] {
         assert_eq!(
             Entry::decode(ALL, [op::SKIP_IF, bad, 7, 0, 0, 0, 0, 0]),
-            Err(error::ALIGNMENT),
+            Err(MoverError::ALIGNMENT),
             "{bad:#x}"
         );
     }
     for k in 3..8 {
         let mut w = [op::SKIP_IF, at, 7, 0, 0, 0, 0, 0];
         w[k] = 1;
-        assert_eq!(Entry::decode(ALL, w), Err(error::OP), "word {k}");
+        assert_eq!(Entry::decode(ALL, w), Err(MoverError::OP), "word {k}");
     }
     use crate::dataflow::{dead, gate};
     assert!(dead(7, 7) && dead(8, 7) && !dead(6, 7) && dead(u32::MAX, 7) && !dead(7, u32::MAX));
@@ -524,7 +527,7 @@ fn list_entries_decode_and_refuse() {
     // No lists inside lists.
     assert_eq!(
         Entry::decode(ALL, [op::LIST, 0, 0, 0, 0, 1, 0, 0]),
-        Err(error::OP)
+        Err(MoverError::OP)
     );
     let w = Entry::decode(ALL, [op::WRITE, 1, 1, 0x40, 0x2_0040, 64, 0, 0]).unwrap();
     assert!(matches!(
@@ -599,18 +602,22 @@ fn list_entries_decode_and_refuse() {
     assert!(Entry::decode(ALL, bad_half).is_err());
     let mut bad = fill;
     bad[2] = 0x2000;
-    assert_eq!(Entry::decode(ALL, bad), Err(error::OP), "a region past 32");
+    assert_eq!(
+        Entry::decode(ALL, bad),
+        Err(MoverError::OP),
+        "a region past 32"
+    );
     let mut bad = fill;
     bad[3] = crate::tensix::L1_SIZE as u32 - 64;
-    assert_eq!(Entry::decode(ALL, bad), Err(error::ALIGNMENT));
+    assert_eq!(Entry::decode(ALL, bad), Err(MoverError::ALIGNMENT));
     let mut bad = fill;
     bad[5] = 1;
-    assert_eq!(Entry::decode(ALL, bad), Err(error::OP), "a stray word");
+    assert_eq!(Entry::decode(ALL, bad), Err(MoverError::OP), "a stray word");
     // No arithmetic: what was `COMPUTE`'s add is a fill's shape now,
     // and the old kinds' words are refused as one.
     assert_eq!(
         Entry::decode(ALL, [op::FILL, 1, 0, 0x2_0000, 0x2_1040, 0x2_2080, 0, 0]),
-        Err(error::OP)
+        Err(MoverError::OP)
     );
     assert_eq!((fill::extent(0), fill::extent(7)), (32, 7));
     // A kernel entry names a non-zero generation; a wait takes nothing.
@@ -663,11 +670,15 @@ fn list_entries_decode_and_refuse() {
             0,
         ],
     ] {
-        assert_eq!(Entry::decode(ALL, bad), Err(error::PROGRAM), "{bad:x?}");
+        assert_eq!(
+            Entry::decode(ALL, bad),
+            Err(MoverError::PROGRAM),
+            "{bad:x?}"
+        );
     }
     assert_eq!(
         Entry::decode(ALL, [op::KERNEL, 0, 0, 0, 0, 0, 0, 0]),
-        Err(error::GENERATION)
+        Err(MoverError::GENERATION)
     );
     assert_eq!(
         Entry::decode(ALL, [op::WAIT, 0, 0, 0, 0, 0, 0, 0]),
@@ -679,7 +690,7 @@ fn list_entries_decode_and_refuse() {
     );
     assert_eq!(
         Entry::decode(ALL, [op::WAIT, 2, 0, 0, 0, 0, 0, 0]),
-        Err(error::RANGE)
+        Err(MoverError::RANGE)
     );
 }
 
