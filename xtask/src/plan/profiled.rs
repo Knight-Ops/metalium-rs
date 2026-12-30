@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::json::Json;
+use crate::json::{Json, Reading};
 use crate::profile::tsv::{holding, median, Tsv};
 
 /// A profiled op: its index in its trace, label, first list's name and median span.
@@ -128,13 +128,13 @@ pub(crate) const FEATURES: usize = 8;
 pub(crate) fn class_features(op: &Json) -> [f64; FEATURES] {
     [
         1.0,
-        op.get("entries_busiest").num(),
-        op.get("unit_bytes_busiest").num() / 1e3,
-        op.get("l1_bytes_busiest").num() / 1e3,
-        op.get("flops").num() / 1e6,
-        op.get("moves_busiest").num(),
-        op.get("listed_busiest").num(),
-        op.get("copies_busiest").num(),
+        op["entries_busiest"].num(),
+        op["unit_bytes_busiest"].num() / 1e3,
+        op["l1_bytes_busiest"].num() / 1e3,
+        op["flops"].num() / 1e6,
+        op["moves_busiest"].num(),
+        op["listed_busiest"].num(),
+        op["copies_busiest"].num(),
     ]
 }
 

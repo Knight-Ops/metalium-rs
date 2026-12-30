@@ -164,12 +164,12 @@ unwraps = 0
 
 [crates.xtask]
 clippy_allows = 0
-env_reads = 16
+env_reads = 12
 expects = 0
 many_arguments = 0
 panics = 0
 undocumented_unsafe = 0
-unwraps = 79
+unwraps = 76
 
 # Names in backticks in the documentation that are no files of this repository, and where the files are. A name ends a
 # path; one that ends in `/` starts it.

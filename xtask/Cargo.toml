@@ -7,6 +7,9 @@ license.workspace = true
 publish = false
 
 [dependencies]
+# Plans, benchmark records and cargo's own messages. `float_roundtrip`: a figure is the one that was written, to the last
+# bit. `raw_value`: a table repeats it digit for digit.
+serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 
 [lints]
 workspace = true

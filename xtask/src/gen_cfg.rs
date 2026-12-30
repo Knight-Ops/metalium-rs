@@ -1,6 +1,7 @@
 //! `cfg_defines.h` -> `tt_isa::cfg::generated`.
 
 use std::collections::BTreeMap;
+use std::fmt::Write;
 
 use crate::fetch::fetch_cfg_defines;
 use crate::pin;
@@ -259,63 +260,15 @@ fn parse_int(s: &str) -> Option<u32> {
 
 /// Emit the Rust module.
 fn render_cfg(table: &CfgTable) -> Result<String, String> {
-    use std::fmt::Write;
-
-    // Section name -> (module name, is ThreadConfig).
-    let module_of =
-        |section: &str| -> (String, bool) { (section.to_ascii_lowercase(), section == "THREAD") };
-
     let mut by_module: BTreeMap<String, Vec<&Field>> = BTreeMap::new();
     for f in &table.fields {
         by_module
-            .entry(module_of(&f.section).0)
+            .entry(f.section.to_ascii_lowercase())
             .or_default()
             .push(f);
     }
 
-    let mut out = String::new();
-    writeln!(
-        out,
-        "//! Tensix backend-configuration fields, generated from `cfg_defines.h`.\n\
-         //!\n\
-         //! **Do not edit.** Regenerate with `cargo xtask gen-cfg`; CI checks that this\n\
-         //! file matches the header pinned in `PINS.toml`.\n\
-         //!\n\
-         //! Source: tt-metal `{}`, `tt_metal/hw/inc/blackhole/cfg_defines.h`\n\
-         //! ({} fields across {} sections).\n\
-         //!\n\
-         //! Field names are kept exactly as `cfg_defines.h` spells them, so that a\n\
-         //! name in the specification can be searched for here without translation.\n\
-         //! That is why this module allows non-upper-case globals.\n\
-         #![allow(non_upper_case_globals)]\n\
-         #![allow(clippy::unreadable_literal)]\n",
-        pin::TT_METAL_REV,
-        table.fields.len(),
-        by_module.len(),
-    )
-    .unwrap();
-
-    writeln!(
-        out,
-        "use super::{{ConfigField, ConfigSpan, ThreadConfigField}};\n"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "/// `uint32_t Config[2][CFG_STATE_SIZE * 4]` — the multiplier is in the\n\
-         /// declaration, so one bank holds `CFG_STATE_SIZE * 4` words.\n\
-         pub const CFG_STATE_SIZE: u32 = {};\n",
-        table.cfg_state_size
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "/// `struct {{uint16_t Value, Padding;}} ThreadConfig[3][THD_STATE_SIZE]`.\n\
-         pub const THD_STATE_SIZE: u32 = {};\n",
-        table.thd_state_size
-    )
-    .unwrap();
-
+    let mut out = header(table, by_module.len());
     let mut all_config = Vec::new();
     let mut all_thread = Vec::new();
     let mut all_spans = Vec::new();
@@ -402,31 +355,19 @@ fn render_cfg(table: &CfgTable) -> Result<String, String> {
 
     // Flat tables, so invariants can be asserted over every field at once rather
     // than a sample. This is what catches a misclassified section.
-    let emit_table =
-        |out: &mut String, name: &str, ty: &str, items: &[(String, String)], doc: &str| {
-            writeln!(out, "/// {doc}").unwrap();
-            writeln!(out, "pub static {name}: &[(&str, {ty})] = &[").unwrap();
-            for (module, field) in items {
-                writeln!(out, "    (\"{field}\", {module}::{field}),").unwrap();
-            }
-            writeln!(out, "];\n").unwrap();
-        };
-    emit_table(
-        &mut out,
+    out += &flat_table(
         "ALL_CONFIG_FIELDS",
         "ConfigField",
         &all_config,
         "Every `Config` bitfield, for table-wide invariant checks.",
     );
-    emit_table(
-        &mut out,
+    out += &flat_table(
         "ALL_THREAD_CONFIG_FIELDS",
         "ThreadConfigField",
         &all_thread,
         "Every `ThreadConfig` bitfield, for table-wide invariant checks.",
     );
-    emit_table(
-        &mut out,
+    out += &flat_table(
         "ALL_CONFIG_SPANS",
         "ConfigSpan",
         &all_spans,
@@ -437,8 +378,7 @@ fn render_cfg(table: &CfgTable) -> Result<String, String> {
     // A field attributed to the wrong section is still in bounds for `Config` as
     // a whole, so only a per-section check catches it.
     for (module, items) in &per_section {
-        emit_table(
-            &mut out,
+        out += &flat_table(
             &format!("{}_FIELDS", module.to_ascii_uppercase()),
             "ConfigField",
             items,
@@ -447,4 +387,60 @@ fn render_cfg(table: &CfgTable) -> Result<String, String> {
     }
 
     Ok(out)
+}
+
+/// The module's documentation, its imports and the sizes of the two register files.
+fn header(table: &CfgTable, sections: usize) -> String {
+    let mut out = String::new();
+    writeln!(
+        out,
+        "//! Tensix backend-configuration fields, generated from `cfg_defines.h`.\n\
+         //!\n\
+         //! **Do not edit.** Regenerate with `cargo xtask gen-cfg`; CI checks that this\n\
+         //! file matches the header pinned in `PINS.toml`.\n\
+         //!\n\
+         //! Source: tt-metal `{}`, `tt_metal/hw/inc/blackhole/cfg_defines.h`\n\
+         //! ({} fields across {} sections).\n\
+         //!\n\
+         //! Field names are kept exactly as `cfg_defines.h` spells them, so that a\n\
+         //! name in the specification can be searched for here without translation.\n\
+         //! That is why this module allows non-upper-case globals.\n\
+         #![allow(non_upper_case_globals)]\n\
+         #![allow(clippy::unreadable_literal)]\n",
+        pin::TT_METAL_REV,
+        table.fields.len(),
+        sections,
+    )
+    .unwrap();
+
+    writeln!(
+        out,
+        "use super::{{ConfigField, ConfigSpan, ThreadConfigField}};\n"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "/// `uint32_t Config[2][CFG_STATE_SIZE * 4]` — the multiplier is in the\n\
+         /// declaration, so one bank holds `CFG_STATE_SIZE * 4` words.\n\
+         pub const CFG_STATE_SIZE: u32 = {};\n",
+        table.cfg_state_size
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "/// `struct {{uint16_t Value, Padding;}} ThreadConfig[3][THD_STATE_SIZE]`.\n\
+         pub const THD_STATE_SIZE: u32 = {};\n",
+        table.thd_state_size
+    )
+    .unwrap();
+    out
+}
+
+/// A table `name` of fields, each a (module, field).
+fn flat_table(name: &str, ty: &str, items: &[(String, String)], doc: &str) -> String {
+    let mut out = format!("/// {doc}\npub static {name}: &[(&str, {ty})] = &[\n");
+    for (module, field) in items {
+        writeln!(out, "    (\"{field}\", {module}::{field}),").unwrap();
+    }
+    out + "];\n\n"
 }

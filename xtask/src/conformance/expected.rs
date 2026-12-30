@@ -71,12 +71,6 @@ pub(super) fn expected_path(o: &Opts) -> PathBuf {
         .join(name)
 }
 
-/// Read the expected-failures file.
-///
-/// A hand parser for the one shape the file has (`[[group]]` tables of a
-/// `category`, a `reason` and a `tests` array of strings), for the reason the rest
-/// of xtask is dependency-free. Anything else is an error, so a typo cannot
-/// quietly drop an entry.
 /// Where a line of the hand-parsed file is read: outside a group's `tests`
 /// array, or inside it, where every line is a quoted name until `]`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,6 +79,11 @@ enum LineState {
     Tests,
 }
 
+/// Read the expected-failures file.
+///
+/// A hand parser for the one shape the file has (`[[group]]` tables of a
+/// `category`, a `reason` and a `tests` array of strings). Anything else is an
+/// error, so a typo cannot quietly drop an entry.
 pub(super) fn read_expected(path: &Path) -> Result<Vec<Group>, String> {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,

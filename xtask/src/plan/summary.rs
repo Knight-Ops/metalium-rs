@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::json::Json;
+use crate::json::{Json, Reading};
+use crate::profile::CARD_READ_GBPS;
 
 /// Each trace's totals, as a Markdown table, and what its ops say (`whole`: the trace files, by
 /// name, which alone hold the ops).
@@ -11,83 +12,70 @@ pub(super) fn summary(plan: &Json, whole: &BTreeMap<String, Json>) -> String {
         "| trace | digest | ops | entries | max a unit | programs max | GDDR read MB | est us | notes |\n\
          |---|---|--:|--:|--:|--:|--:|--:|---|\n",
     );
-    for t in plan.get("traces").arr() {
-        let notes: Vec<&str> = t
-            .get("notes")
-            .arr()
-            .iter()
-            .map(|n| n.get("kind").str())
-            .collect();
+    for t in plan["traces"].arr() {
+        let notes: Vec<&str> = t["notes"].arr().iter().map(|n| n["kind"].str()).collect();
         s += &format!(
             "| {} | {} | {} | {} | {} | {} | {:.1} | {:.0} | {} |\n",
-            t.get("trace").str(),
-            t.get("digest").str(),
-            t.get("ops").num(),
-            t.get("entries").num(),
-            t.get("entries_max").num(),
-            t.get("programs_max").num(),
-            t.get("gddr_read").num() / 1e6,
-            t.get("est_us").num(),
+            t["trace"].str(),
+            t["digest"].str(),
+            t["ops"].num(),
+            t["entries"].num(),
+            t["entries_max"].num(),
+            t["programs_max"].num(),
+            t["gddr_read"].num() / 1e6,
+            t["est_us"].num(),
             notes.join(", ")
         );
     }
-    for t in plan.get("traces").arr() {
+    for t in plan["traces"].arr() {
         s += &entry_path(t);
         s += &chunk_room(t);
         s += &traffic(t);
         s += &layers(t);
-        let whole = whole.get(t.get("trace").str()).unwrap_or(t);
+        let whole = whole.get(t["trace"].str()).unwrap_or(t);
         s += &pairs(whole);
         s += &copies(whole);
         let mut by = std::collections::BTreeMap::<&str, usize>::new();
-        for p in whole
-            .get("op_rows")
+        for p in whole["op_rows"]
             .arr()
             .iter()
-            .flat_map(|o| o.get("products").arr())
+            .flat_map(|o| o["products"].arr())
         {
-            *by.entry(p.get("by").str()).or_default() += 1;
+            *by.entry(p["by"].str()).or_default() += 1;
         }
         if !by.is_empty() {
             let by: Vec<String> = by.iter().map(|(b, n)| format!("{b} {n}")).collect();
             s += &format!(
                 "\n{}: who chose each product's block: {}.\n",
-                t.get("trace").str(),
+                t["trace"].str(),
                 by.join("; ")
             );
         }
-        let missed = t.get("in_no_op").num();
+        let missed = t["in_no_op"].num();
         if missed != 0.0 {
             s += &format!(
                 "\n{}: {missed:.0} of its {} entries are in no op's count.\n",
-                t.get("trace").str(),
-                t.get("entries").num()
+                t["trace"].str(),
+                t["entries"].num()
             );
         }
     }
     s += &crate::plan_score::trust(plan);
-    let q = plan.get("unanswered_questions").arr().len();
+    let q = plan["unanswered_questions"].arr().len();
     s += &format!(
         "\nblock choices: {}; unanswered block questions: {q}\n",
-        match plan.get("block_cache") {
+        match &plan["block_cache"] {
             Json::Null => "none".to_string(),
             c => format!(
                 "{} ({} read{})",
-                c.get("path").str(),
-                c.get("read").num(),
-                if c.get("pinned") == &Json::Bool(true) {
-                    ", pinned"
-                } else {
-                    ""
-                }
+                c["path"].str(),
+                c["read"].num(),
+                if c["pinned"] == true { ", pinned" } else { "" }
             ),
         }
     );
     s
 }
-
-/// `tt_kernels::profile_mode::CARD_READ_GBPS`.
-const CARD_GBPS: f64 = 512.0;
 
 /// A chunk trace's rows, from its name (`Chunk { c: 256, len: 8704 }`, the generation drivers').
 fn chunk_rows(name: &str) -> Option<f64> {
@@ -104,18 +92,18 @@ fn chunk_rows(name: &str) -> Option<f64> {
 /// to the whole model by its layers where the run marked them (`TT_SECTIONS=1`), as a stream a row
 /// and the rows each GB of room holds: the room a whole model leaves is the card's, not this run's.
 fn chunk_room(t: &Json) -> String {
-    let name = t.get("trace").str();
+    let name = t["trace"].str();
     let Some(rows) = chunk_rows(name) else {
         return String::new();
     };
-    let (entries, stream) = (t.get("entries").num(), t.get("gddr_bytes").num());
+    let (entries, stream) = (t["entries"].num(), t["gddr_bytes"].num());
     if entries == 0.0 || stream == 0.0 {
         return String::new();
     }
-    let labels = t.get("entries_by_label").arr();
-    let sum = |k: &str| labels.iter().map(|l| l.get(k).num()).sum::<f64>();
+    let labels = t["entries_by_label"].arr();
+    let sum = |k: &str| labels.iter().map(|l| l[k].num()).sum::<f64>();
     let (counted, whole, copies) = (sum("entries"), sum("whole_model"), sum("copies"));
-    let free = t.get("gddr_free").num();
+    let free = t["gddr_free"].num();
     let mut s = format!(
         "\n{name}: its streams take {:.1} MB, {:.0} entries and {:.0} KB a row. With {:.2} GB of GDDR \
          left once it was stored, the largest chunk at this context is about **{:.0} rows** with this \
@@ -138,14 +126,14 @@ fn chunk_room(t: &Json) -> String {
     s += "\n\n| label | entries a row | share | of them copies | whole model, a row |\n\
           |---|--:|--:|--:|--:|\n";
     for l in labels.iter().take(15) {
-        let e = l.get("entries").num();
+        let e = l["entries"].num();
         s += &format!(
             "| {} | {:.0} | {:.1}% | {:.0} | {:.0} |\n",
-            l.get("label").str(),
+            l["label"].str(),
             e / rows,
             100.0 * e / entries,
-            l.get("copies").num() / rows,
-            l.get("whole_model").num() / rows
+            l["copies"].num() / rows,
+            l["whole_model"].num() / rows
         );
     }
     s + &format!(
@@ -159,7 +147,7 @@ fn chunk_room(t: &Json) -> String {
 
 /// The trace's estimate and traffic scaled from this run's layers to the whole model's.
 fn layers(t: &Json) -> String {
-    let rows = t.get("layers").arr();
+    let rows = t["layers"].arr();
     if rows.is_empty() {
         return String::new();
     }
@@ -167,21 +155,21 @@ fn layers(t: &Json) -> String {
         "\n{}: scaled to the whole model (an op inside a layer runs once for each, any other once a \
          replay; all of it one card's time):\n\n| layer | here | whole model | ops | est ms here | est ms, whole model | traffic at \
          full speed, ms here | whole model |\n|---|--:|--:|--:|--:|--:|--:|--:|\n",
-        t.get("trace").str()
+        t["trace"].str()
     );
     let mut all = [0.0; 4];
     for r in rows {
-        let (here, of) = (r.get("here").num(), r.get("of").num());
-        let est = r.get("est_us").num() / 1e3;
-        let moved = r.get("gddr").num() / CARD_GBPS / 1e6;
+        let (here, of) = (r["here"].num(), r["of"].num());
+        let est = r["est_us"].num() / 1e3;
+        let moved = r["gddr"].num() / CARD_READ_GBPS / 1e6;
         let row = [est, est * of / here, moved, moved * of / here];
         for (a, x) in all.iter_mut().zip(row) {
             *a += x;
         }
         s += &format!(
             "| {} | {here} | {of} | {} | {:.1} | {:.1} | {:.1} | {:.1} |\n",
-            r.get("kind").str(),
-            r.get("ops").num(),
+            r["kind"].str(),
+            r["ops"].num(),
             row[0],
             row[1],
             row[2],
@@ -197,15 +185,14 @@ fn layers(t: &Json) -> String {
 /// Which op reads back what which other wrote (`tt_kernels::profile_mode::pairs`), the largest
 /// over the whole model first.
 fn pairs(t: &Json) -> String {
-    let ops: BTreeMap<u64, &Json> = t
-        .get("op_rows")
+    let ops: BTreeMap<u64, &Json> = t["op_rows"]
         .arr()
         .iter()
-        .map(|o| (o.get("index").num() as u64, o))
+        .map(|o| (o["index"].num() as u64, o))
         .collect();
     // As `tt_kernels::profile_mode::pairs::name`: without the layer, a long joined op cut short.
     let name = |o: &Json| {
-        let (section, label) = (o.get("section").str(), o.get("label").str());
+        let (section, label) = (o["section"].str(), o["label"].str());
         let part = match section.split_once("].") {
             Some((layer, part)) if layer.contains('[') => part,
             _ => section.split('[').next().unwrap_or(section),
@@ -223,16 +210,15 @@ fn pairs(t: &Json) -> String {
     // How many, bytes once, bytes again, bytes over the whole model's layers.
     let mut by: BTreeMap<(String, String), [f64; 4]> = BTreeMap::new();
     for reader in ops.values() {
-        let times = t
-            .get("layers")
+        let times = t["layers"]
             .arr()
             .iter()
             .find(|l| {
-                let layer = format!("{}[", l.get("kind").str());
-                reader.get("section").str().starts_with(&layer)
+                let layer = format!("{}[", l["kind"].str());
+                reader["section"].str().starts_with(&layer)
             })
-            .map_or(1.0, |l| l.get("of").num() / l.get("here").num());
-        for p in reader.get("made_by").arr() {
+            .map_or(1.0, |l| l["of"].num() / l["here"].num());
+        for p in reader["made_by"].arr() {
             let [writer, once, again] = p.arr() else {
                 continue;
             };
@@ -242,7 +228,7 @@ fn pairs(t: &Json) -> String {
             let s = by.entry((name(writer), name(reader))).or_default();
             let bytes = once.num() + again.num();
             // What exceeds all the writer wrote was read before, wherever an index points.
-            let most = match writer.get("gddr_write").num() {
+            let most = match writer["gddr_write"].num() {
                 wrote if wrote > 0.0 => once.num().min(wrote),
                 _ => once.num(),
             };
@@ -260,7 +246,7 @@ fn pairs(t: &Json) -> String {
         "\n{}: who reads back what who wrote, the largest first. A value with several readers is in several \
          rows. What an index on the card may skip is counted as read, so such a row is the most it can be.\n\n| written by | read by | pairs | MB read | of it again | whole model, MB |\n\
          |---|---|--:|--:|--:|--:|\n",
-        t.get("trace").str()
+        t["trace"].str()
     );
     for ((writer, reader), [n, once, again, model]) in rows.iter().take(20) {
         s += &format!(
@@ -276,14 +262,13 @@ fn pairs(t: &Json) -> String {
 /// The ops that only move data and read it more than four times over
 /// (`tt_kernels::profile_mode::copies`), and how many moves cannot be judged.
 fn copies(t: &Json) -> String {
-    let ops = t.get("op_rows").arr();
+    let ops = t["op_rows"].arr();
     // `launches`: on every unit, and on the busiest.
-    let launches = |o: &Json| o.get("launches").arr().first().map_or(0.0, Json::num);
+    let launches = |o: &Json| o["launches"].arr().first().map_or(0.0, Json::num);
     let moves = || ops.iter().filter(|o| launches(o) == 0.0);
-    let hidden = |o: &Json| o.get("addresses_not_known").get("read").num();
-    let placed =
-        |o: &Json| o.get("gddr_read").num() - o.get("program_read_bytes").num() - hidden(o);
-    let distinct = |o: &Json| o.get("gddr_read_distinct").num();
+    let hidden = |o: &Json| o["addresses_not_known"]["read"].num();
+    let placed = |o: &Json| o["gddr_read"].num() - o["program_read_bytes"].num() - hidden(o);
+    let distinct = |o: &Json| o["gddr_read_distinct"].num();
     let mut rows: Vec<&Json> = moves()
         .filter(|o| distinct(o) > 0.0 && placed(o) > 4.0 * distinct(o))
         .collect();
@@ -294,17 +279,17 @@ fn copies(t: &Json) -> String {
             "\n**Warning: {}: {} ops only move data and read it more than 4 times over, {:.1} MB more than \
              they need.**\n\n| op | label | what | section | read MB | distinct MB | times over |\n\
              |--:|---|---|---|--:|--:|--:|\n",
-            t.get("trace").str(),
+            t["trace"].str(),
             rows.len(),
             rows.iter().map(|o| placed(o) - distinct(o)).sum::<f64>() / 1e6
         );
         for o in rows.iter().take(20) {
             s += &format!(
                 "| {} | {} | {} | {} | {:.2} | {:.2} | {:.1} |\n",
-                o.get("index").num(),
-                o.get("label").str(),
-                o.get("what").str(),
-                o.get("section").str(),
+                o["index"].num(),
+                o["label"].str(),
+                o["what"].str(),
+                o["section"].str(),
                 placed(o) / 1e6,
                 distinct(o) / 1e6,
                 placed(o) / distinct(o)
@@ -316,7 +301,7 @@ fn copies(t: &Json) -> String {
         s += &format!(
             "\n{}: {unknown} more ops only move data and read rows that an index on the card chooses: how \
              often they read the same row is not known.\n",
-            t.get("trace").str()
+            t["trace"].str()
         );
     }
     s
@@ -324,37 +309,36 @@ fn copies(t: &Json) -> String {
 
 /// The trace's GDDR traffic at the card's full rate, and where its bytes come from.
 fn traffic(t: &Json) -> String {
-    let bytes = t.get("gddr_read").num() + t.get("gddr_write").num();
-    if bytes == 0.0 || t.get("traffic").get("read").arr().is_empty() {
+    let bytes = t["gddr_read"].num() + t["gddr_write"].num();
+    if bytes == 0.0 || t["traffic"]["read"].arr().is_empty() {
         return String::new();
     }
-    let ms = |b: f64| b / CARD_GBPS / 1e6;
-    let w = t.get("traffic");
-    let parts: Vec<String> = w
-        .get("summary")
+    let ms = |b: f64| b / CARD_READ_GBPS / 1e6;
+    let w = &t["traffic"];
+    let parts: Vec<String> = w["summary"]
         .arr()
         .iter()
-        .map(|p| (p.get("what").str(), p.get("bytes").num()))
+        .map(|p| (p["what"].str(), p["bytes"].num()))
         .filter(|p| p.1 > 0.0)
         .map(|(what, b)| format!("{what} {:.2} GB ({:.0}%)", b / 1e9, 100.0 * b / bytes))
         .collect();
     let mut s = format!(
-        "\n{}: traffic at full speed {:.1} ms ({:.1} MB read, {:.1} MB written, at {CARD_GBPS} GB/s, counted \
+        "\n{}: traffic at full speed {:.1} ms ({:.1} MB read, {:.1} MB written, at {CARD_READ_GBPS} GB/s, counted \
          and not measured): {}.\n\n| bytes | MB | read again, MB | ms at full speed |\n\
          |---|--:|--:|--:|\n",
-        t.get("trace").str(),
+        t["trace"].str(),
         ms(bytes),
-        t.get("gddr_read").num() / 1e6,
-        t.get("gddr_write").num() / 1e6,
+        t["gddr_read"].num() / 1e6,
+        t["gddr_write"].num() / 1e6,
         parts.join(", "),
     );
-    for r in w.get("read").arr() {
-        let b: Vec<f64> = r.get("bytes").arr().iter().map(|b| b.num()).collect();
+    for r in w["read"].arr() {
+        let b: Vec<f64> = r["bytes"].arr().iter().map(|b| b.num()).collect();
         let (first, again) = (b.first().unwrap_or(&0.0), b.get(1).unwrap_or(&0.0));
         if first + again > 0.0 {
             s += &format!(
                 "| read: {} | {:.1} | {:.1} | {:.1} |\n",
-                r.get("from").str(),
+                r["from"].str(),
                 (first + again) / 1e6,
                 again / 1e6,
                 ms(first + again)
@@ -365,7 +349,7 @@ fn traffic(t: &Json) -> String {
         ("of values the trace made", "picked_made"),
         ("of weights and inputs", "picked_constant"),
     ] {
-        let b = w.get(key).num();
+        let b = w[key].num();
         if b > 0.0 {
             s += &format!(
                 "| address not known: rows {what} | {:.1} | | {:.1} |\n",
@@ -375,12 +359,12 @@ fn traffic(t: &Json) -> String {
         }
     }
     for (how, key) in [("read again", "again"), ("written", "written")] {
-        for p in w.get(key).arr() {
-            let b = p.get("bytes").num();
+        for p in w[key].arr() {
+            let b = p["bytes"].num();
             if b > 0.0 {
                 s += &format!(
                     "| {how}: {} | {:.1} | | {:.1} |\n",
-                    p.get("what").str(),
+                    p["what"].str(),
                     b / 1e6,
                     ms(b)
                 );
@@ -392,9 +376,9 @@ fn traffic(t: &Json) -> String {
 
 /// A trace's path through its movers' entries, as Markdown; empty for a plan without it.
 fn entry_path(t: &Json) -> String {
-    let path = t.get("entry_path");
+    let path = &t["entry_path"];
     let of = |k: &str| {
-        let v = path.get(k).arr();
+        let v = path[k].arr();
         (
             v.first().map_or(0.0, Json::num),
             v.get(1).map_or(0.0, Json::num),
@@ -408,7 +392,7 @@ fn entry_path(t: &Json) -> String {
         "\n{}: every op waits for its slowest unit, so its entries' path is each op's busiest unit \
          summed, {busiest:.0}; dealt evenly it would be {mean:.0}, so {:.1}% of it is uneven work.\n\n\
          | entries | path | even | uneven |\n|---|--:|--:|--:|\n",
-        t.get("trace").str(),
+        t["trace"].str(),
         100.0 * (busiest - mean) / busiest,
     );
     for (k, name) in [
@@ -422,13 +406,13 @@ fn entry_path(t: &Json) -> String {
     }
     s += "\n| most uneven ops | kernels | ops | busiest, summed | mean, summed | uneven |\n\
           |---|---|--:|--:|--:|--:|\n";
-    for o in path.get("uneven").arr().iter().take(10) {
-        let (b, m) = (o.get("busiest").num(), o.get("mean").num());
+    for o in path["uneven"].arr().iter().take(10) {
+        let (b, m) = (o["busiest"].num(), o["mean"].num());
         s += &format!(
             "| {} | {} | {} | {b:.0} | {m:.0} | {:.0} |\n",
-            o.get("label").str(),
-            o.get("what").str(),
-            o.get("ops").num(),
+            o["label"].str(),
+            o["what"].str(),
+            o["ops"].num(),
             b - m
         );
     }
@@ -506,8 +490,6 @@ mod tests {
         assert!(!summary(&plan, &BTreeMap::new()).contains("only move data"));
     }
 
-    /// The budget file parses; a limit holds or names what is over; a missing metric fails; the
-    /// notes that refuse a capture are counted; a growth rule compares two configurations.
     /// A pair is named by its part of the layer, whatever the kind of layer, and scaled by the
     /// reader's. **Control:** ops that read nobody's values give no table.
     #[test]

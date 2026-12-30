@@ -4,9 +4,18 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::traces;
-use crate::json::Json;
+use crate::cli::{Args, Command};
+use crate::json::{Json, Reading};
 
-pub const DIFF_USAGE: &str = "\
+pub const COMMAND: Command = Command {
+    name: "plan-diff",
+    takes: 2..=2,
+    valued: &[],
+    bare: &[],
+    help: Some(USAGE),
+};
+
+const USAGE: &str = "\
 usage: cargo xtask plan-diff <before-dir> <after-dir>
 
   Compares two plans (target/plan/<run>) op by op: each trace's ops joined by
@@ -14,14 +23,26 @@ usage: cargo xtask plan-diff <before-dir> <after-dir>
   each trace's totals before and after (ops, entries, programs, bytes, est_us,
   digest). Ops in only one plan are counted after each trace.";
 
-type OpKey = (u64, String, String);
+/// What names an op of a trace in both plans.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct OpKey<'a> {
+    index: u64,
+    label: &'a str,
+    what: &'a str,
+}
 
-fn op_key(op: &Json) -> OpKey {
-    (
-        op.get("index").num() as u64,
-        op.get("label").str().to_string(),
-        op.get("what").str().to_string(),
-    )
+/// A trace's ops by their names.
+fn ops(trace: &Json) -> BTreeMap<OpKey<'_>, &Json> {
+    let rows = trace["op_rows"].arr().iter();
+    rows.map(|op| {
+        let key = OpKey {
+            index: op["index"].num() as u64,
+            label: op["label"].str(),
+            what: op["what"].str(),
+        };
+        (key, op)
+    })
+    .collect()
 }
 
 /// The fields `plan-diff` compares op by op.
@@ -50,12 +71,11 @@ const TRACE_FIELDS: [&str; 10] = [
 ];
 
 /// `cargo xtask plan-diff`.
-pub fn diff(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let args: Vec<String> = args.collect();
-    if args.len() != 2 || args.iter().any(|a| a == "--help" || a == "-h") {
-        return Err(DIFF_USAGE.into());
-    }
-    let (a, b) = (traces(Path::new(&args[0]))?, traces(Path::new(&args[1]))?);
+pub fn diff(args: &Args) -> Result<(), String> {
+    let (a, b) = (
+        traces(Path::new(&args.own[0]))?,
+        traces(Path::new(&args.own[1]))?,
+    );
     print!("{}", diff_text(&a, &b));
     Ok(())
 }
@@ -76,28 +96,23 @@ fn diff_text(a: &BTreeMap<String, Json>, b: &BTreeMap<String, Json>) -> String {
             continue;
         };
         out += &format!("## {name}\n\n");
-        let ops_a: BTreeMap<OpKey, &Json> = ta
-            .get("op_rows")
-            .arr()
-            .iter()
-            .map(|o| (op_key(o), o))
-            .collect();
-        let ops_b: BTreeMap<OpKey, &Json> = tb
-            .get("op_rows")
-            .arr()
-            .iter()
-            .map(|o| (op_key(o), o))
-            .collect();
+        let (ops_a, ops_b) = (ops(ta), ops(tb));
         let mut rows = String::new();
         for (k, oa) in &ops_a {
             let Some(ob) = ops_b.get(k) else { continue };
             let changed: Vec<String> = OP_FIELDS
                 .iter()
-                .filter(|f| oa.get(f).num() != ob.get(f).num())
-                .map(|f| format!("{f} {} -> {}", oa.get(f).num(), ob.get(f).num()))
+                .filter(|f| oa[*f].num() != ob[*f].num())
+                .map(|f| format!("{f} {} -> {}", oa[*f].num(), ob[*f].num()))
                 .collect();
             if !changed.is_empty() {
-                rows += &format!("| {} | {} | {} | {} |\n", k.0, k.1, k.2, changed.join("; "));
+                rows += &format!(
+                    "| {} | {} | {} | {} |\n",
+                    k.index,
+                    k.label,
+                    k.what,
+                    changed.join("; ")
+                );
             }
         }
         if rows.is_empty() {
@@ -105,35 +120,36 @@ fn diff_text(a: &BTreeMap<String, Json>, b: &BTreeMap<String, Json>) -> String {
         } else {
             out += &format!("| index | label | what | changed |\n|--:|---|---|---|\n{rows}");
         }
-        let only_a: Vec<&OpKey> = ops_a.keys().filter(|k| !ops_b.contains_key(*k)).collect();
-        let only_b: Vec<&OpKey> = ops_b.keys().filter(|k| !ops_a.contains_key(*k)).collect();
+        let only_a: Vec<_> = ops_a
+            .iter()
+            .filter(|(k, _)| !ops_b.contains_key(k))
+            .collect();
+        let only_b: Vec<_> = ops_b
+            .iter()
+            .filter(|(k, _)| !ops_a.contains_key(k))
+            .collect();
         if !only_a.is_empty() || !only_b.is_empty() {
             out += &format!(
                 "\nops only before: {}; only after: {}\n",
                 only_a.len(),
                 only_b.len()
             );
-            for (side, keys) in [("before", &only_a), ("after", &only_b)] {
-                for k in keys.iter().take(12) {
-                    let o = if side == "before" {
-                        ops_a[*k]
-                    } else {
-                        ops_b[*k]
-                    };
+            for (side, only) in [("before", &only_a), ("after", &only_b)] {
+                for (k, o) in only.iter().take(12) {
                     out += &format!(
                         "- {side}: {} {} `{}`: entries {}, programs {}\n",
-                        k.0,
-                        k.1,
-                        k.2,
-                        o.get("entries").num(),
-                        o.get("programs").num()
+                        k.index,
+                        k.label,
+                        k.what,
+                        o["entries"].num(),
+                        o["programs"].num()
                     );
                 }
             }
         }
         out += "\n| total | before | after | change |\n|---|--:|--:|--:|\n";
         for f in TRACE_FIELDS {
-            let (x, y) = (ta.get(f).num(), tb.get(f).num());
+            let (x, y) = (ta[f].num(), tb[f].num());
             let pct = if x != 0.0 {
                 format!("{:+.2}%", (y - x) / x * 100.0)
             } else {
@@ -143,9 +159,9 @@ fn diff_text(a: &BTreeMap<String, Json>, b: &BTreeMap<String, Json>) -> String {
         }
         out += &format!(
             "| digest | {} | {} | {} |\n\n",
-            ta.get("digest").str(),
-            tb.get("digest").str(),
-            if ta.get("digest") == tb.get("digest") {
+            ta["digest"].str(),
+            tb["digest"].str(),
+            if ta["digest"] == tb["digest"] {
                 "same"
             } else {
                 "differs"

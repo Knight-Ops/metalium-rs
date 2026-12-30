@@ -9,8 +9,8 @@
 //! cards are therefore reset in one `tt-smi -r <bdf> <bdf>` call (a retry: card 0, then card 1,
 //! a call each, [`reset_calls`]), and then every end of the first two links must expect sequence
 //! number 0 (RX queue 2's `LOCAL_RX_SEQ_NUM`), read with a minimal,
-//! write-free open (`crates/tt-kmd/examples/link_seq.rs`, which xtask runs: xtask itself stays
-//! dependency-free). A reset that leaves an end elsewhere is repeated, at most twice more, and then
+//! write-free open (`crates/tt-kmd/examples/link_seq.rs`, which xtask runs: it does not link the
+//! driver itself). A reset that leaves an end elsewhere is repeated, at most twice more, and then
 //! refused by name.
 
 /// The resets tried in all: one, and up to two more while an end is not fresh.
@@ -18,7 +18,7 @@ pub const ATTEMPTS: u32 = 3;
 
 /// tt-smi's calls for reset `attempt` (1-based) of the cards `pci` names (card 0 first): the first
 /// resets them all in one call; a retry resets them one call each, card 0 first, with nothing
-/// between. Measured on cards 0 and 1 (fx-step3, 2026-12-20): one call ended with every end at 0
+/// between. Measured on cards 0 and 1: one call ended with every end at 0
 /// in 8 of 8 tries, the card that had been behind dropping 6-77 resends during it; two sequential
 /// pairs (0, 1, 0, 1) ended at 0 with no drops in 2 of 2; a single sequential pair stalled the next
 /// exchange in 3 of 3 tries in each order. So a retry after the one call is the second pair.

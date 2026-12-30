@@ -1,10 +1,12 @@
-//! Small helpers shared by the tasks: paths, hashing, and formatting generated code.
+//! Small helpers shared by the tasks: paths, hashing, downloads, and formatting generated code.
 //!
-//! Hashing shells out to `sha256sum` rather than taking a hash crate, for the same
-//! reason the rest of this tool shells out: `xtask` stays dependency-free.
+//! Hashing runs `sha256sum` and downloading runs `curl`, for the few calls that need them (`main.rs`).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::cmd;
 
 pub fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -14,15 +16,20 @@ pub fn workspace_root() -> PathBuf {
 }
 
 pub fn sha256(path: &Path) -> Result<String, String> {
-    let out = Command::new("sha256sum")
-        .arg(path)
-        .output()
-        .map_err(|e| format!("could not run sha256sum: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("sha256sum failed on {}", path.display()));
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout
+    let out = cmd::text(Command::new("sha256sum").arg(path))
+        .map_err(|e| format!("hashing {}: {e}", path.display()))?;
+    digest_of(&out)
+}
+
+/// SHA-256 of a byte string, for digests that are computed rather than read from
+/// a file.
+pub fn sha256_stdin(bytes: &[u8]) -> Result<String, String> {
+    digest_of(&cmd::filter(&mut Command::new("sha256sum"), bytes)?)
+}
+
+/// The digest in what `sha256sum` prints: `<digest>  <file>`.
+fn digest_of(printed: &str) -> Result<String, String> {
+    printed
         .split_whitespace()
         .next()
         .map(str::to_string)
@@ -31,96 +38,44 @@ pub fn sha256(path: &Path) -> Result<String, String> {
 
 /// Run the generated source through rustfmt.
 pub fn rustfmt(source: &str, root: &Path) -> Result<String, String> {
-    use std::io::Write;
-    use std::process::Stdio;
-
-    let mut child = Command::new("rustfmt")
+    let mut rustfmt = Command::new("rustfmt");
+    rustfmt
         .args(["--edition", "2021", "--emit", "stdout", "--quiet"])
-        .current_dir(root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| format!("could not run rustfmt: {e}"))?;
-    child
-        .stdin
-        .take()
-        .expect("stdin was piped")
-        .write_all(source.as_bytes())
-        .map_err(|e| format!("writing to rustfmt: {e}"))?;
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("waiting for rustfmt: {e}"))?;
-    if !out.status.success() {
-        return Err("rustfmt rejected the generated source".into());
-    }
-    String::from_utf8(out.stdout).map_err(|e| format!("rustfmt produced invalid UTF-8: {e}"))
+        .current_dir(root);
+    cmd::filter(&mut rustfmt, source.as_bytes()).map_err(|e| format!("the generated source: {e}"))
 }
 
-/// SHA-256 of a byte string, for digests that are computed rather than read from
-/// a file.
-pub fn sha256_stdin(bytes: &[u8]) -> Result<String, String> {
-    use std::io::Write;
-    use std::process::Stdio;
-
-    let mut child = Command::new("sha256sum")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| format!("could not run sha256sum: {e}"))?;
-    child
-        .stdin
-        .take()
-        .expect("stdin was piped")
-        .write_all(bytes)
-        .map_err(|e| format!("writing to sha256sum: {e}"))?;
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("waiting for sha256sum: {e}"))?;
-    if !out.status.success() {
-        return Err("sha256sum failed".into());
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()
-        .map(str::to_string)
-        .ok_or_else(|| "sha256sum produced no output".to_string())
+/// Seconds since 1970: what a run is named by.
+pub fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
-/// Download a URL to a path, via a `.partial` file so an interrupted fetch cannot
-/// leave a truncated result that later hashes as "wrong version".
-pub fn download(url: &str, dest: &Path) -> Result<(), String> {
-    download_within(url, dest, 300)
+/// Download `url` to `dest` in at most `max_seconds`, under another name until it is whole, so that an interrupted fetch cannot leave
+/// a truncated file that later hashes as "wrong version".
+pub fn download(url: &str, dest: &Path, max_seconds: u32) -> Result<(), String> {
+    let tmp = download_partial(url, dest, max_seconds)?;
+    std::fs::rename(&tmp, dest).map_err(|e| format!("renaming into {}: {e}", dest.display()))
 }
 
-/// [`download`] with its own time limit, for files too large for five minutes on a slow link.
-pub fn download_within(url: &str, dest: &Path, max_seconds: u32) -> Result<(), String> {
+/// Download `url` beside `dest`, for a caller that checks the bytes before it gives them their name.
+pub fn download_partial(url: &str, dest: &Path, max_seconds: u32) -> Result<PathBuf, String> {
     println!("fetching {url}");
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("creating {}: {e}", parent.display()))?;
     }
     let tmp = dest.with_extension("partial");
-    let status = Command::new("curl")
-        .args([
-            "--fail",
-            "--location",
-            "--silent",
-            "--show-error",
-            "--retry",
-            "4",
-            "--max-time",
-        ])
-        .arg(max_seconds.to_string())
+    let mut curl = Command::new("curl");
+    curl.args(["--fail", "--location", "--silent", "--show-error"])
+        .args(["--retry", "4", "--max-time", &max_seconds.to_string()])
         .arg("-o")
         .arg(&tmp)
-        .arg(url)
-        .status()
-        .map_err(|e| format!("could not run curl: {e}"))?;
-    if !status.success() {
+        .arg(url);
+    if let Err(e) = cmd::run(&mut curl) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("curl failed downloading {url}"));
+        return Err(format!("downloading {url}: {e}"));
     }
-    std::fs::rename(&tmp, dest).map_err(|e| format!("renaming into place: {e}"))
+    Ok(tmp)
 }

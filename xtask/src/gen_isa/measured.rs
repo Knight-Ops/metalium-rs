@@ -2,8 +2,8 @@
 //! Wormhole's.
 //!
 //! The specification's `Bits32.py` is the only encoding source this generator
-//! trusts, and for most of the Matrix Unit it draws only Wormhole. Phase 6 found
-//! that one of those drawings is wrong for Blackhole: `MVMUL`'s `AddrMod` sits at
+//! trusts, and for most of the Matrix Unit it draws only Wormhole. One of
+//! those drawings is wrong for Blackhole: `MVMUL`'s `AddrMod` sits at
 //! bits 14..15, not 15..16 (`docs/learnings/ttsim-divergence.md` row 42), so an encoder
 //! generated from the Wormhole diagram applies the wrong address modifier and
 //! nothing says so.
@@ -610,15 +610,12 @@ fn compare(measured: &Diagram, wh: &Diagram, m: &Measured) -> Result<(), String>
             m.key, m.supersedes
         ));
     }
-    let named = |d: &Diagram| -> BTreeMap<String, (u8, u8)> {
-        d.fields
-            .iter()
-            .filter_map(|f| match &f.label {
-                Label::Named { name, .. } => Some((name.clone(), (f.first_bit, f.width))),
-                _ => None,
-            })
-            .collect()
-    };
+    compare_fixed(measured, wh, m)?;
+    compare_named(measured, wh, m)
+}
+
+/// The fixed fields are the Wormhole ones, but for those `m` replaces or adds.
+fn compare_fixed(measured: &Diagram, wh: &Diagram, m: &Measured) -> Result<(), String> {
     let fixed = |d: &Diagram| -> Vec<(u8, u8, u32)> {
         d.fields
             .iter()
@@ -677,6 +674,20 @@ fn compare(measured: &Diagram, wh: &Diagram, m: &Measured) -> Result<(), String>
             m.key, m.supersedes
         ));
     }
+    Ok(())
+}
+
+/// The named fields are the Wormhole ones where it has them, but for those `m` drops, moves or widens.
+fn compare_named(measured: &Diagram, wh: &Diagram, m: &Measured) -> Result<(), String> {
+    let named = |d: &Diagram| -> BTreeMap<String, (u8, u8)> {
+        d.fields
+            .iter()
+            .filter_map(|f| match &f.label {
+                Label::Named { name, .. } => Some((name.clone(), (f.first_bit, f.width))),
+                _ => None,
+            })
+            .collect()
+    };
     let (a, mut b) = (named(measured), named(wh));
     for (name, why) in m.dropped {
         if why.trim().is_empty() {

@@ -294,6 +294,7 @@ Tensor parallelism on the 1.7B unless named; what is built: [multi-card guide](.
 | The baby cores' instruction prefetchers on, for all cores or one, 2, 4 or 7 lines ahead | Four layers: Glimmer's chunk 26.88-26.95 -> 26.81-27.06 ms, step 6.58-6.59 -> 6.53-6.65; Qwen4's prefill of 1,024 tokens 74.6 -> 75.4-75.9, step 7.54 -> 7.53-7.55. A read entry within 1% at 256 and 448 tiles | It only helps code that misses the 4 KiB cache, and the hot paths fit in it | A hot path larger than 4 KiB: there a straight line is 11-13% faster | [log](performance-log.md#the-wait-before-a-base-address-and-the-instruction-prefetchers-both-killed-2026-12-26-card-0) |
 | L1 tag search accelerator (`step120_tag_search`) | Every armed trigger load hung the baby core, all ten scenarios at step 0 | The block stays armed across resets, so later runs fail too | A document gives Blackhole's arming sequence | [silicon-operating-notes.md](silicon-operating-notes.md#rules-that-prevent-a-hang-a-reboot-or-wrong-bits) |
 | `PACR` `DstAccessMode` with swizzle and remap, for untilize | Silicon read rows 8, 9 for 4, 5 | `Dst.md`'s `Adj32` with `swizzle_32b` does exactly that: the bits must be set as `Dst` is written, too | An untilize at 1.18x a plain pack binds | ttsim-divergence row 113 |
+| The generated `InstructionDef`s as `const`, not `static`, to win room in the images | Every image the same size to the byte, the profiling set too | No gain, and sixteen places compare a definition by its address, which a `const` does not promise | No | `cargo xtask fw-size` |
 
 ## Ethernet
 

@@ -16,22 +16,44 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::burn_tests;
+use crate::cli::{Args, Command};
 use crate::pin;
-use crate::silicon::{boot_id, preflight, unix_secs, Log};
-use crate::testrun::{build, list, Built, Verdict};
-use crate::util::workspace_root;
+use crate::silicon::{boot_id, claim_stamp, preflight, CardLock, Log};
+use crate::testrun::{build, list, Built, Selected, Verdict};
+use crate::util::{unix_secs, workspace_root};
 
+mod compared;
 mod expected;
 mod runner;
 
-use expected::{expected_path, outcome, read_expected, write_expected, Group, Outcome};
+use compared::Compared;
+use expected::{expected_path, read_expected, write_expected, Group};
 use runner::{read_times, run_all, slowest_first, write_times, Ran};
 
-pub const USAGE: &str = "\
+pub const COMMAND: Command = Command {
+    name: "conformance",
+    takes: 0..=0,
+    valued: &["--suite", "--filter", "--jobs", "--timeout-secs"],
+    bare: &[
+        "--fusion",
+        "--exact",
+        "--accurate",
+        "--silicon",
+        "--reference-flex",
+        "--strict",
+        "--release",
+        "--update",
+        "--list",
+    ],
+    help: Some(USAGE),
+};
+
+const USAGE: &str = "\
 usage: cargo xtask conformance [options]
 
   Builds crates/burn-tt-conformance and runs Burn's own backend tests against
@@ -55,8 +77,9 @@ usage: cargo xtask conformance [options]
                         Matrix Unit at LoFi (TT_ACCURATE_MATMUL=1,
                         `burn_tt::MatmulMode::Accurate`): expected-failures-accurate.toml,
                         and `-fusion-accurate` with --fusion. Not with --exact
-  --silicon             run on card 0 instead of ttsim: one test at a time (the card
-                        lock refuses a second process), with the fsync'd log
+  --silicon             run on card 0 instead of ttsim, under its lock or that of
+                        both cards (tt-lock.sh 0|all): one test at a time (a
+                        card takes one process), with the fsync'd log
                         target/silicon/<stamp>.log, against
                         expected-failures-silicon{-fusion}{-exact}{-accurate}.toml.
                         Does not need ttsim. Includes the bf16 suites
@@ -114,109 +137,157 @@ struct Opts {
 /// silicon only; burn-flex runs them anywhere.
 const SILICON_ONLY_SUITES: &[&str] = &["tensor_bf16", "autodiff_bf16"];
 
-fn parse(args: impl Iterator<Item = String>) -> Result<Opts, String> {
-    let mut o = Opts {
-        suites: Vec::new(),
-        filters: Vec::new(),
-        fusion: false,
-        matmul: Matmul::Default,
-        jobs: std::thread::available_parallelism().map_or(4, |n| n.get()),
-        timeout: Duration::from_secs(120),
-        strict: false,
-        release: false,
-        update: false,
-        list_only: false,
-        lane: Lane::Sim,
+fn parse(args: &Args) -> Result<Opts, String> {
+    let positive = |name: &str| {
+        args.number::<usize>(name).and_then(|n| match n {
+            Some(0) => Err(args.wrong(&format!("{name} 0: expected a positive number"))),
+            n => Ok(n),
+        })
     };
-    let (mut jobs_given, mut timeout_given) = (false, false);
-    // Kept as raw flags until the checks below, so an invalid pair is refused
-    // with the same message and in the same order as before.
-    let (mut silicon, mut reference_flex) = (false, false);
-    let (mut exact, mut accurate) = (false, false);
-    let mut args = args;
-    while let Some(a) = args.next() {
-        let mut value = |name: &str| {
-            args.next()
-                .ok_or_else(|| format!("`{name}` needs a value\n\n{USAGE}"))
+    let (jobs, timeout) = (positive("--jobs")?, positive("--timeout-secs")?);
+    let (fusion, update) = (args.has("--fusion"), args.has("--update"));
+    let matmul = match (args.has("--exact"), args.has("--accurate")) {
+        (true, true) => {
+            return Err(args.wrong("--exact and --accurate are two matmul modes: choose one"))
+        }
+        (true, false) => Matmul::Exact,
+        (false, true) => Matmul::Accurate,
+        (false, false) => Matmul::Default,
+    };
+    let lane =
+        match (args.has("--silicon"), args.has("--reference-flex")) {
+            (true, true) => return Err(args.wrong(
+                "--silicon runs burn-tt on the card and --reference-flex runs burn-flex on the \
+                 host: choose one",
+            )),
+            (true, false) => Lane::Silicon,
+            (false, true) => Lane::ReferenceFlex,
+            (false, false) => Lane::Sim,
         };
-        let number = |name: &str, v: String| {
-            v.parse::<usize>()
-                .ok()
-                .filter(|n| *n > 0)
-                .ok_or_else(|| format!("`{name} {v}`: expected a positive number"))
-        };
-        match a.as_str() {
-            "--suite" => o.suites.push(value("--suite")?),
-            "--filter" => o.filters.push(value("--filter")?),
-            "--jobs" => {
-                o.jobs = number("--jobs", value("--jobs")?)?;
-                jobs_given = true;
-            }
-            "--timeout-secs" => {
-                o.timeout =
-                    Duration::from_secs(number("--timeout-secs", value("--timeout-secs")?)? as u64);
-                timeout_given = true;
-            }
-            "--silicon" => silicon = true,
-            "--reference-flex" => reference_flex = true,
-            "--fusion" => o.fusion = true,
-            "--exact" => exact = true,
-            "--accurate" => accurate = true,
-            "--strict" => o.strict = true,
-            "--release" => o.release = true,
-            "--update" => o.update = true,
-            "--list" => o.list_only = true,
-            "--help" | "-h" => return Err(USAGE.to_string()),
-            other => return Err(format!("unknown option `{other}`\n\n{USAGE}")),
-        }
-    }
-    if exact && accurate {
-        return Err(format!(
-            "`--exact` and `--accurate` are two matmul modes: choose one\n\n{USAGE}"
+    if lane == Lane::ReferenceFlex && (fusion || matmul != Matmul::Default || update) {
+        return Err(args.wrong(
+            "--reference-flex takes no burn-tt profile and keeps no list: not with --fusion, \
+             --exact, --accurate or --update",
         ));
     }
-    if silicon && reference_flex {
-        return Err(format!(
-            "`--silicon` runs burn-tt on the card and `--reference-flex` runs burn-flex on the host: choose one\n\n{USAGE}"
-        ));
+    if lane == Lane::Silicon && jobs.is_some_and(|n| n != 1) {
+        return Err(args.wrong("--silicon runs one test at a time: a card takes one process"));
     }
-    if reference_flex && (o.fusion || exact || accurate || o.update) {
-        return Err(format!(
-            "`--reference-flex` takes no burn-tt profile and keeps no list: not with `--fusion`, `--exact`, `--accurate` or `--update`\n\n{USAGE}"
-        ));
-    }
-    if silicon {
-        if jobs_given && o.jobs != 1 {
-            return Err(format!(
-                "`--silicon` runs one test at a time: the card lock refuses a second process\n\n{USAGE}"
-            ));
-        }
-        o.jobs = 1;
-        if !timeout_given {
-            o.timeout = Duration::from_secs(600);
-        }
-    }
-    o.matmul = if exact {
-        Matmul::Exact
-    } else if accurate {
-        Matmul::Accurate
-    } else {
-        Matmul::Default
+    let (default_jobs, default_secs) = match lane {
+        Lane::Silicon => (1, 600),
+        _ => (
+            std::thread::available_parallelism().map_or(4, |n| n.get()),
+            120,
+        ),
     };
-    o.lane = if silicon {
-        Lane::Silicon
-    } else if reference_flex {
-        Lane::ReferenceFlex
-    } else {
-        Lane::Sim
-    };
-    Ok(o)
+    Ok(Opts {
+        suites: args.all("--suite").map(String::from).collect(),
+        filters: args.all("--filter").map(String::from).collect(),
+        fusion,
+        matmul,
+        jobs: jobs.unwrap_or(default_jobs),
+        timeout: Duration::from_secs(timeout.unwrap_or(default_secs) as u64),
+        strict: args.has("--strict"),
+        release: args.has("--release"),
+        update,
+        list_only: args.has("--list"),
+        lane,
+    })
 }
 
-pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let o = parse(args)?;
-    let root = workspace_root();
+/// Refuse a run on the card that `lock` does not cover: every test runs on card 0, whatever its name
+/// says. The other lanes, and a listing, touch no card.
+fn check_lock(o: &Opts, lock: &CardLock) -> Result<(), String> {
+    if o.lane != Lane::Silicon || o.list_only {
+        return Ok(());
+    }
+    lock.covers(&[0], false)
+        .map_err(|e| format!("conformance --silicon runs on card 0: {e}"))
+}
 
+pub fn run(args: &Args) -> Result<(), String> {
+    let o = parse(args)?;
+    check_lock(&o, &CardLock::from_env())?;
+    let root = workspace_root();
+    check_inputs(&o, &root)?;
+    let features = features(&o);
+    let binaries = binaries(&o, &root, &features)?;
+    let (selection, every) = select(&o, &binaries)?;
+    if o.list_only {
+        for s in &selection {
+            println!("{}", s.full);
+        }
+        return Ok(());
+    }
+
+    // Preflight only now: `--list` above never touches a card.
+    if o.lane == Lane::Silicon {
+        preflight(&[0])?;
+    }
+    let expected_file = expected_path(&o);
+    let groups = read_expected(&expected_file)?;
+    let (stamp, log) = claim_run(&o, &root)?;
+    let dir = root.join("target/conformance").join(stamp.to_string());
+    fs::create_dir_all(dir.join("out")).map_err(|e| format!("{}: {e}", dir.display()))?;
+    println!(
+        "{} tests, {} at a time; outputs in {}",
+        selection.len(),
+        o.jobs,
+        dir.display()
+    );
+    if o.lane == Lane::Silicon {
+        println!(
+            "silicon run {stamp}, logging to {}",
+            silicon_log(&root, stamp).display()
+        );
+    }
+
+    // The previous run of this lane's times put its slowest tests (the timeouts above
+    // all) first, so they overlap the rest rather than leaving a tail.
+    let times_path = root
+        .join("target/conformance")
+        .join(format!("times-{}.tsv", lane_name(&o, &features)));
+    let order = slowest_first(&selection, &read_times(&times_path));
+    let started = Instant::now();
+    let ran = run_all(
+        &o,
+        &selection,
+        &order,
+        &limits(&groups, o.timeout),
+        &dir.join("out"),
+        log.as_ref(),
+    );
+    let elapsed = started.elapsed();
+    write_times(&times_path, &ran);
+
+    if o.lane == Lane::ReferenceFlex {
+        let summary = reference_summary(&ran);
+        print!("{summary}");
+        let _ = fs::write(dir.join("summary.txt"), &summary);
+        println!("summary: {}", dir.join("summary.txt").display());
+        return Ok(());
+    }
+    if o.lane == Lane::Silicon {
+        println!("silicon run {stamp}");
+    }
+    let compared = Compared::of(&groups, &ran, &binaries, &every);
+    let summary = compared.summary(elapsed);
+    print!("{summary}");
+    let _ = fs::write(dir.join("summary.txt"), &summary);
+    if o.update {
+        write_expected(&expected_file, &compared.updated(&groups))?;
+        println!("rewrote {}", expected_file.display());
+        return Ok(());
+    }
+    if compared.matches() {
+        Ok(())
+    } else {
+        Err("the run does not match the expected-failures file".into())
+    }
+}
+
+/// Refuse a run whose pinned inputs are missing or not the pinned ones, or a suite its lane cannot run.
+fn check_inputs(o: &Opts, root: &Path) -> Result<(), String> {
     let vendored = burn_tests::vendored_root();
     let got = burn_tests::digest(&vendored.join("tests")).map_err(|e| {
         format!("{e}\nThe Burn test suite is not in vendor/: run `cargo xtask fetch-burn-tests`.")
@@ -228,24 +299,29 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             pin::BURN_TESTS_CONTENT_SHA256
         ));
     }
+    if o.lane != Lane::Sim {
+        return Ok(());
+    }
     let sim = format!("vendor/{}", pin::ttsim_single_chip_filename());
-    if o.lane == Lane::Sim && !root.join(&sim).exists() {
+    if !root.join(&sim).exists() {
         return Err(format!("{sim} is missing: run `cargo xtask fetch-ttsim`."));
     }
-    if o.lane == Lane::Sim {
-        if let Some(s) = o
-            .suites
-            .iter()
-            .find(|s| SILICON_ONLY_SUITES.contains(&s.as_str()))
-        {
-            return Err(format!(
-                "`{s}` needs the BF16 narrowing (PACR mode 0x105), which ttsim refuses \
-                 (docs/learnings/ttsim-divergence.md, \"BF16 late narrowing\"): \
-                 run it with `--silicon`, or on burn-flex with `--reference-flex`"
-            ));
-        }
+    if let Some(s) = o
+        .suites
+        .iter()
+        .find(|s| SILICON_ONLY_SUITES.contains(&s.as_str()))
+    {
+        return Err(format!(
+            "`{s}` needs the BF16 narrowing (PACR mode 0x105), which ttsim refuses \
+             (docs/learnings/ttsim-divergence.md, \"BF16 late narrowing\"): \
+             run it with `--silicon`, or on burn-flex with `--reference-flex`"
+        ));
     }
+    Ok(())
+}
 
+/// The features `burn-tt-conformance` is built with, which name the backend.
+fn features(o: &Opts) -> Vec<&'static str> {
     let mut features = vec![match o.lane {
         Lane::Silicon => "burn-tt-conformance/silicon",
         Lane::ReferenceFlex => "burn-tt-conformance/reference-flex",
@@ -254,21 +330,33 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     if o.fusion {
         features.push("burn-tt-conformance/fusion");
     }
-    let select = vec![
-        "-p".to_string(),
-        "burn-tt-conformance".to_string(),
-        "--features".to_string(),
-        features.join(","),
-    ];
-    let binaries: Vec<Built> = build(&root, o.release, &select)?
+    features
+}
+
+/// What this lane's times are kept under.
+fn lane_name(o: &Opts, features: &[&str]) -> String {
+    let matmul = match o.matmul {
+        Matmul::Default => "",
+        Matmul::Exact => "+exact",
+        Matmul::Accurate => "+accurate",
+    };
+    format!("{}{matmul}", features.join("+").replace('/', "_"))
+}
+
+/// Build the suites asked for, or all this lane runs.
+fn binaries(o: &Opts, root: &Path, features: &[&str]) -> Result<Vec<Built>, String> {
+    let select = [
+        "-p",
+        "burn-tt-conformance",
+        "--features",
+        &features.join(","),
+    ]
+    .map(String::from);
+    let binaries: Vec<Built> = build(root, o.release, &select)?
         .into_iter()
         .filter(|b| o.suites.is_empty() || o.suites.contains(&b.name))
         // The default selection is the ttsim lane: the BF16 binaries wait for silicon.
-        .filter(|b| {
-            o.lane != Lane::Sim
-                || !o.suites.is_empty()
-                || !SILICON_ONLY_SUITES.contains(&b.name.as_str())
-        })
+        .filter(|b| o.lane != Lane::Sim || !SILICON_ONLY_SUITES.contains(&b.name.as_str()))
         .collect();
     if let Some(unknown) = o
         .suites
@@ -277,245 +365,73 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     {
         return Err(format!("no test binary named `{unknown}`"));
     }
+    Ok(binaries)
+}
 
-    let mut selection: Vec<(String, Built, String)> = Vec::new();
-    // Every test of the binaries built, selected or not, to tell an entry whose
-    // test is gone from one a filter left out.
+/// The tests the filters select, and the names of every test of `binaries`, selected or not, to tell an entry whose
+/// test is gone from one a filter left out.
+fn select(o: &Opts, binaries: &[Built]) -> Result<(Vec<Selected>, BTreeSet<String>), String> {
+    let mut selection: Vec<Selected> = Vec::new();
     let mut every: BTreeSet<String> = BTreeSet::new();
-    for b in &binaries {
+    for b in binaries {
         for test in list(&b.exe, false)? {
-            let full = format!("{}::{test}", b.name);
-            every.insert(full.clone());
-            if o.filters.is_empty() || o.filters.iter().any(|f| full.contains(f.as_str())) {
-                selection.push((full, b.clone(), test));
+            let s = Selected::new(b, test);
+            every.insert(s.full.clone());
+            if o.filters.is_empty() || o.filters.iter().any(|f| s.full.contains(f.as_str())) {
+                selection.push(s);
             }
         }
     }
     if selection.is_empty() {
         return Err("no tests selected".into());
     }
-    if o.list_only {
-        for (full, _, _) in &selection {
-            println!("{full}");
-        }
-        return Ok(());
+    Ok((selection, every))
+}
+
+fn silicon_log(root: &Path, stamp: u64) -> PathBuf {
+    root.join("target/silicon").join(format!("{stamp}.log"))
+}
+
+/// The run's stamp and, on a card, its log. There the stamp is the run ID the docs cite, claimed with the log, and the
+/// log is the runner's, fsync'd per line: a line not on disk when the host dies was never written.
+fn claim_run(o: &Opts, root: &Path) -> Result<(u64, Option<Mutex<Log>>), String> {
+    if o.lane != Lane::Silicon {
+        return Ok((unix_secs(), None));
     }
+    let dir = root.join("target/silicon");
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let stamp = claim_stamp(&dir)?;
+    let mut log = Log::open(&silicon_log(root, stamp))?;
+    let profile = if o.release { "release" } else { "dev" };
+    log.line(&format!(
+        "{stamp} boot={} PROFILE {profile} conformance",
+        boot_id()
+    ))?;
+    Ok((stamp, Some(Mutex::new(log))))
+}
 
-    // Preflight only now: `--list` above never touches a card.
-    if o.lane == Lane::Silicon {
-        preflight(&[0])?;
-    }
-    let expected_file = expected_path(&o);
-    let mut groups = read_expected(&expected_file)?;
-    let reasons: BTreeMap<String, (String, String)> = groups
-        .iter()
-        .flat_map(|g| {
-            g.tests
-                .iter()
-                .map(|t| (t.clone(), (g.category.clone(), g.reason.clone())))
-        })
-        .collect();
-
-    let stamp = unix_secs();
-    let dir = root.join("target/conformance").join(stamp.to_string());
-    fs::create_dir_all(dir.join("out")).map_err(|e| format!("{}: {e}", dir.display()))?;
-    println!(
-        "{} tests, {} at a time; outputs in {}",
-        selection.len(),
-        o.jobs,
-        dir.display()
-    );
-
-    // The silicon lane keeps the runner's log, fsync'd per line: a line not on disk when
-    // the host dies was never written. Its stamp is the run ID the docs cite.
-    let log = if o.lane == Lane::Silicon {
-        let silicon_dir = root.join("target/silicon");
-        fs::create_dir_all(&silicon_dir).map_err(|e| format!("{}: {e}", silicon_dir.display()))?;
-        let path = silicon_dir.join(format!("{stamp}.log"));
-        let mut log = Log::open(&path)?;
-        println!("silicon run {stamp}, logging to {}", path.display());
-        let profile = if o.release { "release" } else { "dev" };
-        log.line(&format!(
-            "{stamp} boot={} PROFILE {profile} conformance",
-            boot_id()
-        ))?;
-        Some(Mutex::new(log))
-    } else {
-        None
-    };
-
-    // The previous run of this lane's times put its slowest tests (the timeouts above
-    // all) first, so they overlap the rest rather than leaving a tail.
-    let lane = format!(
-        "{}{}{}",
-        features.join("+").replace('/', "_"),
-        if o.matmul == Matmul::Exact {
-            "+exact"
-        } else {
-            ""
-        },
-        if o.matmul == Matmul::Accurate {
-            "+accurate"
-        } else {
-            ""
-        }
-    );
-    let times_path = root
-        .join("target/conformance")
-        .join(format!("times-{lane}.tsv"));
-    let order = slowest_first(&selection, &read_times(&times_path));
-
-    let started = Instant::now();
-    // A `slow` test's own limit, where it is longer than the run's.
-    let limits: BTreeMap<String, Duration> = groups
+/// The tests with a limit of their own (`slow`), where it is longer than the run's.
+fn limits(groups: &[Group], run: Duration) -> BTreeMap<String, Duration> {
+    groups
         .iter()
         .filter_map(|g| g.timeout_secs.map(|s| (g, Duration::from_secs(s))))
-        .flat_map(|(g, d)| g.tests.iter().map(move |t| (t.clone(), d.max(o.timeout))))
-        .collect();
-    let ran = run_all(
-        &o,
-        &selection,
-        &order,
-        &limits,
-        &dir.join("out"),
-        log.as_ref(),
-    );
-    let elapsed = started.elapsed();
-    write_times(&times_path, &ran);
+        .flat_map(|(g, d)| g.tests.iter().map(move |t| (t.clone(), d.max(run))))
+        .collect()
+}
 
-    if o.lane == Lane::ReferenceFlex {
-        let failed: Vec<&Ran> = ran.iter().filter(|r| r.verdict != Verdict::Pass).collect();
-        let mut summary = format!(
-            "burn-flex reference: {} run, {} passed, {} failed\n",
-            ran.len(),
-            ran.len() - failed.len(),
-            failed.len()
-        );
-        for r in &failed {
-            summary.push_str(&format!("FAIL {} {}\n", r.verdict, r.full));
-        }
-        print!("{summary}");
-        let _ = fs::write(dir.join("summary.txt"), &summary);
-        println!("summary: {}", dir.join("summary.txt").display());
-        return Ok(());
-    }
-    if o.lane == Lane::Silicon {
-        println!("silicon run {stamp}");
-    }
-
-    let mut outcomes = Vec::new();
-    for r in &ran {
-        let listed = reasons.get(&r.full).map(|(category, _)| category.as_str());
-        outcomes.push(outcome(r.verdict, listed));
-    }
-    let count = |want: Outcome| outcomes.iter().filter(|o| **o == want).count();
-
-    // An entry whose test is gone: its binary was built and does not list it.
-    let stale: Vec<&String> = reasons
-        .keys()
-        .filter(|t| {
-            binaries
-                .iter()
-                .any(|b| t.strip_prefix(&format!("{}::", b.name)).is_some())
-                && !every.contains(*t)
-        })
-        .collect();
-    let todo: Vec<&String> = reasons
-        .iter()
-        .filter(|(_, (c, _))| c == "todo")
-        .map(|(t, _)| t)
-        .collect();
-
-    let mut summary = String::new();
-    let mut say = |s: String| {
-        println!("{s}");
-        summary.push_str(&s);
-        summary.push('\n');
-    };
-    say(format!(
-        "\n{} run in {:.0}s: {} passed, {} failed as expected, {} unexpected failures, {} unexpected passes",
+/// A burn-flex run, which is compared with no list: its failures.
+fn reference_summary(ran: &[Ran]) -> String {
+    let failed: Vec<&Ran> = ran.iter().filter(|r| r.verdict != Verdict::Pass).collect();
+    let mut summary = format!(
+        "burn-flex reference: {} run, {} passed, {} failed\n",
         ran.len(),
-        elapsed.as_secs_f64(),
-        count(Outcome::Pass),
-        count(Outcome::ExpectedFailure),
-        count(Outcome::UnexpectedFailure),
-        count(Outcome::UnexpectedPass),
-    ));
-    let mut by_category: BTreeMap<&str, usize> = BTreeMap::new();
-    for (r, oc) in ran.iter().zip(&outcomes) {
-        if *oc == Outcome::ExpectedFailure {
-            *by_category.entry(reasons[&r.full].0.as_str()).or_default() += 1;
-        }
+        ran.len() - failed.len(),
+        failed.len()
+    );
+    for r in &failed {
+        summary += &format!("FAIL {} {}\n", r.verdict, r.full);
     }
-    for (c, n) in &by_category {
-        say(format!("  expected failures, {c}: {n}"));
-    }
-    for (r, oc) in ran.iter().zip(&outcomes) {
-        match oc {
-            Outcome::UnexpectedFailure => say(format!(
-                "UNEXPECTED {} {}\n    output: {}",
-                r.verdict,
-                r.full,
-                r.out.display()
-            )),
-            Outcome::UnexpectedPass => say(format!(
-                "UNEXPECTED PASS {} (listed as: {}); remove it from the expected-failures file",
-                r.full, reasons[&r.full].1
-            )),
-            _ => {}
-        }
-    }
-    for t in &stale {
-        say(format!("STALE ENTRY {t}: no such test any more"));
-    }
-    if !todo.is_empty() {
-        say(format!(
-            "{} untriaged entries (category `todo`): give each a category and a reason",
-            todo.len()
-        ));
-    }
-    let _ = fs::write(dir.join("summary.txt"), &summary);
-
-    if o.update {
-        let now_passing: BTreeSet<&String> = ran
-            .iter()
-            .zip(&outcomes)
-            .filter(|(_, oc)| **oc == Outcome::UnexpectedPass)
-            .map(|(r, _)| &r.full)
-            .collect();
-        for g in &mut groups {
-            g.tests
-                .retain(|t| !now_passing.contains(t) && !stale.contains(&t));
-        }
-        let new: BTreeSet<String> = ran
-            .iter()
-            .zip(&outcomes)
-            // A `slow` test that failed stays in its group, for a person to look at.
-            .filter(|(r, oc)| **oc == Outcome::UnexpectedFailure && !reasons.contains_key(&r.full))
-            .map(|(r, _)| r.full.clone())
-            .collect();
-        if !new.is_empty() {
-            match groups.iter_mut().find(|g| g.category == "todo") {
-                Some(g) => g.tests.extend(new),
-                None => groups.push(Group {
-                    category: "todo".into(),
-                    reason: "TODO: not triaged yet".into(),
-                    timeout_secs: None,
-                    tests: new,
-                }),
-            }
-        }
-        write_expected(&expected_file, &groups)?;
-        println!("rewrote {}", expected_file.display());
-        return Ok(());
-    }
-
-    if count(Outcome::UnexpectedFailure) + count(Outcome::UnexpectedPass) + stale.len() > 0
-        || !todo.is_empty()
-    {
-        return Err("the run does not match the expected-failures file".into());
-    }
-    Ok(())
+    summary
 }
 
 #[cfg(test)]
