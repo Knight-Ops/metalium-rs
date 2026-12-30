@@ -12,6 +12,15 @@ use super::transfer::{
 };
 use super::{Dir, Mover};
 
+/// A list as it is laid in an end's descriptors.
+pub(super) struct LaidList<'a> {
+    pub(super) slots: u32,
+    /// From [`mover::queue::LIST`].
+    pub(super) entries: &'a [u8],
+    /// From [`mover::queue::pieces_at`]`(slots)`.
+    pub(super) pieces: &'a [u8],
+}
+
 impl Mover {
     /// Load `list` into the sending end of `dir` and turn queue mode on
     /// ([`mover::queue`]): the next transfer this end sends is the list's
@@ -79,8 +88,11 @@ impl Mover {
             w,
             dir,
             doorbell,
-            list.len() as u32,
-            (&bytes, &pieces),
+            LaidList {
+                slots: list.len() as u32,
+                entries: &bytes,
+                pieces: &pieces,
+            },
             |_| limit,
         )
     }
@@ -188,22 +200,23 @@ impl Mover {
         })
     }
 
-    /// Turn the end of `dir`'s queue on with `slots` entries: the end idle
-    /// (a reload's rule), `entries` (from [`mover::queue::LIST`]) and
-    /// `pieces` (from [`mover::queue::pieces_at`]`(slots)`) written and
-    /// fenced, the doorbell, `limit(issued)`, `READY` and `BASE` written and
+    /// Turn the end of `dir`'s queue on with `list`: the end idle (a reload's
+    /// rule), the list written and fenced, the doorbell, `limit(issued)`, `READY` and `BASE` written and
     /// fenced, then `LEN`. Returns `ISSUED`, the count the list starts after.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn configure<T: Transport>(
         &mut self,
         d: &mut Device<T>,
         w: &Window,
         dir: Dir,
         doorbell: Doorbell,
-        slots: u32,
-        (entries, pieces): (&[u8], &[u8]),
+        list: LaidList<'_>,
         limit: impl FnOnce(u32) -> u32,
     ) -> Result<u32> {
+        let LaidList {
+            slots,
+            entries,
+            pieces,
+        } = list;
         let (tile, i) = self.end(dir);
         let (bx, by, baddr) = match doorbell {
             Doorbell::Ready => (mover::NO_TILE, 0, 0),

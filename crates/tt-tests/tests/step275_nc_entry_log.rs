@@ -216,12 +216,13 @@ fn every_strip_is_logged_once_in_the_multicasts_order() {
 #[cfg(feature = "silicon")]
 #[test]
 fn the_pipeline_detail_tells_the_senders() {
-    use tt_kernels::profile_mode::{Detail, ProfileOptions};
+    use tt_kernels::profile_mode::{Detail, ProfileOptions, UnitBatches};
     with_session(TileChoice::Rect { cols: 3, rows: 2 }, |s| {
         s.set_block_stream(BlockStream::Fixed([2, 2, 1]));
         s.set_operand_reuse(Reuse::Multicast { a: true, b: true })
             .unwrap();
-        let k = 512;
+        // An op of more stamps than a window holds is timed whole, and its batches are not told.
+        let k = 384;
         let a = s.upload(&values(128 * k, 3), 128, k).unwrap();
         let b = s.upload(&values(k * 288, 4), k, 288).unwrap();
         let options = ProfileOptions {
@@ -252,16 +253,31 @@ fn the_pipeline_detail_tells_the_senders() {
         }
         let t = report.traces.values().next().expect("one trace");
         assert_eq!(t.overflowed, 0);
+        assert!(
+            t.whole.iter().all(Vec::is_empty),
+            "the product outgrew a window: make it smaller"
+        );
         assert_eq!(t.pipe_dropped, [0; 7], "a pair not told");
         let sample = t
-            .pipes
+            .streams
             .iter()
-            .find_map(|p| p.first())
+            .find_map(|s| s.samples.first())
             .expect("the product sampled");
         assert!(sample.sender_units >= 2, "{sample:?}");
         let mut senders = 0;
         // The product's units (NC's log also keeps the trace's plain transfers, with no batches).
-        for (u, _, _, batches, nc) in t.pipe_batches.iter().flatten().filter(|u| !u.3.is_empty()) {
+        let streamed = t
+            .streams
+            .iter()
+            .flat_map(|s| &s.first)
+            .filter(|u| !u.batches.is_empty());
+        for UnitBatches {
+            unit: u,
+            batches,
+            nc,
+            ..
+        } in streamed
+        {
             let sent = batches.iter().filter(|b| b.sent()).count() as u64;
             assert_eq!(nc.lost, 0, "unit {u}: NC records lost");
             assert_eq!(

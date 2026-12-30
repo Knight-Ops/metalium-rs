@@ -219,43 +219,23 @@ impl Profile {
         std::fs::write(dir.join("channels.tsv"), self.device.channels_tsv(&name))?;
         std::fs::write(dir.join("tails.tsv"), self.device.tails_tsv(&name))?;
         std::fs::write(dir.join("replays.tsv"), self.device.replays_tsv(&name))?;
-        if self
-            .device
-            .traces
-            .values()
-            .any(|t| t.entries.iter().any(|e| !e.is_empty()))
-        {
+        if self.device.has_entries() {
             std::fs::write(dir.join("entries.tsv"), self.device.entries_tsv(&name))?;
         }
-        if self
-            .device
-            .traces
-            .values()
-            .any(|t| t.pipes.iter().any(|p| !p.is_empty()))
-        {
+        if self.device.has_batches() {
             std::fs::write(dir.join("pipeline.tsv"), self.device.pipeline_tsv(&name))?;
             std::fs::write(dir.join("nc.tsv"), self.device.nc_tsv(&name))?;
         }
-        if self
-            .device
-            .traces
-            .values()
-            .any(|t| t.counters.iter().any(|c| c.pairs > 0))
-        {
+        if self.device.has_counters() {
             std::fs::write(dir.join("counters.tsv"), self.device.counters_tsv(&name))?;
         }
-        if self
-            .device
-            .traces
-            .values()
-            .any(|t| t.releases.iter().any(|r| !r.is_empty()))
-        {
+        if self.device.has_releases() {
             std::fs::write(dir.join("release.tsv"), self.device.release_tsv(&name))?;
         }
         if self.device.has_waits() {
             std::fs::write(dir.join("waits.tsv"), self.device.waits_tsv(&name))?;
         }
-        if self.device.traces.values().any(|t| !t.raw.units.is_empty()) {
+        if self.device.has_stamps() {
             std::fs::write(dir.join("stamps.tsv"), self.device.raw_tsv(&name))?;
         }
         std::fs::write(dir.join("trace.json"), self.device.chrome_trace(&name))
@@ -360,7 +340,7 @@ pub(crate) fn session_text<T: tt_device::Transport>(s: &tt_kernels::session::Ses
 /// (`ProfileOptions::totals`), `TT_PROFILE_ENTRIES=1` to have it time every list entry by kind
 /// (`ProfileOptions::entries`; ~94 cycles an entry, so ops bound by entries run slower),
 /// `TT_PROFILE_COUNTERS=<set>` for the tile counters RISCV NC reads at
-/// each op (`CounterTable::named`: `compute`, `pack`, `unpack` or `noc`), at the default detail
+/// each op (`CounterSet`: `compute`, `pack`, `unpack` or `noc`), at the default detail
 /// (B's stamps as without them, NC's entry log added) or the pipeline one, `TT_PROFILE_FROM=<op>`
 /// for the op each trace's windows start at (an index in `ops.tsv`, or a label or section:
 /// `ProfileOptions::from`).

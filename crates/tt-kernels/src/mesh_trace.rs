@@ -53,6 +53,8 @@ pub enum MeshTraceError {
     Capturing,
     /// No mesh capture is open.
     NotCapturing,
+    /// This chip has no session to capture ([`Fabric::enable_resident`]).
+    NoSession(usize),
     /// No mesh trace by this id.
     Unknown(u64),
     /// The capture ran no device work on any chip.
@@ -82,6 +84,9 @@ impl core::fmt::Display for MeshTraceError {
         match self {
             MeshTraceError::Capturing => write!(f, "a mesh trace capture is already open"),
             MeshTraceError::NotCapturing => write!(f, "no mesh trace capture is open"),
+            MeshTraceError::NoSession(chip) => {
+                write!(f, "chip {chip} of the fabric has no session to capture")
+            }
             MeshTraceError::Unknown(id) => write!(f, "no mesh trace {id}: never made or released"),
             MeshTraceError::Empty => write!(f, "the mesh capture ran no device work"),
             MeshTraceError::Session { chip, op, error } => {
@@ -198,6 +203,9 @@ impl<T: Transport> Fabric<T> {
     pub fn begin_mesh_trace(&mut self) -> Result<(), MeshTraceError> {
         if self.mesh.capture.is_some() {
             return Err(MeshTraceError::Capturing);
+        }
+        if let Some(chip) = self.without_session() {
+            return Err(MeshTraceError::NoSession(chip));
         }
         for chip in 0..self.chips.len() {
             if let Err(error) = self.chips[chip].session().begin_trace() {

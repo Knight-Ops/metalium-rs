@@ -934,3 +934,40 @@ fn a_streamed_trace_replays_and_a_stalled_stream_fails_by_name() {
     run(0);
     run(200_000);
 }
+
+/// A replay that one card does not issue (its trace was released) says so, and cancels the exchange
+/// the other card issued and waits in: that card's sync fails by the abort, long before its
+/// deadline, and a later replay is refused at once.
+#[test]
+fn a_replay_one_card_does_not_issue_releases_the_other() {
+    use tt_kernels::mesh::MeshError;
+    with_mesh(|mesh| {
+        let x = [fractions(70, 512), fractions(71, 512)];
+        let sent: Vec<DramTensor> = (0..2)
+            .map(|c| mesh.card(c).upload(&x[c], 1, 512).unwrap())
+            .collect();
+        mesh.sync().unwrap();
+        mesh.begin_trace().unwrap();
+        let _got = mesh.exchange([&sent[0], &sent[1]]).unwrap();
+        let trace = mesh.end_trace().unwrap();
+        mesh.replay(&trace).unwrap();
+        mesh.sync().unwrap();
+        mesh.card(1).release_trace(trace.on(1).unwrap()).unwrap();
+        match mesh.replay(&trace) {
+            Err(MeshError::Tensor { card: 1, error }) => {
+                assert!(error.to_string().contains("trace"), "{error}")
+            }
+            other => panic!("a replay of a released trace: {other:?}"),
+        }
+        let waited = mesh.card(0).sync().unwrap_err().to_string();
+        let abort = tt_kernels::mesh::STREAM_ABORT;
+        assert!(
+            waited.contains(&abort.to_string()) || waited.contains(&format!("{abort:#x}")),
+            "card 0's exchange was not cancelled: {waited}"
+        );
+        assert!(matches!(
+            mesh.replay(&trace),
+            Err(MeshError::Stopped { .. })
+        ));
+    });
+}

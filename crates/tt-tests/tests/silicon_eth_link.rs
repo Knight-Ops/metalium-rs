@@ -336,7 +336,7 @@ mod mover {
             let (route, fid) = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
             let t0 = Instant::now();
             let sharded = fab
-                .matmul(&x, &w, mkn, route, fid, 400_000)
+                .matmul(&x, &w, mkn, (route, fid), 400_000)
                 .unwrap_or_else(|e| panic!("{e}"));
             println!("MEASURE sharded [64,784]@[784,128] in {:?}", t0.elapsed());
             let t0 = Instant::now();
