@@ -6,33 +6,18 @@
 use tt_isa::dm;
 use tt_isa::dm::{TILE_DATA, TILE_SLOT};
 
-use crate::matmul::{self, Fidelity, SrcRoute, Staging};
+use crate::matmul::{self, Arithmetic, Staging};
 use crate::tensor::alloc::DramAlloc;
 use crate::tensor::error::{Result, TensorError};
 use crate::tensor::work::{blocks, Step, Work};
-use crate::tensor::DramTensor;
+use crate::tensor::{DramTensor, Product};
 
-#[allow(clippy::too_many_arguments)]
-pub fn matmul_dram(
-    alloc: &mut DramAlloc,
-    a: &DramTensor,
-    a_transposed: bool,
-    b: &DramTensor,
-    b_transposed: bool,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    units: usize,
-) -> Result<Work> {
-    let (m, ka) = if a_transposed {
-        (a.cols, a.rows)
-    } else {
-        (a.rows, a.cols)
-    };
-    let (kb, n) = if b_transposed {
-        (b.cols, b.rows)
-    } else {
-        (b.rows, b.cols)
-    };
+pub fn matmul_dram(alloc: &mut DramAlloc, product: Product<'_>, units: usize) -> Result<Work> {
+    let Product { a, b, how } = product;
+    let ([m, ka], [kb, n]) = (a.dims(), b.dims());
+    let Arithmetic { route, fidelity } = how;
+    let [a_transposed, b_transposed] = product.transposed();
+    let (a, b) = (a.tensor, b.tensor);
     if ka != kb {
         return Err(TensorError::Shape(format!(
             "[{m}, {ka}] @ [{kb}, {n}]: inner dimensions differ"
