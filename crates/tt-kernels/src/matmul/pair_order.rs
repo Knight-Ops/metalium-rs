@@ -34,6 +34,47 @@ pub(crate) struct PairCode {
     pub(crate) adc: Vec<Instruction>,
 }
 
+/// The pair of [`PairOrder::Tiles`] in its parts, for a kernel that holds one operand's tile while
+/// several of the other's pass.
+pub(super) struct TilesPair {
+    /// `A`'s tile into `SrcB`, and `B`'s into `SrcA`.
+    pub(super) unpack_a: Instruction,
+    pub(super) unpack_b: Instruction,
+    /// The math role's counters to zero, and the pair's `MVMUL`s.
+    pub(super) reset: Instruction,
+    pub(super) unit: Item,
+    /// Then what is given back: `B`'s tile, `A`'s kept for the next; `A`'s alone; or both.
+    pub(super) release_b: Instruction,
+    pub(super) release_a: Instruction,
+    pub(super) release_both: Instruction,
+}
+
+impl PairCode {
+    /// Its parts, of a pair in [`PairOrder::Tiles`].
+    pub(super) fn tiles(&self) -> TilesPair {
+        let (
+            &[unpack_a, unpack_b],
+            [Item::I(reset), unit @ Item::Repeat { .. }, Item::I(release_both)],
+        ) = (&self.ub[..], &self.pair_math[..])
+        else {
+            panic!("the tiles order's pair is two unpacks, a reset, its unit and a release")
+        };
+        let loaded = || {
+            let (_, a) = emit::built(Banks::after_reset().unpack_b(UNPACK));
+            emit::built(a.unpack_a(UNPACK)).1
+        };
+        TilesPair {
+            unpack_a,
+            unpack_b,
+            reset: *reset,
+            unit: unit.clone(),
+            release_b: emit::built(loaded().release_a()).0,
+            release_a: emit::built(loaded().release_b()).0,
+            release_both: *release_both,
+        }
+    }
+}
+
 /// The order a K-tile pair's `MVMUL`s take (`docs/guide/matmul.md`). Every
 /// order gives each `Dst` 8x16 block the same terms in the same order -- `k'`, then the phases
 /// -- so every order's products are the same bits ([`order`]'s checker holds each to

@@ -17,6 +17,7 @@ mod live_rows;
 mod pair_order;
 mod prelude;
 mod probes;
+mod reload;
 mod resident_block;
 mod retarget;
 mod src_route;
@@ -79,14 +80,13 @@ pub use probes::{
     probe_fp32_row_strides, probe_half_whole_srcb, probe_one_b_column, probe_skip_reload,
     probe_throttle, probe_throttle_override,
 };
+pub(crate) use reload::{PriorLoad, ReloadSemaphores};
 pub(crate) use resident_block::{BlockKernel, ResidentBlock};
 pub use src_route::{SrcFormats, SrcRoute};
 pub use staging::{
     matmul, matmul_with, stage_matmul, stage_matmul_with, StagedMatmul, MATMUL_OUT, MATMUL_STAGE,
 };
-pub(crate) use subblocked::{
-    dst_row_plan, dst_tile_blocks, reload_switch, src_set_ovrd, subblock_init,
-};
+pub(crate) use subblocked::{dst_row_plan, dst_tile_blocks, subblock_init};
 pub use subblocked::{
     dst_subblocks, probe_dst_mutation, set_dst_subblocks, subblocked_built, DstMutation,
 };

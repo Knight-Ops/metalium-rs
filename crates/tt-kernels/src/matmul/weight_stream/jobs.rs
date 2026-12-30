@@ -6,7 +6,9 @@ use super::{even, Feed, Shape, BUILT, HELD, MISROUTE, PARTS, PROBE, ROWS, WIDTH}
 use crate::code::Programs;
 use crate::l1::{Buf, Plan, Requirements, Sem};
 use crate::matmul::items::out_tile;
-use crate::matmul::{pair_order, Fidelity, MatmulSemaphores, Out, PairOrder, Slots, SrcRoute};
+use crate::matmul::{
+    pair_order, Fidelity, MatmulSemaphores, Out, PairOrder, ReloadSemaphores, Slots, SrcRoute,
+};
 use crate::tensor::{self, DramAlloc, DramTensor, Elem, Job, Step, TensorError, Work};
 use tt_isa::dm::{credit_word, op, record, TILE_DATA, TILE_SLOT};
 use tt_isa::format::TileFormat;
@@ -185,8 +187,10 @@ pub(crate) fn jobs(
             ready: place.plan.semaphore(place.pack.0),
             free: place.plan.semaphore(place.pack.1),
         },
-        cleared: place.plan.semaphore(place.sems[0]),
-        loaded: place.plan.semaphore(place.sems[1]),
+        reload: ReloadSemaphores {
+            cleared: place.plan.semaphore(place.sems[0]),
+            loaded: place.plan.semaphore(place.sems[1]),
+        },
     };
     let init = place.plan.semaphore_init();
     let [a_at, ring_at, out_at, partial_at] =
