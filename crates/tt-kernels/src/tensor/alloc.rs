@@ -541,7 +541,7 @@ impl DramAlloc {
                 .enumerate()
                 .map(|(i, f)| format!("{i}: {:.1}/{:.1}", mib(f.total()), mib(f.largest())))
                 .collect();
-            return Err(TensorError::Shape(format!(
+            return Err(TensorError::NoTraceRoom(format!(
                 "no {len} contiguous bytes left on channel {channel}: {total} free, largest block {largest}; \
                  its free runs of 1 MiB or more (offset+length MiB): [{}], and {} smaller ({:.1} MiB); \
                  by channel (free/largest MiB): [{}]",

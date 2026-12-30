@@ -10,15 +10,14 @@
 use std::time::Instant;
 
 use serde_json::{json, Map, Value};
-use tt_models::generate::{Draws, Sampler};
+use tt_models::generate::{Draws, Pick, Prompted, Sampler, TracedDecoder};
 use tt_models::glimmer::checkpoint::Checkpoint;
 use tt_models::glimmer::dflash::MUSE_GLIMMER_1_5_DFLASH;
 use tt_models::glimmer::sharded::ShardedGlimmer;
 use tt_models::glimmer::traced::{card_storage, Plan, Traced, FIDELITY};
 use tt_models::glimmer::MUSE_GLIMMER_1_5;
 use tt_models::parallel::RingLink;
-use tt_serve::models::{with_slots, EngineConfig, Model};
-use tt_serve::slots::{Pick, SlotDecoder};
+use tt_serve::models::{with_decoder, EngineConfig, Model};
 use tt_serve::text::Text;
 use tt_tests::bench::{report, Stats};
 use tt_tests::burn_device::{with_mesh_pair, Config};
@@ -78,7 +77,7 @@ const ADVISED: Sampler = Sampler::Sample {
 
 /// Replies to `prompts`, a slot each, until every one has ended or has `new` tokens.
 fn replies(
-    g: &dyn SlotDecoder,
+    g: &dyn TracedDecoder,
     prompts: &[Vec<i32>],
     sampler: impl Fn(usize) -> Sampler,
     new: usize,
@@ -87,17 +86,19 @@ fn replies(
     let samplers: Vec<Sampler> = (0..prompts.len()).map(&sampler).collect();
     let mut draws: Vec<Draws> = (0..prompts.len()).map(|i| Draws::new(i as u64)).collect();
     let mut out: Vec<Vec<i32>> = Vec::new();
+    let staging = g.staging().expect("a staging cache");
     for (slot, p) in prompts.iter().enumerate() {
         let mut first = None;
         for start in (0..p.len()).step_by(g.chunk_rows()) {
             let end = p.len().min(start + g.chunk_rows());
-            let last = (end == p.len()).then(|| Pick {
-                sampler: &samplers[slot],
-                draws: &mut draws[slot],
-            });
-            first = g.chunk(0, &p[start..end], start, last).unwrap();
+            let last = (end == p.len()).then(|| (&samplers[slot], &mut draws[slot]));
+            let read = g.read(0, &p[start..end], start, last, &|| true).unwrap();
+            let Prompted::All(chosen) = read else {
+                panic!("a prompt read in part, and nobody left");
+            };
+            first = chosen;
         }
-        g.commit(0, slot, p.len()).unwrap();
+        staging.commit(slot, p.len()).unwrap();
         out.push(vec![first.unwrap()]);
     }
     let live = |o: &Vec<i32>| o.len() < new && !stops.contains(&(*o.last().unwrap() as u32));
@@ -114,10 +115,7 @@ fn replies(
             .zip(&out)
             .zip(samplers.iter().zip(&mut draws))
         {
-            *pick = live(o).then_some(Pick {
-                sampler: s,
-                draws: d,
-            });
+            *pick = live(o).then_some((s, d));
         }
         let next = g.step(&tokens, &positions, &mut picks).unwrap();
         for (o, t) in out.iter_mut().zip(next) {
@@ -157,7 +155,7 @@ fn glimmer_writes_transcripts() {
             ids.unwrap().into_iter().map(|t| t as i32).collect()
         };
         let prompts: Vec<Vec<i32>> = PROMPTS.iter().map(|(_, e, c)| ask(e, c)).collect();
-        with_slots(&config, |g, _| {
+        with_decoder(&config, |g, _| {
             let mut all = Vec::new();
             for sampled in [false, true] {
                 for (names, prompts) in PROMPTS.chunks(g.slots()).zip(prompts.chunks(g.slots())) {

@@ -127,11 +127,11 @@ undocumented_unsafe = 0
 unwraps = 0
 
 [crates.tt-serve]
-clippy_allows = 1
+clippy_allows = 0
 env_reads = 0
-expects = 16
+expects = 6
 many_arguments = 0
-panics = 5
+panics = 0
 undocumented_unsafe = 0
 unwraps = 10
 

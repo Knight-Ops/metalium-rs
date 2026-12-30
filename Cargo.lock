@@ -5412,6 +5412,7 @@ dependencies = [
  "minijinja-contrib",
  "serde",
  "serde_json",
+ "thiserror 2.0.20",
  "tokenizers 0.23.2",
  "tokio",
  "tokio-stream",
