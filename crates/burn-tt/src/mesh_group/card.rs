@@ -3,12 +3,11 @@
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex};
 
 use tt_device::Transport as Bus;
 use tt_kernels::codec::{Reader, Writer};
-use tt_kernels::mesh::{Mesh, MeshTrace, Move};
+use tt_kernels::mesh::{InTurns, Mesh, MeshTrace, Move};
 use tt_kernels::session::Session;
 
 use super::{
@@ -80,10 +79,10 @@ impl Drop for Turn<'_> {
     }
 }
 
-/// The mesh and its engines' buffers.
+/// The mesh and its engines' buffers, which drop before it.
 struct Group<T: Bus> {
-    mesh: Mesh<T>,
     buffers: CardBuffers,
+    mesh: Mesh<T>,
     traces: HashMap<EngineTrace, MeshTrace>,
     last: EngineTrace,
 }
@@ -105,44 +104,27 @@ impl<T: Bus> Drop for All<'_, T> {
     }
 }
 
-/// The engines' buffers, by card. A borrow of these is a borrow of the cards' buffers: whoever
-/// holds the group holds every card ([`MeshCard::all`]), so what reads them needs `&self`, and what
-/// changes them `&mut self`.
+/// The engines' buffers, by card, shared with them: whoever holds the group holds every card
+/// ([`MeshCard::all`]).
 #[derive(Default)]
-struct CardBuffers(Vec<NonNull<DramBuffers>>);
+struct CardBuffers(Vec<InTurns<DramBuffers>>);
 
 impl CardBuffers {
-    /// # Safety
-    ///
-    /// Each of `cards` points to another engine's buffers, which stay where they are until this was
-    /// last borrowed, and which nothing else reaches while this, or what it gave, is borrowed.
-    unsafe fn new(cards: Vec<NonNull<DramBuffers>>) -> Self {
-        Self(cards)
-    }
-
     /// Card `c`'s.
-    pub(super) fn card(&self, c: usize) -> Result<&DramBuffers, TtError> {
-        let of = self.0.get(c);
-        // SAFETY: valid and not changed elsewhere (`new`), and what changes them here takes
-        // `&mut self`.
-        let of = of.map(|of| unsafe { of.as_ref() });
-        of.ok_or_else(|| no_card(c))
+    fn card(&self, c: usize) -> Result<&DramBuffers, TtError> {
+        self.0.get(c).map(|b| &**b).ok_or_else(|| no_card(c))
     }
 
     /// Card `c`'s, to change.
     fn card_mut(&mut self, c: usize) -> Result<&mut DramBuffers, TtError> {
-        let of = self.0.get_mut(c);
-        // SAFETY: valid and reached by nothing else (`new`), and `&mut self` is the only borrow
-        // here.
-        let of = of.map(|of| unsafe { of.as_mut() });
+        let of = self.0.get_mut(c).map(|b| &mut **b);
         of.ok_or_else(|| no_card(c))
     }
 
     /// Every card's at once, for the threads of `Mesh::each_card`: each locks its own card's.
     fn split(&mut self) -> SplitBuffers<'_> {
-        // SAFETY: as `card_mut`, and no two point to the same engine's (`new`).
-        let cards = self.0.iter_mut().map(|of| unsafe { of.as_mut() });
-        SplitBuffers(cards.map(Mutex::new).collect())
+        let cards = self.0.iter_mut().map(|b| Mutex::new(&mut **b));
+        SplitBuffers(cards.collect())
     }
 }
 
@@ -169,7 +151,8 @@ fn no_card(c: usize) -> TtError {
 
 /// One card of a group: what a [`CardEngine`] holds as its session.
 pub struct MeshCard<T: Bus> {
-    group: *mut Group<T>,
+    /// The group: every card's, borrowed by card 0's jobs with all cards held ([`MeshCard::all`]).
+    group: InTurns<Group<T>>,
     /// This card's session, in the group's mesh.
     session: *mut Session<T>,
     turns: Arc<Turns>,
@@ -177,9 +160,9 @@ pub struct MeshCard<T: Bus> {
     devices: Arc<[TtDevice]>,
 }
 
-// SAFETY: the pointers are followed only during a job of this card's, on whichever thread runs
-// them: `session` with the card's turn held or on card 0's thread, `group` with every card held
-// (`MeshCard::all`). What they point to is `Send` and outlives the engines (`serve`).
+// SAFETY: `session` is followed only during a job of this card's, on whichever thread runs it: with
+// the card's turn held or on card 0's thread. What it points to is `Send` and outlives the engines
+// (`serve`).
 unsafe impl<T: Bus + Send> Send for MeshCard<T> {}
 
 impl<T: Bus> MeshCard<T> {
@@ -189,9 +172,7 @@ impl<T: Bus> MeshCard<T> {
         assert_eq!(self.card, 0, "what several cards do is a job of card 0's");
         let turn = self.turns.all();
         All {
-            // SAFETY: the group outlives its engines (`serve`); the other cards' threads run no
-            // job while `turn` is held, and this one runs this job, so no other reference is live.
-            group: unsafe { &mut *self.group },
+            group: &mut self.group,
             turn,
         }
     }
@@ -585,9 +566,9 @@ pub fn serve<T: Bus + Send>(
         )));
     }
     let devices: Arc<[TtDevice]> = serves.iter().map(Serve::device).collect();
-    let mut group = Box::new(Group {
-        mesh,
+    let mut group = InTurns::new(Group {
         buffers: CardBuffers::default(),
+        mesh,
         traces: HashMap::new(),
         last: EngineTrace::default(),
     });
@@ -596,13 +577,13 @@ pub fn serve<T: Bus + Send>(
     let sessions = cards.map(|c| group.mesh.card(c) as *mut Session<T>);
     let sessions: Vec<_> = sessions.collect();
     let turns = Arc::new(Turns::default());
-    let at: *mut Group<T> = &mut *group;
     let mut engines = Vec::with_capacity(sessions.len());
     for (card, session) in sessions.into_iter().enumerate() {
         engines.push(
             CardEngine::new(
                 MeshCard {
-                    group: at,
+                    // SAFETY: as the buffers below.
+                    group: unsafe { group.share() },
                     session,
                     turns: turns.clone(),
                     card,
@@ -616,11 +597,12 @@ pub fn serve<T: Bus + Send>(
             .with_elementwise_mode(config.elementwise),
         );
     }
-    let buffers = engines.iter_mut().map(|e| NonNull::from(&mut e.buffers));
-    // SAFETY: an engine each, in a `Vec` that no longer grows and outlives the group's last job
-    // (both are dropped below); a borrow of the group is a job's that holds every card
-    // (`MeshCard::all`), so no engine reaches its own meanwhile.
-    group.buffers = unsafe { CardBuffers::new(buffers.collect()) };
+    // SAFETY: an engine borrows its buffers during its own jobs, and the group is borrowed by card
+    // 0's with every card held (`MeshCard::all`): the turns, a lock's, keep the two apart and in
+    // order, and on a simulator one thread runs every job. Here, before the first job and after the
+    // last, each borrow ends before the next begins.
+    let buffers = engines.iter().map(|e| unsafe { e.buffers.share() });
+    group.buffers = CardBuffers(buffers.collect());
     // `TT_PROFILE=<dir>`: the profile mode on every card, as on a card on its own.
     let profile = crate::config::ProfileTo::mode_from_env()?;
     if profile.is_some() {
@@ -712,10 +694,8 @@ mod tests {
     /// is refused by name.
     #[test]
     fn split_buffers_are_each_cards_own() {
-        let mut engines = [DramBuffers::default(), DramBuffers::default()];
-        let at = engines.iter_mut().map(NonNull::from).collect();
-        // SAFETY: two places, which outlive `cards` and are read again only after it.
-        let mut cards = unsafe { CardBuffers::new(at) };
+        let own = || InTurns::new(DramBuffers::default());
+        let mut cards = CardBuffers(vec![own(), own()]);
         let modes = [Fidelity::HiFi2, Fidelity::HiFi4].map(|fidelity| ElementwiseMode::Matrix {
             precision: tt_kernels::matrix_eltwise::SrcPrecision::Tf32,
             fidelity,
