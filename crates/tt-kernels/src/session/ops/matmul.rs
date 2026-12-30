@@ -374,13 +374,11 @@ impl<T: Transport> Session<T> {
     /// (`[m, 2 np]`, half 0 at column 0 and half 1 at `np`, `n` rounded up to a tile column, as a
     /// tensor-parallel card's destination lies), then the halves added, half 0 first, and rounded
     /// once at the pack to `out` ([`Session::halves_sum_as`]). Anything else is refused by name.
-    #[allow(clippy::too_many_arguments)]
     pub fn matmul_dram_halves_as(
         &mut self,
         a: &DramTensor,
         halves: [&DramTensor; 2],
-        route: SrcRoute,
-        fidelity: Fidelity,
+        how: Arithmetic,
         budget: u64,
         out: tensor::Elem,
     ) -> Result<DramTensor, TensorError> {
@@ -402,7 +400,7 @@ impl<T: Transport> Session<T> {
         let made = (|| {
             for (c, half) in halves.into_iter().enumerate() {
                 let into = partials.run_view(c * np, m, n)?;
-                self.matmul_dram_half_into(a, c * h, half, (route, fidelity), budget, &into)?;
+                self.matmul_dram_half_into(a, c * h, half, how, budget, &into)?;
             }
             self.halves_sum_as(&partials, [0, np], n, out)
         })();

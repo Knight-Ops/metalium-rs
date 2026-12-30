@@ -528,8 +528,7 @@ fn batched_products_in_blocks_are_the_other_paths_bit_for_bit() {
                     b,
                     items,
                     mkn,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
                     BUDGET * 40,
                 )
                 .unwrap();

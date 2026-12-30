@@ -38,7 +38,9 @@ pub(crate) const LINKED_LIST: usize = 8;
 /// And past a block's: its credits and slot-reuse waits (`execution_groups`).
 pub(crate) const LINKED_CHUNK: usize = 6 + 3;
 
-/// Compatible gather/compute/scatter batches, including single-buffered ones.
+/// An op's steps by unit, then by round: `None` where a unit sits a round out.
+pub(crate) type LinkedGroups = Vec<Vec<Option<Vec<Step>>>>;
+
 /// For an op whose units hand each other data by credits (`tile_op::reuse`: a credit wait on
 /// one of the op-level credit words), each unit's jobs cut into groups of the same chunks, in
 /// order, a hole (an empty job) as a placeholder for each group it stands for; `None` for any
@@ -59,11 +61,10 @@ pub(crate) const LINKED_CHUNK: usize = 6 + 3;
 /// different chunk counts are taken only where each unit has one, and it is one list. A unit's first
 /// job may lead with a list read ahead ([`tensor::BUSY_PREFETCH`]), which waits on no unit: where any
 /// does, those lists are a round of their own before the first, a hole on a unit without one.
-#[allow(clippy::type_complexity)]
 pub(crate) fn linked_groups(
     jobs: &[tensor::Job],
     units: usize,
-) -> Result<Option<Vec<Vec<Option<Vec<Step>>>>>, TensorError> {
+) -> Result<Option<LinkedGroups>, TensorError> {
     use tt_isa::dm::{op, CREDITS, CREDITS_END, LIST_MAX};
     // The mesh's arrival word (`crate::mesh::ARRIVED`) is waited on by one unit's op alone,
     // filled from another card: not a link between this op's units.

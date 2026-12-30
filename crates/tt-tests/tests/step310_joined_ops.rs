@@ -30,7 +30,7 @@ use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::{Session, TileChoice};
-use tt_kernels::tensor::{DramTensor, Elem, Layout, Routed, TensorError};
+use tt_kernels::tensor::{DramTensor, Elem, Layout, Routed, Routes, TensorError};
 use tt_kernels::trace::TraceError;
 use tt_ttsim::fork_scope;
 
@@ -162,10 +162,13 @@ fn layer<T: tt_device::Transport>(
                 .matmul_routed_many(
                     x,
                     &[gate, up],
-                    di,
-                    rk,
-                    block,
-                    Routed::Columns,
+                    &Routes {
+                        ids: di,
+                        row: rk[0],
+                        k: rk[1],
+                        block,
+                        mode: Routed::Columns,
+                    },
                     Fidelity::HiFi4,
                     Elem::F32,
                 )
@@ -178,10 +181,13 @@ fn layer<T: tt_device::Transport>(
                 s.matmul_routed(
                     x,
                     b,
-                    di,
-                    rk,
-                    block,
-                    Routed::Columns,
+                    &Routes {
+                        ids: di,
+                        row: rk[0],
+                        k: rk[1],
+                        block,
+                        mode: Routed::Columns,
+                    },
                     Fidelity::HiFi4,
                     Elem::F32,
                 )
@@ -195,10 +201,13 @@ fn layer<T: tt_device::Transport>(
         .matmul_routed(
             &h,
             down,
-            di,
-            rk,
-            block,
-            Routed::Rows,
+            &Routes {
+                ids: di,
+                row: rk[0],
+                k: rk[1],
+                block,
+                mode: Routed::Rows,
+            },
             Fidelity::HiFi4,
             Elem::F32,
         )
@@ -243,10 +252,13 @@ fn a_joined_op_s_parts_are_each_product_alone_bit_for_bit() {
                             .matmul_routed(
                                 &a,
                                 b,
-                                &di,
-                                [0, 3],
-                                block,
-                                mode,
+                                &Routes {
+                                    ids: &di,
+                                    row: 0,
+                                    k: 3,
+                                    block,
+                                    mode,
+                                },
                                 Fidelity::HiFi4,
                                 Elem::F32,
                             )
@@ -260,10 +272,13 @@ fn a_joined_op_s_parts_are_each_product_alone_bit_for_bit() {
                         .matmul_routed_many(
                             &a,
                             &[&b0, &b1],
-                            &di,
-                            [0, 3],
-                            block,
-                            mode,
+                            &Routes {
+                                ids: &di,
+                                row: 0,
+                                k: 3,
+                                block,
+                                mode,
+                            },
                             Fidelity::HiFi4,
                             Elem::F32,
                         )
@@ -478,10 +493,13 @@ fn a_joined_op_whose_parts_depend_is_refused_or_caught() {
             s.matmul_routed_many(
                 &x,
                 &[&gate, &up],
-                &di,
-                [0, 3],
-                block,
-                Routed::Columns,
+                &Routes {
+                    ids: &di,
+                    row: 0,
+                    k: 3,
+                    block,
+                    mode: Routed::Columns,
+                },
                 Fidelity::HiFi4,
                 Elem::F32,
             )
@@ -491,10 +509,13 @@ fn a_joined_op_whose_parts_depend_is_refused_or_caught() {
                 .matmul_routed(
                     &x,
                     &gate,
-                    &di,
-                    [0, 3],
-                    block,
-                    Routed::Columns,
+                    &Routes {
+                        ids: &di,
+                        row: 0,
+                        k: 3,
+                        block,
+                        mode: Routed::Columns,
+                    },
                     Fidelity::HiFi4,
                     Elem::F32,
                 )
@@ -554,10 +575,13 @@ fn a_joined_op_whose_parts_depend_is_refused_or_caught() {
                 .matmul_routed(
                     &x,
                     &up,
-                    &di,
-                    [0, 3],
-                    block,
-                    Routed::Columns,
+                    &Routes {
+                        ids: &di,
+                        row: 0,
+                        k: 3,
+                        block,
+                        mode: Routed::Columns,
+                    },
                     Fidelity::HiFi4,
                     Elem::F32,
                 )

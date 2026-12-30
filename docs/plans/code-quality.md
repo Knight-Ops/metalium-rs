@@ -100,13 +100,11 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
 
 ### `W1.D` — `tt-kernels` shared argument types: what is left
 - **Scope:**
-  - The shared argument types are there: `tensor::{Operand, Product, ProductJobs}`, `matmul::{Arithmetic, KernelForm}`,
+  - The shared argument types are there: `tensor::{Operand, Product, ProductJobs, Routes, Grouped}`, `matmul::{Arithmetic, KernelForm}`,
     `attention::{Operands, Rows}`, `link::LinkEnd`. 81 functions outside `sfpu/` still ask for more than seven
     arguments. The owner of each file moves them: `route` with `fidelity` becomes an `Arithmetic`, a tensor with its
-    transpose flag an `Operand`, and the routed and grouped products (`tensor/matmul_dram/{routed,grouped}.rs`), which
-    repeat twelve arguments six times, a struct of what is asked.
-  - Two argument lists stay for `burn-tt`'s card server, until it takes the types: `Session::attention_rows_with` and
-    `Session::matmul_dram_as`. `prng::role::UNIT` too.
+    transpose flag an `Operand`.
+  - `prng::role::UNIT` stays for `burn-tt`'s card server.
   - Print `memo::counts()` with `TT_HOST_TIMES` at the end of a serving run. Those of kernel
     programs have a bound (`memo::MOST`); another gets one only if it keeps growing.
 - **Gate:** `cargo test -p tt-kernels`, clippy clean.

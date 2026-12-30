@@ -10,7 +10,7 @@ use super::probes::probing_skip_block_gathers;
 use super::thin::thin_runs;
 use crate::graph::{OpDesc, TileDesc};
 use crate::job::{names, read_run, records, rewrite_lists, write_bytes, Entry};
-use crate::matmul::{self, Arithmetic, Fidelity, SrcRoute};
+use crate::matmul::{self, Arithmetic};
 use crate::tensor::alloc::DramAlloc;
 use crate::tensor::error::{Result, TensorError};
 use crate::tensor::packed_rows::packed_row_bytes;
@@ -29,6 +29,29 @@ pub enum Routed {
     /// `B`'s row blocks: `[1, k block] @ [experts block, N]`, the result `[1, N]`, `A`'s block
     /// `r` against `B`'s block `ids[r]` (its `down`).
     Rows,
+}
+
+/// The blocks of `B` a routed product multiplies by: blocks of `block` tiles (columns or rows,
+/// `mode`), the ones `ids[row, 0..k]` (an I32 tensor) names on the card. A product of several rows
+/// takes those of the rows of `ids` from `row` on.
+#[derive(Copy, Clone, Debug)]
+pub struct Routes<'a> {
+    pub ids: &'a DramTensor,
+    pub row: usize,
+    pub k: usize,
+    pub block: usize,
+    pub mode: Routed,
+}
+
+/// How the card runs a product that finds `B`'s blocks by index.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct IndexedJobs {
+    pub how: Arithmetic,
+    pub out: matmul::Out,
+    pub units: usize,
+    /// Where each job reads the indices' tile: a tile slot no layout of the job uses (the caller keeps
+    /// it out of the arena).
+    pub slot: u64,
 }
 
 /// The blocks of a product's `B` that indices on the card choose ([`record::GATHER_INDEXED`]).
@@ -521,99 +544,56 @@ impl ChosenBlocks<'_> {
     }
 }
 
-/// One product of one row ([`RoutedProduct::against`]).
-#[allow(clippy::too_many_arguments)]
+/// One product ([`RoutedProduct::against`]).
 pub(crate) fn matmul_routed(
     alloc: &mut DramAlloc,
     a: &DramTensor,
     packed: &DramTensor,
     b: &DramTensor,
-    ids: &DramTensor,
-    row_k: [usize; 2],
-    block: usize,
-    mode: Routed,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    units: usize,
-    idx_slot: u64,
-    out: matmul::Out,
+    routes: &Routes<'_>,
+    on: IndexedJobs,
 ) -> Result<Work> {
-    matmul_routed_rows(
-        alloc, a, packed, b, ids, row_k, block, mode, route, fidelity, units, idx_slot, out,
-    )
+    let joined = matmul_routed_joined(alloc, a, packed, &[b], routes, on)?;
+    let (mut outs, jobs, desc) = (joined.outs, joined.jobs, joined.desc);
+    let out = outs.pop().expect("one product's result");
+    Ok(Work { out, jobs, desc })
 }
 
-/// One product of several rows ([`RoutedProduct::against`]).
-#[allow(clippy::too_many_arguments)]
+/// [`matmul_routed`] of several rows.
 pub(crate) fn matmul_routed_rows(
     alloc: &mut DramAlloc,
     a: &DramTensor,
     packed: &DramTensor,
     b: &DramTensor,
-    ids: &DramTensor,
-    row_k: [usize; 2],
-    block: usize,
-    mode: Routed,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    units: usize,
-    idx_slot: u64,
-    out: matmul::Out,
+    routes: &Routes<'_>,
+    on: IndexedJobs,
 ) -> Result<Work> {
-    let JoinedWork {
-        mut outs,
-        jobs,
-        desc,
-    } = matmul_routed_joined(
-        alloc,
-        a,
-        packed,
-        &[b],
-        ids,
-        row_k,
-        block,
-        mode,
-        route,
-        fidelity,
-        units,
-        idx_slot,
-        out,
-    )?;
-    let out = outs.pop().expect("one product's result");
-    Ok(Work { out, jobs, desc })
+    matmul_routed(alloc, a, packed, b, routes, on)
 }
 
-/// [`RoutedProduct::against`] with its fields one by one.
-#[allow(clippy::too_many_arguments)]
+/// [`RoutedProduct::against`] of what `routes` names, run as `on` says.
 pub(crate) fn matmul_routed_joined(
     alloc: &mut DramAlloc,
     a: &DramTensor,
     packed: &DramTensor,
     bs: &[&DramTensor],
-    ids: &DramTensor,
-    [first, k]: [usize; 2],
-    block: usize,
-    mode: Routed,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    units: usize,
-    idx_slot: u64,
-    out: matmul::Out,
+    routes: &Routes<'_>,
+    on: IndexedJobs,
 ) -> Result<JoinedWork> {
     let product = RoutedProduct {
         a,
         packed,
         chosen: ChosenBlocks {
-            ids,
-            slot: idx_slot,
-            mode,
-            tiles: block,
+            ids: routes.ids,
+            slot: on.slot,
+            mode: routes.mode,
+            tiles: routes.block,
         },
-        first,
-        k,
-        how: Arithmetic { route, fidelity },
-        out,
-        units,
+        first: routes.row,
+        k: routes.k,
+        how: on.how,
+        out: on.out,
+        units: on.units,
     };
     product.against(alloc, bs)
 }

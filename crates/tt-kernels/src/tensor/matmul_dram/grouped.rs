@@ -4,16 +4,32 @@ use tt_isa::dm::record::{self, TensorRef};
 use tt_isa::dm::{TILE_DATA, TILE_SLOT};
 
 use super::block_model::chunk_plan;
-use super::routed::{break_between, ChosenBlocks, NamedBy, Routed};
+use super::routed::{break_between, ChosenBlocks, IndexedJobs, NamedBy, Routed};
 use crate::graph::{OpDesc, TileDesc};
 use crate::job::{in_rounds, names, records, rewrite_lists, write_bytes};
-use crate::matmul::{self, Arithmetic, Fidelity, PackLayout, SrcRoute, Staging};
+use crate::matmul::{self, Arithmetic, PackLayout, Staging};
 use crate::tensor::alloc::DramAlloc;
 use crate::tensor::error::{Result, TensorError};
 use crate::tensor::layout::Layout;
 use crate::tensor::work::{blocks, Job, Step, Work};
 use crate::tensor::{DramTensor, Elem};
 use crate::tile_op::matmul::{result_elem, Plan};
+
+/// What a grouped product ([`crate::session::Session::matmul_grouped`]) is of: `a`'s pages of rows,
+/// each multiplied by the block of `b` (`block` tiles of its columns or rows, `mode`) that the page's
+/// row of `pid` names.
+#[derive(Copy, Clone, Debug)]
+pub struct Grouped<'a> {
+    pub a: &'a DramTensor,
+    pub b: &'a DramTensor,
+    /// I32 `[pages, 1]`.
+    pub pid: &'a DramTensor,
+    pub block: usize,
+    pub mode: Routed,
+    /// The pages that name this block or one past it hold no tokens: they read nothing and their rows
+    /// are undefined, but the last page's (the slot a pick not on the card reads).
+    pub skip: Option<usize>,
+}
 
 /// A **grouped** product (`docs/guide/mixture-of-experts.md`):
 /// `a`'s tile rows are pages, each up to 32 tokens routed to one expert, and page `p` is multiplied
@@ -392,37 +408,27 @@ pub(crate) fn grouped_bytes(
     per_unit
 }
 
-/// [`GroupedProduct::work`] with its fields one by one.
-#[allow(clippy::too_many_arguments)]
+/// [`GroupedProduct::work`] of `of`, run as `on` says.
 pub(crate) fn matmul_grouped(
     alloc: &mut DramAlloc,
-    a: &DramTensor,
-    b: &DramTensor,
-    pid: &DramTensor,
-    block: usize,
-    mode: Routed,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    units: usize,
-    idx_slot: u64,
-    out: matmul::Out,
-    skip: Option<usize>,
+    of: &Grouped<'_>,
+    on: IndexedJobs,
     dense: Option<RowsWrite>,
 ) -> Result<Work> {
     let product = GroupedProduct {
-        a,
-        b,
+        a: of.a,
+        b: of.b,
         pages: ChosenBlocks {
-            ids: pid,
-            slot: idx_slot,
-            mode,
-            tiles: block,
+            ids: of.pid,
+            slot: on.slot,
+            mode: of.mode,
+            tiles: of.block,
         },
-        how: Arithmetic { route, fidelity },
-        out,
-        skip,
+        how: on.how,
+        out: on.out,
+        skip: of.skip,
         dense,
-        units,
+        units: on.units,
     };
     product.work(alloc)
 }
