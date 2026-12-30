@@ -60,6 +60,20 @@ impl Step {
         Step::List { what, entries }
     }
 
+    /// The transfer `what` of one batch: `read` fills the slots that `write` writes out.
+    pub(super) fn transfer(
+        what: &'static str,
+        read: Vec<[u32; 8]>,
+        write: impl Into<Vec<[u32; 8]>>,
+    ) -> Step {
+        let write = write.into();
+        Step::Transfer {
+            what,
+            depth: 1,
+            batches: vec![TransferBatch { read, write }],
+        }
+    }
+
     /// `programs` as a kernel started from `init`, with no `MOP` configured: one of its own, or staged
     /// in `half` of a double-buffered pair.
     pub(crate) fn kernel(
