@@ -664,12 +664,6 @@ impl Parts {
 }
 
 impl ProfileReport {
-    pub fn has_waits(&self) -> bool {
-        self.traces
-            .values()
-            .any(|t| t.waits.iter().any(|w| w.units > 0))
-    }
-
     /// Every traced op's time on the unit that worked longest, and on the mean unit, in
     /// microseconds. `compute_us` to `rest_us` are empty where the unit's stamps were lost. `span_us` is the
     /// op's whole time, to the next op's start.

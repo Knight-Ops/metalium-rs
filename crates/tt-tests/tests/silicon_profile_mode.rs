@@ -740,7 +740,7 @@ fn a_measured_block_choice_times_what_an_unprofiled_build_runs() {
 /// How far a role's time and one of B's may stand out of the protocol's order though the events
 /// were in order (B stamps a credit's end after publishing it).
 use tt_kernels::profile_mode::waits::Twins;
-use tt_kernels::profile_mode::CROSS_CORE_SLACK;
+use tt_kernels::profile_mode::{UnitBatches, CROSS_CORE_SLACK};
 
 /// A streamed pair's batches on every unit, against the credit protocol's own order.
 #[test]
@@ -818,14 +818,21 @@ fn a_streamed_pairs_batches_keep_the_credit_protocols_order() {
         // The units that streamed the product's batches (NC's log also keeps the trace's other
         // ops, its plain transfers).
         let units: Vec<_> = t
-            .pipe_batches
+            .streams
             .iter()
-            .flatten()
-            .filter(|u| !u.3.is_empty())
+            .flat_map(|s| &s.first)
+            .filter(|u| !u.batches.is_empty())
             .collect();
         assert!(units.len() > 8, "{what}: {} units told", units.len());
         let (mut batches, mut ahead) = (0, 0);
-        for (u, since, arrive, b, nc) in &units {
+        for UnitBatches {
+            unit: u,
+            since,
+            arrive,
+            batches: b,
+            nc,
+        } in &units
+        {
             let at = |i: usize| format!("{what}: unit {u} batch {i} of {}", b.len());
             // NC's entry log: kept whole, its output batches taken, no strips sent on (no
             // multicast here), its lists inside the unit's work on the op.
@@ -879,7 +886,7 @@ fn a_streamed_pairs_batches_keep_the_credit_protocols_order() {
             }
             batches += b.len();
         }
-        let samples: usize = t.pipes.iter().map(Vec::len).sum();
+        let samples: usize = t.streams.iter().map(|s| s.samples.len()).sum();
         assert!(samples > 0, "{what}: no op sampled");
         let (with, without) = (product_span(t), product_span(o));
         eprintln!(
@@ -898,10 +905,10 @@ fn a_streamed_pairs_batches_keep_the_credit_protocols_order() {
         );
         // The control: under `Ops`, no batches are told.
         assert!(
-            o.pipes.iter().all(Vec::is_empty),
+            o.streams.iter().all(|s| s.samples.is_empty()),
             "{what}: Ops told batches"
         );
-        assert!(o.pipe_batches.iter().all(Vec::is_empty));
+        assert!(o.streams.iter().all(|s| s.first.is_empty()));
     }
     eprintln!("{}", report.summary(&|id| id.to_string()));
     for (id, tensors) in traces {

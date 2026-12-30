@@ -1,5 +1,7 @@
 //! A streamed pair's batches on one unit, from core B's credits and the roles' batch tables.
 
+use std::cmp::Ordering;
+
 use tt_device::trace::TraceEvent;
 use tt_isa::dm::op;
 
@@ -262,9 +264,24 @@ impl PipeStats {
     }
 }
 
-/// One unit's batches on one op: `(unit, since, arrive, batches, nc)`, on the unit's clock (`since`
-/// its previous barrier's release, `arrive` its arrival at the op's), with its NC's log.
-pub type UnitBatches = (u16, u64, u64, Vec<Batch>, NcStats);
+/// One unit's batches on one op, on the unit's clock.
+#[derive(Clone, Debug)]
+pub struct UnitBatches {
+    pub unit: u16,
+    /// Its previous barrier's release.
+    pub since: u64,
+    /// Its arrival at the op's barrier.
+    pub arrive: u64,
+    pub batches: Vec<Batch>,
+    /// Its NC's log.
+    pub nc: NcStats,
+}
+
+impl UnitBatches {
+    pub fn stats(&self) -> PipeStats {
+        PipeStats::of(self.since, self.arrive, &self.batches).with_nc(self.nc)
+    }
+}
 
 /// One op's [`PipeStats`] in one replay: its slowest unit's (most `work`), and the sum over the
 /// `units` that streamed batches for it; and of those, the units that sent strips
@@ -277,6 +294,24 @@ pub struct PipeSample {
     pub slowest_sender: PipeStats,
     pub senders: PipeStats,
     pub sender_units: u64,
+}
+
+impl PipeSample {
+    /// One more unit's. The later of two as slow is the slowest.
+    pub(super) fn add(&mut self, unit: &PipeStats) {
+        self.sum.add(unit);
+        self.units += 1;
+        if unit.work >= self.slowest.work {
+            self.slowest = *unit;
+        }
+        if unit.sender() {
+            self.senders.add(unit);
+            self.sender_units += 1;
+            if unit.work >= self.slowest_sender.work {
+                self.slowest_sender = *unit;
+            }
+        }
+    }
 }
 
 /// Why [`unit_pipes`] could not tell a pair's batches, an index into [`UnitPipes::dropped`]: its
@@ -334,6 +369,389 @@ pub struct UnitPipes {
     pub dropped_ops: Vec<(usize, u32)>,
 }
 
+/// Why a pair's batches could not be told: its reason's place in [`DROP_REASONS`].
+#[derive(Clone, Copy)]
+enum Dropped {
+    FewerCredits,
+    MoreCredits,
+    Truncated,
+    Mismatched,
+    NotInTheLog,
+    Interrupted,
+    Disordered,
+}
+
+/// B's input credits over the current pair, and what it did inside each of its batches.
+#[derive(Default)]
+struct PairCredits {
+    /// `(begin, end)`: a reserve then a push for each batch.
+    spans: Vec<(u64, u64)>,
+    /// Per batch, from its input reserve's end to its push's begin: [`Batch::transfer`],
+    /// `credit_wait` and `credit`, the rest default.
+    inside: Vec<Batch>,
+    /// The `CB` entry begun and not ended, `(arg, begin)`.
+    open_cb: Option<(u32, u64)>,
+    /// The `WAIT_CREDIT` or `CREDIT` entry begun and not ended, `(op, begin)`.
+    open_wait: Option<(u32, u64)>,
+}
+
+impl PairCredits {
+    /// The next pair begins, or this one's are used up.
+    fn clear(&mut self) {
+        self.spans.clear();
+        self.inside.clear();
+    }
+
+    /// The batch B is inside: its reserve stamped, its push not yet.
+    fn batch(&mut self) -> Option<&mut Batch> {
+        (self.spans.len() % 2 == 1)
+            .then(|| self.inside.last_mut())
+            .flatten()
+    }
+
+    /// The open `CB` entry ended at `t`.
+    fn end_cb(&mut self, t: u64) {
+        use tt_isa::dataflow::{Action, Stream};
+        let Some((arg, b)) = self.open_cb.take() else {
+            return;
+        };
+        let action = Action::decode(arg & 3);
+        match Stream::decode(arg >> 2) {
+            Some(Stream::Input) => {
+                self.spans.push((b, t));
+                if action == Some(Action::Reserve) {
+                    self.inside.push(Batch::default());
+                }
+            }
+            Some(Stream::Transfer) => {
+                if let Some(x) = self.batch() {
+                    match action {
+                        Some(Action::Reserve) => x.transfer[..2].copy_from_slice(&[b, t]),
+                        Some(Action::Push) => x.transfer[2..].copy_from_slice(&[b, t]),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The open `WAIT_CREDIT` or `CREDIT` entry ended at `t`.
+    fn end_wait(&mut self, t: u64) {
+        let Some((o, b)) = self.open_wait.take() else {
+            return;
+        };
+        if let Some(x) = self.batch() {
+            let took = t.saturating_sub(b);
+            if o == op::WAIT_CREDIT {
+                x.credit_wait += took;
+            } else {
+                x.credit += took;
+            }
+        }
+    }
+}
+
+/// NC's log since the last barrier.
+#[derive(Default)]
+struct NcLog {
+    /// `(tag, time)`.
+    records: Vec<(u32, u64)>,
+    lost: u64,
+    /// Its counter samples, `(kind, time, values)`; the last may be still being read.
+    samples: Vec<(u32, u64, Vec<u32>)>,
+    /// The half words the last sample still lacks.
+    sample_left: usize,
+    /// B's stamps of each pair's start, and of its writer wait's end.
+    starts: Vec<u64>,
+    writer_ends: Vec<u64>,
+}
+
+impl NcLog {
+    fn record(&mut self, tag: u32, t: u64) {
+        match tt_isa::dm::nc_counters::sample(tag) {
+            Some(values) => {
+                let values = values as usize;
+                let kind = tt_isa::dm::nc_log::kind(tag);
+                self.samples.push((kind, t, Vec::with_capacity(values)));
+                self.sample_left = 2 * values;
+            }
+            None => self.records.push((tag, t)),
+        }
+    }
+
+    /// Half a word of the sample being read, its low half first.
+    fn value(&mut self, high: bool, bits: u32) {
+        if self.sample_left == 0 {
+            return;
+        }
+        self.sample_left -= 1;
+        if let Some((_, _, values)) = self.samples.last_mut() {
+            if !high {
+                values.push(bits);
+            } else if let Some(x) = values.last_mut() {
+                *x |= bits << 16;
+            }
+        }
+    }
+
+    /// What it logged, and an empty log for the next op. A sample still being read goes on.
+    fn take(&mut self) -> NcStats {
+        let mut stats = NcStats::of(&self.records, self.lost);
+        stats.counters = NcCounts::of(&self.samples, &self.starts, &self.writer_ends);
+        *self = NcLog {
+            sample_left: self.sample_left,
+            ..NcLog::default()
+        };
+        stats
+    }
+}
+
+/// A pair's batch table being read.
+struct Table {
+    batches: usize,
+    /// Why it cannot be used, if it cannot.
+    refused: Option<Dropped>,
+    times: Vec<u64>,
+}
+
+/// The run totals that follow a table's times.
+struct Totals {
+    /// Its pair's last batch, an index into [`UnitLog::batches`], if the pair was told.
+    of: Option<usize>,
+    words: Vec<u64>,
+}
+
+/// What the unit did from one barrier to the next.
+struct Work {
+    arrive: u64,
+    release: u64,
+    batches: Vec<Batch>,
+    drops: u32,
+    nc: NcStats,
+}
+
+/// A unit's replay as [`unit_pipes`] reads it, stamp by stamp.
+#[derive(Default)]
+struct UnitLog {
+    out: UnitPipes,
+    credits: PairCredits,
+    table: Option<Table>,
+    totals: Option<Totals>,
+    /// The batches told since the last barrier, the pairs dropped, and NC's log.
+    batches: Vec<Batch>,
+    drops: u32,
+    nc: NcLog,
+    /// The barrier begun and not ended; its `release` is not known yet.
+    open: Option<Work>,
+    /// Where a split barrier's deferred wait began.
+    deferred: Option<u64>,
+    done: Vec<Work>,
+}
+
+impl UnitLog {
+    /// The next stamp. `None` for a barrier's end without its begin.
+    fn stamp(&mut self, event: Event, t: u64) -> Option<()> {
+        match event {
+            Event::Entry { begin, op, arg } => return self.entry(begin, op, arg, t),
+            Event::NcRecord { tag } => self.nc.record(tag, t),
+            Event::NcValue { high, bits } => self.nc.value(high, bits),
+            Event::NcLost { records } => self.nc.lost += u64::from(records),
+            // Not replaced by its record: not in the log.
+            Event::BatchBase { .. } => self.drop_pair(Dropped::NotInTheLog),
+            Event::BatchRepeat => self.out.repeats += 1,
+            Event::BatchTotal { amount } => self.total(amount),
+            Event::BatchTable {
+                batches,
+                truncated,
+                mismatched,
+            } => self.begin_table(batches as usize, truncated, mismatched),
+            Event::BatchTime => self.batch_time(t),
+            _ => {}
+        }
+        Some(())
+    }
+
+    fn entry(&mut self, begin: bool, op: u32, arg: u32, t: u64) -> Option<()> {
+        use tt_isa::dm::{trace_mode, SPLIT_WAIT};
+        let marked = op | arg << 8;
+        match (op, begin) {
+            (op::LAUNCH, true) => self.credits.clear(),
+            (op::CB, true) => self.credits.open_cb = Some((arg, t)),
+            (op::CB, false) => self.credits.end_cb(t),
+            (op::WAIT_CREDIT | op::CREDIT, true) => self.credits.open_wait = Some((op, t)),
+            (op::WAIT_CREDIT | op::CREDIT, false) => self.credits.end_wait(t),
+            (_, false) if marked == trace_mode::WRITER_WAIT => self.nc.writer_ends.push(t),
+            (_, true) if marked == trace_mode::PAIR_START => self.nc.starts.push(t),
+            (op::BARRIER, true) => {
+                self.totals = None;
+                self.open = Some(Work {
+                    arrive: t,
+                    release: t,
+                    batches: std::mem::take(&mut self.batches),
+                    drops: std::mem::take(&mut self.drops),
+                    nc: self.nc.take(),
+                });
+            }
+            (op::BARRIER, false) => {
+                let work = self.open.take()?;
+                self.done.push(Work { release: t, ..work });
+            }
+            // A split barrier's deferred wait is the barrier's, not the next op's work.
+            _ if self.open.is_none() && marked == SPLIT_WAIT => {
+                let began = self.deferred.take();
+                if begin {
+                    self.deferred = Some(t);
+                } else if let (Some(began), Some(last)) = (began, self.done.last_mut()) {
+                    last.release += t.saturating_sub(began);
+                }
+            }
+            _ => {}
+        }
+        Some(())
+    }
+
+    fn drop_pair(&mut self, why: Dropped) {
+        self.out.dropped[why as usize] += 1;
+        self.drops += 1;
+    }
+
+    /// A pair's table of `n` batches begins: its times follow, unless one role logged none.
+    fn begin_table(&mut self, n: usize, truncated: bool, mismatched: bool) {
+        self.totals = None;
+        if self.table.take().is_some() {
+            self.drop_pair(Dropped::Interrupted);
+        }
+        if n == 0 {
+            self.drop_pair(Dropped::Mismatched);
+            self.credits.clear();
+            return;
+        }
+        let credits = self.credits.spans.len();
+        let refused = if truncated {
+            Some(Dropped::Truncated)
+        } else if mismatched {
+            Some(Dropped::Mismatched)
+        } else {
+            match credits.cmp(&(2 * n)) {
+                Ordering::Less => Some(Dropped::FewerCredits),
+                Ordering::Greater => Some(Dropped::MoreCredits),
+                Ordering::Equal => None,
+            }
+        };
+        self.table = Some(Table {
+            batches: n,
+            refused,
+            times: Vec::new(),
+        });
+    }
+
+    /// A clock read of the table; its last one joins the table to the pair's credits.
+    fn batch_time(&mut self, t: u64) {
+        let words = 2 * tt_isa::mailbox::BATCH_TIME_WORDS as usize;
+        let Some(table) = self.table.as_mut() else {
+            return;
+        };
+        table.times.push(t);
+        if table.times.len() < words * table.batches {
+            return;
+        }
+        let Some(table) = self.table.take() else {
+            return;
+        };
+        let joined = match table.refused {
+            Some(why) => Err(why),
+            None => {
+                let pair = self.join(&table.times);
+                (pair.len() == table.batches && in_protocol_order(&pair))
+                    .then_some(pair)
+                    .ok_or(Dropped::Disordered)
+            }
+        };
+        let of = match joined {
+            Ok(pair) => {
+                self.out.told += 1;
+                self.batches.extend(pair);
+                self.batches.len().checked_sub(1)
+            }
+            Err(why) => {
+                self.drop_pair(why);
+                None
+            }
+        };
+        self.totals = Some(Totals {
+            of,
+            words: Vec::new(),
+        });
+        self.credits.clear();
+    }
+
+    /// The pair's batches: B's credits beside the roles' `times`, both in the batches' order.
+    fn join(&self, times: &[u64]) -> Vec<Batch> {
+        let words = 2 * tt_isa::mailbox::BATCH_TIME_WORDS as usize;
+        self.credits
+            .spans
+            .chunks_exact(2)
+            .zip(times.chunks_exact(words))
+            .enumerate()
+            .map(|(i, (credits, at))| Batch {
+                reserve: credits[0].0,
+                granted: credits[0].1,
+                issued: credits[1].0,
+                landed: credits[1].1,
+                t0: [at[0], at[1], at[2]],
+                t2: [at[3], at[4], at[5]],
+                ..self.credits.inside.get(i).copied().unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// A word of the run totals; the last one gives them to the pair's last batch.
+    fn total(&mut self, amount: u64) {
+        let Some(totals) = self.totals.as_mut() else {
+            return;
+        };
+        totals.words.push(amount);
+        if totals.words.len() < 3 * tt_isa::mailbox::ROLE_TOTAL_WORDS as usize {
+            return;
+        }
+        if let Some(b) = totals.of.and_then(|i| self.batches.get_mut(i)) {
+            b.roles = RoleTotals::from_words(&totals.words);
+        }
+        self.totals = None;
+    }
+
+    /// The work of the barriers in `lo..hi` by the op each is the arrival of, timed from the
+    /// release before it (`begin` for the replay's first). `None` if the barriers stamped are not
+    /// those of `seq`.
+    fn by_op(self, seq: &[UnitBarrier], lo: u32, hi: u32, begin: u64) -> Option<UnitPipes> {
+        let mut out = self.out;
+        let mut done = self.done.into_iter();
+        let mut since = (lo == 0).then_some(begin);
+        let mut count = 0u32;
+        for b in seq {
+            if hi == 0 || (lo <= count && count < hi) {
+                let work = done.next()?;
+                if let (Some(k), Some(since)) = (b.arrival_of, since) {
+                    let k = k as usize;
+                    let logged = work.nc.records > 0 || work.nc.counters != NcCounts::default();
+                    if !work.batches.is_empty() || logged {
+                        out.ops.push((k, since, work.arrive, work.batches, work.nc));
+                    }
+                    if work.drops > 0 {
+                        out.dropped_ops.push((k, work.drops));
+                    }
+                }
+                since = Some(work.release);
+            } else {
+                since = None;
+            }
+            count += b.counts;
+        }
+        done.next().is_none().then_some(out)
+    }
+}
+
 /// [`Detail::Pipeline`]: one replay's stamps on a unit whose barriers are `seq`, stamped within the
 /// window `lo..hi` (as [`unit_times`]), as each op's streamed batches. A pair's reader stamps its
 /// input credits as `CB` entries, a reserve then a push for each batch, after its `LAUNCH`; after
@@ -353,285 +771,9 @@ pub fn unit_pipes(
     else {
         return Some(UnitPipes::default());
     };
-    let words = tt_isa::mailbox::BATCH_TIME_WORDS as usize;
-    use tt_isa::dataflow::{Action, Stream};
-    let mut out = UnitPipes::default();
-    // The current pair's input credits, `(begin, end)`; what B did inside each of its batches, from
-    // the input reserve's end to the push's begin (`Batch::transfer`, `credit_wait`, `credit`, the
-    // rest default); and the batches since the last barrier.
-    let mut credits: Vec<(u64, u64)> = Vec::new();
-    let mut inside: Vec<Batch> = Vec::new();
-    let mut open_credit: Option<(u32, u64)> = None;
-    let mut open_wait: Option<(u32, u64)> = None;
-    let mut batches: Vec<Batch> = Vec::new();
-    let mut drops = 0u32;
-    // NC's records since the last barrier, `(tag, time)`, and those its log lost.
-    let mut nc: Vec<(u32, u64)> = Vec::new();
-    let mut nc_lost = 0u64;
-    // NC's counter samples since the last barrier, `(kind, time, values)`, the one being read and
-    // the values it still lacks, and B's stamps of each pair's start and of its writer wait's end.
-    let mut samples: Vec<(u32, u64, Vec<u32>)> = Vec::new();
-    let mut sample_left = 0usize;
-    let (mut starts, mut writer_ends) = (Vec::new(), Vec::new());
-    // A table being read: its batches, why it cannot be used (if it cannot), and its times so far.
-    let mut table: Option<(usize, Option<usize>, Vec<u64>)> = None;
-    // The run totals after a table's times: the index in `batches` of its pair's last batch, if
-    // the pair was told, and the totals so far.
-    let mut totals: Option<(Option<usize>, Vec<u64>)> = None;
-    let mut pairs = Vec::new();
-    let mut open = None;
-    let mut deferred: Option<u64> = None;
+    let mut log = UnitLog::default();
     for &(event, t) in &stamps[start..] {
-        match event {
-            Event::Entry {
-                begin: true,
-                op: op::LAUNCH,
-                ..
-            } => {
-                credits.clear();
-                inside.clear();
-            }
-            Event::Entry {
-                begin: true,
-                op: op::CB,
-                arg,
-            } => open_credit = Some((arg, t)),
-            Event::Entry {
-                begin: false,
-                op: op::CB,
-                ..
-            } => {
-                let Some((arg, b)) = open_credit.take() else {
-                    continue;
-                };
-                let action = Action::decode(arg & 3);
-                match Stream::decode(arg >> 2) {
-                    Some(Stream::Input) => {
-                        credits.push((b, t));
-                        if action == Some(Action::Reserve) {
-                            inside.push(Batch::default());
-                        }
-                    }
-                    // Inside an input batch (its reserve stamped, its push not yet).
-                    Some(Stream::Transfer) if credits.len() % 2 == 1 => {
-                        if let Some(x) = inside.last_mut() {
-                            match action {
-                                Some(Action::Reserve) => x.transfer[..2].copy_from_slice(&[b, t]),
-                                Some(Action::Push) => x.transfer[2..].copy_from_slice(&[b, t]),
-                                _ => {}
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Event::Entry {
-                begin: true,
-                op: o @ (op::WAIT_CREDIT | op::CREDIT),
-                ..
-            } => open_wait = Some((o, t)),
-            Event::Entry {
-                begin: false,
-                op: op::WAIT_CREDIT | op::CREDIT,
-                ..
-            } => {
-                let Some((o, b)) = open_wait.take() else {
-                    continue;
-                };
-                if credits.len() % 2 == 1 {
-                    if let Some(x) = inside.last_mut() {
-                        let d = t.saturating_sub(b);
-                        if o == op::WAIT_CREDIT {
-                            x.credit_wait += d;
-                        } else {
-                            x.credit += d;
-                        }
-                    }
-                }
-            }
-            Event::Entry { begin, op, arg }
-                if !begin && op | arg << 8 == tt_isa::dm::trace_mode::WRITER_WAIT =>
-            {
-                writer_ends.push(t)
-            }
-            Event::Entry { begin, op, arg }
-                if begin && op | arg << 8 == tt_isa::dm::trace_mode::PAIR_START =>
-            {
-                starts.push(t)
-            }
-            Event::NcRecord { tag } if tt_isa::dm::nc_counters::sample(tag).is_some() => {
-                let n = tt_isa::dm::nc_counters::sample(tag).unwrap_or(0) as usize;
-                samples.push((tt_isa::dm::nc_log::kind(tag), t, Vec::with_capacity(n)));
-                sample_left = 2 * n;
-            }
-            Event::NcValue { high, bits } if sample_left > 0 => {
-                sample_left -= 1;
-                if let Some((_, _, v)) = samples.last_mut() {
-                    if high {
-                        if let Some(x) = v.last_mut() {
-                            *x |= bits << 16;
-                        }
-                    } else {
-                        v.push(bits);
-                    }
-                }
-            }
-            Event::NcRecord { tag } => nc.push((tag, t)),
-            Event::NcLost { records } => nc_lost += u64::from(records),
-            Event::BatchBase { .. } => {
-                // Not replaced by its record: not in the log.
-                out.dropped[4] += 1;
-                drops += 1;
-            }
-            Event::BatchRepeat => out.repeats += 1,
-            Event::BatchTotal { amount } => {
-                let Some((_, v)) = totals.as_mut() else {
-                    continue;
-                };
-                v.push(amount);
-                if v.len() == 3 * tt_isa::mailbox::ROLE_TOTAL_WORDS as usize {
-                    let (at, v) = totals.take().expect("just matched");
-                    if let Some(b) = at.and_then(|i| batches.get_mut(i)) {
-                        b.roles = RoleTotals::from_words(&v);
-                    }
-                }
-            }
-            Event::BatchTable {
-                batches: n,
-                truncated,
-                mismatched,
-            } => {
-                totals = None;
-                if table.take().is_some() {
-                    out.dropped[5] += 1;
-                    drops += 1;
-                }
-                let want = 2 * n as usize;
-                if n == 0 {
-                    // No times follow: one role logged none (its count was zero).
-                    out.dropped[3] += 1;
-                    drops += 1;
-                    credits.clear();
-                    inside.clear();
-                    continue;
-                }
-                let why = if truncated {
-                    Some(2)
-                } else if mismatched {
-                    Some(3)
-                } else if credits.len() < want {
-                    Some(0)
-                } else if credits.len() > want {
-                    Some(1)
-                } else {
-                    None
-                };
-                table = Some((n as usize, why, Vec::new()));
-            }
-            Event::BatchTime => {
-                let Some((n, _, times)) = table.as_mut() else {
-                    continue;
-                };
-                times.push(t);
-                if times.len() == 2 * words * *n {
-                    let (n, why, times) = table.take().expect("just matched");
-                    let mut pair = Vec::with_capacity(n);
-                    if why.is_none() {
-                        for i in 0..n {
-                            let (r, p) = (credits[2 * i], credits[2 * i + 1]);
-                            let at = |k: usize| times[2 * words * i + k];
-                            pair.push(Batch {
-                                reserve: r.0,
-                                granted: r.1,
-                                issued: p.0,
-                                landed: p.1,
-                                t0: [at(0), at(1), at(2)],
-                                t2: [at(3), at(4), at(5)],
-                                ..inside.get(i).copied().unwrap_or_default()
-                            });
-                        }
-                    }
-                    let why = why.or_else(|| (!in_protocol_order(&pair)).then_some(6));
-                    if let Some(why) = why {
-                        out.dropped[why] += 1;
-                        drops += 1;
-                        totals = Some((None, Vec::new()));
-                    } else {
-                        out.told += 1;
-                        batches.extend(pair);
-                        totals = Some((batches.len().checked_sub(1), Vec::new()));
-                    }
-                    credits.clear();
-                    inside.clear();
-                }
-            }
-            Event::Entry {
-                begin: true,
-                op: op::BARRIER,
-                ..
-            } => {
-                totals = None;
-                let mut logged =
-                    NcStats::of(&std::mem::take(&mut nc), std::mem::take(&mut nc_lost));
-                logged.counters = NcCounts::of(
-                    &std::mem::take(&mut samples),
-                    &std::mem::take(&mut starts),
-                    &std::mem::take(&mut writer_ends),
-                );
-                open = Some((
-                    t,
-                    std::mem::take(&mut batches),
-                    std::mem::take(&mut drops),
-                    logged,
-                ))
-            }
-            Event::Entry {
-                begin: false,
-                op: op::BARRIER,
-                ..
-            } => {
-                let (arrive, b, d, logged) = open.take()?;
-                pairs.push((arrive, t, b, d, logged));
-            }
-            Event::Entry { begin, op, arg }
-                if open.is_none() && op | arg << 8 == tt_isa::dm::SPLIT_WAIT =>
-            {
-                // A split barrier's deferred wait is the barrier's, not the next op's work.
-                match (begin, deferred.take()) {
-                    (true, _) => deferred = Some(t),
-                    (false, Some(t0)) => {
-                        if let Some((_, release, ..)) = pairs.last_mut() {
-                            *release += t.saturating_sub(t0);
-                        }
-                    }
-                    (false, None) => {}
-                }
-            }
-            _ => {}
-        }
+        log.stamp(event, t)?;
     }
-    let mut pairs = pairs.into_iter();
-    let mut since = (lo == 0).then_some(stamps[start].1);
-    let mut count = 0u32;
-    for b in seq {
-        if hi == 0 || (lo <= count && count < hi) {
-            let (arrive, release, batches, drops, logged) = pairs.next()?;
-            if let (Some(k), Some(s)) = (b.arrival_of, since) {
-                if !batches.is_empty()
-                    || logged.records > 0
-                    || logged.counters != NcCounts::default()
-                {
-                    out.ops.push((k as usize, s, arrive, batches, logged));
-                }
-                if drops > 0 {
-                    out.dropped_ops.push((k as usize, drops));
-                }
-            }
-            since = Some(release);
-        } else {
-            since = None;
-        }
-        count += b.counts;
-    }
-    pairs.next().is_none().then_some(out)
+    log.by_op(seq, lo, hi, stamps[start].1)
 }
