@@ -39,8 +39,7 @@ impl<T: Transport> Session<T> {
             release_rects,
             l1_writes,
             mover_arena,
-            column_weights,
-            split_barriers,
+            settings,
             ..
         } = self;
         let idle = units.iter().all(|u| u.queued.is_empty());
@@ -87,10 +86,10 @@ impl<T: Transport> Session<T> {
             if let Some(b) = unit.mover.as_mut() {
                 b.set_l1_writes(l1_writes.clone())?;
                 b.set_arena(*mover_arena)?;
-                if let Some(cap) = prefetch_cap(*column_weights) {
+                if let Some(cap) = prefetch_cap(settings.column_weights) {
                     b.set_prefetch_cap(dev, r.window(), cap)?;
                 }
-                b.set_split_barriers(dev, r.window(), *split_barriers)?;
+                b.set_split_barriers(dev, r.window(), settings.split_barriers)?;
                 // The `profile` image compiles split barriers out: there every barrier waits whole,
                 // so a profile's barrier and control are ~2 ms a step above the bench's.
             }
@@ -144,7 +143,7 @@ impl<T: Transport> Session<T> {
             let Session {
                 dev,
                 units,
-                ttinsn,
+                settings,
                 op_label,
                 ..
             } = self;
@@ -158,7 +157,7 @@ impl<T: Transport> Session<T> {
                 &mut unit.programs,
                 seg,
                 in_flight,
-                *ttinsn,
+                settings.ttinsn,
                 op_label,
             ) {
                 Ok(p) => Ok(p),
@@ -175,7 +174,7 @@ impl<T: Transport> Session<T> {
                 let Session {
                     dev,
                     units,
-                    ttinsn,
+                    settings,
                     op_label,
                     ..
                 } = self;
@@ -188,7 +187,7 @@ impl<T: Transport> Session<T> {
                     &mut unit.programs,
                     seg,
                     false,
-                    *ttinsn,
+                    settings.ttinsn,
                     op_label,
                 ) {
                     Ok(p) => return Ok(p),
@@ -205,7 +204,7 @@ impl<T: Transport> Session<T> {
         let Session {
             dev,
             units,
-            ttinsn,
+            settings,
             op_label,
             ..
         } = self;
@@ -218,7 +217,7 @@ impl<T: Transport> Session<T> {
             &mut unit.programs,
             seg,
             false,
-            *ttinsn,
+            settings.ttinsn,
             op_label,
         )?)
     }
@@ -233,7 +232,7 @@ impl<T: Transport> Session<T> {
     /// nothing done, outside a capture, with segments off ([`Session::set_program_segments`]) or
     /// for any other refusal: why, for the refusal to say.
     pub(super) fn segment_break(&mut self, u: usize, refused: &TensorError) -> Result<(), String> {
-        if !self.program_segments {
+        if !self.settings.program_segments {
             return Err(
                 "program segments are off (`Session::set_program_segments`, or a \
                         measured candidate's capture)"

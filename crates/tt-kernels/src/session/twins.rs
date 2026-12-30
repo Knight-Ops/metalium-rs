@@ -15,10 +15,10 @@ impl<T: Transport> Session<T> {
         } = product.a;
         let tensor::Arithmetic { route, fidelity } = product.how;
         let q = tensor::ThinQuestion::of(product, units);
-        let Some(q) = q.filter(|_| self.stacked_a) else {
+        let Some(q) = q.filter(|_| self.settings.stacked_a) else {
             return false;
         };
-        let block = match (self.block_stream, self.reuse) {
+        let block = match (self.settings.block_stream, self.settings.reuse) {
             (tensor::BlockStream::Fixed(b), tensor::Reuse::Off | tensor::Reuse::Auto)
                 if b[0] == 1 =>
             {
@@ -47,7 +47,7 @@ impl<T: Transport> Session<T> {
 
     /// `t`'s packed twin, if it has one and twins are on ([`Session::set_packed_twins`]).
     pub fn packed_twin(&self, t: &DramTensor) -> Option<&DramTensor> {
-        if !self.packed_twins_on {
+        if !self.settings.packed_twins {
             return None;
         }
         self.twins
@@ -58,7 +58,7 @@ impl<T: Transport> Session<T> {
 
     /// `t`'s stack ([`tensor::stack_rows`]), if the op that made it wrote one.
     pub(super) fn stacked_twin(&self, t: &DramTensor) -> Option<&DramTensor> {
-        let on = self.packed_twins_on && self.stacked_a && t.rows > 1;
+        let on = self.settings.packed_twins && self.settings.stacked_a && t.rows > 1;
         let own = |(p, twin): &&(tensor::Slots, DramTensor)| {
             on && *p == *t.placement && tensor::twin_stacks(twin)
         };
@@ -74,8 +74,8 @@ impl<T: Transport> Session<T> {
     ) -> Result<Option<DramTensor>, TensorError> {
         // A few rows' stack, for a BF16 result a product may read ([`tensor::stack_rows`]).
         if let Some(height) = tensor::stack_height(rows).filter(|_| {
-            self.packed_twins_on
-                && self.stacked_a
+            self.settings.packed_twins
+                && self.settings.stacked_a
                 && elem == tensor::Elem::BF16
                 && cols % 32 == 0
                 && cols / 32 >= PACKED_A_K_TILES
@@ -83,7 +83,7 @@ impl<T: Transport> Session<T> {
             let alloc = &mut self.dram_state()?.alloc;
             return tensor::stack_tensor(alloc, cols / 32, height).map(Some);
         }
-        if !(self.packed_twins_on
+        if !(self.settings.packed_twins
             && rows == 1
             && cols % 32 == 0
             && cols / 32 >= PACKED_A_K_TILES
@@ -125,7 +125,7 @@ impl<T: Transport> Session<T> {
             .chain(self.dram.as_ref().map_or(&[][..], |d| d.alloc.logged()))
             .any(|p| p.same_allocation(&a.placement));
         if !(tensor::row_twins()
-            && self.packed_twins_on
+            && self.settings.packed_twins
             && !made_or_written
             && a.placement.owned()
             && a.rows == 1
@@ -244,7 +244,7 @@ impl<T: Transport> Session<T> {
     /// ([`Session::set_operand_reuse`]) and the movers may copy from each other's arena; empty
     /// otherwise.
     pub(super) fn reuse_tiles(&self, units: usize) -> Vec<(u8, u8)> {
-        if self.reuse == tensor::Reuse::Off || self.l1_writes.reads.is_empty() {
+        if self.settings.reuse == tensor::Reuse::Off || self.l1_writes.reads.is_empty() {
             return Vec::new();
         }
         self.units[..units.min(self.units.len())]

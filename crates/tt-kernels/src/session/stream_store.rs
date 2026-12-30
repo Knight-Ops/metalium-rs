@@ -73,7 +73,7 @@ impl<T: Transport> Session<T> {
         end: u64,
         cuts: &[u64],
     ) -> Result<Vec<(tensor::Slots, u64, u64)>, TensorError> {
-        let most = self.trace_piece_bytes;
+        let most = self.settings.trace_piece_bytes;
         let d = self.dram_state()?;
         let n = d.alloc.channel_count();
         let home = u % n;

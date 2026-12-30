@@ -71,7 +71,7 @@ impl<T: Transport> Session<T> {
     /// `tt-dummy`), so that a build there takes the choices a pinned block file gives and no
     /// others.
     pub fn set_measurement(&mut self, on: bool) {
-        self.measurement = on;
+        self.settings.measurement = on;
     }
 
     /// Count `flops` against the op being queued ([`trace::OpCost::flops`]): what a product path
@@ -91,7 +91,7 @@ impl<T: Transport> Session<T> {
     }
 
     pub fn probe_block_scores(&mut self, scores: Option<BlockScores>) {
-        self.block_scores = scores;
+        self.settings.block_scores = scores;
     }
 
     /// The question `op(A) @ op(B)` asks of the block planner here ([`tensor::BlockQuestion`]): its
@@ -125,7 +125,7 @@ impl<T: Transport> Session<T> {
             route,
             fidelity,
             units,
-            self.pipeline,
+            self.settings.pipeline,
         )
     }
 
@@ -162,8 +162,8 @@ impl<T: Transport> Session<T> {
         reuse: tensor::Reuse,
         copies: usize,
     ) -> Result<Result<f64, String>, TensorError> {
-        let kept = (self.block_stream, self.reuse);
-        self.block_stream = block;
+        let kept = (self.settings.block_stream, self.settings.reuse);
+        self.settings.block_stream = block;
         let copies = copies.max(1);
         let r = self.set_operand_reuse(reuse).and_then(|()| {
             // A difference that does not resolve (noise made the longer trace no slower) is timed
@@ -201,7 +201,7 @@ impl<T: Transport> Session<T> {
                 last.1
             )))
         });
-        self.block_stream = kept.0;
+        self.settings.block_stream = kept.0;
         self.set_operand_reuse(kept.1)?;
         r
     }
@@ -218,8 +218,8 @@ impl<T: Transport> Session<T> {
         self.begin_trace()?;
         // A candidate whose programs do not fit does not capture, and is skipped: in segments,
         // its time would hold their copies, and its replay could copy over a paused capture's.
-        let segments = self.program_segments;
-        self.program_segments = segments && unrepaired(UNREPAIRED_SEGMENTS);
+        let segments = self.settings.program_segments;
+        self.settings.program_segments = segments && unrepaired(UNREPAIRED_SEGMENTS);
         // Its own capture plans in the whole arena; the products, where they would.
         crate::l1::set_arena_end(arena_end);
         let mut outs = Vec::with_capacity(copies);
@@ -234,7 +234,7 @@ impl<T: Transport> Session<T> {
             }
         }
         let id = self.end_trace();
-        self.program_segments = segments;
+        self.settings.program_segments = segments;
         let id = match (made, id) {
             (Ok(()), Ok(id)) => id,
             (made, id) => {
@@ -283,15 +283,15 @@ impl<T: Transport> Session<T> {
         let Some(q) = tensor::ThinQuestion::of(product, units) else {
             return;
         };
-        if self.reuse != tensor::Reuse::Auto
+        if self.settings.reuse != tensor::Reuse::Auto
             || tensor::thin_measured_choice(&q).is_some()
-            || !self.batching
-            || (self.block_scores.is_none() && self.is_simulated())
+            || !self.settings.batching
+            || (self.settings.block_scores.is_none() && self.is_simulated())
             || self.capture.as_ref().is_some_and(|c| c.planned)
         {
             return;
         }
-        if !self.measurement {
+        if !self.settings.measurement {
             tensor::note_unanswered(tensor::Question::Thin(q));
             tensor::note_thin_measured(q, None, Vec::new());
             return;
@@ -357,11 +357,11 @@ impl<T: Transport> Session<T> {
             ),
         };
         let was = tensor::thin_shortlisted(&q, &candidates);
-        let scores = self.block_scores;
+        let scores = self.settings.block_scores;
         let timed = self.paused_to_measure("a thin product's reuse", |s| {
             s.unprofiled(|s| {
                 let recoveries = s.recoveries;
-                let kept = s.reuse;
+                let kept = s.settings.reuse;
                 let single = s
                     .set_operand_reuse(tensor::Reuse::Off)
                     .and_then(|()| s.replay_time(product, budget, 1));
@@ -486,8 +486,8 @@ impl<T: Transport> Session<T> {
             return;
         };
         if tensor::measured_choice(&q).is_some()
-            || !self.batching
-            || (self.block_scores.is_none() && self.is_simulated())
+            || !self.settings.batching
+            || (self.settings.block_scores.is_none() && self.is_simulated())
             || self.capture.as_ref().is_some_and(|c| c.planned)
         {
             return;
@@ -498,7 +498,7 @@ impl<T: Transport> Session<T> {
             return;
         }
         let _span = crate::startup::span(crate::startup::Stage::Measure);
-        let pull = match self.reuse {
+        let pull = match self.settings.reuse {
             tensor::Reuse::Off => None,
             tensor::Reuse::Auto => Some(tensor::Reuse::Pull {
                 holders: crate::tile_op::reuse::AUTO_HOLDERS,
@@ -511,12 +511,12 @@ impl<T: Transport> Session<T> {
             tensor::note_measured(q, None, None);
             return;
         };
-        if !self.measurement {
+        if !self.settings.measurement {
             tensor::note_unanswered(tensor::Question::Block(q));
             tensor::note_measured(q, Some(first), None);
             return;
         }
-        let scores = self.block_scores;
+        let scores = self.settings.block_scores;
         // Unprofiled: the profile mode's stamping and syncs would be what is timed.
         let what = format!("the {:?} product's blocks", q.tiles);
         let mut counted = (0, 0);
@@ -538,13 +538,13 @@ impl<T: Transport> Session<T> {
                     );
                     e
                 };
-                let kept = (s.block_stream, s.reuse);
+                let kept = (s.settings.block_stream, s.settings.reuse);
                 let recoveries = s.recoveries;
-                s.block_stream = tensor::BlockStream::Fixed(first.block);
+                s.settings.block_stream = tensor::BlockStream::Fixed(first.block);
                 let single = s
                     .set_operand_reuse(first.reuse)
                     .and_then(|()| s.replay_time(product, budget, 1));
-                s.block_stream = kept.0;
+                s.settings.block_stream = kept.0;
                 s.set_operand_reuse(kept.1)?;
                 let single = single.map_err(|e| named(first, e))?;
                 if let (Err(cause), true) = (&single, s.recoveries != recoveries) {

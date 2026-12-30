@@ -125,13 +125,13 @@ impl<T: Transport> Session<T> {
     /// host memory can be pinned, transfers take the BAR and the reason is
     /// said once.
     pub fn set_host_dma(&mut self, on: bool) {
-        self.host_dma = on;
+        self.settings.host_dma = on;
     }
 
     /// The pinned staging buffer, pinned on first use; `None` (said once) if
     /// it cannot be, or host DMA is off.
     pub(super) fn staging(&mut self) -> Option<&mut Box<dyn tt_device::HostMemory>> {
-        if !self.host_dma {
+        if !self.settings.host_dma {
             return None;
         }
         if self.staging.is_none() {
@@ -181,7 +181,7 @@ impl<T: Transport> Session<T> {
             return Ok(None);
         }
         let stride = tensor::row_major_stride(t.cols);
-        if self.tilize == Tilize::Card && t.rows * stride <= HOST_DMA_STAGING {
+        if self.settings.tilize == Tilize::Card && t.rows * stride <= HOST_DMA_STAGING {
             // Row-major into the pinned memory; the card makes the tiles.
             let base = self.fill_staging(t.rows * stride, &mut |buf| {
                 copy_rows(values.bytes(), t.rows, t.cols * 4, buf, stride)
@@ -310,7 +310,9 @@ impl<T: Transport> Session<T> {
         // vocabulary of 202,048 (12 rows: 2.5 ms, the card 2.8), though not yet for one of
         // 49,152 (0.9 against 0.7) (`silicon_bench_host_dma::wide_downloads`).
         let mostly_padding = 4 * t.rows <= 32 * rt;
-        if (self.tilize == Tilize::Card || mostly_padding) && t.rows * stride <= HOST_DMA_STAGING {
+        if (self.settings.tilize == Tilize::Card || mostly_padding)
+            && t.rows * stride <= HOST_DMA_STAGING
+        {
             // The card untilizes; the rows come back as they are. A unit for every 96
             // tiles: each unit is a list and a drain for the host, so past that more of
             // them cost more than their untilizing saves (the `[1, 49152]` logits on card

@@ -113,7 +113,7 @@ impl<T: Transport> Session<T> {
         t: &mut trace::UnitTrace,
         pending: &mut PendingStore,
     ) -> Result<(), TensorError> {
-        if t.programs.is_empty() || !self.mover_restore {
+        if t.programs.is_empty() || !self.settings.mover_restore {
             return Ok(());
         }
         let (region, reads) = self.store_program_words(u, &t.programs, pending)?;
@@ -292,7 +292,7 @@ impl<T: Transport> Session<T> {
             }
         };
         t.program_store = region;
-        if self.mover_restore {
+        if self.settings.mover_restore {
             if let Err(e) = self.store_restores(u, start_reads, &mut t, pending) {
                 if self.staging_busy {
                     let _ = self.sync();

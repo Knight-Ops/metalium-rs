@@ -27,7 +27,7 @@ impl<T: Transport> Session<T> {
         if self.capture.is_some() {
             return Err(TraceError::Capturing.into());
         }
-        if !self.batching {
+        if !self.settings.batching {
             return Err(TraceError::NotBatching.into());
         }
         match self.traces.get(&id.0) {

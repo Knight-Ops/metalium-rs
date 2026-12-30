@@ -178,7 +178,7 @@ impl<T: Transport> Session<T> {
             self.profile_collect();
             return result;
         }
-        if self.batching {
+        if self.settings.batching {
             return self.submit_jobs_inner(jobs, desc, units, budget);
         }
         let what = jobs
@@ -201,11 +201,11 @@ impl<T: Transport> Session<T> {
     ) -> Result<(), TensorError> {
         let queued = self.enqueue_work(jobs, desc, units, budget);
         let synced = match &queued {
-            Ok(()) if self.defer_sync && (self.profiling.is_some() || !self.batching) => {
+            Ok(()) if self.defer_sync && (self.profiling.is_some() || !self.settings.batching) => {
                 self.deferred.get_or_insert(Deferred::Sync);
                 Ok(())
             }
-            Ok(()) if self.profiling.is_some() || !self.batching => self.sync(),
+            Ok(()) if self.profiling.is_some() || !self.settings.batching => self.sync(),
             Ok(()) => Ok(()),
             Err(_) => {
                 let _ = self.sync();
@@ -272,8 +272,8 @@ impl<T: Transport> Session<T> {
         let units = self.spread_for_product(work);
         match &self.capture {
             Some(c)
-                if self.weight_prefetch
-                    && self.prefetch_keeps_units
+                if self.settings.weight_prefetch
+                    && self.settings.prefetch_keeps_units
                     && c.weight_anchor.is_some() =>
             {
                 units.min(c.weight_units.max(1))
@@ -284,9 +284,9 @@ impl<T: Transport> Session<T> {
 
     /// [`Session::spread_for`] for a product, which chooses its own units.
     pub(super) fn spread_for_product(&self, work: usize) -> usize {
-        let spread = match (&self.capture, self.capture_spread) {
+        let spread = match (&self.capture, self.settings.capture_spread) {
             (Some(_), Some(spread)) => spread,
-            _ => self.spread,
+            _ => self.settings.spread,
         };
         spread.units_for(work, self.units.len())
     }

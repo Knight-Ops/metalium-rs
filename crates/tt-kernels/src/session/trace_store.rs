@@ -236,7 +236,7 @@ impl<T: Transport> Session<T> {
         };
         // In the profile mode, what each op moves through GDDR: its records expanded on the host,
         // as the movers expand them. The streams are not kept once stored.
-        if self.profiler.is_some() || self.count_trace_bytes {
+        if self.profiler.is_some() || self.settings.count_trace_bytes {
             let tiles: Vec<(u32, u32)> = self
                 .units
                 .iter()

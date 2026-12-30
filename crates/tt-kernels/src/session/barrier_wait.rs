@@ -148,7 +148,7 @@ impl<T: Transport> Session<T> {
             return Err(TraceError::Capturing.into());
         }
         self.sync()?;
-        self.batching = on;
+        self.settings.batching = on;
         Ok(())
     }
 
@@ -273,7 +273,7 @@ impl<T: Transport> Session<T> {
 
     /// Whether barriers wait for unit 0's release ([`Session::set_barrier_release`]).
     pub(super) fn releasing(&self) -> bool {
-        self.barrier_release && self.release_rects.is_some()
+        self.settings.barrier_release && self.release_rects.is_some()
     }
 
     /// Drop the barriers a capture's data does not need from its streams as it ends (on by
@@ -283,7 +283,7 @@ impl<T: Transport> Session<T> {
     /// trace, labelled with all their labels, and every unit that ran any of them arrives once, at
     /// the run's end. The capture's own run keeps every barrier.
     pub fn set_barrier_prune(&mut self, on: bool) {
-        self.barrier_prune = on;
+        self.settings.barrier_prune = on;
     }
 
     /// What the last capture's barrier pruning did: `None` where it pruned nothing (off, nothing
@@ -302,14 +302,14 @@ impl<T: Transport> Session<T> {
     /// stale, as after a mover restart. Turned on, every unit's release word starts at the count
     /// every unit has passed.
     pub fn set_barrier_release(&mut self, on: bool) -> Result<(), TensorError> {
-        if on == self.barrier_release {
+        if on == self.settings.barrier_release {
             return Ok(());
         }
         if self.capture.is_some() {
             return Err(TraceError::Capturing.into());
         }
         self.sync()?;
-        self.barrier_release = on;
+        self.settings.barrier_release = on;
         self.epoch += 1;
         if self.releasing() {
             let count = self.barriers;
@@ -339,7 +339,7 @@ impl<T: Transport> Session<T> {
             return Err(TraceError::Capturing.into());
         }
         self.sync()?;
-        self.split_barriers = on;
+        self.settings.split_barriers = on;
         let Session { dev, units, .. } = self;
         for unit in units.iter() {
             if let (Some(b), Some(r)) = (unit.mover.as_ref(), unit.resident.as_ref()) {

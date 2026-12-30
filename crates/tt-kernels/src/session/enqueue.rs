@@ -106,7 +106,7 @@ impl<T: Transport> Session<T> {
         desc: &crate::graph::OpDesc,
         units: usize,
     ) -> usize {
-        if !self.spread_capture {
+        if !self.settings.spread_capture {
             return 0;
         }
         let n = self.units.len();
@@ -241,7 +241,7 @@ impl<T: Transport> Session<T> {
             // as the ops between leave its ring alone ([`busy_start`]): a replay reads that `B`
             // under the ops between.
             if let Some((lens, own)) = &self.busy_anchor {
-                let coords: Vec<(u8, u8)> = if self.read_ahead_early {
+                let coords: Vec<(u8, u8)> = if self.settings.read_ahead_early {
                     self.units
                         .iter()
                         .map(|u| (u.tile.x(), u.tile.y()))
@@ -252,7 +252,7 @@ impl<T: Transport> Session<T> {
                 for (u, block) in std::mem::take(&mut self.busy_moves) {
                     let len = block.len();
                     let mut to = busy_start(c, u, &block, own[u], lens[u]);
-                    if self.read_ahead_early {
+                    if self.settings.read_ahead_early {
                         to = early_start(c, u, &c.units[u].stream[block.clone()], to, &coords);
                     }
                     c.move_block(u, block, to);

@@ -1,10 +1,215 @@
-//! The session's switches: each setter, with what it is for and what it costs.
+//! The session's switches: what each is, and its setter with what it is for and what it costs.
 
 use tt_device::Transport;
 
 use super::tuning::prefetch_cap;
-use super::{PrefetchAnchor, Session, Spread};
+use super::{BlockScores, PrefetchAnchor, Session, Spread, Tilize, RESIDENCY_REGION};
+use crate::config::KernelConfig;
 use crate::tensor::{self, TensorError};
+
+/// How the session does its work: what the environment asked for when it opened, and what its
+/// setters changed since. Nothing the session has done lies here.
+pub(super) struct Settings {
+    /// Whether GDDR matmuls double-buffer their blocks so a unit's moves
+    /// overlap its kernels ([`Session::set_pipeline`]). On by
+    /// default.
+    pub(super) pipeline: bool,
+    /// How many units an op runs on ([`Session::set_spread`]).
+    pub(super) spread: Spread,
+    /// [`Session::set_capture_spread`].
+    pub(super) capture_spread: Option<Spread>,
+    /// [`Session::set_matmul_k_block_limit`].
+    pub(super) matmul_k_block_limit: Option<std::num::NonZeroUsize>,
+    /// [`Session::set_thin_matmul_reads`].
+    pub(super) thin_matmul_reads: bool,
+    /// [`Session::set_packed_thin_a`].
+    pub(super) packed_thin_a: bool,
+    /// [`Session::set_stacked_a`].
+    pub(super) stacked_a: bool,
+    /// [`Session::set_packed_rms`].
+    pub(super) packed_rms: bool,
+    /// [`Session::set_rms_divide`].
+    pub(super) rms_divide: bool,
+    /// [`Session::set_prefetch_keeps_units`].
+    pub(super) prefetch_keeps_units: bool,
+    /// [`Session::set_packed_twins`].
+    pub(super) packed_twins: bool,
+    /// [`Session::set_barrier_release`].
+    pub(super) barrier_release: bool,
+    /// [`Session::set_weight_stream`].
+    pub(super) weight_stream: bool,
+    /// [`Session::set_split_barriers`].
+    pub(super) split_barriers: bool,
+    /// [`Session::set_barrier_prune`].
+    pub(super) barrier_prune: bool,
+    /// [`Session::set_streamed_k`].
+    pub(super) streamed_k: bool,
+    /// [`Session::set_weight_prefetch`].
+    pub(super) weight_prefetch: bool,
+    /// [`Session::set_prefetch_units`].
+    pub(super) prefetch_units: usize,
+    /// [`Session::set_stream_prefetch`].
+    pub(super) stream_prefetch: bool,
+    /// [`Session::set_softmax_mode`].
+    pub(super) softmax_mode: crate::softmax::Mode,
+    /// [`Session::set_block_stream`].
+    pub(super) block_stream: tensor::BlockStream,
+    /// [`Session::set_operand_reuse`].
+    pub(super) reuse: tensor::Reuse,
+    /// [`Session::probe_block_scores`].
+    pub(super) block_scores: Option<BlockScores>,
+    /// Whether a block-cache miss is measured ([`Session::set_measurement`]); off, it is recorded
+    /// as unanswered and runs what a failed measurement runs.
+    pub(super) measurement: bool,
+    /// The most idle units a streamed product's prefetch takes ([`Session::set_stream_prefetch`];
+    /// [`Session::set_prefetch_units`] is a whole-`K` product's): [`PREFETCH_UNITS`](super::PREFETCH_UNITS) by default,
+    /// `TT_STREAM_PREFETCH_UNITS=<n>` at open.
+    pub(super) stream_prefetch_units: usize,
+    /// [`Session::set_prefetch_anchor`].
+    pub(super) prefetch_anchor: PrefetchAnchor,
+    /// [`Session::set_busy_prefetch`].
+    pub(super) busy_prefetch: bool,
+    /// Stored weights laid by column (`tensor::Layout::ByColumn`;
+    /// [`Session::set_column_weights`]).
+    pub(super) column_weights: bool,
+    /// [`Session::set_even_deal`].
+    pub(super) even_deal: bool,
+    /// [`Session::set_read_ahead_early`].
+    pub(super) read_ahead_early: bool,
+    /// [`Session::set_l1_region`].
+    pub(super) l1_region: u64,
+    /// [`Session::set_residency`]: the most a residency-planned capture's region takes, or 0 for
+    /// no residency.
+    pub(super) residency_region: u64,
+    /// [`Session::set_capture_reuse`].
+    pub(super) capture_reuse: bool,
+    /// [`Session::set_scratch_sharing`].
+    pub(super) scratch_sharing: bool,
+    /// [`Session::set_mover_restore`].
+    pub(super) mover_restore: bool,
+    /// The largest piece a trace's stream or program store is cut into where it does not fit one
+    /// region on the unit's own channel (`Session::place_pieces`); `Some` cuts every one so, a
+    /// gate's switch (`Session::set_trace_piece_bytes`).
+    pub(super) trace_piece_bytes: Option<u64>,
+    /// [`Session::set_program_segments`].
+    pub(super) program_segments: bool,
+    /// Whether both residency passes keep the whole region (`TT_RESIDENCY_REGION`).
+    pub(super) residency_fixed: bool,
+    /// [`Session::set_residency_rows`].
+    pub(super) residency_rows: crate::residency::Rows,
+    /// [`Session::set_residency_drop`].
+    pub(super) residency_drop: bool,
+    /// [`Session::set_trace_arena`].
+    pub(super) trace_arena: bool,
+    /// [`Session::set_ttinsn`].
+    pub(super) ttinsn: bool,
+    /// [`Session::set_resident_matmul_a`].
+    pub(super) resident_matmul_a: bool,
+    /// [`Session::set_unpack_transposed_b`].
+    pub(super) unpack_transposed_b: bool,
+    /// [`Session::set_derived_fidelity`].
+    pub(super) derived_fidelity: bool,
+    /// [`Session::set_rows_write`]: `None`, the transport's own.
+    pub(super) rows_write: Option<tensor::RowsWrite>,
+    /// [`Session::set_dense_build`]: `None`, the transport's own.
+    pub(super) dense_build: Option<crate::index::DenseBuild>,
+    /// [`Session::set_thin_stream_units`].
+    pub(super) thin_stream_units: bool,
+    /// [`Session::set_thin_stream_count`].
+    pub(super) thin_stream_count: usize,
+    /// [`Session::set_thin_stream_count`] for a product whose `B` is a stored BF16 weight:
+    /// [`THIN_STREAM_UNITS_BF16`](super::THIN_STREAM_UNITS_BF16) by default, `TT_THIN_STREAM_UNITS_BF16=<n>` at open.
+    pub(super) thin_stream_count_bf16: usize,
+    /// Whether tensor transfers go through the host memory the card reaches where they can
+    /// ([`Session::set_host_dma`]).
+    pub(super) host_dma: bool,
+    /// Captures deal their small ops from a hashed start unit ([`Session::set_spread_capture`]).
+    pub(super) spread_capture: bool,
+    /// Where tensors take and lose the tile layout ([`Session::set_tilize`]).
+    pub(super) tilize: Tilize,
+    /// [`Session::set_profile_roles`].
+    pub(super) profile_roles: bool,
+    /// Count what each captured op moves through GDDR when its trace is stored
+    /// ([`Session::set_count_trace_bytes`]); the profile mode counts whether or not it is set.
+    pub(super) count_trace_bytes: bool,
+    /// Queue ops on the movers and wait only at a sync point
+    /// ([`Session::sync`]), rather than one host round trip per op.
+    pub(super) batching: bool,
+    /// How the transcendentals run ([`Session::set_math_mode`]).
+    pub(super) math: crate::sfpu::approx::MathMode,
+}
+
+impl Settings {
+    /// What a session opens with. `config.reuse` is not among it: turning it on tells the units' movers which
+    /// tiles they may read, so it waits for the units ([`Session::set_operand_reuse`]).
+    pub(super) fn new(config: &KernelConfig, math: crate::sfpu::approx::MathMode) -> Self {
+        Settings {
+            pipeline: true,
+            spread: Spread::All,
+            capture_spread: None,
+            matmul_k_block_limit: None,
+            thin_matmul_reads: true,
+            packed_thin_a: true,
+            stacked_a: true,
+            packed_rms: true,
+            rms_divide: true,
+            prefetch_keeps_units: true,
+            packed_twins: true,
+            barrier_release: config.barrier_release,
+            weight_stream: config.weight_stream,
+            // B arrives at once and waits later (docs/learnings/streaming-dataflow-architecture.md).
+            split_barriers: crate::dm::SPLIT_BARRIERS_DEFAULT,
+            barrier_prune: config.barrier_prune,
+            streamed_k: true,
+            weight_prefetch: true,
+            prefetch_units: config.prefetch_units,
+            stream_prefetch: config.stream_prefetch,
+            softmax_mode: crate::softmax::Mode::default(),
+            block_stream: config.block_stream,
+            reuse: tensor::Reuse::Off,
+            block_scores: None,
+            measurement: true,
+            stream_prefetch_units: config.stream_prefetch_units,
+            prefetch_anchor: config.prefetch_anchor,
+            busy_prefetch: config.busy_prefetch,
+            column_weights: config.column_weights,
+            even_deal: config.even_deal,
+            read_ahead_early: config.read_ahead_early,
+            l1_region: config.l1_region,
+            // Captures that can run twice are planned (`docs/guide/l1-residency.md`), each
+            // region what its plan uses, up to this.
+            residency_region: match config.residency {
+                true => config.residency_region.unwrap_or(RESIDENCY_REGION),
+                false => 0,
+            },
+            residency_fixed: config.residency_region.is_some(),
+            residency_rows: config.residency_rows,
+            residency_drop: config.residency_drop,
+            capture_reuse: config.capture_reuse,
+            scratch_sharing: false,
+            mover_restore: config.mover_restore,
+            trace_piece_bytes: None,
+            program_segments: true,
+            trace_arena: config.trace_arena,
+            ttinsn: config.ttinsn,
+            resident_matmul_a: true,
+            unpack_transposed_b: true,
+            derived_fidelity: config.derived_fidelity,
+            rows_write: None,
+            dense_build: None,
+            thin_stream_units: true,
+            thin_stream_count: config.thin_stream_units,
+            thin_stream_count_bf16: config.thin_stream_units_bf16,
+            host_dma: true,
+            spread_capture: false,
+            tilize: Tilize::Host,
+            profile_roles: true,
+            count_trace_bytes: false,
+            batching: config.batching,
+            math,
+        }
+    }
+}
 
 impl<T: Transport> Session<T> {
     /// How [`Session::softmax_rows`]' passes reach the output (`crate::softmax::Mode`): `SUB_EXP`
@@ -14,26 +219,26 @@ impl<T: Transport> Session<T> {
     /// [`Mode::Written`]: crate::softmax::Mode::Written
     /// [`Mode::Recompute`]: crate::softmax::Mode::Recompute
     pub fn set_softmax_mode(&mut self, mode: crate::softmax::Mode) {
-        self.softmax_mode = mode;
+        self.settings.softmax_mode = mode;
     }
 
     /// Run a decode row's RMSNorm as one op ([`Session::rms_norm`]); on by default. Off, it is
     /// the statistic op then `DIV`, for gates' and benches' comparisons.
     pub fn set_rms_divide(&mut self, on: bool) {
-        self.rms_divide = on;
+        self.settings.rms_divide = on;
     }
 
     /// Limit K tiles per matmul block for reproducible chunking and gates.
     /// `None` lets the resident planner choose the block length.
     pub fn set_matmul_k_block_limit(&mut self, limit: Option<std::num::NonZeroUsize>) {
-        self.matmul_k_block_limit = limit;
+        self.settings.matmul_k_block_limit = limit;
     }
 
     /// Whether a GDDR matmul reads only the rows of `op(A)`'s last tile row it
     /// uses, when that is 16 or fewer ([`tensor::thin_rows`]; on by default).
     /// Off, it reads whole tiles, as before: the gates compare the two.
     pub fn set_thin_matmul_reads(&mut self, on: bool) {
-        self.thin_matmul_reads = on;
+        self.settings.thin_matmul_reads = on;
     }
 
     /// Whether a one-row product over a long `K` packs its `A` first ([`tensor::pack_row`],
@@ -43,7 +248,7 @@ impl<T: Transport> Session<T> {
     ///
     /// [`PACKED_A_K_TILES`]: super::PACKED_A_K_TILES
     pub fn set_packed_thin_a(&mut self, on: bool) {
-        self.packed_thin_a = on;
+        self.settings.packed_thin_a = on;
     }
 
     /// Whether a product of 2 to 8 rows run in one-tile-row blocks reads a BF16 `A` from a stack of
@@ -51,7 +256,7 @@ impl<T: Transport> Session<T> {
     /// `32 / rows` of `K`, not two faces of each tile. Off, the gates compare the two: bit for bit in
     /// the rows the product has.
     pub fn set_stacked_a(&mut self, on: bool) {
-        self.stacked_a = on;
+        self.settings.stacked_a = on;
     }
 
     /// Whether RMSNorm's statistic of one row over a long `K` reads the row packed
@@ -61,7 +266,7 @@ impl<T: Transport> Session<T> {
     ///
     /// [`PACKED_A_K_TILES`]: super::PACKED_A_K_TILES
     pub fn set_packed_rms(&mut self, on: bool) {
-        self.packed_rms = on;
+        self.settings.packed_rms = on;
     }
 
     /// Whether, in a capture whose one-row products prefetch their weights, the ops after one
@@ -69,7 +274,7 @@ impl<T: Transport> Session<T> {
     /// for the next one's prefetch ([`Session::set_weight_prefetch`]). Placement only: the bits
     /// are the same either way.
     pub fn set_prefetch_keeps_units(&mut self, on: bool) {
-        self.prefetch_keeps_units = on;
+        self.settings.prefetch_keeps_units = on;
     }
 
     /// Whether a one-row F32 element-wise result over a long `K` ([`PACKED_A_K_TILES`]) also
@@ -80,7 +285,7 @@ impl<T: Transport> Session<T> {
     ///
     /// [`PACKED_A_K_TILES`]: super::PACKED_A_K_TILES
     pub fn set_packed_twins(&mut self, on: bool) {
-        self.packed_twins_on = on;
+        self.settings.packed_twins = on;
     }
 
     /// Whether a one-row product with a packed `A` streams each output column's `K` in chunks,
@@ -88,7 +293,7 @@ impl<T: Transport> Session<T> {
     /// `tile_op::matmul::Schedule::Stream`). Off, a column's whole `K` is read before its
     /// kernel starts: the gates compare the two.
     pub fn set_streamed_k(&mut self, on: bool) {
-        self.streamed_k = on;
+        self.settings.streamed_k = on;
     }
 
     /// Whether a product of several tile rows runs as 2-D blocks of output tiles, each job
@@ -96,14 +301,14 @@ impl<T: Transport> Session<T> {
     /// `docs/guide/matmul.md`). Bit for bit the other paths. `TT_MATMUL_BLOCK` at
     /// open; [`tensor::BlockStream::Measured`] by default.
     pub fn set_block_stream(&mut self, mode: tensor::BlockStream) {
-        self.block_stream = mode;
+        self.settings.block_stream = mode;
     }
 
     /// Whether a captured product that the model puts well under its blocked form streams its
     /// weight past resident strips of `A` ([`crate::matmul::weight_stream`]; the same bits), asked
     /// before any block is measured for it. On by default; `TT_WEIGHT_STREAM=0` at open.
     pub fn set_weight_stream(&mut self, on: bool) {
-        self.weight_stream = on;
+        self.settings.weight_stream = on;
     }
 
     /// Whether the units of a product of 2-D blocks that read the same strip of `A` share its
@@ -133,7 +338,7 @@ impl<T: Transport> Session<T> {
             },
             window,
         })?;
-        self.reuse = reuse;
+        self.settings.reuse = reuse;
         Ok(())
     }
 
@@ -145,7 +350,7 @@ impl<T: Transport> Session<T> {
     /// capture, whose streams show which units ran nothing in between. Off, every column is read
     /// by the product: the gates compare the two.
     pub fn set_weight_prefetch(&mut self, on: bool) {
-        self.weight_prefetch = on;
+        self.settings.weight_prefetch = on;
     }
 
     /// The most idle units one product's weight prefetch takes ([`Session::set_weight_prefetch`]):
@@ -153,7 +358,7 @@ impl<T: Transport> Session<T> {
     ///
     /// [`PREFETCH_UNITS`]: super::PREFETCH_UNITS
     pub fn set_prefetch_units(&mut self, units: usize) {
-        self.prefetch_units = units;
+        self.settings.prefetch_units = units;
     }
 
     /// Whether [`Session::set_weight_prefetch`] also takes a product whose `K` is streamed
@@ -161,7 +366,7 @@ impl<T: Transport> Session<T> {
     /// reads its first two chunks' `B` ahead, the rest in the job (on by default;
     /// `TT_STREAM_PREFETCH=0` turns it off).
     pub fn set_stream_prefetch(&mut self, on: bool) {
-        self.stream_prefetch = on;
+        self.settings.stream_prefetch = on;
     }
 
     /// Whether, in a capture, the units a one-row product with a packed `A` runs on read their
@@ -172,12 +377,13 @@ impl<T: Transport> Session<T> {
     /// (`record::GATHER_PREFETCH`), which those ops' drains leave in flight, and the job waits for
     /// them before its kernel (`tensor::BUSY_PREFETCH`). Off, those units read `B` in the job.
     pub fn set_busy_prefetch(&mut self, on: bool) {
-        self.busy_prefetch = on;
+        self.settings.busy_prefetch = on;
     }
 
     /// Give every B mover the read-ahead cap [`prefetch_cap`] says for the layouts in use.
     pub(super) fn push_prefetch_cap(&mut self) -> Result<(), TensorError> {
-        let cap = prefetch_cap(self.column_weights).unwrap_or(tt_isa::dm::PREFETCH_CAP_DEFAULT);
+        let cap =
+            prefetch_cap(self.settings.column_weights).unwrap_or(tt_isa::dm::PREFETCH_CAP_DEFAULT);
         let Session { dev, units, .. } = self;
         for unit in units.iter() {
             if let (Some(b), Some(r)) = (unit.mover.as_ref(), unit.resident.as_ref()) {
@@ -195,7 +401,7 @@ impl<T: Transport> Session<T> {
     /// landed by then (each pair ends with NC done), so it moves only where no other unit of the
     /// product touches the L1 the list's reads land in (`barriers::others_touch_l1`).
     pub fn set_read_ahead_early(&mut self, on: bool) {
-        self.read_ahead_early = on;
+        self.settings.read_ahead_early = on;
     }
 
     /// Whether a residency region with too little room at `DATA`'s top goes above `DATA`, to the
@@ -209,7 +415,7 @@ impl<T: Transport> Session<T> {
     /// region at `DATA`'s top keeps it there (`docs/guide/l1-residency.md`). Cached residency
     /// plans are dropped: they hold each op's layout.
     pub fn set_trace_arena(&mut self, on: bool) {
-        self.trace_arena = on;
+        self.settings.trace_arena = on;
         self.plans.clear();
         self.planned_base = None;
     }
@@ -225,12 +431,12 @@ impl<T: Transport> Session<T> {
     ///
     /// [`FUSE_MIN_WORDS`]: super::FUSE_MIN_WORDS
     pub fn set_ttinsn(&mut self, on: bool) {
-        self.ttinsn = on;
+        self.settings.ttinsn = on;
     }
 
     /// [`Session::set_ttinsn`].
     pub fn ttinsn(&self) -> bool {
-        self.ttinsn
+        self.settings.ttinsn
     }
 
     /// Whether captures begun from now deal the ops between two products from a hashed start
@@ -244,13 +450,13 @@ impl<T: Transport> Session<T> {
     ///
     /// [`TraceError::ProgramsCrowded`]: crate::trace::TraceError::ProgramsCrowded
     pub fn set_spread_capture(&mut self, on: bool) {
-        self.spread_capture = on;
+        self.settings.spread_capture = on;
         self.spread_by_plan = false;
     }
 
     /// [`Session::set_spread_capture`].
     pub fn spread_capture(&self) -> bool {
-        self.spread_capture
+        self.settings.spread_capture
     }
 
     /// Where, in a capture, each unit starts reading a product's weights ahead of it
@@ -263,7 +469,7 @@ impl<T: Transport> Session<T> {
     /// and no `B` the capture allocated or wrote is read ahead, so the bits are the same. Cached
     /// residency plans are dropped: they hold each op's layout.
     pub fn set_prefetch_anchor(&mut self, anchor: PrefetchAnchor) {
-        self.anchor_mode = anchor;
+        self.settings.prefetch_anchor = anchor;
         self.plans.clear();
         self.planned_base = None;
     }
@@ -277,7 +483,7 @@ impl<T: Transport> Session<T> {
     ///
     /// [`TraceError::IntoRegion`]: crate::trace::TraceError::IntoRegion
     pub fn set_l1_region(&mut self, bytes: u64) {
-        self.l1_region = bytes;
+        self.settings.l1_region = bytes;
         self.plans.clear();
         self.planned_base = None;
     }
@@ -286,7 +492,7 @@ impl<T: Transport> Session<T> {
     /// ([`crate::residency::Rows`]; `TT_RESIDENCY_ROWS=gddr|mcast|held:<h>` at open, default
     /// `held:2`, `docs/guide/l1-residency.md`). For the plans made from now on.
     pub fn set_residency_rows(&mut self, rows: crate::residency::Rows) {
-        self.residency_rows = rows;
+        self.settings.residency_rows = rows;
         self.plans.clear();
         self.planned_base = None;
     }
@@ -295,7 +501,7 @@ impl<T: Transport> Session<T> {
     /// ([`crate::residency::Plan::dropped`]; on by default, `TT_RESIDENCY_DROP=0` at open turns it
     /// off, `docs/guide/l1-residency.md`). For the plans made from now on.
     pub fn set_residency_drop(&mut self, drop: bool) {
-        self.residency_drop = drop;
+        self.settings.residency_drop = drop;
         self.plans.clear();
         self.planned_base = None;
     }
@@ -318,16 +524,16 @@ impl<T: Transport> Session<T> {
     /// (`Session::place_pieces`). `None`, the default: one region where one fits. Dev-facing.
     #[doc(hidden)]
     pub fn set_trace_piece_bytes(&mut self, bytes: Option<u64>) {
-        self.trace_piece_bytes = bytes;
+        self.settings.trace_piece_bytes = bytes;
     }
 
     pub fn set_mover_restore(&mut self, on: bool) {
-        self.mover_restore = on;
+        self.settings.mover_restore = on;
     }
 
     /// [`Session::set_mover_restore`].
     pub fn mover_restore(&self) -> bool {
-        self.mover_restore
+        self.settings.mover_restore
     }
 
     /// Whether a capture whose own programs fill a unit's program cache begins a program segment
@@ -341,41 +547,41 @@ impl<T: Transport> Session<T> {
     ///
     /// [`TraceError::ProgramsCrowded`]: crate::trace::TraceError::ProgramsCrowded
     pub fn set_program_segments(&mut self, on: bool) {
-        self.program_segments = on;
+        self.settings.program_segments = on;
     }
 
     /// [`Session::set_program_segments`].
     pub fn program_segments(&self) -> bool {
-        self.program_segments
+        self.settings.program_segments
     }
 
     pub fn set_capture_reuse(&mut self, on: bool) {
-        self.capture_reuse = on;
+        self.settings.capture_reuse = on;
     }
 
     /// [`Session::set_capture_reuse`].
     pub fn capture_reuse(&self) -> bool {
-        self.capture_reuse
+        self.settings.capture_reuse
     }
 
     /// Whether the next capture reuses: asked for, and ordered by the barrier every captured op
     /// ends in, which one unit does not have.
     pub(super) fn reuses_captures(&self) -> bool {
-        self.capture_reuse && self.units.len() > 1
+        self.settings.capture_reuse && self.units.len() > 1
     }
 
     /// Whether a GDDR matmul's later blocks on a unit skip reading the `A` rows its previous block
     /// there read to the same slots ([`tt_isa::dm::record::GATHER_A_RESIDENT`]; on by default).
     /// Off, every block reads its `A`: the gates compare the two.
     pub fn set_resident_matmul_a(&mut self, on: bool) {
-        self.resident_matmul_a = on;
+        self.settings.resident_matmul_a = on;
     }
 
     /// Whether a matmul's transposed `B` (on the TF32 route) is transposed by the kernel's
     /// unpacker (`record::GATHER_B_UNPACK_TRANSPOSE`): on by default. Off, the mover transposes
     /// each tile as it reads it (`READ_TRANSPOSED`, ~10 us a tile on silicon), the same bits.
     pub fn set_unpack_transposed_b(&mut self, on: bool) {
-        self.unpack_transposed_b = on;
+        self.settings.unpack_transposed_b = on;
     }
 
     /// Whether a product asked for at [`Fidelity::HiFi4`] (every mantissa bit) runs only the
@@ -388,7 +594,7 @@ impl<T: Transport> Session<T> {
     /// [`Fidelity::HiFi4`]: crate::matmul::Fidelity::HiFi4
     /// [`SrcRoute::full_precision`]: crate::matmul::SrcRoute::full_precision
     pub fn set_derived_fidelity(&mut self, on: bool) {
-        self.derived_fidelity = on;
+        self.settings.derived_fidelity = on;
     }
 
     /// How [`Session::matmul_grouped_dense`] writes its rows (`tensor::RowsWrite`): `None`, the
@@ -396,13 +602,13 @@ impl<T: Transport> Session<T> {
     /// refuses the untilize (divergence rows 111, 112). The two are the same bytes; a gate sets one
     /// to check it against the other on the card.
     pub fn set_rows_write(&mut self, how: Option<tensor::RowsWrite>) {
-        self.rows_write = how;
+        self.settings.rows_write = how;
     }
 
     /// [`Session::set_rows_write`]'s choice, or the transport's own.
     pub fn rows_write(&mut self) -> tensor::RowsWrite {
         let simulated = self.is_simulated();
-        match self.rows_write {
+        match self.settings.rows_write {
             Some(how) => how,
             None if simulated => tensor::RowsWrite::FaceRows,
             None => tensor::RowsWrite::Untilize,
@@ -414,13 +620,13 @@ impl<T: Transport> Session<T> {
     /// simulator, which refuses the packer untilize (divergence rows 111, 112). The two are the
     /// same bytes; a gate sets one to check it against the other on the card.
     pub fn set_dense_build(&mut self, how: Option<crate::index::DenseBuild>) {
-        self.dense_build = how;
+        self.settings.dense_build = how;
     }
 
     /// [`Session::set_dense_build`]'s choice, or the transport's own.
     pub fn dense_build(&mut self) -> crate::index::DenseBuild {
         let simulated = self.is_simulated();
-        match self.dense_build {
+        match self.settings.dense_build {
             Some(how) => how,
             None if simulated => crate::index::DenseBuild::Mover,
             None => crate::index::DenseBuild::Packer,
@@ -434,7 +640,7 @@ impl<T: Transport> Session<T> {
     /// [`THIN_STREAM_K_TILES`]: super::THIN_STREAM_K_TILES
     /// [`THIN_STREAM_UNITS`]: super::THIN_STREAM_UNITS
     pub fn set_thin_stream_units(&mut self, on: bool) {
-        self.thin_stream_units = on;
+        self.settings.thin_stream_units = on;
     }
 
     /// How many units [`Session::set_thin_stream_units`] holds a weight stream to:
@@ -442,7 +648,7 @@ impl<T: Transport> Session<T> {
     ///
     /// [`THIN_STREAM_UNITS`]: super::THIN_STREAM_UNITS
     pub fn set_thin_stream_count(&mut self, units: usize) {
-        self.thin_stream_count = units.max(1);
+        self.settings.thin_stream_count = units.max(1);
     }
 
     /// How the transcendentals run from the next element-wise op on
@@ -451,12 +657,12 @@ impl<T: Transport> Session<T> {
     /// the fast ones, within their own looser bounds, for the ops that have
     /// one. Traces captured before the change keep the mode they recorded.
     pub fn set_math_mode(&mut self, mode: crate::sfpu::approx::MathMode) {
-        self.math = mode;
+        self.settings.math = mode;
     }
 
     /// The mode [`Session::set_math_mode`] set.
     pub fn math_mode(&self) -> crate::sfpu::approx::MathMode {
-        self.math
+        self.settings.math
     }
 
     /// Double-buffer GDDR matmuls from the next op on (checklist 9.15; on by
@@ -473,12 +679,12 @@ impl<T: Transport> Session<T> {
     /// the same wherever it runs, and an op's barrier involves the units it ran on
     /// ([`Session::catch_up`]).
     pub fn set_spread(&mut self, spread: Spread) {
-        self.spread = spread;
+        self.settings.spread = spread;
     }
 
     /// See [`Session::set_spread`].
     pub fn spread(&self) -> Spread {
-        self.spread
+        self.settings.spread
     }
 
     /// The spread of the ops queued while a capture is open, instead of
@@ -488,18 +694,18 @@ impl<T: Transport> Session<T> {
     /// spread and traced training at every unit (`docs/learnings/performance-log.md`,
     /// "Training on every tile"). The bits are the same either way.
     pub fn set_capture_spread(&mut self, spread: Option<Spread>) {
-        self.capture_spread = spread;
+        self.settings.capture_spread = spread;
     }
 
     pub fn set_pipeline(&mut self, on: bool) {
-        self.pipeline = on;
+        self.settings.pipeline = on;
     }
 
     /// How an element-wise op or reduction queued now may overlap its runs
     /// ([`tensor::Overlap`]): not at all with pipelining off, as a capture
     /// plans it while one is open, as a fresh op otherwise.
     pub(super) fn overlap(&self) -> tensor::Overlap {
-        match (self.pipeline, self.capture.is_some()) {
+        match (self.settings.pipeline, self.capture.is_some()) {
             (false, _) => tensor::Overlap::Off,
             (true, true) => tensor::Overlap::Captured,
             (true, false) => tensor::Overlap::Fresh,
@@ -567,6 +773,6 @@ impl<T: Transport> Session<T> {
     /// ([`trace::OpRecord::bytes`]), as the profile mode does, without the profile mode: host
     /// work at the trace's store, nothing on the card, so it runs on the simulator too.
     pub fn set_count_trace_bytes(&mut self, on: bool) {
-        self.count_trace_bytes = on;
+        self.settings.count_trace_bytes = on;
     }
 }

@@ -42,6 +42,8 @@ use crate::runtime::{self, Resident, RoleImages};
 use crate::tensor::{self, DramAlloc, DramTensor};
 use crate::trace;
 
+use settings::Settings;
+
 mod barrier_wait;
 mod bringup;
 mod capture;
@@ -149,37 +151,7 @@ pub struct Session<T: Transport> {
     units: Vec<Unit>,
     grid: Tensix,
     images: RoleImages<'static>,
-    /// Whether GDDR matmuls double-buffer their blocks so a unit's moves
-    /// overlap its kernels (`Session::set_pipeline`, checklist 9.15). On by
-    /// default.
-    pipeline: bool,
-    /// How many units an op runs on ([`Session::set_spread`]).
-    spread: Spread,
-    /// [`Session::set_capture_spread`].
-    capture_spread: Option<Spread>,
-    matmul_k_block_limit: Option<std::num::NonZeroUsize>,
-    /// [`Session::set_thin_matmul_reads`].
-    thin_matmul_reads: bool,
-    /// [`Session::set_packed_thin_a`].
-    packed_thin_a: bool,
-    /// [`Session::set_stacked_a`].
-    stacked_a: bool,
-    /// [`Session::set_packed_rms`].
-    packed_rms: bool,
-    /// [`Session::set_rms_divide`].
-    rms_divide: bool,
-    /// [`Session::set_prefetch_keeps_units`].
-    prefetch_keeps_units: bool,
-    /// [`Session::set_packed_twins`].
-    packed_twins_on: bool,
-    /// [`Session::set_barrier_release`].
-    barrier_release: bool,
-    /// [`Session::set_weight_stream`].
-    weight_stream: bool,
-    /// [`Session::set_split_barriers`].
-    split_barriers: bool,
-    /// [`Session::set_barrier_prune`].
-    barrier_prune: bool,
+    settings: Settings,
     /// What the last capture's pruning did ([`Session::last_barrier_prune`]).
     last_prune: Option<Result<crate::barriers::Pruned, String>>,
     /// The leader's release rectangles (`dm::BARRIER_RECTS`, [`release_rects`]): `None` where
@@ -204,22 +176,6 @@ pub struct Session<T: Transport> {
     /// The constants' twins the capture in progress made or read: an in-place write of their
     /// operand in it fails it ([`Session::drop_twin`]).
     capture_twins: Vec<tensor::Slots>,
-    /// [`Session::set_streamed_k`].
-    streamed_k: bool,
-    /// [`Session::set_weight_prefetch`].
-    weight_prefetch: bool,
-    /// [`Session::set_prefetch_units`].
-    prefetch_units: usize,
-    /// [`Session::set_stream_prefetch`].
-    stream_prefetch: bool,
-    /// [`Session::set_softmax_mode`].
-    softmax_mode: crate::softmax::Mode,
-    /// [`Session::set_block_stream`].
-    block_stream: tensor::BlockStream,
-    /// [`Session::set_operand_reuse`].
-    reuse: tensor::Reuse,
-    /// [`Session::probe_block_scores`].
-    block_scores: Option<BlockScores>,
     /// FLOPs the products queued since the last captured op was recorded build
     /// ([`trace::OpCost::flops`]).
     pending_flops: u64,
@@ -227,27 +183,9 @@ pub struct Session<T: Transport> {
     pending_flop_phases: u64,
     /// Of [`Session::pending_flops`], those on the SFPU ([`trace::OpCost::sfpu_flops`]).
     pending_sfpu_flops: u64,
-    /// Whether a block-cache miss is measured ([`Session::set_measurement`]); off, it is recorded
-    /// as unanswered and runs what a failed measurement runs.
-    measurement: bool,
-    /// The most idle units a streamed product's prefetch takes ([`Session::set_stream_prefetch`];
-    /// [`Session::set_prefetch_units`] is a whole-`K` product's): [`PREFETCH_UNITS`] by default,
-    /// `TT_STREAM_PREFETCH_UNITS=<n>` at open.
-    stream_prefetch_units: usize,
-    /// [`Session::set_prefetch_anchor`].
-    anchor_mode: PrefetchAnchor,
     /// While a prefetching product is queued in a capture: the barrier each unit's `PREFETCH`
     /// list waits for, by unit (`enqueue_work_inner`); empty otherwise.
     prefetch_anchor: Vec<Option<u32>>,
-    /// [`Session::set_busy_prefetch`].
-    busy_prefetch: bool,
-    /// Stored weights laid by column (`tensor::Layout::ByColumn`;
-    /// [`Session::set_column_weights`]).
-    column_weights: bool,
-    /// [`Session::set_even_deal`].
-    even_deal: bool,
-    /// [`Session::set_read_ahead_early`].
-    read_ahead_early: bool,
     /// While a product with `BUSY_PREFETCH` lists is queued in a capture: each unit's stream
     /// length after the last weight-streaming product, and after its own anchor
     /// ([`PrefetchAnchor`]), between which its list moves (`enqueue_work`), and the lists queued
@@ -259,15 +197,6 @@ pub struct Session<T: Transport> {
     prefetch_lists: Vec<(usize, std::ops::Range<usize>)>,
     /// The barriers those lists wait for (unit, relative target): `trace::OpRecord::ahead_waits`.
     prefetch_waits: Vec<(usize, u32)>,
-    /// [`Session::set_l1_region`].
-    l1_region: u64,
-    /// [`Session::set_residency`]: the most a residency-planned capture's region takes, or 0 for
-    /// no residency.
-    residency_region: u64,
-    /// [`Session::set_capture_reuse`].
-    capture_reuse: bool,
-    /// [`Session::set_scratch_sharing`].
-    scratch_sharing: bool,
     /// What the next capture shares other traces' scratch for: all its tensors but these, by their place in
     /// its allocations. `None` where nothing says which outlive it: it shares nothing.
     lend: Option<std::collections::HashSet<usize>>,
@@ -283,14 +212,6 @@ pub struct Session<T: Transport> {
     lent: bool,
     /// Scratch of traces released while a capture that may have taken it was open: given back at its end.
     scratch_due: crate::scratch::Ranges,
-    /// [`Session::set_mover_restore`].
-    mover_restore: bool,
-    /// The largest piece a trace's stream or program store is cut into where it does not fit one
-    /// region on the unit's own channel (`Session::place_pieces`); `Some` cuts every one so, a
-    /// gate's switch (`Session::set_trace_piece_bytes`).
-    trace_piece_bytes: Option<u64>,
-    /// [`Session::set_program_segments`].
-    program_segments: bool,
     /// Units whose program cache was cleared for the capture in progress, or the next
     /// ([`Session::clear_unprotected_programs`], [`Session::clear_scattered_programs`]): its programs
     /// lie there as packed as they will get.
@@ -313,8 +234,6 @@ pub struct Session<T: Transport> {
     stored_restores: u64,
     /// [`Session::kept_replays`].
     kept_replays: u64,
-    /// Whether both residency passes keep the whole region (`TT_RESIDENCY_REGION`).
-    residency_fixed: bool,
     /// [`Session::probe_planned_region`].
     probe_planned_region: Option<u64>,
     /// Where the region of the last planned capture that held begins: later plan passes keep it
@@ -325,10 +244,6 @@ pub struct Session<T: Transport> {
     /// The thread that last claimed it, unless another has worked on it since
     /// ([`Session::unclaim`]).
     claimed_by: Option<std::thread::ThreadId>,
-    /// [`Session::set_residency_rows`].
-    residency_rows: crate::residency::Rows,
-    /// [`Session::set_residency_drop`].
-    residency_drop: bool,
     /// The plan the last plain capture made, for a planned capture of the same graph to apply
     /// ([`Session::begin_trace_planned`]).
     last_plan: Option<std::sync::Arc<crate::residency::Applied>>,
@@ -350,10 +265,6 @@ pub struct Session<T: Transport> {
     /// Where this session's movers may write other tiles' L1 (`dm::L1Writes`): nowhere outside a
     /// planned capture.
     l1_writes: crate::dm::L1Writes,
-    /// [`Session::set_trace_arena`].
-    trace_arena: bool,
-    /// [`Session::set_ttinsn`].
-    ttinsn: bool,
     /// What every unit's movers' lists may name in L1 now, and each started later
     /// (`DataMover::set_arena`): `DATA`, or the trace arena while a capture plans into it.
     mover_arena: tt_isa::l1::Region,
@@ -361,27 +272,8 @@ pub struct Session<T: Transport> {
     pending_shape: u64,
     /// The capture's tensors allocated when the op being queued was ([`trace::OpRecord::allocs`]).
     pending_allocs: usize,
-    /// [`Session::set_resident_matmul_a`].
-    resident_matmul_a: bool,
-    /// [`Session::set_unpack_transposed_b`].
-    unpack_transposed_b: bool,
-    /// [`Session::set_derived_fidelity`].
-    derived_fidelity: bool,
-    /// [`Session::set_rows_write`]: `None`, the transport's own.
-    rows_write: Option<tensor::RowsWrite>,
-    /// [`Session::set_dense_build`]: `None`, the transport's own.
-    dense_build: Option<crate::index::DenseBuild>,
-    /// [`Session::set_thin_stream_units`].
-    thin_stream_units: bool,
-    /// [`Session::set_thin_stream_count`].
-    thin_stream_count: usize,
-    /// [`Session::set_thin_stream_count`] for a product whose `B` is a stored BF16 weight:
-    /// [`THIN_STREAM_UNITS_BF16`] by default, `TT_THIN_STREAM_UNITS_BF16=<n>` at open.
-    thin_stream_count_bf16: usize,
     /// [`Session::host_times`].
     host: HostTimes,
-    /// Whether tensor transfers go through `staging` where they can.
-    host_dma: bool,
     /// While set, queued work takes no barrier: a host DMA transfer, which
     /// the session syncs on at once, so nothing can run past it.
     unbarriered: bool,
@@ -402,18 +294,12 @@ pub struct Session<T: Transport> {
     /// The segment's seed for [`Session::deal_start`]: a hash of the last op kept at unit 0 (a
     /// product, mostly) in the capture, so the ops between two such ops share one start.
     deal_seed: Option<u64>,
-    /// Captures deal their small ops from a hashed start unit ([`Session::set_spread_capture`]).
-    spread_capture: bool,
-    /// Where tensors take and lose the tile layout ([`Session::set_tilize`]).
-    tilize: Tilize,
     /// The next free byte of `staging`, used as a ring by queued uploads;
     /// and whether anything queued may still read what is behind it.
     staging_at: usize,
     staging_busy: bool,
     /// [`Session::pipelined_blocks`].
     pipelined: u64,
-    /// [`Session::set_profile_roles`].
-    profile_roles: bool,
     /// [`Session::drains`].
     drains: u64,
     /// [`Session::restored_bytes`].
@@ -428,9 +314,6 @@ pub struct Session<T: Transport> {
     /// The profile mode ([`Session::profile_mode`]): what the stamps are attributed to, and each
     /// unit's stamps since the last attribution.
     profiler: Option<crate::profile_mode::Profiler>,
-    /// Count what each captured op moves through GDDR when its trace is stored
-    /// ([`Session::set_count_trace_bytes`]); the profile mode counts whether or not it is set.
-    count_trace_bytes: bool,
     profile_drained: Vec<Vec<tt_device::trace::TraceEvent>>,
     /// The host's time reading stamps back ([`Session::drain`]) since the profile mode last asked.
     profile_drain_time: std::time::Duration,
@@ -456,11 +339,6 @@ pub struct Session<T: Transport> {
     /// Where each unit's timestamper stream goes, and its bytes
     /// ([`Session::set_profile_buffer`]): the fixed trace buffer unless moved.
     profile_buffer: (u64, u64),
-    /// Queue ops on the movers and wait only at a sync point
-    /// ([`Session::sync`]), rather than one host round trip per op.
-    batching: bool,
-    /// How the transcendentals run ([`Session::set_math_mode`]).
-    math: crate::sfpu::approx::MathMode,
     /// Arrivals at the barrier counter queued so far (`dm::op::BARRIER`): the
     /// latest barrier's target. A barrier adds the units its op ran on, not
     /// every unit, so an op on a few of many tiles enqueues on those few

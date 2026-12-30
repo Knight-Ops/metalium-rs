@@ -18,7 +18,7 @@ impl<T: Transport> Session<T> {
         scale: f32,
     ) -> Result<DramTensor, TensorError> {
         let units = self.spread_for(tiles_of(x)).min(x.rows / 32).max(1);
-        let mode = self.softmax_mode;
+        let mode = self.settings.softmax_mode;
         let alloc = &mut self.dram_state()?.alloc;
         let work = crate::softmax::softmax_rows(alloc, x, mask, scale, mode)?;
         self.execute_on(work, units, RESET_BUDGET)
@@ -35,7 +35,7 @@ impl<T: Transport> Session<T> {
                 scalar: 0.0,
                 scalar2: 0.0,
             };
-            op.in_mode(self.math).kind == kind
+            op.in_mode(self.settings.math).kind == kind
         };
         x.elem == tensor::Elem::F32
             && tensor::softmax_short_fits(x.rows, x.cols)
@@ -58,7 +58,7 @@ impl<T: Transport> Session<T> {
         if !self.softmax_short_takes(x, scale.is_some()) {
             return Err(TensorError::Shape(format!(
                 "a short-row softmax of {:?} [{}, {}] in {:?}",
-                x.elem, x.rows, x.cols, self.math
+                x.elem, x.rows, x.cols, self.settings.math
             )));
         }
         // The masks for the tile rows with padding: data, so every shape runs the same programs.
@@ -88,7 +88,7 @@ impl<T: Transport> Session<T> {
                 scalar: 0.0,
                 scalar2: 0.0,
             };
-            op.in_mode(self.math).kind == kind
+            op.in_mode(self.settings.math).kind == kind
         };
         x.elem == tensor::Elem::F32
             && ids.elem == tensor::Elem::I32
@@ -115,7 +115,7 @@ impl<T: Transport> Session<T> {
         if !self.pick_normalize_takes(x, ids) {
             return Err(TensorError::Shape(format!(
                 "a pick's normalisation of {:?} [{}, {}] by {:?} [{}, {}] in {:?}",
-                x.elem, x.rows, x.cols, ids.elem, ids.rows, ids.cols, self.math
+                x.elem, x.rows, x.cols, ids.elem, ids.rows, ids.cols, self.settings.math
             )));
         }
         let alloc = &mut self.dram_state()?.alloc;
@@ -142,7 +142,7 @@ impl<T: Transport> Session<T> {
                 scalar: 0.0,
                 scalar2: 0.0,
             };
-            op.in_mode(self.math).kind == kind
+            op.in_mode(self.settings.math).kind == kind
         };
         select.elem == tensor::Elem::F32
             && source.elem == tensor::Elem::F32
@@ -175,7 +175,7 @@ impl<T: Transport> Session<T> {
                 source.elem,
                 source.rows,
                 source.cols,
-                self.math
+                self.settings.math
             )));
         }
         let alloc = &mut self.dram_state()?.alloc;

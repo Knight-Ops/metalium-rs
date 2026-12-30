@@ -457,7 +457,7 @@ impl<T: Transport> Session<T> {
     ///
     /// [`OUTLIVED_CAPTURES`]: super::OUTLIVED_CAPTURES
     pub fn set_scratch_sharing(&mut self, on: bool) {
-        self.scratch_sharing = on;
+        self.settings.scratch_sharing = on;
     }
 
     /// While `on`, a capture's tensors are kept past it, whatever its plan says: none lies in other traces'
@@ -470,7 +470,7 @@ impl<T: Transport> Session<T> {
 
     /// [`Session::set_scratch_sharing`].
     pub fn scratch_sharing(&self) -> bool {
-        self.scratch_sharing
+        self.settings.scratch_sharing
     }
 
     /// The GDDR bytes of trace `id`'s scratch, and of all the live traces' together: what they would hold

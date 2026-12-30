@@ -42,7 +42,7 @@ impl<T: Transport> Session<T> {
         let stamping = |s: &mut Self, on: bool| -> Result<(), TensorError> {
             let (buffer, bytes) = s.profile_buffer;
             let (roles, push, batches) = (
-                s.profile_roles,
+                s.settings.profile_roles,
                 profiler.as_ref().is_some_and(|p| p.options.push),
                 profiler
                     .as_ref()

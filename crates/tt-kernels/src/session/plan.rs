@@ -24,7 +24,7 @@ impl<T: Transport> Session<T> {
     ///
     /// [`RESIDENCY_REGION`]: super::RESIDENCY_REGION
     pub fn set_residency(&mut self, bytes: u64) {
-        self.residency_region = bytes;
+        self.settings.residency_region = bytes;
         self.plans.clear();
         self.planned_base = None;
         if bytes == 0 {
@@ -78,7 +78,7 @@ impl<T: Transport> Session<T> {
     ///
     /// [`TraceError::Planned`]: crate::trace::TraceError::Planned
     pub fn begin_trace_cached(&mut self, key: u64) -> Result<bool, TensorError> {
-        if self.residency_region == 0 {
+        if self.settings.residency_region == 0 {
             return Ok(false);
         }
         if !self.has_plan(key) {
@@ -114,11 +114,11 @@ impl<T: Transport> Session<T> {
         }
         let settings = format!(
             "{} {} {:?} {} {} {:?} {:?}",
-            self.residency_region,
-            self.residency_fixed,
-            self.residency_rows,
-            self.residency_drop,
-            self.trace_arena,
+            self.settings.residency_region,
+            self.settings.residency_fixed,
+            self.settings.residency_rows,
+            self.settings.residency_drop,
+            self.settings.trace_arena,
             self.l1_region_base(),
             self.units
                 .iter()
@@ -172,7 +172,7 @@ impl<T: Transport> Session<T> {
     /// one's whose captures dealt their small ops spread turns that on, as the refusal that made
     /// them so did there ([`Session::set_spread_capture`]).
     pub fn has_plan(&mut self, key: u64) -> bool {
-        if self.residency_region == 0 {
+        if self.settings.residency_region == 0 {
             return false;
         }
         if self.plans.contains_key(&key) {
@@ -184,8 +184,8 @@ impl<T: Transport> Session<T> {
         let Some(kept) = kept else {
             return false;
         };
-        if kept.spread && !self.spread_capture {
-            self.spread_capture = true;
+        if kept.spread && !self.settings.spread_capture {
+            self.settings.spread_capture = true;
             self.spread_by_plan = true;
         }
         self.plans.insert(key, kept.applied);
@@ -203,7 +203,7 @@ impl<T: Transport> Session<T> {
     pub(crate) fn drop_plan(&mut self, key: u64) {
         self.plans.remove(&key);
         if std::mem::take(&mut self.spread_by_plan) {
-            self.spread_capture = false;
+            self.settings.spread_capture = false;
         }
     }
 
@@ -217,7 +217,7 @@ impl<T: Transport> Session<T> {
         // region changed is laid out unlike the plan pass's, and refused by its shape.
         let base = applied.region_base;
         self.lend = None;
-        if self.scratch_sharing && self.outlived.1 < OUTLIVED_CAPTURES {
+        if self.settings.scratch_sharing && self.outlived.1 < OUTLIVED_CAPTURES {
             let tensors = applied.graph.tensors.iter().enumerate();
             let told = PROBE_SHARE_OUTPUTS.load(Ordering::Relaxed) == 0;
             // What the other card reads or writes as well: it may still when the capture ends.
@@ -278,11 +278,15 @@ impl<T: Transport> Session<T> {
         let (end, budget) = match c.region_base {
             Some(kept) => (region_top_of(kept), region_top_of(kept) - kept),
             None => {
-                let in_data = crate::residency::cap(&g, end).min(self.residency_region);
+                let in_data = crate::residency::cap(&g, end).min(self.settings.residency_region);
                 let above = self
+                    .settings
                     .residency_region
                     .min(tt_isa::l1::TRACE_ARENA.end - tt_isa::l1::DATA.end);
-                if self.trace_arena && in_data < self.residency_region && above > in_data {
+                if self.settings.trace_arena
+                    && in_data < self.settings.residency_region
+                    && above > in_data
+                {
                     (tt_isa::l1::TRACE_ARENA.end, above)
                 } else {
                     (end, in_data)
@@ -294,9 +298,9 @@ impl<T: Transport> Session<T> {
         // of them by default, since every producer multicasting it to all of them serializes
         // (`docs/guide/l1-residency.md`).
         let mut plan = crate::startup::timed(crate::startup::Stage::Rows, || {
-            Plan::make_rows(&g, budget, self.residency_rows, |_, u| u.plain)
+            Plan::make_rows(&g, budget, self.settings.residency_rows, |_, u| u.plain)
         });
-        if !self.residency_drop {
+        if !self.settings.residency_drop {
             plan.dropped.clear();
         }
         if crate::residency::probing() {
@@ -508,12 +512,12 @@ impl<T: Transport> Session<T> {
     /// residency region: `TT_RESIDENCY_REGION`), if it keeps one.
     pub(super) fn l1_region_base(&self) -> Option<u64> {
         let data = tt_isa::l1::DATA;
-        let fixed = if self.residency_fixed {
-            self.residency_region
+        let fixed = if self.settings.residency_fixed {
+            self.settings.residency_region
         } else {
             0
         };
-        let bytes = self.l1_region.max(fixed);
+        let bytes = self.settings.l1_region.max(fixed);
         let bytes = bytes.div_ceil(tt_isa::dram::ALIGN) * tt_isa::dram::ALIGN;
         (bytes > 0).then(|| data.end.saturating_sub(bytes).max(data.base))
     }

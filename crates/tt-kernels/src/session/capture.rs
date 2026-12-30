@@ -112,7 +112,8 @@ impl<T: Transport> Session<T> {
                         if programs.roles()[role].is_empty() {
                             continue;
                         }
-                        let stored = stored_program(programs, role, self.ttinsn, self.op_label)?;
+                        let stored =
+                            stored_program(programs, role, self.settings.ttinsn, self.op_label)?;
                         let address = match self.units[u]
                             .programs
                             .place_hashed(&stored.words, stored.hash)
@@ -212,7 +213,7 @@ impl<T: Transport> Session<T> {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        self.begin_capture(base, self.residency_region > 0)
+        self.begin_capture(base, self.settings.residency_region > 0)
     }
 
     /// [`Session::begin_trace_plan_pass`] for a caller that keeps the pass's trace only where it
@@ -280,7 +281,7 @@ impl<T: Transport> Session<T> {
         if self.capture.is_some() {
             return Err(TraceError::Capturing.into());
         }
-        if !self.batching {
+        if !self.settings.batching {
             return Err(TraceError::NotBatching.into());
         }
         self.claim_thread();
@@ -323,7 +324,7 @@ impl<T: Transport> Session<T> {
         self.pending_flops = 0;
         self.pending_flop_phases = 0;
         self.pending_sfpu_flops = 0;
-        tensor::count_products(self.profiler.is_some() || self.count_trace_bytes);
+        tensor::count_products(self.profiler.is_some() || self.settings.count_trace_bytes);
         self.captures_begun += 1;
         self.deal_seed = None;
         self.capture = Some(trace::Capture {
@@ -370,7 +371,10 @@ impl<T: Transport> Session<T> {
             // Within a paused capture nothing is shared: its tensors may lie in that scratch now.
             let outer = self.paused_protected.is_empty();
             let free = outer && self.left_in_scratch.is_empty();
-            let lend = self.lend.take().filter(|_| self.scratch_sharing && free);
+            let lend = self
+                .lend
+                .take()
+                .filter(|_| self.settings.scratch_sharing && free);
             let shared = match &lend {
                 Some(_) => self.shared_scratch(),
                 None => Default::default(),
@@ -501,7 +505,7 @@ impl<T: Transport> Session<T> {
             self.space_report(&capture);
         }
         // With residency on, the plan reported is the one made below, which the capture applies.
-        if crate::residency::probing() && self.residency_region == 0 {
+        if crate::residency::probing() && self.settings.residency_region == 0 {
             crate::residency::probe(&capture, &allocs);
         }
         // The L2 graph (G0): a plan pass's, kept for the passes that decide over it; with
@@ -616,7 +620,7 @@ impl<T: Transport> Session<T> {
         let park = capture.discard_if_planned && !discarding && self.last_plan.is_some();
         // Which of its barriers its data needs (`crate::barriers`): written out for
         // `TT_PROBE_BARRIERS`, and the rest dropped from its streams unless pruning is off.
-        let prune = self.barrier_prune
+        let prune = self.settings.barrier_prune
             && !park
             && !discarding
             && self.units.len() > 1
@@ -743,7 +747,7 @@ impl<T: Transport> Session<T> {
                     let new = self.plans.insert(key, applied.clone());
                     if !new.is_some_and(|had| std::sync::Arc::ptr_eq(&had, &applied)) {
                         if let Some((store, name)) = self.stored_plan(key) {
-                            store.write(&name, &applied, self.spread_capture);
+                            store.write(&name, &applied, self.settings.spread_capture);
                         }
                     }
                 }

@@ -167,7 +167,7 @@ impl<T: Transport> Session<T> {
             if self.units[u].resident.is_none() {
                 self.prepare_unit(u)?;
             }
-            let profile_roles = self.profile_roles;
+            let profile_roles = self.settings.profile_roles;
             let profile_push = self.profiler.as_ref().is_some_and(|p| p.options.push);
             let profile_batches = self.profile_batches();
             let Session { dev, units: us, .. } = self;
@@ -271,7 +271,7 @@ impl<T: Transport> Session<T> {
                         reason: "the profile mode is already on, or a bare profile is running",
                     }));
                 }
-                self.profile_roles = options.roles;
+                self.settings.profile_roles = options.roles;
                 self.profiler = Some(crate::profile_mode::Profiler::new(options, 0));
                 if let Err(e) = self.profile_start() {
                     self.profiler = None;
@@ -513,7 +513,7 @@ impl<T: Transport> Session<T> {
     /// (the default; `Resident::set_profile_roles`). A profile of pipelined
     /// work wants the mover's alone.
     pub fn set_profile_roles(&mut self, on: bool) {
-        self.profile_roles = on;
+        self.settings.profile_roles = on;
     }
 
     pub fn set_profile_buffer(&mut self, bytes: Option<u64>) -> Result<(), TensorError> {
