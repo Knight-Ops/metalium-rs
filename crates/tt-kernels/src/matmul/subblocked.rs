@@ -10,7 +10,7 @@ use super::items::{finish_output, out_format};
 use super::pair_order::{pair_code, pair_order, PairCode, PairOrder, TilesPair};
 use super::prelude::math_prelude;
 use super::probes::{one_b_column, skip_reload, with_throttle_override};
-use super::reload::{no_tiles, PriorLoad, ReloadSemaphores};
+use super::reload::{no_tiles, PriorLoad};
 use super::retarget::{write_bases, A_BASE_GPR, A_STRIDE_GPR, B_BASE_GPR};
 use super::src_route::SrcFormats;
 use super::{MatmulSemaphores, TILE_DST_ROWS};
@@ -304,10 +304,7 @@ impl Subblocked<'_> {
         ];
         for (_, Subblock { w, .. }, section) in self.plan.row(r) {
             if let Some(priors) = priors {
-                let sems = ReloadSemaphores {
-                    cleared: self.layout.cleared,
-                    loaded: self.layout.loaded,
-                };
+                let sems = self.layout.reload;
                 p.extend(if skip_reload() {
                     no_tiles(sems)
                 } else {
@@ -432,8 +429,8 @@ impl Subblocked<'_> {
             // The unpack role loads the priors to the section while no `MVMUL` runs: an
             // `UnpackToDst` under another subblock's `MVMUL`s gave wrong products on silicon
             // (`silicon-operating-notes.md`).
-            head.extend(sync::post_after(Unit::Matrix, self.layout.cleared));
-            head.extend(sync::take(self.layout.loaded, Before::MATRIX));
+            head.extend(sync::post_after(Unit::Matrix, self.layout.reload.cleared));
+            head.extend(sync::take(self.layout.reload.loaded, Before::MATRIX));
         }
         let mut p: Vec<Item> = head.into_iter().map(Item::I).collect();
         let mut step = Vec::new();

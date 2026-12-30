@@ -1,6 +1,7 @@
 //! How an unpack role loads prior partials to `Dst` between products that it unpacks to `Src`.
 
 use crate::datapath::{clear_unpacker0_adcs, config_program, thread_entry};
+use crate::l1::{Placed, Requirements};
 use tt_isa::backend::{Before, ConfigWords};
 use tt_isa::cfg::generated::{thcon, thread};
 use tt_isa::isa::Instruction;
@@ -12,6 +13,24 @@ use tt_isa::sync::{self, Semaphore, Unit};
 pub(crate) struct ReloadSemaphores {
     pub(crate) cleared: Semaphore,
     pub(crate) loaded: Semaphore,
+}
+
+impl ReloadSemaphores {
+    const CLEARED: &str = "matmul cleared";
+    const LOADED: &str = "matmul loaded";
+
+    pub(super) fn declare(req: &mut Requirements) {
+        req.semaphore(Self::CLEARED, 0, 0..1);
+        req.semaphore(Self::LOADED, 0, 0..1);
+    }
+
+    /// The semaphores that a plan gave what [`Self::declare`] asked for.
+    pub(super) fn placed(l1: &Placed) -> Self {
+        ReloadSemaphores {
+            cleared: l1.semaphore(Self::CLEARED),
+            loaded: l1.semaphore(Self::LOADED),
+        }
+    }
 }
 
 /// Unpacker 0 turned from `SrcA` to `Dst` and back, by the words that differ alone ([`reload_switch`]):

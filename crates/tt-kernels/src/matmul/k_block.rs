@@ -5,9 +5,9 @@ use super::form::{Arithmetic, KernelForm};
 use super::items::matmul_items_reloading;
 use super::layout::{matmul_requirements_placed, Layout, Slots};
 use super::probes::PROBE_FP32_ROW_STRIDES;
+use super::reload::ReloadSemaphores;
 use super::{MatmulSemaphores, OutputTile};
 use tt_isa::isa::Instruction;
-use tt_isa::sync::Semaphore;
 
 /// `outputs` with each pair's `A` tile where a packed `A` ([`crate::tensor::pack_row`]) holds
 /// it: its packed tiles read into the slots from `a_at` (a [`tt_isa::dm::TILE_SLOT`] apart in
@@ -68,8 +68,7 @@ pub fn packed_a_pairs_from(
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Reload {
     pub prior: u64,
-    pub cleared: Semaphore,
-    pub loaded: Semaphore,
+    pub reload: ReloadSemaphores,
 }
 
 /// One-output K block, with a separate prior tile and declared handshakes.
@@ -110,8 +109,7 @@ pub(crate) fn k_block_requirements(
     let mut m = matmul_requirements_placed([1, kt, 1], a_slots, false, slots);
     m.req
         .scratch("matmul prior", tt_isa::dm::TILE_SLOT, 64, 0..1);
-    m.req.semaphore("matmul cleared", 0, 0..1);
-    m.req.semaphore("matmul loaded", 0, 0..1);
+    ReloadSemaphores::declare(&mut m.req);
     m.req
 }
 
@@ -134,8 +132,7 @@ pub(crate) fn k_block_placed(kt: usize, slots: Slots, l1: &crate::l1::Placed) ->
         layout,
         Reload {
             prior: l1.addr("matmul prior"),
-            cleared: l1.semaphore("matmul cleared"),
-            loaded: l1.semaphore("matmul loaded"),
+            reload: ReloadSemaphores::placed(l1),
         },
     )
 }
@@ -155,8 +152,7 @@ pub(crate) struct StreamLayout {
     /// Each half's output slot (its first byte: the packer writes past the header).
     pub out: [u64; 2],
     pub sems: MatmulSemaphores,
-    pub cleared: Semaphore,
-    pub loaded: Semaphore,
+    pub reload: ReloadSemaphores,
     pub init: Vec<crate::runtime::SemaphoreInit>,
 }
 
@@ -186,8 +182,7 @@ impl StreamLayout {
         };
         let reload = (c > 0).then_some(Reload {
             prior: self.out[1 - h],
-            cleared: self.cleared,
-            loaded: self.loaded,
+            reload: self.reload,
         });
         (layout, reload)
     }
@@ -233,8 +228,7 @@ pub(crate) fn k_stream_requirements(
         req.cb(name, Ring::output(TILE_SLOT, 1), 0..1);
     }
     MatmulSemaphores::declare(&mut req, 0..1);
-    req.semaphore("matmul cleared", 0, 0..1);
-    req.semaphore("matmul loaded", 0, 0..1);
+    ReloadSemaphores::declare(&mut req);
     req
 }
 
@@ -250,8 +244,7 @@ impl StreamLayout {
             b_slot,
             out: STREAM_OUT.map(|o| l1.addr(o)),
             sems: MatmulSemaphores::placed(l1),
-            cleared: l1.semaphore("matmul cleared"),
-            loaded: l1.semaphore("matmul loaded"),
+            reload: ReloadSemaphores::placed(l1),
             init: l1.semaphore_init(),
         }
     }

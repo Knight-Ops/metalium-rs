@@ -7,6 +7,7 @@ use super::layout::{Layout, Slots};
 use super::pair_order::{pair_code, PairCode};
 use super::prelude::math_prelude;
 use super::probes::{skip_reload, with_throttle_override};
+use super::reload::ReloadSemaphores;
 use super::retarget::{gpr_step, write_bases, A_BASE_GPR, A_STRIDE_GPR, B_BASE_GPR, B_STRIDE_GPR};
 use super::subblocked::{
     block_stream_kernel_subblocked, dst_mutation, DstMutation, SUBBLOCKED_BUILT,
@@ -22,7 +23,7 @@ use tt_isa::cfg::generated::thcon;
 use tt_isa::format::TileFormat;
 use tt_isa::isa::generated::encode;
 use tt_isa::isa::Instruction;
-use tt_isa::sync::{self, Semaphore, Unit};
+use tt_isa::sync::{self, Unit};
 
 /// The L1 of a 2-D blocked product streamed over `K` ([`block_stream_layout`],
 /// `docs/guide/matmul.md`): a job's `mb x nb` output tiles, its `K` in chunks of at
@@ -43,8 +44,7 @@ pub(crate) struct BlockStreamLayout {
     /// Each set's first output slot (its first byte: the packer writes past the header).
     pub out: [u64; 2],
     pub sems: MatmulSemaphores,
-    pub cleared: Semaphore,
-    pub loaded: Semaphore,
+    pub reload: ReloadSemaphores,
     pub init: Vec<crate::runtime::SemaphoreInit>,
     /// `B`'s order in its half: by column (tile `(kk, j)` of a chunk of `count` `K` tiles at slot
     /// `j count + kk`), as the gather takes a `B` laid by column a column a request
@@ -185,8 +185,7 @@ pub(crate) fn block_stream_requirements(
         req.against_end(b);
     }
     MatmulSemaphores::declare(&mut req, 0..1);
-    req.semaphore("matmul cleared", 0, 0..1);
-    req.semaphore("matmul loaded", 0, 0..1);
+    ReloadSemaphores::declare(&mut req);
     req
 }
 
@@ -223,8 +222,7 @@ impl BlockStreamLayout {
             slots,
             out: BLOCK_OUT.map(|o| l1.addr(o)),
             sems: MatmulSemaphores::placed(l1),
-            cleared: l1.semaphore("matmul cleared"),
-            loaded: l1.semaphore("matmul loaded"),
+            reload: ReloadSemaphores::placed(l1),
             init: l1.semaphore_init(),
             b_by_column: false,
             a_stacked: None,
@@ -244,7 +242,7 @@ pub(crate) fn block_stream_bytes([mb, kq, nb]: [usize; 3], slots: Slots) -> u64 
 pub(crate) fn block_stream_kernel(
     layout: &Layout,
     priors: Option<&[u64]>,
-    reload: (Semaphore, Semaphore),
+    reload: ReloadSemaphores,
     how: Arithmetic,
     form: KernelForm,
 ) -> [Vec<Instruction>; 3] {
@@ -255,8 +253,7 @@ pub(crate) fn block_stream_kernel(
         how.fidelity,
         priors.map(|priors| Continuation {
             priors,
-            cleared: reload.0,
-            loaded: reload.1,
+            sems: reload,
         }),
         form,
     );
@@ -345,10 +342,10 @@ pub(crate) fn block_stream_kernel_looped(
     unpack.push(emit::add_gprs(A_ROW_GPR, A_ROW_STEP_GPR, A_ROW_GPR));
     let col_block = unpack.len() as u32;
     if continuing && skip_reload() {
-        unpack.extend(sync::take(layout.cleared, Before::UNPACKER));
-        unpack.extend(sync::post_after(Unit::Unpacker0, layout.loaded));
+        unpack.extend(sync::take(layout.reload.cleared, Before::UNPACKER));
+        unpack.extend(sync::post_after(Unit::Unpacker0, layout.reload.loaded));
     } else if continuing {
-        unpack.extend(sync::take(layout.cleared, Before::UNPACKER));
+        unpack.extend(sync::take(layout.reload.cleared, Before::UNPACKER));
         unpack.extend(crate::datapath::thread_config());
         unpack.extend(crate::datapath::clear_unpacker0_adcs());
         let mut prior_words = ConfigWords::new();
@@ -361,7 +358,7 @@ pub(crate) fn block_stream_kernel_looped(
             crate::datapath::TILE_DATUMS,
             0,
         ));
-        unpack.extend(sync::post_after(Unit::Unpacker0, layout.loaded));
+        unpack.extend(sync::post_after(Unit::Unpacker0, layout.reload.loaded));
         // The whole Src configuration again: `UnpackToDst` leaves different state behind.
         unpack.extend(src_thread_config());
         unpack.extend(crate::datapath::clear_unpacker0_adcs());
@@ -405,8 +402,8 @@ pub(crate) fn block_stream_kernel_looped(
     math.extend(sync::take(layout.sems.free, Before::MATRIX));
     math.push(emit::built(encode::zeroacc(3, 0, 0, 0)));
     if continuing {
-        math.extend(sync::post_after(Unit::Matrix, layout.cleared));
-        math.extend(sync::take(layout.loaded, Before::MATRIX));
+        math.extend(sync::post_after(Unit::Matrix, layout.reload.cleared));
+        math.extend(sync::take(layout.reload.loaded, Before::MATRIX));
     }
     math.extend(lowered(vec![Item::Repeat {
         times: count as u32,
@@ -552,13 +549,7 @@ pub(crate) fn block_stream_programs(
             })
             .unwrap_or_else(|| {
                 let (l, priors) = layout.chunk(c, tiles);
-                let roles = block_stream_kernel(
-                    &l,
-                    priors.as_deref(),
-                    (layout.cleared, layout.loaded),
-                    how,
-                    form,
-                );
+                let roles = block_stream_kernel(&l, priors.as_deref(), layout.reload, how, form);
                 (roles, Default::default())
             });
         (keep.programs(built), held)

@@ -11,6 +11,7 @@ use super::matmul_kernel;
 use super::pair_order::{pair_code, PairCode};
 use super::prelude::math_prelude;
 use super::probes::{skip_reload, with_throttle_override};
+use super::reload::ReloadSemaphores;
 use super::retarget::{even_runs, even_strides, gpr_retarget, gpr_step, retarget, MIN_EVEN_RUN};
 use super::src_route::SrcFormats;
 use super::{Fidelity, MatmulSemaphores, Out, OutputTile, TILE_DST_ROWS};
@@ -126,8 +127,7 @@ pub(crate) fn matmul_items_reloading(
         fidelity,
         reload.zip(priors.as_ref()).map(|(r, p)| Continuation {
             priors: p,
-            cleared: r.cleared,
-            loaded: r.loaded,
+            sems: r.reload,
         }),
         form,
     )
@@ -138,8 +138,7 @@ pub(crate) fn matmul_items_reloading(
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct Continuation<'a> {
     pub priors: &'a [u64],
-    pub cleared: Semaphore,
-    pub loaded: Semaphore,
+    pub sems: ReloadSemaphores,
 }
 
 /// [`matmul_items_reloading`] for any number of outputs, each continuing from its own prior when
@@ -297,11 +296,11 @@ pub(crate) fn matmul_items_laid(
             if o > 0 {
                 math.push(Item::I(emit::built(encode::zeroacc(3, 0, 0, 0))));
             }
-            math.extend(i(sync::post_after(Unit::Matrix, reload.cleared)));
-            math.extend(i(sync::take(reload.loaded, Before::MATRIX)));
-            unpack.extend(i(sync::take(reload.cleared, Before::UNPACKER)));
+            math.extend(i(sync::post_after(Unit::Matrix, reload.sems.cleared)));
+            math.extend(i(sync::take(reload.sems.loaded, Before::MATRIX)));
+            unpack.extend(i(sync::take(reload.sems.cleared, Before::UNPACKER)));
             if skip_reload() {
-                unpack.extend(i(sync::post_after(Unit::Unpacker0, reload.loaded)));
+                unpack.extend(i(sync::post_after(Unit::Unpacker0, reload.sems.loaded)));
             } else {
                 unpack.extend(i(crate::datapath::thread_config()));
                 unpack.extend(i(crate::datapath::clear_unpacker0_adcs()));
@@ -309,7 +308,7 @@ pub(crate) fn matmul_items_laid(
                 crate::datapath::tile_unpack_config(&mut prior_words, prior);
                 unpack.extend(i(config_program(&prior_words)));
                 unpack.extend(i(crate::datapath::unpack_tile_to_dst(prior, 0)));
-                unpack.extend(i(sync::post_after(Unit::Unpacker0, reload.loaded)));
+                unpack.extend(i(sync::post_after(Unit::Unpacker0, reload.sems.loaded)));
                 // Restore the complete Src configuration, including descriptor
                 // words and ADCs; UnpackToDst leaves different state behind.
                 unpack.extend(i(src_thread_config()));
