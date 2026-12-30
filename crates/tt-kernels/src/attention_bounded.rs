@@ -34,7 +34,7 @@
 
 use crate::attention::{kv_format, kv_route};
 use crate::job::{in_rounds, push_block, read_tiles, slot, write_tiles, Entry, GatherB, ListNames};
-use crate::matmul::Fidelity;
+use crate::matmul::{Fidelity, SrcRoute};
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::kind_sfpu;
 use crate::tensor::{
@@ -54,8 +54,8 @@ mod tests;
 pub use exp::{exp_code, exp_on, ExpOn, EXP_ERROR, EXP_FLOOR};
 pub use merge::{attention_bounded_divide, attention_bounded_merge};
 use roles::{binary_with, block_programs, BlockOf};
-use shape::plan;
 pub use shape::{fits, shape, shape_of_rows, shortened};
+use shape::{plan, Slots};
 pub use share::{copies, probe_copies, CopyFault};
 use share::{parts, reads_of, restore, shared_reads, Counts, Part, SHARED};
 
@@ -296,25 +296,109 @@ fn tile_row([r, c]: [usize; 2], width: usize, [rows, cols]: [usize; 2]) -> bool 
     r % 32 == 0 && c % 32 == 0 && r + 32 <= rows && c + width <= cols
 }
 
+/// What [`attention_bounded`] is asked for: each of `chains`' items over its blocks of `segments`.
+#[derive(Clone, Copy)]
+pub struct Bounded<'a> {
+    pub q: &'a DramTensor,
+    pub segments: &'a [Segment<'a>],
+    pub chains: &'a [Chain],
+    pub fixed: Fixed<'a>,
+    /// Where the chains that are pieces ([`Chain::partial`]) leave their sums.
+    pub partials: Option<Partials<'a>>,
+    /// `[d, lb, dv]`: the width of the queries, the most keys of a block, the width of the values.
+    pub dims: [usize; 3],
+    pub out_dims: [usize; 2],
+    pub scale: f32,
+    pub fidelity: Fidelity,
+}
+
+/// The units a bounded attention runs on, and how.
+#[derive(Clone, Copy)]
+pub struct Spread<'a> {
+    pub units: usize,
+    /// Whether a block's reads overlap the one before it, each in its own half of the slots.
+    pub pipelined: bool,
+    /// The units' tiles, where they may take one another's reads; none where they may not.
+    pub tiles: &'a [(u8, u8)],
+    pub on: ExpOn,
+}
+
+fn bias_of(s: &Segment<'_>) -> Bias {
+    s.bias.map_or(Bias::None, |(_, by)| by)
+}
+
 /// `softmax((q K^T + bias) scale) V` for each chain's items over its blocks, in F32 at its `o` of `out_dims`: see
 /// the module's documentation, and [`MAX_SCORE`] for what the caller answers for.
-#[allow(clippy::too_many_arguments)]
 pub fn attention_bounded(
     alloc: &mut DramAlloc,
-    q: &DramTensor,
-    segments: &[Segment<'_>],
-    chains: &[Chain],
-    fixed: Fixed<'_>,
-    partials: Option<Partials<'_>>,
-    [d, lb, dv]: [usize; 3],
-    out_dims: [usize; 2],
-    scale: f32,
-    fidelity: Fidelity,
-    units: usize,
-    pipelined: bool,
-    tiles: &[(u8, u8)],
-    on: ExpOn,
+    asked: &Bounded<'_>,
+    spread: &Spread<'_>,
 ) -> Result<Work> {
+    let &Bounded {
+        q,
+        segments,
+        fixed,
+        partials,
+        ..
+    } = asked;
+    let (route, g) = check(asked)?;
+    let tiles = asked.dims.map(|x| x / 32);
+    let at = plan(tiles, g, route.b_slot()).expect("checked by `fits`");
+    let b_format = kv_format(route).map_err(error)?;
+    OPS[spread.on as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let divide = divide(g * tiles[2], tiles[2], &at)?;
+    let out = DramTensor::alloc(alloc, asked.out_dims[0], asked.out_dims[1])?;
+    let units = spread.units.max(1);
+    let sharing = Sharing::of(asked, spread, units);
+    let mut jobs = ChainJobs {
+        asked,
+        spread,
+        out: &out,
+        at: &at,
+        tiles,
+        g,
+        route,
+        b_format,
+        unread: q.tensor_ref().encode(),
+        divide,
+        kernels: std::collections::HashMap::new(),
+        counts: vec![Counts::default(); sharing.parts.len()],
+        sharing: &sharing,
+    };
+    let lists = (0..sharing.chains.len())
+        .map(|n| Ok(vec![jobs.chain(n, n % units)?]))
+        .collect::<Result<Vec<Vec<Job>>>>()?;
+    let mut reads = vec![q, fixed.columns, fixed.ones];
+    for s in segments {
+        reads.extend([s.k, s.v]);
+        reads.extend(s.bias.map(|(b, _)| b));
+    }
+    let desc = crate::graph::OpDesc::new(
+        "attention_bounded",
+        reads,
+        std::iter::once(&out).chain(partials.map(Partials::tensor)),
+    );
+    Ok(Work {
+        jobs: in_rounds(lists, units),
+        out,
+        desc,
+    })
+}
+
+/// Whether [`attention_bounded`] can run what is asked: how its keys and values reach the FPU, and a
+/// chain's items.
+fn check(asked: &Bounded<'_>) -> Result<(SrcRoute, usize)> {
+    let &Bounded {
+        q,
+        segments,
+        chains,
+        fixed,
+        partials,
+        dims: [d, lb, dv],
+        out_dims,
+        scale,
+        ..
+    } = asked;
     q.expect("a bounded attention's queries", Elem::F32)?;
     let kv = segments.first().ok_or_else(|| error("no keys"))?.k.elem;
     let route = kv_route(kv).ok_or_else(|| error(format!("keys and values of {kv:?}")))?;
@@ -346,7 +430,6 @@ pub fn attention_bounded(
             crate::l1::arena().end,
         )));
     }
-    let [kt, nt, dvt] = [d / 32, lb / 32, dv / 32];
     let mut written: Vec<[usize; 2]> = Vec::new();
     for c in chains {
         let state = c
@@ -374,37 +457,14 @@ pub fn attention_bounded(
     {
         return Err(error("two items' results overlap"));
     }
-    let at = plan([kt, nt, dvt], g, route.b_slot()).expect("checked by `fits`");
-    let b_format = kv_format(route).map_err(error)?;
-    let bias_of = |s: &Segment<'_>| s.bias.map_or(Bias::None, |(_, by)| by);
-    let eye = segments.iter().any(|s| bias_of(s) == Bias::Each);
-    OPS[on as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut kernels = std::collections::HashMap::new();
-    let mut kernel = |keys: usize, first: bool, bias: Bias, half: usize| -> Result<Step> {
-        if let Some(k) = kernels.get(&(keys, first, bias, half)) {
-            return Ok(Step::clone(k));
-        }
-        let block = BlockOf {
-            tiles: [kt, nt, dvt],
-            g,
-            route,
-            keys,
-            half,
-            first,
-            bias,
-            fidelity,
-            on,
-            scale: scale.into(),
-        };
-        let programs = block_programs(block, &at)?;
-        let step = Step::kernel(programs, at.init.clone(), pipelined.then_some(half as u8));
-        kernels.insert((keys, first, bias, half), step.clone());
-        Ok(step)
-    };
-    // `O / L`, into the slots `P` leaves.
-    let mut divide = binary_with(
+    Ok((route, g))
+}
+
+/// `O / L` of `n` tiles, a row of `dvt`, into the slots `P` leaves.
+fn divide(n: usize, dvt: usize, at: &Slots) -> Result<Step> {
+    let mut step = binary_with(
         kind_sfpu::DIV,
-        g * dvt,
+        n,
         [at.o, at.l, at.p],
         Some(dvt),
         // Each block leaves these two at the zero they start from.
@@ -414,146 +474,239 @@ pub fn attention_bounded(
             free: at.quotient_free,
         }),
     )?;
-    if let Step::Kernel { init, .. } = &mut divide {
+    if let Step::Kernel { init, .. } = &mut step {
         init.clone_from(&at.init);
     }
-    let out = DramTensor::alloc(alloc, out_dims[0], out_dims[1])?;
-    let jobs = {
-        let unread = q.tensor_ref().encode();
-        // `B`'s `[n, m]` tiles from `t` at `from`, read to `slot`; `A` is resident, so its
-        // reference is never read.
-        let gather = |t: &DramTensor, from: [usize; 2], [n, m]: [usize; 2], slot: u64| {
-            // A bias's one tile of columns may be ragged.
-            let extent = [n * 32, (m * 32).min(t.cols.saturating_sub(from[1]))];
-            let r = block_ref(t, from, extent, "a block's keys, values or bias")?.encode();
-            let b = GatherB {
-                a: at.q,
-                b: slot,
-                inner: n,
-                cols: m,
-                flags: b_format,
-            };
-            Ok::<_, TensorError>(b.record(unread, r))
+    Ok(step)
+}
+
+/// Which units take one another's reads, and the chains as that needs them.
+struct Sharing<'a> {
+    chains: std::borrow::Cow<'a, [Chain]>,
+    /// The half each kernel of each chain takes ([`halves_of`]).
+    halves: Vec<Vec<usize>>,
+    /// A unit's part in it.
+    parts: Vec<Part>,
+    /// Whether every one-column bias of the op reads columns of one tile.
+    one_tile: bool,
+}
+
+impl<'a> Sharing<'a> {
+    /// Units that share are one linked op, whose jobs are all of as many kernels
+    /// (`session::linked_groups`): chains that are not are cut so, or nobody shares.
+    fn of(asked: &Bounded<'a>, spread: &Spread<'_>, units: usize) -> Self {
+        let Bounded {
+            chains, segments, ..
+        } = *asked;
+        let blocks = chains.iter().flat_map(|c| &c.blocks);
+        let mut masks = blocks.filter(|b| bias_of(&segments[b.segment]) == Bias::One);
+        let first = masks.next().map(bias_tile);
+        let one_tile = masks.all(|b| Some(bias_tile(b)) == first);
+        let of_chains = |chains: &[Chain]| {
+            let halves = halves_of(chains, units, spread.pipelined);
+            let column = |b: &Block| with_keys(one_tile, segments, b);
+            let reads = reads_of(chains, &halves, units, column);
+            let parts = parts(&reads, spread.tiles, SHARED);
+            (halves, parts)
         };
-        let mut lists: Vec<Vec<Job>> = Vec::with_capacity(chains.len());
-        let units = units.max(1);
-        // Units that share are one linked op, whose jobs are all of as many kernels
-        // (`session::linked_groups`): chains that are not are cut so, or nobody shares.
-        // The bias's tile where every row takes one column of it: read, and shared, with the keys it
-        // lies behind. One laid by column is on one GDDR channel, whoever reads it. Where
-        // chains take columns of different tiles it is each unit's own, or fewer would share the keys.
-        let tile = |b: &Block| b.bias[1] / 32 * 32;
-        let is_one = |b: &Block| bias_of(&segments[b.segment]) == Bias::One;
-        let mut masks = chains.iter().flat_map(|c| &c.blocks).filter(|b| is_one(b));
-        let first = masks.next().map(tile);
-        let one_tile = masks.all(|b| Some(tile(b)) == first);
-        let one_column = |b: &Block| (one_tile && is_one(b)).then_some([b.bias[0], tile(b)]);
-        let mut halves = halves_of(chains, units, pipelined);
-        let mut parts = parts(&reads_of(chains, &halves, units, one_column), tiles, SHARED);
-        let evened;
-        let mut chains = chains;
-        if parts.iter().any(|p| *p != Part::Alone) {
+        let (halves, parts) = of_chains(chains);
+        let mut sharing = Sharing {
+            chains: chains.into(),
+            halves,
+            parts,
+            one_tile,
+        };
+        if sharing.parts.iter().any(|p| *p != Part::Alone) {
             match even(chains) {
                 Some(cut) => {
-                    evened = cut;
-                    chains = &evened;
-                    halves = halves_of(chains, units, pipelined);
-                    parts =
-                        self::parts(&reads_of(chains, &halves, units, one_column), tiles, SHARED);
+                    (sharing.halves, sharing.parts) = of_chains(&cut);
+                    sharing.chains = cut.into();
                 }
-                None => parts.fill(Part::Alone),
+                None => sharing.parts.fill(Part::Alone),
             }
         }
-        let mut counts = vec![Counts::default(); parts.len()];
-        for (n, chain) in chains.iter().enumerate() {
-            let nb = chain.blocks.len();
-            let unit = n % units;
-            // One job a chain: a linked op's job is cut into lists by itself, and only blocks of one
-            // list overlap.
-            let mut whole: Job = Vec::with_capacity(3 * (nb + 1));
-            // The column of its tile that every one-column bias of the chain is.
-            let one = |b: &&Block| bias_of(&segments[b.segment]) == Bias::One;
-            let mut cols = chain.blocks.iter().filter(one).map(|b| b.bias[1] % 32);
-            let col = cols.next().unwrap_or(0);
-            if cols.any(|c| c != col) {
-                return Err(error("a chain's blocks masked by different columns"));
-            }
-            for (b, block) in chain.blocks.iter().enumerate() {
-                let s = &segments[block.segment];
-                let nt = block.keys / 32;
-                let half = halves[n][b];
-                let mut reads = Vec::new();
-                if b == 0 {
-                    let column = |c: usize, slot| read_row(fixed.columns, [0, 32 * c], 1, slot);
-                    reads.extend(column(col, at.first)?);
-                    if eye {
-                        reads.extend(column(FIXED_TILES - 1, at.eye)?);
-                    }
-                    reads.extend(gather(fixed.ones, [0, 0], [1, 1], at.ones_b)?);
-                    for (i, &r) in chain.q.iter().enumerate() {
-                        reads.extend(read_row(q, r, kt, slot(at.q, i * kt))?);
-                    }
-                }
-                let mut own = Vec::new();
-                let mut keyed = Vec::new();
-                let with_keys = one_column(block).is_some();
-                if let Some((bias, _)) = s.bias {
-                    let slot = at.k[half] + (kt * nt) as u64 * route.b_slot();
-                    let [row, col] = block.bias;
-                    let tile = [row, col / 32 * 32];
-                    let to = if with_keys { &mut keyed } else { &mut own };
-                    to.extend(gather(bias, tile, [nt, 1], slot)?);
-                }
-                keyed.extend(gather(s.k, block.k, [nt, kt], at.k[half])?);
-                keyed.extend(gather(s.v, block.v, [nt, dvt], at.v[half])?);
-                let bytes = |t: usize| (t * nt) as u64 * route.b_slot();
-                let slots = [
-                    (at.k[half], bytes(kt + usize::from(with_keys))),
-                    (at.v[half], bytes(dvt)),
-                ];
-                let count = &mut counts[unit];
-                reads.extend(shared_reads(&parts[unit], count, half, own, keyed, &slots));
-                let mut steps = vec![kernel(nt, b == 0, bias_of(s), half)?];
-                let mut writes = Vec::new();
-                if b + 1 == nb {
-                    match (chain.partial, partials) {
-                        (Some(piece), Some(p)) => {
-                            for i in 0..g {
-                                let o = slot(at.o, i * dvt);
-                                let l = slot(at.l, i);
-                                writes.extend(p.writes([piece, i, g], dvt, [o, l])?);
-                            }
-                        }
-                        _ => {
-                            let half = pipelined.then_some(halves[n][nb] as u8);
-                            steps.push(divide.clone().in_half(half));
-                            for (i, &r) in chain.o.iter().enumerate() {
-                                writes.extend(write_row(&out, r, dvt, slot(at.p, i * dvt))?);
-                            }
-                        }
-                    }
-                }
-                if b + 1 == nb && n + units >= chains.len() && parts[unit] != Part::Alone {
-                    writes.extend(restore(tiles[unit], counts[unit]));
-                }
-                whole.extend(job(reads, steps, writes));
-            }
-            share_semaphore_init(&mut whole);
-            lists.push(vec![whole]);
-        }
-        in_rounds(lists, units)
-    };
-    let mut reads = vec![q, fixed.columns, fixed.ones];
-    for s in segments {
-        reads.extend([s.k, s.v]);
-        reads.extend(s.bias.map(|(b, _)| b));
+        sharing
     }
-    let desc = crate::graph::OpDesc::new(
-        "attention_bounded",
-        reads,
-        std::iter::once(&out).chain(partials.map(Partials::tensor)),
-    );
-    Ok(Work { out, jobs, desc })
+}
+
+/// The first column of the tile a block's bias lies in.
+fn bias_tile(b: &Block) -> usize {
+    b.bias[1] / 32 * 32
+}
+
+/// The bias's tile where every row takes one column of it: read, and shared, with the keys it
+/// lies behind. One laid by column is on one GDDR channel, whoever reads it. Where
+/// chains take columns of different tiles it is each unit's own, or fewer would share the keys.
+fn with_keys(one_tile: bool, segments: &[Segment<'_>], b: &Block) -> Option<[usize; 2]> {
+    let one = one_tile && bias_of(&segments[b.segment]) == Bias::One;
+    one.then(|| [b.bias[0], bias_tile(b)])
+}
+
+/// What the jobs of a bounded attention's chains are made from.
+struct ChainJobs<'a> {
+    asked: &'a Bounded<'a>,
+    spread: &'a Spread<'a>,
+    sharing: &'a Sharing<'a>,
+    out: &'a DramTensor,
+    at: &'a Slots,
+    /// [`Bounded::dims`] in tiles.
+    tiles: [usize; 3],
+    g: usize,
+    route: SrcRoute,
+    b_format: u32,
+    /// The queries' reference, which a gather names as its resident `A` and never reads.
+    unread: [[u32; 8]; 2],
+    divide: Step,
+    /// The blocks' kernels so far, by their keys, whether first, their bias and their half.
+    kernels: std::collections::HashMap<(usize, bool, Bias, usize), Step>,
+    /// What each unit has shared so far.
+    counts: Vec<Counts>,
+}
+
+impl ChainJobs<'_> {
+    /// Chain `n`'s job, on `unit`. One job a chain: a linked op's job is cut into lists by itself, and only
+    /// blocks of one list overlap.
+    fn chain(&mut self, n: usize, unit: usize) -> Result<Job> {
+        let sharing = self.sharing;
+        let (chain, nb) = (&sharing.chains[n], sharing.chains[n].blocks.len());
+        let mut whole: Job = Vec::with_capacity(3 * (nb + 1));
+        // The column of its tile that every one-column bias of the chain is.
+        let one = |b: &&Block| bias_of(&self.asked.segments[b.segment]) == Bias::One;
+        let mut cols = chain.blocks.iter().filter(one).map(|b| b.bias[1] % 32);
+        let col = cols.next().unwrap_or(0);
+        if cols.any(|c| c != col) {
+            return Err(error("a chain's blocks masked by different columns"));
+        }
+        for (b, block) in chain.blocks.iter().enumerate() {
+            let half = sharing.halves[n][b];
+            let mut reads = match b {
+                0 => self.first_reads(chain, col)?,
+                _ => Vec::new(),
+            };
+            reads.extend(self.block_reads(block, unit, half)?);
+            let bias = bias_of(&self.asked.segments[block.segment]);
+            let mut steps = vec![self.kernel(block.keys / 32, b == 0, bias, half)?];
+            let mut writes = Vec::new();
+            if b + 1 == nb {
+                match (chain.partial, self.asked.partials) {
+                    (Some(piece), Some(p)) => writes = self.write_sums(piece, p)?,
+                    _ => {
+                        let pipelined = self.spread.pipelined;
+                        let half = pipelined.then_some(sharing.halves[n][nb] as u8);
+                        steps.push(self.divide.clone().in_half(half));
+                        let dvt = self.tiles[2];
+                        for (i, &r) in chain.o.iter().enumerate() {
+                            let from = slot(self.at.p, i * dvt);
+                            writes.extend(write_row(self.out, r, dvt, from)?);
+                        }
+                    }
+                }
+                let last = n + self.spread.units.max(1) >= sharing.chains.len();
+                if last && sharing.parts[unit] != Part::Alone {
+                    writes.extend(restore(self.spread.tiles[unit], self.counts[unit]));
+                }
+            }
+            whole.extend(job(reads, steps, writes));
+        }
+        share_semaphore_init(&mut whole);
+        Ok(whole)
+    }
+
+    /// `B`'s `[n, m]` tiles from `t` at `from`, read to `slot`; `A` is resident, so its
+    /// reference is never read.
+    fn gather(
+        &self,
+        t: &DramTensor,
+        from: [usize; 2],
+        [n, m]: [usize; 2],
+        slot: u64,
+    ) -> Result<[Entry; 5]> {
+        // A bias's one tile of columns may be ragged.
+        let extent = [n * 32, (m * 32).min(t.cols.saturating_sub(from[1]))];
+        let r = block_ref(t, from, extent, "a block's keys, values or bias")?.encode();
+        let b = GatherB {
+            a: self.at.q,
+            b: slot,
+            inner: n,
+            cols: m,
+            flags: self.b_format,
+        };
+        Ok(b.record(self.unread, r))
+    }
+
+    /// What a chain reads once: the constant tiles, `col` the bias's column, and its queries.
+    fn first_reads(&self, chain: &Chain, col: usize) -> Result<Vec<Entry>> {
+        let (fixed, at, kt) = (self.asked.fixed, self.at, self.tiles[0]);
+        let column = |c: usize, slot| read_row(fixed.columns, [0, 32 * c], 1, slot);
+        let mut reads = Vec::new();
+        reads.extend(column(col, at.first)?);
+        let segments = self.asked.segments;
+        if segments.iter().any(|s| bias_of(s) == Bias::Each) {
+            reads.extend(column(FIXED_TILES - 1, at.eye)?);
+        }
+        reads.extend(self.gather(fixed.ones, [0, 0], [1, 1], at.ones_b)?);
+        for (i, &r) in chain.q.iter().enumerate() {
+            reads.extend(read_row(self.asked.q, r, kt, slot(at.q, i * kt))?);
+        }
+        Ok(reads)
+    }
+
+    /// The block's keys, values and bias, read by `unit` into half `half` or taken from the unit that does.
+    fn block_reads(&mut self, block: &Block, unit: usize, half: usize) -> Result<Vec<Entry>> {
+        let s = &self.asked.segments[block.segment];
+        let ([kt, _, dvt], nt, at) = (self.tiles, block.keys / 32, self.at);
+        let bytes = |t: usize| (t * nt) as u64 * self.route.b_slot();
+        let (mut own, mut keyed) = (Vec::new(), Vec::new());
+        let with_keys = with_keys(self.sharing.one_tile, self.asked.segments, block).is_some();
+        if let Some((bias, _)) = s.bias {
+            let to = if with_keys { &mut keyed } else { &mut own };
+            let from = [block.bias[0], bias_tile(block)];
+            to.extend(self.gather(bias, from, [nt, 1], at.k[half] + bytes(kt))?);
+        }
+        keyed.extend(self.gather(s.k, block.k, [nt, kt], at.k[half])?);
+        keyed.extend(self.gather(s.v, block.v, [nt, dvt], at.v[half])?);
+        let slots = [
+            (at.k[half], bytes(kt + usize::from(with_keys))),
+            (at.v[half], bytes(dvt)),
+        ];
+        let (part, count) = (&self.sharing.parts[unit], &mut self.counts[unit]);
+        Ok(shared_reads(part, count, half, own, keyed, &slots))
+    }
+
+    /// The kernel of a block of `keys` tiles of keys, the same for every chain's.
+    fn kernel(&mut self, keys: usize, first: bool, bias: Bias, half: usize) -> Result<Step> {
+        if let Some(k) = self.kernels.get(&(keys, first, bias, half)) {
+            return Ok(Step::clone(k));
+        }
+        let block = BlockOf {
+            tiles: self.tiles,
+            g: self.g,
+            route: self.route,
+            keys,
+            half,
+            first,
+            bias,
+            fidelity: self.asked.fidelity,
+            on: self.spread.on,
+            scale: self.asked.scale.into(),
+        };
+        let programs = block_programs(block, self.at)?;
+        let half_of = self.spread.pipelined.then_some(half as u8);
+        let step = Step::kernel(programs, self.at.init.clone(), half_of);
+        self.kernels.insert((keys, first, bias, half), step.clone());
+        Ok(step)
+    }
+
+    /// Each item's `O` and `L` where piece `piece` leaves them.
+    fn write_sums(&self, piece: usize, to: Partials<'_>) -> Result<Vec<Entry>> {
+        let ([_, _, dvt], g) = (self.tiles, self.g);
+        let mut writes = Vec::new();
+        for i in 0..g {
+            let from = [slot(self.at.o, i * dvt), slot(self.at.l, i)];
+            writes.extend(to.writes([piece, i, g], dvt, from)?);
+        }
+        Ok(writes)
+    }
 }
 
 /// How `blocks` keys' blocks are cut into `pieces` contiguous runs, the longer first.

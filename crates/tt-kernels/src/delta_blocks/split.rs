@@ -15,7 +15,7 @@ use super::raw::{check_raw, fits_raw, plan_raw_slots};
 use super::raw_kernels::{raw_kernels, unpack_one_tile, RAW_A_GPR, RAW_B_GPR, RAW_OUT_GPR};
 use super::{fits, kernels, plan_slots, shape_error, slices, write_rows, BLOCK};
 use crate::job::{read_tiles, write_tiles, Entry};
-use crate::matmul::{Fidelity, SrcRoute};
+use crate::matmul::Arithmetic;
 use crate::memo::{Keep, KeptPrograms};
 use crate::sfpu::kernel as sk;
 use crate::tensor::{DramAlloc, DramTensor, Result, Step, Work};
@@ -193,28 +193,18 @@ fn decay_add_step(
 
 /// The recurrence's kernels for `[kt, vt]`: `W S`, `V'`, the outputs, `Kd^T V'` and
 /// [`decay_add_step`], over [`plan_slots`]' slots.
-fn recurrence_kernels(
-    tiles: [usize; 2],
-    route: SrcRoute,
-    fidelity: Fidelity,
-) -> Result<Arc<Vec<Step>>> {
-    static KEPT: KeptPrograms<([usize; 2], SrcRoute, Fidelity), Arc<Vec<Step>>> =
+fn recurrence_kernels(tiles: [usize; 2], how: Arithmetic) -> Result<Arc<Vec<Step>>> {
+    static KEPT: KeptPrograms<([usize; 2], Arithmetic), Arc<Vec<Step>>> =
         KeptPrograms::new("delta block recurrence kernels");
-    KEPT.get_or_try_build((tiles, route, fidelity), (), |keep, k, ()| {
-        let &(tiles, route, fidelity) = k;
-        build_recurrence(keep, tiles, route, fidelity).map(Arc::new)
+    KEPT.get_or_try_build((tiles, how), (), |keep, &(tiles, how), ()| {
+        build_recurrence(keep, tiles, how).map(Arc::new)
     })
 }
 
-fn build_recurrence(
-    keep: &Keep,
-    tiles: [usize; 2],
-    route: SrcRoute,
-    fidelity: Fidelity,
-) -> Result<Vec<Step>> {
+fn build_recurrence(keep: &Keep, tiles: [usize; 2], how: Arithmetic) -> Result<Vec<Step>> {
     let [kt, vt] = tiles;
     let at = plan_slots(tiles).ok_or_else(|| shape_error("a job does not fit L1"))?;
-    let all = kernels(tiles, route, fidelity)?;
+    let all = kernels(tiles, how)?;
     let [_solve, ws, sub, o, _decay, outer, _add] = &all[..] else {
         return Err(shape_error("not seven kernels a block"));
     };
@@ -280,17 +270,20 @@ pub struct SplitWork {
 /// the next block once this block's last kernel on its slot is done.
 ///
 /// [`delta_blocks_raw`]: super::delta_blocks_raw
-#[allow(clippy::too_many_arguments)]
 pub fn delta_blocks_split(
     alloc: &mut DramAlloc,
     [s, q, k, v, g, beta]: [&DramTensor; 6],
     s_out: Option<&DramTensor>,
     [kh, vh, kd, vd_full]: [usize; 4],
-    route: SrcRoute,
-    fidelity: Fidelity,
+    how: Arithmetic,
     units: usize,
 ) -> Result<SplitWork> {
-    check_raw([s, q, k, v, g, beta], s_out, [kh, vh, kd, vd_full], route)?;
+    check_raw(
+        [s, q, k, v, g, beta],
+        s_out,
+        [kh, vh, kd, vd_full],
+        how.route,
+    )?;
     let split = slices(vh, [kd, vd_full], units.max(1));
     let vd = vd_full / split;
     if !fits_split([kd, vd_full], vd) {
@@ -342,7 +335,7 @@ pub fn delta_blocks_split(
             // A head's blocks in a row: a unit runs one head's programs (its column of `g`), or two.
             let (h, b) = (item / nb, item % nb);
             let u = item * wide_units / items;
-            let steps = raw_kernels([kt, vt_full], (h % 32) as u32, route, fidelity)?;
+            let steps = raw_kernels([kt, vt_full], (h % 32) as u32, how)?;
             let (r0, k_head) = (b * BLOCK, h / groups);
             let mut gather: Vec<Entry> = Vec::new();
             for (t, to, what) in [(q, raw.q_raw, "a block's Q"), (k, raw.k_raw, "a block's K")] {
@@ -397,7 +390,7 @@ pub fn delta_blocks_split(
         }
 
         let wide_planned = crate::l1::take_planned();
-        let steps = recurrence_kernels([kt, vt], route, fidelity);
+        let steps = recurrence_kernels([kt, vt], how);
         let planned = crate::l1::take_planned();
         crate::l1::note_planned(wide_planned);
         let steps = steps?;

@@ -11,7 +11,7 @@ use tt_isa::tile::L1Format;
 use super::raw_kernels::raw_kernels;
 use super::{fits, plan_slots, shape_error, slices, tiles_needed, write_rows, Slots, BLOCK};
 use crate::job::{push_block, read_tiles, write_tiles, Entry, ListNames};
-use crate::matmul::{self, Fidelity, SrcRoute, Staging};
+use crate::matmul::{self, Arithmetic, SrcRoute, Staging};
 use crate::tensor::{DramAlloc, DramTensor, Elem, Result, Work};
 
 static RAW_PROBE_SKIP_DECAY: std::sync::atomic::AtomicBool =
@@ -164,17 +164,20 @@ pub(super) fn check_raw(
 /// - `q`, `k`: `[T, kh * kd]` (`vh % kh == 0`)
 /// - `v`: `[T, vh * vd_full]`
 /// - `g`, `beta`: `[T, vh]` (padding rows already masked to `0.0`)
-#[allow(clippy::too_many_arguments)]
 pub fn delta_blocks_raw(
     alloc: &mut DramAlloc,
     [s, q, k, v, g, beta]: [&DramTensor; 6],
     s_out: Option<&DramTensor>,
     [kh, vh, kd, vd_full]: [usize; 4],
-    route: SrcRoute,
-    fidelity: Fidelity,
+    how: Arithmetic,
     units: usize,
 ) -> Result<(Work, Option<DramTensor>)> {
-    check_raw([s, q, k, v, g, beta], s_out, [kh, vh, kd, vd_full], route)?;
+    check_raw(
+        [s, q, k, v, g, beta],
+        s_out,
+        [kh, vh, kd, vd_full],
+        how.route,
+    )?;
     let t_rows = q.rows;
     let split = slices(vh, [kd, vd_full], units.max(1));
     let vd = vd_full / split;
@@ -199,7 +202,7 @@ pub fn delta_blocks_raw(
             let k_head = h / groups;
             let col = (h % 32) as u32;
             let g_col0 = (h / 32) * 32;
-            let steps = raw_kernels([kt, vt], col, route, fidelity)?;
+            let steps = raw_kernels([kt, vt], col, how)?;
             for sj in 0..split {
                 let c_off = sj * vd;
                 let mut job = Vec::with_capacity(3 * steps.len() * nb);

@@ -19,7 +19,7 @@ const MAX_ROW_WRITES: usize = 128;
 ///
 /// The other ops over L1 (`attention_bounded`, `chosen_attention`, `delta_rule`, `delta_blocks`) each
 /// have slots of their own: what they hold, for how long and at which alignment is the op's, and a
-/// plan's `fits` is about them. What the ops do share is in `job`.
+/// plan's `fits` is about them. What the ops do share is in `job` and `laid`.
 #[derive(Copy, Clone, Debug)]
 pub(super) struct Slots {
     pub(super) q: u64,

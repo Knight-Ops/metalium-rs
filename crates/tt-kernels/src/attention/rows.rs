@@ -2,7 +2,7 @@
 
 use tt_isa::dm::{op, record, TILE_DATA};
 
-use super::kernels::kernels;
+use super::kernels::{kernels, JobOf};
 use super::plan::{
     deal, fits_with, gather_entries, items_per_job, job_units, kv_format, kv_route, plan_slots,
     Slots,
@@ -290,16 +290,18 @@ impl JobsOf<'_> {
         let g = heads.len();
         let at = plan_slots(tiles, g, route.b_slot(), softmax)
             .ok_or_else(|| shape_error("the job does not fit L1"))?;
-        let steps = kernels(
+        let steps = kernels(JobOf {
             tiles,
-            g,
-            m,
-            asked.scale,
-            route,
-            asked.how.fidelity,
+            heads: g,
+            rows: m,
+            scale: asked.scale.into(),
+            how: Arithmetic {
+                route,
+                fidelity: asked.how.fidelity,
+            },
             unpack_b,
             softmax,
-        )?;
+        })?;
         let rq = q.tensor_ref().encode();
         let mut gather = Vec::with_capacity(gather_entries(g, m, kt));
         let mut values = Vec::with_capacity(5 * g);

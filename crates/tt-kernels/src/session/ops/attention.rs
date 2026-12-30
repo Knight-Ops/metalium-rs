@@ -117,19 +117,18 @@ impl<T: Transport> Session<T> {
         let work = items.len() * (d / 32 + dv / 32) * lb.div_ceil(32);
         let units = self.spread_for(work).min(items.len()).max(1);
         let work = self.dram_state().and_then(|s| {
-            crate::attention::attention_partials(
-                &mut s.alloc,
-                Operands { q, k, v, mask },
+            let asked = crate::attention::Partials {
+                of: Operands { q, k, v, mask },
                 bias,
                 items,
                 index,
                 dims,
-                layout,
+                heads: layout,
                 rows,
                 scale,
                 fidelity,
-                units,
-            )
+            };
+            crate::attention::attention_partials(&mut s.alloc, &asked, units)
         });
         let out = self.execute_on(work?, units, budget)?;
         out.set_pad(tensor::Pad::Undefined);
@@ -262,6 +261,11 @@ impl<T: Transport> Session<T> {
                 crate::attention::online_partial_cols(dv),
             )?),
         };
+        let heads = crate::attention::OnlineHeads {
+            dims,
+            scale,
+            fidelity,
+        };
         let result = (|| {
             let work = self.dram_state().and_then(|s| {
                 crate::attention::attention_online(
@@ -269,10 +273,8 @@ impl<T: Transport> Session<T> {
                     Operands { q, k, v, mask },
                     &chains,
                     partials.as_ref(),
-                    dims,
+                    &heads,
                     rows,
-                    scale,
-                    fidelity,
                     units,
                 )
             });
@@ -285,9 +287,7 @@ impl<T: Transport> Session<T> {
                     &merges,
                     g,
                     k.elem,
-                    dims,
-                    scale,
-                    fidelity,
+                    &heads,
                     merge_units,
                 )
                 .and_then(|(jobs, desc)| self.submit_jobs_on(jobs, desc, merge_units, budget));
@@ -382,27 +382,29 @@ impl<T: Transport> Session<T> {
                 columns: &columns,
                 ones: &ones,
             };
-            let work = self.dram_state().and_then(|s| {
-                bounded::attention_bounded(
-                    &mut s.alloc,
-                    q,
-                    segments,
-                    chains,
-                    fixed,
-                    partials.as_ref().map(|t| match beside {
-                        true => bounded::Partials::Beside(t, pieces),
-                        false => bounded::Partials::Rows(t),
-                    }),
-                    dims,
-                    out_dims,
-                    scale,
-                    fidelity,
-                    units,
-                    pipelined,
-                    &tiles,
-                    on,
-                )
-            });
+            let asked = bounded::Bounded {
+                q,
+                segments,
+                chains,
+                fixed,
+                partials: partials.as_ref().map(|t| match beside {
+                    true => bounded::Partials::Beside(t, pieces),
+                    false => bounded::Partials::Rows(t),
+                }),
+                dims,
+                out_dims,
+                scale,
+                fidelity,
+            };
+            let spread = bounded::Spread {
+                units,
+                pipelined,
+                tiles: &tiles,
+                on,
+            };
+            let work = self
+                .dram_state()
+                .and_then(|s| bounded::attention_bounded(&mut s.alloc, &asked, &spread));
             let out = self.execute_on(work?, units, budget)?;
             if let Some(p) = partials.as_ref().filter(|_| beside) {
                 if let Err(e) = self.merge_beside(p, &out, &merges, dv, budget) {

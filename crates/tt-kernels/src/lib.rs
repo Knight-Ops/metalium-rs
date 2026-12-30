@@ -48,6 +48,7 @@ pub mod index;
 mod job;
 pub mod kind;
 pub mod l1;
+mod laid;
 pub mod lease;
 pub mod link;
 pub mod loops;

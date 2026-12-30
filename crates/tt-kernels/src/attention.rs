@@ -40,11 +40,12 @@ mod rows;
 
 pub use online::{
     attention_online, attention_online_merge, online_fits, online_merges, online_partial_cols,
-    probe_attn_trim_wrong, probe_online_merge_drop_last, OnlineChain, OnlineMerge,
+    probe_attn_trim_wrong, probe_online_merge_drop_last, OnlineChain, OnlineHeads, OnlineMerge,
+    TrimFault,
 };
 pub use partials::{
     attention_partials, partials_row_mask, probe_partials_last, probe_partials_rounds, BlockItem,
-    PARTIALS_EXTRA, PARTIALS_MAX_ROUNDS,
+    Partials, PARTIALS_EXTRA, PARTIALS_MAX_ROUNDS,
 };
 pub use plan::{fits, fits_as, fits_with, items_per_job, job_units};
 pub(crate) use plan::{kv_format, kv_route};

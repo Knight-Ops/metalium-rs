@@ -2,7 +2,7 @@
 
 use tt_isa::dm::record;
 
-use super::kernels::kernels;
+use super::kernels::{kernels, JobOf};
 use super::plan::{fits_with, gathers_of_a_block, kv_format, kv_route, plan_slots, Slots};
 use super::{shape_error, Operands, Softmax};
 use crate::job::{
@@ -30,6 +30,25 @@ pub struct BlockItem {
     pub o: usize,
     pub row: usize,
     pub block: Option<u32>,
+}
+
+/// What [`attention_partials`] is asked for: `items`, each a job's rows against one block of keys.
+#[derive(Copy, Clone)]
+pub struct Partials<'a> {
+    pub of: Operands<'a>,
+    /// `[q rows, l]`, row for row with the queries.
+    pub bias: &'a DramTensor,
+    pub items: &'a [BlockItem],
+    /// The tensor that names the items' blocks ([`BlockItem::block`]) and the blocks it may name.
+    pub index: Option<(&'a DramTensor, usize)>,
+    /// `[m, d, lb, dv]`: a job's query rows, their width, a block's keys and its values' width.
+    pub dims: [usize; 4],
+    /// `[t, stride]`: a head's query rows, and how far apart two heads' are in the result.
+    pub heads: [usize; 2],
+    /// The result's rows.
+    pub rows: usize,
+    pub scale: f32,
+    pub fidelity: Fidelity,
 }
 
 /// The columns of an [`attention_partials`] result past `dv`: the block's maximum `m` at column
@@ -159,24 +178,23 @@ pub fn probe_partials_rounds(rounds: Option<usize>) {
 /// part, under the same refusals as [`attention_rows`]' bias and sinks.
 ///
 /// [`attention_rows`]: super::attention_rows
-#[allow(clippy::too_many_arguments)]
 pub fn attention_partials(
     alloc: &mut DramAlloc,
-    of: Operands<'_>,
-    bias: &DramTensor,
-    items: &[BlockItem],
-    index: Option<(&DramTensor, usize)>,
-    [m, d, lb, dv]: [usize; 4],
-    [t, stride]: [usize; 2],
-    rows: usize,
-    scale: f32,
-    fidelity: Fidelity,
+    asked: &Partials<'_>,
     units: usize,
 ) -> Result<Work> {
+    let &Partials {
+        of,
+        bias,
+        items,
+        index,
+        dims: [m, d, lb, dv],
+        ..
+    } = asked;
     let Operands { q, k, v, mask } = of;
     // A job a whole tile row: its rows on a tile in the queries, the bias, the mask and the result.
     let tiled = m == 32
-        && t % 32 == 0
+        && asked.heads[0] % 32 == 0
         && items
             .iter()
             .all(|i| i.q[0] % 32 == 0 && i.o % 32 == 0 && (mask.rows == 1 || i.row % 32 == 0));
@@ -189,78 +207,22 @@ pub fn attention_partials(
     let route = kv_route(k.elem)
         .ok_or_else(|| shape_error(format!("keys and values of {:?}: F32 or BF16", k.elem)))?;
     let b_format = kv_format(route).map_err(shape_error)?;
-    let l = mask.cols;
-    if items.is_empty()
-        || t == 0
-        || (m % t != 0 && t % m != 0)
-        || (mask.rows != 1 && mask.rows % t != 0)
-        || [bias.rows, bias.cols] != [q.rows, l]
-        || !fits_with([m, d, lb, dv], 0, k.elem, softmax)
-    {
-        return Err(shape_error(format!(
-            "{} blocks of [{m}, {d}] rows over {lb} of {l} keys ({t} a head), a [{}, {}] bias",
-            items.len(),
-            bias.rows,
-            bias.cols
-        )));
-    }
+    check_items(asked, softmax)?;
     let [kt, nt, dvt] = [d / 32, lb / 32, dv / 32];
-    let heads = [t, stride];
-    if let Some((ix, _)) = index {
-        ix.expect("an attention's block index", Elem::I32)?;
-    }
-    for item in items {
-        let bad_q = item.q[1] != 0 || item.q[0] + m > q.rows;
-        let bad_c = item.c0 % 32 != 0 || item.c0 + lb > l;
-        let bad_o = (0..m).any(|r| out_row(item, heads, r) >= rows);
-        // A job of fewer rows than a head's lies inside one head (its result rows one run).
-        let bad_r = (m < t && item.o % t + m > t) || item.row >= mask.rows;
-        // A block the card chooses: register `0..32` of an I32 index, from row 0 of a position-major
-        // cache whose `bound` blocks all lie in its tensors.
-        let bad_i = item.block.is_some_and(|r| match index {
-            Some((ix, bound)) => {
-                r >= 32
-                    || r as usize >= ix.cols
-                    || bound == 0
-                    || lb % 32 != 0
-                    || item.k[0] % 32 != 0
-                    || item.v[0] % 32 != 0
-                    || item.k[0] + bound * lb > k.rows
-                    || item.v[0] + bound * lb > v.rows
-            }
-            None => true,
-        });
-        if bad_q || bad_c || bad_o || bad_r || bad_i {
-            return Err(shape_error(format!("block {item:?}")));
-        }
-    }
-    let mut written: Vec<usize> = items
-        .iter()
-        .flat_map(|item| (0..m).map(move |r| out_row(item, heads, r)))
-        .collect();
-    written.sort_unstable();
-    if written.windows(2).any(|w| w[0] == w[1]) {
-        return Err(shape_error("two blocks' rows written to one row"));
-    }
-    let out = DramTensor::alloc(alloc, rows, dv + PARTIALS_EXTRA)?;
-    let steps = kernels(
-        [kt, nt, dvt],
-        1,
-        partials_rows(m),
-        scale,
-        route,
-        fidelity,
-        true,
+    let out = DramTensor::alloc(alloc, asked.rows, dv + PARTIALS_EXTRA)?;
+    let steps = kernels(JobOf {
+        tiles: [kt, nt, dvt],
+        heads: 1,
+        rows: partials_rows(m),
+        scale: asked.scale.into(),
+        how: (route, asked.fidelity).into(),
+        unpack_b: true,
         softmax,
-    )?;
+    })?;
     let at = plan_slots([kt, nt, dvt], 1, route.b_slot(), softmax)
         .ok_or_else(|| shape_error("the job does not fit L1"))?;
     let round = Round {
-        of,
-        bias,
-        index,
-        dims: [m, d, lb, dv],
-        heads,
+        asked,
         tiled,
         row_mask,
         b_format,
@@ -306,6 +268,73 @@ pub fn attention_partials(
     })
 }
 
+/// Whether [`attention_partials`] can run what is asked: every item inside its operands and the result, and
+/// no two writing one row.
+fn check_items(asked: &Partials<'_>, softmax: Softmax) -> Result<()> {
+    let &Partials {
+        of: Operands { q, k, v, mask },
+        bias,
+        items,
+        index,
+        dims: [m, d, lb, dv],
+        heads: heads @ [t, _],
+        rows,
+        ..
+    } = asked;
+    let l = mask.cols;
+    if items.is_empty()
+        || t == 0
+        || (m % t != 0 && t % m != 0)
+        || (mask.rows != 1 && mask.rows % t != 0)
+        || [bias.rows, bias.cols] != [q.rows, l]
+        || !fits_with([m, d, lb, dv], 0, k.elem, softmax)
+    {
+        return Err(shape_error(format!(
+            "{} blocks of [{m}, {d}] rows over {lb} of {l} keys ({t} a head), a [{}, {}] bias",
+            items.len(),
+            bias.rows,
+            bias.cols
+        )));
+    }
+    if let Some((ix, _)) = index {
+        ix.expect("an attention's block index", Elem::I32)?;
+    }
+    for item in items {
+        let bad_q = item.q[1] != 0 || item.q[0] + m > q.rows;
+        let bad_c = item.c0 % 32 != 0 || item.c0 + lb > l;
+        let bad_o = (0..m).any(|r| out_row(item, heads, r) >= rows);
+        // A job of fewer rows than a head's lies inside one head (its result rows one run).
+        let bad_r = (m < t && item.o % t + m > t) || item.row >= mask.rows;
+        // A block the card chooses: register `0..32` of an I32 index, from row 0 of a position-major
+        // cache whose `bound` blocks all lie in its tensors.
+        let bad_i = item.block.is_some_and(|r| match index {
+            Some((ix, bound)) => {
+                r >= 32
+                    || r as usize >= ix.cols
+                    || bound == 0
+                    || lb % 32 != 0
+                    || item.k[0] % 32 != 0
+                    || item.v[0] % 32 != 0
+                    || item.k[0] + bound * lb > k.rows
+                    || item.v[0] + bound * lb > v.rows
+            }
+            None => true,
+        });
+        if bad_q || bad_c || bad_o || bad_r || bad_i {
+            return Err(shape_error(format!("block {item:?}")));
+        }
+    }
+    let mut written: Vec<usize> = items
+        .iter()
+        .flat_map(|item| (0..m).map(move |r| out_row(item, heads, r)))
+        .collect();
+    written.sort_unstable();
+    if written.windows(2).any(|w| w[0] == w[1]) {
+        return Err(shape_error("two blocks' rows written to one row"));
+    }
+    Ok(())
+}
+
 const LISTS: ListNames = ListNames {
     reads: "attention partials gather",
     writes: "attention partials scatter",
@@ -318,12 +347,7 @@ fn out_row(item: &BlockItem, [t, stride]: [usize; 2], r: usize) -> usize {
 
 /// What a round of a job (one item's reads, kernels and writes) has in common with every other.
 struct Round<'a> {
-    of: Operands<'a>,
-    bias: &'a DramTensor,
-    index: Option<(&'a DramTensor, usize)>,
-    /// `[m, d, lb, dv]` and `[t, stride]`: [`attention_partials`]'.
-    dims: [usize; 4],
-    heads: [usize; 2],
+    asked: &'a Partials<'a>,
     /// [`Softmax::BiasPartials`]'.
     tiled: bool,
     row_mask: bool,
@@ -335,9 +359,9 @@ impl Round<'_> {
     /// The query rows, the block's bias rows and its mask, into rows `0..m` of their slots: the tiles of a
     /// whole tile row, or each row's face rows.
     fn gather_rows(&self, gather: &mut Vec<Entry>, item: &BlockItem) -> Result<()> {
-        let &Round { bias, at, .. } = self;
-        let Operands { q, mask, .. } = self.of;
-        let [m, d, lb, _] = self.dims;
+        let (bias, at) = (self.asked.bias, &self.at);
+        let Operands { q, mask, .. } = self.asked.of;
+        let [m, d, lb, _] = self.asked.dims;
         let (row, c0) = (item.q[0], item.c0);
         if self.tiled {
             let (tile_row, block) = ([32, d], [32, lb]);
@@ -388,16 +412,13 @@ impl Round<'_> {
 
     /// The block's keys and values: `B` of the two products.
     fn gather_block(&self, gather: &mut Vec<Entry>, item: &BlockItem) -> Result<()> {
-        let &Round {
-            of: Operands { q, k, v, .. },
-            dims: [_, d, lb, dv],
-            ..
-        } = self;
+        let Operands { q, k, v, .. } = self.asked.of;
+        let [_, d, lb, dv] = self.asked.dims;
         // Chosen by the card, the references start at the head's block 0 (its tile row taken
         // into the bases): the record moves them down by whole blocks from there.
         let (rk, rv) = match item.block {
             Some(_) => {
-                let blocks = bound_of(self.index) * lb;
+                let blocks = bound_of(self.asked.index) * lb;
                 (
                     rebased_ref(k, item.k, [blocks, d], "a head's keys")?,
                     rebased_ref(v, item.v, [blocks, dv], "a head's values")?,
@@ -415,7 +436,7 @@ impl Round<'_> {
             q.tensor_ref().encode(),
             [rk.encode(), rv.encode()],
         );
-        let (Some(r), Some((ix, bound))) = (item.block, self.index) else {
+        let (Some(r), Some((ix, bound))) = (item.block, self.asked.index) else {
             gather.extend(records.into_iter().flatten());
             return Ok(());
         };
@@ -447,7 +468,7 @@ impl Round<'_> {
     /// tiles: column 0 is the value, every column of the row holds it).
     fn writes(&self, item: &BlockItem, out: &DramTensor) -> Result<Vec<Entry>> {
         let at = &self.at;
-        let [m, _, _, dv] = self.dims;
+        let [m, _, _, dv] = self.asked.dims;
         let dvt = dv / 32;
         let mut writes = Vec::with_capacity(if self.tiled { 9 } else { 2 * m * (dvt + 2) });
         if self.tiled {
@@ -459,7 +480,7 @@ impl Round<'_> {
             return Ok(writes);
         }
         for r in 0..m {
-            let or = out_row(item, self.heads, r);
+            let or = out_row(item, self.asked.heads, r);
             let sources = (0..dvt)
                 .map(|j| (slot(at.o, j), j, 2))
                 .chain([(at.max, dvt, 1), (at.sum, dvt + 1, 1)]);

@@ -50,7 +50,8 @@ use tt_isa::dm::{TILE_DATA, TILE_SLOT};
 use tt_isa::tile::L1Format;
 
 use crate::job::{push_block, read_tiles, slot, write_tiles, Entry, ListNames};
-use crate::matmul::{self, Fidelity, OutputTile, SrcRoute, Staging};
+use crate::laid::{self, Elementwise, TakesB};
+use crate::matmul::{self, Arithmetic, KernelForm, OutputTile, SrcRoute, Staging};
 use crate::memo::{Keep, KeptPrograms};
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::Broadcast;
@@ -181,65 +182,26 @@ pub fn fits([kd, vd]: [usize; 2]) -> bool {
 
 /// A job's kernels: they name only L1 addresses, so every head of every call with the
 /// same tiles, route and fidelity shares them.
-fn kernels(tiles: [usize; 2], route: SrcRoute, fidelity: Fidelity) -> Result<Arc<Vec<Step>>> {
-    static KEPT: KeptPrograms<([usize; 2], SrcRoute, Fidelity), Arc<Vec<Step>>> =
+fn kernels(tiles: [usize; 2], how: Arithmetic) -> Result<Arc<Vec<Step>>> {
+    static KEPT: KeptPrograms<([usize; 2], Arithmetic), Arc<Vec<Step>>> =
         KeptPrograms::new("delta block kernels");
-    KEPT.get_or_try_build((tiles, route, fidelity), (), |keep, k, ()| {
-        let &(tiles, route, fidelity) = k;
-        build_kernels(keep, tiles, route, fidelity).map(Arc::new)
+    KEPT.get_or_try_build((tiles, how), (), |keep, &(tiles, how), ()| {
+        build_kernels(keep, tiles, how).map(Arc::new)
     })
 }
 
-fn build_kernels(
-    keep: &Keep,
-    [kt, vt]: [usize; 2],
-    route: SrcRoute,
-    fidelity: Fidelity,
-) -> Result<Vec<Step>> {
+fn build_kernels(keep: &Keep, [kt, vt]: [usize; 2], how: Arithmetic) -> Result<Vec<Step>> {
     let at = plan_slots([kt, vt]).ok_or_else(|| shape_error("a job does not fit L1"))?;
     // The job's slots, up to its last: what the op reaches in `DATA` (as `delta_rule` notes its
     // own, so a busy unit's weight prefetch lands above them).
     crate::l1::note_planned_top(
         crate::l1::arena().base + tiles_needed([kt, vt]) as u64 * TILE_SLOT,
     );
-    let fmts = route.src_formats();
     let matmul_step = |outputs: Vec<OutputTile>, shape: [usize; 3]| {
-        let layout =
-            matmul::plan_layout_in(shape, L1Format::Fp32, Staging::Slots).map_err(shape_error)?;
-        let (roles, mop) = matmul::matmul_kernel_with(
-            &outputs,
-            layout.sems,
-            fmts,
-            fidelity,
-            false,
-            matmul::KernelForm::PLAIN,
-        );
-        Ok::<_, TensorError>(Step::Kernel {
-            programs: keep.plain(roles),
-            init: layout.init,
-            mop: Box::new(mop),
-            half: None,
-        })
+        laid::product(keep, &outputs, shape, how, KernelForm::PLAIN).map_err(shape_error)
     };
-    // An element-wise kind over `tiles` whole tiles: `a`, then `b` (one column tile held once
-    // where `bcast` is `Col`).
     let sfpu_on = |kind: u32, bcast: Broadcast, tiles: usize, a: u64, b: u64, out: u64| {
-        let (operands, code) = crate::sfpu::ops::code_for_rows(kind, [0.0, 0.0], bcast, 32)
-            .ok_or_else(|| shape_error(format!("no program for kind {kind:#x}")))?;
-        let planned = sk::plan_layout(tiles, operands).map_err(shape_error)?;
-        let layout = sk::Layout {
-            tiles,
-            a_at: a,
-            b_at: Some(b),
-            b_once: bcast == Broadcast::Col,
-            b_per: None,
-            c_at: None,
-            out_at: out,
-            sems: planned.sems,
-            init: planned.init,
-        };
-        let programs = keep.programs(sk::roles_code(&layout, operands, &code));
-        Ok::<_, TensorError>(Step::kernel(programs, layout.init, None))
+        laid::binary(keep, kind, bcast, tiles, [a, b, out]).map_err(shape_error)
     };
     // A row of `kt` tiles at `row` times the state, tile column `j`: its `K` pairs in order.
     let row_by_state = |row: u64, j: usize| -> Vec<(u64, u64)> {
@@ -296,21 +258,17 @@ fn build_kernels(
     // `(I + A) [W | U] = R`: each of the `kt + vt` right-hand side tiles solved against the one
     // `A` tile, into `W`'s and `U`'s slots (one run).
     let tiles = kt + vt;
-    let planned = sk::plan_layout(tiles, sk::Operands::Binary).map_err(shape_error)?;
-    let layout = sk::Layout {
+    let solve = Elementwise {
+        operands: sk::Operands::Binary,
+        code: crate::code::Code::plain(crate::sfpu::solve::program()),
         tiles,
-        a_at: at.r,
-        b_at: Some(at.a),
-        b_once: true,
-        b_per: None,
-        c_at: None,
-        out_at: at.w,
-        sems: planned.sems,
-        init: planned.init,
+        a: at.r,
+        b: Some(at.a),
+        c: None,
+        out: at.w,
+        takes_b: TakesB::One,
     };
-    let code = crate::code::Code::plain(crate::sfpu::solve::program());
-    let programs = keep.programs(sk::roles_code(&layout, sk::Operands::Binary, &code));
-    let solve = Step::kernel(programs, layout.init, None);
+    let solve = solve.step(keep, None).map_err(shape_error)?;
     Ok(vec![solve, ws, sub, o, decay, outer, add])
 }
 
@@ -382,7 +340,6 @@ fn write_rows(
 /// head's state into `s_out` where given (`s` itself, in place), else into a new tensor of `s`'s
 /// shape, returned beside the work. Every operand F32 (`[s, w, u, qg, p, kdt, gamma, a]`); `dims` is `[kd, vd]`, `vd` a
 /// job's columns (the state's own width, or a slice of it), [`fits`]. Each item a job.
-#[allow(clippy::too_many_arguments)]
 pub fn delta_blocks(
     alloc: &mut DramAlloc,
     [s, w, u, qg, p, kdt, gamma, a]: [&DramTensor; 8],
@@ -390,8 +347,7 @@ pub fn delta_blocks(
     items: &[Item],
     [out_rows, out_cols]: [usize; 2],
     [kd, vd]: [usize; 2],
-    route: SrcRoute,
-    fidelity: Fidelity,
+    how: Arithmetic,
 ) -> Result<(Work, Option<DramTensor>)> {
     if let Some(t) = s_out {
         t.expect("the delta rule's state written", Elem::F32)?;
@@ -414,8 +370,8 @@ pub fn delta_blocks(
     ] {
         t.expect(&format!("the delta rule's {what}"), Elem::F32)?;
     }
-    if route != SrcRoute::Tf32FromFp32 {
-        return Err(shape_error(format!("route {route:?}")));
+    if how.route != SrcRoute::Tf32FromFp32 {
+        return Err(shape_error(format!("route {:?}", how.route)));
     }
     if !fits([kd, vd]) {
         return Err(shape_error(format!("a [{kd}, {vd}] state")));
@@ -452,7 +408,7 @@ pub fn delta_blocks(
     };
     let s_out = s_out.or(fresh.as_ref()).expect("a state to write");
     let jobs = {
-        let steps = kernels([kt, vt], route, fidelity)?;
+        let steps = kernels([kt, vt], how)?;
         let mut jobs = Vec::with_capacity(items.len());
         for it in items {
             let blocks = it.blocks.len();
