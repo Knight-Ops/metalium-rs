@@ -258,7 +258,7 @@ opt-in. Judge it on the largest model in scope, not on the test model.
 | X3 | **Grid distribution** of parallel dimensions | Yes; never a reduction split | Default, over any measure of work |
 | X4 | **Operand reuse across cores**: a few units read, the others pull or are sent the strip | Yes | `A` pulled where a measurement gains; multicast is opt-in (H1, D5) |
 | X5a | **Register fusion**: a prologue or epilogue in `Dst` | Yes, by the rounding rule below | Compound SFPU kinds and element-wise graphs, gated against their composition. H10 for epilogues |
-| X5b | **L1 fusion** of a producer and consumer on one core | Same rule | `Requirements::fuse` exists; ops with chained jobs use the idea by hand |
+| X5b | **L1 fusion** of a producer and consumer on one core | Same rule | By hand, in the ops with chained jobs |
 | X5c | **Cross-core fusion**: a producer writes its consumer's L1 | Yes | Residency, in captures |
 | X6 | **Barriers become channel edges**: a unit starts when its own inputs are ready | Yes (S1) | Edge credits lost and were deleted (H4). Pruned, sparse and split-phase barriers are the default |
 | X7 | **Spatial pipelining**: ops on disjoint core sets, linked by channels | Yes (S1) | Killed for batch-1 decode (H5) |

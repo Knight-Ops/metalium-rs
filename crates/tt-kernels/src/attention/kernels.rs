@@ -9,6 +9,7 @@ use super::online::{online_trim, OnlineTrim, ONLINE_STEPS};
 use super::plan::{bytes_needed, plan_slots};
 use super::{shape_error, Softmax};
 use crate::matmul::{self, Fidelity, LiveRows, OutputTile, SrcRoute, Staging};
+use crate::memo::PlannedMemo;
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::{kind_sfpu, Broadcast};
 use crate::sfpu::reduce::{self, ReduceOp};
@@ -28,8 +29,6 @@ pub(super) fn kernels(
     unpack_b: bool,
     softmax: Softmax,
 ) -> Result<Arc<Vec<Step>>> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
     type Key = (
         [usize; 3],
         usize,
@@ -38,14 +37,10 @@ pub(super) fn kernels(
         SrcRoute,
         Fidelity,
         bool,
-        u64,
         Softmax,
         OnlineTrim,
     );
-    // Each job's steps with what their plans reached and needed, noted again on every hit
-    // (`crate::l1::note_planned`); by the arena's end too, where they were planned.
-    type Built = (Arc<Vec<Step>>, crate::l1::Planned);
-    static MEMO: OnceLock<Mutex<HashMap<Key, Built>>> = OnceLock::new();
+    static MEMO: PlannedMemo<Key, Arc<Vec<Step>>> = PlannedMemo::new("attention kernels");
     let key = (
         tiles,
         g,
@@ -54,25 +49,12 @@ pub(super) fn kernels(
         route,
         fidelity,
         unpack_b,
-        crate::l1::arena().end,
         softmax,
         online_trim(scale),
     );
-    let memo = MEMO.get_or_init(Default::default);
-    if let Some((k, p)) = memo.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
-        crate::l1::note_planned(*p);
-        return Ok(k.clone());
-    }
-    let before = crate::l1::take_planned();
-    let built = build_kernels(tiles, g, rows, scale, route, fidelity, unpack_b, softmax);
-    let p = crate::l1::take_planned();
-    crate::l1::note_planned(before);
-    crate::l1::note_planned(p);
-    let built = Arc::new(built?);
-    memo.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(key, (built.clone(), p));
-    Ok(built)
+    MEMO.get_or_try_build(key, || {
+        build_kernels(tiles, g, rows, scale, route, fidelity, unpack_b, softmax).map(Arc::new)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -110,8 +92,11 @@ fn build_kernels(
             fmts,
             fidelity,
             false,
-            b_transposed,
-            live,
+            matmul::KernelForm {
+                b_transposed,
+                live,
+                ..matmul::KernelForm::PLAIN
+            },
         );
         Ok::<_, TensorError>(Step::Kernel {
             roles: Arc::new(roles),

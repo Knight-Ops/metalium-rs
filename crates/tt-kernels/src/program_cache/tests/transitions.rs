@@ -186,7 +186,7 @@ fn a_fingerprint_is_the_contents_not_the_path() {
     let changes: [(&str, Change); 16] = [
         ("region", |c| c.region.end += 16),
         ("free", |c| {
-            c.free.insert(c.region.end, 16);
+            c.free.release(c.region.end, 16);
         }),
         ("fenced", |c| c.fenced.push((c.region.base, 16))),
         ("clears", |c| c.clears += 1),

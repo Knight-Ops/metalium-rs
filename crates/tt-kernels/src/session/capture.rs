@@ -120,9 +120,12 @@ impl<T: Transport> Session<T> {
                         if roles[role].is_empty() {
                             continue;
                         }
-                        let (words, _, hash) =
+                        let stored =
                             stored_program(roles, &seg.kernel_loops[index], role, self.ttinsn)?;
-                        let address = match self.units[u].programs.place_hashed(&words, hash) {
+                        let address = match self.units[u]
+                            .programs
+                            .place_hashed(&stored.words, stored.hash)
+                        {
                             Ok(crate::program_cache::Placed::Hit(address)) => address,
                             _ => {
                                 return Err(TensorError::Shape(

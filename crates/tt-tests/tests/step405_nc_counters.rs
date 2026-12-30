@@ -88,15 +88,7 @@ fn product_at<T: tt_device::Transport>(s: &mut Session<T>, k: usize, fidelity: F
     let a = s.upload(&values(64 * k, 3), 64, k).unwrap();
     let b = s.upload(&values(k * 96, 4), k, 96).unwrap();
     let out = s
-        .matmul_dram(
-            &a,
-            false,
-            &b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            fidelity,
-            BUDGET * 40,
-        )
+        .matmul_dram(&a, &b, (SrcRoute::Tf32FromFp32, fidelity), BUDGET * 40)
         .unwrap();
     s.sync().unwrap();
     for t in [a, b, out] {

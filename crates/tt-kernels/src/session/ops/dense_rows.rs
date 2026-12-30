@@ -2,8 +2,8 @@
 
 use tt_device::Transport;
 
-use crate::matmul::{Fidelity, SrcRoute};
 use crate::session::{Session, RESET_BUDGET};
+use crate::tensor::Arithmetic;
 use crate::tensor::{self, DramTensor, TensorError};
 
 impl<T: Transport> Session<T> {
@@ -77,24 +77,21 @@ impl<T: Transport> Session<T> {
     /// form ([`Session::rows_to_dense`]) by the units that wrote them: in a trace, with no barrier
     /// between (a row-parallel product's partial as one exchange moves it,
     /// `docs/guide/multi-card.md`). `into` keeps the row form.
-    #[allow(clippy::too_many_arguments)]
     pub fn matmul_dram_half_dense(
         &mut self,
         a: &DramTensor,
         k0: usize,
         half: &DramTensor,
-        route: SrcRoute,
-        fidelity: Fidelity,
+        how: impl Into<Arithmetic>,
         budget: u64,
-        into: &DramTensor,
-        dense: &DramTensor,
+        [into, dense]: [&DramTensor; 2],
     ) -> Result<(), TensorError> {
         // Checked before the product runs: a refusal leaves nothing half done.
         tensor::rows_to_dense_jobs(into, dense, 1)?;
         // Passed down this product's own call, never left on the session: a product the session
         // measures first (a block's candidates, timed in traces of their own) must not take it.
         self.last_dense_dealt = None;
-        self.matmul_dram_half_with(a, k0, half, route, fidelity, budget, into, Some(dense))?;
+        self.half_product_into((a, k0), half, how.into(), budget, into, Some(dense))?;
         // A path that built no jobs here packed nothing: packed on its own deal.
         if self.last_dense_dealt.is_none() {
             self.rows_to_dense(into, dense)?;

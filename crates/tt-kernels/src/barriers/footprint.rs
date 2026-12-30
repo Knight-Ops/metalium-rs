@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tt_isa::dm::op;
 
+use crate::parallel::{cores, par_shares, threads_for, OPS_A_THREAD};
 use crate::trace::Capture;
 
 use super::access::{accesses, route_multicasts, Access, Space};
@@ -266,25 +267,11 @@ pub(super) fn build_tracked_segments(feet: &[BTreeMap<u16, Vec<Access>>]) -> Vec
         }
         by_space
     };
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(feet.len() / 64)
-        .max(1);
+    let threads = threads_for(feet.len(), OPS_A_THREAD);
     if threads == 1 {
         return collect_chunk(feet);
     }
-    let parts: Vec<Vec<Vec<(u64, u64)>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|t| {
-                let share = &feet[t * feet.len() / threads..(t + 1) * feet.len() / threads];
-                scope.spawn(move || collect_chunk(share))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("a segment thread"))
-            .collect()
-    });
+    let parts = par_shares(feet.len(), threads, |share| collect_chunk(&feet[share]));
     let mut by_space: Vec<Vec<(u64, u64)>> = vec![Vec::new(); MAX_SPACES];
     for part in parts {
         for (s, ranges) in part.into_iter().enumerate() {
@@ -299,9 +286,7 @@ pub(super) fn build_tracked_segments(feet: &[BTreeMap<u16, Vec<Access>>]) -> Vec
             merge_intervals(&mut by_space[s]);
         }
     } else {
-        let work_threads = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(active.len());
+        let work_threads = cores().min(active.len());
         let mut taken: Vec<(usize, Vec<(u64, u64)>)> = active
             .into_iter()
             .map(|s| (s, std::mem::take(&mut by_space[s])))

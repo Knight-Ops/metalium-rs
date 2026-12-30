@@ -84,16 +84,8 @@ fn host_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
 }
 
 fn mm<T: tt_device::Transport>(s: &mut Session<T>, a: &DramTensor, b: &DramTensor) -> DramTensor {
-    s.matmul_dram(
-        a,
-        false,
-        b,
-        false,
-        SrcRoute::Tf32FromFp32,
-        Fidelity::HiFi4,
-        BUDGET,
-    )
-    .unwrap()
+    s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
+        .unwrap()
 }
 
 /// The slow op (one output tile, `K` 1024: one job, on unit 0) then the reader (eight output

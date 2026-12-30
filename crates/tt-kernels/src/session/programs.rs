@@ -12,24 +12,31 @@ use super::probes::PROBE_SKIP_STREAM_RESTORE;
 use super::program_bytes::{op_programs_charge, program_meter_charge};
 use super::segments::Segment;
 use super::{program_meter, Session};
+use crate::memo::MemoCache;
 use crate::program_cache::ProgramCache;
 use crate::runtime::RunError;
 use crate::tensor::TensorError;
 use crate::trace::{self, TraceError};
 
-/// Make every program `seg`'s kernels name resident on the tile, uploading
-/// what is missing, and return each kernel's `(address, words)` per role
-/// (`(0, 0)` for an empty one). Everything placed stays pinned until the list
-/// has finished. If fragmentation leaves no room beside what is pinned, the
-/// cache starts again from empty: ownership grouping keeps programs within
-/// the region, so they always fit a fresh one.
+/// A role's program as the program cache stores it.
+pub(super) struct StoredProgram {
+    pub(super) words: Arc<[u32]>,
+    /// The mailbox descriptor's length, flagged `tt_isa::ttinsn::FUSED` for fused code.
+    pub(super) len_word: u32,
+    /// The words' [`crate::program_cache::hash`].
+    pub(super) hash: u64,
+    /// What [`stored_program`]'s memo is keyed by: alive as long as the entry, so that no other
+    /// program takes their addresses.
+    _roles: Arc<[Vec<Instruction>; 3]>,
+    _loops: Arc<[Vec<crate::code::Loop>; 3]>,
+}
+
 /// Role `t`'s program of a kernel as the cache stores it (`Code::stored`),
-/// with its [`program_cache::hash`]: worked out once per program, not once
+/// with its [`crate::program_cache::hash`]: worked out once per program, not once
 /// per kernel enqueued -- on 8 tiles, re-encoding and rehashing every
 /// program on every list cost the host more than the device spent on the op.
 /// Keyed by the programs' allocations, which the memo keeps alive, so a key
-/// is never reused; cleared when it grows past `MEMO_MAX`, since some ops
-/// build fresh programs every call.
+/// is never reused; bounded, since some ops build fresh programs every call.
 ///
 /// With `fuse` ([`Session::set_ttinsn`]), the math role's program as fused `.ttinsn` code when it
 /// pushes [`FUSE_MIN_WORDS`] words or more and has a fused form, its length flagged
@@ -39,19 +46,13 @@ pub(super) fn stored_program(
     loops: &Arc<[Vec<crate::code::Loop>; 3]>,
     t: usize,
     fuse: bool,
-) -> Result<(Arc<[u32]>, u32, u64), TensorError> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Stored = (Arc<[u32]>, u32, u64);
-    type Entry = (
-        Arc<[Vec<Instruction>; 3]>,
-        Arc<[Vec<crate::code::Loop>; 3]>,
-        [Option<Stored>; 3],
-    );
-    const MEMO_MAX: usize = 4096;
-    // The roles' and loops' allocations, and whether the math role is fused.
-    type Key = (usize, usize, u8);
-    static MEMO: OnceLock<Mutex<HashMap<Key, Entry>>> = OnceLock::new();
+) -> Result<Arc<StoredProgram>, TensorError> {
+    /// The roles' and loops' allocations, whether the math role is fused, and the role.
+    type Key = (usize, usize, u8, usize);
+    // 2048 kernels. An op that builds fresh programs on every call keeps the cache filling up and
+    // being emptied, and twice as many made such a step 4% slower.
+    const MOST: usize = 3 * 2048;
+    static MEMO: MemoCache<Key, Arc<StoredProgram>> = MemoCache::bounded("stored programs", MOST);
     // No loops is one key, whichever allocation carries it: matmuls and
     // reductions build a fresh empty table for every kernel.
     let loops_key = if loops.iter().all(Vec::is_empty) {
@@ -65,49 +66,42 @@ pub(super) fn stored_program(
         (true, false) => 1,
         (true, true) => 2,
     };
-    let key = (Arc::as_ptr(roles) as usize, loops_key, fuse);
-    let mut memo = MEMO
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    if let Some(s) = memo.get(&key).and_then(|e| e.2[t].clone()) {
-        return Ok(s);
-    }
-    let code = crate::code::Code {
-        ins: roles[t].clone(),
-        loops: loops[t].clone(),
-    };
-    if let Some(i) = code.unsettled() {
-        return Err(TensorError::Shape(format!(
-            "role {t}: {i:?} reads a GPR whose sum may still be under way: put \
+    let key = (Arc::as_ptr(roles) as usize, loops_key, fuse, t);
+    MEMO.get_or_try_build(key, || {
+        let code = crate::code::Code {
+            ins: roles[t].clone(),
+            loops: loops[t].clone(),
+        };
+        if let Some(i) = code.unsettled() {
+            return Err(TensorError::Shape(format!(
+                "role {t}: {i:?} reads a GPR whose sum may still be under way: put \
              datapath::gpr_settled between them"
-        )));
-    }
-    let fused = (fuse != 0)
-        .then(|| fused_form(&code))
-        .flatten()
-        .map(|mut w| {
-            if fuse == 2 {
-                mutate_fused(&mut w);
-            }
-            let n = w.len() as u32;
-            (w, n | tt_isa::ttinsn::FUSED)
-        });
-    let (words, len_word) = match fused {
-        Some(f) => f,
-        None => code
-            .stored()
-            .map_err(|e| TensorError::Shape(e.to_string()))?,
-    };
-    let h = crate::program_cache::hash(&words);
-    let stored: Stored = (Arc::from(words), len_word, h);
-    if memo.len() >= MEMO_MAX && !memo.contains_key(&key) {
-        memo.clear();
-    }
-    memo.entry(key)
-        .or_insert_with(|| (roles.clone(), loops.clone(), [None, None, None]))
-        .2[t] = Some(stored.clone());
-    Ok(stored)
+            )));
+        }
+        let fused = (fuse != 0)
+            .then(|| fused_form(&code))
+            .flatten()
+            .map(|mut w| {
+                if fuse == 2 {
+                    mutate_fused(&mut w);
+                }
+                let n = w.len() as u32;
+                (w, n | tt_isa::ttinsn::FUSED)
+            });
+        let (words, len_word) = match fused {
+            Some(f) => f,
+            None => code
+                .stored()
+                .map_err(|e| TensorError::Shape(e.to_string()))?,
+        };
+        Ok(Arc::new(StoredProgram {
+            hash: crate::program_cache::hash(&words),
+            words: Arc::from(words),
+            len_word,
+            _roles: roles.clone(),
+            _loops: loops.clone(),
+        }))
+    })
 }
 
 /// Pushed words from which the math role's program runs as fused `.ttinsn` code
@@ -164,6 +158,12 @@ fn fused_form(code: &crate::code::Code) -> Option<Vec<u32>> {
     (pushed >= FUSE_MIN_WORDS as u64).then_some(fused)
 }
 
+/// Make every program `seg`'s kernels name resident on the tile, uploading
+/// what is missing, and return each kernel's `(address, words)` per role
+/// (`(0, 0)` for an empty one). Everything placed stays pinned until the list
+/// has finished. If fragmentation leaves no room beside what is pinned, the
+/// cache starts again from empty: ownership grouping keeps programs within
+/// the region, so they always fit a fresh one.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn place_programs<T: Transport>(
     dev: &mut Device<T>,
@@ -205,11 +205,17 @@ pub(super) fn place_programs<T: Transport>(
                 if program.is_empty() {
                     continue;
                 }
-                let (words, len_word, h) = stored_program(roles, &seg.kernel_loops[k], t, fuse)
+                let stored = stored_program(roles, &seg.kernel_loops[k], t, fuse)
                     .map_err(PlaceError::Failed)?;
+                let StoredProgram {
+                    ref words,
+                    len_word,
+                    hash: h,
+                    ..
+                } = *stored;
                 // A trace's programs may make room only once nothing queued can run them: a
                 // replay restores them (`Session::replay`).
-                let placed_here = cache.place_hashed_evicting(&words, h, !in_flight);
+                let placed_here = cache.place_hashed_evicting(words, h, !in_flight);
                 if matches!(placed_here, Ok(Placed::Hit(_) | Placed::Upload(_))) {
                     program_meter_charge(
                         tile,
@@ -222,7 +228,7 @@ pub(super) fn place_programs<T: Transport>(
                 let at = match placed_here {
                     Ok(Placed::Hit(at)) => at,
                     Ok(Placed::Upload(at)) => {
-                        with_words_le_bytes(&words, |bytes| dev.l1_write(window, tile, at, bytes))
+                        with_words_le_bytes(words, |bytes| dev.l1_write(window, tile, at, bytes))
                             .map_err(|e| PlaceError::Failed(e.into()))?;
                         at
                     }
@@ -324,10 +330,10 @@ pub(super) fn place_programs<T: Transport>(
             if program.is_empty() {
                 continue;
             }
-            let (words, _, h) =
+            let stored =
                 stored_program(roles, &seg.kernel_loops[k], t, fuse).map_err(PlaceError::Failed)?;
-            if seen.insert(h) {
-                needed += (words.len() as u64 * 4).next_multiple_of(16);
+            if seen.insert(stored.hash) {
+                needed += (stored.words.len() as u64 * 4).next_multiple_of(16);
             }
         }
     }

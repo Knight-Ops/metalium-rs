@@ -9,6 +9,7 @@ use super::error::{Result, TensorError};
 use super::programs::reduce_group;
 use super::work::{runs, Step, Work};
 use super::{DramTensor, Elem};
+use crate::memo::MemoCache;
 use crate::tile_op::distribute::Overlap;
 
 /// `a` reduced over `axis` by `op` on the SFPU (`crate::sfpu::reduce`):
@@ -327,17 +328,9 @@ pub fn sum_rows(
 fn chunk_group() -> Option<usize> {
     use crate::sfpu::reduce::{chunk_roles, plan_chunk_layout, ROW_CHUNK};
     // By the arena's end (`crate::l1::arena`).
-    static MEMO: std::sync::Mutex<std::collections::BTreeMap<u64, Option<usize>>> =
-        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    static MEMO: MemoCache<u64, Option<usize>> = MemoCache::new("long sum groups");
     let arena = crate::l1::arena();
-    if let Some(&g) = MEMO
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&arena.end)
-    {
-        return g;
-    }
-    let g = (|| {
+    MEMO.get_or_build(arena.end, || {
         let slots = (arena.len() / TILE_SLOT) as usize;
         let by_slots = slots / (ROW_CHUNK + 2);
         let lens = |n: usize| -> Option<[usize; 3]> {
@@ -358,9 +351,5 @@ fn chunk_group() -> Option<usize> {
             .min()
             .unwrap();
         Some(64.min(by_slots).min(by_program).max(1))
-    })();
-    MEMO.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(arena.end, g);
-    g
+    })
 }

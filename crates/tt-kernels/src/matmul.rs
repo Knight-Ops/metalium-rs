@@ -8,6 +8,7 @@
 
 mod block_stream;
 mod chunk;
+mod form;
 mod host_tilize;
 mod items;
 mod k_block;
@@ -23,6 +24,7 @@ mod subblocked;
 pub mod weight_stream;
 
 use crate::loops::Item;
+use crate::memo::MemoCache;
 use items::{matmul_items_laid, matmul_items_reloading};
 use tt_isa::format::{SrcType, TileFormat};
 use tt_isa::frontend::mop::MopConfig;
@@ -40,6 +42,7 @@ pub(crate) use block_stream::{block_stream_kernel_looped, LOOPS_HERE};
 pub use chunk::{
     chunk_fits, chunk_fits_in, matmul_chunked, plan, plan_floor, plan_in, probe_plan_at, ChunkShape,
 };
+pub use form::{Arithmetic, KernelForm};
 pub use host_tilize::{
     detilize_from, detilize_packed, pack_bfp_into, pack_source_into, tilize_f32, tilize_f32_fp32,
     tilize_into, TILE_IMAGE_BYTES,
@@ -293,16 +296,8 @@ pub fn matmul_roles_with(
     fmts: SrcFormats,
     fidelity: Fidelity,
 ) -> [Vec<Instruction>; 3] {
-    let [unpack, math, pack] = matmul_items_reloading(
-        outputs,
-        sems,
-        fmts,
-        fidelity,
-        None,
-        false,
-        LiveRows::All,
-        Out::Fp32,
-    );
+    let [unpack, math, pack] =
+        matmul_items_reloading(outputs, sems, fmts, fidelity, None, KernelForm::PLAIN);
     // `REPLAY` alone for now: a kernel step does not carry a MOP
     // configuration to the roles' mailboxes yet (X2b).
     let lower = |items: &[Item]| crate::loops::lower_with(items, false).words;
@@ -316,7 +311,6 @@ pub fn matmul_roles_with(
 /// `allow_mop` false lowers with `REPLAY` alone: on ttsim, whose frontend
 /// FIFO takes a `MOP`'s whole expansion without backpressure and overflows
 /// where silicon would stall the expander (divergence row 68).
-#[allow(clippy::too_many_arguments)]
 pub fn matmul_kernel(
     outputs: &[OutputTile],
     sems: MatmulSemaphores,
@@ -324,8 +318,7 @@ pub fn matmul_kernel(
     out_fmt: u32,
     fidelity: Fidelity,
     allow_mop: bool,
-    b_transposed: bool,
-    live: LiveRows,
+    form: KernelForm,
 ) -> ([Vec<Instruction>; 3], [Option<MopConfig>; 3]) {
     matmul_kernel_with(
         outputs,
@@ -333,8 +326,7 @@ pub fn matmul_kernel(
         SrcFormats::same(in_fmt, out_fmt),
         fidelity,
         allow_mop,
-        b_transposed,
-        live,
+        form,
     )
 }
 
@@ -345,8 +337,7 @@ pub fn matmul_kernel_with(
     fmts: SrcFormats,
     fidelity: Fidelity,
     allow_mop: bool,
-    b_transposed: bool,
-    live: LiveRows,
+    form: KernelForm,
 ) -> ([Vec<Instruction>; 3], [Option<MopConfig>; 3]) {
     matmul_kernel_as(
         outputs,
@@ -354,9 +345,7 @@ pub fn matmul_kernel_with(
         fmts,
         fidelity,
         allow_mop,
-        b_transposed,
-        live,
-        Out::Fp32,
+        form,
         PackLayout::Tiles,
     )
 }
@@ -365,29 +354,17 @@ pub fn matmul_kernel_with(
 /// compress's quantize in the math role once its `K` chain is done, then packed as BF16
 /// ([`Out`]; roadmap W1, native BF16 arithmetic); laid in L1 as `pack_layout` says
 /// ([`PackLayout`]).
-#[allow(clippy::too_many_arguments)]
 pub fn matmul_kernel_as(
     outputs: &[OutputTile],
     sems: MatmulSemaphores,
     fmts: SrcFormats,
     fidelity: Fidelity,
     allow_mop: bool,
-    b_transposed: bool,
-    live: LiveRows,
-    out: Out,
+    form: KernelForm,
     pack_layout: PackLayout,
 ) -> ([Vec<Instruction>; 3], [Option<MopConfig>; 3]) {
-    let [unpack, math, pack] = matmul_items_laid(
-        outputs,
-        sems,
-        fmts,
-        fidelity,
-        None,
-        b_transposed,
-        live,
-        out,
-        pack_layout,
-    );
+    let [unpack, math, pack] =
+        matmul_items_laid(outputs, sems, fmts, fidelity, None, form, pack_layout);
     // With `allow_mop`, a `MOP` on the math role only: on silicon (row AE) one
     // on the unpack or pack role made MNIST inference slower (0.487 -> 0.500,
     // 0.528 ms a batch), and the math role's is no faster end to end on the
@@ -418,8 +395,7 @@ pub(crate) fn programs(
     live: LiveRows,
     build: impl FnOnce() -> [Vec<Instruction>; 3],
 ) -> std::sync::Arc<[Vec<Instruction>; 3]> {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::Arc;
     // The semaphores are part of the programs: the same shape planned beside
     // another kernel may be given different ones.
     // The programs name the layout's addresses, planned in the arena (`crate::l1::arena`).
@@ -433,8 +409,7 @@ pub(crate) fn programs(
         PairOrder,
     );
     type Roles = Arc<[Vec<Instruction>; 3]>;
-    static CACHE: OnceLock<Mutex<HashMap<Key, Roles>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
+    static CACHE: MemoCache<Key, Roles> = MemoCache::new("matmul programs");
     let key = (
         tiles,
         route,
@@ -444,77 +419,57 @@ pub(crate) fn programs(
         crate::l1::arena().end,
         pair_order(),
     );
-    if let Some(p) = cache.lock().unwrap().get(&key) {
-        return p.clone();
-    }
-    let built = Arc::new(build());
-    cache.lock().unwrap().insert(key, built.clone());
-    built
+    CACHE.get_or_build(key, || Arc::new(build()))
 }
 
 /// [`programs`] for [`matmul_kernel`]: the programs and their MOP
 /// configurations, built once per process.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn kernel_programs(
     tiles: [usize; 3],
     half: u32,
-    route: SrcRoute,
-    fidelity: Fidelity,
+    how: Arithmetic,
     sems: MatmulSemaphores,
     allow_mop: bool,
-    b_transposed: bool,
-    live: LiveRows,
-    out: Out,
+    form: KernelForm,
     build: impl FnOnce() -> ([Vec<Instruction>; 3], [Option<MopConfig>; 3]),
 ) -> (
     std::sync::Arc<[Vec<Instruction>; 3]>,
     [Option<MopConfig>; 3],
 ) {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::Arc;
     // `half`: the half of a double-buffered pair (`Staging::SlotsHalf`), whose
     // programs name addresses `half()` apart under the same semaphores -- or any
     // other layout a caller tells apart (a K-streamed chunk's).
     type Key = (
         [usize; 3],
         u32,
-        SrcRoute,
-        Fidelity,
+        Arithmetic,
         MatmulSemaphores,
         bool,
-        bool,
-        LiveRows,
-        Out,
+        KernelForm,
         u64,
         u64,
         PairOrder,
     );
     type Value = (Arc<[Vec<Instruction>; 3]>, [Option<MopConfig>; 3]);
-    static CACHE: OnceLock<Mutex<HashMap<Key, Value>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
+    static CACHE: MemoCache<Key, Value> = MemoCache::new("matmul kernels");
     let key = (
         tiles,
         half,
-        route,
-        fidelity,
+        how,
         sems,
         allow_mop,
-        b_transposed,
-        live,
-        out,
+        form,
         // The layout was planned in the arena (`crate::l1::arena`), `B`'s ring against
         // `crate::l1::ring_end`.
         crate::l1::arena().end,
         crate::l1::ring_end(),
         pair_order(),
     );
-    if let Some(p) = cache.lock().unwrap().get(&key) {
-        return p.clone();
-    }
-    let (roles, mop) = build();
-    let built = (Arc::new(roles), mop);
-    cache.lock().unwrap().insert(key, built.clone());
-    built
+    CACHE.get_or_build(key, || {
+        let (roles, mop) = build();
+        (Arc::new(roles), mop)
+    })
 }
 
 #[cfg(test)]

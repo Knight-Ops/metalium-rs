@@ -1,12 +1,11 @@
 //! One tile row streamed over `K`: a packed `A`'s pairs, the L1 of a `K` block and of its two
 //! alternating halves, and the block's kernel.
 
+use super::form::{Arithmetic, KernelForm};
 use super::items::matmul_items_reloading;
 use super::layout::{matmul_requirements_placed, Layout, Slots};
-use super::live_rows::LiveRows;
 use super::probes::PROBE_FP32_ROW_STRIDES;
-use super::src_route::SrcRoute;
-use super::{Fidelity, MatmulSemaphores, Out, OutputTile};
+use super::{MatmulSemaphores, OutputTile};
 use tt_isa::isa::Instruction;
 use tt_isa::sync::Semaphore;
 
@@ -223,30 +222,15 @@ pub(crate) fn k_stream_requirements(
     a_slots: usize,
     b_slot: u64,
 ) -> crate::l1::Requirements {
-    use crate::l1::{Endpoint, Requirements};
+    use crate::l1::{Requirements, Ring};
     use tt_isa::dm::TILE_SLOT;
     let mut req = Requirements::new(1);
-    let mut ring = |name, page: u64, pages: usize, from, to| {
-        req.cb(
-            name,
-            page,
-            pages as u32,
-            tt_isa::dram::ALIGN,
-            from,
-            to,
-            0..1,
-        )
-    };
-    let (input, output) = (
-        (Endpoint::Mover, Endpoint::Unpack),
-        (Endpoint::Pack, Endpoint::Mover),
-    );
-    ring("matmul A", TILE_SLOT, a_slots, input.0, input.1);
+    req.cb("matmul A", Ring::input(TILE_SLOT, a_slots), 0..1);
     for name in STREAM_B {
-        ring(name, b_slot, kq, input.0, input.1);
+        req.cb(name, Ring::input(b_slot, kq), 0..1);
     }
     for name in STREAM_OUT {
-        ring(name, TILE_SLOT, 1, output.0, output.1);
+        req.cb(name, Ring::output(TILE_SLOT, 1), 0..1);
     }
     MatmulSemaphores::declare(&mut req, 0..1);
     req.semaphore("matmul cleared", 0, 0..1);
@@ -274,25 +258,19 @@ impl StreamLayout {
 }
 
 /// First/continuation programs share the Matrix Unit's original product order.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn k_block_kernel(
     layout: &Layout,
     reload: Option<Reload>,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    b_transposed: bool,
-    live: LiveRows,
-    out: Out,
+    how: Arithmetic,
+    form: KernelForm,
 ) -> [Vec<Instruction>; 3] {
     let items = matmul_items_reloading(
         &layout.outputs,
         layout.sems,
-        route.src_formats(),
-        fidelity,
+        how.route.src_formats(),
+        how.fidelity,
         reload,
-        b_transposed,
-        live,
-        out,
+        form,
     );
     items.map(|items| crate::loops::lower_with(&items, false).words)
 }

@@ -2,6 +2,7 @@
 
 use tt_device::Transport;
 
+use crate::attention::{Operands, Rows, RowsJobs};
 use crate::matmul::{Fidelity, SrcRoute};
 use crate::session::submit::tiles_of;
 use crate::session::{Session, RESET_BUDGET};
@@ -16,29 +17,48 @@ impl<T: Transport> Session<T> {
     /// with each sequence on its own row. A one-row result has its packed twin where twins are
     /// made ([`Session::set_packed_twins`]). The projection after attention reads it with no
     /// repack and no packing op. Its padding is undefined.
-    #[allow(clippy::too_many_arguments)]
     pub fn attention_rows(
         &mut self,
-        q: &DramTensor,
-        k: &DramTensor,
-        v: &DramTensor,
-        mask: &DramTensor,
-        items: &[crate::attention::Item],
-        place: crate::attention::Placement,
-        dims: [usize; 4],
-        scale: f32,
-        route: SrcRoute,
-        fidelity: Fidelity,
+        asked: &Rows<'_>,
         budget: u64,
     ) -> Result<DramTensor, TensorError> {
-        self.attention_rows_with(
-            q, k, v, mask, items, place, dims, scale, route, fidelity, budget, None,
-        )
+        let twin = match asked.place.out {
+            [1, cols] => self.new_twin(1, cols, tensor::Elem::F32)?,
+            _ => None,
+        };
+        let out = self.run_attention_rows(asked, budget, twin.as_ref(), None)?;
+        self.keep_twin(&out, twin);
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
     }
 
-    /// [`Session::attention_rows`] with an additive bias and sink logits a query row
-    /// (`attention::Softmax::BiasSink`, `sinks`: one head a job, the query rows stacked), or
-    /// without (`None`, the same op).
+    /// `asked`'s rows with their packed `twin`, or `into` a tensor the caller holds.
+    fn run_attention_rows(
+        &mut self,
+        asked: &Rows<'_>,
+        budget: u64,
+        twin: Option<&DramTensor>,
+        into: Option<&DramTensor>,
+    ) -> Result<DramTensor, TensorError> {
+        // A unit a head at most: past as many heads as units, a unit's heads are one job
+        // (`attention::items_per_job`), so its blocks run once for them all.
+        let heads = asked.items.len() * asked.runs();
+        let units = self.spread_for(asked.pairs()).min(heads).max(1);
+        let on = RowsJobs {
+            units,
+            unpack_b: self.unpack_transposed_b,
+            twin,
+            into,
+        };
+        let work = crate::attention::attention_rows(&mut self.dram_state()?.alloc, asked, on)?;
+        // The units its jobs were built for: each unit's first job reads the mask.
+        let units = crate::attention::job_units(units, work.jobs.len());
+        // Noted as the op is queued.
+        self.note_flops(asked.flops(), Some(asked.how.fidelity));
+        self.execute_on(work, units, budget)
+    }
+
+    /// [`Session::attention_rows`], its arguments one by one (`burn-tt`'s card server).
     #[allow(clippy::too_many_arguments)]
     pub fn attention_rows_with(
         &mut self,
@@ -55,51 +75,16 @@ impl<T: Transport> Session<T> {
         budget: u64,
         sinks: Option<crate::attention::Sinks<'_>>,
     ) -> Result<DramTensor, TensorError> {
-        let [m, d, l, dv] = dims;
-        // A head's two products, `q k^T` and `p v`: `2 m l (d + dv)`, noted as the op is queued.
-        let flops = 2 * (items.len() * m * l * (d + dv)) as u64;
-        let work = items.len() * (d / 32 + dv / 32) * l.div_ceil(32);
-        // A unit a head at most: past as many heads as units, a unit's heads are one job
-        // (`attention::items_per_job`), so its blocks run once for them all.
-        // A bias and sinks run each head's positions whole (`attention::attention_rows`).
-        let runs = if sinks.is_some() {
-            1
-        } else {
-            crate::attention::probe_runs(l)
+        let asked = Rows {
+            of: Operands { q, k, v, mask },
+            items,
+            place,
+            dims,
+            scale,
+            how: (route, fidelity).into(),
+            sinks,
         };
-        let heads = items.len() * runs;
-        let units = self.spread_for(work).min(heads).max(1);
-        let unpack_b = self.unpack_transposed_b;
-        let twin = match place.out {
-            [1, cols] => self.new_twin(1, cols, tensor::Elem::F32)?,
-            _ => None,
-        };
-        let work = self.dram_state().and_then(|s| {
-            crate::attention::attention_rows(
-                &mut s.alloc,
-                q,
-                k,
-                v,
-                mask,
-                items,
-                place,
-                dims,
-                scale,
-                route,
-                fidelity,
-                unpack_b,
-                twin.as_ref(),
-                units,
-                sinks,
-            )
-        })?;
-        // The units its jobs were built for: each unit's first job reads the mask.
-        let units = crate::attention::job_units(units, work.jobs.len());
-        self.note_flops(flops, Some(fidelity));
-        let out = self.execute_on(work, units, budget)?;
-        self.keep_twin(&out, twin);
-        out.set_pad(tensor::Pad::Undefined);
-        Ok(out)
+        self.attention_rows(&asked, budget)
     }
 
     /// A flash-style attention's block part (`attention::attention_partials`): each item a key/value
@@ -134,10 +119,7 @@ impl<T: Transport> Session<T> {
         let work = self.dram_state().and_then(|s| {
             crate::attention::attention_partials(
                 &mut s.alloc,
-                q,
-                k,
-                v,
-                mask,
+                Operands { q, k, v, mask },
                 bias,
                 items,
                 index,
@@ -284,10 +266,7 @@ impl<T: Transport> Session<T> {
             let work = self.dram_state().and_then(|s| {
                 crate::attention::attention_online(
                     &mut s.alloc,
-                    q,
-                    k,
-                    v,
-                    mask,
+                    Operands { q, k, v, mask },
                     &chains,
                     partials.as_ref(),
                     dims,
@@ -526,56 +505,19 @@ impl<T: Transport> Session<T> {
 
     /// [`Session::attention_rows`] written into `into` (a tensor the caller holds, of
     /// `place.out`'s dims, F32): only the items' output rows are written, the rest left as it is
-    /// (`attention::attention_rows_into`). Tensor parallelism runs each card's key/value heads,
+    /// ([`RowsJobs::into`]). Tensor parallelism runs each card's key/value heads,
     /// over its part of a cache placed by heads, into its columns of one whole-width context,
     /// which an exchange completes (`docs/guide/multi-card.md`). The same jobs as
     /// [`Session::attention_rows`]'s for these items, so the same bits; no twin is made, any
     /// twin of `into`'s allocation is dropped, and nothing of `into` is freed on an error.
-    #[allow(clippy::too_many_arguments)]
     pub fn attention_rows_into(
         &mut self,
-        q: &DramTensor,
-        k: &DramTensor,
-        v: &DramTensor,
-        mask: &DramTensor,
-        items: &[crate::attention::Item],
-        place: crate::attention::Placement,
-        dims: [usize; 4],
-        scale: f32,
-        route: SrcRoute,
-        fidelity: Fidelity,
+        asked: &Rows<'_>,
         budget: u64,
         into: &DramTensor,
     ) -> Result<(), TensorError> {
         self.drop_twin(into)?;
-        let [m, d, l, dv] = dims;
-        // A head's two products, `q k^T` and `p v`: `2 m l (d + dv)`, noted as the op is queued.
-        let flops = 2 * (items.len() * m * l * (d + dv)) as u64;
-        let work = items.len() * (d / 32 + dv / 32) * l.div_ceil(32);
-        let heads = items.len() * crate::attention::probe_runs(l);
-        let units = self.spread_for(work).min(heads).max(1);
-        let unpack_b = self.unpack_transposed_b;
-        let work = crate::attention::attention_rows_into(
-            &mut self.dram_state()?.alloc,
-            q,
-            k,
-            v,
-            mask,
-            items,
-            place,
-            dims,
-            scale,
-            route,
-            fidelity,
-            unpack_b,
-            None,
-            units,
-            None,
-            Some(into),
-        )?;
-        let units = crate::attention::job_units(units, work.jobs.len());
-        self.note_flops(flops, Some(fidelity));
-        self.execute_on(work, units, budget)?;
+        self.run_attention_rows(asked, budget, None, Some(into))?;
         into.set_pad(tensor::Pad::Undefined);
         Ok(())
     }

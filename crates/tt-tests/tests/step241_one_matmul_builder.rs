@@ -33,6 +33,7 @@ use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::{set_pair_order, Fidelity, PairOrder, SrcRoute};
 use tt_kernels::session::{Session, Spread, TileChoice};
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{BlockStream, DramTensor, Pad};
 use tt_ttsim::fork_scope;
 
@@ -152,16 +153,8 @@ fn mm<T: tt_device::Transport>(
     b: &DramTensor,
     fidelity: Fidelity,
 ) -> DramTensor {
-    s.matmul_dram(
-        a,
-        false,
-        b,
-        false,
-        SrcRoute::Tf32FromFp32,
-        fidelity,
-        1 << 40,
-    )
-    .unwrap_or_else(|e| panic!("{e}"))
+    s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, fidelity), 1 << 40)
+        .unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// One product: `(m, k, n)`, the K-block limit, the block-stream mode, and what it takes.
@@ -342,12 +335,9 @@ fn packed_operands_are_their_own_values_and_read_as_they_lie() {
             let (packed_t, dt) = operand(s, f, &va, k, m);
             assert!(
                 s.matmul_dram(
-                    &packed_t,
-                    true,
+                    Operand::transposed(&packed_t),
                     &b,
-                    false,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                     1 << 40
                 )
                 .is_err(),

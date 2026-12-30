@@ -6,14 +6,14 @@
 //! (`Session::set_scratch_sharing`). There is no arena: the scratch there is to share is the union of the live
 //! traces', and a trace's release gives back what no other's covers.
 
-use std::collections::BTreeMap;
+use crate::free_list::IntervalFreeList;
 
 /// `(channel index, offset, bytes)`.
 pub(crate) type Range = (usize, u64, u64);
 
 /// Disjoint, coalesced ranges a channel.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Ranges(Vec<BTreeMap<u64, u64>>);
+pub(crate) struct Ranges(Vec<IntervalFreeList>);
 
 impl Ranges {
     pub(crate) fn of(ranges: impl IntoIterator<Item = Range>) -> Ranges {
@@ -28,16 +28,9 @@ impl Ranges {
             return;
         }
         if self.0.len() <= channel {
-            self.0.resize(channel + 1, BTreeMap::new());
+            self.0.resize_with(channel + 1, IntervalFreeList::default);
         }
-        let of = &mut self.0[channel];
-        let (mut from, mut to) = (at, at + len);
-        // Those that meet it, adjacent ones too, from the last that starts before its end.
-        while let Some((&a, &l)) = of.range(..=to).next_back().filter(|(&a, &l)| a + l >= from) {
-            of.remove(&a);
-            (from, to) = (from.min(a), to.max(a + l));
-        }
-        of.insert(from, to - from);
+        self.0[channel].cover(at, len);
     }
 
     /// What is here and not in `other`.
@@ -45,7 +38,7 @@ impl Ranges {
         let mut out = Ranges::default();
         for (c, at, len) in self.iter() {
             let (mut from, to) = (at, at + len);
-            for (&a, &l) in other.0.get(c).into_iter().flat_map(|o| o.range(..to)) {
+            for (a, l) in other.0.get(c).into_iter().flat_map(|o| o.runs_below(to)) {
                 if a + l <= from {
                     continue;
                 }
@@ -59,11 +52,11 @@ impl Ranges {
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = Range> + '_ {
         let channels = self.0.iter().enumerate();
-        channels.flat_map(|(c, of)| of.iter().map(move |(&at, &len)| (c, at, len)))
+        channels.flat_map(|(c, of)| of.runs().map(move |(at, len)| (c, at, len)))
     }
 
     pub(crate) fn bytes(&self) -> u64 {
-        self.iter().map(|r| r.2).sum()
+        self.0.iter().map(IntervalFreeList::total).sum()
     }
 }
 

@@ -490,7 +490,7 @@ pub(crate) fn half_of(j: usize, units: usize) -> u8 {
 /// Whether a column broadcast runs by tile rows ([`row_runs`]); on unless `TT_COL_ONCE=0`.
 static COL_ONCE: std::sync::LazyLock<std::sync::atomic::AtomicBool> =
     std::sync::LazyLock::new(|| {
-        std::sync::atomic::AtomicBool::new(std::env::var("TT_COL_ONCE").map_or(true, |v| v != "0"))
+        std::sync::atomic::AtomicBool::new(crate::config::process().col_once)
     });
 
 /// Set whether a column broadcast's runs keep to tile rows and read their `B` tile once

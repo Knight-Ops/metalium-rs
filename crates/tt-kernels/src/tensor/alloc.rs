@@ -1,7 +1,6 @@
 //! The GDDR allocator ([`DramAlloc`]): free space by channel, snapshots of it, and the pool a
 //! trace's ops share.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use tt_isa::dm::TILE_SLOT;
@@ -10,6 +9,7 @@ use tt_isa::dram::{Dram, DramChannel, CHANNEL_BYTES};
 use super::error::{Result, TensorError};
 use super::layout::{Layout, Slots};
 use crate::codec::{Reader, Writer};
+use crate::free_list::IntervalFreeList;
 use crate::lease::{Placement, Restored, Returned};
 use crate::scratch::{Range, Ranges};
 
@@ -21,7 +21,7 @@ mod tests;
 #[derive(Clone, Debug)]
 pub(crate) struct FreeSnapshot {
     channels: Vec<DramChannel>,
-    free: Vec<BTreeMap<u64, u64>>,
+    free: Vec<IntervalFreeList>,
     /// The serial the allocator's next placement takes.
     serial: u64,
 }
@@ -29,13 +29,7 @@ pub(crate) struct FreeSnapshot {
 impl FreeSnapshot {
     pub(crate) fn write_to(&self, w: &mut Writer) {
         w.all(&self.channels, |w, c| w.u64(c.index().into()));
-        w.all(&self.free, |w, f| {
-            w.len(f.len());
-            for (&at, &len) in f {
-                w.u64(at);
-                w.u64(len);
-            }
-        });
+        w.all(&self.free, |w, f| f.write_to(w));
         w.u64(self.serial);
     }
 
@@ -43,8 +37,7 @@ impl FreeSnapshot {
     pub(crate) fn read_from(r: &mut Reader, of: &[DramChannel]) -> Option<FreeSnapshot> {
         let channels = r.all(Reader::u64)?;
         let ours = of.iter().map(|c| u64::from(c.index()));
-        let free: Vec<BTreeMap<u64, u64>> =
-            r.all(|r| Some(r.all(|r| Some((r.u64()?, r.u64()?)))?.into_iter().collect()))?;
+        let free = r.all(IntervalFreeList::read_from)?;
         (channels.into_iter().eq(ours) && free.len() == of.len()).then_some(FreeSnapshot {
             channels: of.to_vec(),
             free,
@@ -55,7 +48,7 @@ impl FreeSnapshot {
     /// What was free then, a range a channel's run.
     pub(crate) fn ranges(&self) -> Ranges {
         let every = self.free.iter().enumerate();
-        Ranges::of(every.flat_map(|(c, f)| f.iter().map(move |(&at, &len)| (c, at, len))))
+        Ranges::of(every.flat_map(|(c, f)| f.runs().map(move |(at, len)| (c, at, len))))
     }
 
     /// Were all of `p`'s slots free then -- so allocated since, and nothing
@@ -74,10 +67,7 @@ impl FreeSnapshot {
             let Some(i) = self.channels.iter().position(|k| k == c) else {
                 return false;
             };
-            self.free[i]
-                .range(..=at)
-                .next_back()
-                .is_some_and(|(&start, &l)| at + len <= start + l)
+            self.free[i].holds(at, len)
         })
     }
 }
@@ -89,8 +79,8 @@ impl FreeSnapshot {
 /// guarantees it.
 pub struct DramAlloc {
     channels: Vec<DramChannel>,
-    /// Per channel: free regions as `offset -> bytes`, coalesced on free.
-    free: Vec<BTreeMap<u64, u64>>,
+    /// What is free on each channel.
+    free: Vec<IntervalFreeList>,
     /// The tensors allocated since [`DramAlloc::start_log`], in order, while one is kept: a
     /// capture's own tensors (`crate::residency`).
     log: Option<Vec<Slots>>,
@@ -127,7 +117,7 @@ struct Pool {
     /// The capture's first placement's serial: only a tensor from it on is the capture's own.
     from: u64,
     /// Per channel, as `DramAlloc::free`.
-    free: Vec<BTreeMap<u64, u64>>,
+    free: Vec<IntervalFreeList>,
     /// Placements written by the host during the capture (an upload, a constant): a replay does
     /// not write them again, so their slots are never another tensor's.
     uploads: std::collections::HashSet<u64>,
@@ -136,7 +126,7 @@ struct Pool {
     bypass: bool,
     /// Other traces' scratch (`Session::set_scratch_sharing`), what is free of it now a channel, taken
     /// before `free`: their replays write it, so nothing that outlives the capture may lie there.
-    shared: Vec<BTreeMap<u64, u64>>,
+    shared: Vec<IntervalFreeList>,
     /// What the capture took of `shared`: its replays write that too.
     used: Ranges,
     /// The placements that lie in `shared` now: their places in the log, by serial.
@@ -153,7 +143,9 @@ impl Pool {
             Some(_) => &mut self.shared,
             None => &mut self.free,
         };
-        at.for_each(|(i, at, bytes)| release(&mut to[i], at, bytes));
+        at.for_each(|(i, at, bytes)| {
+            to[i].release(at, bytes);
+        });
     }
 }
 
@@ -235,7 +227,7 @@ impl DramAlloc {
         let usable = CHANNEL_BYTES / TILE_SLOT * TILE_SLOT;
         let free = channels
             .iter()
-            .map(|_| BTreeMap::from([(0, usable)]))
+            .map(|_| IntervalFreeList::whole(0, usable))
             .collect();
         DramAlloc {
             channels,
@@ -264,10 +256,10 @@ impl DramAlloc {
         shared: &Ranges,
         apart: std::collections::HashSet<usize>,
     ) {
-        let none = || vec![BTreeMap::new(); self.channels.len()];
+        let none = || vec![IntervalFreeList::default(); self.channels.len()];
         let mut lent = none();
         for (c, at, len) in shared.iter() {
-            lent[c].insert(at, len);
+            lent[c].release(at, len);
         }
         self.pool = Some(Pool {
             from: self.serial,
@@ -434,8 +426,8 @@ impl DramAlloc {
             let base = base.into_iter().enumerate();
             base.map(move |(i, at)| (i, at, bytes))
         });
-        let free = pool.free.into_iter().enumerate();
-        let free = free.flat_map(|(i, f)| f.into_iter().map(move |(at, len)| (i, at, len)));
+        let free = pool.free.iter().enumerate();
+        let free = free.flat_map(|(i, f)| f.runs().map(move |(at, len)| (i, at, len)));
         Pooled {
             own: Ranges::of(free),
             exchanged: exchanged.collect(),
@@ -478,7 +470,7 @@ impl DramAlloc {
     /// Give back ranges [`DramAlloc::take_pool`] returned.
     pub(crate) fn free_ranges(&mut self, ranges: impl IntoIterator<Item = Range>) {
         for (i, at, len) in ranges {
-            release(&mut self.free[i], at, len);
+            self.free[i].release(at, len);
         }
     }
 
@@ -531,28 +523,23 @@ impl DramAlloc {
         }
         let slots = bytes.div_ceil(TILE_SLOT).max(1);
         let len = slots * TILE_SLOT;
-        let Some((&at, &free)) = self.free[channel].iter().find(|(_, &l)| l >= len) else {
+        let Some(at) = self.free[channel].take(len) else {
             // Name what is free, so a refusal says whether the channel is full or only cut up:
             // its free map (runs of 1 MiB or more, by offset), and every channel's free bytes and
             // largest run, for whether another channel had room.
-            let total: u64 = self.free[channel].values().sum();
-            let largest = self.free[channel].values().max().copied().unwrap_or(0);
+            let (total, largest) = (self.free[channel].total(), self.free[channel].largest());
             let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
             let (big, small): (Vec<_>, Vec<_>) =
-                self.free[channel].iter().partition(|(_, &l)| l >= 1 << 20);
+                self.free[channel].runs().partition(|&(_, l)| l >= 1 << 20);
             let runs: Vec<String> = big
                 .iter()
-                .map(|(&at, &l)| format!("{:.1}+{:.1}", mib(at), mib(l)))
+                .map(|&(at, l)| format!("{:.1}+{:.1}", mib(at), mib(l)))
                 .collect();
             let channels: Vec<String> = self
                 .free
                 .iter()
                 .enumerate()
-                .map(|(i, f)| {
-                    let free: u64 = f.values().sum();
-                    let largest = f.values().max().copied().unwrap_or(0);
-                    format!("{i}: {:.1}/{:.1}", mib(free), mib(largest))
-                })
+                .map(|(i, f)| format!("{i}: {:.1}/{:.1}", mib(f.total()), mib(f.largest())))
                 .collect();
             return Err(TensorError::Shape(format!(
                 "no {len} contiguous bytes left on channel {channel}: {total} free, largest block {largest}; \
@@ -560,14 +547,10 @@ impl DramAlloc {
                  by channel (free/largest MiB): [{}]",
                 runs.join(", "),
                 small.len(),
-                mib(small.iter().map(|(_, &l)| l).sum()),
+                mib(small.iter().map(|&(_, l)| l).sum()),
                 channels.join(", ")
             )));
         };
-        self.free[channel].remove(&at);
-        if free > len {
-            self.free[channel].insert(at + len, free - len);
-        }
         self.serial += 1;
         Ok(Slots {
             channels: vec![self.channels[channel]],
@@ -628,11 +611,10 @@ impl DramAlloc {
         let chosen: Vec<usize> = (0..cols).map(|c| (start + c) % n).collect();
         let mut base = Vec::with_capacity(cols);
         for &i in &chosen {
-            let Some((&at, &len)) = self.free[i].iter().find(|(_, &len)| len >= bytes) else {
-                let free = self.free[i].values().sum();
-                let largest = self.free[i].values().copied().max().unwrap_or(0);
+            let Some(at) = self.free[i].take(bytes) else {
+                let (free, largest) = (self.free[i].total(), self.free[i].largest());
                 for (&j, &b) in chosen.iter().zip(&base) {
-                    release(&mut self.free[j], b, bytes);
+                    self.free[j].release(b, bytes);
                 }
                 return Err(TensorError::OutOfMemory {
                     slots,
@@ -640,10 +622,6 @@ impl DramAlloc {
                     largest,
                 });
             };
-            self.free[i].remove(&at);
-            if len > bytes {
-                self.free[i].insert(at + bytes, len - bytes);
-            }
             base.push(at);
         }
         self.narrow_next = (start + cols) % n;
@@ -721,12 +699,11 @@ impl DramAlloc {
         }
         let mut base = Vec::with_capacity(n);
         for i in 0..n {
-            let Some((&at, &len)) = self.free[i].iter().find(|(_, &len)| len >= bytes) else {
-                let free = self.free[i].values().sum();
-                let largest = self.free[i].values().copied().max().unwrap_or(0);
+            let Some(at) = self.free[i].take(bytes) else {
+                let (free, largest) = (self.free[i].total(), self.free[i].largest());
                 // Give back what this call already took.
                 for (j, &b) in base.iter().enumerate() {
-                    release(&mut self.free[j], b, bytes);
+                    self.free[j].release(b, bytes);
                 }
                 return Err(TensorError::OutOfMemory {
                     slots,
@@ -734,10 +711,6 @@ impl DramAlloc {
                     largest,
                 });
             };
-            self.free[i].remove(&at);
-            if len > bytes {
-                self.free[i].insert(at + bytes, len - bytes);
-            }
             base.push(at);
         }
         Ok(self.placed(base, slots, slot_bytes, tiles))
@@ -795,7 +768,7 @@ impl DramAlloc {
                 .iter()
                 .position(|k| k == c)
                 .expect("a placement's channel is the allocator's");
-            release(&mut self.free[i], b, p.slots * p.slot_bytes);
+            self.free[i].release(b, p.slots * p.slot_bytes);
         }
     }
 
@@ -827,51 +800,24 @@ impl DramAlloc {
 
     /// Free bytes on every channel together.
     pub fn free_bytes_total(&self) -> u64 {
-        self.free.iter().flat_map(|f| f.values()).sum()
+        self.free.iter().map(IntervalFreeList::total).sum()
     }
 
     /// Free bytes on the fullest channel.
     pub fn free_bytes(&self) -> u64 {
         self.free
             .iter()
-            .map(|f| f.values().sum::<u64>())
+            .map(IntervalFreeList::total)
             .min()
             .unwrap_or(0)
     }
 }
 
 /// `bytes` on every channel of `free`, first fit; nothing taken unless each has room.
-fn take_on_each(free: &mut [BTreeMap<u64, u64>], bytes: u64) -> Option<Vec<u64>> {
-    let fits = |f: &BTreeMap<u64, u64>| f.iter().find(|(_, &len)| len >= bytes).map(|(&at, _)| at);
-    let base: Vec<u64> = free.iter().map(fits).collect::<Option<_>>()?;
+fn take_on_each(free: &mut [IntervalFreeList], bytes: u64) -> Option<Vec<u64>> {
+    let base: Vec<u64> = (free.iter().map(|f| f.first_fit(bytes))).collect::<Option<_>>()?;
     for (f, &at) in free.iter_mut().zip(&base) {
-        let len = f.remove(&at).expect("found above");
-        if len > bytes {
-            f.insert(at + bytes, len - bytes);
-        }
+        f.carve(at, bytes);
     }
     Some(base)
-}
-
-fn release(free: &mut BTreeMap<u64, u64>, at: u64, len: u64) {
-    debug_assert!(
-        free.range(..at + len)
-            .next_back()
-            .is_none_or(|(&p, &n)| p + n <= at),
-        "{at:#x}..{:#x} given back twice",
-        at + len
-    );
-    let (mut at, mut len) = (at, len);
-    if let Some((&p, &plen)) = free.range(..at).next_back() {
-        if p + plen == at {
-            free.remove(&p);
-            at = p;
-            len += plen;
-        }
-    }
-    if let Some(&nlen) = free.get(&(at + len)) {
-        free.remove(&(at + len));
-        len += nlen;
-    }
-    free.insert(at, len);
 }

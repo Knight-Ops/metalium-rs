@@ -215,15 +215,7 @@ fn a_row_limited_result_feeds_a_sum_and_a_product_exactly() {
         let w: Vec<f32> = (0..5 * rows).map(|i| (i % 3) as f32 - 1.0).collect();
         let wt = s.upload(&w, 5, rows).unwrap();
         let prod = s
-            .matmul_dram(
-                &wt,
-                false,
-                &sum,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
-                BUDGET,
-            )
+            .matmul_dram(&wt, &sum, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
             .unwrap();
         let want: Vec<f32> = (0..5 * cols)
             .map(|i| {

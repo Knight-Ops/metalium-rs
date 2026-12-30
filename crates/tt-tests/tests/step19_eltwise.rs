@@ -12,6 +12,7 @@ use burn_flex::{Flex, FlexDevice};
 use tt_kernels::kind;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::Eltwise;
+use tt_kernels::tensor::Operand;
 use tt_tests::backend::GATE_TILE;
 use tt_ttsim::fork_scope;
 
@@ -278,11 +279,11 @@ fn a_row_view_is_the_rows_it_names() {
         let got = s
             .matmul_dram(
                 &view,
-                false,
                 &bw,
-                false,
-                tt_kernels::matmul::SrcRoute::Tf32FromFp32,
-                tt_kernels::matmul::Fidelity::HiFi4,
+                (
+                    tt_kernels::matmul::SrcRoute::Tf32FromFp32,
+                    tt_kernels::matmul::Fidelity::HiFi4,
+                ),
                 tt_tests::harness::BUDGET,
             )
             .unwrap();
@@ -357,12 +358,12 @@ fn padding_rows_stay_out_of_a_later_accumulation() {
             let fyd = flex(&yv, r, c) + flex(&dv, 1, c);
             let prod = s
                 .matmul_dram(
-                    &xb,
-                    true,
+                    Operand::transposed(&xb),
                     &yd,
-                    false,
-                    tt_kernels::matmul::SrcRoute::Tf32FromFp32,
-                    tt_kernels::matmul::Fidelity::HiFi4,
+                    (
+                        tt_kernels::matmul::SrcRoute::Tf32FromFp32,
+                        tt_kernels::matmul::Fidelity::HiFi4,
+                    ),
                     tt_tests::harness::BUDGET,
                 )
                 .unwrap();

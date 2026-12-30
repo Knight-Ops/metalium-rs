@@ -44,7 +44,7 @@ let plan = r.plan(l1::arena())?;                           // addresses, or a Pl
 
 - Placement is first fit in the order declared, so one shape always gets the same addresses. Programs are cached by
   shape and depend on this.
-- `plan.check` verifies the result independently. `fuse` joins two sets of requirements.
+- `plan.check` verifies the result independently.
 - Two buffers share an address only if their stages do not overlap. Two semaphores share one only if their initial
   values are the same as well.
 - `PlanError` names the cause: `DoesNotFit`, `TooManySemaphores`, `TooManyPages`, `Invalid`.

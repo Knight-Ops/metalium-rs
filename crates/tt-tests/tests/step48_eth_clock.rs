@@ -27,8 +27,13 @@ fn tracing_is_refused_and_the_untraced_mover_still_moves_data() {
         };
         let wa = a.alloc_window(WindowKind::TwoMib).unwrap();
         let wb = b.alloc_window(WindowKind::TwoMib).unwrap();
-        let mut m =
-            Mover::start(&mut a, &wa, &mut b, &wb, link, tt_firmware_images::ETH_E1).unwrap();
+        let mut m = Mover::start(
+            (&mut a, &wa),
+            (&mut b, &wb),
+            link,
+            tt_firmware_images::ETH_E1,
+        )
+        .unwrap();
         assert!(
             m.set_trace(&mut a, &wa, link.a, true).is_err(),
             "tracing on ttsim"

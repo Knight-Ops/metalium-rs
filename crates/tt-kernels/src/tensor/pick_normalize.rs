@@ -6,7 +6,7 @@ use tt_isa::dm::{record, TILE_SLOT};
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
-use super::reduce::finishing;
+use super::programs::{kernel_step, placed_reduction, placed_run, RowsOp, RunSlots};
 use super::work::{share_semaphore_init, Job, Step, Work};
 use super::{DramTensor, Elem};
 
@@ -95,29 +95,23 @@ pub(super) fn pick_normalize_jobs(
     from: Option<[u64; 2]>,
     arena: tt_isa::l1::Region,
 ) -> Result<Vec<Job>> {
-    use crate::sfpu::kernel::{self as sk, Formats, Operands};
-    use crate::sfpu::ops::{code_for_rows_as, kind_sfpu, Broadcast};
-    use crate::sfpu::reduce::{self, Axis, ReduceOp};
+    use crate::sfpu::kernel::Formats;
+    use crate::sfpu::ops::{kind_sfpu, Broadcast};
+    use crate::sfpu::reduce::ReduceOp;
     use tt_isa::dm::{fill, op};
     pick_normalize_check(x, ids)?;
     let k = ids.cols;
     let scale_first = PROBE_PICK_NORMALIZE_SCALE_FIRST.load(std::sync::atomic::Ordering::Relaxed);
     let [rt, tiles] = x.grid();
-    let fp32 = Formats::FP32;
-    let program = |kind: u32, s: f32, bcast: Broadcast| {
-        code_for_rows_as(kind, [s, 0.0], bcast, 32, fp32.out.quantized())
-            .ok_or_else(|| TensorError::Shape(format!("no program for a pick's {kind:#x}")))
+    let program = |kind: u32, scalar: f32, bcast: Broadcast| RowsOp {
+        kind,
+        scalar,
+        bcast,
+        rows: 32,
     };
-    let (div_operands, div_code) = program(kind_sfpu::DIV, 0.0, Broadcast::Col)?;
-    let add = eps
-        .map(|s| program(crate::kind::ADD_SCALAR, s, Broadcast::None))
-        .transpose()?;
-    let mul = scale
-        .map(|s| program(crate::kind::MUL_SCALAR, s, Broadcast::None))
-        .transpose()?;
-    let valid = k as u32;
-    let (inputs_sum, _) = reduce::math_programs(ReduceOp::Sum, Axis::Cols, 1, valid);
-    let fin_sum = finishing(ReduceOp::Sum, Axis::Cols, None).expect("a plain fold");
+    let div = program(kind_sfpu::DIV, 0.0, Broadcast::Col);
+    let add = eps.map(|s| program(crate::kind::ADD_SCALAR, s, Broadcast::None));
+    let mul = scale.map(|s| program(crate::kind::MUL_SCALAR, s, Broadcast::None));
     let req = {
         let mut req = crate::l1::Requirements::new(1);
         let align = tt_isa::dram::ALIGN;
@@ -153,46 +147,22 @@ pub(super) fn pick_normalize_jobs(
         "pick out",
     ]
     .map(|n| l1.addr(n));
-    let planned_reduce =
-        reduce::plan_layout(1, 1).map_err(|e| TensorError::Shape(e.to_string()))?;
-    let reduction = |from: u64, to: u64| {
-        let layout = reduce::Layout {
-            in_at: from,
-            out_at: to,
-            ..planned_reduce.clone()
-        };
-        let (roles, loops) = reduce::roles_code(&layout, &inputs_sum, &fin_sum);
-        Step::Kernel {
-            roles: Arc::new(roles),
-            init: layout.init.clone(),
-            mop: Box::new([None; 3]),
-            loops: Arc::new(loops),
-            half: None,
-        }
+    let reduction = |from: u64, to: u64| -> Result<Step> {
+        let (layout, roles, loops) = placed_reduction(ReduceOp::Sum, 1, k as u32, [from, to])?;
+        Ok(kernel_step(layout.init, roles, loops))
     };
     // An element-wise kernel over one tile: `b` a column held once, for a binary one.
-    let kernel = |operands: Operands, code: &crate::code::Code, b: Option<u64>, a_at, to| {
-        let planned =
-            sk::plan_layout(1, operands).map_err(|e| TensorError::Shape(e.to_string()))?;
-        let layout = sk::Layout {
+    let kernel = |op: RowsOp, b: Option<u64>, a_at, to| -> Result<Step> {
+        let slots = RunSlots {
             tiles: 1,
             a_at,
             b_at: b,
             b_once: b.is_some(),
-            b_per: None,
             c_at: None,
             out_at: to,
-            sems: planned.sems,
-            init: planned.init,
         };
-        let (roles, loops) = sk::roles_code_as(&layout, operands, code, fp32);
-        Ok::<_, TensorError>(Step::Kernel {
-            roles: Arc::new(roles),
-            init: layout.init.clone(),
-            mop: Box::new([None; 3]),
-            loops: Arc::new(loops),
-            half: None,
-        })
+        let (layout, roles, loops) = placed_run(op, slots, Formats::FP32)?;
+        Ok(kernel_step(layout.init, roles, loops))
     };
     let empty = |what: &'static str| Step::List {
         what,
@@ -279,42 +249,30 @@ pub(super) fn pick_normalize_jobs(
             job.push(step);
         };
         // The probe's reordering scales the picks first (into the quotient's slot).
-        let num_at = match (&mul, scale_first) {
-            (Some((o, code)), true) => {
-                then(
-                    &mut job,
-                    kernel(*o, code, None, picks_at, quo_at)?,
-                    "pick scaled",
-                );
+        let num_at = match (mul, scale_first) {
+            (Some(op), true) => {
+                then(&mut job, kernel(op, None, picks_at, quo_at)?, "pick scaled");
                 quo_at
             }
             _ => picks_at,
         };
-        then(&mut job, reduction(picks_at, sum_at), "pick sum");
-        let den = match &add {
-            Some((o, code)) => {
-                then(
-                    &mut job,
-                    kernel(*o, code, None, sum_at, den_at)?,
-                    "pick eps",
-                );
+        then(&mut job, reduction(picks_at, sum_at)?, "pick sum");
+        let den = match add {
+            Some(op) => {
+                then(&mut job, kernel(op, None, sum_at, den_at)?, "pick eps");
                 den_at
             }
             None => sum_at,
         };
-        match (&mul, scale_first) {
-            (Some((o, code)), false) => {
-                let div = kernel(div_operands, &div_code, Some(den), num_at, quo_at)?;
-                then(&mut job, div, "pick div");
-                then(
-                    &mut job,
-                    kernel(*o, code, None, quo_at, out_at)?,
-                    "pick scale",
-                );
+        match (mul, scale_first) {
+            (Some(op), false) => {
+                let divided = kernel(div, Some(den), num_at, quo_at)?;
+                then(&mut job, divided, "pick div");
+                then(&mut job, kernel(op, None, quo_at, out_at)?, "pick scale");
             }
             _ => {
-                let div = kernel(div_operands, &div_code, Some(den), num_at, out_at)?;
-                then(&mut job, div, "pick div");
+                let divided = kernel(div, Some(den), num_at, out_at)?;
+                then(&mut job, divided, "pick div");
             }
         }
         job.push(Step::List {

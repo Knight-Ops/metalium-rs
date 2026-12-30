@@ -26,10 +26,10 @@ const TILES: usize = 1200;
 const BASE: u64 = 0x7e57_0140;
 
 /// `TILES` tiles of unit uniforms in tile-image order, for `target`.
-fn units(target: Target, role: u32) -> Vec<Vec<f32>> {
+fn units(target: Target, stream: Stream) -> Vec<Vec<f32>> {
     (0..TILES)
         .map(|t| {
-            tile_units(tile_seed(BASE, t as u64, role), target)
+            tile_units(tile_seed(BASE, t as u64, stream), target)
                 .into_iter()
                 .map(f32::from_bits)
                 .collect()
@@ -117,7 +117,7 @@ fn assert_passes(what: &str, tiles: &[Vec<f32>]) {
 #[test]
 fn uniform_statistics_pass_on_both_target_streams() {
     for (name, target) in [("ttsim", Target::Ttsim), ("silicon", Target::Silicon)] {
-        assert_passes(name, &units(target, role::UNIT));
+        assert_passes(name, &units(target, Stream::Unit));
     }
 }
 
@@ -126,7 +126,7 @@ fn uniform_statistics_pass_on_both_target_streams() {
 fn raw_units(target: Target) -> Vec<Vec<f32>> {
     (0..TILES)
         .map(|t| {
-            let raw = raw_words(tile_seed(BASE, t as u64, role::UNIT), target);
+            let raw = raw_words(tile_seed(BASE, t as u64, Stream::Unit), target);
             let mut image = vec![0u32; 1024];
             for (slot, row) in raw.iter().enumerate() {
                 for (lane, &w) in row.iter().enumerate() {
@@ -156,7 +156,7 @@ fn negative_control_the_raw_lfsr_words_fail() {
 #[test]
 fn negative_control_masked_low_bits_fail_the_low_bit_chi_square() {
     // The same stream with the 8 low bits of each 23-bit uniform cleared.
-    let masked: Vec<Vec<f32>> = units(Target::Ttsim, role::UNIT)
+    let masked: Vec<Vec<f32>> = units(Target::Ttsim, Stream::Unit)
         .into_iter()
         .map(|t| {
             t.into_iter()
@@ -190,7 +190,7 @@ fn negative_control_a_weak_mixer_fails_the_adjacent_lane_pairs() {
     let target = Target::Ttsim;
     let tiles: Vec<Vec<f32>> = (0..TILES)
         .map(|t| {
-            let raw = raw_words(tile_seed(BASE, t as u64, role::UNIT), target);
+            let raw = raw_words(tile_seed(BASE, t as u64, Stream::Unit), target);
             let mut image = vec![0u32; 1024];
             for (slot, row) in raw.iter().enumerate() {
                 for (lane, &w) in row.iter().enumerate() {
@@ -211,7 +211,7 @@ fn negative_control_a_weak_mixer_fails_the_adjacent_lane_pairs() {
 
 #[test]
 fn bernoulli_frequencies_are_ceil_p_over_two_to_the_23() {
-    let all = flat(&units(Target::Ttsim, role::BERNOULLI));
+    let all = flat(&units(Target::Ttsim, Stream::Bernoulli));
     let n = all.len() as f64;
     // Exactly representable and awkward probabilities, and the ends.
     for p in [
@@ -245,7 +245,7 @@ fn bernoulli_frequencies_are_ceil_p_over_two_to_the_23() {
 
 #[test]
 fn uniform_affine_map_stays_in_the_half_open_interval_within_its_bound() {
-    let all = flat(&units(Target::Ttsim, role::UNIFORM));
+    let all = flat(&units(Target::Ttsim, Stream::Uniform));
     for (lo, hi) in [
         (-3.5f32, 7.25),
         (0.0, 1.0),
@@ -276,8 +276,8 @@ fn box_muller(u1: f32, u2: f32) -> f64 {
 
 #[test]
 fn box_muller_over_the_model_stream_is_normal() {
-    let u1 = flat(&units(Target::Ttsim, role::NORMAL_RADIUS));
-    let u2 = flat(&units(Target::Ttsim, role::NORMAL_ANGLE));
+    let u1 = flat(&units(Target::Ttsim, Stream::NormalRadius));
+    let u2 = flat(&units(Target::Ttsim, Stream::NormalAngle));
     let mut z: Vec<f64> = u1
         .iter()
         .zip(&u2)

@@ -18,7 +18,7 @@ use crate::datapath::{
 };
 use crate::graph::OpDesc;
 use crate::l1::{Placed, Requirements};
-use crate::matmul::{self, Fidelity, LiveRows, MatmulSemaphores, Out, PackLayout, SrcRoute};
+use crate::matmul::{self, Fidelity, MatmulSemaphores, PackLayout, SrcRoute};
 use crate::sfpu::kernel::{SfpuSemaphores, A_ROW, B_ROW, C_ROW, OUT_ROW, SPILL_ROW};
 use crate::sfpu::{self, Format, LReg, Program};
 use crate::tensor::{self, DramAlloc, DramTensor, Elem, Job, Layout, Result, Step, TensorError};
@@ -243,9 +243,7 @@ pub(crate) fn hyper_read_mix(
                 route.src_formats(),
                 fidelity,
                 false,
-                false,
-                LiveRows::All,
-                Out::Fp32,
+                matmul::KernelForm::PLAIN,
                 PackLayout::Tiles,
             );
             roles
@@ -377,9 +375,7 @@ pub(crate) fn hyper_read_mix(
                     route.src_formats(),
                     fidelity,
                     false,
-                    false,
-                    LiveRows::All,
-                    Out::Fp32,
+                    matmul::KernelForm::PLAIN,
                     PackLayout::Tiles,
                 );
                 (Arc::new(roles), mop)

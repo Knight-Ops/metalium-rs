@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 
+use crate::parallel::{par_map, threads_for, OPS_A_THREAD};
 use crate::trace::Capture;
 
 /// Each op's signature: its label, its first list's name and its entries on each unit, sections
@@ -13,7 +14,7 @@ pub(crate) fn signatures(c: &Capture) -> Vec<String> {
 }
 
 pub(super) fn signatures_with_calls(c: &Capture, calls: &[crate::trace::CallIndex]) -> Vec<String> {
-    crate::barriers::parallel_map(&c.ops, |op| {
+    par_map(&c.ops, threads_for(c.ops.len(), OPS_A_THREAD), |op| {
         let mut s =
             String::with_capacity(op.label.len() + op.what.len() + op.entries.len() * 5 + 4);
         let _ = write!(s, "{}|{}|[", op.label, op.what);

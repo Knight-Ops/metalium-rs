@@ -146,15 +146,7 @@ fn product<T: tt_device::Transport>(
     b: &DramTensor,
 ) -> Vec<f32> {
     let out = s
-        .matmul_dram(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            BUDGET * 40,
-        )
+        .matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET * 40)
         .unwrap();
     let v = s.download(&out).unwrap();
     s.free(out).unwrap();
@@ -169,15 +161,7 @@ fn traced_product<T: tt_device::Transport>(
 ) -> Vec<f32> {
     s.begin_trace().unwrap();
     let out = s
-        .matmul_dram(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            BUDGET * 40,
-        )
+        .matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET * 40)
         .unwrap();
     let id = s.end_trace().unwrap();
     s.replay(id).unwrap();
@@ -198,9 +182,7 @@ fn measuring<T: tt_device::Transport>(
     s.set_block_stream(BlockStream::Measured);
     s.set_operand_reuse(Reuse::Auto).unwrap();
     s.probe_block_scores(Some(score));
-    let q = s
-        .block_question_of((a, false), (b, false), Fidelity::HiFi4)
-        .unwrap()?;
+    let q = s.block_question_of(a, b, Fidelity::HiFi4).unwrap()?;
     let listed = tensor::block_stream_candidates(&q, Some(pulled()));
     *LISTED.lock().unwrap() = listed.clone();
     Some((q, listed))
@@ -235,15 +217,7 @@ fn source<T: tt_device::Transport>(
     s.set_count_trace_bytes(true);
     s.begin_trace().unwrap();
     let out = s
-        .matmul_dram(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            BUDGET * 40,
-        )
+        .matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET * 40)
         .unwrap();
     let id = s.end_trace().unwrap();
     let products: Vec<_> = s
@@ -496,11 +470,8 @@ fn chain<T: tt_device::Transport>(
     let y = s
         .matmul_dram(
             &e,
-            false,
             b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
+            (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
             BUDGET * 40,
         )
         .unwrap();
@@ -738,7 +709,7 @@ fn largest_candidate<T: tt_device::Transport>(
         s.set_operand_reuse(c.reuse).unwrap();
         s.begin_trace().unwrap();
         let (route, f) = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
-        let y = s.matmul_dram(a, false, b, false, route, f, BUDGET * 40);
+        let y = s.matmul_dram(a, b, (route, f), BUDGET * 40);
         let y = y.unwrap();
         let id = s.end_trace().unwrap();
         largest = largest.max(program_bytes(s, id));

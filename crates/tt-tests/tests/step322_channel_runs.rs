@@ -30,6 +30,7 @@ use burn::tensor::{Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{self, DramTensor};
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
@@ -130,11 +131,8 @@ fn scores(s: &mut Session<LibTtsim<'_>>, q: &DramTensor, st: &DramTensor) -> Vec
     let y = s
         .matmul_dram(
             q,
-            false,
-            st,
-            true,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
+            Operand::transposed(st),
+            (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
             1 << 40,
         )
         .unwrap();

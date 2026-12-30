@@ -755,13 +755,11 @@ pub(crate) fn decision_for(layout: u64) -> Result<Option<Decision>, StaleDecisio
 
 static PROBE: Mutex<Option<Vec<(Graph, crate::residency::Graph)>>> = Mutex::new(None);
 
-static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
 /// A development probe: `TT_PROBE_L2_GRAPH=1` checks every unplanned capture's graph against its
 /// oracle as the capture ends and panics on a disagreement, naming the op (the diff in
 /// `target/l2_graph/`): a whole suite's captures checked in one run.
 pub(crate) fn checking() -> bool {
-    *CHECK.get_or_init(|| std::env::var_os("TT_PROBE_L2_GRAPH").is_some_and(|v| v == "1"))
+    crate::config::process().check_l2_graphs
 }
 
 /// A development probe: with it on, every capture that ends keeps its L2 graph beside its

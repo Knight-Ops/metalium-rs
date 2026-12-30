@@ -131,15 +131,7 @@ fn oracle<T: tt_device::Transport>(
         };
         let b = stored(s, &blk, dims, format);
         let c = s
-            .matmul_dram(
-                &page,
-                false,
-                &b,
-                false,
-                route(format),
-                Fidelity::HiFi4,
-                1 << 30,
-            )
+            .matmul_dram(&page, &b, (route(format), Fidelity::HiFi4), 1 << 30)
             .unwrap();
         out.extend(s.download(&c).unwrap());
         for t in [page, b, c] {

@@ -5,7 +5,7 @@ use tt_isa::dm::record;
 
 use super::kernels::kernels;
 use super::plan::{kv_route, plan_slots, slot_at};
-use super::{shape_error, Softmax};
+use super::{shape_error, Operands, Softmax};
 use crate::matmul::Fidelity;
 use crate::tensor::{block_ref, DramAlloc, DramTensor, Elem, Result, Step, TensorError, Work};
 
@@ -146,10 +146,7 @@ pub fn online_fits([d, lb, dv]: [usize; 3], g: usize, kv: Elem) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub fn attention_online(
     alloc: &mut DramAlloc,
-    q: &DramTensor,
-    k: &DramTensor,
-    v: &DramTensor,
-    mask: &DramTensor,
+    of: Operands<'_>,
     chains: &[OnlineChain],
     partials: Option<&DramTensor>,
     [d, lb, dv]: [usize; 3],
@@ -158,6 +155,7 @@ pub fn attention_online(
     fidelity: Fidelity,
     units: usize,
 ) -> Result<Work> {
+    let Operands { q, k, v, mask } = of;
     let g = chains.first().map_or(0, |c| c.q.len());
     let row_mask = mask.rows > 1;
     let softmax = Softmax::Online { row_mask };

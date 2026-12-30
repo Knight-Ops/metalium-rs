@@ -22,7 +22,7 @@ use burn::backend::Autodiff;
 use burn::tensor::{backend::Backend, Distribution, Int, Tensor, TensorPrimitive};
 use burn_tt::{tensor_traffic, with_report, TtBackend};
 use prng_support::{expected, normal_bound, units_of};
-use tt_kernels::prng::{next_down, role, splitmix64, uniform_bound, Target, TWO_PI};
+use tt_kernels::prng::{next_down, splitmix64, uniform_bound, Stream, Target, TWO_PI};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
 
 const SEED: u64 = 5;
@@ -79,7 +79,7 @@ fn draws_are_resident_seeded_and_equal_the_model() {
         let p = float_primitive(t.clone());
         assert!(p.computed_on_device(), "a device draw is not host data");
         let first = t.into_data().to_vec::<f32>().unwrap();
-        let want = units_of(&expected(dims, base(SEED, 1), role::UNIT, target(), true));
+        let want = units_of(&expected(dims, base(SEED, 1), Stream::Unit, target(), true));
         assert_eq!(
             first.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -94,7 +94,7 @@ fn draws_are_resident_seeded_and_equal_the_model() {
         assert_ne!(first, second, "consecutive draws differ");
         assert_eq!(
             second,
-            units_of(&expected(dims, base(SEED, 2), role::UNIT, target(), true))
+            units_of(&expected(dims, base(SEED, 2), Stream::Unit, target(), true))
         );
         // Re-seeding repeats the whole sequence.
         TtBackend::seed(&d, SEED);
@@ -123,11 +123,11 @@ fn every_distribution_is_its_documented_function_of_the_model_stream() {
             n += 1;
             base(SEED, n)
         };
-        let units = |role, b| units_of(&expected(dims, b, role, target(), true));
+        let units = |stream, b| units_of(&expected(dims, b, stream, target(), true));
         // Uniform [lo, hi).
         let (lo, hi) = (-2.0f32, 3.0f32);
         let b = draw();
-        let u = units(role::UNIFORM, b);
+        let u = units(Stream::Uniform, b);
         let t: Tensor<TtBackend, 2> = resident("uniform", || {
             Tensor::random(
                 dims,
@@ -145,7 +145,7 @@ fn every_distribution_is_its_documented_function_of_the_model_stream() {
         }
         // Bernoulli, float and int.
         let b = draw();
-        let u = units(role::BERNOULLI, b);
+        let u = units(Stream::Bernoulli, b);
         let p = 0.3f64;
         let t: Tensor<TtBackend, 2> = resident("bernoulli", || {
             Tensor::random(dims, Distribution::Bernoulli(p), &d)
@@ -159,7 +159,7 @@ fn every_distribution_is_its_documented_function_of_the_model_stream() {
             );
         }
         let b = draw();
-        let u = units(role::BERNOULLI, b);
+        let u = units(Stream::Bernoulli, b);
         let t: Tensor<TtBackend, 2, Int> = resident("int bernoulli", || {
             Tensor::random(dims, Distribution::Bernoulli(p), &d)
         });
@@ -170,7 +170,10 @@ fn every_distribution_is_its_documented_function_of_the_model_stream() {
         // Normal(mean, std): the f64 Box-Muller within the derived bound.
         let (mean, std) = (1.5f32, 0.5f32);
         let b = draw();
-        let (u1, u2) = (units(role::NORMAL_RADIUS, b), units(role::NORMAL_ANGLE, b));
+        let (u1, u2) = (
+            units(Stream::NormalRadius, b),
+            units(Stream::NormalAngle, b),
+        );
         let t: Tensor<TtBackend, 2> = resident("normal", || {
             Tensor::random(
                 dims,
@@ -192,7 +195,7 @@ fn every_distribution_is_its_documented_function_of_the_model_stream() {
         }
         // Integers: every 32 bits (Default) and a range.
         let b = draw();
-        let words = prng_support::expected(dims, b, role::INT_WORD, target(), false);
+        let words = prng_support::expected(dims, b, Stream::IntWord, target(), false);
         let t: Tensor<TtBackend, 2, Int> = resident("int default", || {
             Tensor::random(dims, Distribution::Default, &d)
         });
@@ -203,7 +206,7 @@ fn every_distribution_is_its_documented_function_of_the_model_stream() {
             "int Default is the raw mixed words"
         );
         let b = draw();
-        let u = units(role::INT_RANGE, b);
+        let u = units(Stream::IntRange, b);
         let t: Tensor<TtBackend, 2, Int> = resident("int uniform", || {
             Tensor::random(dims, Distribution::Uniform(-7.0, 1000.0), &d)
         });
@@ -246,7 +249,7 @@ fn dropout_composes_native_bernoulli_and_the_mask_multiply() {
         let u = units_of(&expected(
             dims,
             base(SEED, 2),
-            role::BERNOULLI,
+            Stream::Bernoulli,
             target(),
             true,
         ));

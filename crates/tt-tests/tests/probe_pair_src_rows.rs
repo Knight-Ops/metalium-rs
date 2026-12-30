@@ -23,6 +23,7 @@
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::{set_pair_order, Fidelity, PairOrder, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{BlockStream, DramTensor, Pad};
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
@@ -80,7 +81,12 @@ fn product<T: tt_device::Transport>(
     fidelity: Fidelity,
 ) -> Vec<f32> {
     let out = s
-        .matmul_dram(a, at, b, bt, SrcRoute::Tf32FromFp32, fidelity, BUDGET * 40)
+        .matmul_dram(
+            Operand::new(a, at),
+            Operand::new(b, bt),
+            (SrcRoute::Tf32FromFp32, fidelity),
+            BUDGET * 40,
+        )
         .unwrap();
     let v = s.download(&out).unwrap();
     s.free(out).unwrap();

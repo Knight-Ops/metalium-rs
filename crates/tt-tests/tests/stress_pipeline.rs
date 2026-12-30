@@ -74,7 +74,7 @@ fn soak<T: tt_device::Transport>(s: &mut Session<T>, tiles: usize) {
         let b = s.upload(&floats(k as u64 * 3 + 2, kk * n), kk, n).unwrap();
         let bias = s.upload(&floats(k as u64 * 3 + 3, m * n), m, n).unwrap();
         let c = s
-            .matmul_dram(&a, false, &b, false, ROUTE, Fidelity::HiFi4, BUDGET)
+            .matmul_dram(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET)
             .unwrap();
         let d = s.eltwise(add, &c, Some(&bias)).unwrap();
         let e = s.reduce(&d, ReduceOp::Max, Axis::Rows).unwrap();
@@ -107,7 +107,7 @@ fn soak<T: tt_device::Transport>(s: &mut Session<T>, tiles: usize) {
             let i = (round + j) % cases.len();
             let (_, a, b, bias, _, _) = &cases[i];
             let c = s
-                .matmul_dram(a, false, b, false, ROUTE, Fidelity::HiFi4, BUDGET)
+                .matmul_dram(a, b, (ROUTE, Fidelity::HiFi4), BUDGET)
                 .unwrap_or_else(|e| panic!("{tiles} tiles, round {round}: {e}"));
             let d = s
                 .eltwise(add, &c, Some(bias))

@@ -7,6 +7,7 @@ use super::block_model::{
 use super::measured::{BlockChoice, BlockQuestion};
 use super::reads::{BlockStream, Reuse};
 use crate::matmul::{self, Fidelity, SrcRoute};
+use crate::memo::MemoCache;
 use crate::tensor::error::Result;
 use crate::tensor::work::blocks;
 
@@ -54,7 +55,7 @@ pub(super) fn measured_fits(q: &BlockQuestion, block: [usize; 3]) -> bool {
         })
 }
 
-/// The question [`matmul_dram_prefetching`] asks of `op(A) @ op(B)`, `[m, k, n]`, `transposed`
+/// The question [`matmul_dram`] asks of `op(A) @ op(B)`, `[m, k, n]`, `transposed`
 /// saying which operands are, on `units` units, where it may run as 2-D blocks: `None` for one
 /// tile row or one `K` tile.
 pub fn product_question(
@@ -295,12 +296,9 @@ fn block_stream_programs_fit(
                 layout,
                 c,
                 layout.tiles,
-                route,
-                fidelity,
-                false,
-                matmul::LiveRows::All,
+                matmul::Arithmetic { route, fidelity },
+                matmul::KernelForm::PLAIN,
                 dst.as_ref(),
-                crate::matmul::Out::Fp32,
             );
             roles.iter().zip(loops.iter()).all(|(p, l)| {
                 let code = crate::code::Code {
@@ -329,8 +327,6 @@ pub(crate) fn block_stream_plan(
     route: SrcRoute,
     fidelity: Fidelity,
 ) -> Option<(BlockStreamShape, matmul::BlockStreamLayout)> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
     // What is measured is chosen before ([`measured_choice`]); before it is, `Auto`'s.
     let mode = match mode {
         BlockStream::Measured => BlockStream::Auto,
@@ -344,8 +340,7 @@ pub(crate) fn block_stream_plan(
     }
     type Key = (BlockStream, [usize; 3], usize, u64, SrcRoute, Fidelity, u64);
     type Value = Option<(BlockStreamShape, matmul::BlockStreamLayout)>;
-    static CACHE: OnceLock<Mutex<HashMap<Key, Value>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
+    static CACHE: MemoCache<Key, Value> = MemoCache::new("blocked matmul shapes");
     let arena = crate::l1::arena();
     let key = (
         mode,
@@ -356,51 +351,49 @@ pub(crate) fn block_stream_plan(
         fidelity,
         arena.end,
     );
-    if let Some(v) = cache.lock().unwrap().get(&key) {
-        return v.clone();
-    }
-    let fits_arena = |tiles: [usize; 3]| {
-        // Two semaphores pairs' worth of slack past the slots.
-        matmul::block_stream_bytes(tiles, route.slots()) + 256 <= arena.len()
-    };
-    let mut candidates: Vec<BlockStreamShape> = match mode {
-        BlockStream::Off | BlockStream::Measured => Vec::new(),
-        BlockStream::Fixed([mb, kq, nb]) => {
-            // The program cache's variant holds six bits a side (`tile_op::matmul::Schedule::BlockStream`).
-            let (mb, nb) = (mb.min(mt).min(63), nb.min(nt).min(63));
-            even_chunks(kt, kq)
-                .and_then(|kq| block_stream_model([mt, kt, nt], [mb, kq, nb], units))
+    CACHE.get_or_build(key, || {
+        let fits_arena = |tiles: [usize; 3]| {
+            // Two semaphores pairs' worth of slack past the slots.
+            matmul::block_stream_bytes(tiles, route.slots()) + 256 <= arena.len()
+        };
+        let mut candidates: Vec<BlockStreamShape> = match mode {
+            BlockStream::Off | BlockStream::Measured => Vec::new(),
+            BlockStream::Fixed([mb, kq, nb]) => {
+                // The program cache's variant holds six bits a side (`tile_op::matmul::Schedule::BlockStream`).
+                let (mb, nb) = (mb.min(mt).min(63), nb.min(nt).min(63));
+                even_chunks(kt, kq)
+                    .and_then(|kq| block_stream_model([mt, kt, nt], [mb, kq, nb], units))
+                    .into_iter()
+                    .collect()
+            }
+            BlockStream::Auto => model_shapes([mt, kt, nt], units, route),
+        };
+        candidates.sort_by(|a, b| a.us.total_cmp(&b.us).then(a.bytes.total_cmp(&b.bytes)));
+        // The candidates' layouts are measurements: the chosen one is noted where it is placed
+        // (`tile_op::allocate`).
+        let value = crate::l1::unnoted(|| {
+            candidates
                 .into_iter()
-                .collect()
-        }
-        BlockStream::Auto => model_shapes([mt, kt, nt], units, route),
-    };
-    candidates.sort_by(|a, b| a.us.total_cmp(&b.us).then(a.bytes.total_cmp(&b.bytes)));
-    // The candidates' layouts are measurements: the chosen one is noted where it is placed
-    // (`tile_op::allocate`).
-    let value = crate::l1::unnoted(|| {
-        candidates
-            .into_iter()
-            .filter(|s| mode != BlockStream::Auto || s.us < 0.9 * other_us)
-            .filter(|s| fits_arena(s.tiles))
-            .take(BLOCK_FIT_TRIES)
-            .find_map(|s| {
-                matmul::block_stream_layout(s.tiles, route.slots())
-                    .ok()
-                    .filter(|layout| block_stream_programs_fit(layout, route, fidelity))
-                    .map(|layout| (s, layout))
-            })
-    });
-    if let (BlockStream::Fixed(asked), None) = (mode, &value) {
-        // Once a question (the cache keeps the answer): a sweep must not time the other paths
-        // as if they were the blocked one.
-        eprintln!(
-            "TT_MATMUL_BLOCK={asked:?}: no such blocked product of {mt} x {kt} x {nt} tiles \
+                .filter(|s| mode != BlockStream::Auto || s.us < 0.9 * other_us)
+                .filter(|s| fits_arena(s.tiles))
+                .take(BLOCK_FIT_TRIES)
+                .find_map(|s| {
+                    matmul::block_stream_layout(s.tiles, route.slots())
+                        .ok()
+                        .filter(|layout| block_stream_programs_fit(layout, route, fidelity))
+                        .map(|layout| (s, layout))
+                })
+        });
+        if let (BlockStream::Fixed(asked), None) = (mode, &value) {
+            // Once a question (the cache keeps the answer): a sweep must not time the other paths
+            // as if they were the blocked one.
+            eprintln!(
+                "TT_MATMUL_BLOCK={asked:?}: no such blocked product of {mt} x {kt} x {nt} tiles \
              fits (L1 or a role's program); it runs the other paths"
-        );
-    }
-    cache.lock().unwrap().insert(key, value.clone());
-    value
+            );
+        }
+        value
+    })
 }
 
 /// The shape [`block_stream_plan`] chooses, without its layout: what a gate or a benchmark reports.

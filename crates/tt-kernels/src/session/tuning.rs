@@ -1,8 +1,6 @@
 //! What a session is opened and tuned with: how ops spread over the units, where a prefetch waits, the thresholds
 //! measured on the card, and the environment settings read at open.
 
-use super::SessionError;
-
 /// How many of a session's units an op runs on ([`Session::set_spread`]).
 ///
 /// Each unit an op runs on costs the host about 5 us an op (its list built, checked and
@@ -93,16 +91,6 @@ pub enum PrefetchAnchor {
     OwnOldest,
 }
 
-/// `TT_PREFETCH_ANCHOR`: `last` or `own-oldest` ([`PrefetchAnchor`]); anything else, or nothing,
-/// [`PrefetchAnchor::Own`].
-pub(super) fn prefetch_anchor_from_env() -> PrefetchAnchor {
-    match std::env::var("TT_PREFETCH_ANCHOR").as_deref() {
-        Ok("last") => PrefetchAnchor::Last,
-        Ok("own-oldest") => PrefetchAnchor::OwnOldest,
-        _ => PrefetchAnchor::Own,
-    }
-}
-
 /// The `K` (tiles) from which a one-row product packs its `A` ([`Session::set_packed_thin_a`]):
 /// every unit's thin `A` reads cost ~0.27 us an entry (64 at `K` = 2048, 256 at 8192), the packing
 /// op one read and two writes a tile spread over every unit.
@@ -117,31 +105,6 @@ pub const PACKED_A_K_TILES: usize = 32;
 /// persistent region costs the step").
 pub const RESIDENCY_REGION: u64 = 96 << 10;
 
-/// A unit count from the development knob `name` (a positive integer), else `default`.
-pub(super) fn units_from_env(name: &str, default: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(default)
-}
-
-/// `TT_RESIDENCY_ROWS`: `gddr`, `mcast` or `held:<h>` ([`crate::residency::Rows`]); anything else,
-/// or nothing, the default `held:2` ([`crate::residency::HOLDERS`]).
-pub(super) fn residency_rows_from_env() -> crate::residency::Rows {
-    use crate::residency::{Rows, HOLDERS};
-    match std::env::var("TT_RESIDENCY_ROWS").as_deref() {
-        Ok("gddr") => Rows::Gddr,
-        Ok("mcast") => Rows::Multicast,
-        Ok(v) => v
-            .strip_prefix("held:")
-            .and_then(|h| h.parse().ok())
-            .filter(|&h| h > 0)
-            .map_or(Rows::Held(HOLDERS), Rows::Held),
-        Err(_) => Rows::Held(HOLDERS),
-    }
-}
-
 /// Where a persistent region based at `base` ends: the top of the trace arena for a region above
 /// `DATA` ([`Session::set_trace_arena`]), else the top of `DATA`.
 ///
@@ -152,15 +115,6 @@ pub(super) fn region_top_of(base: u64) -> u64 {
     } else {
         tt_isa::l1::DATA.end
     }
-}
-
-/// `TT_RESIDENCY_REGION=<bytes>`: a region both residency passes keep whole, as before
-/// the region was sized by its plan (`docs/guide/l1-residency.md`). For measurement: a region past
-/// `crate::residency::cap` narrows the ops of both passes alike.
-pub(super) fn residency_region_from_env() -> Option<u64> {
-    std::env::var("TT_RESIDENCY_REGION")
-        .ok()
-        .and_then(|v| v.parse().ok())
 }
 
 /// The widest row, in tiles, whose statistic and its apply run as one op
@@ -209,17 +163,13 @@ pub fn set_row_stat_apply(on: bool) {
 /// [`Session::set_column_weights`]: super::Session::set_column_weights
 pub const WEIGHT_LAYOUT_PREFETCH_CAP: u32 = 1;
 
-/// The read-ahead cap a B mover is given at start: `TT_PREFETCH_CAP` where set (`dm::DataMover`
-/// reads it), else [`WEIGHT_LAYOUT_PREFETCH_CAP`] where weights are read ahead in large pieces
-/// (weights laid by column), else the mover's own.
+/// The read-ahead cap a B mover is given once it runs: `TT_PREFETCH_CAP` where set, else
+/// [`WEIGHT_LAYOUT_PREFETCH_CAP`] where weights are read ahead in large pieces (weights laid by
+/// column), else none: the mover keeps the one it started with (`dm::DataMover::start_on`).
 pub(super) fn prefetch_cap(large_pieces: bool) -> Option<u32> {
-    match std::env::var("TT_PREFETCH_CAP")
-        .ok()
-        .and_then(|v| v.parse().ok())
-    {
-        Some(cap) => Some(cap),
-        None => large_pieces.then_some(WEIGHT_LAYOUT_PREFETCH_CAP),
-    }
+    crate::config::mover_caps()
+        .prefetch
+        .or(large_pieces.then_some(WEIGHT_LAYOUT_PREFETCH_CAP))
 }
 
 /// The longest piece of a stored trace cut into pieces (`Session::place_pieces`): 8 MiB, so a
@@ -248,27 +198,4 @@ impl Spread {
             Spread::Work { share, min } => work.div_ceil(share.max(1)).max(min).clamp(1, n),
         }
     }
-}
-
-/// Settings of session paths that were removed: refused at [`Session::open`] with what
-/// replaces them rather than ignored, so a script that still sets one learns why it no longer
-/// does anything. `get` reads a variable, as `std::env::var` does.
-///
-/// [`Session::open`]: super::Session::open
-pub fn refuse_retired_settings(get: impl Fn(&str) -> Option<String>) -> Result<(), SessionError> {
-    if let Some(value) = get("TT_WEIGHT_LAYOUT") {
-        return Err(SessionError::Retired(format!(
-            "TT_WEIGHT_LAYOUT={value}: X9's two-copy weight layout was retired on 2026-11-06 (it \
-             held every streamed weight twice, GDDR that grows with the model); stored weights are \
-             laid by column by default (TT_WEIGHT_COLUMNS), one copy; unset it"
-        )));
-    }
-    if let Some(value) = get("TT_SUB_TRACES") {
-        return Err(SessionError::Retired(format!(
-            "TT_SUB_TRACES={value}: layer sub-traces were retired on 2026-11-06 (opt-in and \
-             0.15 ms a 1.7B step slower; their firmware went for the B mover's room, \
-             docs/learnings/failed-approaches.md); a trace is stored whole; unset it"
-        )));
-    }
-    Ok(())
 }

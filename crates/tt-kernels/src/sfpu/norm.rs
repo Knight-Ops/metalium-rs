@@ -64,6 +64,18 @@ pub enum Statistic {
     L2Clip { eps: f32, scale: f32, cap: f32 },
 }
 
+impl Statistic {
+    /// What tells one statistic from another, bit for bit: the kind, then its constants.
+    pub(crate) fn key(&self) -> [u32; 4] {
+        match *self {
+            Statistic::Rms { eps } => [0, eps.to_bits(), 0, 0],
+            Statistic::L2Clip { eps, scale, cap } => {
+                [1, eps.to_bits(), scale.to_bits(), cap.to_bits()]
+            }
+        }
+    }
+}
+
 /// The statistic of `n` columns, in place on the folded sums at `OUT_ROW`:
 /// `sqrt(sum (1/n) + eps)`, every lane of the row groups of the tile's first `rows` rows.
 pub fn statistic(n: usize, eps: f32, rows: u32) -> Vec<Instruction> {

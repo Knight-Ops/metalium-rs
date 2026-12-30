@@ -80,14 +80,11 @@ fn packed_bf16_matmul_masks_local_padding_and_preserves_parent_bits() {
                             ta.clone(),
                             tt_kernels::tensor::Pad::Undefined,
                         ),
-                        false,
                         &tt_kernels::tensor::DramTensor::from_bf16(
                             tb.clone(),
                             tt_kernels::tensor::Pad::Undefined,
                         ),
-                        false,
-                        tt_kernels::matmul::SrcRoute::Tf32FromFp32,
-                        Fidelity::HiFi4,
+                        (tt_kernels::matmul::SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                         40_000_000,
                     )
                     .unwrap();

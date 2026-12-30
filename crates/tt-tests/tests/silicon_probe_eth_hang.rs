@@ -119,20 +119,16 @@ impl Pair<'_> {
     fn start(&mut self, l: Link) -> Mover {
         if self.niu == Niu::Noc0 {
             return Mover::start_noc0_negative_control(
-                self.a,
-                &self.wa,
-                self.b,
-                &self.wb,
+                (self.a, &self.wa),
+                (self.b, &self.wb),
                 l,
                 tt_firmware_images::ETH_E1,
             )
             .unwrap();
         }
         Mover::start_on(
-            self.a,
-            &self.wa,
-            self.b,
-            &self.wb,
+            (self.a, &self.wa),
+            (self.b, &self.wb),
             l,
             tt_firmware_images::ETH_E1,
             self.niu,

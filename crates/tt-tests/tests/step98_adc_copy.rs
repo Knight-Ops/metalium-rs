@@ -456,11 +456,8 @@ fn changed_input_traces_padding_and_deferred_frees() {
             let mm = s
                 .matmul_dram(
                     &a,
-                    false,
                     &a,
-                    false,
-                    tt_kernels::matmul::SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    (tt_kernels::matmul::SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                     4_000_000,
                 )
                 .unwrap();
@@ -470,11 +467,8 @@ fn changed_input_traces_padding_and_deferred_frees() {
             let mm = s
                 .matmul_dram(
                     &a,
-                    false,
                     &a,
-                    false,
-                    tt_kernels::matmul::SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    (tt_kernels::matmul::SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                     4_000_000,
                 )
                 .unwrap();

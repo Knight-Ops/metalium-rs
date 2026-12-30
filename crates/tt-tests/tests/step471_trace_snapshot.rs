@@ -107,16 +107,8 @@ fn ew(s: &mut S, kind: u32, a: &DramTensor, b: Option<&DramTensor>) -> DramTenso
 fn forward(s: &mut S, w: &[DramTensor; 3], row: &DramTensor, twice: bool) -> DramTensor {
     let [x, w1, w2] = w;
     let mm = |s: &mut S, a, b| {
-        s.matmul_dram(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            BUDGET,
-        )
-        .unwrap()
+        s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
+            .unwrap()
     };
     let h = mm(s, x, w1);
     let mut hb = ew(s, kind::ADD_ROW, &h, Some(row));

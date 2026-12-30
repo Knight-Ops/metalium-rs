@@ -50,15 +50,7 @@ fn replay_us(
 ) -> (f64, Vec<f32>) {
     s.begin_trace().unwrap();
     let c = s
-        .matmul_dram(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            fidelity,
-            1 << 40,
-        )
+        .matmul_dram(a, b, (SrcRoute::Tf32FromFp32, fidelity), 1 << 40)
         .unwrap();
     let id = s.end_trace().unwrap();
     let mut times = Vec::new();

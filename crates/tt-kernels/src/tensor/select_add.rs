@@ -1,11 +1,10 @@
 //! Rows added into a tensor at the rows an index names.
 
-use std::sync::Arc;
-
 use tt_isa::dm::{record, TILE_SLOT};
 
 use super::eltwise::eltwise_rows;
 use super::error::{Result, TensorError};
+use super::programs::{placed_run, RowsOp, RunSlots};
 use super::work::{Job, Step};
 use super::{DramTensor, Elem};
 
@@ -27,8 +26,8 @@ pub(crate) fn select_add_rows_jobs(
     values: &DramTensor,
     units: usize,
 ) -> Result<Vec<Job>> {
-    use crate::sfpu::kernel::{self as sk, Operands};
-    use crate::sfpu::ops::{code_for_rows, Broadcast};
+    use crate::sfpu::kernel::Formats;
+    use crate::sfpu::ops::Broadcast;
     use tt_isa::dm::op;
     let n = indices.rows;
     out.expect("a select-add's table", Elem::F32)?;
@@ -65,13 +64,12 @@ pub(crate) fn select_add_rows_jobs(
         ));
     }
     crate::l1::note_planned_top(o_at + slots);
-    let (_, add) = code_for_rows(
-        crate::kind::ADD,
-        [0.0, 0.0],
-        Broadcast::None,
-        eltwise_rows(crate::kind::ADD, 1),
-    )
-    .ok_or_else(|| TensorError::Shape("no ADD program".into()))?;
+    let add = RowsOp {
+        kind: crate::kind::ADD,
+        scalar: 0.0,
+        bcast: Broadcast::None,
+        rows: eltwise_rows(crate::kind::ADD, 1),
+    };
     let (out_ref, values_ref) = (out.tensor_ref().encode(), values.tensor_ref().encode());
     let read_tile = |range: tt_isa::dram::DramRange, at: u64, port: u32| {
         [
@@ -89,21 +87,15 @@ pub(crate) fn select_add_rows_jobs(
     for g in 0..ct.div_ceil(width) {
         let (j0, j1) = (g * width, ((g + 1) * width).min(ct));
         let cols = j1 - j0;
-        let planned = sk::plan_layout(cols, Operands::Binary)
-            .map_err(|e| TensorError::Shape(e.to_string()))?;
-        let layout = sk::Layout {
+        let slots = RunSlots {
             tiles: cols,
             a_at,
             b_at: Some(b_at),
             b_once: false,
-            b_per: None,
             c_at: None,
             out_at: o_at,
-            sems: planned.sems,
-            init: planned.init,
         };
-        let (roles, loops) = sk::roles_code(&layout, Operands::Binary, &add);
-        let (roles, loops) = (Arc::new(roles), Arc::new(loops));
+        let (layout, roles, loops) = placed_run(add, slots, Formats::FP32)?;
         let mut job = Vec::new();
         for j in 0..n {
             // Index `j` is row `q` of its tile: the records read it at `(0, 0)` of the slot that

@@ -434,16 +434,20 @@ fn a_captured_job_records_the_l1_its_slots_reach() {
             s.begin_trace().unwrap();
             let out = s
                 .attention_rows(
-                    &q,
-                    &k,
-                    &v,
-                    &mask,
-                    &items,
-                    tt_kernels::attention::Placement::stacked(items.len(), 1, d),
-                    [1, d, l, d],
-                    0.125,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    &tt_kernels::attention::Rows {
+                        of: tt_kernels::attention::Operands {
+                            q: &q,
+                            k: &k,
+                            v: &v,
+                            mask: &mask,
+                        },
+                        items: &items,
+                        place: tt_kernels::attention::Placement::stacked(items.len(), 1, d),
+                        dims: [1, d, l, d],
+                        scale: 0.125,
+                        how: (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
+                        sinks: None,
+                    },
                     tt_tests::harness::BUDGET,
                 )
                 .unwrap();
@@ -701,16 +705,20 @@ fn a_placed_head_s_rows_land_where_its_item_says() {
         let dims = [1, d, l, d];
         let op = |s: &mut Session<_>, q: &_, items: &[Item], place: Placement| {
             s.attention_rows(
-                q,
-                &k,
-                &v,
-                &mask,
-                items,
-                place,
-                dims,
-                0.125,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                &tt_kernels::attention::Rows {
+                    of: tt_kernels::attention::Operands {
+                        q,
+                        k: &k,
+                        v: &v,
+                        mask: &mask,
+                    },
+                    items,
+                    place,
+                    dims,
+                    scale: 0.125,
+                    how: (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
+                    sinks: None,
+                },
                 tt_tests::harness::BUDGET,
             )
         };

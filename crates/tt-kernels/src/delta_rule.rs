@@ -36,6 +36,7 @@ use tt_isa::dm::{fill, op, record, TILE_DATA, TILE_SLOT};
 use tt_isa::tile::L1Format;
 
 use crate::matmul::{self, Fidelity, LiveRows, OutputTile, SrcRoute, Staging};
+use crate::memo::PlannedMemo;
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::Broadcast;
 use crate::tensor::{block_ref, DramAlloc, DramTensor, Elem, Result, Step, TensorError, Work};
@@ -145,27 +146,11 @@ pub fn fits([kd, vd]: [usize; 2]) -> bool {
 /// A job's kernels, memoised: they name only L1 addresses, so every head of every call with the
 /// same tiles, route and fidelity shares them.
 fn kernels(tiles: [usize; 2], route: SrcRoute, fidelity: Fidelity) -> Result<Arc<Vec<Step>>> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Key = ([usize; 2], SrcRoute, Fidelity, u64);
-    type Built = (Arc<Vec<Step>>, crate::l1::Planned);
-    static MEMO: OnceLock<Mutex<HashMap<Key, Built>>> = OnceLock::new();
-    let key = (tiles, route, fidelity, crate::l1::arena().end);
-    let memo = MEMO.get_or_init(Default::default);
-    if let Some((k, p)) = memo.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
-        crate::l1::note_planned(*p);
-        return Ok(k.clone());
-    }
-    let before = crate::l1::take_planned();
-    let built = build_kernels(tiles, route, fidelity);
-    let p = crate::l1::take_planned();
-    crate::l1::note_planned(before);
-    crate::l1::note_planned(p);
-    let built = Arc::new(built?);
-    memo.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(key, (built.clone(), p));
-    Ok(built)
+    static MEMO: PlannedMemo<([usize; 2], SrcRoute, Fidelity), Arc<Vec<Step>>> =
+        PlannedMemo::new("delta rule kernels");
+    MEMO.get_or_try_build((tiles, route, fidelity), || {
+        build_kernels(tiles, route, fidelity).map(Arc::new)
+    })
 }
 
 fn build_kernels([kt, vt]: [usize; 2], route: SrcRoute, fidelity: Fidelity) -> Result<Vec<Step>> {
@@ -179,8 +164,17 @@ fn build_kernels([kt, vt]: [usize; 2], route: SrcRoute, fidelity: Fidelity) -> R
     let matmul_step = |outputs: Vec<OutputTile>, shape: [usize; 3], live: LiveRows| {
         let layout =
             matmul::plan_layout_in(shape, L1Format::Fp32, Staging::Slots).map_err(shape_error)?;
-        let (roles, mop) =
-            matmul::matmul_kernel_with(&outputs, layout.sems, fmts, fidelity, false, false, live);
+        let (roles, mop) = matmul::matmul_kernel_with(
+            &outputs,
+            layout.sems,
+            fmts,
+            fidelity,
+            false,
+            matmul::KernelForm {
+                live,
+                ..matmul::KernelForm::PLAIN
+            },
+        );
         Ok::<_, TensorError>(Step::Kernel {
             roles: Arc::new(roles),
             init: layout.init,

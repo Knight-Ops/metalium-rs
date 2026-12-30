@@ -108,7 +108,16 @@ pub fn matmul_dram(
             let roles =
                 matmul::programs((tiles, Staging::Slots), route, fidelity, sems, live, || {
                     let (words, _) = matmul::matmul_kernel(
-                        &outputs, sems, in_fmt, out_fmt, fidelity, false, false, live,
+                        &outputs,
+                        sems,
+                        in_fmt,
+                        out_fmt,
+                        fidelity,
+                        false,
+                        matmul::KernelForm {
+                            live,
+                            ..matmul::KernelForm::PLAIN
+                        },
                     );
                     words
                 });

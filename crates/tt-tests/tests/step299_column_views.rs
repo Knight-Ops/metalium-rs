@@ -167,7 +167,7 @@ fn product(s: &mut S, a: &DramTensor, b: &DramTensor, out: Elem) -> DramTensor {
 }
 
 fn into(s: &mut S, a: &DramTensor, b: &DramTensor, view: &DramTensor) {
-    s.matmul_dram_into(a, false, b, false, ROUTE, Fidelity::HiFi4, BUDGET, view)
+    s.matmul_dram_into(a, b, (ROUTE, Fidelity::HiFi4), BUDGET, view)
         .unwrap()
 }
 
@@ -440,34 +440,16 @@ fn padding_claims_and_refusals() {
         let out = s.empty(32, 128, Elem::F32).unwrap();
         let narrow = out.cols_view(0, 32).unwrap();
         assert!(s
-            .matmul_dram_into(
-                &a,
-                false,
-                &b,
-                false,
-                ROUTE,
-                Fidelity::HiFi4,
-                BUDGET,
-                &narrow
-            )
+            .matmul_dram_into(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET, &narrow)
             .is_err());
         let ints = s.empty(32, 128, Elem::I32).unwrap();
         let wrong_elem = ints.cols_view(0, 64).unwrap();
         assert!(s
-            .matmul_dram_into(
-                &a,
-                false,
-                &b,
-                false,
-                ROUTE,
-                Fidelity::HiFi4,
-                BUDGET,
-                &wrong_elem
-            )
+            .matmul_dram_into(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET, &wrong_elem)
             .is_err());
         // The right shape and element is taken.
         let right = out.cols_view(64, 64).unwrap();
-        s.matmul_dram_into(&a, false, &b, false, ROUTE, Fidelity::HiFi4, BUDGET, &right)
+        s.matmul_dram_into(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET, &right)
             .unwrap();
         s.sync().unwrap();
     });
@@ -533,18 +515,8 @@ fn a_product_into_runs_of_columns_is_the_product() {
                             DramTensor::from_bf16(b, Pad::Zero)
                         }
                     };
-                    s.matmul_dram_into_runs(
-                        &ta,
-                        false,
-                        &tb,
-                        false,
-                        ROUTE,
-                        Fidelity::HiFi4,
-                        BUDGET,
-                        &t,
-                        &runs,
-                    )
-                    .unwrap();
+                    s.matmul_dram_into_runs(&ta, &tb, (ROUTE, Fidelity::HiFi4), BUDGET, &t, &runs)
+                        .unwrap();
                     let got = read(s, &t);
                     let sentinel = (-7.0f32).to_bits();
                     for r in 0..m {
@@ -565,18 +537,8 @@ fn a_product_into_runs_of_columns_is_the_product() {
         let t = s.empty(32, 256, Elem::F32).unwrap();
         let tall = s.empty(64, 256, Elem::F32).unwrap();
         let mut runs_of = |runs: &[(usize, usize)], t: &DramTensor| {
-            s.matmul_dram_into_runs(
-                &a,
-                false,
-                &b,
-                false,
-                ROUTE,
-                Fidelity::HiFi4,
-                BUDGET,
-                t,
-                runs,
-            )
-            .map_err(|e| e.to_string())
+            s.matmul_dram_into_runs(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET, t, runs)
+                .map_err(|e| e.to_string())
         };
         for (runs, why) in [
             (vec![(0, 64), (64, 64)], "not the product's columns"),
@@ -810,7 +772,7 @@ fn the_halves_order_is_the_host_model_and_within_the_chains_bound() {
             let [pa, tb] = half_operands(s, hv, &a, &b, c);
             s.free(pa).unwrap();
             let into = partials.run_view(c * np, hv.m, hv.n).unwrap();
-            s.matmul_dram_half_into(&ta, c * hv.h, &tb, ROUTE, Fidelity::HiFi4, BUDGET, &into)
+            s.matmul_dram_half_into(&ta, c * hv.h, &tb, (ROUTE, Fidelity::HiFi4), BUDGET, &into)
                 .unwrap();
             s.free(tb).unwrap();
         }
@@ -848,7 +810,7 @@ fn a_k_half_off_by_a_tile_is_caught_and_refusals_are_named() {
         let partials = s.empty(m, 2 * np, Elem::F32).unwrap();
         for (c, k0) in [(0, 0), (1, h - 32)] {
             let into = partials.run_view(c * np, m, n).unwrap();
-            s.matmul_dram_half_into(&ta, k0, &halves[c], ROUTE, Fidelity::HiFi4, BUDGET, &into)
+            s.matmul_dram_half_into(&ta, k0, &halves[c], (ROUTE, Fidelity::HiFi4), BUDGET, &into)
                 .unwrap();
         }
         let off = s.halves_sum_as(&partials, [0, np], n, Elem::F32).unwrap();
@@ -864,8 +826,7 @@ fn a_k_half_off_by_a_tile_is_caught_and_refusals_are_named() {
             &ta,
             h + 16,
             &halves[1],
-            ROUTE,
-            Fidelity::HiFi4,
+            (ROUTE, Fidelity::HiFi4),
             BUDGET,
             &into,
         ));
@@ -875,8 +836,7 @@ fn a_k_half_off_by_a_tile_is_caught_and_refusals_are_named() {
             &tall,
             h,
             &halves[1],
-            ROUTE,
-            Fidelity::HiFi4,
+            (ROUTE, Fidelity::HiFi4),
             BUDGET,
             &into,
         ));
@@ -912,8 +872,7 @@ fn a_k_half_off_by_a_tile_is_caught_and_refusals_are_named() {
             &ta,
             0,
             &halves[0],
-            ROUTE,
-            Fidelity::HiFi4,
+            (ROUTE, Fidelity::HiFi4),
             BUDGET,
             &bf.run_view(0, m, n).unwrap(),
         ));
@@ -1090,8 +1049,15 @@ fn a_halfs_rows_packed_by_its_writers_share_its_op() {
             let into = rows.run_view(0, m, n).unwrap();
             let d = s.empty(32, 32 * t, Elem::F32).unwrap();
             let product = |s: &mut S| {
-                s.matmul_dram_half_dense(&ta, k0, &tb, ROUTE, Fidelity::HiFi4, BUDGET, &into, &d)
-                    .unwrap()
+                s.matmul_dram_half_dense(
+                    &ta,
+                    k0,
+                    &tb,
+                    (ROUTE, Fidelity::HiFi4),
+                    BUDGET,
+                    [&into, &d],
+                )
+                .unwrap()
             };
             // Eager.
             let a0 = integers(51, m * k);

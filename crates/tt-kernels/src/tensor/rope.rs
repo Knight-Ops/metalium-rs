@@ -1,15 +1,15 @@
 //! Rotary position embedding as one op.
 
-use std::sync::Arc;
-
 use tt_isa::dm::record::TensorRef;
 use tt_isa::dm::{record, TILE_SLOT};
 
 use super::alloc::DramAlloc;
 use super::eltwise::{bf16_result, eltwise_rows, result_elem, BlockOperand};
 use super::error::{Result, TensorError};
+use super::programs::{kernel_step, placed_run, RowsOp, RunSlots, SfpuPrograms};
 use super::work::{runs, share_semaphore_init, Step, Work};
 use super::{DramTensor, Elem};
+use crate::sfpu::kernel::Formats;
 
 /// Rotary position embedding in the rotate-half layout, as one op: `x cos + rotate(x) sin` over
 /// the `[rows, cols]` block `x`, whose columns are heads of `head` columns each, `cos` and `sin`
@@ -46,8 +46,7 @@ pub fn rope_blocks_into(
     out: Elem,
     into: Option<&DramTensor>,
 ) -> Result<Work> {
-    use crate::sfpu::kernel::{self as sk, Formats, Operands};
-    use crate::sfpu::ops::{code_for_rows, code_for_rows_as, kind_sfpu, Broadcast};
+    use crate::sfpu::ops::kind_sfpu;
     let last = match out {
         Elem::F32 => Formats::FP32,
         Elem::BF16 => Formats {
@@ -82,17 +81,7 @@ pub fn rope_blocks_into(
     let [rt, ct] = shape.grid();
     let (dt, half) = (head / 32, head / 64);
     let live = eltwise_rows(kind_sfpu::MUL_ADD, rows);
-    let (_, mul) = code_for_rows(crate::kind::MUL, [0.0, 0.0], Broadcast::None, live)
-        .ok_or_else(|| TensorError::Shape("no MUL program".into()))?;
-    let (_, mul_add) = code_for_rows_as(
-        kind_sfpu::MUL_ADD,
-        [0.0, 0.0],
-        Broadcast::None,
-        live,
-        last.out.quantized(),
-    )
-    .ok_or_else(|| TensorError::Shape("no MUL_ADD program".into()))?;
-    // A run's slots: `x`, `cos`, `rotate(x)`, `sin`, the product and the result.
+    // A run's six slots a tile ([`run_slots`]).
     let group = (((crate::l1::arena().len() / TILE_SLOT) as usize) / 6).min(64);
     let elem = result_elem(kind_sfpu::MUL_ADD, last);
     let out = match into {
@@ -111,38 +100,8 @@ pub fn rope_blocks_into(
     let mut jobs = Vec::new();
     for run in runs(rt * ct, units, group) {
         let len = run.len();
-        let slots = len as u64 * TILE_SLOT;
-        let base = tt_isa::l1::DATA.base;
-        let [x_at, c_at, r_at, s_at, p_at, o_at] = std::array::from_fn(|k| base + k as u64 * slots);
-        crate::l1::note_planned_top(o_at + slots);
-        let planned = |operands| {
-            sk::plan_layout(len, operands).map_err(|e| TensorError::Shape(e.to_string()))
-        };
-        let (pb, pt) = (planned(Operands::Binary)?, planned(Operands::Ternary)?);
-        let product = sk::Layout {
-            tiles: len,
-            a_at: x_at,
-            b_at: Some(c_at),
-            b_once: false,
-            b_per: None,
-            c_at: None,
-            out_at: p_at,
-            sems: pb.sems,
-            init: pb.init,
-        };
-        let sum = sk::Layout {
-            tiles: len,
-            a_at: r_at,
-            b_at: Some(s_at),
-            b_once: false,
-            b_per: None,
-            c_at: Some(p_at),
-            out_at: o_at,
-            sems: pt.sems,
-            init: pt.init,
-        };
-        let (product_roles, product_loops) = sk::roles_code(&product, Operands::Binary, &mul);
-        let (sum_roles, sum_loops) = sk::roles_code_as(&sum, Operands::Ternary, &mul_add, last);
+        let [x_at, c_at, r_at, s_at, _, o_at] = run_slots(len);
+        let [product, sum] = run_programs(len, live, last)?;
         let read_run = |r: &TensorRef, at: u64| {
             [
                 [
@@ -195,19 +154,13 @@ pub fn rope_blocks_into(
             ro.encode()[0],
             ro.encode()[1],
         ];
-        let kernel = |roles, loops, init| Step::Kernel {
-            roles: Arc::new(roles),
-            init,
-            mop: Box::new([None; 3]),
-            loops: Arc::new(loops),
-            half: None,
-        };
+        let kernel = |(layout, roles, loops): SfpuPrograms| kernel_step(layout.init, roles, loops);
         let mut job = vec![
             Step::List {
                 what: "rope gather",
                 entries: gather,
             },
-            kernel(product_roles, product_loops, product.init),
+            kernel(product),
             Step::List {
                 what: "rope product",
                 entries: Vec::new(),
@@ -216,7 +169,7 @@ pub fn rope_blocks_into(
                 what: "rope sum",
                 entries: Vec::new(),
             },
-            kernel(sum_roles, sum_loops, sum.init),
+            kernel(sum),
             Step::List {
                 what: "rope scatter",
                 entries: scatter.to_vec(),
@@ -227,4 +180,43 @@ pub fn rope_blocks_into(
     }
     let desc = crate::graph::OpDesc::new("rope", [x.tensor, cos.tensor, sin.tensor], [&out]);
     Ok(Work { out, jobs, desc })
+}
+
+/// Where a run of `len` tiles has `x`, `cos`, `rotate(x)`, `sin`, the product and the result.
+fn run_slots(len: usize) -> [u64; 6] {
+    std::array::from_fn(|k| tt_isa::l1::DATA.base + (k * len) as u64 * TILE_SLOT)
+}
+
+/// The two kernels of a run of `len` tiles at [`run_slots`], `x cos` and `rotate(x) sin` added to
+/// it, over `live` rows of each tile with the result as `last` says.
+fn run_programs(len: usize, live: u32, last: Formats) -> Result<[SfpuPrograms; 2]> {
+    use crate::sfpu::ops::{kind_sfpu, Broadcast};
+    let [x_at, c_at, r_at, s_at, p_at, o_at] = run_slots(len);
+    crate::l1::note_planned_top(o_at + len as u64 * TILE_SLOT);
+    let op = |kind| RowsOp {
+        kind,
+        scalar: 0.0,
+        bcast: Broadcast::None,
+        rows: live,
+    };
+    let product = RunSlots {
+        tiles: len,
+        a_at: x_at,
+        b_at: Some(c_at),
+        b_once: false,
+        c_at: None,
+        out_at: p_at,
+    };
+    let sum = RunSlots {
+        tiles: len,
+        a_at: r_at,
+        b_at: Some(s_at),
+        b_once: false,
+        c_at: Some(p_at),
+        out_at: o_at,
+    };
+    Ok([
+        placed_run(op(crate::kind::MUL), product, Formats::FP32)?,
+        placed_run(op(kind_sfpu::MUL_ADD), sum, last)?,
+    ])
 }

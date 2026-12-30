@@ -2,6 +2,7 @@
 
 use super::staging::{MATMUL_OUT, MATMUL_STAGE};
 use super::{MatmulSemaphores, OutputTile};
+use crate::memo::PlannedMemo;
 use tt_isa::format::TileFormat;
 use tt_isa::tile::L1Format;
 
@@ -224,50 +225,15 @@ pub(crate) fn matmul_requirements_placed(
     top_b: bool,
     slots: Slots,
 ) -> MatmulBuffers {
-    use crate::l1::{Endpoint, Requirements};
+    use crate::l1::{Requirements, Ring};
     use tt_isa::dm::TILE_SLOT;
     let mut req = Requirements::new(1);
-    let ring = |req: &mut Requirements, name, page: u64, pages: usize, from, to| {
-        // C64: a slot is read from GDDR under the 64-byte congruence rule
-        // (divergence row 64), and a slot is a whole number of 64-byte units.
-        req.cb(
-            name,
-            page,
-            pages as u32,
-            tt_isa::dram::ALIGN,
-            from,
-            to,
-            0..1,
-        )
-    };
-    let a = ring(
-        &mut req,
-        "matmul A",
-        slots.a,
-        a_slots,
-        Endpoint::Mover,
-        Endpoint::Unpack,
-    );
-    let b_ring = |req: &mut Requirements| {
-        ring(
-            req,
-            "matmul B",
-            slots.b,
-            kt * nt,
-            Endpoint::Mover,
-            Endpoint::Unpack,
-        )
-    };
-    let out_ring = |req: &mut Requirements| {
-        ring(
-            req,
-            "matmul out",
-            TILE_SLOT,
-            mt * nt,
-            Endpoint::Pack,
-            Endpoint::Mover,
-        )
-    };
+    // C64: a slot is read from GDDR under the 64-byte congruence rule
+    // (divergence row 64), and a slot is a whole number of 64-byte units.
+    let a = req.cb("matmul A", Ring::input(slots.a, a_slots), 0..1);
+    let b_ring = |req: &mut Requirements| req.cb("matmul B", Ring::input(slots.b, kt * nt), 0..1);
+    let out_ring =
+        |req: &mut Requirements| req.cb("matmul out", Ring::output(TILE_SLOT, mt * nt), 0..1);
     let (b, out) = match top_b {
         false => {
             let b = b_ring(&mut req);
@@ -312,28 +278,18 @@ fn planned_slots(
     top_b: bool,
     slots: Slots,
 ) -> Result<Layout, crate::runtime::RunError> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Key = ([usize; 3], L1Format, Staging, usize, bool, u64, u64, Slots);
-    // Each layout with what its plan reached and needed, noted again on every hit
-    // (`crate::l1::note_planned`); by the arena's end too, and the end `B`'s ring sits against
-    // (`crate::l1::ring_end`).
-    static CACHE: OnceLock<Mutex<HashMap<Key, (Layout, crate::l1::Planned)>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
+    type Key = ([usize; 3], L1Format, Staging, usize, bool, u64, Slots);
+    // By the end `B`'s ring sits against too (`crate::l1::ring_end`).
+    static CACHE: PlannedMemo<Key, Layout> = PlannedMemo::new("matmul layouts");
     let key = (
         tiles,
         in_fmt,
         staging,
         a_slots,
         top_b,
-        crate::l1::arena().end,
         crate::l1::ring_end(),
         slots,
     );
-    if let Some((l, p)) = cache.lock().unwrap().get(&key) {
-        crate::l1::note_planned(*p);
-        return Ok(l.clone());
-    }
     let arena = match staging {
         Staging::SlotsHalf => half_arena(),
         // `B` against the ring's end, `A` and the outputs at the arena's start.
@@ -343,14 +299,9 @@ fn planned_slots(
         },
         _ => crate::l1::arena(),
     };
-    let before = crate::l1::take_planned();
-    let planned = plan_slots(tiles, in_fmt, arena, a_slots, top_b, slots);
-    let p = crate::l1::take_planned();
-    crate::l1::note_planned(before);
-    crate::l1::note_planned(p);
-    let l = planned?;
-    cache.lock().unwrap().insert(key, (l.clone(), p));
-    Ok(l)
+    CACHE.get_or_try_build(key, || {
+        plan_slots(tiles, in_fmt, arena, a_slots, top_b, slots)
+    })
 }
 
 fn plan_slots(
