@@ -8,11 +8,13 @@
 use tt_isa::dram::Dram;
 
 use crate::sfpu::norm::Statistic;
+use crate::sfpu::reduce::{Axis, ReduceOp};
+use crate::sfpu::scan::ScanOp;
 use crate::tensor::alloc::DramAlloc;
 use crate::tensor::error::Result;
 use crate::tensor::select_add::select_add_rows_jobs;
 use crate::tensor::work::{Job, Step, Work};
-use crate::tensor::{self, BlockOperand, DramTensor, Elem};
+use crate::tensor::{self, BlockOperand, DramTensor, Elem, Overlap};
 
 /// The programs the kernels of `jobs` name.
 fn named(jobs: &[Job]) -> Vec<u64> {
@@ -38,6 +40,7 @@ fn an_op_asked_for_again_names_the_same_programs() {
     let short = tensor([3, 40]);
     let mask = tensor([3, 40]);
     let [table, rows] = [[64, 192], [5, 192]].map(&mut tensor);
+    let [wide, column, sums] = [[96, 1024], [96, 1], [3, 64]].map(&mut tensor);
     let ids = of([3, 6], Elem::I32);
     let [picked, positions] = std::array::from_fn(|_| of([5, 1], Elem::I32));
     let rms = Statistic::Rms { eps: 1e-5 };
@@ -105,6 +108,37 @@ fn an_op_asked_for_again_names_the_same_programs() {
         (
             "select-add",
             Box::new(|_| select_add_rows_jobs(&table, &picked, &positions, &rows, 4)),
+        ),
+        (
+            "argmax of a run",
+            Box::new(|a| tensor::argmax_partials(a, &row, 4).map(jobs)),
+        ),
+        (
+            "argmax of partials",
+            Box::new(|a| tensor::argmax_choose(a, &sums).map(jobs)),
+        ),
+        (
+            "top-k",
+            Box::new(|a| tensor::top_k_ids(a, &short, 4).map(jobs)),
+        ),
+        (
+            "top-k of a run",
+            Box::new(|a| tensor::top_k_partials(a, &row, 4, 4).map(jobs)),
+        ),
+        (
+            "scan",
+            Box::new(|a| tensor::sfpu_scan(a, &wide, ScanOp::Sum).map(jobs)),
+        ),
+        (
+            "split sum over columns",
+            Box::new(|a| {
+                tensor::sfpu_reduce(a, &wide, ReduceOp::Sum, Axis::Cols, 4, Overlap::Fresh)
+                    .map(jobs)
+            }),
+        ),
+        (
+            "sum of products",
+            Box::new(|a| tensor::sum_products_rows(a, &wide, &column, 4).map(jobs)),
         ),
     ];
     let mut alloc = DramAlloc::new(&Dram::FULL);

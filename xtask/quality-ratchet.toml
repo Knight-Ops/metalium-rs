@@ -16,7 +16,7 @@ expects = 0
 many_arguments = 46
 panics = 0
 undocumented_unsafe = 0
-unwraps = 8
+unwraps = 5
 
 [crates.burn-tt-conformance]
 clippy_allows = 26
@@ -73,13 +73,13 @@ undocumented_unsafe = 0
 unwraps = 0
 
 [crates.tt-kernels]
-clippy_allows = 19
+clippy_allows = 14
 env_reads = 3
 expects = 0
-many_arguments = 84
+many_arguments = 79
 panics = 0
 undocumented_unsafe = 1
-unwraps = 829
+unwraps = 825
 
 [crates.tt-kmd]
 clippy_allows = 0

@@ -206,8 +206,10 @@ struct Made<V> {
 }
 
 /// Entries a [`KeptPrograms`] holds, past which it starts again from empty: a key with a number that changes
-/// at every step (a learning rate, a loss scale) never comes back, and its programs stay a few
-/// kilobytes each for nothing.
+/// at every step (a learning rate, a loss scale) never comes back, and its programs would stay for
+/// nothing. Sixteen times what the fullest cache holds for a large model (Qwen4's chunks and steps: 246,
+/// whatever its layers), so that none a model asks for again is lost; and some 33 MB of a cache that such
+/// numbers do fill, at the 8 KB its kernels take on average.
 pub(crate) const MOST: usize = 4096;
 
 impl<K: Eq + Hash + Send, V: Clone + Send> KeptPrograms<K, V> {
