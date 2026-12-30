@@ -13,10 +13,10 @@ use crate::tile_op::distribute::Overlap;
 use block_model::{blocked_paths_model, chunk_plan, other_form, planned_product};
 use block_stream::{block_question, block_stream_plan, measured_fits};
 use k_blocks::packed_k_block;
-use measured::{block_source, measured_choice, thin_source, BlockSource};
+use measured::{block_source, measured_choice, thin_measured_choice, thin_source, BlockSource};
 use probes::probing_skip_weights;
 use reads::{thin_rows, BlockStream, Reads, Reuse};
-use thin::{thin_measured_choice, thin_runs, thin_share, ThinChoice, ThinQuestion};
+use thin::{thin_runs, thin_share, ThinChoice, ThinQuestion};
 
 pub(super) mod batched;
 pub(super) mod block_model;

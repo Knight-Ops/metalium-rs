@@ -1,10 +1,13 @@
 //! The blocks this process has measured: the questions, their answers, and who is asking.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
+
 use super::choices_file::{
-    decode_choice, decode_thin, disk_choices, encode_choice, encode_thin, encode_times, persist,
+    block_line, decode_choice, decode_thin, encode_choice, encode_thin, thin_line, ChoicesFile,
 };
 use super::reads::Reuse;
-use super::thin::{thin_measured_trials, ThinChoice, ThinQuestion, ThinTrials};
+use super::thin::{ThinChoice, ThinQuestion, ThinTrials};
 use crate::matmul::{Fidelity, SrcRoute};
 
 /// Who chose a product's block ([`ProductPlan`]).
@@ -33,36 +36,6 @@ impl std::fmt::Display for BlockSource {
             BlockSource::File => "file",
             BlockSource::Forced => "forced",
         })
-    }
-}
-
-/// The questions whose choice was read from the file, in their `Debug` form as it keeps them.
-pub(in crate::tensor) fn from_file(
-) -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
-    static FROM_FILE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::OnceLock::new();
-    FROM_FILE.get_or_init(Default::default).lock().unwrap()
-}
-
-/// Who chose what [`measured_choice`] answers for `q`. A choice kept without times is the
-/// planner's: nothing was timed.
-pub(in crate::tensor) fn block_source(q: &BlockQuestion) -> BlockSource {
-    let timed = measurements().get(q).is_some_and(|m| m.1.is_some());
-    match timed {
-        false => BlockSource::Unmeasured,
-        true if from_file().contains(&format!("{q:?}")) => BlockSource::File,
-        true => BlockSource::Measured,
-    }
-}
-
-/// [`block_source`] of a one-tile-row product's question.
-pub(super) fn thin_source(q: &ThinQuestion) -> BlockSource {
-    if from_file().contains(&format!("{q:?}")) {
-        return BlockSource::File;
-    }
-    match thin_measured_trials(q) {
-        Some(t) if !t.is_empty() => BlockSource::Measured,
-        _ => BlockSource::Unmeasured,
     }
 }
 
@@ -101,31 +74,109 @@ pub struct BlockChoice {
 
 /// A question's choice, and the times it was chosen by: `Auto`'s block (unpulled) and the
 /// choice's, us. No times where it was not timed (a measurement that failed keeps `Auto`'s).
-type Measurements =
-    std::collections::HashMap<BlockQuestion, (Option<BlockChoice>, Option<[f64; 2]>)>;
+pub(in crate::tensor) type BlockAnswer = (Option<BlockChoice>, Option<[f64; 2]>);
 
-fn measurements() -> std::sync::MutexGuard<'static, Measurements> {
-    static MEASURED: std::sync::OnceLock<std::sync::Mutex<Measurements>> =
-        std::sync::OnceLock::new();
-    MEASURED.get_or_init(Default::default).lock().unwrap()
+/// What this process knows of its products' blocks, and what it is finding out: one for the process,
+/// as two cards ask the same questions.
+#[derive(Default)]
+pub(in crate::tensor) struct BlockChoices {
+    blocks: HashMap<BlockQuestion, BlockAnswer>,
+    /// What each block was chosen from.
+    trials: HashMap<BlockQuestion, Trials>,
+    /// Each one-tile-row product's choice (`None`: unshared), and every candidate's time.
+    thin: HashMap<ThinQuestion, (Option<ThinChoice>, ThinTrials)>,
+    /// What earlier processes measured, and where this one keeps what it does.
+    pub(super) file: Option<ChoicesFile>,
+    /// The questions answered from the file.
+    pub(in crate::tensor) from_file: HashSet<Question>,
+    /// The questions being measured now, each by one thread ([`ask`]).
+    asked: Vec<Question>,
+    /// The questions left unanswered, measurement being off ([`unanswered_questions`]).
+    unanswered: Vec<Question>,
+}
+
+static CHOICES: LazyLock<Mutex<BlockChoices>> = LazyLock::new(Mutex::default);
+
+/// Told when a question is no longer asked.
+static ANSWERED: Condvar = Condvar::new();
+
+/// The process's choices. A thread that panicked while it held them left none half written.
+pub(in crate::tensor) fn choices() -> MutexGuard<'static, BlockChoices> {
+    CHOICES.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl BlockChoices {
+    /// A choice that an earlier process measured ([`use_block_cache`]) is kept for this one. One that
+    /// does not fit where it is asked runs `Auto`'s, as a measured one does ([`measured_fits`]).
+    fn block(&mut self, q: &BlockQuestion) -> Option<Option<BlockChoice>> {
+        if let Some((choice, _)) = self.blocks.get(q) {
+            return Some(*choice);
+        }
+        let answer = *self.file.as_ref()?.blocks.get(&format!("{q:?}"))?;
+        self.from_file.insert(Question::Block(*q));
+        self.blocks.insert(*q, answer);
+        Some(answer.0)
+    }
+
+    /// [`BlockChoices::block`], of a one-tile-row product. From the file, nothing timed.
+    fn thin(&mut self, q: &ThinQuestion) -> Option<Option<ThinChoice>> {
+        if let Some((choice, _)) = self.thin.get(q) {
+            return Some(*choice);
+        }
+        let choice = *self.file.as_ref()?.thin.get(&format!("{q:?}"))?;
+        self.from_file.insert(Question::Thin(*q));
+        self.thin.insert(*q, (choice, Vec::new()));
+        Some(choice)
+    }
+
+    /// Who chose the answer to `q`. One kept without times is the planner's: nothing was timed.
+    fn source(&self, q: Question) -> BlockSource {
+        let timed = match &q {
+            Question::Block(b) => self.blocks.get(b).is_some_and(|a| a.1.is_some()),
+            Question::Thin(t) => self.thin.get(t).is_some_and(|a| !a.1.is_empty()),
+        };
+        // The file keeps a one-tile-row product's choice where it was timed, but not the times.
+        let kept = timed || matches!(q, Question::Thin(_));
+        match self.from_file.contains(&q) {
+            true if kept => BlockSource::File,
+            _ if timed => BlockSource::Measured,
+            _ => BlockSource::Unmeasured,
+        }
+    }
+
+    /// Keep an answer for later processes too: `keep` puts it in the file's own, once it is written. A
+    /// file that could not be written is dropped, and the process goes on as without one.
+    fn persist(&mut self, line: String, keep: impl FnOnce(&mut ChoicesFile)) {
+        let Some(file) = &mut self.file else {
+            return;
+        };
+        match file.append(&line) {
+            Ok(()) => keep(file),
+            Err(e) => {
+                eprintln!(
+                    "tt-kernels: measured choices not kept in {} ({e}); this process goes on without",
+                    file.path.display()
+                );
+                self.file = None;
+            }
+        }
+    }
+}
+
+/// Who chose what [`measured_choice`] answers for `q`.
+pub(in crate::tensor) fn block_source(q: &BlockQuestion) -> BlockSource {
+    choices().source(Question::Block(*q))
+}
+
+/// [`block_source`] of a one-tile-row product's question.
+pub(super) fn thin_source(q: &ThinQuestion) -> BlockSource {
+    choices().source(Question::Thin(*q))
 }
 
 /// What was measured for `q` in this process: `Some(None)` where nothing blocks it (the other
 /// paths run), `None` where it was not measured yet.
 pub fn measured_choice(q: &BlockQuestion) -> Option<Option<BlockChoice>> {
-    if let Some(m) = measurements().get(q) {
-        return Some(m.0);
-    }
-    // Measured by an earlier process ([`use_block_cache`]): kept for this one. A choice that does
-    // not fit where it is asked runs `Auto`'s, as a measured one does ([`measured_fits`]).
-    let m = disk_choices()
-        .as_ref()?
-        .blocks
-        .get(&format!("{q:?}"))
-        .copied()?;
-    from_file().insert(format!("{q:?}"));
-    measurements().insert(*q, m);
-    Some(m.0)
+    choices().block(q)
 }
 
 /// Keep `choice` as `q`'s for the rest of the process, with `times`, `[Auto's, the choice's]`
@@ -135,21 +186,16 @@ pub(crate) fn note_measured(
     choice: Option<BlockChoice>,
     times: Option<[f64; 2]>,
 ) {
+    let mut choices = choices();
     // Kept for later processes where it was decided: timed, or nothing to block. A measurement
     // that failed (a choice, no times) is this process's.
     if choice.is_none() || times.is_some() {
-        persist(
-            format!(
-                "B\t{q:?}\t{}\t{}",
-                encode_choice(choice),
-                encode_times(times)
-            ),
-            |d| {
-                d.blocks.insert(format!("{q:?}"), (choice, times));
-            },
-        );
+        let question = format!("{q:?}");
+        choices.persist(block_line(&question, (choice, times)), |file| {
+            file.blocks.insert(question, (choice, times));
+        });
     }
-    measurements().insert(q, (choice, times));
+    choices.blocks.insert(q, (choice, times));
 }
 
 /// Keep what a measurement of `q` came to: its choice and times, or, where it failed, `first`
@@ -181,10 +227,6 @@ pub enum Question {
     Thin(ThinQuestion),
 }
 
-/// The questions being measured now, each by one thread.
-static ASKED: std::sync::Mutex<Vec<Question>> = std::sync::Mutex::new(Vec::new());
-static ANSWERED: std::sync::Condvar = std::sync::Condvar::new();
-
 /// A question this thread alone measures until it is dropped ([`ask`]).
 pub(crate) struct Asking(Question);
 
@@ -193,83 +235,104 @@ pub(crate) struct Asking(Question);
 /// that asked `q` again before dropping this would wait for itself: a measurement runs its product
 /// with the block and the reuse it times, which asks nothing about it.
 pub(crate) fn ask(q: Question) -> Asking {
-    let mut asked = ASKED.lock().unwrap_or_else(|p| p.into_inner());
-    while asked.contains(&q) {
-        asked = ANSWERED.wait(asked).unwrap_or_else(|p| p.into_inner());
+    let mut choices = choices();
+    while choices.asked.contains(&q) {
+        choices = ANSWERED.wait(choices).unwrap_or_else(|p| p.into_inner());
     }
-    asked.push(q);
+    choices.asked.push(q);
     Asking(q)
 }
 
 impl Drop for Asking {
     fn drop(&mut self) {
-        let mut asked = ASKED.lock().unwrap_or_else(|p| p.into_inner());
-        asked.retain(|q| *q != self.0);
+        choices().asked.retain(|q| *q != self.0);
         ANSWERED.notify_all();
     }
 }
 
-fn unanswered() -> std::sync::MutexGuard<'static, Vec<Question>> {
-    static UNANSWERED: std::sync::Mutex<Vec<Question>> = std::sync::Mutex::new(Vec::new());
-    UNANSWERED.lock().unwrap_or_else(|p| p.into_inner())
-}
-
 /// Keep `q` as a question this process left unanswered (`Session::set_measurement` off).
 pub(crate) fn note_unanswered(q: Question) {
-    let mut u = unanswered();
-    if !u.contains(&q) {
-        u.push(q);
+    let unanswered = &mut choices().unanswered;
+    if !unanswered.contains(&q) {
+        unanswered.push(q);
     }
 }
 
 /// Every question the block cache had no answer for while measurement was off
 /// (`Session::set_measurement`), in the order met: each ran what a failed measurement runs.
 pub fn unanswered_questions() -> Vec<Question> {
-    unanswered().clone()
+    choices().unanswered.clone()
 }
 
 /// Every candidate a measurement timed, with its time in us (the first time where it was timed
 /// again), and the candidates that did not capture: what a choice was made from.
 pub type Trials = (Vec<(BlockChoice, f64)>, Vec<BlockChoice>);
 
-fn trials() -> std::sync::MutexGuard<'static, std::collections::HashMap<BlockQuestion, Trials>> {
-    static TRIALS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<BlockQuestion, Trials>>,
-    > = std::sync::OnceLock::new();
-    TRIALS.get_or_init(Default::default).lock().unwrap()
-}
-
 /// Keep what `q`'s measurement timed ([`measured_trials`]).
 pub(crate) fn note_trials(q: BlockQuestion, t: Trials) {
-    trials().insert(q, t);
+    choices().trials.insert(q, t);
 }
 
 /// What `q`'s measurement timed in this process, if it was measured: which candidates a choice
 /// saw is a matter of the times (a climb follows them), so a block chosen in one context and
 /// not another is told apart here (reached and slower, or never reached).
 pub fn measured_trials(q: &BlockQuestion) -> Option<Trials> {
-    trials().get(q).cloned()
+    choices().trials.get(q).cloned()
 }
 
 /// Every question measured in this process, its choice, and `[Auto's, the choice's]` times, us.
 pub fn measured() -> Vec<(BlockQuestion, Option<BlockChoice>, Option<[f64; 2]>)> {
-    measurements()
-        .iter()
+    (choices().blocks.iter())
         .map(|(q, (c, t))| (*q, *c, *t))
         .collect()
 }
 
 /// Forget every measurement: a gate's, to measure again.
 pub fn forget_measured() {
-    measurements().clear();
-    trials().clear();
-    from_file().clear();
+    let mut choices = choices();
+    choices.blocks.clear();
+    choices.trials.clear();
+    choices.thin.clear();
+    choices.from_file.clear();
     // What earlier processes measured is forgotten too (the file stays): the gate measures again.
-    if let Some(d) = disk_choices().as_mut() {
-        d.blocks.clear();
-        d.thin.clear();
+    if let Some(file) = &mut choices.file {
+        file.blocks.clear();
+        file.thin.clear();
     }
+    drop(choices);
     crate::shortlist::forget();
+}
+
+/// What was measured for `q` in this process: `Some(choice)` (`None` inside: unshared), or
+/// `None` where it was not measured yet.
+pub fn thin_measured_choice(q: &ThinQuestion) -> Option<Option<ThinChoice>> {
+    choices().thin(q)
+}
+
+/// What `q`'s measurement timed, each candidate's holders and us, if it was measured.
+pub fn thin_measured_trials(q: &ThinQuestion) -> Option<ThinTrials> {
+    choices().thin.get(q).map(|(_, timed)| timed.clone())
+}
+
+/// Every [`ThinQuestion`] measured in this process: its choice and what was timed.
+pub fn thin_measured() -> Vec<(ThinQuestion, Option<ThinChoice>, ThinTrials)> {
+    (choices().thin.iter())
+        .map(|(q, (c, t))| (*q, *c, t.clone()))
+        .collect()
+}
+
+/// Keep `choice` as `q`'s for the rest of the process, with what was timed.
+pub(crate) fn note_thin_measured(q: ThinQuestion, choice: Option<ThinChoice>, timed: ThinTrials) {
+    let mut choices = choices();
+    // Only a measurement that timed something is kept for later processes: one that failed
+    // (nothing timed) is this process's.
+    if !timed.is_empty() {
+        let question = format!("{q:?}");
+        choices.persist(thin_line(&question, choice), |file| {
+            file.thin.insert(question, choice);
+        });
+    }
+    choices.thin.insert(q, (choice, timed));
 }
 
 /// The candidates an earlier build's search of `q` among `candidates` kept, with their times, us

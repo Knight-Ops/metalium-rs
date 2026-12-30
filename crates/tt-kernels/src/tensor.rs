@@ -117,12 +117,13 @@ pub(crate) use matmul_dram::grouped::{
 };
 pub(crate) use matmul_dram::k_blocks::{packed_a_slots, stream_chunks};
 pub(crate) use matmul_dram::measured::{
-    ask, note_measured, note_measurement, note_shortlist, note_thin_shortlist, note_trials,
-    note_unanswered, shortlisted, thin_shortlisted,
+    ask, note_measured, note_measurement, note_shortlist, note_thin_measured, note_thin_shortlist,
+    note_trials, note_unanswered, shortlisted, thin_shortlisted,
 };
 pub use matmul_dram::measured::{
-    forget_measured, measured, measured_choice, measured_trials, unanswered_questions, BlockChoice,
-    BlockQuestion, BlockSource, Question, Trials,
+    forget_measured, measured, measured_choice, measured_trials, thin_measured,
+    thin_measured_choice, thin_measured_trials, unanswered_questions, BlockChoice, BlockQuestion,
+    BlockSource, Question, Trials,
 };
 pub use matmul_dram::probes::{
     channel_run_gathers, channel_runs, probe_channel_runs_unpermuted, probe_column_shift,
@@ -144,12 +145,11 @@ pub(crate) use matmul_dram::routed::{
 pub use matmul_dram::routed::{
     probe_joined_parts_aliased, probe_routed_rows_swapped, Routed, ROUTED_ROWS_MAX,
 };
+pub(crate) use matmul_dram::thin::probing_deal;
 pub use matmul_dram::thin::{
-    dealt_runs, probe_deal, thin_blocks, thin_measured, thin_measured_choice, thin_measured_trials,
-    thin_runs, weighted_counts, ThinChoice, ThinQuestion, ThinTrials, THIN_BLOCKS,
-    THIN_BLOCK_HOLDERS, THIN_PULL_HOLDERS,
+    dealt_runs, probe_deal, thin_blocks, thin_runs, weighted_counts, ThinChoice, ThinQuestion,
+    ThinTrials, THIN_BLOCKS, THIN_BLOCK_HOLDERS, THIN_PULL_HOLDERS,
 };
-pub(crate) use matmul_dram::thin::{note_thin_measured, probing_deal};
 pub(crate) use matmul_dram::{matmul_dram, ProductJobs};
 pub use matmul_dram::{BUSY_PREFETCH, PREFETCH};
 pub(crate) use metadata::metadata;
