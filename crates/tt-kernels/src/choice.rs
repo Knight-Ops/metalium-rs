@@ -37,9 +37,50 @@ impl<T: Copy + PartialEq> Choice<T> {
     }
 }
 
+/// A host test's own value where the process has one, on its own thread until this is dropped: tests
+/// run side by side in one process, or one after the other on one thread.
+#[cfg(test)]
+#[must_use = "the test's value holds only while this lives"]
+pub(crate) struct Own<T: Copy + 'static> {
+    here: &'static std::thread::LocalKey<std::cell::Cell<Option<T>>>,
+    was: Option<T>,
+}
+
+/// `value` in `here`, until the guard is dropped.
+#[cfg(test)]
+pub(crate) fn own<T: Copy>(
+    here: &'static std::thread::LocalKey<std::cell::Cell<Option<T>>>,
+    value: T,
+) -> Own<T> {
+    let was = here.replace(Some(value));
+    Own { here, was }
+}
+
+#[cfg(test)]
+impl<T: Copy> Drop for Own<T> {
+    fn drop(&mut self) {
+        self.here.set(self.was);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Choice;
+    use super::{own, Choice};
+
+    #[test]
+    fn a_test_s_own_value_ends_with_its_scope() {
+        thread_local! {
+            static HERE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+        }
+        let _outer = own(&HERE, 1);
+        let panicked = std::panic::catch_unwind(|| {
+            let _inner = own(&HERE, 2);
+            assert_eq!(HERE.get(), Some(2));
+            panic!("in a test");
+        });
+        assert!(panicked.is_err());
+        assert_eq!(HERE.get(), Some(1));
+    }
 
     #[test]
     fn the_default_is_asked_for_once_and_a_value_set_is_kept() {

@@ -735,6 +735,7 @@ pub fn canonical(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::choice::own;
     use crate::loops::{frontend_stream, lower_with, Item};
     use crate::matmul::block_stream::{
         block_stream_kernel_looped, block_stream_layout, BlockStreamLayout,
@@ -819,7 +820,7 @@ mod tests {
     #[test]
     fn the_matmul_kernels_accumulate_in_the_canonical_order() {
         for order in ORDERS {
-            ORDER_HERE.set(Some(order));
+            let _order = own(&ORDER_HERE, order);
             kernels_accumulate_in_the_canonical_order(order);
         }
     }
@@ -850,7 +851,7 @@ mod tests {
     #[test]
     fn the_looped_block_kernel_accumulates_in_the_canonical_order() {
         for order in ORDERS {
-            ORDER_HERE.set(Some(order));
+            let _order = own(&ORDER_HERE, order);
             looped_block_kernel_accumulates_in_the_canonical_order(order);
         }
     }
@@ -905,7 +906,7 @@ mod tests {
             for live in LIVE {
                 let outs = outputs("even", 2, 5);
                 let math = |order| {
-                    ORDER_HERE.set(Some(order));
+                    let _order = own(&ORDER_HERE, order);
                     streams(&items(&outs, SrcRoute::Tf32FromFp32, fidelity, false, live)).1
                 };
                 let faces = math(PairOrder::Faces);
@@ -918,7 +919,7 @@ mod tests {
                 }
             }
             for order in ORDERS {
-                ORDER_HERE.set(Some(order));
+                let _order = own(&ORDER_HERE, order);
                 for route in ROUTES {
                     let shape = [2, 3, 2];
                     let layout = block_stream_layout(shape, route.slots()).unwrap();
@@ -965,7 +966,7 @@ mod tests {
                 )
                 .expect("blocked");
                 for order in ORDERS {
-                    ORDER_HERE.set(Some(order));
+                    let _order = own(&ORDER_HERE, order);
                     for fidelity in [Fidelity::Lo, Fidelity::HiFi4] {
                         let layout = block_stream_layout(shape.tiles, route.slots()).unwrap();
                         let mut line = format!(
@@ -1066,7 +1067,7 @@ mod tests {
     #[test]
     fn the_order_check_sees_k_reversed_and_phases_swapped() {
         for order in ORDERS {
-            ORDER_HERE.set(Some(order));
+            let _order = own(&ORDER_HERE, order);
             sees_k_reversed_and_phases_swapped(order);
         }
     }
@@ -1220,7 +1221,7 @@ mod tests {
     /// half (`BlockStreamLayout::b_by_column`, whose pairs `BlockStreamLayout::chunk` names).
     #[test]
     fn the_subblocked_kernel_packs_the_canonical_order() {
-        ORDER_HERE.set(Some(PairOrder::Auto));
+        let _order = own(&ORDER_HERE, PairOrder::Auto);
         subblocked_kernel_packs_the_canonical_order();
     }
 
@@ -1269,7 +1270,7 @@ mod tests {
     /// `B` by column's, wherever a chunk has more than one `K` tile and column.
     #[test]
     fn kernels_stepping_b_by_row_miss_a_b_by_column() {
-        ORDER_HERE.set(Some(PairOrder::Auto));
+        let _order = own(&ORDER_HERE, PairOrder::Auto);
         let (route, fidelity) = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
         for tiles in SUBBLOCK_SHAPES.into_iter().filter(|t| t[1] > 1 && t[2] > 1) {
             let rows = block_stream_layout(tiles, route.slots()).unwrap();
@@ -1301,7 +1302,7 @@ mod tests {
     /// subblocked kernel's `A` tile released after every `B` tile.
     #[test]
     fn the_subblock_negative_controls_fail() {
-        ORDER_HERE.set(Some(PairOrder::Auto));
+        let _order = own(&ORDER_HERE, PairOrder::Auto);
         subblock_negative_controls_fail();
     }
 
@@ -1315,10 +1316,10 @@ mod tests {
             for c in [0, 1] {
                 let want = want(&layout, c, tiles, fidelity.phases(), false);
                 for mutation in [DstMutation::ClearBoth, DstMutation::Overlap] {
-                    MUTATION_HERE.set(Some(mutation));
-                    let ([u, m, p], init) =
-                        block_roles(&layout, c, tiles, route, fidelity, false, Some(&plan));
-                    MUTATION_HERE.set(None);
+                    let ([u, m, p], init) = {
+                        let _mutated = own(&MUTATION_HERE, mutation);
+                        block_roles(&layout, c, tiles, route, fidelity, false, Some(&plan))
+                    };
                     // What the packer read, not a refusal: the mutation runs, and reads wrong.
                     assert_ne!(
                         interpret_roles(&u, &m, &p, &init),
@@ -1342,7 +1343,7 @@ mod tests {
     /// role's program fits its slot.
     #[test]
     fn the_subblocked_kernel_keeps_the_fused_form() {
-        ORDER_HERE.set(Some(PairOrder::Auto));
+        let _order = own(&ORDER_HERE, PairOrder::Auto);
         for tiles in
             SUBBLOCK_SHAPES
                 .into_iter()
