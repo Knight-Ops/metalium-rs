@@ -9,11 +9,10 @@ use burn::tensor::{Bool, Tensor};
 use super::attention::{GatedAttention, Reads};
 use super::config::Qwen35Config;
 use super::delta_net::GatedDeltaNet;
-use super::norm::CenteredNorm;
-use super::projection::{concat, linear, split_columns};
+use super::projection::{concat, split_columns};
 use super::LayerState;
 use crate::kv_cache::FixedWrite;
-use crate::llama::project;
+use crate::nn::{linear, project, CenteredNorm};
 use crate::rope::Rope;
 
 #[derive(Module, Debug)]
@@ -94,8 +93,8 @@ impl<B: Backend> Layer<B> {
             (LayerState::Recurrent { conv, s }, Some(net), None) => {
                 net.forward(cfg, h, conv, s, None, false)
             }
-            (LayerState::Attention { k, v }, None, Some(attn)) => {
-                attn.forward(cfg, h, rope, start, k, v, None)
+            (LayerState::Attention(kv), None, Some(attn)) => {
+                attn.forward(cfg, h, rope, start, kv, None)
             }
             _ => unreachable!("a layer's state is of its mixer's kind"),
         };

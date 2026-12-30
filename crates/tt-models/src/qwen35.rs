@@ -50,6 +50,7 @@ use burn::tensor::{DType, Int, Tensor};
 
 use crate::generate::{eager, EagerDecoder, Generation};
 use crate::llama::Precision;
+use crate::nn::{linear, CenteredNorm, KeyValues};
 use crate::rope::Rope;
 
 pub use attention::GatedAttention;
@@ -65,16 +66,13 @@ pub(crate) use fixed::At;
 pub use fixed::UnmaskedPadding;
 pub use hybrid_cache::HybridCache;
 pub use layer::{Layer, Mlp};
-pub(crate) use loader::ToF32;
-pub(crate) use norm::rms;
-pub use norm::{CenteredNorm, GatedNorm};
-pub(crate) use projection::linear;
+pub use norm::GatedNorm;
 
 /// What one layer keeps between steps.
 #[derive(Clone, Debug)]
 pub enum LayerState<B: Backend> {
     /// Full attention: keys and values, `[1, kv_heads, max_len, head_dim]`, filled front to back.
-    Attention { k: Tensor<B, 4>, v: Tensor<B, 4> },
+    Attention(KeyValues<B>),
     /// A DeltaNet: the convolution's last `conv_kernel - 1` inputs, `[1, conv_kernel - 1,
     /// conv_dim]` (zeros before the first token), and the recurrent state, `[1, v_heads, k_dim,
     /// v_dim]`, F32.
@@ -205,10 +203,7 @@ impl<B: Backend> Qwen35<B> {
                 },
                 None => {
                     let shape = [1, cfg.kv_heads, max_len, cfg.head_dim];
-                    LayerState::Attention {
-                        k: Tensor::zeros(shape, (device, dtype)),
-                        v: Tensor::zeros(shape, (device, dtype)),
-                    }
+                    LayerState::Attention(KeyValues::zeros(shape, dtype, device))
                 }
             })
             .collect();
@@ -255,10 +250,8 @@ impl<B: Backend> Qwen35<B> {
 
     /// The logits `[1, vocab]` of a normed hidden row `[1, hidden]`, in the head's dtype: a tied
     /// head is `last @ table^T`, the table read where it lies (transposed by the product's
-    /// unpacker, F32 or BF16 alike), so its row is a plain one, which a trace can return. A BF16
-    /// table was once computed as `table @ last^T`: burn-tt copied a transposed BF16 right operand
-    /// plain first, and for this 248,320 x 2,560 table that copy's host bookkeeping passed 40 GB
-    /// (roadmap W1's defect 1, read as it lies since 2026-11-12, `step272_transposed_bf16_b`).
+    /// unpacker, F32 or BF16 alike), so its row is a plain one, which a trace can return
+    /// (`step272_transposed_bf16_b`).
     fn project_out(&self, last: Tensor<B, 2>) -> Tensor<B, 2> {
         let to = |x: Tensor<B, 2>, dtype: DType| if x.dtype() == dtype { x } else { x.cast(dtype) };
         match &self.lm_head {

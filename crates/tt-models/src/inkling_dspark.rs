@@ -27,16 +27,16 @@
 //!
 //! The draft shares the target's embedding and head, so [`DSparkDrafter`] borrows the target.
 
-use burn::module::{Module, ModuleMapper, Param};
-use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig, RmsNorm, RmsNormConfig};
+use burn::module::{Module, Param};
+use burn::nn::{Embedding, EmbeddingConfig, Linear, RmsNorm, RmsNormConfig};
 use burn::tensor::activation::{sigmoid, silu, softmax};
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Distribution, Int, Tensor, TensorData};
 
 use crate::generate::argmax;
 use crate::inkling::{Inkling, State};
-use crate::llama::repeat_kv;
 use crate::load::{load_safetensors, weights_files, Layout, LoadError, Loaded};
+use crate::nn::{linear, linear_with_bias, repeat_kv, Mlp, ToF32};
 use crate::rope::Rope;
 use crate::speculative::{Drafter, Extended, Verifier};
 
@@ -121,13 +121,6 @@ pub struct Attn<B: Backend> {
 }
 
 #[derive(Module, Debug)]
-pub struct Mlp<B: Backend> {
-    gate_proj: Linear<B>,
-    up_proj: Linear<B>,
-    down_proj: Linear<B>,
-}
-
-#[derive(Module, Debug)]
 pub struct Layer<B: Backend> {
     input_layernorm: RmsNorm<B>,
     post_attention_layernorm: RmsNorm<B>,
@@ -154,18 +147,6 @@ pub struct DSpark<B: Backend> {
     mask_embed: Param<Tensor<B, 1>>,
 }
 
-struct ToF32;
-
-impl<B: Backend> ModuleMapper<B> for ToF32 {
-    fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
-        param.map(|t| t.cast(DType::F32))
-    }
-}
-
-fn linear<B: Backend>(inp: usize, out: usize, bias: bool, device: &B::Device) -> Linear<B> {
-    LinearConfig::new(inp, out).with_bias(bias).init(device)
-}
-
 fn rms<B: Backend>(width: usize, eps: f64, device: &B::Device) -> RmsNorm<B> {
     RmsNormConfig::new(width).with_epsilon(eps).init(device)
 }
@@ -180,21 +161,17 @@ impl<B: Backend> DSpark<B> {
             post_attention_layernorm: rms(h, cfg.eps, device),
             dflare_norm: rms(h, cfg.eps, device),
             self_attn: Attn {
-                q_proj: linear(h, q, false, device),
-                k_proj: linear(h, kv, false, device),
-                v_proj: linear(h, kv, false, device),
-                o_proj: linear(q, h, false, device),
+                q_proj: linear(h, q, device),
+                k_proj: linear(h, kv, device),
+                v_proj: linear(h, kv, device),
+                o_proj: linear(q, h, device),
                 q_norm: rms(d, cfg.eps, device),
                 k_norm: rms(d, cfg.eps, device),
-                k_proj_ctx: linear(h, kv, false, device),
-                v_proj_ctx: linear(h, kv, false, device),
+                k_proj_ctx: linear(h, kv, device),
+                v_proj_ctx: linear(h, kv, device),
                 k_norm_ctx: rms(d, cfg.eps, device),
             },
-            mlp: Mlp {
-                gate_proj: linear(h, cfg.intermediate, false, device),
-                up_proj: linear(h, cfg.intermediate, false, device),
-                down_proj: linear(cfg.intermediate, h, false, device),
-            },
+            mlp: Mlp::new(h, cfg.intermediate, device),
         };
         let r = cfg.rank;
         Self {
@@ -202,8 +179,8 @@ impl<B: Backend> DSpark<B> {
             norm: rms(h, cfg.eps, device),
             markov_head: MarkovHead {
                 markov_w1: EmbeddingConfig::new(cfg.vocab, r).init(device),
-                rnn_proj: linear(2 * r + 2 * h, 3 * r, true, device),
-                hidden_out: linear(r, h, true, device),
+                rnn_proj: linear_with_bias(2 * r + 2 * h, 3 * r, device),
+                hidden_out: linear_with_bias(r, h, device),
                 dflare_norm: rms(h, cfg.eps, device),
             },
             fuse_weight: Param::from_tensor(Tensor::random(
@@ -415,9 +392,7 @@ impl<'a, B: Backend> DSparkDrafter<'a, B> {
             let o = o.swap_dims(1, 2).reshape([1, b, cfg.heads * d]);
             x = x + a.o_proj.forward(o);
             let xn = layer.post_attention_layernorm.forward(x.clone());
-            let m = &layer.mlp;
-            let y = silu(m.gate_proj.forward(xn.clone())) * m.up_proj.forward(xn);
-            x = x + m.down_proj.forward(y);
+            x = x + layer.mlp.forward(xn, silu);
         }
         self.draft.norm.forward(x).reshape([b, h])
     }

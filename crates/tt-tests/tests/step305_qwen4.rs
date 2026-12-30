@@ -176,7 +176,7 @@ fn four_layers_traced<B: tt_models::generate::TracedBackend>(backend: &str) {
     let numerics = burn_tt::Numerics::Performance;
     let want: Generation = tt_ttsim::outside_fork(|| {
         let (model, _) = Qwen4::<Flex>::qwen4_35b_a3b(LAYERS, Precision::F32, &FlexDevice).unwrap();
-        let model = model.emulating(numerics).unwrap();
+        let model = model.emulating(numerics);
         model.generate(&PROMPT, STEPS, Precision::F32, &FlexDevice)
     });
     eprintln!("burn-flex, emulated: tokens {:?}", want.tokens);
@@ -418,7 +418,7 @@ fn selection_traced<B: tt_models::generate::TracedBackend>(backend: &str) {
     };
     let want: Generation = tt_ttsim::outside_fork(|| {
         let (model, _) = load(&FlexDevice).unwrap();
-        let model: Qwen4<Flex> = model.emulating(numerics).unwrap();
+        let model: Qwen4<Flex> = model.emulating(numerics);
         model.generate(&prompt, STEPS, Precision::F32, &FlexDevice)
     });
     eprintln!("burn-flex, emulated: tokens {:?}", want.tokens);
@@ -534,7 +534,7 @@ fn probe_streams_by_layer_against_the_emulation() {
     }
     let want = tt_ttsim::outside_fork(|| {
         let (model, _) = Qwen4::<Flex>::qwen4_35b_a3b(layers, Precision::F32, &FlexDevice).unwrap();
-        record(&model.emulating(numerics).unwrap(), &ids, &FlexDevice)
+        record(&model.emulating(numerics), &ids, &FlexDevice)
     });
     let config = Config {
         tiles: Some(burn_tt::TileChoice::All),

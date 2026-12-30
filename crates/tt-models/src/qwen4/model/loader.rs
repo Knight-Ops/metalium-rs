@@ -4,21 +4,22 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use burn::module::{Module, ModuleMapper, ModuleVisitor, Param};
+use burn::module::{Module, ModuleMapper, Param};
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Tensor, TensorData};
 use burn_tt::Zeros;
 
-use super::super::experts::{ExpertBank, Projection};
+use super::super::experts::ExpertBank;
 use super::super::mtp::Mtp;
 use super::super::ple::{NgramRows, NgramTable};
 use super::super::{Qwen4Config, QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
 use super::{experts_format, storage_plan, Qwen4};
+use crate::expert_bank::ExpertProj;
 use crate::llama::Precision;
-use crate::load::{load_mapped_shards, weights_files, LoadError, Loaded};
+use crate::load::{load_mapped_shards, weights_files, LoadError, Loaded, Source};
 use crate::moe::{DenseExperts, ExpertLayout, LaidOut};
+use crate::nn::{FilledIn, ToF32, Values};
 use crate::quant::Format;
-use crate::qwen35::ToF32;
 
 /// The experts' layout of a whole model: two halves, each closed by a zero block, or plain.
 fn halves_or_none(halves: bool) -> Zeros {
@@ -65,38 +66,18 @@ impl<B: Backend> Qwen4<B> {
             "layers {span:?} of {:?}",
             self.span
         );
-        struct Collect(Vec<TensorData>);
-        impl<B: Backend> ModuleVisitor<B> for Collect {
-            fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
-                self.0.push(param.val().into_data());
-            }
-        }
-        struct Fill(std::vec::IntoIter<TensorData>);
-        impl<B: Backend> ModuleMapper<B> for Fill {
-            fn map_float<const D: usize>(
-                &mut self,
-                param: Param<Tensor<B, D>>,
-            ) -> Param<Tensor<B, D>> {
-                let data = self.0.next().expect("as many parameters");
-                param.map(|t| {
-                    assert_eq!(t.dims().to_vec(), data.shape.to_vec(), "the same shapes");
-                    let dtype = data.dtype;
-                    Tensor::from_data(data, (&t.device(), dtype))
-                })
-            }
-        }
-        let mut collect = Collect(Vec::new());
+        let mut values = Values::default();
         // The module's own order: the embedding, the layers, the mixer, the head.
         if span.start == 0 {
-            self.embed_tokens.visit(&mut collect);
+            self.embed_tokens.visit(&mut values);
         }
         let from = self.span.start;
         for layer in &self.layers[span.start - from..span.end - from] {
-            layer.visit(&mut collect);
+            layer.visit(&mut values);
         }
         if span.end == self.config.mixer.layers {
-            self.hyper_connection_mixer.visit(&mut collect);
-            self.lm_head.visit(&mut collect);
+            self.hyper_connection_mixer.visit(&mut values);
+            self.lm_head.visit(&mut values);
         }
         let dense = self.layers.iter().any(|l| !l.mlp.dense.is_empty());
         let mut target = Qwen4::<B2>::skeleton(&self.config, span, dense, device);
@@ -107,10 +88,7 @@ impl<B: Backend> Qwen4<B> {
         target.delta_blocks = self.delta_blocks;
         target.blocks_from = self.blocks_from;
         target.held_rows = self.held_rows;
-        let mut fill = Fill(collect.0.into_iter());
-        let target = target.map(&mut fill);
-        assert!(fill.0.next().is_none(), "as many parameters");
-        target
+        values.fill(target, FilledIn::Own)
     }
 
     /// The pretrained checkpoint in `files` of `vendor/weights/<weights>/`, its first
@@ -169,21 +147,19 @@ impl<B: Backend> Qwen4<B> {
         };
         // The module's names are the file's but for the text model's prefix, the head's lack of
         // it, and three parameters the module holds as tensors rather than as layers.
-        let name = |path: &str| {
+        let source = |path: &str| {
             if path.starts_with("lm_head.") {
-                return path.to_string();
+                return Source::File(path.to_string());
             }
             // The indexer is the layer's on the module, its attention's in the file.
             let path = path.replacen(".indexer.", ".self_attn.indexer.", 1);
             // The module counts its layers from the stage's first.
             let in_layer = path
                 .strip_prefix("layers.")
-                .and_then(|rest| rest.split_once('.'));
+                .and_then(|rest| rest.split_once('.'))
+                .and_then(|(i, rest)| Some((i.parse::<usize>().ok()?, rest)));
             let path = match in_layer {
-                Some((i, rest)) => {
-                    let i: usize = i.parse().expect("a layer's index");
-                    format!("layers.{}.{rest}", from + i)
-                }
+                Some((i, rest)) => format!("layers.{}.{rest}", from + i),
                 None => path,
             };
             let path = path.as_str();
@@ -194,12 +170,12 @@ impl<B: Backend> Qwen4<B> {
             } else {
                 path.to_string()
             };
-            format!("{TEXT}{path}")
+            Source::File(format!("{TEXT}{path}"))
         };
         let (model, loaded) = load_mapped_shards(
             Self::skeleton(config, span.clone(), false, device),
             paths,
-            &name,
+            &source,
             &ignore,
         )?;
         let mut model = match matrices_f32 {
@@ -273,14 +249,14 @@ impl<B: Backend> Qwen4<B> {
     /// ([`crate::quant::Emulated`]), and the bank's experts rounded as the card stores them
     /// ([`ExpertBank::rounded`]). What the card's model is checked against (the KV cache's BF16
     /// rounding is the card's alone).
-    pub fn emulating(self, numerics: burn_tt::Numerics) -> Result<Self, LoadError> {
+    pub fn emulating(self, numerics: burn_tt::Numerics) -> Self {
         let mut model = crate::quant::apply(self, &storage_plan(numerics), &crate::quant::Emulated);
         model.delta_blocks = delta_blocks(numerics);
         if let Some(format) = experts_format(numerics) {
             let bank = model.bank.as_ref().expect("a bank");
-            model.bank = Some(Arc::new(bank.rounded(format)?));
+            model.bank = Some(Arc::new(bank.rounded(format)));
         }
-        Ok(model)
+        model
     }
 
     /// Qwen4-35B-A3B ([`QWEN4_35B_A3B`], `cargo xtask fetch-weights --model qwen4-35b-a3b`), its
@@ -414,17 +390,8 @@ impl<B: burn_tt::storage::StorageBackend> Qwen4<B> {
 /// layout each is dealt by expert as soon as it is on the card (on two cards a layer's matrices
 /// whole on both would not fit beside the others'; on one card nothing), before its stored format
 /// lays it out for the products: each card's half is then stored on its own.
-/// The model code's section on `device` for the ops queued until it is dropped
-/// ([`burn_tt::profile::section`], `TT_SECTIONS=1`; nothing otherwise).
-pub(super) fn section<B: Backend>(
-    device: &B::Device,
-    name: &'static str,
-) -> burn_tt::profile::Section {
-    burn_tt::profile::section::<B>(device, name)
-}
-
 pub(in crate::qwen4) fn dense_layer<B: burn_tt::storage::StorageBackend>(
-    bank: &Arc<ExpertBank>,
+    bank: &ExpertBank,
     layer: usize,
     layout: ExpertLayout,
     hidden: usize,
@@ -434,21 +401,22 @@ pub(in crate::qwen4) fn dense_layer<B: burn_tt::storage::StorageBackend>(
     use burn_tt::storage::TensorStorageExt;
     let (h, ff, e) = (hidden, layout.ff, layout.experts);
     let blocks = layout.blocks();
-    // To a block format on one card each goes straight from the file, packed as it is read.
-    if layout.zeros != Zeros::Halves && matches!(format, Format::Bfp8 | Format::Bfp4 | Format::Bfp2)
+    // To a block format on one card each goes straight from the file, packed as it is read; not from a
+    // bank that rounds, whose values are not the file's.
+    if layout.zeros != Zeros::Halves
+        && bank.format().is_none()
+        && matches!(format, Format::Bfp8 | Format::Bfp4 | Format::Bfp2)
     {
-        let [gate, up, down] = [(0, 1), (1, 1), (2, 0)].map(|(which, dim)| {
-            let inner = Projection {
-                bank: bank.clone(),
-                layer,
-                which,
-            };
+        let [gate, up, down] = ExpertProj::ALL.map(|proj| {
+            let inner = bank.source(layer, 0..e, proj);
+            let inner = inner.expect("a bank that does not round");
+            let dim = proj.experts_along();
             let source = Arc::new(LaidOut { layout, inner, dim });
             burn_tt::storage::from_source::<B>(source, format.storage(), device)
         });
         return DenseExperts::new(gate, up, down);
     }
-    let [gate, up, down] = bank.dense(layer);
+    let [gate, up, down] = bank.dense(layer, 0..e);
     let store = |v: Vec<f32>, r: usize, c: usize, dim: usize| {
         let t = Tensor::<B, 2>::from_data(TensorData::new(v, [r, c]), device);
         if layout.zeros == Zeros::Halves {
