@@ -50,7 +50,7 @@ fn apply(d: crate::graph::Decision) {
 }
 
 #[cfg(test)]
-mod golden;
+pub(crate) mod golden;
 
 /// A kernel's role programs and the half of its double-buffered pair ([`kernels_of`]).
 #[cfg(test)]

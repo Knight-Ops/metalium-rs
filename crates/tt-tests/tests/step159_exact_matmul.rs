@@ -4,7 +4,7 @@
 //! The oracle is a host loop that is not the implementation: for each output, start from `+0.0`, and
 //! for `k = 0, 1, ...` add the product, each product and each sum an F32 operation with denormal inputs
 //! and results flushed to zero and NaN canonical, which is how the SFPU `mul` and `add` programs are
-//! specified (`tt-kernels/src/sfpu/ops.rs`, `mover`). The device must equal it bit for bit, on
+//! specified (`tt-kernels/src/sfpu/ops/`, `mover`). The device must equal it bit for bit, on
 //! random operands of wide exponent spread, on every special value, and through every route a matmul
 //! takes (batch broadcast, transposed and ragged views, `linear`, `conv2d`, autodiff, a trace). Nothing
 //! may be downloaded or computed on the host.

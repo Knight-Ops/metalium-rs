@@ -38,10 +38,10 @@ Baseline measured across **591,276 LOC** (18 workspace crates + excluded `tt-fir
 | Category | Current state |
 |---|---|
 | **God files** | Files that do several jobs: `cargo xtask check-quality --list` names every file over 1,000 lines, and `xtask/quality-ratchet.toml` holds those over 2,500 with a reason each. |
-| **Soundness & safety (P0)** | Two gaps: `HostMemory`'s safe methods hold only while no DMA is under way (`W1.C`), and a mesh group's `CardBuffers` points into engines that are also used through `&mut` (`W3.D`). 39 `static mut`s in the firmware (`W1.B`). Undocumented `unsafe`: 53 in the firmware, 25 on the host. |
-| **Structural perf debt** | `Session::replay_inner` clones ~120 `Vec`s (~123 heap allocs/replay) to fight borrow-checker conflicts on the 145-field struct; `burn-tt/src/server/queue.rs::submit` allocates 2 `Box<dyn FnOnce>` closures, locks 5–6 global `Mutex`es, and calls `Instant::now()` 3× per op; `tt-device/src/device.rs::plan()` allocates `Vec<Chunk>` on every MMIO read/write (`write32_fenced` pays 3 allocs for 4 bytes). |
+| **Soundness & safety (P0)** | One gap: a mesh group's `CardBuffers` points into engines that are also used through `&mut` (`W3.D`). Undocumented `unsafe`: 25 on the host. |
+| **Structural perf debt** | `Session::replay_inner` clones ~120 `Vec`s (~123 heap allocs/replay) to fight borrow-checker conflicts on the 145-field struct; `burn-tt/src/server/queue.rs::submit` allocates 2 `Box<dyn FnOnce>` closures, locks 5–6 global `Mutex`es, and calls `Instant::now()` 3× per op. |
 | **Trait deficit & duplication** | `tt-kernels` has **2 traits in 157.5k LOC** (`OpPadding`, `Microkernel`); `burn-tt` repeats 6× per-op `Engine` boilerplate and **35× `fn cast` (`Box<dyn Any>`)**; `tt-models` has 4 parallel traced runners (~8.6k LOC) with no shared trait, 6–7× duplicated `Mlp`/`RmsNorm`/`ToF32`/mmap-loader/KV-cache blocks, and two 400+ LOC copies of `ExpertBank`; `tt-serve` has 13+ `enum Model` switch tables. |
-| **Lints & CI gaps** | Three lints of `[workspace.lints]` still at `allow`, by sites on the host and in the firmware: `elided_lifetimes_in_paths` (90 and 1), `undocumented_unsafe_blocks` (25 and 51), `unsafe_op_in_unsafe_fn` (24, all in `tt-kmd/src/mapping.rs`, and 39); **330 allowed Clippy lints** (252 `too_many_arguments` up to 18 params, which the ratchet counts by themselves outside tests; 37 `type_complexity`); 245 functions over the 120 lines of `clippy.toml` (`too_many_lines`, off). |
+| **Lints & CI gaps** | Three lints of `[workspace.lints]` still at `allow`, by sites on the host: `elided_lifetimes_in_paths` (90), `undocumented_unsafe_blocks` (25), `unsafe_op_in_unsafe_fn` (0, denied there); **330 allowed Clippy lints** (252 `too_many_arguments` up to 18 params, which the ratchet counts by themselves outside tests; 37 `type_complexity`); 245 functions over the 120 lines of `clippy.toml` (`too_many_lines`, off). |
 | **Panics, config & globals** | 1,208 non-test `.unwrap()`s, 25 non-test `.expect()`s and 5 `panic!()`s and their kin where outside input is read (`cargo xtask check-quality --list`); **151 non-test `env::var` reads** (56 `tt-kernels`, 36 `burn-tt`, 16 `xtask`, 43 in the other crates that have any); ~240+ non-test statics/thread-locals across `tt-kernels` (~185) and `burn-tt` (~57+); 132 unconditional `pub fn probe_*` hooks in `tt-kernels`. |
 | **Tests & tooling drag** | `tt-tests` builds **459 standalone integration test binaries** (208k LOC; 41–107 GB `target/debug`, forcing CI to delete ~20 GB of runner SDKs) with **169 copy-pasted `with_session` helpers**; `xtask` (19.9k LOC) has 8 manual CLI parsers, 3 JSON parsers (one with a UTF-8 slice panic), 27 `Command::new` sites, and missing card lock in `conformance --silicon`. |
 
@@ -73,8 +73,8 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
    - Non-regression on `cargo xtask fw-size` (default and `--features profile`).
    - `<= 0.5%` regression on release silicon benches.
 4. Respect all 10 accepted ADRs ([0001](../adr/0001-llm-support-is-generic-across-architectures-not-model-specific.md)–[0010](../adr/0010-a-tensor-holds-its-gddr-until-its-last-handle-drops.md)) and `AGENTS.md` contracts.
-5. **Open pull requests:** `#90`–`#94` change files split here. The workstream that owns the file carries the change over,
-   if it has not merged first.
+5. **Open pull requests:** `#90`–`#94` are drafts from a contributor's fork. Where a split moved the code they change,
+   the new places go to that fork as a pull request; do not make their changes here.
 
 ---
 
@@ -98,22 +98,17 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
 
 ### `W1.C` — `tt-device`, `tt-kmd` & `tt-layout` zero-alloc MMIO, error ergonomics & deduplication
 - **Owned files:** `crates/tt-device/src/**`, `crates/tt-kmd/src/**`, `crates/tt-layout/src/**`.
-- **Scope:**
-  - `tt-device`: replace `Device::plan() -> Result<Vec<Chunk>>` with zero-alloc `ChunkIter`; replace `FencedWrite`'s `Vec<(u64, Vec<u8>)>` with stack/slice backing (cutting 3 allocs per `write32_fenced`); unify `read_memory`/`read_unchecked` into `transfer()`; fold `TransportError` into `WaitError::Transport` (eliminating 5 nested `Result<Result<_, _>, _>`); add typed `TransportError` variants replacing `io::Error::other(format!(...))`; adopt typed `TelemetryTag`/`ArcMsg`/`ts::CNTL`; yield in `arc_message` spin loop; (`device/window.rs` is split off); remove stale Phase/date comments.
-  - `tt-kmd`: introduce typed enums for `mapping_id`, `lock`, `pin`, `Niu`, and `Ordering`; unify `bar_read`/`bar_write` onto `check_bounds()`; eliminate remaining `.unwrap()` via `chunks_exact`/`first_chunk`; add typed `TransportError` variants; remove 1 `too_many_arguments` and stale Phase 9 comment.
-  - `tt-layout`: implement `core::error::Error` for `LayoutError`; factor `to_fp32`/`from_fp32` in `convert.rs` (unifying `host_to_l1`/`l1_to_host`); unify checked strided indexing in `view.rs` (returning `Result` instead of silently dropping OOB writes in `set_element`); unify the two BFP encoders in `bfp.rs` and return `Result<_, LayoutError>` instead of panicking; clean stale Phase comments.
-  - `tt_device::HostMemory` (`transport.rs`): `read`, `write` and `with_bytes` are safe, though they are sound only while the card has no DMA under way in the buffer. Its implementation for `tt_kmd::host::HostBuffer` therefore still relies on callers in `tt-kernels` (`crates/tt-kernels/src/session/{host_dma,packed_io,program_store,stream_store,snapshot}.rs`): make the three `unsafe`, or tie the bytes to a token that the DMA's completion gives back.
-- **Gate:** `cargo test -p tt-device -p tt-kmd -p tt-layout`, clippy clean, zero heap allocs on `read32`/`write32`/`write32_fenced`.
+- **Scope:** done but for typed ARC telemetry tags and message codes (`telemetry.rs`, `arc_msg.rs`): their constants are `tt_isa::arc`'s.
+- **Gate:** `cargo test -p tt-device -p tt-kmd -p tt-layout`, clippy clean. `tt-device/tests/allocations.rs` holds register and memory accesses to zero heap allocations, `tests/wire_sequence.rs` to their order on the bus.
 
-### `W1.D` — `tt-kernels` additive primitives (config, errors, `SfpuOp`, `MemoCache`, `IntervalFreeList`)
-- **Owned files:** NEW `crates/tt-kernels/src/{config.rs,memo.rs,free_list.rs,error.rs,parallel.rs,sfpu/op_kind.rs}` plus standalone `crates/tt-kernels/src/{kind.rs,prng.rs,scratch.rs,l1.rs}` (`lib.rs` exports wired at Barrier 1).
+### `W1.D` — `tt-kernels` additive primitives (config, errors, `MemoCache`, `IntervalFreeList`)
+- **Owned files:** NEW `crates/tt-kernels/src/{config.rs,memo.rs,free_list.rs,error.rs,parallel.rs}` plus standalone `crates/tt-kernels/src/{kind.rs,prng.rs,scratch.rs,l1.rs}` (`lib.rs` exports wired at Barrier 1).
 - **Scope:**
   - `KernelConfig`: parse and validate all 49 `TT_*` env vars once at startup without panicking (replacing inconsistent `!= "0"` / `== "1"` / panicking parsers).
   - `MemoCache<K, V>`: one type for the 25+ `OnceLock<Mutex<HashMap<K, V>>>` caches, which counts its entries and is unbounded unless given a bound. Log the counts of a long serving run first: only a cache that keeps growing gets one.
   - `IntervalFreeList`: coalescing `BTreeMap<u64, u64>` allocator replacing 3 copies (`tensor/alloc.rs`, `program_cache/allocator.rs`, `scratch.rs`).
   - Errors: a common `KernelError` only for what several modules return alike. An enum of one subject stays with its module; of the 26+ `Result<_, String>`, type those a caller matches on.
   - `parallel::par_map`: shared scoped thread mapper replacing 4 ad-hoc `thread::scope` helpers.
-  - `sfpu/op_kind.rs`: closed `enum SfpuOp` with temporary `TryFrom<u32>` bridge for incremental migration in Wave 2.
   - Shared argument types, used by every workstream that shortens a signature: how a product runs (`route`, `fidelity`,
     `budget` or `units`, `block`), an operand with its transpose flag (`a` with `a_transposed`), and attention's operands
     (`q`, `k`, `v`, `mask`). 34 functions take two or more `bool`s and 40 three or more numbers of one type, which a caller
@@ -121,7 +116,7 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
   - `prng.rs`: `PrngMode` enum replacing 7 raw `u32` constants.
   - `scratch.rs`: delegate to `IntervalFreeList`.
   - `l1.rs`: document/audit `thread_local!` state, retire or gate unused `Requirements::fuse`, and replace library `panic!` calls (`L411,423,811`) with `Result`.
-- **Gate:** Unit tests for `KernelConfig`, `MemoCache` counting and its optional bound, `IntervalFreeList` coalescing, `SfpuOp` round-trip, and `l1`.
+- **Gate:** Unit tests for `KernelConfig`, `MemoCache` counting and its optional bound, `IntervalFreeList` coalescing, and `l1`.
 
 ### `W1.E` — `xtask` structural refactoring & unified CLI/JSON/subprocess core
 - **Owned files:** `xtask/src/**` (excluding `quality/` and `ship.rs`).
@@ -166,14 +161,12 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
   - Gate 18 `PROBE_*` statics behind `test-probes`; wrap global `MEASURED`/`DISK` condvar state (`matmul_dram/{measured,thin,choices_file}.rs`) in `BlockChoiceStore`.
 - **Gate:** `cargo test -p tt-kernels` + byte-identical `TT_PROBE_TRACE_DIGEST=1`.
 
-### `W2.C` — `sfpu/` (`SfpuOp` exhaustiveness, builder context)
-- **Owned files:** `crates/tt-kernels/src/sfpu/**` (consuming `sfpu/op_kind.rs` from `W1.D`).
+### `W2.C` — `sfpu/` (`SfpuOp` outside it, builder context)
+- **Owned files:** `crates/tt-kernels/src/sfpu/**`.
 - **Scope:**
-  - Replace the 122 raw `u32` constants of `sfpu/ops/kind_sfpu.rs` and 16+ wildcard `match kind` blocks with exhaustive `SfpuOp`.
-  - Break up the 499-line `code2` of `sfpu/ops/dispatch.rs`.
-  - Replace boolean pair flags (`inverse`, `cosh`, `acosh`, `cos`, `acos`) with 2-variant enums.
-  - Adopt `MemoCache` in `chain.rs` and `sort.rs`; remove `#[allow(unused_mut)]` from `sfpu/sort/network.rs`.
-  - Replace `thread_local!` builder state in `sfpu/{mod,solve}.rs`, `sfpu/ops/exp_log.rs` and `sfpu/reduce/math.rs` with explicit builder context; replace library `panic!` in `sfpu/{softmax,kernel}.rs` and `sfpu/reduce/products.rs` with `KernelError`.
+  - Outside `sfpu/` an operation is still a `u32`: `tensor::Eltwise`, `tensor/padding.rs` (`zero_at_zero` and `produces`, both with a wildcard) and burn-tt. Move them to `sfpu::op_kind::SfpuOp`, then drop the `u32` functions of `sfpu/ops.rs` and `sfpu/ops/dispatch.rs`, which only convert.
+  - Adopt `MemoCache` in `chain.rs` and `sort.rs`.
+  - The gates' negative controls in `sfpu/solve.rs` and `sfpu/reduce/math.rs` (`probe_*`) are `thread_local!` flags a gate sets around a `Session` call: pass them down with the typed probes of `W2.E`.
 - **Gate:** `cargo test -p tt-kernels` + SFPU simulator gates.
 
 ### `W2.D` — `matmul/` + `tile_op/` convergence + encoder hygiene
@@ -283,13 +276,9 @@ Merge `W3.A`–`W3.E`; update `xtask/quality-ratchet.toml`; run `gen-burn-ops --
 
 ## Wave 4 — `tt-models` shared abstractions & independent upper crates (5 parallel agents)
 
-### `W4.A` — `tt-models` shared `nn/` primitives, generic `ExpertBank<F>` & unified loader
-- **Owned files:** NEW `crates/tt-models/src/{nn/{mod,mlp,norm,mapper,kv}.rs,expert_bank.rs,config.rs}` and `crates/tt-models/src/{load.rs,moe.rs,kv_cache.rs,attention_sinks.rs,delta_bound.rs,fp8.rs,parallel.rs}`.
-- **Scope:**
-  - Extract shared `ToF32` (replacing 7 copies), gated `Mlp<B>` + projection `fuse`/`split` (replacing 6 copies), `RmsNorm` variants (`Plain`/`Centered`/`Scaled`, replacing 6+ copies), `EagerKvCache<B>` (replacing 6 copies), and `copied_to`/`section`.
-  - Extract generic `ExpertBank<F>` + `Projection<B>` with `enum ExpertProj { Gate, Up, Down }` (replacing two 400+ LOC copies and `which: 0|1|2`).
-  - Extend `load.rs::load_mapped_shards` with cooperative cancellation (`burn_tt::may_build()`).
-  - Fix 2 misattached doc comments in `moe.rs` (`L652–670`, `L830–835`); replace 5 global atomics in `moe.rs` with `MoeConfig`; eliminate 10 `too_many_arguments` (`attention_sinks.rs` 5, `delta_bound.rs` 4, `fp8.rs` 1) and `parallel.rs` `single_range_in_vec_init`.
+### `W4.A` — `tt-models` shared parts: what is left
+- **Owned files:** `crates/tt-models/src/{moe.rs,attention_sinks.rs,delta_bound.rs,fp8.rs,parallel.rs}`.
+- **Scope:** Replace the 5 process-wide atomics in `moe.rs` with `MoeConfig` (gates set them between models of one process); 7 `too_many_arguments` (`attention_sinks.rs` 2, `delta_bound.rs` 4, `fp8.rs` 1); `parallel.rs` `single_range_in_vec_init`.
 - **Gate:** `cargo test -p tt-models --lib`.
 
 ### `W4.B` — `tt-models` unified `TracedDecoder` trait + `generate/` & `pipeline/` split
@@ -300,20 +289,10 @@ Merge `W3.A`–`W3.E`; update `xtask/quality-ratchet.toml`; run `gen-burn-ops --
   - Replace `SamplerTraces` `(usize, bool, bool)` tuple key with `SamplerKey` struct; replace 56 prod `unwrap`/`expect`/`unreachable` with `GenerateError`; fix the misattached doc comment on `a_host_draw_follows_the_cut_distribution` (`generate/tests.rs`; it is `rows_made_ahead_are_the_rows_made_in_turn`'s); centralize `TT_MODELS_TRACE`/`TT_CHUNK_REUSE` in `ModelsConfig`.
 - **Gate:** `cargo test -p tt-models --lib`.
 
-### `W4.C` — `tt-quant` typed errors & generic model CLI
+### `W4.C` — `tt-quant` on the shared loader
 - **Owned files:** `crates/tt-quant/src/**`.
-- **Scope:** Replace all 33 `Result<_, String>` functions with `QuantError` (`thiserror`); eliminate 22 prod `unwrap`/`expect`/`panic!`; replace hardcoded SmolLM2-1.7B constants in `main.rs` with model-spec selection; reuse shared mmap safetensors helpers from `tt-models::load`.
+- **Scope:** Once `W4.A`'s loader is in `tt-models::load`, use its file mapping in `src/files.rs` (`map`) and its tensor lookup in `src/bank.rs` and `src/checkpoint.rs`.
 - **Gate:** `cargo test -p tt-quant` + `cargo clippy -p tt-quant --all-targets -- -D warnings`.
-
-### `W4.D` — `tt-mnist` decomposition, typed CLI & doc fixes
-- **Owned files:** `crates/tt-mnist/src/**`.
-- **Scope:** Break up `main` (`main.rs`, 237L), `train_dp_traced` (`train_dp.rs`, 194L), `args` (`cli.rs`, 153L), `train_traced` (`train_traced.rs`, 143L); replace `Args`'s 10 booleans and `usize::MAX` sentinel with typed enums + `Option<usize>`; eliminate 4 `too_many_arguments` and prod panics; fix 2 misattached doc comments (on `open_cards` in `train_dp.rs`, `transformer.rs:98–101`).
-- **Gate:** `cargo test -p tt-mnist` + `cargo clippy -p tt-mnist --all-targets -- -D warnings`.
-
-### `W4.E` — `tt-dummy` typed errors & config hygiene
-- **Owned files:** `crates/tt-dummy/src/**`.
-- **Scope:** Replace 8 `Result<_, String>` with `DummyError` (`thiserror`), eliminate 4 prod `.unwrap()`, centralize `DUMMY_ENV`/`FIXTURE_ENV`.
-- **Gate:** `cargo test -p tt-dummy` + `cargo clippy -p tt-dummy --all-targets -- -D warnings`.
 
 ### Wave 4 Barrier
 Merge `W4.A`–`W4.E`; update `xtask/quality-ratchet.toml`; verify workspace build, clippy, `check-quality`, and
@@ -329,17 +308,17 @@ Merge `W4.A`–`W4.E`; update `xtask/quality-ratchet.toml`; verify workspace bui
 
 ### `W5.A` — `tt-models` (`inkling`, `llama`, `gemma4`, `moss_image`, `vit`)
 - **Owned files:** `crates/tt-models/src/{inkling.rs,inkling/**}`, `inkling_dspark.rs`, `llama.rs`, `llama/**`, `gemma4.rs`, `moss_image/**`, `vit.rs`.
-- **Scope:** Adopt `nn::{Mlp, RmsNorm, ToF32, EagerKvCache}`, `ExpertBank`, and `load.rs`; replace `File::open().expect()`/`Mmap::map().expect()`/`Mutex::lock().unwrap()`/`Option`-field `.expect()` with `LoadError`/`GenerateError`; fix 3 misattached doc comments (`route`'s on `section` in `inkling/moe.rs`, `copied_to`'s on `moe` in `inkling.rs`, `the_rows_block_residual_is_within_its_bound`'s on `the_banded_bias_is_its_definition` in `inkling/tests.rs`); remove the `static ROUTED` global (`inkling/moe.rs`) and 6 `too_many_arguments`/`type_complexity`.
+- **Scope:** Replace `Mutex::lock().unwrap()` and the `.expect()`s and `panic!`s of the storing paths (`Llama::for_inference`, a dense layer dealt over two cards) with `LoadError`/`GenerateError`; remove the `static ROUTED` global (`inkling/moe.rs`) and 5 `too_many_arguments` (`inkling` 3, `llama/layer.rs`, `gemma4.rs`).
 - **Gate:** `cargo test -p tt-models --lib` + model unit checks.
 
 ### `W5.B` — `tt-models` (`qwen35`, `qwen4`)
 - **Owned files:** `crates/tt-models/src/qwen35.rs`, `crates/tt-models/src/qwen35/**`, `crates/tt-models/src/qwen4/**`.
-- **Scope:** Break up `layers_pass` (359L, `qwen4/model/fixed.rs`) and `GatedDeltaNet::pass` (193L, `qwen35/delta_net.rs`); adopt `nn` primitives and `ExpertBank`; replace 35 `expect()`/`panic!()` on `Option`-field stage state with stage typestate enum (`FirstStage`/`MiddleStage`/`LastStage`); fix the misattached doc comments on `section` (`qwen4/model/loader.rs`: it begins with `dense_layer`'s) and on `GatedNorm::forward_heads` (`qwen35/norm.rs`: it begins with `forward_grouped`'s); remove `static SAID` and 4 `too_many_arguments`.
+- **Scope:** Break up `layers_pass` (359L, `qwen4/model/fixed.rs`) and `GatedDeltaNet::pass` (193L, `qwen35/delta_net.rs`); replace the `expect()`/`panic!()` on `Option`-field stage state with stage typestate enum (`FirstStage`/`MiddleStage`/`LastStage`); remove `static SAID` and 3 `too_many_arguments`.
 - **Gate:** `cargo test -p tt-models --lib` + Qwen3.5/Qwen4 unit checks.
 
 ### `W5.C` — `tt-models` (`glimmer`)
 - **Owned files:** `crates/tt-models/src/glimmer.rs`, `crates/tt-models/src/glimmer/**`, `crates/tt-models/src/bin/glimmer_acceptance.rs`.
-- **Scope:** Adopt `nn` primitives, `load.rs` (interruptible shard reads), and `W4.B` `TracedDecoder` (deduplicating snapshot/prefix/sampling logic in `glimmer/traced.rs` and `glimmer/traced/{build,slots,steps}.rs`); replace 17 prod `unwrap()`/`expect()` in `glimmer.rs` and 6 `too_many_arguments`/`type_complexity`.
+- **Scope:** Make the sharded load (`glimmer/sharded`) end when builds are stopped, and adopt `W4.B` `TracedDecoder` (deduplicating snapshot/prefix/sampling logic in `glimmer/traced.rs` and `glimmer/traced/{build,slots,steps}.rs`); replace 17 prod `unwrap()`/`expect()` in `glimmer.rs` and 6 `too_many_arguments`/`type_complexity`.
 - **Gate:** `cargo test -p tt-models --lib` + Glimmer unit checks.
 
 ### `W5.D` — `tt-serve` `ModelSpec` trait, typed errors & unified protocol envelopes

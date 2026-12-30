@@ -31,6 +31,13 @@ pub const OVERFLOWED: &str = "the timestamper buffer overflowed; events were dro
 /// on every one of these is not counting.
 const WALL_CLOCK_TRIES: u32 = 8;
 
+/// Bits of [`ts::CNTL`]: the sticky stream reset, and that buffer 0 may be written.
+const STREAM_RESET: u32 = 1 << 31;
+const BUF0_VALID: u32 = 1 << 0;
+/// Bits of [`ts::STATUS`] that a write of one clears: buffer 0 filled, and events were dropped.
+const BUF0_FULL: u32 = 1 << 0;
+const BUF0_OVERFLOW: u32 = 1 << 4;
+
 /// Refuse a timestamper buffer that is not whole events inside a Tensix tile's L1.
 fn refuse_buffer(buffer: u64, bytes: u64) -> Result<()> {
     let whole = buffer % ts::EVENT_BYTES == 0 && bytes % ts::EVENT_BYTES == 0;
@@ -72,7 +79,7 @@ impl<T: Transport> Device<T> {
                 reason: "a timestamper buffer holds at least one event",
             });
         }
-        self.write32(window, tile, ts::CNTL, 1 << 31)?;
+        self.write32(window, tile, ts::CNTL, STREAM_RESET)?;
         self.write32(window, tile, ts::BUF0_START, (buffer / 16) as u32)?;
         self.write32(
             window,
@@ -82,8 +89,8 @@ impl<T: Transport> Device<T> {
         )?;
         // Clear buffer 0's `full` (which also zeroes its position) and
         // `overflow`, then release the reset with buffer 0 alone valid.
-        self.write32(window, tile, ts::STATUS, (1 << 0) | (1 << 4))?;
-        self.write32(window, tile, ts::CNTL, 1)
+        self.write32(window, tile, ts::STATUS, BUF0_FULL | BUF0_OVERFLOW)?;
+        self.write32(window, tile, ts::CNTL, BUF0_VALID)
     }
 
     /// The events recorded since [`Device::configure_trace`], in order.
@@ -131,14 +138,11 @@ impl<T: Transport> Device<T> {
                 return Ok(u64::from(lo) | (u64::from(hi) << 32));
             }
         }
-        Err(TransportError::Io(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!(
-                "the cycle counter of tile ({}, {}) gave a different high half on each of \
-                 {WALL_CLOCK_TRIES} reads",
-                tile.x(),
-                tile.y()
-            ),
+        Err(TransportError::Chip(format!(
+            "the cycle counter of tile ({}, {}) gave a different high half on each of \
+             {WALL_CLOCK_TRIES} reads",
+            tile.x(),
+            tile.y()
         )))
     }
 }

@@ -27,9 +27,8 @@ use tt_isa::eth::{self, boot, mover, EthCore, ENDPOINT_X};
 use tt_isa::mailbox::{offset, status};
 use tt_isa::noc::grid;
 
-use super::Effects;
 use crate::fixture::{Cable, Card};
-use crate::transport::Sparse;
+use crate::transport::{Sparse, Tiles};
 
 /// Is `tile` an Ethernet tile: raw row 1 at an endpoint's X, or translated row 25?
 pub(crate) fn is_eth_tile(tile: (u8, u8)) -> bool {
@@ -44,12 +43,8 @@ fn mac(card: u16, ep: u8) -> (u32, u32) {
 }
 
 /// Publish every enabled endpoint's link state.
-pub(crate) fn install(card: &Card, cables: &[Cable], tiles: &mut HashMap<(u8, u8), Sparse>) {
-    let enabled = card
-        .tags
-        .get(&tt_isa::arc::tag::ENABLED_ETH)
-        .copied()
-        .unwrap_or(0);
+pub(crate) fn install(card: &Card, cables: &[Cable], tiles: &mut Tiles) {
+    let enabled = card.enabled_eth();
     for (ep, &x) in ENDPOINT_X.iter().enumerate() {
         let ep = ep as u8;
         if enabled & (1 << ep) == 0 {
@@ -163,11 +158,8 @@ fn e1_running(m: &Sparse) -> bool {
     m.r32(eth::SOFT_RESET_0) & EthCore::E1.soft_reset_bit() == 0
 }
 
-pub(crate) fn on_write(m: &mut Sparse, before: u32, addr: u64, src: &[u8], _fx: &mut Effects) {
-    if src.len() != 4 {
-        return;
-    }
-    let new = u32::from_le_bytes(src.try_into().unwrap());
+/// The word at `addr`, which held `before`, is now `new`.
+pub(crate) fn on_write(m: &mut Sparse, addr: u64, before: u32, new: u32) {
     let bit = EthCore::E1.soft_reset_bit();
     match addr {
         eth::SOFT_RESET_0 if before & bit != 0 && new & bit == 0 => {
@@ -205,11 +197,7 @@ pub(crate) fn raw_of(mask: u32, tile: (u8, u8)) -> Option<(u8, u8)> {
 /// (`tt_kernels::link::QueueStream`) runs through its ring of `LEN` slots past `BASE + LEN`, as
 /// far as the host has refilled it and advanced `LIMIT`: E1 itself wraps its list and stops only
 /// at `LIMIT`.
-pub(crate) fn derived(
-    tile: (u8, u8),
-    addr: u64,
-    tiles: &mut HashMap<(u8, u8), Sparse>,
-) -> Option<u32> {
+pub(crate) fn derived(tile: (u8, u8), addr: u64, tiles: &mut Tiles) -> Option<u32> {
     if addr != mover::queue::ISSUED {
         return None;
     }

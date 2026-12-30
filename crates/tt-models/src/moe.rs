@@ -520,7 +520,7 @@ fn grouped_experts_inner<B: Backend>(
     );
     let wp = w.select(0, pages.picks.clone());
     drop(s);
-    // Slice 1: fused L1-resident grouped MoE stage for one card's SwiGLU experts (skips
+    // The fused grouped stage in L1 for one card's SwiGLU experts (skips
     // `x.select(0, pages.rows)` and keeps `a_page`, `g_page`, `u_page`, `h_page` wholly in L1).
     if is_swiglu && cards < 2 && !layout.halves() && dense_combine() {
         let s = section("experts_fused");
@@ -562,7 +562,7 @@ fn grouped_experts_inner<B: Backend>(
         let _s = section("combine");
         debug_assert_eq!(d.dims()[0], p32);
         DENSE_COMBINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Each token's picks' rows added in pick order from the first, as one op (stage 3): the
+        // Each token's picks' rows added in pick order from the first, as one op: the
         // card took the dense product, so a combine it then refuses is an error, not another
         // form. On one card the cards' sum is the card's own (`burn_tt::sum_cards`).
         return Some(
@@ -649,15 +649,6 @@ pub fn probe_moe_joined(on: Option<bool>) {
     JOINED.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The routed form of [`dense_experts`] on the card, or `None` where the card does not take it
-/// (another backend, `ff` not whole tiles, `x` not F32): for each token its routed experts' blocks
-/// (`routing`'s ids) of `experts`' whole matrices read by routed products
-/// (`burn_tt::matmul_routed`): `gate` and `up` `[1, k ff]`, the activation, each expert's block
-/// scaled by its weight, `down` over the `k` blocks in ascending expert order. The dense form's
-/// operations on the chosen experts' columns, so the same bits: its unchosen columns are computed
-/// apart and weighted zero, and their zero rows of `down` add exact zeros to the same ascending
-/// chain. Several tokens (a prompt chunk, a batch) go through each routed product together, up to
-/// `burn_tt::routed_rows_max` at once, each row's bits its own product's.
 /// [`routed_experts`] for exact SwiGLU (`silu(g) * u`), allowing the fused L1-resident grouped
 /// MoE expert-page stage when one card runs it.
 pub fn routed_experts_swiglu<B: Backend>(
@@ -669,6 +660,15 @@ pub fn routed_experts_swiglu<B: Backend>(
     routed_experts_inner(layout, experts, x, routing, &swiglu, true)
 }
 
+/// The routed form of [`dense_experts`] on the card, or `None` where the card does not take it
+/// (another backend, `ff` not whole tiles, `x` not F32): for each token its routed experts' blocks
+/// (`routing`'s ids) of `experts`' whole matrices read by routed products
+/// (`burn_tt::matmul_routed`): `gate` and `up` `[1, k ff]`, the activation, each expert's block
+/// scaled by its weight, `down` over the `k` blocks in ascending expert order. The dense form's
+/// operations on the chosen experts' columns, so the same bits: its unchosen columns are computed
+/// apart and weighted zero, and their zero rows of `down` add exact zeros to the same ascending
+/// chain. Several tokens (a prompt chunk, a batch) go through each routed product together, up to
+/// `burn_tt::routed_rows_max` at once, each row's bits its own product's.
 pub fn routed_experts<B: Backend>(
     layout: ExpertLayout,
     experts: &DenseExperts<B>,
@@ -827,8 +827,6 @@ mod tests {
         }
     }
 
-    /// The bank form against every expert computed and weighted (zero for the unrouted), in f64:
-    /// three tokens, five experts, two a token.
     /// Each layout with zero blocks, against it built row by row: a zero block after each half, or
     /// after the last expert, along either dimension.
     #[test]

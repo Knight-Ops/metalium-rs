@@ -12,6 +12,7 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::files::at;
 use crate::linalg::add_second_moment;
 use crate::stages::Stages;
 
@@ -25,16 +26,15 @@ pub struct Sequence {
 
 /// A JSONL file's sequences and the file's SHA-256.
 pub fn read(path: &Path) -> Result<(Vec<Sequence>, String), String> {
-    let at = |e: String| format!("{}: {e}", path.display());
-    let text = std::fs::read_to_string(path).map_err(|e| at(e.to_string()))?;
+    let text = std::fs::read_to_string(path).map_err(at(path))?;
     let sequences = text
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(serde_json::from_str)
         .collect::<Result<Vec<Sequence>, _>>()
-        .map_err(|e| at(e.to_string()))?;
-    if sequences.iter().all(|s| s.tokens.is_empty()) {
-        return Err(at("no tokens".into()));
+        .map_err(at(path))?;
+    if sequences.is_empty() || sequences.iter().any(|s| s.tokens.is_empty()) {
+        return Err(at(path)("a sequence without tokens, or none at all"));
     }
     Ok((sequences, digest(text.as_bytes())))
 }

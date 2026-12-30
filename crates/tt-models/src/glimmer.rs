@@ -12,7 +12,7 @@
 //! * The embedding is normed without a scale (`rms(table[token])`, eps `rms_norm_eps`), not scaled
 //!   by `sqrt(hidden)`.
 //! * The four norms of a layer are zero-centred, `rms(x) (1 + weight)` in F32
-//!   ([`CenteredNorm`](crate::qwen35::CenteredNorm)): `input_layernorm` and
+//!   ([`CenteredNorm`](crate::nn::CenteredNorm)): `input_layernorm` and
 //!   `pre_feedforward_layernorm` with `rms_norm_eps`, the two that norm the attention's and the
 //!   MLP's outputs before the residual add with `post_norm_eps` (1e-8). The final norm is not
 //!   centred: its scale is `weight`.
@@ -49,15 +49,14 @@ use burn::nn::{Embedding, EmbeddingConfig, Linear};
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Int, Tensor, TensorData};
 
-use crate::gemma4::{Norm, ToF32};
 use crate::generate::{eager, EagerDecoder, Generation};
-use crate::llama::{project, Precision};
+use crate::llama::Precision;
 use crate::load::{load_safetensors_shards, weights_files, Layout, LoadError, Loaded};
-use crate::qwen35::linear;
+use crate::nn::{linear, project, Norm, ToF32OnHost};
 use crate::rope::Rope;
 
 pub use config::{GlimmerConfig, MUSE_GLIMMER_1_5, MUSE_GLIMMER_1_5_FILES};
-pub use layer::{grouped_attention, Attention, Layer, LayerCache, Mlp, Seen};
+pub use layer::{grouped_attention, Attention, Layer, LayerCache, Seen};
 
 /// The keys and values of every position a model has seen, for each layer it holds. A sliding
 /// layer keeps every position here too (the host reference's simplicity, not the device's plan: a
@@ -166,9 +165,13 @@ impl<B: Backend> Glimmer<B> {
     /// instead (the same values, without holding the 1.3-billion-entry table twice).
     fn widened(self) -> Self {
         Self {
-            layers: self.layers.into_iter().map(|l| l.map(&mut ToF32)).collect(),
-            norm: self.norm.map(&mut ToF32),
-            lm_head: self.lm_head.map(&mut ToF32),
+            layers: self
+                .layers
+                .into_iter()
+                .map(|l| l.map(&mut ToF32OnHost))
+                .collect(),
+            norm: self.norm.map(&mut ToF32OnHost),
+            lm_head: self.lm_head.map(&mut ToF32OnHost),
             ..self
         }
     }

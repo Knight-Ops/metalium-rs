@@ -4,6 +4,7 @@
 use super::*;
 use crate::tlb::{WindowKind, NUM_2MIB_WINDOWS};
 use crate::{Bar, ConfigOffset};
+use std::collections::BTreeMap;
 use tt_isa::noc::Noc0;
 
 /// A transport that models just enough of the chip to test windowing: it
@@ -12,7 +13,7 @@ use tt_isa::noc::Noc0;
 ///
 /// Without the decode step two windows onto the same tile address would appear
 /// to be different memory, and a round-trip through two windows -- the whole
-/// point of the step 2 gate -- could not be expressed here at all. The
+/// point of `step2_tlb` -- could not be expressed here at all. The
 /// authoritative version of that gate runs against ttsim; this one keeps the
 /// chunking and shadowing logic testable without a simulator.
 #[derive(Default)]
@@ -284,7 +285,7 @@ fn freed_windows_are_reused_and_lose_their_shadow() {
 fn a_dropped_window_returns_to_the_pool() {
     let mut d = device();
     // Several passes over the whole pool, dropping each window rather than
-    // freeing it. Before `Window` had a `Drop`, the second pass failed.
+    // freeing it.
     for _ in 0..3 {
         let held: Vec<Window> = (0..USABLE_2MIB_WINDOWS)
             .map(|_| d.alloc_window(WindowKind::TwoMib).unwrap())

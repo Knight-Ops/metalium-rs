@@ -3,11 +3,12 @@
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Int, Tensor, TensorData};
 
-use super::cache::{KvCache, LayerCache, Write};
+use super::cache::{KvCache, Write};
 use super::config::Precision;
 use super::layer::{normed, ActFn};
 use super::Llama;
 use crate::generate::{argmax, Generation};
+use crate::nn::KeyValues;
 use crate::rope::Rope;
 
 impl<B: Backend> Llama<B> {
@@ -18,10 +19,7 @@ impl<B: Backend> Llama<B> {
             layers: self
                 .layers
                 .iter()
-                .map(|_| LayerCache {
-                    k: Tensor::zeros(shape, (device, dtype)),
-                    v: Tensor::zeros(shape, (device, dtype)),
-                })
+                .map(|_| KeyValues::zeros(shape, dtype, device))
                 .collect(),
             len: 0,
             max_len,

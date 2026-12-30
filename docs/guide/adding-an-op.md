@@ -48,7 +48,7 @@ If ttsim refuses an instruction the operation needs, the simulator line is waive
 | Piece | Where |
 |---|---|
 | Encoding, register, numeric port | `crates/tt-isa/src/` |
-| An element-wise SFPU operation | a number in `crates/tt-kernels/src/sfpu/ops/kind_sfpu.rs`, its element types and operands in `sfpu/ops.rs`, its program in the module of `sfpu/ops/` for its family (`exact.rs`, `trig.rs`, ...) and its arm in `sfpu/ops/dispatch.rs`; it then runs through the shared element-wise builder |
+| An element-wise SFPU operation | a number in `crates/tt-kernels/src/sfpu/ops/kind_sfpu.rs`, its `SfpuOp` in `sfpu/op_kind.rs`, its element types, accuracy, broadcast and row limit in `sfpu/ops/facts.rs`, its program in the module of `sfpu/ops/` for its family (`exact.rs`, `trig.rs`, ...) and its arm in `sfpu/ops/dispatch.rs`; it then runs through the shared element-wise builder |
 | Another kernel | a module of `crates/tt-kernels/src/`: the role programs, the jobs (B's reads, T0/T1/T2, NC's writes), and a `Session` method |
 | L1 buffers and semaphores | declared through `tt_kernels::l1::Requirements`; fixed regions are `tt_isa::l1` |
 | Padding rules | `impl OpPadding` beside the kernel; the trait and the common rules are in `crates/tt-kernels/src/tensor/padding.rs` |
@@ -69,7 +69,8 @@ build refuses an op one unit of which reads GDDR that another writes; gate a new
 
 The jobs the shared builders emit are pinned word for word in `crates/tt-kernels/golden/`. A deliberate change is
 re-blessed with `TT_BLESS=1 cargo test -p tt-kernels golden`; look at the full dump under `target/tile_op_golden/`
-first.
+first. Every SFPU program, and what the interpreter makes it compute over special values, is pinned the same way as
+hashes (`sfpu_programs.txt`), a line an operation; it has no dump.
 
 ### Hazards belong in the API
 

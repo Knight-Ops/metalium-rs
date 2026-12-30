@@ -5,15 +5,16 @@ use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Int, Tensor, TensorData};
 
 use super::super::hyper::write;
-use super::loader::section;
 use super::{Qwen4, State};
 use crate::fp8::bf16;
 use crate::generate::{eager_tokens, EagerDecoder, Generation};
-use crate::llama::{project, Precision};
+use crate::llama::Precision;
 use crate::moe::{bank_experts, dense_experts, routed_experts_swiglu, softmax_routing, swiglu};
+use crate::nn::{project, read_to, write_at, KeyValues};
 use crate::qwen35::{LayerState, Qwen35Config};
 use crate::rope::Rope;
 use crate::short_conv::After;
+use burn_tt::profile::section;
 
 impl<B: Backend> Qwen4<B> {
     /// An empty state for `max_len` positions: keys and values in `dtype`, the DeltaNets'
@@ -34,10 +35,7 @@ impl<B: Backend> Qwen4<B> {
                 },
                 None => {
                     let shape = [1, m.kv_heads, max_len, m.head_dim];
-                    LayerState::Attention {
-                        k: Tensor::zeros(shape, (device, dtype)),
-                        v: Tensor::zeros(shape, (device, dtype)),
-                    }
+                    LayerState::Attention(KeyValues::zeros(shape, dtype, device))
                 }
             })
             .collect();
@@ -221,19 +219,16 @@ impl<B: Backend> Qwen4<B> {
                 (LayerState::Recurrent { conv, s }, Some(net), None) => {
                     net.forward(m, h, conv, s, None, self.delta_blocks)
                 }
-                (LayerState::Attention { k, v }, None, Some(attn)) => {
+                (LayerState::Attention(kv), None, Some(attn)) => {
                     let unselected = match (&layer.indexer, &table) {
                         (Some(indexer), Some(table)) => {
                             let cached = &mut state.index_keys[attention];
                             let (keys, q) = indexer.project(cfg, h.clone(), &rope, sparse);
-                            let d = cfg.indexer_dim;
-                            *cached = cached
-                                .clone()
-                                .slice_assign([0..1, 0..1, start..total, 0..d], keys);
+                            *cached = write_at(cached, start, keys);
                             q.map(|q| {
                                 let visible =
                                     Tensor::arange(start as i64 + 1..total as i64 + 1, &device);
-                                let keys = cached.clone().slice([0..1, 0..1, 0..total, 0..d]);
+                                let keys = read_to(cached, total);
                                 let grouped = indexer.pool_prefix(cfg, keys, table);
                                 indexer.unselected(cfg, q, grouped, total, visible)
                             })
@@ -241,7 +236,7 @@ impl<B: Backend> Qwen4<B> {
                         _ => None,
                     };
                     attention += 1;
-                    attn.forward(m, h, &rope, start, k, v, unselected)
+                    attn.forward(m, h, &rope, start, kv, unselected)
                 }
                 _ => unreachable!("a layer's state is of its mixer's kind"),
             };

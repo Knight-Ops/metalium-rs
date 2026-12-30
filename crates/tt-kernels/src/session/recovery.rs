@@ -441,12 +441,19 @@ impl<T: Transport> Session<T> {
                 // region queued) under the next `DataMover::start`, in this process or the next.
                 let unit = &mut self.units[u];
                 let window = unit.resident.as_ref().map(|r| r.window());
+                let mut loose = None;
                 for m in [unit.mover.take(), unit.nc.take()].into_iter().flatten() {
-                    if let Some(w) = window {
-                        if let Err(e) = m.stop(&mut self.dev, w) {
-                            eprintln!("session: holding a failed unit's mover failed: {e}");
-                        }
+                    let held = match window {
+                        Some(w) => m.stop(&mut self.dev, w).map_err(|e| e.to_string()),
+                        None => Err("no window on its tile".into()),
+                    };
+                    if let Err(e) = held {
+                        eprintln!("session: holding a failed unit's mover failed: {e}");
+                        loose = Some(e);
                     }
+                }
+                if let Some(e) = loose {
+                    self.abandon_staging(&e);
                 }
             }
         }
