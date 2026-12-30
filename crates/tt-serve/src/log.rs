@@ -56,20 +56,9 @@ impl Filter {
 }
 
 /// A filter that is neither a level nor a list of them by module.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}: off, error, warn, info, debug or trace, or levels by module (tt_serve::log=trace,hyper=debug)")]
 pub struct BadFilter(String);
-
-impl std::fmt::Display for BadFilter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}: off, error, warn, info, debug or trace, or levels by module (tt_serve::log=trace,hyper=debug)",
-            self.0
-        )
-    }
-}
-
-impl std::error::Error for BadFilter {}
 
 impl FromStr for Filter {
     type Err = BadFilter;

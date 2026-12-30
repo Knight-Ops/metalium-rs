@@ -15,57 +15,48 @@
 use std::io;
 
 /// Why a [`fork_scope`] child did not complete normally.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ForkError {
     /// `fork` itself failed.
+    #[error("fork failed: {0}")]
     Fork(io::Error),
     /// `waitpid` failed.
+    #[error("waitpid failed: {0}")]
     Wait(io::Error),
     /// The child ran to completion but exited non-zero — normally because the
     /// closure panicked, or because libttsim called `_Exit`.
+    #[error("{}", exited(*.0))]
     Exited(i32),
     /// The child was killed by a signal.
+    #[error("the forked child was killed by signal {0}")]
     Signalled(i32),
     /// The child ran past its limit (`TT_FORK_TIMEOUT_SECS`) and was aborted.
+    #[error(
+        "the forked child ran past {} s (TT_FORK_TIMEOUT_SECS; 0 waits forever) and was \
+         sent SIGABRT: with core dumps on, its core holds every thread's stack",
+        .0.as_secs()
+    )]
     TimedOut(std::time::Duration),
     /// Every child of every attempt inherited a lock no thread of its holds
     /// (see [`fork_scope`]), so none could start a thread.
+    #[error(
+        "{0} forked children in a row could not start a thread: each inherited \
+         a thread-start lock held by a parent thread at the fork"
+    )]
     Inherited(u32),
 }
 
-impl std::fmt::Display for ForkError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ForkError::Fork(e) => write!(f, "fork failed: {e}"),
-            ForkError::Wait(e) => write!(f, "waitpid failed: {e}"),
-            ForkError::Exited(PANIC_EXIT_CODE) => {
-                write!(f, "the forked child panicked; its message is above")
-            }
-            ForkError::Exited(code) => write!(
-                f,
-                "the forked child exited with status {code}. libttsim terminates the \
-                 process via _Exit on any contract violation, so its diagnostic is \
-                 above this line."
-            ),
-            ForkError::Signalled(sig) => {
-                write!(f, "the forked child was killed by signal {sig}")
-            }
-            ForkError::TimedOut(limit) => write!(
-                f,
-                "the forked child ran past {} s (TT_FORK_TIMEOUT_SECS; 0 waits forever) and was \
-                 sent SIGABRT: with core dumps on, its core holds every thread's stack",
-                limit.as_secs()
-            ),
-            ForkError::Inherited(attempts) => write!(
-                f,
-                "{attempts} forked children in a row could not start a thread: each inherited \
-                 a thread-start lock held by a parent thread at the fork"
-            ),
-        }
+/// What a child's non-zero exit `code` says.
+fn exited(code: i32) -> String {
+    if code == PANIC_EXIT_CODE {
+        return "the forked child panicked; its message is above".into();
     }
+    format!(
+        "the forked child exited with status {code}. libttsim terminates the \
+         process via _Exit on any contract violation, so its diagnostic is \
+         above this line."
+    )
 }
-
-impl std::error::Error for ForkError {}
 
 /// Exit code used when the closure panics, to distinguish that from a libttsim
 /// `_Exit` (which uses 1).

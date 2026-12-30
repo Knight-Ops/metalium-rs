@@ -9,27 +9,32 @@ use super::ring::RingState;
 use super::Mover;
 
 /// Why a link operation did not complete.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum LinkError {
-    Transport(TransportError),
+    #[error("{0}")]
+    Transport(#[from] TransportError),
     /// The two chips name no cabled pair of tiles, or not the one asked for.
+    #[error("no link: {0}")]
     NoLink(&'static str),
     /// A request the mover would refuse, refused here first.
+    #[error("refused: {0}")]
     Invalid(&'static str),
     /// The mover reported [`mover::ERROR`].
-    Mover {
-        code: u32,
-    },
+    #[error("the E1 mover gave up with code {code} ({})", mover::error::name(*code))]
+    Mover { code: u32 },
     /// No acknowledgement within the deadline. The link may have dropped.
-    TimedOut {
-        seq: u32,
-        acked: u32,
-    },
+    #[error("transfer {seq} was not acknowledged (last acknowledged: {acked})")]
+    TimedOut { seq: u32, acked: u32 },
     /// E1 did not reach its prologue.
+    #[error("E1 did not start")]
     NotStarted,
     /// A ring did not write out the pages waited for within the deadline:
     /// both ends' counts, the sender's first ([`Mover::wait_ring`]). A
     /// doorbell short of the page (`ready`) is a credit never given.
+    #[error(
+        "the ring did not write out {want} pages: {} (sender {sender:?}, receiver {receiver:?})",
+        stalled(sender, *want)
+    )]
     RingStalled {
         want: u32,
         sender: RingState,
@@ -37,49 +42,13 @@ pub enum LinkError {
     },
 }
 
-impl From<TransportError> for LinkError {
-    fn from(e: TransportError) -> Self {
-        LinkError::Transport(e)
+/// Why a ring's pages up to `want` did not move, by its sender's counts.
+fn stalled(sender: &RingState, want: u32) -> &'static str {
+    if (sender.ready.wrapping_sub(want) as i32) < 0 {
+        "its doorbell was not credited that far"
+    } else {
+        "the pages did not move"
     }
 }
-
-impl std::fmt::Display for LinkError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            LinkError::Transport(e) => write!(f, "{e}"),
-            LinkError::NoLink(why) => write!(f, "no link: {why}"),
-            LinkError::Invalid(why) => write!(f, "refused: {why}"),
-            LinkError::Mover { code } => write!(
-                f,
-                "the E1 mover gave up with code {code} ({})",
-                mover::error::name(*code)
-            ),
-            LinkError::TimedOut { seq, acked } => {
-                write!(
-                    f,
-                    "transfer {seq} was not acknowledged (last acknowledged: {acked})"
-                )
-            }
-            LinkError::NotStarted => write!(f, "E1 did not start"),
-            LinkError::RingStalled {
-                want,
-                sender,
-                receiver,
-            } => {
-                let why = if (sender.ready.wrapping_sub(*want) as i32) < 0 {
-                    "its doorbell was not credited that far"
-                } else {
-                    "the pages did not move"
-                };
-                write!(
-                    f,
-                    "the ring did not write out {want} pages: {why} (sender {sender:?}, receiver {receiver:?})"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for LinkError {}
 
 pub type Result<T> = std::result::Result<T, LinkError>;

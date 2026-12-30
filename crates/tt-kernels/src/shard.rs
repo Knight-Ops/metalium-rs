@@ -27,46 +27,27 @@ use crate::session::{reset_thread_state, reset_tile, Session, TileChoice};
 use crate::tensor::{Operand, Product};
 
 /// Why a sharded matmul failed.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ShardError {
-    Run(RunError),
-    Link(LinkError),
+    #[error("{0}")]
+    Run(#[from] RunError),
+    #[error("{0}")]
+    Link(#[from] LinkError),
     /// A chip with no route to chip 0.
+    #[error("chip {0} has no Ethernet route to chip 0")]
     Unreachable(usize),
     /// A request the fabric refuses: operands of the wrong length, a staged native operation that
     /// does not fit the tile's L1 arena, links that join no two of its chips, a host-staged kernel
     /// where the chips hold sessions.
+    #[error("{0}")]
     Shape(String),
 }
 
-impl From<RunError> for ShardError {
-    fn from(e: RunError) -> Self {
-        ShardError::Run(e)
-    }
-}
-impl From<LinkError> for ShardError {
-    fn from(e: LinkError) -> Self {
-        ShardError::Link(e)
-    }
-}
 impl From<TransportError> for ShardError {
     fn from(e: TransportError) -> Self {
         ShardError::Run(RunError::Transport(e))
     }
 }
-
-impl std::fmt::Display for ShardError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ShardError::Run(e) => write!(f, "{e}"),
-            ShardError::Link(e) => write!(f, "{e}"),
-            ShardError::Unreachable(c) => write!(f, "chip {c} has no Ethernet route to chip 0"),
-            ShardError::Shape(s) => write!(f, "{s}"),
-        }
-    }
-}
-
-impl std::error::Error for ShardError {}
 
 /// Where a relayed piece (at most `mover::MAX_LEN`) waits on an intermediate
 /// chip, in its relay tile; and where returning pieces land on chip 0.

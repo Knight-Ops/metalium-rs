@@ -246,27 +246,13 @@ pub fn op_name(op: u32) -> &'static str {
 /// A begin event without its end, an end without its begin, or a role whose
 /// events are out of order: a stream that does not mean what the firmware
 /// says it writes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("tile ({}, {}): event {at}: {what}", .tile.x(), .tile.y())]
 pub struct Unbalanced {
     pub tile: NocCoord<Noc0>,
     pub at: usize,
     pub what: String,
 }
-
-impl std::fmt::Display for Unbalanced {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "tile ({}, {}): event {}: {}",
-            self.tile.x(),
-            self.tile.y(),
-            self.at,
-            self.what
-        )
-    }
-}
-
-impl std::error::Error for Unbalanced {}
 
 /// A span: something that began and ended on one unit, in counter ticks.
 #[derive(Clone, Debug, PartialEq, Eq)]

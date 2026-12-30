@@ -146,33 +146,19 @@ impl std::fmt::Debug for Programs {
 }
 
 /// Why a program's loops cannot be handed to the runner.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LoopError {
     /// More than `mailbox::loops::MAX`.
+    #[error("{0} block repeats, past the runner's {max}", max = loops::MAX)]
     TooMany(usize),
     /// A field does not fit `mailbox::loops::entry`, or a loop runs past the
     /// program.
+    #[error("block repeat {0:?} does not fit the runner's table")]
     Field(Loop),
     /// Two loops overlap without one holding the other, or one is three deep.
+    #[error("block repeats {0:?} and {1:?} neither disjoint nor nested once")]
     Nesting(Loop, Loop),
 }
-
-impl std::fmt::Display for LoopError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            LoopError::TooMany(n) => {
-                write!(f, "{n} block repeats, past the runner's {}", loops::MAX)
-            }
-            LoopError::Field(l) => write!(f, "block repeat {l:?} does not fit the runner's table"),
-            LoopError::Nesting(a, b) => write!(
-                f,
-                "block repeats {a:?} and {b:?} neither disjoint nor nested once"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for LoopError {}
 
 /// Instructions and the loops over them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

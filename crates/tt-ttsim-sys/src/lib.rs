@@ -74,39 +74,18 @@ pub struct Lib {
 }
 
 /// Why loading `libttsim.so` failed.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum LoadError {
     /// `dlopen` failed.
-    Open(libloading::Error),
+    #[error("could not dlopen libttsim: {0}")]
+    Open(#[source] libloading::Error),
     /// `dlopen` succeeded but a required entry point was missing, which means
     /// the file is not a `libttsim.so` of the expected vintage.
+    #[error("libttsim is missing required entry point `{name}`: {source}")]
     MissingSymbol {
         name: &'static str,
         source: libloading::Error,
     },
-}
-
-impl std::fmt::Display for LoadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            LoadError::Open(e) => write!(f, "could not dlopen libttsim: {e}"),
-            LoadError::MissingSymbol { name, source } => {
-                write!(
-                    f,
-                    "libttsim is missing required entry point `{name}`: {source}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for LoadError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            LoadError::Open(e) => Some(e),
-            LoadError::MissingSymbol { source, .. } => Some(source),
-        }
-    }
 }
 
 impl Lib {
