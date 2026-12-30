@@ -17485,3 +17485,5 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   the eager step 50.09 -> 42.51 ms with RoPE's kept (`1798606510`-`1798606566`), 49.44 -> 35.98 with the RMS norm's too
   (`1798608072-1798608127`). Built afresh on every call, each was encoded, checked and hashed again: 2,385 of 2,500 stored
   programs were the norm's, stored before. The traced step stays at 7.4 ms.
+- **Every op's programs kept** (2026-12-30, SmolLM2-135M, card 0, reference contract, six pairs turn about, `1798621934`-`1798621993`):
+  the eager step 35.63 -> 35.01 ms on top of the entry before, the traced replay 7.42 and 7.41 ms.
