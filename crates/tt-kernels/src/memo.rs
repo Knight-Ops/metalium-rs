@@ -87,8 +87,6 @@ impl<K: Eq + Hash + Send, V: Clone + Send> MemoCache<K, V> {
 /// A [`MemoCache`] of what is built from layouts planned in this thread's arena ([`l1::arena`]):
 /// keyed by the arena's end too, since the values name its addresses, and with what their plans
 /// noted ([`l1::note_planned`]), noted again on every hit.
-///
-/// What is planned against [`l1::ring_end`] has that in its own key.
 pub(crate) struct PlannedMemo<K, V>(MemoCache<(K, u64), (V, Planned)>);
 
 impl<K: Eq + Hash + Send, V: Clone + Send> PlannedMemo<K, V> {
@@ -180,7 +178,7 @@ impl Keep {
 ///
 /// The arena's end ([`l1::arena`]) and the settings and probes any builder may meet ([`settings`])
 /// are a part of every key, and what a build's plans noted ([`l1::note_planned`]) is noted again on
-/// every hit. What is planned against [`l1::ring_end`] has that in its own key.
+/// every hit.
 pub(crate) struct KeptPrograms<K, V>(MemoCache<(K, u64, u32), Made<V>>);
 
 /// The process-wide settings and probes of the Matrix Unit's and the SFPU's shared code, which every

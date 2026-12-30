@@ -456,8 +456,6 @@ pub(crate) fn kernel_programs(
         sems: MatmulSemaphores,
         allow_mop: bool,
         form: KernelForm,
-        /// Where `B`'s ring ends: the rest of the layout was planned in the arena.
-        ring_end: u64,
         /// The first output's first pair and its result.
         first: ((u64, u64), u64),
         pack: Option<PackLayout>,
@@ -479,7 +477,6 @@ pub(crate) fn kernel_programs(
         sems,
         allow_mop,
         form,
-        ring_end: crate::l1::ring_end(),
     };
     KEPT.get_or_build(key, over, |keep, k, over| match over {
         KernelOver::Slots(outputs, pack) => {

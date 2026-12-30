@@ -42,7 +42,7 @@ impl Claim {
 
 impl<T: Transport> Session<T> {
     /// Make this thread's layouts this session's. Where an open capture's ops plan (the arena's
-    /// end, a ring's) and which op of its plan comes next are the thread's, not the session's, so a
+    /// end) and which op of its plan comes next are the thread's, not the session's, so a
     /// thread that serves two sessions calls this before each one's work: otherwise a capture
     /// opened or ended on one card moves the arena under the other's, whose ops then plan into
     /// their own persistent region, or unlike their plan. Where the session has it already,
@@ -56,7 +56,6 @@ impl<T: Transport> Session<T> {
             return;
         }
         crate::l1::take_planned();
-        crate::l1::set_ring_end(None);
         crate::graph::leave_planned();
         let data = tt_isa::l1::DATA.end;
         let capture = self.capture.as_ref();

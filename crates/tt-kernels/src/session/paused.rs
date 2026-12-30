@@ -295,7 +295,6 @@ impl<T: Transport> Session<T> {
         let made = self.dram.as_ref().map_or(0, |d| d.alloc.next_serial());
         self.paused.dropped.push((made, Vec::new()));
         let arena_end = crate::l1::arena().end;
-        let ring_end = crate::l1::set_ring_end(None);
         let mover_arena = self.bounds.arena;
         // What `f` captures ends with captures of its own, and begins them with the program
         // meters afresh: the paused capture's are put back after it.
@@ -333,7 +332,6 @@ impl<T: Transport> Session<T> {
             d.alloc.resume(s);
         }
         crate::l1::set_arena_end(arena_end);
-        crate::l1::set_ring_end(ring_end);
         let restored = self.set_mover_arena(mover_arena);
         let rebase = !PROBE_PAUSE_UNREBASED.load(std::sync::atomic::Ordering::Relaxed);
         if rebase {

@@ -156,7 +156,6 @@ impl<T: Transport> Session<T> {
         let outlived = capture.pool.outlived.iter();
         self.sharing.leave(outlived.filter_map(|o| o.0));
         crate::l1::set_arena_end(tt_isa::l1::DATA.end);
-        crate::l1::set_ring_end(None);
         self.set_mover_arena(tt_isa::l1::DATA)?;
         // What the capture's own run left in the program slots is not what the eager runtime last
         // wrote there.
