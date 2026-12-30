@@ -28,7 +28,6 @@ use burn::tensor::backend::Backend;
 use burn::tensor::Tensor;
 use burn_tt::TtError;
 
-mod config;
 mod decoder;
 mod fixed;
 mod host_rows;
@@ -107,7 +106,7 @@ impl Generation {
         let t0 = Instant::now();
         self.logits.push(forward()?);
         self.times.push(t0.elapsed());
-        if config::config().trace {
+        if crate::config::ModelsConfig::get().trace {
             eprintln!("forward {}: {:.2?}", self.times.len() - 1, t0.elapsed());
         }
         Ok(())
