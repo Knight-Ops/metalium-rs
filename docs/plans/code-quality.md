@@ -186,11 +186,10 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 ### `W2.G` — `profile_mode`, `mesh` & `dm`/`link`/`channel`/`shard`/`runtime`
 - **Owned files:** `crates/tt-kernels/src/{profile_mode.rs,profile_mode/**,mesh.rs,mesh/**,mesh_trace.rs,dm.rs,dm/**,link.rs,link/**,shard.rs,channel.rs,channel/**,runtime.rs,runtime/**}`.
 - **Scope:**
-  - `profile_mode.rs` is split by subject into `profile_mode/` (`attribute`, `barriers`, `reads`, `pipes`, `samples`, `profiler`, `report`, ...): encapsulate ~90 raw `pub` fields on `ProfileReport`/`TraceSamples`/`OpInfo` (`profile_mode.rs`, `profile_mode/samples.rs`); replace stringly `CounterTable::named(&str)` (`profile_mode/counters.rs`) with an enum; cut `unit_pipes` (`profile_mode/pipes.rs`, 298L).
-  - `mesh.rs` is split into `mesh/{diagnose,error,exchange,lane,proof,stream,trace,transfers,workers}.rs`: fix `len_without_is_empty` (`mesh.rs`) and `mesh/meter.rs` `#![allow(clippy::needless_range_loop)]`.
-  - Box `Session<T>` inside `shard::Owner<T>` to eliminate `#[allow(clippy::large_enum_variant)]`.
-  - Remove 14 `too_many_arguments` (`link/{start,ring,queue}.rs` 11, `shard.rs` 3); migrate the `env::var` reads of `dm/{start,check,stall}.rs` and `mesh/stream.rs` to `KernelConfig`; replace `channel.rs`/`shard.rs` library `panic!` with `KernelError`.
-- **Gate:** `cargo test -p tt-kernels`, `cargo xtask profile` smoke test on existing profile capture.
+  - `TraceSamples` (`profile_mode/samples.rs`) keeps eight more lists an op long side by side (`samples`, `units`, `releases`, `waits`, `entries`, `reads`, `whole`, `stamps`): one record an op, as `OpStreams` is.
+  - An exchange that a later card does not issue (`Mesh::on_every`, `mesh/exchange.rs`) leaves the cards before it waiting out their deadline. `Mesh::replay` cancels their waits; do the same here, with a gate that makes one card's part fail.
+  - `Fabric::enable_resident` (`shard.rs`) does not park the E1s of a chip whose session does not open.
+- **Gate:** `cargo test -p tt-kernels`, the simulator gates of links and meshes (step290, step291, step296, step298, step388, step402, step477).
 
 ### Wave 2 Barrier
 Merge `W2.A`–`W2.G`; tighten `crates/tt-kernels/src/lib.rs` (cut 55/57 `pub mod` down to minimal public surface +
