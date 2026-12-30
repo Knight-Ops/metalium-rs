@@ -1,7 +1,10 @@
 //! Rows of a table picked by an index the card holds, whole or a few taps of each.
 
+use std::ops::Range;
+
 use tt_isa::dm::{fill, op, record, TILE_DATA, TILE_SLOT};
 
+use crate::job::{read_tile, slot, Entry};
 use crate::tensor::{runs, DramTensor, Elem, Job, Result, Step, TensorError, TransferBatch};
 
 /// Output tile columns a [`select_rows_jobs`] batch stages: each half of the
@@ -102,56 +105,200 @@ pub(crate) fn select_taps_jobs(
     output: &DramTensor,
     units: usize,
 ) -> Result<Vec<Job>> {
-    indices.expect("resident row select indices", Elem::I32)?;
-    let (taps, n) = (indices.rows, indices.cols);
-    let [trt, ct] = table.grid();
-    if n == 0
-        || taps == 0
-        || table.rows == 0
-        || table.cols == 0
-        || (block > 1 && taps > 1)
-        || bound < table.rows / block
-        || bound * block > trt * 32
-        || bound * block > i32::MAX as usize
-        || [output.rows, output.cols] != [n * block, select_taps_cols(table.cols, taps)]
-        || output.elem != table.elem
-    {
-        return Err(TensorError::Shape(
-            "a resident row select needs [taps, n] indices, a bound within the table's tile \
-             rows and an [n, taps x cols] output of the table's"
-                .into(),
-        ));
-    }
-    // A BF16 table (roadmap W1, the BF16 lookup): its tiles staged at the FP32 slots' stride,
-    // its rows of the other face-row parity read into an aside region first
-    // (`record::SELECT_ROWS_BF16`), one for every record in turn: B finishes a record's copies
-    // before it reads for the next.
-    let half = match table.elem {
-        Elem::BF16 => true,
-        Elem::F32 | Elem::I32 | Elem::Bool => false,
-        other => {
+    let select = RowSelect::new(table, indices, bound, block, output)?;
+    // One batch a tile row of the output and a group of its tap-major tiles: groups narrow
+    // enough that the units share the tiles evenly ([`select_width`]).
+    let tiles = indices.rows * table.grid()[1];
+    let rows = output.grid()[0];
+    let width = select_width(tiles, rows, units);
+    let groups = tiles.div_ceil(width);
+    let jobs = runs(rows * groups, units, SELECT_BATCHES)
+        .into_iter()
+        .map(|run| {
+            let batches = run
+                .enumerate()
+                .map(|(i, item)| {
+                    let (row, g) = (item / groups, item % groups);
+                    select.batch(row, g * width..((g + 1) * width).min(tiles), i % 2)
+                })
+                .collect();
+            vec![Step::Transfer {
+                what: "resident row select",
+                depth: 2,
+                batches,
+            }]
+        });
+    Ok(jobs.collect())
+}
+
+/// What [`select_taps_jobs`] reads, and where its jobs stage it.
+struct RowSelect<'a> {
+    table: &'a DramTensor,
+    indices: &'a DramTensor,
+    bound: usize,
+    block: usize,
+    output: &'a DramTensor,
+    /// The index tiles a batch's taps are in, two at most.
+    idx: u64,
+    /// The tiles of two batches by turns, [`SELECT_TILES`] each.
+    stage: u64,
+    /// Where a BF16 table's rows of the other face-row parity are read first; 0 where none are.
+    aside: u64,
+}
+
+impl<'a> RowSelect<'a> {
+    fn new(
+        table: &'a DramTensor,
+        indices: &'a DramTensor,
+        bound: usize,
+        block: usize,
+        output: &'a DramTensor,
+    ) -> Result<Self> {
+        indices.expect("resident row select indices", Elem::I32)?;
+        let (taps, n) = (indices.rows, indices.cols);
+        let rows = table.grid()[0] * 32;
+        if n == 0
+            || taps == 0
+            || table.rows == 0
+            || table.cols == 0
+            || (block > 1 && taps > 1)
+            || bound < table.rows / block
+            || bound * block > rows
+            || bound * block > i32::MAX as usize
+            || [output.rows, output.cols] != [n * block, select_taps_cols(table.cols, taps)]
+            || output.elem != table.elem
+        {
+            return Err(TensorError::Shape(
+                "a resident row select needs [taps, n] indices, a bound within the table's tile \
+                 rows and an [n, taps x cols] output of the table's"
+                    .into(),
+            ));
+        }
+        if !matches!(table.elem, Elem::BF16 | Elem::F32 | Elem::I32 | Elem::Bool) {
             return Err(TensorError::Elem {
                 op: "a resident row select's table".into(),
-                got: other,
+                got: table.elem,
                 wants: Elem::F32,
-            })
+            });
         }
-    };
-    let aside_bytes = if half && block == 1 {
-        SELECT_TILES as u64 * 32 * 128
-    } else {
-        0
-    };
+        let [idx, stage, aside] = select_slots(table.elem == Elem::BF16 && block == 1)?;
+        Ok(RowSelect {
+            table,
+            indices,
+            bound,
+            block,
+            output,
+            idx,
+            stage,
+            aside,
+        })
+    }
+
+    /// Whether the table is a BF16 one (roadmap W1, the BF16 lookup): its tiles staged at the FP32
+    /// slots' stride, its rows of the other face-row parity read into an aside region first
+    /// (`record::SELECT_ROWS_BF16`), one for every record in turn: B finishes a record's copies
+    /// before it reads for the next.
+    fn half(&self) -> bool {
+        self.table.elem == Elem::BF16
+    }
+
+    /// The `tiles` of the output's tile row `row`, tap after tap, staged in the slots of `turn`.
+    fn batch(&self, row: usize, tiles: Range<usize>, turn: usize) -> TransferBatch {
+        let first = slot(self.stage, turn * SELECT_TILES);
+        let count = 32.min(self.output.rows - row * 32);
+        let mut read = self.read_indices(row, &tiles);
+        if count < 32 {
+            let fill = if self.half() {
+                op::FILL_HALFWORDS
+            } else {
+                op::FILL
+            };
+            let rows = fill::param(count as u32, 32);
+            let below = |k| [fill, 0, rows, slot(first, k) as u32, 0, 0, 0, 0];
+            read.extend((0..tiles.len()).map(below));
+        }
+        self.select_taps(row, &tiles, first, &mut read);
+        let write = tiles.enumerate().map(|(k, tile)| {
+            let (to, from) = (self.output.tile(row, tile), slot(first, k));
+            [
+                op::WRITE,
+                to.channel().index() as u32,
+                k as u32 % tt_isa::dram::PORTS as u32,
+                (to.offset() + TILE_DATA) as u32,
+                (from + TILE_DATA) as u32,
+                if self.half() { 2048 } else { 4096 },
+                0,
+                0,
+            ]
+        });
+        TransferBatch {
+            read,
+            write: write.collect(),
+        }
+    }
+
+    /// The index tile rows that the taps of `tiles` are in: at most two, as a batch holds at most
+    /// `SELECT_TILES` < 32 taps.
+    fn index_rows(&self, tiles: &Range<usize>) -> [usize; 2] {
+        let ct = self.table.grid()[1];
+        [tiles.start / ct / 32, (tiles.end - 1) / ct / 32]
+    }
+
+    fn read_indices(&self, row: usize, tiles: &Range<usize>) -> Vec<Entry> {
+        let [one, two] = self.index_rows(tiles);
+        (one..=two)
+            .enumerate()
+            .map(|(s, tr)| {
+                let tile = self.indices.tile(tr, row / self.block);
+                read_tile(tile, slot(self.idx, s), 0)
+            })
+            .collect()
+    }
+
+    /// One record a tap: its tile columns among `tiles`, their slots from `first`.
+    fn select_taps(&self, row: usize, tiles: &Range<usize>, first: u64, read: &mut Vec<Entry>) {
+        let (block, ct) = (self.block, self.table.grid()[1]);
+        let count = 32.min(self.output.rows - row * 32);
+        // The first of this tile row's indices, in the index tile's row.
+        let index_at = tt_isa::dm::face_index(0, row % block * (32 / block)) as u64 * 4;
+        let mut flags = record::select_rows_block(block as u32);
+        if self.half() {
+            let aside = ((self.aside / 64) as u32) << record::SELECT_ROWS_ASIDE_SHIFT;
+            flags |= record::SELECT_ROWS_BF16 | aside;
+        }
+        let mut k = tiles.start;
+        while k < tiles.end {
+            let (tap, j0) = (k / ct, k % ct);
+            let j1 = ct.min(j0 + (tiles.end - k));
+            let index_tile = usize::from(tap / 32 != self.index_rows(tiles)[0]);
+            let q = (tap % 32) as u64;
+            let tap_row = (q / 16 * 512 + q % 16 * 16) * 4;
+            read.push([
+                record::SELECT_ROWS,
+                (slot(self.idx, index_tile) + tap_row + index_at) as u32,
+                (count / block) as u32,
+                self.bound as u32,
+                j0 as u32,
+                (j1 - j0) as u32,
+                slot(first, k - tiles.start) as u32,
+                flags,
+            ]);
+            read.extend(self.table.tensor_ref().encode());
+            k += j1 - j0;
+        }
+    }
+}
+
+/// Where [`select_taps_jobs`] stages: two index tiles, two batches' tiles, and, `with_aside`, the rows a
+/// BF16 table's records read aside (else 0).
+fn select_slots(with_aside: bool) -> Result<[u64; 3]> {
+    let tiles = 2 * SELECT_TILES as u64 * TILE_SLOT;
+    let aside_bytes = SELECT_TILES as u64 * 32 * 128;
     let mut req = crate::l1::Requirements::new(1);
     let idx = req.scratch("row select index tiles", 2 * TILE_SLOT, 64, 0..1);
-    let slots = req.scratch(
-        "row select staged tiles",
-        2 * SELECT_TILES as u64 * TILE_SLOT,
-        64,
-        0..1,
-    );
+    let slots = req.scratch("row select staged tiles", tiles, 64, 0..1);
     let aside =
-        (aside_bytes > 0).then(|| req.scratch("row select BF16 aside rows", aside_bytes, 64, 0..1));
+        with_aside.then(|| req.scratch("row select BF16 aside rows", aside_bytes, 64, 0..1));
     let layout = req
         .plan(crate::l1::arena())
         .map_err(|e| TensorError::Shape(e.to_string()))?;
@@ -160,118 +307,14 @@ pub(crate) fn select_taps_jobs(
     // The mover does not check that `SELECT_ROWS`'s slots are in the data
     // arena (`record::SELECT_ROWS`); they come from its plan, and this is the
     // check that says so.
-    if !tt_isa::l1::DATA.contains(idx, 2 * TILE_SLOT)
-        || !tt_isa::l1::DATA.contains(stage, 2 * SELECT_TILES as u64 * TILE_SLOT)
-        || (aside_bytes > 0 && !tt_isa::l1::DATA.contains(aside, aside_bytes))
+    let arena = tt_isa::l1::DATA;
+    if !arena.contains(idx, 2 * TILE_SLOT)
+        || !arena.contains(stage, tiles)
+        || (with_aside && !arena.contains(aside, aside_bytes))
     {
         return Err(TensorError::Shape(
             "the row select's slots are outside the data arena".into(),
         ));
     }
-    let ort = output.grid()[0];
-    // One batch a tile row of the output and a group of its tap-major tiles: groups narrow
-    // enough that the units share the tiles evenly ([`select_width`]).
-    let tiles = taps * ct;
-    let width = select_width(tiles, ort, units);
-    let groups = tiles.div_ceil(width);
-    let table_ref = table.tensor_ref().encode();
-    let mut jobs = Vec::new();
-    for run in runs(ort * groups, units, SELECT_BATCHES) {
-        let batches = run
-            .enumerate()
-            .map(|(b, item)| {
-                let (oi, g) = (item / groups, item % groups);
-                let (k0, k1) = (g * width, ((g + 1) * width).min(tiles));
-                let count = 32.min(n * block - oi * 32);
-                let first = stage + (b % 2 * SELECT_TILES) as u64 * TILE_SLOT;
-                // The first of this tile row's indices, in the index tile's row.
-                let index_at = tt_isa::dm::face_index(0, oi % block * (32 / block)) as u64 * 4;
-                // The index tile rows this group's taps are in: at most two,
-                // as a group holds at most `SELECT_TILES` < 32 taps.
-                let tile_rows = [k0 / ct / 32, (k1 - 1) / ct / 32];
-                let mut read = Vec::new();
-                for (s, &tr) in tile_rows.iter().enumerate() {
-                    if s == 1 && tr == tile_rows[0] {
-                        break;
-                    }
-                    let range = indices.tile(tr, oi / block);
-                    read.push([
-                        op::READ,
-                        range.channel().index() as u32,
-                        0,
-                        range.offset() as u32,
-                        (idx + s as u64 * TILE_SLOT) as u32,
-                        range.len() as u32,
-                        0,
-                        0,
-                    ]);
-                }
-                if count < 32 {
-                    for k in 0..k1 - k0 {
-                        let at = first + k as u64 * TILE_SLOT;
-                        read.push([
-                            if half { op::FILL_HALFWORDS } else { op::FILL },
-                            0,
-                            fill::param(count as u32, 32),
-                            at as u32,
-                            0,
-                            0,
-                            0,
-                            0,
-                        ]);
-                    }
-                }
-                // One record a tap: its tile columns in this group.
-                let mut k = k0;
-                while k < k1 {
-                    let (t, j0) = (k / ct, k % ct);
-                    let j1 = ct.min(j0 + (k1 - k));
-                    let slot = idx + if t / 32 == tile_rows[0] { 0 } else { TILE_SLOT };
-                    let q = (t % 32) as u64;
-                    let row = (q / 16 * 512 + q % 16 * 16) * 4;
-                    read.push([
-                        record::SELECT_ROWS,
-                        (slot + row + index_at) as u32,
-                        (count / block) as u32,
-                        bound as u32,
-                        j0 as u32,
-                        (j1 - j0) as u32,
-                        (first + (k - k0) as u64 * TILE_SLOT) as u32,
-                        record::select_rows_block(block as u32)
-                            | if half {
-                                record::SELECT_ROWS_BF16
-                                    | ((aside / 64) as u32) << record::SELECT_ROWS_ASIDE_SHIFT
-                            } else {
-                                0
-                            },
-                    ]);
-                    read.extend(table_ref);
-                    k += j1 - j0;
-                }
-                let write = (k0..k1)
-                    .map(|k| {
-                        let to = output.tile(oi, k);
-                        let slot = first + (k - k0) as u64 * TILE_SLOT;
-                        [
-                            op::WRITE,
-                            to.channel().index() as u32,
-                            (k - k0) as u32 % tt_isa::dram::PORTS as u32,
-                            (to.offset() + TILE_DATA) as u32,
-                            (slot + TILE_DATA) as u32,
-                            if half { 2048 } else { 4096 },
-                            0,
-                            0,
-                        ]
-                    })
-                    .collect();
-                TransferBatch { read, write }
-            })
-            .collect();
-        jobs.push(vec![Step::Transfer {
-            what: "resident row select",
-            depth: 2,
-            batches,
-        }]);
-    }
-    Ok(jobs)
+    Ok([idx, stage, aside])
 }

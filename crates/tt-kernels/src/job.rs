@@ -121,6 +121,21 @@ pub(crate) fn write_tiles(
     Ok([head, block[0], block[1]])
 }
 
+/// The whole of `tile` read to the slot at `to`. `turn` counts such reads: they take the channel's ports
+/// in turn.
+pub(crate) fn read_tile(tile: DramRange, to: u64, turn: usize) -> Entry {
+    [
+        op::READ,
+        tile.channel().index() as u32,
+        (turn % tt_isa::dram::PORTS as usize) as u32,
+        tile.offset() as u32,
+        to as u32,
+        tile.len() as u32,
+        0,
+        0,
+    ]
+}
+
 /// A `GATHER` that reads a product's `B` alone: its `A` lies in L1 already.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GatherB {
