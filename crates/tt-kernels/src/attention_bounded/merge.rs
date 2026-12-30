@@ -3,7 +3,8 @@
 use tt_isa::dm::TILE_SLOT;
 
 use super::roles::binary;
-use super::{deal, error, job, partial_cols, row_run, tile_row, Merge};
+use super::{error, job, partial_cols, read_row, tile_row, write_row, Merge};
+use crate::job::{in_rounds, slot, Entry};
 use crate::kind;
 use crate::l1::Requirements;
 use crate::sfpu::ops::kind_sfpu;
@@ -64,7 +65,7 @@ pub fn attention_bounded_merge(
                 .plan(crate::l1::arena())
                 .map_err(|e| error(format!("{e:?}")))?;
             let (sum, next) = (plan.addr(sum), plan.addr(next));
-            let l = sum + (m * dvt) as u64 * TILE_SLOT;
+            let l = slot(sum, m * dvt);
             plan_of.insert((
                 [sum, next],
                 binary(kind::ADD, m * (dvt + 1), [sum, next, sum], None)?,
@@ -73,13 +74,13 @@ pub fn attention_bounded_merge(
         }
         let ([sum, next], add, divide) = &plans[&m];
         // Every item's `O`, then every item's `L`.
-        let state = |piece: usize, base: u64| -> Result<Vec<[u32; 8]>> {
+        let state = |piece: usize, base: u64| -> Result<Vec<Entry>> {
             let mut v = Vec::with_capacity(6 * m);
             for (i, (_, at)) in items.iter().enumerate() {
-                let o = base + (i * dvt) as u64 * TILE_SLOT;
-                let l = base + (m * dvt + i) as u64 * TILE_SLOT;
-                v.extend(row_run(partials, [at[piece], 0], dvt, o, false)?);
-                v.extend(row_run(partials, [at[piece], dv], 1, l, false)?);
+                let o = slot(base, i * dvt);
+                let l = slot(base, m * dvt + i);
+                v.extend(read_row(partials, [at[piece], 0], dvt, o)?);
+                v.extend(read_row(partials, [at[piece], dv], 1, l)?);
             }
             Ok(v)
         };
@@ -95,8 +96,7 @@ pub fn attention_bounded_merge(
             if piece + 1 == n {
                 steps.push(divide.clone());
                 for (i, (o, _)) in items.iter().enumerate() {
-                    let slot = next + (i * dvt) as u64 * TILE_SLOT;
-                    writes.extend(row_run(out, *o, dvt, slot, true)?);
+                    writes.extend(write_row(out, *o, dvt, slot(*next, i * dvt))?);
                 }
             }
             jobs.push(job(reads, steps, writes));
@@ -104,7 +104,7 @@ pub fn attention_bounded_merge(
         lists.push(jobs);
     }
     let desc = crate::graph::OpDesc::new("attention_bounded merge", [partials, out], [out]);
-    Ok((deal(lists, units), desc))
+    Ok((in_rounds(lists, units), desc))
 }
 
 /// `O / L` of `sums` (`[items (dv + 32), 32]`: [`Partials::Beside`]'s tile rows, each summed over its
@@ -140,20 +140,14 @@ pub fn attention_bounded_divide(
     let parts = (0..items.len()).flat_map(|i| (0..dvt).step_by(n).map(move |first| (i, first)));
     for (i, first) in parts {
         let mut reads = Vec::new();
-        let tiles = (0..n).map(|j| (first + j, o + j as u64 * TILE_SLOT));
-        for (j, slot) in tiles.chain([(dvt, l)]) {
-            reads.extend(row_run(
-                sums,
-                [(i * (dvt + 1) + j) * 32, 0],
-                1,
-                slot,
-                false,
-            )?);
+        let tiles = (0..n).map(|j| (first + j, slot(o, j)));
+        for (j, to) in tiles.chain([(dvt, l)]) {
+            reads.extend(read_row(sums, [(i * (dvt + 1) + j) * 32, 0], 1, to)?);
         }
         let [row, col] = items[i];
-        let writes = row_run(out, [row, col + 32 * first], n, y, true)?.to_vec();
+        let writes = write_row(out, [row, col + 32 * first], n, y)?.to_vec();
         lists.push(vec![job(reads, vec![divide.clone()], writes)]);
     }
     let desc = crate::graph::OpDesc::new("attention_bounded divide", [sums, out], [out]);
-    Ok((deal(lists, units), desc))
+    Ok((in_rounds(lists, units), desc))
 }

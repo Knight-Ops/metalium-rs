@@ -1,12 +1,16 @@
 //! Attention over blocks of positions, each block's partial results written out to be combined.
 
-use tt_isa::dm::{op, record, TILE_DATA};
+use tt_isa::dm::record;
 
-use super::kernels::kernels;
-use super::plan::{fits_with, kv_route, plan_slots, slot_at};
+use super::kernels::{kernels, JobOf};
+use super::plan::{fits_with, gathers_of_a_block, kv_format, kv_route, plan_slots, Slots};
 use super::{shape_error, Operands, Softmax};
+use crate::job::{
+    face_row, push_block, read_face_row, read_tiles, slot, write_face_row, write_tiles, Entry,
+    ListNames,
+};
 use crate::matmul::{Fidelity, LiveRows};
-use crate::tensor::{block_ref, DramAlloc, DramTensor, Elem, Result, Step, TensorError, Work};
+use crate::tensor::{block_ref, DramAlloc, DramTensor, Elem, Job, Result, Work};
 
 /// One block of one key/value head for [`attention_partials`]: `q`, the first of its query rows
 /// (row `r` at `q + [r, 0]`); `k` and `v`, the first of its block's keys and values; `c0`, the
@@ -26,6 +30,25 @@ pub struct BlockItem {
     pub o: usize,
     pub row: usize,
     pub block: Option<u32>,
+}
+
+/// What [`attention_partials`] is asked for: `items`, each a job's rows against one block of keys.
+#[derive(Copy, Clone)]
+pub struct Partials<'a> {
+    pub of: Operands<'a>,
+    /// `[q rows, l]`, row for row with the queries.
+    pub bias: &'a DramTensor,
+    pub items: &'a [BlockItem],
+    /// The tensor that names the items' blocks ([`BlockItem::block`]) and the blocks it may name.
+    pub index: Option<(&'a DramTensor, usize)>,
+    /// `[m, d, lb, dv]`: a job's query rows, their width, a block's keys and its values' width.
+    pub dims: [usize; 4],
+    /// `[t, stride]`: a head's query rows, and how far apart two heads' are in the result.
+    pub heads: [usize; 2],
+    /// The result's rows.
+    pub rows: usize,
+    pub scale: f32,
+    pub fidelity: Fidelity,
 }
 
 /// The columns of an [`attention_partials`] result past `dv`: the block's maximum `m` at column
@@ -155,24 +178,23 @@ pub fn probe_partials_rounds(rounds: Option<usize>) {
 /// part, under the same refusals as [`attention_rows`]' bias and sinks.
 ///
 /// [`attention_rows`]: super::attention_rows
-#[allow(clippy::too_many_arguments)]
 pub fn attention_partials(
     alloc: &mut DramAlloc,
-    of: Operands<'_>,
-    bias: &DramTensor,
-    items: &[BlockItem],
-    index: Option<(&DramTensor, usize)>,
-    [m, d, lb, dv]: [usize; 4],
-    [t, stride]: [usize; 2],
-    rows: usize,
-    scale: f32,
-    fidelity: Fidelity,
+    asked: &Partials<'_>,
     units: usize,
 ) -> Result<Work> {
+    let &Partials {
+        of,
+        bias,
+        items,
+        index,
+        dims: [m, d, lb, dv],
+        ..
+    } = asked;
     let Operands { q, k, v, mask } = of;
     // A job a whole tile row: its rows on a tile in the queries, the bias, the mask and the result.
     let tiled = m == 32
-        && t % 32 == 0
+        && asked.heads[0] % 32 == 0
         && items
             .iter()
             .all(|i| i.q[0] % 32 == 0 && i.o % 32 == 0 && (mask.rows == 1 || i.row % 32 == 0));
@@ -184,11 +206,81 @@ pub fn attention_partials(
     mask.expect("attention partials' mask", Elem::Bool)?;
     let route = kv_route(k.elem)
         .ok_or_else(|| shape_error(format!("keys and values of {:?}: F32 or BF16", k.elem)))?;
-    let b_format = match route.packed_b() {
-        Some(format) => record::gather_b_format(format.l1())
-            .ok_or_else(|| shape_error(format!("no gather reads a {format:?} `B`")))?,
-        None => 0,
+    let b_format = kv_format(route).map_err(shape_error)?;
+    check_items(asked, softmax)?;
+    let [kt, nt, dvt] = [d / 32, lb / 32, dv / 32];
+    let out = DramTensor::alloc(alloc, asked.rows, dv + PARTIALS_EXTRA)?;
+    let steps = kernels(JobOf {
+        tiles: [kt, nt, dvt],
+        heads: 1,
+        rows: partials_rows(m),
+        scale: asked.scale.into(),
+        how: (route, asked.fidelity).into(),
+        unpack_b: true,
+        softmax,
+    })?;
+    let at = plan_slots([kt, nt, dvt], 1, route.b_slot(), softmax)
+        .ok_or_else(|| shape_error("the job does not fit L1"))?;
+    let round = Round {
+        asked,
+        tiled,
+        row_mask,
+        b_format,
+        at,
     };
+    // The items that read one block of keys and values (the same `k`, `v`, columns and chosen
+    // block), in order, up to `rounds` a job: the block is read once a job, not once an item.
+    // A chunk's query rows are many tile rows a key/value head (Qwen4's 1,024-row chunk at
+    // eight groups, 256), each of which read the block again as a job of its own (screen
+    // `1797872768`: read-bound at ~2.6 GB/s a unit).
+    let groups = rounds_of_a_block(items, partials_rounds(items.len(), units));
+    PARTIALS_LAST.store(
+        (items.len() as u64) << 32 | groups.len() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let mut jobs = Vec::with_capacity(groups.len());
+    for group in groups {
+        let mut job = Job::new();
+        for (n, item) in group.into_iter().enumerate() {
+            let mut gather = Vec::with_capacity(if tiled { 32 } else { 2 * m * (kt + nt) + 16 });
+            round.gather_rows(&mut gather, item)?;
+            // The round that reads the block's keys and values; a later round of the same block
+            // finds them in their slots, which nothing between writes.
+            if n == 0 {
+                round.gather_block(&mut gather, item)?;
+            }
+            let writes = round.writes(item, &out)?;
+            push_block(&mut job, LISTS, gather, steps.iter().cloned(), writes);
+        }
+        crate::tensor::share_semaphore_init(&mut job);
+        jobs.push(job);
+    }
+    Ok(Work {
+        desc: crate::graph::OpDesc::new(
+            "attention_partials",
+            [q, k, v, mask, bias]
+                .into_iter()
+                .chain(index.map(|(ix, _)| ix)),
+            [&out],
+        ),
+        out,
+        jobs,
+    })
+}
+
+/// Whether [`attention_partials`] can run what is asked: every item inside its operands and the result, and
+/// no two writing one row.
+fn check_items(asked: &Partials<'_>, softmax: Softmax) -> Result<()> {
+    let &Partials {
+        of: Operands { q, k, v, mask },
+        bias,
+        items,
+        index,
+        dims: [m, d, lb, dv],
+        heads: heads @ [t, _],
+        rows,
+        ..
+    } = asked;
     let l = mask.cols;
     if items.is_empty()
         || t == 0
@@ -204,15 +296,13 @@ pub fn attention_partials(
             bias.cols
         )));
     }
-    let [kt, nt, dvt] = [d / 32, lb / 32, dv / 32];
-    let out_row = |item: &BlockItem, r: usize| item.o + (r / t) * stride + r % t;
     if let Some((ix, _)) = index {
         ix.expect("an attention's block index", Elem::I32)?;
     }
     for item in items {
         let bad_q = item.q[1] != 0 || item.q[0] + m > q.rows;
         let bad_c = item.c0 % 32 != 0 || item.c0 + lb > l;
-        let bad_o = (0..m).any(|r| out_row(item, r) >= rows);
+        let bad_o = (0..m).any(|r| out_row(item, heads, r) >= rows);
         // A job of fewer rows than a head's lies inside one head (its result rows one run).
         let bad_r = (m < t && item.o % t + m > t) || item.row >= mask.rows;
         // A block the card chooses: register `0..32` of an I32 index, from row 0 of a position-major
@@ -236,306 +326,195 @@ pub fn attention_partials(
     }
     let mut written: Vec<usize> = items
         .iter()
-        .flat_map(|item| (0..m).map(move |r| out_row(item, r)))
+        .flat_map(|item| (0..m).map(move |r| out_row(item, heads, r)))
         .collect();
     written.sort_unstable();
     if written.windows(2).any(|w| w[0] == w[1]) {
         return Err(shape_error("two blocks' rows written to one row"));
     }
-    let out = DramTensor::alloc(alloc, rows, dv + PARTIALS_EXTRA)?;
-    let jobs = {
-        let rq = q.tensor_ref().encode();
-        let steps = kernels(
-            [kt, nt, dvt],
-            1,
-            partials_rows(m),
-            scale,
-            route,
-            fidelity,
-            true,
-            softmax,
-        )?;
-        let at = plan_slots([kt, nt, dvt], 1, route.b_slot(), softmax)
-            .ok_or_else(|| shape_error("the job does not fit L1"))?;
-        let face_row = |r: u64, half: u64| TILE_DATA + (2 * (r / 16) + half) * 1024 + (r % 16) * 64;
-        // A row's 64-byte face row `half` of tile `(row / 32, col)` of `src` into row `r` of `at`.
-        let read_face = |src: &DramTensor, row: usize, col: usize, r: u64, half: u64, at: u64| {
-            let tile = src.tile(row / 32, col);
-            [
-                op::READ,
-                tile.channel().index() as u32,
-                ((r + half) % tt_isa::dram::PORTS as u64) as u32,
-                (tile.offset() + face_row((row % 32) as u64, half)) as u32,
-                (at + face_row(r, half)) as u32,
-                64,
-                0,
-                0,
-            ]
-        };
-        // One round of a job: an item's reads, its kernels and its writes. `with_kv`: the round
-        // that reads the block's keys and values; a later round of the same block finds them in
-        // their slots, which nothing between writes.
-        let round = |item: &BlockItem, with_kv: bool| -> Result<Vec<Step>> {
-            let mut gather = Vec::with_capacity(if tiled { 32 } else { 2 * m * (kt + nt) + 16 });
-            // A tile row: the query tiles, the block's bias and mask tiles, whole.
-            let run = |x: &DramTensor, at_: [usize; 2], extent: [usize; 2], slot: u64, what| {
-                let r = block_ref(x, at_, extent, what)?;
-                let n = (extent[1] / 32) as u32;
-                Ok::<_, TensorError>([
-                    [record::READ_RUN, 0, n, slot as u32, 0, n, 0, 0],
-                    r.encode()[0],
-                    r.encode()[1],
-                ])
-            };
-            if tiled {
-                gather.extend(run(q, item.q, [32, d], at.q, "a tile row of queries")?);
-                gather.extend(run(
-                    bias,
-                    [item.q[0], item.c0],
-                    [32, lb],
-                    at.bias,
-                    "a block's bias",
-                )?);
-                if row_mask {
-                    gather.extend(run(
-                        mask,
-                        [item.row, item.c0],
-                        [32, lb],
-                        at.mask,
-                        "a block's mask",
-                    )?);
-                }
+    Ok(())
+}
+
+const LISTS: ListNames = ListNames {
+    reads: "attention partials gather",
+    writes: "attention partials scatter",
+};
+
+/// Where row `r` of `item` goes in the result, for heads of `t` rows whose results are `stride` apart.
+fn out_row(item: &BlockItem, [t, stride]: [usize; 2], r: usize) -> usize {
+    item.o + (r / t) * stride + r % t
+}
+
+/// What a round of a job (one item's reads, kernels and writes) has in common with every other.
+struct Round<'a> {
+    asked: &'a Partials<'a>,
+    /// [`Softmax::BiasPartials`]'.
+    tiled: bool,
+    row_mask: bool,
+    b_format: u32,
+    at: Slots,
+}
+
+impl Round<'_> {
+    /// The query rows, the block's bias rows and its mask, into rows `0..m` of their slots: the tiles of a
+    /// whole tile row, or each row's face rows.
+    fn gather_rows(&self, gather: &mut Vec<Entry>, item: &BlockItem) -> Result<()> {
+        let (bias, at) = (self.asked.bias, &self.at);
+        let Operands { q, mask, .. } = self.asked.of;
+        let [m, d, lb, _] = self.asked.dims;
+        let (row, c0) = (item.q[0], item.c0);
+        if self.tiled {
+            let (tile_row, block) = ([32, d], [32, lb]);
+            gather.extend(read_tiles(
+                q,
+                item.q,
+                tile_row,
+                at.q,
+                "a tile row of queries",
+            )?);
+            gather.extend(read_tiles(
+                bias,
+                [row, c0],
+                block,
+                at.bias,
+                "a block's bias",
+            )?);
+            if self.row_mask {
+                let from = [item.row, c0];
+                gather.extend(read_tiles(mask, from, block, at.mask, "a block's mask")?);
             }
-            // The query rows and the block's bias rows, into rows `0..m` of their slots.
-            for r in (0..m).filter(|_| !tiled) {
-                let row = item.q[0] + r;
-                for kk in 0..kt {
-                    for half in 0..2 {
-                        gather.push(read_face(q, row, kk, r as u64, half, slot_at(at.q, kk)));
-                    }
-                }
-                for j in 0..nt {
-                    for half in 0..2 {
-                        let col = item.c0 / 32 + j;
-                        gather.push(read_face(
-                            bias,
-                            row,
-                            col,
-                            r as u64,
-                            half,
-                            slot_at(at.bias, j),
-                        ));
-                    }
-                }
+        } else {
+            let (kt, nt) = (d / 32, lb / 32);
+            for r in 0..m {
+                gather_row(gather, q, [row + r, 0], kt, r, at.q);
+                gather_row(gather, bias, [row + r, c0], nt, r, at.bias);
             }
-            // The mask: one row for every row, a run of whole tiles; or each row's own (row `r`
-            // its row `r % t`), as the bias is read.
-            if tiled && row_mask {
-                // Read whole above.
-            } else if row_mask {
+            if self.row_mask {
+                // Each row's own, as the bias is read.
                 for r in 0..m {
-                    for j in 0..nt {
-                        for half in 0..2 {
-                            let col = item.c0 / 32 + j;
-                            let at_j = slot_at(at.mask, j);
-                            let mr = (item.row + r) % mask.rows;
-                            gather.push(read_face(mask, mr, col, r as u64, half, at_j));
-                        }
-                    }
-                }
-            } else {
-                let rmask = block_ref(mask, [0, item.c0], [1, lb], "a block's mask")?;
-                gather.extend([
-                    [
-                        record::READ_RUN,
-                        0,
-                        nt as u32,
-                        at.mask as u32,
-                        0,
-                        nt as u32,
-                        0,
-                        0,
-                    ],
-                    rmask.encode()[0],
-                    rmask.encode()[1],
-                ]);
-            }
-            // Chosen by the card, the references start at the head's block 0 (its tile row taken
-            // into the bases): the record moves them down by whole blocks from there.
-            if with_kv {
-                let (rk, rv) = match item.block {
-                    Some(_) => (
-                        rebased_ref(k, item.k, [bound_of(index) * lb, d], "a head's keys")?,
-                        rebased_ref(v, item.v, [bound_of(index) * lb, dv], "a head's values")?,
-                    ),
-                    None => (
-                        block_ref(k, item.k, [lb, d], "a block's keys")?,
-                        block_ref(v, item.v, [lb, dv], "a block's values")?,
-                    ),
-                };
-                let first_kv = gather.len();
-                gather.extend([
-                    [
-                        record::GATHER,
-                        record::GATHER_B_TRANSPOSED
-                            | (kt as u32) << 8
-                            | record::GATHER_A_RESIDENT
-                            | b_format
-                            | record::GATHER_B_UNPACK_TRANSPOSE,
-                        at.q as u32,
-                        at.k as u32,
-                        0,
-                        1,
-                        0,
-                        nt as u32,
-                    ],
-                    rq[0],
-                    rq[1],
-                    rk.encode()[0],
-                    rk.encode()[1],
-                    [
-                        record::GATHER,
-                        (nt as u32) << 8 | record::GATHER_A_RESIDENT | b_format,
-                        at.s as u32,
-                        at.v as u32,
-                        0,
-                        1,
-                        0,
-                        dvt as u32,
-                    ],
-                    rq[0],
-                    rq[1],
-                    rv.encode()[0],
-                    rv.encode()[1],
-                ]);
-                // The block the card chooses: the index tile read into the sink's slot (unused by the
-                // partials) before the two gathers, each then a `GATHER_INDEXED` moving its `B` down
-                // `v` blocks of `lb / 32` tile rows (the keys transposed by the unpacker).
-                if let (Some(r), Some((ix, bound))) = (item.block, index) {
-                    let refs = ix.tensor_ref().encode();
-                    let read = [
-                        [
-                            record::READ_RUN,
-                            0,
-                            1,
-                            at.sink as u32,
-                            0,
-                            ix.grid()[1] as u32,
-                            0,
-                            0,
-                        ],
-                        refs[0],
-                        refs[1],
-                    ];
-                    let tail = gather.split_off(first_kv);
-                    gather.extend(read);
-                    for rec in tail.chunks(5) {
-                        let mut rec = rec.to_vec();
-                        rec[0][0] = record::GATHER_INDEXED;
-                        rec.push([
-                            at.sink as u32,
-                            r,
-                            (lb / 32) as u32,
-                            bound as u32,
-                            record::GATHER_INDEXED_ROWS,
-                            0,
-                            0,
-                            0,
-                        ]);
-                        gather.extend(rec);
-                    }
+                    let of_row = (item.row + r) % mask.rows;
+                    gather_row(gather, mask, [of_row, c0], nt, r, at.mask);
                 }
             }
-            // Each row's `o_b` (`dvt` tiles), then `m_b` and `l_b` (the left face row of their
-            // tiles: column 0 is the value, every column of the row holds it).
-            let mut writes = Vec::with_capacity(if tiled { 9 } else { 2 * m * (dvt + 2) });
-            if tiled {
-                // Rows `o..o + 32`, a tile row of the result: `o_b`'s tiles, then `m_b`'s and `l_b`'s.
-                for (src, col, n) in [(at.o, 0, dvt), (at.max, dvt, 1), (at.sum, dvt + 1, 1)] {
-                    let x = block_ref(&out, [item.o, 32 * col], [32, 32 * n], "a tile row out")?;
-                    writes.extend([
-                        [record::WRITE_RUN, 0, n as u32, src as u32, 0, 0, 0, 0],
-                        x.encode()[0],
-                        x.encode()[1],
-                    ]);
-                }
-            }
-            for r in (0..m).filter(|_| !tiled) {
-                let or = out_row(item, r);
-                let sources = (0..dvt)
-                    .map(|j| (slot_at(at.o, j), j, 2))
-                    .chain([(at.max, dvt, 1), (at.sum, dvt + 1, 1)]);
-                for (src, col, halves) in sources {
-                    let dst = out.tile(or / 32, col);
-                    for half in 0..halves {
-                        writes.push([
-                            op::WRITE,
-                            dst.channel().index() as u32,
-                            0,
-                            (dst.offset() + face_row((or % 32) as u64, half)) as u32,
-                            (src + face_row(r as u64, half)) as u32,
-                            64,
-                            0,
-                            0,
-                        ]);
-                    }
-                }
-            }
-            let last = steps.len() - 1;
-            let mut job = Vec::with_capacity(3 * steps.len());
-            for (s, kernel) in steps.iter().enumerate() {
-                job.push(Step::List {
-                    what: "attention partials gather",
-                    entries: if s == 0 {
-                        std::mem::take(&mut gather)
-                    } else {
-                        Vec::new()
-                    },
-                });
-                job.push(kernel.clone());
-                job.push(Step::List {
-                    what: "attention partials scatter",
-                    entries: if s == last {
-                        std::mem::take(&mut writes)
-                    } else {
-                        Vec::new()
-                    },
-                });
-            }
-            Ok(job)
-        };
-        // The items that read one block of keys and values (the same `k`, `v`, columns and chosen
-        // block), in order, up to `rounds` a job: the block is read once a job, not once an item.
-        // A chunk's query rows are many tile rows a key/value head (Qwen4's 1,024-row chunk at
-        // eight groups, 256), each of which read the block again as a job of its own (screen
-        // `1797872768`: read-bound at ~2.6 GB/s a unit).
-        let groups = rounds_of_a_block(items, partials_rounds(items.len(), units));
-        PARTIALS_LAST.store(
-            (items.len() as u64) << 32 | groups.len() as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        let mut jobs = Vec::with_capacity(groups.len());
-        for group in groups {
-            let mut job = Vec::new();
-            for (n, item) in group.into_iter().enumerate() {
-                job.extend(round(item, n == 0)?);
-            }
-            crate::tensor::share_semaphore_init(&mut job);
-            jobs.push(job);
         }
-        jobs
-    };
-    Ok(Work {
-        desc: crate::graph::OpDesc::new(
-            "attention_partials",
-            [q, k, v, mask, bias]
-                .into_iter()
-                .chain(index.map(|(ix, _)| ix)),
-            [&out],
-        ),
-        out,
-        jobs,
-    })
+        if !self.row_mask {
+            // One row for every row, a run of whole tiles.
+            gather.extend(read_tiles(
+                mask,
+                [0, c0],
+                [1, lb],
+                at.mask,
+                "a block's mask",
+            )?);
+        }
+        Ok(())
+    }
+
+    /// The block's keys and values: `B` of the two products.
+    fn gather_block(&self, gather: &mut Vec<Entry>, item: &BlockItem) -> Result<()> {
+        let Operands { q, k, v, .. } = self.asked.of;
+        let [_, d, lb, dv] = self.asked.dims;
+        // Chosen by the card, the references start at the head's block 0 (its tile row taken
+        // into the bases): the record moves them down by whole blocks from there.
+        let (rk, rv) = match item.block {
+            Some(_) => {
+                let blocks = bound_of(self.asked.index) * lb;
+                (
+                    rebased_ref(k, item.k, [blocks, d], "a head's keys")?,
+                    rebased_ref(v, item.v, [blocks, dv], "a head's values")?,
+                )
+            }
+            None => (
+                block_ref(k, item.k, [lb, d], "a block's keys")?,
+                block_ref(v, item.v, [lb, dv], "a block's values")?,
+            ),
+        };
+        let records = gathers_of_a_block(
+            &self.at,
+            [d / 32, lb / 32, dv / 32],
+            self.b_format,
+            q.tensor_ref().encode(),
+            [rk.encode(), rv.encode()],
+        );
+        let (Some(r), Some((ix, bound))) = (item.block, self.asked.index) else {
+            gather.extend(records.into_iter().flatten());
+            return Ok(());
+        };
+        // The block the card chooses: the index tile read into the sink's slot (unused by the
+        // partials) before the two gathers, each then a `GATHER_INDEXED` moving its `B` down
+        // `v` blocks of `lb / 32` tile rows (the keys transposed by the unpacker).
+        let to = self.at.sink as u32;
+        let columns = ix.grid()[1] as u32;
+        gather.push([record::READ_RUN, 0, 1, to, 0, columns, 0, 0]);
+        gather.extend(ix.tensor_ref().encode());
+        for mut record in records {
+            record[0][0] = record::GATHER_INDEXED;
+            gather.extend(record);
+            gather.push([
+                to,
+                r,
+                (lb / 32) as u32,
+                bound as u32,
+                record::GATHER_INDEXED_ROWS,
+                0,
+                0,
+                0,
+            ]);
+        }
+        Ok(())
+    }
+
+    /// Each row's `o_b` (`dvt` tiles), then `m_b` and `l_b` (the left face row of their
+    /// tiles: column 0 is the value, every column of the row holds it).
+    fn writes(&self, item: &BlockItem, out: &DramTensor) -> Result<Vec<Entry>> {
+        let at = &self.at;
+        let [m, _, _, dv] = self.asked.dims;
+        let dvt = dv / 32;
+        let mut writes = Vec::with_capacity(if self.tiled { 9 } else { 2 * m * (dvt + 2) });
+        if self.tiled {
+            // Rows `o..o + 32`, a tile row of the result: `o_b`'s tiles, then `m_b`'s and `l_b`'s.
+            for (from, col, n) in [(at.o, 0, dvt), (at.max, dvt, 1), (at.sum, dvt + 1, 1)] {
+                let to = [item.o, 32 * col];
+                writes.extend(write_tiles(out, to, [32, 32 * n], from, "a tile row out")?);
+            }
+            return Ok(writes);
+        }
+        for r in 0..m {
+            let or = out_row(item, self.asked.heads, r);
+            let sources = (0..dvt)
+                .map(|j| (slot(at.o, j), j, 2))
+                .chain([(at.max, dvt, 1), (at.sum, dvt + 1, 1)]);
+            for (from, col, halves) in sources {
+                let tile = out.tile(or / 32, col);
+                for half in 0..halves {
+                    writes.push(write_face_row(
+                        from + face_row(r, half),
+                        tile,
+                        [or % 32, half],
+                    ));
+                }
+            }
+        }
+        Ok(writes)
+    }
+}
+
+/// `n` tiles' part of the row of `t` at `from` into row `r` of the slots at `to`, a face row at a time.
+fn gather_row(
+    gather: &mut Vec<Entry>,
+    t: &DramTensor,
+    [row, col]: [usize; 2],
+    n: usize,
+    r: usize,
+    to: u64,
+) {
+    for j in 0..n {
+        let tile = t.tile(row / 32, col / 32 + j);
+        for half in 0..2 {
+            let to = slot(to, j) + face_row(r, half);
+            gather.push(read_face_row(tile, [row % 32, half], r + half, to));
+        }
+    }
 }
 
 #[cfg(test)]

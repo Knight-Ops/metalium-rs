@@ -346,7 +346,7 @@ fn chains_split_over_the_units_are_combined_within_the_bound() {
 /// computed in column 0 alone, and by the first head's `c` for every head, change the bits.
 #[test]
 fn the_trimmed_steps_hold_the_bound_and_their_negative_controls_do_not() {
-    use tt_kernels::attention::probe_attn_trim_wrong;
+    use tt_kernels::attention::{probe_attn_trim_wrong, TrimFault};
     with_device(config(), |d| {
         burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
             let cases = [
@@ -356,21 +356,27 @@ fn the_trimmed_steps_hold_the_bound_and_their_negative_controls_do_not() {
                 case_dim(&d, 2, 4, 64, 256, 64, 120, false, 13, 64),
                 case_dim(&d, 2, 2, 96, 256, 64, 150, true, 17, 64),
             ];
-            let bits = |c: &Case, mode| {
-                probe_attn_trim_wrong(mode);
+            let bits = |c: &Case, fault| {
+                probe_attn_trim_wrong(fault);
                 let (out, jobs) = online(c, &c.mask);
-                probe_attn_trim_wrong(0);
+                probe_attn_trim_wrong(None);
                 assert!(jobs > 0, "{}: not one op", c.what);
                 out.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
             };
             for c in &cases {
                 check(c, &d);
-                let right = bits(c, 0);
-                for (mode, what) in [
-                    (1, "the O rescale in column 0 alone"),
-                    (2, "the O rescale by the first head's c for every head"),
+                let right = bits(c, None);
+                for (fault, what) in [
+                    (
+                        TrimFault::RescaleInOneColumn,
+                        "the O rescale in column 0 alone",
+                    ),
+                    (
+                        TrimFault::FirstHeadsRescale,
+                        "the O rescale by the first head's c for every head",
+                    ),
                 ] {
-                    let wrong = bits(c, mode);
+                    let wrong = bits(c, Some(fault));
                     let changed = wrong.iter().zip(&right).filter(|(a, b)| a != b).count();
                     println!(
                         "MEASURE {}: {what} changed {changed} of {}",

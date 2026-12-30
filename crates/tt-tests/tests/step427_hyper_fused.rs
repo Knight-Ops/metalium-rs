@@ -9,8 +9,8 @@
 //!   BFP8 `ByColumn`, BFP8 `Interleaved`, and F32 `Interleaved` weights on both shapes.
 //! - `HyperConnection::write_and_read` on `Tt` (Fusion) eager and traced replay with two distinct
 //!   inputs matches unfused `write` + `read` bit for bit.
-//! - Negative controls: `probe_hyper_write_norm(true, false)`, `(false, true)`,
-//!   `probe_hyper_read_mix(true, false)`, `(false, true)`, and L1-overflow refusal.
+//! - Negative controls: each `WriteNormFault` (`probe_hyper_write_norm`), each `ReadMixFault`
+//!   (`probe_hyper_read_mix`), and L1-overflow refusal.
 //! - Silicon Qwen4 shape (`T=1024, S=4, H=2048, R=256`, BFP8 `ByColumn`, 120 units).
 
 use burn::module::{Module, ModuleMapper, Param};
@@ -19,7 +19,8 @@ use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::hyper_fused::{
     norm_tails, probe_grouped_streamed, probe_hyper_read_mix, probe_hyper_write_norm,
-    probe_norm_tail, probe_norm_tail_wrong_statistic, read_mix_fits, write_norm_fits,
+    probe_norm_tail, probe_norm_tail_wrong_statistic, read_mix_fits, write_norm_fits, ReadMixFault,
+    WriteNormFault,
 };
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::{Session, TileChoice};
@@ -224,7 +225,7 @@ fn check_write_norm(
     h: usize,
     seed: u64,
     units: usize,
-    probe: (bool, bool),
+    fault: Option<WriteNormFault>,
     expect_equal: bool,
     label: &str,
 ) {
@@ -232,12 +233,12 @@ fn check_write_norm(
         let eps = 1e-6f32;
         let [x, y, w, scale] = write_norm_operands(s, tokens, streams, h, seed);
 
-        probe_hyper_write_norm(probe.0, probe.1);
+        probe_hyper_write_norm(fault);
         let (x_next_d, xn_d) = runs_again(s, label, |s| {
             s.hyper_write_norm(&x, &y, &w, &scale, streams, eps)
                 .unwrap()
         });
-        probe_hyper_write_norm(false, false);
+        probe_hyper_write_norm(None);
         let got_next = s.download(&x_next_d).unwrap();
         let got_xn = s.download(&xn_d).unwrap();
         let (want_next, want_xn) = write_norm_oracle(s, &x, &y, &w, &scale, streams, eps);
@@ -271,7 +272,7 @@ fn check_read_mix(
     layout: Layout,
     seed: u64,
     units: usize,
-    probe: (bool, bool),
+    fault: Option<ReadMixFault>,
     expect_equal: bool,
     label: &str,
 ) {
@@ -283,12 +284,12 @@ fn check_read_mix(
             .upload(&values(seed + 3, tokens * width), tokens, width)
             .unwrap();
 
-        probe_hyper_read_mix(probe.0, probe.1);
+        probe_hyper_read_mix(fault);
         let out = runs_again(s, label, |s| {
             s.hyper_read_mix(&m_low, &w_up, &xn, streams, Fidelity::HiFi4)
                 .unwrap()
         });
-        probe_hyper_read_mix(false, false);
+        probe_hyper_read_mix(None);
         let got = s.download(&out).unwrap();
 
         // Unfused oracle: matmul(m_low, w_up) -> sigmoid -> mul(xn) -> sum_s -> mul(1/S).
@@ -376,8 +377,8 @@ fn check_read_mix(
 
 #[test]
 fn hyper_write_norm_matches_unfused_bits() {
-    check_write_norm(37, 4, 256, 101, 8, (false, false), true, "T=37 S=4 H=256");
-    check_write_norm(65, 3, 128, 202, 8, (false, false), true, "T=65 S=3 H=128");
+    check_write_norm(37, 4, 256, 101, 8, None, true, "T=37 S=4 H=256");
+    check_write_norm(65, 3, 128, 202, 8, None, true, "T=65 S=3 H=128");
 }
 
 /// [`check_write_norm`] with the uneven jobs' ends left to the tail as `strips` says, on a number
@@ -476,7 +477,7 @@ fn hyper_read_mix_matches_unfused_bits() {
         Layout::ByColumn,
         303,
         8,
-        (false, false),
+        None,
         true,
         "BFP8 ByColumn T=37 S=4 H=256 R=64",
     );
@@ -489,7 +490,7 @@ fn hyper_read_mix_matches_unfused_bits() {
         Layout::Interleaved,
         404,
         8,
-        (false, false),
+        None,
         true,
         "BFP8 Interleaved T=37 S=4 H=256 R=64",
     );
@@ -502,7 +503,7 @@ fn hyper_read_mix_matches_unfused_bits() {
         Layout::Interleaved,
         505,
         8,
-        (false, false),
+        None,
         true,
         "FP32 Interleaved T=65 S=3 H=128 R=32",
     );
@@ -510,8 +511,26 @@ fn hyper_read_mix_matches_unfused_bits() {
 
 #[test]
 fn hyper_fused_negative_controls_and_overflow() {
-    check_write_norm(37, 4, 256, 606, 8, (true, false), false, "skip_w");
-    check_write_norm(37, 4, 256, 607, 8, (false, true), false, "skip_scale");
+    check_write_norm(
+        37,
+        4,
+        256,
+        606,
+        8,
+        Some(WriteNormFault::SkipWeight),
+        false,
+        "skip_w",
+    );
+    check_write_norm(
+        37,
+        4,
+        256,
+        607,
+        8,
+        Some(WriteNormFault::SkipScale),
+        false,
+        "skip_scale",
+    );
     check_read_mix(
         37,
         4,
@@ -521,7 +540,7 @@ fn hyper_fused_negative_controls_and_overflow() {
         Layout::ByColumn,
         608,
         8,
-        (true, false),
+        Some(ReadMixFault::SkipSigmoid),
         false,
         "skip_sigmoid",
     );
@@ -534,7 +553,7 @@ fn hyper_fused_negative_controls_and_overflow() {
         Layout::ByColumn,
         609,
         8,
-        (false, true),
+        Some(ReadMixFault::DropLastStream),
         false,
         "drop_last_stream",
     );
@@ -675,16 +694,7 @@ fn hyper_write_and_read_on_tt_eager_and_traced() {
 #[cfg(feature = "silicon")]
 #[test]
 fn hyper_fused_qwen4_shape_bit_exact() {
-    check_write_norm(
-        1024,
-        4,
-        2048,
-        901,
-        120,
-        (false, false),
-        true,
-        "Qwen4 write_norm",
-    );
+    check_write_norm(1024, 4, 2048, 901, 120, None, true, "Qwen4 write_norm");
     check_read_mix(
         1024,
         4,
@@ -694,7 +704,7 @@ fn hyper_fused_qwen4_shape_bit_exact() {
         Layout::ByColumn,
         902,
         120,
-        (false, false),
+        None,
         true,
         "Qwen4 read_mix BFP8 ByColumn",
     );

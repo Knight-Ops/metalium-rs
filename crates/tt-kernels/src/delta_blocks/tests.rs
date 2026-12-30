@@ -1,5 +1,6 @@
 use super::raw_kernels::{decay_masks_code, prep_g_beta_code, raw_kernels, G_SCAN_ROW};
 use super::*;
+use crate::matmul::Fidelity;
 use crate::sfpu::interp::Vector;
 
 fn to_tile(vals: &[f32; 1024]) -> Vec<u32> {
@@ -118,7 +119,7 @@ fn prep_g_beta_and_decay_masks_match_host_formula() {
 
 #[test]
 fn raw_kernel_roles_fit_program_cache() {
-    let steps = raw_kernels([4, 2], 7, SrcRoute::Tf32FromFp32, Fidelity::HiFi4)
+    let steps = raw_kernels([4, 2], 7, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into())
         .expect("raw_kernels [4, 2]");
     for (si, step) in steps.iter().enumerate() {
         if let Step::Kernel { programs, .. } = step {
