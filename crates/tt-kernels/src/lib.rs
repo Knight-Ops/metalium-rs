@@ -38,6 +38,7 @@ pub mod datapath;
 pub mod delta_blocks;
 pub mod delta_rule;
 pub mod dm;
+mod emit;
 pub mod fp16;
 pub mod fpu;
 mod free_list;
