@@ -24,7 +24,7 @@ use axum::extract::{Request, State};
 use axum::http::header::{
     CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, EXPECT, HOST, TRANSFER_ENCODING,
 };
-use axum::http::{request, StatusCode};
+use axum::http::{request, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -161,11 +161,10 @@ impl Keeper {
         let mut running: Option<Running> = None;
         while self.stop.phase() < Phase::Stopping {
             self.take();
-            if let Some(r) = &mut running {
+            if let Some(mut r) = running.take() {
                 if let Ok(Some(status)) = r.child.try_wait() {
                     warn!("{} ended by itself: {status}", r.model);
                     self.now.send_replace(None);
-                    running = None;
                     self.reset_after(status).await;
                     continue;
                 }
@@ -188,11 +187,11 @@ impl Keeper {
                 let leaves = other.is_some_and(|at| due(now, r.idle, r.ready, at, hold));
                 if free && leaves && r.free() {
                     self.now.send_replace(None);
-                    let r = running.take().expect("it runs");
                     let status = end(r.child, &r.model).await?;
                     self.reset_after(status).await;
                     continue;
                 }
+                running = Some(r);
             } else if let Some(first) = self.next() {
                 running = self.start(&first).await?;
                 continue;
@@ -353,8 +352,17 @@ async fn end(mut child: Child, model: &str) -> Result<ExitStatus, KeeperError> {
     }
 }
 
+/// A request for what is at `path`.
+fn asking(path: &'static str) -> Request {
+    let mut r = Request::new(Body::empty());
+    *r.uri_mut() = Uri::from_static(path);
+    r
+}
+
 /// Ask the server at `inner`.
-async fn send(inner: SocketAddr, r: Request) -> Result<Response, Box<dyn Error + Send + Sync>> {
+async fn send(inner: SocketAddr, mut r: Request) -> Result<Response, Box<dyn Error + Send + Sync>> {
+    let host = HeaderValue::try_from(inner.to_string())?;
+    r.headers_mut().insert(HOST, host);
     let s = TcpStream::connect(inner).await?;
     let shaken = hyper::client::conn::http1::handshake(TokioIo::new(s)).await;
     let (mut sender, connection) = shaken?;
@@ -363,8 +371,7 @@ async fn send(inner: SocketAddr, r: Request) -> Result<Response, Box<dyn Error +
 }
 
 async fn healthy(inner: SocketAddr) -> bool {
-    let r = Request::get("/health").header(HOST, inner.to_string());
-    let r = send(inner, r.body(Body::empty()).expect("a request"));
+    let r = send(inner, asking("/health"));
     matches!(timeout(Duration::from_secs(5), r).await, Ok(Ok(r)) if r.status() == 200)
 }
 
@@ -434,8 +441,7 @@ async fn metrics(State(f): State<Arc<Front>>) -> Response {
     if f.now.borrow().is_none() {
         return "".into_response();
     }
-    let r = Request::get("/metrics").header(HOST, f.config.inner.to_string());
-    match send(f.config.inner, r.body(Body::empty()).expect("a request")).await {
+    match send(f.config.inner, asking("/metrics")).await {
         Ok(r) => r,
         Err(e) => fault(StatusCode::BAD_GATEWAY, Kind::Server, &e.to_string()),
     }
@@ -544,8 +550,6 @@ async fn answered(
     for h in [CONTENT_LENGTH, TRANSFER_ENCODING, CONNECTION, EXPECT] {
         head.headers.remove(h);
     }
-    let host = inner.to_string().parse().expect("an address is a host");
-    head.headers.insert(HOST, host);
     match send(inner, Request::from_parts(head, Body::from(body))).await {
         Ok(r) => {
             let (mut head, body) = r.into_parts();
