@@ -76,6 +76,8 @@ together.
   whichever is free, so it must open the card it is told (`TT_SILICON_DEVICE`) and pass on either. Its process holds that
   card's lock alone, so the driver's binding refuses it the other. Tests that open both cards are known by name (`TWO_CARD_BINARIES`
   and `TWO_CARD_WORDS` in `xtask/src/silicon/lock.rs`) and run after the rest. A failure ends both cards' work.
+- **Burn's own tests run on card 0 only.** `--split` deals them there. `--device 1` leaves them out, and ends by saying how
+  many. Any other selected test that did not run fails the run, by name.
 - **`--split` is not for times:** the two tests share the host, and each gets twice its usual limit. Measure with the other card
   idle.
 - A run's times are kept in `target/silicon/times.tsv` for the next split run's order (release runs, not profiled). A tree

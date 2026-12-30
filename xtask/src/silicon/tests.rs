@@ -116,6 +116,38 @@ fn a_split_run_gives_each_test_its_card() {
     );
 }
 
+/// A run that passed says so only if every selected test ran, or names what was left out.
+#[test]
+fn selected_tests_that_did_not_run_are_told() {
+    let ours = test("/bin/true", "tt-tests", "ours");
+    let burns = test("/bin/true", "burn-tt-conformance", "burns");
+    let both = [ours.clone(), burns.clone()];
+    let ran = |s: &Selected, verdict| Finished {
+        dev: 0,
+        test: s.full.clone(),
+        verdict,
+        secs: 1.0,
+        out: PathBuf::new(),
+    };
+    let passed = || [ran(&ours, Verdict::Pass)];
+    let all = [ran(&ours, Verdict::Pass), ran(&burns, Verdict::Pass)];
+    assert_eq!(left_out(&opts("--split"), &both, &all), Ok(None));
+    // On card 1 Burn's own are left out, and counted.
+    let said = left_out(&opts("--device 1"), &both, &passed()).unwrap();
+    assert!(said.unwrap().starts_with("1 selected tests LEFT OUT"));
+    // Nowhere else is a test left out, nor is another than Burn's on card 1.
+    for line in ["--split", "--split --keep-going", "--device 0"] {
+        let e = left_out(&opts(line), &both, &passed()).unwrap_err();
+        assert!(e.contains(r#"["bin::burns"]"#), "{line}: {e}");
+    }
+    assert!(left_out(&opts("--device 1"), &both, &[]).is_err());
+    // After a failure the rest is not run, unless the run goes on.
+    let failed = || [ran(&ours, Verdict::Fail)];
+    let said = left_out(&opts("--split"), &both, &failed()).unwrap();
+    assert!(said.unwrap().starts_with("1 selected tests not run"));
+    assert!(left_out(&opts("--split --keep-going"), &both, &failed()).is_err());
+}
+
 /// A failure ends both cards' work and leaves out the tests of both cards, unless the run is to go on.
 #[test]
 fn a_split_run_stops_at_a_failure_unless_told_to_go_on() {

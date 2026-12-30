@@ -20,6 +20,7 @@
 //! so a run does not rebuild between tests and the per-test timeout measures the
 //! test rather than cargo.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -300,7 +301,40 @@ fn run_opts(o: &Opts) -> Result<Option<(u64, Vec<Finished>)>, String> {
             r.out.display()
         );
     }
+    if let Some(said) = left_out(o, &selection, &results)? {
+        println!("{said}");
+    }
     Ok(Some((stamp, results)))
+}
+
+/// What to say of the selected tests that did not run, on any card: those after a failure that ended the run, and Burn's own
+/// where card 0 is not among the run's. Any other is the runner's fault, and an error that names them.
+fn left_out(
+    o: &Opts,
+    selection: &[Selected],
+    results: &[Finished],
+) -> Result<Option<String>, String> {
+    let ran: BTreeSet<&str> = results.iter().map(|r| r.test.as_str()).collect();
+    let left: Vec<&Selected> = selection
+        .iter()
+        .filter(|s| !ran.contains(s.full.as_str()))
+        .collect();
+    let n = left.len();
+    if n == 0 {
+        return Ok(None);
+    }
+    if !o.keep_going && results.iter().any(|r| r.verdict != Verdict::Pass) {
+        return Ok(Some(format!(
+            "{n} selected tests not run: a failure ended the run"
+        )));
+    }
+    if !o.devices.contains(&0) && left.iter().all(|s| card0_only(&s.bin)) {
+        return Ok(Some(format!(
+            "{n} selected tests LEFT OUT: Burn's own run on card 0 only (--device 0, or --split)"
+        )));
+    }
+    let names: Vec<&str> = left.iter().map(|s| s.full.as_str()).collect();
+    Err(format!("{n} selected tests did not run: {names:?}"))
 }
 
 /// The tests that `filters` select, all without one. The filters' order is the order they run in, so a caller can have
