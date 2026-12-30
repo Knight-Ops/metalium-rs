@@ -112,6 +112,9 @@ The gates in `tt-tests` share these modules:
 | `trace` | `Trained`, a model and its optimizer as the state of a traced step; a module's parameters and their updates, for the data-parallel ones |
 | `precision` | an MLP whose weights and activations take a storage format by name (`burn_tt::storage::NativeStoragePolicy`); see the module's example and [storage formats](../../docs/guide/storage-formats.md) |
 
+The binary's own are `cli` (the flags), `train`, `train_traced` and `train_dp` (one card, one card from a trace, several),
+`infer`, and `transformer_bench`, which runs burn-flex beside the card.
+
 `cnn::Cnn::forward_with_precision` takes the same policies. Parameters, gradients and optimizer state stay F32; the policy
 stores working copies in BFP2, BFP4 or BFP8. The binary has no flag for it.
 

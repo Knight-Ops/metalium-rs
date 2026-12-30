@@ -18,6 +18,9 @@ implies. The usual 32x32 tile of four 16x16 faces is `Layout::tt_metal_32x32`.
 | `PadValue` | What fills a ragged edge. Only `Zero`: right for a sum, wrong for a minimum |
 | `bfp::{pack_tiles, pack_source}` | FP32 to BFP8, BFP4 or BFP2, bit for bit as the card's packer does it, so that a weight can be uploaded packed |
 
+The strided views are in `view`, element types and their conversion in `convert`, and a matrix read block by block from a
+checkpoint's own format in `source`.
+
 There is no host BFP *unpacking* here: packed tensors are widened on the card. Formats and slot sizes:
 [storage-formats.md](../../docs/guide/storage-formats.md).
 

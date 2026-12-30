@@ -8,7 +8,7 @@
 | [`plans/`](plans/) | Open work only | A finished plan becomes a guide or README section and is deleted. |
 | [`proposals/`](proposals/) | Unscheduled ideas | Deleted once built or rejected. |
 
-Each crate has its own README, listed in the [root README](../README.md#layout). Each model has one beside its source,
+Each crate has its own README; [crates/README.md](../crates/README.md) says which to open for what. Each model has one beside its source,
 listed in [tt-models](../crates/tt-models/README.md), and its profiles go in a `benchmarks/` folder there.
 
 ## Guides

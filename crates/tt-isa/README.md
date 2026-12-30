@@ -41,6 +41,7 @@ Which instructions are supported, through which helper and gate, and which are l
 | `l1` | The map of a tile's L1 (`REGIONS`, `FIXED`), checked at compile time. Kernels never name an address in `l1::DATA`: `tt_kernels::l1` places their buffers |
 | `mailbox` | Status words, run descriptors, program slots, block repeats (`mailbox::loops`), run-time arguments (`params`), and `guard`, the deadline that makes a blocking instruction safe to run |
 | `dm` | The data movers: list entries (`dm::op`), which mover may run which (`Mover::permits`), queues, errors |
+| `codes` | How a word of error codes that firmware leaves in L1 gets a type of its own, with names |
 | `dm::record` | Records that stand for a whole op's moves. `expand` runs on the tile and, first, on the host |
 | `dataflow` | The credits and streamed programs that overlap reader, roles and writer |
 | `compact` | Sliding a row's chosen datums together in L1 |

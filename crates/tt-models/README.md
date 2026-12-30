@@ -50,6 +50,8 @@ one; copy its layout. A new measurement replaces the old one, whose history is i
 | `speculative` | The rule every decoder of guessed tokens accepts by (`accept`), and greedy speculative decoding for any `Verifier` and `Drafter` |
 | `prefix_store`, `saved` | Earlier prompts kept on the card and in the host's memory |
 | `prompt_sets` | Prompts with the reference's continuations and top-5 logits, and `agreement` |
+| `acceptance` | How many guessed tokens a model accepts, measured (`glimmer-acceptance`) |
+| `delta_bound`, `image_input` | For the gates: a proven bound on the delta rule's error; the test photographs, decoded and normalised |
 
 **Traced generation.** A decoder whose passes have shapes that depend only on their token count implements
 `FixedShapeDecoder`: a chunk of `c` prompt tokens and a step of one, positions given as tensors, the cache's new state
