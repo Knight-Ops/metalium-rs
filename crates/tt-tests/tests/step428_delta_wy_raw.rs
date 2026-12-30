@@ -231,12 +231,14 @@ fn check_raw_vs_unfused(
         let a_d = up(sess, &a_v, vh * t, 32);
         let (unf_out_d, unf_s_d) = runs_again(sess, label, |s| {
             s.delta_blocks_with(
-                [&sd, &rw_d, &ru_d, &qg_d, &p_d, &kdt_d, &gam_d, &a_d],
-                None,
-                &items,
-                [vh * t, vd],
-                [kd, vd],
-                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
+                tt_kernels::delta_blocks::DeltaBlocks {
+                    operands: [&sd, &rw_d, &ru_d, &qg_d, &p_d, &kdt_d, &gam_d, &a_d],
+                    s_out: None,
+                    items: &items,
+                    out_dims: [vh * t, vd],
+                    dims: [kd, vd],
+                    how: (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
+                },
                 1 << 40,
             )
             .unwrap()
