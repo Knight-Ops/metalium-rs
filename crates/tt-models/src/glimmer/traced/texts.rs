@@ -5,7 +5,9 @@ use burn_tt::InputPayload;
 
 use super::super::sharded::{Reads, ShardedCache, ShardedGlimmer, Weights};
 use super::{by_card, card_storage, native_state, on_each, Set, LOGITS};
-use crate::generate::{clear_unprotected_programs, float, GenerateError, Key, TracedBackend};
+use crate::generate::{
+    clear_unprotected_programs, float, try_read, GenerateError, Key, TracedBackend,
+};
 
 /// [`Reads`] as one trace: texts of one length, and matrices changed in the buffers it reads. Each is
 /// held in BFP8, whatever it was rounded for: BFP8 has every value of BFP4 and of BFP2, and one buffer
@@ -42,7 +44,7 @@ impl<'m, B: TracedBackend> TracedTexts<'m, B> {
             // Once untraced first, as `Traced::build` does and why.
             let warm = model.cache(tokens, 1, tokens);
             for y in model.chunk(&ids, &start, &last, tokens, &warm).0 {
-                let _ = y.into_data();
+                try_read(y)?;
             }
             drop(warm);
             let cache = model.cache(tokens, 1, tokens);

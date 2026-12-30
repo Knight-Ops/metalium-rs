@@ -1,7 +1,6 @@
 //! The card's calls: whose turn it is, a prompt's next chunk, a step of every reply.
 
-use tt_models::generate::GenerateError;
-use tt_models::pipeline::Prompted;
+use tt_models::generate::{GenerateError, Prompted};
 
 use super::request::{Live, Prefill};
 use super::{Pick, Scheduler, SlotDecoder, IDLE_POSITION, IDLE_TOKEN};
