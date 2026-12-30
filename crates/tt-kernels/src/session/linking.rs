@@ -1,9 +1,6 @@
 //! Which of a unit's blocks share one command list ([`linked_groups`]).
 
-use std::sync::Arc;
-
-use tt_isa::isa::Instruction;
-
+use crate::code::Programs;
 use crate::runtime;
 use crate::tensor::{self, Step, TensorError};
 
@@ -16,10 +13,9 @@ pub(super) fn admitted(words: usize, cache: u64) -> bool {
 pub(super) struct Block {
     pub(super) half: Option<u8>,
     pub(super) gather: (&'static str, Vec<[u32; 8]>),
-    pub(super) roles: Arc<[Vec<Instruction>; 3]>,
+    pub(super) programs: Programs,
     pub(super) init: Vec<runtime::SemaphoreInit>,
     pub(super) mop: [Option<tt_isa::frontend::mop::MopConfig>; 3],
-    pub(super) loops: Arc<[Vec<crate::code::Loop>; 3]>,
     pub(super) scatter: (&'static str, Vec<[u32; 8]>),
 }
 
@@ -229,12 +225,12 @@ pub(super) fn execution_groups(steps: Vec<Step>, cache: u64) -> Vec<Item> {
     let mut steps = steps.into_iter().peekable();
     let mut last_half: Option<u8> = None;
     let mut resident_bytes = 0u64;
-    let mut seen: Vec<Arc<[Vec<Instruction>; 3]>> = Vec::new();
+    let mut seen: Vec<u64> = Vec::new();
     while let Some(step) = steps.next() {
         // A block: this list, then a kernel staged in a half, then a list.
         let is_block = matches!(step, Step::List { .. })
-            && matches!(steps.peek(), Some(Step::Kernel { roles, .. })
-                if roles.iter().all(|p| p.is_empty() || admitted(p.len(), cache)));
+            && matches!(steps.peek(), Some(Step::Kernel { programs, .. })
+                if programs.roles().iter().all(|p| p.is_empty() || admitted(p.len(), cache)));
         if !is_block {
             flush(&mut run, &mut items);
             last_half = None;
@@ -245,10 +241,9 @@ pub(super) fn execution_groups(steps: Vec<Step>, cache: u64) -> Vec<Item> {
             unreachable!()
         };
         let Some(Step::Kernel {
-            roles,
+            programs,
             init,
             mop,
-            loops,
             half,
         }) = steps.next()
         else {
@@ -262,10 +257,9 @@ pub(super) fn execution_groups(steps: Vec<Step>, cache: u64) -> Vec<Item> {
                 last_half = None;
                 items.push(Item::Step(Step::List { what, entries }));
                 items.push(Item::Step(Step::Kernel {
-                    roles,
+                    programs,
                     init,
                     mop,
-                    loops,
                     half: None,
                 }));
                 if let Some(o) = other {
@@ -277,8 +271,8 @@ pub(super) fn execution_groups(steps: Vec<Step>, cache: u64) -> Vec<Item> {
         // Its credits (reserve, push, wait, pop) and up to two slot-reuse
         // waits (`streaming_segments`).
         let block_entries = entries.len() + scatter.1.len() + 6;
-        let bytes: u64 = roles.iter().map(|p| p.len() as u64 * 4).sum();
-        let new = !seen.iter().any(|r| Arc::ptr_eq(r, &roles));
+        let bytes: u64 = programs.roles().iter().map(|p| p.len() as u64 * 4).sum();
+        let new = !seen.contains(&programs.id());
         let joins = !run.is_empty()
             && (half != last_half && half.is_some() && last_half.is_some() || half.is_none() && last_half.is_none())
             && run.len() < GROUP_MAX
@@ -296,19 +290,18 @@ pub(super) fn execution_groups(steps: Vec<Step>, cache: u64) -> Vec<Item> {
             resident_bytes = 0;
             seen.clear();
         }
-        if !seen.iter().any(|r| Arc::ptr_eq(r, &roles)) {
+        if !seen.contains(&programs.id()) {
             resident_bytes += bytes;
-            seen.push(roles.clone());
+            seen.push(programs.id());
         }
         run_entries += block_entries;
         last_half = half;
         run.push(Block {
             half,
             gather: (what, entries),
-            roles,
+            programs,
             init,
             mop: *mop,
-            loops,
             scatter,
         });
     }

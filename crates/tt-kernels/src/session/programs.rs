@@ -1,7 +1,7 @@
 //! Programs in the units' caches: a segment's stored form, its fused form, and its place there.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tt_device::{Device, Transport};
 use tt_isa::isa::Instruction;
@@ -12,102 +12,121 @@ use super::probes::PROBE_SKIP_STREAM_RESTORE;
 use super::program_bytes::{op_programs_charge, program_meter_charge};
 use super::segments::Segment;
 use super::{program_meter, Session};
+use crate::code::Programs;
+use crate::memo::MemoCache;
 use crate::program_cache::ProgramCache;
 use crate::runtime::RunError;
 use crate::tensor::TensorError;
 use crate::trace::{self, TraceError};
 
-/// Make every program `seg`'s kernels name resident on the tile, uploading
-/// what is missing, and return each kernel's `(address, words)` per role
-/// (`(0, 0)` for an empty one). Everything placed stays pinned until the list
-/// has finished. If fragmentation leaves no room beside what is pinned, the
-/// cache starts again from empty: ownership grouping keeps programs within
-/// the region, so they always fit a fresh one.
+/// A role's program as the program cache stores it.
+pub(super) struct StoredProgram {
+    pub(super) words: Arc<[u32]>,
+    /// The mailbox descriptor's length, flagged `tt_isa::ttinsn::FUSED` for fused code.
+    pub(super) len_word: u32,
+    /// The words' [`crate::program_cache::hash`].
+    pub(super) hash: u64,
+}
+
 /// Role `t`'s program of a kernel as the cache stores it (`Code::stored`),
-/// with its [`program_cache::hash`]: worked out once per program, not once
+/// with its [`crate::program_cache::hash`]: worked out once per program, not once
 /// per kernel enqueued -- on 8 tiles, re-encoding and rehashing every
 /// program on every list cost the host more than the device spent on the op.
-/// Keyed by the programs' allocations, which the memo keeps alive, so a key
-/// is never reused; cleared when it grows past `MEMO_MAX`, since some ops
-/// build fresh programs every call.
+/// Keyed by [`Programs::id`]: an op names the same ones each time it runs (`memo::KeptPrograms`). `label`, the
+/// op being queued, is who is told of where it does not ([`rebuilt_programs`]).
 ///
 /// With `fuse` ([`Session::set_ttinsn`]), the math role's program as fused `.ttinsn` code when it
 /// pushes [`FUSE_MIN_WORDS`] words or more and has a fused form, its length flagged
 /// `tt_isa::ttinsn::FUSED`.
 pub(super) fn stored_program(
-    roles: &Arc<[Vec<Instruction>; 3]>,
-    loops: &Arc<[Vec<crate::code::Loop>; 3]>,
+    programs: &Programs,
     t: usize,
     fuse: bool,
-) -> Result<(Arc<[u32]>, u32, u64), TensorError> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Stored = (Arc<[u32]>, u32, u64);
-    type Entry = (
-        Arc<[Vec<Instruction>; 3]>,
-        Arc<[Vec<crate::code::Loop>; 3]>,
-        [Option<Stored>; 3],
-    );
-    const MEMO_MAX: usize = 4096;
-    // The roles' and loops' allocations, and whether the math role is fused.
-    type Key = (usize, usize, u8);
-    static MEMO: OnceLock<Mutex<HashMap<Key, Entry>>> = OnceLock::new();
-    // No loops is one key, whichever allocation carries it: matmuls and
-    // reductions build a fresh empty table for every kernel.
-    let loops_key = if loops.iter().all(Vec::is_empty) {
-        0
-    } else {
-        Arc::as_ptr(loops) as usize
-    };
+    label: &'static str,
+) -> Result<Arc<StoredProgram>, TensorError> {
+    /// The programs, whether the math role is fused, and the role.
+    type Key = (u64, u8, usize);
+    // 2048 kernels: twice as many made an eager training step 4% slower while its ops named new
+    // programs on every call, the cache filling up and being emptied.
+    const MOST: usize = 3 * 2048;
+    static MEMO: MemoCache<Key, Arc<StoredProgram>> = MemoCache::bounded("stored programs", MOST);
     // 0 pushed, 1 fused, 2 fused and mutated ([`probe_fuse_mutation`]).
     let fuse = match (fuse && t == 1, PROBE_FUSE_MUTATION.load(Ordering::Relaxed)) {
         (false, _) => 0u8,
         (true, false) => 1,
         (true, true) => 2,
     };
-    let key = (Arc::as_ptr(roles) as usize, loops_key, fuse);
-    let mut memo = MEMO
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    if let Some(s) = memo.get(&key).and_then(|e| e.2[t].clone()) {
-        return Ok(s);
-    }
-    let code = crate::code::Code {
-        ins: roles[t].clone(),
-        loops: loops[t].clone(),
-    };
-    if let Some(i) = code.unsettled() {
-        return Err(TensorError::Shape(format!(
-            "role {t}: {i:?} reads a GPR whose sum may still be under way: put \
+    let id = programs.role_id(t);
+    MEMO.get_or_try_build((id, fuse, t), || {
+        let code = programs.code(t);
+        if let Some(i) = code.unsettled() {
+            return Err(TensorError::Shape(format!(
+                "role {t}: {i:?} reads a GPR whose sum may still be under way: put \
              datapath::gpr_settled between them"
-        )));
+            )));
+        }
+        let fused = (fuse != 0)
+            .then(|| fused_form(&code))
+            .flatten()
+            .map(|mut w| {
+                if fuse == 2 {
+                    mutate_fused(&mut w);
+                }
+                let n = w.len() as u32;
+                (w, n | tt_isa::ttinsn::FUSED)
+            });
+        let (words, len_word) = match fused {
+            Some(f) => f,
+            None => code
+                .stored()
+                .map_err(|e| TensorError::Shape(e.to_string()))?,
+        };
+        let hash = crate::program_cache::hash(&words);
+        note_stored(hash, id, label);
+        Ok(Arc::new(StoredProgram {
+            hash,
+            words: Arc::from(words),
+            len_word,
+        }))
+    })
+}
+
+/// The programs stored so far, by their words' hash: the newest [`Programs::id`] each was stored for;
+/// and by op, how often later programs brought words that were stored before.
+#[derive(Default)]
+struct Stored {
+    newest: std::collections::HashMap<u64, u64>,
+    rebuilt: std::collections::BTreeMap<&'static str, u64>,
+}
+
+static STORED: Mutex<Option<Stored>> = Mutex::new(None);
+
+/// Count programs `id`, stored for op `label`, as built again if programs made before them had the
+/// same words. Stored again after the memo was emptied, they are not newer than themselves.
+fn note_stored(hash: u64, id: u64, label: &'static str) {
+    // Where the words are forgotten, a later copy of them is not counted: well past what a process of
+    // any model stores.
+    const WORDS_MOST: usize = 1 << 16;
+    let mut stored = STORED.lock().unwrap_or_else(|p| p.into_inner());
+    let stored = stored.get_or_insert_default();
+    if stored.newest.len() >= WORDS_MOST {
+        stored.newest.clear();
     }
-    let fused = (fuse != 0)
-        .then(|| fused_form(&code))
-        .flatten()
-        .map(|mut w| {
-            if fuse == 2 {
-                mutate_fused(&mut w);
-            }
-            let n = w.len() as u32;
-            (w, n | tt_isa::ttinsn::FUSED)
-        });
-    let (words, len_word) = match fused {
-        Some(f) => f,
-        None => code
-            .stored()
-            .map_err(|e| TensorError::Shape(e.to_string()))?,
-    };
-    let h = crate::program_cache::hash(&words);
-    let stored: Stored = (Arc::from(words), len_word, h);
-    if memo.len() >= MEMO_MAX && !memo.contains_key(&key) {
-        memo.clear();
+    let newest = stored.newest.entry(hash).or_insert(id);
+    if id > *newest {
+        *newest = id;
+        *stored.rebuilt.entry(label).or_default() += 1;
     }
-    memo.entry(key)
-        .or_insert_with(|| (roles.clone(), loops.clone(), [None, None, None]))
-        .2[t] = Some(stored.clone());
-    Ok(stored)
+}
+
+/// By op, the role programs that were stored with the words of programs made before them: what an op
+/// that builds its programs on every call adds to at each run (`memo::KeptPrograms`), and one whose cache's
+/// key holds something its programs do not depend on. Two ops that share a program, or one under two
+/// keys, add theirs once. Counted where a program is encoded, never where it is found.
+pub fn rebuilt_programs() -> Vec<(&'static str, u64)> {
+    let stored = STORED.lock().unwrap_or_else(|p| p.into_inner());
+    let rebuilt = stored.iter().flat_map(|s| &s.rebuilt);
+    rebuilt.map(|(&op, &n)| (op, n)).collect()
 }
 
 /// Pushed words from which the math role's program runs as fused `.ttinsn` code
@@ -164,6 +183,12 @@ fn fused_form(code: &crate::code::Code) -> Option<Vec<u32>> {
     (pushed >= FUSE_MIN_WORDS as u64).then_some(fused)
 }
 
+/// Make every program `seg`'s kernels name resident on the tile, uploading
+/// what is missing, and return each kernel's `(address, words)` per role
+/// (`(0, 0)` for an empty one). Everything placed stays pinned until the list
+/// has finished. If fragmentation leaves no room beside what is pinned, the
+/// cache starts again from empty: ownership grouping keeps programs within
+/// the region, so they always fit a fresh one.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn place_programs<T: Transport>(
     dev: &mut Device<T>,
@@ -176,40 +201,39 @@ pub(super) fn place_programs<T: Transport>(
     label: &'static str,
 ) -> Result<Vec<[(u32, u32); 3]>, PlaceError> {
     use crate::program_cache::{CacheError, Placed};
-    type KernelKey<'a> = (usize, &'a [Vec<crate::code::Loop>; 3]);
-    let use_map = seg.kernel_roles.len() > 8;
+    let use_map = seg.programs.len() > 8;
     for attempt in 0..2 {
-        let mut placed: Vec<[(u32, u32); 3]> = Vec::with_capacity(seg.kernel_roles.len());
-        let mut seen_kernels: Option<std::collections::HashMap<KernelKey<'_>, usize>> =
-            use_map.then(|| std::collections::HashMap::with_capacity(seg.kernel_roles.len()));
+        let mut placed: Vec<[(u32, u32); 3]> = Vec::with_capacity(seg.programs.len());
+        let mut seen_kernels: Option<std::collections::HashMap<u64, usize>> =
+            use_map.then(|| std::collections::HashMap::with_capacity(seg.programs.len()));
         let mut full = false;
-        'kernels: for (k, roles) in seg.kernel_roles.iter().enumerate() {
-            let duplicate =
-                match seen_kernels.as_ref() {
-                    Some(map) => map
-                        .get(&(Arc::as_ptr(roles) as usize, seg.kernel_loops[k].as_ref()))
-                        .copied(),
-                    None => seg.kernel_roles[..k].iter().enumerate().position(
-                        |(index, roles_before)| {
-                            Arc::ptr_eq(roles_before, roles)
-                                && seg.kernel_loops[index] == seg.kernel_loops[k]
-                        },
-                    ),
-                };
+        'kernels: for (k, programs) in seg.programs.iter().enumerate() {
+            let duplicate = match seen_kernels.as_ref() {
+                Some(map) => map.get(&programs.id()).copied(),
+                None => seg.programs[..k]
+                    .iter()
+                    .position(|before| before.id() == programs.id()),
+            };
             if let Some(j) = duplicate {
                 placed.push(placed[j]);
                 continue;
             }
             let mut p = [(0, 0); 3];
-            for (t, program) in roles.iter().enumerate() {
+            for (t, program) in programs.roles().iter().enumerate() {
                 if program.is_empty() {
                     continue;
                 }
-                let (words, len_word, h) = stored_program(roles, &seg.kernel_loops[k], t, fuse)
-                    .map_err(PlaceError::Failed)?;
+                let stored =
+                    stored_program(programs, t, fuse, label).map_err(PlaceError::Failed)?;
+                let StoredProgram {
+                    ref words,
+                    len_word,
+                    hash: h,
+                    ..
+                } = *stored;
                 // A trace's programs may make room only once nothing queued can run them: a
                 // replay restores them (`Session::replay`).
-                let placed_here = cache.place_hashed_evicting(&words, h, !in_flight);
+                let placed_here = cache.place_hashed_evicting(words, h, !in_flight);
                 if matches!(placed_here, Ok(Placed::Hit(_) | Placed::Upload(_))) {
                     program_meter_charge(
                         tile,
@@ -222,7 +246,7 @@ pub(super) fn place_programs<T: Transport>(
                 let at = match placed_here {
                     Ok(Placed::Hit(at)) => at,
                     Ok(Placed::Upload(at)) => {
-                        with_words_le_bytes(&words, |bytes| dev.l1_write(window, tile, at, bytes))
+                        with_words_le_bytes(words, |bytes| dev.l1_write(window, tile, at, bytes))
                             .map_err(|e| PlaceError::Failed(e.into()))?;
                         at
                     }
@@ -243,10 +267,7 @@ pub(super) fn place_programs<T: Transport>(
                 p[t] = (at as u32, len_word);
             }
             if let Some(map) = seen_kernels.as_mut() {
-                map.insert(
-                    (Arc::as_ptr(roles) as usize, seg.kernel_loops[k].as_ref()),
-                    k,
-                );
+                map.insert(programs.id(), k);
             }
             placed.push(p);
         }
@@ -319,15 +340,14 @@ pub(super) fn place_programs<T: Transport>(
     // traces leave and what the list asked for.
     let mut seen = std::collections::HashSet::new();
     let mut needed = 0u64;
-    for (k, roles) in seg.kernel_roles.iter().enumerate() {
-        for (t, program) in roles.iter().enumerate() {
+    for programs in &seg.programs {
+        for (t, program) in programs.roles().iter().enumerate() {
             if program.is_empty() {
                 continue;
             }
-            let (words, _, h) =
-                stored_program(roles, &seg.kernel_loops[k], t, fuse).map_err(PlaceError::Failed)?;
-            if seen.insert(h) {
-                needed += (words.len() as u64 * 4).next_multiple_of(16);
+            let stored = stored_program(programs, t, fuse, label).map_err(PlaceError::Failed)?;
+            if seen.insert(stored.hash) {
+                needed += (stored.words.len() as u64 * 4).next_multiple_of(16);
             }
         }
     }

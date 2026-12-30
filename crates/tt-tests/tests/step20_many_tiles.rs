@@ -23,6 +23,7 @@ use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::Eltwise;
+use tt_kernels::tensor::Operand;
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
 
@@ -198,7 +199,12 @@ fn gddr_matmuls_over_many_tiles_are_bit_identical() {
                 let b = s.upload(&bv, br, bc).unwrap();
                 let before = s.steps_per_tile();
                 let c = s
-                    .matmul_dram(&a, ta, &b, tb, ROUTE, Fidelity::HiFi4, BUDGET)
+                    .matmul_dram(
+                        Operand::new(&a, ta),
+                        Operand::new(&b, tb),
+                        (ROUTE, Fidelity::HiFi4),
+                        BUDGET,
+                    )
                     .unwrap_or_else(|e| panic!("{label} on {n} tiles: {e}"));
                 let after = s.steps_per_tile();
                 assert_bits(
@@ -355,7 +361,7 @@ fn a_failed_kernel_on_one_tile_leaves_every_tile_usable() {
         let b = s.upload(&bv, ac, bc).unwrap();
         let before = s.steps_per_tile();
         let c = s
-            .matmul_dram(&a, false, &b, false, ROUTE, Fidelity::HiFi4, BUDGET)
+            .matmul_dram(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET)
             .unwrap_or_else(|e| panic!("after recovery: {e}"));
         every_tile_worked(&before, &s.steps_per_tile(), "after recovery");
         assert_bits(&s.download(&c).unwrap(), &want, "after recovery");

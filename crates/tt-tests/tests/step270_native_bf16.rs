@@ -97,15 +97,7 @@ fn open() -> Session<impl tt_device::Transport> {
 
 fn product(s: &mut Session<impl tt_device::Transport>, a: &DramTensor, b: &DramTensor) -> Vec<u32> {
     let out = s
-        .matmul_dram(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            400_000_000,
-        )
+        .matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 400_000_000)
         .unwrap();
     let bits = s.download_bits(&out).unwrap();
     s.free(out).unwrap();
@@ -1033,15 +1025,7 @@ fn an_f32_op_with_a_bf16_result_is_its_result_rounded() {
                     );
                     let product = |s: &mut Session<_>, a: &DramTensor| {
                         let out = s
-                            .matmul_dram(
-                                a,
-                                false,
-                                &wb,
-                                false,
-                                SrcRoute::Tf32FromFp32,
-                                Fidelity::HiFi4,
-                                1 << 40,
-                            )
+                            .matmul_dram(a, &wb, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
                             .unwrap();
                         assert_eq!(out.elem, Elem::F32);
                         let bits = s.download_bits(&out).unwrap();

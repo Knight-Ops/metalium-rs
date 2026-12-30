@@ -7,7 +7,8 @@ plans, chunk sizes) is in the README beside it, `crates/tt-models/src/<model>/RE
 
 How to read the tables: the default is the first value, "on" means on unless `0`, "off" means off unless `1`. Most
 variables are read when a device is attached or a session opens, some at first use and then kept for the process, so
-set them before the process starts.
+set them before the process starts. `crates/tt-kernels/src/config.rs` holds every one that crate reads, by when it is read,
+but `TT_MATH`.
 
 **A typo in a name is silent:** nothing checks that a `TT_*` variable exists. A bad *value* is refused by name for the
 variables marked †; the others may treat it as the default. A retired variable is refused by name
@@ -95,7 +96,7 @@ For A/B measurements in one build: each turns off a default that won, or tries a
 settings to ship with, and one whose question is closed is deleted
 ([failed-approaches.md](../learnings/failed-approaches.md)).
 
-**Matmul plans** ([matmul.md](matmul.md)); `crates/tt-kernels/src/{tensor,matmul}.rs`
+**Matmul plans** ([matmul.md](matmul.md))
 
 | Variable | Default | Values |
 |---|---|---|
@@ -105,10 +106,11 @@ settings to ship with, and one whose question is closed is deleted
 | `TT_PAIR_ORDER` † | `auto` | `faces`, `phases`, `auto`; `srca`, `srcb` and `tiles` are probes. The order the Matrix Unit visits tile pairs in. |
 | `TT_DERIVED_FIDELITY` | off | Only the fidelity phases the operands' formats need. The bits differ where a product overflows F32. |
 | `TT_WEIGHT_COLUMNS` | on | Stored weights laid by column, one copy. |
+| `TT_WEIGHT_STREAM` | on | In a trace, a product may keep its partials in `Dst` and stream its weight past `A` held in L1. |
 | `TT_EVEN_DEAL` | on | A one-row product deals its columns evenly over the units that read ahead too. |
 | `TT_COL_ONCE` | on | A column broadcast runs by tile rows. |
 
-**Reading ahead** ([architecture.md](architecture.md)); `crates/tt-kernels/src/{session/bringup,session/tuning,dm}.rs`
+**Reading ahead** ([architecture.md](architecture.md))
 
 | Variable | Default | Values |
 |---|---|---|
@@ -120,7 +122,7 @@ settings to ship with, and one whose question is closed is deleted
 | `TT_PREFETCH_CAP` | 2; 1 with column weights | Read-ahead reads in flight; `0` is the tile's cap. |
 | `TT_STREAM_CAP`, `TT_STREAM_CAP_BF16` | 2, 3 | A weight stream's reads in flight; `0` is the tile's cap. |
 
-**Captures** ([l1-residency.md](l1-residency.md), [traced-execution.md](traced-execution.md)); `session/{bringup,tuning}.rs`
+**Captures** ([l1-residency.md](l1-residency.md), [traced-execution.md](traced-execution.md))
 
 | Variable | Default | Values |
 |---|---|---|

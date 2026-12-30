@@ -377,14 +377,8 @@ fn by_column_pages_take_the_same_l1_and_programs() {
             let (mut programs, mut at) = (BTreeSet::new(), BTreeSet::new());
             for step in work.jobs.iter().flatten() {
                 match step {
-                    Step::Kernel { roles, loops, .. } => {
-                        for (t, (ins, loops)) in roles.iter().zip(loops.iter()).enumerate() {
-                            let code = crate::code::Code {
-                                ins: ins.clone(),
-                                loops: loops.clone(),
-                            };
-                            programs.insert((t, code.stored().unwrap().0));
-                        }
+                    Step::Kernel { programs: p, .. } => {
+                        programs.extend((0..3).map(|t| (t, p.code(t).stored().unwrap().0)));
                     }
                     Step::List { entries, .. } => {
                         let mut i = 0;

@@ -97,11 +97,8 @@ fn product(
     let out = s
         .matmul_dram(
             &a,
-            false,
             &b,
-            false,
-            tt_kernels::matmul::SrcRoute::Tf32FromFp32,
-            fidelity,
+            (tt_kernels::matmul::SrcRoute::Tf32FromFp32, fidelity),
             1 << 40,
         )
         .unwrap();

@@ -11,6 +11,7 @@ use tt_device::tlb::WindowKind;
 use tt_isa::dm::{TILE_DATA, TILE_SLOT};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::tensor::Operand;
 use tt_tests::backend::GATE_TILE;
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
@@ -143,7 +144,12 @@ fn gddr_matmuls_are_bit_identical_to_host_staged_ones() {
             let b = s.upload(&bv, br, bc).unwrap();
             let before = s.device().traffic();
             let c = s
-                .matmul_dram(&a, ta, &b, tb, ROUTE, Fidelity::HiFi4, BUDGET)
+                .matmul_dram(
+                    Operand::new(&a, ta),
+                    Operand::new(&b, tb),
+                    (ROUTE, Fidelity::HiFi4),
+                    BUDGET,
+                )
                 .unwrap_or_else(|e| panic!("{label}: {e}"));
             let moved = s.device().traffic() - before;
             let got = s.download(&c).unwrap();
@@ -183,7 +189,7 @@ fn a_tile_headers_contents_do_not_matter() {
         }
         assert_eq!(TILE_SLOT % 64, 0);
         let c = s
-            .matmul_dram(&a, false, &b, false, ROUTE, Fidelity::HiFi4, BUDGET)
+            .matmul_dram(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET)
             .unwrap();
         assert_bits(&s.download(&c).unwrap(), &want, "junk headers");
     });

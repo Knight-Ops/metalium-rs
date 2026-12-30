@@ -8,6 +8,7 @@
 
 mod block_stream;
 mod chunk;
+mod form;
 mod host_tilize;
 mod items;
 mod k_block;
@@ -16,13 +17,16 @@ mod live_rows;
 mod pair_order;
 mod prelude;
 mod probes;
+mod resident_block;
 mod retarget;
 mod src_route;
 mod staging;
 mod subblocked;
 pub mod weight_stream;
 
+use crate::code::Programs;
 use crate::loops::Item;
+use crate::memo::KeptPrograms;
 use items::{matmul_items_laid, matmul_items_reloading};
 use tt_isa::format::{SrcType, TileFormat};
 use tt_isa::frontend::mop::MopConfig;
@@ -40,6 +44,7 @@ pub(crate) use block_stream::{block_stream_kernel_looped, LOOPS_HERE};
 pub use chunk::{
     chunk_fits, chunk_fits_in, matmul_chunked, plan, plan_floor, plan_in, probe_plan_at, ChunkShape,
 };
+pub use form::{Arithmetic, KernelForm};
 pub use host_tilize::{
     detilize_from, detilize_packed, pack_bfp_into, pack_source_into, tilize_f32, tilize_f32_fp32,
     tilize_into, TILE_IMAGE_BYTES,
@@ -64,15 +69,17 @@ pub(crate) use pair_order::ORDER_HERE;
 pub use pair_order::{
     pair_order, set_pair_order, PairOrder, MATH_AM_NEXT_HALF, MATH_AM_NEXT_PHASE,
 };
-pub(crate) use prelude::conversion_math;
+pub(crate) use prelude::{conversion_math, late_math, LateMath};
 pub use prelude::{
     math_prelude, probe_late_math, stage_operand, unpack_prelude, Operands, MATH_AM_FI,
     MATH_AM_GROUP, MATH_AM_HALF, MATH_AM_PHASE, ROW, SRC_A_ROW, SRC_B_ROW, TF32_CODE,
 };
+pub(crate) use probes::program_settings;
 pub use probes::{
     probe_fp32_row_strides, probe_half_whole_srcb, probe_one_b_column, probe_skip_reload,
     probe_throttle, probe_throttle_override,
 };
+pub(crate) use resident_block::{BlockKernel, ResidentBlock};
 pub use src_route::{SrcFormats, SrcRoute};
 pub use staging::{
     matmul, matmul_with, stage_matmul, stage_matmul_with, StagedMatmul, MATMUL_OUT, MATMUL_STAGE,
@@ -101,6 +108,12 @@ pub struct MatmulSemaphores {
 }
 
 impl MatmulSemaphores {
+    /// A pair of no plan's: for a block that is only sized ([`ResidentBlock::admitted`]).
+    pub(crate) const UNPLANNED: Self = MatmulSemaphores {
+        ready: Semaphore::new(0).unwrap(),
+        free: Semaphore::new(1).unwrap(),
+    };
+
     /// Declare the pair in `req`, live in `live`: `ready` starting at zero
     /// and `free` at one. A run leaves both where they started -- each `ready`
     /// posted is taken, and `free` is taken and given back once per output
@@ -293,16 +306,8 @@ pub fn matmul_roles_with(
     fmts: SrcFormats,
     fidelity: Fidelity,
 ) -> [Vec<Instruction>; 3] {
-    let [unpack, math, pack] = matmul_items_reloading(
-        outputs,
-        sems,
-        fmts,
-        fidelity,
-        None,
-        false,
-        LiveRows::All,
-        Out::Fp32,
-    );
+    let [unpack, math, pack] =
+        matmul_items_reloading(outputs, sems, fmts, fidelity, None, KernelForm::PLAIN);
     // `REPLAY` alone for now: a kernel step does not carry a MOP
     // configuration to the roles' mailboxes yet (X2b).
     let lower = |items: &[Item]| crate::loops::lower_with(items, false).words;
@@ -316,7 +321,6 @@ pub fn matmul_roles_with(
 /// `allow_mop` false lowers with `REPLAY` alone: on ttsim, whose frontend
 /// FIFO takes a `MOP`'s whole expansion without backpressure and overflows
 /// where silicon would stall the expander (divergence row 68).
-#[allow(clippy::too_many_arguments)]
 pub fn matmul_kernel(
     outputs: &[OutputTile],
     sems: MatmulSemaphores,
@@ -324,8 +328,7 @@ pub fn matmul_kernel(
     out_fmt: u32,
     fidelity: Fidelity,
     allow_mop: bool,
-    b_transposed: bool,
-    live: LiveRows,
+    form: KernelForm,
 ) -> ([Vec<Instruction>; 3], [Option<MopConfig>; 3]) {
     matmul_kernel_with(
         outputs,
@@ -333,8 +336,7 @@ pub fn matmul_kernel(
         SrcFormats::same(in_fmt, out_fmt),
         fidelity,
         allow_mop,
-        b_transposed,
-        live,
+        form,
     )
 }
 
@@ -345,8 +347,7 @@ pub fn matmul_kernel_with(
     fmts: SrcFormats,
     fidelity: Fidelity,
     allow_mop: bool,
-    b_transposed: bool,
-    live: LiveRows,
+    form: KernelForm,
 ) -> ([Vec<Instruction>; 3], [Option<MopConfig>; 3]) {
     matmul_kernel_as(
         outputs,
@@ -354,9 +355,7 @@ pub fn matmul_kernel_with(
         fmts,
         fidelity,
         allow_mop,
-        b_transposed,
-        live,
-        Out::Fp32,
+        form,
         PackLayout::Tiles,
     )
 }
@@ -365,29 +364,17 @@ pub fn matmul_kernel_with(
 /// compress's quantize in the math role once its `K` chain is done, then packed as BF16
 /// ([`Out`]; roadmap W1, native BF16 arithmetic); laid in L1 as `pack_layout` says
 /// ([`PackLayout`]).
-#[allow(clippy::too_many_arguments)]
 pub fn matmul_kernel_as(
     outputs: &[OutputTile],
     sems: MatmulSemaphores,
     fmts: SrcFormats,
     fidelity: Fidelity,
     allow_mop: bool,
-    b_transposed: bool,
-    live: LiveRows,
-    out: Out,
+    form: KernelForm,
     pack_layout: PackLayout,
 ) -> ([Vec<Instruction>; 3], [Option<MopConfig>; 3]) {
-    let [unpack, math, pack] = matmul_items_laid(
-        outputs,
-        sems,
-        fmts,
-        fidelity,
-        None,
-        b_transposed,
-        live,
-        out,
-        pack_layout,
-    );
+    let [unpack, math, pack] =
+        matmul_items_laid(outputs, sems, fmts, fidelity, None, form, pack_layout);
     // With `allow_mop`, a `MOP` on the math role only: on silicon (row AE) one
     // on the unpack or pack role made MNIST inference slower (0.487 -> 0.500,
     // 0.528 ms a batch), and the math role's is no faster end to end on the
@@ -404,117 +391,109 @@ pub fn matmul_kernel_as(
 /// BF16 and packed as BF16 (roadmap W1, native BF16 arithmetic).
 pub use crate::sfpu::kernel::Out;
 
-/// The three role programs of a `tiles`-shaped run, built once per process.
+/// The three role programs of a `tiles`-shaped run, whose outputs `build` makes them from.
 ///
 /// They depend on nothing but the shape, the route and the fidelity -- the L1
 /// layout is a function of the shape ([`plan_layout`]) -- and building them was
 /// most of a chunk's host time: [`plan`] builds every candidate it probes, on
-/// every call. `build` must be `matmul_roles` over that shape's layout.
+/// every call. `outputs` must be that shape's layout's.
 pub(crate) fn programs(
     tiles: ([usize; 3], Staging),
     route: SrcRoute,
     fidelity: Fidelity,
     sems: MatmulSemaphores,
     live: LiveRows,
-    build: impl FnOnce() -> [Vec<Instruction>; 3],
-) -> std::sync::Arc<[Vec<Instruction>; 3]> {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
+    outputs: &[OutputTile],
+) -> Programs {
     // The semaphores are part of the programs: the same shape planned beside
     // another kernel may be given different ones.
-    // The programs name the layout's addresses, planned in the arena (`crate::l1::arena`).
     type Key = (
         ([usize; 3], Staging),
         SrcRoute,
         Fidelity,
         MatmulSemaphores,
         LiveRows,
-        u64,
-        PairOrder,
     );
-    type Roles = Arc<[Vec<Instruction>; 3]>;
-    static CACHE: OnceLock<Mutex<HashMap<Key, Roles>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    let key = (
-        tiles,
-        route,
-        fidelity,
-        sems,
-        live,
-        crate::l1::arena().end,
-        pair_order(),
-    );
-    if let Some(p) = cache.lock().unwrap().get(&key) {
-        return p.clone();
-    }
-    let built = Arc::new(build());
-    cache.lock().unwrap().insert(key, built.clone());
-    built
+    static KEPT: KeptPrograms<Key, Programs> = KeptPrograms::new("matmul programs");
+    let key = (tiles, route, fidelity, sems, live);
+    KEPT.get_or_build(key, outputs, |keep, k, outputs| {
+        let &(_, route, fidelity, sems, live) = k;
+        let form = KernelForm {
+            live,
+            ..KernelForm::PLAIN
+        };
+        let (roles, _) =
+            matmul_kernel_with(outputs, sems, route.src_formats(), fidelity, false, form);
+        keep.plain(roles)
+    })
 }
 
-/// [`programs`] for [`matmul_kernel`]: the programs and their MOP
-/// configurations, built once per process.
-#[allow(clippy::too_many_arguments)]
+/// What [`kernel_programs`] builds from: a run's outputs, each packed as given, or a K block's layout
+/// and where it reloads the partial before it.
+#[derive(Copy, Clone)]
+pub(crate) enum KernelOver<'a> {
+    Slots(&'a [OutputTile], PackLayout),
+    KBlock(&'a Layout, Option<k_block::Reload>),
+}
+
+/// [`programs`] for [`matmul_kernel`]: the programs and their MOP configurations. `variant`, with the
+/// rest and where `over`'s first tiles lie, tells apart every layout `over` may have: the half of a double-buffered pair
+/// ([`Staging::SlotsHalf`]), whose programs name addresses [`half`] apart under the same semaphores, or
+/// any other a caller has (a K-streamed chunk's).
 pub(crate) fn kernel_programs(
     tiles: [usize; 3],
-    half: u32,
-    route: SrcRoute,
-    fidelity: Fidelity,
+    variant: u32,
+    how: Arithmetic,
     sems: MatmulSemaphores,
     allow_mop: bool,
-    b_transposed: bool,
-    live: LiveRows,
-    out: Out,
-    build: impl FnOnce() -> ([Vec<Instruction>; 3], [Option<MopConfig>; 3]),
-) -> (
-    std::sync::Arc<[Vec<Instruction>; 3]>,
-    [Option<MopConfig>; 3],
-) {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
-    // `half`: the half of a double-buffered pair (`Staging::SlotsHalf`), whose
-    // programs name addresses `half()` apart under the same semaphores -- or any
-    // other layout a caller tells apart (a K-streamed chunk's).
-    type Key = (
-        [usize; 3],
-        u32,
-        SrcRoute,
-        Fidelity,
-        MatmulSemaphores,
-        bool,
-        bool,
-        LiveRows,
-        Out,
-        u64,
-        u64,
-        PairOrder,
-    );
-    type Value = (Arc<[Vec<Instruction>; 3]>, [Option<MopConfig>; 3]);
-    static CACHE: OnceLock<Mutex<HashMap<Key, Value>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    let key = (
+    form: KernelForm,
+    over: KernelOver<'_>,
+) -> (Programs, [Option<MopConfig>; 3]) {
+    #[derive(PartialEq, Eq, Hash)]
+    struct Key {
+        tiles: [usize; 3],
+        variant: u32,
+        how: Arithmetic,
+        sems: MatmulSemaphores,
+        allow_mop: bool,
+        form: KernelForm,
+        /// Where `B`'s ring ends: the rest of the layout was planned in the arena.
+        ring_end: u64,
+        /// The first output's first pair and its result.
+        first: ((u64, u64), u64),
+        pack: Option<PackLayout>,
+        reload: Option<k_block::Reload>,
+    }
+    type Value = (Programs, [Option<MopConfig>; 3]);
+    static KEPT: KeptPrograms<Key, Value> = KeptPrograms::new("matmul kernels");
+    let (outputs, pack, reload) = match over {
+        KernelOver::Slots(outputs, pack) => (outputs, Some(pack), None),
+        KernelOver::KBlock(layout, reload) => (&layout.outputs[..], None, reload),
+    };
+    let key = Key {
+        first: (outputs[0].pairs[0], outputs[0].out),
+        pack,
+        reload,
         tiles,
-        half,
-        route,
-        fidelity,
+        variant,
+        how,
         sems,
         allow_mop,
-        b_transposed,
-        live,
-        out,
-        // The layout was planned in the arena (`crate::l1::arena`), `B`'s ring against
-        // `crate::l1::ring_end`.
-        crate::l1::arena().end,
-        crate::l1::ring_end(),
-        pair_order(),
-    );
-    if let Some(p) = cache.lock().unwrap().get(&key) {
-        return p.clone();
-    }
-    let (roles, mop) = build();
-    let built = (Arc::new(roles), mop);
-    cache.lock().unwrap().insert(key, built.clone());
-    built
+        form,
+        ring_end: crate::l1::ring_end(),
+    };
+    KEPT.get_or_build(key, over, |keep, k, over| match over {
+        KernelOver::Slots(outputs, pack) => {
+            let (fmts, fidelity) = (k.how.route.src_formats(), k.how.fidelity);
+            let (roles, mop) =
+                matmul_kernel_as(outputs, k.sems, fmts, fidelity, k.allow_mop, k.form, pack);
+            (keep.plain(roles), mop)
+        }
+        KernelOver::KBlock(layout, reload) => {
+            let roles = k_block_kernel(layout, reload, k.how, k.form);
+            (keep.plain(roles), [None; 3])
+        }
+    })
 }
 
 #[cfg(test)]

@@ -161,7 +161,7 @@ fn online(c: &Case, mask: &Tensor<TtBackend, 4, Bool>) -> (Vec<f32>, u64) {
         burn_tt::attention_online(&c.q, &c.k, &c.v, mask, c.scale(), c.lb, c.t)
             .expect("attention as one op")
     };
-    let _ = host(call());
+    tt_tests::kept::again("online attention", || host(call()));
     let (out, report) = burn_tt::with_report(call);
     assert_native_model(&report);
     (
@@ -174,10 +174,11 @@ fn online(c: &Case, mask: &Tensor<TtBackend, 4, Bool>) -> (Vec<f32>, u64) {
 fn partials(c: &Case, d: &burn_tt::TtDevice) -> [Vec<f32>; 3] {
     let m = c.groups * c.t;
     let bias = Tensor::<TtBackend, 4>::zeros([1, c.kv, m, c.len], d);
-    let parts =
+    tt_tests::kept::again("partial attention", || {
         burn_tt::attention_partials(&c.q, &c.k, &c.v, &c.mask, &bias, None, c.scale(), c.lb, c.t)
-            .expect("the partials as one op");
-    parts.map(host)
+            .expect("the partials as one op")
+            .map(host)
+    })
 }
 
 /// The exact combine (`f64`) of the partials with block `skip` left out (`None`: every block), each

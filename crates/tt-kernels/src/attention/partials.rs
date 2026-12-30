@@ -4,7 +4,7 @@ use tt_isa::dm::{op, record, TILE_DATA};
 
 use super::kernels::kernels;
 use super::plan::{fits_with, kv_route, plan_slots, slot_at};
-use super::{shape_error, Softmax};
+use super::{shape_error, Operands, Softmax};
 use crate::matmul::{Fidelity, LiveRows};
 use crate::tensor::{block_ref, DramAlloc, DramTensor, Elem, Result, Step, TensorError, Work};
 
@@ -158,10 +158,7 @@ pub fn probe_partials_rounds(rounds: Option<usize>) {
 #[allow(clippy::too_many_arguments)]
 pub fn attention_partials(
     alloc: &mut DramAlloc,
-    q: &DramTensor,
-    k: &DramTensor,
-    v: &DramTensor,
-    mask: &DramTensor,
+    of: Operands<'_>,
     bias: &DramTensor,
     items: &[BlockItem],
     index: Option<(&DramTensor, usize)>,
@@ -172,6 +169,7 @@ pub fn attention_partials(
     fidelity: Fidelity,
     units: usize,
 ) -> Result<Work> {
+    let Operands { q, k, v, mask } = of;
     // A job a whole tile row: its rows on a tile in the queries, the bias, the mask and the result.
     let tiled = m == 32
         && t % 32 == 0

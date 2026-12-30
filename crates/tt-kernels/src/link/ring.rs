@@ -8,6 +8,7 @@ use tt_isa::eth::{mover, EthTile};
 use tt_isa::noc::{Noc0, NocCoord};
 
 use super::error::{LinkError, Result};
+use super::start::LinkEnd;
 use super::transfer::{
     check_credit_word, check_lengths, dest_words, signal_words, source_words, Dest, Doorbell,
     Signal, Source,
@@ -87,7 +88,7 @@ impl Mover {
     }
 
     /// Load `pages` into `dir`'s ring: the sender's TX entries on chip `s`
-    /// (`ds`), the receiver's RX entries on the other (`dr`). The ring's next
+    /// (`from`), the receiver's RX entries on the other (`to`). The ring's next
     /// page is the list's first, and page `k` after it is entry `k % len`,
     /// so a list that holds one replay's pages serves every replay unloaded.
     /// Page `k` goes once `doorbell` reaches `k + 1`. With `freed`, the
@@ -97,34 +98,18 @@ impl Mover {
     /// Only while the ring is idle: every page filled has been sent and
     /// written out, and the doorbell is not ahead of them. Every page and
     /// piece is checked here, so E1 is never handed one it would refuse.
-    #[allow(clippy::too_many_arguments)]
     pub fn load_ring<T: Transport, U: Transport>(
         &mut self,
-        ds: &mut Device<T>,
-        ws: &Window,
-        dr: &mut Device<U>,
-        wr: &Window,
-        dir: Dir,
-        doorbell: Doorbell,
-        freed: Option<(NocCoord<Noc0>, u32)>,
-        pages: &[RingPage],
-    ) -> Result<u32> {
-        self.load_ring_with(ds, ws, dr, wr, dir, doorbell, freed, pages)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn load_ring_with<T: Transport, U: Transport>(
-        &mut self,
-        ds: &mut Device<T>,
-        ws: &Window,
-        dr: &mut Device<U>,
-        wr: &Window,
+        from: LinkEnd<'_, T>,
+        to: LinkEnd<'_, U>,
         dir: Dir,
         doorbell: Doorbell,
         freed: Option<(NocCoord<Noc0>, u32)>,
         pages: &[RingPage],
     ) -> Result<u32> {
         use mover::ring as r;
+        let (ds, ws) = from;
+        let (dr, wr) = to;
         let g = self
             .ring
             .ok_or(LinkError::Invalid("this mover runs no ring"))?;
@@ -362,16 +347,15 @@ impl Mover {
     /// ring settled: its slots free, a reload allowed), reporting a mover
     /// error at either end, and [`LinkError::RingStalled`] with both ends'
     /// counts past the deadline.
-    #[allow(clippy::too_many_arguments)]
     pub fn wait_ring<T: Transport, U: Transport>(
         &self,
-        ds: &mut Device<T>,
-        ws: &Window,
-        dr: &mut Device<U>,
-        wr: &Window,
+        from: LinkEnd<'_, T>,
+        to: LinkEnd<'_, U>,
         dir: Dir,
         pages: u32,
     ) -> Result<()> {
+        let (ds, ws) = from;
+        let (dr, wr) = to;
         let (tx, _) = self.end(dir);
         let rx = match dir {
             Dir::AToB => self.link.b,

@@ -97,15 +97,7 @@ fn product<T: tt_device::Transport>(s: &mut Session<T>, k: usize, n: usize, stre
     s.set_streamed_k(streamed);
     let before = s.dataflow_stats().batches;
     let out = s
-        .matmul_dram(
-            &a,
-            false,
-            &b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            BUDGET,
-        )
+        .matmul_dram(&a, &b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
         .unwrap();
     s.download(&out).unwrap();
     let batches = s.dataflow_stats().batches - before;

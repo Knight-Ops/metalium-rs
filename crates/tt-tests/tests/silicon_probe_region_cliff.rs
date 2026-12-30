@@ -75,8 +75,7 @@ fn replay_us(s: &mut Card, trace: TraceId) -> f64 {
 }
 
 fn product(s: &mut Card, x: &DramTensor, w: &DramTensor) -> DramTensor {
-    s.matmul_dram(x, false, w, false, ROUTE, FIDELITY, BUDGET)
-        .unwrap()
+    s.matmul_dram(x, w, (ROUTE, FIDELITY), BUDGET).unwrap()
 }
 
 /// What one region gives a product: its time, its read entries a unit, its highest need, and the

@@ -101,39 +101,25 @@ impl<N: NocId> DataMover<N> {
         {
             d.write32(w, tile, mover.at(word), 0)?;
         }
+        let caps = crate::config::mover_caps();
         // B's own reads' cap: `TILE_IN_FLIGHT_CAP`, or `TT_IN_FLIGHT_CAP` (a development knob,
         // `docs/guide/matmul.md`: whether a lower cap evens the NoC's
         // service between units). NC's writes keep the tile cap.
         let cap = match mover.core {
-            tt_isa::tensix::Core::B => std::env::var("TT_IN_FLIGHT_CAP")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(dm::TILE_IN_FLIGHT_CAP),
+            tt_isa::tensix::Core::B => caps.in_flight,
             _ => dm::TILE_IN_FLIGHT_CAP,
         };
         d.write32(w, tile, mover.at(dm::IN_FLIGHT_CAP), cap)?;
         if mover.core == tt_isa::tensix::Core::B {
             // The prefetch reads' cap: `PREFETCH_CAP_DEFAULT`, or `TT_PREFETCH_CAP` (a development
             // knob, `docs/guide/matmul.md`; 0 is `TILE_IN_FLIGHT_CAP`).
-            let cap = std::env::var("TT_PREFETCH_CAP")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(dm::PREFETCH_CAP_DEFAULT);
+            let cap = caps.prefetch.unwrap_or(dm::PREFETCH_CAP_DEFAULT);
             d.write32(w, tile, mover.at(dm::PREFETCH_CAP), cap)?;
             // A weight stream's reads' cap: `STREAM_CAP_DEFAULT`, or `TT_STREAM_CAP` (a development
             // knob, `docs/guide/matmul.md`; 0 is `TILE_IN_FLIGHT_CAP`).
             // `TT_STREAM_CAP_BF16`, a BF16 weights' stream's (`dm::stream_caps`).
-            let env = |key: &str, default: u32| {
-                std::env::var(key)
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(default)
-            };
-            let caps = dm::stream_caps(
-                env("TT_STREAM_CAP", dm::STREAM_CAP_DEFAULT),
-                env("TT_STREAM_CAP_BF16", dm::STREAM_CAP_BF16_DEFAULT),
-            );
-            d.write32(w, tile, mover.at(dm::STREAM_CAP), caps)?;
+            let stream = dm::stream_caps(caps.stream, caps.stream_bf16);
+            d.write32(w, tile, mover.at(dm::STREAM_CAP), stream)?;
             // Split barriers (`dm::SPLIT_BARRIERS`, on by default); a session re-applies its own
             // setting.
             d.write32(

@@ -40,7 +40,7 @@ pub fn block_cache() -> Option<BlockCache> {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default(),
         path: d.path.clone(),
-        pinned: std::env::var_os("TT_BLOCK_CHOICES").is_some(),
+        pinned: crate::config::block_choices().is_some(),
         read: d.read,
         kept: d.kept,
     })
@@ -64,7 +64,7 @@ pub(super) fn disk_choices() -> std::sync::MutexGuard<'static, Option<DiskChoice
 /// anew: 3 of Qwen4's 18 one-row choices moved between two measurements by one build, runs
 /// `1796695350` and `1796695590`). A pinned file may be another build's; the startup report says so.
 pub fn use_block_cache(fingerprint: crate::cache::Fingerprint) -> Option<std::path::PathBuf> {
-    let path = match std::env::var_os("TT_BLOCK_CHOICES") {
+    let path = match crate::config::block_choices() {
         Some(pinned) => std::path::PathBuf::from(pinned),
         None => crate::cache::root()?
             .join("blocks")

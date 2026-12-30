@@ -1,22 +1,35 @@
 //! Inclusive scans down a matrix's rows.
 
-use std::sync::Arc;
-
 use tt_isa::dm::record;
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
 use super::work::{Step, Work};
 use super::DramTensor;
+use crate::code::Programs;
+use crate::memo::KeptPrograms;
+use crate::sfpu::kernel;
+use crate::sfpu::scan::ScanOp;
+
+/// The programs of a scan's `first` tile row, or of one that continues the row above, over one tile in
+/// the arena at `layout`.
+fn scan_programs(op: ScanOp, first: bool, layout: &kernel::Layout) -> Programs {
+    use kernel::Operands;
+    static KEPT: KeptPrograms<(ScanOp, bool), Programs> = KeptPrograms::new("scan programs");
+    KEPT.get_or_build((op, first), layout, |keep, &(op, first), layout| {
+        let operands = if first {
+            Operands::Unary
+        } else {
+            Operands::Binary
+        };
+        let math = crate::sfpu::scan::program(op, first);
+        keep.plain(kernel::roles(layout, operands, &math))
+    })
+}
 
 /// Inclusive scan down matrix rows. Each column tile is a job, so its
 /// continuations stay on one unit. A WAIT protects every prior-output reload.
-pub fn sfpu_scan(
-    alloc: &mut DramAlloc,
-    a: &DramTensor,
-    op: crate::sfpu::scan::ScanOp,
-) -> Result<Work> {
-    use crate::sfpu::{kernel, scan};
+pub fn sfpu_scan(alloc: &mut DramAlloc, a: &DramTensor, op: ScanOp) -> Result<Work> {
     use kernel::Operands;
     a.expect("a scan", op.elem())?;
     let [rt, ct] = a.grid();
@@ -24,16 +37,8 @@ pub fn sfpu_scan(
         kernel::plan_layout(1, Operands::Unary).map_err(|e| TensorError::Shape(e.to_string()))?;
     let next_layout =
         kernel::plan_layout(1, Operands::Binary).map_err(|e| TensorError::Shape(e.to_string()))?;
-    let first_roles = Arc::new(kernel::roles(
-        &first_layout,
-        Operands::Unary,
-        &scan::program(op, true),
-    ));
-    let next_roles = Arc::new(kernel::roles(
-        &next_layout,
-        Operands::Binary,
-        &scan::program(op, false),
-    ));
+    let first = scan_programs(op, true, &first_layout);
+    let next = scan_programs(op, false, &next_layout);
     let out = DramTensor::alloc_elem(alloc, a.rows, a.cols, op.elem())?;
     let read = |tensor: &DramTensor, tile: usize, at: u64| {
         vec![
@@ -57,17 +62,8 @@ pub fn sfpu_scan(
                 what: "scan gather",
                 entries: gather,
             });
-            steps.push(Step::Kernel {
-                roles: if r == 0 {
-                    first_roles.clone()
-                } else {
-                    next_roles.clone()
-                },
-                init: layout.init.clone(),
-                mop: Box::new([None; 3]),
-                loops: Default::default(),
-                half: None,
-            });
+            let programs = if r == 0 { &first } else { &next };
+            steps.push(Step::kernel(programs.clone(), layout.init.clone(), None));
             steps.push(Step::List {
                 what: "scan scatter",
                 entries: vec![

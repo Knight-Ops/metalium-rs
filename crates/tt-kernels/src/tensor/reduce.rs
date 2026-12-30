@@ -1,7 +1,5 @@
 //! Reductions over rows or columns, split and chunked where one run cannot hold them.
 
-use std::sync::Arc;
-
 use tt_isa::dm::{record, TILE_SLOT};
 
 use super::alloc::DramAlloc;
@@ -9,6 +7,9 @@ use super::error::{Result, TensorError};
 use super::programs::reduce_group;
 use super::work::{runs, Step, Work};
 use super::{DramTensor, Elem};
+use crate::code::Programs;
+use crate::memo::{KeptPrograms, MemoCache};
+use crate::sfpu::reduce::{ChunkLayout, LayoutKey};
 use crate::tile_op::distribute::Overlap;
 
 /// `a` reduced over `axis` by `op` on the SFPU (`crate::sfpu::reduce`):
@@ -80,7 +81,7 @@ pub fn reduce_split_partials(
     a: &DramTensor,
     op: crate::sfpu::reduce::ReduceOp,
 ) -> Result<Work> {
-    use crate::sfpu::reduce::{continuation_roles, plan_chunk_layout, Axis, ROW_CHUNK};
+    use crate::sfpu::reduce::{plan_chunk_layout, Axis, ROW_CHUNK};
     a.expect("a split reduction", op.elem())?;
     let [rt, ct] = a.grid();
     let chunks = ct.div_ceil(ROW_CHUNK);
@@ -92,8 +93,15 @@ pub fn reduce_split_partials(
         v => v as u32,
     };
     let code = |tiles: usize, valid: u32| {
-        let (roles, loops) = continuation_roles(&c, op, Axis::Cols, false, tiles, valid, false);
-        (Arc::new(roles), Arc::new(loops))
+        let chunk = Chunk {
+            op,
+            axis: Axis::Cols,
+            prior: false,
+            tiles,
+            valid,
+            last: false,
+        };
+        chunk_programs(&c, chunk)
     };
     let tail = code(last, valid);
     let whole = match (last, valid) {
@@ -105,7 +113,7 @@ pub fn reduce_split_partials(
     let mut jobs = Vec::with_capacity(rt * chunks);
     for row in 0..rt {
         for chunk in 0..chunks {
-            let (tiles, (roles, loops)) = match chunk + 1 == chunks {
+            let (tiles, programs) = match chunk + 1 == chunks {
                 true => (last, tail.clone()),
                 false => (ROW_CHUNK, whole.clone()),
             };
@@ -131,13 +139,7 @@ pub fn reduce_split_partials(
                         ra[1],
                     ],
                 },
-                Step::Kernel {
-                    roles,
-                    init: c.layout.init.clone(),
-                    mop: Box::new([None; 3]),
-                    loops,
-                    half: None,
-                },
+                Step::kernel(programs, c.layout.init.clone(), None),
                 Step::List {
                     what: "reduce partial scatter",
                     entries: vec![
@@ -159,9 +161,53 @@ pub fn reduce_split_partials(
     Ok(Work { out, jobs, desc })
 }
 
-/// Most output tiles one reduce run may take, from the slots the data arena
-/// (half of it, if `half`) holds and the role programs' length per output
-/// tile; `None` if not even one fits.
+/// What one chunk of a chunked reduction does ([`continuation_roles`]).
+///
+/// [`continuation_roles`]: crate::sfpu::reduce::continuation_roles
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Chunk {
+    pub op: crate::sfpu::reduce::ReduceOp,
+    pub axis: crate::sfpu::reduce::Axis,
+    /// It reloads the partial before it.
+    pub prior: bool,
+    pub tiles: usize,
+    /// Rows (or columns) of the last tile.
+    pub valid: u32,
+    /// It folds.
+    pub last: bool,
+}
+
+/// `chunk`'s programs over `c`.
+pub(crate) fn chunk_programs(c: &ChunkLayout, chunk: Chunk) -> Programs {
+    static KEPT: KeptPrograms<(LayoutKey, u64, Chunk), Programs> =
+        KeptPrograms::new("chunked reduction programs");
+    let key = (c.layout.key(), c.prior_at, chunk);
+    KEPT.get_or_build(key, c, |keep, &(_, _, chunk), c| {
+        let Chunk {
+            op,
+            axis,
+            prior,
+            tiles,
+            valid,
+            last,
+        } = chunk;
+        keep.programs(crate::sfpu::reduce::continuation_roles(
+            c, op, axis, prior, tiles, valid, last,
+        ))
+    })
+}
+
+/// The programs of `tiles` tiles of a long sum over rows, over `c`, the last with `valid` rows, after
+/// the sums before it when `prior`.
+fn long_sum_programs(c: &ChunkLayout, prior: bool, tiles: usize, valid: u32) -> Programs {
+    type Key = (LayoutKey, u64, bool, usize, u32);
+    static KEPT: KeptPrograms<Key, Programs> = KeptPrograms::new("long sum programs");
+    let key = (c.layout.key(), c.prior_at, prior, tiles, valid);
+    KEPT.get_or_build(key, c, |keep, &(_, _, prior, tiles, valid), c| {
+        keep.plain(crate::sfpu::reduce::chunk_roles(c, prior, tiles, valid))
+    })
+}
+
 /// An exact unary kind and its scalar's bits, applied to a reduction's result before its pack
 /// ([`sfpu_reduce_then`]).
 pub type ReduceThen = Option<(u32, u32)>;
@@ -215,7 +261,7 @@ pub fn sum_rows(
     units: usize,
     overlap: Overlap,
 ) -> Result<Work> {
-    use crate::sfpu::reduce::{chunk_roles, plan_chunk_layout, Axis, ReduceOp, ROW_CHUNK};
+    use crate::sfpu::reduce::{plan_chunk_layout, Axis, ReduceOp, ROW_CHUNK};
     a.expect("a sum over rows", Elem::F32)?;
     let [rt, ct] = a.grid();
     let valid = match (a.rows % 32) as u32 {
@@ -286,13 +332,8 @@ pub fn sum_rows(
                 what: "sum gather",
                 entries: gather,
             });
-            steps.push(Step::Kernel {
-                roles: Arc::new(chunk_roles(&c, i > 0, tiles, last_valid)),
-                init: c.layout.init.clone(),
-                mop: Box::new([None; 3]),
-                loops: Default::default(),
-                half: None,
-            });
+            let programs = long_sum_programs(&c, i > 0, tiles, last_valid);
+            steps.push(Step::kernel(programs, c.layout.init.clone(), None));
             steps.push(Step::List {
                 what: "sum scatter",
                 entries: vec![
@@ -327,17 +368,9 @@ pub fn sum_rows(
 fn chunk_group() -> Option<usize> {
     use crate::sfpu::reduce::{chunk_roles, plan_chunk_layout, ROW_CHUNK};
     // By the arena's end (`crate::l1::arena`).
-    static MEMO: std::sync::Mutex<std::collections::BTreeMap<u64, Option<usize>>> =
-        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    static MEMO: MemoCache<u64, Option<usize>> = MemoCache::new("long sum groups");
     let arena = crate::l1::arena();
-    if let Some(&g) = MEMO
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&arena.end)
-    {
-        return g;
-    }
-    let g = (|| {
+    MEMO.get_or_build(arena.end, || {
         let slots = (arena.len() / TILE_SLOT) as usize;
         let by_slots = slots / (ROW_CHUNK + 2);
         let lens = |n: usize| -> Option<[usize; 3]> {
@@ -358,9 +391,5 @@ fn chunk_group() -> Option<usize> {
             .min()
             .unwrap();
         Some(64.min(by_slots).min(by_program).max(1))
-    })();
-    MEMO.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(arena.end, g);
-    g
+    })
 }

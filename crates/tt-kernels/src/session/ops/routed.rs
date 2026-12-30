@@ -219,41 +219,27 @@ impl<T: Transport> Session<T> {
                 b.format()
             ))
         })?;
-        let fidelity = match fidelity {
-            Fidelity::HiFi4 if self.derived_fidelity => route.full_precision(),
-            other => other,
-        };
+        let fidelity = self.arithmetic(route, fidelity).fidelity;
         let units = self.units.len().max(1);
-        // The indices' slot, as a routed product's: the arena's last tile slot.
-        let end = crate::l1::arena().end;
-        let slot = (end - tt_isa::dm::TILE_SLOT) & !(tt_isa::dram::ALIGN - 1);
-        let arena_was = crate::l1::set_arena_end(slot);
-        let ring_was = (crate::l1::ring_end() > slot).then(|| crate::l1::set_ring_end(Some(slot)));
-        let work = self.dram_state().and_then(|d| {
-            tensor::matmul_grouped(
-                &mut d.alloc,
-                a,
-                b,
-                pid,
-                block,
-                mode,
-                route,
-                fidelity,
-                units,
-                slot,
-                out,
-                skip,
-                dense,
-            )
-        });
-        crate::l1::set_arena_end(arena_was);
-        if let Some(was) = ring_was {
-            crate::l1::set_ring_end(was);
-        }
-        let planned = crate::l1::take_planned();
-        crate::l1::note_planned(crate::l1::Planned {
-            top: planned.top.max(end),
-            need: planned.need + tt_isa::dm::TILE_SLOT,
+        // The indices' slot is the kept one, as a routed product's.
+        let (slot, work) = crate::l1::keeping_a_slot(|slot| {
+            self.dram_state().and_then(|d| {
+                tensor::matmul_grouped(
+                    &mut d.alloc,
+                    a,
+                    b,
+                    pid,
+                    block,
+                    mode,
+                    route,
+                    fidelity,
+                    units,
+                    slot,
+                    out,
+                    skip,
+                    dense,
+                )
+            })
         });
         Ok((work?, units, slot))
     }
@@ -291,10 +277,7 @@ impl<T: Transport> Session<T> {
                 b.format()
             ))
         })?;
-        let fidelity = match fidelity {
-            Fidelity::HiFi4 if self.derived_fidelity => route.full_precision(),
-            other => other,
-        };
+        let fidelity = self.arithmetic(route, fidelity).fidelity;
         if !matches!(
             route.packed_a(),
             None | Some(tt_isa::format::TileFormat::BF16)
@@ -336,72 +319,58 @@ impl<T: Transport> Session<T> {
                 })
                 .and_then(|work| self.execute_on(work, units, RESET_BUDGET))?,
         };
-        // The indices' slot: the arena's last tile slot, out of every layout the jobs plan.
-        let end = crate::l1::arena().end;
-        let slot = (end - tt_isa::dm::TILE_SLOT) & !(tt_isa::dram::ALIGN - 1);
-        let arena_was = crate::l1::set_arena_end(slot);
-        let ring_was = (crate::l1::ring_end() > slot).then(|| crate::l1::set_ring_end(Some(slot)));
-        let work = self.dram_state().and_then(|d| match (bs.len(), a.rows) {
-            // One product of one row as it always was.
-            (1, 1) => tensor::matmul_routed(
-                &mut d.alloc,
-                a,
-                &packed,
-                b,
-                ids,
-                [row, k],
-                block,
-                mode,
-                route,
-                fidelity,
-                units,
-                slot,
-                out,
-            )
-            .map(tensor::JoinedWork::of),
-            (1, _) => tensor::matmul_routed_rows(
-                &mut d.alloc,
-                a,
-                &packed,
-                b,
-                ids,
-                [row, k],
-                block,
-                mode,
-                route,
-                fidelity,
-                units,
-                slot,
-                out,
-            )
-            .map(tensor::JoinedWork::of),
-            _ => tensor::matmul_routed_joined(
-                &mut d.alloc,
-                a,
-                &packed,
-                bs,
-                ids,
-                [row, k],
-                block,
-                mode,
-                route,
-                fidelity,
-                units,
-                slot,
-                out,
-            ),
-        });
-        crate::l1::set_arena_end(arena_was);
-        if let Some(was) = ring_was {
-            crate::l1::set_ring_end(was);
-        }
-        // What the jobs' layouts planned (in the arena less the slot), and the slot above them: it
-        // reaches the arena's end, and needs one slot more than the layouts (it is placed from the
-        // arena's end, so an arena ending lower moves it with them).
-        let planned = crate::l1::take_planned();
-        crate::l1::note_planned(crate::l1::Planned {
-            top: planned.top.max(end),
-            need: planned.need + tt_isa::dm::TILE_SLOT,
+        // The kept slot is the indices'.
+        let (_, work) = crate::l1::keeping_a_slot(|slot| {
+            self.dram_state().and_then(|d| match (bs.len(), a.rows) {
+                // One product of one row as it always was.
+                (1, 1) => tensor::matmul_routed(
+                    &mut d.alloc,
+                    a,
+                    &packed,
+                    b,
+                    ids,
+                    [row, k],
+                    block,
+                    mode,
+                    route,
+                    fidelity,
+                    units,
+                    slot,
+                    out,
+                )
+                .map(tensor::JoinedWork::of),
+                (1, _) => tensor::matmul_routed_rows(
+                    &mut d.alloc,
+                    a,
+                    &packed,
+                    b,
+                    ids,
+                    [row, k],
+                    block,
+                    mode,
+                    route,
+                    fidelity,
+                    units,
+                    slot,
+                    out,
+                )
+                .map(tensor::JoinedWork::of),
+                _ => tensor::matmul_routed_joined(
+                    &mut d.alloc,
+                    a,
+                    &packed,
+                    bs,
+                    ids,
+                    [row, k],
+                    block,
+                    mode,
+                    route,
+                    fidelity,
+                    units,
+                    slot,
+                    out,
+                ),
+            })
         });
         let result = work.and_then(|work| {
             let tensor::JoinedWork { outs, jobs, desc } = work;

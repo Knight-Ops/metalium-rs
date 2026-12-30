@@ -18,6 +18,7 @@ use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem, Routed};
+use tt_tests::kept::runs_again;
 use tt_ttsim::fork_scope;
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
@@ -131,15 +132,7 @@ fn oracle<T: tt_device::Transport>(
         };
         let b = stored(s, &blk, dims, format);
         let c = s
-            .matmul_dram(
-                &page,
-                false,
-                &b,
-                false,
-                route(format),
-                Fidelity::HiFi4,
-                1 << 30,
-            )
+            .matmul_dram(&page, &b, (route(format), Fidelity::HiFi4), 1 << 30)
             .unwrap();
         out.extend(s.download(&c).unwrap());
         for t in [page, b, c] {
@@ -172,9 +165,10 @@ fn check_shape(mode: Routed, format: TileFormat, pid: &[u32], [block, k, n]: [us
         let at = s.upload(&a, pages * 32, acols).unwrap();
         let wt = stored(s, &w, [wr, wc], format);
         let ids = s.upload_bits(&pid, pages, 1, Elem::I32).unwrap();
-        let got = s
-            .matmul_grouped(&at, &wt, &ids, block, mode, Fidelity::HiFi4, Elem::F32)
-            .unwrap();
+        let got = runs_again(s, "a grouped product", |s| {
+            s.matmul_grouped(&at, &wt, &ids, block, mode, Fidelity::HiFi4, Elem::F32)
+                .unwrap()
+        });
         let got = s.download(&got).unwrap();
         let want = oracle(s, &a, acols, &w, [wr, wc], &pid, block, mode, format);
         assert_eq!(

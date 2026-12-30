@@ -35,6 +35,7 @@ use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{BlockStream, DramTensor, Pad, Reuse};
 use tt_kernels::tile_op::reuse;
 use tt_tests::harness::BUDGET;
@@ -122,7 +123,12 @@ fn product<T: tt_device::Transport>(
     s.set_operand_reuse(reuse_).unwrap();
     let before = reuse::copies();
     let out = s
-        .matmul_dram(a, at, b, bt, SrcRoute::Tf32FromFp32, fidelity, BUDGET * 40)
+        .matmul_dram(
+            Operand::new(a, at),
+            Operand::new(b, bt),
+            (SrcRoute::Tf32FromFp32, fidelity),
+            BUDGET * 40,
+        )
         .unwrap();
     let v = s.download(&out).unwrap();
     s.free(out).unwrap();
@@ -251,11 +257,8 @@ fn a_planned_capture_shares_and_leaves_the_session_sharing() {
         let y = s
             .matmul_dram(
                 &e,
-                false,
                 b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 BUDGET * 40,
             )
             .unwrap();
@@ -332,11 +335,8 @@ fn a_shared_product_refused_on_one_unit_queues_nothing() {
         let kept = s
             .matmul_dram(
                 &a,
-                false,
                 &b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 BUDGET * 40,
             )
             .unwrap();
@@ -352,11 +352,8 @@ fn a_shared_product_refused_on_one_unit_queues_nothing() {
         s.begin_trace().unwrap();
         let refused = s.matmul_dram(
             &a,
-            false,
             &b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
+            (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
             BUDGET * 40,
         );
         let ended = s.end_trace();
@@ -425,11 +422,8 @@ fn replays(reuse_: Reuse) {
         let c = s
             .matmul_dram(
                 &a,
-                false,
                 &b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 BUDGET * 40,
             )
             .unwrap();
@@ -516,11 +510,8 @@ fn a_stalled_shared_product_leaves_the_session_usable() {
         let stalled = s
             .matmul_dram(
                 &a,
-                false,
                 &b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 BUDGET * 40,
             )
             .and_then(|out| s.sync().map(|_| out));
@@ -558,11 +549,8 @@ fn a_stalled_shared_product_then_an_upload() {
         let stalled = s
             .matmul_dram(
                 &a,
-                false,
                 &b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 BUDGET * 40,
             )
             .and_then(|out| s.sync().map(|_| out));
@@ -627,11 +615,8 @@ fn every_tile_h1_product_is_the_unshared_one() {
         let before = reuse::copies();
         let out = s.matmul_dram(
             &a,
-            false,
             &b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
+            (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
             BUDGET * 40,
         );
         eprintln!(
@@ -784,11 +769,8 @@ fn thin_case(
         let c = s
             .matmul_dram(
                 &a,
-                false,
                 &b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 BUDGET * 40,
             )
             .unwrap();
@@ -965,11 +947,8 @@ fn thin_block_case(
         let c = s
             .matmul_dram(
                 &a,
-                false,
                 &b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 BUDGET * 40,
             )
             .unwrap();

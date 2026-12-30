@@ -24,12 +24,10 @@
 //! the parts of a row are this module's ([`part_tiles`], a function of the shape alone), and a BF16
 //! result is rounded to nearest with ties away from zero. [`reference`] predicts every bit.
 
-use std::sync::Arc;
-
 use tt_isa::dm::{op, record, TILE_SLOT};
-use tt_isa::isa::Instruction;
 
-use crate::code::Code;
+use crate::code::{Code, Programs};
+use crate::memo::KeptPrograms;
 use crate::sfpu::kernel::{self as sk, Formats, Input, Operands, Out};
 use crate::sfpu::norm;
 use crate::tensor::{self, DramAlloc, DramTensor, Elem, Job, Result, Step, TensorError, Work};
@@ -43,7 +41,8 @@ mod tests;
 use boundary::deal;
 pub(crate) use boundary::{linked, Linked, Stream};
 pub use boundary::{linked_ops, probe_misroute};
-use programs::{add_code, hold_code, inverse_code, scale_code, squares_code, sum_code};
+use programs::{add_code, hold_code, scale_code, squares_code, sum_code};
+pub(crate) use programs::{inverse_code, inverse_code_halves, HALF_ROWS};
 
 /// `Dst` rows of a run's sum of squares and of the tile it keeps: no operand is unpacked there.
 const SQUARES: u32 = 320;
@@ -191,8 +190,29 @@ pub fn squares_cols(rows: usize, cols: usize) -> usize {
     32 * (cols / 32).div_ceil(part_tiles(rows, cols))
 }
 
-/// A pass's role programs and their repeats, as a kernel step holds them.
-type Made = (Arc<[Vec<Instruction>; 3]>, Arc<[Vec<crate::code::Loop>; 3]>);
+/// The programs of `pass` over a run of `tiles` tiles at `layout`, for the first `rows` rows of each. A
+/// few rows' groups are written out, and can outgrow a program's slot: then the whole tile's, which
+/// compute each row the same way. `None` where those do too.
+fn pass_programs(
+    pass: Pass,
+    tiles: usize,
+    rows: u32,
+    layout: &sk::Layout,
+    formats: Formats,
+) -> Option<Programs> {
+    type Key = (Pass, usize, u32, sk::LayoutKey, Formats);
+    static KEPT: KeptPrograms<Key, Option<Programs>> = KeptPrograms::new("stream pass programs");
+    let key = (pass, tiles, rows, layout.key(), formats);
+    KEPT.get_or_build(key, layout, |keep, k, layout| {
+        let &(pass, tiles, rows, _, formats) = k;
+        let math = pass.math(tiles, rows);
+        match sk::roles_staged(layout, pass.operands(), &math, formats) {
+            Some(roles) => Some(keep.programs(roles)),
+            None if rows < 32 => pass_programs(pass, tiles, 32, layout, formats),
+            None => None,
+        }
+    })
+}
 
 /// A list's entries.
 type Entries = Vec<[u32; 8]>;
@@ -258,7 +278,8 @@ fn over(alloc: &mut DramAlloc, x: &Over<'_>) -> Result<Work> {
     let (runs, parts) = runs(rows, cols);
     let rt = rows.div_ceil(32);
     // A program a length of run and rows held: four at most.
-    let mut made: std::collections::BTreeMap<(usize, u32), (Made, sk::Layout)> = Default::default();
+    let mut made: std::collections::BTreeMap<(usize, u32), (Programs, sk::Layout)> =
+        Default::default();
     let out = DramTensor::alloc_elem(alloc, rows, cols, elem)?;
     let result: Result<Vec<Job>> = (|| {
         let mut jobs: Vec<Job> = Vec::with_capacity(runs.len());
@@ -267,17 +288,11 @@ fn over(alloc: &mut DramAlloc, x: &Over<'_>) -> Result<Work> {
             if let std::collections::btree_map::Entry::Vacant(e) = made.entry((tiles, live)) {
                 let layout = sk::plan_layout(head + tiles + tail, operands)
                     .map_err(|e| error(e.to_string()))?;
-                // A few rows' groups are written out, and can outgrow a program's slot: then the
-                // whole tile's, which compute each row the same way.
-                let (roles, loops) = [live, 32]
-                    .into_iter()
-                    .find_map(|r| {
-                        sk::roles_staged(&layout, operands, &x.pass.math(tiles, r), formats)
-                    })
+                let programs = pass_programs(x.pass, tiles, live, &layout, formats)
                     .ok_or_else(|| error(format!("{} of {tiles} tiles has no program", x.what)))?;
-                e.insert(((Arc::new(roles), Arc::new(loops)), layout));
+                e.insert((programs, layout));
             }
-            let ((roles, loops), layout) = &made[&(tiles, live)];
+            let (programs, layout) = &made[&(tiles, live)];
             let run = |t: &DramTensor, op: u32, at: usize, n: usize, slot: u64| {
                 let r = t.tensor_ref().encode();
                 let ct = match op {
@@ -327,13 +342,7 @@ fn over(alloc: &mut DramAlloc, x: &Over<'_>) -> Result<Work> {
                     what: "stream gather",
                     entries: reads,
                 },
-                Step::Kernel {
-                    roles: roles.clone(),
-                    init: layout.init.clone(),
-                    mop: Box::new([None; 3]),
-                    loops: loops.clone(),
-                    half: None,
-                },
+                Step::kernel(programs.clone(), layout.init.clone(), None),
                 Step::List {
                     what: "stream scatter",
                     entries: writes,
@@ -434,9 +443,9 @@ pub fn inverse(alloc: &mut DramAlloc, squares: &DramTensor, cols: usize, eps: f3
     let [rt, parts] = squares.grid();
     let out = DramTensor::alloc_elem(alloc, squares.rows, 32, Elem::F32)?;
     let runs: Vec<[usize; 3]> = (0..rt).map(|row| [row, row * parts, parts]).collect();
-    let jobs = tensor::statistic_jobs(squares, &out, &runs, |tiles, rows| {
-        inverse_code(tiles, cols, eps, rows)
-    })?;
+    let eps = eps.into();
+    let of = tensor::StatisticOf::InverseOfParts { cols, eps };
+    let jobs = tensor::statistic_jobs(squares, &out, &runs, of)?;
     let desc = crate::graph::OpDesc::new("stream inverse rms", [squares], [&out]);
     Ok(Work { out, jobs, desc })
 }

@@ -97,16 +97,8 @@ fn forward<T: tt_device::Transport>(
     x: &DramTensor,
 ) -> DramTensor {
     let mm = |s: &mut Session<T>, a: &DramTensor, b: &DramTensor| {
-        s.matmul_dram(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            1 << 40,
-        )
-        .unwrap()
+        s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
+            .unwrap()
     };
     let ew = |s: &mut Session<T>, kind, scalar, a: &DramTensor| {
         s.eltwise(
@@ -335,16 +327,8 @@ fn forward_wide_first<T: tt_device::Transport>(
     x: &DramTensor,
 ) -> DramTensor {
     let mm = |s: &mut Session<T>, a: &DramTensor, b: &DramTensor| {
-        s.matmul_dram(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            1 << 40,
-        )
-        .unwrap()
+        s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
+            .unwrap()
     };
     let ew = |s: &mut Session<T>, kind, scalar, a: &DramTensor| {
         s.eltwise(
@@ -570,16 +554,8 @@ fn a_bf16_rows_products_read_their_b_under_the_ops_before_it() {
             .collect();
         let forward = |s: &mut Session<_>| {
             let mm = |s: &mut Session<_>, a: &DramTensor, b: &DramTensor| {
-                s.matmul_dram(
-                    a,
-                    false,
-                    b,
-                    false,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
-                    1 << 40,
-                )
-                .unwrap()
+                s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
+                    .unwrap()
             };
             let ew = |s: &mut Session<_>, kind, scalar, a: &DramTensor| {
                 s.eltwise(

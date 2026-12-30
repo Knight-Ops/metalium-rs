@@ -189,7 +189,9 @@ fn device(
         t.set_pad(Pad::Undefined);
     }
     let pads = [tx.pad(), ts.pad(), tw.pad()];
-    let out = s.causal_conv(&tx, &ts, &tw, d, epilogue).unwrap();
+    let out = tt_tests::kept::runs_again(s, "a causal convolution", |s| {
+        s.causal_conv(&tx, &ts, &tw, d, epilogue).unwrap()
+    });
     // Undefined wherever a tile holds padding (a tensor of whole tiles has none to claim).
     let ragged = t % 32 != 0 || c % 32 != 0;
     assert_eq!(out.pad(), if ragged { Pad::Undefined } else { Pad::Zero });

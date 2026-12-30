@@ -92,36 +92,31 @@ fn the_probe_deals_the_in_span_columns_over_the_prefetching_units_too() {
         let a = DramTensor::alloc(&mut alloc, 1, k).unwrap();
         let b = DramTensor::alloc(&mut alloc, k, n).unwrap();
         let p = DramTensor::alloc(&mut alloc, k / 32, 32).unwrap();
-        let (work, dealt) = super::matmul_dram_prefetching(
+        let (work, dealt) = super::matmul_dram(
             &mut alloc,
-            &a,
-            false,
-            &b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            units,
-            false,
-            false,
-            None,
-            super::Reads {
-                thin: true,
-                resident_a: true,
-                unpack_b: false,
-                packed_a: Some(&p),
-                stacked_a: None,
-                stream_k: false,
-                stream_prefetch: false,
-                prefetch_units: [usize::MAX; 2],
-                block_stream: super::BlockStream::Off,
-                reuse: super::Reuse::Off,
-                out: crate::matmul::Out::Fp32,
+            super::Product::new(&a, &b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4)),
+            super::ProductJobs {
+                prefetch: &prefetch,
+                spread,
+                busy: &busy,
+                deal,
+                ..super::ProductJobs::on(
+                    units,
+                    super::Reads {
+                        thin: true,
+                        resident_a: true,
+                        unpack_b: false,
+                        packed_a: Some(&p),
+                        stacked_a: None,
+                        stream_k: false,
+                        stream_prefetch: false,
+                        prefetch_units: [usize::MAX; 2],
+                        block_stream: super::BlockStream::Off,
+                        reuse: super::Reuse::Off,
+                        out: crate::matmul::Out::Fp32,
+                    },
+                )
             },
-            &prefetch,
-            spread,
-            &busy,
-            &[],
-            deal,
         )
         .unwrap();
         assert_eq!(dealt, Some(spread));

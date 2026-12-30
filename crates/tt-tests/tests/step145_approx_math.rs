@@ -572,11 +572,8 @@ fn ragged_approx_outputs_into_reduction_and_matmul() {
             let m = s
                 .matmul_dram(
                     &y,
-                    false,
                     &w,
-                    false,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                     tt_tests::harness::BUDGET,
                 )
                 .unwrap();
@@ -585,11 +582,8 @@ fn ragged_approx_outputs_into_reduction_and_matmul() {
             let m2 = s
                 .matmul_dram(
                     &clean,
-                    false,
                     &w,
-                    false,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                     tt_tests::harness::BUDGET,
                 )
                 .unwrap();

@@ -19,6 +19,7 @@ use tt_device::Window;
 use tt_isa::dm::{face_index, TILE_DATA, TILE_SLOT};
 use tt_kernels::matmul::{set_trim_rows, Fidelity, LiveRows, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Pad};
 use tt_tests::backend::GATE_TILE;
 use tt_tests::harness::BUDGET;
@@ -215,7 +216,7 @@ fn a_last_tile_row_computes_only_its_rows() {
             s.set_matmul_k_block_limit(k_block.and_then(std::num::NonZeroUsize::new));
             let product = |s: &mut Session<_>, trim: bool| {
                 set_trim_rows(trim);
-                let out = s.matmul_dram(&a, false, &b, b_t, ROUTE, fidelity, BUDGET);
+                let out = s.matmul_dram(&a, Operand::new(&b, b_t), (ROUTE, fidelity), BUDGET);
                 set_trim_rows(true);
                 out.unwrap_or_else(|e| panic!("{label}: {e}"))
             };
@@ -274,14 +275,11 @@ fn a_bf16_product_computes_only_its_rows() {
                         a.clone(),
                         tt_kernels::tensor::Pad::Zero,
                     ),
-                    false,
                     &tt_kernels::tensor::DramTensor::from_bf16(
                         b.clone(),
                         tt_kernels::tensor::Pad::Zero,
                     ),
-                    false,
-                    tt_kernels::matmul::SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    (tt_kernels::matmul::SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                     BUDGET,
                 );
                 set_trim_rows(true);

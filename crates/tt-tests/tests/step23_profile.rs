@@ -121,11 +121,8 @@ fn a_profile_brackets_every_entry_and_accounts_for_streaming_roles() {
         let prod = s
             .matmul_dram(
                 &a,
-                false,
                 &b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 tt_tests::harness::BUDGET,
             )
             .unwrap();

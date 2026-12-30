@@ -78,11 +78,8 @@ fn product<T: tt_device::Transport>(s: &mut Session<T>, k: usize) -> u64 {
     let out = s
         .matmul_dram(
             &a,
-            false,
             &b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
+            (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
             BUDGET * 40,
         )
         .unwrap();
@@ -236,11 +233,8 @@ fn the_pipeline_detail_tells_the_senders() {
         let out = s
             .matmul_dram(
                 &a,
-                false,
                 &b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 BUDGET * 40,
             )
             .unwrap();

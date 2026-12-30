@@ -98,22 +98,18 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
 - **Scope:** done but for typed ARC telemetry tags and message codes (`telemetry.rs`, `arc_msg.rs`): their constants are `tt_isa::arc`'s.
 - **Gate:** `cargo test -p tt-device -p tt-kmd -p tt-layout`, clippy clean. `tt-device/tests/allocations.rs` holds register and memory accesses to zero heap allocations, `tests/wire_sequence.rs` to their order on the bus.
 
-### `W1.D` — `tt-kernels` additive primitives (config, errors, `MemoCache`, `IntervalFreeList`)
-- **Owned files:** NEW `crates/tt-kernels/src/{config.rs,memo.rs,free_list.rs,error.rs,parallel.rs}` plus standalone `crates/tt-kernels/src/{kind.rs,prng.rs,scratch.rs,l1.rs}` (`lib.rs` exports wired at Barrier 1).
+### `W1.D` — `tt-kernels` shared argument types: what is left
 - **Scope:**
-  - `KernelConfig`: parse and validate all 49 `TT_*` env vars once at startup without panicking (replacing inconsistent `!= "0"` / `== "1"` / panicking parsers).
-  - `MemoCache<K, V>`: one type for the 25+ `OnceLock<Mutex<HashMap<K, V>>>` caches, which counts its entries and is unbounded unless given a bound. Log the counts of a long serving run first: only a cache that keeps growing gets one.
-  - `IntervalFreeList`: coalescing `BTreeMap<u64, u64>` allocator replacing 3 copies (`tensor/alloc.rs`, `program_cache/allocator.rs`, `scratch.rs`).
-  - Errors: a common `KernelError` only for what several modules return alike. An enum of one subject stays with its module; of the 26+ `Result<_, String>`, type those a caller matches on.
-  - `parallel::par_map`: shared scoped thread mapper replacing 4 ad-hoc `thread::scope` helpers.
-  - Shared argument types, used by every workstream that shortens a signature: how a product runs (`route`, `fidelity`,
-    `budget` or `units`, `block`), an operand with its transpose flag (`a` with `a_transposed`), and attention's operands
-    (`q`, `k`, `v`, `mask`). 34 functions take two or more `bool`s and 40 three or more numbers of one type, which a caller
-    can swap unseen: do those first.
-  - `prng.rs`: `PrngMode` enum replacing 7 raw `u32` constants.
-  - `scratch.rs`: delegate to `IntervalFreeList`.
-  - `l1.rs`: document/audit `thread_local!` state, retire or gate unused `Requirements::fuse`, and replace library `panic!` calls (`L411,423,811`) with `Result`.
-- **Gate:** Unit tests for `KernelConfig`, `MemoCache` counting and its optional bound, `IntervalFreeList` coalescing, and `l1`.
+  - The shared argument types are there: `tensor::{Operand, Product, ProductJobs}`, `matmul::{Arithmetic, KernelForm}`,
+    `attention::{Operands, Rows}`, `link::LinkEnd`. 81 functions outside `sfpu/` still ask for more than seven
+    arguments. The owner of each file moves them: `route` with `fidelity` becomes an `Arithmetic`, a tensor with its
+    transpose flag an `Operand`, and the routed and grouped products (`tensor/matmul_dram/{routed,grouped}.rs`), which
+    repeat twelve arguments six times, a struct of what is asked.
+  - Two argument lists stay for `burn-tt`'s card server, until it takes the types: `Session::attention_rows_with` and
+    `Session::matmul_dram_as`. `prng::role::UNIT` too.
+  - Print `memo::counts()` with `TT_HOST_TIMES` at the end of a serving run. Those of kernel
+    programs have a bound (`memo::MOST`); another gets one only if it keeps growing.
+- **Gate:** `cargo test -p tt-kernels`, clippy clean.
 
 ### `W1.E` — `xtask`: what other work's files still do by themselves
 - **Owned files:** `xtask/src/ship.rs`, `xtask/src/quality/**`.
@@ -138,7 +134,7 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
   - **Perf fix:** refactor `replay_inner` (`session/replay.rs`) to borrow `&self.traces` disjointly from `&mut self.units`/`&mut self.dev`, eliminating **~123 heap allocations per token replay** (`ut.calls.clone()` loop); direct-index `HostTimes::add` by `stage as usize`.
   - Introduce active-unit typestate replacing ~100+ `resident`/`mover`/`capture`/`staging` `.unwrap()`/`.expect()` calls; replace nested `Result<Result<f64, String>, TensorError>` with `MeasurementOutcome`; fix poison-panicking `PROGRAM_METER`/`OP_PROGRAMS` locks.
   - Migrate 24 `env::var` reads to `KernelConfig`; gate 52 `probe_*` fault injectors behind `#[cfg(any(test, feature = "test-probes"))]`.
-  - Replace 43 `too_many_arguments` with `*Params` structs; break up `matmul_dram_inner` (530L), `store_trace` (357L), `end_trace_inner` (353L), `enqueue_work_inner` (344L), and `Session::open` (320L).
+  - Replace 43 `too_many_arguments` with `*Params` structs; break up `store_trace` (357L), `end_trace_inner` (353L), `enqueue_work_inner` (344L), and `Session::open` (320L).
 - **Gate:** Byte-identical `TT_PROBE_TRACE_DIGEST=1`, `cargo test -p tt-kernels`, silicon decode bench confirming reduced replay host time.
 
 ### `W2.B` — `tensor/`: `DramTensor` encapsulation & cache cleanup
@@ -146,8 +142,8 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 - **Scope:**
   - Encapsulate `DramTensor` fields (`rows`, `cols`, `elem`, `placement`) behind accessors + validated constructors and add RAII `ScopedDramTensor` guard.
   - Adopt `free_list::IntervalFreeList`, `memo::MemoCache` (replacing 5 unbounded caches), and `KernelConfig` (removing panics on `TT_OPERAND_REUSE`/`TT_MATMUL_BLOCK`).
-  - Introduce `MatmulPrefetchSpec`/`RowStatSpec` removing 22 `too_many_arguments` (including 18-param `matmul_dram_prefetching_into` and its 4-`bool` soup).
-  - Split `softmax_short_rows` (`softmax_short.rs`, 369L), `row_statistic_apply_from` (`row_normalize.rs`, 364L), `gather_rows` (`gather.rs`, 336L), and `matmul_dram_prefetching_into` (`matmul_dram.rs`, 330L).
+  - Introduce `MatmulPrefetchSpec`/`RowStatSpec` removing 22 `too_many_arguments`.
+  - Split `softmax_short_rows` (`softmax_short.rs`, 369L), `row_statistic_apply_from` (`row_normalize.rs`, 364L), `gather_rows` (`gather.rs`, 336L), and `matmul_dram` (`matmul_dram.rs`, 316L).
   - Gate 18 `PROBE_*` statics behind `test-probes`; wrap global `MEASURED`/`DISK` condvar state (`matmul_dram/{measured,thin,choices_file}.rs`) in `BlockChoiceStore`.
 - **Gate:** `cargo test -p tt-kernels` + byte-identical `TT_PROBE_TRACE_DIGEST=1`.
 
@@ -155,7 +151,6 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 - **Owned files:** `crates/tt-kernels/src/sfpu/**`.
 - **Scope:**
   - Outside `sfpu/` an operation is still a `u32`: `tensor::Eltwise`, `tensor/padding.rs` (`zero_at_zero` and `produces`, both with a wildcard) and burn-tt. Move them to `sfpu::op_kind::SfpuOp`, then drop the `u32` functions of `sfpu/ops.rs` and `sfpu/ops/dispatch.rs`, which only convert.
-  - Adopt `MemoCache` in `chain.rs` and `sort.rs`.
   - The gates' negative controls in `sfpu/solve.rs` and `sfpu/reduce/math.rs` (`probe_*`) are `thread_local!` flags a gate sets around a `Session` call: pass them down with the typed probes of `W2.E`.
 - **Gate:** `cargo test -p tt-kernels` + SFPU simulator gates.
 
@@ -175,7 +170,7 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
   - Unify the duplicated `Slots`/`plan_slots`/`fits`/`deal`/`kv_route` of `attention/plan.rs`, `attention_bounded.rs`, `attention_bounded/shape.rs` and `chosen_attention.rs`, and the 8 `shape_error`/`error`, which differ in their prefix.
   - The split is in: `attention/{probe,plan,kernels,rows,partials,online}.rs`, `attention_bounded/{exp,shape,roles,share,merge,reference}.rs`, `delta_blocks/{raw,raw_kernels,split}.rs`, `hyper_fused/{norm_kernels,stream_norm,read_mix}.rs`, `index/{pick,select,dense,scatter}.rs`, `sandwich/{programs,boundary,reference}.rs`. The other owned files do one job each and stay whole.
   - Decompose `moe_grouped_fused` (704L, 18 params), `build_kernels` (613L), `block_roles` (461L), `attention_rows_into` (456L, 16 params), `attention_partials` (393L, 14 params), `stream_norm` (334L), `hyper_read_mix` (328L), `attention_bounded` (286L, 14 params), `attention_online` (284L), and `delta_blocks_split` (261L).
-  - Replace all `too_many_arguments`/`type_complexity` allows and 3-`bool` `mix_accum_roles` with typed `*Spec` structs; replace raw `u8`/`u32` probe bitmasks and 6 global caches with typed probes and `MemoCache`.
+  - Replace all `too_many_arguments`/`type_complexity` allows and 3-`bool` `mix_accum_roles` with typed `*Spec` structs; replace raw `u8`/`u32` probe bitmasks with typed probes.
 - **Gate:** `cargo test -p tt-kernels` + attention/MoE/delta simulator gates.
 
 ### `W2.F` — Compiler, graph, residency, barriers & program cache

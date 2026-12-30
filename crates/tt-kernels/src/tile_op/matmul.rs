@@ -12,7 +12,7 @@ use tt_isa::dm::{TILE_DATA, TILE_SLOT};
 use tt_isa::format::TileFormat;
 
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use super::{
     allocate, Access, At, Blocks, Chunk, Cols, Combine, Dim, Iter, Layout, Microkernel,
@@ -349,7 +349,7 @@ impl Microkernel for Mma {
     }
 
     fn needs(&self, at: &At<'_>) -> Result<Arc<Requirements>> {
-        static MEMO: allocate::Declared<Shape> = OnceLock::new();
+        static MEMO: allocate::Declared<Shape> = allocate::Declared::new("matmul requirements");
         let At::Block(chunk) = at else {
             return Err(at.refused());
         };
@@ -369,19 +369,21 @@ impl Microkernel for Mma {
                 Shape::Stream(*kq, tensor::packed_a_slots(self.kt), self.route.b_slot())
             }
         };
-        Ok(allocate::declared(&MEMO, shape, || match shape {
-            Shape::BlockStream(tiles, slots, b_top) => {
-                matmul::block_stream_requirements(tiles, slots, b_top)
-            }
-            Shape::Slots(tiles, a_slots, top_b, slots) => {
-                matmul::matmul_requirements_placed(tiles, a_slots, top_b, slots).req
-            }
-            Shape::KBlock(count, a_slots, slots) => {
-                matmul::k_block_requirements(count, a_slots, slots)
-            }
-            Shape::Stream(kq, a_slots, b_slot) => {
-                matmul::k_stream_requirements(kq, a_slots, b_slot)
-            }
+        Ok(MEMO.get_or_build(shape, || {
+            Arc::new(match shape {
+                Shape::BlockStream(tiles, slots, b_top) => {
+                    matmul::block_stream_requirements(tiles, slots, b_top)
+                }
+                Shape::Slots(tiles, a_slots, top_b, slots) => {
+                    matmul::matmul_requirements_placed(tiles, a_slots, top_b, slots).req
+                }
+                Shape::KBlock(count, a_slots, slots) => {
+                    matmul::k_block_requirements(count, a_slots, slots)
+                }
+                Shape::Stream(kq, a_slots, b_slot) => {
+                    matmul::k_stream_requirements(kq, a_slots, b_slot)
+                }
+            })
         }))
     }
 
@@ -404,16 +406,24 @@ impl Microkernel for Mma {
             true => self.out,
             false => matmul::Out::Fp32,
         };
-        let (route, fidelity, unpack_b) = (self.route, self.fidelity, self.unpack_b);
-        let code = |a_at, b_at, out, init, roles, loops, prior, resident, mop| RunCode {
+        let route = self.route;
+        let how = matmul::Arithmetic {
+            route,
+            fidelity: self.fidelity,
+        };
+        let form = matmul::KernelForm {
+            b_transposed: self.unpack_b,
+            live,
+            out,
+        };
+        let code = |a_at, b_at, out, init, programs, prior, resident, mop| RunCode {
             operands: [Some(a_at), Some(b_at), None],
             prior,
             out,
             stride: TILE_SLOT,
             resident,
             init,
-            roles,
-            loops,
+            programs,
             mop,
         };
         match &self.schedule {
@@ -427,17 +437,8 @@ impl Microkernel for Mma {
                 let (chunk, _) = layout.chunk(c, tiles);
                 // The `Dst` pass: the block row's subblocks, half-sync (`tile_op::dst`).
                 let dst = matmul::dst_row_plan(cols);
-                let (roles, loops, held) = matmul::block_stream_programs(
-                    &layout,
-                    c,
-                    tiles,
-                    route,
-                    fidelity,
-                    unpack_b,
-                    live,
-                    dst.as_ref(),
-                    out,
-                );
+                let (programs, held) =
+                    matmul::block_stream_programs(&layout, c, tiles, how, form, dst.as_ref());
                 let init = match held {
                     Some(plan) => matmul::subblock_init(&layout.init, layout.sems, plan),
                     None => layout.init.clone(),
@@ -447,8 +448,7 @@ impl Microkernel for Mma {
                     chunk.b_at,
                     layout.out_slot(c % 2, cols, 0, 0) + TILE_DATA,
                     init,
-                    roles,
-                    loops,
+                    programs,
                     None,
                     None,
                     [None; 3],
@@ -512,31 +512,9 @@ impl Microkernel for Mma {
                     | if self.b_by_column { 0x100 } else { 0 }
                     | runs.map_or(0, |n| 0x200 | (n as u32) << 12)
                     | if rows { 0x400 } else { 0 };
-                let pack = self.pack;
-                let (roles, mop) = matmul::kernel_programs(
-                    tiles,
-                    variant,
-                    route,
-                    fidelity,
-                    sems,
-                    *allow_mop,
-                    unpack_b,
-                    live,
-                    out,
-                    || {
-                        matmul::matmul_kernel_as(
-                            &outputs,
-                            sems,
-                            route.src_formats(),
-                            fidelity,
-                            *allow_mop,
-                            unpack_b,
-                            live,
-                            out,
-                            pack,
-                        )
-                    },
-                );
+                let over = matmul::KernelOver::Slots(&outputs, self.pack);
+                let (programs, mop) =
+                    matmul::kernel_programs(tiles, variant, how, sems, *allow_mop, form, over);
                 // Only the datums go back: the packer writes nothing else, and the unpacker skips
                 // the header whatever it holds (`step18_dram_matmul`). The outputs sit one slot
                 // apart from the first (`matmul::slots_layout`).
@@ -545,17 +523,7 @@ impl Microkernel for Mma {
                     .iter()
                     .enumerate()
                     .all(|(k, o)| o.out == out + k as u64 * TILE_SLOT));
-                Ok(code(
-                    a_at,
-                    b_at,
-                    out,
-                    init,
-                    roles,
-                    Default::default(),
-                    None,
-                    None,
-                    mop,
-                ))
+                Ok(code(a_at, b_at, out, init, programs, None, None, mop))
             }
             Schedule::KBlocks { .. } => {
                 let (layout, reload) = matmul::k_block_placed(count, self.k_block_slot_sizes(), l1);
@@ -572,38 +540,16 @@ impl Microkernel for Mma {
                     false => layout,
                 };
                 let variant = if c > 0 { 0x81 } else { 0x80 } | if self.packed { 0x40 } else { 0 };
-                let (roles, _) = matmul::kernel_programs(
-                    [1, count, 1],
-                    variant,
-                    route,
-                    fidelity,
-                    layout.sems,
-                    false,
-                    unpack_b,
-                    live,
-                    out,
-                    || {
-                        (
-                            matmul::k_block_kernel(
-                                &layout,
-                                (c > 0).then_some(reload),
-                                route,
-                                fidelity,
-                                unpack_b,
-                                live,
-                                out,
-                            ),
-                            [None; 3],
-                        )
-                    },
-                );
+                let over = matmul::KernelOver::KBlock(&layout, (c > 0).then_some(reload));
+                let (sems, tiles) = (layout.sems, [1, count, 1]);
+                let (programs, _) =
+                    matmul::kernel_programs(tiles, variant, how, sems, false, form, over);
                 Ok(code(
                     layout.a_at,
                     layout.b_at,
                     layout.outputs[0].out,
                     layout.init,
-                    roles,
-                    Default::default(),
+                    programs,
                     Some(reload.prior),
                     None,
                     [None; 3],
@@ -615,32 +561,16 @@ impl Microkernel for Mma {
                 // The programs name this chunk's `K` range in the packed `A`, its half and the
                 // layout `A`'s slots fix.
                 let variant = 0x1_0000 | (tensor::packed_a_slots(self.kt) as u32) << 8 | c as u32;
-                let (roles, _) = matmul::kernel_programs(
-                    [1, count, 1],
-                    variant,
-                    route,
-                    fidelity,
-                    chunk.sems,
-                    false,
-                    unpack_b,
-                    live,
-                    out,
-                    || {
-                        (
-                            matmul::k_block_kernel(
-                                &chunk, reload, route, fidelity, unpack_b, live, out,
-                            ),
-                            [None; 3],
-                        )
-                    },
-                );
+                let over = matmul::KernelOver::KBlock(&chunk, reload);
+                let (sems, tiles) = (chunk.sems, [1, count, 1]);
+                let (programs, _) =
+                    matmul::kernel_programs(tiles, variant, how, sems, false, form, over);
                 Ok(code(
                     chunk.a_at,
                     chunk.b_at,
                     chunk.outputs[0].out,
                     chunk.init.clone(),
-                    roles,
-                    Default::default(),
+                    programs,
                     None,
                     // The packed `A` holds every term, read once a unit.
                     Some((0..self.kt, layout.a_at)),

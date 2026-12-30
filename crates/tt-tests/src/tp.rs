@@ -213,11 +213,8 @@ fn split_products<T: Transport>(
         mesh.card(c)
             .matmul_dram_into(
                 &a[c],
-                false,
                 &halves[c],
-                false,
-                ROUTE,
-                Fidelity::HiFi4,
+                (ROUTE, Fidelity::HiFi4),
                 BUDGET,
                 &g.views[c][c],
             )
@@ -407,7 +404,7 @@ pub fn a_traced_chain_of_gathers_replays_lagged<T: Transport>(
             let a = s.upload(&fractions(7, 64 * 1024), 64, 1024).unwrap();
             let b = s.upload(&fractions(8, 1024 * 256), 1024, 256).unwrap();
             let p = s
-                .matmul_dram(&a, false, &b, false, ROUTE, Fidelity::HiFi4, BUDGET)
+                .matmul_dram(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET)
                 .unwrap();
             (c, [a, b, p])
         });

@@ -25,6 +25,7 @@ use tt_isa::dm::TILE_SLOT;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, Spread, StreamOrder, TileChoice};
 use tt_kernels::tensor::DramTensor;
+use tt_kernels::tensor::Operand;
 use tt_tests::backend::device_index;
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
@@ -99,15 +100,7 @@ fn decode_products_against_their_weight_stream() {
             REPS - 1
         );
         let product = |s: &mut Card, x: &DramTensor, w: &DramTensor| {
-            s.matmul_dram(
-                x,
-                false,
-                w,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
-                BUDGET,
-            )
+            s.matmul_dram(x, w, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
             .unwrap()
         };
         for (name, k, n) in [
@@ -204,7 +197,7 @@ fn decode_products_with_their_weights_stored_transposed() {
             s.tiles().len()
         );
         let product = |s: &mut Card, x: &DramTensor, w: &DramTensor, t: bool| {
-            s.matmul_dram(x, false, w, t, SrcRoute::Tf32FromFp32, Fidelity::HiFi4, BUDGET)
+            s.matmul_dram(x, Operand::new(w, t), (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
                 .unwrap()
         };
         for (name, k, n) in [

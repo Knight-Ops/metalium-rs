@@ -91,14 +91,8 @@ impl<T: Transport> Session<T> {
                 down.format()
             ))
         })?;
-        let fidelity_gu = match fidelity {
-            Fidelity::HiFi4 if self.derived_fidelity => route_gu.full_precision(),
-            other => other,
-        };
-        let fidelity_down = match fidelity {
-            Fidelity::HiFi4 if self.derived_fidelity => route_down.full_precision(),
-            other => other,
-        };
+        let fidelity_gu = self.arithmetic(route_gu, fidelity).fidelity;
+        let fidelity_down = self.arithmetic(route_down, fidelity).fidelity;
         let units = self.units.len().max(1);
         let how = self.rows_write();
         let tensor::Work { out: c, jobs, desc } = self.dram_state().and_then(|d| {
@@ -207,10 +201,7 @@ impl<T: Transport> Session<T> {
                     w_up.format()
                 ))
             })?;
-        let fidelity = match fidelity {
-            Fidelity::HiFi4 if self.derived_fidelity => route.full_precision(),
-            other => other,
-        };
+        let fidelity = self.arithmetic(route, fidelity).fidelity;
         let units = self.units.len().max(1);
         let crate::hyper_fused::ReadMixWork { out, jobs, desc } =
             self.dram_state().and_then(|d| {

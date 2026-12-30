@@ -241,9 +241,9 @@ are scheduled in [code-quality.md](code-quality.md).
 - [ ] `Session`'s fields (over 100, `session.rs`) grouped as its modules under `session/` use them.
 - [ ] One matmul entry through `TileOp`: retire `matmul_on`'s host-staged path. Port `rms_norm`, `rope`, `argmax` and
   `gather_rows` as they are touched.
-- [ ] One typed configuration: every `TT_*` value validated the same way, process-wide switches moved into the session.
-- [ ] `l1::Requirements::fuse` has no production caller. `tt-mnist` ships and depends on burn-flex: decide whether it
-  may.
+- [ ] One typed configuration for every crate, as `tt_kernels::config` is for its own; its process-wide switches moved into
+  the session.
+- [ ] `tt-mnist` ships and depends on burn-flex: decide whether it may.
 - [ ] Typed errors for the `unwrap`s under `crates/tt-kernels/src/session/`.
 - [ ] Doc comments attached to the wrong item in `inkling.rs`, `inkling/{moe,tests}.rs`, `moe.rs`,
   `qwen35/norm.rs` and `qwen4/model/loader.rs`.
@@ -253,7 +253,7 @@ are scheduled in [code-quality.md](code-quality.md).
 - [ ] `cargo xtask parity`: both stacks on one card, one table.
 - [ ] The profile mode: refused on a mesh; prefill chunks replay too few times to be covered whole; a profile does not
   say which commit, card and settings it was run with.
-- [ ] Plans that predict time better: matrix products beyond `matmul_dram_inner`, and the changes in `plan-misses.tsv`.
+- [ ] Plans that predict time better: matrix products beyond `Session::matmul_dram`, and the changes in `plan-misses.tsv`.
 - [ ] The profile mode's three stamps in a row checked for the timestamper's repeats and drops.
 - [ ] BAR4 mapped lazily (`Kmd::open`): about 0.6 s of every process that opens a card.
 - [ ] A target directory a feature set, so that `--profile` does not rebuild everything; weights loaded once a session.

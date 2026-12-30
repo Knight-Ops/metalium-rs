@@ -32,8 +32,6 @@
 //! crate, so a gate predicts the result exactly from their models (`step397_attention_bounded`).
 //! The caller answers for the bound: [`MAX_SCORE`], and at least one key seen by every row.
 
-use std::sync::Arc;
-
 use tt_isa::dm::{record, TILE_SLOT};
 
 use crate::matmul::Fidelity;
@@ -55,7 +53,7 @@ mod tests;
 
 pub use exp::{exp_code, exp_on, ExpOn, EXP_ERROR, EXP_FLOOR};
 pub use merge::{attention_bounded_divide, attention_bounded_merge};
-use roles::{binary_with, block_roles};
+use roles::{binary_with, block_programs, BlockOf};
 pub use shape::{fits, shape, shape_of_rows, shortened};
 use shape::{kv_route, plan};
 pub use share::{copies, probe_copies, CopyFault};
@@ -429,29 +427,25 @@ pub fn attention_bounded(
     let eye = segments.iter().any(|s| bias_of(s) == Bias::Each);
     OPS[on as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut kernels = std::collections::HashMap::new();
-    let mut kernel = |nt: usize, first: bool, bias: Bias, half: usize| -> Result<Step> {
-        if let Some(k) = kernels.get(&(nt, first, bias, half)) {
+    let mut kernel = |keys: usize, first: bool, bias: Bias, half: usize| -> Result<Step> {
+        if let Some(k) = kernels.get(&(keys, first, bias, half)) {
             return Ok(Step::clone(k));
         }
-        let (roles, loops) = block_roles(
-            &at,
-            half,
-            [g, kt, nt, dvt],
+        let block = BlockOf {
+            tiles: [kt, nt, dvt],
+            g,
             route,
-            fidelity,
-            scale,
+            keys,
+            half,
             first,
             bias,
+            fidelity,
             on,
-        )?;
-        let step = Step::Kernel {
-            roles: Arc::new(roles),
-            init: at.init.clone(),
-            mop: Box::new([None; 3]),
-            loops: Arc::new(loops),
-            half: pipelined.then_some(half as u8),
+            scale: scale.into(),
         };
-        kernels.insert((nt, first, bias, half), step.clone());
+        let programs = block_programs(block, &at)?;
+        let step = Step::kernel(programs, at.init.clone(), pipelined.then_some(half as u8));
+        kernels.insert((keys, first, bias, half), step.clone());
         Ok(step)
     };
     // `O / L`, into the slots `P` leaves.
@@ -588,11 +582,8 @@ pub fn attention_bounded(
                             }
                         }
                         _ => {
-                            let mut divide = divide.clone();
-                            if let Step::Kernel { half, .. } = &mut divide {
-                                *half = pipelined.then_some(halves[n][nb] as u8);
-                            }
-                            steps.push(divide);
+                            let half = pipelined.then_some(halves[n][nb] as u8);
+                            steps.push(divide.clone().in_half(half));
                             for (i, &r) in chain.o.iter().enumerate() {
                                 let slot = at.p + (i * dvt) as u64 * TILE_SLOT;
                                 writes.extend(row_run(&out, r, dvt, slot, true)?);

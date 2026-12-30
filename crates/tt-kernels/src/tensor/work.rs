@@ -1,13 +1,11 @@
 //! What a builder returns: an op's jobs and their steps ([`Work`], [`Job`], [`Step`]), and the
 //! helpers that deal them out.
 
-use std::sync::Arc;
-
 use tt_isa::dm::TILE_SLOT;
-use tt_isa::isa::Instruction;
 
 use super::error::{Result, TensorError};
 use super::DramTensor;
+use crate::code::Programs;
 use crate::matmul::{self, Fidelity, SrcRoute, Staging};
 
 /// One step of a [`Job`], run on one tile.
@@ -22,20 +20,17 @@ pub enum Step {
         what: &'static str,
         entries: Vec<[u32; 8]>,
     },
-    /// A kernel on the tile's resident roles: its three role programs, run
+    /// A kernel on the tile's resident roles: its three role programs and their block repeats, run
     /// concurrently, and the semaphores its plan gave it as a run initialises
     /// them (`crate::l1::Plan::semaphore_init`). It must leave every one where
     /// it started (`Kernel::restores_semaphores`), since the mover runs it
     /// back to back with no setup between runs.
     Kernel {
-        roles: Arc<[Vec<Instruction>; 3]>,
+        programs: Programs,
         init: Vec<crate::runtime::SemaphoreInit>,
         /// Each role's MOP Expander configuration (`runtime::Kernel::mop`):
         /// the kernels of one list share it, so a list ends where it changes.
         mop: Box<[Option<tt_isa::frontend::mop::MopConfig>; 3]>,
-        /// Each role's block repeats (`runtime::Kernel::loops`): shared by a
-        /// list's kernels as `mop` is, since the table is a descriptor word.
-        loops: Arc<[Vec<crate::code::Loop>; 3]>,
         /// Which half of a double-buffered pair this kernel's block is staged
         /// in (`matmul::Staging::SlotsHalf`), if it is: the session may then
         /// overlap the moves of a unit's next and last blocks with it
@@ -56,6 +51,34 @@ pub enum Step {
         depth: u16,
         batches: Vec<TransferBatch>,
     },
+}
+
+impl Step {
+    /// `programs` as a kernel started from `init`, with no `MOP` configured: one of its own, or staged
+    /// in `half` of a double-buffered pair.
+    pub(crate) fn kernel(
+        programs: Programs,
+        init: Vec<crate::runtime::SemaphoreInit>,
+        half: Option<u8>,
+    ) -> Step {
+        Step::Kernel {
+            programs,
+            init,
+            mop: Box::new([None; 3]),
+            half,
+        }
+    }
+
+    /// This kernel, its block staged in `half` ([`Step::Kernel::half`]).
+    pub(crate) fn in_half(mut self, to: impl Into<Option<u8>>) -> Step {
+        match &mut self {
+            Step::Kernel { half, .. } => *half = to.into(),
+            Step::List { .. } | Step::Transfer { .. } => {
+                panic!("only a kernel is staged in a half")
+            }
+        }
+        self
+    }
 }
 
 /// One credit of a [`Step::Transfer`]: the entries B runs to fill its slots

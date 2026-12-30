@@ -21,6 +21,7 @@ use tt_kernels::delta_blocks::{fits_raw, probe_delta_split, probe_delta_wy_raw};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_models::qwen35::delta_wy_wide;
+use tt_tests::kept::runs_again;
 use tt_ttsim::fork_scope;
 
 #[cfg(not(feature = "silicon"))]
@@ -201,8 +202,8 @@ fn check_raw_vs_unfused(
         let bd = up(sess, &b_d, t, vh);
 
         probe_delta_wy_raw(skip_decay);
-        let (raw_out_d, raw_s_d) = sess
-            .delta_blocks_raw_with(
+        let (raw_out_d, raw_s_d) = runs_again(sess, label, |s| {
+            s.delta_blocks_raw_with(
                 [&sd, &qd, &kd_t, &vd_t, &gd, &bd],
                 None,
                 [kh, vh, kd, vd],
@@ -210,7 +211,8 @@ fn check_raw_vs_unfused(
                 Fidelity::HiFi4,
                 1 << 40,
             )
-            .unwrap();
+            .unwrap()
+        });
         probe_delta_wy_raw(false);
         let raw_out = sess.download(&raw_out_d).unwrap();
         let raw_s = sess.download(&raw_s_d.unwrap()).unwrap();
@@ -222,8 +224,8 @@ fn check_raw_vs_unfused(
         let kdt_d = up(sess, &kdt_v, vh * nb * kd, 32);
         let gam_d = up(sess, &gam_v, vh * t, 1);
         let a_d = up(sess, &a_v, vh * t, 32);
-        let (unf_out_d, unf_s_d) = sess
-            .delta_blocks_with(
+        let (unf_out_d, unf_s_d) = runs_again(sess, label, |s| {
+            s.delta_blocks_with(
                 [&sd, &rw_d, &ru_d, &qg_d, &p_d, &kdt_d, &gam_d, &a_d],
                 None,
                 &items,
@@ -233,7 +235,8 @@ fn check_raw_vs_unfused(
                 Fidelity::HiFi4,
                 1 << 40,
             )
-            .unwrap();
+            .unwrap()
+        });
         let unf_out_hm = sess.download(&unf_out_d).unwrap();
         let unf_s = sess.download(&unf_s_d.unwrap()).unwrap();
 
@@ -402,6 +405,14 @@ fn check_split(dims: [usize; 5], pad_from: usize, units: usize, skip_decay: bool
                 "{label}: two stages, replayed"
             );
         }
+        runs_again(s, label, |s| {
+            probe_delta_split(Some(true));
+            let of = [&up[0], q, k, v, g, beta];
+            let how = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
+            let y = s.delta_blocks_raw_with(of, None, [kh, vh, kd, vd], how.0, how.1, 1 << 40);
+            probe_delta_split(None);
+            y.unwrap()
+        });
     });
 }
 

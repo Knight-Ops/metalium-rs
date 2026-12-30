@@ -1,8 +1,8 @@
 //! The dependencies between a capture's ops, and the class of each barrier.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::parallel::{par_map, par_queue, par_shares, threads_for, OPS_A_THREAD};
 use crate::trace::Capture;
 
 use super::access::Access;
@@ -19,30 +19,6 @@ struct DepEdge {
     unit: u16,
     peer: u16,
     dep_op: u32,
-}
-
-/// `f` over `items`, in order, on up to the host's threads, each a contiguous share.
-pub(crate) fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(items.len() / 64)
-        .max(1);
-    if threads == 1 {
-        return items.iter().map(&f).collect();
-    }
-    let f = &f;
-    std::thread::scope(|scope| {
-        let shares: Vec<_> = (0..threads)
-            .map(|t| {
-                let share = &items[t * items.len() / threads..(t + 1) * items.len() / threads];
-                scope.spawn(move || share.iter().map(f).collect::<Vec<R>>())
-            })
-            .collect();
-        shares
-            .into_iter()
-            .flat_map(|h| h.join().expect("a footprint thread"))
-            .collect()
-    })
 }
 
 /// Walk all bucketed accesses of one active space `bucket` in `(op, unit)` order and return its
@@ -112,7 +88,7 @@ pub(crate) fn analyse(
     // Each (op, unit)'s footprint: each op's read-only over the capture, so in parallel.
     let pairs: Vec<crate::trace::CallIndex> =
         c.units.iter().map(crate::trace::CallIndex::of).collect();
-    let found = parallel_map(&c.ops, |rec| {
+    let found = par_map(&c.ops, threads_for(c.ops.len(), OPS_A_THREAD), |rec| {
         footprint(c, rec, &pairs, coords, check_declared, in_l1)
     });
     let mut feet: Vec<BTreeMap<u16, Vec<Access>>> = Vec::with_capacity(c.ops.len());
@@ -184,29 +160,9 @@ pub(crate) fn analyse(
                 }
                 local
             };
-        let bucket_threads = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(feet.len() / 64)
-            .max(1);
-        let chunks: Vec<Vec<Vec<SpaceAccess>>> = if bucket_threads == 1 {
-            vec![bucket_chunk(0, &feet)]
-        } else {
-            std::thread::scope(|scope| {
-                let bucket_chunk = &bucket_chunk;
-                let handles: Vec<_> = (0..bucket_threads)
-                    .map(|t| {
-                        let start = t * feet.len() / bucket_threads;
-                        let end = (t + 1) * feet.len() / bucket_threads;
-                        let share = &feet[start..end];
-                        scope.spawn(move || bucket_chunk(start, share))
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("a bucketing thread"))
-                    .collect()
-            })
-        };
+        let chunks = par_shares(feet.len(), threads_for(feet.len(), OPS_A_THREAD), |share| {
+            bucket_chunk(share.start, &feet[share])
+        });
         let mut counts: Vec<(usize, usize)> = (0..n_buckets)
             .filter_map(|b| {
                 let count: usize = chunks.iter().map(|c| c[b].len()).sum();
@@ -220,54 +176,13 @@ pub(crate) fn analyse(
         let walk_threads = if total_accesses < 512 || counts.len() <= 1 {
             1
         } else {
-            std::thread::available_parallelism()
-                .map_or(1, |n| n.get())
-                .min(counts.len())
-                .max(1)
+            threads_for(counts.len(), 1)
         };
-        if walk_threads == 1 {
-            counts
-                .into_iter()
-                .filter_map(|(b, _)| {
-                    let edges = walk_space(&tracked[active_spaces[b]], &chunks, b);
-                    (!edges.is_empty()).then_some(edges)
-                })
-                .collect()
-        } else {
-            let next = AtomicUsize::new(0);
-            let order: Vec<usize> = counts.into_iter().map(|(b, _)| b).collect();
-            let tracked_ref = &tracked;
-            let active_ref = &active_spaces;
-            let chunks_ref = &chunks;
-            let order_ref = &order;
-            let next_ref = &next;
-            let per_thread: Vec<Vec<Vec<DepEdge>>> = std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..walk_threads)
-                    .map(|_| {
-                        scope.spawn(move || {
-                            let mut out = Vec::new();
-                            loop {
-                                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                                if idx >= order_ref.len() {
-                                    break;
-                                }
-                                let b = order_ref[idx];
-                                let edges = walk_space(&tracked_ref[active_ref[b]], chunks_ref, b);
-                                if !edges.is_empty() {
-                                    out.push(edges);
-                                }
-                            }
-                            out
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("a dependency thread"))
-                    .collect()
-            });
-            per_thread.into_iter().flatten().collect()
-        }
+        let mut edges = par_queue(&counts, walk_threads, |&(b, _)| {
+            walk_space(&tracked[active_spaces[b]], &chunks, b)
+        });
+        edges.retain(|e| !e.is_empty());
+        edges
     };
     // The latest op each unit ran so far (`NONE`: none): what "everything" means for an unplaced
     // move.
@@ -465,25 +380,6 @@ pub(super) fn unread(feet: &[BTreeMap<u16, Vec<Access>>]) -> Vec<BTreeMap<u16, b
         out
     };
     let n = feet.len();
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |t| t.get())
-        .min(n / 64)
-        .max(1);
-    if threads == 1 {
-        return run_range(0..n);
-    }
-    std::thread::scope(|scope| {
-        let run_range = &run_range;
-        let shares: Vec<_> = (0..threads)
-            .map(|t| {
-                let start = t * n / threads;
-                let end = (t + 1) * n / threads;
-                scope.spawn(move || run_range(start..end))
-            })
-            .collect();
-        shares
-            .into_iter()
-            .flat_map(|h| h.join().expect("an unread thread"))
-            .collect()
-    })
+    let shares = par_shares(n, threads_for(n, OPS_A_THREAD), run_range);
+    shares.into_iter().flatten().collect()
 }

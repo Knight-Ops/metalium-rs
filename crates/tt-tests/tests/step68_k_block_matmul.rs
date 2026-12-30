@@ -1,6 +1,7 @@
 //! K blocking continues the same Matrix Unit product sequence.
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::tensor::Operand;
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
 #[cfg(not(feature = "silicon"))]
@@ -65,29 +66,13 @@ fn forced_k_blocks_match_unsplit_for_ragged_products_and_fidelities() {
             let a = s.upload(&values(m * k, 1), m, k).unwrap();
             let b = s.upload(&values(k * n, 11), k, n).unwrap();
             let baseline = s
-                .matmul_dram(
-                    &a,
-                    false,
-                    &b,
-                    false,
-                    SrcRoute::Tf32FromFp32,
-                    fidelity,
-                    BUDGET * 20,
-                )
+                .matmul_dram(&a, &b, (SrcRoute::Tf32FromFp32, fidelity), BUDGET * 20)
                 .unwrap();
             let want = s.download(&baseline).unwrap();
             for block in [1, 2, 3] {
                 s.set_matmul_k_block_limit(std::num::NonZeroUsize::new(block));
                 let out = s
-                    .matmul_dram(
-                        &a,
-                        false,
-                        &b,
-                        false,
-                        SrcRoute::Tf32FromFp32,
-                        fidelity,
-                        BUDGET * 20,
-                    )
+                    .matmul_dram(&a, &b, (SrcRoute::Tf32FromFp32, fidelity), BUDGET * 20)
                     .unwrap();
                 same(&s.download(&out).unwrap(), &want);
                 s.free(out).unwrap();
@@ -116,11 +101,8 @@ fn large_k_and_batched_products_are_native() {
         let out = s
             .matmul_dram(
                 &a,
-                false,
                 &b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 BUDGET * 40,
             )
             .unwrap();
@@ -189,12 +171,9 @@ fn transposed_k_blocks_and_special_values_match_unsplit() {
                 let b = s.upload(&bv, br, bc).unwrap();
                 let plain = s
                     .matmul_dram(
-                        &a,
-                        flags[0],
-                        &b,
-                        flags[1],
-                        route,
-                        Fidelity::HiFi4,
+                        Operand::new(&a, flags[0]),
+                        Operand::new(&b, flags[1]),
+                        (route, Fidelity::HiFi4),
                         BUDGET * 20,
                     )
                     .unwrap();
@@ -202,12 +181,9 @@ fn transposed_k_blocks_and_special_values_match_unsplit() {
                 s.set_matmul_k_block_limit(std::num::NonZeroUsize::new(1));
                 let blocked = s
                     .matmul_dram(
-                        &a,
-                        flags[0],
-                        &b,
-                        flags[1],
-                        route,
-                        Fidelity::HiFi4,
+                        Operand::new(&a, flags[0]),
+                        Operand::new(&b, flags[1]),
+                        (route, Fidelity::HiFi4),
                         BUDGET * 20,
                     )
                     .unwrap();
@@ -232,11 +208,8 @@ fn continuation_traces_replay_changed_inputs_and_hold_freed_operands() {
         let out = s
             .matmul_dram(
                 &a,
-                false,
                 &b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 BUDGET * 20,
             )
             .unwrap();
@@ -250,11 +223,8 @@ fn continuation_traces_replay_changed_inputs_and_hold_freed_operands() {
             let fresh = s
                 .matmul_dram(
                     &a,
-                    false,
                     &b,
-                    false,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                     BUDGET * 20,
                 )
                 .unwrap();
@@ -333,11 +303,8 @@ fn underflow_keeps_the_unsplit_matrix_unit_behavior() {
         let plain = s
             .matmul_dram(
                 &a,
-                false,
                 &b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 BUDGET * 20,
             )
             .unwrap();
@@ -353,11 +320,8 @@ fn underflow_keeps_the_unsplit_matrix_unit_behavior() {
         let blocked = s
             .matmul_dram(
                 &a,
-                false,
                 &b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 BUDGET * 20,
             )
             .unwrap();

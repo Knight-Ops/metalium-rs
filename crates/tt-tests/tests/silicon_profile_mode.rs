@@ -685,11 +685,8 @@ fn measured_auto_us(
     let out = s
         .matmul_dram(
             a,
-            false,
             b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
+            (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
             tt_tests::harness::BUDGET * 40,
         )
         .unwrap();
@@ -777,11 +774,8 @@ fn a_streamed_pairs_batches_keep_the_credit_protocols_order() {
         let out = s
             .matmul_dram(
                 &a,
-                false,
                 &b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 tt_tests::harness::BUDGET * 40,
             )
             .unwrap();

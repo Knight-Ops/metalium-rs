@@ -34,6 +34,7 @@ use super::op_kind::SfpuOp;
 use super::ops::{self, Accuracy, Broadcast, Facts, RowLimit, Sig};
 use super::{Format, LReg, Program, Scope};
 use crate::code::Code;
+use crate::memo::MemoCache;
 use crate::tensor::Elem;
 
 /// The first chain kind; [`CAPACITY`] ids from it.
@@ -446,18 +447,8 @@ pub fn fits(kind: u32, rows: u32) -> bool {
 /// [`fits`] with the second operand broadcast as `bcast`; memoised (a kind's programs are fixed
 /// once it is interned, and building its roles is the cost).
 pub fn fits_as(kind: u32, rows: u32, bcast: Broadcast) -> bool {
-    type Memo = Mutex<HashMap<(u32, u32, Broadcast), bool>>;
-    static MEMO: OnceLock<Memo> = OnceLock::new();
-    let memo = MEMO.get_or_init(Default::default);
-    let key = (kind, rows, bcast);
-    if let Some(&f) = memo.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
-        return f;
-    }
-    let f = fits_built(kind, rows, bcast);
-    memo.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(key, f);
-    f
+    static FITS: MemoCache<(u32, u32, Broadcast), bool> = MemoCache::new("SFPU kinds that fit");
+    FITS.get_or_build((kind, rows, bcast), || fits_built(kind, rows, bcast))
 }
 
 fn fits_built(kind: u32, rows: u32, bcast: Broadcast) -> bool {

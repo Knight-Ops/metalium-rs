@@ -224,7 +224,7 @@ mod mover {
             let l = first_link(a, b);
             let wa = a.alloc_window(WindowKind::TwoMib).unwrap();
             let wb = b.alloc_window(WindowKind::TwoMib).unwrap();
-            let mut m = Mover::start(a, &wa, b, &wb, l, tt_firmware_images::ETH_E1).unwrap();
+            let mut m = Mover::start((a, &wa), (b, &wb), l, tt_firmware_images::ETH_E1).unwrap();
             for (i, dir) in [Dir::AToB, Dir::BToA, Dir::AToB].into_iter().enumerate() {
                 let data = pattern(0x50 + i as u8).repeat(32); // 128 KiB, a whole transfer
                 let (s, ws, r, wr) = match dir {
@@ -259,7 +259,7 @@ mod mover {
             a.write_fenced(&wa, src, 0x8_0000, &data).unwrap();
             b.write_fenced(&wb, dst, 0x9_0000, &vec![0xEE; LEN + 256])
                 .unwrap();
-            let mut m = Mover::start(a, &wa, b, &wb, l, tt_firmware_images::ETH_E1).unwrap();
+            let mut m = Mover::start((a, &wa), (b, &wb), l, tt_firmware_images::ETH_E1).unwrap();
             let t0 = Instant::now();
             m.send(
                 a,
@@ -289,7 +289,7 @@ mod mover {
             let l = first_link(a, b);
             let wa = a.alloc_window(WindowKind::TwoMib).unwrap();
             let wb = b.alloc_window(WindowKind::TwoMib).unwrap();
-            let mut m = Mover::start(a, &wa, b, &wb, l, tt_firmware_images::ETH_E1).unwrap();
+            let mut m = Mover::start((a, &wa), (b, &wb), l, tt_firmware_images::ETH_E1).unwrap();
             b.park_e1(&wb, l.b).unwrap();
             m.stage(a, &wa, Dir::AToB, &pattern(5)[..256]).unwrap();
             match m.send(a, &wa, Dir::AToB, Source::Staged, Dest::Landed, 256) {

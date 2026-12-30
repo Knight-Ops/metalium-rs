@@ -296,24 +296,18 @@ fn bf16_mnist_matmul() {
                                 ba.clone(),
                                 tt_kernels::tensor::Pad::Zero,
                             ),
-                            false,
                             &tt_kernels::tensor::DramTensor::from_bf16(
                                 bb.clone(),
                                 tt_kernels::tensor::Pad::Zero,
                             ),
-                            false,
-                            tt_kernels::matmul::SrcRoute::Tf32FromFp32,
-                            Fidelity::HiFi4,
+                            (tt_kernels::matmul::SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                             40_000_000,
                         )
                     } else {
                         s.matmul_dram(
                             &fa,
-                            false,
                             &fb,
-                            false,
-                            SrcRoute::Tf32FromFp32,
-                            Fidelity::HiFi4,
+                            (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                             40_000_000,
                         )
                     }
@@ -425,7 +419,7 @@ fn workflow_ops() {
                     format!("matmul {m}x{k}x{n} {fname}"),
                     Box::new(move |s| {
                         let o = s
-                            .matmul_dram(&a, false, &b, false, SrcRoute::Tf32FromFp32, fid, 400_000)
+                            .matmul_dram(&a, &b, (SrcRoute::Tf32FromFp32, fid), 400_000)
                             .unwrap_or_else(|e| panic!("{e}"));
                         s.sync().unwrap();
                         s.free(o).unwrap();
@@ -558,16 +552,8 @@ fn queue_steady_state() {
             let mut outs = Vec::new();
             for _ in 0..count {
                 outs.push(
-                    s.matmul_dram(
-                        &a,
-                        false,
-                        &b,
-                        false,
-                        SrcRoute::Tf32FromFp32,
-                        Fidelity::HiFi4,
-                        400_000,
-                    )
-                    .unwrap_or_else(|e| panic!("{e}")),
+                    s.matmul_dram(&a, &b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 400_000)
+                        .unwrap_or_else(|e| panic!("{e}")),
                 );
             }
             s.sync().unwrap();
@@ -691,15 +677,7 @@ fn matmul_pipeline_sweep() {
                     sweep_arm(&mut s, on);
                     let run = |s: &mut Session<tt_kmd::Kmd>| {
                         let o = s
-                            .matmul_dram(
-                                &a,
-                                false,
-                                &b,
-                                false,
-                                SrcRoute::Tf32FromFp32,
-                                Fidelity::HiFi4,
-                                BUDGET,
-                            )
+                            .matmul_dram(&a, &b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
                             .unwrap_or_else(|e| panic!("{e}"));
                         s.sync().unwrap();
                         o
@@ -1044,16 +1022,8 @@ fn host_time_per_op() {
             s.reduce(a, ReduceOp::Sum, Axis::Cols).unwrap()
         }),
         ("matmul", [256, 256], [256, 256], |s, a, b| {
-            s.matmul_dram(
-                a,
-                false,
-                b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
-                BUDGET,
-            )
-            .unwrap()
+            s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
+                .unwrap()
         }),
     ];
     for tiles in counts {
@@ -1187,16 +1157,8 @@ fn trace_replay_vs_fresh() {
         w2: &DramTensor,
     ) -> DramTensor {
         let mm = |s: &mut Session<tt_kmd::Kmd>, a, b| {
-            s.matmul_dram(
-                a,
-                false,
-                b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
-                BUDGET,
-            )
-            .unwrap()
+            s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
+                .unwrap()
         };
         let ew = |s: &mut Session<tt_kmd::Kmd>, kind, a, b| {
             s.eltwise(

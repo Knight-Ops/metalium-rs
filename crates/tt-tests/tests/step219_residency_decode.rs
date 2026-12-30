@@ -405,11 +405,8 @@ fn into_product<T: tt_device::Transport>(
     let out = s
         .matmul_dram(
             &z,
-            false,
             w,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
+            (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
             tt_tests::harness::BUDGET,
         )
         .unwrap();
@@ -1201,9 +1198,7 @@ fn a_kept_plan_s_capture_makes_the_constants_its_plan_pass_made() {
         let p = s.softmax_short(scores, None).unwrap();
         let (route, fidelity) = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
         let budget = tt_tests::harness::BUDGET;
-        let y = s
-            .matmul_dram(c, false, w, false, route, fidelity, budget)
-            .unwrap();
+        let y = s.matmul_dram(c, w, (route, fidelity), budget).unwrap();
         let g = s.eltwise(op(kind::MUL), &h, Some(gamma)).unwrap();
         let out = s.eltwise(op(kind::ADD), &g, Some(&h)).unwrap();
         for t in [h, g] {

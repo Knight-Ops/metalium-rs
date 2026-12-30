@@ -153,7 +153,7 @@ fn check<T: tt_device::Transport>(
             .upload(&block(b.data, b.dims[1], bb.at, eb, bb.transposed), k, n)
             .unwrap();
         let want = s
-            .matmul_dram(&pa, false, &pb, false, ROUTE, Fidelity::HiFi4, BUDGET)
+            .matmul_dram(&pa, &pb, (ROUTE, Fidelity::HiFi4), BUDGET)
             .unwrap();
         let want = s.download(&want).unwrap();
         assert_bits(
@@ -358,7 +358,7 @@ fn padding_off_k_is_used_as_it_is() {
                     .upload(&block(&kv, dk, [h * t, 0], [t, dk], true), dk, t)
                     .unwrap();
                 let want = s
-                    .matmul_dram(&pa, false, &pb, false, ROUTE, Fidelity::HiFi4, BUDGET)
+                    .matmul_dram(&pa, &pb, (ROUTE, Fidelity::HiFi4), BUDGET)
                     .unwrap();
                 let want = s.download(&want).unwrap();
                 assert_bits(

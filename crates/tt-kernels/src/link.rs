@@ -27,7 +27,7 @@ mod transfer;
 pub use error::{LinkError, Result};
 pub use health::{EndState, EthEvent, LinkHealth, NiuState};
 pub use ring::{Fill, RingGeometry, RingPage, RingState};
-pub use start::{park_quiesced, probe_seq_start};
+pub use start::{park_quiesced, probe_seq_start, LinkEnd};
 pub use stream::{QueueStream, RingShape, StreamFault, StreamStats};
 use transfer::{check_lengths, dest_words, source_words};
 pub use transfer::{

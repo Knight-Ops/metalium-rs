@@ -209,15 +209,7 @@ fn a_decoder_layer_s_ops_agree_with_the_oracle() {
         let g = captured(s, "decoder_layer", |s| {
             let h = s.rms_norm(&x, Some(&gamma), 1e-5).unwrap();
             let p = s
-                .matmul_dram(
-                    &h,
-                    false,
-                    &w,
-                    false,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
-                    BUDGET,
-                )
+                .matmul_dram(&h, &w, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
                 .unwrap();
             let block = |t| BlockOperand {
                 tensor: t,

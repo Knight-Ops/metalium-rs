@@ -19,7 +19,7 @@ use super::{declare_semaphores, ReduceSemaphores, OUT_GPR, PACK_SLOT_GPR, SLOT_G
 /// A run of a job's columns of `x` one program takes ([`roles_products_lanes`]): `count`
 /// columns of face `face`'s even (`odd` false) or odd columns, from lane `lane`, a lane apart
 /// (two columns apart).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LaneRun {
     pub face: u32,
     pub odd: bool,

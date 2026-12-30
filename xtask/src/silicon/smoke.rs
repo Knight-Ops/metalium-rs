@@ -235,6 +235,8 @@ pub const SMOKE: &[&str] = &[
     "step216_busy_prefetch::",
     "step480_failed_ops_keep_nothing::",
     "step481_leases::",
+    // Ops run twice, whose second run builds no kernel program again.
+    "step485_kept_programs::",
     // A captured graph's L1 residency plan, reported only.
     "step217_residency_plan::",
     // NC writing another tile's L1.

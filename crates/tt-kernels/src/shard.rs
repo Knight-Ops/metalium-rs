@@ -187,7 +187,7 @@ impl<T: Transport> Fabric<T> {
             let (a, b) = two_mut(&mut chips, p, q);
             let (ad, aw) = a.parts();
             let (bd, bw) = b.parts();
-            let mover = Mover::start(ad, aw, bd, bw, link, e1_image)?;
+            let mover = Mover::start((ad, aw), (bd, bw), link, e1_image)?;
             hops.push(Hop {
                 ends: (p, q),
                 mover,
@@ -445,9 +445,10 @@ impl<T: Transport> Fabric<T> {
                     temps.push((peer, pb.clone()));
                     (pa, pb)
                 };
-                let c = self.chips[peer]
-                    .session()
-                    .matmul_dram(&pa, false, &pb, false, route, fidelity, budget)?;
+                let c =
+                    self.chips[peer]
+                        .session()
+                        .matmul_dram(&pa, &pb, (route, fidelity), budget)?;
                 self.execution.completed_matmuls[peer] += 1;
                 self.mesh.note_matmul(peer);
                 temps.push((peer, c.clone()));

@@ -132,16 +132,8 @@ impl Chain {
         between: Spread,
     ) -> DramTensor {
         let mm = |s: &mut Session<T>, a: &DramTensor, b: &DramTensor| {
-            s.matmul_dram(
-                a,
-                false,
-                b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
-                1 << 40,
-            )
-            .unwrap()
+            s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
+                .unwrap()
         };
         let ew = |s: &mut Session<T>, kind, scalar, a: &DramTensor| {
             s.set_spread(between);
@@ -529,16 +521,8 @@ fn streamed_products_prefetch_their_first_chunks_and_replay_as_the_ops_run_fresh
 }
 
 fn mm<T: tt_device::Transport>(s: &mut Session<T>, a: &DramTensor, b: &DramTensor) -> DramTensor {
-    s.matmul_dram(
-        a,
-        false,
-        b,
-        false,
-        SrcRoute::Tf32FromFp32,
-        Fidelity::HiFi4,
-        1 << 40,
-    )
-    .unwrap()
+    s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
+        .unwrap()
 }
 
 fn ew<T: tt_device::Transport>(

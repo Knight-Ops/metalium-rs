@@ -8,6 +8,21 @@ use crate::tensor::alloc::DramAlloc;
 use crate::tensor::work::{Job, Step};
 use crate::tensor::{DramTensor, Elem};
 
+/// How a product reads its operands with every choice left out.
+const PLAIN: super::Reads<'static> = super::Reads {
+    thin: true,
+    resident_a: false,
+    unpack_b: false,
+    packed_a: None,
+    stacked_a: None,
+    stream_k: false,
+    stream_prefetch: false,
+    prefetch_units: [usize::MAX; 2],
+    block_stream: super::BlockStream::Off,
+    reuse: super::Reuse::Off,
+    out: crate::matmul::Out::Fp32,
+};
+
 #[test]
 fn matmul_records_expand_to_the_old_lists() {
     use crate::matmul::{Fidelity, SrcRoute};
@@ -27,9 +42,16 @@ fn matmul_records_expand_to_the_old_lists() {
                 let route = SrcRoute::Tf32FromFp32;
                 let f = Fidelity::HiFi4;
                 let got = super::matmul_dram(
-                    &mut a1, &t1[0], ta, &t1[1], tb, route, f, units, false, false,
+                    &mut a1,
+                    super::Product::new(
+                        super::Operand::new(&t1[0], ta),
+                        super::Operand::new(&t1[1], tb),
+                        (route, f),
+                    ),
+                    super::ProductJobs::on(units, PLAIN),
                 )
-                .unwrap();
+                .unwrap()
+                .0;
                 let want = reference::matmul_dram(&mut a2, &t2[0], ta, &t2[1], tb, route, f, units)
                     .unwrap();
                 assert_eq!(got.out, want.out);
@@ -68,21 +90,13 @@ fn resident_a_is_read_once_a_unit() {
             reuse: super::Reuse::Off,
             out: crate::matmul::Out::Fp32,
         };
-        let work = super::matmul_dram_limited(
+        let work = super::matmul_dram(
             &mut alloc,
-            &a,
-            false,
-            &b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            units,
-            false,
-            false,
-            None,
-            reads,
+            super::Product::new(&a, &b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4)),
+            super::ProductJobs::on(units, reads),
         )
-        .unwrap();
+        .unwrap()
+        .0;
         let mut per_unit = vec![crate::profile_mode::OpBytes::default(); units];
         for (j, job) in work.jobs.iter().enumerate() {
             for step in job {
@@ -131,33 +145,31 @@ fn a_packed_a_is_read_in_k_over_1024_tiles() {
             let a = DramTensor::alloc(&mut alloc, 1, k).unwrap();
             let b = DramTensor::alloc(&mut alloc, k, n).unwrap();
             let p = DramTensor::alloc(&mut alloc, k / 32, 32).unwrap();
-            let work = super::matmul_dram_limited(
+            let work = super::matmul_dram(
                 &mut alloc,
-                &a,
-                false,
-                &b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
-                units,
-                false,
-                false,
-                limit.and_then(std::num::NonZeroUsize::new),
-                super::Reads {
-                    thin: true,
-                    resident_a: true,
-                    unpack_b: false,
-                    packed_a: packed.then_some(&p),
-                    stacked_a: None,
-                    stream_k: false,
-                    stream_prefetch: false,
-                    prefetch_units: [usize::MAX; 2],
-                    block_stream: super::BlockStream::Off,
-                    reuse: super::Reuse::Off,
-                    out: crate::matmul::Out::Fp32,
+                super::Product::new(&a, &b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4)),
+                super::ProductJobs {
+                    max_k_tiles: limit.and_then(std::num::NonZeroUsize::new),
+                    ..super::ProductJobs::on(
+                        units,
+                        super::Reads {
+                            thin: true,
+                            resident_a: true,
+                            unpack_b: false,
+                            packed_a: packed.then_some(&p),
+                            stacked_a: None,
+                            stream_k: false,
+                            stream_prefetch: false,
+                            prefetch_units: [usize::MAX; 2],
+                            block_stream: super::BlockStream::Off,
+                            reuse: super::Reuse::Off,
+                            out: crate::matmul::Out::Fp32,
+                        },
+                    )
                 },
             )
-            .unwrap();
+            .unwrap()
+            .0;
             let mut per_unit = vec![crate::profile_mode::OpBytes::default(); units];
             for (j, job) in work.jobs.iter().enumerate() {
                 for step in job {
@@ -224,33 +236,31 @@ fn a_packed_bf16_a_is_read_in_k_over_1024_tiles() {
             let a = DramTensor::alloc_elem(&mut alloc, 1, k, Elem::BF16).unwrap();
             let b = DramTensor::alloc(&mut alloc, k, n).unwrap();
             let p = DramTensor::alloc(&mut alloc, k / 32, 32).unwrap();
-            let work = super::matmul_dram_limited(
+            let work = super::matmul_dram(
                 &mut alloc,
-                &a,
-                false,
-                &b,
-                false,
-                route,
-                Fidelity::HiFi4,
-                units,
-                false,
-                false,
-                limit.and_then(std::num::NonZeroUsize::new),
-                super::Reads {
-                    thin: false,
-                    resident_a: true,
-                    unpack_b: false,
-                    packed_a: packed.then_some(&p),
-                    stacked_a: None,
-                    stream_k: false,
-                    stream_prefetch: false,
-                    prefetch_units: [usize::MAX; 2],
-                    block_stream: super::BlockStream::Off,
-                    reuse: super::Reuse::Off,
-                    out: crate::matmul::Out::Fp32,
+                super::Product::new(&a, &b, (route, Fidelity::HiFi4)),
+                super::ProductJobs {
+                    max_k_tiles: limit.and_then(std::num::NonZeroUsize::new),
+                    ..super::ProductJobs::on(
+                        units,
+                        super::Reads {
+                            thin: false,
+                            resident_a: true,
+                            unpack_b: false,
+                            packed_a: packed.then_some(&p),
+                            stacked_a: None,
+                            stream_k: false,
+                            stream_prefetch: false,
+                            prefetch_units: [usize::MAX; 2],
+                            block_stream: super::BlockStream::Off,
+                            reuse: super::Reuse::Off,
+                            out: crate::matmul::Out::Fp32,
+                        },
+                    )
                 },
             )
-            .unwrap();
+            .unwrap()
+            .0;
             let mut per_unit = vec![crate::profile_mode::OpBytes::default(); units];
             for (j, job) in work.jobs.iter().enumerate() {
                 for step in job {
@@ -305,37 +315,29 @@ fn a_units_first_block_reads_two_chunks_of_its_b_ahead() {
     let b = DramTensor::alloc(&mut alloc, k, n).unwrap();
     let into = DramTensor::alloc(&mut alloc, 4, n).unwrap();
     let mut jobs = |busy: &[Option<u64>]| {
-        super::matmul_dram_prefetching_into(
+        super::matmul_dram(
             &mut alloc,
-            &a,
-            false,
-            &b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi2,
-            units,
-            false,
-            false,
-            None,
-            super::Reads {
-                thin: true,
-                resident_a: true,
-                unpack_b: false,
-                packed_a: None,
-                stacked_a: None,
-                stream_k: false,
-                stream_prefetch: false,
-                prefetch_units: [usize::MAX; 2],
-                block_stream: super::BlockStream::Fixed([1, 8, 2]),
-                reuse: super::Reuse::Off,
-                out: crate::matmul::Out::Fp32,
+            super::Product::new(&a, &b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi2)),
+            super::ProductJobs {
+                busy,
+                into: Some(&into),
+                ..super::ProductJobs::on(
+                    units,
+                    super::Reads {
+                        thin: true,
+                        resident_a: true,
+                        unpack_b: false,
+                        packed_a: None,
+                        stacked_a: None,
+                        stream_k: false,
+                        stream_prefetch: false,
+                        prefetch_units: [usize::MAX; 2],
+                        block_stream: super::BlockStream::Fixed([1, 8, 2]),
+                        reuse: super::Reuse::Off,
+                        out: crate::matmul::Out::Fp32,
+                    },
+                )
             },
-            &[],
-            units,
-            busy,
-            &[],
-            None,
-            Some(&into),
         )
         .unwrap()
         .0
@@ -422,36 +424,32 @@ fn a_units_first_job_reads_its_b_ahead_where_the_ops_before_plan_below_it() {
     let bt = DramTensor::alloc(&mut alloc, n, k).unwrap();
     let p = DramTensor::alloc(&mut alloc, k / 32, 32).unwrap();
     let mut jobs = |busy: &[Option<u64>], b_transposed: bool| {
-        super::matmul_dram_prefetching(
+        super::matmul_dram(
             &mut alloc,
-            &a,
-            false,
-            if b_transposed { &bt } else { &b },
-            b_transposed,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            units,
-            false,
-            false,
-            None,
-            super::Reads {
-                thin: true,
-                resident_a: true,
-                unpack_b: false,
-                packed_a: Some(&p),
-                stacked_a: None,
-                stream_k: false,
-                stream_prefetch: false,
-                prefetch_units: [usize::MAX; 2],
-                block_stream: super::BlockStream::Off,
-                reuse: super::Reuse::Off,
-                out: crate::matmul::Out::Fp32,
+            super::Product::new(
+                &a,
+                super::Operand::new(if b_transposed { &bt } else { &b }, b_transposed),
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
+            ),
+            super::ProductJobs {
+                busy,
+                ..super::ProductJobs::on(
+                    units,
+                    super::Reads {
+                        thin: true,
+                        resident_a: true,
+                        unpack_b: false,
+                        packed_a: Some(&p),
+                        stacked_a: None,
+                        stream_k: false,
+                        stream_prefetch: false,
+                        prefetch_units: [usize::MAX; 2],
+                        block_stream: super::BlockStream::Off,
+                        reuse: super::Reuse::Off,
+                        out: crate::matmul::Out::Fp32,
+                    },
+                )
             },
-            &[],
-            units,
-            busy,
-            &[],
-            None,
         )
         .unwrap()
         .0
@@ -515,33 +513,31 @@ fn a_streamed_column_reads_its_k_in_chunks() {
         let a = DramTensor::alloc(&mut alloc, 1, k).unwrap();
         let b = DramTensor::alloc(&mut alloc, k, n).unwrap();
         let p = DramTensor::alloc(&mut alloc, k / 32, 32).unwrap();
-        let work = super::matmul_dram_limited(
+        let work = super::matmul_dram(
             &mut alloc,
-            &a,
-            false,
-            &b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            units,
-            false,
-            false,
-            limit.and_then(std::num::NonZeroUsize::new),
-            super::Reads {
-                thin: true,
-                resident_a: true,
-                unpack_b: false,
-                packed_a: Some(&p),
-                stacked_a: None,
-                stream_k: true,
-                stream_prefetch: false,
-                prefetch_units: [usize::MAX; 2],
-                block_stream: super::BlockStream::Off,
-                reuse: super::Reuse::Off,
-                out: crate::matmul::Out::Fp32,
+            super::Product::new(&a, &b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4)),
+            super::ProductJobs {
+                max_k_tiles: limit.and_then(std::num::NonZeroUsize::new),
+                ..super::ProductJobs::on(
+                    units,
+                    super::Reads {
+                        thin: true,
+                        resident_a: true,
+                        unpack_b: false,
+                        packed_a: Some(&p),
+                        stacked_a: None,
+                        stream_k: true,
+                        stream_prefetch: false,
+                        prefetch_units: [usize::MAX; 2],
+                        block_stream: super::BlockStream::Off,
+                        reuse: super::Reuse::Off,
+                        out: crate::matmul::Out::Fp32,
+                    },
+                )
             },
         )
-        .unwrap();
+        .unwrap()
+        .0;
         let (kt, nt) = (k / 32, n.div_ceil(32));
         assert_eq!(work.jobs.len(), nt, "[{k}, {n}]: a job a column");
         let mut first_on_unit = vec![true; units];
@@ -597,36 +593,30 @@ fn a_streamed_product_s_idle_units_read_their_columns_first_two_chunks_ahead() {
             let a = DramTensor::alloc(&mut alloc, 1, k).unwrap();
             let b = DramTensor::alloc(&mut alloc, k, n).unwrap();
             let p = DramTensor::alloc(&mut alloc, k / 32, 32).unwrap();
-            let (work, dealt) = super::matmul_dram_prefetching(
+            let (work, dealt) = super::matmul_dram(
                 &mut alloc,
-                &a,
-                false,
-                &b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
-                units,
-                false,
-                false,
-                limit.and_then(std::num::NonZeroUsize::new),
-                super::Reads {
-                    thin: true,
-                    resident_a: true,
-                    unpack_b: false,
-                    packed_a: Some(&p),
-                    stacked_a: None,
-                    stream_k: true,
-                    stream_prefetch: on,
-                    prefetch_units: [usize::MAX, 40],
-                    block_stream: super::BlockStream::Off,
-                    reuse: super::Reuse::Off,
-                    out: crate::matmul::Out::Fp32,
+                super::Product::new(&a, &b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4)),
+                super::ProductJobs {
+                    max_k_tiles: limit.and_then(std::num::NonZeroUsize::new),
+                    prefetch: &prefetch,
+                    spread,
+                    ..super::ProductJobs::on(
+                        units,
+                        super::Reads {
+                            thin: true,
+                            resident_a: true,
+                            unpack_b: false,
+                            packed_a: Some(&p),
+                            stacked_a: None,
+                            stream_k: true,
+                            stream_prefetch: on,
+                            prefetch_units: [usize::MAX, 40],
+                            block_stream: super::BlockStream::Off,
+                            reuse: super::Reuse::Off,
+                            out: crate::matmul::Out::Fp32,
+                        },
+                    )
                 },
-                &prefetch,
-                spread,
-                &[],
-                &[],
-                None,
             )
             .unwrap();
             let (kt, nt) = ((k / 32) as u64, n.div_ceil(32));
@@ -705,17 +695,18 @@ fn decode_products_jobs_rounds_and_bytes() {
         .unwrap();
         let work = super::matmul_dram(
             &mut alloc,
-            &a,
-            false,
-            &b,
-            bt,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            units,
-            false,
-            true,
+            super::Product::new(
+                &a,
+                super::Operand::new(&b, bt),
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
+            ),
+            super::ProductJobs {
+                pipeline: true,
+                ..super::ProductJobs::on(units, PLAIN)
+            },
         )
-        .unwrap();
+        .unwrap()
+        .0;
         let (mut a_bytes, mut b_bytes, mut gathers) = (0u64, 0u64, 0usize);
         let (mut a_whole, mut gather_reads) = (0u64, 0u64);
         // The profile mode's count of the same lists, records expanded.

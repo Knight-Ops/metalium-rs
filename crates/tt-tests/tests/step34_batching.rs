@@ -167,16 +167,8 @@ fn several_lists_per_unit_queued_are_the_unbatched_bits() {
                 t(s, &w2, 128, 10),
             );
             let mm = |s: &mut Session<_>, a, b| {
-                s.matmul_dram(
-                    a,
-                    false,
-                    b,
-                    false,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
-                    1 << 40,
-                )
-                .unwrap()
+                s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
+                    .unwrap()
             };
             let h = mm(s, &x, &w1);
             let hb = s
@@ -250,16 +242,8 @@ fn an_upload_lands_before_the_queued_op_that_reads_it() {
         .collect();
     with_tiles(TileChoice::Count(4), |s| {
         let mm = |s: &mut Session<_>, a: &_, b: &_| {
-            s.matmul_dram(
-                a,
-                false,
-                b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
-                1 << 40,
-            )
-            .unwrap()
+            s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
+                .unwrap()
         };
         let w = s.upload(&w, k, n).unwrap();
         // Two inputs, alternated: each upload lands on slots the other's

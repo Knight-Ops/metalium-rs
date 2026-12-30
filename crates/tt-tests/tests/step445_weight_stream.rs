@@ -22,6 +22,7 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem};
 use tt_tests::harness::BUDGET;
+use tt_tests::kept::runs_again;
 use tt_ttsim::fork_scope;
 
 #[cfg(not(feature = "silicon"))]
@@ -208,9 +209,10 @@ fn check<T: tt_device::Transport>(
             out,
         )
         .unwrap();
-    let got = s
-        .matmul_weight_stream(a, b, shape, fidelity, out, feed, BUDGET * 40)
-        .unwrap_or_else(|e| panic!("{what} {tiles:?} {shape:?} {feed:?}: {e}"));
+    let got = runs_again(s, what, |s| {
+        s.matmul_weight_stream(a, b, shape, fidelity, out, feed, BUDGET * 40)
+            .unwrap_or_else(|e| panic!("{what} {tiles:?} {shape:?} {feed:?}: {e}"))
+    });
     let [w, g] = [&want, &got].map(|t| match out {
         Elem::F32 => s.download(t).unwrap(),
         _ => {

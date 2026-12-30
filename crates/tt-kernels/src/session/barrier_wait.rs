@@ -179,7 +179,7 @@ impl<T: Transport> Session<T> {
             }
         }
         if let Some(e) = first {
-            if std::env::var("TT_STALL_DUMP").is_ok_and(|v| v == "1") {
+            if crate::config::process().stall_dump {
                 self.dump_units();
             }
             for u in 0..self.units.len() {

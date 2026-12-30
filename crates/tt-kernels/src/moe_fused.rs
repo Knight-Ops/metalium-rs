@@ -27,12 +27,13 @@ use tt_isa::format::TileFormat;
 use tt_isa::isa::Instruction;
 use tt_isa::sync::{self, Unit};
 
-use crate::code::Loop;
+use crate::code::{Loop, Programs};
 use crate::datapath::{
     pack_dest_units, pack_tile_from_dst_gpr_as, state_id, tile_base_units, unpack_datums_to_dst_gpr,
 };
 use crate::l1::{Placed, Requirements};
-use crate::matmul::{self, Fidelity, LiveRows, MatmulSemaphores, Out, PackLayout, SrcRoute};
+use crate::matmul::{self, Fidelity, MatmulSemaphores, Out, PackLayout, ResidentBlock, SrcRoute};
+use crate::memo::KeptPrograms;
 use crate::sfpu::kernel::{SfpuSemaphores, A_ROW, B_ROW, C_ROW, OUT_ROW, SPILL_ROW};
 use crate::sfpu::{self, Format, LReg, Program};
 use crate::tensor::{
@@ -103,7 +104,7 @@ pub(crate) fn swiglu_mul_col_math(out: Out, skip_wp: bool, drop_u: bool) -> crat
 /// reads `ft` tiles from `g_at` (F32 slot stride) and `u_at` (F32 slot stride), reads one tile
 /// from `wp_at` (column 0 broadcast across all columns into `C_ROW` on tile 0), and packs `ft`
 /// tiles into `h_at` at `h_slot` stride (`Out::Fp32`, `Out::Bf16`, or `Out::Bf16AsFp32`).
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 fn swiglu_mul_col_roles(
     ft: usize,
     g_at: u64,
@@ -113,13 +114,13 @@ fn swiglu_mul_col_roles(
     h_slot: u64,
     out: Out,
     sems: SfpuSemaphores,
-) -> Result<([Vec<Instruction>; 3], [Vec<Loop>; 3])> {
+    probes: u8,
+) -> Result<crate::code::LoopedRoles> {
     let f32_stride = tile_base_units(TILE_SLOT);
     let h_stride = tile_base_units(h_slot);
     let back = |units: u32, s: u32| units.checked_sub(s).expect("slot below arena");
     let base = tile_base_units;
     let set = |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(set_gpr(gpr, v).unwrap());
-    let probes = probe_bits();
     let skip_wp = probes & 1 != 0;
     let drop_u = probes & 2 != 0;
 
@@ -257,6 +258,25 @@ fn swiglu_mul_col_roles(
     Ok((code, loops))
 }
 
+/// [`swiglu_mul_col_roles`] as a kernel's programs, `at` the slots of `g`, `u`, `wp` and `h`.
+fn swiglu_programs(
+    ft: usize,
+    at: [u64; 4],
+    h_slot: u64,
+    out: Out,
+    sems: SfpuSemaphores,
+) -> Result<Programs> {
+    /// [`probe_bits`] last.
+    type Key = (usize, [u64; 4], u64, Out, SfpuSemaphores, u8);
+    static KEPT: KeptPrograms<Key, Programs> = KeptPrograms::new("expert gate programs");
+    let key = (ft, at, h_slot, out, sems, probe_bits());
+    KEPT.get_or_try_build(key, (), |keep, k, ()| {
+        let &(ft, [g, u, wp, h], h_slot, out, sems, probes) = k;
+        let roles = swiglu_mul_col_roles(ft, g, u, wp, h, h_slot, out, sems, probes)?;
+        Ok(keep.programs(roles))
+    })
+}
+
 /// Build a single `GATHER` record (5 entries) for one `[1, kt, cols]` block of a product with
 /// `GATHER_A_RESIDENT` (so B reads only `B`'s columns/rows, never `A`).
 #[allow(clippy::too_many_arguments)]
@@ -304,54 +324,6 @@ fn build_b_gather(
         v[3][2] = (b_tile_row * b.grid()[1]) as u32 + b_tile_col as u32;
     }
     v
-}
-
-/// Build the roles and loops for one block `[1, kt, cols]` with `A` resident at `a_at`, `B` in
-/// `b_at`, and output packed to `out_at` (with `Out` and `PackLayout`).
-#[allow(clippy::too_many_arguments)]
-fn matmul_block_roles(
-    kt: usize,
-    cols: usize,
-    a_at: u64,
-    b_at: u64,
-    out_at: u64,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    b_by_column: bool,
-    out: Out,
-    pack: PackLayout,
-    sems: MatmulSemaphores,
-) -> (
-    [Vec<Instruction>; 3],
-    [Option<tt_isa::frontend::mop::MopConfig>; 3],
-) {
-    let slots = route.slots();
-    let outputs: Vec<matmul::OutputTile> = (0..cols)
-        .map(|j| matmul::OutputTile {
-            pairs: (0..kt)
-                .map(|kk| {
-                    let b_idx = if b_by_column {
-                        j * kt + kk
-                    } else {
-                        kk * cols + j
-                    };
-                    (a_at + kk as u64 * slots.a, b_at + b_idx as u64 * slots.b)
-                })
-                .collect(),
-            out: out_at + j as u64 * TILE_SLOT + TILE_DATA,
-        })
-        .collect();
-    matmul::matmul_kernel_as(
-        &outputs,
-        sems,
-        route.src_formats(),
-        fidelity,
-        false,
-        false,
-        LiveRows::All,
-        out,
-        pack,
-    )
 }
 
 /// Candidate block widths for gate/up in `1..=max_nb`, preferring divisors of `ft` (so `ft`
@@ -591,53 +563,38 @@ pub(crate) fn moe_grouped_fused(
     let fixed_gu = 2 * TILE_SLOT + (ht + 2 * ft) as u64 * TILE_SLOT + 512;
     let max_nb_gu = ft.min(8);
     let gu_candidates = nb_gu_candidates(ft, max_nb_gu);
+    // Each phase's block of `cols` columns, at no plan's slots yet.
+    let gate_block = |cols: usize| ResidentBlock {
+        kt: ht,
+        cols,
+        a_at: arena.base,
+        b_at: arena.base,
+        out_at: arena.base,
+        route: route_gu,
+        fidelity: fidelity_gu,
+        b_by_column: gate_by_col,
+        pack: PackLayout::Tiles,
+        sems: MatmulSemaphores::UNPLANNED,
+    };
+    let up_block = |cols: usize| ResidentBlock {
+        b_by_column: up_by_col,
+        ..gate_block(cols)
+    };
+    let down_block = |cols: usize| ResidentBlock {
+        kt: ft,
+        route: route_down,
+        fidelity: fidelity_down,
+        b_by_column: dn_by_col,
+        pack: dn_pack,
+        ..gate_block(cols)
+    };
     let mut nb_gu = None;
     for cand in gu_candidates {
         if fixed_gu + cand as u64 * ht as u64 * b_slot_gu > arena_len {
             continue;
         }
         // Check program-cache admission for `(ht, cand)` gate/up kernels.
-        let dummy_sems = MatmulSemaphores {
-            ready: tt_isa::sync::Semaphore::new(0).unwrap(),
-            free: tt_isa::sync::Semaphore::new(1).unwrap(),
-        };
-        let (gr, _) = matmul_block_roles(
-            ht,
-            cand,
-            arena.base,
-            arena.base,
-            arena.base,
-            route_gu,
-            fidelity_gu,
-            gate_by_col,
-            Out::Fp32,
-            PackLayout::Tiles,
-            dummy_sems,
-        );
-        let (ur, _) = if up_by_col == gate_by_col {
-            (gr.clone(), [None; 3])
-        } else {
-            matmul_block_roles(
-                ht,
-                cand,
-                arena.base,
-                arena.base,
-                arena.base,
-                route_gu,
-                fidelity_gu,
-                up_by_col,
-                Out::Fp32,
-                PackLayout::Tiles,
-                dummy_sems,
-            )
-        };
-        if gr
-            .iter()
-            .all(|p| p.is_empty() || crate::program_cache::admitted(p.len()))
-            && ur
-                .iter()
-                .all(|p| p.is_empty() || crate::program_cache::admitted(p.len()))
-        {
+        if gate_block(cand).admitted() && up_block(cand).admitted() {
             nb_gu = Some(cand);
             break;
         }
@@ -663,29 +620,7 @@ pub(crate) fn moe_grouped_fused(
     let planned = loop {
         let room_ok =
             fixed_down + cand_down as u64 * (ft as u64 * b_slot_down + TILE_SLOT) <= arena_len;
-        let cache_ok = if room_ok {
-            let dummy_sems = MatmulSemaphores {
-                ready: tt_isa::sync::Semaphore::new(0).unwrap(),
-                free: tt_isa::sync::Semaphore::new(1).unwrap(),
-            };
-            let (dr, _) = matmul_block_roles(
-                ft,
-                cand_down,
-                arena.base,
-                arena.base,
-                arena.base,
-                route_down,
-                fidelity_down,
-                dn_by_col,
-                Out::Fp32,
-                dn_pack,
-                dummy_sems,
-            );
-            dr.iter()
-                .all(|p| p.is_empty() || crate::program_cache::admitted(p.len()))
-        } else {
-            false
-        };
+        let cache_ok = room_ok && down_block(cand_down).admitted();
         if room_ok && cache_ok {
             let mut req = Requirements::new(5);
             let idx_r = req.scratch("moe_fused pid", TILE_SLOT, 64, 0..5);
@@ -811,70 +746,42 @@ pub(crate) fn moe_grouped_fused(
     ];
     let _ = Placed::new(Arc::new(req), plan, 0);
 
-    // Pre-build shared role programs (deduplicated via `Arc`).
-    // Pre-build Phase 1 (gate) and Phase 2 (up) kernels per `(j0, cols)`.
+    // Phase 1 (gate) and Phase 2 (up) kernels per `(j0, cols)`.
     let mut gate_kernels = Vec::new();
     let mut up_kernels = Vec::new();
     let mut j0 = 0;
     while j0 < ft {
         let cols = nb_gu.min(ft - j0);
-        let (gr, gm) = matmul_block_roles(
-            ht,
-            cols,
-            a_page,
-            b_ring_gu,
-            g_page + j0 as u64 * TILE_SLOT,
-            route_gu,
-            fidelity_gu,
-            gate_by_col,
-            Out::Fp32,
-            PackLayout::Tiles,
-            mm_sems,
-        );
-        gate_kernels.push((j0, cols, Arc::new(gr), gm));
-        let (ur, um) = matmul_block_roles(
-            ht,
-            cols,
-            a_page,
-            b_ring_gu,
-            u_page + j0 as u64 * TILE_SLOT,
-            route_gu,
-            fidelity_gu,
-            up_by_col,
-            Out::Fp32,
-            PackLayout::Tiles,
-            mm_sems,
-        );
-        up_kernels.push((j0, cols, Arc::new(ur), um));
+        let placed = |block: ResidentBlock, page: u64| ResidentBlock {
+            a_at: a_page,
+            b_at: b_ring_gu,
+            out_at: page + j0 as u64 * TILE_SLOT,
+            sems: mm_sems,
+            ..block
+        };
+        gate_kernels.push((j0, cols, placed(gate_block(cols), g_page).kernel()));
+        up_kernels.push((j0, cols, placed(up_block(cols), u_page).kernel()));
         j0 += cols;
     }
 
-    // Pre-build Phase 3 (`swiglu * wp`) kernel.
-    let (sf_roles, sf_loops) =
-        swiglu_mul_col_roles(ft, g_page, u_page, wp_slot, h_page, h_slot, h_out, sf_sems)?;
-    let sf_roles = Arc::new(sf_roles);
-    let sf_loops = Arc::new(sf_loops);
+    // Phase 3 (`swiglu * wp`).
+    let sf_at = [g_page, u_page, wp_slot, h_page];
+    let sf_programs = swiglu_programs(ft, sf_at, h_slot, h_out, sf_sems)?;
 
-    // Pre-build Phase 4 (`down`) kernels per unique column width `cols`.
+    // Phase 4 (`down`) kernels per column width `cols`.
     let mut dn_kernels = std::collections::HashMap::new();
     let mut dj0 = 0;
     while dj0 < ht {
         let cols = nb_down.min(ht - dj0);
         dn_kernels.entry(cols).or_insert_with(|| {
-            let (dr, dm) = matmul_block_roles(
-                ft,
-                cols,
-                h_page,
-                b_ring_down,
-                out_scratch_down,
-                route_down,
-                fidelity_down,
-                dn_by_col,
-                Out::Fp32,
-                dn_pack,
-                mm_sems,
-            );
-            (Arc::new(dr), dm)
+            let block = ResidentBlock {
+                a_at: h_page,
+                b_at: b_ring_down,
+                out_at: out_scratch_down,
+                sems: mm_sems,
+                ..down_block(cols)
+            };
+            block.kernel()
         });
         dj0 += cols;
     }
@@ -993,8 +900,7 @@ pub(crate) fn moe_grouped_fused(
                             route: SrcRoute,
                             by_col: bool,
                             mode: Routed,
-                            roles: Arc<[Vec<Instruction>; 3]>,
-                            mop: [Option<tt_isa::frontend::mop::MopConfig>; 3],
+                            (programs, mop): matmul::BlockKernel,
                             scatter: Vec<[u32; 8]>,
                             what_g: &'static str,
                             what_s: &'static str| {
@@ -1023,10 +929,9 @@ pub(crate) fn moe_grouped_fused(
                 entries: rec,
             });
             job.push(Step::Kernel {
-                roles,
+                programs,
                 init: mm_init.clone(),
                 mop: Box::new(mop),
-                loops: Arc::new([Vec::new(), Vec::new(), Vec::new()]),
                 half: None,
             });
             job.push(Step::List {
@@ -1036,7 +941,7 @@ pub(crate) fn moe_grouped_fused(
         };
 
         // --- Phase 1: gate (`a_page @ gate[e] -> g_page`, 0 GDDR writes). ---
-        for &(j0, cols, ref roles, mop) in &gate_kernels {
+        for &(j0, cols, ref kernel) in &gate_kernels {
             push_indexed(
                 job,
                 gate,
@@ -1047,8 +952,7 @@ pub(crate) fn moe_grouped_fused(
                 route_gu,
                 gate_by_col,
                 Routed::Columns,
-                roles.clone(),
-                mop,
+                kernel.clone(),
                 Vec::new(),
                 "moe_fused gate",
                 "moe_fused gate l1",
@@ -1056,7 +960,7 @@ pub(crate) fn moe_grouped_fused(
         }
 
         // --- Phase 2: up (`a_page @ up[e] -> u_page`, 0 GDDR writes). ---
-        for &(j0, cols, ref roles, mop) in &up_kernels {
+        for &(j0, cols, ref kernel) in &up_kernels {
             push_indexed(
                 job,
                 up,
@@ -1067,8 +971,7 @@ pub(crate) fn moe_grouped_fused(
                 route_gu,
                 up_by_col,
                 Routed::Columns,
-                roles.clone(),
-                mop,
+                kernel.clone(),
                 Vec::new(),
                 "moe_fused up",
                 "moe_fused up l1",
@@ -1080,13 +983,7 @@ pub(crate) fn moe_grouped_fused(
             what: "moe_fused swiglu*wp",
             entries: Vec::new(),
         });
-        job.push(Step::Kernel {
-            roles: sf_roles.clone(),
-            init: sf_init.clone(),
-            mop: Box::new([None; 3]),
-            loops: sf_loops.clone(),
-            half: None,
-        });
+        job.push(Step::kernel(sf_programs.clone(), sf_init.clone(), None));
         job.push(Step::List {
             what: "moe_fused swiglu*wp l1",
             entries: Vec::new(),
@@ -1096,7 +993,7 @@ pub(crate) fn moe_grouped_fused(
         let mut dj0 = 0;
         while dj0 < ht {
             let cols = nb_down.min(ht - dj0);
-            let (roles, mop) = &dn_kernels[&cols];
+            let kernel = &dn_kernels[&cols];
             // Build SCATTER header for `dense_row_writes` to rewrite into dense row writes.
             let enc = c_ref.encode();
             let scatter_rec = vec![
@@ -1134,8 +1031,7 @@ pub(crate) fn moe_grouped_fused(
                 route_down,
                 dn_by_col,
                 Routed::Rows,
-                roles.clone(),
-                *mop,
+                kernel.clone(),
                 scatter,
                 "moe_fused down",
                 "moe_fused down dense",

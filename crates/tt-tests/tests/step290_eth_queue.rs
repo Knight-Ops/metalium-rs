@@ -94,7 +94,7 @@ fn a_queue_moves_what_its_doorbell_allows_in_order_and_signals_each_after_its_da
             .unwrap();
         b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
             .unwrap();
-        let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+        let mut m = Mover::start((a, wa), (b, wb), link(0), tt_firmware_images::ETH_E1).unwrap();
         let list: Vec<Transfer> = (0..3)
             .map(|i| Transfer {
                 src: Source::Tensix(src, 0x8_0000 + (i * LEN) as u32),
@@ -173,7 +173,7 @@ fn gddr_to_gddr_across_the_cards() {
         b.dram_write(wb, to, &vec![0xEE; LEN as usize]).unwrap();
         b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
             .unwrap();
-        let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+        let mut m = Mover::start((a, wa), (b, wb), link(0), tt_firmware_images::ETH_E1).unwrap();
         let list = [Transfer {
             src: Source::Dram(from),
             dst: Dest::Dram(to),
@@ -204,7 +204,7 @@ fn an_e1_ping_pong_needs_no_host_after_the_first_ring() {
         a.write_fenced(wa, ta, 0x8_0000, &data).unwrap();
         a.write_fenced(wa, ta, 0x9_0000, &vec![0xEE; LEN]).unwrap();
         b.write_fenced(wb, tb, 0x8_0000, &vec![0xEE; LEN]).unwrap();
-        let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+        let mut m = Mover::start((a, wa), (b, wb), link(0), tt_firmware_images::ETH_E1).unwrap();
         let there = Transfer {
             src: Source::Tensix(ta, 0x8_0000),
             dst: Dest::Tensix(tb, 0x8_0000),
@@ -283,7 +283,7 @@ fn a_ping_pong_of_strided_pieces_round_trips() {
                 .collect(),
             signal: Signal::PartnerReady,
         };
-        let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+        let mut m = Mover::start((a, wa), (b, wb), link(0), tt_firmware_images::ETH_E1).unwrap();
         m.load_entries(
             b,
             wb,
@@ -346,10 +346,22 @@ fn a_ping_pong_over_both_links() {
         let data = pattern(LEN, 0x71);
         a.write_fenced(wa, ta, 0x8_0000, &data).unwrap();
         a.write_fenced(wa, ta, 0x9_0000, &vec![0xEE; LEN]).unwrap();
-        let mut out =
-            Mover::start_on(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1, Niu::Noc0).unwrap();
-        let mut home =
-            Mover::start_on(a, wa, b, wb, link(1), tt_firmware_images::ETH_E1, Niu::Noc0).unwrap();
+        let mut out = Mover::start_on(
+            (a, wa),
+            (b, wb),
+            link(0),
+            tt_firmware_images::ETH_E1,
+            Niu::Noc0,
+        )
+        .unwrap();
+        let mut home = Mover::start_on(
+            (a, wa),
+            (b, wb),
+            link(1),
+            tt_firmware_images::ETH_E1,
+            Niu::Noc0,
+        )
+        .unwrap();
         out.load_queue(
             a,
             wa,
@@ -415,8 +427,8 @@ fn a_two_card_exchange_rung_and_signalled_through_tensix_credit_words() {
         };
         clear(a, wa, ta, bell_a);
         clear(b, wb, tb, bell_b);
-        let mut out = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
-        let mut home = Mover::start(a, wa, b, wb, link(1), tt_firmware_images::ETH_E1).unwrap();
+        let mut out = Mover::start((a, wa), (b, wb), link(0), tt_firmware_images::ETH_E1).unwrap();
+        let mut home = Mover::start((a, wa), (b, wb), link(1), tt_firmware_images::ETH_E1).unwrap();
         out.load_queue(
             a,
             wa,
@@ -485,7 +497,7 @@ fn a_two_card_exchange_rung_and_signalled_through_tensix_credit_words() {
 fn what_the_host_refuses_before_a_list_is_loaded() {
     in_two_chips(|a, wa, b, wb| {
         let t = tensix(3, 4);
-        let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+        let mut m = Mover::start((a, wa), (b, wb), link(0), tt_firmware_images::ETH_E1).unwrap();
         let ok = Transfer {
             src: Source::Tensix(t, 0x8_0000),
             dst: Dest::Tensix(t, 0x8_0000),
@@ -553,7 +565,7 @@ fn what_the_host_refuses_before_a_list_is_loaded() {
         ));
         // A doorbell already rung when its list loads sends from it at once:
         // how a chain whose doorbells are its arrival words starts.
-        let mut m2 = Mover::start(a, wa, b, wb, link(1), tt_firmware_images::ETH_E1).unwrap();
+        let mut m2 = Mover::start((a, wa), (b, wb), link(1), tt_firmware_images::ETH_E1).unwrap();
         let (bell, sink) = (tensix(4, 5), tensix(2, 3));
         a.write_fenced(wa, bell, u64::from(CREDIT), &2u32.to_le_bytes())
             .unwrap();
@@ -605,7 +617,7 @@ fn a_reloaded_list_starts_at_its_first_entry_and_the_count_runs_on() {
             len: LEN as u32,
             signal: Signal::Tensix(sink, CREDIT),
         };
-        let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+        let mut m = Mover::start((a, wa), (b, wb), link(0), tt_firmware_images::ETH_E1).unwrap();
         // Three transfers from a list of entries 0 and 1 (0, 1, 0)...
         assert_eq!(
             m.load_queue(a, wa, Dir::AToB, Doorbell::Ready, &[entry(0), entry(1)], 0)
@@ -679,7 +691,7 @@ fn a_vectored_entry_gathers_pieces_into_one_send_and_scatters_them() {
         });
         b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
             .unwrap();
-        let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+        let mut m = Mover::start((a, wa), (b, wb), link(0), tt_firmware_images::ETH_E1).unwrap();
         let entries = [Entry::Pieces {
             pieces,
             signal: Signal::Tensix(sink, CREDIT),
@@ -761,7 +773,7 @@ fn a_list_of_many_pieces_runs_and_one_past_the_region_is_refused() {
             .collect();
         b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
             .unwrap();
-        let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+        let mut m = Mover::start((a, wa), (b, wb), link(0), tt_firmware_images::ETH_E1).unwrap();
         // Three entries of these pieces are past the region: refused, nothing loaded.
         let three = vec![
             Entry::Pieces {
@@ -845,8 +857,8 @@ fn exchange_chain(
     unit[..4].copy_from_slice(&first.to_le_bytes());
     a.write_fenced(wa, ta, u64::from(CREDIT), &unit).unwrap();
     b.write_fenced(wb, tb, u64::from(CREDIT), &unit).unwrap();
-    let mut mo = Mover::start_on(a, wa, b, wb, out, tt_firmware_images::ETH_E1, niu).unwrap();
-    let mut mh = Mover::start_on(a, wa, b, wb, home, tt_firmware_images::ETH_E1, niu).unwrap();
+    let mut mo = Mover::start_on((a, wa), (b, wb), out, tt_firmware_images::ETH_E1, niu).unwrap();
+    let mut mh = Mover::start_on((a, wa), (b, wb), home, tt_firmware_images::ETH_E1, niu).unwrap();
     mo.load_queue(
         a,
         wa,
@@ -975,9 +987,16 @@ fn the_benchs_exchange_sequence_runs_to_the_end_at_every_size() {
             let data = pattern(4096, 9);
             a.write_fenced(wa, ta, 0x8_0000, &data).unwrap();
             let mut mo =
-                Mover::start_on(a, wa, b, wb, out, tt_firmware_images::ETH_E1, Niu::Noc0).unwrap();
-            let mut mh =
-                Mover::start_on(a, wa, b, wb, home, tt_firmware_images::ETH_E1, Niu::Noc0).unwrap();
+                Mover::start_on((a, wa), (b, wb), out, tt_firmware_images::ETH_E1, Niu::Noc0)
+                    .unwrap();
+            let mut mh = Mover::start_on(
+                (a, wa),
+                (b, wb),
+                home,
+                tt_firmware_images::ETH_E1,
+                Niu::Noc0,
+            )
+            .unwrap();
             mh.load_queue(
                 b,
                 wb,
@@ -1061,7 +1080,7 @@ fn a_host_write_after_an_arrival_loses_it_and_stops_the_chain() {
 fn an_ends_state_tells_running_from_parked() {
     in_two_chips(|a, wa, b, wb| {
         let l = link(0);
-        let _m = Mover::start(a, wa, b, wb, l, tt_firmware_images::ETH_E1).unwrap();
+        let _m = Mover::start((a, wa), (b, wb), l, tt_firmware_images::ETH_E1).unwrap();
         let beat = |a: &mut Dev<'_>| Mover::state(a, wa, l.a).unwrap().heartbeat;
         let h0 = beat(a);
         a.tick(100_000);
@@ -1083,7 +1102,7 @@ fn a_signal_whose_old_value_repeats_is_counted() {
         let (src, dst, sink) = (tensix(3, 4), tensix(6, 7), tensix(2, 3));
         b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
             .unwrap();
-        let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+        let mut m = Mover::start((a, wa), (b, wb), link(0), tt_firmware_images::ETH_E1).unwrap();
         m.load_queue(
             a,
             wa,
@@ -1171,8 +1190,14 @@ fn gddr_pieces_move_on_noc1() {
         }
         b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
             .unwrap();
-        let mut m =
-            Mover::start_on(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1, Niu::Noc1).unwrap();
+        let mut m = Mover::start_on(
+            (a, wa),
+            (b, wb),
+            link(0),
+            tt_firmware_images::ETH_E1,
+            Niu::Noc1,
+        )
+        .unwrap();
         assert!(matches!(
             m.load_queue(
                 a,
@@ -1223,7 +1248,7 @@ fn a_running_e1_quiesces_before_it_is_parked() {
     use tt_kernels::link::park_quiesced;
     in_two_chips(|a, wa, b, wb| {
         let l = link(0);
-        let _m = Mover::start(a, wa, b, wb, l, tt_firmware_images::ETH_E1).unwrap();
+        let _m = Mover::start((a, wa), (b, wb), l, tt_firmware_images::ETH_E1).unwrap();
         assert!(
             park_quiesced(a, wa, l.a).unwrap(),
             "a running E1 acknowledges"
@@ -1240,7 +1265,7 @@ fn a_running_e1_quiesces_before_it_is_parked() {
             "a parked E1 cannot acknowledge"
         );
         // And a fresh start after a quiesced park runs (the word is cleared).
-        let mut m = Mover::start(a, wa, b, wb, l, tt_firmware_images::ETH_E1).unwrap();
+        let mut m = Mover::start((a, wa), (b, wb), l, tt_firmware_images::ETH_E1).unwrap();
         m.stage(a, wa, Dir::AToB, &pattern(256, 3)).unwrap();
         m.send(a, wa, Dir::AToB, Source::Staged, Dest::Landed, 256)
             .unwrap();
@@ -1337,7 +1362,7 @@ fn stream_through(
             },
         })
         .collect();
-    let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+    let mut m = Mover::start((a, wa), (b, wb), link(0), tt_firmware_images::ETH_E1).unwrap();
     let end = link(0).a.coord();
     if start != 0 {
         a.write32(wa, end, mover::queue::ISSUED, start).unwrap();
@@ -1527,7 +1552,7 @@ fn a_stream_ending_at_count_zero_is_refused() {
                 signal: Signal::Tensix(sink, CREDIT),
             })
         };
-        let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+        let mut m = Mover::start((a, wa), (b, wb), link(0), tt_firmware_images::ETH_E1).unwrap();
         let end = link(0).a.coord();
         let start = u32::MAX - 3;
         a.write32(wa, end, queue::ISSUED, start).unwrap();
@@ -1662,9 +1687,16 @@ fn a_window_moves_what_may_go_in_order_and_signals_each_after_its_data() {
             a.write_fenced(wa, bell, u64::from(CREDIT), &[0; 16])
                 .unwrap();
             let image = tt_firmware_images::ETH_E1;
-            let mut m =
-                Mover::start_one_way(a, wa, b, wb, link(0), image, Niu::Noc1, Dir::AToB, window)
-                    .unwrap();
+            let mut m = Mover::start_one_way(
+                (a, wa),
+                (b, wb),
+                link(0),
+                image,
+                Niu::Noc1,
+                Dir::AToB,
+                window,
+            )
+            .unwrap();
             let max = queue::window_slot_bytes(window);
             assert_eq!(m.max_transfer(), max);
             let (list, want) = window_list((a, wa), (b, wb), N, max, sink);
@@ -1738,9 +1770,16 @@ fn a_transfer_slow_to_write_out_keeps_its_slot() {
         b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
             .unwrap();
         let image = tt_firmware_images::ETH_E1;
-        let mut m =
-            Mover::start_one_way(a, wa, b, wb, link(0), image, Niu::Noc1, Dir::AToB, WINDOW)
-                .unwrap();
+        let mut m = Mover::start_one_way(
+            (a, wa),
+            (b, wb),
+            link(0),
+            image,
+            Niu::Noc1,
+            Dir::AToB,
+            WINDOW,
+        )
+        .unwrap();
         let (ga, gb) = (a.dram_grid(wa).unwrap(), b.dram_grid(wb).unwrap());
         let whole = (m.max_transfer() - 16) / 64 * 64;
         let (mut list, mut want) = (Vec::new(), Vec::new());
@@ -1788,11 +1827,12 @@ fn a_windows_refusals_and_a_record_out_of_order() {
         b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
             .unwrap();
         for bad in [1u32, 3, 16] {
-            let r = Mover::start_one_way(a, wa, b, wb, link(0), image, Niu::Noc1, Dir::AToB, bad);
+            let r =
+                Mover::start_one_way((a, wa), (b, wb), link(0), image, Niu::Noc1, Dir::AToB, bad);
             assert!(matches!(r, Err(LinkError::Invalid(_))), "window {bad}");
         }
-        let mut m =
-            Mover::start_one_way(a, wa, b, wb, link(0), image, Niu::Noc1, Dir::AToB, 4).unwrap();
+        let mut m = Mover::start_one_way((a, wa), (b, wb), link(0), image, Niu::Noc1, Dir::AToB, 4)
+            .unwrap();
         // Posted sends go either way before the queue is loaded.
         m.send(a, wa, Dir::AToB, Source::Staged, Dest::Landed, 32)
             .unwrap();

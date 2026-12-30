@@ -11,7 +11,6 @@ use super::program_bytes::program_meter_reset;
 use super::programs::stored_program;
 use super::segments::{capture_commands, Segment};
 use super::Session;
-use crate::runtime::{Kernel, Schedule};
 use crate::tensor::{self, TensorError};
 use crate::trace::{self, TraceError, TraceId};
 
@@ -46,14 +45,7 @@ impl<T: Transport> Session<T> {
         use tt_isa::dm::op;
         let mut kernel_descriptors = None;
         let mut setup = None;
-        if let Some(roles) = seg.kernel_roles.first() {
-            let [unpack, math, pack] = &**roles;
-            let kernel = Kernel {
-                restores_semaphores: true,
-                mop: seg.mop,
-                loops: [&seg.loops[0], &seg.loops[1], &seg.loops[2]],
-                ..Kernel::new([unpack, math, pack], Schedule::Concurrent(&seg.init))
-            };
+        if let Some(kernel) = seg.kernel() {
             let Session { dev, units, .. } = self;
             let r = units[u].resident.as_mut().unwrap();
             let mut d = Vec::with_capacity(3);
@@ -115,14 +107,16 @@ impl<T: Transport> Session<T> {
                 }
             })?;
             if seg.streaming {
-                for (index, roles) in seg.kernel_roles.iter().enumerate() {
+                for programs in &seg.programs {
                     for role in 0..3 {
-                        if roles[role].is_empty() {
+                        if programs.roles()[role].is_empty() {
                             continue;
                         }
-                        let (words, _, hash) =
-                            stored_program(roles, &seg.kernel_loops[index], role, self.ttinsn)?;
-                        let address = match self.units[u].programs.place_hashed(&words, hash) {
+                        let stored = stored_program(programs, role, self.ttinsn, self.op_label)?;
+                        let address = match self.units[u]
+                            .programs
+                            .place_hashed(&stored.words, stored.hash)
+                        {
                             Ok(crate::program_cache::Placed::Hit(address)) => address,
                             _ => {
                                 return Err(TensorError::Shape(

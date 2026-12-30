@@ -25,10 +25,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use tt_isa::dm::{record, TILE_SLOT};
-use tt_isa::isa::Instruction;
 
-use crate::code::Code;
+use crate::code::{Code, Programs};
 use crate::l1::{Placed, Requirements};
+use crate::memo::KeptPrograms;
 use crate::sfpu::kernel::{
     self as sk, Formats, Input, Operands, Out, A_ROW, B_ROW, C_ROW, OUT_ROW,
 };
@@ -217,15 +217,60 @@ fn pass(x: Shape, tap: usize, col: usize) -> Pass {
 }
 
 /// What of a filter its programs depend on.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Shape {
     block: u32,
     add: bool,
     bf16: bool,
 }
 
-/// A pass's role programs and their repeats, as a kernel step holds them.
-type Made = (Arc<[Vec<Instruction>; 3]>, Arc<[Vec<crate::code::Loop>; 3]>);
+/// A kernel of a filter's job.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Kernel {
+    /// `x = a + b`, the parts read as `input`.
+    Sum { input: Input },
+    /// Tap `tap`'s pass over the stream's column tiles from `first` on.
+    Tap { of: Shape, tap: usize, first: usize },
+}
+
+/// `kernel`'s programs for a job of `n` tiles of `rows` rows at `layout`; `None` where they outgrow
+/// their slots.
+fn programs(kernel: Kernel, n: usize, rows: u32, layout: &sk::Layout) -> Option<Programs> {
+    type Key = (Kernel, usize, u32, sk::LayoutKey);
+    static KEPT: KeptPrograms<Key, Option<Programs>> = KeptPrograms::new("grouped filter programs");
+    let key = (kernel, n, rows, layout.key());
+    KEPT.get_or_build(key, layout, |keep, k, layout| {
+        let &(kernel, n, rows, _) = k;
+        let (operands, math, formats) = match kernel {
+            Kernel::Sum { input } => {
+                let out = Out::Fp32;
+                let math = vec![(sum_code(rows), n)];
+                (Operands::Binary, math, Formats { input, out })
+            }
+            Kernel::Tap { of, tap, first } => {
+                let passes = || (first..first + n).map(|col| pass(of, tap, col));
+                let math = std::iter::once(hold_code(rows))
+                    .chain(passes().map(|p| pass_code(rows, p)))
+                    .map(|code| (code, 1))
+                    .collect();
+                let operands = match layout.c_at {
+                    Some(_) => Operands::Ternary,
+                    None => Operands::Binary,
+                };
+                let formats = Formats {
+                    input: Input::Fp32,
+                    out: match pass(of, tap, first).bf16 {
+                        true => Out::Bf16Unrounded,
+                        false => Out::Fp32,
+                    },
+                };
+                (operands, math, formats)
+            }
+        };
+        let roles = sk::roles_staged(layout, operands, &math, formats)?;
+        Some(keep.programs(roles))
+    })
+}
 
 /// The L1 of a job of `n` tiles, and its programs over tiles from `first` on of `rows` rows.
 struct Plan {
@@ -303,46 +348,19 @@ impl Plan {
     }
 
     /// `x = a + b`, in `a`'s place.
-    fn sum(&self, input: Input, rows: u32) -> Option<Made> {
+    fn sum(&self, input: Input, rows: u32) -> Option<Programs> {
         let part = self.l1.addr("filter part");
         let layout = self.layout(self.n, self.rows(1), part, None, self.rows(1));
-        let formats = Formats {
-            input,
-            out: Out::Fp32,
-        };
-        let math = [(sum_code(rows), self.n)];
-        made(sk::roles_staged(&layout, Operands::Binary, &math, formats))
+        programs(Kernel::Sum { input }, self.n, rows, &layout)
     }
 
-    fn tap(&self, x: Shape, tap: usize, first: usize, rows: u32) -> Option<Made> {
-        let passes: Vec<Pass> = (first..first + self.n)
-            .map(|col| pass(x, tap, col))
-            .collect();
-        let add = passes[0].add;
-        let operands = match add {
-            true => Operands::Ternary,
-            false => Operands::Binary,
-        };
+    fn tap(&self, of: Shape, tap: usize, first: usize, rows: u32) -> Option<Programs> {
+        let add = pass(of, tap, first).add;
         let a_at = self.rows(0) - if tap == 1 { ROW_BYTES } else { 0 };
         let c_at = add.then(|| self.result(0));
         let layout = self.layout(1 + self.n, a_at, self.fixed(tap, 0), c_at, self.result(0));
-        let formats = Formats {
-            input: Input::Fp32,
-            out: match passes[0].bf16 {
-                true => Out::Bf16Unrounded,
-                false => Out::Fp32,
-            },
-        };
-        let math: Vec<(Code, usize)> = std::iter::once(hold_code(rows))
-            .chain(passes.into_iter().map(|p| pass_code(rows, p)))
-            .map(|code| (code, 1))
-            .collect();
-        made(sk::roles_staged(&layout, operands, &math, formats))
+        programs(Kernel::Tap { of, tap, first }, self.n, rows, &layout)
     }
-}
-
-fn made(roles: Option<crate::code::LoopedRoles>) -> Option<Made> {
-    roles.map(|(roles, loops)| (Arc::new(roles), Arc::new(loops)))
 }
 
 /// The filter's jobs for `units` units: each a tile row's few tiles.
@@ -403,7 +421,7 @@ pub fn work(alloc: &mut DramAlloc, x: &Filter<'_>, units: usize) -> Result<Work>
     // A job's programs hold one for every tile: fewer tiles where they outgrow their slots.
     let (plan, programs) = loop {
         let plan = Plan::new(n)?;
-        let mut programs: BTreeMap<(u32, usize), Vec<Made>> = BTreeMap::new();
+        let mut programs: BTreeMap<(u32, usize), Vec<Programs>> = BTreeMap::new();
         let mut fits = true;
         for row in 0..rt {
             let live = (rows - 32 * row).min(32) as u32;
@@ -411,7 +429,7 @@ pub fn work(alloc: &mut DramAlloc, x: &Filter<'_>, units: usize) -> Result<Work>
                 if programs.contains_key(&(live, first)) {
                     continue;
                 }
-                let all: Option<Vec<Made>> = [
+                let all: Option<Vec<Programs>> = [
                     (!rest.is_empty()).then(|| plan.sum(input, live)),
                     Some(plan.tap(shape, 0, first, live)),
                     Some(plan.tap(shape, 1, first, live)),
@@ -498,19 +516,13 @@ pub fn work(alloc: &mut DramAlloc, x: &Filter<'_>, units: usize) -> Result<Work>
             let kernels = &programs[&(live, col % TILES_A_COEFFICIENT_TILE)];
             let last = kernels.len() - 1;
             let mut job: Job = Vec::new();
-            for (k, ((roles, loops), entries)) in kernels.iter().zip(reads).enumerate() {
+            for (k, (programs, entries)) in kernels.iter().zip(reads).enumerate() {
                 job.extend([
                     Step::List {
                         what: "filter gather",
                         entries,
                     },
-                    Step::Kernel {
-                        roles: roles.clone(),
-                        init: init.clone(),
-                        mop: Box::new([None; 3]),
-                        loops: loops.clone(),
-                        half: Some((k % 2) as u8),
-                    },
+                    Step::kernel(programs.clone(), init.clone(), Some((k % 2) as u8)),
                     Step::List {
                         what: "filter scatter",
                         entries: match k == last {

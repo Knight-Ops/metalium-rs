@@ -8,7 +8,6 @@ use tt_isa::dram::Dram;
 use tt_isa::hazard::{self, Kind};
 use tt_isa::isa::Instruction;
 
-use crate::code::Code;
 use crate::fpu::PoolOp;
 use crate::loops::frontend_stream;
 use crate::matmul::{Fidelity, SrcRoute};
@@ -20,15 +19,9 @@ fn kernels(work: &Work) -> Vec<(usize, [Vec<Instruction>; 3])> {
     let mut out = Vec::new();
     for job in &work.jobs {
         for (n, step) in job.iter().enumerate() {
-            if let Step::Kernel {
-                roles, mop, loops, ..
-            } = step
-            {
+            if let Step::Kernel { programs, mop, .. } = step {
                 let streams = std::array::from_fn(|t| {
-                    let code = Code {
-                        ins: roles[t].clone(),
-                        loops: loops[t].to_vec(),
-                    };
+                    let code = programs.code(t);
                     frontend_stream(&code.expand(), mop[t].as_ref())
                         .expect("the frontend model accepts the program")
                 });

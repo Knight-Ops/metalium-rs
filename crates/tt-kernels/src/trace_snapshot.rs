@@ -22,6 +22,8 @@ use std::time::{Duration, SystemTime};
 
 use crate::cache::{Entry, Limit};
 use crate::codec::{sum, Reader, Writer};
+use crate::config;
+use crate::parallel::par_map;
 
 const MAGIC: &[u8; 8] = b"ttsnap\0\x01";
 /// The bytes read, written and summed at once.
@@ -65,26 +67,25 @@ pub fn on_by_default(dir: &Path) {
 /// Whether snapshots are made and used: as `TT_TRACE_SNAPSHOTS` says, else where the program turned them on
 /// ([`on_by_default`]); never with caches off.
 pub fn enabled() -> bool {
-    let on = match std::env::var("TT_TRACE_SNAPSHOTS").as_deref() {
-        Ok(on) => matches!(on, "1" | "on" | "true"),
-        Err(_) => DEFAULT.get().is_some() && std::env::var_os("TT_DUMMY").is_none(),
-    };
+    let on = config::trace_snapshots()
+        .unwrap_or_else(|| DEFAULT.get().is_some() && config::dummy().is_none());
     on && crate::cache::enabled()
 }
 
 /// The folder they are kept in, or `None` with caches off.
 pub fn dir() -> Option<PathBuf> {
     let root = crate::cache::root()?;
-    let moved = std::env::var_os("TT_CACHE_DIR").is_some_and(|d| !d.is_empty());
-    let own = DEFAULT.get().cloned().flatten().filter(|_| !moved);
+    let own = DEFAULT
+        .get()
+        .cloned()
+        .flatten()
+        .filter(|_| config::cache_dir().is_none());
     Some(own.unwrap_or_else(|| root.join("snapshots")))
 }
 
 /// How much is kept: `TT_TRACE_SNAPSHOTS_GB`, or [`LIMIT_GB`].
 pub fn limit() -> Limit {
-    let gb = std::env::var("TT_TRACE_SNAPSHOTS_GB").ok();
-    let gb = gb.and_then(|gb| gb.trim().parse::<f64>().ok());
-    let gb = gb.filter(|gb| *gb >= 0.0).unwrap_or(LIMIT_GB);
+    let gb = config::trace_snapshots_gb().unwrap_or(LIMIT_GB);
     Limit {
         age: AGE,
         bytes: (gb * 1e9) as u64,
@@ -224,7 +225,7 @@ pub fn key() -> Option<String> {
         let bytes = std::fs::read(std::env::current_exe().ok()?).ok()?;
         Some(sum(&bytes))
     });
-    let named = ["TT_DUMMY", "TT_BLOCK_CHOICES"].map(std::env::var_os);
+    let named = [config::dummy(), config::block_choices()];
     Some(format!(
         "program {:016x}, format {}, knobs {:?}, {named:?}",
         (*program)?,
@@ -410,20 +411,13 @@ impl SnapshotFile {
         file.set_len(0)?;
         let written = (|| {
             let every: Vec<&[u8]> = stored.contents.chunks(PIECE).collect();
-            let of = every.len().div_ceil(READERS).max(1);
             // Each piece's sum, and which of its blocks are not all zeros.
             let read = |p: &[u8]| {
                 let held = p.chunks(BLOCK).map(|b| b.iter().any(|&b| b != 0));
                 (sum(p), held.collect::<Vec<bool>>())
             };
-            let (sums, held): (Vec<u64>, Vec<Vec<bool>>) = std::thread::scope(|scope| {
-                let parts: Vec<_> = every
-                    .chunks(of)
-                    .map(|p| scope.spawn(move || p.iter().map(|p| read(p)).collect::<Vec<_>>()))
-                    .collect();
-                let parts = parts.into_iter();
-                parts.flat_map(|p| p.join().expect("a sum")).unzip()
-            });
+            let pieces = par_map(&every, READERS.min(every.len()), |p| read(p));
+            let (sums, held): (Vec<u64>, Vec<Vec<bool>>) = pieces.into_iter().unzip();
             let held = held.concat();
             let blocks = held.iter().filter(|&&h| h).count() * BLOCK;
             let dir = self.path.parent().unwrap_or(Path::new("."));

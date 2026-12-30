@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use tt_isa::dm::{op, record};
 
+use crate::parallel::{par_shares, threads_for, OPS_A_THREAD};
 use crate::tensor::Slots;
 use crate::trace::{Capture, UnitCapture};
 
@@ -194,13 +195,6 @@ pub(super) fn walk(entries: &[[u32; 8]], f: &mut impl FnMut([u32; 8], bool, u16)
     unread
 }
 
-pub(super) fn worker_threads(ops: usize) -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(ops / 64)
-        .max(1)
-}
-
 /// Non-decreasing allocation prefix length at each op (matching sequential `Index::extend`).
 pub(super) fn op_alloc_prefixes(c: &Capture, allocs_len: usize) -> Vec<usize> {
     let mut prefix = 0usize;
@@ -246,7 +240,7 @@ impl Graph {
     }
 
     fn from_capture_as(c: &Capture, allocs: &[Slots], by_owner: bool) -> Graph {
-        Self::from_capture_as_threads(c, allocs, by_owner, worker_threads(c.ops.len()))
+        Self::from_capture_as_threads(c, allocs, by_owner, threads_for(c.ops.len(), OPS_A_THREAD))
     }
 
     pub(super) fn from_capture_as_threads(
@@ -301,11 +295,11 @@ impl Graph {
         let timed = TimedIndex::build(&allocs[..max_allocs]);
         let threads = threads.min(c.ops.len()).max(1);
         type OpExpansion = (BTreeMap<usize, Use>, Vec<usize>, [u64; 2], u64, Vec<usize>);
-        let expand_chunk = |lo: usize, hi: usize| -> Vec<OpExpansion> {
-            let mut index = timed.snapshot_at(op_allocs[lo]);
+        let expand_ops = |ops: std::ops::Range<usize>| -> Vec<OpExpansion> {
+            let mut index = timed.snapshot_at(op_allocs[ops.start]);
             let mut unit_uses = UnitUses::default();
-            let mut out = Vec::with_capacity(hi - lo);
-            for k in lo..hi {
+            let mut out = Vec::with_capacity(ops.len());
+            for k in ops {
                 let rec = &c.ops[k];
                 index.extend(&allocs[..op_allocs[k]]);
                 let mut cache = [None; 16];
@@ -409,25 +403,7 @@ impl Graph {
             }
             out
         };
-        let chunks: Vec<Vec<OpExpansion>> = if threads == 1 {
-            vec![expand_chunk(0, c.ops.len())]
-        } else {
-            let n = c.ops.len();
-            let expand = &expand_chunk;
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..threads)
-                    .map(|t| {
-                        let lo = t * n / threads;
-                        let hi = (t + 1) * n / threads;
-                        scope.spawn(move || expand(lo, hi))
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("a residency graph thread"))
-                    .collect()
-            })
-        };
+        let chunks = par_shares(c.ops.len(), threads, expand_ops);
         let mut unattributed = 0u64;
         let mut ops = Vec::with_capacity(c.ops.len());
         let mut sig_iter = signatures.into_iter();

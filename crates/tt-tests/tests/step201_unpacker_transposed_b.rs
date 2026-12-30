@@ -18,6 +18,7 @@
 
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{Block, DramTensor};
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
@@ -109,12 +110,9 @@ fn mm<T: tt_device::Transport>(
 ) -> Vec<f32> {
     let c = s
         .matmul_dram(
-            a,
-            at,
-            b,
-            bt,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
+            Operand::new(a, at),
+            Operand::new(b, bt),
+            (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
             BUDGET,
         )
         .unwrap();

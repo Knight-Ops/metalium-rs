@@ -481,7 +481,7 @@ fn a_queued_copy_evicts_what_is_pinned_and_fences_the_rest() {
         .iter()
         .map(|r| (r.at, (r.words.len() as u64 * 4).next_multiple_of(ALIGN)))
         .chain(c.fenced.iter().copied())
-        .chain(c.free.iter().map(|(&s, &l)| (s, l)))
+        .chain(c.free.runs())
         .collect();
     spans.sort_unstable();
     let mut end = c.region.base;
@@ -657,7 +657,7 @@ fn unreserving_nothing_is_free() {
 fn free_run_matches_reference_across_multi_evictions_and_ties() {
     fn free_run_ref(c: &mut ProgramCache, bytes: u64, held_too: bool) -> Result<u64, CacheError> {
         loop {
-            if let Some((&at, _)) = c.free.iter().find(|(_, &len)| len >= bytes) {
+            if let Some(at) = c.free.first_fit(bytes) {
                 return Ok(at);
             }
             let victim = c
@@ -684,7 +684,7 @@ fn free_run_matches_reference_across_multi_evictions_and_ties() {
     for case in 0..40 {
         let mut a = ProgramCache::new(region(4096));
         let mut k = 0u32;
-        while a.free.values().copied().max().unwrap_or(0) >= 64 {
+        while a.free.largest() >= 64 {
             let words = 4 + (next(20) as usize) * 4; // 16..320 bytes
             let w: Arc<[u32]> = (0..words as u32).map(|i| k << 16 | i).collect();
             let h = hash(&w);

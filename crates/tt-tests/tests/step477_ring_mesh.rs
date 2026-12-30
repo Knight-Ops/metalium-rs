@@ -249,7 +249,7 @@ fn traced_steps(mesh: M<'_, '_>, behind: Option<usize>) {
         if let (Some(c), Some((a, b))) = (behind, &long) {
             let route = SrcRoute::Tf32FromFp32;
             let s = mesh.card(c);
-            let p = s.matmul_dram(a, false, b, false, route, Fidelity::HiFi4, BUDGET);
+            let p = s.matmul_dram(a, b, (route, Fidelity::HiFi4), BUDGET);
             s.free(p.unwrap()).unwrap();
         }
     };
@@ -421,7 +421,7 @@ fn traces_of_two_cards_each_replay_at_once_and_apart() {
             if let Some(c) = behind {
                 let ((a, b), route) = (&long[c], SrcRoute::Tf32FromFp32);
                 let s = mesh.card(c);
-                let p = s.matmul_dram(a, false, b, false, route, Fidelity::HiFi4, BUDGET);
+                let p = s.matmul_dram(a, b, (route, Fidelity::HiFi4), BUDGET);
                 s.free(p.unwrap()).unwrap();
             }
             let ts: Vec<&MeshTrace> = which.iter().map(|&p| &made[p].0).collect();

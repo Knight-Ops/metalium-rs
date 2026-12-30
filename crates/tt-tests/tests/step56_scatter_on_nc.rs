@@ -81,15 +81,7 @@ fn chain<T: tt_device::Transport>(
     b: &DramTensor,
 ) -> [Vec<f32>; 3] {
     let c = s
-        .matmul_dram(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            BUDGET,
-        )
+        .matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
         .unwrap_or_else(|e| panic!("{e}"));
     let d = s
         .eltwise(

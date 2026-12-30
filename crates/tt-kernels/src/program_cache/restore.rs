@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use super::allocator::release;
 use super::log::{Event, Outcome};
 use super::{CacheError, Kept, Placed, ProgramCache, Resident, ALIGN};
 
@@ -102,7 +101,7 @@ impl ProgramCache {
         // Every byte across it is free then, in one coalesced range.
         self.evict_across(at, bytes);
         self.unfence(at, bytes);
-        self.carve(at, bytes);
+        self.free.carve(at, bytes);
         self.resident.push(Resident {
             words: words.clone(),
             hash: h,
@@ -191,7 +190,7 @@ impl ProgramCache {
             .collect();
         self.evict_across(at, bytes);
         self.unfence(at, bytes);
-        self.carve(at, bytes);
+        self.free.carve(at, bytes);
         self.resident.push(Resident {
             words: words.clone(),
             hash: h,
@@ -210,12 +209,12 @@ impl ProgramCache {
         for (start, len) in evicted {
             let free: Vec<(u64, u64)> = self
                 .free
-                .range(..start + len)
-                .filter(|(&s, &l)| s + l > start)
-                .map(|(&s, &l)| (s.max(start), (s + l).min(start + len)))
+                .runs_below(start + len)
+                .filter(|&(s, l)| s + l > start)
+                .map(|(s, l)| (s.max(start), (s + l).min(start + len)))
                 .collect();
             for (lo, hi) in free {
-                self.carve(lo, hi - lo);
+                self.free.carve(lo, hi - lo);
                 self.fenced.push((lo, hi - lo));
             }
         }
@@ -245,7 +244,7 @@ impl ProgramCache {
                 continue;
             }
             let (lo, hi) = (s.max(at), (s + l).min(end));
-            release(&mut self.free, lo, hi - lo);
+            self.free.release(lo, hi - lo);
             if s < lo {
                 kept.push((s, lo - s));
             }

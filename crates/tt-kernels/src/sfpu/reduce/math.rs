@@ -226,6 +226,11 @@ pub fn probe_products_lane_zero(on: bool) {
     PRODUCTS_LANE_ZERO.with(|r| r.set(on));
 }
 
+/// Which of this module's probes are on, on this thread (the key of every kept program holds it).
+pub(in crate::sfpu) fn probes() -> u32 {
+    u32::from(PRODUCTS_REVERSED.get()) | u32::from(PRODUCTS_LANE_ZERO.get()) << 1
+}
+
 /// Where [`accumulate_products_in_order`] keeps its running sums between inputs: one register's
 /// four lane rows (the tile's four eight-column blocks) at rows 4..8 of the accumulator tile, which
 /// the last input zeroes again (the output's padding).

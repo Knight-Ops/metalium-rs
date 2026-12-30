@@ -7,9 +7,9 @@ use super::{
     ReductionContract, RunCode, TileMap, TileOp,
 };
 use crate::l1::{Placed, Requirements};
-use crate::sfpu::reduce::{continuation_roles, Axis, ChunkLayout, ReduceOp};
+use crate::sfpu::reduce::{Axis, ChunkLayout, ReduceOp};
 use crate::tensor::{self, DramTensor, ReduceThen, Result, TensorError};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// `a` reduced over `axis` by `op`, then `then`'s exact unary kind on the result before its pack:
 /// bit for bit the kind run on the stored result (a softmax's `clamp_min(max(x))`). Each output
@@ -121,17 +121,17 @@ impl Microkernel for Reduce {
 
     fn needs(&self, at: &At<'_>) -> Result<Arc<Requirements>> {
         type Memo = allocate::Declared<(usize, usize)>;
-        static RUNS: Memo = OnceLock::new();
-        static CHUNKS: Memo = OnceLock::new();
+        static RUNS: Memo = Memo::new("reduction requirements");
+        static CHUNKS: Memo = Memo::new("long sum requirements");
         match *at {
             At::Run { len, .. } => {
                 let per = self.per;
-                Ok(allocate::declared(&RUNS, (len, per), || {
-                    crate::sfpu::reduce::requirements(len, per)
+                Ok(RUNS.get_or_build((len, per), || {
+                    Arc::new(crate::sfpu::reduce::requirements(len, per))
                 }))
             }
-            At::Item { .. } if self.chunked => Ok(allocate::declared(&CHUNKS, (1, 0), || {
-                crate::sfpu::reduce::chunk_requirements(1)
+            At::Item { .. } if self.chunked => Ok(CHUNKS.get_or_build((1, 0), || {
+                Arc::new(crate::sfpu::reduce::chunk_requirements(1))
             })),
             _ => Err(at.refused()),
         }
@@ -148,7 +148,7 @@ impl Microkernel for Reduce {
 
 impl Reduce {
     fn run(&self, len: usize, half: Option<u8>, l1: &Placed) -> Result<RunCode> {
-        let (layout, roles, loops) = tensor::reduce_programs(
+        let (layout, programs) = tensor::reduce_programs(
             self.op, self.axis, len, self.per, self.valid, half, self.then, l1,
         )?;
         Ok(RunCode {
@@ -159,15 +159,24 @@ impl Reduce {
             resident: None,
             mop: [None; 3],
             init: layout.init.clone(),
-            roles,
-            loops,
+            programs,
         })
     }
 
     fn chunk(&self, prior: bool, count: usize, last: bool, l1: &Placed) -> Result<RunCode> {
         let c = &ChunkLayout::placed(1, l1);
         let valid = if last { self.valid } else { 32 };
-        let (roles, loops) = continuation_roles(c, self.op, self.axis, prior, count, valid, last);
+        let programs = tensor::chunk_programs(
+            c,
+            tensor::Chunk {
+                op: self.op,
+                axis: self.axis,
+                prior,
+                tiles: count,
+                valid,
+                last,
+            },
+        );
         Ok(RunCode {
             operands: [Some(c.layout.in_at), None, None],
             prior: Some(c.prior_at),
@@ -176,8 +185,7 @@ impl Reduce {
             resident: None,
             mop: [None; 3],
             init: c.layout.init.clone(),
-            roles: Arc::new(roles),
-            loops: Arc::new(loops),
+            programs,
         })
     }
 }
