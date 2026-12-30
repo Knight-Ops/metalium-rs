@@ -241,16 +241,11 @@ impl<T: Transport> Session<T> {
             let per = HOST_DMA_STAGING / slot;
             for first in (0..tiles).step_by(per) {
                 let n = (tiles - first).min(per);
-                let at = self.staging_region(n * slot)?;
-                let host = self.staging().expect("checked above");
-                {
+                let base = self.fill_staging(n * slot, &mut |buf| {
                     let span = crate::startup::span(crate::startup::Stage::Tilize);
                     span.bytes(n as u64 * data);
-                    host.with_bytes(&mut |buf| {
-                        pack(first..first + n, &mut buf[at + values as usize..], slot)
-                    });
-                }
-                let base = host.noc_address() + at as u64;
+                    pack(first..first + n, &mut buf[values as usize..], slot)
+                })?;
                 let units = self.spread_for(n);
                 let jobs = tensor::host_packed_upload_jobs(
                     &t.placement,

@@ -4,7 +4,8 @@
 //! simulator and real silicon are the same code path. Nothing here may use
 //! `#[cfg]` to distinguish them.
 
-#![forbid(unsafe_code)]
+// One contract is declared `unsafe` ([`HostMemory::with_bytes`]); nothing here relies on one.
+#![deny(unsafe_code)]
 
 pub mod arc_msg;
 pub mod core_control;

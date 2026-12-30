@@ -6,17 +6,39 @@
 //! transaction of the card's, which no CPU mapping slows.
 
 use std::fs::File;
+use std::ops::Range;
 use std::os::fd::AsFd;
 
+use tt_device::HostMemory;
+
 use crate::ioctl;
+
+/// An anonymous mapping, unmapped on drop unless something may still reach it.
+struct Pages {
+    ptr: *mut u8,
+    len: usize,
+    keep: bool,
+}
+
+impl Drop for Pages {
+    fn drop(&mut self) {
+        if !self.keep {
+            // SAFETY: this value's own mapping, whole, which only it unmaps.
+            unsafe { libc::munmap(self.ptr.cast(), self.len) };
+        }
+    }
+}
 
 /// Page-aligned host memory, pinned for the card's NoC. Unpinned and freed on
 /// drop -- and by the driver if the process dies first. Memory the driver will
 /// not unpin is reported and kept mapped rather than freed.
+///
+/// The fields drop in their order: the file closes before the pages go. The last
+/// handle of the device's file to close makes the driver's cleanup write, which
+/// holds a tile's cores (`Kmd::set_cleanup_write`), and this can be that handle.
 pub struct HostBuffer {
     fd: File,
-    ptr: *mut u8,
-    len: usize,
+    pages: Pages,
     iova: u64,
     noc_address: u64,
 }
@@ -79,87 +101,65 @@ impl HostBuffer {
                 e
             });
         }
-        let ptr = ptr as *mut u8;
-        match ioctl::pin_pages(
+        let pages = Pages {
+            ptr: ptr.cast(),
+            len,
+            keep: false,
+        };
+        let (iova, noc_address) = ioctl::pin_pages(
             fd.as_fd(),
             ptr as u64,
             len as u64,
             flags | crate::abi::pin::NOC_DMA,
-        ) {
-            Ok((iova, noc_address)) => Ok(HostBuffer {
-                fd,
-                ptr,
-                len,
-                iova,
-                noc_address,
-            }),
-            Err(e) => {
-                // SAFETY: mapped above, not yet shared.
-                unsafe { libc::munmap(ptr as *mut libc::c_void, len) };
-                Err(e)
-            }
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Where the card's NoC reaches the buffer's first byte, at the PCIe tile.
-    pub fn noc_address(&self) -> u64 {
-        self.noc_address
+        )?;
+        Ok(HostBuffer {
+            fd,
+            pages,
+            iova,
+            noc_address,
+        })
     }
 
     /// The IOVA the PCIe tile's outbound requests carry.
     pub fn iova(&self) -> u64 {
         self.iova
     }
+}
 
-    /// The buffer's bytes.
-    ///
-    /// # Safety
-    ///
-    /// While the slice lives, nothing the card runs or has queued writes the
-    /// buffer: a DMA write under a shared borrow is a data race the compiler
-    /// cannot see.
-    pub unsafe fn as_slice(&self) -> &[u8] {
-        // SAFETY: `len` mapped, initialised bytes, owned by this value; the caller keeps the
-        // card from writing them.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+impl HostMemory for HostBuffer {
+    fn noc_address(&self) -> u64 {
+        self.noc_address
     }
 
-    /// The buffer's bytes, to fill.
-    ///
-    /// # Safety
-    ///
-    /// While the slice lives, nothing the card runs or has queued reads or
-    /// writes the buffer.
-    pub unsafe fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: as above, `&mut self` is the only borrow on the host, and the caller keeps the
-        // card away.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    fn len(&self) -> usize {
+        self.pages.len
+    }
+
+    unsafe fn with_bytes(&mut self, range: Range<usize>, f: &mut dyn FnMut(&mut [u8])) {
+        assert!(
+            range.start <= range.end && range.end <= self.pages.len,
+            "bytes {range:?} of {} of pinned host memory",
+            self.pages.len
+        );
+        // SAFETY: mapped, initialised bytes inside the pages this value owns (checked above). On
+        // the host `&mut self` is their only borrow, and the caller keeps the card from them.
+        f(unsafe { std::slice::from_raw_parts_mut(self.pages.ptr.add(range.start), range.len()) })
     }
 }
 
 impl Drop for HostBuffer {
     fn drop(&mut self) {
-        if let Err(e) = ioctl::unpin_pages(self.fd.as_fd(), self.ptr as u64, self.len as u64) {
+        let Pages { ptr, len, keep } = &mut self.pages;
+        if let Err(e) = ioctl::unpin_pages(self.fd.as_fd(), *ptr as u64, *len as u64) {
             // The card may still reach these pages, and the driver finds a pin by its address:
             // unmapped, the address could be a later buffer's, whose unpin would then release
             // this pin and leave its own. Keep the mapping; the driver's pin ends with the file.
             eprintln!(
-                "tt-kmd: could not unpin {} bytes of host memory at {:p} ({e}); they stay mapped \
-                 until the process ends",
-                self.len, self.ptr
+                "tt-kmd: could not unpin {len} bytes of host memory at {ptr:p} ({e}); they stay \
+                 mapped until the process ends"
             );
-            return;
+            *keep = true;
         }
-        // SAFETY: mapped in `pin`, unmapped once, and the card no longer reaches it.
-        unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
     }
 }
 
@@ -185,8 +185,11 @@ mod tests {
         assert_ne!(ptr, libc::MAP_FAILED);
         drop(HostBuffer {
             fd: File::open("/dev/null").unwrap(),
-            ptr: ptr.cast(),
-            len: LEN,
+            pages: Pages {
+                ptr: ptr.cast(),
+                len: LEN,
+                keep: false,
+            },
             iova: 0,
             noc_address: 0,
         });

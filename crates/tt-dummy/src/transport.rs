@@ -13,6 +13,7 @@
 //! exactly, grid, push window, matmul configuration, block cache and all.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use tt_device::tlb::{self, WindowKind};
 use tt_device::{Bar, ConfigOffset, HostMemory, Transport, TransportError};
@@ -372,14 +373,8 @@ impl HostMemory for VecHostMemory {
     fn len(&self) -> usize {
         self.bytes.len()
     }
-    fn read(&self, offset: usize, dst: &mut [u8]) {
-        dst.copy_from_slice(&self.bytes[offset..offset + dst.len()]);
-    }
-    fn write(&mut self, offset: usize, src: &[u8]) {
-        self.bytes[offset..offset + src.len()].copy_from_slice(src);
-    }
-    fn with_bytes(&mut self, f: &mut dyn FnMut(&mut [u8])) {
-        f(&mut self.bytes)
+    unsafe fn with_bytes(&mut self, range: Range<usize>, f: &mut dyn FnMut(&mut [u8])) {
+        f(&mut self.bytes[range])
     }
 }
 
