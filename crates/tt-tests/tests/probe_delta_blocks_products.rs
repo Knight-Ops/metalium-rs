@@ -517,7 +517,7 @@ fn probe_which_product_loses_the_wide_part() {
 #[test]
 #[ignore = "host measurement probe: cargo test --release -p tt-tests --test probe_delta_blocks_products -- --ignored --nocapture"]
 fn probe_the_fused_op_s_bound_by_part() {
-    use tt_models::delta_bound::{wy_head, Bounded, Units, WyUnits};
+    use tt_models::delta_bound::{self, wy_head, Bounded, Units, WyUnits};
     let parts = [
         ("all", WyUnits::CARD),
         (
@@ -591,17 +591,16 @@ fn probe_the_fused_op_s_bound_by_part() {
                     solve: true,
                 },
             );
+            let reads = delta_bound::Head {
+                s: b(&h.s),
+                q: b(&h.q),
+                k: b(&h.k),
+                v: b(&h.v),
+                g: col(&h.g),
+                beta: col(&h.beta),
+            };
             for (name, u) in &parts {
-                let (o, s) = wy_head(
-                    &b(&h.s),
-                    &b(&h.q),
-                    &b(&h.k),
-                    &b(&h.v),
-                    &col(&h.g),
-                    &col(&h.beta),
-                    32,
-                    u,
-                );
+                let (o, s) = wy_head(&reads, 32, u);
                 let shape = |x: &Bounded| {
                     let rms = (x.v.iter().map(|v| v * v).sum::<f64>() / x.v.len() as f64).sqrt();
                     (

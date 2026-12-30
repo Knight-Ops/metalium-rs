@@ -12,6 +12,7 @@ use super::forward::{Pass, Slot};
 use super::primitives::{l2_clip, unit, Scale};
 #[cfg(doc)]
 use super::Inkling;
+use crate::attention_sinks::{attention_sinks_by_length, attention_sinks_window, SinkAttention};
 use crate::nn::project;
 use burn_tt::profile::section;
 
@@ -446,26 +447,18 @@ impl<B: Backend> Attention<B> {
         // positions one softmax (one op a decode step on the card), past them flash-style blocks,
         // each block's part one op, combined with the sink in order (ADR 0006's amendment).
         let scale = (hd as f64).powf(-0.5);
+        let reads = SinkAttention {
+            q,
+            k,
+            v,
+            mask: mask.clone(),
+            bias,
+            sink,
+            scale,
+        };
         let o = match window {
-            Some(w) => crate::attention_sinks::attention_sinks_window(
-                q,
-                k,
-                v,
-                mask.clone(),
-                bias,
-                sink,
-                scale,
-                w.blocks.clone(),
-            ),
-            None => crate::attention_sinks::attention_sinks_by_length(
-                q,
-                k,
-                v,
-                mask.clone(),
-                bias,
-                sink,
-                scale,
-            ),
+            Some(w) => attention_sinks_window(reads, w.blocks.clone()),
+            None => attention_sinks_by_length(reads),
         };
         drop(s);
         let _s = section::<B>(&dev, "attn.out");

@@ -26,7 +26,7 @@ use tt_kernels::delta_blocks::{sliced, slices, Block, Item};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Spread;
 use tt_models::delta_bound::{
-    sequential_head, wy_head, wy_operands, Bounded, WyOperands, WyState, WyUnits,
+    sequential_head, wy_head, wy_operands, Bounded, Head, WyOperands, WyState, WyUnits,
 };
 use tt_models::qwen35::{delta_rule_blocks, delta_wy_wide};
 use tt_tests::burn_device::{with_device, Config};
@@ -194,7 +194,7 @@ fn exact(rows: usize, cols: usize, v: impl Iterator<Item = f32>) -> Bounded {
 }
 
 /// Head `h`'s `[s, q, k, v, g, beta]`.
-fn head(c: Case, x: &Inputs, h: usize) -> [Bounded; 6] {
+fn head(c: Case, x: &Inputs, h: usize) -> Head<Bounded> {
     let Case {
         vh, kh, kd, vd, t, ..
     } = c;
@@ -208,14 +208,14 @@ fn head(c: Case, x: &Inputs, h: usize) -> [Bounded; 6] {
             }),
         )
     };
-    [
-        exact(kd, vd, x.s[h * kd * vd..(h + 1) * kd * vd].iter().copied()),
-        rows(&x.q, kh, kh_of, kd),
-        rows(&x.k, kh, kh_of, kd),
-        rows(&x.v, vh, h, vd),
-        rows(&x.g, vh, h, 1),
-        rows(&x.beta, vh, h, 1),
-    ]
+    Head {
+        s: exact(kd, vd, x.s[h * kd * vd..(h + 1) * kd * vd].iter().copied()),
+        q: rows(&x.q, kh, kh_of, kd),
+        k: rows(&x.k, kh, kh_of, kd),
+        v: rows(&x.v, vh, h, vd),
+        g: rows(&x.g, vh, h, 1),
+        beta: rows(&x.beta, vh, h, 1),
+    }
 }
 
 /// The op's operands, F32, in its layouts: `a` `[vh, tp, 32]`, `rw`, `qg` `[vh, tp, kd]`, `ru`
@@ -246,7 +246,9 @@ fn parts(c: Case, x: &Inputs) -> Parts {
         heads: vec![],
     };
     for h in 0..c.vh {
-        let [_, q, k, v, g, beta] = head(c, x, h);
+        let Head {
+            q, k, v, g, beta, ..
+        } = head(c, x, h);
         let mut blocks = vec![];
         for start in (0..c.t).step_by(C) {
             let n = C.min(c.t - start);
@@ -396,7 +398,7 @@ fn the_op_is_the_recurrence_within_its_bound() {
             let x_parts = parts(c, &x);
             let want: Vec<(Bounded, Bounded)> = (0..c.vh)
                 .map(|h| {
-                    let mut st = WyState::exact(&head(c, &x, h)[0]);
+                    let mut st = WyState::exact(&head(c, &x, h).s);
                     let (mut v, mut e) = (vec![], vec![]);
                     for b in &x_parts.heads[h] {
                         let o = st.block(b, &WyUnits::CARD);
@@ -701,10 +703,10 @@ fn the_whole_rule_is_the_token_rule_within_its_bound() {
             let x = inputs(c, f, 471 + 10 * n as u64);
             let want: Vec<(Bounded, Bounded)> = (0..vh)
                 .map(|h| {
-                    let [s, q, k, v, g, b] = head(c, &x, h);
-                    let (o, st) = wy_head(&s, &q, &k, &v, &g, &b, C, &WyUnits::CARD);
+                    let head = head(c, &x, h);
+                    let (o, st) = wy_head(&head, C, &WyUnits::CARD);
                     // The bound is about the token rule's own value.
-                    let (so, ss) = sequential_head(&s.v, &q.v, &k.v, &v.v, &g.v, &b.v, kd, vd);
+                    let (so, ss) = sequential_head(&head.values(), [kd, vd]);
                     (Bounded { v: so, ..o }, Bounded { v: ss, ..st })
                 })
                 .collect();

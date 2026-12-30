@@ -14,6 +14,7 @@
 
 use burn::tensor::{Bool, Tensor, TensorData};
 use burn_tt::{TileChoice, Tt, TtBackend};
+use tt_models::attention_sinks::{attention_sinks_flash, SinkAttention};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
@@ -161,17 +162,16 @@ fn the_model_path_over_33_blocks_is_the_composed_one() {
             &d,
         );
         let scale = (dim as f64).powf(-0.5);
-        let call = || {
-            tt_models::attention_sinks::attention_sinks_flash(
-                q.clone(),
-                k.clone(),
-                v.clone(),
-                mask.clone(),
-                bias.clone(),
-                sink.clone(),
-                scale,
-            )
+        let reads = SinkAttention {
+            q,
+            k,
+            v,
+            mask,
+            bias,
+            sink,
+            scale,
         };
+        let call = || attention_sinks_flash(reads.clone());
         let (on, report) = burn_tt::with_report(|| bits(call()));
         assert_native_model(&report);
         let jobs = report.op("attention/partials").map_or(0, |s| s.jobs);

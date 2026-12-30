@@ -20,7 +20,7 @@
 
 use burn::tensor::{backend::Backend, Tensor, TensorData};
 use burn_tt::{TileChoice, TtBackend};
-use tt_models::delta_bound::{chunkwise_head, Bounded, Units};
+use tt_models::delta_bound::{chunkwise_head, Bounded, Head, Units};
 use tt_models::qwen35::delta_rule_chunkwise;
 use tt_tests::burn_device::{with_device, Config};
 
@@ -168,17 +168,15 @@ fn worst(c: Case, x: &[Vec<f32>; 6], card: &(Vec<f32>, Vec<f32>), block: usize) 
                 .flat_map(|r| f(&all[(r * heads + which) * width..(r * heads + which + 1) * width]))
                 .collect()
         };
-        let (o, s_after) = chunkwise_head(
-            &Bounded::exact(kd, vd, f(&s[h * kd * vd..(h + 1) * kd * vd])),
-            &Bounded::exact(t, kd, rows(q, kh, kh_of, kd)),
-            &Bounded::exact(t, kd, rows(k, kh, kh_of, kd)),
-            &Bounded::exact(t, vd, rows(v, vh, h, vd)),
-            &Bounded::exact(t, 1, rows(g, vh, h, 1)),
-            &Bounded::exact(t, 1, rows(beta, vh, h, 1)),
-            block,
-            0,
-            Units::CARD_HIFI4,
-        );
+        let head = Head {
+            s: Bounded::exact(kd, vd, f(&s[h * kd * vd..(h + 1) * kd * vd])),
+            q: Bounded::exact(t, kd, rows(q, kh, kh_of, kd)),
+            k: Bounded::exact(t, kd, rows(k, kh, kh_of, kd)),
+            v: Bounded::exact(t, vd, rows(v, vh, h, vd)),
+            g: Bounded::exact(t, 1, rows(g, vh, h, 1)),
+            beta: Bounded::exact(t, 1, rows(beta, vh, h, 1)),
+        };
+        let (o, s_after) = chunkwise_head(&head, block, 0, Units::CARD_HIFI4);
         let got_o: Vec<f64> = (0..t)
             .flat_map(|r| f(&card.0[(r * vh + h) * vd..(r * vh + h + 1) * vd]))
             .collect();
@@ -244,16 +242,15 @@ fn relative_error(c: Case, x: &[Vec<f32>; 6], card: &(Vec<f32>, Vec<f32>)) -> (f
                 .flat_map(|r| f(&all[(r * heads + which) * width..(r * heads + which + 1) * width]))
                 .collect()
         };
-        let (o, s_after) = tt_models::delta_bound::sequential_head(
-            &f(&s[h * kd * vd..(h + 1) * kd * vd]),
-            &rows(q, kh, kh_of, kd),
-            &rows(k, kh, kh_of, kd),
-            &rows(v, vh, h, vd),
-            &rows(g, vh, h, 1),
-            &rows(beta, vh, h, 1),
-            kd,
-            vd,
-        );
+        let head = Head {
+            s: f(&s[h * kd * vd..(h + 1) * kd * vd]),
+            q: rows(q, kh, kh_of, kd),
+            k: rows(k, kh, kh_of, kd),
+            v: rows(v, vh, h, vd),
+            g: rows(g, vh, h, 1),
+            beta: rows(beta, vh, h, 1),
+        };
+        let (o, s_after) = tt_models::delta_bound::sequential_head(&head, [kd, vd]);
         let got_o: Vec<f64> = (0..t)
             .flat_map(|r| f(&card.0[(r * vh + h) * vd..(r * vh + h + 1) * vd]))
             .collect();

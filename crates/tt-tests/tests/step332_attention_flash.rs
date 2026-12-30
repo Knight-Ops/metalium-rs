@@ -26,7 +26,7 @@
 
 use burn::tensor::{Bool, DType, Tensor, TensorData};
 use burn_tt::{TileChoice, TtBackend};
-use tt_models::attention_sinks::attention_sinks_flash;
+use tt_models::attention_sinks::{attention_sinks_flash, SinkAttention};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
 
 fn values(seed: u64, n: usize, extremes: bool) -> Vec<f32> {
@@ -76,6 +76,20 @@ struct Case {
     bias: Tensor<TtBackend, 4>,
     sink: Tensor<TtBackend, 4>,
     scale: f64,
+}
+
+impl Case {
+    fn reads(&self) -> SinkAttention<TtBackend> {
+        SinkAttention {
+            q: self.q.clone(),
+            k: self.k.clone(),
+            v: self.v.clone(),
+            mask: self.mask.clone(),
+            bias: self.bias.clone(),
+            sink: self.sink.clone(),
+            scale: self.scale,
+        }
+    }
 }
 
 /// `heads` query heads over `kv` key/value heads of `dim`, `len` positions of which `lo..hi` are
@@ -150,17 +164,7 @@ fn case(
 /// The attention's bits and the jobs charged to `attention/partials`.
 fn run(c: &Case, one_op: bool) -> (Vec<u32>, u64) {
     burn_tt::set_attention_rows(one_op);
-    let call = || {
-        attention_sinks_flash(
-            c.q.clone(),
-            c.k.clone(),
-            c.v.clone(),
-            c.mask.clone(),
-            c.bias.clone(),
-            c.sink.clone(),
-            c.scale,
-        )
-    };
+    let call = || attention_sinks_flash(c.reads());
     if one_op {
         // What the op uploads once is not the model's work.
         let _ = bits(call());
@@ -245,15 +249,7 @@ fn the_blocks_change_the_bits() {
         let c = case(&d, 6, 2, 64, 512, 1, [0, 450], 7, false);
         let (fused, _) = run(&c, true);
         burn_tt::set_attention_rows(false);
-        let whole = bits(tt_models::attention_sinks::attention_sinks(
-            c.q.clone(),
-            c.k.clone(),
-            c.v.clone(),
-            c.mask.clone(),
-            c.bias.clone(),
-            c.sink.clone(),
-            c.scale,
-        ));
+        let whole = bits(tt_models::attention_sinks::attention_sinks(c.reads()));
         burn_tt::set_attention_rows(true);
         assert_ne!(fused, whole, "the blocks' attention is today's to the bit");
     });
