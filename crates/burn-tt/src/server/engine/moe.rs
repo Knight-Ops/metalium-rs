@@ -36,7 +36,7 @@ pub trait MoeOps {
         Err(unsupported())
     }
     /// A grouped product: `a`'s tile rows are pages, page `p` against the block of `b` that row
-    /// `p` of `pid` names (`tt_kernels::session::Session::matmul_grouped_skipping`), at
+    /// `p` of `pid` names (`tt_kernels::session::Session::matmul_grouped`), at
     /// `fidelity` or the engine's own; pages naming `of.skip` or past it hold no tokens and read
     /// nothing (`docs/guide/mixture-of-experts.md`).
     fn matmul_grouped(

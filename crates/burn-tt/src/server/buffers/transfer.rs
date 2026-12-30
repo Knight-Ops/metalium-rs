@@ -248,9 +248,9 @@ impl DramBuffers {
         base: u64,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         use crate::random::Draw;
-        use tt_kernels::prng::{role, Output};
+        use tt_kernels::prng::{Output, Stream};
         let drawn = match draw {
-            Draw::Unit => s.random_tiles(dims, Output::Unit, base, role::UNIT),
+            Draw::Unit => s.random_tiles(dims, Output::Unit, base, Stream::Unit),
             Draw::Uniform(lo, hi) => s.random_uniform(dims, base, lo, hi),
             Draw::Bernoulli { p, int } => s.random_bernoulli(dims, base, p, int),
             Draw::Normal {

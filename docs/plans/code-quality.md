@@ -104,7 +104,6 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
     `attention::{Operands, Rows}`, `link::LinkEnd`. 23 functions outside `sfpu/` still ask for more than seven
     arguments. The owner of each file moves them: `route` with `fidelity` becomes an `Arithmetic`, a tensor with its
     transpose flag an `Operand`.
-  - `prng::role::UNIT` stays for `burn-tt`'s card server.
   - Print `memo::counts()` with `TT_HOST_TIMES` at the end of a serving run. Those of kernel
     programs have a bound (`memo::MOST`); another gets one only if it keeps growing.
 - **Gate:** `cargo test -p tt-kernels`, clippy clean.

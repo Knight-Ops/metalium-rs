@@ -324,11 +324,6 @@ pub enum Stream {
     IntWord = 6,
 }
 
-/// [`Stream::Unit`] by the name `burn-tt`'s `server/buffers/transfer.rs` has for it.
-pub mod role {
-    pub const UNIT: super::Stream = super::Stream::Unit;
-}
-
 /// The largest range an integer `Uniform(lo, hi)` takes: the multiply-shift is
 /// on the 23-bit uniform, so a larger range would leave values unreachable.
 pub const INT_RANGE_MAX: u64 = 1 << 23;
