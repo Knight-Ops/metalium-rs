@@ -25,7 +25,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::cache::{Entry, Limit};
 use crate::codec::{sum, Reader, Writer};
-use crate::residency::{Applied, Graph, Held, Op, Period, Place, Plan, Reason, Tensor, Use};
+use crate::residency::{Applied, Graph, Held, Kinds, Op, Period, Place, Plan, Reason, Tensor, Use};
 use crate::trace::op_name;
 
 /// The format of a plan file: raise it whenever its bytes, or what they mean, change.
@@ -217,7 +217,7 @@ fn encode(a: &Applied, spread: bool) -> Vec<u8> {
             w.by_unit(&u.writes);
             u.bytes.iter().for_each(|&b| w.u64(b));
             w.flag(u.plain);
-            w.u64(u.kinds.into());
+            w.u64(u.kinds.bits().into());
         });
     });
     w.u64(g.unattributed);
@@ -306,7 +306,7 @@ fn parse(bytes: &[u8]) -> Option<Kept> {
                     writes: r.by_unit()?,
                     bytes: [r.u64()?, r.u64()?],
                     plain: r.flag()?,
-                    kinds: r.u64()?.try_into().ok()?,
+                    kinds: Kinds::from_bits(r.u64()?.try_into().ok()?),
                 })
             })?,
         })
@@ -387,7 +387,7 @@ mod tests {
                 writes: writes.into_iter().collect(),
                 bytes: [4096 * op as u64, 1 << 40],
                 plain: true,
-                kinds: 1 << 15 | 1,
+                kinds: Kinds::from_bits(1 << 15 | 1),
             };
         let op = |k: usize, tensors: Vec<usize>| Op {
             label: "float_add",

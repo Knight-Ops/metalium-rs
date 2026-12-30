@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Graph, Op, Rows, Tensor, Use};
+use super::{Graph, Kinds, Op, Rows, Tensor, Use};
 use crate::trace::op_name;
 
 /// A development probe (`docs/guide/l1-residency.md`): `TT_PROBE_RESIDENCY_GRAPHS=<dir>` writes
@@ -90,7 +90,7 @@ impl Graph {
                     u8::from(u.plain),
                     tiles(&u.reads),
                     tiles(&u.writes),
-                    u.kinds
+                    u.kinds.bits()
                 )?;
             }
         }
@@ -151,7 +151,7 @@ impl Graph {
                         plain: f[4] == "1",
                         reads: tiles(f[5])?,
                         writes: tiles(f.get(6).copied().unwrap_or(""))?,
-                        kinds: f.get(7).map_or(Ok(0), |k| num(k))? as u16,
+                        kinds: Kinds::from_bits(f.get(7).map_or(Ok(0), |k| num(k))? as u16),
                     };
                     g.tensors
                         .last_mut()

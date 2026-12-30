@@ -11,7 +11,7 @@ use crate::trace::Capture;
 use super::applied::Applied;
 use super::from_capture::{freed_inside, op_alloc_prefixes, walk, UnitUses};
 use super::index::{Index, TimedIndex};
-use super::{access, Use};
+use super::{Kinds, Use};
 
 /// A plan applied to a capture of the same graph (`docs/guide/l1-residency.md`):
 /// what the planned capture's ops' lists become, op by op, so its resident tensors move between
@@ -123,7 +123,7 @@ impl Applied {
         let mut cache = [None; 16];
         let mut unread = 0;
         for (u, steps) in queues.iter().enumerate() {
-            let mut access = |w: [u32; 8], whole: bool, kind: u16| {
+            let mut access = |w: [u32; 8], whole: bool, kind: Kinds| {
                 let write = match w[0] {
                     op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL => false,
                     op::WRITE => true,
@@ -198,7 +198,7 @@ impl Applied {
                     count(&u.reads),
                     count(&u.writes),
                     u.bytes,
-                    u.kinds
+                    u.kinds.bits()
                 )
             })
         };
@@ -403,7 +403,7 @@ impl Applied {
                     continue;
                 }
                 let rec = &c.ops[k];
-                let mut check_move = |w: [u32; 8], _whole: bool, _kind: u16| {
+                let mut check_move = |w: [u32; 8], _whole: bool, _kind: Kinds| {
                     if !matches!(
                         w[0],
                         op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL | op::WRITE
@@ -446,7 +446,7 @@ impl Applied {
                                 head,
                                 op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL | op::WRITE
                             ) {
-                                check_move(stream[i], true, access::PLAIN);
+                                check_move(stream[i], true, Kinds::PLAIN);
                             }
                             i += 1;
                         }

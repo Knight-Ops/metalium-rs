@@ -62,21 +62,32 @@ fn place_under(g: &Graph, eligible: &[usize], room: &[u64]) -> Vec<(usize, u64, 
 #[test]
 #[ignore = "a census over recorded graphs: TT_RESIDENCY_GRAPHS=<dir>"]
 fn census_recorded_graphs() {
-    use access::*;
+    const NAMES: [(Kinds, &str); 9] = [
+        (Kinds::PLAIN, "plain"),
+        (Kinds::GATHER_A, "gather A"),
+        (Kinds::GATHER_B, "gather B"),
+        (Kinds::BROADCAST, "broadcast"),
+        (Kinds::TRANSPOSED, "transposed"),
+        (Kinds::COLUMN, "column"),
+        (Kinds::PAD, "pad"),
+        (Kinds::ROWS, "rows"),
+        (Kinds::OTHER, "other"),
+    ];
     let Some(dir) = std::env::var_os("TT_RESIDENCY_GRAPHS") else {
         return;
     };
     let min_ops: usize = std::env::var("TT_CENSUS_MIN_OPS")
         .ok()
         .map_or(100, |v| v.parse().unwrap());
-    let tiers: [(&str, u16); 4] = [
-        ("plain", PLAIN),
-        ("+gather A", PLAIN | GATHER_A),
+    let gather_a = Kinds::PLAIN | Kinds::GATHER_A;
+    let tiers: [(&str, Kinds); 4] = [
+        ("plain", Kinds::PLAIN),
+        ("+gather A", gather_a),
         (
             "+A/B,broadcast,pad",
-            PLAIN | GATHER_A | GATHER_B | BROADCAST | PAD,
+            gather_a | Kinds::GATHER_B | Kinds::BROADCAST | Kinds::PAD,
         ),
-        ("all internal", u16::MAX),
+        ("all internal", Kinds::from_bits(u16::MAX)),
     ];
     let reasons = [
         Reason::Room,
@@ -153,7 +164,7 @@ fn census_recorded_graphs() {
                 t.slot_bytes = t.slot_bytes.div_ceil(scale);
             }
             for (tier, allowed) in tiers {
-                let capable = |_: &Op, u: &Use| u.kinds & !allowed == 0;
+                let capable = |_: &Op, u: &Use| u.kinds.without(allowed).is_empty();
                 let fixed = [("96K", 96u64 << 10), ("216K", 216 << 10)];
                 let mut plans: Vec<(String, Plan)> = fixed
                     .iter()
@@ -224,10 +235,12 @@ fn census_recorded_graphs() {
                                 why[i] += r + w;
                                 if *reason == Reason::NoPath {
                                     for u in &x.uses {
-                                        let no = u.kinds & !allowed;
-                                        if no != 0 {
-                                            refused[no.trailing_zeros() as usize] +=
-                                                u.bytes[0] + u.bytes[1];
+                                        let no = u.kinds.without(allowed);
+                                        let first = NAMES
+                                            .iter()
+                                            .position(|&(kind, _)| kind.without(no).is_empty());
+                                        if let Some(first) = first {
+                                            refused[first] += u.bytes[0] + u.bytes[1];
                                         }
                                     }
                                 }
@@ -249,7 +262,7 @@ fn census_recorded_graphs() {
                         .iter()
                         .zip(refused)
                         .filter(|(_, b)| *b > 0)
-                        .map(|(n, b)| format!("{n}={b}"))
+                        .map(|((_, n), b)| format!("{n}={b}"))
                         .collect();
                     eprintln!(
                         "CENSUS\t{name}\t1/{scale}\t{tier}\t{budget}\tregion {}\tresident {}\t\

@@ -10,7 +10,7 @@ use crate::trace::{Capture, UnitCapture};
 
 use super::index::TimedIndex;
 use super::repeats::signatures_with_calls;
-use super::{access, Graph, Op, Tensor, Use};
+use super::{Graph, Kinds, Op, Tensor, Use};
 
 /// The serials of the tensors `c` made and freed before it ended ([`Tensor::internal`]).
 pub(super) fn freed_inside(c: &Capture) -> std::collections::HashSet<u64> {
@@ -37,7 +37,7 @@ pub(crate) fn entries_with_sections(uc: &UnitCapture, r: &std::ops::Range<usize>
 struct UnitTensorUse {
     tensor: usize,
     plain: bool,
-    kinds: u16,
+    kinds: Kinds,
     bytes: [u64; 2],
     reads: Vec<u32>,
     writes: Vec<u32>,
@@ -61,7 +61,7 @@ impl UnitUses {
         write: bool,
         len: u64,
         whole: bool,
-        kind: u16,
+        kind: Kinds,
     ) {
         let idx = if let Some(it) = self.items.get(self.last) {
             if it.tensor == tensor {
@@ -93,7 +93,7 @@ impl UnitUses {
             self.items.push(UnitTensorUse {
                 tensor,
                 plain: true,
-                kinds: 0,
+                kinds: Kinds::default(),
                 bytes: [0, 0],
                 reads: Vec::new(),
                 writes: Vec::new(),
@@ -108,7 +108,7 @@ impl UnitUses {
         self.items.push(UnitTensorUse {
             tensor,
             plain: true,
-            kinds: 0,
+            kinds: Kinds::default(),
             bytes: [0, 0],
             reads: Vec::new(),
             writes: Vec::new(),
@@ -166,7 +166,7 @@ impl UnitUses {
 
 /// Hand each move list `entries` holds to `f`, records expanded as the host expands them, with
 /// the plainness of what holds it ([`plain`]); the count of what could not be read is returned.
-pub(super) fn walk(entries: &[[u32; 8]], f: &mut impl FnMut([u32; 8], bool, u16)) -> u64 {
+pub(super) fn walk(entries: &[[u32; 8]], f: &mut impl FnMut([u32; 8], bool, Kinds)) -> u64 {
     let mut unread = 0;
     let mut i = 0;
     while i < entries.len() {
@@ -177,7 +177,7 @@ pub(super) fn walk(entries: &[[u32; 8]], f: &mut impl FnMut([u32; 8], bool, u16)
             let head = entries[i];
             let ok = i + n <= entries.len()
                 && crate::profile_mode::expand_every_row(&entries[i..i + n], |w| {
-                    f(w, whole, access::of(Some(head), w));
+                    f(w, whole, Kinds::of(Some(head), w));
                     Ok(())
                 })
                 .is_ok();
@@ -187,7 +187,7 @@ pub(super) fn walk(entries: &[[u32; 8]], f: &mut impl FnMut([u32; 8], bool, u16)
             f(
                 entries[i],
                 matches!(head, op::READ | op::WRITE),
-                access::of(None, entries[i]),
+                Kinds::of(None, entries[i]),
             );
             i += 1;
         }
@@ -310,7 +310,7 @@ impl Graph {
                 for (u, (uc, own)) in c.units.iter().zip(&rec.entries).enumerate() {
                     // What unit `u` ran for op `k`: its entries, less what other ops' lists moved
                     // among them, and its own lists moved elsewhere (by owner); or its entries.
-                    let mut access = |w: [u32; 8], whole: bool, kind: u16| {
+                    let mut access = |w: [u32; 8], whole: bool, kind: Kinds| {
                         let write = match w[0] {
                             op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL => false,
                             op::WRITE => true,
@@ -352,7 +352,7 @@ impl Graph {
                                     access(
                                         stream[i],
                                         matches!(head, op::READ | op::WRITE),
-                                        access::of(None, stream[i]),
+                                        Kinds::of(None, stream[i]),
                                     );
                                 }
                                 i += 1;
