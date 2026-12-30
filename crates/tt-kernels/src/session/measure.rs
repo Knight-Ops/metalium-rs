@@ -259,6 +259,8 @@ impl<T: Transport> Session<T> {
             }
         }
         let ended = self.end_trace();
+        // Which the end widened: the next candidate's trace is laid out there too.
+        crate::l1::set_arena_end(arena_end);
         self.settings.program_segments = segments;
         let captured = match made {
             Ok(()) => ended,
