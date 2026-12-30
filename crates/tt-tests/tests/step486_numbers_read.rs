@@ -23,6 +23,7 @@ use tt_kernels::kind;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::kernel::Out;
 use tt_kernels::sfpu::ops::{self, kind_sfpu};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{self, BlockOperand, DramTensor, Elem, Eltwise, Number, TensorError};
 use tt_ttsim::fork_scope;
 
@@ -70,7 +71,7 @@ fn with_session(test: impl FnOnce(&mut Session<Card<'_>>)) {
 }
 
 /// The ops that take a number either way.
-const KINDS: [u32; 3] = [kind::ADD_SCALAR, kind::MUL_SCALAR, kind_sfpu::DIV_SCALAR];
+const KINDS: [SfpuOp; 3] = [kind::ADD_SCALAR, kind::MUL_SCALAR, kind_sfpu::DIV_SCALAR];
 
 /// A learning rate, one over one, both zeros, subnormals, the largest value, what a quotient scales by,
 /// infinities and NaNs with payloads.
@@ -105,7 +106,7 @@ fn values(seed: u32, count: usize) -> Vec<f32> {
     noise.collect()
 }
 
-fn built_in(kind: u32, number: f32) -> Eltwise {
+fn built_in(kind: SfpuOp, number: f32) -> Eltwise {
     Eltwise {
         kind,
         scalar: number,
@@ -337,7 +338,7 @@ fn what_cannot_read_its_number_is_refused_by_name() {
         let a = s.upload(&[1.0; 64], 2, 32).unwrap();
         let number = s.number(2.0).unwrap();
         let of = BlockOperand::whole;
-        for kind in [kind_sfpu::POW_S, kind_sfpu::CLAMP_MIN, kind::ADD, 0] {
+        for kind in [kind_sfpu::POW_S, kind_sfpu::CLAMP_MIN, kind::ADD] {
             let refused = s.eltwise_with_number(kind, of(&a), &number, None);
             let why = refused.unwrap_err().to_string();
             assert!(why.contains("reads its number"), "{kind:#x}: {why}");

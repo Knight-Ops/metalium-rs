@@ -42,7 +42,7 @@ use crate::{
     memo::{KeptPrograms, Scalar},
     sfpu::{
         kernel::{SfpuSemaphores, A_ROW, OUT_ROW, SPILL_ROW},
-        ops::{code2, kind_sfpu},
+        ops::{code_for, kind_sfpu, Broadcast},
         Format, LReg, LoopPolicy, Program,
     },
     tensor::{
@@ -92,7 +92,11 @@ impl Epilogue {
             Epilogue::Silu => (kind_sfpu::SILU, 0.0),
             Epilogue::Residual(scale) => (kind_sfpu::DIV_SCALAR, scale),
         };
-        Some(code2(kind, [scalar, 0.0]).expect("a unary kind").1)
+        Some(
+            code_for(kind, [scalar, 0.0], Broadcast::None)
+                .expect("a unary kind")
+                .1,
+        )
     }
 }
 

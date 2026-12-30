@@ -2,6 +2,7 @@
 
 use crate::error::TtError;
 use crate::server::{unsupported, BlockArg, BufferId, PowArg, SessionBacked};
+use tt_kernels::sfpu::SfpuOp;
 
 /// Element-wise arithmetic.
 pub trait EltwiseOps {
@@ -21,7 +22,7 @@ pub trait EltwiseOps {
     /// result left on the device.
     fn eltwise(
         &mut self,
-        _kind: u32,
+        _kind: SfpuOp,
         _scalar: f32,
         _a: BufferId,
         _b: Option<BufferId>,
@@ -88,7 +89,7 @@ impl<E: SessionBacked> EltwiseOps for E {
     }
     fn eltwise(
         &mut self,
-        kind: u32,
+        kind: SfpuOp,
         scalar: f32,
         a: BufferId,
         b: Option<BufferId>,

@@ -16,6 +16,7 @@ use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::{kind_sfpu, Broadcast};
 use crate::sfpu::reduce::{self, ReduceOp};
 use crate::sfpu::Scope;
+use crate::sfpu::SfpuOp;
 use crate::tensor::{Result, Step};
 
 /// What decides the kernels of a job of `heads` heads, beside the trim a gate may spoil
@@ -183,7 +184,7 @@ impl Builder<'_> {
     /// Any kind over `tiles` tiles, computing the heads' rows.
     fn each(
         &self,
-        (kind, scalars): (u32, [f32; 2]),
+        (kind, scalars): (SfpuOp, [f32; 2]),
         bcast: Broadcast,
         tiles: usize,
         from: &[u64],
@@ -198,7 +199,7 @@ impl Builder<'_> {
     fn each_head(
         &self,
         scope: Scope,
-        (kind, scalars): (u32, [f32; 2]),
+        (kind, scalars): (SfpuOp, [f32; 2]),
         bcast: Broadcast,
         tiles: usize,
         from: [u64; 2],

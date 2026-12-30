@@ -43,6 +43,7 @@
 //! query, attention's context twin, the step's mask, RoPE's tables -- and its unread rows dropped.
 
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_ttsim::fork_scope;
 
@@ -102,7 +103,7 @@ fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
     }
 }
 
-fn op(kind: u32) -> Eltwise {
+fn op(kind: SfpuOp) -> Eltwise {
     Eltwise {
         kind,
         scalar: 0.0,

@@ -400,10 +400,7 @@ fn element_wise_chains_on_alike_splits_stay_split() {
     );
     let sum = op(
         2,
-        vec![
-            link(kind::MUL, vec![i(0), i(1)]),
-            Link::new(chain::SUM_ROWS, [32.0, 0.0], vec![l(0)]),
-        ],
+        vec![link(kind::MUL, vec![i(0), i(1)]), Link::sum_rows(32, l(0))],
     );
     with_engine(12, 1024, |e| {
         let (m, k, n) = (32usize, 256usize, 192usize);

@@ -1,5 +1,6 @@
 //! The scores an index picks from each row, normalised as one op.
 
+use crate::sfpu::SfpuOp;
 use std::sync::Arc;
 
 use tt_isa::dm::{record, TILE_SLOT};
@@ -103,7 +104,7 @@ pub(super) fn pick_normalize_jobs(
     let k = ids.cols;
     let scale_first = PROBE_PICK_NORMALIZE_SCALE_FIRST.load(std::sync::atomic::Ordering::Relaxed);
     let [rt, tiles] = x.grid();
-    let program = |kind: u32, scalar: f32, bcast: Broadcast| RowsOp {
+    let program = |kind: SfpuOp, scalar: f32, bcast: Broadcast| RowsOp {
         kind,
         scalar,
         bcast,

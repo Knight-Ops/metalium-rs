@@ -10,28 +10,27 @@ use crate::tensor::eltwise::Eltwise;
 use crate::tensor::tests::{stream, DRAMS};
 use crate::tensor::{DramTensor, NumberPadding};
 
-/// Every padding claim of an SFPU kind (`Eltwise::zero_at_zero`) holds
-/// for its program: zero `A` (either sign), and the other operands zero
-/// where the claim takes them zero and anything (a value, `±inf`, NaN)
-/// where not, by the interpreter.
+/// Every padding claim of an SFPU kind (`Eltwise::zero_of`) holds
+/// for its program: the operands zero (`a` of either sign) where the claim
+/// takes them zero, and anything (a value, `±inf`, NaN) where not, by the
+/// interpreter.
 #[test]
-fn every_zero_at_zero_claim_holds_for_the_program() {
+fn every_zero_claim_holds_for_the_program() {
     use crate::sfpu::kernel::Operands;
-    use crate::sfpu::ops::{elems, operands, reference_op, Broadcast};
+    use crate::sfpu::op_kind::SfpuOp;
+    use crate::sfpu::ops::{reference_op, Broadcast};
     use crate::tensor::Elem;
     let scalars = [0.0, 1.0, -1.0, 2.0, 0.5, -0.0, f32::NAN];
     let floats = [1.0, -2.0, f32::INFINITY, f32::NAN];
-    let mut checked = 0;
-    for kind in 0x100..0x140 {
-        let Some(ops) = operands(kind) else { continue };
-        let n = match ops {
+    let (mut checked, mut kinds) = (0, 0);
+    for &kind in SfpuOp::ALL {
+        let n = match kind.operands() {
             Operands::Unary => 1,
             Operands::Ternary => 3,
             _ => 2,
         };
-        let sig = elems(kind);
         let others = |i: usize| -> Vec<f32> {
-            match sig.inputs.get(i) {
+            match kind.sig().inputs.get(i) {
                 Some(Elem::F32) | None => floats.to_vec(),
                 Some(Elem::Bool) => vec![f32::from_bits(1)],
                 Some(Elem::I32) => [1, u32::MAX, 0x8000_0000].map(f32::from_bits).to_vec(),
@@ -40,40 +39,43 @@ fn every_zero_at_zero_claim_holds_for_the_program() {
                 }
             }
         };
-        for s in scalars {
-            for s2 in scalars {
-                let e = Eltwise {
-                    kind,
-                    scalar: s,
-                    scalar2: s2,
+        let before = checked;
+        for (s, s2) in scalars.iter().flat_map(|&s| scalars.map(|s2| (s, s2))) {
+            let e = Eltwise {
+                kind,
+                scalar: s,
+                scalar2: s2,
+            };
+            for claim in 0..1 << n {
+                let zero = [0, 1, 2].map(|i| claim >> i & 1 == 1);
+                if !e.zero_of(zero) {
+                    continue;
+                }
+                let datums = |i: usize| match (zero[i], i) {
+                    (true, 0) => vec![0.0, -0.0],
+                    (true, _) => vec![0.0],
+                    (false, _) if i < n => others(i),
+                    (false, _) => vec![0.0],
                 };
-                for (bz, cz) in [(true, true), (false, true), (true, false), (false, false)] {
-                    if (n < 2 && !bz) || (n < 3 && !cz) || !e.zero_at_zero(kind, bz, cz) {
-                        continue;
-                    }
-                    let bs = if bz { vec![0.0] } else { others(1) };
-                    let cs = if cz { vec![0.0] } else { others(2) };
-                    for a in [0.0f32, -0.0] {
-                        for &b in &bs {
-                            for &c in &cs {
-                                let t = [vec![a; 1024], vec![b; 1024], vec![c; 1024]];
-                                let ins: Vec<&[f32]> = t[..n].iter().map(|v| &v[..]).collect();
-                                let out =
-                                    reference_op(kind, [s, s2], Broadcast::None, &ins, 32, 32);
-                                assert!(
-                                    out[0].to_bits() & 0x7fff_ffff == 0,
-                                    "{kind:#x} ({s}, {s2}) of {a}, {b}, {c}: {}",
-                                    out[0]
-                                );
-                                checked += 1;
-                            }
-                        }
+                let (bs, cs) = (datums(1), datums(2));
+                for a in datums(0) {
+                    for (b, c) in bs.iter().flat_map(|&b| cs.iter().map(move |&c| (b, c))) {
+                        let t = [vec![a; 1024], vec![b; 1024], vec![c; 1024]];
+                        let ins: Vec<&[f32]> = t[..n].iter().map(|v| &v[..]).collect();
+                        let out = reference_op(kind, [s, s2], Broadcast::None, &ins, 32, 32);
+                        assert!(
+                            out[0].to_bits() & 0x7fff_ffff == 0,
+                            "{kind:#x} ({s}, {s2}) of {a}, {b}, {c}: {}",
+                            out[0]
+                        );
+                        checked += 1;
                     }
                 }
             }
         }
+        kinds += usize::from(checked > before);
     }
-    assert!(checked > 100, "{checked}");
+    assert!(checked > 100 && kinds > 40, "{checked} of {kinds} kinds");
 }
 
 /// A fill touches exactly the edge tiles, each once, with the valid region

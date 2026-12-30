@@ -21,7 +21,7 @@ fn normals(seed: u32) -> Vec<u32> {
         .collect()
 }
 
-fn run(k: u32, s: f32, a: &[u32], b: &[u32]) -> Vec<u32> {
+fn run(k: SfpuOp, s: f32, a: &[u32], b: &[u32]) -> Vec<u32> {
     let (_, math) = program(k, s).unwrap();
     let mut v = Vector::new();
     v.put_tile(A_ROW as usize, a);

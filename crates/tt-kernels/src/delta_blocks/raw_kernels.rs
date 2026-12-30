@@ -13,6 +13,7 @@ use crate::matmul::{self, Arithmetic, KernelForm, OutputTile, SrcRoute};
 use crate::memo::{Keep, KeptPrograms};
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::Broadcast;
+use crate::sfpu::SfpuOp;
 use crate::sfpu_roles::SfpuRoles;
 use crate::tensor::{Result, Step};
 
@@ -394,7 +395,7 @@ fn raw_shared_kernels(
         let planned_1 = sk::plan_layout(1, sk::Operands::Binary).map_err(shape_error)?;
         let masks = decay_masks_step(keep, &at, skip_decay)?;
 
-        let sfpu_on = |kind: u32, bcast: Broadcast, tiles: usize, a: u64, b: u64, out: u64| {
+        let sfpu_on = |kind: SfpuOp, bcast: Broadcast, tiles: usize, a: u64, b: u64, out: u64| {
             laid::binary(keep, kind, bcast, tiles, [a, b, out]).map_err(shape_error)
         };
 

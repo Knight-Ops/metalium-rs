@@ -26,14 +26,13 @@ mod trig;
 use crate::tensor::Elem;
 
 use super::kernel::Operands;
-use super::op_kind::{BinaryOp, ExactOp, SfpuOp};
+use super::op_kind::{BinaryOp, SfpuOp};
 use super::{interp, kernel};
 
-pub use binary::is_staged;
 pub(crate) use binary::{binary_constants, chain_link, divide, scale_large_divisor, staged_at};
 pub(crate) use dispatch::add_code_at;
 pub use dispatch::{
-    code2, code_for, code_for_rows, code_for_rows_as, code_over, program, program2, program_for,
+    code_for, code_for_rows, code_for_rows_as, code_over, program, program2, program_for,
 };
 pub use erf::{
     erf_program, erfc_mid, erfcx64, erfcx_cheb, erfcx_clenshaw_f32, gelu_backward_bound,
@@ -63,35 +62,11 @@ pub use trig::{
 /// `+inf`'s bits plus one: the first positive NaN.
 const FIRST_NAN: u32 = 0x7f80_0001;
 
-/// What `x (cmp) y` is for two FP32 values by IEEE, as Flex compares; `cmp` one of `kind_sfpu`'s `F32` comparisons, of
-/// either form.
-pub fn ieee_compare(cmp: u32, x: f32, y: f32) -> bool {
-    match SfpuOp::try_from(cmp) {
-        Ok(SfpuOp::Binary(BinaryOp::Compare(c)) | SfpuOp::Exact(ExactOp::Compare(c))) => {
-            c.holds(x, y)
-        }
-        _ => panic!("{cmp:#x} is no comparison of two F32s"),
-    }
-}
-
 /// An op's element types: one per operand, and its output's.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Sig {
     pub inputs: &'static [Elem],
     pub out: Elem,
-}
-
-/// What `kind` computes on and what it produces (`crate::tensor::Elem`). The
-/// session refuses any other operand (`TensorError::Elem`).
-pub fn elems(kind: u32) -> Sig {
-    match SfpuOp::try_from(kind) {
-        Ok(op) => op.facts().sig,
-        // No operation: whoever asks finds that out from `operands`.
-        Err(_) => Sig {
-            inputs: &[Elem::F32, Elem::F32],
-            out: Elem::F32,
-        },
-    }
 }
 
 /// Whether `kind` gives the host's bits exactly or an approximation held to a
@@ -105,17 +80,23 @@ pub enum Accuracy {
     Approximate,
 }
 
-/// [`Accuracy`] of `kind`.
-pub fn accuracy(kind: u32) -> Accuracy {
-    SfpuOp::try_from(kind).map_or(Accuracy::Exact, |op| op.facts().accuracy)
-}
-
-/// What operands `kind` takes, if the SFPU has it.
-pub fn operands(kind: u32) -> Option<Operands> {
-    SfpuOp::try_from(kind).ok().map(SfpuOp::operands)
-}
-
 impl SfpuOp {
+    /// What it computes on and what it produces (`crate::tensor::Elem`). The session refuses any other operand
+    /// (`TensorError::Elem`).
+    pub fn sig(self) -> Sig {
+        self.facts().sig
+    }
+
+    /// Whether its program gives the host's bits.
+    pub fn accuracy(self) -> Accuracy {
+        self.facts().accuracy
+    }
+
+    /// Whether it takes a broadcast second operand.
+    pub fn broadcasts(self) -> bool {
+        self.facts().broadcasts
+    }
+
     /// What operands it takes.
     pub fn operands(self) -> Operands {
         match (self, self.facts().sig.inputs.len()) {
@@ -125,19 +106,19 @@ impl SfpuOp {
             _ => Operands::Ternary,
         }
     }
-}
 
-/// The operation of two tensors that computes `kind`, an operation with a number built in, bit for bit
-/// where every datum of its second operand is that number (`tests::number`). `None` where the
-/// number has to stay in `kind`'s program.
-pub fn with_number_read(kind: u32) -> Option<u32> {
-    let read = match SfpuOp::try_from(kind).ok()? {
-        SfpuOp::AddScalar => BinaryOp::Add,
-        SfpuOp::MulScalar => BinaryOp::Mul,
-        SfpuOp::DivScalar => BinaryOp::Div,
-        _ => return None,
-    };
-    Some(SfpuOp::Binary(read).number())
+    /// The operation of two tensors that computes this one, an operation with a number built in, bit for bit
+    /// where every datum of its second operand is that number (`tests::number`). `None` where the
+    /// number has to stay in the program.
+    pub fn with_number_read(self) -> Option<SfpuOp> {
+        let read = match self {
+            SfpuOp::AddScalar => BinaryOp::Add,
+            SfpuOp::MulScalar => BinaryOp::Mul,
+            SfpuOp::DivScalar => BinaryOp::Div,
+            _ => return None,
+        };
+        Some(SfpuOp::Binary(read))
+    }
 }
 
 /// How a binary op's second operand meets the first.
@@ -156,19 +137,8 @@ pub enum Broadcast {
     Block,
 }
 
-/// The kinds that take a broadcast second operand.
-pub fn broadcasts(kind: u32) -> bool {
-    SfpuOp::try_from(kind).is_ok_and(|op| op.facts().broadcasts)
-}
-
 /// The most rows below a whole tile that a lanewise kind with a long program is built for.
 pub const LONG_ROWS: u32 = 8;
-
-/// Whether `kind`'s program is built for tiles of `rows` rows ([`code_for_rows`]): fewer than 32, and as many as its
-/// kind computes apart from the others.
-pub fn row_limited_at(kind: u32, rows: u32) -> bool {
-    SfpuOp::try_from(kind).is_ok_and(|op| op.row_limited_at(rows))
-}
 
 #[cfg(test)]
 mod tests;

@@ -18,6 +18,7 @@ use tt_device::Transport;
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::matrix_eltwise::ElementwiseMode;
 use tt_kernels::session::{BatchedLayout, Session};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{Block, Elem};
 
 impl<S, T> SessionBacked for CardEngine<S>
@@ -537,7 +538,7 @@ where
     }
     fn eltwise_with_number(
         &mut self,
-        kind: u32,
+        kind: SfpuOp,
         a: BlockArg,
         n: (BufferId, usize),
         bf16: bool,

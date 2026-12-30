@@ -22,14 +22,15 @@ use tt_isa::isa::Instruction;
 use tt_kernels::code::{Code, Loop};
 use tt_kernels::sfpu::kernel::{self, A_ROW};
 use tt_kernels::sfpu::ops::{self, kind_sfpu, Broadcast};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::sfpu::{Format, LReg, LoopPolicy, Program};
 
 /// Where the generated file lives.
 const GENERATED: &str = "../tt-firmware/src/ttinsn_programs.in";
 
-/// `0x105`: a short real program that uses `REPLAY`; `kind_sfpu::GELU`: the
+/// `!a`: a short real program that uses `REPLAY`; `kind_sfpu::GELU`: the
 /// longest-pushing scalar-free unary kind (Phase 0, `per_kind_push_table`).
-const SHORT_KIND: u32 = 0x105;
+const SHORT_KIND: SfpuOp = SfpuOp::BoolNot;
 
 /// FP32 bit patterns written to the input rows, one per row group.
 const PATTERN: [u32; 16] = [
@@ -104,7 +105,7 @@ fn with_prelude(code: &Code) -> Code {
     }
 }
 
-fn kind_code(kind: u32) -> Code {
+fn kind_code(kind: SfpuOp) -> Code {
     let (operands, code) = ops::code_for(kind, [0.5, 2.0], Broadcast::None).expect("a kind");
     assert_eq!(format!("{operands:?}"), "Unary", "kind {kind:#x}");
     code

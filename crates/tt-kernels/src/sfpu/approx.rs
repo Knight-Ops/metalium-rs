@@ -15,7 +15,7 @@
 //! # How the mode reaches a program
 //!
 //! The mode is **carried in the op's kind**: every Approx program has a kind of
-//! its own ([`kind`], `0x1d0..`), and [`MathMode::lower`] turns a Precise kind
+//! its own ([`kind`]), and [`MathMode::lower`] turns a Precise kind
 //! into its Approx twin. `tensor::Eltwise::kind` is part of every program memo
 //! and cache key (`sfpu_programs`, `sfpu_group`, the resident program cache
 //! hashes the words), so a session that alternates modes can never be handed
@@ -64,32 +64,34 @@ pub enum MathMode {
     Approx,
 }
 
-/// The Approx programs' kinds (`0x1d0..=0x1df` is the Approx range).
+/// The Approx programs' kinds.
 pub mod kind {
+    use crate::sfpu::op_kind::{ApproxOp, SfpuOp};
+
     /// `e^a`, [`super::EXP_APPROX_BOUND`] on `[-87, 88)`.
-    pub const EXP: u32 = 0x1d0;
+    pub const EXP: SfpuOp = SfpuOp::Approx(ApproxOp::Exp);
     /// `ln a`, [`super::LOG_APPROX_BOUND`].
-    pub const LOG: u32 = 0x1d1;
+    pub const LOG: SfpuOp = SfpuOp::Approx(ApproxOp::Log);
     /// `1 / a`, [`super::RECIP_APPROX_BOUND`].
-    pub const RECIP: u32 = 0x1d2;
+    pub const RECIP: SfpuOp = SfpuOp::Approx(ApproxOp::Recip);
     /// The logistic function, [`super::SIGMOID_APPROX_BOUND`].
-    pub const SIGMOID: u32 = 0x1d3;
+    pub const SIGMOID: SfpuOp = SfpuOp::Approx(ApproxOp::Sigmoid);
     /// `tanh a`, [`super::TANH_APPROX_BOUND`].
-    pub const TANH: u32 = 0x1d4;
+    pub const TANH: SfpuOp = SfpuOp::Approx(ApproxOp::Tanh);
     /// `0.5 a (1 + erf(a / sqrt 2))`, within [`super::gelu_approx_bound`].
-    pub const GELU: u32 = 0x1d5;
+    pub const GELU: SfpuOp = SfpuOp::Approx(ApproxOp::Gelu);
     /// `a sigmoid(a) b`, [`super::SILU_MUL_APPROX_BOUND`]. No mode picks it (it is not of
     /// [`super::TWINS`]): the caller of an op whose result is rounded to BF16 names it.
-    pub const SILU_MUL: u32 = 0x1d6;
+    pub const SILU_MUL: SfpuOp = SfpuOp::Approx(ApproxOp::SiluMul);
 }
 
 /// Whether `kind` is one of this module's programs.
-pub fn is_approx(kind: u32) -> bool {
-    matches!(SfpuOp::try_from(kind), Ok(SfpuOp::Approx(_)))
+pub fn is_approx(kind: SfpuOp) -> bool {
+    matches!(kind, SfpuOp::Approx(_))
 }
 
 /// `(precise, approx)` for every op with an Approx program.
-pub const TWINS: [(u32, u32); 6] = [
+pub const TWINS: [(SfpuOp, SfpuOp); 6] = [
     (kind_sfpu::EXP, kind::EXP),
     (kind_sfpu::LOG, kind::LOG),
     (kind_sfpu::RECIP, kind::RECIP),
@@ -119,7 +121,7 @@ impl MathMode {
     /// Approx twin where it has one ([`TWINS`]) -- `exp`, `log`, `recip`,
     /// `sigmoid`, `tanh`, `gelu` -- and itself otherwise (an
     /// op with no Approx program stays Precise: `div`, `pow`, the trig ops).
-    pub fn lower(self, kind: u32) -> u32 {
+    pub fn lower(self, kind: SfpuOp) -> SfpuOp {
         match self {
             MathMode::Precise => precise_of(kind).unwrap_or(kind),
             MathMode::Approx => TWINS
@@ -130,7 +132,7 @@ impl MathMode {
     }
 
     /// The mode `kind` runs in.
-    pub fn of(kind: u32) -> MathMode {
+    pub fn of(kind: SfpuOp) -> MathMode {
         if is_approx(kind) {
             MathMode::Approx
         } else {
@@ -151,7 +153,7 @@ impl crate::tensor::Eltwise {
 }
 
 /// The Precise twin of an Approx kind.
-pub fn precise_of(kind: u32) -> Option<u32> {
+pub fn precise_of(kind: SfpuOp) -> Option<SfpuOp> {
     TWINS.iter().find(|(_, a)| *a == kind).map(|(p, _)| *p)
 }
 
@@ -674,7 +676,7 @@ mod tests {
     use crate::sfpu::ops::{self, kind_sfpu, reference};
 
     /// The program for `kind` over `a`, by the interpreter, `256` columns wide.
-    fn run(kind: u32, a: &[f32]) -> Vec<f32> {
+    fn run(kind: SfpuOp, a: &[f32]) -> Vec<f32> {
         let cols = 256;
         let rows = a.len().div_ceil(cols);
         let mut padded = a.to_vec();
@@ -875,7 +877,7 @@ mod tests {
 
     /// Hold `kind` to `want` within `bound` (relative) on every input where `want`
     /// is a normal number, and print the worst case.
-    fn sweep(name: &str, kind: u32, xs: &[f32], want: &dyn Fn(f64) -> f64, bound: f64) -> f64 {
+    fn sweep(name: &str, kind: SfpuOp, xs: &[f32], want: &dyn Fn(f64) -> f64, bound: f64) -> f64 {
         let got = run(kind, xs);
         let mut worst = (0.0f64, 0.0f32);
         for (&x, &g) in xs.iter().zip(&got) {
@@ -1072,8 +1074,8 @@ mod tests {
         ];
         let inf = f32::INFINITY;
         let denorm = f32::from_bits(0x0000_1234);
-        let is = |kind: u32, x: f32| run(kind, &[x])[0];
-        let bits = |kind: u32, x: f32| is(kind, x).to_bits();
+        let is = |kind: SfpuOp, x: f32| run(kind, &[x])[0];
+        let bits = |kind: SfpuOp, x: f32| is(kind, x).to_bits();
         for (_, k) in TWINS {
             for n in nans {
                 assert!(is(k, f32::from_bits(n)).is_nan(), "kind {k:#x}({n:#x})");
@@ -1133,7 +1135,7 @@ mod tests {
     fn approx_breaks_the_precise_bound_somewhere() {
         assert_eq!(MathMode::default(), MathMode::Precise);
         let xs = linspace(-3.0, 3.0, 4000);
-        let cases: [(u32, &dyn Fn(f64) -> f64, f64); 5] = [
+        let cases: [(SfpuOp, &dyn Fn(f64) -> f64, f64); 5] = [
             (kind_sfpu::EXP, &|x| x.exp(), ops::EXP_BOUND),
             (
                 kind_sfpu::SIGMOID,
@@ -1206,7 +1208,7 @@ mod tests {
             "op", "precise", "approx", "ratio"
         );
         for (precise, approx) in TWINS {
-            let count = |k: u32| {
+            let count = |k: SfpuOp| {
                 let (_, code) = ops::program(k, 0.0).expect("a program");
                 instructions_per_tile(&code)
             };

@@ -34,7 +34,7 @@ fn executed(program: &[Instruction]) -> usize {
 
 #[test]
 fn the_trimmed_steps_execute_less() {
-    let count = |kind: u32, scalars: [f32; 2], bcast: Broadcast, col0: bool, nonpos: bool| {
+    let count = |kind: SfpuOp, scalars: [f32; 2], bcast: Broadcast, col0: bool, nonpos: bool| {
         let mut scope = Scope::TILE;
         if nonpos {
             scope = scope.nonpositive_exponents();
@@ -46,7 +46,7 @@ fn the_trimmed_steps_execute_less() {
         executed(&code.expand())
     };
     // (step, tiles a block job of g = 2, nt = dvt = 8; kind, broadcast; trimmed as)
-    let steps: [(&str, usize, u32, Broadcast, bool, bool); 10] = [
+    let steps: [(&str, usize, SfpuOp, Broadcast, bool, bool); 10] = [
         (
             "mask fill",
             16,

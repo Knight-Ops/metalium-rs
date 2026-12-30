@@ -2,6 +2,7 @@
 //! and batched routes.
 
 use super::*;
+use tt_kernels::sfpu::SfpuOp;
 
 pub(crate) fn bfp_matmul(a: &TtTensor, b: &TtTensor) -> Option<TtTensor> {
     // Exact and Accurate widen to F32 and take their own path.
@@ -140,7 +141,7 @@ pub(crate) fn wide_matmul(a: &TtTensor, b: &TtTensor) -> Option<TtTensor> {
 
 /// Intercept floating arithmetic before the BF16 widening adapter.
 pub(crate) fn matrix_float_op(
-    kind: u32,
+    kind: SfpuOp,
     scalar: f32,
     a: &TtTensor,
     b: Option<&TtTensor>,

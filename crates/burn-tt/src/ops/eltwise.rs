@@ -2,12 +2,13 @@
 //! powers.
 
 use super::*;
+use tt_kernels::sfpu::SfpuOp;
 
 /// `mask ? value : tensor` for the raw-word kinds: the three operands broadcast to one shape
 /// (device copies, as `expand` does), then one ternary SFPU op.
 pub(super) fn mask_where_native(
     op: &str,
-    kind: u32,
+    kind: SfpuOp,
     tensor: TtTensor,
     mask: TtTensor,
     value: TtTensor,
@@ -45,7 +46,7 @@ pub(super) fn mask_where_native(
 /// conversion).
 pub(super) fn mask_fill_native(
     op: &str,
-    kind: u32,
+    kind: SfpuOp,
     bits: u32,
     tensor: TtTensor,
     mask: TtTensor,
@@ -127,7 +128,7 @@ pub(super) fn broadcast_shape(a: &[usize], b: &[usize]) -> Option<Vec<usize>> {
 /// inputs and copying transposed layouts as needed. Return `None` when the
 /// engine or kernel cannot handle the inputs; callers report their metadata.
 pub(super) fn device_eltwise(
-    kind: u32,
+    kind: SfpuOp,
     scalar: f32,
     a: &TtTensor,
     b: Option<&TtTensor>,
@@ -139,7 +140,7 @@ pub(super) fn device_eltwise(
 /// already decided, on its whole input, to run on the device, or one that is
 /// exact as composed (a gather's masked sum).
 pub(super) fn device_eltwise_ungated(
-    kind: u32,
+    kind: SfpuOp,
     scalar: f32,
     a: &TtTensor,
     b: Option<&TtTensor>,
@@ -191,7 +192,7 @@ pub(crate) fn device_op_as(
     }
     // Any rank: each operand as the matrix it is stored as
     // (`crate::tensor::stored_dims`), of the element type the kind computes on.
-    let sig = tt_kernels::sfpu::ops::elems(kind);
+    let sig = kind.sig();
     // BF16 operands: read as they lie where the kind takes
     // F32 alone and every operand is BF16 -- the op is then its widened op rounded once
     // (`Session::eltwise3`), the composition below bit for bit -- else widened and narrowed.
@@ -250,7 +251,7 @@ pub(crate) fn device_op_as(
         return Some(t);
     }
     let (sa, sb) = (a.shape().to_vec(), b.map(|b| b.shape().to_vec()));
-    let broadcasts = tt_kernels::sfpu::ops::broadcasts(kind);
+    let broadcasts = kind.broadcasts();
     // `b` the same shape, or one that broadcasts to `a` as one row or one
     // column of `a`'s matrix: a row is `b` with every leading dimension 1, a
     // column `b` with `a`'s leading dimensions and a last of 1. Read on the
@@ -469,7 +470,7 @@ fn view_op(
         }
     };
     let sa = a.shape().to_vec();
-    let broadcasts = tt_kernels::sfpu::ops::broadcasts(kind);
+    let broadcasts = kind.broadcasts();
     // Each operand's block, whether it is its whole buffer, and the buffer,
     // kept alive until the op is queued (a broadcast row made here has no
     // other owner).
@@ -597,7 +598,7 @@ fn view_op(
             dc.map(|d| d.id),
             rounded,
         )
-    } else if tt_kernels::sfpu::integer::divides(kind)
+    } else if kind.divides()
         || matches!(
             crate::server::elementwise_mode(device),
             crate::ElementwiseMode::Matrix { .. }
@@ -607,7 +608,7 @@ fn view_op(
     } else {
         crate::server::eltwise_blocks_as(device, op, da, db, dc, rounded)
     };
-    let sig = tt_kernels::sfpu::ops::elems(kind);
+    let sig = kind.sig();
     let dtype = if rounded {
         DType::BF16
     } else if sig.out == sig.inputs[0] {

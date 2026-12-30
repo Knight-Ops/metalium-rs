@@ -66,6 +66,7 @@ pub(crate) fn program_probes() -> u32 {
 
 use crate::datapath::thread_entry;
 
+pub use op_kind::SfpuOp;
 pub use scope::Scope;
 
 /// Depth of the per-lane flag stack (`SFPPUSHC.md`).

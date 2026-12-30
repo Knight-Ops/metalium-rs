@@ -22,6 +22,7 @@ use burn_tensor::{Tensor, TensorData};
 use burn_tt::engine::{BufferOps, EltwiseOps, EngineInfo, StagedOps};
 use burn_tt::{attach, AttachGuard, BufferId, TtBackend, TtDevice, TtError};
 use tt_kernels::kind;
+use tt_kernels::sfpu::SfpuOp;
 
 /// Keeps tensors on the host, numbered from 1 per engine as `DramBuffers`
 /// numbers them; only `MUL_SCALAR` computes.
@@ -68,13 +69,13 @@ impl BufferOps for HostDram {
 impl EltwiseOps for HostDram {
     fn eltwise(
         &mut self,
-        k: u32,
+        k: SfpuOp,
         scalar: f32,
         a: BufferId,
         b: Option<BufferId>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         if k != kind::MUL_SCALAR || b.is_some() {
-            return Err(TtError::Device(format!("kind {k} not modelled")));
+            return Err(TtError::Device(format!("kind {k:#x} not modelled")));
         }
         let (v, r, c) = self.get(a)?.clone();
         let out = v.iter().map(|x| x * scalar).collect();

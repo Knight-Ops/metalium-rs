@@ -4,6 +4,7 @@ use crate::error::TtError;
 use crate::server::{
     no_traces, BlockArg, BufferId, EngineTrace, GenericTraceRun, InputPayload, OutputKind, TraceRun,
 };
+use tt_kernels::sfpu::SfpuOp;
 
 /// Replaying a captured trace, and what one is made of.
 pub trait ReplayOps {
@@ -60,7 +61,7 @@ pub trait ReplayOps {
     /// once to BF16 where `bf16`, or where `a` is BF16.
     fn eltwise_with_number(
         &mut self,
-        _kind: u32,
+        _kind: SfpuOp,
         _a: BlockArg,
         _n: (BufferId, usize),
         _bf16: bool,

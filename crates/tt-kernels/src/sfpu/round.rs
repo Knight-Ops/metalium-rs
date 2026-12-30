@@ -3,7 +3,7 @@
 //! and ties-away/round-to-zero bugs do not implement these contracts.
 use super::{Cond, LReg, Program};
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RoundOp {
     Even,
     Floor,

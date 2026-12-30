@@ -96,13 +96,13 @@ fn canonical(bits: u32) -> u32 {
 /// appends to its finish to apply the operation to its result before the pack, bit for bit the operation run on the
 /// stored result (it moves raw bits, so no store or load between them changes one).
 pub fn exact_in_place(
-    kind: u32,
+    kind: SfpuOp,
     scalars: [f32; 2],
     row: u32,
     scope: Scope,
 ) -> Option<Vec<Instruction>> {
-    match SfpuOp::try_from(kind) {
-        Ok(SfpuOp::Exact(op)) => Some(code_at(op, scalars, [row; 2], scope)?.expand()),
+    match kind {
+        SfpuOp::Exact(op) => Some(code_at(op, scalars, [row; 2], scope)?.expand()),
         _ => None,
     }
 }

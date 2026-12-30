@@ -150,6 +150,7 @@ pub use tt_kernels::cache::available_memory;
 pub use tt_kernels::sfpu::candidates::{
     first_largest as first_of_candidates, largest as largest_of_candidates,
 };
+pub use tt_kernels::sfpu::SfpuOp;
 pub use tt_kernels::startup;
 pub use tt_kernels::tensor::Routed;
 #[doc(hidden)]

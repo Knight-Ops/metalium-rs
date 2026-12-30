@@ -20,6 +20,7 @@ use crate::session::Session;
 use crate::sfpu::ops::kind_sfpu;
 use crate::sfpu::reduce::{Axis, ReduceOp};
 use crate::sfpu::scan::ScanOp;
+use crate::sfpu::SfpuOp;
 use crate::tensor::{BlockOperand, DramTensor, Elem, Eltwise, TensorError};
 use tt_device::Transport;
 
@@ -30,7 +31,7 @@ fn int(v: i64) -> f32 {
     f32::from_bits(v as i32 as u32)
 }
 
-fn op(kind: u32, scalar: f32) -> Eltwise {
+fn op(kind: SfpuOp, scalar: f32) -> Eltwise {
     Eltwise {
         kind,
         scalar,

@@ -296,7 +296,7 @@ pub(super) fn outside(id: BufferId) -> BufferId {
 
 /// Whether `op` on one operand has a form that reads its number from GDDR.
 fn reads_number(op: &Eltwise) -> bool {
-    op.scalar2 == 0.0 && tt_kernels::sfpu::ops::with_number_read(op.kind).is_some()
+    op.scalar2 == 0.0 && op.kind.with_number_read().is_some()
 }
 
 /// The step being taken with a watch on it: a note or a followed capture. Closed when dropped.

@@ -7,6 +7,7 @@ use crate::tp::run::Map;
 use crate::tp::TpEngine;
 use tt_device::Transport;
 use tt_kernels::session::Session;
+use tt_kernels::sfpu::SfpuOp;
 
 impl<T: Transport> EltwiseOps for TpEngine<T>
 where
@@ -14,7 +15,7 @@ where
 {
     fn eltwise(
         &mut self,
-        kind: u32,
+        kind: SfpuOp,
         scalar: f32,
         a: BufferId,
         b: Option<BufferId>,

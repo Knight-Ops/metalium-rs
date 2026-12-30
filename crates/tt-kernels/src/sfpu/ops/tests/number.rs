@@ -65,7 +65,7 @@ fn a_number_read_is_the_number_built_in() {
     };
     let covered = SfpuOp::ALL
         .iter()
-        .filter_map(|op| Some((op.number(), with_number_read(op.number())?)));
+        .filter_map(|op| Some((*op, op.with_number_read()?)));
     let covered: Vec<_> = covered.collect();
     assert_eq!(
         covered,

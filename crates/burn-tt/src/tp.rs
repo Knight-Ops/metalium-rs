@@ -103,6 +103,7 @@ use tt_device::Transport;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::mesh::{Mesh, MeshTrace};
 use tt_kernels::session::Session;
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Elem};
 
 use crate::error::TtError;
@@ -174,7 +175,7 @@ const PICK: &str = "the greedy pick's partials";
 /// Whether `kind` is an element-wise chain with a row sum (`tt_kernels::sfpu::chain::Chain::reduces`):
 /// its result is one row of its operands' columns, so it is not run on each card's columns by
 /// [`TpEngine::split_eltwise`].
-fn reduces(kind: u32) -> bool {
+fn reduces(kind: SfpuOp) -> bool {
     tt_kernels::sfpu::chain::get(kind).is_some_and(|c| c.reduces().is_some())
 }
 

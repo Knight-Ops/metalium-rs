@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use burn_backend::TensorData;
 use tt_kernels::kind::{ADD_SCALAR, MUL_SCALAR};
+use tt_kernels::sfpu::SfpuOp;
 
 use super::*;
 use crate::server;
@@ -19,7 +20,7 @@ const ANSWERS: Answers = Answers {
     reads_numbers: true,
 };
 
-fn scalar(kind: u32, scalar: f32) -> Eltwise {
+fn scalar(kind: SfpuOp, scalar: f32) -> Eltwise {
     Eltwise {
         kind,
         scalar,

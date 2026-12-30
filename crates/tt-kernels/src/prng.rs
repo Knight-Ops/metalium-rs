@@ -65,6 +65,7 @@ use crate::code::{Code, Programs};
 use crate::memo::KeptPrograms;
 use crate::session::Session;
 use crate::sfpu::kernel::{plan_layout, roles_code, Layout, Operands, OUT_ROW};
+use crate::sfpu::SfpuOp;
 use crate::sfpu::{Format, LReg, Program};
 use crate::tensor::{DramTensor, Elem, Pad, Step, TensorError};
 
@@ -437,7 +438,7 @@ impl<T: Transport> Session<T> {
     /// One element-wise step, freeing its input.
     fn random_step(
         &mut self,
-        kind: u32,
+        kind: SfpuOp,
         scalar: f32,
         a: DramTensor,
         b: Option<&DramTensor>,

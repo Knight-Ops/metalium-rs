@@ -20,6 +20,7 @@ use tt_kernels::kind;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise};
 use tt_ttsim::fork_scope;
 
@@ -98,7 +99,7 @@ fn both<T: tt_device::Transport>(
     overlapped
 }
 
-fn ew(kind: u32) -> Eltwise {
+fn ew(kind: SfpuOp) -> Eltwise {
     Eltwise {
         kind,
         scalar: 0.0,

@@ -5,6 +5,7 @@ use crate::server::{unsupported, BlockArg, BufferId, DramBuffers, PowArg};
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::matrix_eltwise::{ElementwiseMode, MatrixEltwiseOp, SrcPrecision};
 use tt_kernels::session::Session;
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{Elem, Numbers};
 
 impl DramBuffers {
@@ -101,7 +102,7 @@ impl DramBuffers {
     pub fn eltwise<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
-        kind: u32,
+        kind: SfpuOp,
         scalar: f32,
         a: BufferId,
         b: Option<BufferId>,
@@ -249,7 +250,7 @@ impl DramBuffers {
     pub fn eltwise_with_number<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
-        kind: u32,
+        kind: SfpuOp,
         a: BlockArg,
         n: (BufferId, usize),
         bf16: bool,

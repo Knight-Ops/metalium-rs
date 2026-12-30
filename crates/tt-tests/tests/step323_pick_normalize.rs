@@ -33,6 +33,7 @@ use burn::tensor::{activation, Int, Tensor, TensorData};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{self, DramTensor, Elem, Eltwise};
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
@@ -61,7 +62,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
-fn op(kind: u32, scalar: f32) -> Eltwise {
+fn op(kind: SfpuOp, scalar: f32) -> Eltwise {
     Eltwise {
         kind,
         scalar,

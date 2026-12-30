@@ -55,6 +55,7 @@ use crate::matmul::{self, Arithmetic, KernelForm, OutputTile, SrcRoute, Staging}
 use crate::memo::{Keep, KeptPrograms};
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::Broadcast;
+use crate::sfpu::SfpuOp;
 use crate::tensor::{DramAlloc, DramTensor, Elem, Result, Step, TensorError, Work};
 
 mod raw;
@@ -200,7 +201,7 @@ fn build_kernels(keep: &Keep, [kt, vt]: [usize; 2], how: Arithmetic) -> Result<V
     let matmul_step = |outputs: Vec<OutputTile>, shape: [usize; 3]| {
         laid::product(keep, &outputs, shape, how, KernelForm::PLAIN).map_err(shape_error)
     };
-    let sfpu_on = |kind: u32, bcast: Broadcast, tiles: usize, a: u64, b: u64, out: u64| {
+    let sfpu_on = |kind: SfpuOp, bcast: Broadcast, tiles: usize, a: u64, b: u64, out: u64| {
         laid::binary(keep, kind, bcast, tiles, [a, b, out]).map_err(shape_error)
     };
     // A row of `kt` tiles at `row` times the state, tile column `j`: its `K` pairs in order.

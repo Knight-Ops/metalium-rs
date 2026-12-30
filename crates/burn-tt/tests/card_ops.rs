@@ -24,6 +24,7 @@ use burn_tt::{
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::sfpu::reduce::Axis;
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{Block, Eltwise, Routed};
 
 type Made = Result<(BufferId, [usize; 2]), TtError>;
@@ -195,7 +196,7 @@ impl RowWriteOps for Recorder {
 }
 
 impl EltwiseOps for Recorder {
-    fn eltwise(&mut self, kind: u32, scalar: f32, a: BufferId, b: Option<BufferId>) -> Made {
+    fn eltwise(&mut self, kind: SfpuOp, scalar: f32, a: BufferId, b: Option<BufferId>) -> Made {
         self.make("eltwise", (kind, scalar, a, b), self.dims[&a])
     }
 

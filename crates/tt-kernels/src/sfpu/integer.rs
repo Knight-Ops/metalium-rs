@@ -6,13 +6,15 @@ use super::kernel::{A_ROW, B_ROW, C_ROW, OUT_ROW};
 use super::op_kind::{BinaryOp, Comparison, IntOp, SfpuOp};
 use super::{Cond, Format, LReg, Program, Scope};
 
-/// Whether `kind` is a division or remainder, which read whole tensors and not blocks of them.
-pub fn divides(kind: u32) -> bool {
-    matches!(
-        SfpuOp::try_from(kind),
-        Ok(SfpuOp::Binary(BinaryOp::Int(IntOp::Div | IntOp::Rem))
-            | SfpuOp::IntScalar(IntOp::Div | IntOp::Rem))
-    )
+impl SfpuOp {
+    /// Whether it is an integer division or remainder, which read whole tensors and not blocks of them.
+    pub fn divides(self) -> bool {
+        matches!(
+            self,
+            SfpuOp::Binary(BinaryOp::Int(IntOp::Div | IntOp::Rem))
+                | SfpuOp::IntScalar(IntOp::Div | IntOp::Rem)
+        )
+    }
 }
 
 /// `op`'s program over two tiles.
@@ -215,7 +217,7 @@ mod tests {
             .collect();
         let b: Vec<_> = (0..1024).map(|i| cases[i % cases.len()] as u32).collect();
         for kind in [ops::kind_sfpu::INT_DIV, ops::kind_sfpu::INT_REM] {
-            let (_, code) = ops::code2(kind, [0.0; 2]).unwrap();
+            let (_, code) = ops::code_for(kind, [0.0; 2], ops::Broadcast::None).unwrap();
             let mut v = Vector::new();
             v.put_tile(kernel::A_ROW as usize, &a);
             v.put_tile(kernel::B_ROW as usize, &b);

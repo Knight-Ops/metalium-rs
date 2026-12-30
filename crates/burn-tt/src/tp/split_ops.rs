@@ -5,6 +5,7 @@
 
 use tt_device::Transport;
 use tt_kernels::session::Session;
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{BlockMove, BlockOperand, DramTensor, Elem};
 
 use super::layout::{meet, merged};
@@ -178,7 +179,7 @@ where
     /// row-local ([`TpEngine::row_op`]).
     pub(super) fn rows_sum_refused(
         &self,
-        kind: u32,
+        kind: SfpuOp,
         ids: &[Option<BufferId>],
     ) -> Result<(), TtError> {
         let rows = |id: &BufferId| matches!(self.placed.get(id), Some(Placed::Rows(_)));

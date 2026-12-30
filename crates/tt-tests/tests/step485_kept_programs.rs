@@ -28,6 +28,7 @@ use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
 use tt_kernels::sfpu::scan::ScanOp;
 use tt_kernels::sfpu::sort::Spec;
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{BlockOperand, DramTensor, Elem, Eltwise, Number, Operand, TensorError};
 use tt_tests::harness::BUDGET;
 use tt_tests::kept::{runs_again, stored_again};
@@ -171,7 +172,7 @@ fn bits(s: &mut Session<Card<'_>>, t: &DramTensor) -> Vec<u32> {
 
 const HOW: (SrcRoute, Fidelity) = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
 
-fn apply(kind: u32, scalar: f32) -> Eltwise {
+fn apply(kind: SfpuOp, scalar: f32) -> Eltwise {
     Eltwise {
         kind,
         scalar,

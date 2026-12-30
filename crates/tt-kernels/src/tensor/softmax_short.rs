@@ -1,5 +1,6 @@
 //! Softmax over rows of a few tiles as one op.
 
+use crate::sfpu::SfpuOp;
 use std::sync::Arc;
 
 use tt_isa::dm::record::TensorRef;
@@ -134,7 +135,7 @@ pub fn softmax_short_rows(
     // whole-tile one does (`sfpu::ops::row_limited_programs_keep_the_computed_rows`), and the
     // mask writes the padding rows. One program a kind for every shape, where the separate ops
     // build one for each count of live rows (and a joined list's script names each).
-    let colwise = |kind: u32, rows: u32| RowsOp {
+    let colwise = |kind: SfpuOp, rows: u32| RowsOp {
         kind,
         scalar: 0.0,
         bcast: Broadcast::Col,
@@ -151,7 +152,7 @@ pub fn softmax_short_rows(
         ..sub_exp
     };
     // Over whole tiles or a tile row's live rows.
-    let elementwise = |kind: u32, scalar: f32, rows: u32| RowsOp {
+    let elementwise = |kind: SfpuOp, scalar: f32, rows: u32| RowsOp {
         kind,
         scalar,
         bcast: Broadcast::None,

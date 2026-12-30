@@ -35,6 +35,7 @@ use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::{kind_sfpu, Broadcast};
 use crate::sfpu::reduce::{self, ReduceOp};
 use crate::sfpu::Scope;
+use crate::sfpu::SfpuOp;
 use crate::tensor::{DramAlloc, DramTensor, Elem, Result, Step, TensorError, Work};
 
 /// Most key tiles a run of blocks makes: what one product takes at a time.
@@ -228,7 +229,7 @@ fn build(keep: &Keep, head: &HeadOf) -> Result<Vec<(Part, Step)>> {
             .map_err(shape_error)
     };
     let each_over = |scope: Scope,
-                     kind: u32,
+                     kind: SfpuOp,
                      scalars: [f32; 2],
                      bcast: Broadcast,
                      n: usize,
@@ -247,7 +248,7 @@ fn build(keep: &Keep, head: &HeadOf) -> Result<Vec<(Part, Step)>> {
         step.step(keep, None).map_err(shape_error)
     };
     let each =
-        |kind: u32, scalars: [f32; 2], bcast: Broadcast, n: usize, a: u64, b: u64, out: u64| {
+        |kind: SfpuOp, scalars: [f32; 2], bcast: Broadcast, n: usize, a: u64, b: u64, out: u64| {
             each_over(live_rows, kind, scalars, bcast, n, [a, b, out])
         };
     let over_row = |reduction: ReduceOp, clamp: f32, out: u64| {

@@ -59,9 +59,9 @@ fn same(got: f32, want: f32, products: bool) -> bool {
         || (products && want != 0.0 && want.abs() < f32::MIN_POSITIVE && g == w & 0x8000_0000)
 }
 
-fn check(kind: u32, scalars: [f32; 2], host: impl Fn(f32, f32) -> f32, products: bool) {
+fn check(kind: SfpuOp, scalars: [f32; 2], host: impl Fn(f32, f32) -> f32, products: bool) {
     let (a, bv) = pairs();
-    let inputs: Vec<&[f32]> = match operands(kind).unwrap() {
+    let inputs: Vec<&[f32]> = match kind.operands() {
         Operands::Unary => vec![&a],
         _ => vec![&a, &bv],
     };
@@ -180,8 +180,18 @@ fn the_unary_ops_are_the_host_s_bit_for_bit() {
 
 #[test]
 fn the_comparisons_are_ieee_s() {
-    for (t, sk) in (EQ..=LE).zip(EQ_S..=LE_S) {
-        check(t, [0.0; 2], move |x, y| b(ieee_compare(t, x, y)), false);
+    use crate::sfpu::op_kind::{BinaryOp, Comparison, ExactOp};
+    for cmp in [
+        Comparison::Eq,
+        Comparison::Ne,
+        Comparison::Gt,
+        Comparison::Ge,
+        Comparison::Lt,
+        Comparison::Le,
+    ] {
+        let tensors = SfpuOp::Binary(BinaryOp::Compare(cmp));
+        check(tensors, [0.0; 2], move |x, y| b(cmp.holds(x, y)), false);
+        let scalar = SfpuOp::Exact(ExactOp::Compare(cmp));
         for s in [
             0.0f32,
             -0.0,
@@ -191,7 +201,7 @@ fn the_comparisons_are_ieee_s() {
             f32::NEG_INFINITY,
             f32::from_bits(1),
         ] {
-            check(sk, [s, 0.0], move |x, _| b(ieee_compare(t, x, s)), false);
+            check(scalar, [s, 0.0], move |x, _| b(cmp.holds(x, s)), false);
         }
     }
 }
