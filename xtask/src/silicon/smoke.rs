@@ -425,6 +425,10 @@ pub const SMOKE: &[&str] = &[
     "step406_stacked_rows::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
+    // A replay finds the zero padding its operations were recorded with, whatever was written in place since.
+    "step40_burn_trace::a_replay_starts_from_the_padding_its_capture_relied_on",
+    "step40_burn_trace::values_put_in_a_traced_buffer_bring_no_padding",
+    "step24_padding::padding_written_in_place_by_a_replay_reaches_no_product",
     "step174_trace_footprint::",
     "step59_burn_transformer::",
     "step60_batched_blocks::",
