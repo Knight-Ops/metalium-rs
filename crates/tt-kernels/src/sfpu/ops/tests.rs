@@ -13,6 +13,7 @@ mod col_broadcast_tests;
 mod division;
 mod fit;
 mod intbool;
+mod number;
 mod row_limited_tests;
 mod s2;
 mod silu;

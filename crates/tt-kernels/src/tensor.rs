@@ -41,6 +41,7 @@ mod host_io;
 mod layout;
 mod matmul_dram;
 mod metadata;
+mod number;
 mod packed_rows;
 mod padding;
 mod pick_normalize;
@@ -151,6 +152,7 @@ pub(crate) use matmul_dram::thin::{note_thin_measured, probing_deal};
 pub(crate) use matmul_dram::{matmul_dram, ProductJobs};
 pub use matmul_dram::{BUSY_PREFETCH, PREFETCH};
 pub(crate) use metadata::metadata;
+pub use number::{Number, NumberPadding};
 pub use packed_rows::{
     pack_row, pack_rows, packed_row_bytes, probe_split_row, probe_stack_shift, split_row,
     stack_rows, stacks_made, stacks_read, unpack_rows, RowSplit, SplitRowProbe,

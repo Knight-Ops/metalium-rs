@@ -252,3 +252,67 @@ fn a_block_broadcast_reads_b_s_tile_rows_again_down_a() {
         assert!(broadcast_of(op, &a, Some(&b)).is_err(), "[{rows}, 64]");
     }
 }
+
+/// A number read from GDDR is read once a run, one of its tiles into one slot, whatever the runs and wherever
+/// they start; runs that start together read tiles of different channels; and each run's programs are those
+/// of any other number.
+#[test]
+fn a_number_is_read_once_a_run_by_the_same_programs() {
+    use crate::tensor::{BlockOperand, Number};
+    use crate::tile_op::eltwise_with_number;
+    let mut alloc = DramAlloc::new(&Dram::FULL);
+    let a = DramTensor::alloc_elem(&mut alloc, 200, 32 * 11, Elem::F32).unwrap();
+    let mut number = || {
+        let [rows, cols] = Number::DIMS;
+        Number::of_filled(DramTensor::alloc_elem(&mut alloc, rows, cols, Elem::F32).unwrap())
+    };
+    let numbers = [number(), number()];
+    let block = BlockOperand {
+        tensor: &a,
+        at: [64, 32],
+        dims: [136, 32 * 9],
+    };
+    for (units, overlap) in [
+        (1, Overlap::Off),
+        (3, Overlap::Fresh),
+        (9, Overlap::Captured),
+    ] {
+        for of in [BlockOperand::whole(&a), block] {
+            let mut programs = Vec::new();
+            for n in &numbers {
+                let mut op = eltwise_with_number(crate::kind::MUL_SCALAR, of, n, None).unwrap();
+                let work = op.build(&mut alloc, units, overlap).unwrap();
+                let tensor = n.tensor().tensor_ref().encode();
+                let mut next = 0;
+                programs.push(Vec::new());
+                for (turn, job) in work.jobs.iter().enumerate() {
+                    let [Step::List { entries, .. }, Step::Kernel { programs: p, .. }, _] =
+                        &job[..]
+                    else {
+                        panic!("a gather, a kernel and a scatter")
+                    };
+                    let [run, _, _, read, n0, n1] = entries[..] else {
+                        panic!("two reads, {} entries", entries.len())
+                    };
+                    assert_eq!((run[1], [n0, n1]), (next, tensor));
+                    let copy = (turn % Number::COPIES) as u32;
+                    assert_eq!(read[..3], [record::READ_RUN, copy, 1]);
+                    next += run[2];
+                    programs.last_mut().unwrap().push(p.id());
+                }
+                let tiles = of.dims[0].div_ceil(32) * of.dims[1].div_ceil(32);
+                assert_eq!(next as usize, tiles, "every tile of A once");
+            }
+            assert_eq!(programs[0], programs[1], "another number's programs");
+        }
+    }
+    // Refused by name: a kind with no form that reads its number, and BF16 beside an FP32 number.
+    let refusal = |kind, of: &DramTensor| {
+        let made = eltwise_with_number(kind, BlockOperand::whole(of), &numbers[0], None);
+        made.err().expect("refused").to_string()
+    };
+    let kind = crate::sfpu::ops::kind_sfpu::POW_S;
+    assert!(refusal(kind, &a).contains("reads its number"));
+    let narrow = DramTensor::alloc_elem(&mut alloc, 32, 32, Elem::BF16).unwrap();
+    assert!(refusal(crate::kind::MUL_SCALAR, &narrow).contains("BF16"));
+}

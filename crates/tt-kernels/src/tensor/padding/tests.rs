@@ -8,7 +8,7 @@ use crate::kind;
 use crate::tensor::alloc::DramAlloc;
 use crate::tensor::eltwise::Eltwise;
 use crate::tensor::tests::{stream, DRAMS};
-use crate::tensor::DramTensor;
+use crate::tensor::{DramTensor, NumberPadding};
 
 /// Every padding claim of an SFPU kind (`Eltwise::zero_at_zero`) holds
 /// for its program: zero `A` (either sign), and the other operands zero
@@ -176,5 +176,7 @@ fn ops_declare_the_padding_they_leave() {
     assert_eq!(SumRows.produces(&[&zero]), Pad::Zero);
     assert_eq!(SumRows.requires(0), PadNeed::Any);
     assert_eq!(MatmulPadding.requires(1), PadNeed::Zero);
+    // A number read from GDDR may be infinite at the next replay.
+    assert_eq!(NumberPadding.produces(&[&zero]), Pad::Undefined);
     assert_eq!(super::fill_pad(&whole, 0.0, 4).unwrap().len(), 0);
 }
