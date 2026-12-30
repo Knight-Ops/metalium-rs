@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::error::TtError;
-use crate::server::{BlockArg, BufferId, Engine, RowGroup};
+use crate::server::{BlockArg, BufferId, Engine, MatmulArg, RowGroup};
 use crate::TtDevice;
 
 /// A tensor kept on a device, as its callers name it: a process-wide number, never reused, so that
@@ -207,6 +207,13 @@ impl Ids {
             id: self.get(of.id)?,
             at: of.at,
             dims: of.dims,
+        })
+    }
+
+    pub(crate) fn operand(&self, of: MatmulArg<BufferName>) -> Result<MatmulArg, TtError> {
+        Ok(MatmulArg {
+            id: self.get(of.id)?,
+            transposed: of.transposed,
         })
     }
 

@@ -2,18 +2,23 @@
 //! block parts and whole rows, and bounded scores.
 
 use super::*;
+use crate::server::{
+    AttentionOperands, BoundedAttention, OnlineAttention, PartialsAttention, PartialsOperands,
+    RowsAttention,
+};
 
 /// [`attention_rows`] with an additive bias and sink logits (`attention::Softmax::BiasSink`):
 /// `query` `[b, h, m, d]` (a key/value head's query rows folded into `m`), `key`/`value`
 /// `[b, h, l, d]`/`[b, h, l, dv]`, `mask` one `[l]` row for every query row, `bias`
 /// `[b, h, m, l]` and `sink` `[b, h, m, 1]` row for row with the queries. `None` where it does
 /// not apply.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn attention_sinks_rows(
-    query: &TtTensor,
-    key: &TtTensor,
-    value: &TtTensor,
-    mask: &TtTensor,
+    AttentionOperands {
+        q: query,
+        k: key,
+        v: value,
+        mask,
+    }: AttentionOperands<&TtTensor>,
     bias: &TtTensor,
     sink: &TtTensor,
     scale: f64,
@@ -94,12 +99,19 @@ pub(crate) fn attention_sinks_rows(
     }
     let (id, out_dims) = crate::server::attention_rows(
         device,
-        [qk.a, qk.b, vb, mask_dram.buffer.id],
-        items,
-        Placement::stacked(qk.items.len(), m, dv),
-        dims,
-        scale as f32,
+        AttentionOperands {
+            q: qk.a,
+            k: qk.b,
+            v: vb,
+            mask: mask_dram.buffer.id,
+        },
         Some([db.buffer.id, ds.buffer.id]),
+        RowsAttention {
+            place: Placement::stacked(qk.items.len(), m, dv),
+            items,
+            dims,
+            scale: scale as f32,
+        },
     );
     let out = device_view(device, id, out_dims, None, DType::F32)
         .to_dram()
@@ -116,21 +128,16 @@ pub(crate) fn attention_sinks_rows(
     ))
 }
 
-/// A flash-style attention's block part as one op (`Session::attention_partials`,
-/// `tt_kernels::attention::Softmax::BiasPartials`): `query` `[b, kv, m, d]` (a key/value head's
-/// `m = groups t` query rows folded), `key`/`value` `[b, kv, l, d]`/`[b, kv, l, dv]`, `mask`
-/// `[1, 1, 1, l]`, `[1, 1, t, l]` or `[1, 1, m, l]` (as [`crate::attention_partials`]'), `bias`
-/// `[b, kv, m, l]`; blocks of `lb` keys. The result `[o_b, m_b, l_b]`, each `[b kv groups, l / lb, t, _]` (`dv`, 1, 1 columns): views of one buffer. `None` where it
-/// does not apply.
-#[allow(clippy::too_many_arguments)]
 /// [`super::attention_online`] on the card: the chains of `g` query heads (the most of 4, 2 and
 /// 1 that divide the groups and fit L1), each a key/value head's tile row of positions against
 /// every block in order.
 pub(crate) fn attention_online_rows(
-    query: &TtTensor,
-    key: &TtTensor,
-    value: &TtTensor,
-    mask: &TtTensor,
+    AttentionOperands {
+        q: query,
+        k: key,
+        v: value,
+        mask,
+    }: AttentionOperands<&TtTensor>,
     scale: f64,
     lb: usize,
     t: usize,
@@ -233,11 +240,18 @@ pub(crate) fn attention_online_rows(
     }
     let (id, out_dims) = crate::server::attention_online(
         device,
-        [dq.buffer.id, kb, vb, dm.buffer.id],
-        chains,
-        [d, lb, dv],
-        rows,
-        scale as f32,
+        AttentionOperands {
+            q: dq.buffer.id,
+            k: kb,
+            v: vb,
+            mask: dm.buffer.id,
+        },
+        OnlineAttention {
+            chains,
+            dims: [d, lb, dv],
+            rows,
+            scale: scale as f32,
+        },
     );
     debug_assert_eq!(out_dims, [rows, dv]);
     let out = device_view(device, id, out_dims, None, DType::F32)
@@ -427,10 +441,12 @@ pub(crate) fn attention_bounded_rows(
         device,
         queries,
         buffers,
-        chains,
-        [d, lb, dv],
-        [b * t, h * dv],
-        scale as f32,
+        BoundedAttention {
+            chains,
+            dims: [d, lb, dv],
+            out: [b * t, h * dv],
+            scale: scale as f32,
+        },
     );
     let out = device_view(device, id, out_dims, None, DType::F32)
         .to_dram()
@@ -447,12 +463,19 @@ pub(crate) fn attention_bounded_rows(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// A flash-style attention's block part as one op (`Session::attention_partials`,
+/// `tt_kernels::attention::Softmax::BiasPartials`): `query` `[b, kv, m, d]` (a key/value head's
+/// `m = groups t` query rows folded), `key`/`value` `[b, kv, l, d]`/`[b, kv, l, dv]`, `mask`
+/// `[1, 1, 1, l]`, `[1, 1, t, l]` or `[1, 1, m, l]` (as [`crate::attention_partials`]'), `bias`
+/// `[b, kv, m, l]`; blocks of `lb` keys. The result `[o_b, m_b, l_b]`, each `[b kv groups, l / lb, t, _]` (`dv`, 1, 1 columns): views of one buffer. `None` where it
+/// does not apply.
 pub(crate) fn attention_partials_rows(
-    query: &TtTensor,
-    key: &TtTensor,
-    value: &TtTensor,
-    mask: &TtTensor,
+    AttentionOperands {
+        q: query,
+        k: key,
+        v: value,
+        mask,
+    }: AttentionOperands<&TtTensor>,
     bias: &TtTensor,
     blocks: Option<&TtTensor>,
     scale: f64,
@@ -596,13 +619,23 @@ pub(crate) fn attention_partials_rows(
     let out_rows = b * kv * groups * nb * t;
     let (id, out_dims) = crate::server::attention_partials(
         device,
-        [dq.buffer.id, kb, vb, dm.buffer.id, db.buffer.id],
-        items,
-        index,
-        [per_job, d, lb, dv],
-        [t, nb * t],
-        out_rows,
-        scale as f32,
+        PartialsOperands {
+            of: AttentionOperands {
+                q: dq.buffer.id,
+                k: kb,
+                v: vb,
+                mask: dm.buffer.id,
+            },
+            bias: db.buffer.id,
+            index,
+        },
+        PartialsAttention {
+            items,
+            dims: [per_job, d, lb, dv],
+            heads: [t, nb * t],
+            rows: out_rows,
+            scale: scale as f32,
+        },
     );
     debug_assert_eq!(out_dims, [out_rows, dv + PARTIALS_EXTRA]);
     let out = device_view(device, id, out_dims, None, DType::F32)

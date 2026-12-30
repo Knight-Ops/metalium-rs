@@ -15,7 +15,7 @@ use super::{HalvesSum, Placed, Ranges, RowParts, TpEngine, TRANSPOSED_SPLIT_MIN}
 use crate::error::TtError;
 use crate::profile::intern;
 use crate::server::engine::BufferOps;
-use crate::server::BufferId;
+use crate::server::{BufferId, MatmulArg};
 
 /// A product with a row-parallel weight ([`TpEngine::row_product`]): `[m, k] @ [k, n]`.
 struct RowProduct {
@@ -267,10 +267,14 @@ where
     /// else on both cards whole.
     pub(super) fn product(
         &mut self,
-        a: BufferId,
-        ta: bool,
-        b: BufferId,
-        tb: bool,
+        MatmulArg {
+            id: a,
+            transposed: ta,
+        }: MatmulArg,
+        MatmulArg {
+            id: b,
+            transposed: tb,
+        }: MatmulArg,
         fidelity: Fidelity,
         out: Elem,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
@@ -335,28 +339,25 @@ where
             }
             Some(Placed::Rep(b_ids)) => {
                 let tb0 = self.bufs[0].operand(b_ids[0])?;
-                let (rows_b, cols_b) = (tb0.rows, tb0.cols);
+                let rows_b = tb0.rows;
                 let wide = tb && rows_b >= TRANSPOSED_SPLIT_MIN && !WHOLE.on();
                 if !(wide && m <= 32 && tb0.placement.layout() == Layout::Interleaved) {
                     let r = self.each("float_matmul", |bf, s, mp| {
-                        bf.matmul_as(
-                            s,
-                            mp.id(a)?,
-                            ta,
-                            mp.id(b)?,
-                            tb,
-                            route,
-                            fidelity,
-                            budget,
-                            out,
-                        )
+                        let a = MatmulArg {
+                            id: mp.id(a)?,
+                            transposed: ta,
+                        };
+                        let b = MatmulArg {
+                            id: mp.id(b)?,
+                            transposed: tb,
+                        };
+                        bf.matmul_as(s, a, b, (route, fidelity).into(), budget, out)
                     })?;
                     return self.rep(r);
                 }
                 // The transposed table's rows are the product's columns: each card's rows as a
                 // view, no weight moved.
                 n = rows_b;
-                let _ = cols_b;
                 for c in 0..2 {
                     let whole = self.bufs[c].operand(b_ids[c])?;
                     if let Some(&(r0, w)) = deal(&[rows_b], c).first() {

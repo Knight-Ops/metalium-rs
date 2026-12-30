@@ -9,8 +9,10 @@ use crate::server::engine::{
 #[cfg(doc)]
 use crate::server::Engine;
 use crate::server::{
-    BlockArg, BoundedSegment, BufferId, CardEngine, DramBuffers, EngineSnapshot, EngineTrace,
-    GenericTraceRun, InputPayload, OutputKind, RowGroup, SessionSlot, TraceRun,
+    AttentionOperands, Batch, BlockArg, BoundedAttention, BoundedSegment, BufferId, CardEngine,
+    DeltaJobs, DramBuffers, EngineSnapshot, EngineTrace, GenericTraceRun, InputPayload, MatmulArg,
+    NextState, OnlineAttention, OutputKind, PartialsAttention, PartialsOperands, RowGroup,
+    RowsAttention, SessionSlot, TraceRun,
 };
 use crate::MatmulMode;
 use std::ops::DerefMut;
@@ -132,58 +134,43 @@ where
 {
     fn matmul_dram(
         &mut self,
-        a: BufferId,
-        ta: bool,
-        b: BufferId,
-        tb: bool,
+        a: MatmulArg,
+        b: MatmulArg,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers.matmul(
             &mut *self.session,
             a,
-            ta,
             b,
-            tb,
-            self.route,
-            self.fidelity,
+            (self.route, self.fidelity).into(),
             self.budget,
         )
     }
     fn matmul_dram_as(
         &mut self,
-        a: BufferId,
-        ta: bool,
-        b: BufferId,
-        tb: bool,
+        a: MatmulArg,
+        b: MatmulArg,
         out: Elem,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers.matmul_as(
             &mut *self.session,
             a,
-            ta,
             b,
-            tb,
-            self.route,
-            self.fidelity,
+            (self.route, self.fidelity).into(),
             self.budget,
             out,
         )
     }
     fn matmul_dram_at(
         &mut self,
-        a: BufferId,
-        ta: bool,
-        b: BufferId,
-        tb: bool,
+        a: MatmulArg,
+        b: MatmulArg,
         fidelity: Fidelity,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers.matmul(
             &mut *self.session,
             a,
-            ta,
             b,
-            tb,
-            self.route,
-            fidelity,
+            (self.route, fidelity).into(),
             self.budget,
         )
     }
@@ -199,12 +186,13 @@ where
             &mut *self.session,
             a,
             b,
-            items,
-            mkn,
-            self.route,
-            fidelity,
+            Batch {
+                items,
+                mkn,
+                layout: BatchedLayout::STACKED,
+            },
+            (self.route, fidelity).into(),
             self.budget,
-            BatchedLayout::STACKED,
         )
     }
     fn matmul_dram_batched(
@@ -218,12 +206,13 @@ where
             &mut *self.session,
             a,
             b,
-            items,
-            mkn,
-            self.route,
-            self.fidelity,
+            Batch {
+                items,
+                mkn,
+                layout: BatchedLayout::STACKED,
+            },
+            (self.route, self.fidelity).into(),
             self.budget,
-            BatchedLayout::STACKED,
         )
     }
     fn matmul_dram_batched_layout(
@@ -238,12 +227,9 @@ where
             &mut *self.session,
             a,
             b,
-            items,
-            mkn,
-            self.route,
-            self.fidelity,
+            Batch { items, mkn, layout },
+            (self.route, self.fidelity).into(),
             self.budget,
-            layout,
         )
     }
 }
@@ -256,143 +242,68 @@ where
     fn delta_rule(
         &mut self,
         operands: [BufferId; 6],
-        in_place: bool,
-        items: &[tt_kernels::delta_rule::Item],
-        out: [usize; 2],
-        dims: [usize; 2],
+        next: NextState,
+        jobs: &DeltaJobs<tt_kernels::delta_rule::Item>,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
-        self.buffers.delta_rule(
-            &mut *self.session,
-            operands,
-            in_place,
-            items,
-            out,
-            dims,
-            self.route,
-            self.fidelity,
-            self.budget,
-        )
+        let how = (self.route, self.fidelity).into();
+        self.buffers
+            .delta_rule(&mut *self.session, operands, next, jobs, how, self.budget)
     }
     fn delta_blocks(
         &mut self,
         operands: [BufferId; 8],
-        in_place: bool,
-        items: &[tt_kernels::delta_blocks::Item],
-        out: [usize; 2],
-        dims: [usize; 2],
+        next: NextState,
+        jobs: &DeltaJobs<tt_kernels::delta_blocks::Item>,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
-        self.buffers.delta_blocks(
-            &mut *self.session,
-            operands,
-            in_place,
-            items,
-            out,
-            dims,
-            self.route,
-            self.fidelity,
-            self.budget,
-        )
+        let how = (self.route, self.fidelity).into();
+        self.buffers
+            .delta_blocks(&mut *self.session, operands, next, jobs, how, self.budget)
     }
     fn delta_blocks_raw(
         &mut self,
         operands: [BufferId; 6],
-        in_place: bool,
+        next: NextState,
         dims: [usize; 4],
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
-        self.buffers.delta_blocks_raw(
-            &mut *self.session,
-            operands,
-            in_place,
-            dims,
-            self.route,
-            self.fidelity,
-            self.budget,
-        )
+        let how = (self.route, self.fidelity).into();
+        self.buffers
+            .delta_blocks_raw(&mut *self.session, operands, next, dims, how, self.budget)
     }
     fn attention_rows(
         &mut self,
-        buffers: [BufferId; 4],
-        items: &[tt_kernels::attention::Item],
-        place: tt_kernels::attention::Placement,
-        dims: [usize; 4],
-        scale: f32,
+        of: AttentionOperands,
         sinks: Option<[BufferId; 2]>,
+        asked: &RowsAttention,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.buffers.attention_rows(
-            &mut *self.session,
-            buffers,
-            items,
-            place,
-            dims,
-            scale,
-            self.route,
-            self.fidelity,
-            self.budget,
-            sinks,
-        )
+        let how = (self.route, self.fidelity).into();
+        self.buffers
+            .attention_rows(&mut *self.session, of, sinks, asked, how, self.budget)
     }
     fn attention_online(
         &mut self,
-        buffers: [BufferId; 4],
-        chains: &[tt_kernels::attention::OnlineChain],
-        dims: [usize; 3],
-        rows: usize,
-        scale: f32,
+        of: AttentionOperands,
+        asked: &OnlineAttention,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.buffers.attention_online(
-            &mut *self.session,
-            buffers,
-            chains,
-            dims,
-            rows,
-            scale,
-            self.fidelity,
-            self.budget,
-        )
+        self.buffers
+            .attention_online(&mut *self.session, of, asked, self.fidelity, self.budget)
     }
     fn attention_bounded(
         &mut self,
         q: BufferId,
         segments: &[BoundedSegment],
-        chains: &[tt_kernels::attention_bounded::Chain],
-        dims: [usize; 3],
-        out: [usize; 2],
-        scale: f32,
+        asked: &BoundedAttention,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.buffers.attention_bounded(
-            &mut *self.session,
-            q,
-            segments,
-            chains,
-            dims,
-            out,
-            scale,
-            self.fidelity,
-            self.budget,
-        )
+        let (fidelity, budget) = (self.fidelity, self.budget);
+        self.buffers
+            .attention_bounded(&mut *self.session, q, segments, asked, fidelity, budget)
     }
     fn attention_partials(
         &mut self,
-        buffers: [BufferId; 5],
-        items: &[tt_kernels::attention::BlockItem],
-        index: Option<(BufferId, usize)>,
-        dims: [usize; 4],
-        layout: [usize; 2],
-        rows: usize,
-        scale: f32,
+        of: PartialsOperands,
+        asked: &PartialsAttention,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.buffers.attention_partials(
-            &mut *self.session,
-            buffers,
-            items,
-            index,
-            dims,
-            layout,
-            rows,
-            scale,
-            self.fidelity,
-            self.budget,
-        )
+        self.buffers
+            .attention_partials(&mut *self.session, of, asked, self.fidelity, self.budget)
     }
 }
 

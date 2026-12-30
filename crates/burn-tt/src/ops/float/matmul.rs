@@ -38,13 +38,7 @@ pub fn float_matmul(
     if lhs.is_matrix_f32() && rhs.is_matrix_f32() && crate::server::supports_dram(device) {
         let a = lhs.to_dram().clone();
         let b = rhs.to_dram().plain_for_matmul(|| plain_dram(&rhs));
-        let (id, [m, n]) = crate::server::matmul_dram(
-            device,
-            a.buffer.id,
-            a.transposed,
-            b.buffer.id,
-            b.transposed,
-        );
+        let (id, [m, n]) = crate::server::matmul_dram(device, (&a).into(), (&b).into());
         return device_result(device, id, [m, n]);
     }
     // A view on the left is read where it lies by the batched product

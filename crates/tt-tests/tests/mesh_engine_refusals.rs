@@ -7,8 +7,9 @@
 
 use burn_tt::engine::*;
 use burn_tt::{
-    BlockArg, Elem, ElementwiseMode, EngineTrace, Fidelity, MatmulMode, MeshEngine, SrcRoute,
-    TtError,
+    AttentionOperands, BlockArg, BoundedAttention, DeltaJobs, Elem, ElementwiseMode, EngineTrace,
+    Fidelity, MatmulMode, MeshEngine, NextState, OnlineAttention, PartialsAttention,
+    PartialsOperands, RowsAttention, SrcRoute, TtError,
 };
 use tt_dummy::{fixture::DEV_FIXTURE, DummyTransport, Fixture};
 use tt_isa::eth::Ethernet;
@@ -21,6 +22,14 @@ use tt_kernels::session::BatchedLayout;
 use tt_kernels::shard::{Chip, Fabric, ShardError};
 use tt_kernels::tensor::Eltwise;
 use tt_tests::harness::{relay_tile, tensix_tile};
+
+/// Buffers nothing holds.
+const OPERANDS: AttentionOperands = AttentionOperands {
+    q: 0,
+    k: 0,
+    v: 0,
+    mask: 0,
+};
 
 /// A trace nothing holds.
 const NO_TRACE: EngineTrace = EngineTrace(0);
@@ -54,18 +63,30 @@ fn a_mesh_refuses_what_only_a_card_does() {
     let refused = calls! {
         cast_bfp(0, None);
         cast_bf16_storage(0, true);
-        matmul_dram_at(0, false, 0, false, Fidelity::Lo);
+        matmul_dram_at(0.into(), 0.into(), Fidelity::Lo);
         matmul_dram_batched_at(0, 0, &[], [32, 32, 32], Fidelity::Lo);
         matmul_dram_batched_layout(
             0, 0, &[], [32, 32, 32], BatchedLayout { lhs_padded: false, stacked: true }
         );
-        delta_rule([0; 6], false, &[], [32, 32], [32, 32]);
-        delta_blocks([0; 8], false, &[], [32, 32], [32, 32]);
-        delta_blocks_raw([0; 6], false, [32; 4]);
-        attention_rows([0; 4], &[], Placement { q_step: [0, 0], o_step: [0, 0], out: [32, 32] }, [32; 4], 1.0, None);
-        attention_online([0; 4], &[], [32; 3], 32, 1.0);
-        attention_bounded(0, &[], &[], [32; 3], [32, 32], 1.0);
-        attention_partials([0; 5], &[], None, [32; 4], [32, 32], 32, 1.0);
+        delta_rule([0; 6], NextState::Fresh, &DeltaJobs { items: vec![], out: [32, 32], dims: [32, 32] });
+        delta_blocks([0; 8], NextState::Fresh, &DeltaJobs { items: vec![], out: [32, 32], dims: [32, 32] });
+        delta_blocks_raw([0; 6], NextState::Fresh, [32; 4]);
+        attention_rows(OPERANDS, None, &RowsAttention {
+            items: vec![],
+            place: Placement { q_step: [0, 0], o_step: [0, 0], out: [32, 32] },
+            dims: [32; 4],
+            scale: 1.0,
+        });
+        attention_online(OPERANDS, &OnlineAttention { chains: vec![], dims: [32; 3], rows: 32, scale: 1.0 });
+        attention_bounded(0, &[], &BoundedAttention {
+            chains: vec![], dims: [32; 3], out: [32, 32], scale: 1.0
+        });
+        attention_partials(
+            PartialsOperands { of: OPERANDS, bias: 0, index: None },
+            &PartialsAttention {
+                items: vec![], dims: [32; 4], heads: [32, 32], rows: 32, scale: 1.0
+            }
+        );
         clear_unprotected_programs();
         set_spread_capture(true);
         trace_ops(NO_TRACE);
@@ -163,7 +184,7 @@ fn a_mesh_answers_the_rest_without_its_first_card() {
     let before = products(e);
     for out in [Elem::F32, Elem::BF16] {
         let (made, _) = e
-            .matmul_dram_as(a, false, a, false, out)
+            .matmul_dram_as(a.into(), a.into(), out)
             .expect("the mesh's product, then a cast");
         e.free(made);
     }

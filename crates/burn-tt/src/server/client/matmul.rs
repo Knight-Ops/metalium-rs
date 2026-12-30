@@ -4,7 +4,7 @@ use crate::server::ids::dims_of;
 #[cfg(doc)]
 use crate::server::query::supports_batched_layout;
 use crate::server::queue::{submit, timed_run};
-use crate::server::BufferName;
+use crate::server::{BufferName, MatmulArg};
 use crate::TtDevice;
 use tt_kernels::session::BatchedLayout;
 use tt_kernels::tensor::{Block, Elem};
@@ -19,55 +19,55 @@ pub(crate) fn matmul(device: TtDevice, a: &[f32], b: &[f32], mkn: [usize; 3]) ->
     .unwrap_or_else(|e| panic!("matmul {mkn:?} on {device}: {e}"))
 }
 
+/// The `[m, n]` of `a @ b`.
+fn product_dims(a: MatmulArg<BufferName>, b: MatmulArg<BufferName>) -> [usize; 2] {
+    let (at, bt) = (usize::from(a.transposed), usize::from(b.transposed));
+    [dims_of(a.id)[at], dims_of(b.id)[1 - bt]]
+}
+
 /// `op(A) @ op(B)` on the device, without waiting.
 pub(crate) fn matmul_dram(
     device: TtDevice,
-    a: BufferName,
-    a_transposed: bool,
-    b: BufferName,
-    b_transposed: bool,
+    a: MatmulArg<BufferName>,
+    b: MatmulArg<BufferName>,
 ) -> (BufferName, [usize; 2]) {
-    let ([ar, ac], [br, bc]) = (dims_of(a), dims_of(b));
-    let m = if a_transposed { ac } else { ar };
-    let n = if b_transposed { br } else { bc };
-    submit("matmul_dram", device, [m, n], move || "matmul".into(), {
-        // Frozen at submit time, as the matmul mode is: the closure runs on the server thread.
-        let fidelity = crate::matmul_mode::fidelity_override();
-        move |engine, ids| match fidelity {
-            None => engine.matmul_dram(ids.get(a)?, a_transposed, ids.get(b)?, b_transposed),
-            Some(f) => {
-                engine.matmul_dram_at(ids.get(a)?, a_transposed, ids.get(b)?, b_transposed, f)
+    submit(
+        "matmul_dram",
+        device,
+        product_dims(a, b),
+        move || "matmul".into(),
+        {
+            // Frozen at submit time, as the matmul mode is: the closure runs on the server thread.
+            let fidelity = crate::matmul_mode::fidelity_override();
+            move |engine, ids| match fidelity {
+                None => engine.matmul_dram(ids.operand(a)?, ids.operand(b)?),
+                Some(f) => engine.matmul_dram_at(ids.operand(a)?, ids.operand(b)?, f),
             }
-        }
-    })
+        },
+    )
 }
 
 /// [`matmul_dram`] with a BF16 result or a BFP8 one (`MatmulOps::matmul_dram_as`), without
 /// waiting. At a fidelity override, the product at it narrowed once, which the native one is.
 pub(crate) fn matmul_dram_as(
     device: TtDevice,
-    a: BufferName,
-    a_transposed: bool,
-    b: BufferName,
-    b_transposed: bool,
+    a: MatmulArg<BufferName>,
+    b: MatmulArg<BufferName>,
     out: Elem,
 ) -> (BufferName, [usize; 2]) {
-    let ([ar, ac], [br, bc]) = (dims_of(a), dims_of(b));
-    let m = if a_transposed { ac } else { ar };
-    let n = if b_transposed { br } else { bc };
     submit(
         "matmul_dram",
         device,
-        [m, n],
+        product_dims(a, b),
         move || format!("matmul, a {out:?} result"),
         {
             let fidelity = crate::matmul_mode::fidelity_override();
             move |engine, ids| {
-                let (a, b) = (ids.get(a)?, ids.get(b)?);
+                let (a, b) = (ids.operand(a)?, ids.operand(b)?);
                 match fidelity {
-                    None => engine.matmul_dram_as(a, a_transposed, b, b_transposed, out),
+                    None => engine.matmul_dram_as(a, b, out),
                     Some(f) => {
-                        let (c, _) = engine.matmul_dram_at(a, a_transposed, b, b_transposed, f)?;
+                        let (c, _) = engine.matmul_dram_at(a, b, f)?;
                         let out = match out {
                             Elem::BFP8 => {
                                 engine.cast_bfp(c, Some(tt_kernels::bfp::BfpFormat::Bfp8))

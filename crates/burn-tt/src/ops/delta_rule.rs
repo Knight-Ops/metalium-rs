@@ -9,7 +9,7 @@
 use burn_backend::{DType, Shape, TensorMetadata};
 
 use super::card_op::{card_op, float};
-use crate::server::BufferName;
+use crate::server::{BufferName, DeltaJobs};
 use crate::tensor::{DramRef, TtTensor};
 
 /// Whether the delta rule runs as one op ([`set_delta_rule_one_op`]): on; off only for gates'
@@ -79,14 +79,14 @@ fn plain(d: &DramRef, x: &TtTensor) -> bool {
 /// A rule's outputs, `out`, and the state after it. The state `s`, held in `held`, is written where
 /// it lies if the open capture owns it (a replay then does so too) and `in_place` is not refused;
 /// with `in_place` `None`, and elsewhere, the next state is a buffer of its own that `fresh` makes.
-/// Both take `items`, the op's jobs.
-fn advance<const D: usize, I: Clone>(
+/// Both take the op's `jobs`.
+fn advance<const D: usize, J: Clone>(
     s: &TtTensor,
     held: &DramRef,
     out: [usize; D],
-    items: I,
-    in_place: Option<impl FnOnce(I) -> Result<(Made, u64), crate::TtError>>,
-    fresh: impl FnOnce(I) -> [Made; 2],
+    jobs: J,
+    in_place: Option<impl FnOnce(J) -> Result<(Made, u64), crate::TtError>>,
+    fresh: impl FnOnce(J) -> [Made; 2],
 ) -> [TtTensor; 2] {
     let tensor = |(id, dims): Made, shape: Shape| {
         super::device_result_shaped(s.device, id, dims, shape, DType::F32)
@@ -95,7 +95,7 @@ fn advance<const D: usize, I: Clone>(
         || held.buffer.parent.is_none() && crate::server::donated_since(held.buffer.id).is_some();
     let written = in_place
         .filter(|_| own())
-        .and_then(|write| write(items.clone()).ok());
+        .and_then(|write| write(jobs.clone()).ok());
     let made = match written {
         Some((o, generation)) => {
             let state = DramRef::of(held.buffer.clone(), false, generation);
@@ -105,7 +105,7 @@ fn advance<const D: usize, I: Clone>(
             ]
         }
         None => {
-            let [o, state] = fresh(items);
+            let [o, state] = fresh(jobs);
             [tensor(o, out.into()), tensor(state, s.shape())]
         }
     };
@@ -159,14 +159,18 @@ fn rule_on_device(x: &[TtTensor; 6], [t, vh, kh, kd, vd]: [usize; 5]) -> Option<
         return None;
     }
     let (device, ids) = (x[0].device, d.each_ref().map(|d| d.buffer.id));
-    let (out, state) = ([t * vh, vd], [kd, vd]);
-    let write = |items| crate::server::delta_rule_in_place(device, ids, items, out, state);
-    let fresh = |items| crate::server::delta_rule(device, ids, items, out, state);
+    let jobs = DeltaJobs {
+        items,
+        out: [t * vh, vd],
+        dims: [kd, vd],
+    };
+    let write = |jobs| crate::server::delta_rule_in_place(device, ids, jobs);
+    let fresh = |jobs| crate::server::delta_rule(device, ids, jobs);
     Some(advance(
         &x[0],
         &d[0],
         [1, t, vh, vd],
-        items,
+        jobs,
         Some(write),
         fresh,
     ))
@@ -277,14 +281,18 @@ fn blocks_on_device(x: &[TtTensor; 8], [nb, vh, kd, vd]: [usize; 4]) -> Option<[
         })
         .collect();
     let (device, ids) = (x[0].device, d.each_ref().map(|d| d.buffer.id));
-    let (out, state) = ([vh * rows, vd], [kd, vd]);
-    let write = |items| crate::server::delta_blocks_in_place(device, ids, items, out, state);
-    let fresh = |items| crate::server::delta_blocks(device, ids, items, out, state);
+    let jobs = DeltaJobs {
+        items,
+        out: [vh * rows, vd],
+        dims: [kd, vd],
+    };
+    let write = |jobs| crate::server::delta_blocks_in_place(device, ids, jobs);
+    let fresh = |jobs| crate::server::delta_blocks(device, ids, jobs);
     Some(advance(
         &x[0],
         &d[0],
         [1, vh, rows, vd],
-        items,
+        jobs,
         Some(write),
         fresh,
     ))

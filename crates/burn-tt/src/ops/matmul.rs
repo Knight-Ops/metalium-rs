@@ -2,6 +2,7 @@
 //! and batched routes.
 
 use super::*;
+use crate::server::MatmulArg;
 use tt_kernels::sfpu::SfpuOp;
 
 pub(crate) fn bfp_matmul(a: &TtTensor, b: &TtTensor) -> Option<TtTensor> {
@@ -27,7 +28,7 @@ pub(crate) fn bfp_matmul(a: &TtTensor, b: &TtTensor) -> Option<TtTensor> {
     }
     assert_eq!(a.device, b.device, "packed matmul devices differ");
     let (aa, bb) = (a.to_dram(), b.to_dram());
-    let (id, dims) = crate::server::matmul_dram(a.device, aa.buffer.id, false, bb.buffer.id, false);
+    let (id, dims) = crate::server::matmul_dram(a.device, aa.buffer.id.into(), bb.buffer.id.into());
     Some(bfp_compute_result(
         device_result(a.device, id, dims),
         bfp_result_storage("float_matmul", &[a, b]),
@@ -90,10 +91,10 @@ pub(crate) fn packed_weight_matmul_into(a: &TtTensor, b: &TtTensor, out: Elem) -
     let shape = burn_backend::Shape::from(shape);
     let a = float::float_reshape(a.clone(), burn_backend::Shape::new([rows, k]));
     let (device, da, db) = (a.device, a.to_dram().clone(), b.to_dram().clone());
-    let (ia, ta, ib) = (da.buffer.id, da.transposed, db.buffer.id);
+    let (ia, ib) = (MatmulArg::from(&da), db.buffer.id.into());
     let (id, dims) = match out {
-        Elem::F32 => crate::server::matmul_dram(device, ia, ta, ib, false),
-        _ => crate::server::matmul_dram_as(device, ia, ta, ib, false, out),
+        Elem::F32 => crate::server::matmul_dram(device, ia, ib),
+        _ => crate::server::matmul_dram_as(device, ia, ib, out),
     };
     Some(match out {
         Elem::BFP8 => TtTensor::held_as(id, dims, StorageFormat::Bfp8, shape, device),
@@ -128,8 +129,7 @@ pub(crate) fn wide_matmul(a: &TtTensor, b: &TtTensor) -> Option<TtTensor> {
     out.push(n);
     let a = float::float_reshape(a.clone(), burn_backend::Shape::new([rows, k]));
     let (da, db) = (plain_dram(&a), b.to_dram().clone());
-    let (id, dims) =
-        crate::server::matmul_dram(a.device, da.buffer.id, false, db.buffer.id, db.transposed);
+    let (id, dims) = crate::server::matmul_dram(a.device, da.buffer.id.into(), (&db).into());
     Some(device_result_shaped(
         a.device,
         id,
@@ -234,14 +234,8 @@ pub(crate) fn bf16_matmul(lhs: &TtTensor, rhs: &TtTensor) -> Option<TtTensor> {
     assert_eq!(a.buffer.cols, inner, "BF16 matmul inner dimensions differ");
     // A BF16 result: each output rounded once in `Dst` and packed as BF16, bit for
     // bit the F32 product narrowed.
-    let (id, dims) = crate::server::matmul_dram_as(
-        lhs.device,
-        a.buffer.id,
-        false,
-        b.buffer.id,
-        b.transposed,
-        Elem::BF16,
-    );
+    let (id, dims) =
+        crate::server::matmul_dram_as(lhs.device, a.buffer.id.into(), (&b).into(), Elem::BF16);
     Some(device_view(lhs.device, id, dims, None, DType::BF16))
 }
 
@@ -322,10 +316,8 @@ pub(super) fn materialized_batched_matmul(lhs: &TtTensor, rhs: &TtTensor) -> Opt
         // F32 or BF16 operands alike: one product of their values.
         let (id, dims) = crate::server::matmul_dram(
             device,
-            a.to_dram().buffer.id,
-            false,
-            b.to_dram().buffer.id,
-            false,
+            a.to_dram().buffer.id.into(),
+            b.to_dram().buffer.id.into(),
         );
         outputs.push(device_result(device, id, dims));
     }

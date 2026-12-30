@@ -40,13 +40,10 @@ pub trait CacheOps {
     /// The causal depthwise convolution of `x` (`[t, c]`) after `state`'s rows with `taps`
     /// (`[k, c]`) at `dilation`, then `epilogue`, left on the device
     /// (`tt_kernels::session::Session::causal_conv`).
-    #[allow(clippy::too_many_arguments)]
     fn causal_conv(
         &mut self,
-        _x: BufferId,
+        _operands: [BufferId; 3],
         _x_cols: Option<tt_kernels::causal_conv::Cols>,
-        _state: BufferId,
-        _taps: BufferId,
         _dilation: usize,
         _epilogue: tt_kernels::causal_conv::Epilogue,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
@@ -57,10 +54,8 @@ pub trait CacheOps {
     /// (`tt_kernels::session::Session::conv_carry`).
     fn conv_carry(
         &mut self,
-        _x: BufferId,
+        _operands: [BufferId; 3],
         _x_cols: Option<tt_kernels::causal_conv::Cols>,
-        _state: BufferId,
-        _index: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -98,24 +93,20 @@ impl<E: SessionBacked> CacheOps for E {
     }
     fn causal_conv(
         &mut self,
-        x: BufferId,
+        operands: [BufferId; 3],
         x_cols: Option<tt_kernels::causal_conv::Cols>,
-        state: BufferId,
-        taps: BufferId,
         dilation: usize,
         epilogue: tt_kernels::causal_conv::Epilogue,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (bufs, session) = self.resident();
-        bufs.causal_conv(session, x, x_cols, state, taps, dilation, epilogue)
+        bufs.causal_conv(session, operands, x_cols, dilation, epilogue)
     }
     fn conv_carry(
         &mut self,
-        x: BufferId,
+        operands: [BufferId; 3],
         x_cols: Option<tt_kernels::causal_conv::Cols>,
-        state: BufferId,
-        index: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (bufs, session) = self.resident();
-        bufs.conv_carry(session, x, x_cols, state, index)
+        bufs.conv_carry(session, operands, x_cols)
     }
 }

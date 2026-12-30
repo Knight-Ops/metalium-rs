@@ -3,14 +3,14 @@
 use tt_device::Transport;
 use tt_kernels::index::Repeats;
 use tt_kernels::matmul::Fidelity;
-use tt_kernels::session::{BatchedLayout, Session};
+use tt_kernels::session::Session;
 use tt_kernels::tensor::{Block, BlockOperand, DramTensor, Elem};
 
 use super::layout::{covers, meet, merged, rebased};
 use super::{both, Part, Parts, Pending, Placed, Rows, TpEngine};
 use crate::error::TtError;
 use crate::server::engine::BufferOps;
-use crate::server::{BlockArg, BufferId};
+use crate::server::{AttentionOperands, Batch, BlockArg, BufferId, RowsAttention};
 
 impl<T: Transport> TpEngine<T>
 where
@@ -132,17 +132,12 @@ where
     /// split, gathered when read whole (the `o` product's `A`). An item whose keys and values are
     /// on different cards, or whose block straddles them, two cards' output columns meeting, a
     /// result of more than 32 rows and sinks are refused by name.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn attention_heads(
         &mut self,
-        [q, _, _, mask]: [BufferId; 4],
-        kp: [Part; 2],
-        vp: [Part; 2],
-        items: &[tt_kernels::attention::Item],
-        place: tt_kernels::attention::Placement,
-        dims: [usize; 4],
-        scale: f32,
+        AttentionOperands { q, mask, .. }: AttentionOperands,
+        [kp, vp]: [[Part; 2]; 2],
         sinks: bool,
+        asked: &RowsAttention,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         use tt_kernels::attention::Item;
         let refuse = |why: String| {
@@ -153,6 +148,12 @@ where
         if sinks {
             return refuse("with a bias and sinks (not built)".into());
         }
+        let &RowsAttention {
+            ref items,
+            place,
+            dims,
+            scale,
+        } = asked;
         let [m, d, _, dv] = dims;
         let [out_rows, out_cols] = place.out;
         if out_rows > 32 {
@@ -255,21 +256,19 @@ where
     /// rows garbage here); each card's own items' rows valid. `A` replicated, held split with
     /// each item's block in its card's columns (else gathered first), or valid rows a card with
     /// each item's block in its card's rows. The result is never gathered ([`Rows`]).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn batched_heads(
         &mut self,
         a: BufferId,
         bp: [Part; 2],
-        items: &[(Block, Block)],
-        mkn: [usize; 3],
+        batch: Batch<'_>,
         fidelity: Fidelity,
-        layout: BatchedLayout,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let refuse = |why: String| {
             Err(TtError::unsupported(format!(
                 "tensor parallelism: a batched product over a tensor placed by heads: {why}"
             )))
         };
+        let Batch { items, mkn, layout } = batch;
         let [m, k, n] = mkn;
         let inside = |p: &Part, c0: usize, w: usize| c0 >= p.col0 && c0 + w <= p.col0 + p.cols;
         let a_extent = |x: &Block| if x.transposed { [k, m] } else { [m, k] };
@@ -339,12 +338,12 @@ where
                     self.mesh.card(c),
                     a_ids[c],
                     bp[c].id,
-                    &mine,
-                    mkn,
-                    route,
-                    fidelity,
+                    Batch {
+                        items: &mine,
+                        ..batch
+                    },
+                    (route, fidelity).into(),
                     budget,
-                    layout,
                 )?);
             }
             Ok(())

@@ -17,9 +17,11 @@ use burn_backend::{Backend, DType};
 use burn_tensor::{Bool, Int, Tensor, TensorData};
 use burn_tt::engine::*;
 use burn_tt::{
-    attach, with_numerics, BlockArg, BlockMove, BoundedBias, BoundedKeys, BoundedSegment, BufferId,
-    ConvEpilogue, DenseRows, Elem, GroupedFilter, NormScale, Numerics, Tt, TtBackend, TtDevice,
-    TtError, WindowRows, Zeros,
+    attach, with_numerics, AttentionOperands, BlockArg, BlockMove, BoundedAttention, BoundedBias,
+    BoundedKeys, BoundedSegment, BufferId, ConvEpilogue, DeltaJobs, DenseRows, Elem, GroupedFilter,
+    GroupedMoe, GroupedProduct, MatmulArg, NextState, NormBlocks, NormScale, Numerics,
+    OnlineAttention, PartialsAttention, PartialsOperands, RoutedProduct, RowsAttention, Tt,
+    TtBackend, TtDevice, TtError, WindowRows, Zeros,
 };
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::Fidelity;
@@ -60,13 +62,6 @@ type Made2 = Result<Vec<(BufferId, [usize; 2])>, TtError>;
 /// The slots' dims of a `[rows, n]` product laid dense.
 fn dense(rows: usize, n: usize) -> [usize; 2] {
     [rows * 32, n.div_ceil(32).div_ceil(32) * 32]
-}
-
-fn routed(mode: Routed, block: usize, b: [usize; 2]) -> usize {
-    match mode {
-        Routed::Columns => block * 32,
-        Routed::Rows => b[1],
-    }
 }
 
 impl StagedOps for Recorder {
@@ -286,22 +281,23 @@ impl ReduceOps for Recorder {
     fn rms_norm_blocks(
         &mut self,
         src: BufferId,
-        rows: usize,
-        width: usize,
-        at: Vec<[usize; 2]>,
+        of: &NormBlocks,
         gamma: Option<BufferId>,
         eps: f32,
     ) -> Made {
-        let dims = [rows, at.len() * width];
-        self.make("rms_norm_blocks", (src, rows, width, at, gamma, eps), dims)
+        let dims = [of.rows, of.at.len() * of.width];
+        self.make("rms_norm_blocks", (src, of, gamma, eps), dims)
     }
 }
 
 impl MatmulOps for Recorder {
-    fn matmul_dram(&mut self, a: BufferId, at: bool, b: BufferId, bt: bool) -> Made {
-        let ([ar, ac], [br, bc]) = (self.dims[&a], self.dims[&b]);
-        let dims = [if at { ac } else { ar }, if bt { br } else { bc }];
-        self.make("matmul_dram", (a, at, b, bt), dims)
+    fn matmul_dram(&mut self, a: MatmulArg, b: MatmulArg) -> Made {
+        let ([ar, ac], [br, bc]) = (self.dims[&a.id], self.dims[&b.id]);
+        let dims = [
+            if a.transposed { ac } else { ar },
+            if b.transposed { br } else { bc },
+        ];
+        self.make("matmul_dram", (a, b), dims)
     }
 
     fn matmul_dram_batched(
@@ -340,84 +336,55 @@ impl AttentionOps for Recorder {
     fn delta_rule(
         &mut self,
         x: [BufferId; 6],
-        in_place: bool,
-        items: &[tt_kernels::delta_rule::Item],
-        out: [usize; 2],
-        dims: [usize; 2],
+        next: NextState,
+        jobs: &DeltaJobs<tt_kernels::delta_rule::Item>,
     ) -> Made2 {
-        let state = self.dims[&x[0]];
-        self.makes("delta_rule", (x, in_place, items, dims), &[out, state])
+        let made = [jobs.out, self.dims[&x[0]]];
+        self.makes("delta_rule", (x, next, jobs), &made)
     }
 
     fn delta_blocks(
         &mut self,
         x: [BufferId; 8],
-        in_place: bool,
-        items: &[tt_kernels::delta_blocks::Item],
-        out: [usize; 2],
-        dims: [usize; 2],
+        next: NextState,
+        jobs: &DeltaJobs<tt_kernels::delta_blocks::Item>,
     ) -> Made2 {
-        let state = self.dims[&x[0]];
-        self.makes("delta_blocks", (x, in_place, items, dims), &[out, state])
+        let made = [jobs.out, self.dims[&x[0]]];
+        self.makes("delta_blocks", (x, next, jobs), &made)
     }
 
-    fn delta_blocks_raw(&mut self, x: [BufferId; 6], in_place: bool, dims: [usize; 4]) -> Made2 {
+    fn delta_blocks_raw(&mut self, x: [BufferId; 6], next: NextState, dims: [usize; 4]) -> Made2 {
         let made = [self.dims[&x[3]], self.dims[&x[0]]];
-        self.makes("delta_blocks_raw", (x, in_place, dims), &made)
+        self.makes("delta_blocks_raw", (x, next, dims), &made)
     }
 
     fn attention_rows(
         &mut self,
-        x: [BufferId; 4],
-        items: &[tt_kernels::attention::Item],
-        place: tt_kernels::attention::Placement,
-        dims: [usize; 4],
-        scale: f32,
+        of: AttentionOperands,
         sinks: Option<[BufferId; 2]>,
+        asked: &RowsAttention,
     ) -> Made {
-        let args = (x, items, place, dims, scale, sinks);
-        self.make("attention_rows", args, place.out)
+        self.make("attention_rows", (of, sinks, asked), asked.place.out)
     }
 
-    fn attention_online(
-        &mut self,
-        x: [BufferId; 4],
-        chains: &[tt_kernels::attention::OnlineChain],
-        dims: [usize; 3],
-        rows: usize,
-        scale: f32,
-    ) -> Made {
-        let out = [rows, dims[2]];
-        self.make("attention_online", (x, chains, dims, scale), out)
+    fn attention_online(&mut self, of: AttentionOperands, asked: &OnlineAttention) -> Made {
+        let out = [asked.rows, asked.dims[2]];
+        self.make("attention_online", (of, asked), out)
     }
 
     fn attention_bounded(
         &mut self,
         q: BufferId,
         segments: &[BoundedSegment],
-        chains: &[tt_kernels::attention_bounded::Chain],
-        dims: [usize; 3],
-        out: [usize; 2],
-        scale: f32,
+        asked: &BoundedAttention,
     ) -> Made {
-        let args = (q, segments, chains, dims, scale);
-        self.make("attention_bounded", args, out)
+        self.make("attention_bounded", (q, segments, asked), asked.out)
     }
 
-    fn attention_partials(
-        &mut self,
-        x: [BufferId; 5],
-        items: &[tt_kernels::attention::BlockItem],
-        index: Option<(BufferId, usize)>,
-        dims: [usize; 4],
-        layout: [usize; 2],
-        rows: usize,
-        scale: f32,
-    ) -> Made {
+    fn attention_partials(&mut self, of: PartialsOperands, asked: &PartialsAttention) -> Made {
         // A tile column for the maxima and one for the sums beside the outputs'.
-        let out = [rows, dims[3].div_ceil(32) * 32 + 64];
-        let args = (x, items, index, dims, layout, scale);
-        self.make("attention_partials", args, out)
+        let out = [asked.rows, asked.dims[3].div_ceil(32) * 32 + 64];
+        self.make("attention_partials", (of, asked), out)
     }
 }
 
@@ -450,10 +417,8 @@ impl CacheOps for Recorder {
 
     fn causal_conv(
         &mut self,
-        x: BufferId,
+        [x, state, taps]: [BufferId; 3],
         cols: Option<tt_kernels::causal_conv::Cols>,
-        state: BufferId,
-        taps: BufferId,
         dilation: usize,
         epilogue: tt_kernels::causal_conv::Epilogue,
     ) -> Made {
@@ -464,10 +429,8 @@ impl CacheOps for Recorder {
 
     fn conv_carry(
         &mut self,
-        x: BufferId,
+        [x, state, index]: [BufferId; 3],
         cols: Option<tt_kernels::causal_conv::Cols>,
-        state: BufferId,
-        index: BufferId,
     ) -> Made {
         self.make("conv_carry", (x, cols, state, index), self.dims[&state])
     }
@@ -520,17 +483,11 @@ impl MoeOps for Recorder {
         a: BufferId,
         b: BufferId,
         ids: BufferId,
-        [row, k]: [usize; 2],
-        block: usize,
-        mode: Routed,
+        of: RoutedProduct,
         fidelity: Option<Fidelity>,
     ) -> Made {
-        let n = match mode {
-            Routed::Columns => k * block * 32,
-            Routed::Rows => self.dims[&b][1],
-        };
-        let args = (a, b, ids, row, k, block, mode, fidelity);
-        self.make("matmul_routed", args, [self.dims[&a][0], n])
+        let dims = [self.dims[&a][0], of.cols(|| self.dims[&b][1])];
+        self.make("matmul_routed", (a, b, ids, of, fidelity), dims)
     }
 
     fn matmul_routed_many(
@@ -538,18 +495,12 @@ impl MoeOps for Recorder {
         a: BufferId,
         bs: &[BufferId],
         ids: BufferId,
-        [row, k]: [usize; 2],
-        block: usize,
-        mode: Routed,
+        of: RoutedProduct,
         fidelity: Option<Fidelity>,
     ) -> Made2 {
-        let n = match mode {
-            Routed::Columns => k * block * 32,
-            Routed::Rows => self.dims[&bs[0]][1],
-        };
+        let n = of.cols(|| self.dims[&bs[0]][1]);
         let dims = vec![[self.dims[&a][0], n]; bs.len()];
-        let args = (a, bs, ids, row, k, block, mode, fidelity);
-        self.makes("matmul_routed_many", args, &dims)
+        self.makes("matmul_routed_many", (a, bs, ids, of, fidelity), &dims)
     }
 
     fn matmul_grouped(
@@ -557,14 +508,11 @@ impl MoeOps for Recorder {
         a: BufferId,
         b: BufferId,
         pid: BufferId,
-        block: usize,
-        mode: Routed,
+        of: GroupedProduct,
         fidelity: Option<Fidelity>,
-        skip: Option<usize>,
     ) -> Made {
-        let dims = [self.dims[&a][0], routed(mode, block, self.dims[&b])];
-        let args = (a, b, pid, block, mode, fidelity, skip);
-        self.make("matmul_grouped", args, dims)
+        let dims = [self.dims[&a][0], of.cols(|| self.dims[&b][1])];
+        self.make("matmul_grouped", (a, b, pid, of, fidelity), dims)
     }
 
     fn matmul_grouped_dense(
@@ -572,14 +520,12 @@ impl MoeOps for Recorder {
         a: BufferId,
         b: BufferId,
         pid: BufferId,
-        block: usize,
-        mode: Routed,
+        of: GroupedProduct,
         fidelity: Option<Fidelity>,
-        skip: Option<usize>,
     ) -> Made {
-        let n = routed(mode, block, self.dims[&b]);
-        let args = (a, b, pid, block, mode, fidelity, skip);
-        self.make("matmul_grouped_dense", args, dense(self.dims[&a][0], n))
+        let n = of.cols(|| self.dims[&b][1]);
+        let dims = dense(self.dims[&a][0], n);
+        self.make("matmul_grouped_dense", (a, b, pid, of, fidelity), dims)
     }
 
     fn select_dense(&mut self, slots: BufferId, table: [usize; 2], ids: BufferId) -> Made {
@@ -592,39 +538,14 @@ impl MoeOps for Recorder {
         self.make("combine_dense", (slots, table, picks), dims)
     }
 
-    fn moe_grouped_fused(
-        &mut self,
-        x: BufferId,
-        rows: BufferId,
-        wp: BufferId,
-        gate: BufferId,
-        up: BufferId,
-        down: BufferId,
-        pid: BufferId,
-        block: usize,
-        fidelity: Option<Fidelity>,
-        h_bf16: bool,
-        skip: Option<usize>,
-    ) -> Made {
-        let dims = dense(self.dims[&rows][1], self.dims[&x][1]);
-        let args = (
-            (x, rows, wp, gate, up, down, pid),
-            (block, fidelity, h_bf16, skip),
-        );
-        self.make("moe_grouped_fused", args, dims)
+    fn moe_grouped_fused(&mut self, of: GroupedMoe, fidelity: Option<Fidelity>) -> Made {
+        let dims = dense(self.dims[&of.page_rows][1], self.dims[&of.x][1]);
+        self.make("moe_grouped_fused", (of, fidelity), dims)
     }
 
-    fn hyper_write_norm(
-        &mut self,
-        x: BufferId,
-        y: BufferId,
-        w: BufferId,
-        scale: BufferId,
-        streams: usize,
-        eps: f32,
-    ) -> Made2 {
-        let dims = [self.dims[&x]; 2];
-        self.makes("hyper_write_norm", (x, y, w, scale, streams, eps), &dims)
+    fn hyper_write_norm(&mut self, of: [BufferId; 4], streams: usize, eps: f32) -> Made2 {
+        let dims = [self.dims[&of[0]]; 2];
+        self.makes("hyper_write_norm", (of, streams, eps), &dims)
     }
 
     fn hyper_read_mix(

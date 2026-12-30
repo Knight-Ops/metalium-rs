@@ -60,16 +60,9 @@ pub fn hyper_write_norm<B: burn_backend::Backend>(
                 return None;
             }
             let _op = crate::report::enter("hyper_write_norm", true);
-            let [dx, dy, dw, ds] = [&x, &y, &w, &scale].map(plain_dram);
-            let made = crate::server::hyper_write_norm(
-                device,
-                dx.buffer.id,
-                dy.buffer.id,
-                dw.buffer.id,
-                ds.buffer.id,
-                streams,
-                eps,
-            );
+            let operands = [&x, &y, &w, &scale].map(plain_dram);
+            let ids = operands.each_ref().map(|d| d.buffer.id);
+            let made = crate::server::hyper_write_norm(device, ids, streams, eps);
             crate::report::made(true);
             let made: [_; 2] = made.try_into().expect("the stream and its norm");
             Some(made.map(|(id, dims)| {

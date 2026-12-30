@@ -2,7 +2,7 @@
 
 use crate::error::TtError;
 use crate::server::engine::{BufferOps, MatmulOps, PlacementOps};
-use crate::server::BufferId;
+use crate::server::{Batch, BufferId, MatmulArg};
 use crate::tp::TpEngine;
 use tt_device::Transport;
 use tt_kernels::matmul::Fidelity;
@@ -15,39 +15,33 @@ where
 {
     fn matmul_dram(
         &mut self,
-        a: BufferId,
-        ta: bool,
-        b: BufferId,
-        tb: bool,
+        a: MatmulArg,
+        b: MatmulArg,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.product(a, ta, b, tb, self.fidelity, Elem::F32)
+        self.product(a, b, self.fidelity, Elem::F32)
     }
     fn matmul_dram_as(
         &mut self,
-        a: BufferId,
-        ta: bool,
-        b: BufferId,
-        tb: bool,
+        a: MatmulArg,
+        b: MatmulArg,
         out: Elem,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         if out != Elem::BFP8 {
-            return self.product(a, ta, b, tb, self.fidelity, out);
+            return self.product(a, b, self.fidelity, out);
         }
         // A split weight's parts gather in F32 or BF16: stored once whole.
-        let (c, _) = self.product(a, ta, b, tb, self.fidelity, Elem::F32)?;
+        let (c, _) = self.product(a, b, self.fidelity, Elem::F32)?;
         let stored = self.cast_bfp(c, Some(tt_kernels::bfp::BfpFormat::Bfp8));
         self.free(c);
         stored
     }
     fn matmul_dram_at(
         &mut self,
-        a: BufferId,
-        ta: bool,
-        b: BufferId,
-        tb: bool,
+        a: MatmulArg,
+        b: MatmulArg,
         fidelity: Fidelity,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.product(a, ta, b, tb, fidelity, Elem::F32)
+        self.product(a, b, fidelity, Elem::F32)
     }
     fn matmul_dram_batched_at(
         &mut self,
@@ -57,23 +51,8 @@ where
         mkn: [usize; 3],
         fidelity: Fidelity,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        if let Some(bp) = self.one_part(b) {
-            return self.batched_heads(a, bp, items, mkn, fidelity, BatchedLayout::STACKED);
-        }
-        let (route, budget) = (self.route, self.budget);
-        self.rep_op("float_matmul", |bf, s, m| {
-            bf.matmul_batched(
-                s,
-                m.id(a)?,
-                m.id(b)?,
-                items,
-                mkn,
-                route,
-                fidelity,
-                budget,
-                BatchedLayout::STACKED,
-            )
-        })
+        let layout = BatchedLayout::STACKED;
+        self.batched(a, b, Batch { items, mkn, layout }, fidelity)
     }
     fn matmul_dram_batched(
         &mut self,
@@ -82,8 +61,7 @@ where
         items: &[(Block, Block)],
         mkn: [usize; 3],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let fidelity = self.fidelity;
-        self.matmul_dram_batched_at(a, b, items, mkn, fidelity)
+        self.matmul_dram_batched_at(a, b, items, mkn, self.fidelity)
     }
     fn matmul_dram_batched_layout(
         &mut self,
@@ -93,22 +71,28 @@ where
         mkn: [usize; 3],
         layout: BatchedLayout,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (route, fidelity, budget) = (self.route, self.fidelity, self.budget);
+        self.batched(a, b, Batch { items, mkn, layout }, self.fidelity)
+    }
+}
+
+impl<T: Transport> TpEngine<T>
+where
+    Session<T>: Send,
+{
+    /// Each card's own heads of a `B` placed by heads, or the whole batch on both cards.
+    fn batched(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        batch: Batch<'_>,
+        fidelity: Fidelity,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
         if let Some(bp) = self.one_part(b) {
-            return self.batched_heads(a, bp, items, mkn, fidelity, layout);
+            return self.batched_heads(a, bp, batch, fidelity);
         }
+        let (how, budget) = ((self.route, fidelity).into(), self.budget);
         self.rep_op("float_matmul", |bf, s, m| {
-            bf.matmul_batched(
-                s,
-                m.id(a)?,
-                m.id(b)?,
-                items,
-                mkn,
-                route,
-                fidelity,
-                budget,
-                layout,
-            )
+            bf.matmul_batched(s, m.id(a)?, m.id(b)?, batch, how, budget)
         })
     }
 }

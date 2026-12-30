@@ -86,7 +86,7 @@ use burn_tt::engine::{
     ReplayOps, RoundedOps, RowOps, RowWriteOps, TopKOps,
 };
 use burn_tt::tp::{PartDims, TpEngine};
-use burn_tt::{BufferId, EngineTrace, InputPayload, OutputKind, OutputPayload};
+use burn_tt::{BufferId, EngineTrace, InputPayload, MatmulArg, OutputKind, OutputPayload};
 use tt_device::Device;
 use tt_isa::eth::Ethernet;
 use tt_kernels::index::Repeats;
@@ -159,7 +159,7 @@ fn weight(e: &mut E<'_>, w: &[f32], k: usize, segments: &[usize]) -> (BufferId, 
 }
 
 fn product(e: &mut E<'_>, a: BufferId, b: BufferId) -> Vec<f32> {
-    let (c, _) = e.matmul_dram(a, false, b, false).unwrap();
+    let (c, _) = e.matmul_dram(a.into(), b.into()).unwrap();
     let v = e.download(c).unwrap();
     e.free(c);
     v
@@ -291,12 +291,12 @@ fn silu_times_up_on_alike_splits_stays_split() {
         };
         // One card's chain.
         let one = |e: &mut E<'_>, gu: BufferId, down: BufferId| {
-            let (y, _) = e.matmul_dram(x, false, gu, false).unwrap();
+            let (y, _) = e.matmul_dram(x.into(), gu.into()).unwrap();
             let (g, u) = blocks(y, 0);
             let (h, _) = e
                 .eltwise_blocks_as(silu_mul, g, Some(u), None, false)
                 .unwrap();
-            let (z, _) = e.matmul_dram(h, false, down, false).unwrap();
+            let (z, _) = e.matmul_dram(h.into(), down.into()).unwrap();
             let out = (e.download(h).unwrap(), e.download(z).unwrap());
             for b in [y, h, z] {
                 e.free(b);
@@ -305,14 +305,14 @@ fn silu_times_up_on_alike_splits_stays_split() {
         };
         let want = one(e, gu_rep, down_rep);
         let x0 = e.exchanges();
-        let (y, _) = e.matmul_dram(x, false, gu, false).unwrap();
+        let (y, _) = e.matmul_dram(x.into(), gu.into()).unwrap();
         assert_eq!(e.exchanges() - x0, 0, "gate|up held split");
         let (g, u) = blocks(y, 0);
         let (h, _) = e
             .eltwise_blocks_as(silu_mul, g, Some(u), None, false)
             .unwrap();
         assert_eq!(e.exchanges() - x0, 0, "silu * up held split");
-        let (z, _) = e.matmul_dram(h, false, down, false).unwrap();
+        let (z, _) = e.matmul_dram(h.into(), down.into()).unwrap();
         // `silu * up` gathered as the product's `A`; `down`'s own at its read.
         let (got_h, got_z) = (e.download(h).unwrap(), e.download(z).unwrap());
         assert_eq!(e.exchanges() - x0, 2, "two gathers");
@@ -322,8 +322,8 @@ fn silu_times_up_on_alike_splits_stays_split() {
             e.free(b);
         }
         // Not alike: the blocks a tile column on, so each card's columns straddle them.
-        let (y, _) = e.matmul_dram(x, false, gu, false).unwrap();
-        let (yr, _) = e.matmul_dram(x, false, gu_rep, false).unwrap();
+        let (y, _) = e.matmul_dram(x.into(), gu.into()).unwrap();
+        let (yr, _) = e.matmul_dram(x.into(), gu_rep.into()).unwrap();
         let (g, u) = (
             BlockArg {
                 id: y,
@@ -410,7 +410,7 @@ fn element_wise_chains_on_alike_splits_stay_split() {
             .collect();
         let products = |e: &mut E<'_>, w: BufferId| -> Vec<BufferId> {
             xs.iter()
-                .map(|&x| e.matmul_dram(x, false, w, false).unwrap().0)
+                .map(|&x| e.matmul_dram(x.into(), w.into()).unwrap().0)
                 .collect()
         };
         let ys_rep = products(e, rep);
@@ -476,7 +476,9 @@ fn a_tied_head_is_dealt_by_row_views() {
         let table = e.upload(&fractions(10, v * h), v, h).unwrap();
         let x = e.upload(&fractions(11, h), 1, h).unwrap();
         let before = e.exchanges();
-        let (c, dims) = e.matmul_dram(x, false, table, true).unwrap();
+        let (c, dims) = e
+            .matmul_dram(x.into(), MatmulArg::transpose_of(table))
+            .unwrap();
         assert_eq!(dims, [1, v]);
         // Held split (v2) until it is read whole.
         assert_eq!(
@@ -487,7 +489,9 @@ fn a_tied_head_is_dealt_by_row_views() {
         let got = e.download(c).unwrap();
         assert_eq!(e.exchanges(), before + 1, "gathered when read");
         burn_tt::tp::probe_whole_products(true);
-        let (w, _) = e.matmul_dram(x, false, table, true).unwrap();
+        let (w, _) = e
+            .matmul_dram(x.into(), MatmulArg::transpose_of(table))
+            .unwrap();
         burn_tt::tp::probe_whole_products(false);
         assert_eq!(
             e.exchanges(),
@@ -528,21 +532,21 @@ fn a_split_weight_is_read_by_a_product_alone() {
             "along a third dimension"
         );
         let x = e.upload(&fractions(22, k), 1, k).unwrap();
-        named(e.matmul_dram(w, false, x, false), "a split `A`");
+        named(e.matmul_dram(w.into(), x.into()), "a split `A`");
         assert!(
-            e.matmul_dram(x, false, w, true).is_err(),
+            e.matmul_dram(x.into(), MatmulArg::transpose_of(w)).is_err(),
             "a split weight transposed"
         );
         let tall = e.upload(&fractions(23, 33 * k), 33, k).unwrap();
-        assert!(e.matmul_dram(tall, false, w, false).is_err(), "33 rows");
+        assert!(e.matmul_dram(tall.into(), w.into()).is_err(), "33 rows");
         // A gather wider than the reserve's step (16 tiles) grows it.
         let wide = e.upload(&fractions(24, k * 1024), k, 1024).unwrap();
         e.place_split(wide, 1, &[(1024, 32)]).unwrap();
-        let (g, dims) = e.matmul_dram(x, false, wide, false).unwrap();
+        let (g, dims) = e.matmul_dram(x.into(), wide.into()).unwrap();
         assert_eq!(dims, [1, 1024]);
         e.download(g).unwrap();
         // The engine still works after the refusals.
-        let (c, _) = e.matmul_dram(x, false, w, false).unwrap();
+        let (c, _) = e.matmul_dram(x.into(), w.into()).unwrap();
         e.download(c).unwrap();
     });
 }
@@ -560,12 +564,12 @@ fn traced_split_products_replay_as_fresh_runs() {
         }
         let x = e.upload(&integers(32, k), 1, k).unwrap();
         e.begin_trace().unwrap();
-        let (y1, _) = e.matmul_dram(x, false, split[0], false).unwrap();
+        let (y1, _) = e.matmul_dram(x.into(), split[0].into()).unwrap();
         // Scaled down so the second product stays exact in TF32: 2^-6 is exact.
         let (h, _) = e
             .eltwise(tt_kernels::kind::MUL_SCALAR, 1.0 / 64.0, y1, None)
             .unwrap();
-        let (y2, _) = e.matmul_dram(h, false, split[1], false).unwrap();
+        let (y2, _) = e.matmul_dram(h.into(), split[1].into()).unwrap();
         let trace = e.end_trace().unwrap();
         for round in 0..3u64 {
             let a = integers(40 + round, k);
@@ -630,13 +634,13 @@ fn a_planned_mesh_capture_keeps_what_the_exchanges_move_in_gddr() {
         let graph = |e: &mut E<'_>| -> BufferId {
             let mut last: Option<BufferId> = None;
             for _ in 0..3 {
-                let (y, _) = e.matmul_dram(x, false, c, false).unwrap();
+                let (y, _) = e.matmul_dram(x.into(), c.into()).unwrap();
                 // `h` is still to be read when `h2` is written: 1.5 y.
                 let (h, _) = e.eltwise(kind::MUL_SCALAR, 0.5, y, None).unwrap();
                 let (h2, _) = e.eltwise(kind::MUL_SCALAR, 2.0, h, None).unwrap();
                 let (h3, _) = e.eltwise(kind::ADD, 0.0, h2, Some(h)).unwrap();
                 let before = e.exchanges();
-                let (z, _) = e.matmul_dram(h3, false, b, false).unwrap();
+                let (z, _) = e.matmul_dram(h3.into(), b.into()).unwrap();
                 assert_eq!(e.exchanges() - before, 1, "one exchange, the partials'");
                 let (o, _) = e.eltwise(kind::MUL_SCALAR, 0.25, z, None).unwrap();
                 for id in [y, h, h2, h3, z].into_iter().chain(last) {
@@ -759,14 +763,14 @@ fn a_capture_reading_another_traces_split_result_joins_it_at_each_replay() {
         let x = e.upload(&integers(62, k), 1, k).unwrap();
         // Trace A: its product left split, as a decode step's logits.
         e.begin_trace().unwrap();
-        let (y, _) = e.matmul_dram(x, false, split, false).unwrap();
+        let (y, _) = e.matmul_dram(x.into(), split.into()).unwrap();
         let a = e.end_trace().unwrap();
         e.run_generic_trace(a, &[(x, InputPayload::F32(integers(63, k)))], &[])
             .unwrap();
         // Trace B reads A's result whole: the join is the capture's own.
         let before = e.exchanges();
         e.begin_trace().unwrap();
-        let (z, _) = e.matmul_dram(y, false, rep, false).unwrap();
+        let (z, _) = e.matmul_dram(y.into(), rep.into()).unwrap();
         let b = e.end_trace().unwrap();
         assert_eq!(
             e.exchanges(),
@@ -823,7 +827,7 @@ fn consumer_reads_intact(e: &mut E<'_>) -> bool {
     let x1 = e.upload(&a1, 1, k).unwrap();
     let x2 = e.upload(&a2, 1, k).unwrap();
     e.mesh().sync().unwrap();
-    let (y1, _) = e.matmul_dram(x1, false, w, false).unwrap();
+    let (y1, _) = e.matmul_dram(x1.into(), w.into()).unwrap();
     // Gathered now (a read of it whole), ahead of card 0's long product: card 1 then runs far
     // ahead of card 0's consumer.
     let (early, _) = e
@@ -843,7 +847,7 @@ fn consumer_reads_intact(e: &mut E<'_>) -> bool {
         .eltwise(tt_kernels::kind::ADD_SCALAR, 0.0, y1, None)
         .unwrap();
     e.free(y1);
-    let (y2, _) = e.matmul_dram(x2, false, w, false).unwrap();
+    let (y2, _) = e.matmul_dram(x2.into(), w.into()).unwrap();
     // The next gather issued at once (card 1 sends it as soon as it passes the first).
     let (next, _) = e
         .eltwise(tt_kernels::kind::ADD_SCALAR, 0.0, y2, None)
@@ -882,7 +886,7 @@ fn a_freed_destination_waits_two_exchanges() {
 
 // ---- attention by head (`docs/guide/multi-card.md`) ----
 
-use burn_tt::BlockArg;
+use burn_tt::{AttentionOperands, BlockArg, RowsAttention};
 use tt_kernels::attention::{Item, Placement};
 use tt_kernels::tensor::{Block, BlockMove, Elem};
 
@@ -1032,7 +1036,7 @@ fn free_inputs(e: &mut E<'_>, i: &Inputs) {
 /// lay); `o`. Returns `o`'s result.
 fn decode(e: &mut E<'_>, a: Attn, l: &mut Layer, i: &Inputs, in_place: bool) -> BufferId {
     let (qw, kvw, hd, g) = (a.qw(), a.kvw(), a.hd, a.groups());
-    let (y, _) = e.matmul_dram(i.x, false, l.qkv, false).unwrap();
+    let (y, _) = e.matmul_dram(i.x.into(), l.qkv.into()).unwrap();
     let block = |at: usize, w: usize| BlockArg {
         id: y,
         at: [0, at],
@@ -1104,15 +1108,22 @@ fn decode(e: &mut E<'_>, a: Attn, l: &mut Layer, i: &Inputs, in_place: bool) -> 
     };
     let (ctx, _) = e
         .attention_rows(
-            [q, l.cache[0], l.cache[1], i.mask],
-            &items,
-            place,
-            [g, hd, a.len, hd],
-            0.125,
+            AttentionOperands {
+                q,
+                k: l.cache[0],
+                v: l.cache[1],
+                mask: i.mask,
+            },
             None,
+            &RowsAttention {
+                items: items.clone(),
+                place,
+                dims: [g, hd, a.len, hd],
+                scale: 0.125,
+            },
         )
         .unwrap();
-    let (out, _) = e.matmul_dram(ctx, false, l.o, false).unwrap();
+    let (out, _) = e.matmul_dram(ctx.into(), l.o.into()).unwrap();
     for b in [y, q, k, ctx] {
         e.free(b);
     }
@@ -1273,7 +1284,7 @@ fn decode_attention_by_head_is_one_cards_bit_for_bit() {
 /// token (`copy_blocks`); `o`. Returns `o`'s result.
 fn chunk(e: &mut E<'_>, a: Attn, l: &mut Layer, i: &Inputs, t: usize) -> BufferId {
     let (qw, kvw, hd, g) = (a.qw(), a.kvw(), a.hd, a.groups());
-    let (y, _) = e.matmul_dram(i.x, false, l.qkv, false).unwrap();
+    let (y, _) = e.matmul_dram(i.x.into(), l.qkv.into()).unwrap();
     let block = |at: usize, w: usize| BlockArg {
         id: y,
         at: [0, at],
@@ -1353,7 +1364,7 @@ fn chunk(e: &mut E<'_>, a: Attn, l: &mut Layer, i: &Inputs, t: usize) -> BufferI
         })
         .collect();
     let (ctx, _) = e.copy_blocks(o, &moves, [t, qw]).unwrap();
-    let (out, _) = e.matmul_dram(ctx, false, l.o, false).unwrap();
+    let (out, _) = e.matmul_dram(ctx.into(), l.o.into()).unwrap();
     for b in [y, q, k, scores, p, o, ctx] {
         e.free(b);
     }
@@ -1453,7 +1464,7 @@ fn a_cache_by_heads_is_read_by_its_ops_alone() {
         // over rows (mixing the cards' rows) and a download are refused.
         let t = 32;
         let i = upload_inputs(e, a, t, 0, 81);
-        let (y, _) = e.matmul_dram(i.x, false, l.qkv, false).unwrap();
+        let (y, _) = e.matmul_dram(i.x.into(), l.qkv.into()).unwrap();
         let qk: Vec<(Block, Block)> = (0..a.kv)
             .map(|h| {
                 (
@@ -1537,7 +1548,7 @@ fn rope_by_heads_stays_split() {
                     let (cos, sin) = (integers(102, m * w), integers(103, m * w));
                     let (tc, ts) = (e.upload(&cos, m, w).unwrap(), e.upload(&sin, m, w).unwrap());
                     let run = |e: &mut E<'_>, b: BufferId, head: usize| {
-                        let (y, _) = e.matmul_dram(x, false, b, false).unwrap();
+                        let (y, _) = e.matmul_dram(x.into(), b.into()).unwrap();
                         let x0 = e.exchanges();
                         let blk = BlockArg {
                             id: y,
@@ -1647,12 +1658,19 @@ fn a_bf16_cache_by_heads_is_one_cards_bit_for_bit() {
                 }
                 let (ctx, _) = e
                     .attention_rows(
-                        [qs, side[0], side[1], i.mask],
-                        &items,
-                        place,
-                        [g, hd, a.len, hd],
-                        0.125,
+                        AttentionOperands {
+                            q: qs,
+                            k: side[0],
+                            v: side[1],
+                            mask: i.mask,
+                        },
                         None,
+                        &RowsAttention {
+                            items: items.clone(),
+                            place,
+                            dims: [g, hd, a.len, hd],
+                            scale: 0.125,
+                        },
                     )
                     .unwrap();
                 outs.push(bits(&e.download(ctx).unwrap()));
@@ -1862,7 +1880,9 @@ fn the_greedy_pick_on_a_tied_heads_logits_is_one_cards_in_a_trace() {
         // Eager, the logits freed after the pick: one small exchange and no logits gather.
         let x = e.upload(&fractions(81, h), 1, h).unwrap();
         let before = e.exchanges();
-        let (c, _) = e.matmul_dram(x, false, table, true).unwrap();
+        let (c, _) = e
+            .matmul_dram(x.into(), MatmulArg::transpose_of(table))
+            .unwrap();
         let (id, dims) = e.argmax_row(c).unwrap();
         assert_eq!(dims, [1, 1]);
         assert_eq!(e.exchanges(), before + 1, "the pick's exchange alone");
@@ -1883,7 +1903,9 @@ fn the_greedy_pick_on_a_tied_heads_logits_is_one_cards_in_a_trace() {
         // In a trace: the logits an output, left split; the capture's one exchange the pick's.
         let before = e.exchanges();
         e.begin_trace().unwrap();
-        let (c, _) = e.matmul_dram(x, false, table, true).unwrap();
+        let (c, _) = e
+            .matmul_dram(x.into(), MatmulArg::transpose_of(table))
+            .unwrap();
         let (id, _) = e.argmax_row(c).unwrap();
         let trace = e.end_trace().unwrap();
         assert_eq!(e.exchanges(), before + 1, "the capture gathers no logits");
@@ -1937,7 +1959,9 @@ fn the_greedy_pick_on_a_tied_heads_logits_is_one_cards_in_a_trace() {
 
         // Logits gathered first (read whole): the pick then runs whole on the gathered row.
         let before = e.exchanges();
-        let (c, _) = e.matmul_dram(x, false, table, true).unwrap();
+        let (c, _) = e
+            .matmul_dram(x.into(), MatmulArg::transpose_of(table))
+            .unwrap();
         e.download(c).unwrap();
         let (id, _) = e.argmax_row(c).unwrap();
         assert_eq!(e.exchanges(), before + 1, "the logits' gather alone");
@@ -1950,7 +1974,9 @@ fn the_greedy_pick_on_a_tied_heads_logits_is_one_cards_in_a_trace() {
 /// card), and the logits.
 fn one_cards_head(e: &mut E<'_>, x: BufferId, table: BufferId) -> (u32, Vec<f32>) {
     burn_tt::tp::probe_whole_products(true);
-    let (w, _) = e.matmul_dram(x, false, table, true).unwrap();
+    let (w, _) = e
+        .matmul_dram(x.into(), MatmulArg::transpose_of(table))
+        .unwrap();
     burn_tt::tp::probe_whole_products(false);
     let (id, _) = e.argmax_row(w).unwrap();
     let got = e.download_bits(id).unwrap()[0];
@@ -2247,7 +2273,7 @@ fn a_fused_weights_card_runs_one_product() {
             let mut outs = Vec::new();
             for b in [rep, split] {
                 e.begin_trace().unwrap();
-                let (y, _) = e.matmul_dram(x, false, b, false).unwrap();
+                let (y, _) = e.matmul_dram(x.into(), b.into()).unwrap();
                 let t = e.end_trace().unwrap();
                 ops.push(card0_ops(e, t));
                 let mut got = Vec::new();
@@ -2290,7 +2316,7 @@ fn a_fused_weights_card_runs_one_product() {
             if control {
                 // Each card's second part one tile column off.
                 burn_tt::tp::probe_parts_one_tile_off(true);
-                let off = e.matmul_dram(x, false, split, false).map(|(y, _)| {
+                let off = e.matmul_dram(x.into(), split.into()).map(|(y, _)| {
                     let v = e.download(y);
                     e.free(y);
                     v
@@ -2481,7 +2507,7 @@ fn row_parallel_products_are_the_one_card_oracle() {
                     let x0 = e.upload(&a0, m, k0).unwrap();
                     let c = e.upload(&wc, k0, k).unwrap();
                     e.place_split(c, 1, &[(k, unit)]).unwrap();
-                    let (y, _) = e.matmul_dram(x0, false, c, false).unwrap();
+                    let (y, _) = e.matmul_dram(x0.into(), c.into()).unwrap();
                     let before = e.exchanges();
                     let got = product(e, y, b);
                     assert_eq!(
@@ -2620,11 +2646,17 @@ fn a_row_parallel_weight_is_read_by_a_product_alone() {
         let err = e.download(w).unwrap_err().to_string();
         assert!(err.contains("by its rows"), "a download: {err}");
         let x = e.upload(&fractions(81, k), 1, k).unwrap();
-        named(e.matmul_dram(x, false, w, true), "transposed");
+        named(
+            e.matmul_dram(x.into(), MatmulArg::transpose_of(w)),
+            "transposed",
+        );
         let xt = e.upload(&fractions(82, n), 1, n).unwrap();
-        named(e.matmul_dram(w, true, xt, false), "as `A`");
+        named(
+            e.matmul_dram(MatmulArg::transpose_of(w), xt.into()),
+            "as `A`",
+        );
         let tall = e.upload(&fractions(83, 33 * k), 33, k).unwrap();
-        named(e.matmul_dram(tall, false, w, false), "33 rows");
+        named(e.matmul_dram(tall.into(), w.into()), "33 rows");
         assert!(e.place_split(w, 0, &[(k, 32)]).is_err(), "a second split");
         let other = e.upload(&fractions(84, k * n), k, n).unwrap();
         let err = e
@@ -2634,7 +2666,7 @@ fn a_row_parallel_weight_is_read_by_a_product_alone() {
         assert!(err.contains("segments"), "two segments: {err}");
         let err = e.place_split(other, 0, &[(k, 48)]).unwrap_err().to_string();
         assert!(err.contains("units of 48"), "a unit of 48: {err}");
-        let (c, dims) = e.matmul_dram(x, false, w, false).unwrap();
+        let (c, dims) = e.matmul_dram(x.into(), w.into()).unwrap();
         assert_eq!(dims, [1, n]);
         e.download(c).unwrap();
     });
@@ -2655,7 +2687,7 @@ fn traced_row_parallel_products_replay_as_fresh_runs() {
         e.place_split(r, 0, &[(k, 64)]).unwrap();
         let x = e.upload(&integers(92, k0), 1, k0).unwrap();
         e.begin_trace().unwrap();
-        let (y, _) = e.matmul_dram(x, false, c, false).unwrap();
+        let (y, _) = e.matmul_dram(x.into(), c.into()).unwrap();
         // Scaled so the second product stays exact in TF32 (2^-6 is exact), on each card's
         // columns: still split by `K`'s halves, read where it lies.
         let scale = tt_kernels::tensor::Eltwise {
@@ -2665,7 +2697,7 @@ fn traced_row_parallel_products_replay_as_fresh_runs() {
         };
         let (hy, _) = e.eltwise_op_as(scale, y, None, None, false).unwrap();
         let before = e.exchanges();
-        let (z, _) = e.matmul_dram(hy, false, r, false).unwrap();
+        let (z, _) = e.matmul_dram(hy.into(), r.into()).unwrap();
         assert_eq!(e.exchanges() - before, 1, "the partials' exchange alone");
         let trace = e.end_trace().unwrap();
         // Item 15 (a): each card's partial packed dense by the units that wrote it, so in the
@@ -2889,7 +2921,7 @@ fn a_held_sum_is_taken_by_the_residuals_add() {
             bits
         };
         for swap in [false, true] {
-            let (y, _) = e.matmul_dram(xa, false, b, false).unwrap();
+            let (y, _) = e.matmul_dram(xa.into(), b.into()).unwrap();
             let (z, _) = match swap {
                 false => e.eltwise_op(add, res, Some(y), None).unwrap(),
                 true => e.eltwise_op(add, y, Some(res), None).unwrap(),
@@ -2904,15 +2936,15 @@ fn a_held_sum_is_taken_by_the_residuals_add() {
             e.free(y);
         }
         // Read by a product first: made, the oracle's.
-        let (y, _) = e.matmul_dram(xa, false, b, false).unwrap();
+        let (y, _) = e.matmul_dram(xa.into(), b.into()).unwrap();
         let one = e.upload(&vec![1.0; n * 32], n, 32).unwrap();
-        let (p, _) = e.matmul_dram(y, false, one, false).unwrap();
+        let (p, _) = e.matmul_dram(y.into(), one.into()).unwrap();
         e.download(p).unwrap();
         assert_eq!(e.download_bits(y).unwrap(), sum, "made for a product");
         // In a trace: one SFPU pass, the same bits every replay.
         let ops_of = |e: &mut E<'_>| -> (usize, Vec<Vec<u32>>) {
             e.begin_trace().unwrap();
-            let (y, _) = e.matmul_dram(xa, false, b, false).unwrap();
+            let (y, _) = e.matmul_dram(xa.into(), b.into()).unwrap();
             let (z, _) = e.eltwise_op(add, res, Some(y), None).unwrap();
             // Dropped once read, as a model's projection output is: a sum still held when the
             // capture ends is made inside it (its replays must make it).
@@ -2961,7 +2993,7 @@ fn a_held_sum_is_taken_by_the_residuals_add() {
         assert_eq!(fused[1], want1, "round 1 against the oracle");
         // The negative control.
         burn_tt::tp::probe_fused_sum_one_block(true);
-        let (y, _) = e.matmul_dram(xa, false, b, false).unwrap();
+        let (y, _) = e.matmul_dram(xa.into(), b.into()).unwrap();
         let (z, _) = e.eltwise_op(add, res, Some(y), None).unwrap();
         let wrong = e.download_bits(z).unwrap();
         burn_tt::tp::probe_fused_sum_one_block(false);
@@ -3044,7 +3076,7 @@ fn an_op_one_card_refuses_keeps_nothing_on_either() {
                 Ok(vec![y])
             });
             let product = refused_on_one_card(e, full, "a product", |e| {
-                Ok(vec![e.matmul_dram(a, false, w, false)?.0])
+                Ok(vec![e.matmul_dram(a.into(), w.into())?.0])
             });
             println!("card {full}: a sum refused {sum} times, a product {product}");
             assert!(sum > 0 && product > 0, "nothing was refused");

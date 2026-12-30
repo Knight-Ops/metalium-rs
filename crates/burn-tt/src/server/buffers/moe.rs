@@ -3,22 +3,21 @@
 use crate::error::TtError;
 #[cfg(doc)]
 use crate::server::engine::MoeOps;
-use crate::server::{BufferId, DramBuffers, GroupedFilter};
+use crate::server::{
+    BufferId, DramBuffers, GroupedFilter, GroupedMoe, GroupedProduct, RoutedProduct,
+};
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::Session;
 use tt_kernels::tensor::Elem;
 
 impl DramBuffers {
-    #[allow(clippy::too_many_arguments)]
     pub fn matmul_routed<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
         a: BufferId,
         b: BufferId,
         ids: BufferId,
-        row_k: [usize; 2],
-        block: usize,
-        mode: tt_kernels::tensor::Routed,
+        of: RoutedProduct,
         fidelity: Fidelity,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (ta, tb, ti) = (
@@ -27,21 +26,27 @@ impl DramBuffers {
             self.get(ids)?.clone(),
         );
         let c = s
-            .matmul_routed(&ta, &tb, &ti, row_k, block, mode, fidelity, Elem::F32)
+            .matmul_routed(
+                &ta,
+                &tb,
+                &ti,
+                [of.row, of.k],
+                of.block,
+                of.mode,
+                fidelity,
+                Elem::F32,
+            )
             .map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn matmul_routed_many<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
         a: BufferId,
         bs: &[BufferId],
         ids: BufferId,
-        row_k: [usize; 2],
-        block: usize,
-        mode: tt_kernels::tensor::Routed,
+        of: RoutedProduct,
         fidelity: Fidelity,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         let (ta, ti) = (self.get(a)?.clone(), self.get(ids)?.clone());
@@ -51,7 +56,16 @@ impl DramBuffers {
             .collect::<Result<Vec<_>, _>>()?;
         let refs: Vec<&tt_kernels::tensor::DramTensor> = tbs.iter().collect();
         let cs = s
-            .matmul_routed_many(&ta, &refs, &ti, row_k, block, mode, fidelity, Elem::F32)
+            .matmul_routed_many(
+                &ta,
+                &refs,
+                &ti,
+                [of.row, of.k],
+                of.block,
+                of.mode,
+                fidelity,
+                Elem::F32,
+            )
             .map_err(TtError::from)?;
         Ok(cs.into_iter().map(|c| self.insert(c)).collect())
     }
@@ -116,17 +130,14 @@ impl DramBuffers {
         ])
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn matmul_grouped<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
         a: BufferId,
         b: BufferId,
         pid: BufferId,
-        block: usize,
-        mode: tt_kernels::tensor::Routed,
+        of: GroupedProduct,
         fidelity: Fidelity,
-        skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (ta, tb, tp) = (
             self.get(a)?.clone(),
@@ -134,22 +145,28 @@ impl DramBuffers {
             self.get(pid)?.clone(),
         );
         let c = s
-            .matmul_grouped_skipping(&ta, &tb, &tp, block, mode, fidelity, Elem::F32, skip)
+            .matmul_grouped_skipping(
+                &ta,
+                &tb,
+                &tp,
+                of.block,
+                of.mode,
+                fidelity,
+                Elem::F32,
+                of.skip,
+            )
             .map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn matmul_grouped_dense<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
         a: BufferId,
         b: BufferId,
         pid: BufferId,
-        block: usize,
-        mode: tt_kernels::tensor::Routed,
+        of: GroupedProduct,
         fidelity: Fidelity,
-        skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (ta, tb, tp) = (
             self.get(a)?.clone(),
@@ -157,53 +174,40 @@ impl DramBuffers {
             self.get(pid)?.clone(),
         );
         let dense = s
-            .matmul_grouped_dense(&ta, &tb, &tp, block, mode, fidelity, skip)
+            .matmul_grouped_dense(&ta, &tb, &tp, of.block, of.mode, fidelity, of.skip)
             .map_err(TtError::from)?;
         Ok(self.insert(dense.into_slots()))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn moe_grouped_fused<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
-        x: BufferId,
-        page_rows: BufferId,
-        wp: BufferId,
-        gate: BufferId,
-        up: BufferId,
-        down: BufferId,
-        pid: BufferId,
-        block: usize,
+        of: GroupedMoe,
         fidelity: Fidelity,
-        h_bf16: bool,
-        skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (tx, tpr, twp, tg, tu, td, tp) = (
-            self.get(x)?.clone(),
-            self.get(page_rows)?.clone(),
-            self.get(wp)?.clone(),
-            self.get(gate)?.clone(),
-            self.get(up)?.clone(),
-            self.get(down)?.clone(),
-            self.get(pid)?.clone(),
-        );
-        let h_elem = if h_bf16 { Elem::BF16 } else { Elem::F32 };
+        let t = of.renamed(|id| self.get(id).cloned())?;
         let dense = s
             .moe_grouped_fused(
-                &tx, &tpr, &twp, &tg, &tu, &td, &tp, block, fidelity, h_elem, skip,
+                &t.x,
+                &t.page_rows,
+                &t.wp,
+                &t.gate,
+                &t.up,
+                &t.down,
+                &t.pid,
+                t.block,
+                fidelity,
+                t.hidden,
+                t.skip,
             )
             .map_err(TtError::from)?;
         Ok(self.insert(dense.into_slots()))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn hyper_write_norm<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
-        x: BufferId,
-        y: BufferId,
-        w: BufferId,
-        scale: BufferId,
+        [x, y, w, scale]: [BufferId; 4],
         streams: usize,
         eps: f32,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {

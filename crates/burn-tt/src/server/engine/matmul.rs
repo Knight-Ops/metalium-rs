@@ -2,7 +2,7 @@
 
 use crate::error::TtError;
 use crate::server::engine::{BufferOps, PlacementOps};
-use crate::server::{unsupported, BufferId};
+use crate::server::{unsupported, BufferId, MatmulArg};
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::BatchedLayout;
 use tt_kernels::tensor::{Block, Elem};
@@ -14,10 +14,8 @@ pub trait MatmulOps: BufferOps + PlacementOps {
     /// F32, as `(id, [rows, cols])`.
     fn matmul_dram(
         &mut self,
-        _a: BufferId,
-        _a_transposed: bool,
-        _b: BufferId,
-        _b_transposed: bool,
+        _a: MatmulArg,
+        _b: MatmulArg,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -27,13 +25,11 @@ pub trait MatmulOps: BufferOps + PlacementOps {
     /// (`Session::matmul_dram_as`, bit for bit this) takes it; the default runs the composition.
     fn matmul_dram_as(
         &mut self,
-        a: BufferId,
-        a_transposed: bool,
-        b: BufferId,
-        b_transposed: bool,
+        a: MatmulArg,
+        b: MatmulArg,
         out: Elem,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (c, dims) = self.matmul_dram(a, a_transposed, b, b_transposed)?;
+        let (c, dims) = self.matmul_dram(a, b)?;
         let out = match out {
             Elem::F32 => return Ok((c, dims)),
             Elem::BFP8 => self.cast_bfp(c, Some(tt_kernels::bfp::BfpFormat::Bfp8)),
@@ -47,10 +43,8 @@ pub trait MatmulOps: BufferOps + PlacementOps {
     /// refuses.
     fn matmul_dram_at(
         &mut self,
-        _a: BufferId,
-        _a_transposed: bool,
-        _b: BufferId,
-        _b_transposed: bool,
+        _a: MatmulArg,
+        _b: MatmulArg,
         _fidelity: Fidelity,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())

@@ -6,17 +6,19 @@ use crate::server::donation::{donate, write_row_runs_into};
 use crate::server::donation::{is_state, next_generation};
 use crate::server::ids::dims_of;
 use crate::server::queue::{submit, submit_many};
-use crate::server::{BoundedSegment, BufferName};
+use crate::server::{
+    AttentionOperands, BoundedAttention, BoundedSegment, BufferName, DeltaJobs, NextState,
+    OnlineAttention, PartialsAttention, PartialsOperands, RowsAttention,
+};
 use crate::TtDevice;
 
 /// The causal depthwise convolution of `x` (`[t, c]`, F32) after `state` with `taps` at
 /// `dilation`, then `epilogue`, `x`'s dims (`CacheOps::causal_conv`), without waiting.
 pub(crate) fn causal_conv(
     device: TtDevice,
-    x: BufferName,
+    [x, state, taps]: [BufferName; 3],
     x_cols: Option<tt_kernels::causal_conv::Cols>,
-    state: BufferName,
-    taps: BufferName,
+
     dilation: usize,
     epilogue: tt_kernels::causal_conv::Epilogue,
 ) -> (BufferName, [usize; 2]) {
@@ -33,14 +35,7 @@ pub(crate) fn causal_conv(
             )
         },
         move |engine, ids| {
-            engine.causal_conv(
-                ids.get(x)?,
-                x_cols,
-                ids.get(state)?,
-                ids.get(taps)?,
-                dilation,
-                epilogue,
-            )
+            engine.causal_conv(ids.each([x, state, taps])?, x_cols, dilation, epilogue)
         },
     )
 }
@@ -49,10 +44,8 @@ pub(crate) fn causal_conv(
 /// `[state, x]` that `index` names (`CacheOps::conv_carry`), without waiting.
 pub(crate) fn conv_carry(
     device: TtDevice,
-    x: BufferName,
+    [x, state, index]: [BufferName; 3],
     x_cols: Option<tt_kernels::causal_conv::Cols>,
-    state: BufferName,
-    index: BufferName,
 ) -> (BufferName, [usize; 2]) {
     let dims = dims_of(state);
     submit(
@@ -60,78 +53,71 @@ pub(crate) fn conv_carry(
         device,
         dims,
         move || format!("[{}, {}] from the window", dims[0], dims[1]),
-        move |engine, ids| engine.conv_carry(ids.get(x)?, x_cols, ids.get(state)?, ids.get(index)?),
+        move |engine, ids| engine.conv_carry(ids.each([x, state, index])?, x_cols),
     )
 }
 
 /// Attention for a few query rows a key/value head as one op on the device
-/// (`Session::attention_rows`), without waiting: `[q, k, v, mask]`, the result `place.out`.
+/// (`AttentionOps::attention_rows`), without waiting: the result `asked.place.out`.
 pub(crate) fn attention_rows(
     device: TtDevice,
-    buffers: [BufferName; 4],
-    items: Vec<tt_kernels::attention::Item>,
-    place: tt_kernels::attention::Placement,
-    dims: [usize; 4],
-    scale: f32,
+    of: AttentionOperands<BufferName>,
     sinks: Option<[BufferName; 2]>,
+    asked: RowsAttention,
 ) -> (BufferName, [usize; 2]) {
     submit(
         "attention_rows",
         device,
-        place.out,
+        asked.place.out,
         || "attention rows".into(),
         move |engine, ids| {
-            let buffers = ids.each(buffers)?;
+            let of = of.renamed(|name| ids.get(name))?;
             let sinks = sinks.map(|of| ids.each(of)).transpose()?;
-            engine.attention_rows(buffers, &items, place, dims, scale, sinks)
+            engine.attention_rows(of, sinks, &asked)
         },
     )
 }
 
 /// The Gated DeltaNet's delta rule for one token as one op (`AttentionOps::delta_rule`), without
-/// waiting: `[s, q, k, v, decay, beta]`; the heads' output rows `out` and the new state (`s`'s
+/// waiting: `[s, q, k, v, decay, beta]`; the heads' output rows and the new state (`s`'s
 /// dims).
 pub(crate) fn delta_rule(
     device: TtDevice,
     operands: [BufferName; 6],
-    items: Vec<tt_kernels::delta_rule::Item>,
-    out: [usize; 2],
-    dims: [usize; 2],
+    jobs: DeltaJobs<tt_kernels::delta_rule::Item>,
 ) -> [(BufferName, [usize; 2]); 2] {
     let state = dims_of(operands[0]);
     let made = submit_many(
         "delta_rule",
         device,
-        vec![out, state],
+        vec![jobs.out, state],
         || "the delta rule".to_string(),
         move |engine, ids| {
             let ops = ids.each(operands)?;
-            engine.delta_rule(ops, false, &items, out, dims)
+            engine.delta_rule(ops, NextState::Fresh, &jobs)
         },
     );
     [made[0], made[1]]
 }
 
 /// [`delta_rule`] with the state written over `s`'s own buffer, a state of the open capture
-/// ([`donate`]), without waiting: the heads' output rows `out`, and the write's generation of `s`
+/// ([`donate`]), without waiting: the heads' output rows, and the write's generation of `s`
 /// (as [`write_row_runs_into`]'s).
 pub(crate) fn delta_rule_in_place(
     device: TtDevice,
     operands: [BufferName; 6],
-    items: Vec<tt_kernels::delta_rule::Item>,
-    out: [usize; 2],
-    dims: [usize; 2],
+    jobs: DeltaJobs<tt_kernels::delta_rule::Item>,
 ) -> Result<((BufferName, [usize; 2]), u64), TtError> {
     let s = operands[0];
     is_state(s)?;
     let made = submit(
         "delta_rule",
         device,
-        out,
+        jobs.out,
         || "the delta rule, its state in place".to_string(),
         move |engine, ids| {
             let ops = ids.each(operands)?;
-            let made = engine.delta_rule(ops, true, &items, out, dims)?;
+            let made = engine.delta_rule(ops, NextState::InPlace, &jobs)?;
             Ok(made[0])
         },
     );
@@ -139,49 +125,45 @@ pub(crate) fn delta_rule_in_place(
 }
 
 /// The chunkwise delta rule's in-order part as one op (`AttentionOps::delta_blocks`), without
-/// waiting: `[s, w, u, qg, p, kdt, gamma, a]`; the blocks' outputs `out` and the new state (`s`'s
+/// waiting: `[s, w, u, qg, p, kdt, gamma, a]`; the blocks' outputs and the new state (`s`'s
 /// dims).
 pub(crate) fn delta_blocks(
     device: TtDevice,
     operands: [BufferName; 8],
-    items: Vec<tt_kernels::delta_blocks::Item>,
-    out: [usize; 2],
-    dims: [usize; 2],
+    jobs: DeltaJobs<tt_kernels::delta_blocks::Item>,
 ) -> [(BufferName, [usize; 2]); 2] {
     let state = dims_of(operands[0]);
     let made = submit_many(
         "delta_blocks",
         device,
-        vec![out, state],
+        vec![jobs.out, state],
         || "the delta rule's blocks".to_string(),
         move |engine, ids| {
             let ops = ids.each(operands)?;
-            engine.delta_blocks(ops, false, &items, out, dims)
+            engine.delta_blocks(ops, NextState::Fresh, &jobs)
         },
     );
     [made[0], made[1]]
 }
 
 /// [`delta_blocks`] with the state written over `s`'s own buffer, a state of the open capture
-/// ([`donate`]), without waiting: the blocks' outputs `out`, and the write's generation of `s`
+/// ([`donate`]), without waiting: the blocks' outputs, and the write's generation of `s`
 /// (as [`delta_rule_in_place`]'s).
 pub(crate) fn delta_blocks_in_place(
     device: TtDevice,
     operands: [BufferName; 8],
-    items: Vec<tt_kernels::delta_blocks::Item>,
-    out: [usize; 2],
-    dims: [usize; 2],
+    jobs: DeltaJobs<tt_kernels::delta_blocks::Item>,
 ) -> Result<((BufferName, [usize; 2]), u64), TtError> {
     let s = operands[0];
     is_state(s)?;
     let made = submit(
         "delta_blocks",
         device,
-        out,
+        jobs.out,
         || "the delta rule's blocks, its state in place".to_string(),
         move |engine, ids| {
             let ops = ids.each(operands)?;
-            let made = engine.delta_blocks(ops, true, &items, out, dims)?;
+            let made = engine.delta_blocks(ops, NextState::InPlace, &jobs)?;
             Ok(made[0])
         },
     );
@@ -204,7 +186,7 @@ pub(crate) fn delta_blocks_raw(
         || "the raw delta rule's blocks".to_string(),
         move |engine, ids| {
             let ops = ids.each(operands)?;
-            engine.delta_blocks_raw(ops, false, dims)
+            engine.delta_blocks_raw(ops, NextState::Fresh, dims)
         },
     );
     [made[0], made[1]]
@@ -226,7 +208,7 @@ pub(crate) fn delta_blocks_raw_in_place(
         || "the raw delta rule's blocks, its state in place".to_string(),
         move |engine, ids| {
             let ops = ids.each(operands)?;
-            let made = engine.delta_blocks_raw(ops, true, dims)?;
+            let made = engine.delta_blocks_raw(ops, NextState::InPlace, dims)?;
             Ok(made[0])
         },
     );
@@ -290,25 +272,18 @@ pub(crate) fn take_blocks(
     )
 }
 
-/// A flash-style attention's block part on the device, without waiting.
-#[allow(clippy::too_many_arguments)]
+/// A flash-style attention's whole rows on the device, without waiting.
 pub(crate) fn attention_online(
     device: TtDevice,
-    buffers: [BufferName; 4],
-    chains: Vec<tt_kernels::attention::OnlineChain>,
-    dims: [usize; 3],
-    rows: usize,
-    scale: f32,
+    of: AttentionOperands<BufferName>,
+    asked: OnlineAttention,
 ) -> (BufferName, [usize; 2]) {
     submit(
         "attention_online",
         device,
-        [rows, dims[2]],
+        [asked.rows, asked.dims[2]],
         || "online attention".into(),
-        move |engine, ids| {
-            let b = ids.each(buffers)?;
-            engine.attention_online(b, &chains, dims, rows, scale)
-        },
+        move |engine, ids| engine.attention_online(of.renamed(|name| ids.get(name))?, &asked),
     )
 }
 
@@ -317,15 +292,12 @@ pub(crate) fn attention_bounded(
     device: TtDevice,
     q: BufferName,
     segments: Vec<BoundedSegment<BufferName>>,
-    chains: Vec<tt_kernels::attention_bounded::Chain>,
-    dims: [usize; 3],
-    out: [usize; 2],
-    scale: f32,
+    asked: BoundedAttention,
 ) -> (BufferName, [usize; 2]) {
     submit(
         "attention_bounded",
         device,
-        out,
+        asked.out,
         || "bounded attention".into(),
         move |engine, ids| {
             let segments = segments
@@ -337,33 +309,26 @@ pub(crate) fn attention_bounded(
                     Ok((ids.get(k)?, ids.get(v)?, bias))
                 })
                 .collect::<Result<Vec<_>, TtError>>()?;
-            engine.attention_bounded(ids.get(q)?, &segments, &chains, dims, out, scale)
+            engine.attention_bounded(ids.get(q)?, &segments, &asked)
         },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+/// A flash-style attention's block part on the device, without waiting.
 pub(crate) fn attention_partials(
     device: TtDevice,
-    buffers: [BufferName; 5],
-    items: Vec<tt_kernels::attention::BlockItem>,
-    index: Option<(BufferName, usize)>,
-    dims: [usize; 4],
-    layout: [usize; 2],
-    rows: usize,
-    scale: f32,
+    of: PartialsOperands<BufferName>,
+    asked: PartialsAttention,
 ) -> (BufferName, [usize; 2]) {
-    let out = [rows, dims[3] + tt_kernels::attention::PARTIALS_EXTRA];
+    let out = [
+        asked.rows,
+        asked.dims[3] + tt_kernels::attention::PARTIALS_EXTRA,
+    ];
     submit(
         "attention_partials",
         device,
         out,
         || "attention partials".into(),
-        move |engine, ids| {
-            let b = ids.each(buffers)?;
-            let ix = index.map(|(id, bound)| Ok::<_, TtError>((ids.get(id)?, bound)));
-            let ix = ix.transpose()?;
-            engine.attention_partials(b, &items, ix, dims, layout, rows, scale)
-        },
+        move |engine, ids| engine.attention_partials(of.renamed(|name| ids.get(name))?, &asked),
     )
 }

@@ -61,6 +61,18 @@ pub(super) struct Map<'a> {
 }
 
 impl Map<'_> {
+    /// [`Map::id`] of each of `ids`.
+    pub(super) fn each<const N: usize>(
+        &self,
+        ids: [BufferId; N],
+    ) -> Result<[BufferId; N], TtError> {
+        let mut own = ids;
+        for id in &mut own {
+            *id = self.id(*id)?;
+        }
+        Ok(own)
+    }
+
     pub(super) fn id(&self, id: BufferId) -> Result<BufferId, TtError> {
         match self.placed.get(&id) {
             Some(Placed::Rep(ids)) => Ok(ids[self.card]),

@@ -1,7 +1,7 @@
 //! [`ReduceOps`]: reductions and norms.
 
 use crate::error::TtError;
-use crate::server::{unsupported, BufferId, SessionBacked};
+use crate::server::{unsupported, BufferId, NormBlocks, SessionBacked};
 use tt_kernels::tensor::Elem;
 
 /// Reductions, and the norms and softmaxes built on them.
@@ -115,9 +115,7 @@ pub trait ReduceOps {
     fn rms_norm_blocks(
         &mut self,
         _src: BufferId,
-        _rows: usize,
-        _width: usize,
-        _at: Vec<[usize; 2]>,
+        _of: &NormBlocks,
         _gamma: Option<BufferId>,
         _eps: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
@@ -222,13 +220,11 @@ impl<E: SessionBacked> ReduceOps for E {
     fn rms_norm_blocks(
         &mut self,
         src: BufferId,
-        rows: usize,
-        width: usize,
-        at: Vec<[usize; 2]>,
+        of: &NormBlocks,
         gamma: Option<BufferId>,
         eps: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (bufs, session) = self.resident();
-        bufs.rms_norm_blocks(session, src, rows, width, &at, gamma, eps)
+        bufs.rms_norm_blocks(session, src, of, gamma, eps)
     }
 }

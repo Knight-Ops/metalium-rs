@@ -29,8 +29,11 @@ mod queue;
 mod serve;
 
 pub use args::{
-    one_card_unused, BlockArg, BoundedSegment, GenericTraceRun, GroupedFilter, InputPayload,
-    OutputKind, OutputPayload, PowArg, RowGroup, SortedBuffers, TraceRun, Zeros,
+    one_card_unused, AttentionOperands, Batch, BlockArg, BoundedAttention, BoundedSegment,
+    DeltaJobs, GenericTraceRun, GroupedFilter, GroupedMoe, GroupedProduct, InputPayload, MatmulArg,
+    NextState, NormBlocks, OnlineAttention, OutputKind, OutputPayload, PartialsAttention,
+    PartialsOperands, PowArg, RoutedProduct, RowGroup, RowsAttention, SortedBuffers, TraceRun,
+    Zeros,
 };
 pub use attachments::{attach, attach_together, AttachGuard};
 pub use buffers::{DramBuffers, EngineSnapshot};

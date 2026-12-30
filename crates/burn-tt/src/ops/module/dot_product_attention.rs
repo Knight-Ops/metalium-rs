@@ -2,6 +2,7 @@
 //! whose scores stay in the products' own tile rows.
 
 use super::*;
+use crate::server::{AttentionOperands, RowsAttention};
 
 /// Pinned Burn's attention ordering, with replayable causal geometry.
 /// BF16 inputs widen once; every intermediate remains F32 until the output.
@@ -313,12 +314,19 @@ fn attention_rows(
         };
         let (id, out_dims) = crate::server::attention_rows(
             device,
-            [qv.src.buffer.id, kb, vb, mask_dram.buffer.id],
-            items,
-            place,
-            dims,
-            scale as f32,
+            AttentionOperands {
+                q: qv.src.buffer.id,
+                k: kb,
+                v: vb,
+                mask: mask_dram.buffer.id,
+            },
             None,
+            RowsAttention {
+                items,
+                place,
+                dims,
+                scale: scale as f32,
+            },
         );
         let out = device_view(device, id, out_dims, None, DType::F32)
             .to_dram()
@@ -352,12 +360,19 @@ fn attention_rows(
     let place = tt_kernels::attention::Placement::stacked(items.len(), m, dv);
     let (id, out_dims) = crate::server::attention_rows(
         device,
-        [qk.a, qk.b, vb, mask_dram.buffer.id],
-        items,
-        place,
-        dims,
-        scale as f32,
+        AttentionOperands {
+            q: qk.a,
+            k: qk.b,
+            v: vb,
+            mask: mask_dram.buffer.id,
+        },
         None,
+        RowsAttention {
+            items,
+            place,
+            dims,
+            scale: scale as f32,
+        },
     );
     // The heads' rows in row-major order along one row: `[b, heads, m, dv]` viewed over it,
     // so the context's `swap_dims(1, 2).reshape([b, t, heads dv])` is the row itself.

@@ -10,6 +10,7 @@ use burn_tensor::Tensor;
 use super::card_op::{card_op_always, card_op_or, float as operand, on_card};
 use super::*;
 use crate::config::BurnTtConfig;
+use crate::server::NormBlocks;
 use crate::TtTensor;
 
 /// Norms scaled inside the norm's op since the process started ([`rms_norm_count`]).
@@ -597,9 +598,7 @@ fn rms_norm_heads_native(x: &TtTensor, gamma: &TtTensor, eps: f32) -> Option<TtT
     let (id, dims) = crate::server::rms_norm_blocks(
         x.device,
         v.src.buffer.id,
-        rows,
-        width,
-        at,
+        NormBlocks { rows, width, at },
         Some(g.buffer.id),
         eps,
     );

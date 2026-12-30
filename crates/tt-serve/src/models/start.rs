@@ -126,10 +126,8 @@ mod tests {
     impl burn_tt::engine::MatmulOps for Failing {
         fn matmul_dram(
             &mut self,
-            _: burn_tt::BufferId,
-            _: bool,
-            _: burn_tt::BufferId,
-            _: bool,
+            _: burn_tt::MatmulArg,
+            _: burn_tt::MatmulArg,
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             assert!(!self.panics, "the engine blew up");
             Err(TtError::Device("the tile hung".into()))

@@ -2,7 +2,7 @@
 
 use crate::server::ids::dims_of;
 use crate::server::queue::{submit, submit_many, timed_run};
-use crate::server::{BufferName, SortedBuffers};
+use crate::server::{BufferName, NormBlocks, SortedBuffers};
 use crate::TtDevice;
 
 /// A sort of `a`'s planes on the device, without waiting: the keys'
@@ -241,16 +241,19 @@ pub(crate) fn rms_norm_as(
 }
 
 /// A grouped RMSNorm over each group's block of `src` (`ReduceOps::rms_norm_blocks`), without
-/// waiting: the result `[rows, at.len() width]`.
+/// waiting: the result `[of.rows, of.at.len() of.width]`.
 pub(crate) fn rms_norm_blocks(
     device: TtDevice,
     src: BufferName,
-    rows: usize,
-    width: usize,
-    at: Vec<[usize; 2]>,
+    of: NormBlocks,
     gamma: Option<BufferName>,
     eps: f32,
 ) -> (BufferName, [usize; 2]) {
+    let NormBlocks {
+        rows,
+        width,
+        ref at,
+    } = of;
     let dims = [rows, width * at.len()];
     submit(
         "rms_norm_blocks",
@@ -267,7 +270,7 @@ pub(crate) fn rms_norm_blocks(
                 Some(g) => Some(ids.get(g)?),
                 None => None,
             };
-            engine.rms_norm_blocks(ids.get(src)?, rows, width, at, gamma, eps)
+            engine.rms_norm_blocks(ids.get(src)?, &of, gamma, eps)
         },
     )
 }

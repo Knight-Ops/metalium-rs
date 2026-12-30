@@ -126,11 +126,15 @@ pub use server::engine;
 pub use server::{
     attach, attach_together, device_traffic, mesh_execution, AttachGuard, BlockArg, BoundedSegment,
     BufferId, BufferName, CardEngine, DramBuffers, Elem, Engine, EngineSnapshot, EngineTrace,
-    GenericTraceRun, InputPayload, KmdEngine, MeshEngine, OutputKind, OutputPayload, PowArg,
-    RowGroup, Serve, SessionBox, SessionSlot, SortedBuffers, TraceRun,
+    GenericTraceRun, InputPayload, KmdEngine, MatmulArg, MeshEngine, OutputKind, OutputPayload,
+    PowArg, RowGroup, Serve, SessionBox, SessionSlot, SortedBuffers, TraceRun,
 };
 #[doc(hidden)]
-pub use server::{one_card_unused, GroupedFilter, Zeros};
+pub use server::{
+    one_card_unused, AttentionOperands, BoundedAttention, DeltaJobs, GroupedFilter, GroupedMoe,
+    GroupedProduct, NextState, NormBlocks, OnlineAttention, PartialsAttention, PartialsOperands,
+    RoutedProduct, RowsAttention, Zeros,
+};
 pub use tensor::kept_made;
 #[cfg(feature = "fusion")]
 pub use tensor::TtHandle;

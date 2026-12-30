@@ -125,7 +125,6 @@ impl DramBuffers {
 
     /// [`DramBuffers::upload_bfp`] of the `[rows, cols]` block at column `col0` of a wider
     /// row-major matrix whose rows are `stride` values apart (`Session::upload_bfp_part`).
-    #[allow(clippy::too_many_arguments)]
     pub fn upload_bfp_part<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,

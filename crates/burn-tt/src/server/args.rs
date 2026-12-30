@@ -1,11 +1,22 @@
 //! What the ops of an [`Engine`] take and return beside buffers.
 
+mod attention;
+mod moe;
+
+pub use attention::{
+    AttentionOperands, BoundedAttention, DeltaJobs, NextState, OnlineAttention, PartialsAttention,
+    PartialsOperands, RowsAttention,
+};
+
+pub use moe::{GroupedMoe, GroupedProduct, RoutedProduct};
+
 #[cfg(doc)]
 use crate::server::engine::{EltwiseOps, TopKOps};
 use crate::server::BufferId;
 #[cfg(doc)]
 use crate::server::Engine;
-use tt_kernels::tensor::Elem;
+use tt_kernels::session::BatchedLayout;
+use tt_kernels::tensor::{Block, Elem};
 
 /// What [`EltwiseOps::pow`] raises to: a buffer of the base's shape, a scalar, or
 /// an `I32` buffer.
@@ -14,6 +25,42 @@ pub enum PowArg<B = BufferId> {
     Tensor(B),
     Scalar(f32),
     Int(B),
+}
+
+/// An operand of a matrix product: a resident matrix, read as its transpose if `transposed`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MatmulArg<B = BufferId> {
+    pub id: B,
+    pub transposed: bool,
+}
+
+impl<B> MatmulArg<B> {
+    /// `id`'s transpose, the matrix read where it lies.
+    pub fn transpose_of(id: B) -> Self {
+        Self {
+            id,
+            transposed: true,
+        }
+    }
+}
+
+/// A matrix read as it is.
+impl<B> From<B> for MatmulArg<B> {
+    fn from(id: B) -> Self {
+        Self {
+            id,
+            transposed: false,
+        }
+    }
+}
+
+/// A batched product: a product of dims `mkn` for each pair of blocks in `items`, their results laid
+/// by `layout`.
+#[derive(Copy, Clone, Debug)]
+pub struct Batch<'a> {
+    pub items: &'a [(Block, Block)],
+    pub mkn: [usize; 3],
+    pub layout: BatchedLayout,
 }
 
 /// Input payload to write into a trace's input buffer before replay.
@@ -133,6 +180,15 @@ pub fn one_card_unused(zeros: Zeros) -> tt_kernels::route::Unused {
         Zeros::Last | Zeros::Halves => tt_kernels::route::Unused::ZeroBlock,
         Zeros::None => tt_kernels::route::Unused::Skipped,
     }
+}
+
+/// The blocks of a buffer that a grouped RMSNorm normalizes, one a group: `[rows, width]` each, its
+/// first element at `at` (`tt_kernels::session::Session::rms_norm_grouped_blocks_as`).
+#[derive(Clone, Debug)]
+pub struct NormBlocks {
+    pub rows: usize,
+    pub width: usize,
+    pub at: Vec<[usize; 2]>,
 }
 
 /// What a grouped filter is besides its tensors (`MoeOps::grouped_filter`).

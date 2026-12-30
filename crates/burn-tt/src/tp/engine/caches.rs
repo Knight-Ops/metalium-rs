@@ -14,34 +14,22 @@ where
 {
     fn causal_conv(
         &mut self,
-        x: BufferId,
+        operands: [BufferId; 3],
         x_cols: Option<tt_kernels::causal_conv::Cols>,
-        state: BufferId,
-        taps: BufferId,
         dilation: usize,
         epilogue: tt_kernels::causal_conv::Epilogue,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.rep_op("causal_conv", |bf, s, m| {
-            bf.causal_conv(
-                s,
-                m.id(x)?,
-                x_cols,
-                m.id(state)?,
-                m.id(taps)?,
-                dilation,
-                epilogue,
-            )
+            bf.causal_conv(s, m.each(operands)?, x_cols, dilation, epilogue)
         })
     }
     fn conv_carry(
         &mut self,
-        x: BufferId,
+        operands: [BufferId; 3],
         x_cols: Option<tt_kernels::causal_conv::Cols>,
-        state: BufferId,
-        index: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.rep_op("conv_carry", |bf, s, m| {
-            bf.conv_carry(s, m.id(x)?, x_cols, m.id(state)?, m.id(index)?)
+            bf.conv_carry(s, m.each(operands)?, x_cols)
         })
     }
     fn attention_chosen(

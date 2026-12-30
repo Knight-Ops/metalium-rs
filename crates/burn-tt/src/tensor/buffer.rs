@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::server::{self, BufferName};
+use crate::server::{self, BufferName, MatmulArg};
 use crate::storage::StorageFormat;
 use crate::TtDevice;
 
@@ -16,6 +16,16 @@ pub(crate) struct DramRef {
     /// ([`server::write_generation`]). A handle made from another carries its generation, so
     /// a view taken before a write stays behind it; a new buffer's handles are 0.
     pub(crate) generation: u64,
+}
+
+/// As a product reads it: where it lies.
+impl From<&DramRef> for MatmulArg<BufferName> {
+    fn from(of: &DramRef) -> Self {
+        Self {
+            id: of.buffer.id,
+            transposed: of.transposed,
+        }
+    }
 }
 
 /// A row-major `[rows, cols]` matrix of stored device elements, freed when the last
