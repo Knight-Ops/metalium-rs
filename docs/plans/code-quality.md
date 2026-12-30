@@ -169,16 +169,6 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
   - `sandwich::boundary::linked` (437L), `attention_chosen` and `build` of `chosen_attention.rs` (191L, 176L), and `scatter_rows_jobs` and `select_taps_jobs` of `index/` (187L, 181L) are each still one function: cut them where a stage has a name.
 - **Gate:** `cargo test -p tt-kernels` + attention/MoE/delta simulator gates.
 
-### `W2.F` — Compiler, graph, residency, barriers & program cache
-- **Owned files:** `crates/tt-kernels/src/{residency.rs,barriers.rs,program_cache.rs,graph.rs,plan_store.rs,trace.rs,trace_snapshot.rs,startup.rs}`.
-- **Scope:**
-  - `residency.rs` (split into `residency/{from_capture,index,repeats,planner,fit,check,applied,verify,delivery,report,text,reference}.rs`): replace `mod access` raw `u16` + `NAMES` with `bitflags!`.
-  - `barriers.rs` (split into `barriers/{access,footprint,memory,analysis,checks,prune,reference}.rs`): replace `NONE = u32::MAX` sentinel (`barriers.rs`), 6 `BTreeMap::get_mut().unwrap()` (`barriers/memory.rs`), thread `join().expect()` (`barriers/analysis.rs`, `barriers/footprint.rs`), and `Box::leak` interner (`barriers/prune.rs`, also in `plan_store.rs`).
-  - `program_cache.rs` (split into `program_cache/{allocator,restore,transitions,log}.rs`): adopt `IntervalFreeList` in `program_cache/allocator.rs`.
-  - `trace.rs` is split into `trace/{capture,op_record,compress,encode,error,sections}.rs`.
-  - Unify parallel mappers onto `parallel::par_map`; migrate 20 `env::var` reads to `KernelConfig`; replace `Result<_, String>` with `KernelError`.
-- **Gate:** `cargo test -p tt-kernels` + residency/barrier/trace-snapshot simulator gates.
-
 ### `W2.G` — `profile_mode`, `mesh` & `dm`/`link`/`channel`/`shard`/`runtime`
 - **Owned files:** `crates/tt-kernels/src/{profile_mode.rs,profile_mode/**,mesh.rs,mesh/**,mesh_trace.rs,dm.rs,dm/**,link.rs,link/**,shard.rs,channel.rs,channel/**,runtime.rs,runtime/**}`.
 - **Scope:**

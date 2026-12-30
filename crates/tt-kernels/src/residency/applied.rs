@@ -10,6 +10,33 @@ use super::index::Index;
 use super::verify::CheckedAllocs;
 use super::{Graph, Place, Plan, UNICAST_READERS};
 
+/// A plan applied to a capture of the same graph (`docs/guide/l1-residency.md`):
+/// what the planned capture's ops' lists become, op by op, so its resident tensors move between
+/// units' L1 and never through GDDR.
+///
+/// The planned capture allocates the same tensors in the same order as the plan pass, so a
+/// tensor is known by its place in the capture's allocations. Each resident tensor `t` holds, on
+/// every unit that reads it, the tiles that unit reads (over all its readers), in tile order,
+/// from `region_base + offset(t)`, a slot each. So:
+/// - a whole move that **reads** a resident tensor on unit `u` (a plain `READ`, or one a
+///   `READ_RUN` without flags expands to) becomes a read of `u`'s own region over the NoC
+///   (`op::READ_L1` of its own tile);
+/// - a whole move that **writes** one (a plain `WRITE`, or one a `WRITE_RUN` expands to) becomes,
+///   for each address the tile has on the units that read it, an `op::WRITE_L1` to the writing
+///   unit itself and one `op::WRITE_L1_MCAST` a rectangle of the others (a single tile, a
+///   `WRITE_L1`).
+///
+/// A dropped tensor's writes ([`Plan::dropped`]) go nowhere: removed from the list.
+///
+/// A held tensor ([`Plan::held`], [`Rows::Held`]) is held by its holders alone, each holding the
+/// tiles its readers read: a read becomes an `op::READ_L1` of the reader's holder's region, and a
+/// write one `op::WRITE_L1` to each holder of the tile, no multicast. Reads of consecutive slots from
+/// one tile into consecutive slots are one `READ_L1`, up to a request.
+///
+/// A record that touches a resident tensor is rewritten whole, so all its moves must; anything
+/// else is a planned capture that is not its plan's, refused by name.
+///
+/// [`Rows::Held`]: super::Rows::Held
 #[derive(Debug)]
 pub struct Applied {
     pub graph: Graph,
