@@ -529,7 +529,7 @@ mod tests {
             assert_eq!(l1::take_planned().top, base + 0x2000);
         }
         let end = l1::arena().end - 0x4000;
-        let narrowed = l1::narrowed(end);
+        let narrowed = crate::plan_context::narrowed(end);
         assert_eq!(ask(), Ok(end));
         drop(narrowed);
         l1::take_planned();

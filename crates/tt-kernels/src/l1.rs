@@ -19,14 +19,12 @@
 //!
 //! # What a thread keeps
 //!
-//! Two values are a thread's, not an argument: the end of the arena
-//! ([`arena`]), which a capture sets for every layout planned under it; and
-//! what was planned since
-//! the last op took it ([`Planned`]), which layouts note deep inside a builder
-//! and the submission reads. They are the submitting thread's: a thread started
-//! by a mapper (`crate::parallel`) sees all of `DATA` and notes for nobody, so
-//! none plans a layout there. A builder narrows the arena with [`narrowed`],
-//! which puts it back however it leaves.
+//! Two values are a thread's, not an argument (`crate::plan_context`): where the arena ends
+//! ([`arena`]), which an open capture sets for every layout planned under it, and a builder
+//! lowers for a while; and what was planned since the last op took it ([`Planned`]), which
+//! layouts note deep inside a builder and the submission reads. They are the submitting thread's:
+//! a thread started by a mapper (`crate::parallel`) sees all of `DATA` and notes for nobody, so
+//! none plans a layout there.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,13 +32,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tt_isa::l1::Region;
 use tt_isa::sync::Semaphore;
 
+use crate::plan_context;
 use crate::runtime::SemaphoreInit;
-
-std::thread_local! {
-    /// Where [`arena`] ends on this thread: `DATA`'s end, or a planned capture's persistent region's
-    /// base.
-    static ARENA_END: std::cell::Cell<u64> = const { std::cell::Cell::new(tt_isa::l1::DATA.end) };
-}
 
 /// The part of `DATA` an op's layouts may use: all of it, except while a capture with a persistent
 /// region is planned on this thread (`crate::residency`), when the region at its top is not the
@@ -50,18 +43,8 @@ pub fn arena() -> Region {
     Region {
         name: "the data arena",
         base: tt_isa::l1::DATA.base,
-        end: ARENA_END.with(|e| e.get()),
+        end: plan_context::arena_end(),
     }
-}
-
-/// Make [`arena`] end at `end` on this thread (`DATA`'s end, or a region's base: `DATA.base <=
-/// end <= DATA.end`), returning where it ended.
-pub(crate) fn set_arena_end(end: u64) -> u64 {
-    assert!(
-        (tt_isa::l1::DATA.base..=tt_isa::l1::DATA.end).contains(&end),
-        "an arena end {end:#x} outside DATA"
-    );
-    ARENA_END.with(|e| e.replace(end))
 }
 
 /// How far the second half of the arena ([`arena`]) is from the first, where a run is staged in
@@ -79,21 +62,6 @@ pub(crate) fn half_arena() -> Region {
     }
 }
 
-/// The arena of a thread while narrowed ([`narrowed`]): dropped, it is what it was.
-#[must_use = "the arena is narrowed only while this lives"]
-pub(crate) struct Narrowed(u64);
-
-/// Make [`arena`] end at `end` on this thread until the guard is dropped.
-pub(crate) fn narrowed(end: u64) -> Narrowed {
-    Narrowed(set_arena_end(end))
-}
-
-impl Drop for Narrowed {
-    fn drop(&mut self) {
-        set_arena_end(self.0);
-    }
-}
-
 /// Run `f` with the arena's last tile slot kept out of every layout it plans, for a job's own use:
 /// the slot's address, and what `f` gave.
 ///
@@ -104,7 +72,7 @@ pub(crate) fn keeping_a_slot<R>(f: impl FnOnce(u64) -> R) -> (u64, R) {
     let end = arena().end;
     let slot = (end - tt_isa::dm::TILE_SLOT) & !(tt_isa::dram::ALIGN - 1);
     let r = {
-        let _kept = narrowed(slot);
+        let _kept = plan_context::narrowed(slot);
         f(slot)
     };
     let planned = take_planned();
@@ -128,11 +96,6 @@ pub struct Planned {
     pub need: u64,
 }
 
-std::thread_local! {
-    /// What was planned in `DATA` on this thread since [`take_planned`] last ran.
-    static PLANNED: std::cell::Cell<Planned> = const { std::cell::Cell::new(Planned { top: 0, need: 0 }) };
-}
-
 /// Note that a layout reaches `top` of `DATA` and needs all of it (every [`Requirements::plan`] in
 /// `DATA` with nothing against its end, and the layouts placed by hand there): a capture keeps each op's highest
 /// in its [`crate::trace::OpRecord::l1_top`], what it needs of a unit's arena.
@@ -142,18 +105,15 @@ pub(crate) fn note_planned_top(top: u64) {
 
 /// [`note_planned_top`] for a layout that reaches `p.top` but needs only `p.need`.
 pub(crate) fn note_planned(p: Planned) {
-    PLANNED.with(|t| {
-        let q = t.get();
-        t.set(Planned {
-            top: q.top.max(p.top),
-            need: q.need.max(p.need),
-        })
+    plan_context::noted(|n| {
+        n.top = n.top.max(p.top);
+        n.need = n.need.max(p.need);
     });
 }
 
 /// What was noted since the last call, and start again from nothing.
 pub(crate) fn take_planned() -> Planned {
-    PLANNED.with(|t| t.replace(Planned::default()))
+    plan_context::noted(std::mem::take)
 }
 
 /// The highest `DATA` address noted since the last call ([`take_planned`]'s `top`), and start again.
@@ -164,16 +124,14 @@ pub(crate) fn take_planned_top() -> u64 {
 /// What was noted since [`take_planned`] last ran, kept: for a builder of two ops, whose second is
 /// submitted after the first has taken the note, to note again before it is.
 pub(crate) fn planned() -> Planned {
-    PLANNED.with(|t| t.get())
+    plan_context::noted(|n| *n)
 }
 
 /// Run `f` and say what it planned, which is not noted: the caller does, where the op runs it.
 pub(crate) fn planned_by<R>(f: impl FnOnce() -> R) -> (R, Planned) {
-    let before = take_planned();
+    let _before = plan_context::apart();
     let r = f();
-    let planned = take_planned();
-    note_planned(before);
-    (r, planned)
+    (r, planned())
 }
 
 /// Run `f` and forget what it plans: a measurement's layouts, which no op runs.
@@ -597,8 +555,7 @@ impl Requirements {
     /// memoised by shape.
     pub fn plan(&self, arena: Region) -> Result<Plan, PlanError> {
         let (plan, need) = self.plan_unnoted(arena)?;
-        // A layout in a tile's data arena, or past it into the trace arena (a product's `B` ring in
-        // a capture, `ring_end`): noted as the op's.
+        // A layout in a tile's data arena, or past it into the trace arena: noted as the op's.
         if arena.base >= tt_isa::l1::DATA.base && arena.end <= tt_isa::l1::TRACE_ARENA.end {
             note_planned(Planned {
                 top: self.top(&plan.addr).unwrap_or(arena.base),

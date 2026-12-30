@@ -390,7 +390,7 @@ fn a_chosen_cut_builds_and_its_lists_are_cut() {
     let stored = [TileFormat::BFP8, TileFormat::BFP4, TileFormat::BFP2];
     let ends = [(data.end, 20), (data.base + data.len() / 2, 0)];
     for (stored, (end, least)) in stored.into_iter().flat_map(|f| ends.map(|e| (f, e))) {
-        let _arena = crate::l1::narrowed(end);
+        let _arena = crate::plan_context::narrowed(end);
         let mut chosen = 0;
         for m in [16, 23, 30, 32, 64] {
             for k in [64, 80, 129, 208, 400] {

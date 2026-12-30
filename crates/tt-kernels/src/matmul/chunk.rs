@@ -132,7 +132,7 @@ pub fn probe_plan_at(
     fidelity: Fidelity,
     staging: Staging,
 ) -> (Option<ChunkShape>, u64) {
-    let _arena = crate::l1::narrowed(arena_end);
+    let _arena = crate::plan_context::narrowed(arena_end);
     plan_floor(mkn, route, fidelity, staging)
 }
 

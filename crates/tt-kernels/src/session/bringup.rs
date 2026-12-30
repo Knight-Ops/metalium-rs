@@ -7,7 +7,6 @@ use tt_isa::noc::{Noc0, NocCoord};
 use tt_isa::tensix::{self, Core};
 
 use super::barrier_wait::release_rects;
-use super::claim::Claim;
 use super::recovery::restart_roles_or_wedged;
 use super::settings::Settings;
 use super::submit::std_hash;
@@ -16,6 +15,7 @@ use super::{
     SessionError, Unit,
 };
 use crate::config::KernelConfig;
+use crate::plan_context::Claim;
 use crate::program_cache::ProgramCache;
 use crate::runtime::{RoleImages, RunError};
 use crate::tensor::{self, DramAlloc, TensorError};

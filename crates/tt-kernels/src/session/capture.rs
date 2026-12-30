@@ -310,7 +310,6 @@ impl<T: Transport> Session<T> {
         if let Some(background) = probing_background() {
             if let Err(e) = self.push_probe_background(background) {
                 self.capture = None;
-                crate::graph::leave_planned();
                 return Err(e);
             }
         }
@@ -333,18 +332,17 @@ impl<T: Transport> Session<T> {
             alloc.start_pool_over(&shared, lend.unwrap_or_default());
         }
         // Its ops plan below the persistent region, if it keeps one. A region above `DATA` (in the
-        // trace arena, `Session::set_trace_arena`) narrows nothing: every layout is as it is outside
-        // a capture, a plan pass's and its planned capture's alike, and the movers' lists may name the region (`docs/guide/l1-residency.md`).
+        // trace arena, `Session::set_trace_arena`) narrows nothing: every layout is as it is outside a
+        // capture, a plan pass's and its planned capture's alike, and the movers' lists may name the
+        // region (`docs/guide/l1-residency.md`).
         let region_base = region_base.filter(|&b| b < tt_isa::l1::TRACE_ARENA.end);
         if let Some(base) = region_base {
-            crate::l1::set_arena_end(base.min(tt_isa::l1::DATA.end));
             if let Some(c) = self.capture.as_mut() {
                 c.region_base = Some(base);
             }
             if base >= tt_isa::l1::DATA.end {
                 if let Err(e) = self.set_mover_arena(tt_isa::l1::TRACE_ARENA) {
                     self.capture = None;
-                    crate::graph::leave_planned();
                     // Nothing was allocated yet: what the pool holds is other traces'.
                     let alloc = &mut self.dram_state()?.alloc;
                     alloc.take_log();
@@ -354,6 +352,7 @@ impl<T: Transport> Session<T> {
                 }
             }
         }
+        self.plan_here();
         Ok(())
     }
 
