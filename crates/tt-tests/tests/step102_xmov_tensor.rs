@@ -216,11 +216,11 @@ fn downstream_consumers_changed_input_traces_and_deferred_frees() {
                 let out = s
                     .matmul_dram(
                         &copy,
-                        false,
                         &a,
-                        false,
-                        tt_kernels::matmul::SrcRoute::Tf32FromFp32,
-                        tt_kernels::matmul::Fidelity::HiFi4,
+                        (
+                            tt_kernels::matmul::SrcRoute::Tf32FromFp32,
+                            tt_kernels::matmul::Fidelity::HiFi4,
+                        ),
                         4_000_000,
                     )
                     .unwrap();
@@ -355,14 +355,14 @@ fn bf16_changed_input_traces_and_packed_matmul() {
                         copy.clone(),
                         tt_kernels::tensor::Pad::Undefined,
                     ),
-                    false,
                     &tt_kernels::tensor::DramTensor::from_bf16(
                         b.clone(),
                         tt_kernels::tensor::Pad::Zero,
                     ),
-                    false,
-                    tt_kernels::matmul::SrcRoute::Tf32FromFp32,
-                    tt_kernels::matmul::Fidelity::HiFi4,
+                    (
+                        tt_kernels::matmul::SrcRoute::Tf32FromFp32,
+                        tt_kernels::matmul::Fidelity::HiFi4,
+                    ),
                     4_000_000,
                 )
                 .unwrap();

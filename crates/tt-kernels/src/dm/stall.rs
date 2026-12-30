@@ -88,7 +88,7 @@ impl<N: NocId> DataMover<N> {
                     (since, ticks) = (Instant::now(), 0);
                     continue;
                 }
-                if std::env::var("TT_STALL_DUMP").is_ok_and(|v| v == "1") {
+                if crate::config::process().stall_dump {
                     self.dump_stall(d, w);
                 }
                 eprintln!(

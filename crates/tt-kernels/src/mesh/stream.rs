@@ -120,7 +120,7 @@ where
                     .device()
                     .read32(&c.window, end.coord(), tt_isa::eth::mover::ERROR)
                     .map_err(LinkError::from)?;
-                if std::env::var("TT_STALL_DUMP").is_ok_and(|v| v == "1") {
+                if crate::config::process().stall_dump {
                     self.dump_ends();
                 }
                 return Err(MeshError::Stream {

@@ -58,6 +58,12 @@ use tt_isa::isa::Instruction;
 use tt_isa::sfpu::{self as enc, mad_mod1, mod0_fmt};
 pub use tt_isa::sfpu::{ConfigLReg, LReg};
 
+/// Which probes of the shared SFPU programs are on, on this thread, as one number of 4 bits: the key of
+/// every kept program holds it (`memo::KeptPrograms`).
+pub(crate) fn program_probes() -> u32 {
+    u32::from(solve::probing()) | reduce::probes() << 1
+}
+
 use crate::datapath::thread_entry;
 
 pub use scope::Scope;

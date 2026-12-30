@@ -1,17 +1,15 @@
 //! A streamed product's jobs: its units' seats, their L1, and the reads, multicasts and hand-offs of
 //! each chunk.
 
-use super::roles::{chunk_roles, ChunkCode, Sems};
+use super::roles::{chunk_programs, ChunkCode, Sems};
 use super::{even, Feed, Shape, BUILT, HELD, MISROUTE, PARTS, PROBE, ROWS, WIDTH};
-use crate::code::Loop;
+use crate::code::Programs;
 use crate::l1::{Buf, Plan, Requirements, Sem};
 use crate::matmul::items::out_tile;
 use crate::matmul::{pair_order, Fidelity, MatmulSemaphores, Out, PairOrder, Slots, SrcRoute};
 use crate::tensor::{self, DramAlloc, DramTensor, Elem, Job, Step, TensorError, Work};
-use std::sync::Arc;
 use tt_isa::dm::{credit_word, op, record, TILE_DATA, TILE_SLOT};
 use tt_isa::format::TileFormat;
-use tt_isa::isa::Instruction;
 use tt_isa::tile::L1Format;
 
 /// The credit words of a partial handed on: how many the second part's unit has been sent, and how
@@ -228,8 +226,8 @@ pub(crate) fn jobs(
                 s.parts, s.kq
             ));
         }
-        type Programs = (Arc<[Vec<Instruction>; 3]>, Arc<[Vec<Loop>; 3]>);
-        let mut programs: std::collections::HashMap<ChunkCode, Programs> = Default::default();
+        let mut programs: std::collections::HashMap<Option<ChunkCode>, Programs> =
+            Default::default();
         let format = |f: Option<TileFormat>| f.map_or(L1Format::Fp32, |f| f.l1());
         let flags = record::gather_a_format(format(route.packed_a())).expect("a route's A")
             | record::gather_b_format(format(route.packed_b())).expect("a route's B");
@@ -587,28 +585,18 @@ pub(crate) fn jobs(
                                 last: last.then_some((if end { out } else { Out::Fp32 }, out_at)),
                             };
                             let mut batch = |what, read, kernel: Option<ChunkCode>, write| {
-                                let (roles, loops) = match kernel {
-                                    None => Default::default(),
-                                    Some(code) => programs
-                                        .entry(code)
-                                        .or_insert_with(|| {
-                                            let (roles, loops) =
-                                                chunk_roles(&code, &sems, route, fidelity);
-                                            (Arc::new(roles), Arc::new(loops))
-                                        })
-                                        .clone(),
-                                };
+                                let programs = programs
+                                    .entry(kernel)
+                                    .or_insert_with(|| {
+                                        chunk_programs(kernel, sems, route, fidelity)
+                                    })
+                                    .clone();
                                 job.push(Step::List {
                                     what,
                                     entries: read,
                                 });
-                                job.push(Step::Kernel {
-                                    roles,
-                                    init: init.clone(),
-                                    mop: Box::new([None; 3]),
-                                    loops,
-                                    half: Some((batches % 2) as u8),
-                                });
+                                let half = Some((batches % 2) as u8);
+                                job.push(Step::kernel(programs, init.clone(), half));
                                 job.push(Step::List {
                                     what: "weight-stream write",
                                     entries: write,

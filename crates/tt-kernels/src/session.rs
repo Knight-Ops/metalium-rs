@@ -79,6 +79,7 @@ mod tuning;
 mod twins;
 mod unit_queue;
 
+pub use crate::config::refuse_retired_settings;
 pub use bringup::{tensix_grid, TileChoice, ALL_BABIES_HELD};
 pub use dataflow::{BatchTable, DataflowProgress, DataflowStats};
 pub use error::SessionError;
@@ -103,7 +104,9 @@ pub use probes::{
     RowStatProbe, UNREPAIRED_ROOM, UNREPAIRED_SCATTERED, UNREPAIRED_SEGMENTS,
 };
 pub use program_bytes::{program_meter, program_meter_busiest};
-pub use programs::{fused_placements, probe_fuse_mutation, probe_last_fused_at, FUSE_MIN_WORDS};
+pub use programs::{
+    fused_placements, probe_fuse_mutation, probe_last_fused_at, rebuilt_programs, FUSE_MIN_WORDS,
+};
 pub(crate) use recovery::RESET_BUDGET;
 pub use recovery::{reset_thread_state, reset_tile, restart_roles, unwedge_tile};
 pub use snapshot::{ReadSnapshot, Snapshot, SNAPSHOT_VERSION};
@@ -111,10 +114,10 @@ pub use submit::matmul_on;
 pub use trace_report::TraceCalls;
 pub use trace_store::StoredRegion;
 pub use tuning::{
-    refuse_retired_settings, row_stat_apply, row_stat_apply_fits, set_row_stat_apply,
-    PrefetchAnchor, Spread, StreamOrder, ARGMAX_UNITS, PACKED_A_K_TILES, PREFETCH_UNITS,
-    RESIDENCY_REGION, RMS_DIVIDE_TILES, ROW_STAT_APPLY_TILES, THIN_STREAM_K_TILES,
-    THIN_STREAM_UNITS, THIN_STREAM_UNITS_BF16, TRACE_PIECE_BYTES, WEIGHT_LAYOUT_PREFETCH_CAP,
+    row_stat_apply, row_stat_apply_fits, set_row_stat_apply, PrefetchAnchor, Spread, StreamOrder,
+    ARGMAX_UNITS, PACKED_A_K_TILES, PREFETCH_UNITS, RESIDENCY_REGION, RMS_DIVIDE_TILES,
+    ROW_STAT_APPLY_TILES, THIN_STREAM_K_TILES, THIN_STREAM_UNITS, THIN_STREAM_UNITS_BF16,
+    TRACE_PIECE_BYTES, WEIGHT_LAYOUT_PREFETCH_CAP,
 };
 
 /// What [`Session::finish_deferred`] owes ([`Session::defer_sync`]).
@@ -310,9 +313,7 @@ pub struct Session<T: Transport> {
     stored_restores: u64,
     /// [`Session::kept_replays`].
     kept_replays: u64,
-    /// Whether both residency passes keep the whole region ([`residency_region_from_env`]).
-    ///
-    /// [`residency_region_from_env`]: self::tuning::residency_region_from_env
+    /// Whether both residency passes keep the whole region (`TT_RESIDENCY_REGION`).
     residency_fixed: bool,
     /// [`Session::probe_planned_region`].
     probe_planned_region: Option<u64>,

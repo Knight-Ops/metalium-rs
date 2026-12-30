@@ -148,7 +148,7 @@ fn mover() {
         let (ga, gb) = (a.ethernet_grid(&wa).unwrap(), b.ethernet_grid(&wb).unwrap());
         let l = discover(a, &wa, &ga, b, &wb, &gb).unwrap()[0];
         let (ta, tb) = (tile(a, 3, 4), tile(b, 4, 4));
-        let mut m = Mover::start(a, &wa, b, &wb, l, tt_firmware_images::ETH_E1).unwrap();
+        let mut m = Mover::start((a, &wa), (b, &wb), l, tt_firmware_images::ETH_E1).unwrap();
         for &size in &SIZES {
             let data = pattern(size, 9);
             m.stage(a, &wa, Dir::AToB, &data).unwrap();
@@ -387,7 +387,7 @@ fn mover_integrity() {
         let (ga, gb) = (a.ethernet_grid(&wa).unwrap(), b.ethernet_grid(&wb).unwrap());
         let l = discover(a, &wa, &ga, b, &wb, &gb).unwrap()[0];
         let (ta, tb) = (tile(a, 3, 4), tile(b, 4, 4));
-        let mut m = Mover::start(a, &wa, b, &wb, l, tt_firmware_images::ETH_E1).unwrap();
+        let mut m = Mover::start((a, &wa), (b, &wb), l, tt_firmware_images::ETH_E1).unwrap();
         if std::env::var_os("NO_LANDING_WAIT").is_some() {
             b.eth_write(&wb, l.b, eth::mover::LANDING_WAIT, &[0; 4])
                 .unwrap();

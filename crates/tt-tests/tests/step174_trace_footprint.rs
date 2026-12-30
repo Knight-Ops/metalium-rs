@@ -82,16 +82,8 @@ fn forward<T: tt_device::Transport>(
     w2: &DramTensor,
 ) -> DramTensor {
     let mm = |s: &mut Session<T>, a, b| {
-        s.matmul_dram(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            BUDGET,
-        )
-        .unwrap()
+        s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
+            .unwrap()
     };
     let ew = |s: &mut Session<T>, kind, a, b| {
         s.eltwise(

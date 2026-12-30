@@ -143,10 +143,10 @@ fn pulled_pages_arrive_in_order_and_a_loaded_list_serves_every_run() {
             let n = (2 * depth + 1).min(17);
             let bytes = (n * slot) as usize;
             b.write_fenced(wb, sink, u64::from(SINK), &[0; 16]).unwrap();
-            let mut m =
-                Mover::start_ring(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1, g).unwrap();
+            let mut m = Mover::start_ring((a, wa), (b, wb), link(0), tt_firmware_images::ETH_E1, g)
+                .unwrap();
             let pages = tensix_pages(n, slot, src, dst, sink);
-            m.load_ring(a, wa, b, wb, Dir::AToB, Doorbell::Ready, None, &pages)
+            m.load_ring((a, wa), (b, wb), Dir::AToB, Doorbell::Ready, None, &pages)
                 .unwrap();
             for run in 0..2u32 {
                 let data = pattern(bytes, 0x293 + run + depth * 7 + slot);
@@ -154,7 +154,7 @@ fn pulled_pages_arrive_in_order_and_a_loaded_list_serves_every_run() {
                 b.write_fenced(wb, dst, u64::from(DST), &vec![0xEE; bytes])
                     .unwrap();
                 m.ring_ready(a, wa, Dir::AToB, (run + 1) * n).unwrap();
-                m.wait_ring(a, wa, b, wb, Dir::AToB, (run + 1) * n)
+                m.wait_ring((a, wa), (b, wb), Dir::AToB, (run + 1) * n)
                     .unwrap_or_else(|e| panic!("depth {depth}, slot {slot}, run {run}: {e}"));
                 m.wait_word(b, wb, link(0).b, sink, u64::from(SINK), run + 1)
                     .unwrap();
@@ -207,11 +207,11 @@ fn gddr_pages_cross_the_cards() {
         }
         b.write_fenced(wb, sink, u64::from(SINK), &[0; 16]).unwrap();
         let mut m =
-            Mover::start_ring(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1, g).unwrap();
-        m.load_ring(a, wa, b, wb, Dir::AToB, Doorbell::Ready, None, &pages)
+            Mover::start_ring((a, wa), (b, wb), link(0), tt_firmware_images::ETH_E1, g).unwrap();
+        m.load_ring((a, wa), (b, wb), Dir::AToB, Doorbell::Ready, None, &pages)
             .unwrap();
         m.ring_ready(a, wa, Dir::AToB, 6).unwrap();
-        m.wait_ring(a, wa, b, wb, Dir::AToB, 6).unwrap();
+        m.wait_ring((a, wa), (b, wb), Dir::AToB, 6).unwrap();
         m.wait_word(b, wb, link(0).b, sink, u64::from(SINK), 6)
             .unwrap();
         for (i, (dst, data)) in want.iter().enumerate() {
@@ -241,7 +241,7 @@ fn a_tensix_producer_pushes_pages_through_a_ring_of_depth_two() {
             .unwrap();
         b.write_fenced(wb, sink, u64::from(SINK), &[0; 16]).unwrap();
         let mut m =
-            Mover::start_ring(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1, g).unwrap();
+            Mover::start_ring((a, wa), (b, wb), link(0), tt_firmware_images::ETH_E1, g).unwrap();
         let pages: Vec<RingPage> = (0..PAGES)
             .map(|k| RingPage {
                 fill: Fill::Pushed,
@@ -251,10 +251,8 @@ fn a_tensix_producer_pushes_pages_through_a_ring_of_depth_two() {
             })
             .collect();
         m.load_ring(
-            a,
-            wa,
-            b,
-            wb,
+            (a, wa),
+            (b, wb),
             Dir::AToB,
             Doorbell::Ready,
             Some((p, freed)),
@@ -275,7 +273,7 @@ fn a_tensix_producer_pushes_pages_through_a_ring_of_depth_two() {
         nc.set_eth_writes(EthWrites::of(&[link(0).a]).unwrap())
             .unwrap();
         nc.run_list(a, wa, &list).unwrap();
-        m.wait_ring(a, wa, b, wb, Dir::AToB, PAGES).unwrap();
+        m.wait_ring((a, wa), (b, wb), Dir::AToB, PAGES).unwrap();
         m.wait_word(b, wb, link(0).b, sink, u64::from(SINK), PAGES)
             .unwrap();
         assert!(read(b, wb, dst, u64::from(DST), bytes) == data);
@@ -310,12 +308,10 @@ fn a_page_whose_credit_is_withheld_stalls_with_the_doorbell_named() {
             .unwrap();
         b.write_fenced(wb, sink, u64::from(SINK), &[0; 16]).unwrap();
         let mut m =
-            Mover::start_ring(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1, g).unwrap();
+            Mover::start_ring((a, wa), (b, wb), link(0), tt_firmware_images::ETH_E1, g).unwrap();
         m.load_ring(
-            a,
-            wa,
-            b,
-            wb,
+            (a, wa),
+            (b, wb),
             Dir::AToB,
             Doorbell::Ready,
             None,
@@ -323,7 +319,7 @@ fn a_page_whose_credit_is_withheld_stalls_with_the_doorbell_named() {
         )
         .unwrap();
         m.ring_ready(a, wa, Dir::AToB, n - 1).unwrap();
-        match m.wait_ring(a, wa, b, wb, Dir::AToB, n) {
+        match m.wait_ring((a, wa), (b, wb), Dir::AToB, n) {
             Err(e @ LinkError::RingStalled { .. }) => {
                 let LinkError::RingStalled {
                     sender, receiver, ..
@@ -345,7 +341,7 @@ fn a_page_whose_credit_is_withheld_stalls_with_the_doorbell_named() {
         assert!(got[last..].iter().all(|&v| v == 0xEE));
         // The page goes once credited.
         m.ring_ready(a, wa, Dir::AToB, n).unwrap();
-        m.wait_ring(a, wa, b, wb, Dir::AToB, n).unwrap();
+        m.wait_ring((a, wa), (b, wb), Dir::AToB, n).unwrap();
         assert!(read(b, wb, dst, u64::from(DST), bytes) == data);
     });
 }
@@ -367,13 +363,11 @@ fn a_record_out_of_order_stops_the_receiver() {
             ("the wrong entry", [1, 4096, 3, slot(0), 0, 0, 0, 1]),
         ];
         for (what, rec) in forged {
-            let mut m =
-                Mover::start_ring(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1, g).unwrap();
+            let mut m = Mover::start_ring((a, wa), (b, wb), link(0), tt_firmware_images::ETH_E1, g)
+                .unwrap();
             m.load_ring(
-                a,
-                wa,
-                b,
-                wb,
+                (a, wa),
+                (b, wb),
                 Dir::AToB,
                 Doorbell::Ready,
                 None,
@@ -383,7 +377,7 @@ fn a_record_out_of_order_stops_the_receiver() {
             let bytes: Vec<u8> = rec.iter().flat_map(|w| w.to_le_bytes()).collect();
             b.eth_write_fenced(wb, link(0).b, ring::RX_RECORDS, &bytes)
                 .unwrap();
-            match m.wait_ring(a, wa, b, wb, Dir::AToB, 1) {
+            match m.wait_ring((a, wa), (b, wb), Dir::AToB, 1) {
                 Err(LinkError::Mover { code }) => {
                     assert_eq!(code, mover::error::RING_ORDER, "{what}")
                 }
@@ -398,10 +392,8 @@ fn the_host_refuses_malformed_pages_and_a_busy_reload() {
     in_two_chips(|a, wa, b, wb| {
         let (src, dst, sink) = (tensix(3, 4), tensix(6, 7), tensix(2, 3));
         assert!(Mover::start_ring(
-            a,
-            wa,
-            b,
-            wb,
+            (a, wa),
+            (b, wb),
             link(0),
             tt_firmware_images::ETH_E1,
             RingGeometry {
@@ -415,7 +407,7 @@ fn the_host_refuses_malformed_pages_and_a_busy_reload() {
             slot_bytes: 4096,
         };
         let mut m =
-            Mover::start_ring(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1, g).unwrap();
+            Mover::start_ring((a, wa), (b, wb), link(0), tt_firmware_images::ETH_E1, g).unwrap();
         let good = tensix_pages(1, 4096, src, dst, sink);
         let mut bad: Vec<(&str, RingPage)> = Vec::new();
         let mut p = good[0].clone();
@@ -441,7 +433,7 @@ fn the_host_refuses_malformed_pages_and_a_busy_reload() {
         for (what, page) in bad {
             assert!(
                 matches!(
-                    m.load_ring(a, wa, b, wb, Dir::AToB, Doorbell::Ready, None, &[page]),
+                    m.load_ring((a, wa), (b, wb), Dir::AToB, Doorbell::Ready, None, &[page]),
                     Err(LinkError::Invalid(_))
                 ),
                 "{what}"
@@ -449,15 +441,15 @@ fn the_host_refuses_malformed_pages_and_a_busy_reload() {
         }
         // Busy: pages credited and not yet sent refuse a reload (ttsim moves
         // only when ticked, so none has gone when the host asks).
-        m.load_ring(a, wa, b, wb, Dir::AToB, Doorbell::Ready, None, &good)
+        m.load_ring((a, wa), (b, wb), Dir::AToB, Doorbell::Ready, None, &good)
             .unwrap();
         m.ring_ready(a, wa, Dir::AToB, 2).unwrap();
         assert!(matches!(
-            m.load_ring(a, wa, b, wb, Dir::AToB, Doorbell::Ready, None, &good),
+            m.load_ring((a, wa), (b, wb), Dir::AToB, Doorbell::Ready, None, &good),
             Err(LinkError::Invalid(_))
         ));
-        m.wait_ring(a, wa, b, wb, Dir::AToB, 2).unwrap();
-        m.load_ring(a, wa, b, wb, Dir::AToB, Doorbell::Ready, None, &good)
+        m.wait_ring((a, wa), (b, wb), Dir::AToB, 2).unwrap();
+        m.load_ring((a, wa), (b, wb), Dir::AToB, Doorbell::Ready, None, &good)
             .unwrap();
     });
 }
@@ -486,7 +478,7 @@ fn a_tensix_producer_pushes_pages_in_batches() {
             .unwrap();
         b.write_fenced(wb, sink, u64::from(SINK), &[0; 16]).unwrap();
         let mut m =
-            Mover::start_ring(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1, g).unwrap();
+            Mover::start_ring((a, wa), (b, wb), link(0), tt_firmware_images::ETH_E1, g).unwrap();
         let pages: Vec<RingPage> = (0..PAGES)
             .map(|k| RingPage {
                 fill: Fill::Pushed,
@@ -500,10 +492,8 @@ fn a_tensix_producer_pushes_pages_in_batches() {
             })
             .collect();
         m.load_ring(
-            a,
-            wa,
-            b,
-            wb,
+            (a, wa),
+            (b, wb),
             Dir::AToB,
             Doorbell::Ready,
             Some((p, freed)),
@@ -526,7 +516,7 @@ fn a_tensix_producer_pushes_pages_in_batches() {
         nc.set_eth_writes(EthWrites::of(&[link(0).a]).unwrap())
             .unwrap();
         nc.run_list(a, wa, &list).unwrap();
-        m.wait_ring(a, wa, b, wb, Dir::AToB, PAGES).unwrap();
+        m.wait_ring((a, wa), (b, wb), Dir::AToB, PAGES).unwrap();
         m.wait_word(b, wb, link(0).b, sink, u64::from(SINK), 1)
             .unwrap();
         assert!(read(b, wb, dst, u64::from(DST), bytes) == data);
@@ -552,12 +542,10 @@ fn the_read_probe_reads_pages_and_sends_nothing() {
         b.write_fenced(wb, dst, u64::from(DST), &vec![0xEE; 12 * 4096])
             .unwrap();
         let mut m =
-            Mover::start_ring(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1, g).unwrap();
+            Mover::start_ring((a, wa), (b, wb), link(0), tt_firmware_images::ETH_E1, g).unwrap();
         m.load_ring(
-            a,
-            wa,
-            b,
-            wb,
+            (a, wa),
+            (b, wb),
             Dir::AToB,
             Doorbell::Ready,
             None,
@@ -587,10 +575,8 @@ fn an_unconsumed_credit_stream_into_a_live_e1_finishes() {
     in_two_chips(|a, wa, b, wb| {
         let p = tensix(3, 4);
         let _m = Mover::start_ring(
-            a,
-            wa,
-            b,
-            wb,
+            (a, wa),
+            (b, wb),
             link(0),
             tt_firmware_images::ETH_E1,
             RingGeometry {

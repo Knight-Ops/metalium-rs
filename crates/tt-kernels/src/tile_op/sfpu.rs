@@ -1,12 +1,15 @@
 //! The pointwise SFPU family as a [`TileOp`]: every kind of `sfpu::ops` (`Eltwise`), unary,
 //! binary with any broadcast, and ternary, over blocks of resident tensors.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use super::{
     allocate, Access, At, Dim, Iter, Layout, Microkernel, NumericContract, RunCode, TileMap, TileOp,
 };
+use crate::code::Programs;
 use crate::l1::{Placed, Requirements};
+use crate::memo::KeptPrograms;
+use crate::sfpu::kernel::Formats;
 use crate::sfpu::kernel::Operands;
 use crate::sfpu::ops::Broadcast;
 use crate::tensor::{self, BlockOperand, DramTensor, Eltwise, Result, TensorError};
@@ -311,13 +314,14 @@ impl Microkernel for Sfpu {
     }
 
     fn needs(&self, at: &At<'_>) -> Result<Arc<Requirements>> {
-        static MEMO: allocate::Declared<(usize, Operands)> = OnceLock::new();
+        static MEMO: allocate::Declared<(usize, Operands)> =
+            allocate::Declared::new("SFPU requirements");
         let &At::Run { len, .. } = at else {
             return Err(at.refused());
         };
         let operands = self.operands;
-        Ok(allocate::declared(&MEMO, (len, operands), || {
-            crate::sfpu::kernel::requirements(len, operands)
+        Ok(MEMO.get_or_build((len, operands), || {
+            Arc::new(crate::sfpu::kernel::requirements(len, operands))
         }))
     }
 
@@ -327,7 +331,7 @@ impl Microkernel for Sfpu {
         };
         // Only `B` is ever one tile a row (a column's broadcast).
         let b_once = held.get(1).copied().unwrap_or(false);
-        let (layout, roles, loops) = tensor::sfpu_programs(
+        let (layout, programs) = tensor::sfpu_programs(
             self.op,
             self.bcast,
             self.operands,
@@ -346,8 +350,7 @@ impl Microkernel for Sfpu {
             resident: None,
             mop: [None; 3],
             init: layout.init.clone(),
-            roles,
-            loops,
+            programs,
         })
     }
 }
@@ -454,26 +457,33 @@ impl Microkernel for Cast {
     }
 
     fn needs(&self, at: &At<'_>) -> Result<Arc<Requirements>> {
-        static MEMO: allocate::Declared<(usize, Operands)> = OnceLock::new();
+        static MEMO: allocate::Declared<(usize, Operands)> =
+            allocate::Declared::new("unary SFPU requirements");
         let &At::Run { len, .. } = at else {
             return Err(at.refused());
         };
-        Ok(allocate::declared(&MEMO, (len, Operands::Unary), || {
-            crate::sfpu::kernel::requirements(len, Operands::Unary)
+        Ok(MEMO.get_or_build((len, Operands::Unary), || {
+            Arc::new(crate::sfpu::kernel::requirements(len, Operands::Unary))
         }))
     }
 
     fn code(&self, at: &At<'_>, l1: &Placed) -> Result<RunCode> {
-        let &At::Run { len, .. } = at else {
+        let &At::Run { len, half, .. } = at else {
             return Err(at.refused());
         };
         let layout = crate::sfpu::kernel::Layout::placed(len, Operands::Unary, l1);
-        let (roles, loops) = crate::sfpu::kernel::roles_code_as(
-            &layout,
-            Operands::Unary,
-            &self.math(),
-            self.formats,
-        );
+        static KEPT: KeptPrograms<(usize, Option<u8>, Formats), Programs> =
+            KeptPrograms::new("cast programs");
+        let programs = KEPT.get_or_build((len, half, self.formats), &layout, |keep, k, layout| {
+            let (_, _, formats) = *k;
+            let math = Cast { formats }.math();
+            keep.programs(crate::sfpu::kernel::roles_code_as(
+                layout,
+                Operands::Unary,
+                &math,
+                formats,
+            ))
+        });
         Ok(RunCode {
             operands: [Some(layout.a_at), None, None],
             prior: None,
@@ -482,8 +492,7 @@ impl Microkernel for Cast {
             resident: None,
             mop: [None; 3],
             init: layout.init.clone(),
-            roles: Arc::new(roles),
-            loops: Arc::new(loops),
+            programs,
         })
     }
 }

@@ -137,7 +137,17 @@ fn corpus() -> Vec<Checked> {
                 ] {
                     let (sems, _) = MatmulSemaphores::alone();
                     let (words, mop) = matmul::matmul_kernel(
-                        &outputs, sems, in_fmt, out_fmt, fidelity, allow_mop, b_t, live,
+                        &outputs,
+                        sems,
+                        in_fmt,
+                        out_fmt,
+                        fidelity,
+                        allow_mop,
+                        tt_kernels::matmul::KernelForm {
+                            b_transposed: b_t,
+                            live,
+                            ..tt_kernels::matmul::KernelForm::PLAIN
+                        },
                     );
                     for t in 0..3 {
                         let stream = frontend_stream(&words[t], mop[t].as_ref())

@@ -8,10 +8,10 @@ use crate::tensor::alloc::DramAlloc;
 use crate::tensor::matmul_dram::block_model::blocked_paths_model;
 use crate::tensor::matmul_dram::block_stream::block_stream_choice;
 use crate::tensor::matmul_dram::k_blocks::k_block_size;
-use crate::tensor::matmul_dram::matmul_dram_limited;
 use crate::tensor::matmul_dram::reads::{BlockStream, Reads, Reuse};
+use crate::tensor::matmul_dram::{matmul_dram, ProductJobs};
 use crate::tensor::work::{blocks, Step, Work};
-use crate::tensor::DramTensor;
+use crate::tensor::{DramTensor, Product};
 
 fn reads(mode: BlockStream) -> Reads<'static> {
     Reads {
@@ -34,21 +34,16 @@ fn work(mkn: [usize; 3], units: usize, mode: BlockStream) -> Work {
     let mut alloc = DramAlloc::new(&Dram::FULL);
     let a = DramTensor::alloc(&mut alloc, m, k).unwrap();
     let b = DramTensor::alloc(&mut alloc, k, n).unwrap();
-    matmul_dram_limited(
+    matmul_dram(
         &mut alloc,
-        &a,
-        false,
-        &b,
-        false,
-        SrcRoute::Tf32FromFp32,
-        Fidelity::HiFi4,
-        units,
-        false,
-        true,
-        None,
-        reads(mode),
+        Product::new(&a, &b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4)),
+        ProductJobs {
+            pipeline: true,
+            ..ProductJobs::on(units, reads(mode))
+        },
     )
     .unwrap()
+    .0
 }
 
 #[test]
@@ -152,11 +147,11 @@ fn looped_block_programs_do_not_grow_with_the_block() {
             &layout,
             c,
             tiles,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            false,
-            matmul::LiveRows::All,
-            crate::matmul::Out::Fp32,
+            matmul::Arithmetic {
+                route: SrcRoute::Tf32FromFp32,
+                fidelity: Fidelity::HiFi4,
+            },
+            matmul::KernelForm::PLAIN,
         )
         .expect("the loops fit");
         std::array::from_fn(|t| {

@@ -32,13 +32,14 @@ use tt_isa::{
 };
 
 use crate::{
-    code::{Code, Loop},
+    code::{Code, Loop, Programs},
     datapath::{
         clear_unpacker0_adcs, config_program, flat_descriptor, gpr_settled, pack_dest_units,
         pack_tile_from_dst_gpr, set_adc_x_unpack, state_id, thread_config, tile_base_units,
         unpack_config, unpack_instruction, DST_BASE,
     },
     l1::Requirements,
+    memo::{KeptPrograms, Scalar},
     sfpu::{
         kernel::{SfpuSemaphores, A_ROW, OUT_ROW, SPILL_ROW},
         ops::{code2, kind_sfpu},
@@ -545,6 +546,55 @@ pub fn roles(
     (code, loops)
 }
 
+/// What decides a run's programs ([`roles`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RunKey {
+    taps_at: u64,
+    window_at: u64,
+    out_at: u64,
+    sems: SfpuSemaphores,
+    kernel: usize,
+    dilation: usize,
+    /// The epilogue, a residual's divisor apart.
+    epilogue: std::mem::Discriminant<Epilogue>,
+    divisor: Option<Scalar>,
+    tiles: usize,
+    carried: bool,
+}
+
+/// [`roles`] as a kernel's programs.
+fn run_programs(
+    layout: &Layout,
+    g: &Geometry,
+    epilogue: Epilogue,
+    tiles: usize,
+    carried: bool,
+) -> Programs {
+    static KEPT: KeptPrograms<RunKey, Programs> = KeptPrograms::new("causal convolution programs");
+    let key = RunKey {
+        taps_at: layout.taps_at,
+        window_at: layout.window_at,
+        out_at: layout.out_at,
+        sems: layout.sems,
+        kernel: g.kernel,
+        dilation: g.dilation,
+        epilogue: std::mem::discriminant(&epilogue),
+        divisor: match epilogue {
+            Epilogue::Residual(by) => Some(by.into()),
+            Epilogue::None | Epilogue::Silu => None,
+        },
+        tiles,
+        carried,
+    };
+    KEPT.get_or_build(
+        key,
+        (layout, g, epilogue),
+        |keep, k, (layout, g, epilogue)| {
+            keep.programs(roles(layout, g, epilogue, k.tiles, k.carried))
+        },
+    )
+}
+
 /// How many runs each tile column is cut into for `units` units: the fewest tiles on the
 /// busiest unit, each run also reading its previous tile and its taps.
 pub fn pieces(rt: usize, ct: usize, units: usize, max_run: usize) -> usize {
@@ -594,12 +644,9 @@ pub fn build(
         while a < rt {
             let len = run.min(rt - a);
             let carried = a == 0;
-            let (roles, loops) = programs
+            let programs = programs
                 .entry((len, carried))
-                .or_insert_with(|| {
-                    let (r, l) = roles(&layout, &g, epilogue, len, carried);
-                    (Arc::new(r), Arc::new(l))
-                })
+                .or_insert_with(|| run_programs(&layout, &g, epilogue, len, carried))
                 .clone();
             let read = |first: usize, count: usize, at: u64, flags: u32, r: [[u32; 8]; 2]| {
                 let (grid_ct, grid_rt) = match flags & record::READ_RUN_COLUMN_MAJOR {
@@ -662,13 +709,7 @@ pub fn build(
                     what: "causal conv gather",
                     entries: gather,
                 },
-                Step::Kernel {
-                    roles,
-                    init: layout.init.clone(),
-                    mop: Box::new([None; 3]),
-                    loops,
-                    half: None,
-                },
+                Step::kernel(programs, layout.init.clone(), None),
                 Step::List {
                     what: "causal conv scatter",
                     entries: scatter,
@@ -911,11 +952,11 @@ mod tests {
                 assert_eq!(e[0][0], record::WRITE_RUN);
                 written[e[0][1] as usize] += 1;
             }
-            let Step::Kernel { roles, loops, .. } = &job[1] else {
+            let Step::Kernel { programs, .. } = &job[1] else {
                 panic!("kernel")
             };
-            for t in 0..3 {
-                crate::code::check(&loops[t], roles[t].len() as u32).unwrap();
+            for (roles, loops) in programs.roles().iter().zip(programs.loops()) {
+                crate::code::check(loops, roles.len() as u32).unwrap();
             }
         }
         assert!(written.iter().all(|&n| n == 1));

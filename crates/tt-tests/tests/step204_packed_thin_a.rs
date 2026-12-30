@@ -31,6 +31,7 @@
 
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{self, Pad};
 #[cfg(not(feature = "silicon"))]
 use tt_tests::backend::GATE_TILE;
@@ -202,7 +203,7 @@ fn a_packed_a_gives_the_unpacked_products_bits() {
             let product = |s: &mut Session<_>, x: &tensor::DramTensor, packed, streamed| {
                 s.set_packed_thin_a(packed);
                 s.set_streamed_k(streamed);
-                let out = s.matmul_dram(x, false, &b, b_t, ROUTE, Fidelity::HiFi4, BUDGET);
+                let out = s.matmul_dram(x, Operand::new(&b, b_t), (ROUTE, Fidelity::HiFi4), BUDGET);
                 s.set_packed_thin_a(true);
                 s.set_streamed_k(true);
                 out.unwrap_or_else(|e| panic!("{label}: {e}"))
@@ -292,7 +293,7 @@ fn a_packed_bf16_a_gives_the_unpacked_products_bits() {
             let product = |s: &mut Session<_>, x: &tensor::DramTensor, packed, streamed| {
                 s.set_packed_thin_a(packed);
                 s.set_streamed_k(streamed);
-                let out = s.matmul_dram(x, false, &b, b_t, ROUTE, Fidelity::HiFi4, BUDGET);
+                let out = s.matmul_dram(x, Operand::new(&b, b_t), (ROUTE, Fidelity::HiFi4), BUDGET);
                 s.set_packed_thin_a(true);
                 s.set_streamed_k(true);
                 out.unwrap_or_else(|e| panic!("{label}: {e}"))
@@ -336,13 +337,13 @@ fn a_bf16_row_relayed_at_fp32_strides_is_another_product() {
         let b = s.upload(&floats(42, k * n), k, n).unwrap();
         s.set_packed_thin_a(false);
         let whole = s
-            .matmul_dram(&a, false, &b, false, ROUTE, Fidelity::HiFi4, BUDGET)
+            .matmul_dram(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET)
             .unwrap();
         let want = s.download(&whole).unwrap();
         tt_kernels::matmul::probe_fp32_row_strides(true);
         s.set_packed_thin_a(true);
         let got = s
-            .matmul_dram(&a, false, &b, false, ROUTE, Fidelity::HiFi4, BUDGET)
+            .matmul_dram(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET)
             .unwrap();
         let got = s.download(&got).unwrap();
         tt_kernels::matmul::probe_fp32_row_strides(false);

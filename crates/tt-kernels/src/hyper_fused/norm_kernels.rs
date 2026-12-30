@@ -8,10 +8,11 @@ use tt_isa::sync::{self, Unit};
 use super::{
     ACC_ROW, A_GPR, B_FACE1_GPR, B_GPR, C_GPR, OUT_GPR, PACK_STRIDE_GPR, UNPACK_STRIDE_GPR,
 };
-use crate::code::Loop;
+use crate::code::{Loop, LoopedRoles, Programs};
 use crate::datapath::{
     pack_dest_units, pack_tile_from_dst_gpr_as, state_id, tile_base_units, unpack_datums_to_dst_gpr,
 };
+use crate::memo::{KeptPrograms, Scalar};
 use crate::sfpu::kernel::{bias_row, SfpuSemaphores, A_ROW, B_ROW, C_ROW, OUT_ROW};
 use crate::sfpu::norm::{self, Statistic};
 use crate::sfpu::op_kind::BinaryOp;
@@ -100,7 +101,7 @@ pub(crate) fn norm_scale_math(skip_scale: bool) -> crate::code::Code {
 
 /// The residual write a Phase 0 strip makes before it sums: `y`'s tiles, the weights' tile and the
 /// weight column (the stream).
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Inject {
     pub(super) y_at: u64,
     pub(super) w_at: u64,
@@ -123,11 +124,60 @@ pub(crate) fn sum_sq_math(first: bool) -> crate::code::Code {
     p.finish_code()
 }
 
+/// What decides the programs of a Phase 0 strip ([`phase0_roles`]).
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+pub(super) struct Phase0 {
+    pub(super) x_at: u64,
+    pub(super) inject: Option<Inject>,
+    pub(super) stat_at: u64,
+    pub(super) cols: usize,
+    pub(super) first: bool,
+    /// The last strip of a row: its statistic's columns, epsilon and live rows.
+    pub(super) finalize: Option<(usize, Scalar, u32)>,
+    pub(super) sems: SfpuSemaphores,
+    pub(super) skip_w: bool,
+}
+
+pub(super) fn phase0_programs(strip: Phase0) -> Result<Programs> {
+    static KEPT: KeptPrograms<Phase0, Programs> = KeptPrograms::new("streamed norm sum programs");
+    // Only a row's first strip lays the weights' column out.
+    let inject = strip.inject.map(|i| Inject {
+        stream: if strip.first { i.stream } else { 0 },
+        ..i
+    });
+    KEPT.get_or_try_build(Phase0 { inject, ..strip }, (), |keep, k, ()| {
+        let finalize = k.finalize.map(|(n, eps, live)| (n, eps.get(), live));
+        let roles = phase0_roles(
+            k.x_at, k.inject, k.stat_at, k.cols, k.first, finalize, k.sems, k.skip_w,
+        )?;
+        Ok(keep.programs(roles))
+    })
+}
+
+/// What decides the programs of a Phase 1 strip ([`phase1_roles`]).
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+pub(super) struct Phase1 {
+    /// Where the strip, the scale, the statistic and the result lie.
+    pub(super) at: [u64; 4],
+    pub(super) cols: usize,
+    pub(super) sems: SfpuSemaphores,
+    pub(super) skip_scale: bool,
+}
+
+pub(super) fn phase1_programs(strip: Phase1) -> Result<Programs> {
+    static KEPT: KeptPrograms<Phase1, Programs> = KeptPrograms::new("streamed norm scale programs");
+    KEPT.get_or_try_build(strip, (), |keep, k, ()| {
+        let [x, scale, stat, out] = k.at;
+        let roles = phase1_roles(x, scale, stat, out, k.cols, k.sems, k.skip_scale)?;
+        Ok(keep.programs(roles))
+    })
+}
+
 /// Roles for Phase 0 strip (`cols` tiles at `x_at`, the row's sum started where `first_strip` and
 /// `stat_at` made from it when `finalize`). With `inject` the strip's tiles are `x + w y`, packed
 /// back where `x` lay; without, `x`'s own, and only the statistic is packed.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-pub(super) fn phase0_roles(
+#[allow(clippy::too_many_arguments)]
+fn phase0_roles(
     x_at: u64,
     inject: Option<Inject>,
     stat_at: u64,
@@ -136,7 +186,7 @@ pub(super) fn phase0_roles(
     finalize: Option<(usize, f32, u32)>,
     sems: SfpuSemaphores,
     skip_w: bool,
-) -> Result<([Vec<Instruction>; 3], [Vec<Loop>; 3])> {
+) -> Result<LoopedRoles> {
     let stride = tile_base_units(TILE_SLOT);
     let back = |u: u32| u.checked_sub(stride).expect("slot below arena");
     let set = |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(set_gpr(gpr, v).unwrap());
@@ -295,8 +345,7 @@ pub(super) fn phase0_roles(
 }
 
 /// Roles for Phase 1 strip: `(x_buf / broadcast_col0(stat_slot)) * row_broadcast(scale)` -> `out_at`.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-pub(super) fn phase1_roles(
+fn phase1_roles(
     x_at: u64,
     scale_at: u64,
     stat_at: u64,
@@ -304,7 +353,7 @@ pub(super) fn phase1_roles(
     cols: usize,
     sems: SfpuSemaphores,
     skip_scale: bool,
-) -> Result<([Vec<Instruction>; 3], [Vec<Loop>; 3])> {
+) -> Result<LoopedRoles> {
     let stride = tile_base_units(TILE_SLOT);
     let back = |u: u32| u.checked_sub(stride).expect("slot below arena");
     let set = |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(set_gpr(gpr, v).unwrap());

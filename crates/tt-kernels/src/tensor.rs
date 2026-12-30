@@ -44,6 +44,7 @@ mod metadata;
 mod packed_rows;
 mod padding;
 mod pick_normalize;
+mod product;
 mod programs;
 mod reduce;
 mod repack;
@@ -64,6 +65,7 @@ mod work;
 mod write_rows;
 
 pub use crate::lease::Placement;
+pub use crate::matmul::Arithmetic;
 pub use alloc::DramAlloc;
 pub(crate) use alloc::{FreeSnapshot, Pooled};
 pub use argmax::{
@@ -112,7 +114,6 @@ pub(crate) use matmul_dram::grouped::{
     dense_row_writes, grouped_bytes, matmul_grouped, FACE_ROWS_RUN,
 };
 pub(crate) use matmul_dram::k_blocks::{packed_a_slots, stream_chunks};
-pub(crate) use matmul_dram::matmul_dram_prefetching_into;
 pub(crate) use matmul_dram::measured::{
     ask, note_measured, note_measurement, note_shortlist, note_thin_shortlist, note_trials,
     note_unanswered, shortlisted, thin_shortlisted,
@@ -147,7 +148,8 @@ pub use matmul_dram::thin::{
     THIN_BLOCK_HOLDERS, THIN_PULL_HOLDERS,
 };
 pub(crate) use matmul_dram::thin::{note_thin_measured, probing_deal};
-pub use matmul_dram::{matmul_dram, BUSY_PREFETCH, PREFETCH};
+pub(crate) use matmul_dram::{matmul_dram, ProductJobs};
+pub use matmul_dram::{BUSY_PREFETCH, PREFETCH};
 pub(crate) use metadata::metadata;
 pub use packed_rows::{
     pack_row, pack_rows, packed_row_bytes, probe_split_row, probe_stack_shift, split_row,
@@ -163,7 +165,9 @@ pub use pick_normalize::{
     pick_normalize_fits, pick_normalize_rows, probe_pick_normalize_scale_first,
     PICK_NORMALIZE_TILES,
 };
+pub use product::{Operand, Product};
 pub(crate) use programs::{reduce_group, reduce_programs, sfpu_group, sfpu_programs};
+pub(crate) use reduce::{chunk_programs, Chunk};
 pub use reduce::{
     reduce_split_partials, reduce_splits, reduce_then_fits, sfpu_reduce, sfpu_reduce_then,
     sum_rows, ReduceThen, SPLIT_ROWS,
@@ -178,10 +182,10 @@ pub use row_normalize::{
     rms_divide, row_statistic_apply, row_statistic_apply_from, row_statistic_apply_grouped,
     RowSource,
 };
-pub(crate) use row_statistic::statistic_jobs;
 pub use row_statistic::{
     row_statistic_of_parts, row_statistic_parts, sfpu_rms, sfpu_rms_packed, sfpu_row_statistic,
 };
+pub(crate) use row_statistic::{statistic_jobs, statistic_programs, StatisticOf};
 pub use row_twins::packed_twin_writes;
 pub(crate) use row_twins::{scatter_one_row_into_runs, twin_one_row_scatters};
 pub use scan::sfpu_scan;
@@ -203,7 +207,6 @@ pub use work::{blocks, pipelining_pays, runs, Job, Step, TransferBatch, Work, TR
 pub use write_rows::{write_row_runs, write_rows, RowRunWrite};
 
 #[cfg(test)]
-pub(crate) use matmul_dram::matmul_dram_prefetching;
 #[cfg(test)]
 pub(crate) use packed_rows::face_row_jobs;
 #[cfg(test)]

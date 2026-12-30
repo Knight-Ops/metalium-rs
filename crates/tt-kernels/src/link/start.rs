@@ -15,6 +15,9 @@ use super::{Dir, Link, Mover};
 #[cfg(doc)]
 use super::Signal;
 
+/// A chip at one end of a link, and the window the host reaches it through.
+pub type LinkEnd<'a, T> = (&'a mut Device<T>, &'a Window);
+
 /// The bytes of the mover's mailbox the host zeroes before start, so a record
 /// or sequence number from a previous run cannot be mistaken for a new one.
 const MAILBOX_SPAN: usize = (mover::ring::END - tt_isa::eth::MAILBOX_BASE) as usize;
@@ -73,10 +76,8 @@ fn window_starts() -> [u32; 2] {
 /// Start `image` on E1 at `t`: its mailbox zeroed but for its identity and
 /// configuration, and, in queue mode, `seqs`: its sends' start (`SENT` and
 /// `ACKED`) and its partner's (`RECEIVED`).
-#[allow(clippy::too_many_arguments)]
 fn start_end<T: Transport>(
-    d: &mut Device<T>,
-    w: &Window,
+    end: LinkEnd<'_, T>,
     t: EthTile,
     image: &[u8],
     niu: Niu,
@@ -84,6 +85,7 @@ fn start_end<T: Transport>(
     seqs: [u32; 2],
     window: u32,
 ) -> Result<()> {
+    let (d, w) = end;
     park_quiesced(d, w, t)?;
     let mut mb = vec![0u8; MAILBOX_SPAN];
     let put = |mb: &mut Vec<u8>, addr: u64, v: u32| {
@@ -172,16 +174,13 @@ pub fn park_quiesced<T: Transport>(d: &mut Device<T>, w: &Window, t: EthTile) ->
 impl Mover {
     /// Start `image` (the `eth_e1` mover) on E1 at both ends of `link`,
     /// issuing every NoC request on NoC #1 ([`Mover::start_on`]).
-    #[allow(clippy::too_many_arguments)]
     pub fn start<T: Transport, U: Transport>(
-        a: &mut Device<T>,
-        wa: &Window,
-        b: &mut Device<U>,
-        wb: &Window,
+        a: LinkEnd<'_, T>,
+        b: LinkEnd<'_, U>,
         link: Link,
         image: &[u8],
     ) -> Result<Self> {
-        Self::start_on(a, wa, b, wb, link, image, Niu::Noc1)
+        Self::start_on(a, b, link, image, Niu::Noc1)
     }
 
     /// [`Mover::start`], both ends issuing every NoC request on `niu`.
@@ -196,21 +195,18 @@ impl Mover {
     /// firmware, keeps it for the gates of [`Signal::Ethernet`] (NoC #0 only:
     /// an Ethernet tile's NoC #1 coordinate is not established). On NoC #1,
     /// GDDR is reached only through each channel's NoC #1 port.
-    #[allow(clippy::too_many_arguments)]
     pub fn start_on<T: Transport, U: Transport>(
-        a: &mut Device<T>,
-        wa: &Window,
-        b: &mut Device<U>,
-        wb: &Window,
+        a: LinkEnd<'_, T>,
+        b: LinkEnd<'_, U>,
         link: Link,
         image: &[u8],
         niu: Niu,
     ) -> Result<Self> {
         refuse_noc0(
             niu,
-            a.transport().is_simulated() && b.transport().is_simulated(),
+            a.0.transport().is_simulated() && b.0.transport().is_simulated(),
         )?;
-        Self::start_unchecked(a, wa, b, wb, link, image, niu)
+        Self::start_unchecked(a, b, link, image, niu)
     }
 
     /// [`Mover::start_on`] without the NoC #0 refusal: **only**
@@ -218,31 +214,25 @@ impl Mover {
     /// H1's failure on purpose. Anything else on NoC #0 on silicon risks a
     /// hung E1 and a base firmware that drops its link (reset the cards after).
     #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
     pub fn start_noc0_negative_control<T: Transport, U: Transport>(
-        a: &mut Device<T>,
-        wa: &Window,
-        b: &mut Device<U>,
-        wb: &Window,
+        a: LinkEnd<'_, T>,
+        b: LinkEnd<'_, U>,
         link: Link,
         image: &[u8],
     ) -> Result<Self> {
-        Self::start_unchecked(a, wa, b, wb, link, image, Niu::Noc0)
+        Self::start_unchecked(a, b, link, image, Niu::Noc0)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn start_unchecked<T: Transport, U: Transport>(
-        a: &mut Device<T>,
-        wa: &Window,
-        b: &mut Device<U>,
-        wb: &Window,
+        a: LinkEnd<'_, T>,
+        b: LinkEnd<'_, U>,
         link: Link,
         image: &[u8],
         niu: Niu,
     ) -> Result<Self> {
         let start = session_starts();
-        start_end(a, wa, link.a, image, niu, None, start, 0)?;
-        start_end(b, wb, link.b, image, niu, None, [start[1], start[0]], 0)?;
+        start_end(a, link.a, image, niu, None, start, 0)?;
+        start_end(b, link.b, image, niu, None, [start[1], start[0]], 0)?;
         Ok(Mover {
             link,
             seq: start,
@@ -260,12 +250,9 @@ impl Mover {
     /// way at once ([`mover::queue::WINDOW`]; 0, one at a time as [`Mover::start_on`]). A
     /// transfer is then a vectored entry of at most [`Mover::max_transfer`] bytes. Host-posted
     /// sends go either way until the queue is loaded, and none after.
-    #[allow(clippy::too_many_arguments)]
     pub fn start_one_way<T: Transport, U: Transport>(
-        a: &mut Device<T>,
-        wa: &Window,
-        b: &mut Device<U>,
-        wb: &Window,
+        a: LinkEnd<'_, T>,
+        b: LinkEnd<'_, U>,
         link: Link,
         image: &[u8],
         niu: Niu,
@@ -278,16 +265,16 @@ impl Mover {
             ));
         }
         if window == 0 {
-            return Self::start_on(a, wa, b, wb, link, image, niu);
+            return Self::start_on(a, b, link, image, niu);
         }
         refuse_noc0(
             niu,
-            a.transport().is_simulated() && b.transport().is_simulated(),
+            a.0.transport().is_simulated() && b.0.transport().is_simulated(),
         )?;
         let start = window_starts();
-        start_end(a, wa, link.a, image, niu, None, start, window)?;
+        start_end(a, link.a, image, niu, None, start, window)?;
         let back = [start[1], start[0]];
-        start_end(b, wb, link.b, image, niu, None, back, window)?;
+        start_end(b, link.b, image, niu, None, back, window)?;
         Ok(Mover {
             link,
             seq: start,
@@ -305,20 +292,17 @@ impl Mover {
     /// ([`mover::ring`]), every NoC request on NoC #1, with `geometry`'s
     /// slots each way and every count at zero. Pages are loaded with
     /// [`Mover::load_ring`]. Queue mode and host-posted sends are off.
-    #[allow(clippy::too_many_arguments)]
     pub fn start_ring<T: Transport, U: Transport>(
-        a: &mut Device<T>,
-        wa: &Window,
-        b: &mut Device<U>,
-        wb: &Window,
+        a: LinkEnd<'_, T>,
+        b: LinkEnd<'_, U>,
         link: Link,
         image: &[u8],
         geometry: RingGeometry,
     ) -> Result<Self> {
         geometry.check()?;
         let zero = [0, 0];
-        start_end(a, wa, link.a, image, Niu::Noc1, Some(geometry), zero, 0)?;
-        start_end(b, wb, link.b, image, Niu::Noc1, Some(geometry), zero, 0)?;
+        start_end(a, link.a, image, Niu::Noc1, Some(geometry), zero, 0)?;
+        start_end(b, link.b, image, Niu::Noc1, Some(geometry), zero, 0)?;
         Ok(Mover {
             link,
             seq: [0, 0],

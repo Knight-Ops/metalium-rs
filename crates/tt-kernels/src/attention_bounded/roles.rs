@@ -1,7 +1,5 @@
 //! The roles of one block's kernel, and the element-wise kernels between them.
 
-use std::sync::Arc;
-
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::cfg::generated::thcon;
 use tt_isa::dm::{TILE_DATA, TILE_SLOT};
@@ -12,10 +10,11 @@ use tt_isa::sync::{self, Unit};
 use super::exp::{exp_constants, exp_rows, ExpOn};
 use super::shape::Slots;
 use super::{error, Bias};
-use crate::code::{Loop, LoopedRoles};
+use crate::code::{Loop, LoopedRoles, Programs};
 use crate::datapath::{pack_dest_units, tile_base_units as units};
 use crate::loops::Item;
 use crate::matmul::{self, Fidelity, LiveRows, SrcRoute};
+use crate::memo::{KeptPrograms, Scalar};
 use crate::sfpu::ops::{code_for_rows, Broadcast};
 use crate::sfpu::{kernel as sk, Program};
 use crate::tensor::{Result, Step};
@@ -62,6 +61,44 @@ fn items(
     (0..g % period).for_each(|i| body(code, i * each % 2));
 }
 
+/// What decides the roles of a block, its slots ([`super::shape::plan`]) among it.
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+pub(super) struct BlockOf {
+    /// Tiles of the op's queries' columns, of its longest block's keys and of its values' columns, and
+    /// the items of a chain: with the route, what the slots are planned from.
+    pub(super) tiles: [usize; 3],
+    pub(super) g: usize,
+    pub(super) route: SrcRoute,
+    /// This block's tiles of keys.
+    pub(super) keys: usize,
+    pub(super) half: usize,
+    pub(super) first: bool,
+    pub(super) bias: Bias,
+    pub(super) fidelity: Fidelity,
+    pub(super) on: ExpOn,
+    pub(super) scale: Scalar,
+}
+
+/// `block`'s programs, its slots at `at`.
+pub(super) fn block_programs(block: BlockOf, at: &Slots) -> Result<Programs> {
+    static KEPT: KeptPrograms<BlockOf, Programs> = KeptPrograms::new("bounded attention programs");
+    KEPT.get_or_try_build(block, at, |keep, b, at| {
+        let [kt, _, dvt] = b.tiles;
+        let roles = block_roles(
+            at,
+            b.half,
+            [b.g, kt, b.keys, dvt],
+            b.route,
+            b.fidelity,
+            b.scale.get(),
+            b.first,
+            b.bias,
+            b.on,
+        )?;
+        Ok(keep.programs(roles))
+    })
+}
+
 /// The roles of one block whose keys and values lie in half `half`: see [`super`]'s documentation.
 /// `first` starts `O` and `L`; a later block continues them.
 ///
@@ -69,7 +106,7 @@ fn items(
 /// `O`, accumulates in one while the pack role drains the other, and each step of its products
 /// holds the left operand's tile in `SrcB` while the right's pass.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn block_roles(
+fn block_roles(
     at: &Slots,
     half: usize,
     [g, kt, nt, dvt]: [usize; 4],
@@ -538,30 +575,36 @@ pub(super) fn binary(kind: u32, tiles: usize, slots: [u64; 3], per: Option<usize
 pub(super) fn binary_with(
     kind: u32,
     tiles: usize,
-    [a, b, out]: [u64; 3],
+    slots: [u64; 3],
     per: Option<usize>,
     sems: Option<sk::SfpuSemaphores>,
 ) -> Result<Step> {
-    let (operands, code) = code_for_rows(kind, [0.0; 2], Broadcast::None, 32)
-        .ok_or_else(|| error(format!("no program for kind {kind:#x}")))?;
-    let planned = sk::plan_layout(tiles, operands).map_err(error)?;
-    let layout = sk::Layout {
-        tiles,
-        a_at: a,
-        b_at: Some(b),
-        b_once: per.is_some(),
-        b_per: per,
-        c_at: None,
-        out_at: out,
-        sems: sems.unwrap_or(planned.sems),
-        init: planned.init,
-    };
-    let (roles, loops) = sk::roles_code(&layout, operands, &code);
-    Ok(Step::Kernel {
-        roles: Arc::new(roles),
-        init: layout.init,
-        mop: Box::new([None; 3]),
-        loops: Arc::new(loops),
-        half: None,
+    type Key = (
+        u32,
+        usize,
+        [u64; 3],
+        Option<usize>,
+        Option<sk::SfpuSemaphores>,
+    );
+    static KEPT: KeptPrograms<Key, Step> =
+        KeptPrograms::new("bounded attention element-wise steps");
+    KEPT.get_or_try_build((kind, tiles, slots, per, sems), (), |keep, k, ()| {
+        let &(kind, tiles, [a, b, out], per, sems) = k;
+        let (operands, code) = code_for_rows(kind, [0.0; 2], Broadcast::None, 32)
+            .ok_or_else(|| error(format!("no program for kind {kind:#x}")))?;
+        let planned = sk::plan_layout(tiles, operands).map_err(error)?;
+        let layout = sk::Layout {
+            tiles,
+            a_at: a,
+            b_at: Some(b),
+            b_once: per.is_some(),
+            b_per: per,
+            c_at: None,
+            out_at: out,
+            sems: sems.unwrap_or(planned.sems),
+            init: planned.init,
+        };
+        let programs = keep.programs(sk::roles_code(&layout, operands, &code));
+        Ok(Step::kernel(programs, layout.init, None))
     })
 }

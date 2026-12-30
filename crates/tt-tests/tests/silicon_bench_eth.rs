@@ -92,7 +92,7 @@ fn pair(f: impl FnOnce(&mut Pair<'_>)) {
 /// The sending E1's counter against the host, over two sends 50 ms apart.
 fn e1_mhz(p: &mut Pair<'_>) -> f64 {
     let l = p.links[0];
-    let mut m = Mover::start(p.a, &p.wa, p.b, &p.wb, l, tt_firmware_images::ETH_E1).unwrap();
+    let mut m = Mover::start((p.a, &p.wa), (p.b, &p.wb), l, tt_firmware_images::ETH_E1).unwrap();
     m.set_trace(p.a, &p.wa, l.a, true).unwrap();
     m.stage(p.a, &p.wa, Dir::AToB, &[0u8; 16]).unwrap();
     let h0 = Instant::now();
@@ -187,7 +187,8 @@ fn steps(sent: &[EthEvent], got: &[EthEvent], seq: u32, tensix: bool) -> Vec<(&'
 fn mover_breakdown() {
     pair(|p| {
         let l = p.links[0];
-        let mut m = Mover::start(p.a, &p.wa, p.b, &p.wb, l, tt_firmware_images::ETH_E1).unwrap();
+        let mut m =
+            Mover::start((p.a, &p.wa), (p.b, &p.wb), l, tt_firmware_images::ETH_E1).unwrap();
         m.set_trace(p.a, &p.wa, l.a, true).unwrap();
         m.set_trace(p.b, &p.wb, l.b, true).unwrap();
         let (ta, tb) = (tile(p.a, 3, 4), tile(p.b, 4, 4));
@@ -297,7 +298,7 @@ fn streams(p: &mut Pair<'_>, plan: &[(usize, Dir)], label: &str) {
     used.dedup();
     for &li in &used {
         let l = p.links[li];
-        let m = Mover::start(p.a, &p.wa, p.b, &p.wb, l, tt_firmware_images::ETH_E1).unwrap();
+        let m = Mover::start((p.a, &p.wa), (p.b, &p.wb), l, tt_firmware_images::ETH_E1).unwrap();
         m.set_trace(p.a, &p.wa, l.a, true).unwrap();
         m.set_trace(p.b, &p.wb, l.b, true).unwrap();
         m.stage(p.a, &p.wa, Dir::AToB, &data).unwrap();

@@ -3,7 +3,7 @@
 //! One golden a client, under `golden/`: `jobs_eltwise.txt` (the pointwise SFPU family,
 //! [`tensor::sfpu_eltwise`] and [`super::eltwise`], which replaced `tensor::sfpu_eltwise_blocks`), `jobs_reduce.txt`
 //! ([`tensor::sfpu_reduce_then`], with its chunked fallback), `jobs_matmul.txt` (every lowering
-//! behind [`tensor::matmul_dram_prefetching`], the builder `Session::matmul_dram` calls) and
+//! behind [`tensor::matmul_dram`], the builder `Session::matmul_dram` calls) and
 //! `jobs_batched.txt` ([`tensor::matmul_dram_batched_limited`], the batched products of blocks
 //! `Session::matmul_dram_batched` builds, which share those lowerings). Each
 //! case is built on a fresh allocator, so its output and addresses are its own. A job is dumped as
@@ -77,20 +77,17 @@ fn job(out: &mut String, k: usize, job: &Job) {
                 }
             }
             Step::Kernel {
-                roles,
+                programs,
                 init,
                 mop,
-                loops,
                 half,
             } => {
                 for t in 0..3 {
-                    let code = crate::code::Code {
-                        ins: roles[t].clone(),
-                        loops: loops[t].clone(),
-                    };
-                    assert_eq!(code.unsettled(), None, "role {t}: `datapath::gpr_settled`");
+                    let unsettled = programs.code(t).unsettled();
+                    assert_eq!(unsettled, None, "role {t}: `datapath::gpr_settled`");
                 }
-                let roles: Vec<String> = roles
+                let roles: Vec<String> = programs
+                    .roles()
                     .iter()
                     .map(|r| format!("{}:{:016x}", r.len(), fnv(r.iter().map(|i| i.word()))))
                     .collect();
@@ -108,7 +105,8 @@ fn job(out: &mut String, k: usize, job: &Job) {
                         },
                     })
                     .collect();
-                let loops: Vec<String> = loops
+                let loops: Vec<String> = programs
+                    .loops()
                     .iter()
                     .map(|l| {
                         l.iter()
@@ -658,24 +656,21 @@ impl Product {
             self.busy,
             reads_label(&self.reads),
         );
-        let built = tensor::matmul_dram_prefetching(
+        let built = tensor::matmul_dram(
             &mut alloc,
-            &a,
-            self.a_transposed,
-            &b,
-            self.b_transposed,
-            route,
-            Fidelity::HiFi4,
-            self.units,
-            false,
-            self.pipeline,
-            self.max_k_tiles.and_then(std::num::NonZeroUsize::new),
-            reads,
-            &prefetch,
-            self.spread,
-            &busy,
-            &[],
-            None,
+            tensor::Product::new(
+                tensor::Operand::new(&a, self.a_transposed),
+                tensor::Operand::new(&b, self.b_transposed),
+                (route, Fidelity::HiFi4),
+            ),
+            tensor::ProductJobs {
+                pipeline: self.pipeline,
+                max_k_tiles: self.max_k_tiles.and_then(std::num::NonZeroUsize::new),
+                prefetch: &prefetch,
+                spread: self.spread,
+                busy: &busy,
+                ..tensor::ProductJobs::on(self.units, reads)
+            },
         );
         match built {
             Ok((work, dealt)) => {

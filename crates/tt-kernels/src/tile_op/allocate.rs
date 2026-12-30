@@ -8,10 +8,10 @@
 //! ([`l1::check`]) and noted as the op's (`l1::note_planned`), the same on every run whether or not
 //! it was planned before.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use crate::l1::{self, Placed, Planned, Requirements};
+use crate::memo::{MemoCache, PlannedMemo};
 use crate::tensor::{Result, TensorError};
 
 use super::{At, Microkernel, RunCode};
@@ -25,71 +25,38 @@ pub fn run(body: &dyn Microkernel, at: &At<'_>, half: Option<u8>) -> Result<RunC
 
 /// `req` placed: in the arena, or staged in `half` of it; noted as the op's.
 pub fn place(req: &Arc<Requirements>, half: Option<u8>) -> Result<Placed> {
-    type Key = (u64, Option<u8>, u64, u64);
-    static MEMO: OnceLock<Mutex<HashMap<Key, (Placed, Planned)>>> = OnceLock::new();
-    let key = (
-        req.id(),
-        half,
-        l1::arena().end,
-        if req.has_end() { l1::ring_end() } else { 0 },
-    );
-    let memo = MEMO.get_or_init(Default::default);
-    if let Some((placed, planned)) = memo.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
-        l1::note_planned(*planned);
-        return Ok(placed.clone());
-    }
-    let (region, by) = match half {
-        Some(h) => (l1::half_arena(), h as u64 * l1::half()),
-        None if req.has_end() => (
-            tt_isa::l1::Region {
-                end: l1::ring_end(),
-                ..l1::arena()
-            },
-            0,
-        ),
-        None => (l1::arena(), 0),
-    };
-    let before = l1::take_planned();
-    let plan = req.plan(region);
-    let planned = l1::take_planned();
-    l1::note_planned(before);
-    let plan = plan.map_err(|e| TensorError::Shape(e.to_string()))?;
-    l1::check(req, &plan, region).map_err(TensorError::Shape)?;
-    // Noted where the run lies: `by` up.
-    let up = |v: u64| if v == 0 { 0 } else { v + by };
-    let planned = Planned {
-        top: up(planned.top),
-        need: up(planned.need),
-    };
-    let placed = Placed::new(req.clone(), plan, by);
-    l1::note_planned(planned);
-    memo.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(key, (placed.clone(), planned));
-    Ok(placed)
+    static MEMO: PlannedMemo<(u64, Option<u8>, u64), Placed> = PlannedMemo::new("placed runs");
+    let ring_end = if req.has_end() { l1::ring_end() } else { 0 };
+    MEMO.get_or_try_build((req.id(), half, ring_end), || {
+        let (region, by) = match half {
+            Some(h) => (l1::half_arena(), h as u64 * l1::half()),
+            None if req.has_end() => (
+                tt_isa::l1::Region {
+                    end: l1::ring_end(),
+                    ..l1::arena()
+                },
+                0,
+            ),
+            None => (l1::arena(), 0),
+        };
+        let (plan, planned) = l1::planned_by(|| req.plan(region));
+        let plan = plan.map_err(|e| TensorError::Shape(e.to_string()))?;
+        l1::check(req, &plan, region).map_err(TensorError::Shape)?;
+        // Noted where the run lies: `by` up.
+        let up = |v: u64| if v == 0 { 0 } else { v + by };
+        let planned = Planned {
+            top: up(planned.top),
+            need: up(planned.need),
+        };
+        let placed = Placed::new(req.clone(), plan, by);
+        l1::note_planned(planned);
+        Ok(placed)
+    })
 }
 
-/// A body's requirements by shape ([`declared`]).
-pub(crate) type Declared<K> = OnceLock<Mutex<HashMap<K, Arc<Requirements>>>>;
-
-/// A memo of requirements by a body's shape: built once a process, so that a run's placement is
-/// found by its requirements' identity ([`place`]).
-pub(crate) fn declared<K: std::hash::Hash + Eq + Send + 'static>(
-    memo: &'static Declared<K>,
-    key: K,
-    declare: impl FnOnce() -> Requirements,
-) -> Arc<Requirements> {
-    let memo = memo.get_or_init(Default::default);
-    if let Some(r) = memo.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
-        return r.clone();
-    }
-    let r = Arc::new(declare());
-    memo.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .entry(key)
-        .or_insert(r)
-        .clone()
-}
+/// A body's requirements by its shape: declared once a process, so that a run's placement is found
+/// by their identity ([`place`]).
+pub(crate) type Declared<K> = MemoCache<K, Arc<Requirements>>;
 
 #[cfg(test)]
 mod tests {

@@ -137,7 +137,7 @@ impl<T: tt_device::Transport> SessionLike for Session<T> {
         let tb = self.upload(b, k, n).unwrap();
         let (l0, c0) = (self.lists_per_tile()[0], self.program_cache_stats()[0]);
         let c = self
-            .matmul_dram(&ta, false, &tb, false, ROUTE, f, BUDGET)
+            .matmul_dram(&ta, &tb, (ROUTE, f), BUDGET)
             .unwrap_or_else(|e| panic!("{e}"));
         let (l1, c1) = (self.lists_per_tile()[0], self.program_cache_stats()[0]);
         let got = self.download(&c).unwrap();
@@ -265,7 +265,7 @@ fn a_capture_leaves_its_free_space_in_one_run() {
             s.free(e).unwrap();
             s.begin_trace().unwrap();
             let c = s
-                .matmul_dram(&a, false, &b, false, ROUTE, Fidelity::HiFi4, BUDGET)
+                .matmul_dram(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET)
                 .unwrap();
             one_run(s, round);
             let id = s.end_trace().unwrap();

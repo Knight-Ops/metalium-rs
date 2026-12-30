@@ -119,7 +119,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
 }
 
 fn product(s: &mut S<'_>, a: &DramTensor, b: &DramTensor) -> DramTensor {
-    s.matmul_dram(a, false, b, false, ROUTE, Fidelity::HiFi4, BUDGET * 40)
+    s.matmul_dram(a, b, (ROUTE, Fidelity::HiFi4), BUDGET * 40)
         .unwrap()
 }
 

@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 use tt_isa::dm::{op, record, TILE_DATA, TILE_SLOT};
 
+use crate::code::Programs;
+use crate::memo::KeptPrograms;
 use crate::sfpu::choose_ids::{self, kept, Node, MAX_K, SEGMENT};
 use crate::tensor::{DramAlloc, DramTensor, Elem, Pad, Result, Step, TensorError, Work};
 
@@ -93,10 +95,15 @@ pub fn level(alloc: &mut DramAlloc, from: Level<'_>, k: usize, fill: u32) -> Res
         last,
     };
     let program = |node: Node| -> Result<_> {
-        let layout = choose_ids::plan_layout_in(node, crate::l1::arena())
-            .map_err(|e| TensorError::Shape(e.to_string()))?;
-        let (roles, loops) = choose_ids::roles(&layout, node);
-        Ok((node, layout, Arc::new(roles), Arc::new(loops)))
+        static KEPT: KeptPrograms<Node, Arc<(choose_ids::Layout, Programs)>> =
+            KeptPrograms::new("wide top-k programs");
+        let kept = KEPT.get_or_try_build(node, (), |keep, &node, ()| {
+            let layout = choose_ids::plan_layout_in(node, crate::l1::arena())
+                .map_err(|e| TensorError::Shape(e.to_string()))?;
+            let programs = keep.programs(choose_ids::roles(&layout, node));
+            Ok::<_, TensorError>(Arc::new((layout, programs)))
+        })?;
+        Ok((node, kept))
     };
     let mut programs = vec![program(node(0))?];
     let tail = node(from.segments() - 1);
@@ -113,7 +120,8 @@ pub fn level(alloc: &mut DramAlloc, from: Level<'_>, k: usize, fill: u32) -> Res
     let mut jobs = Vec::with_capacity(rows * from.segments());
     for (r, s) in (0..rows).flat_map(|r| (0..from.segments()).map(move |s| (r, s))) {
         let shape = node(s);
-        let (node, layout, roles, loops) = programs.iter().find(|p| p.0 == shape).unwrap();
+        let (node, made) = programs.iter().find(|p| p.0 == shape).unwrap();
+        let (layout, programs) = &**made;
         let first = s * SEGMENT;
         let tiles = node.places.div_ceil(1024);
         let run = |tile: usize, at: u64| {
@@ -196,13 +204,7 @@ pub fn level(alloc: &mut DramAlloc, from: Level<'_>, k: usize, fill: u32) -> Res
                 what: "wide top-k gather",
                 entries: gather,
             },
-            Step::Kernel {
-                roles: roles.clone(),
-                init: layout.init.clone(),
-                mop: Box::new([None; 3]),
-                loops: loops.clone(),
-                half: None,
-            },
+            Step::kernel(programs.clone(), layout.init.clone(), None),
             Step::List {
                 what: "wide top-k write",
                 entries: scatter,

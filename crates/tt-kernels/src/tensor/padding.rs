@@ -5,6 +5,7 @@ use tt_isa::dm::{record, TILE_SLOT};
 
 use super::eltwise::Eltwise;
 use super::error::Result;
+use super::product::Operand;
 use super::work::{arena_group, runs, staging, Job, Step, TransferBatch};
 use super::DramTensor;
 
@@ -82,23 +83,8 @@ impl OpPadding for MatmulPadding {
 /// padding is then undefined unless the operand's was zero. `false` for an
 /// operand with no padding at all, or with padding along `K`, which the matmul
 /// needs zero ([`MatmulPadding`]).
-pub fn matmul_padding_off_k(
-    a: &DramTensor,
-    a_transposed: bool,
-    b: &DramTensor,
-    b_transposed: bool,
-) -> [bool; 2] {
-    // `(K, the other)` of each operand as stored.
-    let (ak, am) = if a_transposed {
-        (a.rows, a.cols)
-    } else {
-        (a.cols, a.rows)
-    };
-    let (bk, bn) = if b_transposed {
-        (b.cols, b.rows)
-    } else {
-        (b.rows, b.cols)
-    };
+pub fn matmul_padding_off_k(a: Operand<'_>, b: Operand<'_>) -> [bool; 2] {
+    let ([am, ak], [bk, bn]) = (a.dims(), b.dims());
     [ak % 32 == 0 && am % 32 != 0, bk % 32 == 0 && bn % 32 != 0]
 }
 

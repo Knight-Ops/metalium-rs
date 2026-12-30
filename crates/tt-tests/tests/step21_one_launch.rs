@@ -117,7 +117,7 @@ fn a_multi_block_matmul_is_one_list_per_tile() {
             let mut c = None;
             let per_tile = lists(s, Session::lists_per_tile, |s| {
                 c = Some(
-                    s.matmul_dram(&a, false, &b, false, ROUTE, Fidelity::HiFi4, BUDGET)
+                    s.matmul_dram(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET)
                         .unwrap_or_else(|e| panic!("{e}")),
                 );
             });

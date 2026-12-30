@@ -43,15 +43,7 @@ fn product<T: tt_device::Transport>(
     let b = s.upload(&floats(n as u64, k * n), k, n).unwrap();
     s.set_streamed_k(streamed);
     let out = s
-        .matmul_dram(
-            &a,
-            false,
-            &b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            BUDGET,
-        )
+        .matmul_dram(&a, &b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
         .unwrap();
     let got = s.download(&out).unwrap();
     s.set_streamed_k(true);

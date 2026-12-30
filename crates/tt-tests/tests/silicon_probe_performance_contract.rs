@@ -55,6 +55,7 @@ use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, Spread, TileChoice};
+use tt_kernels::tensor::Product;
 use tt_kernels::tensor::{DramTensor, Pad};
 use tt_tests::backend::device_index;
 use tt_tests::bench::trace_slope_us;
@@ -825,20 +826,14 @@ fn prefill_blocks_capture() {
                 );
                 let (a, _) = operand(&mut s, fa, false, &av, m, k);
                 let (b, _) = operand(&mut s, fb, true, &bv, k, n);
-                let Some(q) = s
-                    .block_question_of((&a, false), (&b, false), fidelity)
-                    .unwrap()
-                else {
+                let Some(q) = s.block_question_of(&a, &b, fidelity).unwrap() else {
                     println!("MEASURE capture {what}: not a blocked product");
                     continue;
                 };
                 let reach = blocks_to_time(&q, pull);
                 let time = |s: &mut Card, c: tensor::BlockChoice, copies: usize| {
                     s.time_product(
-                        (&a, false),
-                        (&b, false),
-                        SrcRoute::Tf32FromFp32,
-                        fidelity,
+                        Product::new(&a, &b, (SrcRoute::Tf32FromFp32, fidelity)),
                         BUDGET,
                         BlockStream::Fixed(c.block),
                         c.reuse,
@@ -980,10 +975,7 @@ fn prefill_map() {
                 );
                 let (a, a_dec) = operand(&mut s, fa, false, &av, m, k);
                 let (b, b_dec) = operand(&mut s, fb, true, &bv, k, n);
-                let Some(q) = s
-                    .block_question_of((&a, false), (&b, false), fidelity)
-                    .unwrap()
-                else {
+                let Some(q) = s.block_question_of(&a, &b, fidelity).unwrap() else {
                     println!("MAP {what}: not a blocked product");
                     continue;
                 };
@@ -1002,10 +994,7 @@ fn prefill_map() {
 
                 let time = |s: &mut Card, c: BlockChoice, copies: usize| {
                     s.time_product(
-                        (&a, false),
-                        (&b, false),
-                        SrcRoute::Tf32FromFp32,
-                        fidelity,
+                        Product::new(&a, &b, (SrcRoute::Tf32FromFp32, fidelity)),
                         BUDGET,
                         BlockStream::Fixed(c.block),
                         c.reuse,

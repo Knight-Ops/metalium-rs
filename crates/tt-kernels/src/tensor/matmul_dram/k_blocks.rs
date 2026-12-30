@@ -44,11 +44,8 @@ pub(in crate::tensor) fn packed_k_block(
             matmul::k_block_kernel(
                 &layout,
                 r,
-                route,
-                fidelity,
-                false,
-                matmul::LiveRows::All,
-                matmul::Out::Fp32,
+                matmul::Arithmetic { route, fidelity },
+                matmul::KernelForm::PLAIN,
             )
             .iter()
             .all(|p| {
@@ -111,11 +108,8 @@ pub(super) fn stream_chunk_fits(
         matmul::k_block_kernel(
             &l,
             r,
-            route,
-            fidelity,
-            false,
-            matmul::LiveRows::All,
-            matmul::Out::Fp32,
+            matmul::Arithmetic { route, fidelity },
+            matmul::KernelForm::PLAIN,
         )
         .iter()
         .all(|p| {
@@ -134,11 +128,8 @@ pub(crate) fn k_block_size(mut kc: usize, route: SrcRoute, fidelity: Fidelity) -
                 matmul::k_block_kernel(
                     &layout,
                     r,
-                    route,
-                    fidelity,
-                    false,
-                    matmul::LiveRows::All,
-                    matmul::Out::Fp32,
+                    matmul::Arithmetic { route, fidelity },
+                    matmul::KernelForm::PLAIN,
                 )
                 .iter()
                 .all(|p| {

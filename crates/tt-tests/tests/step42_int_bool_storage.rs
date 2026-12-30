@@ -156,15 +156,7 @@ fn ops_that_compute_in_fp32_refuse_integers_and_booleans() {
         };
         refused(s.eltwise(not, &f, None).map(|_| ()), "!x of FP32");
         refused(s.eltwise(not, &i, None).map(|_| ()), "!x of an I32");
-        let mm = s.matmul_dram(
-            &i,
-            false,
-            &f,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            1 << 40,
-        );
+        let mm = s.matmul_dram(&i, &f, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40);
         refused(mm.map(|_| ()), "a matmul of integers");
         refused(s.sum_rows(&i).map(|_| ()), "a column sum of integers");
         refused(

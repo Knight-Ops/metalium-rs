@@ -31,6 +31,7 @@ use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Layout, Routed, TensorError}
 use tt_models::moe::{
     routed_experts_swiglu, set_grouped_rows, DenseExperts, ExpertLayout, Routing,
 };
+use tt_tests::kept::runs_again;
 use tt_ttsim::fork_scope;
 
 #[cfg(not(feature = "silicon"))]
@@ -224,8 +225,8 @@ fn check_session_case(
             tt_kernels::tensor::probe_bf16_result(tt_kernels::matmul::Out::Bf16AsFp32);
         }
         probe_moe_fused(probe.0, probe.1);
-        let d_fused = s
-            .moe_grouped_fused(
+        let d_fused = runs_again(s, "the experts", |s| {
+            s.moe_grouped_fused(
                 &x,
                 &page_rows,
                 &wp,
@@ -238,13 +239,16 @@ fn check_session_case(
                 c.h_elem,
                 skip,
             )
-            .unwrap();
+            .unwrap()
+        });
         probe_moe_fused(false, false);
         #[cfg(not(feature = "silicon"))]
         if c.h_elem == Elem::BF16 {
             tt_kernels::tensor::probe_bf16_result(tt_kernels::matmul::Out::Bf16);
         }
-        let y_fused = s.combine_dense(&d_fused, &pages.slot_of).unwrap();
+        let y_fused = runs_again(s, "their pages summed", |s| {
+            s.combine_dense(&d_fused, &pages.slot_of).unwrap()
+        });
         let got_out = s.download(&y_fused).unwrap();
 
         // --- Unfused oracle ---

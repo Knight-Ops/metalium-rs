@@ -161,15 +161,7 @@ fn mm<T: tt_device::Transport>(
     a: &DramTensor,
     b: &DramTensor,
 ) -> Result<DramTensor, TensorError> {
-    s.matmul_dram(
-        a,
-        false,
-        b,
-        false,
-        SrcRoute::Tf32FromFp32,
-        Fidelity::HiFi4,
-        BUDGET,
-    )
+    s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
 }
 
 /// Slots a channel that `tiles` tiles take.

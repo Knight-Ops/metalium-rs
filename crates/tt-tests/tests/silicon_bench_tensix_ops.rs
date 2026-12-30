@@ -225,11 +225,8 @@ fn k_block_matmul_baselines() {
             let product = |s: &mut tt_kernels::session::Session<tt_kmd::Kmd>| {
                 s.matmul_dram(
                     &a,
-                    false,
                     &b,
-                    false,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                     tt_tests::harness::BUDGET * 80,
                 )
                 .unwrap()

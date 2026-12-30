@@ -13,6 +13,7 @@
 
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{Block, BlockMove};
 use tt_tests::backend::GATE_TILE;
 use tt_tests::harness::BUDGET;
@@ -133,7 +134,12 @@ fn a_batched_matmul_over_head_blocks_is_each_heads_product() {
                 .upload(&block(&k, width, ba.at, [seq, dk]), seq, dk)
                 .unwrap();
             let want = s
-                .matmul_dram(&a, false, &b, true, ROUTE, Fidelity::HiFi4, BUDGET)
+                .matmul_dram(
+                    &a,
+                    Operand::transposed(&b),
+                    (ROUTE, Fidelity::HiFi4),
+                    BUDGET,
+                )
                 .unwrap();
             let want = s.download(&want).unwrap();
             assert_bits(
@@ -178,7 +184,7 @@ fn a_batched_matmul_over_head_blocks_is_each_heads_product() {
                 .upload(&block(&k, width, bv.at, [seq, dk]), seq, dk)
                 .unwrap();
             let want = s
-                .matmul_dram(&p, false, &v, false, ROUTE, Fidelity::HiFi4, BUDGET)
+                .matmul_dram(&p, &v, (ROUTE, Fidelity::HiFi4), BUDGET)
                 .unwrap();
             let want = s.download(&want).unwrap();
             assert_bits(
@@ -256,7 +262,7 @@ fn ragged_blocks_only_at_the_edge() {
             .upload(&block(&a, cols, [0, 32], [rows, 64]), rows, 64)
             .unwrap();
         let want = s
-            .matmul_dram(&ha, false, &db, false, ROUTE, Fidelity::HiFi4, BUDGET)
+            .matmul_dram(&ha, &db, (ROUTE, Fidelity::HiFi4), BUDGET)
             .unwrap();
         assert_bits(
             &s.download(&got).unwrap(),

@@ -14,6 +14,7 @@ pub mod flash_oracle;
 pub mod fma_edges;
 pub mod grouped;
 pub mod harness;
+pub mod kept;
 pub mod layer_screen;
 pub mod matrix_unit;
 pub mod mnist;

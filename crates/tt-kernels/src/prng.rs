@@ -34,8 +34,8 @@
 //! `step140_prng_model`, which the statistical gate watches fail). So:
 //!
 //! 1. one tile is one program run seeded by the host: `seed32 =
-//!    splitmix64(splitmix64(base ^ role) + tile * golden)` (high half), so a
-//!    tile's bits depend on `(base, role, tile)` only -- not on which core runs
+//!    splitmix64(splitmix64(base ^ stream) + tile * golden)` (high half), so a
+//!    tile's bits depend on `(base, stream, tile)` only -- not on which core runs
 //!    it, how many cores there are, the run decomposition or the card;
 //! 2. each of the 32 store slots reads the PRNG [`READS_PER_GROUP`] = 33 times
 //!    and keeps the last (33 is odd, so no two of the 1024 words of a tile come
@@ -61,7 +61,8 @@ use tt_isa::isa::generated::encode;
 use tt_isa::isa::Instruction;
 use tt_isa::numerics::stochastic::advance;
 
-use crate::code::Loop;
+use crate::code::{Code, Programs};
+use crate::memo::KeptPrograms;
 use crate::session::Session;
 use crate::sfpu::kernel::{plan_layout, roles_code, Layout, Operands, OUT_ROW};
 use crate::sfpu::{Format, LReg, Program};
@@ -116,11 +117,11 @@ pub const fn splitmix64(x: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// The PRNG seed of tile `tile` of the draw `(base, role)`. Never the
+/// The PRNG seed of tile `tile` of the draw `(base, stream)`. Never the
 /// absorbing all-ones state.
-pub const fn tile_seed(base: u64, tile: u64, role: u32) -> u32 {
-    let stream = splitmix64(base ^ ((role as u64) << 32 | 0x5EED));
-    let mixed = splitmix64(stream.wrapping_add(tile.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+pub const fn tile_seed(base: u64, tile: u64, stream: Stream) -> u32 {
+    let of_stream = splitmix64(base ^ ((stream as u64) << 32 | 0x5EED));
+    let mixed = splitmix64(of_stream.wrapping_add(tile.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
     let seed = (mixed >> 32) as u32;
     if seed == u32::MAX {
         mixed as u32 ^ 0x5EED_5EED
@@ -212,7 +213,7 @@ pub fn tile_units(seed: u32, target: Target) -> Vec<u32> {
 }
 
 /// What a draw's tile kernel stores.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Output {
     /// F32 uniforms, `k 2^-23`.
     Unit,
@@ -263,42 +264,42 @@ pub fn math(output: Output) -> crate::code::Code {
 
 const _: () = assert!(RIGHT[5] == RIGHT[2]);
 
-/// A seeded kernel's role programs and block repeats, as `Step::Kernel` holds them.
-pub type SeededRoles = (Arc<[Vec<Instruction>; 3]>, Arc<[Vec<Loop>; 3]>);
-
-/// The kernel's role programs for one tile, before a seed is added.
+/// The kernel of one tile, before a seed is added.
 pub struct Kernel {
     pub layout: Layout,
-    roles: [Vec<Instruction>; 3],
-    loops: [Vec<Loop>; 3],
+    programs: Programs,
 }
 
 impl Kernel {
-    pub fn new(output: Output) -> Result<Kernel, TensorError> {
-        let layout =
-            plan_layout(1, Operands::Unary).map_err(|e| TensorError::Shape(e.to_string()))?;
-        let (roles, loops) = roles_code(&layout, Operands::Unary, &math(output));
-        Ok(Kernel {
-            layout,
-            roles,
-            loops,
+    pub fn new(output: Output) -> Result<Arc<Kernel>, TensorError> {
+        static KEPT: KeptPrograms<Output, Arc<Kernel>> = KeptPrograms::new("random programs");
+        KEPT.get_or_try_build(output, (), |keep, &output, ()| {
+            let layout =
+                plan_layout(1, Operands::Unary).map_err(|e| TensorError::Shape(e.to_string()))?;
+            let programs = keep.programs(roles_code(&layout, Operands::Unary, &math(output)));
+            Ok(Arc::new(Kernel { layout, programs }))
         })
     }
 
-    /// The roles with a seed directive at the head of the math role: the
+    /// The programs with a seed directive at the head of the math role: the
     /// firmware restarts the PRNG from `seed` before pushing the rest. The two
     /// directive words are carried as NOPs in the host's instruction list
     /// (`Instruction::new` with `NOP`'s definition) and are never pushed.
-    pub fn seeded(&self, seed: u32) -> SeededRoles {
-        let directive = seed_program(seed);
-        let words = directive.len() as u32;
-        let mut roles = self.roles.clone();
-        roles[1].splice(0..0, directive);
-        let mut loops = self.loops.clone();
-        for l in &mut loops[1] {
-            l.start += words;
-        }
-        (Arc::new(roles), Arc::new(loops))
+    ///
+    /// Every tile of every draw has a seed of its own, which comes back only where a draw is
+    /// repeated from the same base: only the math role is made anew, and few are kept.
+    pub fn seeded(&self, output: Output, seed: u32) -> Programs {
+        const MOST: usize = 256;
+        static KEPT: KeptPrograms<(Output, u32), Programs> =
+            KeptPrograms::bounded("seeded random programs", MOST);
+        KEPT.get_or_build(
+            (output, seed),
+            &self.programs,
+            |keep, &(_, seed), unseeded| {
+                let head = Code::plain(seed_program(seed).to_vec());
+                keep.with_math(unseeded, head.then(unseeded.code(1)))
+            },
+        )
     }
 }
 
@@ -309,15 +310,22 @@ pub fn seed_program(seed: u32) -> [Instruction; 2] {
     seed_directive(seed).map(|w| Instruction::new(w, nop.def()))
 }
 
-/// Distinct draws of one `(base)`: each role is an independent tile stream.
+/// What a tile is drawn for. Each is a stream of its own ([`tile_seed`]), so that two draws of one
+/// `base` share no bits.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Stream {
+    Unit = 0,
+    Uniform = 1,
+    Bernoulli = 2,
+    NormalRadius = 3,
+    NormalAngle = 4,
+    IntRange = 5,
+    IntWord = 6,
+}
+
+/// [`Stream::Unit`] by the name `burn-tt`'s `server/buffers/transfer.rs` has for it.
 pub mod role {
-    pub const UNIT: u32 = 0;
-    pub const UNIFORM: u32 = 1;
-    pub const BERNOULLI: u32 = 2;
-    pub const NORMAL_RADIUS: u32 = 3;
-    pub const NORMAL_ANGLE: u32 = 4;
-    pub const INT_RANGE: u32 = 5;
-    pub const INT_WORD: u32 = 6;
+    pub const UNIT: super::Stream = super::Stream::Unit;
 }
 
 /// The largest range an integer `Uniform(lo, hi)` takes: the multiply-shift is
@@ -340,14 +348,14 @@ impl<T: Transport> Session<T> {
     }
 
     /// A `[rows, cols]` tensor of tile kernel output: tile `t` (row-major tile
-    /// order) is seeded `tile_seed(base, t, role)`. Edge-tile padding holds
+    /// order) is seeded `tile_seed(base, t, stream)`. Edge-tile padding holds
     /// random words ([`Pad::Undefined`]).
     pub fn random_tiles(
         &mut self,
         dims: [usize; 2],
         output: Output,
         base: u64,
-        role: u32,
+        stream: Stream,
     ) -> Result<DramTensor, TensorError> {
         if dims[0] == 0 || dims[1] == 0 {
             return Err(TensorError::Shape(format!(
@@ -376,7 +384,7 @@ impl<T: Transport> Session<T> {
         let layout = &kernel.layout;
         let mut jobs = Vec::with_capacity(rt * ct);
         for tile in 0..rt * ct {
-            let (roles, loops) = kernel.seeded(tile_seed(base, tile as u64, role));
+            let programs = kernel.seeded(output, tile_seed(base, tile as u64, stream));
             // The kernel unpacks an A tile it does not use: gather the (still
             // unwritten) output tile, so the streaming credits stay balanced.
             let gather = vec![
@@ -412,13 +420,7 @@ impl<T: Transport> Session<T> {
                     what: "random gather",
                     entries: gather,
                 },
-                Step::Kernel {
-                    roles,
-                    init: layout.init.clone(),
-                    mop: Box::new([None; 3]),
-                    loops,
-                    half: None,
-                },
+                Step::kernel(programs, layout.init.clone(), None),
                 Step::List {
                     what: "random scatter",
                     entries: scatter,
@@ -469,7 +471,7 @@ impl<T: Transport> Session<T> {
                 "uniform [{lo}, {hi}) is not a finite, nonempty interval"
             )));
         }
-        let u = self.random_tiles(dims, Output::Unit, base, role::UNIFORM)?;
+        let u = self.random_tiles(dims, Output::Unit, base, Stream::Uniform)?;
         let t = self.random_step(kind::MUL_SCALAR, scale, u, None)?;
         let w = self.random_step(kind::ADD_SCALAR, lo, t, None)?;
         self.random_step(kind_sfpu::CLAMP_MAX, next_down(hi), w, None)
@@ -491,7 +493,7 @@ impl<T: Transport> Session<T> {
                 "Bernoulli probability {p} is not in [0, 1]"
             )));
         }
-        let u = self.random_tiles(dims, Output::Unit, base, role::BERNOULLI)?;
+        let u = self.random_tiles(dims, Output::Unit, base, Stream::Bernoulli)?;
         let mask = self.random_step(kind_sfpu::LT_S, p, u, None)?;
         self.random_step(
             if as_int {
@@ -523,13 +525,13 @@ impl<T: Transport> Session<T> {
                 "normal(mean {mean}, std {std}) needs finite mean and std >= 0"
             )));
         }
-        let u1 = self.random_tiles(dims, Output::Unit, base, role::NORMAL_RADIUS)?;
+        let u1 = self.random_tiles(dims, Output::Unit, base, Stream::NormalRadius)?;
         let neg = self.random_step(kind::MUL_SCALAR, -1.0, u1, None)?;
         let x = self.random_step(kind::ADD_SCALAR, 1.0, neg, None)?;
         let l = self.random_step(kind_sfpu::LOG, 0.0, x, None)?;
         let r2 = self.random_step(kind::MUL_SCALAR, -2.0, l, None)?;
         let radius = self.random_step(kind_sfpu::SQRT, 0.0, r2, None)?;
-        let u2 = self.random_tiles(dims, Output::Unit, base, role::NORMAL_ANGLE)?;
+        let u2 = self.random_tiles(dims, Output::Unit, base, Stream::NormalAngle)?;
         let theta = self.random_step(kind::MUL_SCALAR, TWO_PI, u2, None)?;
         let c = self.random_step(kind_sfpu::COS, 0.0, theta, None)?;
         let z = self.eltwise(
@@ -580,7 +582,7 @@ impl<T: Transport> Session<T> {
                 "integer uniform [{lo}, {hi}): a range of {range} outside 1..={INT_RANGE_MAX}"
             )));
         }
-        let u = self.random_tiles(dims, Output::Unit, base, role::INT_RANGE)?;
+        let u = self.random_tiles(dims, Output::Unit, base, Stream::IntRange)?;
         let scaled = self.random_step(crate::kind::MUL_SCALAR, range as f32, u, None)?;
         let floor = self.random_step(kind_sfpu::F32_TO_I32, 0.0, scaled, None)?;
         self.random_step(kind_sfpu::INT_ADD_S, f32::from_bits(lo as u32), floor, None)
@@ -593,7 +595,7 @@ impl<T: Transport> Session<T> {
         dims: [usize; 2],
         base: u64,
     ) -> Result<DramTensor, TensorError> {
-        self.random_tiles(dims, Output::Word, base, role::INT_WORD)
+        self.random_tiles(dims, Output::Word, base, Stream::IntWord)
     }
 }
 
@@ -698,11 +700,11 @@ mod tests {
             .collect();
         assert_eq!(all.len(), 1024);
         assert!(all.iter().all(|&i| i < 1024));
-        let s = tile_seed(1, 2, 3);
-        assert_ne!(s, tile_seed(2, 2, 3));
-        assert_ne!(s, tile_seed(1, 3, 3));
-        assert_ne!(s, tile_seed(1, 2, 4));
-        assert_ne!(tile_seed(0, 0, 0), u32::MAX);
+        let s = tile_seed(1, 2, Stream::NormalRadius);
+        assert_ne!(s, tile_seed(2, 2, Stream::NormalRadius));
+        assert_ne!(s, tile_seed(1, 3, Stream::NormalRadius));
+        assert_ne!(s, tile_seed(1, 2, Stream::NormalAngle));
+        assert_ne!(tile_seed(0, 0, Stream::Unit), u32::MAX);
         // splitmix64's published first output for seed 0.
         assert_eq!(splitmix64(0), 0xe220_a839_7b1d_cdaf);
     }
@@ -710,13 +712,15 @@ mod tests {
     #[test]
     fn the_seed_directive_heads_only_the_math_role() {
         let k = Kernel::new(Output::Unit).unwrap();
-        let (roles, loops) = k.seeded(0xabcd_1234);
+        let seeded = k.seeded(Output::Unit, 0xabcd_1234);
+        let (roles, loops) = (seeded.roles(), seeded.loops());
+        let (plain, plain_loops) = (k.programs.roles(), k.programs.loops());
         assert_eq!(roles[1][0].word(), tt_isa::dataflow::SEED_DIRECTIVE);
         assert_eq!(roles[1][1].word(), 0xabcd_1234);
-        assert_eq!(roles[0], k.roles[0]);
-        assert_eq!(roles[2], k.roles[2]);
-        assert_eq!(roles[1].len(), k.roles[1].len() + 2);
-        for (a, b) in loops[1].iter().zip(&k.loops[1]) {
+        assert_eq!(roles[0], plain[0]);
+        assert_eq!(roles[2], plain[2]);
+        assert_eq!(roles[1].len(), plain[1].len() + 2);
+        for (a, b) in loops[1].iter().zip(&plain_loops[1]) {
             assert_eq!(a.start, b.start + 2);
         }
         let stored = crate::code::Code {

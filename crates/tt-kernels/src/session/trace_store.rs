@@ -6,6 +6,7 @@ use super::barrier_wait::unit_barriers;
 use super::profiling::op_stamps;
 use super::stream_store::PendingStore;
 use super::Session;
+use crate::parallel;
 use crate::tensor::{self, TensorError};
 use crate::trace::{self, TraceError, TraceId};
 
@@ -205,7 +206,8 @@ impl<T: Transport> Session<T> {
         let calls: Vec<trace::CallIndex> = units.iter().map(trace::CallIndex::of).collect();
         // Each op's alone, so in parallel.
         if !park {
-            let stamps = crate::barriers::parallel_map(&ops, |op| {
+            let threads = parallel::threads_for(ops.len(), parallel::OPS_A_THREAD);
+            let stamps = parallel::par_map(&ops, threads, |op| {
                 let mut most = [0u32; crate::profile_mode::DETAILS];
                 let mut over = [0u32; crate::profile_mode::DETAILS];
                 for ((uc, calls), range) in units.iter().zip(&calls).zip(&op.entries) {

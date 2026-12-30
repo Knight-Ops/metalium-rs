@@ -76,15 +76,7 @@ fn forward<T: tt_device::Transport>(
     z: &DramTensor,
 ) -> Result<(DramTensor, DramTensor), TensorError> {
     let mm = |s: &mut Session<T>, a: &DramTensor, b: &DramTensor| {
-        s.matmul_dram(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            1 << 40,
-        )
+        s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
     };
     let ew = |s: &mut Session<T>, kind, scalar, a: &DramTensor, b: Option<&DramTensor>| {
         s.eltwise(

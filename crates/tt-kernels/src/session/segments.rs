@@ -1,10 +1,7 @@
 //! Cutting an op's steps into the segments a unit's command queues take ([`Segment`]).
 
-use std::sync::Arc;
-
-use tt_isa::isa::Instruction;
-
 use super::linking::{admitted, execution_groups, Item};
+use crate::code::Programs;
 use crate::runtime;
 use crate::tensor::{Step, TensorError};
 
@@ -24,31 +21,41 @@ pub(super) struct Segment {
     /// `KERNEL_WAIT` entries: each one's index into `entries`, and the index
     /// into `kernels` of the launch it waits for (in the same list).
     pub(super) waits: Vec<(usize, usize)>,
-    /// The programs of each `KERNEL` entry, in order.
-    pub(super) kernel_roles: Vec<Arc<[Vec<Instruction>; 3]>>,
-    /// Each kernel's block repeats, beside its roles: stored with its
-    /// programs (`crate::code::Code::stored`).
-    pub(super) kernel_loops: Vec<Arc<[Vec<crate::code::Loop>; 3]>>,
+    /// The programs of each `KERNEL` entry, in order. In a list of fixed-slot kernels they are all
+    /// the same words.
+    pub(super) programs: Vec<Programs>,
     /// Do its kernels run resident programs (`crate::program_cache`), each
     /// entry naming its own? Otherwise they all run the one program set the
-    /// host stages in the fixed slots, `roles`.
+    /// host stages in the fixed slots.
     pub(super) resident: bool,
     /// Bytes of the distinct programs its kernels name, resident.
     pub(super) resident_bytes: u64,
-    pub(super) roles: Option<Arc<[Vec<Instruction>; 3]>>,
     /// The semaphores those programs use, initialised as their kernel's setup
     /// would (`matmul::MatmulSemaphores::init`).
     pub(super) init: Vec<runtime::SemaphoreInit>,
     /// Its kernels' MOP configurations: one descriptor serves the list, so
     /// every kernel in it has the same (`tensor::Step::Kernel::mop`).
     pub(super) mop: [Option<tt_isa::frontend::mop::MopConfig>; 3],
-    /// The block repeats of the programs a list of fixed-slot kernels shares
-    /// (resident lists' kernels each carry their own, `kernel_loops`).
-    pub(super) loops: Arc<[Vec<crate::code::Loop>; 3]>,
     /// How many of the op's steps it covers, for [`Session::steps_per_tile`].
     ///
     /// [`Session::steps_per_tile`]: super::Session::steps_per_tile
     pub(super) steps: u64,
+}
+
+impl Segment {
+    /// The kernel its lists' descriptors are written for: its first `KERNEL` entry's roles, with the
+    /// last one's block repeats (a resident entry names its own program, repeats and all).
+    pub(super) fn kernel(&self) -> Option<runtime::Kernel<'_>> {
+        let [unpack, math, pack] = self.programs.first()?.roles();
+        let [a, b, c] = self.programs.last()?.loops();
+        let schedule = runtime::Schedule::Concurrent(&self.init);
+        Some(runtime::Kernel {
+            restores_semaphores: true,
+            mop: self.mop,
+            loops: [a, b, c],
+            ..runtime::Kernel::new([unpack, math, pack], schedule)
+        })
+    }
 }
 
 /// Standalone transfers and control kernels, ordered on B's command queue.
@@ -65,19 +72,17 @@ pub(super) fn control_segments(steps: Vec<Step>) -> Vec<Segment> {
                 }
             }
             Step::Kernel {
-                roles,
+                programs,
                 init,
                 mop,
-                loops,
                 ..
             } => {
                 add_kernel(
                     &mut cur,
                     &mut out,
-                    roles,
+                    programs,
                     init,
                     *mop,
-                    loops,
                     tt_isa::dm::op::KERNEL,
                 );
                 after_list = false;
@@ -523,8 +528,9 @@ pub(super) fn streaming_segments(
     for item in execution_groups(steps, cache) {
         let blocks = match item {
             Item::Group(blocks) => blocks,
-            Item::Step(Step::Kernel { roles, .. }) => {
-                let reason = match roles
+            Item::Step(Step::Kernel { programs, .. }) => {
+                let reason = match programs
+                    .roles()
                     .iter()
                     .map(Vec::len)
                     .find(|&words| words > 0 && !admitted(words, cache))
@@ -603,9 +609,7 @@ pub(super) fn streaming_segments(
             last_what = block.scatter.0;
             segment.init = block.init;
             segment.mop = block.mop;
-            segment.loops = block.loops.clone();
-            segment.kernel_roles.push(block.roles);
-            segment.kernel_loops.push(block.loops);
+            segment.programs.push(block.programs);
             // Before this batch's gather reuses its slot, the batch that last
             // used the slot must be packed: whatever L1 T2 wrote, it has
             // stopped. The staging layout keeps a gather off the outputs of
@@ -650,7 +654,6 @@ pub(super) fn streaming_segments(
             output.credit(Action::Wait),
             output.credit(Action::Pop),
         );
-        segment.roles = segment.kernel_roles.first().cloned();
         segment.kernels.push(1);
         segment.waits.push((reader.len() + 1, 0));
         reader.push([op::KERNEL_WAIT, 0, 0, 0, 0, 0, 0, 0]);
@@ -725,27 +728,27 @@ fn add_list(
 fn add_kernel(
     cur: &mut Segment,
     out: &mut Vec<Segment>,
-    roles: Arc<[Vec<Instruction>; 3]>,
+    programs: Programs,
     init: Vec<runtime::SemaphoreInit>,
     mop: [Option<tt_isa::frontend::mop::MopConfig>; 3],
-    loops: Arc<[Vec<crate::code::Loop>; 3]>,
     op_code: u32,
 ) {
     use tt_isa::dm::LIST_MAX;
+    let roles = programs.roles();
     let resident = roles
         .iter()
         .all(|p| p.is_empty() || crate::program_cache::admitted(p.len()));
     let bytes: u64 = roles.iter().map(|p| p.len() as u64 * 4).sum();
-    let seen = cur.kernel_roles.iter().any(|r| Arc::ptr_eq(r, &roles));
+    let seen = cur.programs.iter().any(|p| p.id() == programs.id());
     let same_init = cur.init.is_empty() || cur.init == init;
     let fits = if resident {
         (cur.kernels.is_empty() || cur.resident)
             && (seen || cur.resident_bytes + bytes <= tt_isa::l1::PROGRAM_CACHE.len())
     } else {
         (cur.kernels.is_empty() || !cur.resident)
-            && cur.roles.as_ref().is_none_or(|r| {
-                Arc::ptr_eq(r, &roles)
-                    || r.iter().zip(roles.iter()).all(|(a, b)| {
+            && cur.programs.last().is_none_or(|p| {
+                p.id() == programs.id()
+                    || p.roles().iter().zip(roles.iter()).all(|(a, b)| {
                         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.word() == y.word())
                     })
             })
@@ -753,22 +756,23 @@ fn add_kernel(
     let same_mop = cur.kernels.is_empty() || cur.mop == mop;
     // Resident programs carry their loops; fixed-slot kernels share one
     // program, so one table.
-    let same_loops = resident || cur.kernels.is_empty() || cur.loops == loops;
+    let same_loops = resident
+        || cur
+            .programs
+            .last()
+            .is_none_or(|p| p.loops() == programs.loops());
     if !same_init || !same_mop || !same_loops || !fits || cur.entries.len() == LIST_MAX as usize {
         close_segment(cur, out);
     }
     cur.mop = mop;
-    cur.loops = loops.clone();
     cur.resident = resident;
     if resident && !seen {
         cur.resident_bytes += bytes;
     }
-    cur.kernel_roles.push(roles.clone());
-    cur.kernel_loops.push(loops);
+    cur.programs.push(programs);
     if cur.what.is_empty() {
         cur.what = "matmul";
     }
-    cur.roles = Some(roles);
     cur.init = init;
     cur.kernels.push(cur.entries.len());
     cur.entries.push([op_code, 0, 0, 0, 0, 0, 0, 0]);

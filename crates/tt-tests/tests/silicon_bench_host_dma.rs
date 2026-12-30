@@ -291,11 +291,8 @@ fn streamed_steps() {
                         let y = s
                             .matmul_dram(
                                 &xt,
-                                false,
                                 &w,
-                                false,
-                                SrcRoute::Tf32FromFp32,
-                                Fidelity::HiFi4,
+                                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                                 1 << 30,
                             )
                             .unwrap();

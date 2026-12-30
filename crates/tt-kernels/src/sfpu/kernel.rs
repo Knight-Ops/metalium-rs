@@ -207,7 +207,39 @@ pub struct Layout {
     pub init: Vec<SemaphoreInit>,
 }
 
+/// Where a [`Layout`] is, as a part of a key.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LayoutKey {
+    tiles: usize,
+    slots: [Option<u64>; 4],
+    b_once: bool,
+    b_per: Option<usize>,
+    sems: SfpuSemaphores,
+}
+
 impl Layout {
+    /// What of it a run's programs name: all but how its semaphores start.
+    pub(crate) fn key(&self) -> LayoutKey {
+        let &Layout {
+            tiles,
+            a_at,
+            b_at,
+            b_once,
+            b_per,
+            c_at,
+            out_at,
+            sems,
+            init: _,
+        } = self;
+        LayoutKey {
+            tiles,
+            slots: [Some(a_at), b_at, c_at, Some(out_at)],
+            b_once,
+            b_per,
+            sems,
+        }
+    }
+
     /// This layout with every slot `by` bytes on, its semaphores where they
     /// were: the second half of a double-buffered pair.
     pub fn shifted(&self, by: u64) -> Layout {

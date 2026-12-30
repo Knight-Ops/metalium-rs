@@ -22,8 +22,6 @@
 //! coprocessor's own conversions stay available as measurement variants
 //! ([`Narrowing::Rounded`], [`Narrowing::RawPacker`], [`Widening::SrcRaw`]) so
 //! the probe can record what they do.
-use std::sync::Arc;
-
 use tt_device::Transport;
 use tt_isa::{
     backend::{self, Before, ConfigWords},
@@ -36,8 +34,14 @@ use tt_isa::{
 
 use crate::{
     bf16::Bf16Tensor,
+    code::Programs,
     datapath,
-    sfpu::{kernel, Cond, Format, LReg, Program},
+    matmul::{late_math, LateMath},
+    memo::KeptPrograms,
+    sfpu::{
+        kernel::{self, LayoutKey},
+        Cond, Format, LReg, Program,
+    },
     tensor::{
         DramAlloc, DramTensor, Elem, Job, Pad, Placement, Result, Step, TensorError, TransferBatch,
         Work,
@@ -92,7 +96,7 @@ impl Fp16Tensor {
 }
 
 /// How F32 becomes FP16.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Narrowing {
     /// Exact binary16 by SFPU integer arithmetic and a halfword compaction.
     /// The shipped path.
@@ -106,7 +110,7 @@ pub enum Narrowing {
 }
 
 /// How FP16 becomes F32.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Widening {
     /// Exact binary16 by halfword expansion and SFPU integer arithmetic.
     /// The shipped path.
@@ -311,17 +315,17 @@ pub fn widen() -> Vec<Instruction> {
     p.finish()
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
 enum Mode {
     Narrow(Narrowing),
     Widen(Widening),
 }
 
-fn roles(layout: &kernel::Layout, mode: Mode) -> [Vec<Instruction>; 3] {
+fn roles(layout: &kernel::Layout, mode: Mode, late: LateMath) -> [Vec<Instruction>; 3] {
     let s = layout.sems;
     let mut unpack = datapath::thread_config();
     unpack.extend(datapath::clear_unpacker0_adcs());
-    let mut math = crate::matmul::conversion_math(mode != Mode::Widen(Widening::SrcRaw));
+    let mut math = crate::matmul::conversion_math(mode != Mode::Widen(Widening::SrcRaw), late);
     if mode == Mode::Widen(Widening::SrcRaw) {
         // Eight 128-datum chunks through SrcA and MOVA2D, as BF16 does.
         unpack = datapath::src_thread_config();
@@ -414,7 +418,12 @@ fn roles(layout: &kernel::Layout, mode: Mode) -> [Vec<Instruction>; 3] {
 fn jobs(input: &Placement, output: &Placement, mode: Mode) -> Result<Vec<Job>> {
     let layout = kernel::plan_layout(1, kernel::Operands::Unary)
         .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let roles = Arc::new(roles(&layout, mode));
+    static KEPT: KeptPrograms<(LayoutKey, Mode, LateMath), Programs> =
+        KeptPrograms::new("FP16 conversion programs");
+    let key = (layout.key(), mode, late_math());
+    let programs = KEPT.get_or_build(key, &layout, |keep, &(_, mode, late), layout| {
+        keep.plain(roles(layout, mode, late))
+    });
     let (a, out) = (layout.a_at, layout.out_at);
     let halfwords = |src: u64, dst: u64, src_stride: u32, dst_stride: u32| {
         [
@@ -470,13 +479,7 @@ fn jobs(input: &Placement, output: &Placement, mode: Mode) -> Result<Vec<Job>> {
                     what: "FP16 gather",
                     entries: gather,
                 },
-                Step::Kernel {
-                    roles: roles.clone(),
-                    init: layout.init.clone(),
-                    mop: Box::new([None; 3]),
-                    loops: Default::default(),
-                    half: None,
-                },
+                Step::kernel(programs.clone(), layout.init.clone(), None),
                 Step::List {
                     what: "FP16 scatter",
                     entries: scatter,
@@ -736,7 +739,7 @@ mod tests {
             Mode::Narrow(Narrowing::RawPacker),
             Mode::Widen(Widening::Integer),
         ] {
-            assert!(!roles(&layout, mode)[1].contains(&clear));
+            assert!(!roles(&layout, mode, Default::default())[1].contains(&clear));
         }
     }
 

@@ -72,6 +72,30 @@ re-blessed with `TT_BLESS=1 cargo test -p tt-kernels golden`; look at the full d
 first. Every SFPU program, and what the interpreter makes it compute over special values, is pinned the same way as
 hashes (`sfpu_programs.txt`), a line an operation; it has no dump.
 
+### An op keeps its programs
+
+A kernel's programs are a `Programs` (`crates/tt-kernels/src/code.rs`), and only a `KeptPrograms`
+(`crates/tt-kernels/src/memo.rs`) makes one: a `static` in the op's builder, from what decides the programs to the
+programs. The session encodes, checks and hashes each `Programs` once, so an op that made them anew on every call would
+pay for that on every call.
+
+- **The key holds everything the builder reads**: tiles, rows, formats, route, fidelity, the slots and semaphores of
+  its layout (`Layout::key`), and each probe or setting of the op's own. The arena's end, the Matrix Unit's settings and
+  the SFPU's probes are in every key already.
+- **The builder is a function of the key**, not a closure: what the key lacks does not compile. Two things can still get
+  past it. `derived` is for what the caller worked out from the key and has at hand (a planned layout), nothing else.
+  A `static` the builder loads is read by the caller instead and passed in the key. The crate's unit tests build again
+  on a hit and refuse programs other than the kept ones.
+- **A number the caller may change on every call** (a scale, an epsilon, a clip's bound) is a `Scalar`, a part of its
+  own in the key and among the builder's arguments. Leave it out where the programs do not hold it.
+- **What varies by job stays out of the programs**: an address in GDDR belongs in B's and NC's lists.
+- **The op's gate says so**: `tt_tests::kept::runs_again` runs it twice and refuses programs built again for the second
+  run, whatever the op (`session::rebuilt_programs` counts them where a program is encoded). An op of simple operands
+  is a line of `step485_kept_programs`.
+
+A cache starts again from empty past `memo::MOST` entries; `KeptPrograms::bounded` is for keys that do not come back
+(a random tile's seed). A test's hand-made kernel is `Programs::once`, which only a unit test can name.
+
 ### Hazards belong in the API
 
 Violating one of these is not an error you can catch: the card hangs, or the bits are wrong. The existing API makes

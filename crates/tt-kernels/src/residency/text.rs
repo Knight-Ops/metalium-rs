@@ -11,9 +11,7 @@ use super::{Graph, Op, Rows, Tensor, Use};
 ///
 /// [`Plan::make_rows`]: super::Plan::make_rows
 pub(super) fn graphs_dir() -> Option<&'static std::path::PathBuf> {
-    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| std::env::var_os("TT_PROBE_RESIDENCY_GRAPHS").map(Into::into))
-        .as_ref()
+    crate::config::process().residency_graphs.as_ref()
 }
 
 fn rows_text(rows: Rows) -> String {

@@ -1,4 +1,4 @@
-use super::raw_kernels::{build_raw_kernels, decay_masks_code, prep_g_beta_code, G_SCAN_ROW};
+use super::raw_kernels::{decay_masks_code, prep_g_beta_code, raw_kernels, G_SCAN_ROW};
 use super::*;
 use crate::sfpu::interp::Vector;
 
@@ -118,11 +118,11 @@ fn prep_g_beta_and_decay_masks_match_host_formula() {
 
 #[test]
 fn raw_kernel_roles_fit_program_cache() {
-    let steps = build_raw_kernels([4, 2], 7, SrcRoute::Tf32FromFp32, Fidelity::HiFi4)
-        .expect("build_raw_kernels [4, 2]");
+    let steps = raw_kernels([4, 2], 7, SrcRoute::Tf32FromFp32, Fidelity::HiFi4)
+        .expect("raw_kernels [4, 2]");
     for (si, step) in steps.iter().enumerate() {
-        if let Step::Kernel { roles, .. } = step {
-            for (ti, role) in roles.iter().enumerate() {
+        if let Step::Kernel { programs, .. } = step {
+            for (ti, role) in programs.roles().iter().enumerate() {
                 if !role.is_empty() {
                     assert!(
                         crate::program_cache::admitted(role.len()),

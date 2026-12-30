@@ -1,16 +1,67 @@
 //! The index of each row's largest value.
 
-use std::sync::Arc;
-
 use tt_isa::dm::record;
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
 use super::work::{runs, Step, Work};
 use super::{DramTensor, Elem};
+use crate::code::Programs;
+use crate::memo::KeptPrograms;
+use crate::sfpu::reduce::{self, Layout, LayoutKey};
 
 /// Most tiles of a row one partial of [`argmax_partials`] reads: its programs are a tile's each.
 pub const ARGMAX_RUN_MAX: usize = 32;
+
+/// What one job of an argmax does with its tiles.
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+enum Stage {
+    /// The best of each row's columns from `first` on, the row's last being `last`, as a partial.
+    Partial { first: usize, last: usize },
+    /// The best of each whole row, its last column `last`, as an index.
+    Whole { last: usize },
+    /// The best of partials, as an index or as a partial again.
+    Combine { index: bool },
+}
+
+/// `stage`'s programs for `rows` rows over the tiles of `layout`.
+fn argmax_programs(stage: Stage, rows: usize, layout: &Layout) -> Programs {
+    static KEPT: KeptPrograms<(Stage, usize, LayoutKey), Programs> =
+        KeptPrograms::new("argmax programs");
+    KEPT.get_or_build((stage, rows, layout.key()), layout, |keep, k, layout| {
+        use crate::sfpu::select::*;
+        let &(stage, rows, _) = k;
+        // One row has programs of its own.
+        let (prologue, body, finish) = match (stage, rows) {
+            (Stage::Partial { first, last }, 1) => (prologue(first), accumulate(last), fold()),
+            (Stage::Partial { first, last }, _) => (
+                prologue_rows(first, rows),
+                accumulate_rows(last, rows),
+                fold_rows(rows),
+            ),
+            (Stage::Whole { last }, _) => (
+                prologue_rows(0, rows),
+                accumulate_rows(last, rows),
+                fold_index_rows(rows),
+            ),
+            (Stage::Combine { index }, 1) => (
+                choice_prologue(),
+                combine(),
+                if index { index_out() } else { partial_out() },
+            ),
+            (Stage::Combine { index }, _) => (
+                choice_prologue_rows(rows),
+                combine_rows(rows),
+                if index {
+                    index_out_rows(rows)
+                } else {
+                    partial_out_rows(rows)
+                },
+            ),
+        };
+        keep.programs(roles(layout, layout.per, &prologue, &body, &finish))
+    })
+}
 
 /// Phase 1 of a row's argmax ([`crate::sfpu::select`]): the `[rows, cols]` F32 rows `a` (`rows`
 /// 1..=32, one tile row: a decode step's logits, or a batch's) dealt in runs of tiles over
@@ -30,7 +81,6 @@ pub fn argmax_partials_from(
     units: usize,
     first: usize,
 ) -> Result<Work> {
-    use crate::sfpu::{reduce, select};
     a.expect("an argmax", Elem::F32)?;
     if !(1..=32).contains(&a.rows) || a.cols == 0 {
         return Err(TensorError::Shape(format!(
@@ -45,10 +95,6 @@ pub fn argmax_partials_from(
     let (ra, ro) = (a.tensor_ref(), out.tensor_ref());
     let mut jobs = Vec::with_capacity(all.len());
     let last = first + a.cols - 1;
-    let (body, fold) = match rows {
-        1 => (select::accumulate(last), select::fold()),
-        _ => (select::accumulate_rows(last, rows), select::fold_rows(rows)),
-    };
     for (j, run) in all.into_iter().enumerate() {
         let len = run.len();
         let layout = match reduce::plan_layout(1, len) {
@@ -57,17 +103,8 @@ pub fn argmax_partials_from(
                 return Err(TensorError::Shape(e.to_string()));
             }
         };
-        let (roles, loops) = select::roles(
-            &layout,
-            len,
-            &match rows {
-                1 => select::prologue(first + 32 * run.start),
-                _ => select::prologue_rows(first + 32 * run.start, rows),
-            },
-            &body,
-            &fold,
-        );
-        let (roles, loops) = (Arc::new(roles), Arc::new(loops));
+        let first = first + 32 * run.start;
+        let programs = argmax_programs(Stage::Partial { first, last }, rows, &layout);
         let gather = [
             [
                 record::READ_RUN,
@@ -101,13 +138,7 @@ pub fn argmax_partials_from(
                 what: "argmax gather",
                 entries: gather.to_vec(),
             },
-            Step::Kernel {
-                roles,
-                init: layout.init.clone(),
-                mop: Box::new([None; 3]),
-                loops,
-                half: None,
-            },
+            Step::kernel(programs, layout.init.clone(), None),
             Step::List {
                 what: "argmax scatter",
                 entries: scatter.to_vec(),
@@ -122,7 +153,6 @@ pub fn argmax_partials_from(
 /// tiles wide, as an I32 `[rows, 1]`: one op, a job a tile row that folds its tiles and chooses
 /// ([`crate::sfpu::select::fold_index_rows`]).
 pub fn argmax_tall(alloc: &mut DramAlloc, a: &DramTensor) -> Result<Work> {
-    use crate::sfpu::{reduce, select};
     a.expect("an argmax", Elem::F32)?;
     let [rt, ct] = a.grid();
     if a.rows == 0 || a.cols == 0 || ct > ARGMAX_RUN_MAX {
@@ -135,20 +165,8 @@ pub fn argmax_tall(alloc: &mut DramAlloc, a: &DramTensor) -> Result<Work> {
     }
     let layout = reduce::plan_layout(1, ct).map_err(|e| TensorError::Shape(e.to_string()))?;
     let kernel = |rows: usize| {
-        let (roles, loops) = select::roles(
-            &layout,
-            ct,
-            &select::prologue_rows(0, rows),
-            &select::accumulate_rows(a.cols - 1, rows),
-            &select::fold_index_rows(rows),
-        );
-        Step::Kernel {
-            roles: Arc::new(roles),
-            init: layout.init.clone(),
-            mop: Box::new([None; 3]),
-            loops: Arc::new(loops),
-            half: None,
-        }
+        let programs = argmax_programs(Stage::Whole { last: a.cols - 1 }, rows, &layout);
+        Step::kernel(programs, layout.init.clone(), None)
     };
     let out = DramTensor::alloc_elem(alloc, a.rows, 1, Elem::I32)?;
     let run = |what: u32, t: &DramTensor, first: usize, n: usize, at: u64| {
@@ -193,26 +211,17 @@ pub const ARGMAX_FAN_IN: usize = 64;
 
 /// One job of a row's argmax past its partials: `tiles` of `partials` (each a best key in row 0
 /// and its index in row 4, or for more rows each row's in its even and odd columns) in order, the best kept as [`crate::sfpu::select::combine`] keeps it,
-/// then `finish`, written to tile `at` of `out`.
+/// then written to tile `at` of `out`, as an `index` or as a partial again.
 fn argmax_combine_job(
     partials: &DramTensor,
     tiles: std::ops::Range<usize>,
     out: &DramTensor,
     at: usize,
-    finish: &[tt_isa::isa::Instruction],
+    index: bool,
 ) -> Result<Vec<Step>> {
-    use crate::sfpu::{reduce, select};
     let (len, pt) = (tiles.len(), partials.grid()[1]);
     let layout = reduce::plan_layout(1, len).map_err(|e| TensorError::Shape(e.to_string()))?;
-    let rows = partials.rows;
-    let (prologue, combine) = match rows {
-        1 => (select::choice_prologue(), select::combine()),
-        _ => (
-            select::choice_prologue_rows(rows),
-            select::combine_rows(rows),
-        ),
-    };
-    let (roles, loops) = select::roles(&layout, len, &prologue, &combine, finish);
+    let programs = argmax_programs(Stage::Combine { index }, partials.rows, &layout);
     let (rp, ro) = (partials.tensor_ref(), out.tensor_ref());
     let gather = [
         [
@@ -247,13 +256,7 @@ fn argmax_combine_job(
             what: "argmax choice gather",
             entries: gather.to_vec(),
         },
-        Step::Kernel {
-            roles: Arc::new(roles),
-            init: layout.init.clone(),
-            mop: Box::new([None; 3]),
-            loops: Arc::new(loops),
-            half: None,
-        },
+        Step::kernel(programs, layout.init.clone(), None),
         Step::List {
             what: "argmax choice scatter",
             entries: scatter.to_vec(),
@@ -276,14 +279,10 @@ pub fn argmax_fold(alloc: &mut DramAlloc, partials: &DramTensor) -> Result<Work>
     }
     let all = runs(pt, 1, ARGMAX_FAN_IN);
     let out = DramTensor::alloc(alloc, partials.rows, 32 * all.len())?;
-    let finish = match partials.rows {
-        1 => crate::sfpu::select::partial_out(),
-        rows => crate::sfpu::select::partial_out_rows(rows),
-    };
     let jobs = all
         .into_iter()
         .enumerate()
-        .map(|(j, run)| argmax_combine_job(partials, run, &out, j, &finish))
+        .map(|(j, run)| argmax_combine_job(partials, run, &out, j, false))
         .collect::<Result<Vec<_>>>()?;
     Ok(Work {
         desc: crate::graph::OpDesc::new("argmax_fold", [partials], [&out]),
@@ -312,11 +311,7 @@ pub fn argmax_partial_into(partials: &DramTensor, into: &DramTensor, at: usize) 
             into.rows, into.cols
         )));
     }
-    let finish = match rows {
-        1 => crate::sfpu::select::partial_out(),
-        _ => crate::sfpu::select::partial_out_rows(rows),
-    };
-    let job = argmax_combine_job(partials, 0..pt, into, at, &finish)?;
+    let job = argmax_combine_job(partials, 0..pt, into, at, false)?;
     Ok(Work {
         desc: crate::graph::OpDesc::new("argmax_partial", [partials], [into]),
         out: into.clone(),
@@ -336,11 +331,7 @@ pub fn argmax_choose(alloc: &mut DramAlloc, partials: &DramTensor) -> Result<Wor
         )));
     }
     let out = DramTensor::alloc_elem(alloc, rows, 1, Elem::I32)?;
-    let finish = match rows {
-        1 => crate::sfpu::select::index_out(),
-        _ => crate::sfpu::select::index_out_rows(rows),
-    };
-    let job = argmax_combine_job(partials, 0..pt, &out, 0, &finish)?;
+    let job = argmax_combine_job(partials, 0..pt, &out, 0, true)?;
     Ok(Work {
         desc: crate::graph::OpDesc::new("argmax_choose", [partials], [&out]),
         out,

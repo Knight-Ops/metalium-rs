@@ -19,6 +19,7 @@
 use tt_isa::dm::TILE_SLOT;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Pad};
 use tt_tests::backend::GATE_TILE;
 use tt_tests::harness::BUDGET;
@@ -134,11 +135,12 @@ fn resident_a_equals_reading_a_every_block() {
                     // The `A` slots primed with another matrix, read as whole tiles.
                     s.set_resident_matmul_a(false);
                     s.set_thin_matmul_reads(false);
-                    let primed = s.matmul_dram(&other, false, &b, b_t, ROUTE, FIDELITY, BUDGET);
+                    let primed =
+                        s.matmul_dram(&other, Operand::new(&b, b_t), (ROUTE, FIDELITY), BUDGET);
                     s.free(primed.unwrap()).unwrap();
                     s.set_thin_matmul_reads(true);
                     s.set_resident_matmul_a(resident);
-                    let c = s.matmul_dram(&a, false, &b, b_t, ROUTE, FIDELITY, BUDGET);
+                    let c = s.matmul_dram(&a, Operand::new(&b, b_t), (ROUTE, FIDELITY), BUDGET);
                     s.set_resident_matmul_a(true);
                     let c = c.unwrap_or_else(|e| panic!("{label}: {e}"));
                     let v = s.download(&c).unwrap();
@@ -170,7 +172,7 @@ fn a_is_read_once_a_unit() {
         for resident in [false, true] {
             s.set_resident_matmul_a(resident);
             s.begin_trace().unwrap();
-            let c = s.matmul_dram(&a, false, &b, false, ROUTE, FIDELITY, BUDGET);
+            let c = s.matmul_dram(&a, &b, (ROUTE, FIDELITY), BUDGET);
             let id = s.end_trace().unwrap();
             s.free(c.unwrap()).unwrap();
             let ops = s.trace_ops(id).unwrap();

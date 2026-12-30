@@ -107,6 +107,22 @@ impl PairOrder {
     }
 }
 
+impl std::str::FromStr for PairOrder {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "faces" => Ok(PairOrder::Faces),
+            "phases" => Ok(PairOrder::PhasesOuter),
+            "auto" => Ok(PairOrder::Auto),
+            "srca" => Ok(PairOrder::SrcAWhole),
+            "srcb" => Ok(PairOrder::SrcBWhole),
+            "tiles" => Ok(PairOrder::Tiles),
+            _ => Err("faces, phases, auto, srca, srcb or tiles".into()),
+        }
+    }
+}
+
 static PAIR_ORDER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
 
 /// The pair order products are built with: [`set_pair_order`]'s, else `TT_PAIR_ORDER`
@@ -129,15 +145,7 @@ pub fn pair_order() -> PairOrder {
     if let Some(o) = decode(PAIR_ORDER.load(Relaxed)) {
         return o;
     }
-    let o = match std::env::var("TT_PAIR_ORDER").as_deref() {
-        Ok("faces") => PairOrder::Faces,
-        Ok("phases") => PairOrder::PhasesOuter,
-        Ok("auto") | Err(_) => PairOrder::Auto,
-        Ok("srca") => PairOrder::SrcAWhole,
-        Ok("srcb") => PairOrder::SrcBWhole,
-        Ok("tiles") => PairOrder::Tiles,
-        Ok(other) => panic!("TT_PAIR_ORDER={other}: faces, phases, auto, srca, srcb or tiles"),
-    };
+    let o = crate::config::process().pair_order;
     set_pair_order(o);
     o
 }

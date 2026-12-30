@@ -115,16 +115,20 @@ fn attention_rows_kernel_by_kernel() {
                 .collect();
             let mut op = |s: &mut Card| {
                 s.attention_rows(
-                    &q,
-                    &k,
-                    &v,
-                    &mask,
-                    &items,
-                    tt_kernels::attention::Placement::stacked(items.len(), 1, d),
-                    [1, d, l, d],
-                    0.125,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    &tt_kernels::attention::Rows {
+                        of: tt_kernels::attention::Operands {
+                            q: &q,
+                            k: &k,
+                            v: &v,
+                            mask: &mask,
+                        },
+                        items: &items,
+                        place: tt_kernels::attention::Placement::stacked(items.len(), 1, d),
+                        dims: [1, d, l, d],
+                        scale: 0.125,
+                        how: (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
+                        sinks: None,
+                    },
                     BUDGET,
                 )
                 .unwrap()
@@ -318,16 +322,20 @@ fn attention_rows_batched() {
             let kv_mb = (all.len() * 2 * l * d * 2) as f64 / 1e6;
             let op = |s: &mut Card, items: &[Item]| {
                 s.attention_rows(
-                    &q,
-                    &k,
-                    &v,
-                    &mask,
-                    items,
-                    place,
-                    [1, d, l, d],
-                    0.125,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    &tt_kernels::attention::Rows {
+                        of: tt_kernels::attention::Operands {
+                            q: &q,
+                            k: &k,
+                            v: &v,
+                            mask: &mask,
+                        },
+                        items,
+                        place,
+                        dims: [1, d, l, d],
+                        scale: 0.125,
+                        how: (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
+                        sinks: None,
+                    },
                     BUDGET,
                 )
                 .unwrap()
@@ -455,16 +463,20 @@ fn attention_rows_read_ahead_bound() {
             let mask = s.upload_bits(&later, 1, l, Elem::Bool).unwrap();
             let op = |s: &mut Card, items: &[Item]| {
                 s.attention_rows(
-                    &q,
-                    &k,
-                    &v,
-                    &mask,
-                    items,
-                    place,
-                    [1, d, l, d],
-                    0.125,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    &tt_kernels::attention::Rows {
+                        of: tt_kernels::attention::Operands {
+                            q: &q,
+                            k: &k,
+                            v: &v,
+                            mask: &mask,
+                        },
+                        items,
+                        place,
+                        dims: [1, d, l, d],
+                        scale: 0.125,
+                        how: (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
+                        sinks: None,
+                    },
                     BUDGET,
                 )
                 .unwrap()
@@ -642,16 +654,20 @@ fn attention_rows_split_in_half() {
                 let us = fits.then(|| {
                     let (us, out) = op_us(s, |s| {
                         s.attention_rows(
-                            &q,
-                            &k,
-                            &v,
-                            &mask,
-                            items,
-                            tt_kernels::attention::Placement::stacked(items.len(), 1, d),
-                            [1, d, len, d],
-                            0.125,
-                            SrcRoute::Tf32FromFp32,
-                            Fidelity::HiFi4,
+                            &tt_kernels::attention::Rows {
+                                of: tt_kernels::attention::Operands {
+                                    q: &q,
+                                    k: &k,
+                                    v: &v,
+                                    mask: &mask,
+                                },
+                                items,
+                                place: tt_kernels::attention::Placement::stacked(items.len(), 1, d),
+                                dims: [1, d, len, d],
+                                scale: 0.125,
+                                how: (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
+                                sinks: None,
+                            },
                             BUDGET,
                         )
                         .unwrap()

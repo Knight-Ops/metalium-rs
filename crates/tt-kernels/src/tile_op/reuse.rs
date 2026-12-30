@@ -724,24 +724,14 @@ mod tests {
             reuse,
             out: crate::matmul::Out::Fp32,
         };
-        let (work, ..) = tensor::matmul_dram_prefetching(
+        let (work, ..) = tensor::matmul_dram(
             &mut alloc,
-            &a,
-            false,
-            &b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            units,
-            false,
-            true,
-            None,
-            reads,
-            &[],
-            units,
-            &[],
-            &tiles,
-            None,
+            tensor::Product::new(&a, &b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4)),
+            tensor::ProductJobs {
+                pipeline: true,
+                tiles: &tiles,
+                ..tensor::ProductJobs::on(units, reads)
+            },
         )
         .unwrap();
         (work.jobs, tiles)
@@ -775,24 +765,14 @@ mod tests {
             reuse,
             out: crate::matmul::Out::Fp32,
         };
-        let (work, ..) = tensor::matmul_dram_prefetching(
+        let (work, ..) = tensor::matmul_dram(
             &mut alloc,
-            &a,
-            false,
-            &b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            units,
-            false,
-            false,
-            k_block.and_then(std::num::NonZeroUsize::new),
-            reads,
-            &[],
-            units,
-            &[],
-            &tiles,
-            None,
+            tensor::Product::new(&a, &b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4)),
+            tensor::ProductJobs {
+                max_k_tiles: k_block.and_then(std::num::NonZeroUsize::new),
+                tiles: &tiles,
+                ..tensor::ProductJobs::on(units, reads)
+            },
         )
         .unwrap();
         (work.jobs, tiles)

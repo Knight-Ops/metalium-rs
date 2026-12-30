@@ -3,22 +3,18 @@
 use tt_device::Transport;
 
 use super::{Session, PACKED_A_K_TILES, RESET_BUDGET};
-use crate::matmul::{Fidelity, SrcRoute};
 use crate::tensor::{self, DramTensor, TensorError};
 
 impl<T: Transport> Session<T> {
     /// Whether a product of a few rows, measured fastest in one-tile-row blocks, reads its `A` from
     /// a stack of those rows ([`tensor::stack_rows`]) made first.
-    pub(super) fn stack_for(
-        &self,
-        a: &DramTensor,
-        a_transposed: bool,
-        mkn: [usize; 3],
-        b_transposed: bool,
-        (route, fidelity): (SrcRoute, Fidelity),
-        units: usize,
-    ) -> bool {
-        let q = tensor::ThinQuestion::of(mkn, [a_transposed, b_transposed], route, fidelity, units);
+    pub(super) fn stack_for(&self, product: tensor::Product<'_>, units: usize) -> bool {
+        let tensor::Operand {
+            tensor: a,
+            transposed: a_transposed,
+        } = product.a;
+        let tensor::Arithmetic { route, fidelity } = product.how;
+        let q = tensor::ThinQuestion::of(product, units);
         let Some(q) = q.filter(|_| self.stacked_a) else {
             return false;
         };
@@ -41,7 +37,7 @@ impl<T: Transport> Session<T> {
             && a.cols % 32 == 0
             && tensor::stack_height(a.rows).is_some()
             && block.is_some_and(|block| {
-                // As the product then plans it ([`tensor::matmul_dram_prefetching_into`]): the block
+                // As the product then plans it (`tensor::matmul_dram`): the block
                 // may not fit, or be all of `K`.
                 let mode = tensor::BlockStream::Fixed(block);
                 tensor::block_stream_choice(mode, q.tiles, units, f64::INFINITY, route, fidelity)

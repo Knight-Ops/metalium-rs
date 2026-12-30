@@ -25,7 +25,7 @@ fn e1_counts_cycles_through_a_traced_send() {
         let wb = b.alloc_window(WindowKind::TwoMib).unwrap();
         let (ga, gb) = (a.ethernet_grid(&wa).unwrap(), b.ethernet_grid(&wb).unwrap());
         let l = discover(a, &wa, &ga, b, &wb, &gb).unwrap()[0];
-        let mut m = Mover::start(a, &wa, b, &wb, l, tt_firmware_images::ETH_E1).unwrap();
+        let mut m = Mover::start((a, &wa), (b, &wb), l, tt_firmware_images::ETH_E1).unwrap();
         m.set_trace(a, &wa, l.a, true).unwrap();
         m.set_trace(b, &wb, l.b, true).unwrap();
         let data: Vec<u8> = (0..16u8).collect();

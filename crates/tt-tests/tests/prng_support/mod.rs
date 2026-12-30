@@ -186,14 +186,20 @@ pub fn inverse() -> [[usize; 32]; 32] {
     inv
 }
 
-/// The model's `[rows, cols]` logical matrix of a draw `(base, role)`, each
+/// The model's `[rows, cols]` logical matrix of a draw `(base, stream)`, each
 /// element mapped by `f` from the tile's model words or units.
-pub fn expected(dims: [usize; 2], base: u64, role: u32, target: Target, units: bool) -> Vec<u32> {
+pub fn expected(
+    dims: [usize; 2],
+    base: u64,
+    stream: Stream,
+    target: Target,
+    units: bool,
+) -> Vec<u32> {
     let ct = dims[1].div_ceil(32);
     let inv = inverse();
     let tiles: Vec<Vec<u32>> = (0..dims[0].div_ceil(32) * ct)
         .map(|t| {
-            let seed = tile_seed(base, t as u64, role);
+            let seed = tile_seed(base, t as u64, stream);
             if units {
                 tile_units(seed, target)
             } else {

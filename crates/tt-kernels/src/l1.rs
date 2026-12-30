@@ -9,22 +9,24 @@
 //! buffers that are never live at once and semaphores likewise, and [`check`]
 //! verifies a plan independently of how it was made.
 //!
-//! Fusion is a merge of requirements, not of addresses: [`Requirements::fuse`]
-//! concatenates two kernels' stages and unifies the circular buffer one
-//! produces with the one the other consumes into one buffer, and the result is
-//! planned as one. Neither kernel ever chose an address, so neither can
-//! collide with the other; a fused kernel that does not fit is a planning
-//! error at build time, never a silent overlap on the device.
-//!
 //! # Handles
 //!
 //! [`Buf`] and [`Sem`] carry the identity of the requirements that issued them.
 //! Their fields are private, so one cannot be forged, and a plan refuses a
-//! handle from any other set of requirements -- the bug fusion would otherwise
-//! invite, a kernel's own handle used against the fused plan. (A lifetime brand
-//! would catch that at compile time, but could not be stored with a memoised
-//! program, nor survive a merge; the check is one comparison.) After a fusion
-//! the old handles are mapped through [`Fused`].
+//! handle from any other set of requirements. (A lifetime brand would catch that
+//! at compile time, but could not be stored with a memoised program; the check
+//! is one comparison.)
+//!
+//! # What a thread keeps
+//!
+//! Three values are a thread's, not an argument: the end of the arena
+//! ([`arena`]) and the end `B`'s ring sits against ([`ring_end`]), which a
+//! capture sets for every layout planned under it; and what was planned since
+//! the last op took it ([`Planned`]), which layouts note deep inside a builder
+//! and the submission reads. They are the submitting thread's: a thread started
+//! by a mapper (`crate::parallel`) sees all of `DATA` and notes for nobody, so
+//! none plans a layout there. A builder narrows the arena with [`narrowed`],
+//! which puts it back however it leaves.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -109,6 +111,55 @@ pub(crate) fn set_ring_end(end: Option<u64>) -> Option<u64> {
     (was != 0).then_some(was)
 }
 
+/// The arena and the ring end of a thread while narrowed ([`narrowed`]): dropped, they are what they
+/// were.
+#[must_use = "the arena is narrowed only while this lives"]
+pub(crate) struct Narrowed {
+    arena: u64,
+    ring: Option<Option<u64>>,
+}
+
+/// Make [`arena`] end at `end` on this thread until the guard is dropped, [`ring_end`] left alone
+/// unless it follows the arena's.
+pub(crate) fn narrowed(end: u64) -> Narrowed {
+    Narrowed {
+        arena: set_arena_end(end),
+        ring: None,
+    }
+}
+
+impl Drop for Narrowed {
+    fn drop(&mut self) {
+        set_arena_end(self.arena);
+        if let Some(ring) = self.ring {
+            set_ring_end(ring);
+        }
+    }
+}
+
+/// Run `f` with the arena's last tile slot kept out of every layout it plans, for a job's own use:
+/// the slot's address, and what `f` gave.
+///
+/// The op notes the slot above its layouts: it reaches the arena's end, and needs one slot more
+/// than they do (the slot is placed from the arena's end, so an arena ending lower moves it with
+/// them).
+pub(crate) fn keeping_a_slot<R>(f: impl FnOnce(u64) -> R) -> (u64, R) {
+    let end = arena().end;
+    let slot = (end - tt_isa::dm::TILE_SLOT) & !(tt_isa::dram::ALIGN - 1);
+    let mut kept = narrowed(slot);
+    if ring_end() > slot {
+        kept.ring = Some(set_ring_end(Some(slot)));
+    }
+    let r = f(slot);
+    drop(kept);
+    let planned = take_planned();
+    note_planned(Planned {
+        top: planned.top.max(end),
+        need: planned.need + tt_isa::dm::TILE_SLOT,
+    });
+    (slot, r)
+}
+
 /// What the L1 plans of one op reached ([`take_planned`]): its highest `DATA` address, and the
 /// lowest arena end ([`arena`]) at which its layouts are the ones it has. That leaves out room a
 /// plan placed higher than it had to ([`Requirements::against_end`]: a product's `B` ring placed
@@ -161,13 +212,18 @@ pub(crate) fn planned() -> Planned {
     PLANNED.with(|t| t.get())
 }
 
-/// Run `f` and forget what it plans: a measurement's layouts, which no op runs.
-pub(crate) fn unnoted<R>(f: impl FnOnce() -> R) -> R {
+/// Run `f` and say what it planned, which is not noted: the caller does, where the op runs it.
+pub(crate) fn planned_by<R>(f: impl FnOnce() -> R) -> (R, Planned) {
     let before = take_planned();
     let r = f();
-    take_planned();
+    let planned = take_planned();
     note_planned(before);
-    r
+    (r, planned)
+}
+
+/// Run `f` and forget what it plans: a measurement's layouts, which no op runs.
+pub(crate) fn unnoted<R>(f: impl FnOnce() -> R) -> R {
+    planned_by(f).0
 }
 
 /// Who reads or writes a circular buffer.
@@ -265,7 +321,7 @@ fn next_id() -> u64 {
 /// The most pages a circular buffer can have: its page counters are 15 bits.
 pub const MAX_CB_PAGES: u32 = 0x7FFF;
 
-/// Why requirements could not be planned or fused.
+/// Why requirements could not be planned.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PlanError {
     /// No address in the arena holds this buffer beside everything live with it.
@@ -284,8 +340,7 @@ pub enum PlanError {
         pages: u32,
         max: u32,
     },
-    /// A spec that cannot be planned at all, or a fusion edge that does not
-    /// join a producer's buffer to a consumer's.
+    /// A spec that cannot be planned at all.
     Invalid(String),
 }
 
@@ -309,6 +364,40 @@ impl std::fmt::Display for PlanError {
 }
 
 impl std::error::Error for PlanError {}
+
+/// A circular buffer to declare ([`Requirements::cb`]): `pages` pages of `page` bytes, each aligned
+/// to `align` (so `page` is a multiple of it), written by `producer` and read by `consumer`.
+#[derive(Copy, Clone, Debug)]
+pub struct Ring {
+    pub page: u64,
+    pub pages: u32,
+    pub align: u64,
+    pub producer: Endpoint,
+    pub consumer: Endpoint,
+}
+
+impl Ring {
+    /// One the mover fills from GDDR for the unpacker. Its pages are aligned as GDDR's are, since a
+    /// read keeps the address modulo 64 bytes.
+    pub fn input(page: u64, pages: usize) -> Ring {
+        Ring {
+            page,
+            pages: pages as u32,
+            align: tt_isa::dram::ALIGN,
+            producer: Endpoint::Mover,
+            consumer: Endpoint::Unpack,
+        }
+    }
+
+    /// One the packer fills for the mover to write to GDDR.
+    pub fn output(page: u64, pages: usize) -> Ring {
+        Ring {
+            producer: Endpoint::Pack,
+            consumer: Endpoint::Mover,
+            ..Ring::input(page, pages)
+        }
+    }
+}
 
 /// What a kernel needs of a tile: see the module documentation.
 #[derive(Clone, Debug)]
@@ -424,19 +513,15 @@ impl Requirements {
         }
     }
 
-    /// Declare a circular buffer of `pages` pages of `page` bytes, each page
-    /// aligned to `align` (so `page` is a multiple of it).
-    #[allow(clippy::too_many_arguments)]
-    pub fn cb(
-        &mut self,
-        name: &'static str,
-        page: u64,
-        pages: u32,
-        align: u64,
-        producer: Endpoint,
-        consumer: Endpoint,
-        live: Range<u32>,
-    ) -> Buf {
+    /// Declare a circular buffer, live in `live`.
+    pub fn cb(&mut self, name: &'static str, ring: Ring, live: Range<u32>) -> Buf {
+        let Ring {
+            page,
+            pages,
+            align,
+            producer,
+            consumer,
+        } = ring;
         self.buffer(BufferSpec {
             name,
             bytes: page * pages as u64,
@@ -490,112 +575,6 @@ impl Requirements {
             set: self.id,
             index: self.sems.len() as u32 - 1,
         }
-    }
-
-    /// `first` then `second`, as one kernel: `second`'s stages follow
-    /// `first`'s, and each `(out, input)` in `edges` -- a circular buffer of
-    /// `first`'s and one of `second`'s -- becomes one circular buffer, written
-    /// by `out`'s producer and read by `input`'s consumer, live from the
-    /// first's start to the second's end. `out`'s consumer and `input`'s
-    /// producer were the legs through GDDR the fusion removes.
-    ///
-    /// Refused: an edge that is not two circular buffers with the same page
-    /// size, a buffer in two edges, or a handle of neither kernel.
-    pub fn fuse(
-        first: &Requirements,
-        second: &Requirements,
-        edges: &[(Buf, Buf)],
-    ) -> Result<Fused, PlanError> {
-        let invalid = |s: String| Err(PlanError::Invalid(s));
-        if first.at_end.is_some() || second.at_end.is_some() {
-            return invalid("a kernel with a buffer against the arena's end is not fused".into());
-        }
-        let mut req = Requirements::new(first.stages + second.stages);
-        let shift = |r: &Range<u32>| r.start + first.stages..r.end + first.stages;
-        let mut map_first = Vec::with_capacity(first.buffers.len());
-        for b in &first.buffers {
-            map_first.push(req.buffer(b.clone()));
-        }
-        let mut map_second = vec![None; second.buffers.len()];
-        let mut joined = vec![false; first.buffers.len()];
-        for &(out, input) in edges {
-            if out.set != first.id || input.set != second.id {
-                return invalid("a fusion edge names a buffer of neither kernel".into());
-            }
-            let (o, i) = (out.index as usize, input.index as usize);
-            if std::mem::replace(&mut joined[o], true) || map_second[i].is_some() {
-                return invalid(format!(
-                    "{} or {} is in two fusion edges",
-                    first.buffers[o].name, second.buffers[i].name
-                ));
-            }
-            let (a, b) = (&first.buffers[o], &second.buffers[i]);
-            let (
-                Kind::Cb {
-                    page: pa,
-                    pages: na,
-                    producer,
-                    ..
-                },
-                Kind::Cb {
-                    page: pb,
-                    pages: nb,
-                    consumer,
-                    ..
-                },
-            ) = (a.kind, b.kind)
-            else {
-                return invalid(format!(
-                    "{} -> {}: a fusion edge joins two circular buffers",
-                    a.name, b.name
-                ));
-            };
-            if pa != pb {
-                return invalid(format!(
-                    "{} -> {}: pages of {pa} and {pb} bytes",
-                    a.name, b.name
-                ));
-            }
-            let pages = na.max(nb);
-            let merged = &mut req.buffers[o];
-            merged.bytes = pa * pages as u64;
-            merged.align = a.align.max(b.align);
-            merged.live = a.live.start..shift(&b.live).end;
-            merged.kind = Kind::Cb {
-                page: pa,
-                pages,
-                producer,
-                consumer,
-            };
-            map_second[i] = Some(map_first[o]);
-        }
-        for (i, b) in second.buffers.iter().enumerate() {
-            if map_second[i].is_none() {
-                map_second[i] = Some(req.buffer(BufferSpec {
-                    live: shift(&b.live),
-                    ..b.clone()
-                }));
-            }
-        }
-        let sems_first = first
-            .sems
-            .iter()
-            .map(|s| req.semaphore(s.name, s.initial, s.live.clone()))
-            .collect();
-        let sems_second = second
-            .sems
-            .iter()
-            .map(|s| req.semaphore(s.name, s.initial, shift(&s.live)))
-            .collect();
-        Ok(Fused {
-            first: (first.id, map_first, sems_first),
-            second: (
-                second.id,
-                map_second.into_iter().map(Option::unwrap).collect(),
-                sems_second,
-            ),
-            req,
-        })
     }
 
     fn validate(&self) -> Result<(), PlanError> {
@@ -780,39 +759,6 @@ fn overlaps(a: &Range<u32>, b: &Range<u32>) -> bool {
     a.start < b.end && b.start < a.end
 }
 
-/// Two kernels' requirements merged ([`Requirements::fuse`]), and where each
-/// kernel's own handles went.
-#[derive(Clone, Debug)]
-pub struct Fused {
-    pub req: Requirements,
-    first: (u64, Vec<Buf>, Vec<Sem>),
-    second: (u64, Vec<Buf>, Vec<Sem>),
-}
-
-impl Fused {
-    /// The fused kernel's handle for `b`, a handle of either kernel.
-    pub fn buf(&self, b: Buf) -> Buf {
-        let (_, map, _) = self.side(b.set);
-        map[b.index as usize]
-    }
-
-    /// The fused kernel's handle for `s`, a handle of either kernel.
-    pub fn sem(&self, s: Sem) -> Sem {
-        let (_, _, map) = self.side(s.set);
-        map[s.index as usize]
-    }
-
-    fn side(&self, set: u64) -> &(u64, Vec<Buf>, Vec<Sem>) {
-        if set == self.first.0 {
-            &self.first
-        } else if set == self.second.0 {
-            &self.second
-        } else {
-            panic!("a handle of neither fused kernel")
-        }
-    }
-}
-
 /// Where a set of [`Requirements`] was placed.
 #[derive(Clone, Debug)]
 pub struct Plan {
@@ -973,7 +919,12 @@ mod tests {
         r.scratch("dead", 64, 64, 1..2);
         assert!(matches!(r.plan(DATA), Err(PlanError::Invalid(_))));
         let mut r = Requirements::new(1);
-        r.cb("loop", 64, 2, 64, Endpoint::Pack, Endpoint::Pack, 0..1);
+        let ring = Ring {
+            producer: Endpoint::Pack,
+            consumer: Endpoint::Pack,
+            ..Ring::input(64, 2)
+        };
+        r.cb("loop", ring, 0..1);
         assert!(matches!(r.plan(DATA), Err(PlanError::Invalid(_))));
         let mut r = Requirements::new(1);
         for _ in 0..9 {
@@ -991,15 +942,7 @@ mod tests {
     #[test]
     fn too_many_circular_buffer_pages_is_its_own_error() {
         let mut r = Requirements::new(1);
-        r.cb(
-            "wide",
-            64,
-            MAX_CB_PAGES + 1,
-            64,
-            Endpoint::Pack,
-            Endpoint::Unpack,
-            0..1,
-        );
+        r.cb("wide", Ring::input(64, MAX_CB_PAGES as usize + 1), 0..1);
         match r.plan(DATA) {
             Err(PlanError::TooManyPages { name, pages, max }) => {
                 assert_eq!((name, pages, max), ("wide", MAX_CB_PAGES + 1, MAX_CB_PAGES));
@@ -1007,15 +950,7 @@ mod tests {
             other => panic!("expected TooManyPages, got {:?}", other.err()),
         }
         let mut r = Requirements::new(1);
-        r.cb(
-            "wide",
-            64,
-            MAX_CB_PAGES,
-            64,
-            Endpoint::Pack,
-            Endpoint::Unpack,
-            0..1,
-        );
+        r.cb("wide", Ring::input(64, MAX_CB_PAGES as usize), 0..1);
         assert!(
             matches!(
                 r.plan(DATA),
@@ -1071,98 +1006,7 @@ mod tests {
         r.plan(DATA).unwrap().addr(foreign);
     }
 
-    /// Fusing a producer of `C` into a consumer of `C` makes one ring, live
-    /// across both, and leaves everything else where liveness allows.
-    #[test]
-    fn fusion_joins_an_edge_and_plans_as_one() {
-        let mut a = Requirements::new(1);
-        let a_in = a.cb(
-            "a in",
-            SLOT,
-            2,
-            SLOT,
-            Endpoint::Mover,
-            Endpoint::Unpack,
-            0..1,
-        );
-        let a_out = a.cb(
-            "a out",
-            SLOT,
-            2,
-            SLOT,
-            Endpoint::Pack,
-            Endpoint::Mover,
-            0..1,
-        );
-        let a_sem = a.semaphore("a ready", 0, 0..1);
-        let mut b = Requirements::new(1);
-        let b_in = b.cb(
-            "b in",
-            SLOT,
-            4,
-            SLOT,
-            Endpoint::Mover,
-            Endpoint::Unpack,
-            0..1,
-        );
-        let b_out = b.cb(
-            "b out",
-            SLOT,
-            2,
-            SLOT,
-            Endpoint::Pack,
-            Endpoint::Mover,
-            0..1,
-        );
-        let b_sem = b.semaphore("b ready", 0, 0..1);
-        let f = Requirements::fuse(&a, &b, &[(a_out, b_in)]).unwrap();
-        assert_eq!(f.req.stages(), 2);
-        assert_eq!(f.buf(a_out), f.buf(b_in), "one ring");
-        let joined = &f.req.buffers()[2 - 1];
-        assert_eq!(joined.live, 0..2);
-        assert_eq!(
-            joined.kind,
-            Kind::Cb {
-                page: SLOT,
-                pages: 4,
-                producer: Endpoint::Pack,
-                consumer: Endpoint::Unpack
-            }
-        );
-        let p = f.req.plan(DATA).unwrap();
-        check(&f.req, &p, DATA).unwrap();
-        // `a in` is dead in stage 1, so `b out` may reuse it.
-        assert_eq!(p.addr(f.buf(a_in)), p.addr(f.buf(b_out)));
-        // The two kernels' semaphores are in different stages: one number.
-        assert_eq!(p.semaphore(f.sem(a_sem)), p.semaphore(f.sem(b_sem)));
-        // An old handle against the fused plan is refused, not misread.
-        let r = std::panic::catch_unwind(|| p.addr(a_in));
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn fusion_refuses_edges_that_are_not_rings_of_one_page_size() {
-        let mut a = Requirements::new(1);
-        let s = a.scratch("s", SLOT, SLOT, 0..1);
-        let o = a.cb("o", SLOT, 2, SLOT, Endpoint::Pack, Endpoint::Mover, 0..1);
-        let mut b = Requirements::new(1);
-        let i = b.cb(
-            "i",
-            2 * SLOT,
-            2,
-            SLOT,
-            Endpoint::Mover,
-            Endpoint::Unpack,
-            0..1,
-        );
-        let j = b.cb("j", SLOT, 2, SLOT, Endpoint::Mover, Endpoint::Unpack, 0..1);
-        assert!(Requirements::fuse(&a, &b, &[(s, j)]).is_err());
-        assert!(Requirements::fuse(&a, &b, &[(o, i)]).is_err());
-        assert!(Requirements::fuse(&a, &b, &[(o, j), (o, j)]).is_err());
-        assert!(Requirements::fuse(&b, &a, &[(o, j)]).is_err());
-    }
-
-    /// Random kernels and random fusions of them, planned and checked.
+    /// Random kernels, planned and checked.
     #[test]
     fn random_requirements_plan_to_valid_layouts() {
         let mut seed = 0x5eed_u64;
@@ -1181,7 +1025,6 @@ mod tests {
         let kernel = |next: &mut dyn FnMut(u64) -> u64| {
             let stages = 1 + next(4) as u32;
             let mut r = Requirements::new(stages);
-            let mut cbs = Vec::new();
             for _ in 0..1 + next(8) {
                 let s = next(stages as u64) as u32;
                 let e = s + 1 + next((stages - s) as u64) as u32;
@@ -1190,47 +1033,27 @@ mod tests {
                     r.scratch("s", align * (1 + next(20)), align, s..e);
                 } else {
                     let (p, c) = (next(4) as usize, 1 + next(3) as usize);
-                    cbs.push(r.cb(
-                        "c",
+                    let ring = Ring {
+                        page: align,
+                        pages: 1 + next(8) as u32,
                         align,
-                        1 + next(8) as u32,
-                        align,
-                        ends[p],
-                        ends[(p + c) % 4],
-                        s..e,
-                    ));
+                        producer: ends[p],
+                        consumer: ends[(p + c) % 4],
+                    };
+                    r.cb("c", ring, s..e);
                 }
             }
             for _ in 0..next(6) {
                 let s = next(stages as u64) as u32;
                 r.semaphore("m", next(3) as u8, s..s + 1);
             }
-            (r, cbs)
+            r
         };
         let mut planned = 0;
-        for _ in 0..500 {
-            let (a, a_cbs) = kernel(&mut next);
-            let (b, b_cbs) = kernel(&mut next);
-            for r in [&a, &b] {
-                if let Ok(p) = r.plan(DATA) {
-                    check(r, &p, DATA).unwrap_or_else(|e| panic!("{e}: {r:?}"));
-                    planned += 1;
-                }
-            }
-            // Fuse one ring of each with the same page size, if there is a pair.
-            let edge = a_cbs.iter().find_map(|&o| {
-                let po = a.buffers()[o.index as usize].kind;
-                b_cbs
-                    .iter()
-                    .find(|&&i| match (po, b.buffers()[i.index as usize].kind) {
-                        (Kind::Cb { page: x, .. }, Kind::Cb { page: y, .. }) => x == y,
-                        _ => false,
-                    })
-                    .map(|&i| (o, i))
-            });
-            let f = Requirements::fuse(&a, &b, edge.as_slice()).unwrap();
-            if let Ok(p) = f.req.plan(DATA) {
-                check(&f.req, &p, DATA).unwrap_or_else(|e| panic!("fused: {e}"));
+        for _ in 0..1500 {
+            let r = kernel(&mut next);
+            if let Ok(p) = r.plan(DATA) {
+                check(&r, &p, DATA).unwrap_or_else(|e| panic!("{e}: {r:?}"));
                 planned += 1;
             }
         }
@@ -1239,7 +1062,7 @@ mod tests {
 
     /// A buffer against the end lies there, above what first fit put below it; the plan notes
     /// what first fit would have needed, and the checker passes it. Nothing live with it may lie
-    /// above it, and such requirements are not fused.
+    /// above it.
     #[test]
     fn a_buffer_against_the_end_lies_there_and_needs_what_first_fit_does() {
         let mut r = Requirements::new(1);
@@ -1270,10 +1093,6 @@ mod tests {
         r.scratch("whole", DATA.len() - 2 * SLOT, 64, 0..1);
         r.scratch("top", SLOT, 64, 0..1);
         assert!(matches!(r.plan(DATA), Err(PlanError::Invalid(_))));
-        assert!(matches!(
-            Requirements::fuse(&r, &Requirements::new(1), &[]),
-            Err(PlanError::Invalid(_))
-        ));
     }
 
     /// The checker is evidence only if it refuses a bad plan: two buffers live

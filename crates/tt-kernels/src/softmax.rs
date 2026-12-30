@@ -20,20 +20,19 @@
 //! so its blocks begin a new packet (`session::linking::execution_groups` joins only alternating halves):
 //! B starts it only once NC has written the last pass's output, which pass 2 and 3 read back.
 
-use std::sync::Arc;
-
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::dm::{record, TILE_DATA, TILE_SLOT};
 use tt_isa::isa::Instruction;
 use tt_isa::sync::{self, Semaphore, Unit};
 
-use crate::code::{Code, Loop, LoopedRoles};
+use crate::code::{Code, Loop, LoopedRoles, Programs};
 use crate::datapath::{
     clear_unpacker0_adcs, config_program, pack_dest_units, pack_tile_from_dst,
     pack_tile_from_dst_gpr, state_id, thread_config, tile_base_units, tile_unpack_config,
     unpack_datums_to_dst_gpr, unpack_tile_to_dst, TILE_DATUMS,
 };
 use crate::l1::{PlanError, Requirements};
+use crate::memo::{KeptPrograms, Scalar};
 use crate::runtime::SemaphoreInit;
 use crate::sfpu::kernel::{A_ROW, B_ROW, C_ROW, OUT_ROW};
 use crate::sfpu::softmax::{self as math, Statistic, MAX_ROW, SUM_ROW};
@@ -355,36 +354,40 @@ pub fn roles(
     (code, loops)
 }
 
-/// A chunk's role programs and their block repeats, as `Step::Kernel` holds them.
-type Kernel = (Arc<[Vec<Instruction>; 3]>, Arc<[Vec<Loop>; 3]>);
-
-/// [`roles`], memoised: they name only L1 addresses, so every job of every op with the same chunk
-/// shares them.
-#[allow(clippy::too_many_arguments)]
-fn kernel(l: &Layout, pass: Pass, h: usize, tiles: usize, ends: [bool; 2], scale: f32) -> Kernel {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Key = (usize, Pass, usize, usize, [bool; 2], u32, u64);
-    static MEMO: OnceLock<Mutex<HashMap<Key, Kernel>>> = OnceLock::new();
-    let key = (
-        l.kq,
+/// [`roles`] as a kernel's programs: they name only L1 addresses, so every job of every op with the
+/// same chunk shares them.
+fn programs(
+    l: &Layout,
+    pass: Pass,
+    half: usize,
+    tiles: usize,
+    ends: [bool; 2],
+    scale: f32,
+) -> Programs {
+    /// What decides a chunk's programs: `l` is the chunk length's own.
+    #[derive(PartialEq, Eq, Hash)]
+    struct Chunk {
+        kq: usize,
+        pass: Pass,
+        half: usize,
+        tiles: usize,
+        ends: [bool; 2],
+        /// The first pass scales; no other reads it.
+        scale: Option<Scalar>,
+    }
+    static KEPT: KeptPrograms<Chunk, Programs> = KeptPrograms::new("softmax rows programs");
+    let chunk = Chunk {
+        kq: l.kq,
         pass,
-        h,
+        half,
         tiles,
         ends,
-        scale.to_bits(),
-        crate::l1::arena().end,
-    );
-    let memo = MEMO.get_or_init(Default::default);
-    if let Some(k) = memo.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
-        return k.clone();
-    }
-    let (code, loops) = roles(l, pass, h, tiles, ends, scale);
-    let built = (Arc::new(code), Arc::new(loops));
-    memo.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(key, built.clone());
-    built
+        scale: (pass == Pass::Max).then(|| scale.into()),
+    };
+    KEPT.get_or_build(chunk, l, |keep, c, l| {
+        let scale = c.scale.map_or(1.0, Scalar::get);
+        keep.programs(roles(l, c.pass, c.half, c.tiles, c.ends, scale))
+    })
 }
 
 /// Whether [`softmax_rows`] takes `x` (`[rows, cols]`) with `mask` (`[mask_rows, cols]`, repeated
@@ -481,19 +484,13 @@ pub fn softmax_rows(
                 } else {
                     Vec::new()
                 };
-                let (roles, loops) = kernel(&l, pass, h, n, [c == 0, c + 1 == chunks], scale);
+                let programs = programs(&l, pass, h, n, [c == 0, c + 1 == chunks], scale);
                 steps.extend([
                     Step::List {
                         what: "softmax rows gather",
                         entries: gather,
                     },
-                    Step::Kernel {
-                        roles,
-                        init: l.init.clone(),
-                        mop: Box::new([None; 3]),
-                        loops,
-                        half: Some(h as u8),
-                    },
+                    Step::kernel(programs, l.init.clone(), Some(h as u8)),
                     Step::List {
                         what: "softmax rows scatter",
                         entries: scatter,

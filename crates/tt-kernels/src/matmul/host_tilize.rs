@@ -163,11 +163,7 @@ fn host_threads(tiles: usize) -> usize {
     if tiles < 2 * HOST_TILES_PER_THREAD {
         return 1;
     }
-    // Asked once: `available_parallelism` reads the cgroup's CPU quota
-    // files on every call, ~40 us -- more than a small transfer's DMA.
-    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
-    (tiles / HOST_TILES_PER_THREAD).clamp(1, cores.min(16))
+    crate::parallel::threads_for(tiles, HOST_TILES_PER_THREAD).min(16)
 }
 
 /// Fewest tiles a thread of host tile conversion is given.

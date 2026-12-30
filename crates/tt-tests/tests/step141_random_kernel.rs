@@ -68,10 +68,10 @@ fn one_tile_probe() {
     with_session(open, |s| {
         let target = s.prng_target();
         let t = s
-            .random_tiles([32, 32], Output::Word, 0x1410, role::INT_WORD)
+            .random_tiles([32, 32], Output::Word, 0x1410, Stream::IntWord)
             .unwrap();
         let got = s.download_bits(&t).unwrap();
-        let want = expected([32, 32], 0x1410, role::INT_WORD, target, false);
+        let want = expected([32, 32], 0x1410, Stream::IntWord, target, false);
         println!("T6-MEASURE one tile {target:?} row0 {:08x?}", &got[..32]);
         println!("T6-MEASURE one tile {target:?} want {:08x?}", &want[..32]);
         assert_eq!(got, want);
@@ -85,11 +85,11 @@ fn many_tiles_equal_the_model() {
         let target = s.prng_target();
         let dims = [256, 224]; // 8 x 7 tiles
         let t = s
-            .random_tiles(dims, Output::Unit, 0x1411, role::UNIT)
+            .random_tiles(dims, Output::Unit, 0x1411, Stream::Unit)
             .unwrap();
         assert_eq!(
             s.download_bits(&t).unwrap(),
-            expected(dims, 0x1411, role::UNIT, target, true)
+            expected(dims, 0x1411, Stream::Unit, target, true)
         );
     });
 }
@@ -100,7 +100,7 @@ fn unit_tiles_equal_the_model_bit_for_bit_padding_included() {
         let target = s.prng_target();
         let dims = [70, 50]; // 3 x 2 tiles, ragged on both edges
         let t = s
-            .random_tiles(dims, Output::Unit, 0x141, role::UNIT)
+            .random_tiles(dims, Output::Unit, 0x141, Stream::Unit)
             .unwrap();
         assert_eq!(
             t.pad(),
@@ -108,7 +108,7 @@ fn unit_tiles_equal_the_model_bit_for_bit_padding_included() {
             "random padding is declared Undefined"
         );
         let got = s.download_bits(&t).unwrap();
-        let want = expected(dims, 0x141, role::UNIT, target, true);
+        let want = expected(dims, 0x141, Stream::Unit, target, true);
         assert_eq!(got, want, "{target:?} logical elements");
         // The whole padded matrix: every tile is the model's tile.
         let padded: Vec<u32> = s
@@ -121,13 +121,13 @@ fn unit_tiles_equal_the_model_bit_for_bit_padding_included() {
         for r in 0..96 {
             for c in 0..64 {
                 let tile = (r / 32) * 2 + c / 32;
-                let model = tile_units(tile_seed(0x141, tile as u64, role::UNIT), target);
+                let model = tile_units(tile_seed(0x141, tile as u64, Stream::Unit), target);
                 assert_eq!(padded[r * 64 + c], model[inv[r % 32][c % 32]], "({r}, {c})");
             }
         }
         // The same draw again is the same bits; another base is not.
         let again = s
-            .random_tiles(dims, Output::Unit, 0x141, role::UNIT)
+            .random_tiles(dims, Output::Unit, 0x141, Stream::Unit)
             .unwrap();
         assert_eq!(
             s.download_bits(&again).unwrap(),
@@ -135,13 +135,13 @@ fn unit_tiles_equal_the_model_bit_for_bit_padding_included() {
             "same seed, same bits"
         );
         let other = s
-            .random_tiles(dims, Output::Unit, 0x142, role::UNIT)
+            .random_tiles(dims, Output::Unit, 0x142, Stream::Unit)
             .unwrap();
         let other_bits = s.download_bits(&other).unwrap();
         assert_ne!(other_bits, got);
         assert_eq!(
             other_bits,
-            expected(dims, 0x142, role::UNIT, target, true),
+            expected(dims, 0x142, Stream::Unit, target, true),
             "and it is the model's for that base"
         );
     });
@@ -156,10 +156,10 @@ fn every_tile_restarts_the_stream() {
         let target = s.prng_target();
         let dims = [64, 160]; // 10 tiles through one core
         let t = s
-            .random_tiles(dims, Output::Word, 0x1414, role::INT_WORD)
+            .random_tiles(dims, Output::Word, 0x1414, Stream::IntWord)
             .unwrap();
         let got = s.download_bits(&t).unwrap();
-        let want = expected(dims, 0x1414, role::INT_WORD, target, false);
+        let want = expected(dims, 0x1414, Stream::IntWord, target, false);
         let first_bad = got.iter().zip(&want).position(|(a, b)| a != b);
         assert_eq!(
             first_bad, None,
@@ -175,7 +175,7 @@ fn bernoulli_uniform_and_integer_ranges_equal_their_host_emulation() {
         let dims = [40, 70];
         // Bernoulli: `u < p`, as F32 and as I32.
         for p in [0.0f32, 0.3, 0.5, 1.0] {
-            let u = units_of(&expected(dims, 7, role::BERNOULLI, target, true));
+            let u = units_of(&expected(dims, 7, Stream::Bernoulli, target, true));
             let f = s.random_bernoulli(dims, 7, p, false).unwrap();
             let got = s.download(&f).unwrap();
             for (i, (&g, &x)) in got.iter().zip(&u).enumerate() {
@@ -190,7 +190,7 @@ fn bernoulli_uniform_and_integer_ranges_equal_their_host_emulation() {
         // Uniform [lo, hi): the device's order of f32 operations, bit for bit,
         // inside the half-open interval and within `uniform_bound` of the map.
         for (lo, hi) in [(-3.5f32, 7.25), (0.0, 1.0), (100.0, 100.5)] {
-            let u = units_of(&expected(dims, 9, role::UNIFORM, target, true));
+            let u = units_of(&expected(dims, 9, Stream::Uniform, target, true));
             let t = s.random_uniform(dims, 9, lo, hi).unwrap();
             let got = s.download(&t).unwrap();
             let bound = uniform_bound(lo, hi);
@@ -204,7 +204,7 @@ fn bernoulli_uniform_and_integer_ranges_equal_their_host_emulation() {
         }
         // Integers [lo, hi): `lo + trunc(u R)`.
         for (lo, hi) in [(0i32, 10), (-7, 1000), (5, 6), (i32::MIN, i32::MIN + 4096)] {
-            let u = units_of(&expected(dims, 11, role::INT_RANGE, target, true));
+            let u = units_of(&expected(dims, 11, Stream::IntRange, target, true));
             let t = s.random_int_range(dims, 11, lo, hi).unwrap();
             let got = s.download_bits(&t).unwrap();
             let range = (i64::from(hi) - i64::from(lo)) as f32;
@@ -218,7 +218,7 @@ fn bernoulli_uniform_and_integer_ranges_equal_their_host_emulation() {
         let w = s.random_int_words(dims, 13).unwrap();
         assert_eq!(
             s.download_bits(&w).unwrap(),
-            expected(dims, 13, role::INT_WORD, target, false)
+            expected(dims, 13, Stream::IntWord, target, false)
         );
         // Unsupported parameters fail with a message, never fall back.
         assert!(s.random_bernoulli(dims, 1, 1.5, false).is_err());
@@ -237,8 +237,8 @@ fn normal_is_within_the_derived_bound_of_an_f64_box_muller() {
         let target = s.prng_target();
         let dims = [64, 96];
         for (mean, std) in [(0.0f32, 1.0f32), (2.0, 3.0), (-1.5, 0.25)] {
-            let u1 = units_of(&expected(dims, 21, role::NORMAL_RADIUS, target, true));
-            let u2 = units_of(&expected(dims, 21, role::NORMAL_ANGLE, target, true));
+            let u1 = units_of(&expected(dims, 21, Stream::NormalRadius, target, true));
+            let u2 = units_of(&expected(dims, 21, Stream::NormalAngle, target, true));
             let t = s.random_normal(dims, 21, mean, std).unwrap();
             let got = s.download(&t).unwrap();
             let mut worst = 0.0f64;

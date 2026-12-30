@@ -95,7 +95,7 @@ pub(super) fn scale_code(rows: u32, bf16: bool) -> Code {
 }
 
 /// A row's `1 / sqrt(mean + eps)` from its `parts` parts' sums of squares, in every column.
-pub(super) fn inverse_code(
+pub(crate) fn inverse_code(
     parts: usize,
     cols: usize,
     eps: f32,
@@ -122,12 +122,12 @@ fn with_reciprocal(mut fin: Vec<Instruction>, rows: u32) -> Vec<Instruction> {
 }
 
 /// Tensor rows of half a tile, its two faces side by side, and their bytes.
-pub(super) const HALF_ROWS: u32 = 16;
+pub(crate) const HALF_ROWS: u32 = 16;
 pub(super) const HALF_BYTES: u64 = 2048;
 
 /// [`inverse_code`] of `rows` rows, [`HALF_ROWS`] at most, whose parts' sums lie two a tile, the
 /// second part's in the tile's lower half: the same additions in the same order, so its bits.
-pub(super) fn inverse_code_halves(
+pub(crate) fn inverse_code_halves(
     parts: usize,
     cols: usize,
     eps: f32,

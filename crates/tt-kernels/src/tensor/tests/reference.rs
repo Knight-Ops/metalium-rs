@@ -39,7 +39,7 @@ pub fn matmul_dram(
         )));
     }
     let k = ka;
-    let (in_fmt, out_fmt) = route.formats();
+    let (in_fmt, _) = route.formats();
     let shape = matmul::plan_in([m, k, n], route, fidelity, Staging::Slots)
         .ok_or_else(|| TensorError::Shape(format!("[{m}, {k}] @ [{k}, {n}] fits no chunk")))?;
     let [mc, kc, nc] = shape.tiles;
@@ -105,13 +105,14 @@ pub fn matmul_dram(
             }
             // A job of the last tile row alone computes only its rows.
             let live = matmul::LiveRows::for_job(m, i0, rows);
-            let roles =
-                matmul::programs((tiles, Staging::Slots), route, fidelity, sems, live, || {
-                    let (words, _) = matmul::matmul_kernel(
-                        &outputs, sems, in_fmt, out_fmt, fidelity, false, false, live,
-                    );
-                    words
-                });
+            let programs = matmul::programs(
+                (tiles, Staging::Slots),
+                route,
+                fidelity,
+                sems,
+                live,
+                &outputs,
+            );
 
             // Only the datums go back: the packer writes nothing else, and the
             // unpacker skips the header whatever it holds (`step18_dram_matmul`).
@@ -141,13 +142,7 @@ pub fn matmul_dram(
                     what: "matmul gather",
                     entries: list,
                 },
-                Step::Kernel {
-                    roles,
-                    init,
-                    mop: Box::new([None; 3]),
-                    loops: Default::default(),
-                    half: None,
-                },
+                Step::kernel(programs, init, None),
                 Step::List {
                     what: "matmul scatter",
                     entries: back,

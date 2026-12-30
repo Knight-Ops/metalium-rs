@@ -12,6 +12,7 @@
 
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem, Pad};
+use tt_tests::kept::runs_again;
 use tt_ttsim::fork_scope;
 
 #[cfg(not(feature = "silicon"))]
@@ -136,7 +137,9 @@ fn writes(tiles: TileChoice, elem: Elem) {
                     let column = n % 2 == 0;
                     let shape = if column { [t, 1] } else { [1, t] };
                     let at = s.upload_bits(&at, shape[0], shape[1], Elem::I32).unwrap();
-                    s.write_blocks(&cache, &at, &v, &heads, d).unwrap();
+                    runs_again(s, "a write", |s| {
+                        s.write_blocks(&cache, &at, &v, &heads, d).unwrap();
+                    });
                     let got = bits(s, &cache);
                     let model = |from: usize| {
                         let mut want = old.clone();
@@ -183,7 +186,7 @@ fn takes(tiles: TileChoice, elem: Elem, sizes: &[usize]) {
                 (ids[0], ids[1]) = (blocks - 1, 0);
                 let at: Vec<u32> = ids.iter().map(|&i| i as u32).collect();
                 let at = s.upload_bits(&at, 1, n, Elem::I32).unwrap();
-                let y = s.take_blocks(&cache, &at, d).unwrap();
+                let y = runs_again(s, "a take", |s| s.take_blocks(&cache, &at, d).unwrap());
                 let want: Vec<u32> = (0..kv)
                     .flat_map(|h| ids.iter().map(move |i| (h, i)))
                     .flat_map(|(h, i)| (0..block).map(move |p| (h, i * block + p)))

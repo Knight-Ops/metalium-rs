@@ -136,7 +136,7 @@ fn run(s: &mut Setup<'_>, m: &Mover, done: u32, n: u32) -> (f64, Option<f64>) {
     let _ = s.a.read32(&s.wa, c, ring::SPAN_TO).unwrap();
     let t0 = Instant::now();
     m.ring_ready(s.a, &s.wa, Dir::AToB, done + n).unwrap();
-    m.wait_ring(s.a, &s.wa, s.b, &s.wb, Dir::AToB, done + n)
+    m.wait_ring((s.a, &s.wa), (s.b, &s.wb), Dir::AToB, done + n)
         .unwrap_or_else(|e| panic!("{e}"));
     let host = t0.elapsed().as_secs_f64() * 1e6;
     let (a, b) = (
@@ -159,20 +159,16 @@ fn ring_small() {
         const N: u32 = 8;
         let bytes = (N * g.slot_bytes) as usize;
         let mut m = Mover::start_ring(
-            s.a,
-            &s.wa,
-            s.b,
-            &s.wb,
+            (s.a, &s.wa),
+            (s.b, &s.wb),
             s.link,
             tt_firmware_images::ETH_E1,
             g,
         )
         .unwrap();
         m.load_ring(
-            s.a,
-            &s.wa,
-            s.b,
-            &s.wb,
+            (s.a, &s.wa),
+            (s.b, &s.wb),
             Dir::AToB,
             Doorbell::Ready,
             None,
@@ -187,7 +183,7 @@ fn ring_small() {
                 .unwrap();
             let t0 = Instant::now();
             m.ring_ready(s.a, &s.wa, Dir::AToB, (r + 1) * N).unwrap();
-            m.wait_ring(s.a, &s.wa, s.b, &s.wb, Dir::AToB, (r + 1) * N)
+            m.wait_ring((s.a, &s.wa), (s.b, &s.wb), Dir::AToB, (r + 1) * N)
                 .unwrap_or_else(|e| panic!("run {r}: {e}"));
             us.push(t0.elapsed().as_secs_f64() * 1e6);
             let mut got = vec![0u8; bytes];
@@ -229,20 +225,16 @@ fn ring_throughput() {
             let data = pattern(total as usize, total ^ depth);
             s.a.write_fenced(&s.wa, src, 0x4_0000, &data).unwrap();
             let mut m = Mover::start_ring(
-                s.a,
-                &s.wa,
-                s.b,
-                &s.wb,
+                (s.a, &s.wa),
+                (s.b, &s.wb),
                 s.link,
                 tt_firmware_images::ETH_E1,
                 g,
             )
             .unwrap();
             m.load_ring(
-                s.a,
-                &s.wa,
-                s.b,
-                &s.wb,
+                (s.a, &s.wa),
+                (s.b, &s.wb),
                 Dir::AToB,
                 Doorbell::Ready,
                 None,
@@ -314,20 +306,16 @@ fn ring_throughput() {
                 });
             }
             let mut m = Mover::start_ring(
-                s.a,
-                &s.wa,
-                s.b,
-                &s.wb,
+                (s.a, &s.wa),
+                (s.b, &s.wb),
                 s.link,
                 tt_firmware_images::ETH_E1,
                 g,
             )
             .unwrap();
             m.load_ring(
-                s.a,
-                &s.wa,
-                s.b,
-                &s.wb,
+                (s.a, &s.wa),
+                (s.b, &s.wb),
                 Dir::AToB,
                 Doorbell::Ready,
                 None,
@@ -382,7 +370,7 @@ fn meter(s: &mut Setup<'_>, m: &Mover, done: u32, n: u32, label: &str) -> f64 {
         Mover::ring_state(s.b, &s.wb, l.b).unwrap(),
     );
     m.ring_ready(s.a, &s.wa, Dir::AToB, done + n).unwrap();
-    m.wait_ring(s.a, &s.wa, s.b, &s.wb, Dir::AToB, done + n)
+    m.wait_ring((s.a, &s.wa), (s.b, &s.wb), Dir::AToB, done + n)
         .unwrap_or_else(|e| panic!("{label}: {e}"));
     let tx = m.take_trace(s.a, &s.wa, l.a).unwrap();
     let rx = m.take_trace(s.b, &s.wb, l.b).unwrap();
@@ -448,20 +436,16 @@ fn ring_meter() {
             let data = pattern(total as usize, total ^ depth ^ 0x77);
             s.a.write_fenced(&s.wa, src, 0x4_0000, &data).unwrap();
             let mut m = Mover::start_ring(
-                s.a,
-                &s.wa,
-                s.b,
-                &s.wb,
+                (s.a, &s.wa),
+                (s.b, &s.wb),
                 s.link,
                 tt_firmware_images::ETH_E1,
                 g,
             )
             .unwrap();
             m.load_ring(
-                s.a,
-                &s.wa,
-                s.b,
-                &s.wb,
+                (s.a, &s.wa),
+                (s.b, &s.wb),
                 Dir::AToB,
                 Doorbell::Ready,
                 None,
@@ -556,10 +540,8 @@ fn ring_push_throughput() {
             s.a.write_fenced(&s.wa, p, u64::from(freed), &[0; 16])
                 .unwrap();
             let mut m = Mover::start_ring(
-                s.a,
-                &s.wa,
-                s.b,
-                &s.wb,
+                (s.a, &s.wa),
+                (s.b, &s.wb),
                 s.link,
                 tt_firmware_images::ETH_E1,
                 g,
@@ -575,10 +557,8 @@ fn ring_push_throughput() {
                 })
                 .collect();
             m.load_ring(
-                s.a,
-                &s.wa,
-                s.b,
-                &s.wb,
+                (s.a, &s.wa),
+                (s.b, &s.wb),
                 Dir::AToB,
                 Doorbell::Ready,
                 Some((p, freed)),
@@ -618,7 +598,7 @@ fn ring_push_throughput() {
                     last = nc.enqueue(s.a, &s.wa, chunk).unwrap();
                 }
                 nc.wait_for(s.a, &s.wa, last).unwrap();
-                m.wait_ring(s.a, &s.wa, s.b, &s.wb, Dir::AToB, done + pages)
+                m.wait_ring((s.a, &s.wa), (s.b, &s.wb), Dir::AToB, done + pages)
                     .unwrap_or_else(|e| panic!("push, {pages} x {slot} B, run {run}: {e}"));
                 host.push(t0.elapsed().as_secs_f64() * 1e6);
                 let (a0, b0) = (
@@ -685,10 +665,8 @@ fn ring_l1_to_l1() {
             const PAGES: u32 = 64;
             for data_only in [false, true] {
                 let mut m = Mover::start_ring(
-                    s.a,
-                    &s.wa,
-                    s.b,
-                    &s.wb,
+                    (s.a, &s.wa),
+                    (s.b, &s.wb),
                     s.link,
                     tt_firmware_images::ETH_E1,
                     g,
@@ -710,10 +688,8 @@ fn ring_l1_to_l1() {
                     })
                     .collect();
                 m.load_ring(
-                    s.a,
-                    &s.wa,
-                    s.b,
-                    &s.wb,
+                    (s.a, &s.wa),
+                    (s.b, &s.wb),
                     Dir::AToB,
                     Doorbell::Ready,
                     None,
@@ -837,20 +813,16 @@ fn e1_read_rate() {
                 .collect();
             for pages in [1u32, PAGES] {
                 let mut m = Mover::start_ring(
-                    s.a,
-                    &s.wa,
-                    s.b,
-                    &s.wb,
+                    (s.a, &s.wa),
+                    (s.b, &s.wb),
                     s.link,
                     tt_firmware_images::ETH_E1,
                     g,
                 )
                 .unwrap();
                 m.load_ring(
-                    s.a,
-                    &s.wa,
-                    s.b,
-                    &s.wb,
+                    (s.a, &s.wa),
+                    (s.b, &s.wb),
                     Dir::AToB,
                     Doorbell::Ready,
                     None,
@@ -929,10 +901,8 @@ fn nc_write_rate() {
         // `a_long_list_of_writes_and_credits_into_a_parked_e1_finishes`),
         // where every push bench crediting a running E1 passed.
         let _live = Mover::start_ring(
-            s.a,
-            &s.wa,
-            s.b,
-            &s.wb,
+            (s.a, &s.wa),
+            (s.b, &s.wb),
             s.link,
             tt_firmware_images::ETH_E1,
             RingGeometry {
@@ -1098,10 +1068,8 @@ fn credit_probe(what: &str, writes: bool, credit_tensix: bool, paced: bool) {
     use tt_kernels::dm::{EthWrites, L1Writes, WriteNoc};
     two_cards(|s| {
         let _live = Mover::start_ring(
-            s.a,
-            &s.wa,
-            s.b,
-            &s.wb,
+            (s.a, &s.wa),
+            (s.b, &s.wb),
             s.link,
             tt_firmware_images::ETH_E1,
             RingGeometry {

@@ -97,16 +97,8 @@ fn matmul<T: tt_device::Transport>(
     a: &DramTensor,
     w: &DramTensor,
 ) -> DramTensor {
-    s.matmul_dram(
-        a,
-        false,
-        w,
-        false,
-        SrcRoute::Tf32FromFp32,
-        Fidelity::HiFi4,
-        1 << 40,
-    )
-    .unwrap()
+    s.matmul_dram(a, w, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
+        .unwrap()
 }
 
 fn product<T: tt_device::Transport>(

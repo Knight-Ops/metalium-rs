@@ -1,6 +1,6 @@
 //! The hyper-connection's read: the streams gated and averaged.
 
-use std::collections::HashMap;
+use std::collections::hash_map::{Entry, HashMap};
 use std::sync::Arc;
 
 use tt_isa::backend::{self, set_gpr, Before};
@@ -12,13 +12,14 @@ use super::{
     read_run, write_tiles, ReadMixWork, A_GPR, B_GPR, C_GPR, OUT_GPR, PACK_STRIDE_GPR,
     READ_MIX_PROBE, UNPACK_STRIDE_GPR,
 };
-use crate::code::Loop;
+use crate::code::{Loop, LoopedRoles, Programs};
 use crate::datapath::{
     pack_dest_units, pack_tile_from_dst_gpr_as, state_id, tile_base_units, unpack_datums_to_dst_gpr,
 };
 use crate::graph::OpDesc;
 use crate::l1::{Placed, Requirements};
-use crate::matmul::{self, Fidelity, LiveRows, MatmulSemaphores, Out, PackLayout, SrcRoute};
+use crate::matmul::{Fidelity, MatmulSemaphores, PackLayout, ResidentBlock, SrcRoute};
+use crate::memo::KeptPrograms;
 use crate::sfpu::kernel::{SfpuSemaphores, A_ROW, B_ROW, C_ROW, OUT_ROW, SPILL_ROW};
 use crate::sfpu::{self, Format, LReg, Program};
 use crate::tensor::{self, DramAlloc, DramTensor, Elem, Job, Layout, Result, Step, TensorError};
@@ -64,7 +65,7 @@ pub(crate) fn mix_accum_math(
 }
 
 /// Roles for [`hyper_read_mix`] SFPU accumulation step.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 fn mix_accum_roles(
     logits_at: u64,
     xn_at: u64,
@@ -75,7 +76,7 @@ fn mix_accum_roles(
     sems: SfpuSemaphores,
     skip_sigmoid: bool,
     drop_this: bool,
-) -> Result<([Vec<Instruction>; 3], [Vec<Loop>; 3])> {
+) -> Result<LoopedRoles> {
     let stride = tile_base_units(TILE_SLOT);
     let back = |u: u32| u.checked_sub(stride).expect("slot below arena");
     let set = |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(set_gpr(gpr, v).unwrap());
@@ -171,6 +172,41 @@ fn mix_accum_roles(
     Ok((code, loops))
 }
 
+/// What decides the programs of an accumulation step: the tiles and their slots, what it adds to and
+/// divides by, and the gate's controls.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Accumulation {
+    logits_at: u64,
+    xn_at: u64,
+    acc_at: u64,
+    cols: usize,
+    add_prev: bool,
+    /// The last of so many streams: their mean.
+    mean_of: Option<usize>,
+    sems: SfpuSemaphores,
+    skip_sigmoid: bool,
+    drop_this: bool,
+}
+
+/// [`mix_accum_roles`] as a kernel's programs.
+fn mix_accum_programs(of: Accumulation) -> Result<Programs> {
+    static KEPT: KeptPrograms<Accumulation, Programs> = KeptPrograms::new("stream mix programs");
+    KEPT.get_or_try_build(of, (), |keep, k, ()| {
+        let roles = mix_accum_roles(
+            k.logits_at,
+            k.xn_at,
+            k.acc_at,
+            k.cols,
+            k.add_prev,
+            k.mean_of.map(|streams| 1.0 / streams as f32),
+            k.sems,
+            k.skip_sigmoid,
+            k.drop_this,
+        )?;
+        Ok(keep.programs(roles))
+    })
+}
+
 /// Fused L1-resident `mixed = mean_s(sigmoid(m_low @ W_up_s) * xn_s)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hyper_read_mix(
@@ -221,39 +257,23 @@ pub(crate) fn hyper_read_mix(
     let fixed = rt as u64 * TILE_SLOT + 512;
     let per_col = streams as u64 * rt as u64 * b_slot + 3 * TILE_SLOT;
     // Choose largest power-of-2 `bw` in `1..=ht.min(4)` fitting L1 and program cache.
+    // `W_up`'s block of `cols` columns, at no plan's slots yet.
+    let block = |cols: usize| ResidentBlock {
+        kt: rt,
+        cols,
+        a_at: arena.base,
+        b_at: arena.base,
+        out_at: arena.base,
+        route,
+        fidelity,
+        b_by_column: up_by_col,
+        pack: PackLayout::Tiles,
+        sems: MatmulSemaphores::UNPLANNED,
+    };
     let mut cand_bw = 1usize << ht.min(4).ilog2();
     let bw = loop {
         let room_ok = fixed + cand_bw as u64 * per_col <= arena.len();
-        let cache_ok = if room_ok {
-            let dummy = MatmulSemaphores {
-                ready: tt_isa::sync::Semaphore::new(0).unwrap(),
-                free: tt_isa::sync::Semaphore::new(1).unwrap(),
-            };
-            let outs: Vec<matmul::OutputTile> = (0..cand_bw)
-                .map(|j| matmul::OutputTile {
-                    pairs: (0..rt)
-                        .map(|kk| (arena.base, arena.base + (j * rt + kk) as u64 * b_slot))
-                        .collect(),
-                    out: arena.base + j as u64 * TILE_SLOT + TILE_DATA,
-                })
-                .collect();
-            let (roles, _) = matmul::matmul_kernel_as(
-                &outs,
-                dummy,
-                route.src_formats(),
-                fidelity,
-                false,
-                false,
-                LiveRows::All,
-                Out::Fp32,
-                PackLayout::Tiles,
-            );
-            roles
-                .iter()
-                .all(|p| p.is_empty() || crate::program_cache::admitted(p.len()))
-        } else {
-            false
-        };
+        let cache_ok = room_ok && block(cand_bw).admitted();
         if room_ok && cache_ok {
             break cand_bw;
         }
@@ -307,7 +327,6 @@ pub(crate) fn hyper_read_mix(
     let probe = READ_MIX_PROBE.load(std::sync::atomic::Ordering::Relaxed);
     let skip_sigmoid = probe & 1 != 0;
     let drop_last = probe & 2 != 0;
-    let inv_s = 1.0f32 / streams as f32;
 
     // Partition columns into blocks of width `<= bw`, and rows into `row_groups` to fill `units`.
     let mut col_ranges = Vec::new();
@@ -348,61 +367,37 @@ pub(crate) fn hyper_read_mix(
         rb_enc[0][4] |= record::REF_L1_BY_COLUMN;
     }
 
-    // Pre-build matmul & SFPU kernels keyed by `(cols, s)` / `(cols, add_prev, is_last)`.
+    // The matmul & SFPU kernels by `(cols, s)` / `(cols, add_prev, is_last)`.
     let mut mm_cache = HashMap::new();
     let mut sf_cache = HashMap::new();
     for &(j0, cols) in &col_ranges {
         let _ = j0;
         for s in 0..streams {
             mm_cache.entry((cols, s)).or_insert_with(|| {
-                let w_s = w_buf + (s * rt * cols) as u64 * b_slot;
-                let outs: Vec<matmul::OutputTile> = (0..cols)
-                    .map(|j| matmul::OutputTile {
-                        pairs: (0..rt)
-                            .map(|kk| {
-                                let b_idx = if up_by_col {
-                                    j * rt + kk
-                                } else {
-                                    kk * cols + j
-                                };
-                                (m_buf + kk as u64 * TILE_SLOT, w_s + b_idx as u64 * b_slot)
-                            })
-                            .collect(),
-                        out: logits_buf + j as u64 * TILE_SLOT + TILE_DATA,
-                    })
-                    .collect();
-                let (roles, mop) = matmul::matmul_kernel_as(
-                    &outs,
-                    mm_sems,
-                    route.src_formats(),
-                    fidelity,
-                    false,
-                    false,
-                    LiveRows::All,
-                    Out::Fp32,
-                    PackLayout::Tiles,
-                );
-                (Arc::new(roles), mop)
+                let block = ResidentBlock {
+                    a_at: m_buf,
+                    b_at: w_buf + (s * rt * cols) as u64 * b_slot,
+                    out_at: logits_buf,
+                    sems: mm_sems,
+                    ..block(cols)
+                };
+                block.kernel()
             });
             let add_prev = s > 0;
             let is_last = s + 1 == streams;
-            sf_cache
-                .entry((cols, add_prev, is_last))
-                .or_insert_with(|| {
-                    let (roles, loops) = mix_accum_roles(
-                        logits_buf,
-                        xn_buf,
-                        acc_buf,
-                        cols,
-                        add_prev,
-                        is_last.then_some(inv_s),
-                        sf_sems,
-                        skip_sigmoid,
-                        drop_last && is_last,
-                    )
-                    .expect("hyper_read_mix sfpu roles");
-                    (Arc::new(roles), Arc::new(loops))
-                });
+            if let Entry::Vacant(e) = sf_cache.entry((cols, add_prev, is_last)) {
+                e.insert(mix_accum_programs(Accumulation {
+                    logits_at: logits_buf,
+                    xn_at: xn_buf,
+                    acc_at: acc_buf,
+                    cols,
+                    add_prev,
+                    mean_of: is_last.then_some(streams),
+                    sems: sf_sems,
+                    skip_sigmoid,
+                    drop_this: drop_last && is_last,
+                })?);
+            }
         }
     }
 
@@ -447,16 +442,15 @@ pub(crate) fn hyper_read_mix(
                     entries: read_run(m_low, tr * m_ct, rt, m_buf),
                 });
                 for s in 0..streams {
-                    let (mm_roles, mop) = &mm_cache[&(cols, s)];
+                    let (mm_programs, mop) = &mm_cache[&(cols, s)];
                     job.push(Step::List {
                         what: "hc_rm mm l1",
                         entries: Vec::new(),
                     });
                     job.push(Step::Kernel {
-                        roles: mm_roles.clone(),
+                        programs: mm_programs.clone(),
                         init: mm_init.clone(),
                         mop: Box::new(*mop),
-                        loops: Arc::new([Vec::new(), Vec::new(), Vec::new()]),
                         half: None,
                     });
                     job.push(Step::List {
@@ -466,7 +460,7 @@ pub(crate) fn hyper_read_mix(
 
                     let add_prev = s > 0;
                     let is_last = s + 1 == streams;
-                    let (sf_roles, sf_loops) = &sf_cache[&(cols, add_prev, is_last)];
+                    let sf_programs = &sf_cache[&(cols, add_prev, is_last)];
                     let gather_xn = read_run(xn, tr * xn_ct + s * ht + j0, cols, xn_buf);
                     let scatter = if is_last {
                         write_tiles(&out, tr, j0, cols, acc_buf)
@@ -477,13 +471,7 @@ pub(crate) fn hyper_read_mix(
                         what: "hc_rm load xn",
                         entries: gather_xn,
                     });
-                    job.push(Step::Kernel {
-                        roles: sf_roles.clone(),
-                        init: sf_init.clone(),
-                        mop: Box::new([None; 3]),
-                        loops: sf_loops.clone(),
-                        half: None,
-                    });
+                    job.push(Step::kernel(sf_programs.clone(), sf_init.clone(), None));
                     job.push(Step::List {
                         what: "hc_rm write mixed",
                         entries: scatter,

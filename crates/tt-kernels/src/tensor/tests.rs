@@ -14,10 +14,8 @@ use super::matmul_dram::probes::{contiguous_b_bytes, contiguous_b_reads};
 use super::matmul_dram::reads::{BlockStream, Reads, Reuse};
 use super::matmul_dram::routed::{holds_a, Routed};
 use super::matmul_dram::thin::{dealt_runs, thin_blocks, thin_runs, weighted_counts, THIN_BLOCKS};
-use super::matmul_dram::{
-    matmul_dram, matmul_dram_limited, matmul_dram_prefetching, matmul_dram_prefetching_into,
-    BUSY_PREFETCH, PREFETCH,
-};
+use super::matmul_dram::{matmul_dram, ProductJobs, BUSY_PREFETCH, PREFETCH};
+use super::product::{Operand, Product};
 use super::work::{Job, Step};
 use super::{DramTensor, SWITCHES};
 
@@ -27,6 +25,7 @@ mod contiguous_b;
 mod dense_writes;
 mod eltwise;
 mod grouped;
+mod kept_programs;
 mod matmul;
 mod measured;
 mod metadata;
@@ -80,8 +79,8 @@ pub(super) fn stream(job: &Job) -> Vec<Result<[u32; 8], Vec<u32>>> {
                 }
                 after_list = true;
             }
-            Step::Kernel { roles, init, .. } => {
-                let mut k: Vec<u32> = roles.iter().map(|p| p.len() as u32).collect();
+            Step::Kernel { programs, init, .. } => {
+                let mut k: Vec<u32> = programs.roles().iter().map(|p| p.len() as u32).collect();
                 k.extend(
                     init.iter()
                         .flat_map(|(s, v, m)| [s.index() as u32, *v as u32, *m as u32]),

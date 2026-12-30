@@ -6,21 +6,33 @@ use super::kernels::kernels;
 use super::plan::{
     deal, fits_with, gather_entries, items_per_job, job_units, kv_route, plan_slots, slot_at,
 };
-use super::probe::{
-    probe_runs, PROBE_HEADS_A_JOB, PROBE_SKIP_GATHERS, PROBE_SKIP_MASK, PROBE_STAGES,
-};
-use super::{shape_error, Item, Placement, Sinks, Softmax};
-use crate::matmul::{Fidelity, SrcRoute};
+use super::probe::{PROBE_HEADS_A_JOB, PROBE_SKIP_GATHERS, PROBE_SKIP_MASK, PROBE_STAGES};
+use super::{shape_error, Item, Operands, Rows, Softmax};
+use crate::matmul::{Arithmetic, SrcRoute};
 use crate::tensor::{block_ref, DramAlloc, DramTensor, Elem, Result, Step, Work};
+
+/// Where [`attention_rows`]' jobs run and its result goes.
+#[derive(Copy, Clone)]
+pub struct RowsJobs<'a> {
+    pub units: usize,
+    /// BF16 keys may be transposed by the unpacker (`Session::set_unpack_transposed_b`).
+    pub unpack_b: bool,
+    /// For a result of one row (`[cols / 32, 32]`): receives the row packed
+    /// (`tensor::pack_row`'s layout), as an element-wise op's packed twin.
+    pub twin: Option<&'a DramTensor>,
+    /// The result is written here (a tensor the caller holds, of `place.out`'s dims, F32), with no
+    /// twin: only the items' output rows, the rest left as it is. Tensor parallelism runs each
+    /// card's key/value heads into its columns of one whole-width context this way
+    /// (`docs/guide/multi-card.md`). The work's `out` then owns none of its slots.
+    pub into: Option<&'a DramTensor>,
+}
 
 /// `softmax(scale q_i K_i^T, masked) V_i` for each key/value head `i` of `items`, as one op:
 /// `q_i` is `[m, d]`, `K_i` `[l, d]`, `V_i` `[l, dv]`, `mask` the `[1, l]` positions not
 /// attended (`true`), the same for every row. The result is `place.out`, each head's output rows
 /// where `place` puts them ([`Placement`]; [`Placement::stacked`] makes the `[1, items.len() m dv]`
 /// row, the `[items.len() m, dv]` stack of the heads' rows in row-major order, which is the row a
-/// projection after attention reads); its padding is undefined. `twin`, if given for a result of
-/// one row (`[cols / 32, 32]`), receives the row packed (`tensor::pack_row`'s layout), as an
-/// element-wise op's packed twin.
+/// projection after attention reads); its padding is undefined.
 ///
 /// The placement moves bytes only: each head's query rows are read into rows `0..m` of its `A`
 /// slots, and its output rows written from rows `0..m` of its result, wherever they lie, so every
@@ -35,68 +47,22 @@ use crate::tensor::{block_ref, DramAlloc, DramTensor, Elem, Result, Step, Work};
 /// (`unpack_b` must be on).
 ///
 /// [`fits_as`]: super::fits_as
-#[allow(clippy::too_many_arguments)]
-pub fn attention_rows(
-    alloc: &mut DramAlloc,
-    q: &DramTensor,
-    k: &DramTensor,
-    v: &DramTensor,
-    mask: &DramTensor,
-    items: &[Item],
-    place: Placement,
-    [m, d, l, dv]: [usize; 4],
-    scale: f32,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    unpack_b: bool,
-    twin: Option<&DramTensor>,
-    units: usize,
-    sinks: Option<Sinks<'_>>,
-) -> Result<Work> {
-    attention_rows_into(
-        alloc,
-        q,
-        k,
-        v,
-        mask,
+pub fn attention_rows(alloc: &mut DramAlloc, asked: &Rows<'_>, on: RowsJobs<'_>) -> Result<Work> {
+    let Rows {
+        of: Operands { q, k, v, mask },
         items,
         place,
-        [m, d, l, dv],
+        dims: [m, d, l, dv],
         scale,
-        route,
-        fidelity,
+        how: Arithmetic { route, fidelity },
+        sinks,
+    } = *asked;
+    let RowsJobs {
+        units,
         unpack_b,
         twin,
-        units,
-        sinks,
-        None,
-    )
-}
-
-/// [`attention_rows`] with its result written into `into` where given (a tensor the caller holds,
-/// of `place.out`'s dims, F32): only the items' output rows are written, the rest of `into` left
-/// as it is. Tensor parallelism runs each card's key/value heads into its columns of one
-/// whole-width context this way (`docs/guide/multi-card.md`). The work's `out` then
-/// owns none of `into`'s slots; no twin is made.
-#[allow(clippy::too_many_arguments)]
-pub fn attention_rows_into(
-    alloc: &mut DramAlloc,
-    q: &DramTensor,
-    k: &DramTensor,
-    v: &DramTensor,
-    mask: &DramTensor,
-    items: &[Item],
-    place: Placement,
-    [m, d, l, dv]: [usize; 4],
-    scale: f32,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    unpack_b: bool,
-    twin: Option<&DramTensor>,
-    units: usize,
-    sinks: Option<Sinks<'_>>,
-    into: Option<&DramTensor>,
-) -> Result<Work> {
+        into,
+    } = on;
     q.expect("attention rows' queries", Elem::F32)?;
     let softmax = match sinks {
         None => Softmax::Clamped,
@@ -203,8 +169,7 @@ pub fn attention_rows_into(
             )));
         }
     }
-    // A bias and sinks are the whole row's: no split of its positions.
-    let runs = if sinks.is_some() { 1 } else { probe_runs(l) };
+    let runs = asked.runs();
     let (l, nt) = (l / runs, nt / runs);
     // Each run of positions (`probe_split`) of each head, dealt in jobs of up to `per_job` heads:
     // one a unit while there is a head for each, more if a unit's would not fit one job.
