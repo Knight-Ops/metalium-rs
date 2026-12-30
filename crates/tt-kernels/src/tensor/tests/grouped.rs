@@ -322,8 +322,8 @@ fn by_column_pages_take_the_same_l1_and_programs() {
                 super::Routed::Rows => (ff, [(held + 1) * ff, hidden]),
             };
             let elem = Elem::Packed(TileFormat::BFP8);
-            let mut b = DramTensor::alloc_elem(&mut alloc, br, bc, elem).unwrap();
-            b.placement = alloc.alloc_laid([br / 32, bc / 32], slot, layout).unwrap();
+            let laid = alloc.alloc_laid([br / 32, bc / 32], slot, layout).unwrap();
+            let b = DramTensor::over(laid, [br, bc], elem, crate::tensor::Pad::Zero);
             let a = DramTensor::alloc(&mut alloc, pages * 32, k).unwrap();
             let ids = DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
             let (f, skip) = (Fidelity::HiFi4, Some(held));

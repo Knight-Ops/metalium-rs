@@ -134,12 +134,9 @@ impl DramTensor {
     /// what this one did.
     pub fn into_tiles(self, rows: usize, cols: usize) -> Result<Self> {
         self.tiles_shape(rows, cols)?;
-        Ok(DramTensor::over(
-            self.placement,
-            [rows, cols],
-            self.elem,
-            Pad::Undefined,
-        ))
+        let elem = self.elem;
+        let slots = self.into_placement();
+        Ok(DramTensor::over(slots, [rows, cols], elem, Pad::Undefined))
     }
 
     fn tiles_shape(&self, rows: usize, cols: usize) -> Result<()> {

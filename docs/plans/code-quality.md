@@ -133,10 +133,9 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
   - `ProgramCache::fingerprint` (`crates/tt-kernels/src/program_cache/transitions.rs`) is computed twice for a unit of a replay after another trace's, once to find the record and once to check it, which is 8 of the 12 allocations such a unit costs (`crates/tt-dummy/tests/replay_allocations.rs`).
 - **Gate:** Byte-identical `TT_PROBE_TRACE_DIGEST=1`, `cargo test -p tt-kernels`, silicon decode bench confirming reduced replay host time.
 
-### `W2.B` — `tensor/`: read-only `DramTensor` fields & the last long argument lists
+### `W2.B` — `tensor/`: the last long argument lists
 - **Owned files:** `crates/tt-kernels/src/tensor.rs`, `crates/tt-kernels/src/tensor/**` (the products are in `tensor/matmul_dram/`).
 - **Scope:**
-  - Make `DramTensor`'s `rows`, `cols`, `elem` and `placement` read-only outside `tensor/`: a `Deref` (no `DerefMut`) to a struct of the four public fields leaves every read as it is. `DramTensor::over` is the one constructor and checks that the slots hold the shape. What writes a field needs a method first: `Session::halves_sum_as`'s narrowed sum (`session/ops/matmul.rs`), a keyed constant's format (`session/snapshot.rs`) and the forged shapes of `step102_xmov_tensor`.
   - Give `rope_blocks_into`, `rms_divide`, `upload_bits`, `sfpu_programs` and `reduce_programs` types for what their callers in `session/` and `tile_op/` pass together.
   - Gate the `PROBE_*` statics behind `test-probes`.
 - **Gate:** `cargo test -p tt-kernels` + byte-identical `TT_PROBE_TRACE_DIGEST=1`.

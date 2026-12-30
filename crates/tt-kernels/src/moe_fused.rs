@@ -633,15 +633,11 @@ impl<'a> Product<'a> {
             };
             blocks.push((j0, block, kernel));
         }
-        let of_x = |cols, elem| unread_row(asked.dense_x, cols * 32, elem);
+        let of_x = |cols| unread_row(asked.dense_x, cols * 32);
         let (a, routed, writes) = match phase {
-            Phase::Gate => (of_x(ht, Elem::F32), Routed::Columns, "moe_fused gate l1"),
-            Phase::Up => (of_x(ht, Elem::F32), Routed::Columns, "moe_fused up l1"),
-            Phase::Down => (
-                of_x(ft, asked.h_elem()),
-                Routed::Rows,
-                "moe_fused down dense",
-            ),
+            Phase::Gate => (of_x(ht), Routed::Columns, "moe_fused gate l1"),
+            Phase::Up => (of_x(ht), Routed::Columns, "moe_fused up l1"),
+            Phase::Down => (of_x(ft), Routed::Rows, "moe_fused down dense"),
         };
         Product {
             weights,

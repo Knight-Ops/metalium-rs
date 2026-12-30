@@ -352,12 +352,11 @@ impl<T: Transport> Session<T> {
             scalar2: 0.0,
         };
         let out = (out == tensor::Elem::BF16).then_some(tensor::Elem::BF16);
-        let mut sum = self.eltwise_blocks_as(add, block(0), Some(block(1)), None, out)?;
-        if w != n {
-            sum.cols = n;
-            sum.set_pad(tensor::Pad::Undefined);
+        let sum = self.eltwise_blocks_as(add, block(0), Some(block(1)), None, out)?;
+        match w == n {
+            true => Ok(sum),
+            false => sum.into_tiles(partials.rows, n),
         }
-        Ok(sum)
     }
 
     /// One card's row-parallel product: the two-card Megatron layout's arithmetic on

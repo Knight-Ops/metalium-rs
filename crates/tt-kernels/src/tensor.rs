@@ -272,18 +272,36 @@ const PACKED: [TileFormat; 6] = [
     TileFormat::BFP2,
 ];
 
-/// A `[rows, cols]` matrix of 32-bit datums in GDDR, tiled, FP32 unless
-/// [`DramTensor::elem`] says otherwise. See the module documentation.
+/// A `[rows, cols]` matrix of 32-bit datums in GDDR, tiled, FP32 unless its
+/// `elem` says otherwise. See the module documentation.
+///
+/// Its shape, elements and place are read as its own fields ([`Tiled`]) and
+/// never written: another shape over the same slots is another tensor
+/// ([`DramTensor::over`], and the views of `views.rs`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DramTensor {
-    pub rows: usize,
-    pub cols: usize,
-    pub elem: Elem,
-    pub placement: Placement,
+    tiled: Tiled,
     /// What the padding holds. Behind a cell because filling it changes no
     /// element of the tensor: the session refreshes it through a shared
     /// reference ([`DramTensor::set_pad`]).
     pub(crate) pad: std::cell::Cell<Pad>,
+}
+
+/// What a [`DramTensor`] is but for its padding: its shape, its elements and the slots of its tiles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tiled {
+    pub rows: usize,
+    pub cols: usize,
+    pub elem: Elem,
+    pub placement: Placement,
+}
+
+impl std::ops::Deref for DramTensor {
+    type Target = Tiled;
+
+    fn deref(&self) -> &Tiled {
+        &self.tiled
+    }
 }
 
 /// What [`WeakTensor::write_to`] writes before the placement.
@@ -380,6 +398,14 @@ impl DramTensor {
     #[doc(hidden)]
     pub fn write_to(&self, w: &mut Writer) {
         self.downgrade().write_to(w);
+    }
+
+    /// [`DramTensor::write_to`] of the same slots and shape said to hold `elem`: a constant kept by the
+    /// element it is read as.
+    pub(crate) fn write_as(&self, elem: Elem, w: &mut Writer) {
+        let mut said = self.downgrade();
+        said.elem = elem;
+        said.write_to(w);
     }
 
     /// What [`DramTensor::write_to`] wrote, held as `of` holds a snapshot's tensors.
@@ -523,12 +549,27 @@ impl DramTensor {
             placement.tiles
         );
         DramTensor {
-            rows,
-            cols,
-            elem,
-            placement,
+            tiled: Tiled {
+                rows,
+                cols,
+                elem,
+                placement,
+            },
             pad: std::cell::Cell::new(pad),
         }
+    }
+
+    /// Its slots, given up.
+    pub(crate) fn into_placement(self) -> Placement {
+        self.tiled.placement
+    }
+
+    /// A gate's forged handle: this tensor's slots said to hold `rows` rows, which they may not.
+    #[doc(hidden)]
+    pub fn probe_with_rows(&self, rows: usize) -> Self {
+        let mut forged = self.clone();
+        forged.tiled.rows = rows;
+        forged
     }
 
     /// Allocate a `[rows, cols]` FP32 tensor, contents undefined.
