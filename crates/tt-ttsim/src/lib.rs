@@ -42,14 +42,6 @@ use tt_ttsim_sys::{Lib, LoadError};
 /// re-init path, so a second open would be a fatal error inside the library.
 static OPENED: AtomicBool = AtomicBool::new(false);
 
-/// Holds the loaded library for the life of the process.
-///
-/// Leaked deliberately rather than stored in a `OnceLock<Lib>`: the DMA callbacks
-/// below are plain `extern "C"` functions that may run at any point after `init`,
-/// and a `'static` reference is the simplest way to guarantee the library outlives
-/// them. There is exactly one per process, so this leaks a fixed, bounded amount.
-static mut LIB: Option<&'static Lib> = None;
-
 /// The environment variable that overrides which `libttsim*.so` is loaded.
 pub const LIB_PATH_ENV: &str = "TT_TTSIM_LIB";
 
@@ -184,13 +176,12 @@ impl Simulator {
             return Err(OpenError::NotFound(path.to_path_buf()));
         }
 
+        // Leaked, one a process: dropping it would unload the library, whose state is
+        // global and which cannot be initialized again. Every transport borrows it.
+        //
         // SAFETY: the path names a libttsim.so, which we are about to verify by
         // resolving all ten entry points and reading a known device ID from it.
         let lib: &'static Lib = Box::leak(Box::new(unsafe { Lib::load(path) }?));
-
-        // SAFETY: single-threaded, and this is the one point in the process where
-        // LIB is written — before `init`, and therefore before any callback can run.
-        unsafe { LIB = Some(lib) };
 
         // Callbacks must be installed *before* init; the library rejects them
         // afterwards. Install them even though the baseline performs no DMA:

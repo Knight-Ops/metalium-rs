@@ -99,6 +99,7 @@ ctor = "=0.10.1"
 # `crates/tt-firmware`, a workspace of its own, keeps a copy: change both.
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+static_mut_refs = "deny"
 # `rust_2018_idioms` by its members, so that the one that fires does not hold the others back.
 explicit_outlives_requirements = "warn"
 unused_extern_crates = "warn"
