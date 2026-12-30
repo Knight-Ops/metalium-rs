@@ -17489,3 +17489,8 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   number, medians of 40 replays, one run each): with 8 tiles a number (`1798624405`) an op costs 0.84 us more at
   `[32, 32]`, 1.41 at `[512, 768]` and 4.14 at `[2048, 2048]` (89.9 us built in); with one tile (`1798624515`) 0.84, 8.45 and
   15.88, since every unit waits on one channel. Writing the number takes the host 40 us with 8 tiles, 13 with one.
+- **An eager operation with a new number each time, once the units' program caches are full** (2026-12-30, the dummy card,
+  120 units, host time of one operation and its wait, medians of 100): `x * number` at `[2048, 2048]` rose from 1.12 to
+  3.03 ms after about 1,000 numbers, and to about 7 ms for `x / number` after 3,600. Each new program evicts one on
+  every unit, and choosing it read all 2,046 resident programs, 14.8 us a unit. Off a list kept from one eviction to the
+  next (`ProgramCache::least_used`), with the same choice, it stays at 1.39 and 1.89 ms.
