@@ -8,12 +8,13 @@ use burn::tensor::backend::Backend;
 use burn::tensor::{Tensor, TensorData};
 
 use super::config::InklingConfig;
-use super::expert_bank::{ExpertBank, Projection};
+use super::expert_bank::ExpertBank;
 use super::load::INKLING_FILES;
 use super::moe::DenseChunk;
 #[cfg(doc)]
 use super::moe::{route, Moe};
 use super::Inkling;
+use crate::expert_bank::ExpertProj;
 #[cfg(doc)]
 use crate::generate::FixedShapeDecoder;
 use crate::load::{weights_files, LoadError, Loaded};
@@ -64,19 +65,7 @@ impl<B: burn_tt::storage::StorageBackend> Inkling<B> {
         experts: Format,
         device: &B::Device,
     ) -> Result<(Self, Loaded), LoadError> {
-        let _load = burn_tt::startup::span(burn_tt::startup::Stage::Load);
-        let path = weights_files(INKLING_FILES.0, &[INKLING_FILES.1]);
-        let bank = Arc::new(ExpertBank::open(&path[0], config)?);
-        let dense: Vec<Vec<DenseChunk<B>>> = (0..config.layers)
-            .map(|i| dense_layer::<B>(&bank, i, config, experts, device))
-            .collect();
-        let bank_for_load = ExpertBank::open(&path[0], config)?;
-        let (mut model, loaded) = Self::load(config, device, path, bank_for_load, true)?;
-        for (l, chunks) in model.layers.iter_mut().zip(dense) {
-            l.mlp.dense = chunks;
-        }
-        model.bank = None;
-        Ok((model.storing(numerics, experts), loaded))
+        Self::pretrained_for_inference_in_parts(config, numerics, experts, device, 1)
     }
 
     /// [`Self::pretrained_for_inference`] with the embedding table and the head in `parts` pieces:
@@ -95,12 +84,11 @@ impl<B: burn_tt::storage::StorageBackend> Inkling<B> {
         let dense: Vec<Vec<DenseChunk<B>>> = (0..config.layers)
             .map(|i| dense_layer::<B>(&bank, i, config, experts, device))
             .collect();
-        let bank_for_load = ExpertBank::open(&path[0], config)?;
-        let (mut model, loaded) = Self::load_in(config, device, path, bank_for_load, true, parts)?;
+        drop(bank);
+        let (mut model, loaded) = Self::load(config, device, &path, true, parts)?;
         for (l, chunks) in model.layers.iter_mut().zip(dense) {
             l.mlp.dense = chunks;
         }
-        model.bank = None;
         Ok((model.storing(numerics, experts), loaded))
     }
 
@@ -227,20 +215,16 @@ fn dense_layer<B: burn_tt::storage::StorageBackend>(
     };
     // To a block format on one card each goes straight from the file, packed as it is read.
     let packed = matches!(format, Format::Bfp8 | Format::Bfp4 | Format::Bfp2);
-    if packed && !cfg.expert_halves {
+    if packed && !cfg.expert_halves && bank.format().is_none() {
         return (0..cfg.experts / n)
             .map(|c| {
-                let [gate, up, down] = [0, 1, 2].map(|which| {
-                    let source = Projection {
-                        bank: bank.clone(),
-                        layer,
-                        range: c * n..(c + 1) * n,
-                        which,
-                    };
-                    let source = Arc::new(source);
-                    burn_tt::storage::from_source::<B>(source, format.storage(), device)
+                let [gate, up, down] = ExpertProj::ALL.map(|proj| {
+                    let source = bank.source(layer, c * n..(c + 1) * n, proj);
+                    let source = Arc::new(source.expect("a bank that does not round"));
+                    let stored =
+                        burn_tt::storage::from_source::<B>(source, format.storage(), device);
+                    Param::from_tensor(stored)
                 });
-                let [gate, up, down] = [gate, up, down].map(Param::from_tensor);
                 DenseChunk { gate, up, down }
             })
             .collect();
@@ -248,7 +232,7 @@ fn dense_layer<B: burn_tt::storage::StorageBackend>(
     (0..cfg.experts / n)
         .map(|c| {
             use burn_tt::startup::{timed, Stage};
-            let [gate, up, down] = timed(Stage::Decode, || bank.dense(layer, c * n..(c + 1) * n));
+            let [gate, up, down] = bank.dense(layer, c * n..(c + 1) * n);
             let [gate, up, down] = timed(Stage::HostCopy, || {
                 [
                     cfg.expert_layout(gate, h, n * ff, 1),

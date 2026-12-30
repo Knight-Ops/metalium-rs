@@ -50,12 +50,13 @@
 
 use std::sync::Arc;
 
-use burn::module::{Module, ModuleMapper, Param};
+use burn::module::{Module, Param};
 use burn::nn::{Embedding, EmbeddingConfig, Linear};
 use burn::tensor::backend::Backend;
 use burn::tensor::{Distribution, Tensor, TensorData};
 
 pub use crate::moe::{top_k_ids, Routing};
+use crate::nn::{linear, FilledIn, Values};
 
 mod attention;
 mod config;
@@ -76,10 +77,10 @@ pub use attention::{band_tiles, Attention, KvSlot, RelProj, RelativeIndex};
 pub use config::{InklingConfig, Visit, INKLING_2_MINI, TOY};
 pub use conv::{Conv, Convs, KvConv};
 pub use eager::State;
-pub use expert_bank::{Expert, ExpertBank, Projection};
+pub use expert_bank::{CheckpointExperts, ExpertBank};
 pub use fixed::InklingCache;
 pub use moe::{moe_experts, route, set_routed_experts, DenseChunk, Moe};
-use primitives::{linear, param};
+use primitives::param;
 pub use primitives::{Norm, Ones, Scale};
 pub use residual::{attention_residual, Controllers, Gate};
 
@@ -350,46 +351,24 @@ impl<B: Backend> Inkling<B> {
         self.ones_hidden.val().device()
     }
 
-    /// The same model on another backend's `device`: every parameter's values copied (in the
-    /// module's visiting order), the bank shared. For a gate that runs one random model on two
-    /// backends.
     /// Layer `layer`'s MoE: its router and experts, for [`route`] and [`moe_experts`].
     pub fn moe(&self, layer: usize) -> &Moe<B> {
         &self.layers[layer].mlp
     }
 
+    /// The same model on another backend's `device`: every parameter's values copied (in the
+    /// module's visiting order), the bank shared. For a gate that runs one random model on two
+    /// backends.
     pub fn copied_to<B2: Backend>(&self, device: &B2::Device) -> Inkling<B2> {
-        use burn::module::ModuleVisitor;
-        struct Collect(Vec<TensorData>);
-        impl<B: Backend> ModuleVisitor<B> for Collect {
-            fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
-                self.0.push(param.val().into_data());
-            }
-        }
-        struct Fill(std::vec::IntoIter<TensorData>);
-        impl<B: Backend> ModuleMapper<B> for Fill {
-            fn map_float<const D: usize>(
-                &mut self,
-                param: Param<Tensor<B, D>>,
-            ) -> Param<Tensor<B, D>> {
-                let data = self.0.next().expect("as many parameters");
-                param.map(|t| {
-                    assert_eq!(t.dims().to_vec(), data.shape.to_vec(), "the same shapes");
-                    Tensor::from_data(data, &t.device())
-                })
-            }
-        }
-        let mut collect = Collect(Vec::new());
-        Module::visit(self, &mut collect);
+        let mut values = Values::default();
+        Module::visit(self, &mut values);
         let dense = self.layers.iter().any(|l| !l.mlp.dense.is_empty());
         let target = if dense {
             Inkling::<B2>::new(&self.config, device)
         } else {
             Inkling::<B2>::skeleton(&self.config, device)
         };
-        let mut fill = Fill(collect.0.into_iter());
-        let mut out = target.map(&mut fill);
-        assert!(fill.0.next().is_none(), "as many parameters");
+        let mut out = values.fill(target, FilledIn::Default);
         out.bank = self.bank.clone();
         out
     }

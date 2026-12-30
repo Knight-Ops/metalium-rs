@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use burn::module::Module;
-use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig};
+use burn::nn::{Embedding, EmbeddingConfig, Linear};
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Int, Tensor};
 
@@ -25,11 +25,11 @@ use super::experts::ExpertBank;
 use super::hyper::GroupedNorm;
 use super::model::{dense_layer, experts_format, storage_plan, Qwen4, VectorsToF32};
 use super::Qwen4Config;
-use crate::llama::{project, Precision};
-use crate::load::{load_mapped_shards, weights_files, LoadError, Loaded};
+use crate::llama::Precision;
+use crate::load::{load_mapped_shards, weights_files, LoadError, Loaded, Source};
 use crate::moe::ExpertLayout;
+use crate::nn::{linear, project, ToF32};
 use crate::quant::Format;
-use crate::qwen35::ToF32;
 
 /// The multi-token-prediction layer, with the model's token table and head.
 #[derive(Module, Debug)]
@@ -101,10 +101,10 @@ impl<B: Backend> Mtp<B> {
     }
 }
 
-/// The checkpoint's names for the module's parameters.
-fn name(path: &str) -> String {
+/// The checkpoint's tensor for the module's parameter at `path`.
+fn source(path: &str) -> Source {
     let layer = path.strip_prefix("layer.").unwrap_or(path);
-    match layer {
+    Source::File(match layer {
         _ if layer.starts_with("lm_head.") => layer.to_string(),
         _ if layer.starts_with("embed_tokens.") => format!("model.language_model.{layer}"),
         // The indexer is the layer's on the module, its attention's in the file.
@@ -112,7 +112,7 @@ fn name(path: &str) -> String {
             "mtp.{}",
             layer.replacen(".indexer.", ".self_attn.indexer.", 1)
         ),
-    }
+    })
 }
 
 impl<B: Backend> Mtp<B> {
@@ -129,11 +129,7 @@ impl<B: Backend> Mtp<B> {
         if !head {
             layer.lm_head = None;
         }
-        let square = || {
-            LinearConfig::new(m.hidden, m.hidden)
-                .with_bias(false)
-                .init(device)
-        };
+        let square = || linear(m.hidden, m.hidden, device);
         let streams = cfg.streams();
         Self {
             pre_fc_norm_embedding: GroupedNorm::new(m.hidden, m.hidden, m.eps, device),
@@ -159,8 +155,12 @@ impl<B: Backend> Mtp<B> {
                 || head && name.starts_with("lm_head.");
             !mine || name.contains(".mlp.experts.")
         };
-        let (mtp, loaded) =
-            load_mapped_shards(Self::new(cfg, (head, false), device), paths, &name, &ignore)?;
+        let (mtp, loaded) = load_mapped_shards(
+            Self::new(cfg, (head, false), device),
+            paths,
+            &source,
+            &ignore,
+        )?;
         let mut mtp = match matrices_f32 {
             true => mtp.map(&mut ToF32),
             false => mtp.map(&mut VectorsToF32),

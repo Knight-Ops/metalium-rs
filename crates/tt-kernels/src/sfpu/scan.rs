@@ -140,13 +140,13 @@ fn step(p: &mut Program, op: ScanOp, reg: LReg) {
             p.loadi_bits(k, (-16i32) as u32);
             p.shr_by(k, L4);
             p.shr_by(k, reg);
-            p.mul24(L4, blo, false, k);
+            p.mul24_low(L4, blo, k);
             p.shl(k, 16, k);
-            p.mul24(alo, reg, false, L4);
+            p.mul24_low(alo, reg, L4);
             p.shl(L4, 16, L4);
             p.iadd(k, L4);
-            p.mul24(alo, blo, false, reg);
-            p.mul24(alo, blo, true, k);
+            p.mul24_low(alo, blo, reg);
+            p.mul24_high(alo, blo, k);
             p.shl(k, 23, k);
             p.or(k, reg, reg);
             p.iadd(reg, L4);

@@ -68,6 +68,13 @@ pub struct Card {
     pub aiclk_idle: u32,
 }
 
+impl Card {
+    /// The mask of the card's enabled Ethernet endpoints; none where the fixture does not say.
+    pub(crate) fn enabled_eth(&self) -> u32 {
+        self.tags.get(&tag::ENABLED_ETH).copied().unwrap_or(0)
+    }
+}
+
 /// A cable between two Ethernet endpoints: `(card, endpoint)` each.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Cable {
@@ -86,47 +93,36 @@ pub struct Fixture {
     pub cables: Vec<Cable>,
 }
 
+/// The tags a fixture may name rather than number.
+const TAGS: [(&str, u16); 14] = [
+    ("VCORE", tag::VCORE),
+    ("AICLK", tag::AICLK),
+    ("ETH_FW_VERSION", tag::ETH_FW_VERSION),
+    ("DM_APP_FW_VERSION", tag::DM_APP_FW_VERSION),
+    ("FLASH_BUNDLE_VERSION", tag::FLASH_BUNDLE_VERSION),
+    ("CM_FW_VERSION", tag::CM_FW_VERSION),
+    ("ENABLED_TENSIX_COL", tag::ENABLED_TENSIX_COL),
+    ("ENABLED_ETH", tag::ENABLED_ETH),
+    ("NOC_TRANSLATION", tag::NOC_TRANSLATION),
+    ("GDDR_STATUS", tag::GDDR_STATUS),
+    ("GDDR_SPEED", tag::GDDR_SPEED),
+    ("ENABLED_GDDR", tag::ENABLED_GDDR),
+    ("HARVESTING_STATE", tag::HARVESTING_STATE),
+    ("TIMER_HEARTBEAT", tag::TIMER_HEARTBEAT),
+];
+
 /// The tag a fixture names: `tt_isa::arc::tag`'s name, or a number.
 pub fn tag_number(name: &str) -> Option<u16> {
-    Some(match name {
-        "VCORE" => tag::VCORE,
-        "AICLK" => tag::AICLK,
-        "ETH_FW_VERSION" => tag::ETH_FW_VERSION,
-        "DM_APP_FW_VERSION" => tag::DM_APP_FW_VERSION,
-        "FLASH_BUNDLE_VERSION" => tag::FLASH_BUNDLE_VERSION,
-        "CM_FW_VERSION" => tag::CM_FW_VERSION,
-        "ENABLED_TENSIX_COL" => tag::ENABLED_TENSIX_COL,
-        "ENABLED_ETH" => tag::ENABLED_ETH,
-        "NOC_TRANSLATION" => tag::NOC_TRANSLATION,
-        "GDDR_STATUS" => tag::GDDR_STATUS,
-        "GDDR_SPEED" => tag::GDDR_SPEED,
-        "ENABLED_GDDR" => tag::ENABLED_GDDR,
-        "HARVESTING_STATE" => tag::HARVESTING_STATE,
-        "TIMER_HEARTBEAT" => tag::TIMER_HEARTBEAT,
-        n => return n.parse().ok(),
-    })
+    match TAGS.iter().find(|(n, _)| *n == name) {
+        Some((_, number)) => Some(*number),
+        None => name.parse().ok(),
+    }
 }
 
 /// The name [`tag_number`] reads, for a tag this workspace names.
 pub fn tag_name(number: u16) -> Option<&'static str> {
-    [
-        "VCORE",
-        "AICLK",
-        "ETH_FW_VERSION",
-        "DM_APP_FW_VERSION",
-        "FLASH_BUNDLE_VERSION",
-        "CM_FW_VERSION",
-        "ENABLED_TENSIX_COL",
-        "ENABLED_ETH",
-        "NOC_TRANSLATION",
-        "GDDR_STATUS",
-        "GDDR_SPEED",
-        "ENABLED_GDDR",
-        "HARVESTING_STATE",
-        "TIMER_HEARTBEAT",
-    ]
-    .into_iter()
-    .find(|n| tag_number(n) == Some(number))
+    let named = TAGS.iter().find(|(_, t)| *t == number);
+    named.map(|(name, _)| *name)
 }
 
 impl Fixture {
@@ -190,7 +186,7 @@ impl Fixture {
     pub fn read(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("fixture {}: {e}", path.display()))?;
-        Self::parse(&text, Some(path.to_path_buf()))
+        Self::parse(&text, Some(path.to_path_buf())).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// The fixture [`FIXTURE_ENV`] names, or the development one.
@@ -209,7 +205,8 @@ impl Fixture {
     /// The fixture's JSON: what [`Fixture::parse`] reads back.
     pub fn to_json(&self) -> String {
         let mut out = String::from("{\n");
-        out += &format!("  \"source\": {:?},\n  \"cards\": [\n", self.source);
+        let source = serde_json::Value::from(self.source.as_str());
+        out += &format!("  \"source\": {source},\n  \"cards\": [\n");
         for (i, c) in self.cards.iter().enumerate() {
             let tags: Vec<String> = c
                 .tags
@@ -258,6 +255,15 @@ mod tests {
         let back = Fixture::parse(&f.to_json(), None).unwrap();
         assert_eq!(back.cards, f.cards);
         assert_eq!(back.cables, f.cables);
+    }
+
+    #[test]
+    fn a_source_of_any_characters_round_trips() {
+        let source = "a \"quoted\" \\ path\u{7f}\u{0}\n";
+        let mut f = Fixture::parse(DEV_FIXTURE, None).unwrap();
+        f.source = source.into();
+        let back = Fixture::parse(&f.to_json(), None).unwrap();
+        assert_eq!(back.source, source);
     }
 
     #[test]

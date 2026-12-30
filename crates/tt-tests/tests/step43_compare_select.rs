@@ -127,7 +127,7 @@ fn assert_flex(got: &[u32], want: &[u32], products: bool, what: &str) {
 }
 
 /// [`assert_flex`] for an op that may multiply: its lanes whose input `x` is
-/// a denormal are left to the interpreter oracle (`sfpu::ops::s2`, which runs
+/// a denormal are left to the interpreter oracle (`sfpu::ops::tests::s2`, which runs
 /// the host's semantics on a flushed operand -- the SFPU flushes a denormal
 /// before its arithmetic, numerics row D -- and which the device equals bit for
 /// bit, `run`); no Flex run states them, since the device decides the branch on

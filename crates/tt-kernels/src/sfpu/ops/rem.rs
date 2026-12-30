@@ -55,7 +55,7 @@
 //! and pushed 32 times by the role runner (`crate::code`).
 
 use super::super::kernel::{A_ROW, B_ROW, OUT_ROW, SPILL_ROW};
-use super::super::{Cond, Format, LReg, Program};
+use super::super::{Cond, Format, LReg, Program, Scope};
 use tt_isa::isa::generated::encode;
 
 const L0: LReg = LReg::L0;
@@ -127,8 +127,8 @@ fn iadd_keep_neg(p: &mut Program, c: LReg, d: LReg) {
 }
 
 /// The program: one row-group loop over the tile.
-pub fn code(variant: Variant, divisor: Divisor) -> crate::code::Code {
-    let mut p = Program::new();
+pub fn code(variant: Variant, divisor: Divisor, scope: Scope) -> crate::code::Code {
+    let mut p = Program::over(scope);
     p.for_each_row_group(64, |p, o| match variant {
         Variant::TruncReduction => naive_body(p, o, divisor),
         v => exact_body(p, o, v, divisor),
@@ -343,7 +343,7 @@ mod tests {
     }
 
     fn run(variant: Variant, a: &[u32], b: &[u32]) -> Vec<u32> {
-        let code = code(variant, Divisor::Tile);
+        let code = code(variant, Divisor::Tile, Scope::TILE);
         let mut v = Vector::new();
         v.put_tile(kernel::A_ROW as usize, a);
         v.put_tile(kernel::B_ROW as usize, b);
@@ -453,7 +453,7 @@ mod tests {
     #[test]
     fn the_program_fits_a_role_slot() {
         for divisor in [Divisor::Tile, Divisor::Scalar(3.5)] {
-            let c = code(Variant::Exact, divisor);
+            let c = code(Variant::Exact, divisor, Scope::TILE);
             let (words, _) = c.stored().unwrap();
             eprintln!(
                 "{divisor:?}: {} stored words, {} loops {:?}, {} instructions per tile",

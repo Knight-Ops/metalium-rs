@@ -67,6 +67,7 @@ use serde::{Deserialize, Serialize};
 use tt_kernels::kind;
 use tt_kernels::sfpu::chain::{self as sfpu_chain, Graph, Link, Src};
 use tt_kernels::sfpu::ops::kind_sfpu;
+use tt_kernels::sfpu::Scope;
 
 use super::chain::{ChainFuser, ChainKind, Expect, ScalarRef, SILU_MUL};
 use super::TtOptimization;
@@ -679,7 +680,7 @@ impl DagMatch {
                 })
                 .collect(),
         };
-        sfpu_chain::plan_with(&graph, |c| sfpu_chain::Chain::code(&c).map(|_| 0)).len()
+        sfpu_chain::plan_with(&graph, |c| c.code(Scope::TILE).map(|_| 0)).len()
     }
 }
 

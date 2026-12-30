@@ -27,7 +27,7 @@
 use tt_isa::isa::Instruction;
 
 use super::kernel::OUT_ROW;
-use super::ops::{greater_fill_in_place, sqrt_program};
+use super::ops::{greater_fill_in_place, sqrt_program, Root};
 use super::reduce::{
     accumulate_rows, accumulate_squares, accumulate_squares_in_order, finish_rows, Axis, ReduceOp,
 };
@@ -86,7 +86,7 @@ pub fn statistic_of(n: usize, stat: Statistic, rows: u32) -> Vec<Instruction> {
                     let (left, right) = (lower + 4 * g, lower + 16 + 4 * g);
                     p.load(l0, Format::Fp32, OUT_ROW + left);
                     // `SQRT`, `ADD_SCALAR`, `RECIP` (`kind_sfpu::RECIP`'s body), `MUL_SCALAR`.
-                    sqrt_program(&mut p, l0, l7, false);
+                    sqrt_program(&mut p, l0, l7, Root::Square);
                     p.mov(l7, l0);
                     p.loadi(l3, eps);
                     p.add(l0, l3, l2);
@@ -129,7 +129,7 @@ pub fn statistic_of(n: usize, stat: Statistic, rows: u32) -> Vec<Instruction> {
             p.loadi(l3, eps);
             p.add(l0, l3, l2);
             p.mov(l2, l0);
-            sqrt_program(&mut p, l0, l7, false);
+            sqrt_program(&mut p, l0, l7, Root::Square);
             for a in [left, left | 2, right, right | 2] {
                 p.store(l7, Format::Fp32, OUT_ROW + a);
             }

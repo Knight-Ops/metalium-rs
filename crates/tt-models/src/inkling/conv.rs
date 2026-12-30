@@ -11,7 +11,7 @@ use super::attention::KvSlot;
 use super::config::InklingConfig;
 #[cfg(doc)]
 use super::Inkling;
-use crate::llama::project;
+use crate::nn::project;
 
 /// A depthwise causal convolution's taps, `[channels, 1, kernel]` (PyTorch `Conv1d`), and once
 /// prepared ([`Inkling::prepared`]) as rows, `[1, kernel, channels]`, row `j` the tap of the window's

@@ -3,7 +3,8 @@
 //! Wraps a [`Transport`] with the two things every caller above it needs: a window
 //! allocator, and transfers that are split so no access ever straddles a window.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -37,9 +38,8 @@ pub struct Tile<N: NocId> {
 /// the core-control and ARC paths. `*_calls` counts transport calls, not bus
 /// transactions: one call is one contiguous run of dword accesses.
 ///
-/// The Phase 9 metric. Tensors are meant to live on the card, so a steady-state
-/// training step should move almost nothing here, and a gate can say so by
-/// subtracting two snapshots.
+/// Tensors live on the card, so a steady-state training step moves almost
+/// nothing here, and a gate can say so by subtracting two snapshots.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct Traffic {
     pub bytes_written: u64,
@@ -132,19 +132,6 @@ impl<T: Transport> Drop for Device<T> {
     }
 }
 
-/// Refuse a plain access to the local-data-RAM aperture.
-///
-/// A baby RISC-V's local data RAM does not answer the NoC while its core is held
-/// in soft reset: the request is never completed, the NoC hangs, and the ARC
-/// recovers with a chip reset that drops the PCIe link. On a card passed through
-/// to a VM that takes the host down, which is how this was found
-/// (`silicon_local_ram.rs`, 2026-09-30). Whether a core is in reset is state on
-/// the chip, not something a plain `read`/`write` knows, so the aperture is only
-/// reachable through [`Device::local_ram_read`] and [`Device::local_ram_write`],
-/// which check it.
-///
-/// Ethernet tiles map different registers at these addresses; reaching them
-/// will need its own accessor when Phase 8 does.
 /// The bulk path is memory-only; see [`Device::l1_write`].
 fn refuse_non_l1<N: NocId>(coord: NocCoord<N>, address: u64, len: usize) -> Result<()> {
     let in_l1 = address
@@ -160,6 +147,18 @@ fn refuse_non_l1<N: NocId>(coord: NocCoord<N>, address: u64, len: usize) -> Resu
     Ok(())
 }
 
+/// Refuse a plain access to the local-data-RAM aperture.
+///
+/// A baby RISC-V's local data RAM does not answer the NoC while its core is held
+/// in soft reset: the request is never completed, the NoC hangs, and the ARC
+/// recovers with a chip reset that drops the PCIe link. On a card passed through
+/// to a VM that takes the host down (`silicon_local_ram.rs`). Whether a core is
+/// in reset is state on the chip, not something a plain `read`/`write` knows, so
+/// the aperture is only reachable through [`Device::local_ram_read`] and
+/// [`Device::local_ram_write`], which check it.
+///
+/// Ethernet tiles map different registers at these addresses, which
+/// [`Device::load_and_start_e1`] and [`Device::e1_reset_pc`] reach on their own.
 fn refuse_local_ram_aperture(address: u64, len: usize) -> Result<()> {
     if touches_local_ram_aperture(address, len) {
         return Err(TransportError::Hazard {
@@ -220,7 +219,7 @@ impl<T: Transport> Device<T> {
             chip,
             pool: Arc::new(Mutex::new(Pool {
                 free,
-                shadow: BTreeMap::new(),
+                shadow: [None; NUM_WINDOWS as usize],
             })),
             released: HashMap::new(),
             busy: false,
@@ -285,17 +284,7 @@ impl<T: Transport> Device<T> {
         address: u64,
         data: &[u8],
     ) -> Result<()> {
-        self.transfer(
-            window,
-            coord,
-            address,
-            data.len(),
-            |dev, bar, off, range| {
-                dev.traffic.write_calls += 1;
-                dev.traffic.bytes_written += range.len() as u64;
-                dev.transport.bar_write(bar, off, &data[range])
-            },
-        )
+        self.send(window, coord, address, data, T::bar_write)
     }
 
     /// Write `data` into a Tensix tile's L1, by the fast path.
@@ -337,17 +326,7 @@ impl<T: Transport> Device<T> {
         address: u64,
         data: &[u8],
     ) -> Result<()> {
-        self.transfer(
-            window,
-            coord,
-            address,
-            data.len(),
-            |dev, bar, off, range| {
-                dev.traffic.write_calls += 1;
-                dev.traffic.bytes_written += range.len() as u64;
-                dev.transport.bar_write_bulk(bar, off, &data[range])
-            },
-        )
+        self.send(window, coord, address, data, T::bar_write_bulk)
     }
 
     /// The bulk read. See [`Device::write_memory`].
@@ -358,22 +337,7 @@ impl<T: Transport> Device<T> {
         address: u64,
         out: &mut [u8],
     ) -> Result<()> {
-        let len = out.len();
-        let mut done = 0usize;
-        for chunk in self.plan(window, address, len)? {
-            self.retarget(window, coord, chunk.window_base)?;
-            let bar_offset = tlb::window_bar_offset(window.index).expect("allocated window")
-                + chunk.offset_in_window;
-            self.traffic.read_calls += 1;
-            self.traffic.bytes_read += chunk.len as u64;
-            self.transport.bar_read_bulk(
-                window.kind.bar(),
-                bar_offset,
-                &mut out[done..done + chunk.len],
-            )?;
-            done += chunk.len;
-        }
-        Ok(())
+        self.fetch(window, coord, address, out, T::bar_read_bulk)
     }
 
     /// Read from `address` in the tile at `coord` into `out`, through `window`.
@@ -398,77 +362,65 @@ impl<T: Transport> Device<T> {
         address: u64,
         out: &mut [u8],
     ) -> Result<()> {
-        // Split borrows: the closure needs `out` mutably while `transfer` needs
-        // `self`, so the chunking is done against a raw range and applied here.
-        let len = out.len();
-        let mut done = 0usize;
-        let chunks = self.plan(window, address, len)?;
-        for chunk in chunks {
-            self.retarget(window, coord, chunk.window_base)?;
-            let bar_offset = tlb::window_bar_offset(window.index).expect("allocated window")
-                + chunk.offset_in_window;
-            self.traffic.read_calls += 1;
-            self.traffic.bytes_read += chunk.len as u64;
-            self.transport.bar_read(
-                window.kind.bar(),
-                bar_offset,
-                &mut out[done..done + chunk.len],
-            )?;
-            done += chunk.len;
-        }
-        debug_assert_eq!(done, len);
-        Ok(())
+        self.fetch(window, coord, address, out, T::bar_read)
     }
 
-    fn transfer<N: NocId, F>(
+    /// Write `data` a window's worth at a time, each piece by `put`.
+    fn send<N: NocId>(
         &mut self,
         window: &Window,
         coord: NocCoord<N>,
         address: u64,
-        len: usize,
-        mut apply: F,
-    ) -> Result<()>
-    where
-        F: FnMut(&mut Self, Bar, u64, std::ops::Range<usize>) -> Result<()>,
-    {
-        let mut done = 0usize;
-        for chunk in self.plan(window, address, len)? {
-            self.retarget(window, coord, chunk.window_base)?;
-            let bar_offset = tlb::window_bar_offset(window.index).expect("allocated window")
-                + chunk.offset_in_window;
-            apply(self, window.kind.bar(), bar_offset, done..done + chunk.len)?;
-            done += chunk.len;
+        data: &[u8],
+        put: impl Fn(&mut T, Bar, u64, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        for chunk in Chunks::new(window, address, data.len())? {
+            let at = self.point_at(window, coord, &chunk)?;
+            self.traffic.write_calls += 1;
+            self.traffic.bytes_written += chunk.bytes.len() as u64;
+            put(
+                &mut self.transport,
+                window.kind.bar(),
+                at,
+                &data[chunk.bytes],
+            )?;
         }
-        debug_assert_eq!(done, len);
         Ok(())
     }
 
-    /// Break a transfer into per-window pieces.
-    fn plan(&self, window: &Window, address: u64, len: usize) -> Result<Vec<Chunk>> {
-        let size = window.kind.size();
-        let mut chunks = Vec::new();
-        let mut address = address;
-        let mut remaining = len as u64;
-
-        while remaining > 0 {
-            let window_base = address & !(size - 1);
-            let offset_in_window = address - window_base;
-            let here = remaining.min(size - offset_in_window);
-            chunks.push(Chunk {
-                window_base,
-                offset_in_window,
-                len: here as usize,
-            });
-            address = address
-                .checked_add(here)
-                .ok_or(TransportError::OutOfBounds {
-                    bar: window.kind.bar(),
-                    offset: address,
-                    len: remaining,
-                })?;
-            remaining -= here;
+    /// Fill `out` a window's worth at a time, each piece by `get`.
+    fn fetch<N: NocId>(
+        &mut self,
+        window: &Window,
+        coord: NocCoord<N>,
+        address: u64,
+        out: &mut [u8],
+        get: impl Fn(&mut T, Bar, u64, &mut [u8]) -> Result<()>,
+    ) -> Result<()> {
+        for chunk in Chunks::new(window, address, out.len())? {
+            let at = self.point_at(window, coord, &chunk)?;
+            self.traffic.read_calls += 1;
+            self.traffic.bytes_read += chunk.bytes.len() as u64;
+            get(
+                &mut self.transport,
+                window.kind.bar(),
+                at,
+                &mut out[chunk.bytes],
+            )?;
         }
-        Ok(chunks)
+        Ok(())
+    }
+
+    /// Point `window` at `chunk`'s addresses, and say where in its BAR they start.
+    fn point_at<N: NocId>(
+        &mut self,
+        window: &Window,
+        coord: NocCoord<N>,
+        chunk: &Chunk,
+    ) -> Result<u64> {
+        self.retarget(window, coord, chunk.window_base)?;
+        let aperture = tlb::window_bar_offset(window.index).expect("allocated window");
+        Ok(aperture + chunk.offset_in_window)
     }
 
     /// Read one dword from a tile.
@@ -524,8 +476,8 @@ impl<T: Transport> Device<T> {
     pub fn discover_tiles<N: NocId>(
         &mut self,
         window: &Window,
-        xs: std::ops::Range<u8>,
-        ys: std::ops::Range<u8>,
+        xs: Range<u8>,
+        ys: Range<u8>,
     ) -> Result<Vec<Tile<N>>> {
         let mut found = Vec::new();
         for y in ys.clone() {
@@ -542,12 +494,62 @@ impl<T: Transport> Device<T> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A piece of a transfer that one setting of a window reaches.
+#[derive(Debug, PartialEq, Eq)]
 struct Chunk {
     /// Window-aligned device address this piece needs the window pointed at.
     window_base: u64,
     offset_in_window: u64,
-    len: usize,
+    /// The caller's bytes it moves.
+    bytes: Range<usize>,
+}
+
+/// A transfer's [`Chunk`]s, in address order.
+struct Chunks {
+    address: u64,
+    window_size: u64,
+    /// The caller's bytes not yet given out.
+    left: Range<usize>,
+}
+
+impl Chunks {
+    /// Refuses a range that leaves the address space, before any of it is accessed.
+    fn new(window: &Window, address: u64, len: usize) -> Result<Self> {
+        if address.checked_add(len as u64).is_none() {
+            return Err(TransportError::OutOfBounds {
+                bar: window.kind.bar(),
+                offset: address,
+                len: len as u64,
+            });
+        }
+        Ok(Chunks {
+            address,
+            window_size: window.kind.size(),
+            left: 0..len,
+        })
+    }
+}
+
+impl Iterator for Chunks {
+    type Item = Chunk;
+
+    fn next(&mut self) -> Option<Chunk> {
+        if self.left.is_empty() {
+            return None;
+        }
+        let offset_in_window = self.address % self.window_size;
+        let room = self.window_size - offset_in_window;
+        let len = room.min(self.left.len() as u64);
+        let start = self.left.start;
+        self.left.start += len as usize;
+        let chunk = Chunk {
+            window_base: self.address - offset_in_window,
+            offset_in_window,
+            bytes: start..self.left.start,
+        };
+        self.address += len;
+        Some(chunk)
+    }
 }
 
 #[cfg(test)]

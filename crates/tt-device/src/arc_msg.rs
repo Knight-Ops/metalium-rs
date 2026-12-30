@@ -19,7 +19,7 @@ use crate::device::{Device, Window};
 use crate::transport::{Result, Transport, TransportError};
 
 fn arc_error(what: String) -> TransportError {
-    TransportError::Io(std::io::Error::other(format!("ARC message: {what}")))
+    TransportError::Chip(format!("ARC message: {what}"))
 }
 
 /// One AICLK/VCORE telemetry sample.

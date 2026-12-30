@@ -68,6 +68,10 @@ impl std::fmt::Display for WaitError {
 
 impl std::error::Error for WaitError {}
 
+/// What a wait gives: the transport's failure outside, which a caller passes on, and inside what
+/// the core did, which it acts on.
+pub type Waited<T> = Result<std::result::Result<T, WaitError>>;
+
 /// How many simulated cycles to advance between polls.
 ///
 /// ttsim's own consumers use 256 clocks per BAR read (`ttsim-riscv64`) and 1000
@@ -498,7 +502,7 @@ impl<T: Transport> Device<T> {
         tile: NocCoord<N>,
         budget_cycles: u64,
         predicate: impl FnMut(u32) -> bool,
-    ) -> Result<std::result::Result<u32, WaitError>> {
+    ) -> Waited<u32> {
         self.wait_for_mailbox(
             window,
             tile,
@@ -519,7 +523,7 @@ impl<T: Transport> Device<T> {
         panic_code_addr: u64,
         budget_cycles: u64,
         predicate: impl FnMut(u32) -> bool,
-    ) -> Result<std::result::Result<u32, WaitError>> {
+    ) -> Waited<u32> {
         let panic_code = Some(panic_code_addr);
         self.poll(
             window,
@@ -540,7 +544,7 @@ impl<T: Transport> Device<T> {
         mb: mailbox::role::Mailbox,
         limit: WaitLimit,
         predicate: impl FnMut(u32) -> bool,
-    ) -> Result<std::result::Result<u32, WaitError>> {
+    ) -> Waited<u32> {
         self.poll(
             window,
             tile,
@@ -560,7 +564,7 @@ impl<T: Transport> Device<T> {
         address: u64,
         budget_cycles: u64,
         predicate: impl FnMut(u32) -> bool,
-    ) -> Result<std::result::Result<u32, WaitError>> {
+    ) -> Waited<u32> {
         self.poll(
             window,
             tile,
@@ -581,7 +585,7 @@ impl<T: Transport> Device<T> {
         panic_code: Option<u64>,
         limit: WaitLimit,
         mut predicate: impl FnMut(u32) -> bool,
-    ) -> Result<std::result::Result<u32, WaitError>> {
+    ) -> Waited<u32> {
         let mut waited = 0u64;
         let deadline = (!self.transport().is_simulated()).then(|| {
             let started = std::time::Instant::now();

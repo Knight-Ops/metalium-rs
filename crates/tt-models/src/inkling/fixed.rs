@@ -5,10 +5,10 @@ use burn::tensor::{DType, Int, Tensor};
 
 use super::attention::{KvSlot, RelativeIndex};
 use super::conv::Convs;
-use super::moe::section;
 use super::Inkling;
 use crate::generate::{FixedShapeCache, FixedShapeDecoder};
 use crate::kv_cache::{CacheLayout, FixedCache, FixedWrite};
+use burn_tt::profile::section;
 
 // ---------------------------------------------------------------------------------------------
 // Fixed-shape steps: what a trace captures.

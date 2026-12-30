@@ -3,10 +3,19 @@
 use super::super::{Cond, Format, LReg, Program};
 use super::exp_log::{exp_program, log_program, EXP_BOUND, LOG_BOUND};
 
+/// Which root [`sqrt_program`] gives.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Root {
+    /// `sqrt x`.
+    Square,
+    /// `1/sqrt x`.
+    InverseSquare,
+}
+
 /// [`sqrt_program`]'s bound for the reciprocal root, relative.
 pub const RSQRT_BOUND: f64 = 4.1 / 16_777_216.0;
 
-/// `sqrt x` (or, `inverse`, `1/sqrt x`) of `x` into `d`; `x` kept, every
+/// `sqrt x` or `1/sqrt x` of `x` into `d`; `x` kept, every
 /// other register scratch.
 ///
 /// The seed is the bit trick `0x5f3759df - bits(x) / 2` (within `e0 <=
@@ -24,7 +33,7 @@ pub const RSQRT_BOUND: f64 = 4.1 / 16_777_216.0;
 /// denormal included, as Flex has it) NaN, a NaN stays one; a positive
 /// denormal flushes, so its root is `+0` (numerics row D). `1/sqrt`: `±inf`
 /// for `±0`, `+0` for `+inf`, NaN as `sqrt`.
-pub fn sqrt_program(p: &mut Program, x: LReg, d: LReg, inverse: bool) {
+pub fn sqrt_program(p: &mut Program, x: LReg, d: LReg, root: Root) {
     use LReg as R;
     let regs: Vec<LReg> = [R::L0, R::L1, R::L2, R::L3, R::L4, R::L5, R::L6, R::L7]
         .into_iter()
@@ -45,7 +54,7 @@ pub fn sqrt_program(p: &mut Program, x: LReg, d: LReg, inverse: bool) {
         p.mul(y, c, h);
         p.mad(h, t, y, y);
     }
-    if inverse {
+    if root == Root::InverseSquare {
         p.mov(y, d);
     } else {
         // `s = x y`; `s += (y/2)(x - s^2)`.
@@ -59,7 +68,7 @@ pub fn sqrt_program(p: &mut Program, x: LReg, d: LReg, inverse: bool) {
     p.abs(x, t);
     p.loadi_bits(c, 0x0080_0000);
     p.if_(Cond::Less(t, c), |p| {
-        if inverse {
+        if root == Root::InverseSquare {
             p.loadi_bits(h, 0x7f80_0000);
             p.copy_sign(h, x, d);
         } else {
@@ -70,7 +79,7 @@ pub fn sqrt_program(p: &mut Program, x: LReg, d: LReg, inverse: bool) {
     });
     p.loadi_bits(c, 0x7f80_0000);
     p.if_(Cond::LessEq(c, x), |p| {
-        if inverse {
+        if root == Root::InverseSquare {
             p.mov(LReg::ZERO, d);
         } else {
             p.mov(c, d);

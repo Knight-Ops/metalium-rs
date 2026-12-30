@@ -59,7 +59,7 @@ fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
 }
 
 /// The floats nearest a multiple of `pi/2` (every float scanned:
-/// `ops::transcendental::no_float_reduces_closer_than_the_hardest`).
+/// `ops::tests::transcendental::no_float_reduces_closer_than_the_hardest`).
 const HARDEST: [u32; 6] = [
     0x6f79_be45,
     0x50a3_e87f,

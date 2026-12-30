@@ -13,10 +13,6 @@ use crate::device::Window;
 use crate::telemetry::TelemetryTable;
 use crate::{Device, Result, Transport, TransportError};
 
-fn io(msg: String) -> TransportError {
-    TransportError::Io(std::io::Error::other(msg))
-}
-
 impl<T: Transport> Device<T> {
     /// The chip's usable DRAM channels, from ARC telemetry tags 36 and 22.
     ///
@@ -29,22 +25,24 @@ impl<T: Transport> Device<T> {
         }
         let table = TelemetryTable::read(self, window)?;
         let tag = |dev: &mut Self, id: u16, name: &str| -> Result<u32> {
-            table
-                .read_tag(dev, window, id)?
-                .ok_or_else(|| io(format!("the chip does not publish {name} (tag {id})")))
+            table.read_tag(dev, window, id)?.ok_or_else(|| {
+                TransportError::Chip(format!("the chip does not publish {name} (tag {id})"))
+            })
         };
         if tag(self, arc::tag::NOC_TRANSLATION, "NOC_TRANSLATION")? == 0 {
-            return Err(io("NoC coordinate translation is off; the DRAM endpoints \
+            return Err(TransportError::Chip(
+                "NoC coordinate translation is off; the DRAM endpoints \
                            this workspace names are translated coordinates"
-                .into()));
+                    .into(),
+            ));
         }
         let enabled = tag(self, arc::tag::ENABLED_GDDR, "ENABLED_GDDR")?;
         let status = tag(self, arc::tag::GDDR_STATUS, "GDDR_STATUS")?;
         Dram::from_telemetry(enabled, status).map_err(|e| match e {
-            DramError::UnknownChannels { enabled } => io(format!(
+            DramError::UnknownChannels { enabled } => TransportError::Chip(format!(
                 "ENABLED_GDDR = {enabled:#x} names channels beyond 7"
             )),
-            DramError::Harvested { enabled } => io(format!(
+            DramError::Harvested { enabled } => TransportError::Chip(format!(
                 "ENABLED_GDDR = {enabled:#x}: a fused-off channel changes the translated \
                  DRAM numbering (NoC/Coordinates.md:60), which is not implemented"
             )),

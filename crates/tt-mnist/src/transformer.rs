@@ -95,9 +95,8 @@ pub fn load<B: Backend>(weights: &[TensorData], device: &B::Device) -> TinyTrans
     TinyTransformer::<B>::new(device).map(&mut Load(weights.iter().cloned()))
 }
 
-/// Step `step`'s batch: sequence `b` is an arithmetic progression mod
+/// Step `step`'s batch as host data: sequence `b` is an arithmetic progression mod
 /// [`VOCAB`]. The inputs, and the targets (the inputs shifted by one).
-/// Raw host data for step `step`: sequence `b` is an arithmetic progression mod [`VOCAB`].
 pub fn batch_data(step: usize) -> (Vec<i32>, Vec<i32>) {
     let mut x = Vec::with_capacity(BATCH * SEQ);
     let mut y = Vec::with_capacity(BATCH * SEQ);
@@ -112,8 +111,7 @@ pub fn batch_data(step: usize) -> (Vec<i32>, Vec<i32>) {
     (x, y)
 }
 
-/// Step `step`'s batch: sequence `b` is an arithmetic progression mod
-/// [`VOCAB`]. The inputs, and the targets (the inputs shifted by one).
+/// Step `step`'s batch ([`batch_data`]) on `device`.
 pub fn batch<B: Backend>(
     step: usize,
     device: &B::Device,
@@ -272,14 +270,15 @@ pub fn train_dp<B: AutodiffBackend, R: crate::dp::Reducer<B::InnerBackend>>(
     run
 }
 
-/// [`train_dp`] on the cards as `crate::dp::TracedDp` (two traces a card): step 0 captured, the
-/// steps after it replayed.
+/// [`train_dp`] on the cards as [`TracedReplicas`](crate::dp::TracedReplicas) over `link`: step 0
+/// captured, the steps after it replayed.
 pub fn train_dp_traced(
     weights: &[TensorData],
     steps: usize,
     devices: &[burn_tt::TtDevice],
-    ethernet: bool,
+    link: crate::dp::Link,
 ) -> Result<Run, String> {
+    use crate::dp::TracedReplicas;
     use crate::trace::primitive_int;
     use burn::backend::Autodiff;
     use burn_tt::{InputPayload, TtBackend};
@@ -314,19 +313,9 @@ pub fn train_dp_traced(
             .init(&device)
             .forward(m.forward(x), y)
     };
-    enum Traced<M> {
-        Two(crate::dp::TracedDp<M>),
-        One(crate::dp::TracedDpMesh<M>),
-    }
-    let (traced, first) = if ethernet {
-        let pair = [devices[0], devices[1]];
-        crate::dp::TracedDpMesh::capture(pair, replicas, &mut optims, LR, &inputs, loss)
-            .map(|(t, l)| (Traced::One(t), l))
-    } else {
-        crate::dp::TracedDp::capture(replicas, &mut optims, LR, &inputs, loss)
-            .map(|(t, l)| (Traced::Two(t), l))
-    }
-    .map_err(|e| format!("capturing the data-parallel transformer step: {e}"))?;
+    let (traced, first) =
+        TracedReplicas::capture(link, devices, replicas, &mut optims, LR, &inputs, loss)
+            .map_err(|e| format!("capturing the data-parallel transformer step: {e}"))?;
     run.losses.push(first[0]);
     run.times.push(t0.elapsed());
     let mut breakdown = crate::dp::DpBreakdown::default();
@@ -341,11 +330,9 @@ pub fn train_dp_traced(
             })
             .collect();
         let t = Instant::now();
-        let timing = match &traced {
-            Traced::Two(t) => t.step(batches),
-            Traced::One(t) => t.step(batches),
-        }
-        .map_err(|e| format!("replaying data-parallel transformer step {step}: {e}"))?;
+        let timing = traced
+            .step(batches)
+            .map_err(|e| format!("replaying data-parallel transformer step {step}: {e}"))?;
         breakdown.add(&timing, t.elapsed());
         run.losses.push(timing.losses[0]);
         run.times.push(t.elapsed());

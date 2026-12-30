@@ -52,6 +52,20 @@ fn a_product_time_that_does_not_resolve_is_none() {
     assert_eq!(product_time(f64::NAN, 10.0, 1), None);
 }
 
+/// A region starts on a 64-byte boundary or the ring wraps: one that fits only unaligned (the last
+/// 130 bytes for 130) is not placed.
+#[test]
+fn a_staging_region_is_aligned_or_wraps() {
+    use super::host_dma::{ring_region, HOST_DMA_STAGING as END};
+    assert_eq!(ring_region(0, END), Some(0));
+    assert_eq!(ring_region(1, 64), Some(64));
+    assert_eq!(ring_region(64, 100), Some(64));
+    assert_eq!(ring_region(END - 128, 128), Some(END - 128));
+    assert_eq!(ring_region(END - 130, 130), None);
+    assert_eq!(ring_region(END, 0), Some(END));
+    assert_eq!(ring_region(0, END + 1), None);
+}
+
 #[test]
 fn retired_settings_are_refused_by_name() {
     assert!(super::refuse_retired_settings(|_| None).is_ok());

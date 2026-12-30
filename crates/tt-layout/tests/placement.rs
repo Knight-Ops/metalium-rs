@@ -9,8 +9,8 @@
 //!
 //! What the specification does *not* determine is which logical `(row, column)` of a
 //! tensor a given `(W, Z, Y, X)` corresponds to. That mapping -- which `Z` plane is
-//! which face of the tile -- is software convention, settled in Phase 6 against what
-//! the unpacker's ADC walk wants. The last test here therefore *pins* the
+//! which face of the tile -- is software convention: the one the
+//! kernels' unpackers are programmed for. The last test here therefore *pins* the
 //! convention rather than validating it: it fails when the convention changes, so
 //! the change is deliberate and visible, not silent.
 //!
@@ -234,8 +234,8 @@ fn tilize_writes_each_element_where_the_unpacker_would_read_it() {
 /// The tile-local coordinate map covers the tile's logical patch exactly once.
 ///
 /// Bijectivity is the part of the convention that *is* required: a map that missed a
-/// logical element or claimed one twice would corrupt data whatever Phase 6 decides
-/// about face ordering.
+/// logical element or claimed one twice would corrupt data whatever the order of the
+/// faces.
 #[test]
 fn the_coordinate_map_is_a_bijection_onto_the_tile() {
     for (faces_down, faces_across, x, y) in
@@ -283,7 +283,7 @@ fn the_coordinate_map_is_a_bijection_onto_the_tile() {
 /// **Not a correctness claim.** Nothing in the ISA documentation says which face is
 /// which; this records the choice `Layout::tt_metal_32x32` makes so that a change
 /// shows up as a failing test with this comment attached, rather than as silently
-/// different bytes. Phase 6 settles it against the unpacker.
+/// different bytes.
 #[test]
 fn the_face_convention_is_row_major_faces_of_row_major_datums() {
     let layout = Layout::tt_metal_32x32(L1Format::Fp32, HostDtype::F32, [1, 32, 32]).unwrap();

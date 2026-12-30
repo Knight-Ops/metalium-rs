@@ -174,8 +174,6 @@ it is scheduled.
 
 The plan, with ordered phases and acceptance gates, is [training.md](training.md). Open items:
 
-- [ ] **`tt-mnist --fusion` panics** in burn-fusion (`Should have handle for tensor`), as last run in 2026-11, and no
-  gate runs it. Reproduce, fix, add a smoke entry.
 - [ ] `TracedTrainingStep` with an optimizer that has moments: no gate covers one. Then a fused AdamW with F32 master
   weights.
 - [ ] LoRA on the generic Llama loader, timed beside tt-train; then data parallel over the adapters only.

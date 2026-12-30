@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use tt_device::Transport;
 
-use super::host_dma::{copy_words_le, HOST_DMA_STAGING};
+use super::host_dma::{copy_words_le, ring_region, HOST_DMA_STAGING};
 use super::probes::{
     checking_replay_records, replay_walk, PROBE_CORRUPT_STORE, PROBE_SKIP_RESTORE,
     PROBE_WRONG_RECORDS,
@@ -191,18 +191,16 @@ impl<T: Transport> Session<T> {
             let dma = len <= HOST_DMA_STAGING && self.staging().is_some();
             let wrote: Result<(), TensorError> = if dma {
                 (|| {
-                    if self.staging_at.next_multiple_of(align as usize) + len > HOST_DMA_STAGING {
+                    if ring_region(self.staging_at, len).is_none() {
                         // The ring wraps: what is encoded in it goes first.
                         self.flush_trace_writes(pending)?;
                     }
-                    let at = self.staging_region_aligned(len)?;
-                    let host = self.staging().expect("checked above");
-                    host.with_bytes(&mut |buf| encode_piece(&mut buf[at..at + len]));
+                    let host = self.fill_staging(len, &mut encode_piece)?;
                     pending.runs.push(tensor::HostBytes {
                         channel,
                         offset: base,
                         len: len as u64,
-                        host: host.noc_address() + at as u64,
+                        host,
                     });
                     pending.placements.push(p.clone());
                     Ok(())
