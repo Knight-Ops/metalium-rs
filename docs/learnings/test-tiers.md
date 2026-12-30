@@ -57,7 +57,7 @@ together.
   the binaries a filter can select from are built. `--package` takes one crate. One binary's tests run as well under
   `cargo test -p tt-tests --test NAME`.
 - **The slowest start first**, by the times of the tree's last run (`target/sim/times.tsv`), or in a new tree by `SLOW` in
-  `xtask/src/sim.rs`: a run cannot be shorter than its slowest test. The summary names the ten slowest.
+  `xtask/src/sim/slow.rs`: a run cannot be shorter than its slowest test. The summary names the ten slowest.
 - **A test over a minute needs a reason.** Look for repeated work first: a shape that adds no case, a warm-up whose result
   nothing reads, a time taken on ttsim, which says nothing.
 - A failure is printed as it happens, and again at the end with the last lines the test wrote. All output is in

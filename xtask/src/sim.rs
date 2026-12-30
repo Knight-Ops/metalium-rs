@@ -14,6 +14,10 @@ use crate::testrun::pool::{read_times, slowest, slowest_first, write_times, Pool
 use crate::testrun::{build, list_all, targets, Selected, Verdict};
 use crate::util::{unix_secs, workspace_root};
 
+mod slow;
+
+use slow::SLOW;
+
 pub const COMMAND: Command = Command {
     name: "sim",
     takes: 0..=0,
@@ -41,11 +45,6 @@ usage: cargo xtask sim [options]
   --timeout-secs N      per-test wall-clock limit (default 1800)
   --release             build optimised, which also leaves out the debug assertions
   --list                print the selection and exit";
-
-/// Tests that take over half a minute, with about how many seconds, for the order of a tree's first run:
-/// one of them started last would run on alone. Later runs go by the times of the last. An entry only
-/// orders: a slow test that is missing here, or a test that is gone, costs time and nothing else.
-const SLOW: &[(&str, f64)] = &[];
 
 struct Opts {
     filters: Vec<String>,
@@ -243,16 +242,15 @@ mod tests {
         assert!(opts("--device 0").is_err(), "no card's option");
     }
 
-    /// The binary of a test in [`SLOW`] is there, so that a renamed one does not stay listed.
+    /// The binary of a test in [`SLOW`] is there, so that a renamed one does not stay listed: a gate's, or a crate's own.
     #[test]
     fn the_slow_tests_binaries_exist() {
-        let tests = workspace_root().join("crates/tt-tests/tests");
+        let crates = workspace_root().join("crates");
         for (test, _) in SLOW {
             let bin = test.split("::").next().unwrap();
-            assert!(
-                tests.join(format!("{bin}.rs")).exists(),
-                "{test}: no such test binary"
-            );
+            let gate = crates.join(format!("tt-tests/tests/{bin}.rs"));
+            let own = crates.join(bin.replace('_', "-")).join("src/lib.rs");
+            assert!(gate.exists() || own.exists(), "{test}: no such test binary");
         }
     }
 
