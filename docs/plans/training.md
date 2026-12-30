@@ -70,7 +70,7 @@ are updated and exchanged.
 | Introspection / profiling | `ops()`, `footprint()`, `set_name()`, `run_profiled()`, `numerics()` | Not exposed |
 | Burn fusion (`Tt`) | Default in `TracedGenerator` | Eager only (`tt-mnist --fusion`); `tt-mnist/src/trace.rs` hardcodes `InnerBackend = TtBackend` |
 | Custom LLM ops (`rms_norm`, `rope`, `silu_mul_as`, `matmul_as`, `attention_*`, ...) | Dispatched on `TtBackend` and `Tt` | Return `None` under `Autodiff`; no `attention_backward` override |
-| Stateful optimizers | N/A | Stateless SGD only; optimizer moments/step counters are not carried as trace state |
+| Stateful optimizers, learning-rate schedules | N/A | SGD without momentum at one learning rate only: moments, step counters and the learning rate stay the captured step's ([traced execution](../guide/traced-execution.md#training)) |
 
 ## Implementation steps
 

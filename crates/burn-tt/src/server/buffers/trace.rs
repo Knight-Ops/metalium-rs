@@ -198,16 +198,17 @@ impl DramBuffers {
         pairs: &[(BufferId, BufferId)],
     ) -> Result<(), TtError> {
         use tt_kernels::tensor::{DramTensor, Pad};
-        let mut together: Vec<(DramTensor, DramTensor)> = Vec::new();
+        let mut wide: Vec<(DramTensor, DramTensor)> = Vec::new();
+        let mut plain = Vec::new();
         for &(src, dst) in pairs {
             let halves = (self.bf16.get(&src), self.bf16.get(&dst));
             if let (Some(a), Some(b)) = halves {
                 let whole = [a.rows, a.cols].iter().all(|n| n % 32 == 0 && *n > 0);
                 if whole && [a.rows, a.cols] == [b.rows, b.cols] {
-                    let wide = |t: &tt_kernels::bf16::Bf16Tensor| {
+                    let as_dram = |t: &tt_kernels::bf16::Bf16Tensor| {
                         DramTensor::from_bf16(t.clone(), Pad::Undefined)
                     };
-                    together.push((wide(a), wide(b)));
+                    wide.push((as_dram(a), as_dram(b)));
                     continue;
                 }
             }
@@ -215,9 +216,13 @@ impl DramBuffers {
                 self.copy_into(s, src, dst)?;
                 continue;
             }
-            together.push((self.get(src)?.clone(), self.get(dst)?.clone()));
+            plain.push((src, dst));
         }
-        let together: Vec<_> = together.iter().map(|(a, b)| (a, b)).collect();
+        // The F32 tensors themselves, not clones: the copy records in each what its padding holds.
+        let mut together: Vec<_> = wide.iter().map(|(a, b)| (a, b)).collect();
+        for (src, dst) in plain {
+            together.push((self.get(src)?, self.get(dst)?));
+        }
         s.copy_all_into(&together).map_err(TtError::from)
     }
 

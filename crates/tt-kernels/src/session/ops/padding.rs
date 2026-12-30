@@ -12,12 +12,13 @@ impl<T: Transport> Session<T> {
     /// Make `t`'s padding what an op needs (`tensor::PadNeed`): nothing when
     /// it already is, or when `t` has no ragged edge; otherwise its edge tiles
     /// refilled ([`tensor::fill_pad`]). In place when `t` owns its slots; a
-    /// view shares its parent's, so it is copied first, and the copy --
-    /// returned, for the caller to use instead and free -- is filled.
+    /// view shares its parent's, and a tensor a replay may dirty again
+    /// ([`DramTensor::spoil_padding`]) is never known zero, so either is copied first, and the
+    /// copy -- returned, for the caller to use instead and free -- is filled.
     ///
     /// In-place fills write zeros only, so no view of `t` that claims zero
     /// padding is ever made wrong by one.
-    pub(in crate::session) fn meet(
+    pub(crate) fn meet(
         &mut self,
         t: &DramTensor,
         need: tensor::PadNeed,
@@ -30,7 +31,9 @@ impl<T: Transport> Session<T> {
             return self.zero_packed_padding(t, format).map(Some);
         }
         let units = self.spread_for(tiles_of(t));
-        if t.placement.owned() || REPAIR_VIEWS_IN_PLACE.load(std::sync::atomic::Ordering::Relaxed) {
+        let owned =
+            t.placement.owned() || REPAIR_VIEWS_IN_PLACE.load(std::sync::atomic::Ordering::Relaxed);
+        if owned && !t.placement.padding().is_spoiled() {
             // A write in place like any other: a packed twin is dropped.
             self.drop_twin(t)?;
             let jobs = tensor::fill_pad(t, 0.0, units)?;
@@ -48,6 +51,25 @@ impl<T: Transport> Session<T> {
         }
         copy.set_pad(Pad::Zero);
         Ok(Some(copy))
+    }
+
+    /// What `dst`'s padding comes to when rows of `src` are written over rows of it in place, `src`'s
+    /// padding columns with them. Where an op takes `dst`'s to be zero, `src`'s is made zero first
+    /// ([`Session::meet`], whose copy of a view this returns, to be written instead); where none does,
+    /// `dst`'s is not known from here on.
+    pub(super) fn meet_in_place(
+        &mut self,
+        dst: &DramTensor,
+        src: &DramTensor,
+    ) -> Result<Option<DramTensor>, TensorError> {
+        let moved = dst.cols % 32 != 0 && src.pad() != tensor::Pad::Zero;
+        if moved && dst.keeps_zero_padding() {
+            return self.meet(src, tensor::PadNeed::Zero);
+        }
+        if moved {
+            dst.spoil_padding();
+        }
+        Ok(None)
     }
 
     /// A copy of the packed tensor `t` (of `format`) whose padding is zero, for an op that reads

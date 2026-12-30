@@ -141,27 +141,67 @@ impl<T: Transport> Session<T> {
     }
 
     /// [`Session::copy_into`] of each pair, as one op ([`tensor::copy_all_into`]): many small tensors
-    /// cost the host the lists of one.
+    /// cost the host the lists of one. Padding that an op takes to be zero stays zero.
     pub fn copy_all_into(
         &mut self,
         pairs: &[(&DramTensor, &DramTensor)],
     ) -> Result<(), TensorError> {
-        if pairs.is_empty() {
-            return Ok(());
+        for (dst, zero) in self.copy_pairs(pairs)? {
+            match zero {
+                true => dst.set_pad(tensor::Pad::Zero),
+                false => dst.spoil_padding(),
+            }
         }
+        Ok(())
+    }
+
+    /// [`Session::copy_into`] a tensor of the op's own, or a view of one: nothing has asked for its
+    /// padding, and no replay writes it but after the rest of the op.
+    pub(super) fn copy_into_own(
+        &mut self,
+        src: &DramTensor,
+        own: &DramTensor,
+    ) -> Result<(), TensorError> {
+        for (own, zero) in self.copy_pairs(&[(src, own)])? {
+            own.set_pad(match zero {
+                true => tensor::Pad::Zero,
+                false => tensor::Pad::Undefined,
+            });
+        }
+        Ok(())
+    }
+
+    /// The op of [`Session::copy_all_into`]: each destination, and whether its padding is zero now.
+    fn copy_pairs<'a>(
+        &mut self,
+        pairs: &[(&DramTensor, &'a DramTensor)],
+    ) -> Result<Vec<(&'a DramTensor, bool)>, TensorError> {
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let clean: Vec<bool> = (pairs.iter())
+            .map(|(src, _)| src.pad() == tensor::Pad::Zero)
+            .collect();
         let units = self.spread_for(pairs.iter().map(|(src, _)| tiles_of(src)).sum());
         let (jobs, desc) = tensor::copy_all_into(pairs, units)?;
+        for (src, dst) in pairs {
+            let packed = matches!(dst.elem, tensor::Elem::Packed(_));
+            if packed && dst.keeps_zero_padding() && src.claimed_pad() != tensor::Pad::Zero {
+                return Err(TensorError::Shape(format!(
+                    "a copy of a {:?} [{}, {}] whose padding is not known zero over one whose \
+                     padding an op takes to be: only 32-bit tensors' is zeroed on the way",
+                    dst.elem, dst.rows, dst.cols
+                )));
+            }
+        }
+        let padding = (pairs.iter().zip(clean))
+            .map(|(&(src, dst), clean)| (dst, clean || tensor::copy_zeroes_padding(src, dst)))
+            .collect();
         for (_, dst) in pairs {
             self.drop_twin(dst)?;
         }
         self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
-        for (src, dst) in pairs {
-            dst.set_pad(match src.pad() {
-                tensor::Pad::Zero => tensor::Pad::Zero,
-                _ => tensor::Pad::Undefined,
-            });
-        }
-        Ok(())
+        Ok(padding)
     }
 
     /// Preserve BFP exponent groups and packed bits in an existing allocation.

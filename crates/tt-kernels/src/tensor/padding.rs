@@ -54,7 +54,7 @@ impl OpPadding for SumRows {
     }
     fn produces(&self, inputs: &[&DramTensor]) -> Pad {
         let a = inputs[0];
-        if a.pad() == Pad::Zero || a.cols % 32 == 0 {
+        if a.cols % 32 == 0 || a.pad() == Pad::Zero {
             Pad::Zero
         } else {
             Pad::Undefined
@@ -144,8 +144,22 @@ impl OpPadding for Eltwise {
         PadNeed::Any
     }
     fn produces(&self, inputs: &[&DramTensor]) -> Pad {
+        if !self.zero_from(inputs) {
+            return Pad::Undefined;
+        }
+        // Zero because theirs is: only now is it asked for (`DramTensor::pad`).
+        for t in inputs {
+            t.pad();
+        }
+        Pad::Zero
+    }
+}
+
+impl Eltwise {
+    /// Is the output's padding zero, by the inputs' claims and shapes?
+    fn zero_from(&self, inputs: &[&DramTensor]) -> bool {
         use crate::kind;
-        let zero = |i: usize| inputs.get(i).is_some_and(|t| t.pad() == Pad::Zero);
+        let zero = |i: usize| (inputs.get(i)).is_some_and(|t| t.claimed_pad() == Pad::Zero);
         // A broadcast operand goes into the padding of the dimension it is
         // broadcast along: `0 + b` there is `b`. With no padding along it, the
         // other dimension's padding is `0 (op) 0`, zero for `ADD` and `SUB`.
@@ -178,10 +192,10 @@ impl OpPadding for Eltwise {
                     ) && zero(0)
                         && zero(1)
                         && along_clear);
-                return if z { Pad::Zero } else { Pad::Undefined };
+                return z;
             }
         }
-        let z = match self.kind {
+        match self.kind {
             // `0 (op) 0` is a zero.
             kind::ADD | kind::SUB | kind::MUL => zero(0) && zero(1),
             // `0 * s` is a zero unless `s` is infinite or NaN.
@@ -201,13 +215,23 @@ impl OpPadding for Eltwise {
                 zero(0) && zero(1)
             }
             k => zero(0) && self.zero_at_zero(k, zero(1), zero(2)),
-        };
-        if z {
-            Pad::Zero
-        } else {
-            Pad::Undefined
         }
     }
+}
+
+/// The head of a [`record::FILL_PAD`] or [`record::PAD_WRITE`] (`op`) over `count` edge tiles of `t`
+/// from tile `first`, as those records number them, staged from `stage` on.
+pub(super) fn edge_tiles(
+    op: u32,
+    t: &DramTensor,
+    value: f32,
+    first: u32,
+    count: u32,
+    stage: u32,
+) -> [u32; 8] {
+    let (rows, cols) = (t.rows as u32 % 32, t.cols as u32 % 32);
+    let rt = t.grid()[0] as u32;
+    [op, value.to_bits(), first, count, rows, cols, stage, rt]
 }
 
 /// Set `t`'s padding to `value` in place: a [`record::FILL_PAD`] over its edge
@@ -231,18 +255,6 @@ pub fn fill_pad(t: &DramTensor, value: f32, units: usize) -> Result<Vec<Job>> {
     // B reads each edge tile and fills its padding; NC writes it back. Batches
     // of half the staging alternate, so NC writes one while B fills the next.
     let per_batch = group / 2;
-    let head = |op: u32, first: usize, count: usize, stage: u64| {
-        [
-            op,
-            value.to_bits(),
-            first as u32,
-            count as u32,
-            rows as u32,
-            cols as u32,
-            stage as u32,
-            rt as u32,
-        ]
-    };
     Ok(runs(edges, units, group)
         .into_iter()
         .map(|run| {
@@ -252,8 +264,10 @@ pub fn fill_pad(t: &DramTensor, value: f32, units: usize) -> Result<Vec<Job>> {
                 .map(|(b, first)| {
                     let count = per_batch.min(run.end - first);
                     let at = stage + (b % 2 * per_batch) as u64 * TILE_SLOT;
-                    let side =
-                        |op: u32| vec![head(op, first, count, at), r.encode()[0], r.encode()[1]];
+                    let side = |op: u32| {
+                        let head = edge_tiles(op, t, value, first as u32, count as u32, at as u32);
+                        vec![head, r.encode()[0], r.encode()[1]]
+                    };
                     TransferBatch {
                         read: side(record::FILL_PAD),
                         write: side(record::PAD_WRITE),

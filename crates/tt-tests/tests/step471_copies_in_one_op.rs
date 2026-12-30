@@ -6,13 +6,15 @@
 //!   destinations keeps its bits, and so do the sources.
 //! - **One op**, however many pairs, eagerly and replayed; more tensors in one unit's share than one batch
 //!   holds are right as well.
+//! - **Padding that was asked for and found zero is left zero**, though the source's holds garbage, in the
+//!   same one op; a destination nothing asked takes the garbage, and no longer claims zero.
 //! - A pair of other sizes, and a destination that is another tensor of the call, are refused before anything
 //!   is written.
 //!
 //! The control: every source has bits of its own, so a piece from the wrong pair or tile is seen.
 
 use tt_kernels::session::{Session, TileChoice};
-use tt_kernels::tensor::DramTensor;
+use tt_kernels::tensor::{DramTensor, Eltwise, Pad};
 use tt_ttsim::fork_scope;
 
 #[cfg(not(feature = "silicon"))]
@@ -128,6 +130,55 @@ fn each_destination_holds_its_own_source() {
         assert!(s.copy_all_into(&other).is_err(), "other sizes");
         assert!(bits(s, &from[0]) == expect(60, &from[0]), "as it was");
         s.copy_all_into(&[]).unwrap();
+    });
+}
+
+/// Sources with a scalar in their padding (`x + 0.5` writes it there), of every kind of ragged edge.
+#[test]
+fn garbage_in_the_padding_is_not_copied() {
+    with_tiles(TileChoice::Count(4), |s| {
+        let shapes = [[1, 10], [3, 1000], [40, 8], [33, 65], [640, 70], [64, 64]];
+        let half = Eltwise {
+            kind: tt_kernels::kind::ADD_SCALAR,
+            scalar: 0.5,
+            scalar2: 0.0,
+        };
+        let (mut from, mut want) = (Vec::new(), Vec::new());
+        for [r, c] in shapes {
+            let v: Vec<f32> = (0..r * c).map(|i| (i % 1000) as f32).collect();
+            let x = s.upload(&v, r, c).unwrap();
+            from.push(s.eltwise(half, &x, None).unwrap());
+            want.push(v.iter().map(|x| x + 0.5).collect::<Vec<_>>());
+        }
+        assert!(from[..5].iter().all(|t| t.pad() == Pad::Undefined));
+        let held = s.download_padded(&from[2]).unwrap();
+        assert_eq!(held[8], 0.5, "the control: garbage beside the first row");
+        let to = made(s, 1, &shapes);
+        s.copy_into(&from[2], &to[2]).unwrap();
+        assert_eq!(to[2].pad(), Pad::Undefined, "the control: nothing asked");
+        let held = s.download_padded(&to[2]).unwrap();
+        assert_eq!(held[8], 0.5, "the control: the garbage is copied");
+
+        let to = made(s, 1, &shapes);
+        assert!(to.iter().all(|t| t.pad() == Pad::Zero));
+        s.begin_trace().unwrap();
+        s.copy_all_into(&from.iter().zip(&to).collect::<Vec<_>>())
+            .unwrap();
+        let id = s.end_trace().unwrap();
+        assert_eq!(s.trace_ops(id).unwrap().len(), copies(s, id));
+        assert_eq!(copies(s, id), 1);
+        s.release_trace(id).unwrap();
+        for ((t, want), [r, c]) in to.iter().zip(&want).zip(shapes) {
+            assert_eq!(t.pad(), Pad::Zero);
+            let held = s.download_padded(t).unwrap();
+            let width = 32 * t.grid()[1];
+            for (i, &x) in held.iter().enumerate() {
+                let (row, col) = (i / width, i % width);
+                let real = row < r && col < c;
+                let want = if real { want[row * c + col] } else { 0.0 };
+                assert_eq!(x, want, "[{r}, {c}] at ({row}, {col})");
+            }
+        }
     });
 }
 
