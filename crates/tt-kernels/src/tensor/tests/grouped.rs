@@ -33,17 +33,20 @@ fn grouped_products_read_a_page_once_a_unit() {
         let route = SrcRoute::edges(a.format(), b.format()).unwrap();
         let work = super::matmul_grouped(
             &mut alloc,
-            &a,
-            &b,
-            &pid,
-            ff / 32,
-            mode,
-            route,
-            Fidelity::HiFi2,
-            units,
-            0,
-            crate::matmul::Out::Fp32,
-            None,
+            &super::Grouped {
+                a: &a,
+                b: &b,
+                pid: &pid,
+                block: ff / 32,
+                mode,
+                skip: None,
+            },
+            super::IndexedJobs {
+                how: (route, Fidelity::HiFi2).into(),
+                out: crate::matmul::Out::Fp32,
+                units,
+                slot: 0,
+            },
             None,
         )
         .unwrap();
@@ -162,17 +165,20 @@ fn skipped_pages_read_no_weights() {
                 let ids = DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
                 let work = super::matmul_grouped(
                     &mut alloc,
-                    &a,
-                    &b,
-                    &ids,
-                    ff / 32,
-                    mode,
-                    route,
-                    Fidelity::HiFi2,
-                    units,
-                    0,
-                    crate::matmul::Out::Fp32,
-                    skip,
+                    &super::Grouped {
+                        a: &a,
+                        b: &b,
+                        pid: &ids,
+                        block: ff / 32,
+                        mode,
+                        skip,
+                    },
+                    super::IndexedJobs {
+                        how: (route, Fidelity::HiFi2).into(),
+                        out: crate::matmul::Out::Fp32,
+                        units,
+                        slot: 0,
+                    },
                     None,
                 )
                 .unwrap();
@@ -360,17 +366,20 @@ fn by_column_pages_take_the_same_l1_and_programs() {
             let (f, skip) = (Fidelity::HiFi4, Some(held));
             let work = super::matmul_grouped(
                 &mut alloc,
-                &a,
-                &b,
-                &ids,
-                ff / 32,
-                mode,
-                route,
-                f,
-                units,
-                0,
-                out,
-                skip,
+                &super::Grouped {
+                    a: &a,
+                    b: &b,
+                    pid: &ids,
+                    block: ff / 32,
+                    mode,
+                    skip,
+                },
+                super::IndexedJobs {
+                    how: (route, f).into(),
+                    out,
+                    units,
+                    slot: 0,
+                },
                 None,
             )
             .unwrap();
@@ -450,17 +459,20 @@ fn step350s_many_pages_hold_a_a_page() {
         let route = SrcRoute::edges(a.format(), b.format()).unwrap();
         let work = super::matmul_grouped(
             &mut alloc,
-            &a,
-            &b,
-            &pid,
-            block,
-            mode,
-            route,
-            Fidelity::HiFi4,
-            8,
-            0,
-            crate::matmul::Out::Fp32,
-            None,
+            &super::Grouped {
+                a: &a,
+                b: &b,
+                pid: &pid,
+                block,
+                mode,
+                skip: None,
+            },
+            super::IndexedJobs {
+                how: (route, Fidelity::HiFi4).into(),
+                out: crate::matmul::Out::Fp32,
+                units: 8,
+                slot: 0,
+            },
             None,
         )
         .unwrap();

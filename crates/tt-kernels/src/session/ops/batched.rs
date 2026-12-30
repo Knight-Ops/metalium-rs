@@ -2,7 +2,7 @@
 
 use tt_device::Transport;
 
-use crate::matmul::{Fidelity, SrcRoute};
+use crate::matmul::{Arithmetic, SrcRoute};
 use crate::session::Session;
 use crate::tensor::{self, DramTensor, TensorError};
 
@@ -44,27 +44,16 @@ impl<T: Transport> Session<T> {
     /// one row gather, not a copy a block. When `m` is not whole tiles each
     /// product's output starts on a tile row of its own, and one row gather
     /// stacks the products' rows.
-    #[allow(clippy::too_many_arguments)]
     pub fn matmul_dram_batched(
         &mut self,
         a: &DramTensor,
         b: &DramTensor,
         items: &[(tensor::Block, tensor::Block)],
         mkn: [usize; 3],
-        route: SrcRoute,
-        fidelity: Fidelity,
+        how: Arithmetic,
         budget: u64,
     ) -> Result<DramTensor, TensorError> {
-        self.matmul_dram_batched_with(
-            a,
-            b,
-            items,
-            mkn,
-            route,
-            fidelity,
-            budget,
-            BatchedLayout::STACKED,
-        )
+        self.matmul_dram_batched_with(a, b, items, mkn, how, budget, BatchedLayout::STACKED)
     }
 
     /// [`Session::matmul_dram_batched`] with the left operand, the output, or
@@ -79,13 +68,13 @@ impl<T: Transport> Session<T> {
         b: &DramTensor,
         items: &[(tensor::Block, tensor::Block)],
         mkn: [usize; 3],
-        route: SrcRoute,
-        fidelity: Fidelity,
+        how: Arithmetic,
         budget: u64,
         layout: BatchedLayout,
     ) -> Result<DramTensor, TensorError> {
         use tensor::OpPadding;
         use tt_isa::format::TileFormat;
+        let Arithmetic { route, fidelity } = how;
         self.note_flops(
             2 * items.len() as u64 * mkn[0] as u64 * mkn[1] as u64 * mkn[2] as u64,
             Some(fidelity),

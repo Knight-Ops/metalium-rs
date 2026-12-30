@@ -111,10 +111,10 @@ pub use matmul_dram::block_stream::{
     product_question, MEASURED_BLOCKS, SHORT_MEASURED_BLOCKS, SHORT_ROWS,
 };
 pub use matmul_dram::choices_file::{block_cache, use_block_cache, BlockCache};
-pub use matmul_dram::grouped::RowsWrite;
 pub(crate) use matmul_dram::grouped::{
     dense_row_writes, grouped_bytes, matmul_grouped, FACE_ROWS_RUN,
 };
+pub use matmul_dram::grouped::{Grouped, RowsWrite};
 pub(crate) use matmul_dram::k_blocks::{packed_a_slots, stream_chunks};
 pub(crate) use matmul_dram::measured::{
     ask, note_measured, note_measurement, note_shortlist, note_thin_shortlist, note_trials,
@@ -139,10 +139,10 @@ pub(crate) use matmul_dram::probes::{
 pub(crate) use matmul_dram::reads::Reads;
 pub use matmul_dram::reads::{thin_rows, BlockStream, Reuse};
 pub(crate) use matmul_dram::routed::{
-    matmul_routed, matmul_routed_joined, matmul_routed_rows, JoinedWork,
+    matmul_routed, matmul_routed_joined, matmul_routed_rows, IndexedJobs, JoinedWork,
 };
 pub use matmul_dram::routed::{
-    probe_joined_parts_aliased, probe_routed_rows_swapped, Routed, ROUTED_ROWS_MAX,
+    probe_joined_parts_aliased, probe_routed_rows_swapped, Routed, Routes, ROUTED_ROWS_MAX,
 };
 pub use matmul_dram::thin::{
     dealt_runs, probe_deal, thin_blocks, thin_measured, thin_measured_choice, thin_measured_trials,

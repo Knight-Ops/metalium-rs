@@ -35,17 +35,20 @@ fn dense_rows_writes_put_each_row_in_its_slot() {
         let work = |alloc: &mut DramAlloc, out, dense, narrow| {
             super::grouped_runs(
                 alloc,
-                &a,
-                &b,
-                &pid,
-                ff / 32,
-                super::Routed::Rows,
-                route,
-                Fidelity::HiFi2,
-                units,
-                0,
-                out,
-                None,
+                &super::Grouped {
+                    a: &a,
+                    b: &b,
+                    pid: &pid,
+                    block: ff / 32,
+                    mode: super::Routed::Rows,
+                    skip: None,
+                },
+                super::IndexedJobs {
+                    how: (route, Fidelity::HiFi2).into(),
+                    out,
+                    units,
+                    slot: 0,
+                },
                 dense,
                 narrow,
             )
@@ -99,17 +102,20 @@ fn dense_rows_writes_put_each_row_in_its_slot() {
             // As the session builds it: `matmul_grouped` chooses the runs.
             let dense = super::matmul_grouped(
                 &mut alloc,
-                &a,
-                &b,
-                &pid,
-                ff / 32,
-                super::Routed::Rows,
-                route,
-                Fidelity::HiFi2,
-                units,
-                0,
-                crate::matmul::Out::Fp32,
-                None,
+                &super::Grouped {
+                    a: &a,
+                    b: &b,
+                    pid: &pid,
+                    block: ff / 32,
+                    mode: super::Routed::Rows,
+                    skip: None,
+                },
+                super::IndexedJobs {
+                    how: (route, Fidelity::HiFi2).into(),
+                    out: crate::matmul::Out::Fp32,
+                    units,
+                    slot: 0,
+                },
                 Some(how),
             )
             .unwrap();
@@ -342,17 +348,20 @@ fn combine_entry_census() {
     let down = |alloc: &mut DramAlloc, dense| {
         super::matmul_grouped(
             alloc,
-            &a,
-            &b,
-            &pid,
-            ff / 32,
-            super::Routed::Rows,
-            route,
-            Fidelity::HiFi2,
-            units,
-            0,
-            crate::matmul::Out::Fp32,
-            None,
+            &super::Grouped {
+                a: &a,
+                b: &b,
+                pid: &pid,
+                block: ff / 32,
+                mode: super::Routed::Rows,
+                skip: None,
+            },
+            super::IndexedJobs {
+                how: (route, Fidelity::HiFi2).into(),
+                out: crate::matmul::Out::Fp32,
+                units,
+                slot: 0,
+            },
             dense,
         )
         .unwrap()

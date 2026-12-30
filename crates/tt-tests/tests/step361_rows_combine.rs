@@ -48,7 +48,7 @@ use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::{Session, TileChoice};
-use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Pad, Routed, RowsWrite};
+use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Grouped, Pad, Routed, RowsWrite};
 use tt_ttsim::fork_scope;
 
 #[cfg(not(feature = "silicon"))]
@@ -235,15 +235,17 @@ fn run<T: Transport>(
         .collect();
     // Today's: the tiled product, face-row selects, the adds.
     let d = s
-        .matmul_grouped_skipping(
-            &at,
-            &wt,
-            &pid,
-            BLOCK,
-            Routed::Rows,
+        .matmul_grouped(
+            &Grouped {
+                a: &at,
+                b: &wt,
+                pid: &pid,
+                block: BLOCK,
+                mode: Routed::Rows,
+                skip,
+            },
             Fidelity::HiFi2,
             Elem::F32,
-            skip,
         )
         .unwrap();
     let host = s.download_bits(&d).unwrap();
@@ -268,7 +270,17 @@ fn run<T: Transport>(
     // The dense combine.
     s.set_rows_write(how);
     let dense = s
-        .matmul_grouped_dense(&at, &wt, &pid, BLOCK, Routed::Rows, Fidelity::HiFi2, skip)
+        .matmul_grouped_dense(
+            &Grouped {
+                a: &at,
+                b: &wt,
+                pid: &pid,
+                block: BLOCK,
+                mode: Routed::Rows,
+                skip,
+            },
+            Fidelity::HiFi2,
+        )
         .unwrap();
     assert_eq!([dense.rows, dense.cols], [pages * 32, n]);
     let swapped = swap.then(|| {
@@ -390,7 +402,17 @@ fn probe(how: RowsWrite) {
         let pid = s.upload_bits(&[0], 1, 1, Elem::I32).unwrap();
         s.set_rows_write(Some(how));
         let dense = s
-            .matmul_grouped_dense(&a, &w, &pid, 1, Routed::Rows, Fidelity::HiFi4, None)
+            .matmul_grouped_dense(
+                &Grouped {
+                    a: &a,
+                    b: &w,
+                    pid: &pid,
+                    block: 1,
+                    mode: Routed::Rows,
+                    skip: None,
+                },
+                Fidelity::HiFi4,
+            )
             .unwrap();
         s.sync().unwrap();
         s.free_dense(dense).unwrap();

@@ -7,7 +7,7 @@ use super::block_model::chunk_plan;
 use super::k_blocks::{packed_k_block, stream_chunk_fits, stream_chunks};
 use super::probes::probing_skip_block_gathers;
 use super::thin::thin_runs;
-use crate::matmul::{self, Fidelity, SrcRoute};
+use crate::matmul::{self, Arithmetic, SrcRoute};
 use crate::tensor::alloc::DramAlloc;
 use crate::tensor::error::{Result, TensorError};
 use crate::tensor::packed_rows::packed_row_bytes;
@@ -27,58 +27,67 @@ pub enum Routed {
     Rows,
 }
 
+/// The blocks of `B` a routed product multiplies by: blocks of `block` tiles (columns or rows,
+/// `mode`), the ones `ids[row, 0..k]` (an I32 tensor) names on the card. A product of several rows
+/// takes those of the rows of `ids` from `row` on.
+#[derive(Copy, Clone, Debug)]
+pub struct Routes<'a> {
+    pub ids: &'a DramTensor,
+    pub row: usize,
+    pub k: usize,
+    pub block: usize,
+    pub mode: Routed,
+}
+
+impl Routes<'_> {
+    /// The result's columns: `k` blocks (columns), or `b`'s (rows).
+    fn cols(&self, b: &DramTensor) -> usize {
+        match self.mode {
+            Routed::Columns => self.k * self.block * 32,
+            Routed::Rows => b.cols,
+        }
+    }
+}
+
+/// How the card runs a product that finds `B`'s blocks by index.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct IndexedJobs {
+    pub how: Arithmetic,
+    pub out: matmul::Out,
+    pub units: usize,
+    /// Where each job reads the indices' tile: a tile slot no layout of the job uses (the caller keeps
+    /// it out of the arena).
+    pub slot: u64,
+}
+
 /// A routed product's jobs ([`crate::session::Session::matmul_routed`]): `a`, one row, packed as
-/// `packed` ([`pack_row`]); `b` a whole matrix of `experts` blocks of `block` tiles (columns or
-/// rows, `mode`); the blocks `ids[row, 0..k]` (an I32 tensor) chosen on the card. The product is
+/// `packed` ([`pack_row`]); `b` a whole matrix of blocks, those `routes` names chosen. The product is
 /// the plain one over `B`'s first `k` blocks, its column runs (or `K` chunks) cut at the blocks,
 /// each `GATHER` then a [`record::GATHER_INDEXED`] of its block's index, so the card reads the
-/// chosen blocks; each job first reads the index's tile into `idx_slot`, a tile slot no layout of
-/// the job uses (the caller keeps it out of the arena). Each output tile's `K` chain is the plain
+/// chosen blocks; each job first reads the index's tile into `on.slot`. Each output tile's `K` chain is the plain
 /// product's over the chosen blocks: ascending, through FP32 partials.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn matmul_routed(
     alloc: &mut DramAlloc,
     a: &DramTensor,
     packed: &DramTensor,
     b: &DramTensor,
-    ids: &DramTensor,
-    [row, k]: [usize; 2],
-    block: usize,
-    mode: Routed,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    units: usize,
-    idx_slot: u64,
-    out: matmul::Out,
+    routes: &Routes<'_>,
+    on: IndexedJobs,
 ) -> Result<Work> {
-    routed_checks(a, b, ids, [row, k], block, mode, route)?;
+    routed_checks(a, b, routes, on.how.route)?;
     if a.rows != 1 {
         return Err(TensorError::Shape(format!(
             "a routed matmul: [{}, {}] @ [{}, {}]: one row, whole tiles",
             a.rows, a.cols, b.rows, b.cols
         )));
     }
-    let n = routed_n(b, k, block, mode);
-    let c = DramTensor::alloc_elem(alloc, 1, n, crate::tile_op::matmul::result_elem(out))?;
-    let jobs = routed_row_jobs(
-        a,
-        packed,
-        b,
-        ids,
-        [row, k],
-        block,
-        mode,
-        route,
-        fidelity,
-        units,
-        idx_slot,
-        out,
-        &c,
-        0,
-    );
+    let elem = crate::tile_op::matmul::result_elem(on.out);
+    let c = DramTensor::alloc_elem(alloc, 1, routes.cols(b), elem)?;
+    let jobs = routed_row_jobs(a, packed, b, routes, on, &c, 0);
     // `A` is read from its packed row, and itself not at all; each job reads its index tile.
     let (jobs, tile) = jobs?;
-    let desc = crate::graph::OpDesc::new("routed matmul", [packed, b, ids], [&c]).with_tile(tile);
+    let desc =
+        crate::graph::OpDesc::new("routed matmul", [packed, b, routes.ids], [&c]).with_tile(tile);
     Ok(Work { out: c, jobs, desc })
 }
 
@@ -86,7 +95,7 @@ pub(crate) fn matmul_routed(
 pub const ROUTED_ROWS_MAX: usize = 32;
 
 /// [`matmul_routed`] over `t` rows at once (`2..=`[`ROUTED_ROWS_MAX`]), one op: row `i` of the
-/// `[t, N]` result is row `i` of `a` against the blocks `ids[row0 + i, 0..k]`, by the jobs the
+/// `[t, N]` result is row `i` of `a` against the blocks `ids[row + i, 0..k]`, by the jobs the
 /// one-row product of that row alone makes (the same tile op, schedule, `K` chains and fidelity:
 /// bit for bit its result), each row's `A` its own packed row of `packed` ([`pack_rows`]). The
 /// rows' jobs follow one another over the units, each row's continuing a unit's halves from the
@@ -94,46 +103,25 @@ pub const ROUTED_ROWS_MAX: usize = 32;
 /// shared output tiles: its scatters, which would write whole tiles over the other rows', become
 /// two face-row writes a tile from row 0 of its output slots ([`scatter_one_row_to_row`]). Rows
 /// `t..32` of the result are not written (its padding undefined).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn matmul_routed_rows(
     alloc: &mut DramAlloc,
     a: &DramTensor,
     packed: &DramTensor,
     b: &DramTensor,
-    ids: &DramTensor,
-    [row0, k]: [usize; 2],
-    block: usize,
-    mode: Routed,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    units: usize,
-    idx_slot: u64,
-    out: matmul::Out,
+    routes: &Routes<'_>,
+    on: IndexedJobs,
 ) -> Result<Work> {
     let t = a.rows;
     if !(2..=ROUTED_ROWS_MAX).contains(&t) {
         return Err(TensorError::Shape(format!(
             "a routed matmul of rows: {t} rows of `A` (2 to {ROUTED_ROWS_MAX}) with indices \
-             {row0}..{} of {}",
-            row0 + t,
-            ids.rows
+             {}..{} of {}",
+            routes.row,
+            routes.row + t,
+            routes.ids.rows
         )));
     }
-    let mut joined = matmul_routed_joined(
-        alloc,
-        a,
-        packed,
-        &[b],
-        ids,
-        [row0, k],
-        block,
-        mode,
-        route,
-        fidelity,
-        units,
-        idx_slot,
-        out,
-    )?;
+    let mut joined = matmul_routed_joined(alloc, a, packed, &[b], routes, on)?;
     let c = joined.outs.pop().expect("one product's result");
     Ok(Work {
         out: c,
@@ -172,21 +160,13 @@ impl JoinedWork {
 /// The products are the op's **ordered parts** (`graph::OpDesc::parts`): none reads or writes what
 /// another writes, which their declarations say and the capture holds the moves to
 /// (`barriers::check_parts`), so nothing inside the op needs a barrier.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn matmul_routed_joined(
     alloc: &mut DramAlloc,
     a: &DramTensor,
     packed: &DramTensor,
     bs: &[&DramTensor],
-    ids: &DramTensor,
-    [row0, k]: [usize; 2],
-    block: usize,
-    mode: Routed,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    units: usize,
-    idx_slot: u64,
-    out: matmul::Out,
+    routes: &Routes<'_>,
+    on: IndexedJobs,
 ) -> Result<JoinedWork> {
     let t = a.rows;
     let first_b = *bs
@@ -201,16 +181,21 @@ pub(crate) fn matmul_routed_joined(
             "routed products in one op: every matrix of one shape and format".into(),
         ));
     }
-    if !(1..=ROUTED_ROWS_MAX).contains(&t) || row0 + t > ids.rows {
+    if !(1..=ROUTED_ROWS_MAX).contains(&t) || routes.row + t > routes.ids.rows {
         return Err(TensorError::Shape(format!(
             "a routed matmul of rows: {t} rows of `A` (1 to {ROUTED_ROWS_MAX}) with indices \
-             {row0}..{} of {}",
-            row0 + t,
-            ids.rows
+             {}..{} of {}",
+            routes.row,
+            routes.row + t,
+            routes.ids.rows
         )));
     }
+    let of_row = |i: usize| Routes {
+        row: routes.row + i,
+        ..*routes
+    };
     for i in 0..t {
-        routed_checks(a, first_b, ids, [row0 + i, k], block, mode, route)?;
+        routed_checks(a, first_b, &of_row(i), on.how.route)?;
     }
     let kt = a.cols / 32;
     let rows_of = packed_rows_slots(kt);
@@ -221,8 +206,8 @@ pub(crate) fn matmul_routed_joined(
             packed.placement.tiles()
         )));
     }
-    let n = routed_n(first_b, k, block, mode);
-    let elem = crate::tile_op::matmul::result_elem(out);
+    let n = routes.cols(first_b);
+    let elem = crate::tile_op::matmul::result_elem(on.out);
     let mut outs: Vec<DramTensor> = Vec::with_capacity(bs.len());
     for _ in bs {
         outs.push(DramTensor::alloc_elem(alloc, t, n, elem)?);
@@ -249,22 +234,7 @@ pub(crate) fn matmul_routed_joined(
                     1 => packed.clone(),
                     _ => packed_row_of(packed, i, kt),
                 };
-                let (mut jobs, tile) = routed_row_jobs(
-                    a,
-                    &row,
-                    b,
-                    ids,
-                    [row0 + i, k],
-                    block,
-                    mode,
-                    route,
-                    fidelity,
-                    units,
-                    idx_slot,
-                    out,
-                    c,
-                    all.len(),
-                )?;
+                let (mut jobs, tile) = routed_row_jobs(a, &row, b, &of_row(i), on, c, all.len())?;
                 if t > 1 {
                     let at = if swapped { t - 1 - i } else { i };
                     scatter_one_row_to_row(&mut jobs, c, at)?;
@@ -274,7 +244,8 @@ pub(crate) fn matmul_routed_joined(
                 all.extend(jobs);
             }
             // `A` is read from its packed rows, and itself not at all; each job reads its index tile.
-            let mut part = crate::graph::OpDesc::new("routed matmul", [packed, *b, ids], [c]);
+            let mut part =
+                crate::graph::OpDesc::new("routed matmul", [packed, *b, routes.ids], [c]);
             if let Some(tile) = tile0 {
                 part = part.with_tile(tile);
             }
@@ -290,7 +261,7 @@ pub(crate) fn matmul_routed_joined(
     // a race when it is another row's (seen on ttsim: the earlier row's result wrong). There, an
     // empty list ends the unit's run of blocks (`Session`'s ownership regions: a run's reader
     // waits for its kernels), and the next row's run starts once the last's kernels are done.
-    let units = units.max(1);
+    let units = on.units.max(1);
     for g in (units..all.len()).rev() {
         if rows[g] != rows[g - units] && holds_a(&all[g]) {
             all[g].insert(
@@ -353,16 +324,20 @@ pub fn probe_routed_rows_swapped(on: bool) {
     ROWS_SWAPPED.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The checks every routed product makes of its operands, for row `row` of `ids`.
+/// The checks every routed product makes of its operands, for one row of indices.
 fn routed_checks(
     a: &DramTensor,
     b: &DramTensor,
-    ids: &DramTensor,
-    [row, k]: [usize; 2],
-    block: usize,
-    mode: Routed,
+    routes: &Routes<'_>,
     route: SrcRoute,
 ) -> Result<()> {
+    let &Routes {
+        ids,
+        row,
+        k,
+        block,
+        mode,
+    } = routes;
     let edge = |packed: Option<TileFormat>| packed.map_or(Elem::F32, Elem::Packed);
     a.expect("a routed matmul", edge(route.packed_a()))?;
     b.expect("a routed matmul", edge(route.packed_b()))?;
@@ -401,35 +376,32 @@ fn routed_checks(
     Ok(())
 }
 
-/// A routed product's result columns: `k` blocks of `block` tiles (columns), or `b`'s (rows).
-fn routed_n(b: &DramTensor, k: usize, block: usize, mode: Routed) -> usize {
-    match mode {
-        Routed::Columns => k * block * 32,
-        Routed::Rows => b.cols,
-    }
-}
-
 /// The jobs of one row's routed product ([`routed_checks`] passed), `a`'s row read from `packed`,
 /// writing `c`'s first tile row (as its `[1, N]` result), its jobs the `first`-th on of their op
 /// (`TileOp::jobs_described`).
-#[allow(clippy::too_many_arguments)]
 fn routed_row_jobs(
     a: &DramTensor,
     packed: &DramTensor,
     b: &DramTensor,
-    ids: &DramTensor,
-    [row, k]: [usize; 2],
-    block: usize,
-    mode: Routed,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    units: usize,
-    idx_slot: u64,
-    out: matmul::Out,
+    routes: &Routes<'_>,
+    on: IndexedJobs,
     c: &DramTensor,
     first: usize,
 ) -> Result<(Vec<Job>, crate::graph::TileDesc)> {
     use crate::tile_op::matmul::{Schedule, Side};
+    let &Routes {
+        ids,
+        row,
+        k,
+        block,
+        mode,
+    } = routes;
+    let IndexedJobs {
+        how: Arithmetic { route, fidelity },
+        out,
+        units,
+        slot,
+    } = on;
     let edge = |packed: Option<TileFormat>| packed.map_or(Elem::F32, Elem::Packed);
     let [br, bc] = b.grid();
     let (kt, nt, bound) = match mode {
@@ -515,7 +487,7 @@ fn routed_row_jobs(
     )?;
     op.results[0].layout = crate::tile_op::Layout::Tiles(c.tensor_ref());
     let (jobs, tile) = op.jobs_described(units, Overlap::Off, first)?;
-    let jobs = route_gathers(jobs, ids, [row, block, bound], mode, idx_slot, None, false)?;
+    let jobs = route_gathers(jobs, ids, [row, block, bound], mode, slot, None, false)?;
     Ok((jobs, tile))
 }
 

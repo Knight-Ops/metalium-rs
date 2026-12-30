@@ -22,7 +22,7 @@
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::route::{RouteShape, Unused};
 use tt_kernels::session::{Session, TileChoice};
-use tt_kernels::tensor::{Elem, Routed};
+use tt_kernels::tensor::{Elem, Grouped, Routed};
 use tt_ttsim::fork_scope;
 
 #[cfg(not(feature = "silicon"))]
@@ -393,11 +393,14 @@ fn it_composes_with_the_gather_and_the_grouped_product() {
         let w = s.upload(&wv, H, cols).unwrap();
         let got = s
             .matmul_grouped(
-                &a,
-                &w,
-                &pages.page_ids,
-                BLOCK,
-                Routed::Columns,
+                &Grouped {
+                    a: &a,
+                    b: &w,
+                    pid: &pages.page_ids,
+                    block: BLOCK,
+                    mode: Routed::Columns,
+                    skip: None,
+                },
                 Fidelity::HiFi4,
                 Elem::F32,
             )
@@ -412,11 +415,14 @@ fn it_composes_with_the_gather_and_the_grouped_product() {
         let host_ids = s.upload_bits(&want.page_ids, p, 1, Elem::I32).unwrap();
         let expect = s
             .matmul_grouped(
-                &host_a,
-                &w,
-                &host_ids,
-                BLOCK,
-                Routed::Columns,
+                &Grouped {
+                    a: &host_a,
+                    b: &w,
+                    pid: &host_ids,
+                    block: BLOCK,
+                    mode: Routed::Columns,
+                    skip: None,
+                },
                 Fidelity::HiFi4,
                 Elem::F32,
             )

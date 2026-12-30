@@ -2377,8 +2377,7 @@ fn row_oracle(e: &mut E<'_>, rc: RowCase, a: &[f32], w: &[f32], bfp8: bool) -> V
         .matmul_dram_halves_as(
             &ta,
             [&halves[0], &halves[1]],
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
+            (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
             1 << 40,
             tt_kernels::tensor::Elem::F32,
         )

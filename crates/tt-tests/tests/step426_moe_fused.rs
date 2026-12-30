@@ -27,7 +27,7 @@ use tt_kernels::matmul::Fidelity;
 use tt_kernels::moe_fused::{probe_moe_fused, MoeFault};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
-use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Layout, Routed, TensorError};
+use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Grouped, Layout, Routed, TensorError};
 use tt_models::moe::{
     routed_experts_swiglu, set_grouped_rows, DenseExperts, ExpertLayout, Routing,
 };
@@ -254,27 +254,31 @@ fn check_session_case(
         // --- Unfused oracle ---
         let xp = s.select_rows(&x, &pages.page_rows).unwrap();
         let g = s
-            .matmul_grouped_skipping(
-                &xp,
-                &gate,
-                &pages.page_ids,
-                block,
-                Routed::Columns,
+            .matmul_grouped(
+                &Grouped {
+                    a: &xp,
+                    b: &gate,
+                    pid: &pages.page_ids,
+                    block,
+                    mode: Routed::Columns,
+                    skip,
+                },
                 Fidelity::HiFi4,
                 Elem::F32,
-                skip,
             )
             .unwrap();
         let u = s
-            .matmul_grouped_skipping(
-                &xp,
-                &up,
-                &pages.page_ids,
-                block,
-                Routed::Columns,
+            .matmul_grouped(
+                &Grouped {
+                    a: &xp,
+                    b: &up,
+                    pid: &pages.page_ids,
+                    block,
+                    mode: Routed::Columns,
+                    skip,
+                },
                 Fidelity::HiFi4,
                 Elem::F32,
-                skip,
             )
             .unwrap();
         let su = s
@@ -334,13 +338,15 @@ fn check_session_case(
         };
         let d_ref = s
             .matmul_grouped_dense(
-                &h,
-                &down,
-                &pages.page_ids,
-                block,
-                Routed::Rows,
+                &Grouped {
+                    a: &h,
+                    b: &down,
+                    pid: &pages.page_ids,
+                    block,
+                    mode: Routed::Rows,
+                    skip,
+                },
                 Fidelity::HiFi4,
-                skip,
             )
             .unwrap();
         let y_ref = s.combine_dense(&d_ref, &pages.slot_of).unwrap();
