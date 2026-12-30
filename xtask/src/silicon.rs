@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::cli::{Args, Command};
-use crate::testrun::{build, list_all, run_one, Built, Selected, Verdict};
+use crate::testrun::{build, list_all, run_one, targets, Built, Selected, Verdict};
 use crate::util::{unix_secs, workspace_root};
 
 mod bench;
@@ -217,7 +217,7 @@ fn run_opts(o: &Opts) -> Result<Option<(u64, Vec<Finished>)>, String> {
     let binaries = build(
         &root,
         o.release,
-        &select(&o.features, &targets(&root, &o.filters)),
+        &select(&o.features, &targets(&root, &CRATES, &o.filters)),
     )?;
     let mut tests = Vec::new();
     for (b, names) in binaries.iter().zip(list_all(&binaries, o.include_ignored)?) {
@@ -363,6 +363,9 @@ fn limit(o: &Opts, full: &str) -> Duration {
     }
 }
 
+/// The crates whose tests run on a card.
+const CRATES: [&str; 3] = ["tt-tests", "burn-tt-conformance", "tt-mnist"];
+
 /// The cargo selection for the silicon test binaries: `tt-tests` with its `silicon`
 /// feature (and any experiment features the caller asked for), the Burn
 /// conformance suite built for silicon too, whose smoke subset `SMOKE` lists, and
@@ -389,37 +392,6 @@ fn select(features: &[String], targets: &Option<Vec<String>>) -> Vec<String> {
         select.extend(["--test".into(), t.clone()]);
     }
     select
-}
-
-/// The test binaries the filters can select from, so a filtered run builds only
-/// those (linking all of them takes minutes). A filter selects from the binaries
-/// whose name contains its first `::`-separated part. `None`, build everything,
-/// when there are no filters or a filter's first part is in no binary's name: it
-/// may be a test path, matched in any binary.
-fn targets(root: &Path, filters: &[String]) -> Option<Vec<String>> {
-    if filters.is_empty() {
-        return None;
-    }
-    let names: Vec<String> = ["tt-tests", "burn-tt-conformance", "tt-mnist"]
-        .iter()
-        .flat_map(|c| std::fs::read_dir(root.join("crates").join(c).join("tests")).into_iter())
-        .flatten()
-        .filter_map(|e| {
-            let p = e.ok()?.path();
-            (p.extension()? == "rs").then_some(())?;
-            Some(p.file_stem()?.to_str()?.to_string())
-        })
-        .collect();
-    let mut want = std::collections::BTreeSet::new();
-    for f in filters {
-        let bin = f.split("::").next().unwrap_or_default();
-        let hits: Vec<&String> = names.iter().filter(|n| n.contains(bin)).collect();
-        if bin.is_empty() || hits.is_empty() {
-            return None;
-        }
-        want.extend(hits.into_iter().cloned());
-    }
-    Some(want.into_iter().collect())
 }
 
 /// Binaries whose tests always run on card 0 (`TtDevice::default()`), whatever

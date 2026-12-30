@@ -126,7 +126,7 @@ the number of tests that ran, not only the list of filters.
 - **A dtype's suite finds bugs in the dtype beside it.** A change to what F16 does usually reaches BF16. The BF16
   suites run on silicon only.
 - **Changing a declared contract** (`dtype_usage`, a limit, a refusal) breaks gates that pin the old value on purpose.
-  Search for the function and the value first, then run `cargo test --workspace --release --no-fail-fast`.
+  Search for the function and the value first, then run `cargo xtask sim --release`.
 - Finish with `--strict`: on a clean backend it costs nothing, and it is the evidence that nothing fell back.
 - Then the checks for the layer you changed, listed in [AGENTS.md](../../AGENTS.md).
 

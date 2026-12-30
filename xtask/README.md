@@ -34,6 +34,24 @@ output.
 | `check-quality` | Each crate's Clippy allowances, functions with too many arguments, environment reads and `unwrap` outside tests, `expect` and panics where a request, a file or the hardware can be at fault, undocumented `unsafe` and files over 2,500 lines against the ceilings in `quality-ratchet.toml`; that `tt-isa` and `tt-firmware` have no external dependency; and that every relative link, anchor and file name in backticks in the tracked Markdown leads somewhere. `--list [CRATE]` prints every hit, `--tighten` lowers the ceilings to the present counts and never raises one. `--help` defines each count. |
 | `check-no-flex-in-backend` | `burn-tt` has no Flex dependency, its tests included. |
 
+## Running on the simulator
+
+`cargo xtask sim` builds the workspace's tests and runs each in its own process, as many at a time as there are processors:
+what `cargo test --workspace` runs one binary after another, but for the documentation's tests. It prints each failure, the
+slowest tests and the counts, and fails if a test did.
+
+| Option | Meaning |
+|---|---|
+| `--filter S` | Tests whose `binary::test` name contains `S`; repeatable. Only the binaries it can select from are built. A filter that matches nothing fails the run. |
+| `--package P` | Only this package; repeatable. |
+| `--jobs N` | Tests at a time (the processors' number). |
+| `--timeout-secs N` | The limit of a test (1,800 s). |
+| `--release` | Builds optimised, without the debug assertions. |
+| `--list` | Prints the selection. |
+
+Each test's output is in `target/sim/<stamp>/`, and its time in `target/sim/times.tsv` orders the next run. How to use it:
+[test-tiers.md](../docs/learnings/test-tiers.md#the-simulator-runner).
+
 ## Running on cards
 
 | Task | What it does |
