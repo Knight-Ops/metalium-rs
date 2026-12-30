@@ -208,6 +208,51 @@ fn session_transfers() {
     }
 }
 
+/// Downloads of wide tensors a few rows high (a step's logits, a vocabulary across), untilized by the
+/// card's movers and by the host, by the rows of the last tile row that hold data: where
+/// `Session::dma_download` should have the card do it. Up to 8 rows of 32 the card does it whatever is
+/// asked, so both arms are the card's there.
+#[test]
+#[ignore = "benchmark"]
+fn wide_downloads() {
+    use tt_kernels::session::{Session, TileChoice, Tilize};
+    let card = tt_tests::backend::device_index();
+    let mut s = Session::open_card(card, tt_firmware_images::ROLES, TileChoice::All)
+        .unwrap_or_else(|e| panic!("{e}"));
+    s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+        .unwrap();
+    for cols in [49_152usize, 202_048] {
+        for rows in [1usize, 8, 12, 16, 24, 32, 48, 64] {
+            let v: Vec<f32> = (0..rows * cols).map(|i| i as f32).collect();
+            let t = s.upload(&v, rows, cols).unwrap();
+            // The arms take turns, so that a busy moment of the host's falls on both.
+            let mut us = [Vec::new(), Vec::new()];
+            for rep in 0..=2 * REPS {
+                for (arm, at) in [Tilize::Card, Tilize::Host].into_iter().enumerate() {
+                    s.set_tilize(at);
+                    let t0 = Instant::now();
+                    let back = s.download(&t).unwrap();
+                    let took = t0.elapsed().as_secs_f64() * 1e6;
+                    assert!(back == v, "{at:?}: {rows}x{cols} did not round-trip");
+                    if rep > 0 {
+                        us[arm].push(took);
+                    }
+                }
+            }
+            s.free(t).unwrap();
+            for (how, us) in ["card", "host"].into_iter().zip(us) {
+                report_rate(
+                    &format!("wide download {rows}x{cols} {how}"),
+                    "host",
+                    (rows * cols * 4) as f64,
+                    Stats::of(us),
+                    None,
+                );
+            }
+        }
+    }
+}
+
 /// A training-shaped loop that streams its inputs: each step uploads a batch
 /// and multiplies it by resident weights, nothing synced until the end. With
 /// uploads queued behind the ops (the card's DMA, `Session::set_host_dma`),
