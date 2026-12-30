@@ -36,9 +36,7 @@ use tt_device::{Device, Transport};
 use tt_isa::noc::grid::Tensix;
 use tt_isa::noc::{Noc0, NocCoord};
 
-use crate::dm::DataMover;
-use crate::program_cache::ProgramCache;
-use crate::runtime::{Resident, RoleImages};
+use crate::runtime::RoleImages;
 use crate::tensor::{self, DramAlloc, DramTensor};
 use crate::trace;
 
@@ -60,6 +58,7 @@ use scratch_sharing::ScratchSharing;
 use settings::Settings;
 use traces::Traces;
 use twins::Twins;
+use unit::{QueuedList, Unit};
 
 mod barrier_wait;
 mod bringup;
@@ -105,6 +104,7 @@ mod trace_store;
 mod traces;
 mod tuning;
 mod twins;
+mod unit;
 mod unit_queue;
 
 pub use crate::config::refuse_retired_settings;
@@ -191,56 +191,6 @@ pub struct Session<T: Transport> {
     /// The last field: a session dropped with work queued frees its memory only once `_cleanup` has
     /// every mover held.
     staging: Staging,
-}
-
-/// One tile a session computes on.
-struct Unit {
-    tile: NocCoord<Noc0>,
-    /// The role images, resident since the last [`Session::prepare`]
-    /// (`runtime::Resident`): one reset and one load per session rather than
-    /// per run. `None` only between a failed run and the unit's next prepare.
-    resident: Option<Resident<Noc0>>,
-    /// The data mover on this tile's RISCV B, started when first needed. It
-    /// is reached through the resident roles' window.
-    mover: Option<DataMover<Noc0>>,
-    /// Steps completed on this tile, for a gate that wants to know every
-    /// unit did its share.
-    steps: u64,
-    /// Mover lists submitted to this tile: one host round trip each.
-    lists: u64,
-    /// The host's mirror of this tile's resident programs
-    /// (`tt_isa::l1::PROGRAM_CACHE`).
-    programs: ProgramCache,
-    /// Lists enqueued on this tile's mover and not yet retired, oldest first
-    /// ([`Session::sync`]).
-    queued: std::collections::VecDeque<QueuedList>,
-    /// The fixed NC writer, started for a compute region and restarted with B.
-    nc: Option<DataMover<Noc0>>,
-    /// The barrier target this tile last waited for, by arriving or by a
-    /// catch-up ([`Session::catch_up`]): behind [`Barriers::arrivals`] while it
-    /// sits ops out.
-    barrier_seen: u32,
-    /// Restarted by a recovery ([`Session::recover`]) and not yet seen finishing a list: if its
-    /// first work since fails as well, the tile did not recover ([`Health::broken`]).
-    recovered: bool,
-}
-
-impl Unit {
-    /// Its movers that run: B's and NC's.
-    fn movers(&mut self) -> impl Iterator<Item = &mut DataMover<Noc0>> {
-        [self.mover.as_mut(), self.nc.as_mut()]
-            .into_iter()
-            .flatten()
-    }
-}
-
-/// A list on a mover's queue: its number, whether it reserved kernels (to
-/// close when it is retired), and what it was, for an error.
-struct QueuedList {
-    roles: bool,
-    number: u32,
-    kernels: bool,
-    what: &'static str,
 }
 
 /// A weight stream's key in [`DramState::contiguous_b`]: the unit, the `GATHER` header with its

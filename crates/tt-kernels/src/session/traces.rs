@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::tensor::Slots;
-use crate::trace::{Trace, TraceError, TraceId};
+use crate::trace::{Trace, TraceError, TraceId, UnitTrace};
 
 #[derive(Default)]
 pub(crate) struct Traces {
@@ -42,8 +42,17 @@ impl Traces {
         self.get(&id.0).ok_or(TraceError::Unknown(id.0))
     }
 
-    pub(super) fn get_mut(&mut self, id: TraceId) -> Option<&mut Trace> {
-        self.all.get_mut(&id.0)
+    pub(super) fn find_mut(&mut self, id: TraceId) -> Result<&mut Trace, TraceError> {
+        self.all.get_mut(&id.0).ok_or(TraceError::Unknown(id.0))
+    }
+
+    /// Trace `id`'s share of unit `u`, if it runs there.
+    pub(super) fn unit(&self, id: TraceId, u: usize) -> Option<&UnitTrace> {
+        self.get(&id.0)?.units.get(u)?.as_ref()
+    }
+
+    pub(super) fn unit_mut(&mut self, id: TraceId, u: usize) -> Option<&mut UnitTrace> {
+        self.all.get_mut(&id.0)?.units.get_mut(u)?.as_mut()
     }
 
     /// Trace `id`, the session's no longer.

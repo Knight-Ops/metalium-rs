@@ -258,29 +258,23 @@ impl<T: Transport> Session<T> {
         }
         self.counters.drains += 1;
         let Session { dev, units, .. } = self;
-        // The units this one may wait for at a barrier: those with lists queued. One whose queue
-        // stopped on a refusal never arrives ([`DataMover::drain_watching`]).
         let (before, rest) = units.split_at_mut(u);
         let (unit, after) = rest.split_first_mut().expect("unit u");
-        let peers: Vec<_> = before
-            .iter()
-            .chain(after.iter())
-            .filter(|p| !p.queued.is_empty())
-            .filter_map(|p| {
-                Some((
-                    p.resident.as_ref()?,
-                    p.tile,
-                    p.mover.as_ref()?.queue_error_at(),
-                ))
-            })
-            .collect();
+        let (before, after) = (&*before, &*after);
         let (Some(r), Some(m)) = (unit.resident.as_mut(), unit.mover.as_mut()) else {
             unit.queued.clear();
             return Ok(());
         };
-        let mut peer_refused = |dev: &mut tt_device::Device<T>| {
-            peers.iter().any(|(r, tile, at)| {
-                dev.read32(r.window(), *tile, *at)
+        // Asked only of a queue that makes no progress. The units this one may wait for at a barrier:
+        // those with lists queued. One whose queue stopped on a refusal never arrives
+        // ([`DataMover::drain_watching`]).
+        let mut peer_refused = |dev: &mut Device<T>| {
+            let peers = before.iter().chain(after);
+            peers.filter(|p| !p.queued.is_empty()).any(|p| {
+                let (Some(r), Some(m)) = (p.resident.as_ref(), p.mover.as_ref()) else {
+                    return false;
+                };
+                dev.read32(r.window(), p.tile, m.queue_error_at())
                     .is_ok_and(|e| e != tt_isa::dm::error::NONE)
             })
         };

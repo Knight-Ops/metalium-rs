@@ -4,7 +4,7 @@ use tt_device::{Device, Transport};
 use tt_isa::noc::grid::Tensix;
 use tt_isa::noc::{Noc0, NocCoord};
 
-use super::{QueuedList, Session};
+use super::Session;
 use crate::tensor::TensorError;
 use crate::trace::{self, TraceError};
 
@@ -429,18 +429,7 @@ impl<T: Transport> Session<T> {
         let entry = self.barrier_wait(target);
         let Session { dev, units, .. } = self;
         let unit = &mut units[u];
-        let (r, m) = (
-            unit.resident.as_ref().unwrap(),
-            unit.mover.as_mut().unwrap(),
-        );
-        let number = m.enqueue(dev, r.window(), &[entry])?;
-        unit.queued.push_back(QueuedList {
-            roles: false,
-            number,
-            kernels: false,
-            what: "barrier catch-up",
-        });
-        unit.lists += 1;
+        unit.queue(dev, &[entry], "barrier catch-up", false)?;
         unit.barrier_seen = target;
         Ok(())
     }
