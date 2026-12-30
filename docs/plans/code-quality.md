@@ -136,14 +136,13 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
   - Replace `too_many_arguments` with parameter structs where the operands have a meaning together; break up `store_trace`, `end_trace_inner`, `enqueue_work_inner` and `Session::open`.
 - **Gate:** Byte-identical `TT_PROBE_TRACE_DIGEST=1`, `cargo test -p tt-kernels`, silicon decode bench confirming reduced replay host time.
 
-### `W2.B` — `tensor/`: `DramTensor` encapsulation & cache cleanup
-- **Owned files:** `crates/tt-kernels/src/tensor.rs`, `crates/tt-kernels/src/tensor/**` (split; the products are in `tensor/matmul_dram/`).
+### `W2.B` — `tensor/`: read-only `DramTensor` fields & the last long argument lists
+- **Owned files:** `crates/tt-kernels/src/tensor.rs`, `crates/tt-kernels/src/tensor/**` (the products are in `tensor/matmul_dram/`).
 - **Scope:**
-  - Encapsulate `DramTensor` fields (`rows`, `cols`, `elem`, `placement`) behind accessors + validated constructors and add RAII `ScopedDramTensor` guard.
-  - Adopt `free_list::IntervalFreeList`, `memo::MemoCache` (replacing 5 unbounded caches), and `KernelConfig` (removing panics on `TT_OPERAND_REUSE`/`TT_MATMUL_BLOCK`).
-  - Introduce `MatmulPrefetchSpec`/`RowStatSpec` removing 22 `too_many_arguments`.
-  - Split `softmax_short_rows` (`softmax_short.rs`, 369L), `row_statistic_apply_from` (`row_normalize.rs`, 364L), `gather_rows` (`gather.rs`, 336L), and `matmul_dram` (`matmul_dram.rs`, 316L).
-  - Gate 18 `PROBE_*` statics behind `test-probes`; wrap global `MEASURED`/`DISK` condvar state (`matmul_dram/{measured,thin,choices_file}.rs`) in `BlockChoiceStore`.
+  - Make `DramTensor`'s `rows`, `cols`, `elem` and `placement` read-only outside `tensor/`: a `Deref` (no `DerefMut`) to a struct of the four public fields leaves every read as it is. `DramTensor::over` is the one constructor and checks that the slots hold the shape. What writes a field needs a method first: `Session::halves_sum_as`'s narrowed sum (`session/ops/matmul.rs`), a keyed constant's format (`session/snapshot.rs`) and the forged shapes of `step102_xmov_tensor`.
+  - Move the callers of `matmul_routed`, `matmul_routed_rows`, `matmul_routed_joined` and `matmul_grouped` (`session/ops/routed.rs`) and `matmul_dram_batched_limited` (`session/ops/batched.rs`, `tile_op/golden.rs`) to `RoutedProduct`, `GroupedProduct` and `BatchedProduct`, and delete those functions.
+  - Give `rope_blocks_into`, `rms_divide`, `upload_bits`, `sfpu_programs` and `reduce_programs` types for what their callers in `session/` and `tile_op/` pass together.
+  - Gate the `PROBE_*` statics behind `test-probes`.
 - **Gate:** `cargo test -p tt-kernels` + byte-identical `TT_PROBE_TRACE_DIGEST=1`.
 
 ### `W2.C` — `sfpu/` (`SfpuOp` outside it, builder context)
