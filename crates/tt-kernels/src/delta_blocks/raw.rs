@@ -5,6 +5,8 @@
 //! zero `tt-isa`/`tt-firmware` edits), runs the exact 7 recurrence kernels of `delta_blocks`,
 //! and writes `out` directly in token-major layout `[T, vh * vd_full]`.
 
+use std::ops::Range;
+
 use tt_isa::dm::TILE_SLOT;
 use tt_isa::tile::L1Format;
 
@@ -99,7 +101,7 @@ const LISTS: ListNames = ListNames {
 };
 
 /// What [`delta_blocks_raw`] refuses of its operands.
-pub(super) fn check_raw(
+fn check_raw(
     [s, q, k, v, g, beta]: [&DramTensor; 6],
     s_out: Option<&DramTensor>,
     [kh, vh, kd, vd_full]: [usize; 4],
@@ -157,6 +159,101 @@ pub(super) fn check_raw(
     Ok(())
 }
 
+/// The raw rule's operands and widths, as [`check_raw`] passed them.
+pub(super) struct RawRule<'a> {
+    pub(super) s: &'a DramTensor,
+    q: &'a DramTensor,
+    k: &'a DramTensor,
+    v: &'a DramTensor,
+    g: &'a DramTensor,
+    beta: &'a DramTensor,
+    /// The value heads, how many of them share a head of `q` and `k`, and the blocks.
+    pub(super) heads: usize,
+    shared_by: usize,
+    pub(super) blocks: usize,
+    pub(super) kd: usize,
+    pub(super) vd: usize,
+}
+
+impl<'a> RawRule<'a> {
+    pub(super) fn checked(
+        operands: [&'a DramTensor; 6],
+        s_out: Option<&DramTensor>,
+        dims: [usize; 4],
+        route: SrcRoute,
+    ) -> Result<Self> {
+        check_raw(operands, s_out, dims, route)?;
+        let ([s, q, k, v, g, beta], [kh, vh, kd, vd]) = (operands, dims);
+        Ok(RawRule {
+            s,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            heads: vh,
+            shared_by: vh / kh,
+            blocks: q.rows / BLOCK,
+            kd,
+            vd,
+        })
+    }
+
+    /// Value head `h`'s state in its columns `cols`, read to `to`.
+    pub(super) fn read_state(&self, h: usize, cols: &Range<usize>, to: u64) -> Result<[Entry; 3]> {
+        let (from, extent) = ([h * self.kd, cols.start], [self.kd, cols.len()]);
+        read_tiles(self.s, from, extent, to, "a head's state")
+    }
+
+    /// What value head `h` reads of block `b` for its columns `cols`: the block's rows of `Q`, `K`, `V`,
+    /// and the tile of `g` and `beta` that holds the head's column.
+    pub(super) fn read_block(
+        &self,
+        at: &RawSlots,
+        [h, b]: [usize; 2],
+        cols: &Range<usize>,
+    ) -> Result<Vec<Entry>> {
+        let (kd, qk, gb) = (self.kd, h / self.shared_by * self.kd, h / 32 * 32);
+        let gates = (self.heads - gb).min(BLOCK);
+        let v0 = h * self.vd + cols.start;
+        let mut reads = Vec::with_capacity(5 * 3);
+        for (t, col, width, to, what) in [
+            (self.q, qk, kd, at.q_raw, "a block's Q"),
+            (self.k, qk, kd, at.k_raw, "a block's K"),
+            (self.v, v0, cols.len(), at.v_raw, "a block's V"),
+            (self.g, gb, gates, at.g_tile, "a block's g"),
+            (self.beta, gb, gates, at.beta_tile, "a block's beta"),
+        ] {
+            reads.extend(read_tiles(t, [b * BLOCK, col], [BLOCK, width], to, what)?);
+        }
+        Ok(reads)
+    }
+
+    /// Block `b`'s outputs of head `h` in its columns `cols`, at `from`, written by token to `out`.
+    pub(super) fn write_block(
+        &self,
+        out: &DramTensor,
+        [h, b]: [usize; 2],
+        cols: &Range<usize>,
+        from: u64,
+    ) -> Result<[Entry; 3]> {
+        let (to, extent) = ([b * BLOCK, h * self.vd + cols.start], [BLOCK, cols.len()]);
+        write_tiles(out, to, extent, from, "a block's token-major output")
+    }
+
+    /// Value head `h`'s state in its columns `cols`, at `from`, written to `s_out`.
+    pub(super) fn write_state(
+        &self,
+        s_out: &DramTensor,
+        h: usize,
+        cols: &Range<usize>,
+        from: u64,
+    ) -> Result<Vec<Entry>> {
+        let (to, extent) = ([h * self.kd, cols.start], [self.kd, cols.len()]);
+        write_rows(s_out, to, extent, from, "a head's state written")
+    }
+}
+
 /// Fused L1-resident chunkwise delta rule starting directly from token-major
 /// `[s, q, k, v, g, beta]` and writing token-major `out` `[T, vh * vd_full]` (`T = nb * 32`).
 ///
@@ -164,122 +261,55 @@ pub(super) fn check_raw(
 /// - `q`, `k`: `[T, kh * kd]` (`vh % kh == 0`)
 /// - `v`: `[T, vh * vd_full]`
 /// - `g`, `beta`: `[T, vh]` (padding rows already masked to `0.0`)
+///
+/// `dims` are `[kh, vh, kd, vd_full]`.
 pub fn delta_blocks_raw(
     alloc: &mut DramAlloc,
-    [s, q, k, v, g, beta]: [&DramTensor; 6],
+    operands: [&DramTensor; 6],
     s_out: Option<&DramTensor>,
-    [kh, vh, kd, vd_full]: [usize; 4],
+    dims: [usize; 4],
     how: Arithmetic,
     units: usize,
 ) -> Result<(Work, Option<DramTensor>)> {
-    check_raw(
-        [s, q, k, v, g, beta],
-        s_out,
-        [kh, vh, kd, vd_full],
-        how.route,
-    )?;
-    let t_rows = q.rows;
-    let split = slices(vh, [kd, vd_full], units.max(1));
-    let vd = vd_full / split;
+    let rule = RawRule::checked(operands, s_out, dims, how.route)?;
+    let (s, heads, kd) = (rule.s, rule.heads, rule.kd);
+    let split = slices(heads, [kd, rule.vd], units.max(1));
+    let vd = rule.vd / split;
     if !fits_raw([kd, vd]) {
         return Err(shape_error(format!("raw [{kd}, {vd}] does not fit L1")));
     }
-    let [kt, vt] = [kd / 32, vd / 32];
-    let at = plan_raw_slots([kt, vt]).ok_or_else(|| shape_error("a raw job does not fit L1"))?;
-    let nb = t_rows / BLOCK;
-    let groups = vh / kh;
+    let tiles = [kd / 32, vd / 32];
+    let at = plan_raw_slots(tiles).ok_or_else(|| shape_error("a raw job does not fit L1"))?;
 
-    let out = DramTensor::alloc(alloc, t_rows, vh * vd_full)?;
+    let out = DramTensor::alloc(alloc, operands[1].rows, heads * rule.vd)?;
     let fresh = match s_out {
         Some(_) => None,
         None => Some(DramTensor::alloc(alloc, s.rows, s.cols)?),
     };
     let s_out = s_out.or(fresh.as_ref()).expect("a state to write");
 
-    let jobs = {
-        let mut jobs = Vec::with_capacity(vh * split);
-        for h in 0..vh {
-            let k_head = h / groups;
-            let col = (h % 32) as u32;
-            let g_col0 = (h / 32) * 32;
-            let steps = raw_kernels([kt, vt], col, how)?;
-            for sj in 0..split {
-                let c_off = sj * vd;
-                let mut job = Vec::with_capacity(3 * steps.len() * nb);
-                for b in 0..nb {
-                    let r0 = b * BLOCK;
-                    let mut gather: Vec<Entry> = Vec::new();
-                    if b == 0 {
-                        gather.extend(read_tiles(
-                            s,
-                            [h * kd, c_off],
-                            [kd, vd],
-                            at.inner.s,
-                            "a head's state",
-                        )?);
-                    }
-                    gather.extend(read_tiles(
-                        q,
-                        [r0, k_head * kd],
-                        [BLOCK, kd],
-                        at.q_raw,
-                        "a block's Q",
-                    )?);
-                    gather.extend(read_tiles(
-                        k,
-                        [r0, k_head * kd],
-                        [BLOCK, kd],
-                        at.k_raw,
-                        "a block's K",
-                    )?);
-                    gather.extend(read_tiles(
-                        v,
-                        [r0, h * vd_full + c_off],
-                        [BLOCK, vd],
-                        at.v_raw,
-                        "a block's V",
-                    )?);
-                    let g_w = (g.cols - g_col0).min(BLOCK);
-                    gather.extend(read_tiles(
-                        g,
-                        [r0, g_col0],
-                        [BLOCK, g_w],
-                        at.g_tile,
-                        "a block's g",
-                    )?);
-                    gather.extend(read_tiles(
-                        beta,
-                        [r0, g_col0],
-                        [BLOCK, g_w],
-                        at.beta_tile,
-                        "a block's beta",
-                    )?);
-
-                    let mut writes: Vec<Entry> = Vec::new();
-                    writes.extend(write_tiles(
-                        &out,
-                        [r0, h * vd_full + c_off],
-                        [BLOCK, vd],
-                        at.inner.o,
-                        "a block's token-major output",
-                    )?);
-                    if b + 1 == nb {
-                        writes.extend(write_rows(
-                            s_out,
-                            [h * kd, c_off],
-                            [kd, vd],
-                            at.inner.s,
-                            "a head's state written",
-                        )?);
-                    }
-                    push_block(&mut job, LISTS, gather, steps.iter().cloned(), writes);
+    let mut jobs = Vec::with_capacity(heads * split);
+    for h in 0..heads {
+        let steps = raw_kernels(tiles, (h % 32) as u32, how)?;
+        for slice in 0..split {
+            let cols = slice * vd..(slice + 1) * vd;
+            let mut job = Vec::with_capacity(3 * steps.len() * rule.blocks);
+            for b in 0..rule.blocks {
+                let mut gather: Vec<Entry> = Vec::new();
+                if b == 0 {
+                    gather.extend(rule.read_state(h, &cols, at.inner.s)?);
                 }
-                crate::tensor::share_semaphore_init(&mut job);
-                jobs.push(job);
+                gather.extend(rule.read_block(&at, [h, b], &cols)?);
+                let mut writes = rule.write_block(&out, [h, b], &cols, at.inner.o)?.to_vec();
+                if b + 1 == rule.blocks {
+                    writes.extend(rule.write_state(s_out, h, &cols, at.inner.s)?);
+                }
+                push_block(&mut job, LISTS, gather, steps.iter().cloned(), writes);
             }
+            crate::tensor::share_semaphore_init(&mut job);
+            jobs.push(job);
         }
-        jobs
-    };
-    let desc = crate::graph::OpDesc::new("delta_wy_raw", [s, q, k, v, g, beta], [&out, s_out]);
+    }
+    let desc = crate::graph::OpDesc::new("delta_wy_raw", operands, [&out, s_out]);
     Ok((Work { desc, out, jobs }, fresh))
 }
