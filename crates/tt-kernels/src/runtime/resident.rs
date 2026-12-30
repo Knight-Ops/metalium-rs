@@ -11,12 +11,24 @@ use tt_isa::noc::{NocCoord, NocId};
 use tt_isa::tensix::Core;
 
 use super::{
-    assemble, word_bytes, Kernel, Outcome, Phase, RoleImages, RunError, Schedule, SemaphoreInit,
-    Stopwatch, DST_FMT_FP32, DUMP_SENTINEL,
+    assemble, push_window, word_bytes, Kernel, Outcome, Phase, RoleImages, RoleRun, RunError,
+    Schedule, SemaphoreInit, Stopwatch, Unpack, DST_FMT_FP32, DUMP_SENTINEL,
 };
 
 #[cfg(doc)]
 use super::run;
+
+/// Where a role finds the program it is given.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Place {
+    /// In its fixed slot, written there unless the slot already holds it.
+    Slot,
+    /// In the program cache at this address already.
+    Cache(u32),
+    /// Where the `KERNEL` entries that run it say: the host writes neither the program nor what
+    /// names it.
+    Entries,
+}
 
 /// The three role images, loaded once and left running between kernels.
 ///
@@ -120,18 +132,7 @@ impl<N: NocId> Resident<N> {
             reservations: Default::default(),
         };
         for thread in 0..3 {
-            r.stage(
-                dev,
-                thread,
-                0,
-                false,
-                DST_FMT_FP32,
-                false,
-                false,
-                None,
-                (Vec::new(), 0),
-                None,
-            )?;
+            r.stage(dev, RoleRun::idle(thread), Place::Slot, false, DST_FMT_FP32)?;
             dev.write32(&r.window, tile, Mailbox::of(thread as u32).generation(), 1)?;
         }
         dev.load_and_start_together(&r.window, tile, images)?;
@@ -372,11 +373,7 @@ impl<N: NocId> Resident<N> {
                 return true;
             }
         }
-        let push_window = if dev.transport().is_simulated() {
-            mailbox::SIM_PUSH_WINDOW
-        } else {
-            0
-        };
+        let push_window = push_window(dev);
         let descs = self.descriptors.borrow();
         (0..3).any(|thread| {
             let d = mailbox::Descriptor {
@@ -400,7 +397,6 @@ impl<N: NocId> Resident<N> {
         })
     }
 
-    /// Kernels reserved and not yet closed.
     /// `n` generations no kernel has had, for a trace's replay
     /// (`crate::trace`): the first of them, the next kernel's after the last.
     pub fn take_generations(&mut self, n: u32) -> u32 {
@@ -441,7 +437,7 @@ impl<N: NocId> Resident<N> {
     /// The setup run [`Resident::reserve`] would run before `kernel` on this tile: its program,
     /// or `None` where `kernel` sets no semaphores or the tile already holds them.
     pub fn pending_setup(&self, kernel: &Kernel<'_>) -> Result<Option<Vec<Instruction>>, RunError> {
-        let (setup, _) = assemble(kernel)?;
+        let setup = assemble(kernel)?.setup;
         Ok(setup.filter(|_| !self.setup_skipped(kernel)))
     }
 
@@ -471,11 +467,7 @@ impl<N: NocId> Resident<N> {
         kernel: &Kernel<'_>,
         thread: usize,
     ) -> Result<mailbox::Descriptor, RunError> {
-        let push_window = if dev.transport().is_simulated() {
-            mailbox::SIM_PUSH_WINDOW
-        } else {
-            0
-        };
+        let push_window = push_window(dev);
         Ok(mailbox::Descriptor {
             thread_index: thread as u32,
             dst_access_fmt: kernel.dst_fmt,
@@ -486,6 +478,7 @@ impl<N: NocId> Resident<N> {
         })
     }
 
+    /// Kernels reserved and not yet closed.
     pub fn reserved(&self) -> usize {
         self.reservations.len()
     }
@@ -545,8 +538,8 @@ impl<N: NocId> Resident<N> {
                     "a host run or fixed-slot kernel behind queued kernels; drain the tile first",
             }));
         }
-        let (setup, unpack) = assemble(kernel)?;
-        let programs: [&[Instruction]; 3] = [&unpack, kernel.roles[1], kernel.roles[2]];
+        let Unpack { setup, program } = assemble(kernel)?;
+        let programs: [&[Instruction]; 3] = [&program, kernel.roles[1], kernel.roles[2]];
         let mut clock = Stopwatch::start(dev);
         let tile = self.tile;
         for (addr, data) in kernel.stage {
@@ -577,35 +570,20 @@ impl<N: NocId> Resident<N> {
         if let (Some(setup), false) = (&setup, skip_setup) {
             self.generation += 1;
             self.last_setup = Some((self.generation, setup.clone()));
-            let stored = crate::code::Code::plain(setup.to_vec())
-                .stored()
-                .map_err(|e| RunError::Loops {
-                    thread: 0,
-                    reason: e,
-                })?;
+            let role = RoleRun::setup(setup)?;
             // From the program cache, where the caller put it, or else role 0's fixed slot.
-            let at = match from {
-                Some((words, at)) if words == stored.0 => Some(at),
+            let place = match from {
+                Some((words, at)) if words == role.program.0 => Place::Cache(at),
                 Some(_) => {
                     return Err(RunError::Transport(TransportError::Hazard {
                         address: 0,
                         reason: "a setup program placed in the program cache is not the one run",
                     }))
                 }
-                None => None,
+                None => Place::Slot,
             };
-            self.stage(
-                dev,
-                0,
-                0,
-                false,
-                kernel.dst_fmt,
-                true,
-                false,
-                None,
-                stored,
-                at,
-            )?;
+            self.stage(dev, role, place, false, kernel.dst_fmt)?;
+            self.go(dev, 0)?;
             let stuck = self.wait(dev, &[0], images, budget)?;
             if let Some((_, _, e)) = stuck.into_iter().next() {
                 self.poisoned = true;
@@ -631,20 +609,14 @@ impl<N: NocId> Resident<N> {
         // Every role's program and descriptor is in place before any role's
         // generation moves, so the three start as close together as the host's
         // three final writes allow.
+        let place = match resident_programs {
+            true => Place::Entries,
+            false => Place::Slot,
+        };
+        let traced = kernel.trace || self.roles_traced();
         for (thread, program) in programs.iter().enumerate() {
-            let dump = if thread == 1 { kernel.dump_rows } else { 0 };
-            self.stage(
-                dev,
-                thread,
-                dump,
-                kernel.trace || self.roles_traced(),
-                kernel.dst_fmt,
-                false,
-                resident_programs,
-                kernel.mop_words(thread)?,
-                kernel.stored_program(thread, program)?,
-                None,
-            )?;
+            let role = RoleRun::of(kernel, thread, program)?;
+            self.stage(dev, role, place, traced, kernel.dst_fmt)?;
         }
         clock.lap(dev, Phase::Programs);
         Ok(clock)
@@ -724,42 +696,38 @@ impl<N: NocId> Resident<N> {
         Ok(())
     }
 
-    /// Write role `thread`'s descriptor and program; with `go`, also move its
-    /// generation so it runs. With `program_at`, the program is already in the
-    /// program cache there: the descriptor names it, and no fixed slot is written.
-    #[allow(clippy::too_many_arguments)]
+    /// Write a role's descriptor, and its program where `place` says; [`Resident::go`] then runs it.
     fn stage<T: Transport>(
         &self,
         dev: &mut Device<T>,
-        thread: usize,
-        dump: u32,
+        role: RoleRun,
+        place: Place,
         traced: bool,
         dst_fmt: u32,
-        go: bool,
-        resident_programs: bool,
-        mop_cfg: Option<[u32; 9]>,
-        stored: (Vec<u32>, u32),
-        program_at: Option<u32>,
     ) -> Result<(), RunError> {
+        let RoleRun {
+            thread,
+            program: (words, len),
+            mop,
+            dump_rows,
+        } = role;
         let (w, tile) = (&self.window, self.tile);
         let mb = Mailbox::of(thread as u32);
-        let (words, len) = stored;
-        let push_window = if dev.transport().is_simulated() {
-            mailbox::SIM_PUSH_WINDOW
-        } else {
-            0
-        };
+        let push_window = push_window(dev);
         // From the role's fixed slot (`program_addr` zero), unless a `KERNEL`
         // entry points it at a resident program (`mailbox::PROGRAM_ADDR`).
         let d = mailbox::Descriptor {
             thread_index: thread as u32,
             dst_access_fmt: dst_fmt,
             program_len: len,
-            dump_row_count: dump,
+            dump_row_count: dump_rows,
             trace: self.trace_word(thread, traced),
             push_window,
-            mop_cfg,
-            program_addr: program_at.unwrap_or(0),
+            mop_cfg: mop,
+            program_addr: match place {
+                Place::Cache(at) => at,
+                Place::Slot | Place::Entries => 0,
+            },
             ..Default::default()
         };
         let mut descs = self.descriptors.borrow_mut();
@@ -772,7 +740,7 @@ impl<N: NocId> Resident<N> {
             // A resident kernel's program is named by its `KERNEL` entry,
             // which the mover writes before each run: the host writing it too
             // could land between the mover's write and the role's read.
-            if rewritten_on_tile && resident_programs {
+            if rewritten_on_tile && place == Place::Entries {
                 continue;
             }
             if rewritten_on_tile || last.is_none_or(|l| l[k] != v) {
@@ -782,20 +750,17 @@ impl<N: NocId> Resident<N> {
         descs[thread] = Some(writes.map(|(_, v)| v));
         drop(descs);
         let mut slots = self.slots.borrow_mut();
-        if program_at.is_none() && !words.is_empty() && slots[thread] != words {
+        if !matches!(place, Place::Cache(_)) && !words.is_empty() && slots[thread] != words {
             // Forget the slot first: if the write fails, it holds neither.
             slots[thread].clear();
             dev.l1_write(w, tile, mb.program(), &word_bytes(&words))?;
             slots[thread] = words;
         }
         drop(slots);
-        for row in 0..dump {
+        for row in 0..dump_rows {
             for col in 0..mailbox::DUMP_ROW_WORDS {
                 dev.write32(w, tile, mb.dump_offset(row, col), DUMP_SENTINEL)?;
             }
-        }
-        if go {
-            dev.write32(w, tile, mb.generation(), self.generation)?;
         }
         Ok(())
     }

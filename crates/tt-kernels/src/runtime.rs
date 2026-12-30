@@ -380,16 +380,24 @@ struct RoleRun {
 }
 
 impl RoleRun {
+    /// A run of nothing.
+    fn idle(thread: usize) -> Self {
+        RoleRun {
+            thread,
+            program: (Vec::new(), 0),
+            mop: None,
+            dump_rows: 0,
+        }
+    }
+
     /// The setup run that starts `kernel`'s semaphores, on thread 0: a program of its own, with
     /// none of the unpack role's block repeats and no MOP configuration.
     fn setup(program: &[Instruction]) -> Result<Self, RunError> {
         let stored = crate::code::Code::plain(program.to_vec()).stored();
         let program = stored.map_err(|reason| RunError::Loops { thread: 0, reason })?;
         Ok(RoleRun {
-            thread: 0,
             program,
-            mop: None,
-            dump_rows: 0,
+            ..Self::idle(0)
         })
     }
 
@@ -421,6 +429,15 @@ fn dst_clear(rows: u32) -> Vec<Instruction> {
     p
 }
 
+/// How far a role's pushing may run ahead of the coprocessor on `dev`
+/// ([`mailbox::Descriptor::push_window`]): bounded on the simulator only.
+fn push_window<T: Transport>(dev: &mut Device<T>) -> u32 {
+    match dev.transport().is_simulated() {
+        true => mailbox::SIM_PUSH_WINDOW,
+        false => 0,
+    }
+}
+
 pub(crate) fn word_bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
@@ -430,13 +447,18 @@ pub(crate) fn word_bytes(words: &[u32]) -> Vec<u8> {
 /// placement ahead of its queueing (`Session::place_linked`), which cannot know what the tile will
 /// hold by then.
 pub fn setup_program(kernel: &Kernel<'_>) -> Result<Option<Vec<Instruction>>, RunError> {
-    Ok(assemble(kernel)?.0)
+    Ok(assemble(kernel)?.setup)
 }
 
-/// The setup program (for a concurrent schedule) and thread 0's program, with
-/// the `Dst` clear in front of whichever runs first.
-#[allow(clippy::type_complexity)]
-fn assemble(kernel: &Kernel<'_>) -> Result<(Option<Vec<Instruction>>, Vec<Instruction>), RunError> {
+/// What runs on thread 0, the `Dst` clear in front of whichever runs first.
+struct Unpack {
+    /// The setup run's program, for a concurrent schedule.
+    setup: Option<Vec<Instruction>>,
+    /// The unpack role's.
+    program: Vec<Instruction>,
+}
+
+fn assemble(kernel: &Kernel<'_>) -> Result<Unpack, RunError> {
     if kernel.dump_rows > mailbox::DUMP_MAX_ROWS {
         return Err(RunError::TooManyDumpRows {
             rows: kernel.dump_rows,
@@ -447,8 +469,11 @@ fn assemble(kernel: &Kernel<'_>) -> Result<(Option<Vec<Instruction>>, Vec<Instru
     } else {
         Vec::new()
     };
-    let (setup, unpack) = match kernel.schedule {
-        Schedule::InOrder => (None, [clear.as_slice(), kernel.roles[0]].concat()),
+    Ok(match kernel.schedule {
+        Schedule::InOrder => Unpack {
+            setup: None,
+            program: [clear.as_slice(), kernel.roles[0]].concat(),
+        },
         Schedule::Concurrent(init) => {
             let mut setup = clear;
             for &(sem, value, max) in init {
@@ -459,10 +484,12 @@ fn assemble(kernel: &Kernel<'_>) -> Result<(Option<Vec<Instruction>>, Vec<Instru
                     })
                 })?);
             }
-            (Some(setup), kernel.roles[0].to_vec())
+            Unpack {
+                setup: Some(setup),
+                program: kernel.roles[0].to_vec(),
+            }
         }
-    };
-    Ok((setup, unpack))
+    })
 }
 
 /// Run `kernel` on the Tensix tile at `tile`, waiting up to `budget` simulated
@@ -478,8 +505,8 @@ pub fn run<T: Transport, N: NocId>(
     kernel: &Kernel<'_>,
     budget: u64,
 ) -> Result<Outcome, RunError> {
-    let (setup, unpack) = assemble(kernel)?;
-    let programs: [&[Instruction]; 3] = [&unpack, kernel.roles[1], kernel.roles[2]];
+    let Unpack { setup, program } = assemble(kernel)?;
+    let programs: [&[Instruction]; 3] = [&program, kernel.roles[1], kernel.roles[2]];
     for (thread, p) in programs.iter().enumerate() {
         if p.len() > mailbox::PROGRAM_MAX as usize {
             return Err(RunError::ProgramTooLong {
@@ -497,11 +524,7 @@ pub fn run<T: Transport, N: NocId>(
     }
     clock.lap(dev, Phase::Stage);
 
-    let push_window = if dev.transport().is_simulated() {
-        mailbox::SIM_PUSH_WINDOW
-    } else {
-        0
-    };
+    let push_window = push_window(dev);
     let stage_role = |dev: &mut Device<T>, role: RoleRun, traced: bool| -> Result<(), RunError> {
         let mb = Mailbox::of(role.thread as u32);
         dev.write32(&w, tile, mb.status(), 0)?;
