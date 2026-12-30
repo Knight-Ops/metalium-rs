@@ -56,7 +56,7 @@ unwraps = 2
 
 [crates.tt-firmware-images]
 clippy_allows = 0
-env_reads = 10
+env_reads = 9
 expects = 0
 many_arguments = 0
 panics = 0
