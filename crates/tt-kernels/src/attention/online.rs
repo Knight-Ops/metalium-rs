@@ -1,13 +1,14 @@
 //! Attention over whole rows with a running softmax, a block of keys at a time, and the merge of a
 //! chain's pieces.
 
-use tt_isa::dm::record;
-
 use super::kernels::kernels;
-use super::plan::{kv_route, plan_slots, slot_at};
+use super::plan::{gathers_of_a_block, kv_format, kv_route, plan_slots, Slots};
 use super::{shape_error, Operands, Softmax};
+use crate::job::{in_rounds, push_block, read_tiles, slot, write_tiles, Entry, ListNames};
 use crate::matmul::Fidelity;
-use crate::tensor::{block_ref, DramAlloc, DramTensor, Elem, Result, Step, TensorError, Work};
+use crate::tensor::{
+    block_ref, share_semaphore_init, DramAlloc, DramTensor, Elem, Job, Result, Step, Work,
+};
 
 /// [`Softmax::Online`]'s steps as `build_kernels` lays them: the block's part (`0..part`), the
 /// combine of parity `p` (`part + p combine..`, `combine` long), the state's start (`init..`, 3
@@ -164,11 +165,7 @@ pub fn attention_online(
     mask.expect("an online attention's mask", Elem::Bool)?;
     let route = kv_route(k.elem)
         .ok_or_else(|| shape_error(format!("keys and values of {:?}: F32 or BF16", k.elem)))?;
-    let b_format = match route.packed_b() {
-        Some(format) => record::gather_b_format(format.l1())
-            .ok_or_else(|| shape_error(format!("no gather reads a {format:?} `B`")))?,
-        None => 0,
-    };
+    let b_format = kv_format(route).map_err(shape_error)?;
     let l = mask.cols;
     if g == 0 || !online_fits([d, lb, dv], g, k.elem) || q.cols != d {
         return Err(shape_error(format!(
@@ -220,44 +217,31 @@ pub fn attention_online(
         let folded = online_trim(scale).fold_scale;
         let at = plan_slots([kt, nt, dvt], g, route.b_slot(), softmax)
             .ok_or_else(|| shape_error("the job does not fit L1"))?;
-        let run = |x: &DramTensor, at_: [usize; 2], extent: [usize; 2], slot: u64, what| {
-            let r = block_ref(x, at_, extent, what)?;
-            let n = (extent[1] / 32) as u32;
-            Ok::<_, TensorError>([
-                [record::READ_RUN, 0, n, slot as u32, 0, n, 0, 0],
-                r.encode()[0],
-                r.encode()[1],
-            ])
-        };
         let OnlineSteps {
             part,
             combine,
             init,
             result,
         } = ONLINE_STEPS;
-        // Each chain's jobs in order on one unit (job `j` runs on unit `j % units`), the chains
-        // dealt over the units in turn; a unit with fewer, empty jobs.
-        let units = units.max(1);
-        let mut per_unit: Vec<Vec<crate::tensor::Job>> = vec![Vec::new(); units];
-        for (n, chain) in chains.iter().enumerate() {
+        // Each chain's jobs in order on one unit.
+        let mut lists = Vec::with_capacity(chains.len());
+        for chain in chains {
             let nb = chain.blocks.len();
+            let mut jobs = Vec::with_capacity(nb);
             for (b, &c0) in chain.blocks.iter().enumerate() {
                 let mut gather = Vec::with_capacity(16 + 3 * g);
                 if b == 0 {
                     for (i, &r) in chain.q.iter().enumerate() {
-                        gather.extend(run(
-                            q,
-                            [r, 0],
-                            [32, d],
-                            slot_at(at.q, i * kt),
-                            "a head's tile row of queries",
-                        )?);
+                        let to = slot(at.q, i * kt);
+                        let what = "a head's tile row of queries";
+                        gather.extend(read_tiles(q, [r, 0], [32, d], to, what)?);
                     }
                 }
                 gather.extend(if row_mask {
-                    run(mask, [chain.row, c0], [32, lb], at.mask, "a block's mask")?
+                    let from = [chain.row, c0];
+                    read_tiles(mask, from, [32, lb], at.mask, "a block's mask")?
                 } else {
-                    run(mask, [0, c0], [1, lb], at.mask, "a block's mask row")?
+                    read_tiles(mask, [0, c0], [1, lb], at.mask, "a block's mask row")?
                 });
                 let rk = block_ref(k, [chain.k[0] + c0, chain.k[1]], [lb, d], "a block's keys")?;
                 let rv = block_ref(
@@ -266,80 +250,23 @@ pub fn attention_online(
                     [lb, dv],
                     "a block's values",
                 )?;
-                gather.extend([
-                    [
-                        record::GATHER,
-                        record::GATHER_B_TRANSPOSED
-                            | (kt as u32) << 8
-                            | record::GATHER_A_RESIDENT
-                            | b_format
-                            | record::GATHER_B_UNPACK_TRANSPOSE,
-                        at.q as u32,
-                        at.k as u32,
-                        0,
-                        1,
-                        0,
-                        nt as u32,
-                    ],
-                    rq[0],
-                    rq[1],
-                    rk.encode()[0],
-                    rk.encode()[1],
-                    [
-                        record::GATHER,
-                        (nt as u32) << 8 | record::GATHER_A_RESIDENT | b_format,
-                        at.s as u32,
-                        at.v as u32,
-                        0,
-                        1,
-                        0,
-                        dvt as u32,
-                    ],
-                    rq[0],
-                    rq[1],
-                    rv.encode()[0],
-                    rv.encode()[1],
-                ]);
+                let block = [rk.encode(), rv.encode()];
+                let records = gathers_of_a_block(&at, [kt, nt, dvt], b_format, rq, block);
+                gather.extend(records.into_iter().flatten());
                 let mut writes = Vec::new();
                 if b + 1 == nb {
                     if let (Some(pi), Some(p)) = (chain.partial, partials) {
                         // A piece: its state from the parity its last combine left, each head's
                         // `O` (`dvt` tiles), `L` and `M` (a tile each) on its tile row.
                         let s = nb % 2;
-                        for i in 0..g {
-                            let row = (pi * g + i) * 32;
-                            for (slot, col, tiles) in [
-                                (slot_at(at.os[s], i * dvt), 0, dvt),
-                                (slot_at(at.ls[s], i), dv, 1),
-                                (slot_at(at.mm[s], i), dv + 32, 1),
-                            ] {
-                                let x =
-                                    block_ref(p, [row, col], [32, tiles * 32], "a piece's state")?;
-                                writes.extend([
-                                    [record::WRITE_RUN, 0, tiles as u32, slot as u32, 0, 0, 0, 0],
-                                    x.encode()[0],
-                                    x.encode()[1],
-                                ]);
-                            }
+                        let state = [at.os[s], at.ls[s], at.mm[s]];
+                        for (from, row, cols) in state_of_a_piece(state, pi, g, dvt) {
+                            let what = "a piece's state";
+                            writes.extend(write_tiles(p, row, cols, from, what)?);
                         }
                     }
-                    let whole = chain.partial.is_none();
-                    for (i, &r) in chain.o.iter().enumerate().filter(|_| whole) {
-                        let x = block_ref(&out, [r, 0], [32, dv], "a head's tile row out")?;
-                        writes.extend([
-                            [
-                                record::WRITE_RUN,
-                                0,
-                                dvt as u32,
-                                slot_at(at.s, i * dvt) as u32,
-                                0,
-                                0,
-                                0,
-                                0,
-                            ],
-                            x.encode()[0],
-                            x.encode()[1],
-                        ]);
+                    if chain.partial.is_none() {
+                        writes.extend(write_results(&at, &out, &chain.o)?);
                     }
                 }
                 // The state started on the first block; each block's part, then the combine of
@@ -366,39 +293,15 @@ pub fn attention_online(
                     let r = result[nb % 2];
                     chosen.extend(&steps[r..r + 2]);
                 }
-                let last = chosen.len() - 1;
-                let mut job = Vec::with_capacity(3 * chosen.len());
-                for (s, kernel) in chosen.into_iter().enumerate() {
-                    job.push(Step::List {
-                        what: "online attention gather",
-                        entries: if s == 0 {
-                            std::mem::take(&mut gather)
-                        } else {
-                            Vec::new()
-                        },
-                    });
-                    job.push(kernel.clone());
-                    job.push(Step::List {
-                        what: "online attention scatter",
-                        entries: if s == last {
-                            std::mem::take(&mut writes)
-                        } else {
-                            Vec::new()
-                        },
-                    });
-                }
-                crate::tensor::share_semaphore_init(&mut job);
-                per_unit[n % units].push(job);
+                let mut job = Job::new();
+                let kernels = chosen.into_iter().cloned();
+                push_block(&mut job, LISTS, gather, kernels, writes);
+                share_semaphore_init(&mut job);
+                jobs.push(job);
             }
+            lists.push(jobs);
         }
-        let depth = per_unit.iter().map(Vec::len).max().unwrap_or(0);
-        let mut laid: Vec<crate::tensor::Job> = vec![Vec::new(); depth * units];
-        for (u, js) in per_unit.into_iter().enumerate() {
-            for (r, job) in js.into_iter().enumerate() {
-                laid[r * units + u] = job;
-            }
-        }
-        laid
+        in_rounds(lists, units)
     };
     Ok(Work {
         desc: match partials {
@@ -428,7 +331,7 @@ pub fn attention_online_merge(
     scale: f32,
     fidelity: Fidelity,
     units: usize,
-) -> Result<(Vec<crate::tensor::Job>, crate::graph::OpDesc)> {
+) -> Result<(Vec<Job>, crate::graph::OpDesc)> {
     partials.expect("an online attention's pieces", Elem::F32)?;
     out.expect("an online attention's result", Elem::F32)?;
     let route = kv_route(kv).ok_or_else(|| shape_error(format!("keys and values of {kv:?}")))?;
@@ -464,36 +367,22 @@ pub fn attention_online_merge(
         result,
         ..
     } = ONLINE_STEPS;
-    // A piece's state, head by head: `O` into `o` (`dvt` slots a head), `L` into `l`, `M` into `m`.
-    let state = |piece: usize, [o, l, m]: [u64; 3]| -> Result<Vec<[u32; 8]>> {
-        let mut entries = Vec::new();
-        for i in 0..g {
-            let row = (piece * g + i) * 32;
-            for (slot, col, tiles) in [
-                (slot_at(o, i * dvt), 0, dvt),
-                (slot_at(l, i), dv, 1),
-                (slot_at(m, i), dv + 32, 1),
-            ] {
-                let r = block_ref(partials, [row, col], [32, tiles * 32], "a piece's state")?;
-                let n = tiles as u32;
-                entries.extend([
-                    [record::READ_RUN, 0, n, slot as u32, 0, n, 0, 0],
-                    r.encode()[0],
-                    r.encode()[1],
-                ]);
-            }
+    let state = |piece: usize, to: [u64; 3]| -> Result<Vec<Entry>> {
+        let mut entries = Vec::with_capacity(9 * g);
+        for (to, row, cols) in state_of_a_piece(to, piece, g, dvt) {
+            entries.extend(read_tiles(partials, row, cols, to, "a piece's state")?);
         }
         Ok(entries)
     };
-    let units = units.max(1);
-    let mut per_unit: Vec<Vec<crate::tensor::Job>> = vec![Vec::new(); units];
-    for (n, merge) in merges.iter().enumerate() {
+    let mut lists = Vec::with_capacity(merges.len());
+    for merge in merges {
         let pieces: &[usize] = if merge_drop_last() {
             &merge.pieces[..merge.pieces.len() - 1]
         } else {
             &merge.pieces
         };
         let folds = pieces.len() - 1;
+        let mut jobs = Vec::with_capacity(folds.max(1));
         for j in 1..=folds.max(1) {
             let mut gather = Vec::new();
             if j == 1 {
@@ -511,57 +400,57 @@ pub fn attention_online_merge(
             if j == folds.max(1) {
                 let r = result[folds % 2];
                 chosen.extend(&steps[r..r + 2]);
-                for (i, &row) in merge.o.iter().enumerate() {
-                    let x = block_ref(out, [row, 0], [32, dv], "a head's tile row out")?;
-                    writes.extend([
-                        [
-                            record::WRITE_RUN,
-                            0,
-                            dvt as u32,
-                            slot_at(at.s, i * dvt) as u32,
-                            0,
-                            0,
-                            0,
-                            0,
-                        ],
-                        x.encode()[0],
-                        x.encode()[1],
-                    ]);
-                }
+                writes = write_results(&at, out, &merge.o)?;
             }
-            let last = chosen.len() - 1;
-            let mut job = Vec::with_capacity(3 * chosen.len());
-            for (s, kernel) in chosen.into_iter().enumerate() {
-                job.push(Step::List {
-                    what: "online attention merge gather",
-                    entries: if s == 0 {
-                        std::mem::take(&mut gather)
-                    } else {
-                        Vec::new()
-                    },
-                });
-                job.push(kernel.clone());
-                job.push(Step::List {
-                    what: "online attention merge scatter",
-                    entries: if s == last {
-                        std::mem::take(&mut writes)
-                    } else {
-                        Vec::new()
-                    },
-                });
-            }
-            crate::tensor::share_semaphore_init(&mut job);
-            per_unit[n % units].push(job);
+            let mut job = Job::new();
+            let kernels = chosen.into_iter().cloned();
+            push_block(&mut job, MERGE_LISTS, gather, kernels, writes);
+            share_semaphore_init(&mut job);
+            jobs.push(job);
         }
+        lists.push(jobs);
     }
     ONLINE_MERGES.fetch_add(merges.len(), std::sync::atomic::Ordering::Relaxed);
-    let depth = per_unit.iter().map(Vec::len).max().unwrap_or(0);
-    let mut laid: Vec<crate::tensor::Job> = vec![Vec::new(); depth * units];
-    for (u, js) in per_unit.into_iter().enumerate() {
-        for (r, job) in js.into_iter().enumerate() {
-            laid[r * units + u] = job;
-        }
-    }
     let desc = crate::graph::OpDesc::new("attention_online merge", [partials, out], [out]);
-    Ok((laid, desc))
+    Ok((in_rounds(lists, units), desc))
+}
+
+const LISTS: ListNames = ListNames {
+    reads: "online attention gather",
+    writes: "online attention scatter",
+};
+const MERGE_LISTS: ListNames = ListNames {
+    reads: "online attention merge gather",
+    writes: "online attention merge scatter",
+};
+
+/// Where the running state of piece `piece` of a chain of `g` heads lies in the pieces' tensor, head by
+/// head: `O` (`dvt` tiles) at the slots `o`, `L` and `M` (a tile each) at `l` and `m`, each with its
+/// place and its extent there ([`online_partial_cols`]).
+fn state_of_a_piece(
+    [o, l, m]: [u64; 3],
+    piece: usize,
+    g: usize,
+    dvt: usize,
+) -> impl Iterator<Item = (u64, [usize; 2], [usize; 2])> {
+    (0..g).flat_map(move |i| {
+        let row = (piece * g + i) * 32;
+        [
+            (slot(o, i * dvt), 0, dvt),
+            (slot(l, i), dvt, 1),
+            (slot(m, i), dvt + 1, 1),
+        ]
+        .map(|(at, col, tiles)| (at, [row, col * 32], [32, tiles * 32]))
+    })
+}
+
+/// Each head's `O / L`, which the last kernel leaves in the scores' slots, written at its rows of `out`.
+fn write_results(at: &Slots, out: &DramTensor, rows: &[usize]) -> Result<Vec<Entry>> {
+    let dvt = out.cols / 32;
+    let mut writes = Vec::with_capacity(3 * rows.len());
+    for (i, &row) in rows.iter().enumerate() {
+        let (from, what) = (slot(at.s, i * dvt), "a head's tile row out");
+        writes.extend(write_tiles(out, [row, 0], [32, out.cols], from, what)?);
+    }
+    Ok(writes)
 }

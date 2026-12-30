@@ -6,7 +6,8 @@ use tt_isa::dm::{TILE_DATA, TILE_SLOT};
 use tt_isa::tile::L1Format;
 
 use super::raw::{plan_raw_slots, probing_raw, raw_tiles_needed};
-use super::{kernels, shape_error, slot};
+use super::{kernels, shape_error};
+use crate::job::slot;
 use crate::matmul::{self, Fidelity, OutputTile, SrcRoute, Staging};
 use crate::memo::{Keep, KeptPrograms};
 use crate::sfpu::kernel as sk;

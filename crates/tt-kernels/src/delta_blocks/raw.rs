@@ -9,12 +9,10 @@ use tt_isa::dm::TILE_SLOT;
 use tt_isa::tile::L1Format;
 
 use super::raw_kernels::raw_kernels;
-use super::{
-    fits, plan_slots, read_run, shape_error, slices, tiles_needed, write_rows, write_run, Slots,
-    BLOCK,
-};
+use super::{fits, plan_slots, shape_error, slices, tiles_needed, write_rows, Slots, BLOCK};
+use crate::job::{push_block, read_tiles, write_tiles, Entry, ListNames};
 use crate::matmul::{self, Fidelity, SrcRoute, Staging};
-use crate::tensor::{DramAlloc, DramTensor, Elem, Result, Step, Work};
+use crate::tensor::{DramAlloc, DramTensor, Elem, Result, Work};
 
 static RAW_PROBE_SKIP_DECAY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -94,6 +92,11 @@ pub fn fits_raw([kd, vd]: [usize; 2]) -> bool {
         && plan_raw_slots([kt, vt]).is_some()
         && matmul::plan_layout_in([2, kt, 1], L1Format::Fp32, Staging::Slots).is_ok()
 }
+
+const LISTS: ListNames = ListNames {
+    reads: "delta rule raw gather",
+    writes: "delta rule raw scatter",
+};
 
 /// What [`delta_blocks_raw`] refuses of its operands.
 pub(super) fn check_raw(
@@ -197,67 +200,60 @@ pub fn delta_blocks_raw(
             let col = (h % 32) as u32;
             let g_col0 = (h / 32) * 32;
             let steps = raw_kernels([kt, vt], col, route, fidelity)?;
-            let last_step = steps.len() - 1;
             for sj in 0..split {
                 let c_off = sj * vd;
                 let mut job = Vec::with_capacity(3 * steps.len() * nb);
                 for b in 0..nb {
                     let r0 = b * BLOCK;
-                    let mut gather: Vec<[u32; 8]> = Vec::new();
+                    let mut gather: Vec<Entry> = Vec::new();
                     if b == 0 {
-                        gather.extend(read_run(
+                        gather.extend(read_tiles(
                             s,
                             [h * kd, c_off],
                             [kd, vd],
-                            vt,
                             at.inner.s,
                             "a head's state",
                         )?);
                     }
-                    gather.extend(read_run(
+                    gather.extend(read_tiles(
                         q,
                         [r0, k_head * kd],
                         [BLOCK, kd],
-                        kt,
                         at.q_raw,
                         "a block's Q",
                     )?);
-                    gather.extend(read_run(
+                    gather.extend(read_tiles(
                         k,
                         [r0, k_head * kd],
                         [BLOCK, kd],
-                        kt,
                         at.k_raw,
                         "a block's K",
                     )?);
-                    gather.extend(read_run(
+                    gather.extend(read_tiles(
                         v,
                         [r0, h * vd_full + c_off],
                         [BLOCK, vd],
-                        vt,
                         at.v_raw,
                         "a block's V",
                     )?);
                     let g_w = (g.cols - g_col0).min(BLOCK);
-                    gather.extend(read_run(
+                    gather.extend(read_tiles(
                         g,
                         [r0, g_col0],
                         [BLOCK, g_w],
-                        1,
                         at.g_tile,
                         "a block's g",
                     )?);
-                    gather.extend(read_run(
+                    gather.extend(read_tiles(
                         beta,
                         [r0, g_col0],
                         [BLOCK, g_w],
-                        1,
                         at.beta_tile,
                         "a block's beta",
                     )?);
 
-                    let mut writes: Vec<[u32; 8]> = Vec::new();
-                    writes.extend(write_run(
+                    let mut writes: Vec<Entry> = Vec::new();
+                    writes.extend(write_tiles(
                         &out,
                         [r0, h * vd_full + c_off],
                         [BLOCK, vd],
@@ -273,25 +269,7 @@ pub fn delta_blocks_raw(
                             "a head's state written",
                         )?);
                     }
-                    for (n, kernel) in steps.iter().enumerate() {
-                        job.push(Step::List {
-                            what: "delta rule raw gather",
-                            entries: if n == 0 {
-                                std::mem::take(&mut gather)
-                            } else {
-                                Vec::new()
-                            },
-                        });
-                        job.push(kernel.clone());
-                        job.push(Step::List {
-                            what: "delta rule raw scatter",
-                            entries: if n == last_step {
-                                std::mem::take(&mut writes)
-                            } else {
-                                Vec::new()
-                            },
-                        });
-                    }
+                    push_block(&mut job, LISTS, gather, steps.iter().cloned(), writes);
                 }
                 crate::tensor::share_semaphore_init(&mut job);
                 jobs.push(job);

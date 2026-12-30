@@ -46,8 +46,8 @@ pub use partials::{
     attention_partials, partials_row_mask, probe_partials_last, probe_partials_rounds, BlockItem,
     PARTIALS_EXTRA, PARTIALS_MAX_ROUNDS,
 };
-pub(crate) use plan::kv_route;
 pub use plan::{fits, fits_as, fits_with, items_per_job, job_units};
+pub(crate) use plan::{kv_format, kv_route};
 pub use probe::{
     probe_heads_a_job, probe_runs, probe_skip_gathers, probe_skip_mask, probe_split, probe_stages,
 };

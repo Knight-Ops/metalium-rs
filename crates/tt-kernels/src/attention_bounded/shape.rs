@@ -4,8 +4,9 @@ use tt_isa::dm::TILE_SLOT;
 use tt_isa::sync::Semaphore;
 
 use super::{Block, Chain};
+use crate::attention::kv_route;
 use crate::l1::Requirements;
-use crate::matmul::{self, MatmulSemaphores, SrcRoute};
+use crate::matmul::{self, MatmulSemaphores};
 use crate::tensor::Elem;
 use crate::tile_op::dst::DstPlan;
 
@@ -80,15 +81,6 @@ fn plan_in(
         quotient_free: plan.semaphore(quotient_free),
         init: matmul::subblock_init(&plan.semaphore_init(), sems, DstPlan::HALF),
     })
-}
-
-pub(super) fn kv_route(kv: Elem) -> Option<SrcRoute> {
-    use tt_isa::format::TileFormat;
-    match kv {
-        Elem::F32 => Some(SrcRoute::Tf32FromFp32),
-        Elem::BF16 => SrcRoute::edges(TileFormat::FP32, TileFormat::BF16),
-        _ => None,
-    }
 }
 
 /// Whether a chain of `g` items of `d`, blocks of `lb` keys and values of `dv` in `kv` fits.

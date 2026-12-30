@@ -13,9 +13,8 @@ use tt_isa::tile::L1Format;
 
 use super::raw::{check_raw, fits_raw, plan_raw_slots};
 use super::raw_kernels::{raw_kernels, unpack_one_tile, RAW_A_GPR, RAW_B_GPR, RAW_OUT_GPR};
-use super::{
-    fits, kernels, plan_slots, read_run, shape_error, slices, write_rows, write_run, BLOCK,
-};
+use super::{fits, kernels, plan_slots, shape_error, slices, write_rows, BLOCK};
+use crate::job::{read_tiles, write_tiles, Entry};
 use crate::matmul::{Fidelity, SrcRoute};
 use crate::memo::{Keep, KeptPrograms};
 use crate::sfpu::kernel as sk;
@@ -322,8 +321,8 @@ pub fn delta_blocks_split(
         let push = |job: &mut crate::tensor::Job,
                     kernel: &Step,
                     [read, write]: [&'static str; 2],
-                    gather: Vec<[u32; 8]>,
-                    scatter: Vec<[u32; 8]>| {
+                    gather: Vec<Entry>,
+                    scatter: Vec<Entry>| {
             let half = (job.len() / 3 % 2) as u8;
             job.push(Step::List {
                 what: read,
@@ -345,15 +344,14 @@ pub fn delta_blocks_split(
             let u = item * wide_units / items;
             let steps = raw_kernels([kt, vt_full], (h % 32) as u32, route, fidelity)?;
             let (r0, k_head) = (b * BLOCK, h / groups);
-            let mut gather: Vec<[u32; 8]> = Vec::new();
+            let mut gather: Vec<Entry> = Vec::new();
             for (t, to, what) in [(q, raw.q_raw, "a block's Q"), (k, raw.k_raw, "a block's K")] {
-                gather.extend(read_run(t, [r0, k_head * kd], [BLOCK, kd], kt, to, what)?);
+                gather.extend(read_tiles(t, [r0, k_head * kd], [BLOCK, kd], to, what)?);
             }
-            gather.extend(read_run(
+            gather.extend(read_tiles(
                 v,
                 [r0, h * vd_full],
                 [BLOCK, vd_full],
-                vt_full,
                 raw.v_raw,
                 "a block's V",
             )?);
@@ -363,10 +361,10 @@ pub fn delta_blocks_split(
                 (g, raw.g_tile, "a block's g"),
                 (beta, raw.beta_tile, "a block's beta"),
             ] {
-                gather.extend(read_run(t, [r0, g_col0], [BLOCK, w], 1, to, what)?);
+                gather.extend(read_tiles(t, [r0, g_col0], [BLOCK, w], to, what)?);
             }
             let to = |from: usize, n: usize, slot: u64, what: &str| {
-                write_run(
+                write_tiles(
                     &between,
                     [row(h, b), 32 * from],
                     [BLOCK, 32 * n],
@@ -407,11 +405,10 @@ pub fn delta_blocks_split(
         for (h, sj) in (0..vh).flat_map(|h| (0..split).map(move |j| (h, j))) {
             let c_off = sj * vd;
             let from = |b: usize, first: usize, n: usize, to: u64| {
-                read_run(
+                read_tiles(
                     &between,
                     [row(h, b), 32 * first],
                     [BLOCK, 32 * n],
-                    n,
                     to,
                     "a block's wide results",
                 )
@@ -428,14 +425,13 @@ pub fn delta_blocks_split(
             for b in 0..nb {
                 let next = b + 1 < nb;
                 for (n, kernel) in steps.iter().enumerate() {
-                    let mut gather: Vec<[u32; 8]> = Vec::new();
+                    let mut gather: Vec<Entry> = Vec::new();
                     match n {
                         0 if b == 0 => {
-                            gather.extend(read_run(
+                            gather.extend(read_tiles(
                                 s,
                                 [h * kd, c_off],
                                 [kd, vd],
-                                vt,
                                 at.s,
                                 "a head's state",
                             )?);
@@ -453,9 +449,9 @@ pub fn delta_blocks_split(
                         }
                         _ => {}
                     }
-                    let mut scatter: Vec<[u32; 8]> = Vec::new();
+                    let mut scatter: Vec<Entry> = Vec::new();
                     if n == 2 {
-                        scatter.extend(write_run(
+                        scatter.extend(write_tiles(
                             &out,
                             [b * BLOCK, h * vd_full + c_off],
                             [BLOCK, vd],

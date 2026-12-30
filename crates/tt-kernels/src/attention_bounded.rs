@@ -32,8 +32,8 @@
 //! crate, so a gate predicts the result exactly from their models (`step397_attention_bounded`).
 //! The caller answers for the bound: [`MAX_SCORE`], and at least one key seen by every row.
 
-use tt_isa::dm::{record, TILE_SLOT};
-
+use crate::attention::{kv_format, kv_route};
+use crate::job::{in_rounds, push_block, read_tiles, slot, write_tiles, Entry, GatherB, ListNames};
 use crate::matmul::Fidelity;
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::kind_sfpu;
@@ -54,8 +54,8 @@ mod tests;
 pub use exp::{exp_code, exp_on, ExpOn, EXP_ERROR, EXP_FLOOR};
 pub use merge::{attention_bounded_divide, attention_bounded_merge};
 use roles::{binary_with, block_programs, BlockOf};
+use shape::plan;
 pub use shape::{fits, shape, shape_of_rows, shortened};
-use shape::{kv_route, plan};
 pub use share::{copies, probe_copies, CopyFault};
 use share::{parts, reads_of, restore, shared_reads, Counts, Part, SHARED};
 
@@ -157,25 +157,20 @@ impl<'a> Partials<'a> {
     }
 
     /// Item `i`'s `O` (from slot `o`) and `L` (`l`) written as piece `piece`'s.
-    fn writes(
-        self,
-        [piece, i, g]: [usize; 3],
-        dvt: usize,
-        [o, l]: [u64; 2],
-    ) -> Result<Vec<[u32; 8]>> {
+    fn writes(self, [piece, i, g]: [usize; 3], dvt: usize, [o, l]: [u64; 2]) -> Result<Vec<Entry>> {
         let mut writes = Vec::new();
         match self {
             Partials::Rows(t) => {
                 let row = (piece * g + i) * 32;
-                writes.extend(row_run(t, [row, 0], dvt, o, true)?);
-                writes.extend(row_run(t, [row, dvt * 32], 1, l, true)?);
+                writes.extend(write_row(t, [row, 0], dvt, o)?);
+                writes.extend(write_row(t, [row, dvt * 32], 1, l)?);
             }
             Partials::Beside(t, n) => {
                 let row = (piece / n * g + i) * (dvt + 1);
-                let slots = (0..dvt).map(|j| o + j as u64 * TILE_SLOT).chain([l]);
+                let slots = (0..dvt).map(|j| slot(o, j)).chain([l]);
                 for (j, slot) in slots.enumerate() {
                     let at = [(row + j) * 32, piece % n * 32];
-                    writes.extend(row_run(t, at, 1, slot, true)?);
+                    writes.extend(write_row(t, at, 1, slot)?);
                 }
             }
         }
@@ -198,46 +193,25 @@ fn error(what: impl std::fmt::Display) -> TensorError {
 pub(crate) const GATHER: &str = "bounded attention gather";
 
 /// A job of `kernels` in order, the first after `gather` and the last before `writes`.
-fn job(gather: Vec<[u32; 8]>, kernels: Vec<Step>, writes: Vec<[u32; 8]>) -> Job {
-    let list = |what, entries| Step::List { what, entries };
-    let last = kernels.len() - 1;
-    let (mut gather, mut writes) = (Some(gather), Some(writes));
-    let mut job = Vec::with_capacity(3 * kernels.len());
-    for (i, kernel) in kernels.into_iter().enumerate() {
-        let read = gather.take().unwrap_or_default();
-        let write = (i == last).then(|| writes.take()).flatten();
-        job.push(list(GATHER, read));
-        job.push(kernel);
-        job.push(list("bounded attention scatter", write.unwrap_or_default()));
-    }
+fn job(gather: Vec<Entry>, kernels: Vec<Step>, writes: Vec<Entry>) -> Job {
+    let lists = ListNames {
+        reads: GATHER,
+        writes: "bounded attention scatter",
+    };
+    let mut job = Job::new();
+    push_block(&mut job, lists, gather, kernels.into_iter(), writes);
     share_semaphore_init(&mut job);
     job
 }
 
-/// `n` tiles of a tile row of `t` from `at`, read to consecutive FP32 slots from `slot`, or written
-/// from them.
-fn row_run(
-    t: &DramTensor,
-    at: [usize; 2],
-    n: usize,
-    slot: u64,
-    write: bool,
-) -> Result<[[u32; 8]; 3]> {
-    let r = block_ref(t, at, [32, n * 32], "a tile row")?.encode();
-    let head = match write {
-        false => [
-            record::READ_RUN,
-            0,
-            n as u32,
-            slot as u32,
-            0,
-            n as u32,
-            0,
-            0,
-        ],
-        true => [record::WRITE_RUN, 0, n as u32, slot as u32, 0, 0, 0, 0],
-    };
-    Ok([head, r[0], r[1]])
+/// `n` tiles of a tile row of `t` from `at`, read to consecutive FP32 slots from `to`.
+fn read_row(t: &DramTensor, at: [usize; 2], n: usize, to: u64) -> Result<[Entry; 3]> {
+    read_tiles(t, at, [32, n * 32], to, "a tile row")
+}
+
+/// Consecutive FP32 slots from `from` written to `n` tiles of a tile row of `t` from `at`.
+fn write_row(t: &DramTensor, at: [usize; 2], n: usize, from: u64) -> Result<[Entry; 3]> {
+    write_tiles(t, at, [32, n * 32], from, "a tile row")
 }
 
 /// The constant tiles every chain reads, in GDDR ([`fixed_columns`], and ones in the keys' and values'
@@ -261,23 +235,6 @@ pub fn fixed_columns() -> (Vec<f32>, [usize; 2]) {
         v[32 * (FIXED_TILES - 1) + row] = 1.0;
     }
     (v, [32, 32 * FIXED_TILES])
-}
-
-/// The jobs of chain or merge `n` dealt to unit `n % units`, in rounds.
-fn deal(lists: Vec<Vec<Job>>, units: usize) -> Vec<Job> {
-    let units = units.max(1);
-    let mut per_unit: Vec<Vec<Job>> = vec![Vec::new(); units];
-    for (n, jobs) in lists.into_iter().enumerate() {
-        per_unit[n % units].extend(jobs);
-    }
-    let depth = per_unit.iter().map(Vec::len).max().unwrap_or(0);
-    let mut laid: Vec<Job> = vec![Vec::new(); depth * units];
-    for (u, jobs) in per_unit.into_iter().enumerate() {
-        for (r, job) in jobs.into_iter().enumerate() {
-            laid[r * units + u] = job;
-        }
-    }
-    laid
 }
 
 /// Ops of this process by the role that exponentiates: what a gate reads to know which one did.
@@ -418,11 +375,7 @@ pub fn attention_bounded(
         return Err(error("two items' results overlap"));
     }
     let at = plan([kt, nt, dvt], g, route.b_slot()).expect("checked by `fits`");
-    let b_format = match route.packed_b() {
-        Some(format) => record::gather_b_format(format.l1())
-            .ok_or_else(|| error(format!("no gather reads a {format:?} `B`")))?,
-        None => 0,
-    };
+    let b_format = kv_format(route).map_err(error)?;
     let bias_of = |s: &Segment<'_>| s.bias.map_or(Bias::None, |(_, by)| by);
     let eye = segments.iter().any(|s| bias_of(s) == Bias::Each);
     OPS[on as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -473,22 +426,14 @@ pub fn attention_bounded(
             // A bias's one tile of columns may be ragged.
             let extent = [n * 32, (m * 32).min(t.cols.saturating_sub(from[1]))];
             let r = block_ref(t, from, extent, "a block's keys, values or bias")?.encode();
-            Ok::<_, TensorError>([
-                [
-                    record::GATHER,
-                    (n as u32) << 8 | record::GATHER_A_RESIDENT | b_format,
-                    at.q as u32,
-                    slot as u32,
-                    0,
-                    1,
-                    0,
-                    m as u32,
-                ],
-                unread[0],
-                unread[1],
-                r[0],
-                r[1],
-            ])
+            let b = GatherB {
+                a: at.q,
+                b: slot,
+                inner: n,
+                cols: m,
+                flags: b_format,
+            };
+            Ok::<_, TensorError>(b.record(unread, r))
         };
         let mut lists: Vec<Vec<Job>> = Vec::with_capacity(chains.len());
         let units = units.max(1);
@@ -539,16 +484,14 @@ pub fn attention_bounded(
                 let half = halves[n][b];
                 let mut reads = Vec::new();
                 if b == 0 {
-                    let column =
-                        |c: usize, slot| row_run(fixed.columns, [0, 32 * c], 1, slot, false);
+                    let column = |c: usize, slot| read_row(fixed.columns, [0, 32 * c], 1, slot);
                     reads.extend(column(col, at.first)?);
                     if eye {
                         reads.extend(column(FIXED_TILES - 1, at.eye)?);
                     }
                     reads.extend(gather(fixed.ones, [0, 0], [1, 1], at.ones_b)?);
                     for (i, &r) in chain.q.iter().enumerate() {
-                        let slot = at.q + (i * kt) as u64 * TILE_SLOT;
-                        reads.extend(row_run(q, r, kt, slot, false)?);
+                        reads.extend(read_row(q, r, kt, slot(at.q, i * kt))?);
                     }
                 }
                 let mut own = Vec::new();
@@ -576,8 +519,8 @@ pub fn attention_bounded(
                     match (chain.partial, partials) {
                         (Some(piece), Some(p)) => {
                             for i in 0..g {
-                                let o = at.o + (i * dvt) as u64 * TILE_SLOT;
-                                let l = at.l + i as u64 * TILE_SLOT;
+                                let o = slot(at.o, i * dvt);
+                                let l = slot(at.l, i);
                                 writes.extend(p.writes([piece, i, g], dvt, [o, l])?);
                             }
                         }
@@ -585,8 +528,7 @@ pub fn attention_bounded(
                             let half = pipelined.then_some(halves[n][nb] as u8);
                             steps.push(divide.clone().in_half(half));
                             for (i, &r) in chain.o.iter().enumerate() {
-                                let slot = at.p + (i * dvt) as u64 * TILE_SLOT;
-                                writes.extend(row_run(&out, r, dvt, slot, true)?);
+                                writes.extend(write_row(&out, r, dvt, slot(at.p, i * dvt))?);
                             }
                         }
                     }
@@ -599,7 +541,7 @@ pub fn attention_bounded(
             share_semaphore_init(&mut whole);
             lists.push(vec![whole]);
         }
-        deal(lists, units)
+        in_rounds(lists, units)
     };
     let mut reads = vec![q, fixed.columns, fixed.ones];
     for s in segments {

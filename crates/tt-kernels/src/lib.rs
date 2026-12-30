@@ -45,6 +45,7 @@ pub mod graph;
 pub mod grouped_filter;
 pub mod hyper_fused;
 pub mod index;
+mod job;
 pub mod kind;
 pub mod l1;
 pub mod lease;
