@@ -3,7 +3,7 @@
 use crate::error::TtError;
 use crate::server::{
     AttentionOperands, BoundedAttention, BoundedSegment, BufferId, DeltaJobs, DramBuffers,
-    NextState, OnlineAttention, PartialsAttention, PartialsOperands, RowsAttention,
+    OnlineAttention, PartialsAttention, PartialsOperands, RowsAttention, Update,
 };
 use tt_kernels::matmul::{Arithmetic, Fidelity};
 use tt_kernels::session::Session;
@@ -23,7 +23,7 @@ impl DramBuffers {
         &mut self,
         s: &mut Session<T>,
         operands: [BufferId; 6],
-        next: NextState,
+        update: Update,
         jobs: &DeltaJobs<tt_kernels::delta_rule::Item>,
         how: Arithmetic,
         budget: u64,
@@ -34,7 +34,7 @@ impl DramBuffers {
             .map(|&id| self.get(id).cloned())
             .collect::<Result<Vec<_>, _>>()?;
         let refs: [&_; 6] = std::array::from_fn(|i| &t[i]);
-        let state = next.over(&t[0]);
+        let state = update.over(&t[0]);
         let (o, fresh) = s
             .delta_rule_with(
                 refs,
@@ -56,7 +56,7 @@ impl DramBuffers {
         &mut self,
         s: &mut Session<T>,
         operands: [BufferId; 8],
-        next: NextState,
+        update: Update,
         jobs: &DeltaJobs<tt_kernels::delta_blocks::Item>,
         how: Arithmetic,
         budget: u64,
@@ -67,7 +67,7 @@ impl DramBuffers {
             .map(|&id| self.get(id).cloned())
             .collect::<Result<Vec<_>, _>>()?;
         let refs: [&_; 8] = std::array::from_fn(|i| &t[i]);
-        let state = next.over(&t[0]);
+        let state = update.over(&t[0]);
         let (o, fresh) = s
             .delta_blocks_with(
                 refs,
@@ -89,7 +89,7 @@ impl DramBuffers {
         &mut self,
         s: &mut Session<T>,
         operands: [BufferId; 6],
-        next: NextState,
+        update: Update,
         dims: [usize; 4],
         how: Arithmetic,
         budget: u64,
@@ -99,7 +99,7 @@ impl DramBuffers {
             .map(|&id| self.get(id).cloned())
             .collect::<Result<Vec<_>, _>>()?;
         let refs: [&_; 6] = std::array::from_fn(|i| &t[i]);
-        let state = next.over(&t[0]);
+        let state = update.over(&t[0]);
         let (o, fresh) = s
             .delta_blocks_raw_with(refs, state, dims, how.route, how.fidelity, budget)
             .map_err(TtError::from)?;
@@ -192,11 +192,11 @@ impl DramBuffers {
         [cache, positions, values]: [BufferId; 3],
         heads: &[[usize; 2]],
         d: usize,
-        into: bool,
+        update: Update,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (tc, tv) = (self.operand(cache)?, self.operand(values)?);
         let at = self.get(positions)?.clone();
-        if into {
+        if update == Update::InPlace {
             s.write_blocks(&tc, &at, &tv, heads, d)
                 .map_err(TtError::from)?;
             return Ok((cache, [tc.rows, tc.cols]));

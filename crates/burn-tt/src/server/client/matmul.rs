@@ -4,7 +4,7 @@ use crate::server::ids::dims_of;
 #[cfg(doc)]
 use crate::server::query::supports_batched_layout;
 use crate::server::queue::{submit, timed_run};
-use crate::server::{BufferName, MatmulArg};
+use crate::server::{BufferName, Float, MatmulArg};
 use crate::TtDevice;
 use tt_kernels::session::BatchedLayout;
 use tt_kernels::tensor::{Block, Elem};
@@ -72,7 +72,7 @@ pub(crate) fn matmul_dram_as(
                             Elem::BFP8 => {
                                 engine.cast_bfp(c, Some(tt_kernels::bfp::BfpFormat::Bfp8))
                             }
-                            _ => engine.cast_float(c, true),
+                            _ => engine.cast_float(c, Float::Bf16),
                         };
                         engine.free(c);
                         out

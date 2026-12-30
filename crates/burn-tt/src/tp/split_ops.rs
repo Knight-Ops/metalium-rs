@@ -14,7 +14,7 @@ use super::{reduces, CardCols, Part, Pending, Placed, TpEngine, PICK};
 use crate::error::TtError;
 use crate::profile::intern;
 use crate::server::engine::BufferOps;
-use crate::server::{BlockArg, BufferId, DramBuffers};
+use crate::server::{BlockArg, BufferId, DramBuffers, Float, Rounding};
 
 impl<T: Transport> TpEngine<T>
 where
@@ -32,7 +32,7 @@ where
         a: BlockArg,
         b: Option<BlockArg>,
         c: Option<BlockArg>,
-        bf16: bool,
+        round: Rounding,
     ) -> Result<Option<(BufferId, [usize; 2])>, TtError> {
         if reduces(op.kind) || (b.is_none() && c.is_some()) {
             return Ok(None);
@@ -89,10 +89,10 @@ where
         for (_, p) in &others {
             f32_in &= elem_of(p.ids[0])? == Elem::F32;
         }
-        let out = match (bf16, f32_in) {
-            (true, _) => Elem::BF16,
-            (false, true) => Elem::F32,
-            (false, false) => return Ok(None),
+        let out = match (round, f32_in) {
+            (Rounding::Bf16, _) => Elem::BF16,
+            (Rounding::None, true) => Elem::F32,
+            (Rounding::None, false) => return Ok(None),
         };
         let [rows, width] = a.dims;
         let (id, whole) = self.destination(rows, width, out)?;
@@ -144,7 +144,7 @@ where
         a: BufferId,
         b: Option<BufferId>,
         c: Option<BufferId>,
-        bf16: bool,
+        round: Rounding,
     ) -> Result<Option<(BufferId, [usize; 2])>, TtError> {
         let whole = |id: BufferId| -> Result<Option<BlockArg>, TtError> {
             match self.placed.get(&id) {
@@ -171,7 +171,7 @@ where
                 }
             }
         }
-        self.split_eltwise(op, ba, rest[0], rest[1], bf16)
+        self.split_eltwise(op, ba, rest[0], rest[1], round)
     }
 
     /// Refuses an element-wise chain with a row sum ([`reduces`]) over a [`Rows`] operand by
@@ -283,13 +283,13 @@ where
         cos: BlockArg,
         sin: BlockArg,
         head: usize,
-        bf16: bool,
+        out: Float,
     ) -> Result<Option<(BufferId, [usize; 2])>, TtError> {
         let tables = match (self.placed.get(&cos.id), self.placed.get(&sin.id)) {
             (Some(Placed::Rep(a)), Some(Placed::Rep(b))) => [*a, *b],
             _ => return Ok(None),
         };
-        let out = if bf16 { Elem::BF16 } else { Elem::F32 };
+        let out = out.elem();
         let rows = x.dims[0];
         self.split_block(x, head, out, |s, bufs, c, tx, (o, w), view| {
             let (tc, ts) = (bufs.operand(tables[0][c])?, bufs.operand(tables[1][c])?);
@@ -308,9 +308,9 @@ where
     pub(super) fn split_cast(
         &mut self,
         a: BlockArg,
-        bf16: bool,
+        to: Float,
     ) -> Result<Option<(BufferId, [usize; 2])>, TtError> {
-        let out = if bf16 { Elem::BF16 } else { Elem::F32 };
+        let out = to.elem();
         let rows = a.dims[0];
         self.split_block(a, 32, out, |s, _, _, ta, (o, w), view| {
             let block = BlockOperand {
@@ -439,7 +439,7 @@ where
         &mut self,
         a: BufferId,
         b: BufferId,
-        bf16: bool,
+        round: Rounding,
     ) -> Result<Option<(BufferId, [usize; 2])>, TtError> {
         let (h, x) = match (self.placed.get(&a), self.placed.get(&b)) {
             (Some(Placed::Halves(h)), Some(Placed::Rep(x))) => (h.clone(), *x),
@@ -476,7 +476,7 @@ where
                     at: [0, 0],
                     dims,
                 }),
-                bf16.then_some(Elem::BF16),
+                round.elem(),
             );
             match made {
                 Ok(r) => out.push(r),
@@ -497,7 +497,7 @@ where
         &mut self,
         a: BlockArg,
         b: BlockArg,
-        bf16: bool,
+        round: Rounding,
     ) -> Result<Option<(BufferId, [usize; 2])>, TtError> {
         let whole = |e: &Self, x: BlockArg| -> bool {
             x.at == [0, 0]
@@ -512,7 +512,7 @@ where
         if !(whole(self, a) && whole(self, b)) {
             return Ok(None);
         }
-        self.halves_add(a.id, b.id, bf16)
+        self.halves_add(a.id, b.id, round)
     }
 
     /// The greedy pick on a row held split (a tied head's logits): each card's

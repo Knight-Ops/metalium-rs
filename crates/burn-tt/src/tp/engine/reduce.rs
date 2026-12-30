@@ -108,11 +108,9 @@ where
         gamma: Option<BufferId>,
         group: usize,
         eps: f32,
-        bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let out = if bf16 { Elem::BF16 } else { Elem::F32 };
         self.rep_op("rms_norm_grouped", |bf, s, m| {
-            bf.rms_norm_grouped(s, m.id(a)?, m.opt(gamma)?, group, eps, out)
+            bf.rms_norm_grouped(s, m.id(a)?, m.opt(gamma)?, group, eps, Elem::F32)
         })
     }
     fn rms_norm_blocks(

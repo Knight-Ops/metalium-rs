@@ -15,9 +15,9 @@ use crate::server::engine::{
 };
 use crate::server::{
     unsupported, AttentionOperands, BlockArg, BoundedAttention, BoundedSegment, BufferId,
-    DeltaJobs, Engine, GroupedFilter, GroupedMoe, GroupedProduct, MatmulArg, NextState, NormBlocks,
-    OnlineAttention, PartialsAttention, PartialsOperands, PowArg, RoutedProduct, RowsAttention,
-    SortedBuffers, Zeros,
+    DeltaJobs, Engine, Float, GroupedFilter, GroupedMoe, GroupedProduct, HalfCast, IndexShape,
+    MatmulArg, NormBlocks, OnlineAttention, PartialsAttention, PartialsOperands, PowArg, Rounding,
+    RoutedProduct, RowsAttention, SortedBuffers, Update, Zeros,
 };
 
 /// A buffer an op made, with its `[rows, cols]`.
@@ -196,20 +196,20 @@ impl BufferOps for NoteEngine {
             "random numbers, which every replay would draw alike",
         ))
     }
-    fn cast_float(&mut self, id: BufferId, bf16: bool) -> Result<Made, TtError> {
-        self.call("cast_float", format_args!("({id}, {bf16})"));
+    fn cast_float(&mut self, id: BufferId, to: Float) -> Result<Made, TtError> {
+        self.call("cast_float", format_args!("({id}, {to:?})"));
         Results::of(&self.dims)
     }
-    fn cast_block(&mut self, a: BlockArg, bf16: bool) -> Result<Made, TtError> {
-        self.call("cast_block", format_args!("({a:?}, {bf16})"));
+    fn cast_block(&mut self, a: BlockArg, to: Float) -> Result<Made, TtError> {
+        self.call("cast_block", format_args!("({a:?}, {to:?})"));
         Results::of(&self.dims)
     }
-    fn cast_f16(&mut self, id: BufferId, to_f16: bool) -> Result<Made, TtError> {
-        self.call("cast_f16", format_args!("({id}, {to_f16})"));
+    fn cast_f16(&mut self, id: BufferId, how: HalfCast) -> Result<Made, TtError> {
+        self.call("cast_f16", format_args!("({id}, {how:?})"));
         Results::of(&self.dims)
     }
-    fn zeros_dram(&mut self, dims: [usize; 2], elem: Elem, bf16: bool) -> Result<Made, TtError> {
-        self.call("zeros_dram", format_args!("({dims:?}, {elem:?}, {bf16})"));
+    fn zeros_dram(&mut self, dims: [usize; 2], elem: Elem) -> Result<Made, TtError> {
+        self.call("zeros_dram", format_args!("({dims:?}, {elem:?})"));
         Results::of(&self.dims)
     }
 }
@@ -253,9 +253,9 @@ impl EltwiseOps for NoteEngine {
         cos: BlockArg,
         sin: BlockArg,
         head: usize,
-        bf16: bool,
+        out: Float,
     ) -> Result<Made, TtError> {
-        let given = format_args!("({x:?}, {cos:?}, {sin:?}, {head}, {bf16})");
+        let given = format_args!("({x:?}, {cos:?}, {sin:?}, {head}, {out:?})");
         self.call("rope_blocks", given);
         Results::of(&self.dims)
     }
@@ -272,10 +272,10 @@ impl RoundedOps for NoteEngine {
         a: BufferId,
         b: Option<BufferId>,
         c: Option<BufferId>,
-        bf16: bool,
+        round: Rounding,
     ) -> Result<Made, TtError> {
         let alone = b.is_none() && c.is_none();
-        let given = format_args!("{a}, {b:?}, {c:?}, {bf16}");
+        let given = format_args!("{a}, {b:?}, {c:?}, {round:?}");
         self.eltwise_call("eltwise_op_as", op, alone, given)
     }
     fn eltwise_blocks_as(
@@ -284,10 +284,10 @@ impl RoundedOps for NoteEngine {
         a: BlockArg,
         b: Option<BlockArg>,
         c: Option<BlockArg>,
-        bf16: bool,
+        round: Rounding,
     ) -> Result<Made, TtError> {
         let alone = b.is_none() && c.is_none();
-        let given = format_args!("{a:?}, {b:?}, {c:?}, {bf16}");
+        let given = format_args!("{a:?}, {b:?}, {c:?}, {round:?}");
         self.eltwise_call("eltwise_blocks_as", op, alone, given)
     }
     fn rms_norm_as(
@@ -295,11 +295,11 @@ impl RoundedOps for NoteEngine {
         a: BufferId,
         gamma: Option<BufferId>,
         eps: f32,
-        bf16: bool,
+        out: Float,
     ) -> Result<Made, TtError> {
         self.call(
             "rms_norm_as",
-            format_args!("({a}, {gamma:?}, {eps:?}, {bf16})"),
+            format_args!("({a}, {gamma:?}, {eps:?}, {out:?})"),
         );
         Results::of(&self.dims)
     }
@@ -313,7 +313,7 @@ impl StagedOps for NoteEngine {
 
 noted!(PlacementOps {
     cast_bfp(id: BufferId, format: Option<tt_kernels::bfp::BfpFormat>) -> Made;
-    cast_bf16_storage(id: BufferId, store: bool) -> Made;
+    cast_bf16_storage(id: BufferId, how: HalfCast) -> Made;
     sum_cards(a: BufferId) -> Made;
 });
 
@@ -338,12 +338,12 @@ noted!(MatmulOps {
 
 noted!(AttentionOps {
     delta_rule(
-        operands: [BufferId; 6], next: NextState, jobs: &DeltaJobs<tt_kernels::delta_rule::Item>,
+        operands: [BufferId; 6], update: Update, jobs: &DeltaJobs<tt_kernels::delta_rule::Item>,
     ) -> Vec<Made>;
     delta_blocks(
-        operands: [BufferId; 8], next: NextState, jobs: &DeltaJobs<tt_kernels::delta_blocks::Item>,
+        operands: [BufferId; 8], update: Update, jobs: &DeltaJobs<tt_kernels::delta_blocks::Item>,
     ) -> Vec<Made>;
-    delta_blocks_raw(operands: [BufferId; 6], next: NextState, dims: [usize; 4]) -> Vec<Made>;
+    delta_blocks_raw(operands: [BufferId; 6], update: Update, dims: [usize; 4]) -> Vec<Made>;
     attention_rows(
         of: AttentionOperands, sinks: Option<[BufferId; 2]>, asked: &RowsAttention,
     ) -> Made;
@@ -389,7 +389,7 @@ noted!(RowWriteOps {
     rows_add(t: BufferId, indices: &[usize], value: BufferId) -> Made;
     select_add_rows(t: BufferId, indices: BufferId, value: BufferId) -> Made;
     assign_rows(t: BufferId, value: BufferId, rows: &[(usize, usize)]) -> Made;
-    scatter_rows(table: BufferId, indices: BufferId, values: BufferId, column: bool) -> Made;
+    scatter_rows(table: BufferId, indices: BufferId, values: BufferId, at: IndexShape) -> Made;
 });
 
 noted!(ReduceOps {
@@ -409,7 +409,7 @@ noted!(ReduceOps {
     sum_products(w: BufferId, x: BufferId) -> Made;
     rms_norm(a: BufferId, gamma: Option<BufferId>, eps: f32) -> Made;
     rms_norm_grouped(
-        a: BufferId, gamma: Option<BufferId>, group: usize, eps: f32, bf16: bool,
+        a: BufferId, gamma: Option<BufferId>, group: usize, eps: f32,
     ) -> Made;
     rms_norm_blocks(
         src: BufferId, of: &NormBlocks, gamma: Option<BufferId>,

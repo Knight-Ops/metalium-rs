@@ -198,8 +198,7 @@ release silicon bench non-regression.
 
 ### `W3.A` — ids & argument groups of the device server
 - **Owned files:** `crates/burn-tt/src/{config.rs,error.rs,numerics.rs,matmul_mode.rs,scope.rs,registry.rs,topology.rs,report.rs,traffic.rs,profile.rs,probe.rs}`, `crates/burn-tt/src/server.rs` and `crates/burn-tt/src/server/**`.
-- **Scope:**
-  - With `W3.B`, whose calls pass them: an element type for the `bf16`, `h_bf16` and `to_f16` flags, and named choices for `store`, `column` and `in_place`.
+- **Scope:** done.
 - **Gate:** `cargo test -p burn-tt` + `cargo xtask conformance --release` + the queue's cost (`queue_cost_medians`, `crates/burn-tt/src/server/queue/tests.rs`).
 
 ### `W3.B` — `ops/*` cleanup

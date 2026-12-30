@@ -1,7 +1,7 @@
 //! [`CacheOps`]: a decoder's caches.
 
 use crate::error::TtError;
-use crate::server::{unsupported, BufferId, SessionBacked};
+use crate::server::{unsupported, BufferId, SessionBacked, Update};
 
 /// What a decoder keeps between tokens: a cache laid by block, attention over it, and a causal
 /// convolution's window.
@@ -17,14 +17,14 @@ pub trait CacheOps {
         Err(unsupported())
     }
     /// Positions written into a cache laid by block (`Session::write_blocks`): `[cache, positions,
-    /// values]`, each head's rows of `d` columns from `heads[h]`. Into the cache itself with
-    /// `into`, else into a copy, which is what is returned.
+    /// values]`, each head's rows of `d` columns from `heads[h]`. Into the cache
+    /// itself, or into a copy, which is what is returned.
     fn write_blocks(
         &mut self,
         _buffers: [BufferId; 3],
         _heads: &[[usize; 2]],
         _d: usize,
-        _into: bool,
+        _update: Update,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -77,10 +77,10 @@ impl<E: SessionBacked> CacheOps for E {
         buffers: [BufferId; 3],
         heads: &[[usize; 2]],
         d: usize,
-        into: bool,
+        update: Update,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (bufs, session) = self.resident();
-        bufs.write_blocks(session, buffers, heads, d, into)
+        bufs.write_blocks(session, buffers, heads, d, update)
     }
     fn take_blocks(
         &mut self,

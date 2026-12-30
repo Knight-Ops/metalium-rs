@@ -131,9 +131,9 @@ pub use server::{
 };
 #[doc(hidden)]
 pub use server::{
-    one_card_unused, AttentionOperands, BoundedAttention, DeltaJobs, GroupedFilter, GroupedMoe,
-    GroupedProduct, NextState, NormBlocks, OnlineAttention, PartialsAttention, PartialsOperands,
-    RoutedProduct, RowsAttention, Zeros,
+    one_card_unused, AttentionOperands, BoundedAttention, DeltaJobs, Float, GroupedFilter,
+    GroupedMoe, GroupedProduct, HalfCast, IndexShape, NormBlocks, OnlineAttention,
+    PartialsAttention, PartialsOperands, Rounding, RoutedProduct, RowsAttention, Update, Zeros,
 };
 pub use tensor::kept_made;
 #[cfg(feature = "fusion")]

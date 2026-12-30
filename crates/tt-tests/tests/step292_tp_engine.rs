@@ -86,7 +86,10 @@ use burn_tt::engine::{
     ReplayOps, RoundedOps, RowOps, RowWriteOps, TopKOps,
 };
 use burn_tt::tp::{PartDims, TpEngine};
-use burn_tt::{BufferId, EngineTrace, InputPayload, MatmulArg, OutputKind, OutputPayload};
+use burn_tt::{
+    BufferId, EngineTrace, Float, IndexShape, InputPayload, MatmulArg, OutputKind, OutputPayload,
+    Rounding,
+};
 use tt_device::Device;
 use tt_isa::eth::Ethernet;
 use tt_kernels::index::Repeats;
@@ -294,7 +297,7 @@ fn silu_times_up_on_alike_splits_stays_split() {
             let (y, _) = e.matmul_dram(x.into(), gu.into()).unwrap();
             let (g, u) = blocks(y, 0);
             let (h, _) = e
-                .eltwise_blocks_as(silu_mul, g, Some(u), None, false)
+                .eltwise_blocks_as(silu_mul, g, Some(u), None, Rounding::None)
                 .unwrap();
             let (z, _) = e.matmul_dram(h.into(), down.into()).unwrap();
             let out = (e.download(h).unwrap(), e.download(z).unwrap());
@@ -309,7 +312,7 @@ fn silu_times_up_on_alike_splits_stays_split() {
         assert_eq!(e.exchanges() - x0, 0, "gate|up held split");
         let (g, u) = blocks(y, 0);
         let (h, _) = e
-            .eltwise_blocks_as(silu_mul, g, Some(u), None, false)
+            .eltwise_blocks_as(silu_mul, g, Some(u), None, Rounding::None)
             .unwrap();
         assert_eq!(e.exchanges() - x0, 0, "silu * up held split");
         let (z, _) = e.matmul_dram(h.into(), down.into()).unwrap();
@@ -342,7 +345,7 @@ fn silu_times_up_on_alike_splits_stays_split() {
         };
         let x0 = e.exchanges();
         let (h, _) = e
-            .eltwise_blocks_as(silu_mul, g, Some(u), None, false)
+            .eltwise_blocks_as(silu_mul, g, Some(u), None, Rounding::None)
             .unwrap();
         assert_eq!(
             e.exchanges() - x0,
@@ -355,7 +358,7 @@ fn silu_times_up_on_alike_splits_stays_split() {
                 BlockArg { id: yr, ..g },
                 Some(BlockArg { id: yr, ..u }),
                 None,
-                false,
+                Rounding::None,
             )
             .unwrap();
         assert_eq!(
@@ -1049,7 +1052,7 @@ fn decode(e: &mut E<'_>, a: Attn, l: &mut Layer, i: &Inputs, in_place: bool) -> 
             whole(cq, [1, qw]),
             whole(sq, [1, qw]),
             hd,
-            false,
+            Float::F32,
         )
         .unwrap();
     let (k, _) = e
@@ -1058,7 +1061,7 @@ fn decode(e: &mut E<'_>, a: Attn, l: &mut Layer, i: &Inputs, in_place: bool) -> 
             whole(ck, [1, kvw]),
             whole(sk, [1, kvw]),
             hd,
-            false,
+            Float::F32,
         )
         .unwrap();
     if in_place {
@@ -1066,7 +1069,7 @@ fn decode(e: &mut E<'_>, a: Attn, l: &mut Layer, i: &Inputs, in_place: bool) -> 
             l.cache[0],
             i.rows,
             whole(k, [1, kvw]),
-            true,
+            IndexShape::Column,
             Repeats::LastWins,
         )
         .unwrap();
@@ -1074,7 +1077,7 @@ fn decode(e: &mut E<'_>, a: Attn, l: &mut Layer, i: &Inputs, in_place: bool) -> 
             l.cache[1],
             i.rows,
             block(qw + kvw, kvw),
-            true,
+            IndexShape::Column,
             Repeats::LastWins,
         )
         .unwrap();
@@ -1086,8 +1089,12 @@ fn decode(e: &mut E<'_>, a: Attn, l: &mut Layer, i: &Inputs, in_place: bool) -> 
             transposed: false,
         };
         let (v, _) = e.copy_blocks(y, &[mv], [1, kvw]).unwrap();
-        let (nk, _) = e.scatter_rows(l.cache[0], i.rows, k, true).unwrap();
-        let (nv, _) = e.scatter_rows(l.cache[1], i.rows, v, true).unwrap();
+        let (nk, _) = e
+            .scatter_rows(l.cache[0], i.rows, k, IndexShape::Column)
+            .unwrap();
+        let (nv, _) = e
+            .scatter_rows(l.cache[1], i.rows, v, IndexShape::Column)
+            .unwrap();
         for b in [l.cache[0], l.cache[1], v] {
             e.free(b);
         }
@@ -1297,7 +1304,7 @@ fn chunk(e: &mut E<'_>, a: Attn, l: &mut Layer, i: &Inputs, t: usize) -> BufferI
             whole(cq, [t, qw]),
             whole(sq, [t, qw]),
             hd,
-            false,
+            Float::F32,
         )
         .unwrap();
     let (k, _) = e
@@ -1306,7 +1313,7 @@ fn chunk(e: &mut E<'_>, a: Attn, l: &mut Layer, i: &Inputs, t: usize) -> BufferI
             whole(ck, [t, kvw]),
             whole(sk, [t, kvw]),
             hd,
-            false,
+            Float::F32,
         )
         .unwrap();
     let mv = BlockMove {
@@ -1316,8 +1323,12 @@ fn chunk(e: &mut E<'_>, a: Attn, l: &mut Layer, i: &Inputs, t: usize) -> BufferI
         transposed: false,
     };
     let (v, _) = e.copy_blocks(y, &[mv], [t, kvw]).unwrap();
-    let (nk, _) = e.scatter_rows(l.cache[0], i.rows, k, true).unwrap();
-    let (nv, _) = e.scatter_rows(l.cache[1], i.rows, v, true).unwrap();
+    let (nk, _) = e
+        .scatter_rows(l.cache[0], i.rows, k, IndexShape::Column)
+        .unwrap();
+    let (nv, _) = e
+        .scatter_rows(l.cache[1], i.rows, v, IndexShape::Column)
+        .unwrap();
     for b in [l.cache[0], l.cache[1], v] {
         e.free(b);
     }
@@ -1556,7 +1567,13 @@ fn rope_by_heads_stays_split() {
                             dims: [m, w],
                         };
                         let (r, _) = e
-                            .rope_blocks(blk, whole(tc, [m, w]), whole(ts, [m, w]), head, false)
+                            .rope_blocks(
+                                blk,
+                                whole(tc, [m, w]),
+                                whole(ts, [m, w]),
+                                head,
+                                Float::F32,
+                            )
                             .unwrap();
                         let gathered = e.exchanges() - x0;
                         let out = e.download(r).unwrap();
@@ -1644,14 +1661,14 @@ fn a_bf16_cache_by_heads_is_one_cards_bit_for_bit() {
                             *c,
                             i.rows,
                             whole(v, [1, kvw]),
-                            true,
+                            IndexShape::Column,
                             Repeats::LastWins,
                         )
                         .unwrap();
                     }
                 } else {
                     for (c, v) in side.iter_mut().zip(kv) {
-                        let (n, _) = e.scatter_rows(*c, i.rows, v, true).unwrap();
+                        let (n, _) = e.scatter_rows(*c, i.rows, v, IndexShape::Column).unwrap();
                         e.free(*c);
                         *c = n;
                     }
@@ -2695,7 +2712,9 @@ fn traced_row_parallel_products_replay_as_fresh_runs() {
             scalar: 1.0 / 64.0,
             scalar2: 0.0,
         };
-        let (hy, _) = e.eltwise_op_as(scale, y, None, None, false).unwrap();
+        let (hy, _) = e
+            .eltwise_op_as(scale, y, None, None, Rounding::None)
+            .unwrap();
         let before = e.exchanges();
         let (z, _) = e.matmul_dram(hy.into(), r.into()).unwrap();
         assert_eq!(e.exchanges() - before, 1, "the partials' exchange alone");

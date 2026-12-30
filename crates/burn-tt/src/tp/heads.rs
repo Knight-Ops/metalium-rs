@@ -10,7 +10,7 @@ use super::layout::{covers, meet, merged, rebased};
 use super::{both, Part, Parts, Pending, Placed, Rows, TpEngine};
 use crate::error::TtError;
 use crate::server::engine::BufferOps;
-use crate::server::{AttentionOperands, Batch, BlockArg, BufferId, RowsAttention};
+use crate::server::{AttentionOperands, Batch, BlockArg, BufferId, IndexShape, RowsAttention};
 
 impl<T: Transport> TpEngine<T>
 where
@@ -70,7 +70,7 @@ where
         parts: [Part; 2],
         indices: BufferId,
         values: BlockArg,
-        column: bool,
+        at: IndexShape,
         into: Option<Repeats>,
     ) -> Result<Option<(BufferId, [usize; 2])>, TtError> {
         let Some(Placed::Parts(p)) = self.placed.get(&table).cloned() else {
@@ -91,11 +91,11 @@ where
                 };
                 let s = self.mesh.card(c);
                 if let Some(repeats) = into {
-                    s.scatter_rows_with(&part, &ti, block, column, repeats)
+                    s.scatter_rows_with(&part, &ti, block, at.is_column(), repeats)
                         .map_err(TtError::from)?;
                 } else {
                     let copy = s.copy(&part).map_err(TtError::from)?;
-                    if let Err(e) = s.scatter_rows_into_block(&copy, &ti, block, column) {
+                    if let Err(e) = s.scatter_rows_into_block(&copy, &ti, block, at.is_column()) {
                         let _ = s.free(copy);
                         return Err(e.into());
                     }

@@ -3,8 +3,8 @@
 use crate::error::TtError;
 use crate::server::engine::AttentionOps;
 use crate::server::{
-    AttentionOperands, BoundedAttention, BoundedSegment, BufferId, DeltaJobs, NextState,
-    OnlineAttention, PartialsAttention, PartialsOperands, RowsAttention,
+    AttentionOperands, BoundedAttention, BoundedSegment, BufferId, DeltaJobs, OnlineAttention,
+    PartialsAttention, PartialsOperands, RowsAttention, Update,
 };
 use crate::tp::{Placed, TpEngine};
 use tt_device::Transport;
@@ -17,41 +17,41 @@ where
     fn delta_blocks(
         &mut self,
         operands: [BufferId; 8],
-        next: NextState,
+        update: Update,
         jobs: &DeltaJobs<tt_kernels::delta_blocks::Item>,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         // Replicated, as the delta rule's token op: each card its own copy of every head.
-        self.state_written(operands[0], next, "a delta rule")?;
+        self.state_written(operands[0], update, "a delta rule")?;
         let (how, budget) = ((self.route, self.fidelity).into(), self.budget);
         let made = self.each("delta_blocks", |bf, s, m| {
-            bf.delta_blocks(s, m.each(operands)?, next, jobs, how, budget)
+            bf.delta_blocks(s, m.each(operands)?, update, jobs, how, budget)
         })?;
         self.rule_made(made)
     }
     fn delta_blocks_raw(
         &mut self,
         operands: [BufferId; 6],
-        next: NextState,
+        update: Update,
         dims: [usize; 4],
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
-        self.state_written(operands[0], next, "a raw delta rule")?;
+        self.state_written(operands[0], update, "a raw delta rule")?;
         let (how, budget) = ((self.route, self.fidelity).into(), self.budget);
         let made = self.each("delta_blocks_raw", |bf, s, m| {
-            bf.delta_blocks_raw(s, m.each(operands)?, next, dims, how, budget)
+            bf.delta_blocks_raw(s, m.each(operands)?, update, dims, how, budget)
         })?;
         self.rule_made(made)
     }
     fn delta_rule(
         &mut self,
         operands: [BufferId; 6],
-        next: NextState,
+        update: Update,
         jobs: &DeltaJobs<tt_kernels::delta_rule::Item>,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         // Replicated, as the recurrent layers are: each card its own copy of every head.
-        self.state_written(operands[0], next, "a delta rule")?;
+        self.state_written(operands[0], update, "a delta rule")?;
         let (how, budget) = ((self.route, self.fidelity).into(), self.budget);
         let made = self.each("delta_rule", |bf, s, m| {
-            bf.delta_rule(s, m.each(operands)?, next, jobs, how, budget)
+            bf.delta_rule(s, m.each(operands)?, update, jobs, how, budget)
         })?;
         self.rule_made(made)
     }
@@ -122,9 +122,9 @@ where
     Session<T>: Send,
 {
     /// A state that `rule` writes over must be replicated; one placed in parts is refused.
-    fn state_written(&self, state: BufferId, next: NextState, rule: &str) -> Result<(), TtError> {
-        match (next, self.placed.get(&state)) {
-            (NextState::Fresh, _) | (_, Some(Placed::Rep(_))) => Ok(()),
+    fn state_written(&self, state: BufferId, update: Update, rule: &str) -> Result<(), TtError> {
+        match (update, self.placed.get(&state)) {
+            (Update::Fresh, _) | (_, Some(Placed::Rep(_))) => Ok(()),
             _ => Err(TtError::unsupported(format!(
                 "tensor parallelism: {rule}'s state written in place that is not replicated"
             ))),

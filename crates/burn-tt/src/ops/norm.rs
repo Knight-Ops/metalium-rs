@@ -4,6 +4,7 @@
 //! puts in a block of its own, so on `Tt` the product by `gamma` was an op after the norm. One op
 //! on a decode row here, bit for bit the composition `(x / sqrt(mean(x x) + eps)) * gamma`.
 
+use crate::server::Float;
 use burn_backend::DType;
 use burn_tensor::Tensor;
 
@@ -76,7 +77,7 @@ pub(crate) fn rms_norm_native_as(
         d.buffer.id,
         Some(g.buffer.id),
         eps,
-        out == DType::BF16,
+        Float::of(out),
     );
     NATIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     Some(device_result_shaped(
@@ -303,14 +304,8 @@ fn rms_norm_grouped_native(
     if [g.buffer.rows, g.buffer.cols] != [1, cols] || d.buffer.cols != cols || d.transposed {
         return Err("x or gamma is not stored as rows of the tensor's own width".into());
     }
-    let (id, dims) = crate::server::rms_norm_grouped(
-        x.device,
-        d.buffer.id,
-        Some(g.buffer.id),
-        group,
-        eps,
-        false,
-    );
+    let (id, dims) =
+        crate::server::rms_norm_grouped(x.device, d.buffer.id, Some(g.buffer.id), group, eps);
     GROUPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     Ok(device_result_shaped(
         x.device,

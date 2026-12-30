@@ -2,7 +2,7 @@
 
 use crate::error::TtError;
 use crate::server::engine::CacheOps;
-use crate::server::{BufferId, DramBuffers};
+use crate::server::{BufferId, DramBuffers, Update};
 use crate::tp::run::Map;
 use crate::tp::TpEngine;
 use tt_device::Transport;
@@ -53,16 +53,12 @@ where
         buffers: [BufferId; 3],
         heads: &[[usize; 2]],
         d: usize,
-        into: bool,
+        update: Update,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let mut write = |bf: &mut DramBuffers, s: &mut Session<T>, m: &Map<'_>| {
-            let mut b = buffers;
-            for x in &mut b {
-                *x = m.id(*x)?;
-            }
-            bf.write_blocks(s, b, heads, d, into)
+            bf.write_blocks(s, m.each(buffers)?, heads, d, update)
         };
-        if into {
+        if update == Update::InPlace {
             let [(_, dims), _] = self.each("a cache's write", &mut write)?;
             return Ok((buffers[0], dims));
         }

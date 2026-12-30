@@ -10,9 +10,9 @@ use crate::server::engine::{
 use crate::server::Engine;
 use crate::server::{
     AttentionOperands, Batch, BlockArg, BoundedAttention, BoundedSegment, BufferId, CardEngine,
-    DeltaJobs, DramBuffers, EngineSnapshot, EngineTrace, GenericTraceRun, InputPayload, MatmulArg,
-    NextState, OnlineAttention, OutputKind, PartialsAttention, PartialsOperands, RowGroup,
-    RowsAttention, SessionSlot, TraceRun,
+    DeltaJobs, DramBuffers, EngineSnapshot, EngineTrace, Float, GenericTraceRun, HalfCast,
+    InputPayload, MatmulArg, OnlineAttention, OutputKind, PartialsAttention, PartialsOperands,
+    Rounding, RowGroup, RowsAttention, SessionSlot, TraceRun, Update,
 };
 use crate::MatmulMode;
 use std::ops::DerefMut;
@@ -111,10 +111,9 @@ where
     fn cast_bf16_storage(
         &mut self,
         id: BufferId,
-        store: bool,
+        how: HalfCast,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.buffers
-            .cast_bf16_storage(&mut *self.session, id, store)
+        self.buffers.cast_bf16_storage(&mut *self.session, id, how)
     }
     fn place_split(
         &mut self,
@@ -242,32 +241,32 @@ where
     fn delta_rule(
         &mut self,
         operands: [BufferId; 6],
-        next: NextState,
+        update: Update,
         jobs: &DeltaJobs<tt_kernels::delta_rule::Item>,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         let how = (self.route, self.fidelity).into();
         self.buffers
-            .delta_rule(&mut *self.session, operands, next, jobs, how, self.budget)
+            .delta_rule(&mut *self.session, operands, update, jobs, how, self.budget)
     }
     fn delta_blocks(
         &mut self,
         operands: [BufferId; 8],
-        next: NextState,
+        update: Update,
         jobs: &DeltaJobs<tt_kernels::delta_blocks::Item>,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         let how = (self.route, self.fidelity).into();
         self.buffers
-            .delta_blocks(&mut *self.session, operands, next, jobs, how, self.budget)
+            .delta_blocks(&mut *self.session, operands, update, jobs, how, self.budget)
     }
     fn delta_blocks_raw(
         &mut self,
         operands: [BufferId; 6],
-        next: NextState,
+        update: Update,
         dims: [usize; 4],
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         let how = (self.route, self.fidelity).into();
         self.buffers
-            .delta_blocks_raw(&mut *self.session, operands, next, dims, how, self.budget)
+            .delta_blocks_raw(&mut *self.session, operands, update, dims, how, self.budget)
     }
     fn attention_rows(
         &mut self,
@@ -317,10 +316,10 @@ where
         a: BufferId,
         gamma: Option<BufferId>,
         eps: f32,
-        bf16: bool,
+        out: Float,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
-        let out = if bf16 { Elem::BF16 } else { Elem::F32 };
+        let out = out.elem();
         bufs.rms_norm_as(&mut *self.session, a, gamma, eps, out)
     }
     fn eltwise_op_as(
@@ -329,10 +328,10 @@ where
         a: BufferId,
         b: Option<BufferId>,
         c: Option<BufferId>,
-        bf16: bool,
+        round: Rounding,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers
-            .eltwise_op_as(&mut *self.session, op, a, b, c, bf16.then_some(Elem::BF16))
+            .eltwise_op_as(&mut *self.session, op, a, b, c, round.elem())
     }
     fn eltwise_blocks_as(
         &mut self,
@@ -340,10 +339,10 @@ where
         a: BlockArg,
         b: Option<BlockArg>,
         c: Option<BlockArg>,
-        bf16: bool,
+        round: Rounding,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers
-            .eltwise_blocks_as(&mut *self.session, op, a, b, c, bf16.then_some(Elem::BF16))
+            .eltwise_blocks_as(&mut *self.session, op, a, b, c, round.elem())
     }
 }
 
@@ -452,10 +451,10 @@ where
         kind: SfpuOp,
         a: BlockArg,
         n: (BufferId, usize),
-        bf16: bool,
+        round: Rounding,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers
-            .eltwise_with_number(&mut *self.session, kind, a, n, bf16)
+            .eltwise_with_number(&mut *self.session, kind, a, n, round)
     }
     fn run_generic_trace(
         &mut self,

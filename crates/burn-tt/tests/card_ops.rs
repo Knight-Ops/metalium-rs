@@ -18,10 +18,10 @@ use burn_tensor::{Bool, Int, Tensor, TensorData};
 use burn_tt::engine::*;
 use burn_tt::{
     attach, with_numerics, AttentionOperands, BlockArg, BlockMove, BoundedAttention, BoundedBias,
-    BoundedKeys, BoundedSegment, BufferId, ConvEpilogue, DeltaJobs, DenseRows, Elem, GroupedFilter,
-    GroupedMoe, GroupedProduct, MatmulArg, NextState, NormBlocks, NormScale, Numerics,
-    OnlineAttention, PartialsAttention, PartialsOperands, RoutedProduct, RowsAttention, Tt,
-    TtBackend, TtDevice, TtError, WindowRows, Zeros,
+    BoundedKeys, BoundedSegment, BufferId, ConvEpilogue, DeltaJobs, DenseRows, Elem, Float,
+    GroupedFilter, GroupedMoe, GroupedProduct, IndexShape, MatmulArg, NormBlocks, NormScale,
+    Numerics, OnlineAttention, PartialsAttention, PartialsOperands, RoutedProduct, RowsAttention,
+    Tt, TtBackend, TtDevice, TtError, Update, WindowRows, Zeros,
 };
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::Fidelity;
@@ -107,16 +107,16 @@ impl BufferOps for Recorder {
         Ok(self.make("metadata", (v, dims, elem), dims)?.0)
     }
 
-    fn zeros_dram(&mut self, dims: [usize; 2], elem: Elem, bf16: bool) -> Made {
-        self.make("zeros_dram", (dims, elem, bf16), dims)
+    fn zeros_dram(&mut self, dims: [usize; 2], elem: Elem) -> Made {
+        self.make("zeros_dram", (dims, elem), dims)
     }
 
-    fn cast_float(&mut self, a: BufferId, bf16: bool) -> Made {
-        self.make("cast_float", (a, bf16), self.dims[&a])
+    fn cast_float(&mut self, a: BufferId, to: Float) -> Made {
+        self.make("cast_float", (a, to), self.dims[&a])
     }
 
-    fn cast_block(&mut self, a: BlockArg, bf16: bool) -> Made {
-        self.make("cast_block", (a, bf16), a.dims)
+    fn cast_block(&mut self, a: BlockArg, to: Float) -> Made {
+        self.make("cast_block", (a, to), a.dims)
     }
 }
 
@@ -173,8 +173,8 @@ impl RowOps for Recorder {
 }
 
 impl RowWriteOps for Recorder {
-    fn scatter_rows(&mut self, t: BufferId, ids: BufferId, v: BufferId, column: bool) -> Made {
-        self.make("scatter_rows", (t, ids, v, column), self.dims[&t])
+    fn scatter_rows(&mut self, t: BufferId, ids: BufferId, v: BufferId, at: IndexShape) -> Made {
+        self.make("scatter_rows", (t, ids, v, at), self.dims[&t])
     }
 
     fn scatter_rows_into(
@@ -182,10 +182,10 @@ impl RowWriteOps for Recorder {
         t: BufferId,
         ids: BufferId,
         v: BlockArg,
-        column: bool,
+        at: IndexShape,
         repeats: tt_kernels::index::Repeats,
     ) -> Result<(), TtError> {
-        self.note("scatter_rows_into", (t, ids, v, column, repeats));
+        self.note("scatter_rows_into", (t, ids, v, at, repeats));
         Ok(())
     }
 }
@@ -221,9 +221,9 @@ impl EltwiseOps for Recorder {
         cos: BlockArg,
         sin: BlockArg,
         head: usize,
-        bf16: bool,
+        out: Float,
     ) -> Made {
-        self.make("rope_blocks", (x, cos, sin, head, bf16), x.dims)
+        self.make("rope_blocks", (x, cos, sin, head, out), x.dims)
     }
 }
 
@@ -272,9 +272,8 @@ impl ReduceOps for Recorder {
         gamma: Option<BufferId>,
         group: usize,
         eps: f32,
-        bf16: bool,
     ) -> Made {
-        let args = (a, gamma, group, eps, bf16);
+        let args = (a, gamma, group, eps);
         self.make("rms_norm_grouped", args, self.dims[&a])
     }
 
@@ -336,26 +335,26 @@ impl AttentionOps for Recorder {
     fn delta_rule(
         &mut self,
         x: [BufferId; 6],
-        next: NextState,
+        update: Update,
         jobs: &DeltaJobs<tt_kernels::delta_rule::Item>,
     ) -> Made2 {
         let made = [jobs.out, self.dims[&x[0]]];
-        self.makes("delta_rule", (x, next, jobs), &made)
+        self.makes("delta_rule", (x, update, jobs), &made)
     }
 
     fn delta_blocks(
         &mut self,
         x: [BufferId; 8],
-        next: NextState,
+        update: Update,
         jobs: &DeltaJobs<tt_kernels::delta_blocks::Item>,
     ) -> Made2 {
         let made = [jobs.out, self.dims[&x[0]]];
-        self.makes("delta_blocks", (x, next, jobs), &made)
+        self.makes("delta_blocks", (x, update, jobs), &made)
     }
 
-    fn delta_blocks_raw(&mut self, x: [BufferId; 6], next: NextState, dims: [usize; 4]) -> Made2 {
+    fn delta_blocks_raw(&mut self, x: [BufferId; 6], update: Update, dims: [usize; 4]) -> Made2 {
         let made = [self.dims[&x[3]], self.dims[&x[0]]];
-        self.makes("delta_blocks_raw", (x, next, dims), &made)
+        self.makes("delta_blocks_raw", (x, update, dims), &made)
     }
 
     fn attention_rows(
@@ -404,9 +403,9 @@ impl CacheOps for Recorder {
         x: [BufferId; 3],
         heads: &[[usize; 2]],
         d: usize,
-        into: bool,
+        update: Update,
     ) -> Made {
-        self.make("write_blocks", (x, heads, d, into), self.dims[&x[0]])
+        self.make("write_blocks", (x, heads, d, update), self.dims[&x[0]])
     }
 
     fn take_blocks(&mut self, cache: BufferId, ids: BufferId, d: usize) -> Made {

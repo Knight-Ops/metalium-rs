@@ -30,10 +30,10 @@ mod serve;
 
 pub use args::{
     one_card_unused, AttentionOperands, Batch, BlockArg, BoundedAttention, BoundedSegment,
-    DeltaJobs, GenericTraceRun, GroupedFilter, GroupedMoe, GroupedProduct, InputPayload, MatmulArg,
-    NextState, NormBlocks, OnlineAttention, OutputKind, OutputPayload, PartialsAttention,
-    PartialsOperands, PowArg, RoutedProduct, RowGroup, RowsAttention, SortedBuffers, TraceRun,
-    Zeros,
+    DeltaJobs, Float, GenericTraceRun, GroupedFilter, GroupedMoe, GroupedProduct, HalfCast,
+    IndexShape, InputPayload, MatmulArg, NormBlocks, OnlineAttention, OutputKind, OutputPayload,
+    PartialsAttention, PartialsOperands, PowArg, Rounding, RoutedProduct, RowGroup, RowsAttention,
+    SortedBuffers, TraceRun, Update, Zeros,
 };
 pub use attachments::{attach, attach_together, AttachGuard};
 pub use buffers::{DramBuffers, EngineSnapshot};

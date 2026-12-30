@@ -3,7 +3,7 @@
 use crate::server::ids::dims_of;
 use crate::server::note;
 use crate::server::queue::submit;
-use crate::server::{BlockArg, BufferName, PowArg};
+use crate::server::{BlockArg, BufferName, Float, PowArg, Rounding};
 use crate::TtDevice;
 
 /// Element-wise on the device -- the whole op, both scalars, and a ternary
@@ -15,10 +15,10 @@ pub(crate) fn eltwise_op(
     b: Option<BufferName>,
     c: Option<BufferName>,
 ) -> (BufferName, [usize; 2]) {
-    eltwise_op_as(device, op, a, b, c, false)
+    eltwise_op_as(device, op, a, b, c, Rounding::None)
 }
 
-/// [`eltwise_op`], its F32 result rounded once to BF16 on the card where `bf16`
+/// [`eltwise_op`], its F32 result rounded once to BF16 on the card as `round` says
 /// (`RoundedOps::eltwise_op_as`), without waiting.
 pub(crate) fn eltwise_op_as(
     device: TtDevice,
@@ -26,7 +26,7 @@ pub(crate) fn eltwise_op_as(
     a: BufferName,
     b: Option<BufferName>,
     c: Option<BufferName>,
-    bf16: bool,
+    round: Rounding,
 ) -> (BufferName, [usize; 2]) {
     let slot = note::slot(&op, b.is_none() && c.is_none());
     let dims = dims_of(a);
@@ -34,9 +34,9 @@ pub(crate) fn eltwise_op_as(
         "eltwise",
         device,
         dims,
-        move || match bf16 {
-            false => format!("element-wise {:#x}", op.kind),
-            true => format!("element-wise {:#x}, a BF16 result", op.kind),
+        move || match round {
+            Rounding::None => format!("element-wise {:#x}", op.kind),
+            Rounding::Bf16 => format!("element-wise {:#x}, a BF16 result", op.kind),
         },
         move |engine, ids| {
             if let Some((numbers, i)) = slot {
@@ -45,13 +45,13 @@ pub(crate) fn eltwise_op_as(
                     at: [0, 0],
                     dims,
                 };
-                return engine.eltwise_with_number(op.kind, a, (ids.get(numbers)?, i), bf16);
+                return engine.eltwise_with_number(op.kind, a, (ids.get(numbers)?, i), round);
             }
             let b = ids.optional(b)?;
             let c = ids.optional(c)?;
-            match bf16 {
-                false => engine.eltwise_op(op, ids.get(a)?, b, c),
-                true => engine.eltwise_op_as(op, ids.get(a)?, b, c, true),
+            match round {
+                Rounding::None => engine.eltwise_op(op, ids.get(a)?, b, c),
+                Rounding::Bf16 => engine.eltwise_op_as(op, ids.get(a)?, b, c, round),
             }
         },
     )
@@ -82,7 +82,7 @@ pub(crate) fn chain_op(
 }
 
 /// [`eltwise_op`] over blocks of resident buffers, without waiting: the
-/// result is `a`'s block's dims, its F32 result rounded once to BF16 on the card where `bf16`
+/// result is `a`'s block's dims, its F32 result rounded once to BF16 on the card as `round` says
 /// (`RoundedOps::eltwise_blocks_as`).
 pub(crate) fn eltwise_blocks_as(
     device: TtDevice,
@@ -90,16 +90,16 @@ pub(crate) fn eltwise_blocks_as(
     a: BlockArg<BufferName>,
     b: Option<BlockArg<BufferName>>,
     c: Option<BlockArg<BufferName>>,
-    bf16: bool,
+    round: Rounding,
 ) -> (BufferName, [usize; 2]) {
     let slot = note::slot(&op, b.is_none() && c.is_none());
     submit(
         "eltwise",
         device,
         a.dims,
-        move || match bf16 {
-            false => format!("element-wise {:#x} on blocks", op.kind),
-            true => format!("element-wise {:#x} on blocks, a BF16 result", op.kind),
+        move || match round {
+            Rounding::None => format!("element-wise {:#x} on blocks", op.kind),
+            Rounding::Bf16 => format!("element-wise {:#x} on blocks, a BF16 result", op.kind),
         },
         move |engine, ids| {
             if let Some((numbers, i)) = slot {
@@ -107,14 +107,14 @@ pub(crate) fn eltwise_blocks_as(
                     op.kind,
                     ids.block(a)?,
                     (ids.get(numbers)?, i),
-                    bf16,
+                    round,
                 );
             }
             let block = |of: Option<_>| of.map(|of| ids.block(of)).transpose();
             let (b, c) = (block(b)?, block(c)?);
-            match bf16 {
-                false => engine.eltwise_blocks(op, ids.block(a)?, b, c),
-                true => engine.eltwise_blocks_as(op, ids.block(a)?, b, c, true),
+            match round {
+                Rounding::None => engine.eltwise_blocks(op, ids.block(a)?, b, c),
+                Rounding::Bf16 => engine.eltwise_blocks_as(op, ids.block(a)?, b, c, round),
             }
         },
     )
@@ -127,7 +127,7 @@ pub(crate) fn rope_blocks(
     cos: BlockArg<BufferName>,
     sin: BlockArg<BufferName>,
     head: usize,
-    bf16: bool,
+    out: Float,
 ) -> (BufferName, [usize; 2]) {
     submit(
         "rope",
@@ -135,7 +135,7 @@ pub(crate) fn rope_blocks(
         x.dims,
         move || format!("rope, heads of {head}"),
         move |engine, ids| {
-            engine.rope_blocks(ids.block(x)?, ids.block(cos)?, ids.block(sin)?, head, bf16)
+            engine.rope_blocks(ids.block(x)?, ids.block(cos)?, ids.block(sin)?, head, out)
         },
     )
 }

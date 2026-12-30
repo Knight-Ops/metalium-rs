@@ -8,7 +8,7 @@ use crate::server::engine::{BufferOps, PlacementOps};
 use crate::server::ids::forget;
 use crate::server::note;
 use crate::server::queue::{send_free, submit, try_run};
-use crate::server::{BlockArg, BufferName};
+use crate::server::{BlockArg, BufferName, Float, HalfCast};
 use crate::TtDevice;
 use tt_kernels::tensor::Elem;
 
@@ -31,14 +31,14 @@ pub(crate) fn cast_f16(
     device: TtDevice,
     id: BufferName,
     dims: [usize; 2],
-    to_f16: bool,
+    how: HalfCast,
 ) -> (BufferName, [usize; 2]) {
     submit(
         "cast_f16",
         device,
         dims,
         || "native FP16 storage conversion".into(),
-        move |engine, ids| engine.cast_f16(ids.get(id)?, to_f16),
+        move |engine, ids| engine.cast_f16(ids.get(id)?, how),
     )
 }
 
@@ -252,14 +252,14 @@ pub(crate) fn cast_float(
     device: TtDevice,
     id: BufferName,
     dims: [usize; 2],
-    bf16: bool,
+    to: Float,
 ) -> (BufferName, [usize; 2]) {
     submit(
         "cast_float",
         device,
         dims,
         || "native floating-point storage conversion".into(),
-        move |engine, ids| engine.cast_float(ids.get(id)?, bf16),
+        move |engine, ids| engine.cast_float(ids.get(id)?, to),
     )
 }
 
@@ -267,14 +267,14 @@ pub(crate) fn cast_float(
 pub(crate) fn cast_block(
     device: TtDevice,
     a: BlockArg<BufferName>,
-    bf16: bool,
+    to: Float,
 ) -> (BufferName, [usize; 2]) {
     submit(
         "cast_float",
         device,
         a.dims,
         || "native floating-point conversion of a block".into(),
-        move |engine, ids| engine.cast_block(ids.block(a)?, bf16),
+        move |engine, ids| engine.cast_block(ids.block(a)?, to),
     )
 }
 
@@ -298,14 +298,14 @@ pub(crate) fn cast_bf16_storage(
     device: TtDevice,
     id: BufferName,
     dims: [usize; 2],
-    store: bool,
+    how: HalfCast,
 ) -> (BufferName, [usize; 2]) {
     submit(
         "cast_bf16_storage",
         device,
         dims,
-        move || format!("BF16 storage, store {store}"),
-        move |engine, ids| engine.cast_bf16_storage(ids.get(id)?, store),
+        move || format!("BF16 storage, {how:?}"),
+        move |engine, ids| engine.cast_bf16_storage(ids.get(id)?, how),
     )
 }
 
@@ -389,18 +389,13 @@ pub(crate) fn free(device: TtDevice, id: BufferName) {
     send_free(device, id);
 }
 
-pub(crate) fn zeros(
-    device: TtDevice,
-    dims: [usize; 2],
-    elem: Elem,
-    bf16: bool,
-) -> (BufferName, [usize; 2]) {
+pub(crate) fn zeros(device: TtDevice, dims: [usize; 2], elem: Elem) -> (BufferName, [usize; 2]) {
     submit(
         "zeros",
         device,
         dims,
         || "native initialization".into(),
-        move |engine, _| engine.zeros_dram(dims, elem, bf16),
+        move |engine, _| engine.zeros_dram(dims, elem),
     )
 }
 
@@ -462,11 +457,21 @@ mod tests {
         })
         .unwrap();
         // An op on a buffer this attachment never made fails, asynchronously.
-        let (broken, _) = cast_float(device, BufferName::of_number(999_999_999), [1, 1], true);
+        let (broken, _) = cast_float(
+            device,
+            BufferName::of_number(999_999_999),
+            [1, 1],
+            Float::Bf16,
+        );
         let read = try_download_bf16(device, broken, 1, 1).unwrap_err();
         assert!(read.to_string().contains("outlived"), "{read}");
         // Another buffer's read is refused by the failure, not by itself.
-        let (other, _) = cast_float(device, BufferName::of_number(999_999_998), [1, 1], true);
+        let (other, _) = cast_float(
+            device,
+            BufferName::of_number(999_999_998),
+            [1, 1],
+            Float::Bf16,
+        );
         let err = try_download_bf16(device, other, 1, 1).unwrap_err();
         assert!(matches!(err.root(), TtError::StaleTensor { .. }), "{err:?}");
         drop(guard);

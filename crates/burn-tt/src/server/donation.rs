@@ -9,7 +9,7 @@ use crate::server::attachments::locked;
 use crate::server::engine::{CacheOps, RowWriteOps, StateOps};
 use crate::server::ids::Ids;
 use crate::server::queue::run;
-use crate::server::{BlockArg, BufferName, Engine};
+use crate::server::{BlockArg, BufferName, Engine, IndexShape, Update};
 use crate::TtDevice;
 use tt_kernels::index::Repeats;
 
@@ -94,7 +94,13 @@ pub(crate) fn write_state_rows(
     run(device, move |engine, ids| {
         ids.healthy()?;
         let (table, indices, values) = (ids.get(table)?, ids.get(indices)?, ids.block(values)?);
-        engine.scatter_rows_into(table, indices, values, true, Repeats::LastWins)
+        engine.scatter_rows_into(
+            table,
+            indices,
+            values,
+            IndexShape::Column,
+            Repeats::LastWins,
+        )
     })
 }
 
@@ -107,11 +113,10 @@ pub(crate) fn scatter_rows_into(
     table: BufferName,
     indices: BufferName,
     values: BlockArg<BufferName>,
-    column: bool,
+    at: IndexShape,
     repeats: Repeats,
 ) -> Result<u64, TtError> {
-    // `None` for the column flag: the values' rows are one row's segments.
-    write_rows_in_place(device, table, indices, values, Some((column, repeats)))
+    write_rows_in_place(device, table, indices, values, Some((at, repeats)))
 }
 
 /// [`RowWriteOps::scatter_row_segments_into`] into `table`, a state of the open capture, in place,
@@ -157,19 +162,19 @@ fn write_state(
     Ok(next_generation(state))
 }
 
+/// `values` written into `table` in place: a row at each of `indices`, or, without `whole`, the
+/// segments of one row.
 fn write_rows_in_place(
     device: TtDevice,
     table: BufferName,
     indices: BufferName,
     values: BlockArg<BufferName>,
-    column: Option<(bool, Repeats)>,
+    whole: Option<(IndexShape, Repeats)>,
 ) -> Result<u64, TtError> {
     write_state(device, table, move |engine, ids| {
         let (table, indices, values) = (ids.get(table)?, ids.get(indices)?, ids.block(values)?);
-        match column {
-            Some((column, repeats)) => {
-                engine.scatter_rows_into(table, indices, values, column, repeats)
-            }
+        match whole {
+            Some((at, repeats)) => engine.scatter_rows_into(table, indices, values, at, repeats),
             None => engine.scatter_row_segments_into(table, indices, values),
         }
     })
@@ -185,7 +190,7 @@ pub(crate) fn write_blocks_into(
 ) -> Result<u64, TtError> {
     write_state(device, buffers[0], move |engine, ids| {
         engine
-            .write_blocks(ids.each(buffers)?, &heads, d, true)
+            .write_blocks(ids.each(buffers)?, &heads, d, Update::InPlace)
             .map(|_| ())
     })
 }

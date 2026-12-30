@@ -3,29 +3,29 @@
 use crate::error::TtError;
 use crate::server::{
     unsupported, AttentionOperands, BoundedAttention, BoundedSegment, BufferId, DeltaJobs,
-    NextState, OnlineAttention, PartialsAttention, PartialsOperands, RowsAttention,
+    OnlineAttention, PartialsAttention, PartialsOperands, RowsAttention, Update,
 };
 
 /// Attention and the Gated DeltaNet's delta rule, each as one op.
 pub trait AttentionOps {
     /// The Gated DeltaNet's delta rule for one token, as one op (`Session::delta_rule_with`):
-    /// `[s, q, k, v, decay, beta]`. The heads' output rows first; then, where `next` is
-    /// [`NextState::Fresh`], the new state.
+    /// `[s, q, k, v, decay, beta]`. The heads' output rows first; then, where `update` is
+    /// [`Update::Fresh`], the new state.
     fn delta_rule(
         &mut self,
         _operands: [BufferId; 6],
-        _next: NextState,
+        _update: Update,
         _jobs: &DeltaJobs<tt_kernels::delta_rule::Item>,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         Err(unsupported())
     }
     /// The chunkwise delta rule's in-order part, as one op (`Session::delta_blocks_with`):
-    /// `[s, w, u, qg, p, kdt, gamma, a]`. The blocks' outputs first; then, where `next` is
-    /// [`NextState::Fresh`], the new state.
+    /// `[s, w, u, qg, p, kdt, gamma, a]`. The blocks' outputs first; then, where `update` is
+    /// [`Update::Fresh`], the new state.
     fn delta_blocks(
         &mut self,
         _operands: [BufferId; 8],
-        _next: NextState,
+        _update: Update,
         _jobs: &DeltaJobs<tt_kernels::delta_blocks::Item>,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         Err(unsupported())
@@ -35,7 +35,7 @@ pub trait AttentionOps {
     fn delta_blocks_raw(
         &mut self,
         _operands: [BufferId; 6],
-        _next: NextState,
+        _update: Update,
         _dims: [usize; 4],
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         Err(unsupported())

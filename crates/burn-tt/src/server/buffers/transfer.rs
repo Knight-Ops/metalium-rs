@@ -3,7 +3,7 @@
 use crate::error::TtError;
 #[cfg(doc)]
 use crate::server::engine::BufferOps;
-use crate::server::{BlockArg, BufferId, DramBuffers};
+use crate::server::{BlockArg, BufferId, DramBuffers, Float, HalfCast};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::Elem;
 
@@ -36,16 +36,15 @@ impl DramBuffers {
         &mut self,
         s: &mut Session<T>,
         a: BlockArg,
-        bf16: bool,
+        to: Float,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let t = self.operand(a.id)?;
-        let to = if bf16 { Elem::BF16 } else { Elem::F32 };
         let block = tt_kernels::tensor::BlockOperand {
             tensor: &t,
             at: a.at,
             dims: a.dims,
         };
-        let made = s.cast_block(block, to).map_err(TtError::from)?;
+        let made = s.cast_block(block, to.elem()).map_err(TtError::from)?;
         Ok(self.insert_any(made))
     }
 
@@ -53,12 +52,12 @@ impl DramBuffers {
         &mut self,
         s: &mut Session<T>,
         id: BufferId,
-        bf16: bool,
+        to: Float,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        if let Some(r) = self.per_half(s, id, |b, s, i| b.cast_float(s, i, bf16)) {
+        if let Some(r) = self.per_half(s, id, |b, s, i| b.cast_float(s, i, to)) {
             return r;
         }
-        if bf16 {
+        if to == Float::Bf16 {
             let t = s.bf16_from_f32(self.get(id)?).map_err(TtError::from)?;
             Ok(self.insert_bf16(t))
         } else {
@@ -95,13 +94,13 @@ impl DramBuffers {
         &mut self,
         s: &mut Session<T>,
         id: BufferId,
-        store: bool,
+        how: HalfCast,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        if let Some(r) = self.per_half(s, id, |b, s, i| b.cast_bf16_storage(s, i, store)) {
+        if let Some(r) = self.per_half(s, id, |b, s, i| b.cast_bf16_storage(s, i, how)) {
             return r;
         }
         let t = self.get(id)?;
-        let out = if store {
+        let out = if how == HalfCast::Narrow {
             s.store_bf16(t)
         } else {
             s.widen_bf16(t)
@@ -225,9 +224,8 @@ impl DramBuffers {
         s: &mut Session<T>,
         dims: [usize; 2],
         elem: Elem,
-        bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        if bf16 {
+        if elem == Elem::BF16 {
             let out = s.zeros_bf16(dims).map_err(TtError::from)?;
             Ok(self.insert_bf16(out))
         } else {
@@ -278,10 +276,10 @@ impl DramBuffers {
         &mut self,
         s: &mut Session<T>,
         id: BufferId,
-        to_f16: bool,
+        how: HalfCast,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let error = |e: tt_kernels::tensor::TensorError| TtError::from(e);
-        if to_f16 {
+        if how == HalfCast::Narrow {
             let t = s.fp16_from_f32(self.get(id)?).map_err(error)?;
             Ok(self.insert_bf16(t.as_raw()))
         } else {

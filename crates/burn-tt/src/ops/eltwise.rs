@@ -2,6 +2,7 @@
 //! powers.
 
 use super::*;
+use crate::server::Rounding;
 use tt_kernels::sfpu::SfpuOp;
 
 /// `mask ? value : tensor` for the raw-word kinds: the three operands broadcast to one shape
@@ -210,9 +211,9 @@ pub(crate) fn device_op_as(
         }
     }
     let bf16 = operands().any(|t| t.dtype() == DType::BF16);
-    let rounded = match out {
-        None => false,
-        Some(DType::BF16) if !bf16 && sig.out == Elem::F32 => true,
+    let round = match out {
+        None => Rounding::None,
+        Some(DType::BF16) if !bf16 && sig.out == Elem::F32 => Rounding::Bf16,
         Some(_) => return None,
     };
     if bf16 {
@@ -247,7 +248,7 @@ pub(crate) fn device_op_as(
     if !crate::server::supports_dram(device) {
         return None;
     }
-    if let Some(t) = view_op(op, a, b, c, rounded) {
+    if let Some(t) = view_op(op, a, b, c, round) {
         return Some(t);
     }
     let (sa, sb) = (a.shape().to_vec(), b.map(|b| b.shape().to_vec()));
@@ -286,7 +287,7 @@ pub(crate) fn device_op_as(
     };
     // The input's own dtype where the element type is kept (a bool's store
     // among them), else the output's.
-    let dtype = if rounded {
+    let dtype = if round == Rounding::Bf16 {
         DType::BF16
     } else if output == input {
         a.dtype()
@@ -305,7 +306,7 @@ pub(crate) fn device_op_as(
         da.buffer.id,
         db.as_ref().map(|d| d.buffer.id),
         dc.as_ref().map(|d| d.buffer.id),
-        rounded,
+        round,
     );
     Some(device_result_shaped(device, id, dims, a.shape(), dtype))
 }
@@ -450,7 +451,7 @@ fn view_op(
     a: &TtTensor,
     b: Option<&TtTensor>,
     c: Option<&TtTensor>,
-    rounded: bool,
+    round: Rounding,
 ) -> Option<TtTensor> {
     use crate::server::{BlockArg, BufferName};
     use tt_kernels::kind as k;
@@ -591,14 +592,7 @@ fn view_op(
     let _held = (&da.2, db.as_ref().map(|d| &d.2), dc.as_ref().map(|d| &d.2));
     let (da, db, dc) = (da.0, db.as_ref().map(|d| d.0), dc.as_ref().map(|d| d.0));
     let (id, dims) = if all_whole {
-        crate::server::eltwise_op_as(
-            device,
-            op,
-            da.id,
-            db.map(|d| d.id),
-            dc.map(|d| d.id),
-            rounded,
-        )
+        crate::server::eltwise_op_as(device, op, da.id, db.map(|d| d.id), dc.map(|d| d.id), round)
     } else if kind.divides()
         || matches!(
             crate::server::elementwise_mode(device),
@@ -607,10 +601,10 @@ fn view_op(
     {
         return None;
     } else {
-        crate::server::eltwise_blocks_as(device, op, da, db, dc, rounded)
+        crate::server::eltwise_blocks_as(device, op, da, db, dc, round)
     };
     let sig = kind.sig();
-    let dtype = if rounded {
+    let dtype = if round == Rounding::Bf16 {
         DType::BF16
     } else if sig.out == sig.inputs[0] {
         a.dtype()

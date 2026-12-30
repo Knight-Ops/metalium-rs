@@ -109,19 +109,3 @@ pub struct DeltaJobs<Item> {
     /// A head's state, `[kd, vd]`.
     pub dims: [usize; 2],
 }
-
-/// Where a delta rule leaves the state after it.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum NextState {
-    /// In a buffer of its own, returned after the outputs.
-    Fresh,
-    /// Over the state it read.
-    InPlace,
-}
-
-impl NextState {
-    /// `state` where it is the one written over.
-    pub(crate) fn over<T>(self, state: T) -> Option<T> {
-        (self == NextState::InPlace).then_some(state)
-    }
-}

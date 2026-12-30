@@ -43,6 +43,7 @@
 
 use super::card_op::{card_op_always, float, int, on_card};
 use super::*;
+use crate::server::IndexShape;
 use burn_backend::tensor::IndexingUpdateOp;
 use burn_backend::Backend;
 use burn_tensor::{Int, Tensor};
@@ -455,27 +456,30 @@ fn scatter_rows_native(
     repeats: Repeats,
 ) -> Option<TtTensor> {
     let device = data.device;
-    let (index, column) = if nd.k == 1 {
-        (restack(indices, vec![nd.n, 1]), true)
+    let (index, at) = if nd.k == 1 {
+        (restack(indices, vec![nd.n, 1]), IndexShape::Column)
     } else {
-        (nd_flat_rows(data, indices, nd), false)
+        (nd_flat_rows(data, indices, nd), IndexShape::Row)
     };
     // An `[n, 1]` column that is a `[1, n]` buffer read transposed (a `[n]` index reshaped, as a
     // cache write's rows are) is read as the row it is: the record takes either, so no copy.
-    let (i, column) = match index.dram() {
-        Some(d) if column && d.transposed && [d.buffer.rows, d.buffer.cols] == [1, nd.n] => (
-            crate::tensor::DramRef::of(d.buffer.clone(), false, d.generation),
-            false,
-        ),
-        _ => (plain_dram(&index), column),
+    let (i, at) = match index.dram() {
+        Some(d)
+            if at.is_column() && d.transposed && [d.buffer.rows, d.buffer.cols] == [1, nd.n] =>
+        {
+            (
+                crate::tensor::DramRef::of(d.buffer.clone(), false, d.generation),
+                IndexShape::Row,
+            )
+        }
+        _ => (plain_dram(&index), at),
     };
     let t = plain_dram(table);
     let words = |d: &crate::tensor::DramRef| d.buffer.storage == crate::storage::StorageFormat::F32;
-    let index_dims = if column { [nd.n, 1] } else { [1, nd.n] };
     if !words(&t)
         || !words(&i)
         || [t.buffer.rows, t.buffer.cols] != [nd.rows, nd.rest]
-        || [i.buffer.rows, i.buffer.cols] != index_dims
+        || [i.buffer.rows, i.buffer.cols] != at.dims(nd.n)
     {
         return None;
     }
@@ -518,9 +522,9 @@ fn scatter_rows_native(
         && t.buffer.parent.is_none()
         && crate::server::donated_since(t.buffer.id).is_some()
     {
-        let [table, at] = [t.buffer.id, i.buffer.id];
+        let [table, numbers] = [t.buffer.id, i.buffer.id];
         let generation =
-            crate::server::scatter_rows_into(device, table, at, values, column, repeats)
+            crate::server::scatter_rows_into(device, table, numbers, values, at, repeats)
                 .unwrap_or_else(|e| crate::unsupported::fail("scatter_nd", e));
         return Some(TtTensor::on_device(
             crate::tensor::DramRef::of(t.buffer.clone(), false, generation),
@@ -534,7 +538,7 @@ fn scatter_rows_native(
         t.buffer.id,
         i.buffer.id,
         v.buffer.id,
-        column,
+        at,
         [nd.rows, nd.rest],
     );
     Some(device_result_shaped(

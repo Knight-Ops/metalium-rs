@@ -8,8 +8,8 @@
 use burn_tt::engine::*;
 use burn_tt::{
     AttentionOperands, BlockArg, BoundedAttention, DeltaJobs, Elem, ElementwiseMode, EngineTrace,
-    Fidelity, MatmulMode, MeshEngine, NextState, OnlineAttention, PartialsAttention,
-    PartialsOperands, RowsAttention, SrcRoute, TtError,
+    Fidelity, Float, HalfCast, MatmulMode, MeshEngine, OnlineAttention, PartialsAttention,
+    PartialsOperands, Rounding, RowsAttention, SrcRoute, TtError, Update,
 };
 use tt_dummy::{fixture::DEV_FIXTURE, DummyTransport, Fixture};
 use tt_isa::eth::Ethernet;
@@ -62,15 +62,15 @@ fn a_mesh_refuses_what_only_a_card_does() {
     let mut mesh = mesh();
     let refused = calls! {
         cast_bfp(0, None);
-        cast_bf16_storage(0, true);
+        cast_bf16_storage(0, HalfCast::Narrow);
         matmul_dram_at(0.into(), 0.into(), Fidelity::Lo);
         matmul_dram_batched_at(0, 0, &[], [32, 32, 32], Fidelity::Lo);
         matmul_dram_batched_layout(
             0, 0, &[], [32, 32, 32], BatchedLayout { lhs_padded: false, stacked: true }
         );
-        delta_rule([0; 6], NextState::Fresh, &DeltaJobs { items: vec![], out: [32, 32], dims: [32, 32] });
-        delta_blocks([0; 8], NextState::Fresh, &DeltaJobs { items: vec![], out: [32, 32], dims: [32, 32] });
-        delta_blocks_raw([0; 6], NextState::Fresh, [32; 4]);
+        delta_rule([0; 6], Update::Fresh, &DeltaJobs { items: vec![], out: [32, 32], dims: [32, 32] });
+        delta_blocks([0; 8], Update::Fresh, &DeltaJobs { items: vec![], out: [32, 32], dims: [32, 32] });
+        delta_blocks_raw([0; 6], Update::Fresh, [32; 4]);
         attention_rows(OPERANDS, None, &RowsAttention {
             items: vec![],
             place: Placement { q_step: [0, 0], o_step: [0, 0], out: [32, 32] },
@@ -164,11 +164,11 @@ fn a_mesh_answers_the_rest_without_its_first_card() {
         scalar: 2.0,
         scalar2: 0.0,
     };
-    for bf16 in [false, true] {
+    for (out, round) in [(Float::F32, Rounding::None), (Float::Bf16, Rounding::Bf16)] {
         let made = [
-            e.rms_norm_as(a, None, 1e-6, bf16),
-            e.eltwise_op_as(double, a, None, None, bf16),
-            e.eltwise_blocks_as(double, block, None, None, bf16),
+            e.rms_norm_as(a, None, 1e-6, out),
+            e.eltwise_op_as(double, a, None, None, round),
+            e.eltwise_blocks_as(double, block, None, None, round),
         ];
         for made in made {
             let (made, dims) = made.expect("composed of the op and a cast");

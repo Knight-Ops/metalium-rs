@@ -2,7 +2,7 @@
 
 use crate::error::TtError;
 use crate::server::engine::{BufferOps, PlacementOps};
-use crate::server::{unsupported, BufferId, MatmulArg};
+use crate::server::{unsupported, BufferId, Float, MatmulArg};
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::BatchedLayout;
 use tt_kernels::tensor::{Block, Elem};
@@ -33,7 +33,7 @@ pub trait MatmulOps: BufferOps + PlacementOps {
         let out = match out {
             Elem::F32 => return Ok((c, dims)),
             Elem::BFP8 => self.cast_bfp(c, Some(tt_kernels::bfp::BfpFormat::Bfp8)),
-            _ => self.cast_float(c, true),
+            _ => self.cast_float(c, Float::Bf16),
         };
         self.free(c);
         out

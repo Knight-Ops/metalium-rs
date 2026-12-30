@@ -1,13 +1,15 @@
 //! What the ops of an [`Engine`] take and return beside buffers.
 
 mod attention;
+mod choices;
 mod moe;
 
 pub use attention::{
-    AttentionOperands, BoundedAttention, DeltaJobs, NextState, OnlineAttention, PartialsAttention,
+    AttentionOperands, BoundedAttention, DeltaJobs, OnlineAttention, PartialsAttention,
     PartialsOperands, RowsAttention,
 };
 
+pub use choices::{Float, HalfCast, IndexShape, Rounding, Update};
 pub use moe::{GroupedMoe, GroupedProduct, RoutedProduct};
 
 #[cfg(doc)]

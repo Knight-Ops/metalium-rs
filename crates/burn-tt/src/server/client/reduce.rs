@@ -2,7 +2,7 @@
 
 use crate::server::ids::dims_of;
 use crate::server::queue::{submit, submit_many, timed_run};
-use crate::server::{BufferName, NormBlocks, SortedBuffers};
+use crate::server::{BufferName, Float, NormBlocks, SortedBuffers};
 use crate::TtDevice;
 
 /// A sort of `a`'s planes on the device, without waiting: the keys'
@@ -210,31 +210,31 @@ pub(crate) fn rms_norm(
     gamma: Option<BufferName>,
     eps: f32,
 ) -> (BufferName, [usize; 2]) {
-    rms_norm_as(device, a, gamma, eps, false)
+    rms_norm_as(device, a, gamma, eps, Float::F32)
 }
 
-/// [`rms_norm`], its F32 result rounded once to BF16 on the card where `bf16`
+/// [`rms_norm`], its F32 result rounded once on the card where `out` is BF16
 /// (`RoundedOps::rms_norm_as`), without waiting.
 pub(crate) fn rms_norm_as(
     device: TtDevice,
     a: BufferName,
     gamma: Option<BufferName>,
     eps: f32,
-    bf16: bool,
+    out: Float,
 ) -> (BufferName, [usize; 2]) {
     submit(
         "rms_norm",
         device,
         dims_of(a),
-        move || format!("eps {eps:e}, scaled {}, BF16 {bf16}", gamma.is_some()),
+        move || format!("eps {eps:e}, scaled {}, {out:?}", gamma.is_some()),
         move |engine, ids| {
             let gamma = match gamma {
                 Some(g) => Some(ids.get(g)?),
                 None => None,
             };
-            match bf16 {
-                false => engine.rms_norm(ids.get(a)?, gamma, eps),
-                true => engine.rms_norm_as(ids.get(a)?, gamma, eps, true),
+            match out {
+                Float::F32 => engine.rms_norm(ids.get(a)?, gamma, eps),
+                Float::Bf16 => engine.rms_norm_as(ids.get(a)?, gamma, eps, out),
             }
         },
     )
@@ -282,24 +282,18 @@ pub(crate) fn rms_norm_grouped(
     gamma: Option<BufferName>,
     group: usize,
     eps: f32,
-    bf16: bool,
 ) -> (BufferName, [usize; 2]) {
     submit(
         "rms_norm_grouped",
         device,
         dims_of(a),
-        move || {
-            format!(
-                "group {group}, eps {eps:e}, scaled {}, BF16 {bf16}",
-                gamma.is_some()
-            )
-        },
+        move || format!("group {group}, eps {eps:e}, scaled {}", gamma.is_some()),
         move |engine, ids| {
             let gamma = match gamma {
                 Some(g) => Some(ids.get(g)?),
                 None => None,
             };
-            engine.rms_norm_grouped(ids.get(a)?, gamma, group, eps, bf16)
+            engine.rms_norm_grouped(ids.get(a)?, gamma, group, eps)
         },
     )
 }

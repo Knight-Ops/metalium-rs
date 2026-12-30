@@ -11,6 +11,7 @@
 //! reductions and rearrangements with new exponent groups return F32.
 //! Gradients, master parameters, optimizer state and sensitive losses use F32.
 //! Serialization returns decoded F32; reapply a storage policy after loading.
+use crate::server::HalfCast;
 use crate::{
     tensor::{Buffer, DramRef},
     unsupported::fail,
@@ -140,7 +141,10 @@ impl TtTensor {
                 input.device,
                 src.buffer.id,
                 dims,
-                format == StorageFormat::Bf16,
+                match format {
+                    StorageFormat::Bf16 => HalfCast::Narrow,
+                    _ => HalfCast::Widen,
+                },
             )
         } else {
             crate::server::cast_bfp(input.device, src.buffer.id, dims, format.packed())

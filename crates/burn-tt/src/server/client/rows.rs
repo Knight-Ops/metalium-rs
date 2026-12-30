@@ -3,6 +3,7 @@
 use crate::server::ids::dims_of;
 use crate::server::queue::submit;
 use crate::server::BufferName;
+use crate::server::IndexShape;
 use crate::TtDevice;
 use tt_kernels::tensor::BlockMove;
 
@@ -114,13 +115,13 @@ pub(crate) fn assign_rows(
 
 /// A copy of `table` with `values`' row `i` at its row `indices[i]`
 /// (`RowWriteOps::scatter_rows`), the indices a resident I32 buffer, `[1, n]` or
-/// (`column`) `[n, 1]`, without waiting: `dims` is `table`'s.
+/// `[n, 1]` as `at` says, without waiting: `dims` is `table`'s.
 pub(crate) fn scatter_rows(
     device: TtDevice,
     table: BufferName,
     indices: BufferName,
     values: BufferName,
-    column: bool,
+    at: IndexShape,
     dims: [usize; 2],
 ) -> (BufferName, [usize; 2]) {
     submit(
@@ -129,7 +130,7 @@ pub(crate) fn scatter_rows(
         dims,
         || "checked resident row scatter".into(),
         move |engine, ids| {
-            engine.scatter_rows(ids.get(table)?, ids.get(indices)?, ids.get(values)?, column)
+            engine.scatter_rows(ids.get(table)?, ids.get(indices)?, ids.get(values)?, at)
         },
     )
 }

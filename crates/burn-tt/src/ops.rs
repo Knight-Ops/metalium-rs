@@ -195,7 +195,9 @@ fn native_zeros(shape: burn_backend::Shape, device: &TtDevice, dtype: DType) -> 
         return None;
     }
     let elem = match dtype {
-        DType::F32 | DType::BF16 | DType::F16 => Elem::F32,
+        DType::F32 => Elem::F32,
+        // Two bytes of zeros are zero in either format.
+        DType::BF16 | DType::F16 => Elem::BF16,
         DType::I32 => Elem::I32,
         DType::Bool(_) => Elem::Bool,
         _ => return None,
@@ -207,7 +209,7 @@ fn native_zeros(shape: burn_backend::Shape, device: &TtDevice, dtype: DType) -> 
     if dims.contains(&0) {
         return None;
     }
-    let (id, dims) = crate::server::zeros(*device, dims, elem, crate::tensor::is_half(dtype));
+    let (id, dims) = crate::server::zeros(*device, dims, elem);
     Some(device_result_shaped(*device, id, dims, shape, dtype))
 }
 

@@ -7,8 +7,8 @@ use crate::server::donation::{is_state, next_generation};
 use crate::server::ids::dims_of;
 use crate::server::queue::{submit, submit_many};
 use crate::server::{
-    AttentionOperands, BoundedAttention, BoundedSegment, BufferName, DeltaJobs, NextState,
-    OnlineAttention, PartialsAttention, PartialsOperands, RowsAttention,
+    AttentionOperands, BoundedAttention, BoundedSegment, BufferName, DeltaJobs, OnlineAttention,
+    PartialsAttention, PartialsOperands, RowsAttention, Update,
 };
 use crate::TtDevice;
 
@@ -94,7 +94,7 @@ pub(crate) fn delta_rule(
         || "the delta rule".to_string(),
         move |engine, ids| {
             let ops = ids.each(operands)?;
-            engine.delta_rule(ops, NextState::Fresh, &jobs)
+            engine.delta_rule(ops, Update::Fresh, &jobs)
         },
     );
     [made[0], made[1]]
@@ -117,7 +117,7 @@ pub(crate) fn delta_rule_in_place(
         || "the delta rule, its state in place".to_string(),
         move |engine, ids| {
             let ops = ids.each(operands)?;
-            let made = engine.delta_rule(ops, NextState::InPlace, &jobs)?;
+            let made = engine.delta_rule(ops, Update::InPlace, &jobs)?;
             Ok(made[0])
         },
     );
@@ -140,7 +140,7 @@ pub(crate) fn delta_blocks(
         || "the delta rule's blocks".to_string(),
         move |engine, ids| {
             let ops = ids.each(operands)?;
-            engine.delta_blocks(ops, NextState::Fresh, &jobs)
+            engine.delta_blocks(ops, Update::Fresh, &jobs)
         },
     );
     [made[0], made[1]]
@@ -163,7 +163,7 @@ pub(crate) fn delta_blocks_in_place(
         || "the delta rule's blocks, its state in place".to_string(),
         move |engine, ids| {
             let ops = ids.each(operands)?;
-            let made = engine.delta_blocks(ops, NextState::InPlace, &jobs)?;
+            let made = engine.delta_blocks(ops, Update::InPlace, &jobs)?;
             Ok(made[0])
         },
     );
@@ -186,7 +186,7 @@ pub(crate) fn delta_blocks_raw(
         || "the raw delta rule's blocks".to_string(),
         move |engine, ids| {
             let ops = ids.each(operands)?;
-            engine.delta_blocks_raw(ops, NextState::Fresh, dims)
+            engine.delta_blocks_raw(ops, Update::Fresh, dims)
         },
     );
     [made[0], made[1]]
@@ -208,7 +208,7 @@ pub(crate) fn delta_blocks_raw_in_place(
         || "the raw delta rule's blocks, its state in place".to_string(),
         move |engine, ids| {
             let ops = ids.each(operands)?;
-            let made = engine.delta_blocks_raw(ops, NextState::InPlace, dims)?;
+            let made = engine.delta_blocks_raw(ops, Update::InPlace, dims)?;
             Ok(made[0])
         },
     );
@@ -250,7 +250,7 @@ pub(crate) fn write_blocks(
         || "positions written into a cache laid by block".into(),
         move |engine, ids| {
             let b = ids.each(buffers)?;
-            engine.write_blocks(b, &heads, d, false)
+            engine.write_blocks(b, &heads, d, Update::Fresh)
         },
     )
 }
