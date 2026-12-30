@@ -279,7 +279,8 @@ pub(crate) fn reduce_programs(
         valid: u32,
         /// With the arena's end, where the run was placed.
         half: Option<u8>,
-        then: ReduceThen,
+        /// The kind applied to the result, and its number.
+        then: Option<(u32, Scalar)>,
     }
     static KEPT: KeptPrograms<Key, ReducePrograms> = KeptPrograms::new("reduction programs");
     let key = Key {
@@ -289,12 +290,13 @@ pub(crate) fn reduce_programs(
         per,
         valid,
         half,
-        then,
+        then: then.map(|(kind, by)| (kind, f32::from_bits(by).into())),
     };
     KEPT.get_or_try_build(key, l1, |keep, k, l1| {
         let layout = Layout::placed(k.len, k.per, l1);
         let (inputs, _) = math_programs(k.op, k.axis, k.per, k.valid);
-        let fin = finishing(k.op, k.axis, k.then).ok_or_else(|| {
+        let then = k.then.map(|(kind, by)| (kind, by.get().to_bits()));
+        let fin = finishing(k.op, k.axis, then).ok_or_else(|| {
             TensorError::Shape("a reduction's finishing kind is no exact one".into())
         })?;
         let roles = roles_code(&layout, &inputs, &fin);
