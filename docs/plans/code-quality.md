@@ -137,7 +137,6 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 - **Owned files:** `crates/tt-kernels/src/tensor.rs`, `crates/tt-kernels/src/tensor/**` (the products are in `tensor/matmul_dram/`).
 - **Scope:**
   - Make `DramTensor`'s `rows`, `cols`, `elem` and `placement` read-only outside `tensor/`: a `Deref` (no `DerefMut`) to a struct of the four public fields leaves every read as it is. `DramTensor::over` is the one constructor and checks that the slots hold the shape. What writes a field needs a method first: `Session::halves_sum_as`'s narrowed sum (`session/ops/matmul.rs`), a keyed constant's format (`session/snapshot.rs`) and the forged shapes of `step102_xmov_tensor`.
-  - Move the callers of `matmul_routed`, `matmul_routed_rows`, `matmul_routed_joined` and `matmul_grouped` (`session/ops/routed.rs`) and `matmul_dram_batched_limited` (`session/ops/batched.rs`, `tile_op/golden.rs`) to `RoutedProduct`, `GroupedProduct` and `BatchedProduct`, and delete those functions.
   - Give `rope_blocks_into`, `rms_divide`, `upload_bits`, `sfpu_programs` and `reduce_programs` types for what their callers in `session/` and `tile_op/` pass together.
   - Gate the `PROBE_*` statics behind `test-probes`.
 - **Gate:** `cargo test -p tt-kernels` + byte-identical `TT_PROBE_TRACE_DIGEST=1`.

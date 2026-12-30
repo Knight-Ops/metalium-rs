@@ -143,12 +143,9 @@ fn skipped_pages_read_no_weights() {
                 let b = DramTensor::alloc_elem(&mut alloc, br, bc, bfp8).unwrap();
                 let a = DramTensor::alloc(&mut alloc, pages * 32, kk).unwrap();
                 let ids = DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
-                let work = super::GroupedProduct {
-                    skip,
-                    ..super::grouped([&a, &b, &ids], mode, ff / 32, units)
-                }
-                .work(&mut alloc)
-                .unwrap();
+                let mut product = super::grouped([&a, &b, &ids], mode, ff / 32, units);
+                product.of.skip = skip;
+                let work = product.work(&mut alloc).unwrap();
                 let counted = super::grouped_bytes(&work.jobs, units, &pid, 0);
                 for (u, n) in per_unit.iter_mut().zip(counted) {
                     *u = [u[0] + times * n.a, u[1] + times * n.b];
@@ -330,13 +327,10 @@ fn by_column_pages_take_the_same_l1_and_programs() {
             let a = DramTensor::alloc(&mut alloc, pages * 32, k).unwrap();
             let ids = DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
             let (f, skip) = (Fidelity::HiFi4, Some(held));
-            let work = super::GroupedProduct {
-                how: (route, f).into(),
-                skip,
-                ..super::grouped([&a, &b, &ids], mode, ff / 32, units)
-            }
-            .work(&mut alloc)
-            .unwrap();
+            let mut product = super::grouped([&a, &b, &ids], mode, ff / 32, units);
+            product.of.skip = skip;
+            product.on.how = (route, f).into();
+            let work = product.work(&mut alloc).unwrap();
             let (mut programs, mut at) = (BTreeSet::new(), BTreeSet::new());
             for step in work.jobs.iter().flatten() {
                 match step {
@@ -411,12 +405,9 @@ fn step350s_many_pages_hold_a_a_page() {
         let b = DramTensor::alloc_elem(&mut alloc, wr, wc, bfp8).unwrap();
         let pid = DramTensor::alloc_elem(&mut alloc, 12, 1, Elem::I32).unwrap();
         let route = SrcRoute::edges(a.format(), b.format()).unwrap();
-        let work = super::GroupedProduct {
-            how: (route, Fidelity::HiFi4).into(),
-            ..super::grouped([&a, &b, &pid], mode, block, 8)
-        }
-        .work(&mut alloc)
-        .unwrap();
+        let mut product = super::grouped([&a, &b, &pid], mode, block, 8);
+        product.on.how = (route, Fidelity::HiFi4).into();
+        let work = product.work(&mut alloc).unwrap();
         let held = work.jobs.iter().filter(|j| super::holds_a(j)).count();
         let breaks = work
             .jobs

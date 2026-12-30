@@ -57,7 +57,7 @@ pub enum Schedule {
         resident_a: bool,
         allow_mop: bool,
         /// A `B` laid by column is taken into L1 by column ([`Mma::b_by_column`]) though `A` is
-        /// not packed: a grouped product's pages (`tensor::matmul_grouped`).
+        /// not packed: a grouped product's pages (`tensor::GroupedProduct`).
         b_by_column: bool,
     },
     /// One output tile a job, `K` in blocks of `k_block`, each block's partial through the
@@ -80,7 +80,7 @@ pub enum Schedule {
 /// schedule whose partials go through the result in GDDR (`KBlocks`) is refused a BF16 one.
 /// `pack` lays each run's outputs in L1 ([`matmul::PackLayout`]): as tiles, or as the rows of
 /// one tile row's block (an FP32 result, `K` whole in `Dst`, one tile row a run), which the
-/// caller's writer then writes as rows (`tensor::matmul_grouped`'s dense rows).
+/// caller's writer then writes as rows (`tensor::GroupedProduct`'s dense rows).
 #[allow(clippy::too_many_arguments)]
 pub fn matmul(
     a: Side,
@@ -633,7 +633,7 @@ impl Microkernel for Mma {
 }
 
 /// How one `[m, k, n]` product is cut into jobs: what [`matmul_dram`] and
-/// [`matmul_dram_batched`] share.
+/// [`tensor::BatchedProduct`] share.
 #[derive(Clone)]
 pub(crate) struct Plan {
     pub(crate) tiles: [usize; 3],
@@ -685,7 +685,7 @@ pub(crate) struct Plan {
     /// How the result is packed ([`matmul()`]): FP32, or BF16 into a BF16 result.
     pub(crate) out: matmul::Out,
     /// How a run's outputs lie in L1 ([`matmul::PackLayout`]): rows only for a caller that
-    /// rewrites the scatters to write them (`tensor::matmul_grouped`'s dense rows).
+    /// rewrites the scatters to write them (`tensor::GroupedProduct`'s dense rows).
     pub(crate) pack: matmul::PackLayout,
     /// How its units share their reads of `A` (`tile_op::reuse`): a one-tile-row product of
     /// several rows, its blocks or `K` chunks dealt as unshared ([`crate::tensor::thin_share`]).

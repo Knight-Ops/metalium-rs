@@ -24,7 +24,7 @@ use crate::tensor::{self, DramTensor};
 use jobs::place;
 use tt_isa::format::TileFormat;
 
-pub(crate) use jobs::jobs;
+pub(crate) use jobs::Streamed;
 pub use jobs::RING;
 
 /// The most result columns of a subblock.

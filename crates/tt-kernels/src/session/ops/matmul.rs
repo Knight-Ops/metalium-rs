@@ -113,17 +113,15 @@ impl<T: Transport> Session<T> {
             .map(|u| (u.tile.x(), u.tile.y()))
             .collect();
         let work = self.dram_state().and_then(|d| {
-            crate::matmul::weight_stream::jobs(
-                &mut d.alloc,
+            let product = crate::matmul::weight_stream::Streamed {
                 a,
                 b,
                 shape,
+                feed,
                 fidelity,
                 out,
-                feed,
-                &tiles,
-                None,
-            )
+            };
+            product.work(&mut d.alloc, &tiles, None)
         })?;
         let units = work.jobs.len();
         self.note_flops(
@@ -755,17 +753,15 @@ impl<T: Transport> Session<T> {
             Some(shape) => self
                 .dram_state()
                 .and_then(|d| {
-                    crate::matmul::weight_stream::jobs(
-                        &mut d.alloc,
-                        ca.as_ref().unwrap_or(a),
-                        cb.as_ref().unwrap_or(b),
+                    let product = crate::matmul::weight_stream::Streamed {
+                        a: ca.as_ref().unwrap_or(a),
+                        b: cb.as_ref().unwrap_or(b),
                         shape,
+                        feed: crate::matmul::weight_stream::Feed::Stream,
                         fidelity,
                         out,
-                        crate::matmul::weight_stream::Feed::Stream,
-                        &unit_tiles,
-                        into,
-                    )
+                    };
+                    product.work(&mut d.alloc, &unit_tiles, into)
                 })
                 .and_then(|work| {
                     self.stage(HostStage::Build, built);

@@ -347,17 +347,15 @@ fn a_chosen_cut_builds_and_its_lists_are_cut() {
         let b = crate::bfp::BfpTensor::from_parts(k * 32, n * 32, bfp, laid.unwrap());
         let b = DramTensor::from_bfp(b);
         let s = choose(&a, &b, fidelity, tiles.len())?;
-        let work = jobs(
-            &mut alloc,
-            &a,
-            &b,
-            s,
+        let product = Streamed {
+            a: &a,
+            b: &b,
+            shape: s,
+            feed: Feed::Stream,
             fidelity,
-            Out::Bf16,
-            Feed::Stream,
-            &tiles,
-            None,
-        );
+            out: Out::Bf16,
+        };
+        let work = product.work(&mut alloc, &tiles, None);
         let work = work.unwrap_or_else(|e| panic!("[{m}, {k}, {n}] {s:?}: {e}"));
         crate::session::linked_groups(&work.jobs, tiles.len())
             .unwrap_or_else(|e| panic!("[{m}, {k}, {n}] {s:?}: {e}"));

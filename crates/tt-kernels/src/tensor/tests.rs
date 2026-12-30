@@ -7,12 +7,12 @@ use super::alloc::DramAlloc;
 use super::combine_dense::{combine_dense_jobs, combine_width};
 use super::layout::Layout;
 use super::matmul_dram::grouped::{
-    grouped_bytes, page_unit, GroupedProduct, RowsWrite, FACE_ROWS_RUN,
+    grouped_bytes, page_unit, Grouped, GroupedProduct, RowsWrite, FACE_ROWS_RUN,
 };
 use super::matmul_dram::k_blocks::{packed_k_block, MIN_STREAM_CHUNKS};
 use super::matmul_dram::probes::{contiguous_b_bytes, contiguous_b_reads};
 use super::matmul_dram::reads::{BlockStream, Reads, Reuse};
-use super::matmul_dram::routed::{holds_a, ChosenBlocks, Routed};
+use super::matmul_dram::routed::{holds_a, IndexedJobs, Routed};
 use super::matmul_dram::thin::{dealt_runs, thin_blocks, thin_runs, weighted_counts, THIN_BLOCKS};
 use super::matmul_dram::{matmul_dram, ProductJobs, BUSY_PREFETCH, PREFETCH};
 use super::product::{Operand, Product};
@@ -30,19 +30,21 @@ fn grouped<'a>(
 ) -> GroupedProduct<'a> {
     let route = SrcRoute::edges(a.format(), b.format()).unwrap();
     GroupedProduct {
-        a,
-        b,
-        pages: ChosenBlocks {
-            ids,
-            slot: 0,
+        of: Grouped {
+            a,
+            b,
+            pid: ids,
+            block: tiles,
             mode,
-            tiles,
+            skip: None,
         },
-        how: (route, Fidelity::HiFi2).into(),
-        out: crate::matmul::Out::Fp32,
-        skip: None,
+        on: IndexedJobs {
+            how: (route, Fidelity::HiFi2).into(),
+            out: crate::matmul::Out::Fp32,
+            units,
+            slot: 0,
+        },
         dense: None,
-        units,
     }
 }
 

@@ -31,12 +31,9 @@ fn dense_rows_writes_put_each_row_in_its_slot() {
         let a = DramTensor::alloc(&mut alloc, pages * 32, ff).unwrap();
         let pid = DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
         let work = |alloc: &mut DramAlloc, out, dense, narrow| {
-            super::GroupedProduct {
-                out,
-                dense,
-                ..super::grouped([&a, &b, &pid], super::Routed::Rows, ff / 32, units)
-            }
-            .work_in_runs(alloc, narrow)
+            let mut product = super::grouped([&a, &b, &pid], super::Routed::Rows, ff / 32, units);
+            (product.on.out, product.dense) = (out, dense);
+            product.work_in_runs(alloc, narrow)
         };
         let nt = n / 32;
         let what = format!("{pages} pages of [32, {ff}] @ [{ff}, {n}] on {units} units");
@@ -84,7 +81,7 @@ fn dense_rows_writes_put_each_row_in_its_slot() {
                 runs.push(mine);
             }
             let what = format!("{what}, {how:?}");
-            // As the session builds it: `matmul_grouped` chooses the runs.
+            // As the session builds it: `GroupedProduct::work` chooses the runs.
             let dense = super::GroupedProduct {
                 dense: Some(how),
                 ..super::grouped([&a, &b, &pid], super::Routed::Rows, ff / 32, units)

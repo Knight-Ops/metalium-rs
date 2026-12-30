@@ -15,7 +15,7 @@ use crate::tensor::alloc::DramAlloc;
 use crate::tensor::error::{Result, TensorError};
 use crate::tensor::packed_rows::packed_row_bytes;
 use crate::tensor::padding::Pad;
-use crate::tensor::work::{Job, Step, Work};
+use crate::tensor::work::{Job, Step};
 use crate::tensor::{DramTensor, Elem};
 use crate::tile_op::distribute::Overlap;
 use crate::tile_op::matmul::{result_elem, Schedule, Side};
@@ -78,13 +78,9 @@ pub(crate) struct RoutedProduct<'a> {
     pub a: &'a DramTensor,
     /// `a`'s row as [`pack_row`] lays it out, or its rows as [`pack_rows`] does: what is read.
     pub packed: &'a DramTensor,
-    /// Row `i` of `a` takes the blocks `ids[first + i, 0..k]`.
-    pub chosen: ChosenBlocks<'a>,
-    pub first: usize,
-    pub k: usize,
-    pub how: Arithmetic,
-    pub out: matmul::Out,
-    pub units: usize,
+    /// Row `i` of `a` takes the blocks `ids[row + i, 0..k]`.
+    pub routes: &'a Routes<'a>,
+    pub on: IndexedJobs,
 }
 
 /// The most rows a [`RoutedProduct`] takes: one tile row of `A` and of the result.
@@ -96,17 +92,6 @@ pub(crate) struct JoinedWork {
     pub outs: Vec<DramTensor>,
     pub jobs: Vec<Job>,
     pub desc: crate::graph::OpDesc,
-}
-
-impl JoinedWork {
-    /// One product's work.
-    pub(crate) fn of(w: Work) -> JoinedWork {
-        JoinedWork {
-            outs: vec![w.out],
-            jobs: w.jobs,
-            desc: w.desc,
-        }
-    }
 }
 
 impl RoutedProduct<'_> {
@@ -127,7 +112,7 @@ impl RoutedProduct<'_> {
     pub(crate) fn against(&self, alloc: &mut DramAlloc, bs: &[&DramTensor]) -> Result<JoinedWork> {
         let bound = self.check(bs)?;
         let (rows, n) = (self.a.rows, self.result_cols(bs[0]));
-        let elem = result_elem(self.out);
+        let elem = result_elem(self.on.out);
         let outs = (bs.iter())
             .map(|_| DramTensor::alloc_elem(alloc, rows, n, elem))
             .collect::<Result<Vec<_>>>()?;
@@ -140,7 +125,7 @@ impl RoutedProduct<'_> {
             // The negative control: every product after the first writes the first one's result.
             let c = if aliased { &outs[0] } else { &outs[p] };
             // `A` is read from its packed rows, and itself not at all; each job reads its index tile.
-            let mut part = OpDesc::new("routed matmul", [self.packed, *b, self.chosen.ids], [c]);
+            let mut part = OpDesc::new("routed matmul", [self.packed, *b, self.routes.ids], [c]);
             for row in 0..rows {
                 let (made, access) = self.row_jobs(row, b, bound, c, jobs.len())?;
                 if row == 0 {
@@ -152,7 +137,7 @@ impl RoutedProduct<'_> {
             parts.push(part);
         }
         // Each product's jobs of one row read the same bytes: a break only where the row changes.
-        break_between(&mut jobs, &row_of, self.units, "routed rows' break");
+        break_between(&mut jobs, &row_of, self.on.units, "routed rows' break");
         let desc = match parts.len() {
             1 => parts.remove(0),
             _ => OpDesc::ordered("routed matmul", parts),
@@ -162,8 +147,14 @@ impl RoutedProduct<'_> {
 
     /// Refuse operands no routed product has. The blocks of each of `bs`.
     fn check(&self, bs: &[&DramTensor]) -> Result<usize> {
-        let RoutedProduct { a, k, first, .. } = *self;
-        let ids = self.chosen.ids;
+        let a = self.a;
+        let &Routes {
+            ids,
+            row: first,
+            k,
+            block,
+            mode,
+        } = self.routes;
         let Some(b) = bs.first() else {
             return Err(TensorError::Shape("a routed op of no products".into()));
         };
@@ -186,12 +177,11 @@ impl RoutedProduct<'_> {
                 ids.rows
             )));
         }
-        let route = self.how.route;
+        let route = self.on.how.route;
         a.expect("a routed matmul", Elem::of_operand(route.packed_a()))?;
         b.expect("a routed matmul", Elem::of_operand(route.packed_b()))?;
         ids.expect("a routed matmul's indices", Elem::I32)?;
         let refuse = |why: String| Err(TensorError::Shape(format!("a routed matmul: {why}")));
-        let (mode, block) = (self.chosen.mode, self.chosen.tiles);
         if a.cols % 32 != 0 || b.rows % 32 != 0 || (b.cols % 32 != 0 && mode == Routed::Columns) {
             return refuse(format!(
                 "[{}, {}] @ [{}, {}]: one tile row, whole tiles",
@@ -232,8 +222,8 @@ impl RoutedProduct<'_> {
 
     /// The columns of a product's result: `k` blocks', or `b`'s.
     fn result_cols(&self, b: &DramTensor) -> usize {
-        match self.chosen.mode {
-            Routed::Columns => self.k * self.chosen.tiles * 32,
+        match self.routes.mode {
+            Routed::Columns => self.routes.k * self.routes.block * 32,
             Routed::Rows => b.cols,
         }
     }
@@ -248,7 +238,7 @@ impl RoutedProduct<'_> {
         c: &DramTensor,
         first: usize,
     ) -> Result<(Vec<Job>, TileDesc)> {
-        let Arithmetic { route, fidelity } = self.how;
+        let Arithmetic { route, fidelity } = self.on.how;
         let kt = self.a.cols / 32;
         let nt = self.result_cols(b).div_ceil(32);
         let packed = match self.a.rows {
@@ -270,15 +260,21 @@ impl RoutedProduct<'_> {
             false,
             Some(packed),
             self.schedule([kt, nt])?,
-            self.out,
+            self.on.out,
             matmul::PackLayout::Tiles,
         )?;
         op.results[0].layout = crate::tile_op::Layout::Tiles(c.tensor_ref());
-        let (mut jobs, access) = op.jobs_described(self.units, Overlap::Off, first)?;
-        self.chosen.route(
+        let (mut jobs, access) = op.jobs_described(self.on.units, Overlap::Off, first)?;
+        let chosen = ChosenBlocks {
+            ids: self.routes.ids,
+            slot: self.on.slot,
+            mode: self.routes.mode,
+            tiles: self.routes.block,
+        };
+        chosen.route(
             &mut jobs,
             NamedBy {
-                row: self.first + row,
+                row: self.routes.row + row,
                 bound,
                 skip: None,
                 read_once: false,
@@ -294,11 +290,12 @@ impl RoutedProduct<'_> {
 
     /// How a one-row product of `kt` by `nt` tiles is cut so that no gather crosses a block.
     fn schedule(&self, [kt, nt]: [usize; 2]) -> Result<Schedule> {
-        let Arithmetic { route, fidelity } = self.how;
-        let block = self.chosen.tiles;
+        let Arithmetic { route, fidelity } = self.on.how;
+        let block = self.routes.block;
         let dims = [1, kt * 32, nt * 32];
-        let (staging, _, [_, kc, nc]) = chunk_plan(dims, route, fidelity, self.units, false, None)?;
-        match self.chosen.mode {
+        let (staging, _, [_, kc, nc]) =
+            chunk_plan(dims, route, fidelity, self.on.units, false, None)?;
+        match self.routes.mode {
             // Each output column's `K` chain is the plain product's whatever the cut: column runs cut
             // at the blocks, `K` whole where it fits, or one column a job, `K` streamed.
             Routed::Columns if kc >= kt => {
@@ -306,7 +303,7 @@ impl RoutedProduct<'_> {
                     let starts = (0..nt).step_by(nc.max(1));
                     starts.map(|j| j..(j + nc).min(nt)).collect()
                 };
-                let runs = thin_runs([1, kt, nt], [kc, nc], staging, self.units);
+                let runs = thin_runs([1, kt, nt], [kc, nc], staging, self.on.units);
                 let runs = runs.unwrap_or_else(even);
                 let cut: Vec<_> = (runs.into_iter())
                     .flat_map(|run| cut_at_blocks(run, block))
@@ -542,58 +539,4 @@ impl ChosenBlocks<'_> {
         };
         Ok((rank, placed))
     }
-}
-
-/// One product ([`RoutedProduct::against`]).
-pub(crate) fn matmul_routed(
-    alloc: &mut DramAlloc,
-    a: &DramTensor,
-    packed: &DramTensor,
-    b: &DramTensor,
-    routes: &Routes<'_>,
-    on: IndexedJobs,
-) -> Result<Work> {
-    let joined = matmul_routed_joined(alloc, a, packed, &[b], routes, on)?;
-    let (mut outs, jobs, desc) = (joined.outs, joined.jobs, joined.desc);
-    let out = outs.pop().expect("one product's result");
-    Ok(Work { out, jobs, desc })
-}
-
-/// [`matmul_routed`] of several rows.
-pub(crate) fn matmul_routed_rows(
-    alloc: &mut DramAlloc,
-    a: &DramTensor,
-    packed: &DramTensor,
-    b: &DramTensor,
-    routes: &Routes<'_>,
-    on: IndexedJobs,
-) -> Result<Work> {
-    matmul_routed(alloc, a, packed, b, routes, on)
-}
-
-/// [`RoutedProduct::against`] of what `routes` names, run as `on` says.
-pub(crate) fn matmul_routed_joined(
-    alloc: &mut DramAlloc,
-    a: &DramTensor,
-    packed: &DramTensor,
-    bs: &[&DramTensor],
-    routes: &Routes<'_>,
-    on: IndexedJobs,
-) -> Result<JoinedWork> {
-    let product = RoutedProduct {
-        a,
-        packed,
-        chosen: ChosenBlocks {
-            ids: routes.ids,
-            slot: on.slot,
-            mode: routes.mode,
-            tiles: routes.block,
-        },
-        first: routes.row,
-        k: routes.k,
-        how: on.how,
-        out: on.out,
-        units: on.units,
-    };
-    product.against(alloc, bs)
 }

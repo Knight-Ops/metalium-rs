@@ -4,7 +4,7 @@
 //! [`tensor::sfpu_eltwise`] and [`super::eltwise`], which replaced `tensor::sfpu_eltwise_blocks`), `jobs_reduce.txt`
 //! ([`tensor::sfpu_reduce_then`], with its chunked fallback), `jobs_matmul.txt` (every lowering
 //! behind [`tensor::matmul_dram`], the builder `Session::matmul_dram` calls) and
-//! `jobs_batched.txt` ([`tensor::matmul_dram_batched_limited`], the batched products of blocks
+//! `jobs_batched.txt` ([`tensor::BatchedProduct`], the batched products of blocks
 //! `Session::matmul_dram_batched` builds, which share those lowerings). Each
 //! case is built on a fresh allocator, so its output and addresses are its own. A job is dumped as
 //! its steps: a list or transfer as every entry's eight words, a kernel as each role's length and a
@@ -950,23 +950,23 @@ impl Batched {
             self.unpack_b,
             self.block_stream,
         );
-        let work = tensor::matmul_dram_batched_limited(
-            &mut alloc,
-            &a,
-            &b,
-            &self.items,
-            self.mkn,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            self.units,
-            false,
-            self.pipeline,
-            self.max_k_tiles.and_then(std::num::NonZeroUsize::new),
-            self.padded,
-            self.unpack_b,
-            self.block_stream,
-        );
-        case(out, &name, work.map(Some));
+        let product = tensor::BatchedProduct {
+            a: &a,
+            b: &b,
+            padded: self.padded,
+            items: &self.items,
+            mkn: self.mkn,
+            how: (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
+        };
+        let on = tensor::BatchedJobs {
+            units: self.units,
+            allow_mop: false,
+            pipeline: self.pipeline,
+            max_k_tiles: self.max_k_tiles.and_then(std::num::NonZeroUsize::new),
+            unpack_b: self.unpack_b,
+            block_stream: self.block_stream,
+        };
+        case(out, &name, product.work(&mut alloc, on).map(Some));
     }
 }
 
