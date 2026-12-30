@@ -525,24 +525,24 @@ fn chunking_reassembles_the_whole_product() {
     let [m, k, n] = [70, 900, 150];
     let a: Vec<f32> = (0..m * k).map(|i| ((i * 7) % 5) as f32 - 2.0).collect();
     let b: Vec<f32> = (0..k * n).map(|i| ((i * 3) % 7) as f32 - 3.0).collect();
-    let host = |a: &[f32], b: &[f32], [m, k, n]: [usize; 3]| -> Vec<f32> {
+    let whole = HostProduct {
+        a: &a,
+        b: &b,
+        mkn: [m, k, n],
+        how: (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
+    };
+    let host = |HostProduct { a, b, mkn, .. }: HostProduct<'_>| -> Vec<f32> {
+        let [m, k, n] = mkn;
         (0..m * n)
             .map(|x| (0..k).map(|q| a[x / n * k + q] * b[q * n + x % n]).sum())
             .collect()
     };
     let mut runs = 0;
-    let c = matmul_chunked::<crate::runtime::RunError>(
-        &a,
-        &b,
-        [m, k, n],
-        SrcRoute::Tf32FromFp32,
-        Fidelity::HiFi4,
-        |a, b, mkn| {
-            runs += 1;
-            Ok(host(a, b, mkn))
-        },
-    )
+    let c = matmul_chunked::<crate::runtime::RunError>(whole, |chunk| {
+        runs += 1;
+        Ok(host(chunk))
+    })
     .unwrap();
     assert!(runs > 1, "the shape must need more than one run");
-    assert_eq!(c, host(&a, &b, [m, k, n]));
+    assert_eq!(c, host(whole));
 }

@@ -85,7 +85,7 @@ pub(crate) use reload::{PriorLoad, ReloadSemaphores};
 pub(crate) use resident_block::{BlockKernel, ResidentBlock};
 pub use src_route::{SrcFormats, SrcRoute};
 pub use staging::{
-    matmul, matmul_with, stage_matmul, stage_matmul_with, StagedMatmul, MATMUL_OUT, MATMUL_STAGE,
+    matmul, matmul_with, stage_matmul, HostProduct, StagedMatmul, MATMUL_OUT, MATMUL_STAGE,
 };
 pub(crate) use subblocked::{dst_row_plan, dst_tile_blocks, subblock_init};
 pub use subblocked::{

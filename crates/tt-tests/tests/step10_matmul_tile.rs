@@ -509,11 +509,12 @@ fn device_matmul_at(
             dev,
             harness::tensix_tile(),
             &tt_tests::firmware::ROLES,
-            a,
-            b,
-            [m, k, n],
-            route,
-            fidelity,
+            matmul::HostProduct {
+                a,
+                b,
+                mkn: [m, k, n],
+                how: (route, fidelity).into(),
+            },
             harness::BUDGET,
         )
         .unwrap_or_else(|e| panic!("{e}"));
@@ -669,11 +670,12 @@ fn a_matmul_larger_than_one_run_is_chunked() {
             dev,
             harness::tensix_tile(),
             &tt_tests::firmware::ROLES,
-            &a,
-            &b,
-            [m, k, n],
-            route,
-            Fidelity::HiFi4,
+            matmul::HostProduct {
+                a: &a,
+                b: &b,
+                mkn: [m, k, n],
+                how: (route, Fidelity::HiFi4).into(),
+            },
             harness::BUDGET,
         )
         .unwrap_or_else(|e| panic!("{e}"));

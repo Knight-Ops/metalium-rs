@@ -344,11 +344,12 @@ mod mover {
                 fab.chips[0].device(),
                 ca,
                 &tt_firmware_images::ROLES,
-                &x,
-                &w,
-                mkn,
-                route,
-                fid,
+                tt_kernels::matmul::HostProduct {
+                    a: &x,
+                    b: &w,
+                    mkn,
+                    how: (route, fid).into(),
+                },
                 400_000,
             )
             .unwrap();
