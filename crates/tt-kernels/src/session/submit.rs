@@ -130,10 +130,10 @@ impl<T: Transport> Session<T> {
         jobs: Vec<tensor::Job>,
         desc: crate::graph::OpDesc,
     ) -> Result<(), TensorError> {
-        self.pin_first = true;
+        self.next_op.pin_first = true;
         let units = jobs.len();
         let queued = self.submit_jobs_on(jobs, desc, units, RESET_BUDGET);
-        self.pin_first = false;
+        self.next_op.pin_first = false;
         queued
     }
 
@@ -165,7 +165,7 @@ impl<T: Transport> Session<T> {
                     Step::Kernel { .. } => None,
                 })
                 .unwrap_or("control kernel");
-            let label = self.op_label;
+            let label = self.next_op.label;
             if let Some(p) = self.profiler.as_mut() {
                 p.expect_eager(label, what);
             }

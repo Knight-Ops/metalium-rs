@@ -5,6 +5,7 @@ use tt_device::Transport;
 
 use crate::matmul::{Fidelity, SrcRoute};
 use crate::session::probes::probing_stale_b;
+use crate::session::read_ahead::BusyAnchors;
 use crate::session::{HostStage, PrefetchAnchor, Session, PACKED_A_K_TILES, THIN_STREAM_K_TILES};
 use crate::tensor::{self, Arithmetic, DramTensor, Operand, Product, TensorError};
 
@@ -596,13 +597,7 @@ impl<T: Transport> Session<T> {
             t => t,
         };
         if let Some(t) = twin.as_ref().filter(|_| self.capture.is_some()) {
-            if self
-                .constant_twins
-                .iter()
-                .any(|(_, c)| c.placement == t.placement)
-            {
-                self.capture_twins.push((*t.placement).clone());
-            }
+            self.twins.note_read(t);
         }
         let mut packed = None;
         if packs && twin.is_none() {
@@ -698,8 +693,7 @@ impl<T: Transport> Session<T> {
         // the highest `DATA` address the ops it ran since the last weight-streaming product
         // planned, if every one of them is known; and each unit's stream length after that
         // product and after its own anchor, between which its list moves ([`busy_start`]).
-        type BusyAnchor = Option<(Vec<usize>, Vec<usize>)>;
-        let (busy, busy_anchor): (Vec<Option<u64>>, BusyAnchor) = match &self.capture {
+        let (busy, busy_anchor): (Vec<Option<u64>>, Option<BusyAnchors>) = match &self.capture {
             Some(c)
                 if self.settings.busy_prefetch
                     && streams
@@ -720,9 +714,9 @@ impl<T: Transport> Session<T> {
                                     })
                             })
                             .collect(),
-                        Some((
-                            lens.clone(),
-                            (0..spread)
+                        Some(BusyAnchors {
+                            last: lens.clone(),
+                            own: (0..spread)
                                 .map(|u| match mode {
                                     PrefetchAnchor::Last => lens[u],
                                     _ => c
@@ -733,7 +727,7 @@ impl<T: Transport> Session<T> {
                                         .map_or(lens[u], |(_, len)| len.min(lens[u])),
                                 })
                                 .collect(),
-                        )),
+                        }),
                     ),
                     None => (Vec::new(), None),
                 }
@@ -838,11 +832,8 @@ impl<T: Transport> Session<T> {
                             work.desc = work.desc.writing(twin);
                         }
                     }
-                    self.prefetch_anchor = match dealt {
-                        Some(_) => anchors,
-                        None => Vec::new(),
-                    };
-                    self.busy_anchor = busy_anchor;
+                    self.read_ahead
+                        .begin(dealt.map_or(Vec::new(), |_| anchors), busy_anchor);
                     // A dense form of the result asked for ([`Session::matmul_dram_half_dense`]):
                     // each tile's rows packed by the job that wrote the tile, so on its unit.
                     let dense = dense.map(|d| {
@@ -852,9 +843,7 @@ impl<T: Transport> Session<T> {
                     });
                     let spread = dealt.unwrap_or(units);
                     let r = self.execute_on(work, spread, budget);
-                    self.prefetch_anchor = Vec::new();
-                    self.busy_anchor = None;
-                    self.busy_moves.clear();
+                    self.read_ahead.end();
                     let (out, (d, target, writers, jobs)) = match (r, dense) {
                         (Ok(out), Some(dense)) => (out, dense),
                         (r, _) => return r,

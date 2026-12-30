@@ -5,16 +5,14 @@ use std::sync::{Arc, Mutex};
 
 use tt_device::{Device, Transport};
 use tt_isa::isa::Instruction;
-use tt_isa::noc::{Noc0, NocCoord};
 
 use super::host_dma::with_words_le_bytes;
 use super::probes::PROBE_SKIP_STREAM_RESTORE;
 use super::program_bytes::{op_programs_charge, program_meter_charge};
 use super::segments::Segment;
-use super::{program_meter, Session};
+use super::{program_meter, Session, Unit};
 use crate::code::Programs;
 use crate::memo::MemoCache;
-use crate::program_cache::ProgramCache;
 use crate::runtime::RunError;
 use crate::tensor::TensorError;
 use crate::trace::{self, TraceError};
@@ -188,19 +186,20 @@ fn fused_form(code: &crate::code::Code) -> Option<Vec<u32>> {
 /// (`(0, 0)` for an empty one). Everything placed stays pinned until the list
 /// has finished. If fragmentation leaves no room beside what is pinned, the
 /// cache starts again from empty: ownership grouping keeps programs within
-/// the region, so they always fit a fresh one.
-#[allow(clippy::too_many_arguments)]
+/// the region, so they always fit a fresh one. With `fuse`, a program that has a fused form is
+/// placed as that; `label` names the op in the program meter and in a refusal.
 pub(super) fn place_programs<T: Transport>(
     dev: &mut Device<T>,
-    window: &tt_device::Window,
-    tile: NocCoord<Noc0>,
-    cache: &mut ProgramCache,
+    unit: &mut Unit,
     seg: &Segment,
-    in_flight: bool,
     fuse: bool,
     label: &'static str,
 ) -> Result<Vec<[(u32, u32); 3]>, PlaceError> {
     use crate::program_cache::{CacheError, Placed};
+    let in_flight = !unit.queued.is_empty();
+    let tile = unit.tile;
+    let window = unit.resident.as_ref().unwrap().window();
+    let cache = &mut unit.programs;
     let use_map = seg.programs.len() > 8;
     for attempt in 0..2 {
         let mut placed: Vec<[(u32, u32); 3]> = Vec::with_capacity(seg.programs.len());

@@ -74,10 +74,10 @@ impl<T: Transport> Session<T> {
                 }
             })
             .collect();
-        self.unbarriered = true;
+        self.next_op.unbarriered = true;
         let desc = crate::graph::OpDesc::new("probe prefetch", [t], []);
         let r = self.submit_jobs_on(jobs, desc, units.end, RESET_BUDGET);
-        self.unbarriered = false;
+        self.next_op.unbarriered = false;
         r
     }
 

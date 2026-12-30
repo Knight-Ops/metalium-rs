@@ -42,7 +42,10 @@ use crate::runtime::{self, Resident, RoleImages};
 use crate::tensor::{self, DramAlloc, DramTensor};
 use crate::trace;
 
+use next_op::NextOp;
+use read_ahead::ReadAhead;
 use settings::Settings;
+use twins::Twins;
 
 mod barrier_wait;
 mod bringup;
@@ -56,6 +59,7 @@ mod host_times;
 mod linking;
 mod measure;
 mod memory;
+mod next_op;
 mod ops;
 mod packed_io;
 mod paused;
@@ -66,6 +70,7 @@ mod profiling;
 mod program_bytes;
 mod program_store;
 mod programs;
+mod read_ahead;
 mod recovery;
 mod replay;
 mod segments;
@@ -159,44 +164,9 @@ pub struct Session<T: Transport> {
     ///
     /// [`release_rects`]: self::barrier_wait::release_rects
     release_rects: Option<Vec<(u32, u32)>>,
-    /// One-row element-wise results and their packed twins ([`Session::set_packed_twins`]), by
-    /// the result's placement: dropped when the result is freed or written in place.
-    twins: Vec<(tensor::Slots, DramTensor)>,
-    /// Constants' packed twins (`tensor::row_twins`): a product's one-row `A` that a capture
-    /// neither made nor wrote, packed once outside it ([`Session::constant_twin`]); each also in
-    /// `twins`. By the operand, then its twin.
-    constant_twins: Vec<(tensor::WeakTensor, DramTensor)>,
-    /// Constants' twins whose operand was written in place while a trace holds the twin: no
-    /// operand's twin until [`Session::refresh_twins`] packs the new row into it again, before
-    /// the next replay or capture (a replay reads it as the capture did).
-    stale_twins: Vec<(tensor::WeakTensor, DramTensor)>,
-    /// Constants' twins whose operand a later capture writes in place (a training step's update):
-    /// packed again before every replay, while a trace holds them, and no operand's twin again.
-    volatile_twins: Vec<(tensor::WeakTensor, DramTensor)>,
-    /// The constants' twins the capture in progress made or read: an in-place write of their
-    /// operand in it fails it ([`Session::drop_twin`]).
-    capture_twins: Vec<tensor::Slots>,
-    /// FLOPs the products queued since the last captured op was recorded build
-    /// ([`trace::OpCost::flops`]).
-    pending_flops: u64,
-    /// [`Session::pending_flops`] times each product's phases ([`trace::OpCost::flop_phases`]).
-    pending_flop_phases: u64,
-    /// Of [`Session::pending_flops`], those on the SFPU ([`trace::OpCost::sfpu_flops`]).
-    pending_sfpu_flops: u64,
-    /// While a prefetching product is queued in a capture: the barrier each unit's `PREFETCH`
-    /// list waits for, by unit (`enqueue_work_inner`); empty otherwise.
-    prefetch_anchor: Vec<Option<u32>>,
-    /// While a product with `BUSY_PREFETCH` lists is queued in a capture: each unit's stream
-    /// length after the last weight-streaming product, and after its own anchor
-    /// ([`PrefetchAnchor`]), between which its list moves (`enqueue_work`), and the lists queued
-    /// so far (unit, entries).
-    busy_anchor: Option<(Vec<usize>, Vec<usize>)>,
-    busy_moves: Vec<(usize, std::ops::Range<usize>)>,
-    /// While a prefetching product is queued in a capture: its idle units' `PREFETCH` lists (unit,
-    /// entries), which the op's record keeps as read ahead (`trace::OpRecord::ahead`).
-    prefetch_lists: Vec<(usize, std::ops::Range<usize>)>,
-    /// The barriers those lists wait for (unit, relative target): `trace::OpRecord::ahead_waits`.
-    prefetch_waits: Vec<(usize, u32)>,
+    twins: Twins,
+    next_op: NextOp,
+    read_ahead: ReadAhead,
     /// What the next capture shares other traces' scratch for: all its tensors but these, by their place in
     /// its allocations. `None` where nothing says which outlive it: it shares nothing.
     lend: Option<std::collections::HashSet<usize>>,
@@ -268,32 +238,13 @@ pub struct Session<T: Transport> {
     /// What every unit's movers' lists may name in L1 now, and each started later
     /// (`DataMover::set_arena`): `DATA`, or the trace arena while a capture plans into it.
     mover_arena: tt_isa::l1::Region,
-    /// The shape of the op being queued ([`trace::OpRecord::shape`]).
-    pending_shape: u64,
-    /// The capture's tensors allocated when the op being queued was ([`trace::OpRecord::allocs`]).
-    pending_allocs: usize,
     /// [`Session::host_times`].
     host: HostTimes,
-    /// While set, queued work takes no barrier: a host DMA transfer, which
-    /// the session syncs on at once, so nothing can run past it.
-    unbarriered: bool,
     /// What the last [`Session::matmul_dram_half_dense`] did with its pack: `Some(true)` dealt as
     /// the product (the jobs that wrote the tiles), `Some(false)` on its own deal.
     last_dense_dealt: Option<bool>,
     /// What a [`ProbeBackground`] reads, kept for the session's life once made.
     probe_scratch: Option<DramTensor>,
-    /// The caller's name for the ops it queues now ([`Session::set_op_label`]),
-    /// kept in a capture's [`trace::OpRecord`]s.
-    op_label: &'static str,
-    /// The model code's section for the ops queued now ([`Session::set_op_section`]), kept in a
-    /// capture's [`trace::OpRecord`]s.
-    op_section: &'static str,
-    /// The op being queued must start at unit 0 (`Session::submit_jobs_on_first`: the mesh's
-    /// ring-and-wait reads unit 0's words), whatever [`Session::deal_start`] would choose.
-    pin_first: bool,
-    /// The segment's seed for [`Session::deal_start`]: a hash of the last op kept at unit 0 (a
-    /// product, mostly) in the capture, so the ops between two such ops share one start.
-    deal_seed: Option<u64>,
     /// The next free byte of `staging`, used as a ring by queued uploads;
     /// and whether anything queued may still read what is behind it.
     staging_at: usize,

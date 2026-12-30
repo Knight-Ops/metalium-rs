@@ -22,11 +22,12 @@ use tt_isa::format::TileFormat;
 
 use super::host_dma::{advise_huge, HOST_SLOTS_TRIP};
 use super::host_io::copy_rows;
+use super::twins::Twins;
 use super::{Session, RESET_BUDGET};
 use crate::codec::{Reader, Writer};
 use crate::lease::Restored;
 use crate::scratch::Ranges;
-use crate::tensor::{self, DramTensor, FreeSnapshot, Placement, Slots, TensorError, WeakTensor};
+use crate::tensor::{self, DramTensor, FreeSnapshot, Placement, Slots, TensorError};
 use crate::trace::{Composition, KeptSection, SectionKey, Trace, UnitTrace};
 
 /// The format of what [`Session::take_snapshot`] gives: raise it whenever its bytes, or what they
@@ -101,9 +102,7 @@ impl Programs {
 /// The session's own tensors and what it plans the next capture by: what a build changes beside the
 /// allocator, the caches and the traces.
 struct Tables {
-    twins: Vec<(Slots, DramTensor)>,
-    /// `constant_twins`, `stale_twins`, `volatile_twins`.
-    sources: [Vec<(WeakTensor, DramTensor)>; 3],
+    twins: Twins,
     zero_rows: Vec<(usize, tensor::Elem, DramTensor)>,
     attention_constants: Vec<(tensor::Elem, [DramTensor; 2])>,
     softmax_masks: Vec<([usize; 2], DramTensor)>,
@@ -113,16 +112,8 @@ struct Tables {
 
 impl Tables {
     fn read(r: &mut Reader, of: &Restored) -> Option<Tables> {
-        let pair =
-            |r: &mut Reader| Some((WeakTensor::read_from(r, of)?, DramTensor::read_from(r, of)?));
         Some(Tables {
-            twins: r.all(|r| {
-                Some((
-                    Slots::read_from(r, of.channels())?,
-                    DramTensor::read_from(r, of)?,
-                ))
-            })?,
-            sources: [r.all(pair)?, r.all(pair)?, r.all(pair)?],
+            twins: Twins::read_from(r, of)?,
             zero_rows: r.all(|r| {
                 let (n, t) = (r.size()?, DramTensor::read_from(r, of)?);
                 Some((n, t.elem, t))
@@ -288,15 +279,7 @@ impl<T: Transport> Session<T> {
     /// The owners of the tensors of a snapshot about to be read: those of `held`, its caller's, and of
     /// the session's own, for the allocations it finds here, and new ones for the rest.
     pub fn restoring(&mut self, held: &[&Placement]) -> Result<Restored, TensorError> {
-        let twins = [
-            &self.constant_twins,
-            &self.stale_twins,
-            &self.volatile_twins,
-        ];
-        let twins: Vec<DramTensor> = (self.twins.iter().map(|(_, t)| t))
-            .chain(twins.into_iter().flatten().map(|(_, t)| t))
-            .cloned()
-            .collect();
+        let twins: Vec<DramTensor> = self.twins.tensors().cloned().collect();
         let d = self.dram_state()?;
         let zeros = d.zero_rows.iter().map(|(_, _, t)| t);
         let masks = d.softmax_masks.iter().map(|(_, t)| t);
@@ -404,7 +387,6 @@ impl<T: Transport> Session<T> {
         d.attention_constants = tables.attention_constants;
         d.softmax_masks = tables.softmax_masks;
         self.twins = tables.twins;
-        [self.constant_twins, self.stale_twins, self.volatile_twins] = tables.sources;
         self.planned_base = tables.planned_base;
         [self.next_trace, self.captures_begun, self.captures] = tables.counts;
         self.traces = traces.into_iter().collect();
@@ -520,20 +502,7 @@ impl<T: Transport> Session<T> {
 
     /// As [`Tables::read`] reads.
     fn write_tables(&mut self, w: &mut Writer) -> Result<(), TensorError> {
-        w.all(&self.twins, |w, (p, t)| {
-            p.write_to(w);
-            t.write_to(w);
-        });
-        for list in [
-            &self.constant_twins,
-            &self.stale_twins,
-            &self.volatile_twins,
-        ] {
-            w.all(list, |w, (a, b)| {
-                a.write_to(w);
-                b.write_to(w);
-            });
-        }
+        self.twins.write_to(w);
         let planned = self.planned_base;
         let counts = [self.next_trace, self.captures_begun, self.captures];
         let d = self.dram_state()?;

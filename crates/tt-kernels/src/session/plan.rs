@@ -428,7 +428,7 @@ impl<T: Transport> Session<T> {
         }
         let mut rewritten = Vec::with_capacity(queues.len());
         let result = (|| -> Result<(), String> {
-            if applied.shapes.get(k) != Some(&self.pending_shape) {
+            if applied.shapes.get(k) != Some(&self.next_op.shape) {
                 return Err(format!("op {k} is laid out unlike the plan pass's"));
             }
             // Before it is queued: run, it would write over what the plan keeps there, and a later

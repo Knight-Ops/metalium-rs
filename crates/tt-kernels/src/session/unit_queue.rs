@@ -128,10 +128,6 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
-    /// Queue one segment on unit `u`: its programs placed (and pinned until
-    /// the queue drains), its kernels reserved, its list enqueued. A kernel
-    /// that would write what queued runs read (`Resident::needs_idle`) waits
-    /// for the unit to drain first, as does a full program cache.
     /// Place `seg`'s programs in unit `u`'s cache, pinned (`place_programs`), draining the unit
     /// first where what its queued lists pin leaves no room: each kernel's three addresses.
     fn place_segment(
@@ -139,87 +135,36 @@ impl<T: Transport> Session<T> {
         u: usize,
         seg: &Segment,
     ) -> Result<Vec<[(u32, u32); 3]>, TensorError> {
-        let placed = {
-            let Session {
-                dev,
-                units,
-                settings,
-                op_label,
-                ..
-            } = self;
-            let unit = &mut units[u];
-            let w = unit.resident.as_ref().unwrap().window();
-            let in_flight = !unit.queued.is_empty();
-            match place_programs(
-                dev,
-                w,
-                unit.tile,
-                &mut unit.programs,
-                seg,
-                in_flight,
-                settings.ttinsn,
-                op_label,
-            ) {
-                Ok(p) => Ok(p),
-                Err(PlaceError::Full) => Err(None),
-                Err(PlaceError::Failed(e)) => Err(Some(e)),
-            }
-        };
-        let refused = match placed {
-            Ok(p) => return Ok(p),
-            Err(None) => {
-                let d0 = self.mark();
+        let refused = match self.try_place(u, seg) {
+            Ok(placed) => return Ok(placed),
+            Err(PlaceError::Full) => {
+                let start = self.mark();
                 self.drain_unit(u)?;
-                self.stage(HostStage::Drain, d0);
-                let Session {
-                    dev,
-                    units,
-                    settings,
-                    op_label,
-                    ..
-                } = self;
-                let unit = &mut units[u];
-                let w = unit.resident.as_ref().unwrap().window();
-                match place_programs(
-                    dev,
-                    w,
-                    unit.tile,
-                    &mut unit.programs,
-                    seg,
-                    false,
-                    settings.ttinsn,
-                    op_label,
-                ) {
-                    Ok(p) => return Ok(p),
-                    Err(e) => TensorError::from(e),
+                self.stage(HostStage::Drain, start);
+                match self.try_place(u, seg) {
+                    Ok(placed) => return Ok(placed),
+                    Err(e) => e.into(),
                 }
             }
-            Err(Some(e)) => e,
+            Err(PlaceError::Failed(e)) => e,
         };
         // Refused with the unit drained, for the capture's own programs: a new program segment
         // makes them evictable, and the list is placed again.
         if let Err(why) = self.segment_break(u, &refused) {
             return Err(no_segment(refused, &why));
         }
+        Ok(self.try_place(u, seg)?)
+    }
+
+    fn try_place(&mut self, u: usize, seg: &Segment) -> Result<Vec<[(u32, u32); 3]>, PlaceError> {
         let Session {
             dev,
             units,
             settings,
-            op_label,
+            next_op,
             ..
         } = self;
-        let unit = &mut units[u];
-        let w = unit.resident.as_ref().unwrap().window();
-        Ok(place_programs(
-            dev,
-            w,
-            unit.tile,
-            &mut unit.programs,
-            seg,
-            false,
-            settings.ttinsn,
-            op_label,
-        )?)
+        place_programs(dev, &mut units[u], seg, settings.ttinsn, next_op.label)
     }
 
     /// Begin a program segment on unit `u` for the capture in progress, which `refused` says
@@ -343,6 +288,10 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
+    /// Queue one segment on unit `u`: its programs placed (and pinned until
+    /// the queue drains), its kernels reserved, its list enqueued. A kernel
+    /// that would write what queued runs read (`Resident::needs_idle`) waits
+    /// for the unit to drain first, as does a full program cache.
     pub(super) fn enqueue_segment(
         &mut self,
         u: usize,

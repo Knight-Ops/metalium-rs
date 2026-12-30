@@ -280,9 +280,9 @@ impl<T: Transport> Session<T> {
         desc: crate::graph::OpDesc,
         units: usize,
     ) -> Result<(), TensorError> {
-        self.unbarriered = true;
+        self.next_op.unbarriered = true;
         let r = self.submit_jobs_on(jobs, desc, units, RESET_BUDGET);
-        self.unbarriered = false;
+        self.next_op.unbarriered = false;
         r?;
         self.sync()
     }

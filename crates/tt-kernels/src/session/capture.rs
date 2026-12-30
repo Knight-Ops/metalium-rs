@@ -112,8 +112,12 @@ impl<T: Transport> Session<T> {
                         if programs.roles()[role].is_empty() {
                             continue;
                         }
-                        let stored =
-                            stored_program(programs, role, self.settings.ttinsn, self.op_label)?;
+                        let stored = stored_program(
+                            programs,
+                            role,
+                            self.settings.ttinsn,
+                            self.next_op.label,
+                        )?;
                         let address = match self.units[u]
                             .programs
                             .place_hashed(&stored.words, stored.hash)
@@ -174,7 +178,7 @@ impl<T: Transport> Session<T> {
             self.copy_programs(u, &mut out, first, &held);
         }
         if probing_space() {
-            let (label, what) = (self.op_label, seg.what);
+            let (label, what) = (self.next_op.label, seg.what);
             out.program_owners
                 .extend(held.iter().map(|&(_, at)| (at, label, what)));
         }
@@ -288,7 +292,7 @@ impl<T: Transport> Session<T> {
         self.dram_state()?;
         // A constant's twin written since is its operand's again before the capture reads it.
         self.refresh_twins()?;
-        self.capture_twins.clear();
+        self.twins.begin_capture();
         self.sync()?;
         for u in 0..self.units.len() {
             self.ensure_unit(u)?;
@@ -321,12 +325,9 @@ impl<T: Transport> Session<T> {
         // What was planned before the capture is no captured op's.
         crate::l1::take_planned_top();
         program_meter_reset();
-        self.pending_flops = 0;
-        self.pending_flop_phases = 0;
-        self.pending_sfpu_flops = 0;
         tensor::count_products(self.profiler.is_some() || self.settings.count_trace_bytes);
         self.captures_begun += 1;
-        self.deal_seed = None;
+        self.next_op.begin_capture();
         self.capture = Some(trace::Capture {
             epoch: self.epoch,
             serial: self.captures_begun,
@@ -789,32 +790,6 @@ impl<T: Transport> Session<T> {
             }
         }
         result
-    }
-
-    /// Name the ops queued from here on, for a capture's records
-    /// ([`trace::OpRecord::label`]): a caller's own name for what it is running
-    /// (burn-tt sets the Burn op whose job it is), so a replay's device time can be
-    /// charged back to it. Nothing else reads it.
-    pub fn set_op_label(&mut self, label: &'static str) {
-        self.op_label = label;
-    }
-
-    /// Name the model code's section the ops queued from here on belong to, for a capture's
-    /// records ([`trace::OpRecord::section`]): `burn_tt::profile::section`'s scope, so a
-    /// replay's device time, entries and GDDR bytes can be charged to the code that asked for
-    /// them. Nothing else reads it.
-    pub fn set_op_section(&mut self, section: &'static str) {
-        self.op_section = section;
-    }
-
-    /// The section [`Session::set_op_section`] last set (`""` before any).
-    pub fn op_section(&self) -> &'static str {
-        self.op_section
-    }
-
-    /// The label [`Session::set_op_label`] last set (`""` before any).
-    pub fn op_label(&self) -> &'static str {
-        self.op_label
     }
 
     /// Is a capture open?

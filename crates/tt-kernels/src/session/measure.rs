@@ -74,22 +74,10 @@ impl<T: Transport> Session<T> {
         self.settings.measurement = on;
     }
 
-    /// Count `flops` against the op being queued ([`trace::OpCost::flops`]): what a product path
-    /// calls as it builds a product. `fidelity` is the matrix unit's, `None` for arithmetic on the
-    /// SFPU.
-    ///
-    /// [`trace::OpCost::flops`]: crate::trace::OpCost::flops
-    pub(crate) fn note_flops(&mut self, flops: u64, fidelity: Option<Fidelity>) {
-        self.pending_flops = self.pending_flops.saturating_add(flops);
-        if fidelity.is_none() {
-            self.pending_sfpu_flops = self.pending_sfpu_flops.saturating_add(flops);
-        }
-        let phases = fidelity.map_or(0, |f| u64::from(f.phases()));
-        self.pending_flop_phases = self
-            .pending_flop_phases
-            .saturating_add(flops.saturating_mul(phases));
-    }
-
+    /// A gate's scores in place of the times [`tensor::BlockStream::Measured`] measures: each
+    /// candidate still runs (a capture is still paused for it), and `scores` maps its block,
+    /// reuse and measured time to what is compared, least first. With `Some`, candidates are
+    /// measured on ttsim too, whose times say nothing. `None`: the times.
     pub fn probe_block_scores(&mut self, scores: Option<BlockScores>) {
         self.settings.block_scores = scores;
     }

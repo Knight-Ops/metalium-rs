@@ -163,15 +163,7 @@ impl<T: Transport> Session<T> {
             meanwhile.push(p);
             return Ok(());
         }
-        let gone = |q: &tensor::Slots| q.same_serial(&p);
-        while let Some(i) = self.twins.iter().position(|(q, _)| gone(q)) {
-            let (_, twin) = self.twins.swap_remove(i);
-            self.constant_twins
-                .retain(|(_, c)| c.placement != twin.placement);
-        }
-        self.stale_twins.retain(|(q, _)| !gone(&q.placement.slots));
-        self.volatile_twins
-            .retain(|(q, _)| !gone(&q.placement.slots));
+        self.twins.forget(&p);
         if self.left_in_scratch.remove(&p.serial()) {
             // The last of them: what waited for it. An open capture that shares waits for its own end.
             if !self.lent {

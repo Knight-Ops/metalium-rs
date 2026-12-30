@@ -2,88 +2,12 @@
 
 use tt_device::Transport;
 
-use super::probes::PROBE_BUSY_TOPS;
 use super::program_bytes::op_programs_take;
 use super::segments::{lead_with, streaming_segments, Segment};
 use super::submit::shape_of;
 use super::{linked_groups, HostStage, QueuedList, Session};
 use crate::tensor::{self, Step, TensorError};
 use crate::trace::{self, TraceError};
-
-/// Where unit `u`'s `BUSY_PREFETCH` list `block` moves to in `capture`: `last`, the unit's stream
-/// length after the last weight-streaming product (the product's plan checked that every op on
-/// the unit since planned `DATA` below the ring the list reads into), or, with an older own
-/// anchor `own` ([`PrefetchAnchor::Own`]), the earliest op boundary from `own` on after which
-/// every op on the unit did too: an op whose layout is unknown or reaches the ring keeps the list
-/// after it.
-///
-/// [`PrefetchAnchor::Own`]: super::PrefetchAnchor::Own
-fn busy_start(
-    capture: &trace::Capture,
-    u: usize,
-    block: &std::ops::Range<usize>,
-    own: usize,
-    last: usize,
-) -> usize {
-    if own >= last {
-        return last;
-    }
-    if PROBE_BUSY_TOPS.load(std::sync::atomic::Ordering::Relaxed) {
-        return own;
-    }
-    // The ring's first slot, from the list's own `GATHER` records.
-    let Some(b_at) = capture.units[u].stream[block.clone()]
-        .iter()
-        .filter(|e| e[0] == tt_isa::dm::record::GATHER)
-        .map(|e| u64::from(e[3]))
-        .min()
-    else {
-        return last;
-    };
-    capture
-        .ops
-        .iter()
-        .filter(|op| {
-            let r = &op.entries[u];
-            r.start < r.end && r.start >= own && r.end <= last
-        })
-        .filter(|op| op.l1_top == 0 || op.l1_top > b_at)
-        .map(|op| op.entries[u].end)
-        .fold(own, usize::max)
-}
-
-/// Where unit `u`'s list read ahead, `list` (its entries), bound for `to` in its stream, goes under
-/// [`Session::set_read_ahead_early`]: to just before the unit's arrival at the barrier of the op
-/// that ends at `to`, if that is the entry before `to` and no other unit of that op touches the L1
-/// the list's reads land in (`barriers::landing`, `barriers::others_touch_l1`); otherwise `to`.
-fn early_start(
-    capture: &trace::Capture,
-    u: usize,
-    list: &[[u32; 8]],
-    to: usize,
-    coords: &[(u8, u8)],
-) -> usize {
-    let stream = &capture.units[u].stream;
-    // An arrival, not a wait for a barrier the unit sat out.
-    let arrival = |e: &[u32; 8]| e[0] == tt_isa::dm::op::BARRIER && e[4] == 0;
-    let Some(at) = to.checked_sub(1).filter(|&at| arrival(&stream[at])) else {
-        return to;
-    };
-    let Some(k) = capture
-        .ops
-        .iter()
-        .position(|op| op.entries[u].start < to && op.entries[u].end == to)
-    else {
-        return to;
-    };
-    let Some(ring) = crate::barriers::landing(list) else {
-        return to;
-    };
-    if crate::barriers::others_touch_l1(capture, k, u, ring.clone(), coords) {
-        return to;
-    }
-    at
-}
 
 impl<T: Transport> Session<T> {
     /// The unit an op's jobs are dealt from (`docs/guide/traced-execution.md`): its queue `q` runs on
@@ -131,7 +55,7 @@ impl<T: Transport> Session<T> {
         .any(|k| name.contains(k))
             || desc.agent.is_some()
             || !desc.parts.is_empty()
-            || self.pin_first
+            || self.next_op.pin_first
             || linked_groups(jobs, spread).is_ok_and(|l| l.is_some());
         if fixed {
             use std::hash::{Hash, Hasher};
@@ -141,10 +65,10 @@ impl<T: Transport> Session<T> {
             for job in jobs {
                 job.len().hash(&mut h);
             }
-            self.deal_seed = Some(h.finish());
+            self.next_op.deal_seed = Some(h.finish());
             return 0;
         }
-        let (Some(seed), w) = (self.deal_seed, c.weight_units) else {
+        let (Some(seed), w) = (self.next_op.deal_seed, c.weight_units) else {
             return 0;
         };
         // Units past the last product's are where the next one's weights stream.
@@ -198,8 +122,8 @@ impl<T: Transport> Session<T> {
             }
             c.ops.push(trace::OpRecord {
                 what,
-                label: self.op_label,
-                section: self.op_section,
+                label: self.next_op.label,
+                section: self.next_op.section,
                 sections_crossed: 0,
                 entries: c
                     .units
@@ -212,21 +136,16 @@ impl<T: Transport> Session<T> {
                 stamps_over: [0; crate::profile_mode::DETAILS],
                 bytes: Default::default(),
                 unit_bytes: Vec::new(),
-                ahead: std::mem::take(&mut self.prefetch_lists),
-                ahead_waits: std::mem::take(&mut self.prefetch_waits),
+                ahead: self.read_ahead.take_lists(),
+                ahead_waits: self.read_ahead.take_waits(),
                 l1_top: planned.top,
                 l1_need: planned.need,
-                shape: std::mem::take(&mut self.pending_shape),
-                allocs: std::mem::take(&mut self.pending_allocs),
+                shape: std::mem::take(&mut self.next_op.shape),
+                allocs: std::mem::take(&mut self.next_op.allocs),
                 writes_unread: Vec::new(),
                 products: std::mem::take(&mut desc.products),
                 desc: std::sync::Arc::new(desc),
-                cost: trace::OpCost {
-                    flops: std::mem::take(&mut self.pending_flops),
-                    flop_phases: std::mem::take(&mut self.pending_flop_phases),
-                    sfpu_flops: std::mem::take(&mut self.pending_sfpu_flops),
-                    ..cost
-                },
+                cost: self.next_op.take_flops(cost),
                 programs,
                 distinct: [0; 2],
                 reuse: Default::default(),
@@ -236,30 +155,14 @@ impl<T: Transport> Session<T> {
             if c.planned {
                 crate::graph::op_queued(c.ops.len());
             }
-            // A unit's `BUSY_PREFETCH` list, queued with the product, moves back in its stream
-            // to just after the last weight-streaming product, or as far towards its own anchor
-            // as the ops between leave its ring alone ([`busy_start`]): a replay reads that `B`
-            // under the ops between.
-            if let Some((lens, own)) = &self.busy_anchor {
-                let coords: Vec<(u8, u8)> = if self.settings.read_ahead_early {
-                    self.units
-                        .iter()
-                        .map(|u| (u.tile.x(), u.tile.y()))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                for (u, block) in std::mem::take(&mut self.busy_moves) {
-                    let len = block.len();
-                    let mut to = busy_start(c, u, &block, own[u], lens[u]);
-                    if self.settings.read_ahead_early {
-                        to = early_start(c, u, &c.units[u].stream[block.clone()], to, &coords);
-                    }
-                    c.move_block(u, block, to);
-                    let op = c.ops.last_mut().expect("the op just recorded");
-                    op.ahead.push((u, to..to + len));
+            let coords: Vec<(u8, u8)> = match self.settings.read_ahead_early {
+                true if self.read_ahead.is_busy() => {
+                    (self.units.iter().map(|u| (u.tile.x(), u.tile.y()))).collect()
                 }
-            }
+                _ => Vec::new(),
+            };
+            let early = self.settings.read_ahead_early.then_some(&coords[..]);
+            self.read_ahead.move_busy(c, early);
         }
         result
     }
@@ -372,8 +275,8 @@ impl<T: Transport> Session<T> {
         }
         let dealt = queues.len();
         if self.capture.is_some() {
-            self.pending_shape = shape_of(&queues);
-            self.pending_allocs = self.dram.as_ref().map_or(0, |d| d.alloc.logged().len());
+            self.next_op.shape = shape_of(&queues);
+            self.next_op.allocs = self.dram.as_ref().map_or(0, |d| d.alloc.logged().len());
             self.apply_plan(&mut queues);
             // A planned capture whose plan stopped queues nothing more: what the plan put in L1
             // for the ops before is not in GDDR, where the next ops would read it. It is refused.
@@ -417,7 +320,7 @@ impl<T: Transport> Session<T> {
         // with a list of its own where the op did not run on it.
         if self.releasing()
             && n > 1
-            && !self.unbarriered
+            && !self.next_op.unbarriered
             && arriving.first().is_some_and(|&u| u != 0)
         {
             arriving.insert(0, 0);
@@ -514,7 +417,7 @@ impl<T: Transport> Session<T> {
         // unit an op, half the host's time on many tiles (checklist 9.17) --
         // except while capturing, whose streams take it as an entry of its own.
         let arrivals = arriving.len() as u32;
-        let barrier = (n > 1 && !self.unbarriered && arrivals > 0).then(|| {
+        let barrier = (n > 1 && !self.next_op.unbarriered && arrivals > 0).then(|| {
             self.barriers = self.barriers.wrapping_add(arrivals);
             let target = self.barriers;
             let c = self.units[0].tile;
@@ -537,22 +440,20 @@ impl<T: Transport> Session<T> {
         // part in ([`PrefetchAnchor`]) -- alone, so the unit reads its `B` while the ops since
         // that product run. The unit ran nothing since it (the session took only such units),
         // so nothing between touches the slots it reads into.
-        if capturing && !self.prefetch_anchor.is_empty() {
+        if capturing && self.read_ahead.is_prefetching() {
             for (u, q) in per_unit.iter_mut().enumerate() {
                 if q.front()
                     .is_some_and(|seg| seg.as_ref().is_some_and(|s| s.what == tensor::PREFETCH))
                 {
                     let seg = q.pop_front().flatten().expect("a front segment");
-                    let anchor = self.prefetch_anchor[u].expect("a prefetching unit's anchor");
+                    let anchor = self.read_ahead.anchor(u);
                     let wait = self.barrier_wait(anchor);
                     let c = self.capture.as_mut().unwrap();
-                    // Relative already, as every captured target is.
-                    self.prefetch_waits.push((u, anchor));
                     c.units[u].stream.push(wait);
                     let at = c.units[u].stream.len();
                     self.enqueue_segment(u, &seg, budget)?;
                     let end = self.capture.as_ref().unwrap().units[u].stream.len();
-                    self.prefetch_lists.push((u, at..end));
+                    self.read_ahead.note_list(u, at..end, anchor);
                 }
             }
         }
@@ -604,9 +505,8 @@ impl<T: Transport> Session<T> {
                             folded[u] = true;
                         }
                     }
-                    let busy = capturing
-                        && self.busy_anchor.is_some()
-                        && seg.what == tensor::BUSY_PREFETCH;
+                    let busy =
+                        capturing && self.read_ahead.is_busy() && seg.what == tensor::BUSY_PREFETCH;
                     let at = self.capture.as_ref().map_or(0, |c| c.units[u].stream.len());
                     if let Err(e) = self.enqueue_segment(u, &seg, budget) {
                         if is_linked && linked_queued > 0 {
@@ -625,7 +525,7 @@ impl<T: Transport> Session<T> {
                     linked_queued += 1;
                     if busy {
                         let end = self.capture.as_ref().map_or(0, |c| c.units[u].stream.len());
-                        self.busy_moves.push((u, at..end));
+                        self.read_ahead.note_busy(u, at..end);
                     }
                 }
             }
