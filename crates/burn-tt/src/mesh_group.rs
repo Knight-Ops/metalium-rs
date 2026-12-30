@@ -20,9 +20,10 @@
 //! starting ([`Turns`]). Its caller has had the cards it is about answer first, so what was queued
 //! there before it is done. On a simulator, one library in the process, one thread serves them all.
 //!
-//! **Safety.** The mesh and its engines are reached through raw pointers: a card's session and
-//! buffers by its own thread during its jobs, all of the mesh by card 0's while it holds the other
-//! cards' turns. No reference into the mesh outlives a job.
+//! **Safety.** The engines and the group own the cards' buffers together, and the engines the
+//! group ([`InTurns`]): a card's buffers and session are its own thread's during its jobs, all of
+//! the group card 0's while it holds the other cards' turns. No reference into either outlives a
+//! job.
 
 mod card;
 mod collectives;
@@ -35,6 +36,8 @@ pub use state_traces::{GroupStateTraces, GroupStep};
 pub(crate) use trace::GroupPart;
 pub use trace::{run_groups, GroupSlot, GroupTrace};
 
+#[cfg(doc)]
+use tt_kernels::mesh::InTurns;
 use tt_kernels::mesh::Mesh;
 
 use crate::error::TtError;
