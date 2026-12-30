@@ -161,7 +161,10 @@ fn run(c: &Case, one_op: bool) -> (Vec<u32>, u64) {
             c.scale,
         )
     };
-    let _ = bits(call());
+    if one_op {
+        // What the op uploads once is not the model's work.
+        let _ = bits(call());
+    }
     let (out, report) = burn_tt::with_report(call);
     burn_tt::set_attention_rows(true);
     assert_native_model(&report);
@@ -186,7 +189,6 @@ fn flash_attention_is_its_composition_bit_for_bit() {
         for (heads, kv, dim, len, t, seen, bf16) in [
             (6, 2, 32, 64, 1, [0, 40], false),
             (6, 2, 128, 512, 1, [0, 300], false),
-            (6, 2, 128, 512, 1, [0, 300], bf16),
             // The first block all masked (a sliding window's start), the last partly.
             (3, 1, 128, 1024, 1, [300, 900], false),
             (24, 8, 128, 512, 1, [0, 512], false),
@@ -199,10 +201,12 @@ fn flash_attention_is_its_composition_bit_for_bit() {
             (2, 1, 128, 512, 32, [100, 480], bf16),
         ]
         .into_iter()
-        // Long caches on silicon (ttsim would take hours): Inkling's 24 heads over 8, a decode
-        // step and a chunk at 4,096 and 8,192 positions, BF16 as its cache is kept.
+        // On silicon the second case again with BF16 keys and values, and long caches (ttsim would
+        // take hours): Inkling's 24 heads over 8, a decode step and a chunk at 4,096 and 8,192
+        // positions, BF16 as its cache is kept.
         .chain(
             [
+                (6, 2, 128, 512, 1, [0, 300], true),
                 (24, 8, 128, 4096, 1, [0, 4000], true),
                 (24, 8, 128, 4096, 32, [0, 4050], true),
                 (24, 8, 128, 8192, 1, [3000, 8100], true),
@@ -327,8 +331,9 @@ fn every_row_its_own_mask_is_the_composition_bit_for_bit() {
 }
 
 /// Blocks the card chooses (`[1, n]` I32, out of order on purpose): the op's partials are its
-/// composition's over those blocks' rows (`burn_tt::attention_partials_folded`) bit for bit, decode
-/// rows and a chunk's tile rows, F32 keys; another index, other bits.
+/// composition's (`burn_tt::attention_partials_folded`) over those blocks' rows, taken on the host, bit
+/// for bit, decode rows and a chunk's tile rows, F32 keys; another index, other bits. On silicon the
+/// composition also takes the rows by the index itself, a row at a time, which takes ttsim minutes.
 #[test]
 fn blocks_the_card_chooses_are_the_composition_bit_for_bit() {
     with_device(config(), |d| {
@@ -340,16 +345,19 @@ fn blocks_the_card_chooses_are_the_composition_bit_for_bit() {
             let pick = [3i32, 1, 2];
             let w = pick.len() * lb;
             let q = resident(&d, [1, kv, m, dim], values(seed, kv * m * dim, false));
-            let k = resident(
-                &d,
-                [1, kv, len, dim],
-                values(seed + 1, kv * len * dim, false),
-            );
-            let v = resident(
-                &d,
-                [1, kv, len, dim],
-                values(seed + 2, kv * len * dim, true),
-            );
+            // Whole, and the picked blocks' rows alone.
+            let cache = |data: Vec<f32>| {
+                let rows: Vec<f32> = data
+                    .chunks(len * dim)
+                    .flat_map(|head| pick.map(|p| &head[p as usize * lb * dim..][..lb * dim]))
+                    .flatten()
+                    .copied()
+                    .collect();
+                let picked = resident(&d, [1, kv, w, dim], rows);
+                (resident(&d, [1, kv, len, dim], data), picked)
+            };
+            let (k, k_picked) = cache(values(seed + 1, kv * len * dim, false));
+            let (v, v_picked) = cache(values(seed + 2, kv * len * dim, true));
             let bias = resident(&d, [1, kv, m, w], values(seed + 3, kv * m * w, true));
             let mrows = if t == 1 { 1 } else { t };
             let masked: Vec<bool> = (0..mrows * w)
@@ -376,17 +384,27 @@ fn blocks_the_card_chooses_are_the_composition_bit_for_bit() {
             let (fused, report) = burn_tt::with_report(|| call(&pick));
             assert_native_model(&report);
             assert!(report.op("attention/partials").is_some_and(|s| s.jobs > 0));
-            let composed = bits3(burn_tt::attention_partials_folded(
-                q.clone(),
-                k.clone(),
-                v.clone(),
-                mask.clone(),
-                bias.clone(),
-                Some(index(&pick)),
-                scale,
-                lb,
-                t,
-            ));
+            let folded = |k: &Tensor<TtBackend, 4>, v: &Tensor<TtBackend, 4>, ix| {
+                bits3(burn_tt::attention_partials_folded(
+                    q.clone(),
+                    k.clone(),
+                    v.clone(),
+                    mask.clone(),
+                    bias.clone(),
+                    ix,
+                    scale,
+                    lb,
+                    t,
+                ))
+            };
+            let composed = folded(&k_picked, &v_picked, None);
+            if cfg!(feature = "silicon") {
+                let by_index = folded(&k, &v, Some(index(&pick)));
+                assert!(
+                    by_index == composed,
+                    "{heads} heads, t {t}: the composition by the index"
+                );
+            }
             let fused = bits3(fused);
             for (name, (a, b)) in ["o", "m", "l"].iter().zip(fused.iter().zip(&composed)) {
                 if let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) {

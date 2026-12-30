@@ -418,6 +418,10 @@ fn footprints_meet(
     false
 }
 
+/// Put `entry`, a B entry, ahead of everything else `seg` runs: first in a packet's
+/// reader section (NC's writes wait on credits only the reader and the roles release, so
+/// they follow it too), or first in a plain list. `false`, and `seg` unchanged, if the
+/// list is already as long as a list may be.
 pub(super) fn lead_with(seg: &mut Segment, entry: [u32; 8]) -> bool {
     if seg.entries.len() >= tt_isa::dm::LIST_MAX as usize {
         return false;

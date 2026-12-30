@@ -52,6 +52,42 @@ fn a_product_time_that_does_not_resolve_is_none() {
     assert_eq!(product_time(f64::NAN, 10.0, 1), None);
 }
 
+/// Three pairs of traces at most: the first believed time is taken, of three doubted the longest, and
+/// a pair that never resolves or does not capture is a reason to skip the candidate, not a time.
+#[test]
+fn a_product_is_timed_again_until_its_time_resolves() {
+    use super::measure::resolved_time;
+    let timed = |pairs: &[Result<(f64, f64), String>]| {
+        let mut left = pairs.iter().cloned();
+        let time = resolved_time(2, || left.next().ok_or("a fourth pair"));
+        (time, left.len())
+    };
+    let (good, held_up, noise) = (
+        Ok((2500.0, 4800.0)),
+        Ok((4000.0, 4800.0)),
+        Ok((100.0, 90.0)),
+    );
+    let all = [good.clone(), held_up.clone(), noise.clone()];
+    assert_eq!(timed(&all), (Ok(Ok(1150.0)), 2));
+    // Doubted, then unresolved, then believed.
+    let all = [held_up.clone(), noise.clone(), good.clone()];
+    assert_eq!(timed(&all), (Ok(Ok(1150.0)), 0));
+    let all = [held_up.clone(), Ok((4000.0, 5000.0)), noise.clone(), good];
+    assert_eq!(timed(&all), (Ok(Ok(500.0)), 1));
+    let (skipped, left) = timed(&[noise.clone(), noise.clone(), noise.clone(), noise]);
+    let cause = skipped.unwrap().unwrap_err();
+    assert_eq!(
+        cause,
+        "its time did not resolve: 2 copies 100.0 us, 4 copies 90.0 us"
+    );
+    assert_eq!(left, 1);
+    let refused = Err("no room".to_string());
+    let all = [held_up, refused.clone(), Ok((2500.0, 4800.0))];
+    assert_eq!(timed(&all), (Ok(refused.map(|_: (f64, f64)| 0.0)), 1));
+    // A failure of the card is not a skip.
+    assert_eq!(resolved_time(2, || Err("lost")), Err("lost"));
+}
+
 /// A region starts on a 64-byte boundary or the ring wraps: one that fits only unaligned (the last
 /// 130 bytes for 130) is not placed.
 #[test]

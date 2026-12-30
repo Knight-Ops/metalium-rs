@@ -89,8 +89,8 @@ block.
 - **State survives.** Silicon keeps `Dst`, `Config` and mailboxes between programs and processes, so set everything a
   program reads and write whole descriptors.
 - Encoder `unwrap`s in the builders mark bugs in this crate. Failures on the device come back as `RunError` or
-  `TensorError`; after one the session restarts the tile, and earlier traces are stale (`Session::broken` if the
-  restart failed).
+  `TensorError`; after one the session restarts the tile, and earlier traces are stale. If
+  the restart failed, the session refuses further work and says why.
 - Any change to this crate's or `tt-isa`'s sources misses the measured-block and plan caches once, so the next model
   build is slower.
 - `TT_*` variables read here are listed in [configuration](../../docs/guide/configuration.md).

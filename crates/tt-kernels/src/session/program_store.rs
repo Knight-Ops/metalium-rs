@@ -2,15 +2,17 @@
 
 use std::sync::Arc;
 
-use tt_device::Transport;
+use tt_device::{Device, Transport};
 
-use super::host_dma::{copy_words_le, ring_region, HOST_DMA_STAGING};
+use super::counters::Counters;
+use super::host_dma::{copy_words_le, HOST_DMA_STAGING};
 use super::probes::{
     checking_replay_records, replay_walk, PROBE_CORRUPT_STORE, PROBE_SKIP_RESTORE,
     PROBE_WRONG_RECORDS,
 };
 use super::stream_store::PendingStore;
-use super::{HostStage, QueuedList, Session};
+use super::unit::Unit;
+use super::{HostStage, Session};
 use crate::program_cache::Transition;
 use crate::tensor::{self, TensorError};
 use crate::trace::{self, TraceId};
@@ -103,6 +105,21 @@ pub(super) fn record_copies(
     })
 }
 
+/// With `TT_CHECK_REPLAY_RECORDS=1`, `cache` as a walk of the replay `ut` just queued leaves it: for
+/// what its kept records do to be compared with.
+pub(super) fn checked_walk(
+    cache: &crate::program_cache::ProgramCache,
+    ut: &trace::UnitTrace,
+) -> Result<Option<crate::program_cache::ProgramCache>, TensorError> {
+    if !checking_replay_records() {
+        return Ok(None);
+    }
+    let mut walked = cache.clone();
+    record_programs(&mut walked, &ut.programs)?;
+    record_copies(&mut walked, ut)?;
+    Ok(Some(walked))
+}
+
 impl<T: Transport> Session<T> {
     /// Keep trace unit `u`'s programs in GDDR, each once, and build the `READ` that puts each back
     /// ([`trace::UnitTrace::restore_reads`]), unless mover restores are off. A program's GDDR
@@ -113,7 +130,7 @@ impl<T: Transport> Session<T> {
         t: &mut trace::UnitTrace,
         pending: &mut PendingStore,
     ) -> Result<(), TensorError> {
-        if t.programs.is_empty() || !self.mover_restore {
+        if t.programs.is_empty() || !self.settings.mover_restore {
             return Ok(());
         }
         let (region, reads) = self.store_program_words(u, &t.programs, pending)?;
@@ -191,7 +208,7 @@ impl<T: Transport> Session<T> {
             let dma = len <= HOST_DMA_STAGING && self.staging().is_some();
             let wrote: Result<(), TensorError> = if dma {
                 (|| {
-                    if ring_region(self.staging_at, len).is_none() {
+                    if self.staging.wraps(len) {
                         // The ring wraps: what is encoded in it goes first.
                         self.flush_trace_writes(pending)?;
                     }
@@ -219,7 +236,7 @@ impl<T: Transport> Session<T> {
             }
         }
         if let Some(e) = failed {
-            if self.staging_busy {
+            if self.staging.busy {
                 let _ = self.sync();
             }
             if let Ok(d) = self.dram_state() {
@@ -280,7 +297,7 @@ impl<T: Transport> Session<T> {
         let mut t = match stored {
             Ok(t) => t,
             Err(e) => {
-                if self.staging_busy {
+                if self.staging.busy {
                     let _ = self.sync();
                 }
                 if let Ok(d) = self.dram_state() {
@@ -292,9 +309,9 @@ impl<T: Transport> Session<T> {
             }
         };
         t.program_store = region;
-        if self.mover_restore {
+        if self.settings.mover_restore {
             if let Err(e) = self.store_restores(u, start_reads, &mut t, pending) {
-                if self.staging_busy {
+                if self.staging.busy {
                     let _ = self.sync();
                 }
                 if let Ok(d) = self.dram_state() {
@@ -347,7 +364,7 @@ impl<T: Transport> Session<T> {
     ///
     /// A segmented trace replayed straight after itself on the unit finds its cache as its last
     /// replay left it, and does to it what that one did: the first time, `records` keeps the cache
-    /// it began from, for [`Session::queue_replay`] to keep what it did; from then on the copies
+    /// it began from, for [`Session::record_replay`] to keep what it did; from then on the copies
     /// are queued as they were and `records` says the rest is kept. A walk costs the host ~100
     /// lookups a unit before the first unit may start, 22 ms of a 256-row Qwen4 chunk.
     pub(super) fn restore_programs(
@@ -356,46 +373,28 @@ impl<T: Transport> Session<T> {
         id: TraceId,
         records: &mut Records,
     ) -> Result<(), TensorError> {
-        use crate::program_cache::{CacheError, Placed};
         let skip = PROBE_SKIP_RESTORE.load(std::sync::atomic::Ordering::Relaxed);
-        let kept = self.traces[&id.0].units[u]
-            .as_ref()
-            .and_then(|ut| ut.settled.as_ref())
-            .filter(|s| self.units[u].programs.is_settled(&s.records) && !skip && !replay_walk());
-        if let Some(reads) = kept.map(|s| s.reads.clone()) {
+        let Some(ut) = self.traces.unit(id, u) else {
+            return Ok(());
+        };
+        let settled = ut.settled.as_ref();
+        if settled.is_some_and(|s| {
+            self.units[u].programs.is_settled(&s.records) && !skip && !replay_walk()
+        }) {
             let start = self.mark();
             // Before the first is queued: a list that fails leaves the rest to be walked.
             *records = Records::Kept;
-            self.unit_records[0] += 1;
-            if self.profiler.is_some() {
-                let ut = self.traces[&id.0].units[u].as_ref();
-                let ut = ut.expect("a kept record is of a captured unit");
-                let put_back = crate::profile_mode::replays::put_back(
-                    u as u16,
-                    &reads,
-                    &ut.restore_reads,
-                    &ut.programs,
-                );
-                self.reloads.extend(put_back);
-            }
-            self.queue_program_copies(u, id, &reads)?;
+            self.profiling.unit_records[0] += 1;
+            self.put_back(u, id, |ut| ut.settled.as_ref().map_or(&[], |s| &s.reads))?;
             self.stage(HostStage::RestoreKept, start);
             self.stage(HostStage::Restore, start);
             return Ok(());
         }
-        let profiled = self.profiler.is_some();
-        let (generation, changes) = {
-            let c = &self.units[u].programs;
-            (c.generation(), c.changes())
-        };
-        let Some(ut) = self.traces[&id.0].units[u].as_ref() else {
-            return Ok(());
-        };
         // A segmented trace's stream copies programs over what lies at their addresses: never
         // over what a paused capture protects (`Session::paused`), which it still runs.
         let segmented = !ut.stream_programs.is_empty();
         if segmented {
-            let scan = profiled.then(std::time::Instant::now);
+            let scan = (self.profiling.mode.is_some()).then(std::time::Instant::now);
             let cache = &self.units[u].programs;
             let crossed = ut
                 .programs
@@ -412,13 +411,11 @@ impl<T: Transport> Session<T> {
             }
             if let Some(scan) = scan {
                 let now = self.dev.traffic();
-                self.stage(HostStage::ReplayScan, (scan, now));
+                self.host.add(HostStage::ReplayScan, (scan, now), now);
             }
         }
-        let Some(ut) = self.traces[&id.0].units[u].as_ref() else {
-            return Ok(());
-        };
-        if ut.restored == Some((generation, changes)) || skip {
+        let cache = &self.units[u].programs;
+        if ut.restored == Some((cache.generation(), cache.changes())) || skip {
             return Ok(());
         }
         // Where another trace's replay left the cache as one of this trace's replays found it
@@ -436,116 +433,144 @@ impl<T: Transport> Session<T> {
         // its own and a kept record follows it (`ProgramCache::settle`), not a transition: no
         // fingerprint is taken to look one up or record one (a first request's walks are mostly
         // such).
-        let own = segmented && ut.walked == Some(self.units[u].programs.edits());
+        let own = segmented && ut.walked == Some(cache.edits());
         let moved = (recorded && !own)
-            .then(|| {
-                let cache = &self.units[u].programs;
-                cache.transition_from(ut.transitions.iter().map(|t| &t.record), with)
-            })
+            .then(|| cache.transition_from(ut.transitions.iter().map(|t| &t.record), with))
             .flatten();
         if let Some(i) = moved {
-            self.unit_records[1] += 1;
+            self.profiling.unit_records[1] += 1;
             return self.restore_moved(u, id, i, (segmented, idle, with), records);
         }
-        self.unit_records[2] += 1;
-        let cache = &self.units[u].programs;
+        self.profiling.unit_records[2] += 1;
         let start = (recorded && !own).then(|| cache.start(with));
-        let before = (segmented && !ut.restore_reads.is_empty() && !replay_walk())
-            .then_some(ut.walked)
-            .flatten()
-            .filter(|&walked| walked == cache.edits())
-            .map(|_| cache.before());
-        let programs = ut.programs.clone();
-        let reads = ut.restore_reads.clone();
-        // The B mover's copies, queued after the loop: each into a range the cache bookkeeping
-        // just gave the program, free or evicted with the unit idle, so nothing queued uses it.
-        let mut copies: Vec<[u32; 8]> = Vec::new();
-        let mut drained = false;
-        let begun = (std::time::Instant::now(), self.dev.traffic());
-        for (i, (at, words, hash)) in programs.iter().enumerate() {
-            for attempt in 0..2 {
-                let Session { dev, units, .. } = self;
-                let unit = &mut units[u];
-                let idle = unit.queued.is_empty();
+        let before = (own && recorded).then(|| cache.before());
+        let begun = self.mark();
+        let (copies, drained) = self.walk_programs(u, id, segmented)?;
+        let queue = self.mark();
+        let Session {
+            dev,
+            units,
+            traces,
+            counters,
+            host,
+            ..
+        } = self;
+        let Some(ut) = traces.unit_mut(id, u) else {
+            return Ok(());
+        };
+        let unit = &mut units[u];
+        queue_program_copies(dev, unit, counters, ut, &copies)?;
+        if !copies.is_empty() {
+            host.add(HostStage::RestoreQueue, queue, dev.traffic());
+        }
+        // A walk that drained is not what another walk from the same cache does.
+        let start = start.filter(|_| !drained);
+        let cache = &unit.programs;
+        if segmented {
+            // It ends with its stream's copies, in the replay's records.
+            *records = Records::Walked(Some(Box::new(Walk {
+                before,
+                walked: start.as_ref().map_or(0, |_| cache.fingerprint()),
+                start,
+                copies,
+            })));
+        } else {
+            *records = Records::Walked(None);
+            if let Some(t) = start.and_then(|s| cache.transition(&s)) {
+                keep_transition(ut, copies, t);
+            }
+        }
+        ut.restored = Some((cache.generation(), cache.changes()));
+        host.add(HostStage::Restore, begun, dev.traffic());
+        Ok(())
+    }
+
+    /// Give each of trace `id`'s programs its place in unit `u`'s cache, in their order, draining the
+    /// unit where one lies over what queued work runs: the copies the B mover is to make, none queued
+    /// yet, and whether the unit was drained. Each goes into a range the cache just gave the program,
+    /// free or evicted with the unit idle, so nothing queued uses it. With no reads to make them with
+    /// the host writes the programs itself.
+    fn walk_programs(
+        &mut self,
+        u: usize,
+        id: TraceId,
+        segmented: bool,
+    ) -> Result<(Vec<[u32; 8]>, bool), TensorError> {
+        use crate::program_cache::{CacheError, Placed};
+        let mut copies = Vec::new();
+        let mut next = 0;
+        // The program the unit was last drained for.
+        let mut drained_for = None;
+        loop {
+            let Session {
+                dev,
+                units,
+                traces,
+                counters,
+                profiling,
+                ..
+            } = self;
+            let Some(ut) = traces.unit(id, u) else {
+                return Ok((copies, drained_for.is_some()));
+            };
+            let (unit, reads) = (&mut units[u], &ut.restore_reads);
+            while let Some((at, words, hash)) = ut.programs.get(next) {
                 // A segmented trace's B mover copies are queued behind everything queued, as the
                 // copies in its stream are: what they evict needs no drain
                 // (`ProgramCache::restore_queued`).
                 let placed = match segmented && !reads.is_empty() {
                     true => unit.programs.restore_queued(words, *hash, *at),
-                    false => unit.programs.restore(words, *hash, *at, idle),
-                };
-                if profiled && matches!(placed, Ok(Placed::Upload(_))) {
-                    self.reloads.push(crate::profile_mode::replays::Reload {
-                        unit: u as u16,
-                        hash: *hash,
-                        bytes: words.len() as u64 * 4,
-                    });
-                }
-                match placed {
-                    Ok(Placed::Hit(_)) => break,
-                    Ok(Placed::Upload(_)) if !reads.is_empty() => {
-                        copies.push(reads[i]);
-                        break;
+                    false => {
+                        let idle = unit.queued.is_empty();
+                        unit.programs.restore(words, *hash, *at, idle)
                     }
+                };
+                match placed {
+                    Ok(Placed::Hit(_)) => {}
                     Ok(Placed::Upload(_)) => {
-                        let w = unit.resident.as_ref().unwrap().window();
-                        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-                        dev.l1_write(w, unit.tile, *at, &bytes)?;
-                        self.restored_bytes += bytes.len() as u64;
-                        break;
+                        if profiling.mode.is_some() {
+                            profiling
+                                .reloads
+                                .push(crate::profile_mode::replays::Reload {
+                                    unit: u as u16,
+                                    hash: *hash,
+                                    bytes: words.len() as u64 * 4,
+                                });
+                        }
+                        if let Some(read) = reads.get(next) {
+                            copies.push(*read);
+                        } else {
+                            let bytes: Vec<u8> =
+                                words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                            let tile = unit.tile;
+                            dev.l1_write(unit.started()?.0.window(), tile, *at, &bytes)?;
+                            counters.restored_bytes += bytes.len() as u64;
+                        }
                     }
                     Ok(Placed::Bypass) => unreachable!("restore never bypasses"),
-                    Err(CacheError::Full { .. }) if attempt == 0 => {
-                        let d0 = (std::time::Instant::now(), self.dev.traffic());
-                        // A walk that drains is not what another walk from the same cache does.
-                        drained = true;
-                        self.drain_unit(u)?;
-                        self.stage(HostStage::RestoreDrain, d0);
-                    }
-                    Err(CacheError::Full { bytes }) => {
+                    Err(CacheError::Full { bytes }) if drained_for == Some(next) => {
                         return Err(TensorError::Shape(format!(
                             "a trace's {bytes}-byte program cannot be put back at {at:#x}: what \
                              lies there is protected"
                         )))
                     }
+                    Err(CacheError::Full { .. }) => break,
                 }
+                next += 1;
             }
-        }
-        self.queue_program_copies(u, id, &copies)?;
-        let start = start.filter(|_| !drained);
-        // An unsegmented trace's walk ends here; a segmented one's with its stream's copies, in
-        // the replay's records (`Session::queue_replay`).
-        let transition = (!segmented)
-            .then(|| start.and_then(|s| self.units[u].programs.transition(&s)))
-            .flatten()
-            .map(|t| (t, copies.clone()));
-        let walked = start
-            .as_ref()
-            .map_or(0, |_| self.units[u].programs.fingerprint());
-        *records = match segmented {
-            true => Records::Walked(Some(Box::new(Walk {
-                before,
-                start,
-                copies,
-                walked,
-            }))),
-            false => Records::Walked(None),
-        };
-        self.stage(HostStage::Restore, begun);
-        let c = &self.units[u].programs;
-        let stamp = Some((c.generation(), c.changes()));
-        if let Some(ut) = self.traces.get_mut(&id.0).and_then(|t| t.units[u].as_mut()) {
-            ut.restored = stamp;
-            if let Some((t, reads)) = transition {
-                keep_transition(ut, reads, t);
+            if next == ut.programs.len() {
+                return Ok((copies, drained_for.is_some()));
             }
+            drained_for = Some(next);
+            let start = self.mark();
+            self.drain_unit(u)?;
+            self.stage(HostStage::RestoreDrain, start);
         }
-        Ok(())
     }
 
     /// Put unit `u`'s programs of trace `id` back as its transition `i` did, from a cache of the
     /// fingerprint it began from: its copies queued, and an unsegmented trace's cache taken now
-    /// (a segmented one's with its stream's copies, `Session::queue_replay`). Checked against a
+    /// (a segmented one's with its stream's copies, `Session::record_replay`). Checked against a
     /// walk with `TT_CHECK_REPLAY_RECORDS=1`.
     fn restore_moved(
         &mut self,
@@ -556,132 +581,129 @@ impl<T: Transport> Session<T> {
         records: &mut Records,
     ) -> Result<(), TensorError> {
         let start = self.mark();
-        let ut = self.traces[&id.0].units[u].as_ref();
-        let ut = ut.expect("a transition is of a captured unit");
-        let reads = ut.transitions[i].reads.clone();
         if checking_replay_records() {
-            let mut real = self.units[u].programs.clone();
-            let walked = walk_restores(
-                &mut real,
-                &ut.programs,
-                &ut.restore_reads,
-                (segmented, idle),
-            );
-            if walked.as_ref() != Some(&reads) {
-                return Err(TensorError::Shape(format!(
-                    "a trace's program copies from another trace's cache on {:?} are not its \
-                     walk's: {} recorded, {:?} walked",
-                    self.units[u].tile,
-                    reads.len(),
-                    walked.map(|w| w.len())
-                )));
-            }
-            if !segmented {
-                // Taken from the cache as it is, beside the walk from it.
-                let mut c = self.units[u].programs.clone();
-                c.transit(&ut.transitions[i].record, with);
-                if let Some(what) = real.differs(&c) {
-                    return Err(TensorError::Shape(format!(
-                        "a trace's program records from another trace's cache on {:?} are not \
-                         its walk's: {what} differ",
-                        self.units[u].tile
-                    )));
-                }
+            if let Some(ut) = self.traces.unit(id, u) {
+                check_moved(&self.units[u], ut, i, (segmented, idle, with))?;
             }
         }
-        if self.profiler.is_some() {
-            let put_back = crate::profile_mode::replays::put_back(
-                u as u16,
-                &reads,
-                &ut.restore_reads,
-                &ut.programs,
-            );
-            self.reloads.extend(put_back);
-        }
-        self.queue_program_copies(u, id, &reads)?;
+        self.put_back(u, id, |ut| &ut.transitions[i].reads)?;
+        let Session {
+            units,
+            traces,
+            counters,
+            ..
+        } = self;
+        let cache = &mut units[u].programs;
         *records = match segmented {
-            true => Records::Moved(i, self.units[u].programs.fingerprint()),
+            true => Records::Moved(i, cache.fingerprint()),
             false => Records::Walked(None),
         };
-        if !segmented {
-            let Session { units, traces, .. } = self;
-            let ut = traces.get_mut(&id.0).and_then(|t| t.units[u].as_mut());
-            let ut = ut.expect("a transition is of a captured unit");
-            units[u].programs.transit(&ut.transitions[i].record, with);
-            self.moved_replays += 1;
-            let c = &self.units[u].programs;
-            ut.restored = Some((c.generation(), c.changes()));
+        if let Some(ut) = traces.unit_mut(id, u).filter(|_| !segmented) {
+            cache.transit(&ut.transitions[i].record, with);
+            counters.moved_replays += 1;
+            ut.restored = Some((cache.generation(), cache.changes()));
         }
         self.stage(HostStage::RestoreKept, start);
         self.stage(HostStage::Restore, start);
         Ok(())
     }
 
-    /// Queue `copies`, the `READ`s that put trace `id`'s programs back, on unit `u`'s B mover: the
-    /// trace's stored list of them all where that is less to wait for
-    /// ([`trace::stored_restores_pay`]). It copies programs still in place over themselves, so what
-    /// the cache holds after is the same.
-    fn queue_program_copies(
+    /// Queue the copies that an earlier replay of trace `id` made on unit `u`, the ones `made` finds.
+    fn put_back(
         &mut self,
         u: usize,
         id: TraceId,
-        copies: &[[u32; 8]],
+        made: impl FnOnce(&trace::UnitTrace) -> &[[u32; 8]],
     ) -> Result<(), TensorError> {
-        let queue = self.mark();
-        let ut = self.traces[&id.0].units[u].as_ref();
-        let stored = ut.filter(|ut| {
-            !ut.restore_calls.is_empty()
-                && trace::stored_restores_pay(copies.len(), ut.restore_reads.len())
-        });
-        if let Some(ut) = stored {
-            let calls = ut.restore_calls.clone();
-            let bytes: u64 = ut.restore_reads.iter().map(|e| e[5] as u64).sum();
-            for [channel, offset, count] in calls {
-                let call = [tt_isa::dm::op::CALL, channel, offset, count, 0, 0, 0, 0];
-                let Session { dev, units, .. } = self;
-                let unit = &mut units[u];
-                let r = unit.resident.as_ref().unwrap();
-                let m = unit.mover.as_mut().unwrap();
-                let number = m.enqueue(dev, r.window(), &[call])?;
-                unit.queued.push_back(QueuedList {
-                    roles: false,
-                    number,
-                    kernels: false,
-                    what: "program restore",
-                });
-                unit.lists += 1;
-            }
-            self.mover_restored_bytes += bytes;
-            self.stored_restores += 1;
-            self.stage(HostStage::RestoreQueue, queue);
+        let Session {
+            dev,
+            units,
+            traces,
+            counters,
+            profiling,
+            host,
+            ..
+        } = self;
+        let Some(ut) = traces.unit(id, u) else {
             return Ok(());
+        };
+        let copies = made(ut);
+        if profiling.mode.is_some() {
+            let programs = (&ut.restore_reads[..], &ut.programs[..]);
+            let put_back = crate::profile_mode::replays::put_back;
+            let of_unit = put_back(u as u16, copies, programs.0, programs.1);
+            profiling.reloads.extend(of_unit);
         }
-        for list in copies.chunks(tt_isa::dm::LIST_MAX as usize) {
-            let Session { dev, units, .. } = self;
-            let unit = &mut units[u];
-            let r = unit.resident.as_ref().unwrap();
-            let m = unit.mover.as_mut().unwrap();
-            let number = m.enqueue_program_restore(dev, r.window(), list)?;
-            unit.queued.push_back(QueuedList {
-                roles: false,
-                number,
-                kernels: false,
-                what: "program restore",
-            });
-            unit.lists += 1;
-            self.mover_restored_bytes += list.iter().map(|e| e[5] as u64).sum::<u64>();
-        }
+        let queue = (std::time::Instant::now(), dev.traffic());
+        queue_program_copies(dev, &mut units[u], counters, ut, copies)?;
         if !copies.is_empty() {
-            self.stage(HostStage::RestoreQueue, queue);
+            host.add(HostStage::RestoreQueue, queue, dev.traffic());
         }
         Ok(())
     }
+}
 
-    /// Record trace `id`'s first programs in unit `u`'s cache, their copies queued (or as many as
-    /// were before a list failed, which stops the unit and empties its cache).
-    pub(super) fn record_first_programs(&mut self, u: usize, id: TraceId) {
-        if let Some(ut) = self.traces[&id.0].units[u].as_ref() {
-            let _ = record_programs(&mut self.units[u].programs, &ut.programs);
+/// Queue `copies`, the `READ`s that put `ut`'s programs back, on `unit`'s B mover: the
+/// trace's stored list of them all where that is less to wait for
+/// ([`trace::stored_restores_pay`]). It copies programs still in place over themselves, so what
+/// the cache holds after is the same.
+fn queue_program_copies<T: Transport>(
+    dev: &mut Device<T>,
+    unit: &mut Unit,
+    counters: &mut Counters,
+    ut: &trace::UnitTrace,
+    copies: &[[u32; 8]],
+) -> Result<(), TensorError> {
+    let bytes = |reads: &[[u32; 8]]| reads.iter().map(|e| e[5] as u64).sum::<u64>();
+    let stored = !ut.restore_calls.is_empty()
+        && trace::stored_restores_pay(copies.len(), ut.restore_reads.len());
+    if stored {
+        for &[channel, offset, count] in &ut.restore_calls {
+            let call = [tt_isa::dm::op::CALL, channel, offset, count, 0, 0, 0, 0];
+            unit.queue(dev, &[call], "program restore", false)?;
+        }
+        counters.mover_restored_bytes += bytes(&ut.restore_reads);
+        counters.stored_restores += 1;
+        return Ok(());
+    }
+    for list in copies.chunks(tt_isa::dm::LIST_MAX as usize) {
+        unit.queue_restore(dev, list)?;
+        counters.mover_restored_bytes += bytes(list);
+    }
+    Ok(())
+}
+
+/// Whether transition `i` of `ut` on `unit` is what a walk from the cache as it is would do.
+fn check_moved(
+    unit: &Unit,
+    ut: &trace::UnitTrace,
+    i: usize,
+    (segmented, idle, with): (bool, bool, u64),
+) -> Result<(), TensorError> {
+    let trace::TransitReplay { reads, record } = &ut.transitions[i];
+    let mut real = unit.programs.clone();
+    let how = (segmented, idle);
+    let walked = walk_restores(&mut real, &ut.programs, &ut.restore_reads, how);
+    if walked.as_ref() != Some(reads) {
+        return Err(TensorError::Shape(format!(
+            "a trace's program copies from another trace's cache on {:?} are not their \
+             walk's: {} recorded, {:?} walked",
+            unit.tile,
+            reads.len(),
+            walked.map(|w| w.len())
+        )));
+    }
+    if !segmented {
+        // Taken from the cache as it is, beside the walk from it.
+        let mut c = unit.programs.clone();
+        c.transit(record, with);
+        if let Some(what) = real.differs(&c) {
+            return Err(TensorError::Shape(format!(
+                "a trace's program records from another trace's cache on {:?} are not \
+                 its walk's: {what} differ",
+                unit.tile
+            )));
         }
     }
+    Ok(())
 }

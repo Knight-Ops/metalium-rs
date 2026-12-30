@@ -96,26 +96,23 @@ impl<T: Transport> Session<T> {
         let units = self.units.len().max(1);
         let how = self.rows_write();
         let tensor::Work { out: c, jobs, desc } = self.dram_state().and_then(|d| {
-            crate::moe_fused::moe_grouped_fused(
-                &mut d.alloc,
-                dense_x.slots(),
-                dense_x.rows,
+            let asked = crate::moe_fused::GroupedMoe {
+                dense_x: dense_x.slots(),
+                x_rows: dense_x.rows,
                 page_rows,
                 wp,
+                pid,
                 gate,
                 up,
                 down,
-                pid,
                 block,
-                route_gu,
-                route_down,
-                fidelity_gu,
-                fidelity_down,
+                how_gu: (route_gu, fidelity_gu).into(),
+                how_down: (route_down, fidelity_down).into(),
                 h_out,
-                units,
                 skip,
-                how,
-            )
+                write: how,
+            };
+            crate::moe_fused::moe_grouped_fused(&mut d.alloc, &asked, units)
         })?;
         let pages = page_rows.cols / 32;
         let rows = pages * 32;
@@ -148,7 +145,8 @@ impl<T: Transport> Session<T> {
     ) -> Result<(DramTensor, DramTensor), TensorError> {
         let units = self.units.len().max(1);
         let work = self.dram_state().and_then(|d| {
-            crate::hyper_fused::hyper_write_norm(&mut d.alloc, x, y, w, scale, streams, eps, units)
+            let write = crate::hyper_fused::Residual { y, w };
+            crate::hyper_fused::hyper_write_norm(&mut d.alloc, x, write, scale, streams, eps, units)
         })?;
         let (x_next, xn) = self.submit_norm(work)?;
         Ok((x_next.expect("a write's streams"), xn))
@@ -211,8 +209,7 @@ impl<T: Transport> Session<T> {
                     w_up,
                     xn,
                     streams,
-                    route,
-                    fidelity,
+                    (route, fidelity).into(),
                     units,
                 )
             })?;

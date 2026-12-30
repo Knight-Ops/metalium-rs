@@ -38,7 +38,7 @@ Baseline measured across **591,276 LOC** (18 workspace crates + excluded `tt-fir
 | Category | Current state |
 |---|---|
 | **God files** | Files that do several jobs: `cargo xtask check-quality --list` names every file over 1,000 lines, and `xtask/quality-ratchet.toml` holds those over 2,500 with a reason each. |
-| **Soundness & safety (P0)** | One gap: a mesh group's `CardBuffers` points into engines that are also used through `&mut` (`W3.D`). Undocumented `unsafe`: 25 on the host. |
+| **Soundness & safety (P0)** | No known gap. Undocumented `unsafe`: 21 on the host. |
 | **Structural perf debt** | `Session::replay_inner` clones ~120 `Vec`s (~123 heap allocs/replay) to fight borrow-checker conflicts on the 145-field struct. |
 | **Trait deficit & duplication** | `tt-kernels` has **2 traits in 157.5k LOC** (`OpPadding`, `Microkernel`); `burn-tt` repeats 6× per-op `Engine` boilerplate and **35× `fn cast` (`Box<dyn Any>`)**; `tt-models` has 4 parallel traced runners (~8.6k LOC) with no shared trait, 6–7× duplicated `Mlp`/`RmsNorm`/`ToF32`/mmap-loader/KV-cache blocks, and two 400+ LOC copies of `ExpertBank`; `tt-serve` has 13+ `enum Model` switch tables. |
 | **Lints & CI gaps** | Three lints of `[workspace.lints]` still at `allow`, by sites on the host: `elided_lifetimes_in_paths` (90), `undocumented_unsafe_blocks` (25), `unsafe_op_in_unsafe_fn` (0, denied there); **330 allowed Clippy lints** (252 `too_many_arguments` up to 18 params, which the ratchet counts by themselves outside tests; 37 `type_complexity`); 245 functions over the 120 lines of `clippy.toml` (`too_many_lines`, off). |
@@ -127,14 +127,13 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 
 ## Wave 2 — `tt-kernels` god-file decomposition, borrow splitting & trait convergence (7 parallel agents)
 
-### `W2.A` — `Session`'s fields by use + `replay_inner` borrow-split alloc fix
+### `W2.A` — `Session`'s states, long functions and arguments
 - **Owned files:** `crates/tt-kernels/src/session.rs` (the struct, its modules and re-exports) and `crates/tt-kernels/src/session/**`.
 - **Scope:**
-  - Split 145-field `Session<T>` into owned sub-structs: `SessionConfig`, `TraceStore`, `HostIo`, `ResidencyState`, `TwinCache`, `AutotuneState`, `ProfileState`, `Units`.
-  - **Perf fix:** refactor `replay_inner` (`session/replay.rs`) to borrow `&self.traces` disjointly from `&mut self.units`/`&mut self.dev`, eliminating **~123 heap allocations per token replay** (`ut.calls.clone()` loop); direct-index `HostTimes::add` by `stage as usize`.
-  - Introduce active-unit typestate replacing ~100+ `resident`/`mover`/`capture`/`staging` `.unwrap()`/`.expect()` calls; replace nested `Result<Result<f64, String>, TensorError>` with `MeasurementOutcome`; fix poison-panicking `PROGRAM_METER`/`OP_PROGRAMS` locks.
-  - Migrate 24 `env::var` reads to `KernelConfig`; gate 52 `probe_*` fault injectors behind `#[cfg(any(test, feature = "test-probes"))]`.
-  - Replace 43 `too_many_arguments` with `*Params` structs; break up `store_trace` (357L), `end_trace_inner` (353L), `enqueue_work_inner` (344L), and `Session::open` (320L).
+  - `ProgramCache::transit` (`crates/tt-kernels/src/program_cache/transitions.rs`) builds a whole cache for every unit of a replay after another trace's: 28 of the 38 allocations a unit that such a replay makes (`crates/tt-dummy/tests/replay_allocations.rs`). Take the record's lists into the cache's own.
+  - `Unit::started` gives a unit's roles and mover or an error; the op path (`session/{enqueue,unit_queue,programs}.rs`), `paused.rs` and `capture.rs` still `unwrap()` them. The same for the open capture and the staging memory. Replace nested `Result<Result<f64, String>, TensorError>` (`measure.rs`) with one type; fix poison-panicking `PROGRAM_METER`/`OP_PROGRAMS` locks (`program_bytes.rs`).
+  - Gate the `probe_*` fault injectors behind `#[cfg(any(test, feature = "test-probes"))]`.
+  - Replace `too_many_arguments` with parameter structs where the operands have a meaning together; break up `store_trace`, `end_trace_inner`, `enqueue_work_inner` and `Session::open`.
 - **Gate:** Byte-identical `TT_PROBE_TRACE_DIGEST=1`, `cargo test -p tt-kernels`, silicon decode bench confirming reduced replay host time.
 
 ### `W2.B` — `tensor/`: `DramTensor` encapsulation & cache cleanup
@@ -165,12 +164,9 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 - **Gate:** `cargo test -p tt-kernels` + matmul simulator/silicon gates.
 
 ### `W2.E` — Attention & fused-op family
-- **Owned files:** `crates/tt-kernels/src/{attention.rs,attention_bounded.rs,chosen_attention.rs,moe_fused.rs,hyper_fused.rs,delta_rule.rs,delta_blocks.rs,causal_conv.rs,softmax.rs,index.rs,sandwich.rs,block_cache.rs,matrix_eltwise.rs}` and the folders of the same names.
+- **Owned files:** `crates/tt-kernels/src/{job.rs,laid.rs,sfpu_roles.rs,attention.rs,attention_bounded.rs,chosen_attention.rs,moe_fused.rs,hyper_fused.rs,delta_rule.rs,delta_blocks.rs,causal_conv.rs,softmax.rs,index.rs,sandwich.rs,block_cache.rs,matrix_eltwise.rs}` and the folders of the same names.
 - **Scope:**
-  - Unify the duplicated `Slots`/`plan_slots`/`fits`/`deal`/`kv_route` of `attention/plan.rs`, `attention_bounded.rs`, `attention_bounded/shape.rs` and `chosen_attention.rs`, and the 8 `shape_error`/`error`, which differ in their prefix.
-  - The split is in: `attention/{probe,plan,kernels,rows,partials,online}.rs`, `attention_bounded/{exp,shape,roles,share,merge,reference}.rs`, `delta_blocks/{raw,raw_kernels,split}.rs`, `hyper_fused/{norm_kernels,stream_norm,read_mix}.rs`, `index/{pick,select,dense,scatter}.rs`, `sandwich/{programs,boundary,reference}.rs`. The other owned files do one job each and stay whole.
-  - Decompose `moe_grouped_fused` (704L, 18 params), `build_kernels` (613L), `block_roles` (461L), `attention_rows_into` (456L, 16 params), `attention_partials` (393L, 14 params), `stream_norm` (334L), `hyper_read_mix` (328L), `attention_bounded` (286L, 14 params), `attention_online` (284L), and `delta_blocks_split` (261L).
-  - Replace all `too_many_arguments`/`type_complexity` allows and 3-`bool` `mix_accum_roles` with typed `*Spec` structs; replace raw `u8`/`u32` probe bitmasks with typed probes.
+  - `sandwich::boundary::linked` (437L), `attention_chosen` and `build` of `chosen_attention.rs` (191L, 176L), and `scatter_rows_jobs` and `select_taps_jobs` of `index/` (187L, 181L) are each still one function: cut them where a stage has a name.
 - **Gate:** `cargo test -p tt-kernels` + attention/MoE/delta simulator gates.
 
 ### `W2.F` — Compiler, graph, residency, barriers & program cache
@@ -186,11 +182,10 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 ### `W2.G` — `profile_mode`, `mesh` & `dm`/`link`/`channel`/`shard`/`runtime`
 - **Owned files:** `crates/tt-kernels/src/{profile_mode.rs,profile_mode/**,mesh.rs,mesh/**,mesh_trace.rs,dm.rs,dm/**,link.rs,link/**,shard.rs,channel.rs,channel/**,runtime.rs,runtime/**}`.
 - **Scope:**
-  - `profile_mode.rs` is split by subject into `profile_mode/` (`attribute`, `barriers`, `reads`, `pipes`, `samples`, `profiler`, `report`, ...): encapsulate ~90 raw `pub` fields on `ProfileReport`/`TraceSamples`/`OpInfo` (`profile_mode.rs`, `profile_mode/samples.rs`); replace stringly `CounterTable::named(&str)` (`profile_mode/counters.rs`) with an enum; cut `unit_pipes` (`profile_mode/pipes.rs`, 298L).
-  - `mesh.rs` is split into `mesh/{diagnose,error,exchange,lane,proof,stream,trace,transfers,workers}.rs`: fix `len_without_is_empty` (`mesh.rs`) and `mesh/meter.rs` `#![allow(clippy::needless_range_loop)]`.
-  - Box `Session<T>` inside `shard::Owner<T>` to eliminate `#[allow(clippy::large_enum_variant)]`.
-  - Remove 14 `too_many_arguments` (`link/{start,ring,queue}.rs` 11, `shard.rs` 3); migrate the `env::var` reads of `dm/{start,check,stall}.rs` and `mesh/stream.rs` to `KernelConfig`; replace `channel.rs`/`shard.rs` library `panic!` with `KernelError`.
-- **Gate:** `cargo test -p tt-kernels`, `cargo xtask profile` smoke test on existing profile capture.
+  - `TraceSamples` (`profile_mode/samples.rs`) keeps eight more lists an op long side by side (`samples`, `units`, `releases`, `waits`, `entries`, `reads`, `whole`, `stamps`): one record an op, as `OpStreams` is.
+  - An exchange that a later card does not issue (`Mesh::on_every`, `mesh/exchange.rs`) leaves the cards before it waiting out their deadline. `Mesh::replay` cancels their waits; do the same here, with a gate that makes one card's part fail.
+  - `Fabric::enable_resident` (`shard.rs`) does not park the E1s of a chip whose session does not open.
+- **Gate:** `cargo test -p tt-kernels`, the simulator gates of links and meshes (step290, step291, step296, step298, step388, step402, step477).
 
 ### Wave 2 Barrier
 Merge `W2.A`–`W2.G`; tighten `crates/tt-kernels/src/lib.rs` (cut 55/57 `pub mod` down to minimal public surface +
@@ -282,15 +277,10 @@ Merge `W4.A`–`W4.E`; update `xtask/quality-ratchet.toml`; verify workspace bui
 - **Scope:** Make the sharded load (`glimmer/sharded`) end when builds are stopped; replace 17 prod `unwrap()`/`expect()` in `glimmer.rs` and 6 `too_many_arguments`/`type_complexity`.
 - **Gate:** `cargo test -p tt-models --lib` + Glimmer unit checks.
 
-### `W5.D` — `tt-serve` `ModelSpec` trait, typed errors & unified protocol envelopes
+### `W5.D` — `tt-serve`: what was left
 - **Owned files:** `crates/tt-serve/src/**`.
-- **Scope:**
-  - Replace 13+ `enum Model` switch sites and 4 `unreachable!()` in `models.rs` and `models/load.rs` with a cohesive `ModelSpec` descriptor/trait; consume `W4.B` `TracedDecoder`, collapsing `engine.rs`'s duplicate `Decoder` wrappers.
-  - Replace 49 `Result<_, String>` functions with `ServeError` (`thiserror`, mapping cleanly to `ApiError` and removing `why.contains("contiguous bytes left on channel")` string matching).
-  - Replace raw stringly error codes and finish reasons (`"invalid_request_error"`, `"stop"`, etc.) with typed enums and unify OpenAI/Anthropic/Responses JSON + SSE envelopes across `api/{error,completions,messages,responses}.rs`, `switch.rs`, and `service.rs`.
-  - Replace untyped `serde_json::Value` indexing/cloning with typed serde structs; replace `Settings::given: [bool; 3]` with `Option<f32>`/`SamplingOverrides`.
-  - Remove remaining `expect()`/`unreachable!()` in `slots/admission.rs`/`switch.rs` and `dead_code`/`type_complexity` allows.
-- **Gate:** `cargo test -p tt-serve` + switch/API integration tests.
+- **Left on purpose:** A message's blocks and items (`api/messages.rs`, `api/responses.rs`) stay `serde_json::Value`: they are rewritten as JSON for the chat template, and one that is not served is refused in words of its own, where a typed one would be refused in serde's. Errors that are only printed (options, the settings file, a server that did not start) stay text. The scheduler keeps its `SlotDecoder` beside `TracedDecoder`: its tests serve from several staging caches, which no `TracedDecoder` has.
+- **Gate:** `cargo test -p tt-serve --features weights`, whose `wire.txt` holds every byte of the answers.
 
 ### `W5.E1` — `tt-tests` ISA, firmware, NoC & SFPU simulator gates
 - **Owned files:** `crates/tt-tests/tests/{isa_fw,sfpu,noc_dm}/**` + migrated `step*`/`probe_*` files in that domain.

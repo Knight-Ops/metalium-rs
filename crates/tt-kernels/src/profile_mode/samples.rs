@@ -1,6 +1,6 @@
 //! What a profile keeps of each op and replay, and its medians.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tt_device::trace::TraceEvent;
 
@@ -8,7 +8,7 @@ use super::attribute::{mover, EntryCosts, OpTime};
 use super::barriers::{ReleaseSample, UnitBarrier, UnitMedian, UnitTime};
 use super::bytes::{OpBytes, Reuse};
 use super::nc::NcCounts;
-use super::pipes::{unit_pipes, PipeSample, PipeStats, UnitBatches, DROP_REASONS};
+use super::pipes::{unit_pipes, PipeSample, UnitBatches, DROP_REASONS};
 use super::reads::{ReadBins, READ_BINS};
 use super::windows::windows;
 use super::{entries, median, pairs, quantile, replays, traffic, waits};
@@ -100,6 +100,38 @@ impl OpInfo {
     }
 }
 
+/// What an op's units streamed, over the replays that stamped it ([`unit_pipes`]).
+#[derive(Clone, Debug, Default)]
+pub struct OpStreams {
+    /// [`Detail::Pipeline`]: once per replay, its units' streamed batches.
+    pub samples: Vec<PipeSample>,
+    /// [`Detail::Pipeline`]: the first replay's batches, on every unit that streamed some.
+    pub first: Vec<UnitBatches>,
+    /// [`Detail::Pipeline`]: of [`TraceSamples::pipe_dropped`], the pairs within its units' work.
+    pub dropped: u32,
+    /// [`ProfileOptions::counters`]: NC's counts summed over its units and the replays that
+    /// logged it ([`NcCounts`]).
+    pub counts: NcCounts,
+    /// The units that ran it, summed over the same replays: [`NcCounts::units`] of these were
+    /// sampled.
+    pub runs: u64,
+    /// The distinct units sampled over every replay.
+    pub sampled: BTreeSet<u16>,
+}
+
+impl OpStreams {
+    /// One unit's share of the op in the replay `sample` is of.
+    fn add(&mut self, sample: &mut PipeSample, unit: &UnitBatches) {
+        let counts = &unit.nc.counters;
+        self.counts.add(counts);
+        self.runs += 1;
+        if counts.pairs > 0 {
+            self.sampled.insert(unit.unit);
+        }
+        sample.add(&unit.stats());
+    }
+}
+
 /// A trace's ops and their samples, one per replay that stamped them.
 #[derive(Clone, Debug, Default)]
 pub struct TraceSamples {
@@ -129,25 +161,11 @@ pub struct TraceSamples {
     /// Per op, once per replay that stamped it, the GDDR bytes every unit's B issued in each of
     /// [`READ_BINS`] equal parts of the op's span on unit 0, and whose ([`card_reads`]).
     pub reads: Vec<Vec<ReadBins>>,
-    /// [`Detail::Pipeline`]: per op, once per replay that stamped it, its units' streamed batches
-    /// ([`unit_pipes`]).
-    pub pipes: Vec<Vec<PipeSample>>,
-    /// [`Detail::Pipeline`]: per op, the first replay's batches on every unit that streamed some,
-    /// `(unit, since, arrive, batches)`.
-    pub pipe_batches: Vec<Vec<UnitBatches>>,
-    /// [`ProfileOptions::counters`]: per op, NC's counts summed over its units and the replays
-    /// that logged it ([`NcCounts`]).
-    pub counters: Vec<NcCounts>,
-    /// Per op, the units that ran it, summed over the same replays: [`NcCounts::units`] of these
-    /// were sampled.
-    pub counter_runs: Vec<u64>,
-    /// Per op, the distinct units sampled over every replay.
-    pub counter_units: Vec<std::collections::BTreeSet<u16>>,
+    /// Per op, what its units streamed and what their NCs counted.
+    pub streams: Vec<OpStreams>,
     /// [`Detail::Pipeline`]: pairs whose batches could not be told, by reason
     /// ([`UnitPipes::dropped`], [`DROP_REASONS`]).
     pub pipe_dropped: [u32; DROP_REASONS.len()],
-    /// [`Detail::Pipeline`]: per op, of `pipe_dropped`, the pairs within its units' work.
-    pub pipe_dropped_ops: Vec<u32>,
     /// [`Detail::Pipeline`]: pairs told, summed over units and replays ([`UnitPipes::told`]).
     pub pipe_told: u64,
     /// [`Detail::Pipeline`]: batch bases the timestamper repeated ([`UnitPipes::repeats`]).
@@ -275,47 +293,31 @@ impl TraceSamples {
                 *d += n;
             }
             for (k, n) in found.dropped_ops {
-                if let Some(d) = self.pipe_dropped_ops.get_mut(k) {
-                    *d += n;
+                if let Some(op) = self.streams.get_mut(k) {
+                    op.dropped += n;
                 }
             }
             for (k, since, arrive, batches, nc) in found.ops {
-                if let Some(c) = self.counters.get_mut(k) {
-                    c.add(&nc.counters);
-                }
-                if let Some(r) = self.counter_runs.get_mut(k) {
-                    *r += 1;
-                }
-                if let Some(s) = self
-                    .counter_units
-                    .get_mut(k)
-                    .filter(|_| nc.counters.pairs > 0)
-                {
-                    s.insert(u as u16);
-                }
-                let stats = PipeStats::of(since, arrive, &batches).with_nc(nc);
-                let (sample, kept) = by_op.entry(k).or_default();
-                sample.sum.add(&stats);
-                sample.units += 1;
-                if stats.work >= sample.slowest.work {
-                    sample.slowest = stats;
-                }
-                if stats.sender() {
-                    sample.senders.add(&stats);
-                    sample.sender_units += 1;
-                    if stats.work >= sample.slowest_sender.work {
-                        sample.slowest_sender = stats;
-                    }
-                }
-                kept.push((u as u16, since, arrive, batches, nc));
+                let Some(op) = self.streams.get_mut(k) else {
+                    continue;
+                };
+                let unit = UnitBatches {
+                    unit: u as u16,
+                    since,
+                    arrive,
+                    batches,
+                    nc,
+                };
+                let (sample, units) = by_op.entry(k).or_default();
+                op.add(sample, &unit);
+                units.push(unit);
             }
         }
-        for (k, (sample, kept)) in by_op {
-            if let Some(s) = self.pipes.get_mut(k) {
-                s.push(sample);
-            }
-            if let Some(b) = self.pipe_batches.get_mut(k).filter(|b| b.is_empty()) {
-                *b = kept;
+        for (k, (sample, units)) in by_op {
+            let op = &mut self.streams[k];
+            op.samples.push(sample);
+            if op.first.is_empty() {
+                op.first = units;
             }
         }
     }

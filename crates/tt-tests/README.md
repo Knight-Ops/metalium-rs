@@ -10,7 +10,7 @@ to is in [test-tiers.md](../../docs/learnings/test-tiers.md).
 
 ```bash
 cargo test -p tt-tests --test step28_division                        # one gate, on ttsim
-cargo test -p tt-tests                                               # every validation gate, on ttsim
+cargo xtask sim --package tt-tests                                   # every validation gate, on ttsim
 cargo xtask silicon --release --device 0 --filter step28_division    # the same gate, on card 0
 cargo xtask silicon --smoke --release --device 0                     # the everyday check on a card
 ```

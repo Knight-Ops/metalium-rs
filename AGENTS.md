@@ -76,7 +76,8 @@ Choose checks for the changed layer; CI and `prek.toml` define the full set. Lin
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo xtask sim                       # every test, on the simulator; --filter for part of them
+cargo test --doc --workspace
 cargo test --workspace --features tt-tests/silicon --no-run
 cargo clippy --workspace --all-targets --features tt-tests/silicon -- -D warnings
 cargo xtask check-no-sim-in-ship

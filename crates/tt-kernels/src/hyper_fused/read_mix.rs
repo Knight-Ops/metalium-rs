@@ -1,28 +1,27 @@
 //! The hyper-connection's read: the streams gated and averaged.
 
-use std::collections::hash_map::{Entry, HashMap};
 use std::sync::Arc;
 
-use tt_isa::backend::{self, set_gpr, Before};
-use tt_isa::dm::{record, TILE_DATA, TILE_SLOT};
-use tt_isa::isa::Instruction;
-use tt_isa::sync::{self, Unit};
+use tt_isa::dm::TILE_SLOT;
+use tt_isa::tile::L1Format;
 
 use super::{
-    read_run, write_tiles, ReadMixWork, A_GPR, B_GPR, C_GPR, OUT_GPR, PACK_STRIDE_GPR,
-    READ_MIX_PROBE, UNPACK_STRIDE_GPR,
+    read_mix_fault, read_run, write_tiles, ReadMixFault, ReadMixWork, A_GPR, B_GPR, C_GPR, OUT_GPR,
+    PACK_STRIDE_GPR, UNPACK_STRIDE_GPR,
 };
-use crate::code::{Loop, LoopedRoles, Programs};
-use crate::datapath::{
-    pack_dest_units, pack_tile_from_dst_gpr_as, state_id, tile_base_units, unpack_datums_to_dst_gpr,
-};
+use crate::code::{LoopedRoles, Programs};
+use crate::datapath::tile_base_units;
 use crate::graph::OpDesc;
+use crate::job::{gather_of_block, push_block, unread_row, Entry, ListNames};
 use crate::l1::{Placed, Requirements};
-use crate::matmul::{Fidelity, MatmulSemaphores, PackLayout, ResidentBlock, SrcRoute};
+use crate::matmul::{
+    Arithmetic, BlockKernel, MatmulSemaphores, PackLayout, ResidentBlock, SrcRoute,
+};
 use crate::memo::KeptPrograms;
 use crate::sfpu::kernel::{SfpuSemaphores, A_ROW, B_ROW, C_ROW, OUT_ROW, SPILL_ROW};
 use crate::sfpu::{self, Format, LReg, Program};
-use crate::tensor::{self, DramAlloc, DramTensor, Elem, Job, Layout, Result, Step, TensorError};
+use crate::sfpu_roles::SfpuRoles;
+use crate::tensor::{DramAlloc, DramTensor, Elem, Job, Layout, Result, Step, TensorError};
 
 /// Math program for [`hyper_read_mix`] accumulation:
 /// `g = sigmoid(A) * B` (+ `C` if `add_prev`, * `inv_s` if `Some(inv_s)`).
@@ -64,114 +63,6 @@ pub(crate) fn mix_accum_math(
     p.finish_code()
 }
 
-/// Roles for [`hyper_read_mix`] SFPU accumulation step.
-#[allow(clippy::too_many_arguments)]
-fn mix_accum_roles(
-    logits_at: u64,
-    xn_at: u64,
-    acc_at: u64,
-    cols: usize,
-    add_prev: bool,
-    inv_s: Option<f32>,
-    sems: SfpuSemaphores,
-    skip_sigmoid: bool,
-    drop_this: bool,
-) -> Result<LoopedRoles> {
-    let stride = tile_base_units(TILE_SLOT);
-    let back = |u: u32| u.checked_sub(stride).expect("slot below arena");
-    let set = |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(set_gpr(gpr, v).unwrap());
-
-    let mut unpack = crate::datapath::thread_config();
-    unpack.extend(crate::datapath::clear_unpacker0_adcs());
-    let mut words = backend::ConfigWords::new();
-    crate::datapath::tile_unpack_config(&mut words, logits_at);
-    unpack.extend(crate::datapath::config_program(&words));
-    set(&mut unpack, UNPACK_STRIDE_GPR, stride);
-    set(&mut unpack, A_GPR, back(tile_base_units(logits_at)));
-    set(&mut unpack, B_GPR, back(tile_base_units(xn_at)));
-    if add_prev {
-        set(&mut unpack, C_GPR, back(tile_base_units(acc_at)));
-    }
-    let u_blk = unpack.len() as u32;
-    unpack.extend(sync::take(sems.free, Before::UNPACKER));
-    unpack.extend(unpack_datums_to_dst_gpr(
-        A_GPR,
-        Some(UNPACK_STRIDE_GPR),
-        crate::datapath::TILE_DATUMS,
-        A_ROW,
-    ));
-    unpack.extend(unpack_datums_to_dst_gpr(
-        B_GPR,
-        Some(UNPACK_STRIDE_GPR),
-        crate::datapath::TILE_DATUMS,
-        B_ROW,
-    ));
-    if add_prev {
-        unpack.extend(unpack_datums_to_dst_gpr(
-            C_GPR,
-            Some(UNPACK_STRIDE_GPR),
-            crate::datapath::TILE_DATUMS,
-            C_ROW,
-        ));
-    }
-    unpack.extend(sync::post_after(Unit::Unpacker0, sems.unpacked));
-    let unpack_loops = vec![Loop {
-        start: u_blk,
-        len: unpack.len() as u32 - u_blk,
-        count: cols as u32,
-    }];
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-
-    let body = mix_accum_math(add_prev, inv_s, skip_sigmoid, drop_this);
-    let mut math = vec![state_id()];
-    let mut math_loops = Vec::new();
-    let m_blk = math.len() as u32;
-    math.extend(sync::take(sems.unpacked, Before::SFPU));
-    let at = math.len() as u32;
-    math.extend_from_slice(&body.ins);
-    math.extend(sync::post_after(Unit::Sfpu, sems.computed));
-    math_loops.push(Loop {
-        start: m_blk,
-        len: math.len() as u32 - m_blk,
-        count: cols as u32,
-    });
-    math_loops.extend(body.loops.iter().map(|l| Loop {
-        start: l.start + at,
-        ..*l
-    }));
-
-    let mut pack = vec![state_id()];
-    set(&mut pack, PACK_STRIDE_GPR, stride);
-    set(
-        &mut pack,
-        OUT_GPR,
-        back(pack_dest_units(acc_at + TILE_DATA)),
-    );
-    let p_blk = pack.len() as u32;
-    pack.extend(sync::take(sems.computed, Before::PACKER));
-    pack.extend(pack_tile_from_dst_gpr_as(
-        OUT_GPR,
-        Some(PACK_STRIDE_GPR),
-        OUT_ROW,
-        tt_isa::tile::L1Format::Fp32,
-    ));
-    pack.extend(sync::post_after(Unit::Packer, sems.free));
-    let pack_loops = vec![Loop {
-        start: p_blk,
-        len: pack.len() as u32 - p_blk,
-        count: cols as u32,
-    }];
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
-
-    let code = [unpack, math, pack];
-    let loops = [unpack_loops, math_loops, pack_loops];
-    for t in 0..3 {
-        crate::code::check(&loops[t], code[t].len() as u32)
-            .map_err(|e| TensorError::Shape(format!("hyper_read_mix sfpu role {t}: {e}")))?;
-    }
-    Ok((code, loops))
-}
-
 /// What decides the programs of an accumulation step: the tiles and their slots, what it adds to and
 /// divides by, and the gate's controls.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -188,75 +79,179 @@ struct Accumulation {
     drop_this: bool,
 }
 
-/// [`mix_accum_roles`] as a kernel's programs.
-fn mix_accum_programs(of: Accumulation) -> Result<Programs> {
-    static KEPT: KeptPrograms<Accumulation, Programs> = KeptPrograms::new("stream mix programs");
-    KEPT.get_or_try_build(of, (), |keep, k, ()| {
-        let roles = mix_accum_roles(
-            k.logits_at,
-            k.xn_at,
-            k.acc_at,
-            k.cols,
-            k.add_prev,
-            k.mean_of.map(|streams| 1.0 / streams as f32),
-            k.sems,
-            k.skip_sigmoid,
-            k.drop_this,
-        )?;
-        Ok(keep.programs(roles))
-    })
+impl Accumulation {
+    fn roles(&self) -> Result<LoopedRoles> {
+        let stride = tile_base_units(TILE_SLOT);
+        let tiles = Some(self.cols);
+        let mut roles = SfpuRoles::new(self.logits_at, self.sems);
+
+        let mut operands = vec![(A_GPR, self.logits_at, A_ROW), (B_GPR, self.xn_at, B_ROW)];
+        if self.add_prev {
+            operands.push((C_GPR, self.acc_at, C_ROW));
+        }
+        roles.unpack.set(UNPACK_STRIDE_GPR, stride);
+        for &(gpr, at, _) in &operands {
+            roles.unpack.read_from(gpr, at, stride);
+        }
+        roles.unpacks(tiles, |unpack| {
+            for &(gpr, _, row) in &operands {
+                unpack.unpack(gpr, Some(UNPACK_STRIDE_GPR), row);
+            }
+        });
+
+        roles.computes(tiles, |math| math.code(&self.math()));
+
+        roles.pack.set(PACK_STRIDE_GPR, stride);
+        roles.pack.write_from(OUT_GPR, self.acc_at, stride);
+        roles.packs(tiles, |pack| {
+            pack.pack(OUT_GPR, Some(PACK_STRIDE_GPR), OUT_ROW, L1Format::Fp32);
+        });
+        roles
+            .finish("hyper_read_mix sfpu")
+            .map_err(TensorError::Shape)
+    }
+
+    fn math(&self) -> crate::code::Code {
+        let inv_s = self.mean_of.map(|streams| 1.0 / streams as f32);
+        mix_accum_math(self.add_prev, inv_s, self.skip_sigmoid, self.drop_this)
+    }
+
+    fn programs(self) -> Result<Programs> {
+        static KEPT: KeptPrograms<Accumulation, Programs> =
+            KeptPrograms::new("stream mix programs");
+        KEPT.get_or_try_build(self, (), |keep, k, ()| Ok(keep.programs(k.roles()?)))
+    }
+}
+
+/// What a mix reads: `m_low` `[t, r]`, `w_up` `[r, streams h]` and `xn` `[t, streams h]`.
+#[derive(Clone, Copy)]
+struct Operands<'a> {
+    m_low: &'a DramTensor,
+    w_up: &'a DramTensor,
+    xn: &'a DramTensor,
+    streams: usize,
+}
+
+impl Operands<'_> {
+    fn check(&self, route: SrcRoute) -> Result<()> {
+        let &Operands {
+            m_low,
+            w_up,
+            xn,
+            streams,
+        } = self;
+        let b_edge = route.packed_b().map_or(Elem::F32, Elem::Packed);
+        m_low.expect("hyper_read_mix m_low", Elem::F32)?;
+        w_up.expect("hyper_read_mix w_up", b_edge)?;
+        xn.expect("hyper_read_mix xn", Elem::F32)?;
+        if route.packed_a().is_some() {
+            return Err(TensorError::Shape(
+                "hyper_read_mix expects F32 m_low input".into(),
+            ));
+        }
+        let (t_rows, r_cols) = (m_low.rows, m_low.cols);
+        let width = xn.cols;
+        if streams == 0
+            || width == 0
+            || width % streams != 0
+            || (width / streams) % 32 != 0
+            || r_cols == 0
+            || r_cols % 32 != 0
+            || xn.rows != t_rows
+            || w_up.rows != r_cols
+            || w_up.cols != width
+        {
+            return Err(TensorError::Shape(format!(
+                "hyper_read_mix shape mismatch: m=[{t_rows},{r_cols}] w_up=[{},{}] xn=[{},{}] S={streams}",
+                w_up.rows, w_up.cols, xn.rows, xn.cols
+            )));
+        }
+        Ok(())
+    }
+
+    /// The tiles of a stream's width, and the inner tiles of its product.
+    fn tiles(&self) -> [usize; 2] {
+        [self.xn.cols / self.streams / 32, self.m_low.cols / 32]
+    }
+}
+
+/// Bytes of L1 a job takes whatever its columns, and for each of its columns of tiles.
+pub(super) fn mix_bytes(rt: usize, streams: usize, b_slot: u64) -> [u64; 2] {
+    [
+        rt as u64 * TILE_SLOT + 512,
+        streams as u64 * rt as u64 * b_slot + 3 * TILE_SLOT,
+    ]
+}
+
+/// The widest a job's columns of tiles are, of `ht`.
+pub(super) fn mix_widest(ht: usize) -> usize {
+    ht.min(4)
+}
+
+/// A job's slots.
+struct Slots {
+    /// Every stream's `W_up`, the job's columns of it.
+    w: u64,
+    m: u64,
+    logits: u64,
+    xn: u64,
+    acc: u64,
+    product: MatmulSemaphores,
+    accumulate: SfpuSemaphores,
+}
+
+fn plan(bw: usize, rt: usize, streams: usize, b_slot: u64) -> Result<Slots> {
+    let [bw, rt, streams] = [bw, rt, streams].map(|n| n as u64);
+    let mut req = Requirements::new(3);
+    let w = req.scratch("hc_rm w_buf", streams * rt * bw * b_slot, 64, 0..3);
+    let m = req.scratch("hc_rm m_buf", rt * TILE_SLOT, 64, 1..3);
+    let logits = req.scratch("hc_rm logits", bw * TILE_SLOT, 64, 1..3);
+    let xn = req.scratch("hc_rm xn_buf", bw * TILE_SLOT, 64, 2..3);
+    let acc = req.scratch("hc_rm acc_buf", bw * TILE_SLOT, 64, 2..3);
+    let product = MatmulSemaphores::declare(&mut req, 1..3);
+    let unpacked = req.semaphore("hc_rm sf unpacked", 0, 1..3);
+    let computed = req.semaphore("hc_rm sf computed", 0, 1..3);
+    let free = req.semaphore("hc_rm sf free", 1, 1..3);
+    let plan = req
+        .plan(crate::l1::arena())
+        .map_err(|e| TensorError::Shape(format!("hyper_read_mix L1 plan: {e}")))?;
+    let slots = Slots {
+        w: plan.addr(w),
+        m: plan.addr(m),
+        logits: plan.addr(logits),
+        xn: plan.addr(xn),
+        acc: plan.addr(acc),
+        product: MatmulSemaphores::planned(&plan, product),
+        accumulate: SfpuSemaphores {
+            unpacked: plan.semaphore(unpacked),
+            computed: plan.semaphore(computed),
+            free: plan.semaphore(free),
+        },
+    };
+    let _ = Placed::new(Arc::new(req), plan, 0);
+    Ok(slots)
 }
 
 /// Fused L1-resident `mixed = mean_s(sigmoid(m_low @ W_up_s) * xn_s)`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn hyper_read_mix(
     alloc: &mut DramAlloc,
     m_low: &DramTensor,
     w_up: &DramTensor,
     xn: &DramTensor,
     streams: usize,
-    route: SrcRoute,
-    fidelity: Fidelity,
+    how: Arithmetic,
     units: usize,
 ) -> Result<ReadMixWork> {
-    let b_edge = route.packed_b().map_or(Elem::F32, Elem::Packed);
-    m_low.expect("hyper_read_mix m_low", Elem::F32)?;
-    w_up.expect("hyper_read_mix w_up", b_edge)?;
-    xn.expect("hyper_read_mix xn", Elem::F32)?;
-
-    if route.packed_a().is_some() {
-        return Err(TensorError::Shape(
-            "hyper_read_mix expects F32 m_low input".into(),
-        ));
-    }
-    let (t_rows, r_cols) = (m_low.rows, m_low.cols);
-    let width = xn.cols;
-    if streams == 0
-        || width == 0
-        || width % streams != 0
-        || (width / streams) % 32 != 0
-        || r_cols == 0
-        || r_cols % 32 != 0
-        || xn.rows != t_rows
-        || w_up.rows != r_cols
-        || w_up.cols != width
-    {
-        return Err(TensorError::Shape(format!(
-            "hyper_read_mix shape mismatch: m=[{t_rows},{r_cols}] w_up=[{},{}] xn=[{},{}] S={streams}",
-            w_up.rows, w_up.cols, xn.rows, xn.cols
-        )));
-    }
-    let h_cols = width / streams;
-    let ht = h_cols / 32;
-    let rt = r_cols / 32;
-    let mt = t_rows.div_ceil(32);
-    let b_slot = route.b_slot();
-    let up_by_col = w_up.placement.layout() == Layout::ByColumn;
-
+    let of = Operands {
+        m_low,
+        w_up,
+        xn,
+        streams,
+    };
+    of.check(how.route)?;
+    let ([ht, rt], mt) = (of.tiles(), m_low.rows.div_ceil(32));
     let arena = crate::l1::arena();
-    let fixed = rt as u64 * TILE_SLOT + 512;
-    let per_col = streams as u64 * rt as u64 * b_slot + 3 * TILE_SLOT;
-    // Choose largest power-of-2 `bw` in `1..=ht.min(4)` fitting L1 and program cache.
+    let b_slot = how.route.b_slot();
     // `W_up`'s block of `cols` columns, at no plan's slots yet.
     let block = |cols: usize| ResidentBlock {
         kt: rt,
@@ -264,227 +259,180 @@ pub(crate) fn hyper_read_mix(
         a_at: arena.base,
         b_at: arena.base,
         out_at: arena.base,
-        route,
-        fidelity,
-        b_by_column: up_by_col,
+        route: how.route,
+        fidelity: how.fidelity,
+        b_by_column: w_up.placement.layout() == Layout::ByColumn,
         pack: PackLayout::Tiles,
         sems: MatmulSemaphores::UNPLANNED,
     };
-    let mut cand_bw = 1usize << ht.min(4).ilog2();
-    let bw = loop {
-        let room_ok = fixed + cand_bw as u64 * per_col <= arena.len();
-        let cache_ok = room_ok && block(cand_bw).admitted();
-        if room_ok && cache_ok {
-            break cand_bw;
-        }
-        if cand_bw == 1 {
-            return Err(TensorError::Shape(format!(
-                "hyper_read_mix: H={h_cols} R={r_cols} S={streams} does not fit {}-byte arena/cache",
+    // The widest power of two that fits L1 and the program cache.
+    let [fixed, per_col] = mix_bytes(rt, streams, b_slot);
+    let bw = (0..=mix_widest(ht).ilog2())
+        .rev()
+        .map(|log| 1usize << log)
+        .filter(|&bw| fixed + bw as u64 * per_col <= arena.len())
+        .find(|&bw| block(bw).admitted())
+        .ok_or_else(|| {
+            TensorError::Shape(format!(
+                "hyper_read_mix: H={} R={} S={streams} does not fit {}-byte arena/cache",
+                ht * 32,
+                rt * 32,
                 arena.len()
-            )));
-        }
-        cand_bw /= 2;
-    };
+            ))
+        })?;
+    let at = plan(bw, rt, streams, b_slot)?;
 
-    let mut req = Requirements::new(3);
-    let w_r = req.scratch(
-        "hc_rm w_buf",
-        streams as u64 * rt as u64 * bw as u64 * b_slot,
-        64,
-        0..3,
-    );
-    let m_r = req.scratch("hc_rm m_buf", rt as u64 * TILE_SLOT, 64, 1..3);
-    let log_r = req.scratch("hc_rm logits", bw as u64 * TILE_SLOT, 64, 1..3);
-    let xn_r = req.scratch("hc_rm xn_buf", bw as u64 * TILE_SLOT, 64, 2..3);
-    let acc_r = req.scratch("hc_rm acc_buf", bw as u64 * TILE_SLOT, 64, 2..3);
-    let mm_sems_r = MatmulSemaphores::declare(&mut req, 1..3);
-    let sf_u = req.semaphore("hc_rm sf unpacked", 0, 1..3);
-    let sf_c = req.semaphore("hc_rm sf computed", 0, 1..3);
-    let sf_f = req.semaphore("hc_rm sf free", 1, 1..3);
-
-    let plan = req
-        .plan(arena)
-        .map_err(|e| TensorError::Shape(format!("hyper_read_mix L1 plan: {e}")))?;
-    let w_buf = plan.addr(w_r);
-    let m_buf = plan.addr(m_r);
-    let logits_buf = plan.addr(log_r);
-    let xn_buf = plan.addr(xn_r);
-    let acc_buf = plan.addr(acc_r);
-    let mm_sems = MatmulSemaphores::planned(&plan, mm_sems_r);
-    let mm_init = vec![(mm_sems.ready, 0, 15), (mm_sems.free, 1, 15)];
-    let sf_sems = SfpuSemaphores {
-        unpacked: plan.semaphore(sf_u),
-        computed: plan.semaphore(sf_c),
-        free: plan.semaphore(sf_f),
-    };
-    let sf_init = vec![
-        (sf_sems.unpacked, 0, 15),
-        (sf_sems.computed, 0, 15),
-        (sf_sems.free, 1, 15),
-    ];
-    let _ = Placed::new(Arc::new(req), plan, 0);
-
-    let probe = READ_MIX_PROBE.load(std::sync::atomic::Ordering::Relaxed);
-    let skip_sigmoid = probe & 1 != 0;
-    let drop_last = probe & 2 != 0;
-
-    // Partition columns into blocks of width `<= bw`, and rows into `row_groups` to fill `units`.
-    let mut col_ranges = Vec::new();
-    let mut j0 = 0;
-    while j0 < ht {
-        let cols = bw.min(ht - j0);
-        col_ranges.push((j0, cols));
-        j0 += cols;
-    }
-    let col_blocks = col_ranges.len();
+    // Columns in blocks of `bw`, and rows in as many groups as fill `units`.
+    let columns: Vec<(usize, usize)> = (0..ht)
+        .step_by(bw)
+        .map(|j0| (j0, bw.min(ht - j0)))
+        .collect();
     let units = units.max(1);
-    let row_groups = (units / col_blocks).clamp(1, mt);
-    let total_jobs = col_blocks * row_groups;
-    let active_units = units.min(total_jobs);
-    let mut per_unit: Vec<Job> = vec![Vec::new(); active_units];
+    let row_groups = (units / columns.len()).clamp(1, mt);
+    let active = units.min(columns.len() * row_groups);
+    let mut jobs: Vec<Job> = vec![Vec::new(); active];
 
-    let out = DramTensor::alloc_elem(alloc, t_rows, h_cols, Elem::F32)?;
-    let dummy_a = DramTensor {
-        placement: m_low.placement.clone(),
-        rows: 32,
-        cols: r_cols,
-        elem: Elem::F32,
-        pad: std::cell::Cell::new(tensor::Pad::Zero),
-    };
-    let a_fmt = tt_isa::tile::L1Format::Fp32;
-    let b_fmt = route
-        .packed_b()
-        .map_or(tt_isa::tile::L1Format::Fp32, |f| f.l1());
-    let g_flags = record::GATHER_A_RESIDENT
-        | ((rt as u32) << 8)
-        | record::gather_a_format(a_fmt).expect("supported A format")
-        | record::gather_b_format(b_fmt).expect("supported B format");
-    let mut ra = dummy_a.tensor_ref();
-    ra.first = 0;
-    let ra_enc = ra.encode();
-    let mut rb_enc = w_up.tensor_ref().encode();
-    if up_by_col {
-        rb_enc[0][4] |= record::REF_L1_BY_COLUMN;
-    }
-
-    // The matmul & SFPU kernels by `(cols, s)` / `(cols, add_prev, is_last)`.
-    let mut mm_cache = HashMap::new();
-    let mut sf_cache = HashMap::new();
-    for &(j0, cols) in &col_ranges {
-        let _ = j0;
-        for s in 0..streams {
-            mm_cache.entry((cols, s)).or_insert_with(|| {
-                let block = ResidentBlock {
-                    a_at: m_buf,
-                    b_at: w_buf + (s * rt * cols) as u64 * b_slot,
-                    out_at: logits_buf,
-                    sems: mm_sems,
-                    ..block(cols)
-                };
-                block.kernel()
-            });
-            let add_prev = s > 0;
-            let is_last = s + 1 == streams;
-            if let Entry::Vacant(e) = sf_cache.entry((cols, add_prev, is_last)) {
-                e.insert(mix_accum_programs(Accumulation {
-                    logits_at: logits_buf,
-                    xn_at: xn_buf,
-                    acc_at: acc_buf,
-                    cols,
-                    add_prev,
-                    mean_of: is_last.then_some(streams),
-                    sems: sf_sems,
-                    skip_sigmoid,
-                    drop_this: drop_last && is_last,
-                })?);
-            }
+    let out = DramTensor::alloc_elem(alloc, m_low.rows, ht * 32, Elem::F32)?;
+    // The kernels of each width, one block after another of one width but the last.
+    let mut kernels: Vec<(usize, Vec<StreamKernels>)> = Vec::new();
+    for &(_, cols) in &columns {
+        if kernels.iter().all(|(of, _)| *of != cols) {
+            kernels.push((cols, stream_kernels(&at, block(cols), streams)?));
         }
     }
-
-    let m_ct = m_low.grid()[1];
-    let xn_ct = xn.grid()[1];
-    for (ci, &(j0, cols)) in col_ranges.iter().enumerate() {
+    for (ci, &(j0, cols)) in columns.iter().enumerate() {
+        let (_, kernels) = (kernels.iter().find(|(of, _)| *of == cols)).expect("made above");
+        let block = MixBlock {
+            of,
+            at: &at,
+            j0,
+            cols,
+            kernels,
+            out: &out,
+        };
         for rg in 0..row_groups {
-            let tr_start = rg * mt / row_groups;
-            let tr_end = (rg + 1) * mt / row_groups;
-            if tr_start >= tr_end {
-                continue;
-            }
-            let u = (ci * row_groups + rg) % active_units;
-            let job = &mut per_unit[u];
-
-            // Phase 0: read all `S` streams of `W_up[0..rt, s*ht + j0 .. +cols]` ONCE per job.
-            let mut w_gather = Vec::with_capacity(streams * 5);
-            for s in 0..streams {
-                let w_s = w_buf + (s * rt * cols) as u64 * b_slot;
-                w_gather.push([
-                    record::GATHER,
-                    g_flags,
-                    0,
-                    w_s as u32,
-                    0,
-                    1,
-                    (s * ht + j0) as u32,
-                    cols as u32,
-                ]);
-                w_gather.extend_from_slice(&ra_enc);
-                w_gather.extend_from_slice(&rb_enc);
-            }
-            job.push(Step::List {
-                what: "hc_rm load w_up",
-                entries: w_gather,
-            });
-
-            for tr in tr_start..tr_end {
-                // Read `m_low[tr, 0..rt]` once per tile row.
-                job.push(Step::List {
-                    what: "hc_rm load m_low",
-                    entries: read_run(m_low, tr * m_ct, rt, m_buf),
-                });
-                for s in 0..streams {
-                    let (mm_programs, mop) = &mm_cache[&(cols, s)];
-                    job.push(Step::List {
-                        what: "hc_rm mm l1",
-                        entries: Vec::new(),
-                    });
-                    job.push(Step::Kernel {
-                        programs: mm_programs.clone(),
-                        init: mm_init.clone(),
-                        mop: Box::new(*mop),
-                        half: None,
-                    });
-                    job.push(Step::List {
-                        what: "hc_rm mm out",
-                        entries: Vec::new(),
-                    });
-
-                    let add_prev = s > 0;
-                    let is_last = s + 1 == streams;
-                    let sf_programs = &sf_cache[&(cols, add_prev, is_last)];
-                    let gather_xn = read_run(xn, tr * xn_ct + s * ht + j0, cols, xn_buf);
-                    let scatter = if is_last {
-                        write_tiles(&out, tr, j0, cols, acc_buf)
-                    } else {
-                        Vec::new()
-                    };
-                    job.push(Step::List {
-                        what: "hc_rm load xn",
-                        entries: gather_xn,
-                    });
-                    job.push(Step::kernel(sf_programs.clone(), sf_init.clone(), None));
-                    job.push(Step::List {
-                        what: "hc_rm write mixed",
-                        entries: scatter,
-                    });
-                }
+            let rows = rg * mt / row_groups..(rg + 1) * mt / row_groups;
+            if !rows.is_empty() {
+                block.push(&mut jobs[(ci * row_groups + rg) % active], rows);
             }
         }
     }
 
     let desc = OpDesc::new("hyper_read_mix", [m_low, w_up, xn], [&out]);
-    Ok(ReadMixWork {
-        out,
-        jobs: per_unit,
-        desc,
-    })
+    Ok(ReadMixWork { out, jobs, desc })
+}
+
+/// A stream's product, the block it is of and its kernel, and its accumulation.
+struct StreamKernels {
+    block: ResidentBlock,
+    product: BlockKernel,
+    accumulate: Programs,
+}
+
+/// Every stream's kernels, for jobs of `block`'s columns.
+fn stream_kernels(at: &Slots, block: ResidentBlock, streams: usize) -> Result<Vec<StreamKernels>> {
+    let fault = read_mix_fault();
+    let mut all: Vec<StreamKernels> = Vec::with_capacity(streams);
+    let mut before: Option<Accumulation> = None;
+    for s in 0..streams {
+        let last = s + 1 == streams;
+        let own = ResidentBlock {
+            a_at: at.m,
+            b_at: at.w + (s * block.kt * block.cols) as u64 * block.route.b_slot(),
+            out_at: at.logits,
+            sems: at.product,
+            ..block
+        };
+        let step = Accumulation {
+            logits_at: at.logits,
+            xn_at: at.xn,
+            acc_at: at.acc,
+            cols: block.cols,
+            add_prev: s > 0,
+            mean_of: last.then_some(streams),
+            sems: at.accumulate,
+            skip_sigmoid: fault == Some(ReadMixFault::SkipSigmoid),
+            drop_this: last && fault == Some(ReadMixFault::DropLastStream),
+        };
+        let accumulate = match all.last() {
+            Some(k) if before == Some(step) => k.accumulate.clone(),
+            _ => step.programs()?,
+        };
+        before = Some(step);
+        all.push(StreamKernels {
+            block: own,
+            product: own.kernel(),
+            accumulate,
+        });
+    }
+    Ok(all)
+}
+
+/// `cols` columns of tiles of the result from `j0`, as a job makes them.
+struct MixBlock<'a> {
+    of: Operands<'a>,
+    at: &'a Slots,
+    j0: usize,
+    cols: usize,
+    kernels: &'a [StreamKernels],
+    out: &'a DramTensor,
+}
+
+impl MixBlock<'_> {
+    /// The block's tile rows `rows` at the end of `job`.
+    fn push(&self, job: &mut Job, rows: std::ops::Range<usize>) {
+        let (Operands { m_low, xn, .. }, at) = (self.of, self.at);
+        let [ht, rt] = self.of.tiles();
+        job.push(Step::List {
+            what: "hc_rm load w_up",
+            entries: self.read_w(),
+        });
+        let sems = at.accumulate;
+        let init = [(sems.unpacked, 0), (sems.computed, 0), (sems.free, 1)];
+        let init = init.map(|(sem, n)| (sem, n, 15)).to_vec();
+        const PRODUCT: ListNames = ListNames {
+            reads: "hc_rm mm l1",
+            writes: "hc_rm mm out",
+        };
+        const ACCUMULATE: ListNames = ListNames {
+            reads: "hc_rm load xn",
+            writes: "hc_rm write mixed",
+        };
+        for tr in rows {
+            job.push(Step::List {
+                what: "hc_rm load m_low",
+                entries: read_run(m_low, tr * m_low.grid()[1], rt, at.m),
+            });
+            for (s, stream) in self.kernels.iter().enumerate() {
+                let (programs, mop) = &stream.product;
+                let product = Step::Kernel {
+                    programs: programs.clone(),
+                    init: vec![(at.product.ready, 0, 15), (at.product.free, 1, 15)],
+                    mop: Box::new(*mop),
+                    half: None,
+                };
+                push_block(job, PRODUCT, Vec::new(), [product].into_iter(), Vec::new());
+
+                let first = tr * xn.grid()[1] + s * ht + self.j0;
+                let reads = read_run(xn, first, self.cols, at.xn);
+                let writes = match s + 1 == self.kernels.len() {
+                    true => write_tiles(self.out, tr, self.j0, self.cols, at.acc),
+                    false => Vec::new(),
+                };
+                let accumulate = Step::kernel(stream.accumulate.clone(), init.clone(), None);
+                push_block(job, ACCUMULATE, reads, [accumulate].into_iter(), writes);
+            }
+        }
+    }
+
+    /// Every stream's `W_up` in the block's columns, read once a job.
+    fn read_w(&self) -> Vec<Entry> {
+        let Operands { m_low, w_up, .. } = self.of;
+        let ht = self.of.tiles()[0];
+        let a = unread_row(m_low, m_low.cols, Elem::F32);
+        let streams = self.kernels.iter().enumerate();
+        streams
+            .flat_map(|(s, k)| gather_of_block(&k.block, s * ht + self.j0, a, w_up))
+            .collect()
+    }
 }

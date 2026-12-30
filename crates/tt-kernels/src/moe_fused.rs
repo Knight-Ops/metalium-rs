@@ -21,26 +21,23 @@
 
 use std::sync::Arc;
 
-use tt_isa::backend::{self, set_gpr, Before};
-use tt_isa::dm::{op, record, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{fill, op, record, TILE_DATA, TILE_SLOT};
 use tt_isa::format::TileFormat;
-use tt_isa::isa::Instruction;
-use tt_isa::sync::{self, Unit};
 
-use crate::code::{Loop, Programs};
-use crate::datapath::{
-    pack_dest_units, pack_tile_from_dst_gpr_as, state_id, tile_base_units, unpack_datums_to_dst_gpr,
-};
+use crate::code::Programs;
+use crate::datapath::tile_base_units;
+use crate::job::{gather_of_block, push_block, slot, unread_row, Entry, ListNames};
 use crate::l1::{Placed, Requirements};
-use crate::matmul::{self, Fidelity, MatmulSemaphores, Out, PackLayout, ResidentBlock, SrcRoute};
+use crate::matmul::{
+    self, Arithmetic, BlockKernel, MatmulSemaphores, Out, PackLayout, ResidentBlock,
+};
 use crate::memo::KeptPrograms;
 use crate::sfpu::kernel::{SfpuSemaphores, A_ROW, B_ROW, C_ROW, OUT_ROW, SPILL_ROW};
 use crate::sfpu::{self, Format, LReg, Program};
+use crate::sfpu_roles::{Role, SfpuRoles};
 use crate::tensor::{
-    self, DramAlloc, DramTensor, Elem, Job, Layout, Result, Routed, RowsWrite, Step, TensorError,
-    Work,
+    self, DramAlloc, DramTensor, Elem, Job, Result, Routed, RowsWrite, Step, TensorError, Work,
 };
-use tt_isa::dm::fill;
 
 /// The most tiles `SELECT_ROWS_DENSE` + `op::TILIZE` stages at once in Phase 0 (8 tiles = 32 KiB).
 const TILIZE_WIDTH: usize = 8;
@@ -54,19 +51,31 @@ const UNPACK_STRIDE_GPR: u32 = 35;
 const OUT_GPR: u32 = 36;
 const PACK_STRIDE_GPR: u32 = 37;
 
-/// Gate-only negative control bitmask:
-/// - bit 0: skip multiplying by `wp` in Phase 3
-/// - bit 1: zero `u_page` multiplication (emit `silu(g) * wp` instead of `silu(g) * u * wp`)
-static PROBE_BITS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
+/// What a gate leaves out of Phase 3, which must show in its **results** ([`probe_moe_fused`]).
 #[doc(hidden)]
-pub fn probe_moe_fused(skip_wp: bool, drop_u: bool) {
-    let bits = u8::from(skip_wp) | (u8::from(drop_u) << 1);
-    PROBE_BITS.store(bits, std::sync::atomic::Ordering::Relaxed);
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MoeFault {
+    /// The product with the page's weights.
+    SkipWeights = 1,
+    /// The product with `up`'s page: `silu(g) * wp`.
+    DropUp = 2,
 }
 
-fn probe_bits() -> u8 {
-    PROBE_BITS.load(std::sync::atomic::Ordering::Relaxed)
+/// [`probe_moe_fused`]'s setting, 0 for none.
+static FAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Phase 3 with `fault` in it, or as it is (`None`, the default): a gate's negative controls.
+#[doc(hidden)]
+pub fn probe_moe_fused(fault: Option<MoeFault>) {
+    let fault = fault.map_or(0, |f| f as u8);
+    FAULT.store(fault, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn fault() -> Option<MoeFault> {
+    let set = FAULT.load(std::sync::atomic::Ordering::Relaxed);
+    [MoeFault::SkipWeights, MoeFault::DropUp]
+        .into_iter()
+        .find(|&f| f as u8 == set)
 }
 
 /// The math SFPU program for `out = (silu(a) * b) * c`, where `c` has already been
@@ -75,18 +84,18 @@ fn probe_bits() -> u8 {
 /// - `MUL`: `m * c`, stored in `OUT_ROW`.
 ///
 /// Leaves `C_ROW` untouched.
-pub(crate) fn swiglu_mul_col_math(out: Out, skip_wp: bool, drop_u: bool) -> crate::code::Code {
+fn swiglu_mul_col_math(out: Out, fault: Option<MoeFault>) -> crate::code::Code {
     let mut p = Program::new();
     p.for_each_row_group(64, |p, o| {
         p.load(LReg::L0, Format::Fp32, A_ROW + o);
         sfpu::ops::sigmoid_program(p, SPILL_ROW + o);
         p.load(LReg::L0, Format::Fp32, A_ROW + o);
         p.mul(LReg::L0, LReg::L7, LReg::L2);
-        if !drop_u {
+        if fault != Some(MoeFault::DropUp) {
             p.load(LReg::L1, Format::Fp32, B_ROW + o);
             p.mul(LReg::L2, LReg::L1, LReg::L2);
         }
-        if !skip_wp {
+        if fault != Some(MoeFault::SkipWeights) {
             p.load(LReg::L1, Format::Fp32, C_ROW + o);
             p.mul(LReg::L2, LReg::L1, LReg::L2);
         }
@@ -100,230 +109,72 @@ pub(crate) fn swiglu_mul_col_math(out: Out, skip_wp: bool, drop_u: bool) -> crat
     }
 }
 
-/// The three roles for Phase 3 (`swiglu_mul_col`), operating wholly in L1:
-/// reads `ft` tiles from `g_at` (F32 slot stride) and `u_at` (F32 slot stride), reads one tile
-/// from `wp_at` (column 0 broadcast across all columns into `C_ROW` on tile 0), and packs `ft`
-/// tiles into `h_at` at `h_slot` stride (`Out::Fp32`, `Out::Bf16`, or `Out::Bf16AsFp32`).
-#[allow(clippy::too_many_arguments)]
-fn swiglu_mul_col_roles(
+/// What decides the programs of Phase 3 (`swiglu_mul_col`): `ft` tiles of `g` and `u` (F32 slots), one
+/// tile of `wp` whose column 0 weights every column, and `h` in slots of `h_slot` packed as `out`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SwigluMulCol {
     ft: usize,
-    g_at: u64,
-    u_at: u64,
-    wp_at: u64,
-    h_at: u64,
+    g: u64,
+    u: u64,
+    wp: u64,
+    h: u64,
     h_slot: u64,
     out: Out,
     sems: SfpuSemaphores,
-    probes: u8,
-) -> Result<crate::code::LoopedRoles> {
-    let f32_stride = tile_base_units(TILE_SLOT);
-    let h_stride = tile_base_units(h_slot);
-    let back = |units: u32, s: u32| units.checked_sub(s).expect("slot below arena");
-    let base = tile_base_units;
-    let set = |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(set_gpr(gpr, v).unwrap());
-    let skip_wp = probes & 1 != 0;
-    let drop_u = probes & 2 != 0;
-
-    let mut unpack = crate::datapath::thread_config();
-    unpack.extend(crate::datapath::clear_unpacker0_adcs());
-    let mut words = backend::ConfigWords::new();
-    crate::datapath::tile_unpack_config(&mut words, g_at);
-    unpack.extend(crate::datapath::config_program(&words));
-    set(&mut unpack, UNPACK_STRIDE_GPR, f32_stride);
-    set(&mut unpack, A_GPR, back(base(g_at), f32_stride));
-    set(&mut unpack, B_GPR, back(base(u_at), f32_stride));
-    set(&mut unpack, C_GPR, base(wp_at));
-
-    // Tile 0: unpack `wp_at` once into `C_ROW`, plus `g[0]` and `u[0]`.
-    unpack.extend(sync::take(sems.free, Before::UNPACKER));
-    unpack.extend(unpack_datums_to_dst_gpr(
-        C_GPR,
-        None,
-        crate::datapath::TILE_DATUMS,
-        C_ROW,
-    ));
-    unpack.extend(unpack_datums_to_dst_gpr(
-        A_GPR,
-        Some(UNPACK_STRIDE_GPR),
-        crate::datapath::TILE_DATUMS,
-        A_ROW,
-    ));
-    unpack.extend(unpack_datums_to_dst_gpr(
-        B_GPR,
-        Some(UNPACK_STRIDE_GPR),
-        crate::datapath::TILE_DATUMS,
-        B_ROW,
-    ));
-    unpack.extend(sync::post_after(Unit::Unpacker0, sems.unpacked));
-
-    let mut unpack_loops = Vec::new();
-    if ft > 1 {
-        let u_block = unpack.len() as u32;
-        unpack.extend(sync::take(sems.free, Before::UNPACKER));
-        unpack.extend(unpack_datums_to_dst_gpr(
-            A_GPR,
-            Some(UNPACK_STRIDE_GPR),
-            crate::datapath::TILE_DATUMS,
-            A_ROW,
-        ));
-        unpack.extend(unpack_datums_to_dst_gpr(
-            B_GPR,
-            Some(UNPACK_STRIDE_GPR),
-            crate::datapath::TILE_DATUMS,
-            B_ROW,
-        ));
-        unpack.extend(sync::post_after(Unit::Unpacker0, sems.unpacked));
-        unpack_loops.push(Loop {
-            start: u_block,
-            len: unpack.len() as u32 - u_block,
-            count: (ft - 1) as u32,
-        });
-    }
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-
-    // Math role: broadcast column 0 of `C_ROW` once on tile 0, then compute `silu(g)*u*wp`.
-    let mut bcast_p = Program::with_policy(sfpu::LoopPolicy::Unrolled);
-    bcast_p.broadcast_col0(C_ROW);
-    let bcast_code = bcast_p.finish_code();
-    let math_code = swiglu_mul_col_math(out, skip_wp, drop_u);
-
-    let mut math = vec![state_id()];
-    math.extend(sync::take(sems.unpacked, Before::SFPU));
-    let mut math_loops = Vec::new();
-    let bcast_at = math.len() as u32;
-    math.extend_from_slice(&bcast_code.ins);
-    math_loops.extend(bcast_code.loops.iter().map(|l| Loop {
-        start: l.start + bcast_at,
-        ..*l
-    }));
-    let body0_at = math.len() as u32;
-    math.extend_from_slice(&math_code.ins);
-    math.extend(sync::post_after(Unit::Sfpu, sems.computed));
-    math_loops.extend(math_code.loops.iter().map(|l| Loop {
-        start: l.start + body0_at,
-        ..*l
-    }));
-    if ft > 1 {
-        let m_block = math.len() as u32;
-        math.extend(sync::take(sems.unpacked, Before::SFPU));
-        let body_at = math.len() as u32;
-        math.extend_from_slice(&math_code.ins);
-        math.extend(sync::post_after(Unit::Sfpu, sems.computed));
-        math_loops.push(Loop {
-            start: m_block,
-            len: math.len() as u32 - m_block,
-            count: (ft - 1) as u32,
-        });
-        math_loops.extend(math_code.loops.iter().map(|l| Loop {
-            start: l.start + body_at,
-            ..*l
-        }));
-    }
-
-    // Pack role: pack `ft` tiles from `OUT_ROW` into `h_at` at `h_slot` stride.
-    let pack_fmt = match out {
-        Out::Bf16 | Out::Bf16Unrounded => tt_isa::tile::L1Format::Bf16,
-        Out::Bfp8 => tt_isa::tile::L1Format::Bfp8,
-        Out::Fp32 | Out::Bf16AsFp32 => tt_isa::tile::L1Format::Fp32,
-    };
-    let mut pack = vec![state_id()];
-    set(&mut pack, PACK_STRIDE_GPR, h_stride);
-    set(
-        &mut pack,
-        OUT_GPR,
-        back(pack_dest_units(h_at + TILE_DATA), h_stride),
-    );
-    let p_block = pack.len() as u32;
-    pack.extend(sync::take(sems.computed, Before::PACKER));
-    pack.extend(pack_tile_from_dst_gpr_as(
-        OUT_GPR,
-        Some(PACK_STRIDE_GPR),
-        OUT_ROW,
-        pack_fmt,
-    ));
-    pack.extend(sync::post_after(Unit::Packer, sems.free));
-    let pack_loops = vec![Loop {
-        start: p_block,
-        len: pack.len() as u32 - p_block,
-        count: ft as u32,
-    }];
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
-
-    let loops = [unpack_loops, math_loops, pack_loops];
-    let code = [unpack, math, pack];
-    for t in 0..3 {
-        crate::code::check(&loops[t], code[t].len() as u32)
-            .map_err(|e| TensorError::Shape(format!("moe_fused swiglu*wp role {t}: {e}")))?;
-    }
-    Ok((code, loops))
+    fault: Option<MoeFault>,
 }
 
-/// [`swiglu_mul_col_roles`] as a kernel's programs, `at` the slots of `g`, `u`, `wp` and `h`.
-fn swiglu_programs(
-    ft: usize,
-    at: [u64; 4],
-    h_slot: u64,
-    out: Out,
-    sems: SfpuSemaphores,
-) -> Result<Programs> {
-    /// [`probe_bits`] last.
-    type Key = (usize, [u64; 4], u64, Out, SfpuSemaphores, u8);
-    static KEPT: KeptPrograms<Key, Programs> = KeptPrograms::new("expert gate programs");
-    let key = (ft, at, h_slot, out, sems, probe_bits());
-    KEPT.get_or_try_build(key, (), |keep, k, ()| {
-        let &(ft, [g, u, wp, h], h_slot, out, sems, probes) = k;
-        let roles = swiglu_mul_col_roles(ft, g, u, wp, h, h_slot, out, sems, probes)?;
-        Ok(keep.programs(roles))
-    })
-}
+impl SwigluMulCol {
+    /// The three roles, wholly in L1.
+    fn roles(&self) -> Result<crate::code::LoopedRoles> {
+        let (f32_stride, h_stride) = (tile_base_units(TILE_SLOT), tile_base_units(self.h_slot));
+        // The tiles after the first, which brings `wp`'s with it.
+        let rest = Some(self.ft - 1);
+        let mut roles = SfpuRoles::new(self.g, self.sems);
 
-/// Build a single `GATHER` record (5 entries) for one `[1, kt, cols]` block of a product with
-/// `GATHER_A_RESIDENT` (so B reads only `B`'s columns/rows, never `A`).
-#[allow(clippy::too_many_arguments)]
-fn build_b_gather(
-    a: &DramTensor,
-    b: &DramTensor,
-    b_tile_row: usize,
-    b_tile_col: usize,
-    kt: usize,
-    cols: usize,
-    b_at: u64,
-    route: SrcRoute,
-    b_by_column: bool,
-) -> Vec<[u32; 8]> {
-    let mut ra = a.tensor_ref();
-    let rb = b.tensor_ref();
-    let a_fmt = route
-        .packed_a()
-        .map_or(tt_isa::tile::L1Format::Fp32, |f| f.l1());
-    let b_fmt = route
-        .packed_b()
-        .map_or(tt_isa::tile::L1Format::Fp32, |f| f.l1());
-    let flags = record::GATHER_A_RESIDENT
-        | ((kt as u32) << 8)
-        | record::gather_a_format(a_fmt).expect("supported gather A format")
-        | record::gather_b_format(b_fmt).expect("supported gather B format");
-    ra.first = 0;
-    let ra_enc = ra.encode();
-    let mut rb_enc = rb.encode();
-    if b_by_column {
-        rb_enc[0][4] |= record::REF_L1_BY_COLUMN;
+        roles.unpack.set(UNPACK_STRIDE_GPR, f32_stride);
+        roles.unpack.read_from(A_GPR, self.g, f32_stride);
+        roles.unpack.read_from(B_GPR, self.u, f32_stride);
+        roles.unpack.read_at(C_GPR, self.wp);
+        let next = |unpack: &mut Role| {
+            unpack.unpack(A_GPR, Some(UNPACK_STRIDE_GPR), A_ROW);
+            unpack.unpack(B_GPR, Some(UNPACK_STRIDE_GPR), B_ROW);
+        };
+        roles.unpacks(None, |unpack| {
+            unpack.unpack(C_GPR, None, C_ROW);
+            next(unpack);
+        });
+        roles.unpacks(rest, next);
+
+        let mut bcast = Program::with_policy(sfpu::LoopPolicy::Unrolled);
+        bcast.broadcast_col0(C_ROW);
+        let body = swiglu_mul_col_math(self.out, self.fault);
+        roles.computes(None, |math| {
+            math.code(&bcast.finish_code());
+            math.code(&body);
+        });
+        roles.computes(rest, |math| math.code(&body));
+
+        let format = match self.out {
+            Out::Bf16 | Out::Bf16Unrounded => tt_isa::tile::L1Format::Bf16,
+            Out::Bfp8 => tt_isa::tile::L1Format::Bfp8,
+            Out::Fp32 | Out::Bf16AsFp32 => tt_isa::tile::L1Format::Fp32,
+        };
+        roles.pack.set(PACK_STRIDE_GPR, h_stride);
+        roles.pack.write_from(OUT_GPR, self.h, h_stride);
+        roles.packs(Some(self.ft), |pack| {
+            pack.pack(OUT_GPR, Some(PACK_STRIDE_GPR), OUT_ROW, format);
+        });
+        roles
+            .finish("moe_fused swiglu*wp")
+            .map_err(TensorError::Shape)
     }
-    let head = [
-        record::GATHER,
-        flags,
-        0,
-        b_at as u32,
-        0,
-        1,
-        b_tile_col as u32,
-        cols as u32,
-    ];
-    let mut v = vec![head, ra_enc[0], ra_enc[1], rb_enc[0], rb_enc[1]];
-    if b_tile_row > 0 {
-        v[3][2] = (b_tile_row * b.grid()[1]) as u32 + b_tile_col as u32;
+
+    fn programs(self) -> Result<Programs> {
+        static KEPT: KeptPrograms<SwigluMulCol, Programs> =
+            KeptPrograms::new("expert gate programs");
+        KEPT.get_or_try_build(self, (), |keep, k, ()| Ok(keep.programs(k.roles()?)))
     }
-    v
 }
 
 /// Candidate block widths for gate/up in `1..=max_nb`, preferring divisors of `ft` (so `ft`
@@ -343,8 +194,144 @@ fn nb_gu_candidates(ft: usize, max_nb: usize) -> Vec<usize> {
     out
 }
 
+/// The sizes a page's plan of L1 depends on.
+struct Sizes {
+    /// Tiles across the hidden width, and across one expert's.
+    ht: usize,
+    ft: usize,
+    /// The bytes of a slot of `h`, of gate and up, and of down.
+    h_slot: u64,
+    b_slot_gu: u64,
+    b_slot_down: u64,
+    write: RowsWrite,
+}
+
+/// Where a page's tiles lie in L1, and how wide its products' blocks are.
+struct Layout {
+    /// Columns of tiles of a gate's or an up's block, and of a down's.
+    nb_gu: usize,
+    nb_down: usize,
+    pid: u64,
+    wp: u64,
+    row_idx: u64,
+    /// The rows gathered of `x`, not yet tiles.
+    rows: u64,
+    a: u64,
+    g: u64,
+    u: u64,
+    h: u64,
+    b_gu: u64,
+    b_down: u64,
+    out_down: u64,
+    products: MatmulSemaphores,
+    swiglu: SfpuSemaphores,
+}
+
+/// A page's layout, and what it was planned from.
+type Planned = (Layout, Requirements, crate::l1::Plan);
+
+/// The slots [`Elem`] tiles of `h` take.
+fn h_slot(elem: Elem) -> u64 {
+    match elem {
+        Elem::BF16 => TileFormat::BF16.slot_bytes(),
+        _ => TILE_SLOT,
+    }
+}
+
+impl Sizes {
+    /// The columns of tiles gathered and tilized at once.
+    fn tilized(&self) -> usize {
+        1 << TILIZE_WIDTH.min(self.ht).ilog2()
+    }
+
+    /// The widest block of gate and up that leaves room for phases 0 to 3's pages and that `admitted` takes.
+    /// (`h` lives in phases 3 and 4, apart from the ring of gate and up in 1 and 2.)
+    fn gate_width(&self, admitted: impl Fn(usize) -> bool) -> Option<usize> {
+        let (ht, ft) = (self.ht, self.ft);
+        let fixed = 2 * TILE_SLOT + (ht + 2 * ft) as u64 * TILE_SLOT + 512;
+        let room = |cols: usize| {
+            fixed + cols as u64 * ht as u64 * self.b_slot_gu <= crate::l1::arena().len()
+        };
+        nb_gu_candidates(ft, ft.min(8))
+            .into_iter()
+            .find(|&cols| room(cols) && admitted(cols))
+    }
+
+    /// The page's plan with the widest blocks of down that fit, that `admitted` takes and whose rows the
+    /// packer can lay side by side. Powers of two, so that `Untilize` blocks stay aligned within 32
+    /// columns of tiles.
+    fn plan(&self, nb_gu: usize, admitted: impl Fn(usize) -> bool) -> Option<Planned> {
+        let fixed = TILE_SLOT + self.ft as u64 * self.h_slot + 512;
+        let per_col = self.ft as u64 * self.b_slot_down + TILE_SLOT;
+        let most = match self.write {
+            RowsWrite::FaceRows => self.ht.min(tensor::FACE_ROWS_RUN),
+            RowsWrite::Untilize => self.ht.min(32),
+        };
+        (0..=most.ilog2())
+            .rev()
+            .map(|log| 1usize << log)
+            .filter(|&cols| fixed + cols as u64 * per_col <= crate::l1::arena().len())
+            .filter(|&cols| admitted(cols))
+            .find_map(|cols| self.plan_of(nb_gu, cols))
+    }
+
+    fn plan_of(&self, nb_gu: usize, nb_down: usize) -> Option<Planned> {
+        let (ht, ft) = (self.ht as u64, self.ft as u64);
+        let tilize_bytes = self.tilized() as u64 * 32 * 128 + 64;
+        let ring_gu = nb_gu as u64 * ht * self.b_slot_gu;
+        let ring_down = nb_down as u64 * ft * self.b_slot_down;
+        let mut req = Requirements::new(5);
+        let pid = req.scratch("moe_fused pid", TILE_SLOT, 64, 0..5);
+        let wp = req.scratch("moe_fused wp", TILE_SLOT, 64, 0..4);
+        let row_idx = req.scratch("moe_fused row_idx", TILE_SLOT, 64, 0..1);
+        let tilize = req.scratch("moe_fused tilize", tilize_bytes, 64, 0..1);
+        let a = req.scratch("moe_fused a_page", ht * TILE_SLOT, 64, 0..3);
+        let g = req.scratch("moe_fused g_page", ft * TILE_SLOT, 64, 1..4);
+        let u = req.scratch("moe_fused u_page", ft * TILE_SLOT, 64, 2..4);
+        let h = req.scratch("moe_fused h_page", ft * self.h_slot, 64, 3..5);
+        let b_gu = req.scratch("moe_fused b_ring_gu", ring_gu, 64, 1..3);
+        // Before down's ring, so that its output sits low in the arena: the packer's stride limit is on
+        // the address.
+        let out_down = req.scratch("moe_fused out_down", nb_down as u64 * TILE_SLOT, 64, 4..5);
+        let b_down = req.scratch("moe_fused b_ring_down", ring_down, 64, 4..5);
+        let products = MatmulSemaphores::declare(&mut req, 1..5);
+        let unpacked = req.semaphore("moe_fused sf unpacked", 0, 3..4);
+        let computed = req.semaphore("moe_fused sf computed", 0, 3..4);
+        let free = req.semaphore("moe_fused sf free", 1, 3..4);
+        let plan = req.plan(crate::l1::arena()).ok()?;
+        let out_down = plan.addr(out_down);
+        if self.write == RowsWrite::Untilize
+            && !matmul::untilized_fits(out_down + TILE_DATA, nb_down)
+        {
+            return None;
+        }
+        let layout = Layout {
+            nb_gu,
+            nb_down,
+            pid: plan.addr(pid),
+            wp: plan.addr(wp),
+            row_idx: plan.addr(row_idx),
+            rows: plan.addr(tilize) + TILE_DATA,
+            a: plan.addr(a),
+            g: plan.addr(g),
+            u: plan.addr(u),
+            h: plan.addr(h),
+            b_gu: plan.addr(b_gu),
+            b_down: plan.addr(b_down),
+            out_down,
+            products: MatmulSemaphores::planned(&plan, products),
+            swiglu: SfpuSemaphores {
+                unpacked: plan.semaphore(unpacked),
+                computed: plan.semaphore(computed),
+                free: plan.semaphore(free),
+            },
+        };
+        Some((layout, req, plan))
+    }
+}
+
 /// Whether a fused grouped MoE stage for the given geometry and formats fits in the current L1
-/// arena and program cache.
+/// arena. The program cache may still refuse its kernels ([`moe_grouped_fused`]).
 pub fn fits(
     h_cols: usize,
     ff: usize,
@@ -353,703 +340,534 @@ pub fn fits(
     h_elem: Elem,
     dense_out_how: RowsWrite,
 ) -> bool {
-    let ht = h_cols.div_ceil(32);
-    let ft = ff / 32;
-    if ht == 0 || ft == 0 || ff % 32 != 0 {
+    let sizes = Sizes {
+        ht: h_cols.div_ceil(32),
+        ft: ff / 32,
+        h_slot: h_slot(h_elem),
+        b_slot_gu: b_fmt_gu.slot_bytes(),
+        b_slot_down: b_fmt_down.slot_bytes(),
+        write: dense_out_how,
+    };
+    if sizes.ht == 0 || sizes.ft == 0 || ff % 32 != 0 {
         return false;
     }
-    let h_slot = match h_elem {
-        Elem::BF16 => TileFormat::BF16.slot_bytes(),
-        _ => TILE_SLOT,
-    };
-    let b_slot_gu = b_fmt_gu.slot_bytes();
-    let b_slot_down = b_fmt_down.slot_bytes();
-    let arena = crate::l1::arena();
-    let arena_len = arena.len();
-    let w_tilize = 1usize << TILIZE_WIDTH.min(ht).min(32).ilog2();
-    let tilize_bytes = w_tilize as u64 * 32 * 128 + 64;
-    let fixed_gu = 2 * TILE_SLOT + (ht + 2 * ft) as u64 * TILE_SLOT + 512;
-    let Some(nb_gu) = nb_gu_candidates(ft, ft.min(8))
-        .into_iter()
-        .find(|&c| fixed_gu + c as u64 * ht as u64 * b_slot_gu <= arena_len)
-    else {
-        return false;
-    };
-    let fixed_down = TILE_SLOT + ft as u64 * h_slot + 512;
-    let max_nb_down = match dense_out_how {
-        RowsWrite::FaceRows => ht.min(tensor::FACE_ROWS_RUN),
-        RowsWrite::Untilize => ht.min(32),
-    };
-    let mut cand_down = 1usize << max_nb_down.ilog2();
-    loop {
-        if fixed_down + cand_down as u64 * (ft as u64 * b_slot_down + TILE_SLOT) <= arena_len {
-            let mut req = Requirements::new(5);
-            let _ = req.scratch("moe_fused pid", TILE_SLOT, 64, 0..5);
-            let _ = req.scratch("moe_fused wp", TILE_SLOT, 64, 0..4);
-            let _ = req.scratch("moe_fused row_idx", TILE_SLOT, 64, 0..1);
-            let _ = req.scratch("moe_fused tilize", tilize_bytes, 64, 0..1);
-            let _ = req.scratch("moe_fused a_page", ht as u64 * TILE_SLOT, 64, 0..3);
-            let _ = req.scratch("moe_fused g_page", ft as u64 * TILE_SLOT, 64, 1..4);
-            let _ = req.scratch("moe_fused u_page", ft as u64 * TILE_SLOT, 64, 2..4);
-            let _ = req.scratch("moe_fused h_page", ft as u64 * h_slot, 64, 3..5);
-            let _ = req.scratch(
-                "moe_fused b_ring_gu",
-                nb_gu as u64 * ht as u64 * b_slot_gu,
-                64,
-                1..3,
-            );
-            let out_dn_r =
-                req.scratch("moe_fused out_down", cand_down as u64 * TILE_SLOT, 64, 4..5);
-            let _ = req.scratch(
-                "moe_fused b_ring_down",
-                cand_down as u64 * ft as u64 * b_slot_down,
-                64,
-                4..5,
-            );
-            let _ = MatmulSemaphores::declare(&mut req, 1..5);
-            let _ = req.semaphore("moe_fused sf unpacked", 0, 3..4);
-            let _ = req.semaphore("moe_fused sf computed", 0, 3..4);
-            let _ = req.semaphore("moe_fused sf free", 1, 3..4);
-            if let Ok(plan) = req.plan(arena) {
-                let out_addr = plan.addr(out_dn_r);
-                let fits_untilize = dense_out_how != RowsWrite::Untilize
-                    || matmul::untilized_fits(out_addr + TILE_DATA, cand_down);
-                if fits_untilize {
-                    return true;
-                }
-            }
-        }
-        if cand_down == 1 {
-            return false;
-        }
-        cand_down /= 2;
-    }
+    let planned = |nb_gu| sizes.plan(nb_gu, |_| true);
+    sizes.gate_width(|_| true).and_then(planned).is_some()
 }
 
-/// Build the fused grouped MoE expert-page stage over `pages` 32-row pages.
-///
-/// `dense_x` is the `DenseRows::slots()` of `x` (`[x_rows, hidden]` F32). Returns a `Work` whose
-/// output is the `[pages * 32 * 32, ht.div_ceil(32) * 32]` F32 dense table consumed directly by
-/// [`crate::session::Session::combine_dense`].
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn moe_grouped_fused(
-    alloc: &mut DramAlloc,
-    dense_x: &DramTensor,
-    x_rows: usize,
-    page_rows: &DramTensor,
-    wp: &DramTensor,
-    gate: &DramTensor,
-    up: &DramTensor,
-    down: &DramTensor,
-    pid: &DramTensor,
-    block: usize,
-    route_gu: SrcRoute,
-    route_down: SrcRoute,
-    fidelity_gu: Fidelity,
-    fidelity_down: Fidelity,
-    h_out: Out,
-    units: usize,
-    skip: Option<usize>,
-    dense_out_how: RowsWrite,
-) -> Result<Work> {
-    let h_elem = match h_out {
-        Out::Bf16 | Out::Bf16Unrounded => Elem::BF16,
-        Out::Bfp8 => Elem::BFP8,
-        Out::Fp32 | Out::Bf16AsFp32 => Elem::F32,
-    };
-    let edge = |p: Option<TileFormat>| p.map_or(Elem::F32, Elem::Packed);
-    gate.expect("moe_fused gate", edge(route_gu.packed_b()))?;
-    up.expect("moe_fused up", edge(route_gu.packed_b()))?;
-    down.expect("moe_fused down", edge(route_down.packed_b()))?;
-    dense_x.expect("moe_fused dense_x", Elem::F32)?;
-    page_rows.expect("moe_fused page_rows", Elem::I32)?;
-    wp.expect("moe_fused wp", Elem::F32)?;
-    pid.expect("moe_fused pid", Elem::I32)?;
+/// What [`moe_grouped_fused`] is asked for: pages of 32 rows of `x`, each through one expert.
+#[derive(Clone, Copy)]
+pub(crate) struct GroupedMoe<'a> {
+    /// The `DenseRows::slots()` of `x` (`[x_rows, hidden]` F32).
+    pub(crate) dense_x: &'a DramTensor,
+    pub(crate) x_rows: usize,
+    /// `[1, 32 pages]` I32: the row of `x` in each row of the pages, and `[32 pages, 1]`, its weight.
+    pub(crate) page_rows: &'a DramTensor,
+    pub(crate) wp: &'a DramTensor,
+    /// A page a row: its expert (I32).
+    pub(crate) pid: &'a DramTensor,
+    /// The experts' weights side by side (`gate`, `up`) or one under another (`down`), each `block`
+    /// tiles of them.
+    pub(crate) gate: &'a DramTensor,
+    pub(crate) up: &'a DramTensor,
+    pub(crate) down: &'a DramTensor,
+    pub(crate) block: usize,
+    /// How `gate` and `up` are multiplied, and how `down` is.
+    pub(crate) how_gu: Arithmetic,
+    pub(crate) how_down: Arithmetic,
+    /// What `silu(g) * u * wp` is packed as.
+    pub(crate) h_out: Out,
+    /// `pid`s from this one on name no expert: their pages hold no tokens, and read no weights
+    /// (`record::GATHER_INDEXED`).
+    pub(crate) skip: Option<usize>,
+    pub(crate) write: RowsWrite,
+}
 
-    if route_gu.packed_a().is_some() {
-        return Err(TensorError::Shape(
-            "moe_fused expects F32 dense_x input (a_page is F32)".into(),
-        ));
-    }
-    if route_down.packed_a()
-        != match h_elem {
-            Elem::BF16 => Some(TileFormat::BF16),
-            _ => None,
+impl GroupedMoe<'_> {
+    fn h_elem(&self) -> Elem {
+        match self.h_out {
+            Out::Bf16 | Out::Bf16Unrounded => Elem::BF16,
+            Out::Bfp8 => Elem::BFP8,
+            Out::Fp32 | Out::Bf16AsFp32 => Elem::F32,
         }
-    {
-        return Err(TensorError::Shape(
-            "moe_fused down route does not match h_page element type".into(),
-        ));
     }
 
-    let [gr, gc] = gate.grid();
-    let [dr, dc] = down.grid();
-    let ht = gr;
-    let ft = block;
-    let bound = gc / block.max(1);
-    let pages = page_rows.cols / 32;
-    if block == 0
-        || ht == 0
-        || bound == 0
-        || pages == 0
-        || page_rows.rows != 1
-        || page_rows.cols != pages * 32
-        || wp.rows != pages * 32
-        || wp.cols != 1
-        || pid.rows < pages
-        || x_rows == 0
-        || x_rows > i32::MAX as usize
-        || dense_x.grid() != [x_rows, ht.div_ceil(32)]
-        || up.grid() != [gr, gc]
-        || gc % block != 0
-        || dr % block != 0
-        || dc != ht
-        || dr / block != bound
-    {
-        return Err(TensorError::Shape(format!(
-            "moe_fused shape mismatch: x_rows={x_rows}, pages={pages}, block={block}, \
-             gate={:?}, up={:?}, down={:?}, dense_x={:?}, page_rows={:?}, wp={:?}, pid={:?}",
-            gate.grid(),
-            up.grid(),
-            down.grid(),
-            dense_x.grid(),
-            page_rows.grid(),
-            wp.grid(),
-            pid.grid()
-        )));
+    fn pages(&self) -> usize {
+        self.page_rows.cols / 32
     }
-    if let Some(s) = skip {
-        if s == 0 || s > bound {
+
+    /// The experts there are.
+    fn bound(&self) -> usize {
+        self.gate.grid()[1] / self.block.max(1)
+    }
+
+    fn sizes(&self) -> Sizes {
+        Sizes {
+            ht: self.gate.grid()[0],
+            ft: self.block,
+            h_slot: h_slot(self.h_elem()),
+            b_slot_gu: self.how_gu.route.b_slot(),
+            b_slot_down: self.how_down.route.b_slot(),
+            write: self.write,
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        self.check_elements()?;
+        self.check_shapes()
+    }
+
+    fn check_elements(&self) -> Result<()> {
+        let (route_gu, route_down) = (self.how_gu.route, self.how_down.route);
+        let edge = |p: Option<TileFormat>| p.map_or(Elem::F32, Elem::Packed);
+        self.gate
+            .expect("moe_fused gate", edge(route_gu.packed_b()))?;
+        self.up.expect("moe_fused up", edge(route_gu.packed_b()))?;
+        self.down
+            .expect("moe_fused down", edge(route_down.packed_b()))?;
+        self.dense_x.expect("moe_fused dense_x", Elem::F32)?;
+        self.page_rows.expect("moe_fused page_rows", Elem::I32)?;
+        self.wp.expect("moe_fused wp", Elem::F32)?;
+        self.pid.expect("moe_fused pid", Elem::I32)?;
+        if route_gu.packed_a().is_some() {
+            return Err(TensorError::Shape(
+                "moe_fused expects F32 dense_x input (a_page is F32)".into(),
+            ));
+        }
+        let of_h = (self.h_elem() == Elem::BF16).then_some(TileFormat::BF16);
+        if route_down.packed_a() != of_h {
+            return Err(TensorError::Shape(
+                "moe_fused down route does not match h_page element type".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_shapes(&self) -> Result<()> {
+        let &GroupedMoe {
+            dense_x,
+            x_rows,
+            page_rows,
+            wp,
+            pid,
+            gate,
+            up,
+            down,
+            block,
+            ..
+        } = self;
+        let [gr, gc] = gate.grid();
+        let [dr, dc] = down.grid();
+        let (ht, bound, pages) = (gr, self.bound(), self.pages());
+        if block == 0
+            || ht == 0
+            || bound == 0
+            || pages == 0
+            || page_rows.rows != 1
+            || page_rows.cols != pages * 32
+            || wp.rows != pages * 32
+            || wp.cols != 1
+            || pid.rows < pages
+            || x_rows == 0
+            || x_rows > i32::MAX as usize
+            || dense_x.grid() != [x_rows, ht.div_ceil(32)]
+            || up.grid() != [gr, gc]
+            || gc % block != 0
+            || dr % block != 0
+            || dc != ht
+            || dr / block != bound
+        {
+            return Err(TensorError::Shape(format!(
+                "moe_fused shape mismatch: x_rows={x_rows}, pages={pages}, block={block}, \
+                 gate={:?}, up={:?}, down={:?}, dense_x={:?}, page_rows={:?}, wp={:?}, pid={:?}",
+                gate.grid(),
+                up.grid(),
+                down.grid(),
+                dense_x.grid(),
+                page_rows.grid(),
+                wp.grid(),
+                pid.grid()
+            )));
+        }
+        if let Some(s) = self.skip.filter(|&s| s == 0 || s > bound) {
             return Err(TensorError::Shape(format!(
                 "moe_fused skip {s} outside 1..={bound}"
             )));
         }
-    }
-
-    let (gate_first, up_first, down_first) = (
-        gate.tensor_ref().first,
-        up.tensor_ref().first,
-        down.tensor_ref().first,
-    );
-    if gate_first != 0 || up_first != 0 || down_first != 0 {
-        return Err(TensorError::Shape(format!(
-            "moe_fused expects zero-offset expert weights, got first=({gate_first}, {up_first}, {down_first})"
-        )));
-    }
-
-    let h_slot = match h_elem {
-        Elem::BF16 => TileFormat::BF16.slot_bytes(),
-        _ => TILE_SLOT,
-    };
-    let b_slot_gu = route_gu.b_slot();
-    let b_slot_down = route_down.b_slot();
-    let gate_by_col = gate.placement.layout() == Layout::ByColumn;
-    let up_by_col = up.placement.layout() == Layout::ByColumn;
-    let dn_by_col = down.placement.layout() == Layout::ByColumn;
-    let dn_pack = match dense_out_how {
-        RowsWrite::Untilize => PackLayout::Rows,
-        RowsWrite::FaceRows => PackLayout::Tiles,
-    };
-
-    // Size `w_tilize`, `nb_gu`, and `nb_down` inside `crate::l1::arena()`.
-    let arena = crate::l1::arena();
-    let arena_len = arena.len();
-    let w_tilize = TILIZE_WIDTH.min(ht).min(32);
-    let w_tilize = 1usize << w_tilize.ilog2();
-    let tilize_bytes = w_tilize as u64 * 32 * 128 + 64;
-
-    // Phase 0..3 peak (leaving `b_ring_gu`): idx + wp + a_page + g_page + u_page.
-    // (`h_page` lives in phases 3..5, disjoint from `b_ring_gu`'s 1..3.)
-    let fixed_gu = 2 * TILE_SLOT + (ht + 2 * ft) as u64 * TILE_SLOT + 512;
-    let max_nb_gu = ft.min(8);
-    let gu_candidates = nb_gu_candidates(ft, max_nb_gu);
-    // Each phase's block of `cols` columns, at no plan's slots yet.
-    let gate_block = |cols: usize| ResidentBlock {
-        kt: ht,
-        cols,
-        a_at: arena.base,
-        b_at: arena.base,
-        out_at: arena.base,
-        route: route_gu,
-        fidelity: fidelity_gu,
-        b_by_column: gate_by_col,
-        pack: PackLayout::Tiles,
-        sems: MatmulSemaphores::UNPLANNED,
-    };
-    let up_block = |cols: usize| ResidentBlock {
-        b_by_column: up_by_col,
-        ..gate_block(cols)
-    };
-    let down_block = |cols: usize| ResidentBlock {
-        kt: ft,
-        route: route_down,
-        fidelity: fidelity_down,
-        b_by_column: dn_by_col,
-        pack: dn_pack,
-        ..gate_block(cols)
-    };
-    let mut nb_gu = None;
-    for cand in gu_candidates {
-        if fixed_gu + cand as u64 * ht as u64 * b_slot_gu > arena_len {
-            continue;
-        }
-        // Check program-cache admission for `(ht, cand)` gate/up kernels.
-        if gate_block(cand).admitted() && up_block(cand).admitted() {
-            nb_gu = Some(cand);
-            break;
-        }
-    }
-    let nb_gu = nb_gu.ok_or_else(|| {
-        TensorError::Shape(format!(
-            "moe_fused: H={} ff={} does not fit gate/up ring and program cache in {arena_len}-byte arena",
-            ht * 32,
-            ft * 32
-        ))
-    })?;
-
-    // Phase 4 peak: idx + h_page + out_scratch_down + b_ring_down.
-    // Prefer powers of 2 so `Untilize` blocks stay aligned within 32-tile-col slots, and
-    // verify both program-cache admission and actual post-plan `untilized_fits`.
-    let fixed_down = TILE_SLOT + ft as u64 * h_slot + 512;
-    let max_nb_down = match dense_out_how {
-        RowsWrite::FaceRows => ht.min(tensor::FACE_ROWS_RUN),
-        RowsWrite::Untilize => ht.min(32),
-    };
-    let start_nb_down = 1usize << max_nb_down.ilog2();
-    let mut cand_down = start_nb_down;
-    let planned = loop {
-        let room_ok =
-            fixed_down + cand_down as u64 * (ft as u64 * b_slot_down + TILE_SLOT) <= arena_len;
-        let cache_ok = room_ok && down_block(cand_down).admitted();
-        if room_ok && cache_ok {
-            let mut req = Requirements::new(5);
-            let idx_r = req.scratch("moe_fused pid", TILE_SLOT, 64, 0..5);
-            let wp_r = req.scratch("moe_fused wp", TILE_SLOT, 64, 0..4);
-            let row_idx_r = req.scratch("moe_fused row_idx", TILE_SLOT, 64, 0..1);
-            let tilize_r = req.scratch("moe_fused tilize", tilize_bytes, 64, 0..1);
-            let a_r = req.scratch("moe_fused a_page", ht as u64 * TILE_SLOT, 64, 0..3);
-            let g_r = req.scratch("moe_fused g_page", ft as u64 * TILE_SLOT, 64, 1..4);
-            let u_r = req.scratch("moe_fused u_page", ft as u64 * TILE_SLOT, 64, 2..4);
-            let h_r = req.scratch("moe_fused h_page", ft as u64 * h_slot, 64, 3..5);
-            let b_gu_r = req.scratch(
-                "moe_fused b_ring_gu",
-                nb_gu as u64 * ht as u64 * b_slot_gu,
-                64,
-                1..3,
-            );
-            // Declare `out_dn_r` BEFORE `b_dn_r` so `out_scratch_down` sits low in the arena
-            // (packer stride limit checks the actual address).
-            let out_dn_r =
-                req.scratch("moe_fused out_down", cand_down as u64 * TILE_SLOT, 64, 4..5);
-            let b_dn_r = req.scratch(
-                "moe_fused b_ring_down",
-                cand_down as u64 * ft as u64 * b_slot_down,
-                64,
-                4..5,
-            );
-            let mm_sems_r = MatmulSemaphores::declare(&mut req, 1..5);
-            let sf_unpacked = req.semaphore("moe_fused sf unpacked", 0, 3..4);
-            let sf_computed = req.semaphore("moe_fused sf computed", 0, 3..4);
-            let sf_free = req.semaphore("moe_fused sf free", 1, 3..4);
-
-            if let Ok(plan) = req.plan(arena) {
-                let out_addr = plan.addr(out_dn_r);
-                let fits_untilize = dense_out_how != RowsWrite::Untilize
-                    || matmul::untilized_fits(out_addr + TILE_DATA, cand_down);
-                if fits_untilize {
-                    break Ok((
-                        cand_down,
-                        req,
-                        plan,
-                        idx_r,
-                        wp_r,
-                        row_idx_r,
-                        tilize_r,
-                        a_r,
-                        g_r,
-                        u_r,
-                        h_r,
-                        b_gu_r,
-                        out_dn_r,
-                        b_dn_r,
-                        mm_sems_r,
-                        sf_unpacked,
-                        sf_computed,
-                        sf_free,
-                    ));
-                }
-            }
-        }
-        if cand_down == 1 {
-            break Err(TensorError::Shape(format!(
-                "moe_fused: H={} ff={} does not fit down ring, program cache, or untilize stride in {arena_len}-byte arena",
-                ht * 32,
-                ft * 32
+        let first @ (g, u, d) = (
+            gate.tensor_ref().first,
+            up.tensor_ref().first,
+            down.tensor_ref().first,
+        );
+        if first != (0, 0, 0) {
+            return Err(TensorError::Shape(format!(
+                "moe_fused expects zero-offset expert weights, got first=({g}, {u}, {d})"
             )));
         }
-        cand_down /= 2;
-    };
-    let (
-        nb_down,
-        req,
-        plan,
-        idx_r,
-        wp_r,
-        row_idx_r,
-        tilize_r,
-        a_r,
-        g_r,
-        u_r,
-        h_r,
-        b_gu_r,
-        out_dn_r,
-        b_dn_r,
-        mm_sems_r,
-        sf_unpacked,
-        sf_computed,
-        sf_free,
-    ) = planned?;
-
-    let idx_slot = plan.addr(idx_r);
-    let wp_slot = plan.addr(wp_r);
-    let row_idx_slot = plan.addr(row_idx_r);
-    let rows_at = plan.addr(tilize_r) + TILE_DATA;
-    let a_page = plan.addr(a_r);
-    let g_page = plan.addr(g_r);
-    let u_page = plan.addr(u_r);
-    let h_page = plan.addr(h_r);
-    let b_ring_gu = plan.addr(b_gu_r);
-    let b_ring_down = plan.addr(b_dn_r);
-    let out_scratch_down = plan.addr(out_dn_r);
-
-    // `SELECT_ROWS_DENSE` and `op::TILIZE` require `DATA` / `LISTED` containment.
-    if !tt_isa::l1::LISTED.contains(row_idx_slot, TILE_SLOT)
-        || !tt_isa::l1::LISTED.contains(rows_at, w_tilize as u64 * 32 * 128)
-        || !tt_isa::l1::LISTED.contains(a_page, ht as u64 * TILE_SLOT)
-    {
-        return Err(TensorError::Shape(
-            "moe_fused: tilize buffers outside LISTED L1 region".into(),
-        ));
+        Ok(())
     }
 
-    let mm_sems = MatmulSemaphores::planned(&plan, mm_sems_r);
-    let mm_init = vec![(mm_sems.ready, 0, 15), (mm_sems.free, 1, 15)];
-    let sf_sems = SfpuSemaphores {
-        unpacked: plan.semaphore(sf_unpacked),
-        computed: plan.semaphore(sf_computed),
-        free: plan.semaphore(sf_free),
-    };
-    let sf_init = vec![
-        (sf_sems.unpacked, 0, 15),
-        (sf_sems.computed, 0, 15),
-        (sf_sems.free, 1, 15),
-    ];
-    let _ = Placed::new(Arc::new(req), plan, 0);
+    /// The widest blocks of the page's products that fit L1 and the program cache, and its plan.
+    fn layout(&self) -> Result<Layout> {
+        let sizes = self.sizes();
+        let (h, ff) = (sizes.ht * 32, sizes.ft * 32);
+        let arena_len = crate::l1::arena().len();
+        let taken = |phase| move |cols| self.product_block(phase, cols).admitted();
+        let nb_gu = sizes
+            .gate_width(|cols| taken(Phase::Gate)(cols) && taken(Phase::Up)(cols))
+            .ok_or_else(|| {
+                TensorError::Shape(format!(
+                    "moe_fused: H={h} ff={ff} does not fit gate/up ring and program cache in \
+                     {arena_len}-byte arena"
+                ))
+            })?;
+        let planned = sizes.plan(nb_gu, taken(Phase::Down));
+        let (layout, req, plan) = planned.ok_or_else(|| {
+            TensorError::Shape(format!(
+                "moe_fused: H={h} ff={ff} does not fit down ring, program cache, or untilize \
+                 stride in {arena_len}-byte arena"
+            ))
+        })?;
+        // `SELECT_ROWS_DENSE` and `op::TILIZE` take only the regions a list may name.
+        let listed = |at, len| tt_isa::l1::LISTED.contains(at, len);
+        if !listed(layout.row_idx, TILE_SLOT)
+            || !listed(layout.rows, sizes.tilized() as u64 * 32 * 128)
+            || !listed(layout.a, sizes.ht as u64 * TILE_SLOT)
+        {
+            return Err(TensorError::Shape(
+                "moe_fused: tilize buffers outside LISTED L1 region".into(),
+            ));
+        }
+        let _ = Placed::new(Arc::new(req), plan, 0);
+        Ok(layout)
+    }
 
-    // Phase 1 (gate) and Phase 2 (up) kernels per `(j0, cols)`.
-    let mut gate_kernels = Vec::new();
-    let mut up_kernels = Vec::new();
-    let mut j0 = 0;
-    while j0 < ft {
-        let cols = nb_gu.min(ft - j0);
-        let placed = |block: ResidentBlock, page: u64| ResidentBlock {
-            a_at: a_page,
-            b_at: b_ring_gu,
-            out_at: page + j0 as u64 * TILE_SLOT,
-            sems: mm_sems,
-            ..block
+    /// A block of `cols` columns of one of the page's products, at no plan's slots yet.
+    fn product_block(&self, phase: Phase, cols: usize) -> ResidentBlock {
+        let base = crate::l1::arena().base;
+        let Sizes { ht, ft, .. } = self.sizes();
+        let (weights, how, kt) = match phase {
+            Phase::Gate => (self.gate, self.how_gu, ht),
+            Phase::Up => (self.up, self.how_gu, ht),
+            Phase::Down => (self.down, self.how_down, ft),
         };
-        gate_kernels.push((j0, cols, placed(gate_block(cols), g_page).kernel()));
-        up_kernels.push((j0, cols, placed(up_block(cols), u_page).kernel()));
-        j0 += cols;
+        ResidentBlock {
+            kt,
+            cols,
+            a_at: base,
+            b_at: base,
+            out_at: base,
+            route: how.route,
+            fidelity: how.fidelity,
+            b_by_column: weights.placement.layout() == tensor::Layout::ByColumn,
+            pack: match (phase, self.write) {
+                (Phase::Down, RowsWrite::Untilize) => PackLayout::Rows,
+                _ => PackLayout::Tiles,
+            },
+            sems: MatmulSemaphores::UNPLANNED,
+        }
     }
+}
 
-    // Phase 3 (`swiglu * wp`).
-    let sf_at = [g_page, u_page, wp_slot, h_page];
-    let sf_programs = swiglu_programs(ft, sf_at, h_slot, h_out, sf_sems)?;
+/// The page's products.
+#[derive(Clone, Copy)]
+enum Phase {
+    Gate,
+    Up,
+    Down,
+}
 
-    // Phase 4 (`down`) kernels per column width `cols`.
-    let mut dn_kernels = std::collections::HashMap::new();
-    let mut dj0 = 0;
-    while dj0 < ht {
-        let cols = nb_down.min(ht - dj0);
-        dn_kernels.entry(cols).or_insert_with(|| {
+/// One of a page's products, as every page runs it.
+struct Product<'a> {
+    weights: &'a DramTensor,
+    /// The reference of the resident operand, never read.
+    a: [Entry; 2],
+    /// Which blocks of `weights` a page's expert picks.
+    routed: Routed,
+    names: ListNames,
+    /// Its blocks: the first column of each, and its kernel.
+    blocks: Vec<(usize, ResidentBlock, BlockKernel)>,
+}
+
+impl<'a> Product<'a> {
+    /// `asked`'s product of `phase` at `at`, `n` columns of tiles in blocks of `width`.
+    fn new(asked: &GroupedMoe<'a>, at: &Layout, phase: Phase) -> Self {
+        let Sizes { ht, ft, .. } = asked.sizes();
+        let (weights, n, width, reads) = match phase {
+            Phase::Gate => (asked.gate, ft, at.nb_gu, "moe_fused gate"),
+            Phase::Up => (asked.up, ft, at.nb_gu, "moe_fused up"),
+            Phase::Down => (asked.down, ht, at.nb_down, "moe_fused down"),
+        };
+        let mut blocks: Vec<(usize, ResidentBlock, BlockKernel)> = Vec::new();
+        for j0 in (0..n).step_by(width) {
+            let past = j0 as u64 * TILE_SLOT;
+            let (a_at, b_at, out_at) = match phase {
+                Phase::Gate => (at.a, at.b_gu, at.g + past),
+                Phase::Up => (at.a, at.b_gu, at.u + past),
+                Phase::Down => (at.h, at.b_down, at.out_down),
+            };
             let block = ResidentBlock {
-                a_at: h_page,
-                b_at: b_ring_down,
-                out_at: out_scratch_down,
-                sems: mm_sems,
-                ..down_block(cols)
+                a_at,
+                b_at,
+                out_at,
+                sems: at.products,
+                ..asked.product_block(phase, width.min(n - j0))
             };
-            block.kernel()
-        });
-        dj0 += cols;
-    }
-
-    // Allocate dense output table (identical layout to `matmul_grouped_dense`).
-    let c = DramTensor::alloc_elem(alloc, pages * 32 * 32, ht.div_ceil(32) * 32, Elem::F32)?;
-
-    let units = units.max(1).min(pages);
-    let mut per_unit: Vec<Job> = vec![Vec::new(); units];
-    let dense_ref = dense_x.tensor_ref().encode();
-    let pid_ref = pid.tensor_ref().encode();
-    let pid_ct = pid.grid()[1];
-    let dummy_a = DramTensor {
-        placement: dense_x.placement.clone(),
-        rows: 32,
-        cols: ht * 32,
-        elem: Elem::F32,
-        pad: std::cell::Cell::new(tensor::Pad::Zero),
-    };
-    let dummy_h = DramTensor {
-        placement: dense_x.placement.clone(),
-        rows: 32,
-        cols: ft * 32,
-        elem: h_elem,
-        pad: std::cell::Cell::new(tensor::Pad::Zero),
-    };
-    let c_ref = c.tensor_ref();
-
-    for p in 0..pages {
-        let u = page_unit(p, units);
-        let job = &mut per_unit[u];
-        let page_skip = skip.filter(|&s| p + 1 < pages || s == bound);
-
-        // --- Phase 0: read `pid`, `wp`, `page_rows`, and tilize `a_page` from `dense_x`. ---
-        let mut p0 = Vec::new();
-        // `pid` tile for page `p` (into `idx_slot`).
-        p0.push([
-            record::READ_RUN,
-            ((p / 32) * pid_ct) as u32,
-            1,
-            idx_slot as u32,
-            0,
-            pid_ct as u32,
-            0,
-            0,
-        ]);
-        p0.extend_from_slice(&pid_ref);
-        // `wp` tile for page `p` (into `wp_slot`).
-        let wp_tile = wp.tile(p, 0);
-        p0.push([
-            op::READ,
-            wp_tile.channel().index() as u32,
-            0,
-            wp_tile.offset() as u32,
-            wp_slot as u32,
-            wp_tile.len() as u32,
-            0,
-            0,
-        ]);
-        // `page_rows` tile for page `p` (into `row_idx_slot`).
-        let pr_tile = page_rows.tile(0, p);
-        p0.push([
-            op::READ,
-            pr_tile.channel().index() as u32,
-            1 % tt_isa::dram::PORTS as u32,
-            pr_tile.offset() as u32,
-            row_idx_slot as u32,
-            pr_tile.len() as u32,
-            0,
-            0,
-        ]);
-        // Gather 32 token rows of `dense_x` and tilize directly into `a_page`.
-        let mut tj0 = 0;
-        while tj0 < ht {
-            let cols = w_tilize.min(32 - (tj0 % 32)).min(ht - tj0);
-            p0.push([
-                record::SELECT_ROWS,
-                row_idx_slot as u32,
-                32,
-                x_rows as u32,
-                (tj0 / 32) as u32,
-                cols as u32,
-                rows_at as u32,
-                record::SELECT_ROWS_DENSE | ((tj0 % 32) as u32) << record::SELECT_ROWS_ASIDE_SHIFT,
-            ]);
-            p0.extend_from_slice(&dense_ref);
-            for k in 0..cols {
-                p0.push([
-                    op::TILIZE,
-                    (rows_at + k as u64 * 128) as u32,
-                    cols as u32 * 128,
-                    (a_page + (tj0 + k) as u64 * TILE_SLOT + TILE_DATA) as u32,
-                    fill::param(32, 32),
-                    0,
-                    0,
-                    0,
-                ]);
-            }
-            tj0 += cols;
-        }
-        job.push(Step::List {
-            what: "moe_fused gather a_page",
-            entries: p0,
-        });
-
-        // Index row offset for page `p` inside `idx_slot`.
-        let q = p % 32;
-        let idx_at = idx_slot as u32 + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
-
-        let push_indexed = |job: &mut Job,
-                            b_tensor: &DramTensor,
-                            kt: usize,
-                            j0: usize,
-                            cols: usize,
-                            b_at: u64,
-                            route: SrcRoute,
-                            by_col: bool,
-                            mode: Routed,
-                            (programs, mop): matmul::BlockKernel,
-                            scatter: Vec<[u32; 8]>,
-                            what_g: &'static str,
-                            what_s: &'static str| {
-            let dummy = if mode == Routed::Columns {
-                &dummy_a
-            } else {
-                &dummy_h
+            let kernel = match blocks.last() {
+                Some((_, before, kernel)) if *before == block => kernel.clone(),
+                _ => block.kernel(),
             };
-            let mut rec = build_b_gather(dummy, b_tensor, 0, j0, kt, cols, b_at, route, by_col);
-            rec[0][0] = record::GATHER_INDEXED;
-            rec.push([
-                idx_at,
-                0,
-                block as u32,
-                bound as u32,
-                match mode {
-                    Routed::Columns => record::GATHER_INDEXED_COLUMNS,
-                    Routed::Rows => record::GATHER_INDEXED_ROWS,
-                },
-                page_skip.map_or(0, |s| s as u32),
-                0,
-                0,
-            ]);
-            job.push(Step::List {
-                what: what_g,
-                entries: rec,
-            });
-            job.push(Step::Kernel {
-                programs,
-                init: mm_init.clone(),
-                mop: Box::new(mop),
-                half: None,
-            });
-            job.push(Step::List {
-                what: what_s,
-                entries: scatter,
-            });
-        };
-
-        // --- Phase 1: gate (`a_page @ gate[e] -> g_page`, 0 GDDR writes). ---
-        for &(j0, cols, ref kernel) in &gate_kernels {
-            push_indexed(
-                job,
-                gate,
-                ht,
-                j0,
-                cols,
-                b_ring_gu,
-                route_gu,
-                gate_by_col,
-                Routed::Columns,
-                kernel.clone(),
-                Vec::new(),
-                "moe_fused gate",
-                "moe_fused gate l1",
-            );
+            blocks.push((j0, block, kernel));
         }
-
-        // --- Phase 2: up (`a_page @ up[e] -> u_page`, 0 GDDR writes). ---
-        for &(j0, cols, ref kernel) in &up_kernels {
-            push_indexed(
-                job,
-                up,
-                ht,
-                j0,
-                cols,
-                b_ring_gu,
-                route_gu,
-                up_by_col,
-                Routed::Columns,
-                kernel.clone(),
-                Vec::new(),
-                "moe_fused up",
-                "moe_fused up l1",
-            );
-        }
-
-        // --- Phase 3: swiglu(g_page, u_page) * wp_slot -> h_page (0 GDDR reads/writes). ---
-        job.push(Step::List {
-            what: "moe_fused swiglu*wp",
-            entries: Vec::new(),
-        });
-        job.push(Step::kernel(sf_programs.clone(), sf_init.clone(), None));
-        job.push(Step::List {
-            what: "moe_fused swiglu*wp l1",
-            entries: Vec::new(),
-        });
-
-        // --- Phase 4: down (`h_page @ down[e] -> dense_out`). ---
-        let mut dj0 = 0;
-        while dj0 < ht {
-            let cols = nb_down.min(ht - dj0);
-            let kernel = &dn_kernels[&cols];
-            // Build SCATTER header for `dense_row_writes` to rewrite into dense row writes.
-            let enc = c_ref.encode();
-            let scatter_rec = vec![
-                [
-                    record::SCATTER,
-                    (out_scratch_down + TILE_DATA) as u32,
-                    TILE_SLOT as u32,
-                    0,
-                    1,
-                    dj0 as u32,
-                    cols as u32,
-                    0,
-                ],
-                enc[0],
-                enc[1],
-            ];
-            let mut one_job = [vec![Step::List {
-                what: "moe_fused down out",
-                entries: scatter_rec,
-            }]];
-            tensor::dense_row_writes(&mut one_job, c_ref, p, &c, dense_out_how)?;
-            let Step::List {
-                entries: scatter, ..
-            } = one_job[0].pop().unwrap()
-            else {
-                unreachable!()
-            };
-            push_indexed(
-                job,
-                down,
-                ft,
-                dj0,
-                cols,
-                b_ring_down,
-                route_down,
-                dn_by_col,
+        let of_x = |cols, elem| unread_row(asked.dense_x, cols * 32, elem);
+        let (a, routed, writes) = match phase {
+            Phase::Gate => (of_x(ht, Elem::F32), Routed::Columns, "moe_fused gate l1"),
+            Phase::Up => (of_x(ht, Elem::F32), Routed::Columns, "moe_fused up l1"),
+            Phase::Down => (
+                of_x(ft, asked.h_elem()),
                 Routed::Rows,
-                kernel.clone(),
-                scatter,
-                "moe_fused down",
                 "moe_fused down dense",
-            );
-            dj0 += cols;
+            ),
+        };
+        Product {
+            weights,
+            a,
+            routed,
+            names: ListNames { reads, writes },
+            blocks,
         }
     }
+}
 
+/// Build the fused grouped MoE expert-page stage over the pages asked for.
+///
+/// Returns a `Work` whose output is the `[pages * 32 * 32, ht.div_ceil(32) * 32]` F32 dense table
+/// consumed directly by [`crate::session::Session::combine_dense`].
+pub(crate) fn moe_grouped_fused(
+    alloc: &mut DramAlloc,
+    asked: &GroupedMoe<'_>,
+    units: usize,
+) -> Result<Work> {
+    asked.check()?;
+    let layout = asked.layout()?;
+    let (Sizes { ht, ft, h_slot, .. }, pages) = (asked.sizes(), asked.pages());
+    let swiglu = SwigluMulCol {
+        ft,
+        g: layout.g,
+        u: layout.u,
+        wp: layout.wp,
+        h: layout.h,
+        h_slot,
+        out: asked.h_out,
+        sems: layout.swiglu,
+        fault: fault(),
+    };
+    let [gate, up, down] =
+        [Phase::Gate, Phase::Up, Phase::Down].map(|phase| Product::new(asked, &layout, phase));
+    let swiglu = swiglu.programs()?;
+    // The dense output table, laid out as `matmul_grouped_dense`'s.
+    let c = DramTensor::alloc_elem(alloc, pages * 32 * 32, ht.div_ceil(32) * 32, Elem::F32)?;
+    let stages = PageStages {
+        asked,
+        at: &layout,
+        gate,
+        up,
+        swiglu,
+        down,
+        out: &c,
+    };
+    let units = units.max(1).min(pages);
+    let mut jobs: Vec<Job> = vec![Vec::new(); units];
+    for p in 0..pages {
+        stages.push(&mut jobs[page_unit(p, units)], p)?;
+    }
+    let &GroupedMoe {
+        dense_x,
+        page_rows,
+        wp,
+        pid,
+        gate,
+        up,
+        down,
+        ..
+    } = asked;
     let desc = crate::graph::OpDesc::new(
         "moe_grouped_fused",
         [dense_x, page_rows, wp, gate, up, down, pid],
         [&c],
     );
-    Ok(Work {
-        out: c,
-        jobs: per_unit,
-        desc,
-    })
+    Ok(Work { out: c, jobs, desc })
+}
+
+/// What every page runs, one phase after another.
+struct PageStages<'a> {
+    asked: &'a GroupedMoe<'a>,
+    at: &'a Layout,
+    gate: Product<'a>,
+    up: Product<'a>,
+    swiglu: Programs,
+    down: Product<'a>,
+    out: &'a DramTensor,
+}
+
+impl PageStages<'_> {
+    /// Page `p`'s phases at the end of `job`.
+    fn push(&self, job: &mut Job, p: usize) -> Result<()> {
+        job.push(Step::List {
+            what: "moe_fused gather a_page",
+            entries: self.gather_page(p),
+        });
+        // `a_page @ gate[e] -> g_page` and `a_page @ up[e] -> u_page`: no GDDR writes.
+        for product in [&self.gate, &self.up] {
+            for block in &product.blocks {
+                self.push_block(job, product, block, p, Vec::new());
+            }
+        }
+        // `swiglu(g_page, u_page) * wp -> h_page`: no GDDR reads or writes.
+        let sems = self.at.swiglu;
+        let init = [(sems.unpacked, 0), (sems.computed, 0), (sems.free, 1)];
+        let init = init.map(|(sem, n)| (sem, n, 15)).to_vec();
+        let names = ListNames {
+            reads: "moe_fused swiglu*wp",
+            writes: "moe_fused swiglu*wp l1",
+        };
+        let kernel = Step::kernel(self.swiglu.clone(), init, None);
+        push_block(job, names, Vec::new(), [kernel].into_iter(), Vec::new());
+        // `h_page @ down[e] -> the dense table`.
+        for block in &self.down.blocks {
+            let writes = self.write_down(p, block.0, block.1.cols)?;
+            self.push_block(job, &self.down, block, p, writes);
+        }
+        Ok(())
+    }
+
+    /// Phase 0: `pid`'s, `wp`'s and `page_rows`' tiles for page `p`, and its 32 rows of `x`, tilized into
+    /// `a_page`.
+    fn gather_page(&self, p: usize) -> Vec<Entry> {
+        let (asked, at, ht) = (self.asked, self.at, self.asked.sizes().ht);
+        let pid_ct = asked.pid.grid()[1];
+        let mut reads = vec![[
+            record::READ_RUN,
+            ((p / 32) * pid_ct) as u32,
+            1,
+            at.pid as u32,
+            0,
+            pid_ct as u32,
+            0,
+            0,
+        ]];
+        reads.extend(asked.pid.tensor_ref().encode());
+        let tile = |t: tt_isa::dram::DramRange, port: u32, to: u64| {
+            let (channel, from, len) = (t.channel().index(), t.offset(), t.len());
+            [
+                op::READ,
+                channel as u32,
+                port % tt_isa::dram::PORTS as u32,
+                from as u32,
+                to as u32,
+                len as u32,
+                0,
+                0,
+            ]
+        };
+        reads.push(tile(asked.wp.tile(p, 0), 0, at.wp));
+        reads.push(tile(asked.page_rows.tile(0, p), 1, at.row_idx));
+        let of_x = asked.dense_x.tensor_ref().encode();
+        let mut j0 = 0;
+        while j0 < ht {
+            let cols = asked.sizes().tilized().min(32 - (j0 % 32)).min(ht - j0);
+            let aside = ((j0 % 32) as u32) << record::SELECT_ROWS_ASIDE_SHIFT;
+            reads.push([
+                record::SELECT_ROWS,
+                at.row_idx as u32,
+                32,
+                asked.x_rows as u32,
+                (j0 / 32) as u32,
+                cols as u32,
+                at.rows as u32,
+                record::SELECT_ROWS_DENSE | aside,
+            ]);
+            reads.extend(of_x);
+            reads.extend((0..cols).map(|k| {
+                [
+                    op::TILIZE,
+                    (at.rows + k as u64 * 128) as u32,
+                    cols as u32 * 128,
+                    (slot(at.a, j0 + k) + TILE_DATA) as u32,
+                    fill::param(32, 32),
+                    0,
+                    0,
+                    0,
+                ]
+            }));
+            j0 += cols;
+        }
+        reads
+    }
+
+    /// One block of a product with the weights of page `p`'s expert, which the card looks up.
+    fn push_block(
+        &self,
+        job: &mut Job,
+        product: &Product<'_>,
+        (first, block, (programs, mop)): &(usize, ResidentBlock, BlockKernel),
+        p: usize,
+        writes: Vec<Entry>,
+    ) {
+        let (pages, bound) = (self.asked.pages(), self.asked.bound());
+        let skip = (self.asked.skip).filter(|&s| p + 1 < pages || s == bound);
+        // Where `pid`'s tile holds page `p`'s expert.
+        let q = p % 32;
+        let expert = self.at.pid as u32 + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
+        let mut reads = gather_of_block(block, *first, product.a, product.weights).to_vec();
+        reads[0][0] = record::GATHER_INDEXED;
+        reads.push([
+            expert,
+            0,
+            self.asked.block as u32,
+            bound as u32,
+            match product.routed {
+                Routed::Columns => record::GATHER_INDEXED_COLUMNS,
+                Routed::Rows => record::GATHER_INDEXED_ROWS,
+            },
+            skip.map_or(0, |s| s as u32),
+            0,
+            0,
+        ]);
+        let kernel = Step::Kernel {
+            programs: programs.clone(),
+            init: vec![(block.sems.ready, 0, 15), (block.sems.free, 1, 15)],
+            mop: Box::new(*mop),
+            half: None,
+        };
+        push_block(job, product.names, reads, [kernel].into_iter(), writes);
+    }
+
+    /// Page `p`'s `cols` columns of tiles from `j0`, written as rows of the dense table.
+    fn write_down(&self, p: usize, j0: usize, cols: usize) -> Result<Vec<Entry>> {
+        let c_ref = self.out.tensor_ref();
+        let [c0, c1] = c_ref.encode();
+        let head = [
+            record::SCATTER,
+            (self.at.out_down + TILE_DATA) as u32,
+            TILE_SLOT as u32,
+            0,
+            1,
+            j0 as u32,
+            cols as u32,
+            0,
+        ];
+        // `dense_row_writes` turns a job's scatters into row writes.
+        let mut job = [vec![Step::List {
+            what: "moe_fused down out",
+            entries: vec![head, c0, c1],
+        }]];
+        tensor::dense_row_writes(&mut job, c_ref, p, self.out, self.asked.write)?;
+        match job[0].pop() {
+            Some(Step::List { entries, .. }) => Ok(entries),
+            _ => unreachable!("the one list it was given"),
+        }
+    }
 }
 
 /// The unit that runs page `p` of `units`: the pages in turn from the last unit to the first.
@@ -1164,7 +982,7 @@ mod tests {
         bp.broadcast_col0(C_ROW);
         let bp_ins = bp.finish_code().expand();
         v_got.run(&bp_ins).unwrap();
-        let fused = swiglu_mul_col_math(Out::Fp32, false, false);
+        let fused = swiglu_mul_col_math(Out::Fp32, None);
         v_got.run(&fused.expand()).unwrap();
         let got = v_got.tile(OUT_ROW as usize);
         assert_eq!(
@@ -1179,7 +997,7 @@ mod tests {
         v_bad.put_tile(C_ROW as usize, &to_tile(&wp));
         v_bad.run(&bp_ins).unwrap();
         v_bad
-            .run(&swiglu_mul_col_math(Out::Fp32, true, false).expand())
+            .run(&swiglu_mul_col_math(Out::Fp32, Some(MoeFault::SkipWeights)).expand())
             .unwrap();
         assert_ne!(v_bad.tile(OUT_ROW as usize), want);
     }

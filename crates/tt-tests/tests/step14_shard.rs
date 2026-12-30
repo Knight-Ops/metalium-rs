@@ -82,7 +82,7 @@ fn sharded_equals_single(
         let (a, b) = (floats(m * k, 11), floats(k * n, 23));
         let (route, fidelity) = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
         let sharded = fab
-            .matmul(&a, &b, mkn, route, fidelity, BUDGET)
+            .matmul(&a, &b, mkn, (route, fidelity), BUDGET)
             .unwrap_or_else(|e| panic!("{e}"));
         let single = matmul_on(
             fab.chips[0].device(),

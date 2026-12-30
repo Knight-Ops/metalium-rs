@@ -1,5 +1,7 @@
 //! The address the server listens at, from before there is an engine until after its end.
 
+use std::error::Error;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
@@ -15,11 +17,28 @@ use tower::ServiceExt;
 use tracing::{info, warn};
 
 use super::error::RETRY_AFTER_SECS;
+use super::{ApiError, Code};
 use crate::log::{logged, Why};
 use crate::stop::{Phase, Stop};
 
 /// How long clients have to read how their replies ended, once the engine has or they were cut.
 const LAST_WORDS: Duration = Duration::from_secs(5);
+
+/// Why a server ended that was not asked to, or never listened.
+#[derive(Debug, thiserror::Error)]
+pub enum ServeError {
+    #[error("starting the runtime: {0}")]
+    Runtime(io::Error),
+    #[error("binding {at}: {why}")]
+    Bind { at: SocketAddr, why: io::Error },
+    #[error("serving: {0}")]
+    Serving(#[from] io::Error),
+    #[error("the engine thread panicked: the cards may need a reset")]
+    Panicked,
+    /// What the engine ended with.
+    #[error("{0}")]
+    Engine(Box<dyn Error + Send + Sync>),
+}
 
 /// Serve `routes` at `bind` until `stop` or the engine's own end, then return once the engine's thread
 /// has ended.
@@ -35,12 +54,12 @@ const LAST_WORDS: Duration = Duration::from_secs(5);
 /// The thread owns the cards, and closes them as it ends: a process that exits before that takes its
 /// pinned memory from cards that may still be reading it. The thread ends when the last sender of
 /// its queue is gone, so `routes` must hold the only ones.
-pub fn serve(
+pub fn serve<E: Error + Send + Sync + 'static>(
     bind: SocketAddr,
     routes: Router,
-    engine: JoinHandle<Result<(), String>>,
+    engine: JoinHandle<Result<(), E>>,
     stop: Stop,
-) -> Result<(), String> {
+) -> Result<(), ServeError> {
     match open(bind, stop, "") {
         Ok(open) => open.serve(routes, engine),
         Err(e) => {
@@ -59,15 +78,15 @@ pub struct Open {
     bind: SocketAddr,
     routes: Arc<OnceLock<Router>>,
     ended: tokio::sync::watch::Sender<bool>,
-    serving: tokio::task::JoinHandle<Result<(), String>>,
+    serving: tokio::task::JoinHandle<io::Result<()>>,
 }
 
 /// Listen at `bind` until `stop`, as [`serve`] does.
-pub fn open(bind: SocketAddr, stop: Stop, model: &str) -> Result<Open, String> {
+pub fn open(bind: SocketAddr, stop: Stop, model: &str) -> Result<Open, ServeError> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|e| format!("starting the runtime: {e}"))?;
+        .map_err(ServeError::Runtime)?;
     let (ended_tx, mut ended) = tokio::sync::watch::channel(false);
     let (mut over, cut) = (ended.clone(), stop.clone());
     let stop = async move {
@@ -87,7 +106,7 @@ pub fn open(bind: SocketAddr, stop: Stop, model: &str) -> Result<Open, String> {
     };
     let listener = rt
         .block_on(tokio::net::TcpListener::bind(bind))
-        .map_err(|e| format!("binding {bind}: {e}"))?;
+        .map_err(|why| ServeError::Bind { at: bind, why })?;
     // The port the system chose, where `bind` left it to it.
     let bind = listener.local_addr().unwrap_or(bind);
     let routes = Arc::new(OnceLock::<Router>::new());
@@ -109,7 +128,7 @@ pub fn open(bind: SocketAddr, stop: Stop, model: &str) -> Result<Open, String> {
     let serving = rt.spawn(async move {
         let serving = axum::serve(listener, front).with_graceful_shutdown(stop);
         tokio::select! {
-            r = serving => r.map_err(|e| format!("serving: {e}")),
+            r = serving => r,
             () = late => Ok(()),
         }
     });
@@ -129,12 +148,15 @@ fn loading(r: &Request, model: &str, since: Instant) -> Response {
     let body = match r.uri().path() {
         "/health" => json!({"status": "loading", "model": model, "seconds": secs}),
         // As both OpenAI's API and Anthropic's say an error.
-        _ => json!({"type": "error", "error": {
-            "message": format!("{model} is loading, for {secs} s now: try again later"),
-            "type": "server_error",
-            "param": null,
-            "code": "model_loading",
-        }}),
+        _ => {
+            let message = format!("{model} is loading, for {secs} s now: try again later");
+            let code = Some(Code::ModelLoading);
+            let e = ApiError {
+                code,
+                ..ApiError::server(message)
+            };
+            json!({"type": "error", "error": e.body()})
+        }
     };
     let after = [(RETRY_AFTER, RETRY_AFTER_SECS)];
     let answer = (StatusCode::SERVICE_UNAVAILABLE, after, Json(body)).into_response();
@@ -149,11 +171,11 @@ impl Open {
     }
 
     /// `routes` from here on: [`serve`].
-    pub fn serve(
+    pub fn serve<E: Error + Send + Sync + 'static>(
         self,
         routes: Router,
-        engine: JoinHandle<Result<(), String>>,
-    ) -> Result<(), String> {
+        engine: JoinHandle<Result<(), E>>,
+    ) -> Result<(), ServeError> {
         let ended = self.ended;
         let engine = std::thread::spawn(move || {
             let r = engine.join();
@@ -166,26 +188,24 @@ impl Open {
         let served = self.rt.block_on(self.serving);
         // What the runtime's tasks still hold of the queue goes with it.
         drop(self.rt);
-        let ended = engine
-            .join()
-            .expect("joining a thread does not panic")
-            .map_err(|_| "the engine thread panicked: the cards may need a reset".to_string());
-        served
-            .unwrap_or_else(|e| Err(format!("serving: {e}")))
-            .and(ended?)
+        let ended = engine.join().expect("joining a thread does not panic");
+        let ended = ended.map_err(|_| ServeError::Panicked)?;
+        served.map_err(io::Error::other)??;
+        ended.map_err(|e| ServeError::Engine(e.into()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::slots::CardsLost;
     use axum::routing::get;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 
     /// Routes holding the only sender of a queue, and a thread that takes a while to close its
     /// cards once the queue ends; the flag says it has.
-    fn slow_to_close() -> (Router, JoinHandle<Result<(), String>>, Arc<AtomicBool>) {
+    fn slow_to_close() -> (Router, JoinHandle<Result<(), CardsLost>>, Arc<AtomicBool>) {
         let (jobs, rx) = mpsc::channel::<()>();
         let closed = Arc::new(AtomicBool::new(false));
         let flag = closed.clone();
@@ -268,27 +288,28 @@ mod tests {
         let (routes, engine, closed) = slow_to_close();
         let stop = Stop::never();
         let e = serve(taken.local_addr().unwrap(), routes, engine, stop).unwrap_err();
-        assert!(e.contains("binding"), "{e}");
+        assert!(matches!(e, ServeError::Bind { .. }), "{e}");
         assert!(closed.load(Ordering::SeqCst), "left before its cards");
     }
 
     #[test]
     fn an_engine_that_panicked_is_an_error() {
-        let engine = std::thread::spawn(|| panic!("the test's own panic"));
+        let engine =
+            std::thread::spawn(|| -> Result<(), CardsLost> { panic!("the test's own panic") });
         let bind = ([127, 0, 0, 1], 0).into();
         // Nobody stops the server: the engine's end does.
         let stop = Stop::never();
         let e = serve(bind, Router::new(), engine, stop).unwrap_err();
-        assert!(e.contains("engine thread panicked"), "{e}");
+        assert!(matches!(e, ServeError::Panicked), "{e}");
     }
 
     #[test]
     fn a_server_ends_with_the_error_its_engine_ended_with() {
-        let engine = std::thread::spawn(|| Err("the cards are lost".to_string()));
+        let engine = std::thread::spawn(|| Err(CardsLost("the cards are lost".into())));
         let bind = ([127, 0, 0, 1], 0).into();
         let stop = Stop::never();
         let e = serve(bind, Router::new(), engine, stop).unwrap_err();
-        assert_eq!(e, "the cards are lost");
+        assert_eq!(e.to_string(), "the cards are lost");
     }
 
     /// A server at a port of the system's choice. A port looked up first and bound after can be
@@ -319,7 +340,7 @@ mod tests {
         let (asked_tx, asked) = mpsc::channel::<()>();
         let engine = std::thread::spawn(move || {
             asked.recv().unwrap();
-            Err("the cards are lost".to_string())
+            Err(CardsLost("the cards are lost".into()))
         });
         let routes = Router::new().route(
             "/health",
@@ -332,7 +353,7 @@ mod tests {
         let client = stays(open.address(), "/health");
         let t0 = std::time::Instant::now();
         let e = open.serve(routes, engine).unwrap_err();
-        assert_eq!(e, "the cards are lost");
+        assert_eq!(e.to_string(), "the cards are lost");
         assert!(t0.elapsed() < LAST_WORDS + Duration::from_secs(5));
         client.join().unwrap();
     }

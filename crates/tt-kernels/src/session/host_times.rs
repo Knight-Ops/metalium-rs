@@ -138,20 +138,19 @@ pub struct HostStageTotal {
 impl HostTimes {
     pub(super) fn new() -> Self {
         let mut t = HostTimes::default();
-        for (i, s) in HostStage::ALL.into_iter().enumerate() {
-            t.stages[i].0 = s;
+        for s in HostStage::ALL {
+            t.stages[s as usize].0 = s;
         }
         t
     }
 
-    fn add(
+    pub(super) fn add(
         &mut self,
         stage: HostStage,
         since: (std::time::Instant, tt_device::Traffic),
         now: tt_device::Traffic,
     ) {
-        let i = HostStage::ALL.iter().position(|&s| s == stage).unwrap();
-        let t = &mut self.stages[i].1;
+        let t = &mut self.stages[stage as usize].1;
         t.time += since.0.elapsed();
         t.traffic = t.traffic + diff(now, since.1);
         t.count += 1;
@@ -159,11 +158,7 @@ impl HostTimes {
 
     /// A stage's total.
     pub fn of(&self, stage: HostStage) -> HostStageTotal {
-        self.stages
-            .iter()
-            .find(|(s, _)| *s == stage)
-            .map(|&(_, t)| t)
-            .unwrap_or_default()
+        self.stages[stage as usize].1
     }
 
     /// The host's time in a replay's phases since `before`, less what it spends outside one

@@ -11,10 +11,12 @@
 //! switch was told how ([`Config::reset`]).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::error::Error;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body, Bytes};
@@ -22,7 +24,7 @@ use axum::extract::{Request, State};
 use axum::http::header::{
     CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, EXPECT, HOST, TRANSFER_ENCODING,
 };
-use axum::http::{request, StatusCode};
+use axum::http::{request, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -35,6 +37,7 @@ use tokio::time::{sleep, timeout, Instant};
 use tokio_stream::StreamExt;
 use tracing::{info, warn, Instrument, Span};
 
+use crate::api::{anthropic_body, either_body, Kind};
 use crate::log::Why;
 use crate::service::NOT_STARTED;
 use crate::stop::{Phase, Stop};
@@ -79,8 +82,19 @@ impl Config {
     }
 }
 
+/// Why the switch did not start, or its servers' keeper ended.
+#[derive(Debug, thiserror::Error)]
+pub enum KeeperError {
+    #[error("starting the servers' keeper: {0}")]
+    Start(#[from] std::io::Error),
+    #[error("waiting for {model} to stop: {why}")]
+    Stop { model: String, why: std::io::Error },
+}
+
 /// Leave to ask the server of the moment, which stays until this is dropped.
-struct Lease(#[allow(dead_code)] mpsc::UnboundedSender<()>);
+struct Lease {
+    _held: mpsc::UnboundedSender<()>,
+}
 
 struct Ask {
     model: String,
@@ -110,7 +124,7 @@ struct Running {
 impl Running {
     fn lease(&mut self) -> Lease {
         let (tx, _) = self.leases.get_or_insert_with(mpsc::unbounded_channel);
-        Lease(tx.clone())
+        Lease { _held: tx.clone() }
     }
 
     /// Whether it answers nobody; notes since when.
@@ -143,15 +157,14 @@ const LOOK: Duration = Duration::from_millis(100);
 const RESET: Duration = Duration::from_secs(300);
 
 impl Keeper {
-    async fn run(mut self) -> Result<(), String> {
+    async fn run(mut self) -> Result<(), KeeperError> {
         let mut running: Option<Running> = None;
         while self.stop.phase() < Phase::Stopping {
             self.take();
-            if let Some(r) = &mut running {
+            if let Some(mut r) = running.take() {
                 if let Ok(Some(status)) = r.child.try_wait() {
                     warn!("{} ended by itself: {status}", r.model);
                     self.now.send_replace(None);
-                    running = None;
                     self.reset_after(status).await;
                     continue;
                 }
@@ -174,11 +187,11 @@ impl Keeper {
                 let leaves = other.is_some_and(|at| due(now, r.idle, r.ready, at, hold));
                 if free && leaves && r.free() {
                     self.now.send_replace(None);
-                    let r = running.take().expect("it runs");
                     let status = end(r.child, &r.model).await?;
                     self.reset_after(status).await;
                     continue;
                 }
+                running = Some(r);
             } else if let Some(first) = self.next() {
                 running = self.start(&first).await?;
                 continue;
@@ -216,7 +229,7 @@ impl Keeper {
 
     /// `model`'s server, once it answers. `None` where it did not come to that; those who waited for it
     /// are told, and a stop is not waited out.
-    async fn start(&mut self, model: &str) -> Result<Option<Running>, String> {
+    async fn start(&mut self, model: &str) -> Result<Option<Running>, KeeperError> {
         let begun = Instant::now();
         info!("starting {model}");
         let mut child = match self.spawn(model) {
@@ -308,7 +321,7 @@ impl Keeper {
 }
 
 /// Ask `child` to stop, and wait until it has: its cards are then closed.
-async fn end(mut child: Child, model: &str) -> Result<ExitStatus, String> {
+async fn end(mut child: Child, model: &str) -> Result<ExitStatus, KeeperError> {
     let begun = Instant::now();
     info!("stopping {model}");
     // It is not waited for yet, so its number is still its own.
@@ -323,7 +336,10 @@ async fn end(mut child: Child, model: &str) -> Result<ExitStatus, String> {
     loop {
         match timeout(Duration::from_secs(60), child.wait()).await {
             Ok(r) => {
-                let status = r.map_err(|e| format!("waiting for {model} to stop: {e}"))?;
+                let status = r.map_err(|why| KeeperError::Stop {
+                    model: model.to_owned(),
+                    why,
+                })?;
                 let took = begun.elapsed().as_secs_f64();
                 info!("{model} stopped after {took:.0} s ({status})");
                 return Ok(status);
@@ -336,19 +352,26 @@ async fn end(mut child: Child, model: &str) -> Result<ExitStatus, String> {
     }
 }
 
+/// A request for what is at `path`.
+fn asking(path: &'static str) -> Request {
+    let mut r = Request::new(Body::empty());
+    *r.uri_mut() = Uri::from_static(path);
+    r
+}
+
 /// Ask the server at `inner`.
-async fn send(inner: SocketAddr, r: Request) -> Result<Response, String> {
-    let s = TcpStream::connect(inner).await.map_err(|e| e.to_string())?;
+async fn send(inner: SocketAddr, mut r: Request) -> Result<Response, Box<dyn Error + Send + Sync>> {
+    let host = HeaderValue::try_from(inner.to_string())?;
+    r.headers_mut().insert(HOST, host);
+    let s = TcpStream::connect(inner).await?;
     let shaken = hyper::client::conn::http1::handshake(TokioIo::new(s)).await;
-    let (mut sender, connection) = shaken.map_err(|e| e.to_string())?;
+    let (mut sender, connection) = shaken?;
     tokio::spawn(connection);
-    let r = sender.send_request(r).await.map_err(|e| e.to_string())?;
-    Ok(r.map(Body::new))
+    Ok(sender.send_request(r).await?.map(Body::new))
 }
 
 async fn healthy(inner: SocketAddr) -> bool {
-    let r = Request::get("/health").header(HOST, inner.to_string());
-    let r = send(inner, r.body(Body::empty()).expect("a request"));
+    let r = send(inner, asking("/health"));
     matches!(timeout(Duration::from_secs(5), r).await, Ok(Ok(r)) if r.status() == 200)
 }
 
@@ -364,7 +387,7 @@ struct Front {
 pub fn switch(
     config: Config,
     stop: Stop,
-) -> Result<(Router, std::thread::JoinHandle<Result<(), String>>), String> {
+) -> Result<(Router, JoinHandle<Result<(), KeeperError>>), KeeperError> {
     let config = Arc::new(config);
     let (tx, asks) = mpsc::unbounded_channel();
     let (now_tx, now) = watch::channel(None);
@@ -375,15 +398,12 @@ pub fn switch(
         waiting: VecDeque::new(),
         now: now_tx,
     };
-    let failed = |e: std::io::Error| format!("starting the servers' keeper: {e}");
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()
-        .map_err(failed)?;
+        .build()?;
     let keeps = std::thread::Builder::new()
         .name("servers".into())
-        .spawn(move || rt.block_on(keeper.run()))
-        .map_err(failed)?;
+        .spawn(move || rt.block_on(keeper.run()))?;
     let front = Arc::new(Front {
         config,
         asks: tx,
@@ -421,21 +441,15 @@ async fn metrics(State(f): State<Arc<Front>>) -> Response {
     if f.now.borrow().is_none() {
         return "".into_response();
     }
-    let r = Request::get("/metrics").header(HOST, f.config.inner.to_string());
-    match send(f.config.inner, r.body(Body::empty()).expect("a request")).await {
+    match send(f.config.inner, asking("/metrics")).await {
         Ok(r) => r,
-        Err(e) => fault(StatusCode::BAD_GATEWAY, "server_error", &e),
+        Err(e) => fault(StatusCode::BAD_GATEWAY, Kind::Server, &e.to_string()),
     }
 }
 
-/// In a shape that is OpenAI's and Anthropic's both.
-fn said(kind: &str, message: &str) -> Value {
-    json!({"type": "error", "error": {
-        "type": kind, "message": message, "param": null, "code": null}})
-}
-
-fn fault(status: StatusCode, kind: &str, message: &str) -> Response {
-    Why(message.into()).of((status, Json(said(kind, message))).into_response())
+fn fault(status: StatusCode, kind: Kind, message: &str) -> Response {
+    let body = Json(either_body(kind, None, message));
+    Why(message.into()).of((status, body).into_response())
 }
 
 /// The largest request taken; a server's own limit goes by its context.
@@ -444,12 +458,8 @@ const BODY: usize = 64 << 20;
 async fn pass(State(f): State<Arc<Front>>, r: Request) -> Response {
     let (head, body) = r.into_parts();
     let Ok(body) = to_bytes(body, BODY).await else {
-        let kind = "invalid_request_error";
-        return fault(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            kind,
-            "the request is too long",
-        );
+        let message = "the request is too long";
+        return fault(StatusCode::PAYLOAD_TOO_LARGE, Kind::InvalidRequest, message);
     };
     let asked: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let model = asked["model"].as_str().unwrap_or_default().to_owned();
@@ -459,15 +469,15 @@ async fn pass(State(f): State<Arc<Front>>, r: Request) -> Response {
             "model {model:?} is not served here; there are {}",
             all.join(", ")
         );
-        return fault(StatusCode::NOT_FOUND, "not_found_error", &message);
+        return fault(StatusCode::NOT_FOUND, Kind::NotFound, &message);
     }
     if f.stop.phase() >= Phase::Stopping {
-        return fault(StatusCode::SERVICE_UNAVAILABLE, "server_error", STOPPING);
+        return fault(StatusCode::SERVICE_UNAVAILABLE, Kind::Server, STOPPING);
     }
     let (leave, answer) = oneshot::channel();
     let at = Instant::now();
     if f.asks.send(Ask { model, leave, at }).is_err() {
-        return fault(StatusCode::SERVICE_UNAVAILABLE, "server_error", STOPPING);
+        return fault(StatusCode::SERVICE_UNAVAILABLE, Kind::Server, STOPPING);
     }
     let path = head.uri.path().to_owned();
     let mut reply = Box::pin(answered(f.config.inner, head, body, answer));
@@ -530,7 +540,7 @@ async fn answered(
     body: Bytes,
     leave: oneshot::Receiver<Result<Lease, String>>,
 ) -> Response {
-    let unavailable = |why: &str| fault(StatusCode::SERVICE_UNAVAILABLE, "server_error", why);
+    let unavailable = |why: &str| fault(StatusCode::SERVICE_UNAVAILABLE, Kind::Server, why);
     let lease = match leave.await {
         Ok(Ok(lease)) => lease,
         Ok(Err(why)) => return unavailable(&why),
@@ -540,8 +550,6 @@ async fn answered(
     for h in [CONTENT_LENGTH, TRANSFER_ENCODING, CONNECTION, EXPECT] {
         head.headers.remove(h);
     }
-    let host = inner.to_string().parse().expect("an address is a host");
-    head.headers.insert(HOST, host);
     match send(inner, Request::from_parts(head, Body::from(body))).await {
         Ok(r) => {
             let (mut head, body) = r.into_parts();
@@ -556,7 +564,7 @@ async fn answered(
         }
         Err(e) => {
             let why = format!("asking the model's server: {e}");
-            fault(StatusCode::BAD_GATEWAY, "server_error", &why)
+            fault(StatusCode::BAD_GATEWAY, Kind::Server, &why)
         }
     }
 }
@@ -575,16 +583,16 @@ fn failed(path: &str, why: &Value) -> String {
     let message = why["error"]["message"].as_str().unwrap_or("no reply");
     match path {
         "/v1/messages" => {
-            let e = json!({"type": "error", "error": {"type": "api_error", "message": message}});
+            let e = anthropic_body(Kind::Api, message);
             format!("event: error\ndata: {e}\n\n")
         }
         "/v1/responses" => {
             let e = json!({"type": "response.failed", "sequence_number": 0, "response": {
                 "id": "resp_0", "object": "response", "status": "failed", "output": [],
-                "error": {"code": "server_error", "message": message}}});
+                "error": {"code": Kind::Server.as_str(), "message": message}}});
             format!("event: response.failed\ndata: {e}\n\n")
         }
-        _ => format!("data: {}\n\n", said("server_error", message)),
+        _ => format!("data: {}\n\n", either_body(Kind::Server, None, message)),
     }
 }
 

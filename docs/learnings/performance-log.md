@@ -17551,3 +17551,7 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   forward, backward and optimizer): MNIST's 784-512-256-10 at a batch of 64, 0.18 ms with SGD at a falling rate and
   0.25 with Adam; the CNN with Adam about 2.7; 100 linear layers of 64 (200 parameters) 3.8 and 6.8. `tt-mnist` notes a
   step while the card runs the one before. Not measured on a card.
+- **`tt-mnist` through the noted step** (2026-12-30, card 0, main `b7949819` against `d82eef61`, turn about, six agents building on
+  the host): the MLP, 937 steps, five pairs, 1.19 (1.18-1.26) -> 0.89 ms a step after the capture (0.87-0.94); the transformer, 60 steps, four
+  pairs, 3.46 -> 2.89 (2.88-2.91). The host now prepares a step while the card runs the one before. The losses are the
+  same. Adam at a falling rate, 600 steps, one run each: 1.34 ms a step traced, 5.42 eager, with the same losses at every hundredth step.
