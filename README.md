@@ -58,7 +58,7 @@ Never run silicon tests with plain `cargo test`. Details: [test tiers](docs/lear
 
 | Crate | Ships | What it is |
 |---|---|---|
-| [`tt-isa`](crates/tt-isa/README.md) | yes | `no_std`, no dependencies: encodings, registers, coordinates, L1 map, mover protocol |
+| [`tt-isa`](crates/tt-isa/README.md) | yes | `no_std`, no dependency but `bitflags`: encodings, registers, coordinates, L1 map, mover protocol |
 | [`tt-device`](crates/tt-device/README.md) | yes | `Transport`, `Device`, TLB windows, ARC telemetry, GDDR, Ethernet tiles |
 | [`tt-kmd`](crates/tt-kmd/README.md) | yes | The silicon `Transport`: `/dev/tenstorrent/N` through the tt-kmd driver |
 | [`tt-layout`](crates/tt-layout/README.md) | yes | Host tilize, detilize and format conversion |

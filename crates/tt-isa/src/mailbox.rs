@@ -2,8 +2,7 @@
 //!
 //! Both sides compile against this module — the host to poll, the firmware to
 //! publish — so the layout cannot drift between them. That is the whole reason
-//! `tt-isa` is `no_std` with no dependencies: it is the one crate both targets
-//! can share.
+//! `tt-isa` is `no_std`: it is the one crate both targets can share.
 //!
 //! The mailboxes sit together above the data arena and the program slots
 //! (`crate::l1`): the single-core one, the three roles', the two movers', the

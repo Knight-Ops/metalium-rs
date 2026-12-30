@@ -25,7 +25,8 @@ Standards enforced by every workstream live in
 - **Full workspace scope:** Cover all runtime/library crates (`tt-isa`, `tt-firmware`, `tt-firmware-images`,
   `tt-device`, `tt-kmd`, `tt-layout`, `tt-kernels`, `burn-tt`, `tt-models`, `tt-serve`, `tt-quant`, `tt-mnist`,
   `tt-dummy`), plus `xtask` and `tt-tests` binary consolidation.
-- **Dependency policy:** Keep `tt-isa` and `tt-firmware` strictly dependency-free (`no_std`). Lightweight standard
+- **Dependency policy:** `tt-isa` takes `bitflags` and `tt-firmware` nothing
+  ([ADR 0011](../adr/0011-tt-isa-takes-bitflags-and-nothing-else.md)). Lightweight standard
   helper crates (`thiserror`, `bitflags`) are permitted in host crates where they cleanly eliminate boilerplate. Keep
   shared versions centralized in `[workspace.dependencies]` and preserve `check-no-sim-in-ship` and
   `check-no-flex-in-backend`.
@@ -71,7 +72,7 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
    - Byte-identical `TT_PROBE_TRACE_DIGEST=1` on `tt-kernels` and `burn-tt` moves.
    - Non-regression on `cargo xtask fw-size` (default and `--features profile`).
    - `<= 0.5%` regression on release silicon benches.
-4. Respect all 10 accepted ADRs ([0001](../adr/0001-llm-support-is-generic-across-architectures-not-model-specific.md)–[0010](../adr/0010-a-tensor-holds-its-gddr-until-its-last-handle-drops.md)) and `AGENTS.md` contracts.
+4. Respect all 11 accepted ADRs ([0001](../adr/0001-llm-support-is-generic-across-architectures-not-model-specific.md)–[0011](../adr/0011-tt-isa-takes-bitflags-and-nothing-else.md)) and `AGENTS.md` contracts.
 5. **Open pull requests:** `#90`–`#94` are drafts from a contributor's fork. Where a split moved the code they change,
    the new places go to that fork as a pull request; do not make their changes here.
 

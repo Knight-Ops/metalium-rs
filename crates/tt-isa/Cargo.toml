@@ -4,14 +4,16 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Blackhole ISA: instruction encoders, register maps, coordinate spaces. no_std, no dependencies."
+description = "Blackhole ISA: instruction encoders, register maps, coordinate spaces. no_std, no dependency but bitflags."
 
 [features]
 # Passed on by the images' own `profile`. Selects nothing here: the L1 layout is the same in every
 # build.
 profile = []
 
+# Nothing else: docs/adr/0011-tt-isa-takes-bitflags-and-nothing-else.md. `cargo xtask check-quality` holds it.
 [dependencies]
+bitflags = { workspace = true }
 
 [lints]
 workspace = true

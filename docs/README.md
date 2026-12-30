@@ -62,6 +62,7 @@ listed in [tt-models](../crates/tt-models/README.md), and its profiles go in a `
 | [0008](adr/0008-the-performance-contract-is-held-to-the-base-model-not-to-bits.md) | the performance contract is held to the base model, not to bits |
 | [0009](adr/0009-sparse-attention-gathers-its-chosen-keys.md) | sparse attention gathers its chosen keys |
 | [0010](adr/0010-a-tensor-holds-its-gddr-until-its-last-handle-drops.md) | a tensor holds its GDDR until its last handle drops |
+| [0011](adr/0011-tt-isa-takes-bitflags-and-nothing-else.md) | `tt-isa` takes `bitflags`, and nothing else |
 
 ## Plans and proposals
 

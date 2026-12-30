@@ -57,8 +57,8 @@ usage: cargo xtask check-quality [--tighten | --list [<crate>]...]
                        test-only items not counted, is listed with its ceiling and the reason in a
                        comment. From 1,000 lines a file is only noted: ask whether it does one job
 
-  Also: tt-isa and tt-firmware have no external dependency, no Clippy lint is allowed for the
-  whole workspace, and every relative link, anchor and file name in backticks in the tracked
+  Also: tt-isa has no external dependency but bitflags and tt-firmware has none (ADR 0011), no
+  Clippy lint is allowed for the whole workspace, and every relative link, anchor and file name in backticks in the tracked
   Markdown leads somewhere. A document in docs/plans/ may name a file that is yet to come where
   it says so: `a.rs` → `a/b.rs`, NEW `a.rs`, or `a.rs` (new). Names of files outside this
   repository are listed under [external].
@@ -82,10 +82,27 @@ const GENERATED: &[&str] = &[
     "crates/tt-isa/src/isa/generated.rs",
 ];
 
-/// The manifests without external dependencies, and the crates of this repository each may use.
-const DEPENDENCY_FREE: &[(&str, &[&str])] = &[
-    ("crates/tt-isa/Cargo.toml", &[]),
-    ("crates/tt-firmware/Cargo.toml", &["tt-isa"]),
+/// What a crate that is built for the card may depend on, and nothing else.
+struct MayUse {
+    manifest: &'static str,
+    /// Crates of this repository, by path.
+    own: &'static [&'static str],
+    /// Crates of the registry, at the version `[workspace.dependencies]` gives.
+    external: &'static [&'static str],
+}
+
+/// The crates built for the card (docs/adr/0011-tt-isa-takes-bitflags-and-nothing-else.md).
+const FEW_DEPENDENCIES: &[MayUse] = &[
+    MayUse {
+        manifest: "crates/tt-isa/Cargo.toml",
+        own: &[],
+        external: &["bitflags"],
+    },
+    MayUse {
+        manifest: "crates/tt-firmware/Cargo.toml",
+        own: &["tt-isa"],
+        external: &[],
+    },
 ];
 
 /// The crates whose input comes from outside: requests, the driver and the card.
@@ -515,10 +532,11 @@ fn survey(texts: &Texts, exists: impl Fn(&str) -> bool) -> Result<Survey, String
             line,
         }));
     }
-    for (path, own) in DEPENDENCY_FREE {
-        for (line, dependency) in external_dependencies(&manifest(texts, path)?, own) {
+    for may in FEW_DEPENDENCIES {
+        let path = may.manifest;
+        for (line, dependency) in dependencies_past(&manifest(texts, path)?, may) {
             out.problems.push(format!(
-                "{path}:{line}: depends on {dependency}, and this crate stays without dependencies"
+                "{path}:{line}: depends on {dependency}, which this crate may not (docs/adr/0011-tt-isa-takes-bitflags-and-nothing-else.md)"
             ));
         }
     }
@@ -552,44 +570,56 @@ fn allowed_lints(manifest: &toml::Document) -> Vec<usize> {
         .collect()
 }
 
-/// The dependencies a manifest declares, of any kind and for any target, other than `own` by path.
-fn external_dependencies(manifest: &toml::Document, own: &[&str]) -> Vec<(usize, String)> {
+/// The dependencies a manifest declares, of any kind and for any target, that `may` does not name: each with its first
+/// line, in order.
+fn dependencies_past(manifest: &toml::Document, may: &MayUse) -> Vec<(usize, String)> {
     let is_kind = |s: &str| {
         matches!(
             s.replace('_', "-").as_str(),
             "dependencies" | "dev-dependencies" | "build-dependencies"
         )
     };
-    let tables = manifest.tables.iter().map(|t| (t.path(), t.line, None));
-    let entries = manifest
-        .entries
-        .iter()
-        .map(|e| (e.path(), e.line, Some(e.value.as_str())));
+    let inside = |path: Vec<&str>| match path[..] {
+        ["target", _, ref rest @ ..] => rest.iter().map(|s| (*s).to_string()).collect(),
+        ref all => all.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+    };
     let mut out = Vec::new();
+    // Each dependency's place (its table, then its name), first line and what is said of it, without spaces: one may be
+    // `name = {..}`, `name.key = ..` or a table `[dependencies.name]` whose keys follow.
+    let mut declared: BTreeMap<Vec<String>, (usize, String)> = BTreeMap::new();
+    let tables = manifest.tables.iter().map(|t| (t.path(), t.line, None));
+    let entries = manifest.entries.iter();
+    let entries = entries.map(|e| (e.path(), e.line, Some(e.value.as_str())));
     for (path, line, value) in tables.chain(entries) {
-        let inside = match path[..] {
-            ["target", _, ref rest @ ..] => rest,
-            ref all => all,
-        };
-        match (inside, value) {
+        let place = inside(path.clone());
+        match (&place[..], value) {
             ([kind], Some(table)) if is_kind(kind) && table != "{}" => {
                 out.push((line, table.to_string()));
             }
-            // `[dependencies.name]`, whose keys follow.
-            ([kind, name], None) if is_kind(kind) && !own.contains(name) => {
-                out.push((line, (*name).to_string()));
-            }
-            ([kind, name], Some(value))
-                if is_kind(kind)
-                    && !(own.contains(name)
-                        && value.contains("path")
-                        && !value.contains("version")) =>
-            {
-                out.push((line, (*name).to_string()));
+            ([kind, _, keys @ ..], _) if is_kind(kind) => {
+                let place = path[..path.len() - keys.len()].iter();
+                let place = place.map(|s| (*s).to_string()).collect();
+                let (first, said) = declared.entry(place).or_insert((line, String::new()));
+                *first = line.min(*first);
+                if let Some(value) = value {
+                    let key: String = keys.iter().map(|k| format!("{k}=")).collect();
+                    said.push_str(&format!("{key}{value};").replace(' ', ""));
+                }
             }
             _ => {}
         }
     }
+    for (place, (line, said)) in declared {
+        let name = place.last().expect("a place ends in the dependency's name");
+        let own = may.own.contains(&name.as_str())
+            && said.contains("path=")
+            && !said.contains("version=");
+        let external = may.external.contains(&name.as_str()) && said.contains("workspace=true");
+        if !own && !external {
+            out.push((line, name.clone()));
+        }
+    }
+    out.sort();
     out
 }
 

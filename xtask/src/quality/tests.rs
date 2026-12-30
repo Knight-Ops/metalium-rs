@@ -483,8 +483,8 @@ fn manifests_and_files_outside_the_count_are_problems() {
     let expected = [
         "crates/a/src/lib.rs:1: brings in crates/a/src/code.inc",
         "stray.rs: not in a crate",
-        "crates/tt-isa/Cargo.toml:3: depends on b",
         "crates/tt-isa/Cargo.toml:2: depends on libc",
+        "crates/tt-isa/Cargo.toml:3: depends on b",
         "crates/tt-firmware/Cargo.toml:2: depends on tt-isa",
     ];
     assert_eq!(
@@ -496,6 +496,45 @@ fn manifests_and_files_outside_the_count_are_problems() {
     for (found, expected) in found.problems.iter().zip(expected) {
         assert!(found.starts_with(expected), "{found}");
     }
+}
+
+/// `tt-isa` may use `bitflags` at the workspace's version, however it is written, and nothing else; `tt-firmware` not even
+/// that.
+#[test]
+fn the_crates_of_the_card_use_only_what_they_may() {
+    let depends_on = |manifest: &'static str, text: &str| {
+        let found = survey(&workspace(&[(manifest, text)]), |_| false).unwrap();
+        let names = found.problems.iter().map(|p| {
+            let (_, rest) = p.split_once("depends on ").expect("only dependencies");
+            rest.split_once(',').expect("what follows").0.to_string()
+        });
+        names.collect::<Vec<_>>()
+    };
+    let isa = "crates/tt-isa/Cargo.toml";
+    for allowed in [
+        "[dependencies]\nbitflags = { workspace = true }\n",
+        "[dependencies]\nbitflags.workspace = true\n",
+        "[dependencies.bitflags]\nworkspace = true\n",
+    ] {
+        assert!(depends_on(isa, allowed).is_empty(), "{allowed}");
+    }
+    for (refused, name) in [
+        ("[dependencies]\nlibc = { workspace = true }\n", "libc"),
+        ("[dependencies]\nlibc.workspace = true\n", "libc"),
+        ("[dependencies.libc]\nworkspace = true\n", "libc"),
+        ("[dependencies]\nbitflags = \"1\"\n", "bitflags"),
+        (
+            "[dependencies]\nbitflags = { package = \"libc\", version = \"0.2\" }\n",
+            "bitflags",
+        ),
+    ] {
+        assert_eq!(depends_on(isa, refused), [name], "{refused}");
+    }
+    let firmware = "[workspace]\n[dependencies]\nbitflags = { workspace = true }\ntt-isa.path = \"../tt-isa\"\n";
+    assert_eq!(
+        depends_on("crates/tt-firmware/Cargo.toml", firmware),
+        ["bitflags"]
+    );
 }
 
 fn counts(unwraps: usize, long: &[(&str, usize)]) -> Counts {
