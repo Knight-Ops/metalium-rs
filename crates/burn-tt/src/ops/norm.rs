@@ -9,6 +9,7 @@ use burn_tensor::Tensor;
 
 use super::card_op::{card_op_always, card_op_or, float as operand, on_card};
 use super::*;
+use crate::config::BurnTtConfig;
 use crate::TtTensor;
 
 /// Norms scaled inside the norm's op since the process started ([`rms_norm_count`]).
@@ -207,16 +208,9 @@ pub(crate) fn rms_norm_tt_as(x: TtTensor, gamma: TtTensor, eps: f32, out: DType)
     made
 }
 
-/// Whether [`rms_norm`] takes the norm (`TT_RMS_NORM_SCALED=0` declines it, so a model runs its
-/// module: the measurement's baseline). Read once.
-fn scaled_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TT_RMS_NORM_SCALED").as_deref() != Ok("0"))
-}
-
 /// Burn's `RmsNorm` with its scale, `x / sqrt(mean(x x) + eps) * gamma` over the last dimension,
 /// as one op on `TtBackend` and `Tt` (a decode row; elsewhere the norm and the product), bit for
-/// bit `RmsNorm::forward` there. `None` on any other backend: the caller runs the module. The
+/// bit `RmsNorm::forward` there. `None` on any other backend, or with `TT_RMS_NORM_SCALED=0`: the caller runs the module. The
 /// manual fusion of an op every pre-norm model runs, where burn-fusion's blocks keep a fuser from
 /// seeing the scale.
 pub fn rms_norm<B: burn_backend::Backend, const D: usize>(
@@ -227,7 +221,9 @@ pub fn rms_norm<B: burn_backend::Backend, const D: usize>(
     // `RmsNorm::forward` takes a half type's statistic in F32 and casts it back: that composition
     // is the module's own, which a BF16 pair takes as it is (`rms_norm_bf16`).
     let pair = (x.dtype(), gamma.dtype());
-    if !matches!(pair, (DType::F32, DType::F32) | (DType::BF16, DType::BF16)) || !scaled_on() {
+    if !matches!(pair, (DType::F32, DType::F32) | (DType::BF16, DType::BF16))
+        || !BurnTtConfig::get().rms_norm_scaled
+    {
         return None;
     }
     let eps = eps as f32;

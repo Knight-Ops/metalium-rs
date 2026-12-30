@@ -12,6 +12,7 @@ use tt_kernels::profile_mode::{CounterTable, Detail, ProfileOptions, WindowFrom}
 use tt_kernels::session::{Session, Spread, Tilize};
 
 use crate::error::TtError;
+use crate::ops::SoftmaxRows;
 use crate::profile::ProfileDir;
 
 /// The variable `name`, if it is set to text.
@@ -43,6 +44,14 @@ pub(crate) struct BurnTtConfig {
     pub(crate) chain_fusion: bool,
     /// `TT_CHAIN_REACH=0` clears it: element-wise graphs reach past one shape.
     pub(crate) chain_reach: bool,
+    /// `TT_ROW_PRODUCTS=0` clears it: a router's logits are one op (`crate::ops::row_products`).
+    pub(crate) row_products: bool,
+    /// `TT_RMS_NORM_SCALED=0` clears it: an RMSNorm and its scale are one op
+    /// (`crate::ops::rms_norm`).
+    pub(crate) rms_norm_scaled: bool,
+    /// `TT_SOFTMAX_ROWS`: which rows take attention's softmax as one op, until
+    /// `crate::ops::set_softmax_rows`.
+    pub(crate) softmax_rows: SoftmaxRows,
 }
 
 impl BurnTtConfig {
@@ -63,6 +72,13 @@ impl BurnTtConfig {
             trace_fallback: get("TT_TRACE_FALLBACK").is_some(),
             chain_fusion: unless_zero("TT_CHAIN_FUSION"),
             chain_reach: unless_zero("TT_CHAIN_REACH"),
+            row_products: unless_zero("TT_ROW_PRODUCTS"),
+            rms_norm_scaled: unless_zero("TT_RMS_NORM_SCALED"),
+            softmax_rows: match get("TT_SOFTMAX_ROWS").as_deref() {
+                Some("1") => SoftmaxRows::On,
+                Some("0") => SoftmaxRows::Off,
+                _ => SoftmaxRows::Auto,
+            },
         }
     }
 }
@@ -352,6 +368,9 @@ mod tests {
                 trace_fallback: false,
                 chain_fusion: true,
                 chain_reach: true,
+                row_products: true,
+                rms_norm_scaled: true,
+                softmax_rows: SoftmaxRows::Auto,
             }
         );
         assert_eq!(
@@ -385,9 +404,19 @@ mod tests {
             ("TT_CHAIN_FUSION", "0"),
             ("TT_CHAIN_REACH", "0"),
             ("TT_TRACE_FALLBACK", ""),
+            ("TT_ROW_PRODUCTS", "0"),
+            ("TT_RMS_NORM_SCALED", "0"),
         ]));
         assert!(!off.scratch_sharing && !off.chain_fusion && !off.chain_reach);
-        assert!(off.trace_fallback);
+        assert!(off.trace_fallback && !off.row_products && !off.rms_norm_scaled);
+        for (value, rows) in [
+            ("0", SoftmaxRows::Off),
+            ("1", SoftmaxRows::On),
+            ("long", SoftmaxRows::Auto),
+        ] {
+            let set = [("TT_SOFTMAX_ROWS", value)];
+            assert_eq!(BurnTtConfig::read(only(&set)).softmax_rows, rows);
+        }
 
         let session = SessionConfig::read(only(&[
             ("TT_PIPELINE", "0"),

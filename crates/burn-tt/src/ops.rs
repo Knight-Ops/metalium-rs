@@ -118,7 +118,8 @@ use gather_scatter::{
 use matmul::materialized_batched_matmul;
 use sink_attention::fallback_named;
 use storage_cast::retyped;
-use switches::{SoftmaxRows, ARGMAX_ROW, ATTENTION_ROWS, SOFTMAX_ROWS};
+pub(crate) use switches::SoftmaxRows;
+use switches::{ARGMAX_ROW, ATTENTION_ROWS, SOFTMAX_ROWS};
 use views::{
     broadcast_view, device_view, mapped_native, pack_axis, repack_shape, resident_for_view,
     slice_assign_native, sliced_native, swapped_view,
