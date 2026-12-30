@@ -17485,3 +17485,7 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   the eager step 50.09 -> 42.51 ms with RoPE's kept (`1798606510`-`1798606566`), 49.44 -> 35.98 with the RMS norm's too
   (`1798608072-1798608127`). Built afresh on every call, each was encoded, checked and hashed again: 2,385 of 2,500 stored
   programs were the norm's, stored before. The traced step stays at 7.4 ms.
+- **A number read from GDDR against one built in** (2026-12-30, card 1, every unit, a traced run of 64 products by a
+  number, medians of 40 replays, one run each): with 8 tiles a number (`1798624405`) an op costs 0.84 us more at
+  `[32, 32]`, 1.41 at `[512, 768]` and 4.14 at `[2048, 2048]` (89.9 us built in); with one tile (`1798624515`) 0.84, 8.45 and
+  15.88, since every unit waits on one channel. Writing the number takes the host 40 us with 8 tiles, 13 with one.
