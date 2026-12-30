@@ -51,6 +51,7 @@ pub use plan::{fits, fits_as, fits_with, items_per_job, job_units};
 pub(crate) use plan::{kv_format, kv_route};
 pub use probe::{
     probe_heads_a_job, probe_runs, probe_skip_gathers, probe_skip_mask, probe_split, probe_stages,
+    Stage, Stages,
 };
 pub use rows::{attention_rows, RowsJobs};
 
