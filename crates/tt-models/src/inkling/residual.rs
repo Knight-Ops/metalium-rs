@@ -6,7 +6,7 @@ use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Tensor};
 
 use super::primitives::{unit, Ones};
-use crate::llama::project;
+use crate::nn::project;
 
 /// A message gate (`controllers.*`): `(1 - tanh(z F)) x + tanh(z G) m`, `z = [rms(x); rms(m)] D`.
 #[derive(Module, Debug)]

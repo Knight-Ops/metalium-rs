@@ -15,7 +15,7 @@ use tt_isa::{
 
 use crate::{
     datapath,
-    sfpu::{kernel, Cond, Format, LReg, Program},
+    sfpu::{kernel, Cond, Format, LReg, Program, Scope},
     tensor::{DramAlloc, DramTensor, Elem, Job, Pad, Placement, Result, Step, TensorError, Work},
 };
 
@@ -105,15 +105,15 @@ pub(crate) fn transfer(range: DramRange, read: bool, l1: u64, bytes: u32) -> [u3
 /// Exact ties-even BF16 conversion on raw FP32 bits. Quiet NaNs retain their
 /// sign/high payload and cannot become infinity when the payload is discarded.
 fn quantize() -> Vec<Instruction> {
-    quantize_code(0).expand()
+    quantize_code(0, Scope::TILE).expand()
 }
 
 /// [`quantize`] of the tile in `Dst` rows `row..row + 64`, in place, as a role's slot holds it:
 /// the rounding every BF16 result takes once, before its pack (`sfpu::kernel::Out::Bf16`; roadmap
-/// W1, native BF16 arithmetic). Built for the rows [`crate::sfpu::with_rows`] names, as the op's
+/// W1, native BF16 arithmetic). Of what `scope` holds of it, as the op's
 /// own program before it is.
-pub(crate) fn quantize_code(row: u32) -> crate::code::Code {
-    let mut p = Program::new();
+pub(crate) fn quantize_code(row: u32, scope: Scope) -> crate::code::Code {
+    let mut p = Program::over(scope);
     p.for_each_row_group(64, |p, o| {
         let row = row + o;
         p.load(LReg::L0, Format::Int32, row);
@@ -151,15 +151,11 @@ pub(crate) fn quantize_code(row: u32) -> crate::code::Code {
 }
 
 /// [`quantize_code`] of `Dst` rows `row..row + 64`, its first `rows` tensor rows
-/// (`sfpu::with_rows`), as loop items for a role program the loop planner lowers
+/// (all from 32 on), as loop items for a role program the loop planner lowers
 /// (`loops::items_of`): a product's math role, which quantizes each BF16 output once its `K`
 /// chain is done (roadmap W1). From `Dst` row counter zero, as its row loops step it.
 pub(crate) fn quantize_items(row: u32, rows: u32) -> Vec<crate::loops::Item> {
-    let code = if rows >= 32 {
-        quantize_code(row)
-    } else {
-        crate::sfpu::with_rows(rows, || quantize_code(row))
-    };
+    let code = quantize_code(row, Scope::rows(rows.min(32)));
     let mut items = vec![crate::loops::Item::I(
         tt_isa::isa::generated::encode::Setrwc::ZERO
             .dst(1)
@@ -705,11 +701,7 @@ mod tests {
     fn quantize_items_are_the_quantize() {
         use crate::loops::{frontend_stream, lower_with, Item};
         for rows in [32, 16, 8, 1] {
-            let code = if rows == 32 {
-                super::quantize_code(128)
-            } else {
-                crate::sfpu::with_rows(rows, || super::quantize_code(128))
-            };
+            let code = super::quantize_code(128, crate::sfpu::Scope::rows(rows));
             let want = frontend_stream(&code.expand(), None).unwrap();
             let items = super::quantize_items(128, rows);
             assert_eq!(Item::unrolled(&items[1..]), want, "{rows} rows");

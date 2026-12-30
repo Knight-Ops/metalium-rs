@@ -640,6 +640,67 @@ pub struct TracedDpMesh<M> {
     pub replicas: Vec<M>,
 }
 
+/// What the replicas' gradients cross to meet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Link {
+    /// PCIe, by way of the host: any number of cards.
+    Host,
+    /// The cards' Ethernet: the two cards of a mesh pair.
+    Ethernet,
+}
+
+/// A traced data-parallel step over either [`Link`].
+pub enum TracedReplicas<M> {
+    /// Two traces a card, the all-reduce host-staged between them.
+    Host(TracedDp<M>),
+    /// One trace a card, the exchange inside it.
+    Ethernet(TracedDpMesh<M>),
+}
+
+impl<M: AutodiffModule<Ad>> TracedReplicas<M> {
+    /// [`TracedDp::capture`] or [`TracedDpMesh::capture`], a replica on each of `devices`.
+    pub fn capture<O: Optimizer<M, Ad>>(
+        link: Link,
+        devices: &[burn_tt::TtDevice],
+        replicas: Vec<M>,
+        optims: &mut [O],
+        lr: f64,
+        inputs: &[Vec<burn_tt::TtTensor>],
+        loss: impl Fn(&M, &[burn_tt::TtTensor]) -> Tensor<Ad, 1>,
+    ) -> Result<(Self, Vec<f32>), burn_tt::TtError> {
+        match link {
+            Link::Host => TracedDp::capture(replicas, optims, lr, inputs, loss)
+                .map(|(t, losses)| (Self::Host(t), losses)),
+            Link::Ethernet => {
+                let pair = devices.try_into().map_err(|_| {
+                    burn_tt::TtError::Device("Ethernet joins the two cards of a pair".into())
+                })?;
+                TracedDpMesh::capture(pair, replicas, optims, lr, inputs, loss)
+                    .map(|(t, losses)| (Self::Ethernet(t), losses))
+            }
+        }
+    }
+
+    /// One step: rank `r`'s batch is `batches[r]` (a payload a trace input, as captured).
+    pub fn step(
+        &self,
+        batches: Vec<Vec<burn_tt::InputPayload>>,
+    ) -> Result<DpStepTiming, burn_tt::TtError> {
+        match self {
+            Self::Host(t) => t.step(batches),
+            Self::Ethernet(t) => t.step(batches),
+        }
+    }
+
+    /// The trained models, one a rank.
+    pub fn replicas(&self) -> &[M] {
+        match self {
+            Self::Host(t) => &t.replicas,
+            Self::Ethernet(t) => &t.replicas,
+        }
+    }
+}
+
 /// How a traced data-parallel step on a mesh pair exchanges its gradients.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exchange {
@@ -673,7 +734,6 @@ impl<M: AutodiffModule<Ad>> TracedDpMesh<M> {
     }
 
     /// [`TracedDpMesh::capture`], the gradients exchanged as `exchange` says.
-    #[allow(clippy::too_many_arguments)]
     pub fn capture_with<O: Optimizer<M, Ad>>(
         devices: [burn_tt::TtDevice; 2],
         replicas: Vec<M>,

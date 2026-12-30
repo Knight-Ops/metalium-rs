@@ -3,7 +3,7 @@
 use tt_isa::isa::Instruction;
 
 use super::super::kernel::{A_ROW, OUT_ROW};
-use super::super::{Cond, Format, LReg, LoopPolicy, Program};
+use super::super::{Cond, Format, LReg, LoopPolicy, Program, Scope};
 use super::{Axis, ReduceOp};
 
 /// `into = op(other, into)`, lanewise.
@@ -25,17 +25,17 @@ pub(crate) fn combine(p: &mut Program, op: ReduceOp, other: LReg, into: LReg) {
             p.mov(into, LReg::L7);
             p.loadi_bits(LReg::L6, (-16i32) as u32);
             p.shr_by(LReg::L6, LReg::L7);
-            p.mul24(LReg::L4, LReg::L7, false, LReg::L7);
+            p.mul24_low(LReg::L4, LReg::L7, LReg::L7);
             p.shl(LReg::L7, 16, LReg::L7);
-            p.mul24(LReg::L4, LReg::L5, false, into);
-            p.mul24(LReg::L4, LReg::L5, true, LReg::L6);
+            p.mul24_low(LReg::L4, LReg::L5, into);
+            p.mul24_high(LReg::L4, LReg::L5, LReg::L6);
             p.shl(LReg::L6, 23, LReg::L6);
             p.or(LReg::L6, into, into);
             p.iadd(LReg::L7, into);
             p.mov(other, LReg::L4);
             p.loadi_bits(LReg::L6, (-16i32) as u32);
             p.shr_by(LReg::L6, LReg::L4);
-            p.mul24(LReg::L4, LReg::L5, false, LReg::L7);
+            p.mul24_low(LReg::L4, LReg::L5, LReg::L7);
             p.shl(LReg::L7, 16, LReg::L7);
             p.iadd(LReg::L7, into);
         }
@@ -185,7 +185,12 @@ pub(super) fn accumulate_with(
 /// `first` tile, which also zeroes the accumulator's other rows (as the
 /// result's padding). Flex's `sum` over `dim = 0`, bit for bit.
 pub fn accumulate_in_order(first: bool, valid: u32) -> Vec<Instruction> {
-    in_order(first, valid, false)
+    in_order(first, valid, false, Scope::TILE)
+}
+
+/// [`accumulate_in_order`] of a tile alone, for a program of `scope`: only the rows of the result it holds are zeroed.
+pub(in crate::sfpu) fn sum_rows_in_order(valid: u32, scope: Scope) -> Vec<Instruction> {
+    in_order(true, valid, false, scope)
 }
 
 /// The column sums of squares of one input tile's first `valid` rows, in order, into row 0 of
@@ -195,7 +200,7 @@ pub fn accumulate_in_order(first: bool, valid: u32) -> Vec<Instruction> {
 /// of the row's sum -- the first as it is (not added to `+0.0`), each later one added as
 /// `square + sum` -- and [`finish_rows`]`(.., 1)` folds row 0 as it folds the row's.
 pub fn accumulate_squares_in_order(first: bool, valid: u32) -> Vec<Instruction> {
-    in_order(first, valid, true)
+    in_order(first, valid, true, Scope::TILE)
 }
 
 std::thread_local! {
@@ -418,8 +423,8 @@ fn products_of(first: bool, last: bool, valid: u32, column: ColumnOf) -> Vec<Ins
     p.finish()
 }
 
-fn in_order(first: bool, valid: u32, square: bool) -> Vec<Instruction> {
-    let mut p = Program::with_policy(LoopPolicy::Unrolled);
+fn in_order(first: bool, valid: u32, square: bool, scope: Scope) -> Vec<Instruction> {
+    let mut p = Program::over(scope).unrolled();
     let acc = |r: u32| OUT_ROW + r;
     if first {
         p.for_each_row_group(64, |p, o| p.store(LReg::ZERO, Format::Fp32, acc(o)));

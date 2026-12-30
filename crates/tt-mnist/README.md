@@ -52,7 +52,7 @@ tt-mnist --data-parallel 0,1 --ethernet --resident-data
 | `--eager` | train op by op instead of from a hardware trace |
 | `--train-trace` | ask for the trace where it is not the default |
 | `--bf16` | parameters, data and activations in BF16; the loss stays F32. MNIST models on one card |
-| `--fusion` | Burn kernel fusion; trains op by op. No gate covers it with training ([roadmap](../../docs/plans/roadmap.md)) |
+| `--fusion` | Burn kernel fusion; trains op by op, with the bits of `--eager`. Gate: `step484_fusion_training`, a smaller network |
 | `--resident-data` | keep the training set on the card and write only row indices each step |
 | `--data-parallel 0,1` | a replica on each card ([below](#two-cards)) |
 | `--ethernet` | with `--data-parallel`, on two cards: exchange gradients over Ethernet |
@@ -106,7 +106,7 @@ The gates in `tt-tests` share these modules:
 | Module | Contents |
 |---|---|
 | `cnn`, `transformer` | the two models, their fixed initial weights and training loops |
-| `dp` | data-parallel training: `replicate`, `all_reduce_grads`, `step`, and the traced steps `TracedDp` (host) and `TracedDpMesh` (Ethernet) |
+| `dp` | data-parallel training: `replicate`, `all_reduce_grads`, `step`, and the traced steps `TracedDp` (host) and `TracedDpMesh` (Ethernet), `TracedReplicas` being either |
 | `trace` | collects a module's parameters and their updates for a traced step |
 | `precision` | an MLP whose weights and activations take a storage format by name (`burn_tt::storage::NativeStoragePolicy`); see the module's example and [storage formats](../../docs/guide/storage-formats.md) |
 

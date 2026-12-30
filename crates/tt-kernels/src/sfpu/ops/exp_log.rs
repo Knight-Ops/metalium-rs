@@ -3,26 +3,6 @@
 use super::super::{Cond, Format, LReg, Program};
 use super::binary::divide;
 
-std::thread_local! {
-    /// Whether [`exp_program`]s built now take arguments known `<= 0` and not NaN
-    /// ([`with_nonpositive_exp`]).
-    static NONPOSITIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// `f`'s [`exp_program`]s (`EXP`, `SUB_EXP`, and what else calls it) for arguments known to be
-/// `<= 0` or `-inf`, never NaN or `+inf`: a softmax's scores less their row's maximum, a running
-/// maximum less a larger one. Their range keeps only its lower bound (below `ln 2^-126` a zero),
-/// since the upper bound (`+inf` from `88.72284`) and the NaN restore cannot fire on such an
-/// argument: bit for bit [`exp_program`]'s result there (`nonpositive_exp_is_exp_bit_for_bit`),
-/// a few words a row group shorter. An argument outside that domain (a NaN, `+inf`, a positive
-/// one past the bound) gets what the dropped checks would have replaced.
-pub fn with_nonpositive_exp<R>(f: impl FnOnce() -> R) -> R {
-    let old = NONPOSITIVE.with(|c| c.replace(true));
-    let out = f();
-    NONPOSITIVE.with(|c| c.set(old));
-    out
-}
-
 /// `e^x` of `x` into `d`, every register but `x` and `d` scratch.
 ///
 /// `n = round(x log2 e)` by the magic-number rounding (adding `1.5 * 2^23`
@@ -40,7 +20,8 @@ pub fn with_nonpositive_exp<R>(f: impl FnOnce() -> R) -> R {
 /// one for one (`2.3e-8`). In all under [`EXP_BOUND`] `= 1.3e-7` of `e^x`
 /// (about two ulps where the result's mantissa is near 2, one near 1).
 /// Outside `[-87.34, 88.72]` the result is `+0`
-/// (it would be denormal, which flushes) or `+inf`; a NaN stays one.
+/// (it would be denormal, which flushes) or `+inf`; a NaN stays one. In a program of nonpositive exponents
+/// ([`super::Scope::nonpositive_exponents`]) only the lower end is checked.
 pub fn exp_program(p: &mut Program, x: LReg, d: LReg) {
     let [k, magic, t, nf, r, c] = exp_registers(x, d);
     exp_reduce(p, x, [k, magic, t, nf, r]);
@@ -98,7 +79,7 @@ pub(super) fn exp_range(p: &mut Program, x: LReg, d: LReg, [k, t]: [LReg; 2]) {
     // (which a positive NaN also passes), and a NaN restored.
     p.loadi_bits(k, 0xc2ae_ac50); // -87.336544
     p.if_(Cond::Less(x, k), |p| p.mov(LReg::ZERO, d));
-    if NONPOSITIVE.with(|c| c.get()) {
+    if p.scope().exponents_are_nonpositive() {
         return;
     }
     // `0x42b1_7218` (88.72284) is the first float above `ln f32::MAX`: from it

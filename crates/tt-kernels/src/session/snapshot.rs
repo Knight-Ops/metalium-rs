@@ -643,15 +643,15 @@ impl<T: Transport> Session<T> {
         let mut at = 0;
         for trip in trips(slots) {
             let bytes = trip.iter().map(|s| s.len()).sum::<u64>() as usize;
-            let start = self.staging_region_aligned(bytes)?;
-            let base = self.staging().expect("checked above").noc_address() + start as u64;
             let units = self.spread_for(trip.len());
-            let jobs = tensor::host_slot_jobs(trip, false, base, units);
-            let desc = crate::graph::OpDesc::new("snapshot to host", [], []).reading_ranges(trip);
-            self.submit_dma(jobs, desc, units)?;
             let into = &mut out[at..at + bytes];
-            let host = self.staging().expect("checked above");
-            host.with_bytes(&mut |b| copy_rows(&b[start..start + bytes], bytes / 64, 64, into, 64));
+            self.read_staging(
+                bytes,
+                units,
+                crate::graph::OpDesc::new("snapshot to host", [], []).reading_ranges(trip),
+                |base| tensor::host_slot_jobs(trip, false, base, units),
+                &mut |b| copy_rows(b, bytes / 64, 64, into, 64),
+            )?;
             at += bytes;
         }
         Ok(out)
@@ -674,13 +674,9 @@ impl<T: Transport> Session<T> {
         let mut at = 0;
         for trip in trips(&slots) {
             let bytes = trip.iter().map(|s| s.len()).sum::<u64>() as usize;
-            let start = self.staging_region_aligned(bytes)?;
-            let host = self.staging().expect("checked above");
-            host.with_bytes(&mut |b| {
-                let to = &mut b[start..start + bytes];
-                copy_rows(&from[at..at + bytes], bytes / 64, 64, to, 64)
-            });
-            let base = host.noc_address() + start as u64;
+            let base = self.fill_staging(bytes, &mut |b| {
+                copy_rows(&from[at..at + bytes], bytes / 64, 64, b, 64)
+            })?;
             let units = self.spread_for(trip.len());
             let jobs = tensor::host_slot_jobs(trip, true, base, units);
             self.staging_busy = true;

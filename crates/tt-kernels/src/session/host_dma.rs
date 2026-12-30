@@ -14,6 +14,13 @@ pub(super) const HOST_DMA_STAGING: usize = 1 << 30;
 /// four, so that one is filled while the card reads another.
 pub(super) const HOST_SLOTS_TRIP: usize = HOST_DMA_STAGING / 4;
 
+/// Where `bytes` of the staging ring go from `at` on, on the 64-byte boundary a card's host move needs
+/// (`tt_isa::dm::op::HOST_READ`: host and L1 congruent mod 64): `None` if they would wrap.
+pub(super) fn ring_region(at: usize, bytes: usize) -> Option<usize> {
+    let at = at.next_multiple_of(tt_isa::dram::ALIGN as usize);
+    (at + bytes <= HOST_DMA_STAGING).then_some(at)
+}
+
 /// Tiles of several groups that cross in one trip: their slots, whose placements they are of (group,
 /// index), and each group's bytes among them, `(group, from, to)`, in their order.
 #[derive(Default)]
@@ -144,6 +151,16 @@ impl<T: Transport> Session<T> {
         self.staging.as_mut().and_then(|s| s.as_mut().ok())
     }
 
+    /// Never touch or free the staging memory again: a mover that could not be held (`why`) may still
+    /// read and write it. Transfers take the BAR from here on.
+    pub(super) fn abandon_staging(&mut self, why: &str) {
+        let given_up = Err(format!("a mover may still be using it: {why}"));
+        if let Some(Ok(memory)) = self.staging.replace(given_up) {
+            eprintln!("session: the card's host memory is given up ({why})");
+            std::mem::forget(memory);
+        }
+    }
+
     /// [`Session::write_src`] by the card: tilized into the next free part of
     /// the staging ring, then each unit's share queued like an op's -- behind
     /// what is queued on it (whose lists end with their kernels done, so the
@@ -166,12 +183,9 @@ impl<T: Transport> Session<T> {
         let stride = tensor::row_major_stride(t.cols);
         if self.tilize == Tilize::Card && t.rows * stride <= HOST_DMA_STAGING {
             // Row-major into the pinned memory; the card makes the tiles.
-            let at = self.staging_region(t.rows * stride)?;
-            let host = self.staging().expect("checked above");
-            host.with_bytes(&mut |buf| {
-                copy_rows(values.bytes(), t.rows, t.cols * 4, &mut buf[at..], stride)
-            });
-            let base = host.noc_address() + at as u64;
+            let base = self.fill_staging(t.rows * stride, &mut |buf| {
+                copy_rows(values.bytes(), t.rows, t.cols * 4, buf, stride)
+            })?;
             let units = self.spread_for(tiles);
             let jobs =
                 tensor::row_major_dma_jobs(t.tensor_ref(), [t.rows, t.cols], true, base, units);
@@ -185,17 +199,12 @@ impl<T: Transport> Session<T> {
         let per = HOST_DMA_STAGING / slot;
         for first in (0..tiles).step_by(per) {
             let n = (tiles - first).min(per);
-            let at = self.staging_region(n * slot)?;
-            let host = self.staging().expect("checked above");
             // Tilized straight into the pinned memory the card reads.
-            {
+            let base = self.fill_staging(n * slot, &mut |buf| {
                 let span = crate::startup::span(crate::startup::Stage::Tilize);
                 span.bytes((n * slot) as u64);
-                host.with_bytes(&mut |buf| {
-                    values.tilize(t, first..first + n, &mut buf[at..], slot)
-                });
-            }
-            let base = host.noc_address() + at as u64;
+                values.tilize(t, first..first + n, buf, slot)
+            })?;
             let units = self.spread_for(n);
             let jobs = tensor::host_dma_jobs(t.tensor_ref(), first..first + n, true, base, units);
             self.staging_busy = true;
@@ -206,30 +215,61 @@ impl<T: Transport> Session<T> {
         Ok(Some(()))
     }
 
-    /// [`Session::staging_region`] from a 64-byte boundary, as a card's host move needs
-    /// (`tt_isa::dm::op::HOST_READ`: host and L1 congruent mod 64).
-    pub(super) fn staging_region_aligned(&mut self, bytes: usize) -> Result<usize, TensorError> {
-        let aligned = self
-            .staging_at
-            .next_multiple_of(tt_isa::dram::ALIGN as usize);
-        if aligned + bytes <= HOST_DMA_STAGING {
-            self.staging_at = aligned;
-        }
-        self.staging_region(bytes)
+    /// `bytes` of the staging ring from its next free byte on, syncing first if they would wrap onto
+    /// memory a queued transfer may still use: bytes nothing queued names.
+    pub(super) fn staging_region(&mut self, bytes: usize) -> Result<usize, TensorError> {
+        let at = match ring_region(self.staging_at, bytes) {
+            Some(at) => at,
+            None => {
+                if self.staging_busy {
+                    self.sync()?;
+                }
+                ring_region(0, bytes).ok_or_else(|| {
+                    TensorError::Shape(format!(
+                        "{bytes} bytes in one transfer: the host memory for them holds \
+                         {HOST_DMA_STAGING}"
+                    ))
+                })?
+            }
+        };
+        self.staging_at = at + bytes;
+        Ok(at)
     }
 
-    /// `bytes` of the staging ring from its next free byte, syncing first if
-    /// they would wrap onto memory a queued upload may still read.
-    pub(super) fn staging_region(&mut self, bytes: usize) -> Result<usize, TensorError> {
-        if self.staging_at + bytes > HOST_DMA_STAGING {
-            if self.staging_busy {
-                self.sync()?;
-            }
-            self.staging_at = 0;
-        }
-        let at = self.staging_at;
-        self.staging_at += bytes;
-        Ok(at)
+    /// `bytes` of the staging ring as `fill` leaves them, for a transfer queued after this: their NoC
+    /// address. The caller has seen that there is a ring ([`Session::staging`]).
+    pub(super) fn fill_staging(
+        &mut self,
+        bytes: usize,
+        fill: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<u64, TensorError> {
+        let at = self.staging_region(bytes)?;
+        let host = self.staging().expect("the caller has seen it");
+        // SAFETY: a region just claimed, which nothing queued names (`staging_region`); nothing is
+        // queued before `fill` returns.
+        unsafe { host.with_bytes(at..at + bytes, fill) };
+        Ok(host.noc_address() + at as u64)
+    }
+
+    /// Run the transfer `jobs` makes, of `bytes` to the staging ring at the NoC address it is given, to
+    /// its end; then `read` what it brought. As [`Session::fill_staging`], where there is a ring.
+    pub(super) fn read_staging(
+        &mut self,
+        bytes: usize,
+        units: usize,
+        desc: crate::graph::OpDesc,
+        jobs: impl FnOnce(u64) -> Vec<tensor::Job>,
+        read: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<(), TensorError> {
+        let at = self.staging_region(bytes)?;
+        let host = self.staging().expect("the caller has seen it");
+        let base = host.noc_address() + at as u64;
+        self.submit_dma(jobs(base), desc, units)?;
+        let host = self.staging().expect("the caller has seen it");
+        // SAFETY: the sync in `submit_dma` has seen every queued list to its end, so the card is at no
+        // byte of the ring, and nothing is queued before `read` returns.
+        unsafe { host.with_bytes(at..at + bytes, read) };
+        Ok(())
     }
 
     /// Run a transfer's jobs to their end, without a barrier (nothing is
@@ -273,42 +313,43 @@ impl<T: Transport> Session<T> {
             // tiles: each unit is a list and a drain for the host, so past that more of
             // them cost more than their untilizing saves (the `[1, 49152]` logits on card
             // 1: 0.95 ms on 120 units, 0.46 on 16, 0.55 on 8).
-            let base = self.staging().expect("checked above").noc_address();
             let units = self.spread_for(tiles).min(tiles.div_ceil(96));
-            let jobs =
-                tensor::row_major_dma_jobs(t.tensor_ref(), [t.rows, t.cols], false, base, units);
-            // Into host memory, which is no tensor: `t` is only read.
-            self.submit_dma(jobs, crate::graph::OpDesc::new("download", [t], []), units)?;
-            let host = self.staging().expect("checked above");
             // SAFETY: `out` is `rows * cols` plain f32s, whose bytes any
             // pattern is.
             let bytes = unsafe {
                 std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4)
             };
-            host.with_bytes(&mut |buf| copy_rows(buf, t.rows, stride, bytes, t.cols * 4));
+            self.read_staging(
+                t.rows * stride,
+                units,
+                // Into host memory, which is no tensor: `t` is only read.
+                crate::graph::OpDesc::new("download", [t], []),
+                |base| {
+                    let dims = [t.rows, t.cols];
+                    tensor::row_major_dma_jobs(t.tensor_ref(), dims, false, base, units)
+                },
+                &mut |buf| copy_rows(buf, t.rows, stride, bytes, t.cols * 4),
+            )?;
             return Ok(Some(out));
         }
-        let per = HOST_DMA_STAGING / tt_isa::dm::TILE_SLOT as usize;
+        let slot = tt_isa::dm::TILE_SLOT as usize;
+        let per = HOST_DMA_STAGING / slot;
         for first in (0..tiles).step_by(per) {
             let n = (tiles - first).min(per);
-            let base = self.staging().expect("checked above").noc_address();
             let units = self.spread_for(n);
-            let jobs = tensor::host_dma_jobs(t.tensor_ref(), first..first + n, false, base, units);
-            // Into host memory, which is no tensor: `t` is only read.
-            self.submit_dma(jobs, crate::graph::OpDesc::new("download", [t], []), units)?;
-            let host = self.staging().expect("checked above");
-            // Detilized straight out of the pinned memory the card wrote.
-            host.with_bytes(&mut |buf| {
-                crate::matmul::detilize_from(
-                    buf,
-                    tt_isa::dm::TILE_SLOT as usize,
-                    tt_isa::dm::TILE_DATA as usize,
-                    t.rows,
-                    t.cols,
-                    first..first + n,
-                    &mut out,
-                )
-            });
+            self.read_staging(
+                n * slot,
+                units,
+                // Into host memory, which is no tensor: `t` is only read.
+                crate::graph::OpDesc::new("download", [t], []),
+                |base| tensor::host_dma_jobs(t.tensor_ref(), first..first + n, false, base, units),
+                // Detilized straight out of the pinned memory the card wrote.
+                &mut |buf| {
+                    let skip = tt_isa::dm::TILE_DATA as usize;
+                    let tiles = first..first + n;
+                    crate::matmul::detilize_from(buf, slot, skip, t.rows, t.cols, tiles, &mut out)
+                },
+            )?;
         }
         Ok(Some(out))
     }
@@ -331,23 +372,23 @@ impl<T: Transport> Session<T> {
             })
             .collect();
         for trip in trips {
-            let start = self.staging_region_aligned(trip.bytes)?;
-            let base = self.staging().expect("checked above").noc_address() + start as u64;
             let units = self.spread_for(trip.slots.len());
-            let jobs = tensor::host_slot_jobs(&trip.slots, false, base, units);
             let from = trip.of.iter().map(|&(g, i)| &groups[g][i]);
-            // Into host memory, which is no tensor: the slots are only read.
-            let desc = crate::graph::OpDesc::placed("slots to host", from, []);
-            self.submit_dma(jobs, desc, units)?;
-            let host = self.staging().expect("checked above");
-            host.with_bytes(&mut |buf| {
-                let mut at = start;
-                for &(g, from, to) in &trip.spans {
-                    let n = to - from;
-                    copy_rows(&buf[at..at + n], n / 64, 64, &mut out[g][from..to], 64);
-                    at += n;
-                }
-            });
+            self.read_staging(
+                trip.bytes,
+                units,
+                // Into host memory, which is no tensor: the slots are only read.
+                crate::graph::OpDesc::placed("slots to host", from, []),
+                |base| tensor::host_slot_jobs(&trip.slots, false, base, units),
+                &mut |buf| {
+                    let mut at = 0;
+                    for &(g, from, to) in &trip.spans {
+                        let n = to - from;
+                        copy_rows(&buf[at..at + n], n / 64, 64, &mut out[g][from..to], 64);
+                        at += n;
+                    }
+                },
+            )?;
         }
         Ok(out)
     }
@@ -368,17 +409,14 @@ impl<T: Transport> Session<T> {
             )));
         }
         for trip in trips {
-            let start = self.staging_region_aligned(trip.bytes)?;
-            let host = self.staging().expect("checked above");
-            host.with_bytes(&mut |buf| {
-                let mut at = start;
+            let base = self.fill_staging(trip.bytes, &mut |buf| {
+                let mut at = 0;
                 for &(g, first, last) in &trip.spans {
                     let n = last - first;
                     copy_rows(&from[g][first..last], n / 64, 64, &mut buf[at..at + n], 64);
                     at += n;
                 }
-            });
-            let base = host.noc_address() + start as u64;
+            })?;
             let units = self.spread_for(trip.slots.len());
             let jobs = tensor::host_slot_jobs(&trip.slots, true, base, units);
             self.staging_busy = true;

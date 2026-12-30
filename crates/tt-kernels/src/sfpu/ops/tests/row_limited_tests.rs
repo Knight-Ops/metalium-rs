@@ -1,5 +1,7 @@
 //! Programs built for fewer rows of a tile.
 
+use crate::kind;
+
 use super::super::*;
 use crate::sfpu::interp::Vector;
 use crate::sfpu::kernel::{A_ROW, B_ROW, OUT_ROW};
@@ -65,24 +67,8 @@ fn run(math: &[Instruction], operands: Operands) -> Vec<u32> {
 /// the kind takes. Control: the row after the last is not computed.
 #[test]
 fn row_limited_programs_keep_the_computed_rows() {
-    let kinds = [
-        kind::ADD,
-        kind::SUB,
-        kind::MUL,
-        kind::MUL_SCALAR,
-        kind::ADD_SCALAR,
-        kind_sfpu::DIV,
-        kind_sfpu::SIGMOID,
-        kind_sfpu::SILU,
-        kind_sfpu::SILU_MUL,
-        super::super::approx::kind::SILU_MUL,
-        kind_sfpu::MUL_ADD,
-        kind_sfpu::ADD_ADD,
-        kind_sfpu::SCALE_MASK_FILL,
-        kind_sfpu::SUB_EXP,
-    ];
-    for kind in kinds.into_iter().chain(LONG_LANEWISE) {
-        assert!(row_limited_at(kind, 1), "{kind:#x}");
+    for op in SfpuOp::ALL.iter().filter(|op| op.row_limited_at(1)) {
+        let kind = op.number();
         let mut checked = 0;
         for bcast in [Broadcast::None, Broadcast::Row, Broadcast::Col] {
             let scalars = [0.75, 0.0];
@@ -132,7 +118,10 @@ fn row_limited_programs_keep_the_computed_rows() {
 #[test]
 fn long_kinds_limited_fit_a_slot_and_push_less() {
     let layout = super::super::kernel::plan_layout(4, Operands::Unary).unwrap();
-    for kind in LONG_LANEWISE {
+    let long = SfpuOp::ALL
+        .iter()
+        .filter(|op| op.facts().rows == RowLimit::Few);
+    for kind in long.map(|op| op.number()) {
         let (o, full) = code_for(kind, [0.75, 0.0], Broadcast::None).unwrap();
         assert_eq!(o, Operands::Unary, "{kind:#x}");
         assert!(!full.loops.is_empty(), "{kind:#x}: its row loop replays");

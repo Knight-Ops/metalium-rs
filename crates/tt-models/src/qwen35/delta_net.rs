@@ -12,8 +12,8 @@ use super::delta_rule::{
 };
 use super::layer::{Padding, Rows};
 use super::norm::GatedNorm;
-use super::projection::{concat, linear, split_columns};
-use crate::llama::project;
+use super::projection::{concat, split_columns};
+use crate::nn::{linear, project};
 use crate::short_conv::After;
 
 /// A Gated DeltaNet: linear attention with a recurrent state per value head.

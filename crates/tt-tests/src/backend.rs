@@ -213,7 +213,7 @@ mod silicon {
             let guard = Kmd::open(index)
                 .unwrap_or_else(|e| panic!("could not open /dev/tenstorrent/{index}: {e}"));
             guard
-                .set_cleanup_write(x, y, 0, tensix::SOFT_RESET_0, ALL_BABIES_HELD)
+                .set_cleanup_write(coord, tensix::SOFT_RESET_0, ALL_BABIES_HELD)
                 .unwrap_or_else(|e| {
                     panic!("could not register a cleanup write for ({x},{y}): {e}")
                 });
@@ -300,8 +300,9 @@ mod silicon {
         // purpose is to cover the cases where we never get to run cleanup code: a
         // panic that aborts, a segfault, the OOM killer. The driver performs this
         // write when the file descriptor closes, however it closes.
+        let tile = NocCoord::<Noc0>::new(x, y).expect("on the grid");
         dev.transport()
-            .set_cleanup_write(x, y, 0, tensix::SOFT_RESET_0, ALL_BABIES_HELD)
+            .set_cleanup_write(tile, tensix::SOFT_RESET_0, ALL_BABIES_HELD)
             .unwrap_or_else(|e| panic!("could not register the crash-cleanup write: {e}"));
 
         scrub(&mut dev);

@@ -1,18 +1,17 @@
 use super::*;
 
-use std::sync::Mutex;
-
 use burn::tensor::activation::sigmoid;
 use burn::tensor::{DType, Int};
-use burn_tt::storage::RowSource;
 
 use super::attention::{band_bias, band_rows};
-use super::expert_bank::{e8m0, Packed, PackedLayer};
+use super::expert_bank::{e8m0, CheckpointExperts, Packed, PackedLayer};
 use super::primitives::softcap;
 use super::residual::attention_residual_rows;
+use crate::expert_bank::assert_reads;
 use crate::fp8::e4m3;
 use crate::generate::EagerDecoder;
 use crate::llama::Precision;
+use crate::load::MappedFile;
 
 /// A bank over a file of arbitrary bytes (E8M0 scales kept normal): NVFP4 in layer 0, MXFP8 in
 /// layer 1, as the checkpoint packs them.
@@ -49,12 +48,8 @@ fn synthetic_bank(hidden: usize, ff: usize, experts: usize) -> (ExpertBank, std:
     };
     let path = std::env::temp_dir().join(format!("inkling-bank-test-{}.bin", std::process::id()));
     std::fs::write(&path, &bytes).unwrap();
-    let f = std::fs::File::open(&path).unwrap();
-    // SAFETY: the test's own file, not written while mapped.
-    let file = unsafe { memmap2::Mmap::map(&f) }.unwrap();
-    let bank = ExpertBank {
-        path: path.clone(),
-        file,
+    let packed = CheckpointExperts {
+        file: MappedFile::open(&path).unwrap(),
         layers: vec![
             PackedLayer { w13: n13, w2: n2 },
             PackedLayer { w13: m13, w2: m2 },
@@ -62,11 +57,8 @@ fn synthetic_bank(hidden: usize, ff: usize, experts: usize) -> (ExpertBank, std:
         hidden,
         ff,
         experts,
-        format: None,
-        cache: Mutex::new(Default::default()),
-        capacity: 4,
     };
-    (bank, path)
+    (ExpertBank::new(packed, 4), path)
 }
 
 #[test]
@@ -74,35 +66,9 @@ fn the_fused_dense_chunk_is_the_per_expert_one_bit_for_bit() {
     let (bank, path) = synthetic_bank(96, 64, 6);
     for layer in 0..2 {
         for range in [0..6, 2..5] {
-            let (fused, by_expert) = (
-                bank.dense(layer, range.clone()),
-                bank.dense_by_expert(layer, range.clone()),
-            );
-            for (m, (a, b)) in fused.iter().zip(&by_expert).enumerate() {
-                assert_eq!(a.len(), b.len());
-                assert!(
-                    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
-                    "layer {layer} {range:?} matrix {m}"
-                );
-                // By a block that begins and ends inside experts.
-                let source = Projection {
-                    bank: &bank,
-                    layer,
-                    range: range.clone(),
-                    which: m,
-                };
-                let [rows, cols] = source.shape();
-                let (r, c) = (5..rows - 7, 9..cols - 3);
-                let mut out = vec![f32::NAN; r.len() * c.len()];
-                source.fill(r.clone(), c.clone(), &mut out, c.len());
-                for (row, line) in r.zip(out.chunks(c.len())) {
-                    let want = &b[row * cols..][c.clone()];
-                    assert!(line
-                        .iter()
-                        .zip(want)
-                        .all(|(x, y)| x.to_bits() == y.to_bits()));
-                }
-            }
+            assert_reads(&bank, layer, range, &|matrix| {
+                bank.packed().by_expert(matrix)
+            });
         }
     }
     drop(bank);
@@ -452,15 +418,6 @@ fn a_prelude_stops_before_the_loop() {
     assert!(l.iter().all(|v| v.is_finite() && v.abs() <= 30.0));
 }
 
-/// The per-row block residual ([`attention_residual_rows`]) against an F64 reference,
-/// within a derived bound. With `u = 2^-24`, a state `n`'s score is a dot product over `h`
-/// times the scale: its error is at most `sigma_n = (h + 1) u scale sum_i |s_ni q_i|` (the dot
-/// product's `gamma_h`, the scale's rounding). The top is one of the scores, so each
-/// `s_n - top` errs by at most `sigma_n + sigma_max + u |s_n - top|`, and its `exp` (1 ulp,
-/// `2u`) carries that as a relative error `eps_n`. The denominator's `n - 1` additions add
-/// `(n - 1) u` and the division `u`, so `|p_n - exact| <= (2 eps_max + n u) p_n`. The mix's
-/// products and `n - 1` additions add `(n + 1) u`:
-/// `|out - exact| <= (2 eps_max + (2 n + 1) u) sum_n p_n |s_n|`.
 /// The banded position bias against its definition in F64: for query `q`
 /// (position `start + q`) and key `p`, `sum_k rs[(q, h), k] proj[k, d]` at distance
 /// `d = start + q - p` in `0..extent`, zero at or past it. Each is a sum of `d_rel` products
@@ -555,6 +512,15 @@ fn the_banded_bias_is_its_definition() {
     }
 }
 
+/// The per-row block residual ([`attention_residual_rows`]) against an F64 reference,
+/// within a derived bound. With `u = 2^-24`, a state `n`'s score is a dot product over `h`
+/// times the scale: its error is at most `sigma_n = (h + 1) u scale sum_i |s_ni q_i|` (the dot
+/// product's `gamma_h`, the scale's rounding). The top is one of the scores, so each
+/// `s_n - top` errs by at most `sigma_n + sigma_max + u |s_n - top|`, and its `exp` (1 ulp,
+/// `2u`) carries that as a relative error `eps_n`. The denominator's `n - 1` additions add
+/// `(n - 1) u` and the division `u`, so `|p_n - exact| <= (2 eps_max + n u) p_n`. The mix's
+/// products and `n - 1` additions add `(n + 1) u`:
+/// `|out - exact| <= (2 eps_max + (2 n + 1) u) sum_n p_n |s_n|`.
 #[test]
 fn the_rows_block_residual_is_within_its_bound() {
     use burn::tensor::TensorData;

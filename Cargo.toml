@@ -98,8 +98,7 @@ ctor = "=0.10.1"
 # fails the build wherever it fires: one that still fires stays at `allow`, with what must be true before it is raised.
 # `crates/tt-firmware`, a workspace of its own, keeps a copy: change both.
 [workspace.lints.rust]
-# Raise once `tt-kmd/src/mapping.rs` puts its accesses in `unsafe` blocks.
-unsafe_op_in_unsafe_fn = "allow"
+unsafe_op_in_unsafe_fn = "deny"
 # `rust_2018_idioms` by its members, so that the one that fires does not hold the others back.
 explicit_outlives_requirements = "warn"
 unused_extern_crates = "warn"

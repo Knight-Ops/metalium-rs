@@ -9,7 +9,7 @@ use super::super::{Cache, Glimmer};
 use super::{DFlash, DFlashConfig};
 use crate::acceptance::{Law, Sampling};
 use crate::generate::argmax;
-use crate::llama::project;
+use crate::nn::project;
 use crate::rope::Rope;
 use crate::speculative::{Drafter, Extended, Verifier};
 

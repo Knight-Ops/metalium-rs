@@ -14,8 +14,8 @@
 //! - a zero magnitude drops its sign; a zero or subnormal value packs to zero; an exponent-255
 //!   value keeps its significand's top bits (`64 + m / 2`, rounded), its group's exponent 255.
 //!
-//! The arithmetic here is integer shifts, not the oracle's f64 scaling: the gates hold the two
-//! (and the card) to the same bytes. Datums are in the tile's order: four 16x16 faces (top left,
+//! The arithmetic here is F32 sums that round as the packer does, not the oracle's f64 scaling: the
+//! gates hold the two (and the card) to the same bytes. Datums are in the tile's order: four 16x16 faces (top left,
 //! top right, bottom left, bottom right), each row-major, as `tt_kernels::matmul::tilize_into`
 //! lays an F32 tile out.
 
@@ -48,79 +48,10 @@ impl BfpFormat {
     pub const fn image(self) -> TileImage {
         TileFormat::new(self.l1()).image()
     }
-
-    const fn width(self) -> u32 {
-        match self {
-            BfpFormat::Bfp8 => 8,
-            BfpFormat::Bfp4 => 4,
-            BfpFormat::Bfp2 => 2,
-        }
-    }
-}
-
-/// The BFP8 magnitude (0..=127) of a value of BF16 `bits` in a group whose shared exponent is
-/// `shared`, as the packer rounds it.
-fn magnitude(bits: u16, shared: u8) -> u8 {
-    let exponent = (bits >> 7) & 0xff;
-    if exponent == 0 {
-        return 0;
-    }
-    // The value is `s * 2^(e - 134)` with its 8-bit significand `s`; a quantum is
-    // `2^(shared - 133)`, so the magnitude is `s / 2^(shared - e + 1)`. An exponent-255 value
-    // has `shared` 255 and scales the same way (`64 + m / 2`).
-    let significand = 0x80 | u32::from(bits & 0x7f);
-    let shift = u32::from(shared) - u32::from(exponent) + 1;
-    let rounded = if shift >= 10 {
-        0
-    } else {
-        (significand + (1 << (shift - 1))) >> shift
-    };
-    rounded.min(127) as u8
-}
-
-/// Pack one tile's 1,024 datums, in tile order (`datum(i)` gives datum `i`'s F32 bits), into
-/// `out`: the exponent section and the datums of `format`'s image, from the end of its header
-/// to its end (`image().total_bytes() - image().header_bytes()` bytes), which is what the card's
-/// conversion writes (the header is not). `out` is overwritten whole.
-pub fn pack_tile(datum: impl Fn(usize) -> u32, format: BfpFormat, out: &mut [u8]) {
-    let image = format.image();
-    let header = image.header_bytes();
-    assert_eq!(
-        out.len(),
-        image.total_bytes() - header,
-        "a {format:?} tile's exponents and datums"
-    );
-    out.fill(0);
-    let width = format.width();
-    let mut bf16 = [0u16; GROUP];
-    for group in 0..TILE_DATUMS / GROUP {
-        for (k, b) in bf16.iter_mut().enumerate() {
-            *b = (datum(group * GROUP + k) >> 16) as u16;
-        }
-        let shared = bf16
-            .iter()
-            .map(|b| ((b >> 7) & 0xff) as u8)
-            .max()
-            .unwrap_or(0);
-        let at = image
-            .exponent_byte_offset(group * GROUP)
-            .expect("a block-float image has an exponent section");
-        out[at - header] = shared;
-        for (k, &b) in bf16.iter().enumerate() {
-            let m = magnitude(b, shared) >> (8 - width);
-            if m == 0 {
-                continue;
-            }
-            let sign = ((b >> 15) as u8) << (width - 1);
-            let bit = image.datum_bit_offset(group * GROUP + k) - header * 8;
-            out[bit / 8] |= (m | sign) << (bit % 8);
-        }
-    }
 }
 
 /// One group of [`pack_tiles`]: its 16 datums, `W` bits each and the first lowest, into `out`, and
-/// its shared exponent returned. [`pack_tile`]'s arithmetic without its branches, so a compiler
-/// vectorises it.
+/// its shared exponent returned. Without a branch, so a compiler vectorises it.
 #[inline(always)]
 fn pack_group<const W: u32>(values: &[u32; GROUP], out: &mut [u8]) -> u8 {
     let exponent = |x: u32| ((x >> 23) & 0xff) as i32;
@@ -150,8 +81,14 @@ fn pack_group<const W: u32>(values: &[u32; GROUP], out: &mut [u8]) -> u8 {
 
 /// Pack tiles `tiles` of a `[rows, cols]` matrix of F32 values (`row(r)` is its row `r`, `cols`
 /// values; zeros past `rows` and `cols`) into `out`, one tile every `stride` bytes from its start,
-/// each as [`pack_tile`] writes it. Tile `t` is tile row `t / ct`, column `t % ct`, with `ct` the
+/// the exponent section and the datums of `format`'s image, which is what the card's conversion
+/// writes (its header is not). Tile `t` is tile row `t / ct`, column `t % ct`, with `ct` the
 /// matrix's tile columns.
+///
+/// # Panics
+///
+/// Where `stride` or `out` does not hold the tiles, or a row is short: the caller planned both
+/// from the same shape.
 pub fn pack_tiles<'a>(
     row: impl Fn(usize) -> &'a [f32],
     rows: usize,
@@ -316,7 +253,7 @@ mod tests {
                     f32::from_bits(bits).abs() as f64 / quantum
                 };
                 let magnitude = scaled.round().min(127.0) as u8;
-                let width = format.width();
+                let width = format.l1().datum_bits();
                 let magnitude = magnitude >> (8 - width);
                 let datum = if magnitude == 0 {
                     0
@@ -332,10 +269,23 @@ mod tests {
 
     const FORMATS: [BfpFormat; 3] = [BfpFormat::Bfp8, BfpFormat::Bfp4, BfpFormat::Bfp2];
 
+    /// The row and column in its tile of datum `d`.
+    fn place(d: usize) -> (usize, usize) {
+        let (face, r, k) = (d / 256, d / 16 % 16, d % 16);
+        (16 * (face / 2) + r, 16 * (face % 2) + k)
+    }
+
+    /// One tile of `values`, in its datums' order.
     fn packed(values: &[f32], format: BfpFormat) -> Vec<u8> {
+        let mut rows = [[0f32; 32]; 32];
+        for (d, &v) in values.iter().enumerate() {
+            let (r, c) = place(d);
+            rows[r][c] = v;
+        }
         let image = format.image();
-        let mut out = vec![0xa5; image.total_bytes() - image.header_bytes()];
-        pack_tile(|i| values[i].to_bits(), format, &mut out);
+        let bytes = image.total_bytes() - image.header_bytes();
+        let mut out = vec![0xa5; bytes];
+        pack_tiles(|r| &rows[r], 32, 32, 0..1, format, &mut out, bytes);
         out
     }
 
@@ -418,57 +368,29 @@ mod tests {
         assert_eq!((byte(0), byte(1), byte(2)), (64, 3, 0x80 | 3));
     }
 
-    #[test]
-    fn a_matrix_tiles_in_face_order_with_zero_edges() {
-        let (rows, cols) = (40, 50);
-        let v: Vec<f32> = (0..rows * cols).map(|i| (i % 97) as f32 - 48.0).collect();
-        let format = BfpFormat::Bfp8;
-        let image = format.image();
-        let bytes = image.total_bytes() - image.header_bytes();
-        let stride = bytes + 64;
-        let mut out = vec![0u8; 4 * stride];
-        let row = |r: usize| &v[r * cols..][..cols];
-        pack_tiles(row, rows, cols, 0..4, format, &mut out, stride);
-        for t in 0..4 {
-            let (ti, tj) = (t / 2, t % 2);
-            let mut tile = vec![0f32; 1024];
-            for (d, x) in tile.iter_mut().enumerate() {
-                let (face, r, k) = (d / 256, d / 16 % 16, d % 16);
-                let (row, col) = (32 * ti + 16 * (face / 2) + r, 32 * tj + 16 * (face % 2) + k);
-                if row < rows && col < cols {
-                    *x = v[row * cols + col];
-                }
-            }
-            assert_eq!(
-                &out[t * stride..][..bytes],
-                f64_oracle(&tile, format),
-                "tile {t}"
-            );
-        }
-    }
-
-    /// The tiles of `[rows, cols]` values, each by [`pack_tile`], one every `stride` bytes.
+    /// The tiles of `[rows, cols]` values, each by the oracle, one every `stride` bytes.
     fn by_tile(v: &[f32], rows: usize, cols: usize, format: BfpFormat, stride: usize) -> Vec<u8> {
         let bytes = format.image().total_bytes() - format.image().header_bytes();
         let ct = cols.div_ceil(32);
         let mut out = vec![0xa5; rows.div_ceil(32) * ct * stride];
         for (t, slot) in out.chunks_exact_mut(stride).enumerate() {
-            let datum = |d: usize| {
-                let (face, r, k) = (d / 256, d / 16 % 16, d % 16);
-                let row = 32 * (t / ct) + 16 * (face / 2) + r;
-                let col = 32 * (t % ct) + 16 * (face % 2) + k;
-                match row < rows && col < cols {
-                    true => v[row * cols + col].to_bits(),
-                    false => 0,
-                }
-            };
-            pack_tile(datum, format, &mut slot[..bytes]);
+            let tile: Vec<f32> = (0..TILE_DATUMS)
+                .map(|d| {
+                    let (r, c) = place(d);
+                    let (row, col) = (32 * (t / ct) + r, 32 * (t % ct) + c);
+                    match row < rows && col < cols {
+                        true => v[row * cols + col],
+                        false => 0.0,
+                    }
+                })
+                .collect();
+            slot[..bytes].copy_from_slice(&f64_oracle(&tile, format));
         }
         out
     }
 
     #[test]
-    fn a_matrix_packs_every_value_under_every_exponent_as_its_tiles_do() {
+    fn a_matrix_packs_every_value_under_every_exponent_as_the_oracle_does() {
         // Every BF16 value of every group exponent, from the group's own down to eleven under it
         // (past a shift of ten nothing is left) and of exponent 0, its low F32 bits set (they are
         // dropped). Column 15 of each group holds the group's exponent.
@@ -502,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn a_matrix_of_any_shape_packs_as_its_tiles_do() {
+    fn a_matrix_of_any_shape_packs_as_the_oracle_does() {
         let mut x = 0x2545_f491_4f6c_dd1du64;
         let mut next = || {
             x ^= x << 13;

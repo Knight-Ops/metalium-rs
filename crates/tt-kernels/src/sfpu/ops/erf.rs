@@ -181,7 +181,7 @@ fn clenshaw_map(piece: Piece) -> (f32, f32) {
 /// value the caller replaces. Every register scratch.
 pub fn erfc_mid(p: &mut Program, spill: u32) {
     use LReg as R;
-    erfc_exp(p, spill, false);
+    erfc_exp(p, spill, None);
     p.load(R::L0, Format::Int32, spill);
     clenshaw(p, ERFC_MID, R::L6);
     p.load(R::L0, Format::Int32, spill + 64);
@@ -217,10 +217,10 @@ pub(super) fn split12_host(a: f32) -> (f32, f32) {
 /// `e^(-hi)` into `L7`, `a` in `L0` spilled at `spill` and `lo` -- with
 /// `a^2 = hi + lo` exactly to the last term (Dekker: `a = ah + al` split,
 /// `hi = fl(ah^2 + 2 ah al)`, `lo` its exact remainder plus `al^2`; each
-/// product of halves exact), plus a correction already at `spill + 128` if
-/// `extra` (`2 v_hi v_lo`, where `a` is the high part of a split argument) --
+/// product of halves exact), plus the correction stored at `extra`, if
+/// any (`2 v_hi v_lo`, where `a` is the high part of a split argument) --
 /// at `spill + 64`. `a < 2^115`. Every register scratch.
-fn erfc_exp(p: &mut Program, spill: u32, extra: bool) {
+fn erfc_exp(p: &mut Program, spill: u32, extra: Option<u32>) {
     use LReg as R;
     let (sa, slo) = (spill, spill + 64);
     p.store(R::L0, Format::Int32, sa);
@@ -234,8 +234,8 @@ fn erfc_exp(p: &mut Program, spill: u32, extra: bool) {
     p.nmad(R::L1, R::L1, R::L4, R::L5);
     p.sub(R::L3, R::L5, R::L3);
     p.mad(R::L2, R::L2, R::L3, R::L3);
-    if extra {
-        p.load(R::L5, Format::Int32, spill + 128);
+    if let Some(at) = extra {
+        p.load(R::L5, Format::Int32, at);
         p.add(R::L3, R::L5, R::L3);
     }
     p.store(R::L3, Format::Int32, slo);
@@ -416,7 +416,7 @@ pub fn gelu_exp_program(p: &mut Program, spill: u32) {
     // split's arithmetic is then not to be trusted, and nothing needs it.
     p.loadi(R::L5, ERFC_TAIL.hi as f32);
     p.if_(Cond::LessEq(R::L5, R::L0), |p| p.mov(R::ZERO, R::L0));
-    erfc_exp(p, s_a, true);
+    erfc_exp(p, s_a, Some(s_a + 128));
     // `E = e^(-hi) (1 - lo)` into `L7`.
     p.load(R::L1, Format::Int32, s_lo);
     // `E (1 - lo)` as a product of normals: `E - E lo` would form `E lo`,

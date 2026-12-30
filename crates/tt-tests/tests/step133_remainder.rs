@@ -33,6 +33,7 @@ use tt_kernels::sfpu::interp::Vector;
 use tt_kernels::sfpu::kernel;
 use tt_kernels::sfpu::ops::rem::{self, Divisor, Variant};
 use tt_kernels::sfpu::ops::{kind_sfpu, reference};
+use tt_kernels::sfpu::Scope;
 use tt_kernels::tensor::Eltwise;
 use tt_tests::backend::GATE_TILE;
 use tt_tests::data::xorshift;
@@ -218,7 +219,7 @@ fn the_oracle_is_flexs_formula_and_the_hand_table() {
 /// The program `variant` run by the interpreter over `a`, `b` (`a` the first
 /// operand), a tile at a time.
 fn run_program(variant: Variant, a: &[u32], b: &[u32]) -> Vec<u32> {
-    let code = rem::code(variant, Divisor::Tile).expand();
+    let code = rem::code(variant, Divisor::Tile, Scope::TILE).expand();
     let mut out = Vec::new();
     for (ta, tb) in a.chunks(1024).zip(b.chunks(1024)) {
         let (mut ta, mut tb) = (ta.to_vec(), tb.to_vec());
@@ -336,7 +337,7 @@ fn the_negative_controls_are_caught() {
 #[test]
 fn the_program_fits_a_role_slot() {
     for divisor in [Divisor::Tile, Divisor::Scalar(3.5)] {
-        let code = rem::code(Variant::Exact, divisor);
+        let code = rem::code(Variant::Exact, divisor, Scope::TILE);
         let (words, _) = code.stored().unwrap();
         eprintln!(
             "remainder {divisor:?}: {} stored words (slot 8192), loops {:?}, {} instructions per tile",

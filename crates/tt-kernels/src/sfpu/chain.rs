@@ -26,13 +26,14 @@
 //!   binary op takes one: [`ops::Broadcast::Col`], the kernel's `broadcast_col0` before the program).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::kernel::{Operands, A_ROW, B_ROW, C_ROW, OUT_ROW};
-use super::ops::{self, kind_sfpu, Accuracy, Broadcast, Sig};
-use super::{Format, LReg, Program};
+use super::op_kind::SfpuOp;
+use super::ops::{self, Accuracy, Broadcast, Facts, RowLimit, Sig};
+use super::{Format, LReg, Program, Scope};
 use crate::code::Code;
-use crate::kind;
 use crate::tensor::Elem;
 
 /// The first chain kind; [`CAPACITY`] ids from it.
@@ -88,25 +89,7 @@ impl Link {
 /// program, no broadcast, no second element type), whose program reads its operands' rows and
 /// writes only `OUT_ROW` and `SPILL_ROW`'s (`links_leave_the_hold_rows_alone` checks each).
 pub fn linkable(kind: u32) -> bool {
-    kind == SUM_ROWS
-        || matches!(
-            kind,
-            kind::ADD
-                | kind::SUB
-                | kind::MUL
-                | kind::MUL_SCALAR
-                | kind::ADD_SCALAR
-                | kind_sfpu::DIV_SCALAR
-                | kind_sfpu::RECIP
-                | kind_sfpu::EXP
-                | kind_sfpu::LOG
-                | kind_sfpu::SQRT
-                | kind_sfpu::TANH
-                | kind_sfpu::SIGMOID
-                | kind_sfpu::SILU
-                | kind_sfpu::SILU_MUL
-                | kind_sfpu::MUL_ADD
-        ) && !ops::is_staged(kind)
+    kind == SUM_ROWS || SfpuOp::try_from(kind).is_ok_and(|op| op.facts().links)
 }
 
 /// The operand count `kind`'s program reads.
@@ -114,25 +97,21 @@ fn arity(kind: u32) -> Option<usize> {
     if kind == SUM_ROWS {
         return Some(1);
     }
-    match ops::operands(kind)? {
-        Operands::Unary => Some(1),
-        Operands::Binary => Some(2),
-        Operands::Ternary => Some(3),
-        _ => None,
-    }
+    ops::operands(kind).map(arity_of)
 }
 
-/// A link's program: its kind's own ([`ops::code_for`], under the caller's row limit), or a
+/// A link's program: its kind's own ([`SfpuOp::code`]), or a
 /// [`SUM_ROWS`]'s.
-fn link_code(l: &Link) -> Option<(Operands, Code)> {
+fn link_code(l: &Link, scope: Scope) -> Option<(Operands, Code)> {
     if l.kind == SUM_ROWS {
         let rows = l.scalars()[0] as u32;
         return Some((
             Operands::Unary,
-            Code::plain(super::reduce::accumulate_in_order(true, rows)),
+            Code::plain(super::reduce::sum_rows_in_order(rows, scope)),
         ));
     }
-    ops::code_for(l.kind, l.scalars(), Broadcast::None)
+    let op = SfpuOp::try_from(l.kind).ok()?;
+    op.code(l.scalars(), Broadcast::None, scope)
 }
 
 /// A checked list of links over `inputs` operands.
@@ -248,10 +227,9 @@ impl Chain {
         &self.links
     }
 
-    /// The chain's program over one tile, as [`ops::code_for`] gives a kind's (under the row
-    /// limit the caller set, `super::with_rows`); `None` where its live results need more rows
-    /// of `Dst` than [`HOLDS`] has.
-    pub fn code(&self) -> Option<Code> {
+    /// The chain's program over what `scope` holds of a tile, as [`SfpuOp::code`] gives a kind's; `None` where its
+    /// live results need more rows of `Dst` than [`HOLDS`] has.
+    pub fn code(&self, scope: Scope) -> Option<Code> {
         let n = self.links.len();
         // The last link each value is read by; the result lives to the end.
         let mut last = HashMap::new();
@@ -281,7 +259,7 @@ impl Chain {
                 None => true,
                 Some(&w) => !needed_after(w, j) && !busy.contains(&w),
             })?;
-            *code = std::mem::replace(code, Code::plain(Vec::new())).then(copy(from, free));
+            *code = std::mem::replace(code, Code::plain(Vec::new())).then(copy(from, free, scope));
             held.insert(free, v);
             Some(())
         };
@@ -319,7 +297,7 @@ impl Chain {
                     .copied()
                     .find(|&o| !filled.contains(&o) && held.get(&o) == Some(&v))
                     .expect("every operand is held somewhere the copies do not write");
-                code = code.then(copy(from, p));
+                code = code.then(copy(from, p, scope));
                 held.insert(p, v);
             }
             // `OUT_ROW`'s value, if read later and held nowhere else, before the link writes it.
@@ -331,7 +309,7 @@ impl Chain {
                     save(&mut held, &mut code, OUT_ROW, j, &[])?;
                 }
             }
-            let (operands, link) = link_code(l)?;
+            let (operands, link) = link_code(l, scope)?;
             debug_assert_eq!(arity_of(operands), l.args.len());
             code = code.then(link);
             held.insert(OUT_ROW, Src::Link(j));
@@ -348,10 +326,9 @@ fn arity_of(o: Operands) -> usize {
     }
 }
 
-/// `Dst`'s tile at `from` copied to `to` as raw words, over the rows the caller's row limit
-/// computes.
-fn copy(from: u32, to: u32) -> Code {
-    let mut p = Program::new();
+/// `Dst`'s tile at `from` copied to `to` as raw words, what `scope` holds of it.
+fn copy(from: u32, to: u32, scope: Scope) -> Code {
+    let mut p = Program::over(scope);
     p.for_each_row_group(64, |p, o| {
         p.load(LReg::L0, Format::Int32, from + o);
         p.store(LReg::L0, Format::Int32, to + o);
@@ -359,10 +336,42 @@ fn copy(from: u32, to: u32) -> Code {
     p.finish_code()
 }
 
-type Registry = Mutex<(Vec<Arc<Chain>>, HashMap<Chain, u32>)>;
+/// An interned chain: only [`intern`] makes one, so there is always a chain behind it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ChainId(u32);
 
-fn registry() -> &'static Registry {
-    static R: OnceLock<Registry> = OnceLock::new();
+impl ChainId {
+    /// Its number among the kinds.
+    pub fn number(self) -> u32 {
+        FIRST + self.0
+    }
+
+    pub fn chain(self) -> Arc<Chain> {
+        self.interned().0
+    }
+
+    pub(crate) fn facts(self) -> Facts {
+        self.interned().1
+    }
+
+    fn interned(self) -> (Arc<Chain>, Facts) {
+        let r = registry().lock().unwrap_or_else(|p| p.into_inner());
+        r.chains[self.0 as usize].clone()
+    }
+}
+
+/// The chains interned so far, each with what is said of it, and each one's place.
+#[derive(Default)]
+struct Registry {
+    chains: Vec<(Arc<Chain>, Facts)>,
+    places: HashMap<Chain, u32>,
+}
+
+/// `Registry::chains`' length, read without its lock ([`interned`]).
+static INTERNED: AtomicU32 = AtomicU32::new(0);
+
+fn registry() -> &'static Mutex<Registry> {
+    static R: OnceLock<Mutex<Registry>> = OnceLock::new();
     R.get_or_init(Default::default)
 }
 
@@ -370,89 +379,61 @@ fn registry() -> &'static Registry {
 /// (the caller runs the links as ops).
 pub fn intern(chain: Chain) -> Option<u32> {
     let mut r = registry().lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(&k) = r.1.get(&chain) {
-        return Some(k);
+    if let Some(&place) = r.places.get(&chain) {
+        return Some(FIRST + place);
     }
-    let index = r.0.len() as u32;
-    if index >= CAPACITY {
+    let place = r.chains.len() as u32;
+    if place >= CAPACITY {
         return None;
     }
-    let k = FIRST + index;
-    r.0.push(Arc::new(chain.clone()));
-    r.1.insert(chain, k);
-    Some(k)
+    let facts = chain.facts();
+    r.chains.push((Arc::new(chain.clone()), facts));
+    r.places.insert(chain, place);
+    INTERNED.store(place + 1, Ordering::Release);
+    Some(FIRST + place)
 }
 
-/// Whether `kind` is in the chains' range.
-pub const fn is_chain(kind: u32) -> bool {
-    kind >= FIRST && kind < FIRST + CAPACITY
+/// The chain whose kind is `kind`.
+pub(crate) fn interned(kind: u32) -> Option<ChainId> {
+    let place = kind.checked_sub(FIRST)?;
+    (place < INTERNED.load(Ordering::Acquire)).then_some(ChainId(place))
 }
 
 /// The chain interned as `kind`.
 pub fn get(kind: u32) -> Option<Arc<Chain>> {
-    if !is_chain(kind) {
-        return None;
-    }
-    let r = registry().lock().unwrap_or_else(|p| p.into_inner());
-    r.0.get((kind - FIRST) as usize).cloned()
+    interned(kind).map(ChainId::chain)
 }
 
-/// [`ops::elems`] of a chain kind: F32 operands, an F32 result.
-pub(crate) fn sig(kind: u32) -> Option<Sig> {
-    const F32S: [Elem; MAX_INPUTS] = [Elem::F32; MAX_INPUTS];
-    let c = get(kind)?;
-    Some(Sig {
-        inputs: &F32S[..c.inputs],
-        out: Elem::F32,
-    })
-}
-
-/// [`ops::operands`] of a chain kind.
-pub(crate) fn operands(kind: u32) -> Option<Operands> {
-    Some(match get(kind)?.inputs {
-        1 => Operands::Unary,
-        2 => Operands::Binary,
-        _ => Operands::Ternary,
-    })
-}
-
-/// [`ops::accuracy`] of a chain kind: approximate if any link is (a row sum is Flex's).
-pub(crate) fn accuracy(kind: u32) -> Option<Accuracy> {
-    let c = get(kind)?;
-    Some(
-        if c.links
+impl Chain {
+    /// What is said of it as an operation: F32 operands, an F32 result; approximate if any link is (a row sum is
+    /// Flex's); built for the rows every link is, so each link computes the rows it would as an op; and, of two
+    /// operands without a row sum, taking its second as a column ([`Broadcast::Col`]) or a block of rows
+    /// ([`Broadcast::Block`]).
+    fn facts(&self) -> Facts {
+        const F32S: [Elem; MAX_INPUTS] = [Elem::F32; MAX_INPUTS];
+        let mut facts = Facts {
+            sig: Sig {
+                inputs: &F32S[..self.inputs],
+                out: Elem::F32,
+            },
+            accuracy: Accuracy::Exact,
+            broadcasts: self.inputs == 2 && self.reduces().is_none(),
+            rows: RowLimit::Any,
+            links: false,
+        };
+        for op in self
+            .links
             .iter()
-            .any(|l| l.kind != SUM_ROWS && ops::accuracy(l.kind) == Accuracy::Approximate)
+            .filter_map(|l| SfpuOp::try_from(l.kind).ok())
         {
-            Accuracy::Approximate
-        } else {
-            Accuracy::Exact
-        },
-    )
-}
-
-/// [`ops::row_limited_at`] of a chain kind: where every link is, so each link computes the rows
-/// it would as an op.
-pub(crate) fn row_limited_at(kind: u32, rows: u32) -> Option<bool> {
-    let c = get(kind)?;
-    Some(
-        c.links
-            .iter()
-            .all(|l| l.kind == SUM_ROWS || ops::row_limited_at(l.kind, rows)),
-    )
-}
-
-/// [`ops::broadcasts`] of a chain kind: a two-operand chain without a row sum takes its second
-/// operand as a column ([`Broadcast::Col`]) or a block of rows ([`Broadcast::Block`]).
-pub(crate) fn broadcasts(kind: u32) -> Option<bool> {
-    let c = get(kind)?;
-    Some(c.inputs == 2 && c.reduces().is_none())
-}
-
-/// [`ops::code_for`]'s program of a chain kind.
-pub(crate) fn code(kind: u32) -> Option<(Operands, Code)> {
-    let c = get(kind)?;
-    Some((operands(kind)?, c.code()?))
+            let link = op.facts();
+            facts.rows = facts.rows.min(link.rows);
+            if link.accuracy == Accuracy::Approximate {
+                facts.accuracy = Accuracy::Approximate;
+            }
+        }
+        facts
+    }
 }
 
 /// Whether `kind` (any element-wise kind) at `rows` rows a tile has a run of two tiles whose role
@@ -528,7 +509,7 @@ pub struct Segment {
 /// slot check at its rows, [`fits`]).
 pub fn plan(graph: &Graph, fits: impl Fn(u32) -> bool) -> Vec<Segment> {
     plan_with(graph, |chain| {
-        chain.code()?;
+        chain.code(Scope::TILE)?;
         let kind = intern(chain)?;
         fits(kind).then_some(kind)
     })
@@ -606,7 +587,9 @@ pub fn plan_with(graph: &Graph, accept: impl Fn(Chain) -> Option<u32>) -> Vec<Se
 #[cfg(test)]
 mod tests {
     use super::super::interp::Vector;
+    use super::super::ops::kind_sfpu;
     use super::*;
+    use crate::kind;
 
     /// A tile of special values (signed zeros, subnormals, infinities, NaNs, extremes) among
     /// ordinary ones in `[-6, 6)`.
@@ -773,7 +756,7 @@ mod tests {
         v.tile(OUT_ROW as usize)
     }
 
-    /// Built for a decode row's rows (`super::with_rows`), a chain computes those rows as its
+    /// Built for a decode row's rows ([`Scope::rows`]), a chain computes those rows as its
     /// links built for them do, one by one.
     #[test]
     fn a_row_limited_chain_is_its_row_limited_links() {
@@ -790,12 +773,13 @@ mod tests {
                 let inputs: Vec<Vec<f32>> = (0..c.inputs()).map(|k| tile(60 + k as u32)).collect();
                 let limited = ops::row_limited_at(kind, rows);
                 let build = |k: u32, s: [f32; 2]| {
-                    let f = || ops::code_for(k, s, Broadcast::None).unwrap().1;
-                    if limited {
-                        super::super::with_rows(rows, f)
+                    let scope = if limited {
+                        Scope::rows(rows)
                     } else {
-                        f()
-                    }
+                        Scope::TILE
+                    };
+                    let op = SfpuOp::try_from(k).unwrap();
+                    op.code(s, Broadcast::None, scope).unwrap().1
                 };
                 let ins: Vec<&[f32]> = inputs.iter().map(Vec::as_slice).collect();
                 let got = run(&build(kind, [0.0; 2]), &ins);
@@ -849,7 +833,8 @@ mod tests {
     #[test]
     fn links_leave_the_hold_rows_alone() {
         for kind in (0..0x200).chain([SUM_ROWS]).filter(|&k| linkable(k)) {
-            let (operands, code) = link_code(&Link::new(kind, [3.0, 0.0], vec![])).unwrap();
+            let (operands, code) =
+                link_code(&Link::new(kind, [3.0, 0.0], vec![]), Scope::TILE).unwrap();
             let mut v = Vector::new();
             for (k, &p) in POSITIONS.iter().enumerate().take(arity_of(operands)) {
                 v.put_tile(p as usize, &bits(&tile(40 + k as u32)));
@@ -972,12 +957,7 @@ mod tests {
     fn convolution_fused(c: &Chain, inputs: &[Vec<f32>], rows: u32) -> Vec<u32> {
         use tt_isa::dm::face_index;
         let kind = intern(c.clone()).unwrap();
-        let build = || ops::code_for(kind, [0.0; 2], Broadcast::None).unwrap().1;
-        let code = if ops::row_limited_at(kind, rows) {
-            super::super::with_rows(rows, build)
-        } else {
-            build()
-        };
+        let (_, code) = ops::code_for_rows(kind, [0.0; 2], Broadcast::None, rows).unwrap();
         let ins: Vec<&[f32]> = inputs.iter().map(Vec::as_slice).collect();
         let t = run(&code, &ins);
         (0..32).map(|col| t[face_index(0, col)]).collect()

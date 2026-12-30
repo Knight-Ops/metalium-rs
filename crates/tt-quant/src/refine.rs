@@ -193,7 +193,8 @@ pub fn refine<M: Whole>(
             let moment = products.moment(site, &original, &entering)?;
             let on_host = Instant::now();
             let k = moment.width;
-            let factor = Factor::new(&moment.own, k);
+            let factor =
+                Factor::new(&moment.own, k).map_err(|e| format!("layer {layer} {site}: {e}"))?;
             if factor.damp > DAMP {
                 eprintln!(
                     "layer {layer} {site}: damped by {} for {DAMP}: its second moment is inexact",

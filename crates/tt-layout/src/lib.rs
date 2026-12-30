@@ -32,53 +32,22 @@ pub use convert::{HostDtype, LayoutError};
 pub use layout::{Layout, PadValue};
 pub use view::{TensorView, TensorViewMut};
 
-use tt_isa::tile::TileImage;
-
 /// Lay a tensor out as a grid of tile images.
 ///
 /// The result is one contiguous buffer: `grid_tiles()` images of
 /// `TileImage::total_bytes()` each, in row-major tile order.
 pub fn tilize(src: &TensorView<'_>, layout: &Layout) -> Result<Vec<u8>, LayoutError> {
-    layout.check_source(src)?;
-    let image = layout.image();
+    layout.check_shape(src.shape(), src.dtype())?;
+    src.check()?;
     let mut out = vec![0u8; layout.total_bytes()];
-
-    for tile in 0..layout.grid_tiles() {
-        let base = tile * image.total_bytes();
-        let (tile_row, tile_col) = layout.tile_coord(tile);
-        write_one_tile(src, layout, tile, tile_row, tile_col, &mut out[base..])?;
+    let images = out.chunks_exact_mut(layout.image().total_bytes());
+    for (tile, image) in images.enumerate() {
+        layout.for_each_datum(tile, |datum, element| {
+            let bits = element.map_or(layout.pad_bits(), |at| src.element(at));
+            layout.write_datum(image, datum, bits)
+        })?;
     }
     Ok(out)
-}
-
-fn write_one_tile(
-    src: &TensorView<'_>,
-    layout: &Layout,
-    tile: usize,
-    tile_row: usize,
-    tile_col: usize,
-    out: &mut [u8],
-) -> Result<(), LayoutError> {
-    let image = layout.image();
-    let d = image.descriptor();
-    let batch = tile / layout.tiles_per_matrix();
-
-    for w in 0..d.w_dim() {
-        for z in 0..d.z_dim() {
-            for y in 0..d.y_dim() {
-                for x in 0..d.x_dim() {
-                    let index = image.datum_index(w, z, y, x);
-                    let (row, col) = layout.logical_coord(tile_row, tile_col, w, z, y, x);
-                    let value = match layout.read_source(src, batch, row, col) {
-                        Some(v) => v,
-                        None => layout.pad_bits(),
-                    };
-                    layout.write_datum(out, image, index, value)?;
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// The inverse of [`tilize`]: read a tiled buffer back into a strided tensor,
@@ -88,36 +57,22 @@ pub fn detilize(
     layout: &Layout,
     dst: &mut TensorViewMut<'_>,
 ) -> Result<(), LayoutError> {
-    layout.check_destination(dst)?;
+    layout.check_shape(dst.shape(), dst.dtype())?;
+    dst.check()?;
     if tiled.len() != layout.total_bytes() {
         return Err(LayoutError::BufferLength {
             expected: layout.total_bytes(),
             found: tiled.len(),
         });
     }
-    let image: TileImage = layout.image();
-    let d = image.descriptor();
-
-    for tile in 0..layout.grid_tiles() {
-        let base = tile * image.total_bytes();
-        let (tile_row, tile_col) = layout.tile_coord(tile);
-        let batch = tile / layout.tiles_per_matrix();
-        for w in 0..d.w_dim() {
-            for z in 0..d.z_dim() {
-                for y in 0..d.y_dim() {
-                    for x in 0..d.x_dim() {
-                        let index = image.datum_index(w, z, y, x);
-                        let (row, col) = layout.logical_coord(tile_row, tile_col, w, z, y, x);
-                        // Padding has no logical coordinate; skip it.
-                        if !layout.in_bounds(row, col) {
-                            continue;
-                        }
-                        let value = layout.read_datum(&tiled[base..], image, index)?;
-                        layout.write_destination(dst, batch, row, col, value);
-                    }
-                }
+    let images = tiled.chunks_exact(layout.image().total_bytes());
+    for (tile, image) in images.enumerate() {
+        layout.for_each_datum(tile, |datum, element| {
+            if let Some(at) = element {
+                dst.set_element(at, layout.read_datum(image, datum)?);
             }
-        }
+            Ok(())
+        })?;
     }
     Ok(())
 }

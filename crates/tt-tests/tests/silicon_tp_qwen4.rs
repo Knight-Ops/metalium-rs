@@ -215,7 +215,7 @@ fn emulated_rows(layers: usize, numerics: burn_tt::Numerics) -> Vec<Vec<Vec<f32>
     tt_ttsim::outside_fork(|| {
         let t0 = std::time::Instant::now();
         let (model, _) = Qwen4::<Flex>::qwen4_35b_a3b(layers, Precision::F32, &FlexDevice).unwrap();
-        let model = model.emulating(numerics).unwrap();
+        let model = model.emulating(numerics);
         let rows = tt_tests::reference_cache::rows(
             &emulated_key(layers, numerics),
             "qwen4-emulated",
@@ -501,7 +501,7 @@ fn probe_reference_arithmetic_on_the_stored_values() {
     let layers = QWEN4_35B_A3B.mixer.layers;
     let emulated = tt_ttsim::outside_fork(|| {
         let (model, _) = Qwen4::<Flex>::qwen4_35b_a3b(layers, Precision::F32, &FlexDevice).unwrap();
-        teacher(&model.emulating(burn_tt::Numerics::Performance).unwrap())
+        teacher(&model.emulating(burn_tt::Numerics::Performance))
     });
     if let Err(e) = tt_ttsim::fork_scope(|| {
         let d = TtDevice::new(0);

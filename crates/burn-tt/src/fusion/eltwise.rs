@@ -9,7 +9,7 @@
 use burn_fusion::{FuserProperties, FuserStatus, OperationFuser};
 use burn_ir::{
     BaseOperationIr, BinaryOpIr, MaskFillOpIr, NumericOperationIr, OperationIr, ScalarIr,
-    ScalarOpIr, TensorIr,
+    ScalarOpIr, TensorIr, TensorStatus,
 };
 
 use super::TtOptimization;
@@ -138,7 +138,11 @@ impl OperationFuser<TtOptimization> for ElementWiseFuser {
                     mask: expected_mask,
                     zeros,
                     num_ops,
-                } if tensor.id == add_out.id && mask.id == expected_mask.id => {
+                } if tensor.id == add_out.id
+                    && mask.id == expected_mask.id
+                    && last_read(tensor)
+                    && last_read(mask) =>
+                {
                     self.state = FuserState::AddReluMatched {
                         lhs: lhs.clone(),
                         rhs: rhs.clone(),
@@ -152,7 +156,7 @@ impl OperationFuser<TtOptimization> for ElementWiseFuser {
                     mask: expected_mask,
                     zeros,
                     num_ops,
-                } if tensor.id == input.id && mask.id == expected_mask.id => {
+                } if tensor.id == input.id && mask.id == expected_mask.id && last_read(mask) => {
                     self.state = FuserState::ReluMatched {
                         input: input.clone(),
                         out: out.clone(),
@@ -272,6 +276,12 @@ impl OperationFuser<TtOptimization> for ElementWiseFuser {
     }
 }
 
+/// Whether nothing reads `tensor` after this operation. A match registers only its result, so what it makes on the
+/// way must die inside it: autodiff, for one, keeps the input of a `relu` for the backward pass.
+fn last_read(tensor: &TensorIr) -> bool {
+    tensor.status == TensorStatus::ReadWrite
+}
+
 /// The runtime scalar ids a match assumes to be `+0.0`, or `None` when the scalar cannot be.
 ///
 /// burn-fusion hands a fuser every scalar as `ScalarIr::UInt(id)`: the value is bound only when
@@ -296,7 +306,7 @@ fn with_ids(ids: &[u64], scalar: &ScalarIr) -> Vec<u64> {
 mod tests {
     use super::*;
     use burn_backend::{DType, Shape};
-    use burn_ir::{FloatOperationIr, TensorId, TensorStatus, UnaryOpIr};
+    use burn_ir::{FloatOperationIr, TensorId, UnaryOpIr};
 
     fn t(id: u64, status: TensorStatus) -> TensorIr {
         TensorIr {
@@ -307,39 +317,52 @@ mod tests {
         }
     }
 
+    fn add() -> OperationIr {
+        OperationIr::NumericFloat(
+            DType::F32,
+            NumericOperationIr::Add(BinaryOpIr {
+                lhs: t(1, TensorStatus::ReadWrite),
+                rhs: t(2, TensorStatus::ReadWrite),
+                out: t(3, TensorStatus::NotInit),
+            }),
+        )
+    }
+
+    /// Burn's `relu` of tensor 3 into tensor 5: its comparison, then its fill, which reads the input and the mask
+    /// (tensor 4) with these statuses.
+    fn relu(input: TensorStatus, mask: TensorStatus) -> [OperationIr; 2] {
+        [
+            OperationIr::NumericFloat(
+                DType::F32,
+                NumericOperationIr::LowerEqualElem(ScalarOpIr {
+                    lhs: t(3, TensorStatus::ReadOnly),
+                    rhs: ScalarIr::UInt(0),
+                    out: t(4, TensorStatus::NotInit),
+                }),
+            ),
+            OperationIr::BaseFloat(BaseOperationIr::MaskFill(MaskFillOpIr {
+                tensor: t(3, input),
+                mask: t(4, mask),
+                value: ScalarIr::UInt(1),
+                out: t(5, TensorStatus::NotInit),
+            })),
+        ]
+    }
+
+    fn offered<'a>(ops: impl IntoIterator<Item = &'a OperationIr>) -> ElementWiseFuser {
+        let mut f = ElementWiseFuser::default();
+        for op in ops {
+            f.fuse(op);
+        }
+        f
+    }
+
     /// burn-fusion offers a block's later operations to a fuser that has closed while another
     /// fuser is still open; a matched relu must stay matched.
     #[test]
     fn a_match_survives_the_operations_after_it() {
-        use TensorStatus::{NotInit, ReadOnly, ReadWrite};
-        let mut f = ElementWiseFuser::default();
-        let ops = [
-            OperationIr::NumericFloat(
-                DType::F32,
-                NumericOperationIr::Add(BinaryOpIr {
-                    lhs: t(1, ReadWrite),
-                    rhs: t(2, ReadWrite),
-                    out: t(3, NotInit),
-                }),
-            ),
-            OperationIr::NumericFloat(
-                DType::F32,
-                NumericOperationIr::LowerEqualElem(ScalarOpIr {
-                    lhs: t(3, ReadOnly),
-                    rhs: ScalarIr::UInt(0),
-                    out: t(4, NotInit),
-                }),
-            ),
-            OperationIr::BaseFloat(BaseOperationIr::MaskFill(MaskFillOpIr {
-                tensor: t(3, ReadWrite),
-                mask: t(4, ReadWrite),
-                value: ScalarIr::UInt(1),
-                out: t(5, NotInit),
-            })),
-        ];
-        for op in &ops {
-            f.fuse(op);
-        }
+        use TensorStatus::{NotInit, ReadWrite};
+        let mut f = offered([&add()].into_iter().chain(&relu(ReadWrite, ReadWrite)));
         assert!(f.properties().ready);
         f.fuse(&OperationIr::Float(
             DType::F32,
@@ -354,5 +377,21 @@ mod tests {
             f.finish(),
             TtOptimization::AddRelu { num_ops: 3, .. }
         ));
+    }
+
+    /// Autodiff reads a `relu`'s input again in the backward pass. Only the result of a match is registered, so one
+    /// that makes the input, or a mask read later, would leave that read with no handle.
+    #[test]
+    fn a_match_makes_nothing_that_is_read_after_it() {
+        use TensorStatus::{ReadOnly, ReadWrite};
+        for (sum, mask) in [
+            (ReadOnly, ReadWrite),
+            (ReadWrite, ReadOnly),
+            (ReadOnly, ReadOnly),
+        ] {
+            let f = offered([&add()].into_iter().chain(&relu(sum, mask)));
+            assert!(!f.properties().ready, "add, relu: {sum:?}, {mask:?}");
+        }
+        assert!(!offered(&relu(ReadWrite, ReadOnly)).properties().ready);
     }
 }

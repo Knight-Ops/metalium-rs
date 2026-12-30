@@ -456,6 +456,7 @@ unsafe extern "C" fn dma_write_unexpected(paddr: u64, src: *const core::ffi::c_v
 /// reaches through the PCIe tile's window to the host (`0x0...`). DMA
 /// anywhere else is still fatal.
 pub mod host {
+    use std::ops::Range;
     use std::sync::{Arc, Mutex};
 
     type Bytes = Arc<Mutex<Vec<u8>>>;
@@ -503,16 +504,8 @@ pub mod host {
         fn len(&self) -> usize {
             self.bytes.lock().unwrap_or_else(|p| p.into_inner()).len()
         }
-        fn read(&self, offset: usize, dst: &mut [u8]) {
-            let b = self.bytes.lock().unwrap_or_else(|p| p.into_inner());
-            dst.copy_from_slice(&b[offset..offset + dst.len()]);
-        }
-        fn write(&mut self, offset: usize, src: &[u8]) {
-            let mut b = self.bytes.lock().unwrap_or_else(|p| p.into_inner());
-            b[offset..offset + src.len()].copy_from_slice(src);
-        }
-        fn with_bytes(&mut self, f: &mut dyn FnMut(&mut [u8])) {
-            f(&mut self.bytes.lock().unwrap_or_else(|p| p.into_inner()))
+        unsafe fn with_bytes(&mut self, range: Range<usize>, f: &mut dyn FnMut(&mut [u8])) {
+            f(&mut self.bytes.lock().unwrap_or_else(|p| p.into_inner())[range])
         }
     }
 
