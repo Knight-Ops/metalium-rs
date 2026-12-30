@@ -8,8 +8,9 @@ use std::sync::Arc;
 use burn_flex::{Flex, FlexDevice};
 use burn_tensor::backend::Backend;
 use burn_tensor::{Tensor, TensorData};
+use burn_tt::engine::{BufferOps, EngineInfo, MatmulOps, StagedOps};
 use burn_tt::{
-    attach, detach, init, refuse_default_engine, reset_default_engine, set_default_engine, Engine,
+    attach, detach, init, refuse_default_engine, reset_default_engine, set_default_engine,
     EngineFactory, Serve, TtBackend, TtConfig, TtDevice, TtError,
 };
 
@@ -18,7 +19,7 @@ struct HostEngine {
     calls: Arc<AtomicUsize>,
 }
 
-impl Engine for HostEngine {
+impl StagedOps for HostEngine {
     fn matmul(&mut self, a: &[f32], b: &[f32], [m, k, n]: [usize; 3]) -> Result<Vec<f32>, TtError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok((0..m * n)
@@ -26,6 +27,7 @@ impl Engine for HostEngine {
             .collect())
     }
 }
+burn_tt::engine_defaults!(HostEngine);
 
 fn host(device: TtDevice) -> (burn_tt::AttachGuard, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -143,11 +145,12 @@ fn a_factory_error_is_attachs_error_and_leaves_the_device_free() {
 #[test]
 fn a_host_staged_engine_error_panics_in_the_op_with_it() {
     struct Failing;
-    impl Engine for Failing {
+    impl StagedOps for Failing {
         fn matmul(&mut self, _: &[f32], _: &[f32], _: [usize; 3]) -> Result<Vec<f32>, TtError> {
             Err(TtError::Device("the tile hung".into()))
         }
     }
+    burn_tt::engine_defaults!(Failing);
     let device = TtDevice::new(108);
     let _guard = attach(device, |serve| {
         serve.serve(&mut Failing);
@@ -196,13 +199,17 @@ struct FailingMatmul {
     live: std::collections::HashMap<burn_tt::BufferId, Vec<f32>>,
 }
 
-impl Engine for FailingMatmul {
-    fn matmul(&mut self, _: &[f32], _: &[f32], _: [usize; 3]) -> Result<Vec<f32>, TtError> {
-        Err(TtError::Device("no host-staged matmul here".into()))
-    }
+impl EngineInfo for FailingMatmul {
     fn supports_dram(&self) -> bool {
         true
     }
+}
+impl StagedOps for FailingMatmul {
+    fn matmul(&mut self, _: &[f32], _: &[f32], _: [usize; 3]) -> Result<Vec<f32>, TtError> {
+        Err(TtError::Device("no host-staged matmul here".into()))
+    }
+}
+impl BufferOps for FailingMatmul {
     fn upload(&mut self, v: &[f32], _r: usize, _c: usize) -> Result<burn_tt::BufferId, TtError> {
         self.next += 1;
         self.live.insert(self.next, v.to_vec());
@@ -217,6 +224,8 @@ impl Engine for FailingMatmul {
     fn free(&mut self, id: burn_tt::BufferId) {
         self.live.remove(&id);
     }
+}
+impl MatmulOps for FailingMatmul {
     fn matmul_dram(
         &mut self,
         _: burn_tt::BufferId,
@@ -230,6 +239,10 @@ impl Engine for FailingMatmul {
         Err(TtError::Device("the tile hung".into()))
     }
 }
+burn_tt::engine_defaults!(FailingMatmul:
+    PlacementOps, AttentionOps, CacheOps, RowOps, RowWriteOps, ReduceOps, TopKOps, MoeOps,
+    EltwiseOps, RoundedOps, CaptureOps, ReplayOps, StateOps, ProfileOps, ProbeOps
+);
 
 fn attach_failing(device: TtDevice, panics: bool) -> burn_tt::AttachGuard {
     attach(device, move |serve| {

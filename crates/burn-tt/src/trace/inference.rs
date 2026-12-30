@@ -4,7 +4,7 @@ use burn_backend::TensorMetadata;
 
 use super::{may_build, Capturing, Donation, STATE_IN_PLACE};
 use crate::error::TtError;
-use crate::server::{self, BufferId};
+use crate::server::{self, BufferId, EngineTrace};
 use crate::tensor::TtTensor;
 use crate::TtDevice;
 
@@ -21,7 +21,7 @@ const SCATTERED_ALONE: u32 = 3;
 #[derive(Debug)]
 pub struct TracedInference {
     pub(super) device: TtDevice,
-    id: u64,
+    id: EngineTrace,
     /// The numeric contract in force while it was captured ([`Self::numerics`]).
     numerics: crate::Numerics,
     inputs: Vec<BufferId>,
@@ -558,7 +558,7 @@ impl TracedInference {
     /// no buffer.
     pub(crate) fn from_parts(
         device: TtDevice,
-        id: u64,
+        id: EngineTrace,
         numerics: crate::Numerics,
         inputs: Vec<TtTensor>,
         outputs: Vec<(server::OutputKind, TtTensor)>,
@@ -588,7 +588,7 @@ impl TracedInference {
     }
 
     /// The trace's number on its device (`burn-tt`'s, not its session's).
-    pub fn id(&self) -> u64 {
+    pub fn id(&self) -> EngineTrace {
         self.id
     }
 
@@ -730,7 +730,7 @@ impl TracedInference {
         which: &[usize],
     ) -> Result<
         (
-            u64,
+            EngineTrace,
             Vec<(BufferId, server::InputPayload)>,
             Vec<(BufferId, server::OutputKind)>,
         ),

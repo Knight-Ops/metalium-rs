@@ -100,9 +100,9 @@ So an F32 checkpoint may not be stored BF16 under the reference contract: that c
 
 `burn_tt::Numerics` has two contracts ([ADR 0006](../adr/0006-two-numeric-contracts-reference-and-performance.md),
 [ADR 0008](../adr/0008-the-performance-contract-is-held-to-the-base-model-not-to-bits.md)). The device's default is
-`Reference`; `TtConfig::numerics` or `TT_NUMERICS=performance` sets it for an attachment, `with_numerics` for a
-closure on one thread. A trace keeps the contract it was captured under, and a capture that asks for another part way
-panics.
+`Reference`; `TtConfig::numerics` or `TT_NUMERICS=performance` sets it for an attachment, `with_numerics` for the
+ops a closure calls, on `TtBackend` and on `Tt`. A trace keeps the contract it was captured under, and a capture that
+asks for another part way panics.
 
 | | Reference | Performance |
 |---|---|---|

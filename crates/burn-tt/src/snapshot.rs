@@ -26,7 +26,7 @@ use tt_kernels::trace_snapshot::{self, SnapshotFile, Stored};
 pub use tt_kernels::trace_snapshot::{on_by_default, prune};
 
 use crate::mesh_group::{on_some, GroupPart, GroupTrace};
-use crate::server::{self, BufferId, OutputKind};
+use crate::server::{self, BufferId, EngineTrace, OutputKind};
 use crate::storage::StorageFormat;
 use crate::tensor::{Buffer, DramRef, TtTensor};
 use crate::{Numerics, TracedInference, TtDevice, TtError};
@@ -67,7 +67,7 @@ pub struct Point {
     devices: Vec<TtDevice>,
     file: SnapshotFile,
     key: String,
-    /// The engine's state here (`Engine::snapshot_state`).
+    /// The engine's state here (`StateOps::snapshot_state`).
     start: Vec<u8>,
 }
 
@@ -463,7 +463,7 @@ impl Point {
         w.all(&kept, put);
         w.all(&of_traces, |w, (name, id, numerics, cards, parts)| {
             w.text(name);
-            w.u64(*id);
+            w.u64(id.0);
             w.flag(*numerics == Numerics::Performance);
             w.all(cards, |w, &c| w.len(c));
             w.all(parts, |w, (inputs, outputs)| {
@@ -618,7 +618,7 @@ impl Kept {
 
 struct KeptTrace {
     name: String,
-    id: u64,
+    id: EngineTrace,
     numerics: Numerics,
     /// Which of the build's cards it is of.
     cards: Vec<usize>,
@@ -630,7 +630,7 @@ impl KeptTrace {
     fn read(r: &mut Reader) -> Option<Self> {
         Some(KeptTrace {
             name: r.text()?.into(),
-            id: r.u64()?,
+            id: EngineTrace(r.u64()?),
             numerics: match r.flag()? {
                 true => Numerics::Performance,
                 false => Numerics::Reference,

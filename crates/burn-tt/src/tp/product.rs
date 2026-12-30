@@ -13,7 +13,8 @@ use super::probes::{HALVES_SWAPPED, K_HALF_OFF, ONE_TILE_OFF, WHOLE};
 use super::run::{experts_refused, local_refused, row_parts_refused};
 use super::{intern, HalvesSum, Pending, Placed, Ranges, RowParts, TpEngine, TRANSPOSED_SPLIT_MIN};
 use crate::error::TtError;
-use crate::server::{BufferId, Engine};
+use crate::server::engine::BufferOps;
+use crate::server::BufferId;
 
 impl<T: Transport> TpEngine<T>
 where

@@ -17,6 +17,7 @@ use std::collections::HashMap;
 
 use crate::error::TtError;
 use crate::server::BufferId;
+use crate::server::EngineTrace;
 #[cfg(doc)]
 use crate::server::KmdEngine;
 use tt_kernels::matrix_eltwise::ElementwiseMode;
@@ -31,8 +32,8 @@ pub struct DramBuffers {
     next: BufferId,
     live: HashMap<BufferId, tt_kernels::tensor::DramTensor>,
     bf16: HashMap<BufferId, tt_kernels::bf16::Bf16Tensor>,
-    next_trace: u64,
-    traces: HashMap<u64, tt_kernels::trace::TraceId>,
+    last_trace: EngineTrace,
+    traces: HashMap<EngineTrace, tt_kernels::trace::TraceId>,
     /// The profile mode's names for traces, by the session's trace number
     /// ([`DramBuffers::set_trace_name`]), kept after a trace is released.
     trace_names: std::collections::BTreeMap<u64, String>,

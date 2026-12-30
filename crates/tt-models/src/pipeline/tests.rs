@@ -162,7 +162,10 @@ fn a_visit_moved_by_one_slot_is_refused() {
 mod parallel_build {
     use super::*;
     use crate::generate::TracedGenerator;
-    use burn_tt::{attach, AttachGuard, BufferId, Elem, Engine, Numerics, TtBackend, TtError};
+    use burn_tt::engine::{
+        BufferOps, CaptureOps, EltwiseOps, EngineInfo, ProbeOps, StagedOps, StateOps, TopKOps,
+    };
+    use burn_tt::{attach, AttachGuard, BufferId, Elem, EngineTrace, Numerics, TtBackend, TtError};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU16, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
@@ -212,13 +215,17 @@ mod parallel_build {
         }
     }
 
-    impl Engine for MockEngine {
-        fn matmul(&mut self, _: &[f32], _: &[f32], _: [usize; 3]) -> Result<Vec<f32>, TtError> {
-            Err(TtError::Device("unused".into()))
-        }
+    impl EngineInfo for MockEngine {
         fn supports_dram(&self) -> bool {
             true
         }
+    }
+    impl StagedOps for MockEngine {
+        fn matmul(&mut self, _: &[f32], _: &[f32], _: [usize; 3]) -> Result<Vec<f32>, TtError> {
+            Err(TtError::Device("unused".into()))
+        }
+    }
+    impl BufferOps for MockEngine {
         fn upload(&mut self, v: &[f32], r: usize, c: usize) -> Result<BufferId, TtError> {
             Ok(self.insert(v.iter().map(|x| x.to_bits()).collect(), r, c))
         }
@@ -240,11 +247,13 @@ mod parallel_build {
         fn free(&mut self, id: BufferId) {
             self.bufs.remove(&id);
         }
-        fn copy_into(&mut self, src: BufferId, dst: BufferId) -> Result<(), TtError> {
-            let data = self.get(src)?.clone();
-            self.bufs.insert(dst, data);
-            Ok(())
+    }
+    impl TopKOps for MockEngine {
+        fn argmax_row(&mut self, _: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+            Ok((self.insert(vec![0], 1, 1), [1, 1]))
         }
+    }
+    impl EltwiseOps for MockEngine {
         fn eltwise(
             &mut self,
             _: u32,
@@ -255,9 +264,8 @@ mod parallel_build {
             let (bits, r, c) = self.get(a)?.clone();
             Ok((self.insert(bits, r, c), [r, c]))
         }
-        fn argmax_row(&mut self, _: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
-            Ok((self.insert(vec![0], 1, 1), [1, 1]))
-        }
+    }
+    impl CaptureOps for MockEngine {
         fn begin_trace(&mut self) -> Result<(), TtError> {
             self.events.lock().unwrap().push(MockEvent::BeginTrace {
                 cleared: self.cleared,
@@ -267,13 +275,10 @@ mod parallel_build {
             }
             Ok(())
         }
-        fn end_trace(&mut self) -> Result<u64, TtError> {
+        fn end_trace(&mut self) -> Result<EngineTrace, TtError> {
             self.cleared = false;
             self.next_trace += 1;
-            Ok(self.next_trace)
-        }
-        fn set_capture_reuse(&mut self, on: bool) -> Result<bool, TtError> {
-            Ok(std::mem::replace(&mut self.reuse, on))
+            Ok(EngineTrace(self.next_trace))
         }
         fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
             match self.clear_mode {
@@ -293,6 +298,22 @@ mod parallel_build {
             }
         }
     }
+    impl StateOps for MockEngine {
+        fn copy_into(&mut self, src: BufferId, dst: BufferId) -> Result<(), TtError> {
+            let data = self.get(src)?.clone();
+            self.bufs.insert(dst, data);
+            Ok(())
+        }
+    }
+    impl ProbeOps for MockEngine {
+        fn set_capture_reuse(&mut self, on: bool) -> Result<bool, TtError> {
+            Ok(std::mem::replace(&mut self.reuse, on))
+        }
+    }
+    burn_tt::engine_defaults!(MockEngine:
+        PlacementOps, MatmulOps, AttentionOps, CacheOps, RowOps, RowWriteOps, ReduceOps, MoeOps,
+        RoundedOps, ReplayOps, ProfileOps
+    );
 
     fn attach_mock(
         device: TtDevice,

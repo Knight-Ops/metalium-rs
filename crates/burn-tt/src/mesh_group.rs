@@ -38,7 +38,7 @@ pub use trace::{run_groups, GroupSlot, GroupTrace};
 use tt_kernels::mesh::Mesh;
 
 use crate::error::TtError;
-use crate::server::{self, BufferId, GenericTraceRun, InputPayload, OutputKind};
+use crate::server::{self, BufferId, EngineTrace, GenericTraceRun, InputPayload, OutputKind};
 use crate::{ElementwiseMode, Fidelity, MatmulMode, SrcRoute, TtDevice};
 
 /// One replay of a [`GroupTrace`]: each card's run (its inputs written, its outputs read; `replay`
@@ -96,17 +96,17 @@ pub trait GroupOps {
     /// ops spread over the units or not (`Session::set_spread_capture`).
     fn repack_programs(&mut self, cards: &[usize], spread: bool) -> Result<(), TtError>;
     fn set_spread_capture(&mut self, cards: &[usize], on: bool);
-    /// [`crate::server::Engine::set_scratch_sharing`], on `cards`.
+    /// [`crate::server::engine::CaptureOps::set_scratch_sharing`], on `cards`.
     fn set_scratch_sharing(&mut self, cards: &[usize], on: bool);
     /// Close it: the trace's number.
-    fn end_trace(&mut self) -> Result<u64, TtError>;
+    fn end_trace(&mut self) -> Result<EngineTrace, TtError>;
     /// Write each card's inputs, replay `jobs`' traces at once with their exchanges, wait for
     /// them all, read each card's outputs back. No two traces are of the same card.
     fn replay(&mut self, jobs: &[GroupJob]) -> Result<Vec<GroupRun>, TtError>;
     /// Release a trace.
-    fn release(&mut self, trace: u64);
-    /// [`crate::server::Engine::snapshot_state`] of each of `cards`, how the mesh is joined, and the
-    /// number its next trace gets.
+    fn release(&mut self, trace: EngineTrace);
+    /// [`crate::server::engine::StateOps::snapshot_state`] of each of `cards`, how the mesh is
+    /// joined, and the number its next trace gets.
     fn snapshot_state(&mut self, cards: &[usize]) -> Result<Vec<u8>, TtError>;
     /// What was made on `cards` since they were `start`, by card in their order. Refused where a trace
     /// is on one of them and on another card.
@@ -128,7 +128,7 @@ pub trait GroupOps {
 /// inputs to write and outputs to read, in the order of the trace's cards.
 #[derive(Clone, Debug)]
 pub struct GroupJob {
-    pub trace: u64,
+    pub trace: EngineTrace,
     pub inputs: Vec<Vec<(BufferId, InputPayload)>>,
     pub outputs: Vec<Vec<(BufferId, OutputKind)>>,
 }
@@ -232,7 +232,7 @@ impl Members {
 /// inputs the host writes, and the outputs it reads.
 #[derive(Clone, Debug)]
 pub struct SlotJob {
-    pub trace: u64,
+    pub trace: EngineTrace,
     pub inputs: Vec<(BufferId, InputPayload)>,
     pub outputs: Vec<(BufferId, OutputKind)>,
 }

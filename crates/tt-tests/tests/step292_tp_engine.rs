@@ -20,7 +20,7 @@
 //!   yet to read, and the consumer's result is wrong.
 //!
 //! * element-wise chains (main's G2.1/G2.2 graphs, one op of an interned `sfpu::chain` kind, as
-//!   burn-fusion's `dag` fuser sends them through `Engine::eltwise_op`): over two or three
+//!   burn-fusion's `dag` fuser sends them through `EltwiseOps::eltwise_op`): over two or three
 //!   operands split alike they run on each card's columns with no exchange, one card's bit for
 //!   bit; a chain with a row sum gathers its operands first. **Negative control:** a split operand
 //!   beside a replicated one is gathered (the engine before the merge gathered every chain).
@@ -81,8 +81,12 @@
 
 #![cfg(not(feature = "silicon"))]
 
+use burn_tt::engine::{
+    AttentionOps, BufferOps, CaptureOps, EltwiseOps, MatmulOps, PlacementOps, ProbeOps, ReduceOps,
+    ReplayOps, RoundedOps, RowOps, RowWriteOps, TopKOps,
+};
 use burn_tt::tp::TpEngine;
-use burn_tt::{BufferId, Engine, InputPayload, OutputKind, OutputPayload};
+use burn_tt::{BufferId, EngineTrace, InputPayload, OutputKind, OutputPayload};
 use tt_device::Device;
 use tt_isa::eth::Ethernet;
 use tt_kernels::index::Repeats;
@@ -365,7 +369,7 @@ fn silu_times_up_on_alike_splits_stays_split() {
 }
 
 /// burn-fusion's element-wise graphs (`burn_tt::fusion::dag`) reach the engine as one op of an
-/// interned chain kind (`tt_kernels::sfpu::chain`) over whole buffers (`Engine::eltwise_op`).
+/// interned chain kind (`tt_kernels::sfpu::chain`) over whole buffers (`EltwiseOps::eltwise_op`).
 #[test]
 fn element_wise_chains_on_alike_splits_stay_split() {
     use tt_kernels::kind;
@@ -645,7 +649,7 @@ fn a_planned_mesh_capture_keeps_what_the_exchanges_move_in_gddr() {
             }
             last.expect("three passes")
         };
-        let check = |e: &mut E<'_>, trace: u64, o: BufferId, what: &str| {
+        let check = |e: &mut E<'_>, trace: EngineTrace, o: BufferId, what: &str| {
             for round in 0..3u64 {
                 let a = integers(80 + round, m * k0);
                 let run = e
@@ -2193,7 +2197,7 @@ fn the_no_exchange_probe_replays_the_step_without_its_transfers() {
 }
 
 /// Card 0's ops in trace `t`: each op's first list's name and the units it ran on.
-fn card0_ops(e: &mut E<'_>, t: u64) -> Vec<(&'static str, usize)> {
+fn card0_ops(e: &mut E<'_>, t: EngineTrace) -> Vec<(&'static str, usize)> {
     e.trace_ops(t)
         .unwrap()
         .iter()

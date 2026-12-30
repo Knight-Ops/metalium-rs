@@ -6,14 +6,14 @@ use burn_backend::TensorMetadata;
 
 use super::{Begin, GroupJob, GroupRun, Members};
 use crate::error::TtError;
-use crate::server::{self, BufferId, InputPayload, OutputKind, OutputPayload};
+use crate::server::{self, BufferId, EngineTrace, InputPayload, OutputKind, OutputPayload};
 use crate::{TtDevice, TtTensor};
 
 /// A trace of every card's work and the exchanges between them, replayed together: one trace a
 /// card, no host step between the cards' parts.
 pub struct GroupTrace {
     pub(super) on: Members,
-    id: u64,
+    id: EngineTrace,
     inputs: Vec<Vec<BufferId>>,
     outputs: Vec<Vec<(BufferId, OutputKind)>>,
     in_tensors: Vec<Vec<TtTensor>>,
@@ -45,7 +45,7 @@ pub(super) fn engine_ids(device: TtDevice, ts: &[TtTensor]) -> Result<Vec<Buffer
 struct OpenCapture<'a>(Option<&'a Members>);
 
 impl OpenCapture<'_> {
-    fn end(mut self) -> Result<u64, TtError> {
+    fn end(mut self) -> Result<EngineTrace, TtError> {
         let on = self.0.take().expect("a capture is ended once");
         on.run(|g, _| g.end_trace())
     }
@@ -238,7 +238,7 @@ impl GroupTrace {
         )))
     }
 
-    pub(crate) fn id(&self) -> u64 {
+    pub(crate) fn id(&self) -> EngineTrace {
         self.id
     }
 
@@ -260,7 +260,7 @@ impl GroupTrace {
     /// The trace [`Self::parts`] was of, put back on `devices` as number `id`.
     pub(crate) fn from_parts(
         devices: Vec<TtDevice>,
-        id: u64,
+        id: EngineTrace,
         parts: Vec<GroupPart<TtTensor>>,
         made: Made,
     ) -> Result<Self, TtError> {

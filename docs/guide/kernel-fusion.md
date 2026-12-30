@@ -18,7 +18,7 @@ microseconds, so check [failed approaches](../learnings/failed-approaches.md) an
 |---|---|---|
 | Ops run | as called | when the stream is flushed, after the fusers have looked at them |
 | Fused forms | the backend's own overrides (`silu`, `softmax`, `sigmoid`...) | the fusers', plus custom ops |
-| `with_numerics`, `with_matmul_mode` | apply on the calling thread | do **not** reach the ops, which run later. Set the contract on the attachment (`TtConfig::numerics`, `TT_NUMERICS`) |
+| `with_numerics`, `with_matmul_mode` | hold for the ops called inside | the same: a scope that changes something flushes the stream as it opens and as it closes, so nothing fuses across its edge |
 
 `Tt` needs the `fusion` feature, which is on by default; without it `Tt` is `TtBackend`. `tt_models::generate` traces
 on `Tt` by default, and resolving an output inside a capture flushes the stream, so the trace holds the fused ops.

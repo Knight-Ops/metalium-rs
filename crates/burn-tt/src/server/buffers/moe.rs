@@ -2,7 +2,7 @@
 
 use crate::error::TtError;
 #[cfg(doc)]
-use crate::server::Engine;
+use crate::server::engine::MoeOps;
 use crate::server::{BufferId, DramBuffers, GroupedFilter};
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::Session;
@@ -56,7 +56,7 @@ impl DramBuffers {
         Ok(cs.into_iter().map(|c| self.insert(c)).collect())
     }
 
-    /// [`Engine::route_pages`] on a session: `ids` local to `experts` experts (`0..E`, `E` a pick
+    /// [`MoeOps::route_pages`] on a session: `ids` local to `experts` experts (`0..E`, `E` a pick
     /// elsewhere), unused pages naming `unused`'s block, then the
     /// pages' ids moved past the first half's zero block where `halves_at` (the one-card halves
     /// layout: an expert at or past `h` is block `e + 1`).

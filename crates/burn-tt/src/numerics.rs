@@ -20,11 +20,11 @@
 //!
 //! The contract is chosen two ways, as [`MatmulMode`](crate::MatmulMode) is:
 //! [`TtConfig::numerics`](crate::TtConfig::numerics) (or `TT_NUMERICS`) fixes it for an
-//! attachment, and [`with_numerics`] overrides it for the work a closure builds **on the calling
-//! thread** (it cannot reach `Fusion<TtBackend>`'s ops, which run later on another thread). A
+//! attachment, and [`with_numerics`](crate::with_numerics) overrides it for the work a closure
+//! builds, on `TtBackend` and `Tt` alike (`crate::scope`). A
 //! trace records the contract in force while it was captured
 //! ([`TracedInference::numerics`](crate::TracedInference::numerics)). A graph is captured under one
-//! contract: a [`with_numerics`] to another while a capture is open on the thread panics by name
+//! contract: a scope of another while a capture is open on the thread panics by name
 //! (ADR 0006 allows a mix only at a named boundary, and none is defined yet).
 
 use std::cell::Cell;
@@ -59,7 +59,7 @@ impl Numerics {
 
     /// `TT_NUMERICS`, if set.
     pub fn from_env() -> Option<Result<Self, TtError>> {
-        std::env::var("TT_NUMERICS").ok().map(|v| Self::parse(&v))
+        crate::config::env("TT_NUMERICS").map(|v| Self::parse(&v))
     }
 
     /// Its name, as `TT_NUMERICS` spells it.
@@ -77,14 +77,14 @@ thread_local! {
     static CAPTURING: Cell<Option<Numerics>> = const { Cell::new(None) };
 }
 
-/// Run `f` with the work built on this thread under `numerics`, whatever the device's own, then
-/// restore what was in force (also if `f` panics). Scopes nest.
+/// [`crate::with_numerics`] for the ops that run on this thread alone: what an op of burn-tt sets
+/// for those it is made of.
 ///
 /// # Panics
 ///
 /// Inside a trace's capture on this thread that is under another contract: a graph is captured
 /// under one.
-pub fn with_numerics<R>(numerics: Numerics, f: impl FnOnce() -> R) -> R {
+pub(crate) fn with_numerics<R>(numerics: Numerics, f: impl FnOnce() -> R) -> R {
     if let Some(capturing) = CAPTURING.with(Cell::get) {
         assert!(
             capturing == numerics,
@@ -104,11 +104,22 @@ pub fn with_numerics<R>(numerics: Numerics, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// The contract work on `device` is built under now: this thread's [`with_numerics`], else that of
-/// the capture open on the device, else the attachment's
+/// Whether a capture is open on this thread.
+#[cfg(feature = "fusion")]
+pub(crate) fn capturing() -> bool {
+    CAPTURING.with(Cell::get).is_some()
+}
+
+/// The contract work on `device` is built under now: the caller's
+/// [`with_numerics`](crate::with_numerics), else that of the capture open on the device, else the
+/// attachment's
 /// ([`TtConfig::numerics`](crate::TtConfig::numerics)). Attaches the device if nothing has.
 pub fn numerics(device: TtDevice) -> Result<Numerics, TtError> {
     if let Some(n) = SCOPED.with(Cell::get) {
+        return Ok(n);
+    }
+    #[cfg(feature = "fusion")]
+    if let Some(n) = crate::scope::stream::current().numerics {
         return Ok(n);
     }
     let open = open_captures().get(&device).copied();
@@ -125,7 +136,7 @@ pub(crate) fn reorders(device: TtDevice) -> bool {
 }
 
 /// The captures open, by device: a graph's ops are built under its contract on whichever thread
-/// builds them, `Fusion<TtBackend>`'s stream's too, which [`with_numerics`] cannot reach.
+/// builds them, `Fusion<TtBackend>`'s stream's too.
 static CAPTURES: LazyLock<Mutex<HashMap<TtDevice, Numerics>>> = LazyLock::new(Mutex::default);
 
 fn open_captures() -> std::sync::MutexGuard<'static, HashMap<TtDevice, Numerics>> {

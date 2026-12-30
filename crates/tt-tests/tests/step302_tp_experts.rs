@@ -1,6 +1,6 @@
 //! Dealt experts (`docs/guide/multi-card.md`): a mixture-of-experts layer's experts dealt
-//! by expert over two cards (`burn_tt::tp::TpEngine`, `Engine::place_experts`), on ttsim's two
-//! chips (`bh_x2`).
+//! by expert over two cards (`burn_tt::tp::TpEngine`, `PlacementOps::place_experts`), on ttsim's
+//! two chips (`bh_x2`).
 //!
 //! The claims, the engine driven directly (the model's own route is `step278`'s toy on two cards):
 //! * **bit for bit the one-card oracle**: `gate` and `up` routed over each card's experts (an id the
@@ -19,8 +19,9 @@
 
 #![cfg(not(feature = "silicon"))]
 
+use burn_tt::engine::{BufferOps, EltwiseOps, MatmulOps, MoeOps, PlacementOps};
 use burn_tt::tp::TpEngine;
-use burn_tt::{BufferId, Engine};
+use burn_tt::BufferId;
 use tt_device::Device;
 use tt_isa::eth::Ethernet;
 use tt_kernels::link::Link;
@@ -118,8 +119,8 @@ fn layer_in(e: &mut E<'_>, format: Option<tt_kernels::bfp::BfpFormat>) -> Layer 
 }
 
 /// [`layer_in`], the dealt weights made as the host stores them (`host`): each card sent only its
-/// half, packed on the host where `format` is a block format (`Engine::store_experts`), rather
-/// than the whole matrix uploaded to both, dealt and stored on the cards.
+/// half, packed on the host where `format` is a block format (`PlacementOps::store_experts`),
+/// rather than the whole matrix uploaded to both, dealt and stored on the cards.
 fn layer_made(e: &mut E<'_>, format: Option<tt_kernels::bfp::BfpFormat>, host: bool) -> Layer {
     let x = e.upload(&fractions(1, HIDDEN), 1, HIDDEN).unwrap();
     let mut two = |seed, rows, cols, dim| {
@@ -354,8 +355,8 @@ fn several_tokens_cross_in_one_exchange_bit_for_bit_each_alone() {
 }
 
 /// The same with the experts stored BFP8 (the performance contract's): each card's half dealt as
-/// F32, then cast and laid out for the products on its card (`Engine::cast_bfp` of experts dealt
-/// by expert), against the oracle's weights cast whole.
+/// F32, then cast and laid out for the products on its card (`PlacementOps::cast_bfp` of experts
+/// dealt by expert), against the oracle's weights cast whole.
 #[test]
 fn bfp8_experts_dealt_then_stored_are_the_one_card_oracles_bit_for_bit() {
     with_engine(|e| {
@@ -369,7 +370,7 @@ fn bfp8_experts_dealt_then_stored_are_the_one_card_oracles_bit_for_bit() {
     });
 }
 
-/// Experts dealt on the host as they go up (`Engine::store_experts`, what a model's host-only
+/// Experts dealt on the host as they go up (`PlacementOps::store_experts`, what a model's host-only
 /// expert matrices take: each card sent its half only, packed there for BFP8), F32 and BFP8,
 /// against the oracle's weights stored whole on each card.
 #[test]

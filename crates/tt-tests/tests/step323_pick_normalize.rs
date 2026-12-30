@@ -620,7 +620,7 @@ fn with_engine(f: impl FnOnce(&mut Tp<'_>)) {
 
 #[test]
 fn two_cards_run_it_as_the_composition() {
-    use burn_tt::Engine;
+    use burn_tt::engine::{BufferOps, EltwiseOps, ReduceOps, RowOps, TopKOps};
     with_engine(|e| {
         for (n, case) in [cases()[0], cases()[7]].into_iter().enumerate() {
             let (rows, cols, k, eps, scale) = case;

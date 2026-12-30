@@ -15,10 +15,11 @@ use std::sync::{Arc, Mutex};
 
 use burn_backend::{Backend, DType};
 use burn_tensor::{Bool, Int, Tensor, TensorData};
+use burn_tt::engine::*;
 use burn_tt::{
     attach, with_numerics, BlockArg, BlockMove, BoundedBias, BoundedKeys, BoundedSegment, BufferId,
-    ConvEpilogue, DenseRows, Elem, Engine, GroupedFilter, NormScale, Numerics, Tt, TtBackend,
-    TtDevice, TtError, WindowRows, Zeros,
+    ConvEpilogue, DenseRows, Elem, GroupedFilter, NormScale, Numerics, Tt, TtBackend, TtDevice,
+    TtError, WindowRows, Zeros,
 };
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::Fidelity;
@@ -67,25 +68,35 @@ fn routed(mode: Routed, block: usize, b: [usize; 2]) -> usize {
     }
 }
 
-impl Engine for Recorder {
+impl StagedOps for Recorder {
     fn matmul(&mut self, _: &[f32], _: &[f32], _: [usize; 3]) -> Result<Vec<f32>, TtError> {
         Err(TtError::Device("a product staged through the host".into()))
     }
+}
+
+impl EngineInfo for Recorder {
     fn supports_dram(&self) -> bool {
         true
     }
+
     fn supports_batched_layout(&self) -> bool {
         true
     }
+}
+
+impl BufferOps for Recorder {
     fn free(&mut self, id: BufferId) {
         self.note("free", id);
     }
+
     fn upload(&mut self, v: &[f32], r: usize, c: usize) -> Result<BufferId, TtError> {
         Ok(self.make("upload", (v.first(), r, c), [r, c])?.0)
     }
+
     fn upload_bf16(&mut self, v: &[u16], r: usize, c: usize) -> Result<BufferId, TtError> {
         Ok(self.make("upload_bf16", (v.first(), r, c), [r, c])?.0)
     }
+
     fn upload_bits(
         &mut self,
         v: &[u32],
@@ -95,27 +106,39 @@ impl Engine for Recorder {
     ) -> Result<BufferId, TtError> {
         Ok(self.make("upload_bits", (v.first(), r, c, elem), [r, c])?.0)
     }
+
     fn metadata(&mut self, v: &[u32], dims: [usize; 2], elem: Elem) -> Result<BufferId, TtError> {
         Ok(self.make("metadata", (v, dims, elem), dims)?.0)
     }
+
     fn zeros_dram(&mut self, dims: [usize; 2], elem: Elem, bf16: bool) -> Made {
         self.make("zeros_dram", (dims, elem, bf16), dims)
     }
+
     fn cast_float(&mut self, a: BufferId, bf16: bool) -> Made {
         self.make("cast_float", (a, bf16), self.dims[&a])
     }
+
     fn cast_block(&mut self, a: BlockArg, bf16: bool) -> Made {
         self.make("cast_block", (a, bf16), a.dims)
     }
+}
+
+impl PlacementOps for Recorder {
     fn cast_bfp(&mut self, a: BufferId, format: Option<BfpFormat>) -> Made {
         self.make("cast_bfp", (a, format), self.dims[&a])
     }
+}
+
+impl RowOps for Recorder {
     fn copy_blocks(&mut self, a: BufferId, moves: &[BlockMove], dims: [usize; 2]) -> Made {
         self.make("copy_blocks", (a, moves, dims), dims)
     }
+
     fn repack(&mut self, a: BufferId, sources: &[[usize; 2]], dims: [usize; 2]) -> Made {
         self.make("repack", (a, sources.len(), dims), dims)
     }
+
     fn repack_many(
         &mut self,
         a: &[BufferId],
@@ -124,17 +147,40 @@ impl Engine for Recorder {
     ) -> Made {
         self.make("repack_many", (a, sources.len(), dims), dims)
     }
+
     fn gather_rows(&mut self, a: &[BufferId], rows: &[(usize, usize)], cols: usize) -> Made {
         self.make("gather_rows", (a, rows, cols), [rows.len(), cols])
     }
+
     fn select_rows(&mut self, table: BufferId, ids: BufferId, block: usize) -> Made {
         let [r, c] = self.dims[&ids];
         let dims = [r * c * block, self.dims[&table][1]];
         self.make("select_rows", (table, ids, block), dims)
     }
+
+    fn slice_rows(&mut self, a: BufferId, first: usize, rows: usize) -> Made {
+        let dims = [rows, self.dims[&a][1]];
+        self.make("slice_rows", (a, first, rows), dims)
+    }
+
+    fn read_view(&mut self, a: BufferId, first: usize, rows: usize, cols: usize) -> Made {
+        self.make("read_view", (a, first, rows, cols), [rows, cols])
+    }
+
+    fn split_row(&mut self, a: BufferId, s: tt_kernels::tensor::RowSplit) -> Made {
+        self.make("split_row", (a, s), [s.rows, s.w])
+    }
+
+    fn fold_row(&mut self, a: BufferId, dims: [usize; 2], fill: u32) -> Made {
+        self.make("fold_row", (a, dims, fill), dims)
+    }
+}
+
+impl RowWriteOps for Recorder {
     fn scatter_rows(&mut self, t: BufferId, ids: BufferId, v: BufferId, column: bool) -> Made {
         self.make("scatter_rows", (t, ids, v, column), self.dims[&t])
     }
+
     fn scatter_rows_into(
         &mut self,
         t: BufferId,
@@ -146,22 +192,13 @@ impl Engine for Recorder {
         self.note("scatter_rows_into", (t, ids, v, column, repeats));
         Ok(())
     }
-    fn slice_rows(&mut self, a: BufferId, first: usize, rows: usize) -> Made {
-        let dims = [rows, self.dims[&a][1]];
-        self.make("slice_rows", (a, first, rows), dims)
-    }
-    fn read_view(&mut self, a: BufferId, first: usize, rows: usize, cols: usize) -> Made {
-        self.make("read_view", (a, first, rows, cols), [rows, cols])
-    }
-    fn split_row(&mut self, a: BufferId, s: tt_kernels::tensor::RowSplit) -> Made {
-        self.make("split_row", (a, s), [s.rows, s.w])
-    }
-    fn fold_row(&mut self, a: BufferId, dims: [usize; 2], fill: u32) -> Made {
-        self.make("fold_row", (a, dims, fill), dims)
-    }
+}
+
+impl EltwiseOps for Recorder {
     fn eltwise(&mut self, kind: u32, scalar: f32, a: BufferId, b: Option<BufferId>) -> Made {
         self.make("eltwise", (kind, scalar, a, b), self.dims[&a])
     }
+
     fn eltwise_op(
         &mut self,
         op: Eltwise,
@@ -171,6 +208,7 @@ impl Engine for Recorder {
     ) -> Made {
         self.make("eltwise_op", (op, a, b, c), self.dims[&a])
     }
+
     fn eltwise_blocks(
         &mut self,
         op: Eltwise,
@@ -180,6 +218,20 @@ impl Engine for Recorder {
     ) -> Made {
         self.make("eltwise_blocks", (op, a, b, c), a.dims)
     }
+
+    fn rope_blocks(
+        &mut self,
+        x: BlockArg,
+        cos: BlockArg,
+        sin: BlockArg,
+        head: usize,
+        bf16: bool,
+    ) -> Made {
+        self.make("rope_blocks", (x, cos, sin, head, bf16), x.dims)
+    }
+}
+
+impl ReduceOps for Recorder {
     fn reduce(
         &mut self,
         a: BufferId,
@@ -195,11 +247,62 @@ impl Engine for Recorder {
         };
         self.make("reduce", (a, op, axis, then, reorder), dims)
     }
+
+    fn sum_products(&mut self, w: BufferId, x: BufferId) -> Made {
+        let ([_, cols], [_, n]) = (self.dims[&w], self.dims[&x]);
+        let rows = if n == 1 { 1 } else { 32 * n };
+        self.make("sum_products", (w, x), [rows, cols])
+    }
+
+    fn softmax_rows(&mut self, x: BufferId, mask: BufferId, scale: f32) -> Made {
+        self.make("softmax_rows", (x, mask, scale), self.dims[&x])
+    }
+
+    fn softmax_short(&mut self, x: BufferId, scale: Option<f32>) -> Made {
+        self.make("softmax_short", (x, scale), self.dims[&x])
+    }
+
+    fn rms(&mut self, a: BufferId, eps: f32) -> Made {
+        self.make("rms", (a, eps), [self.dims[&a][0], 1])
+    }
+
+    fn rms_norm(&mut self, a: BufferId, gamma: Option<BufferId>, eps: f32) -> Made {
+        self.make("rms_norm", (a, gamma, eps), self.dims[&a])
+    }
+
+    fn rms_norm_grouped(
+        &mut self,
+        a: BufferId,
+        gamma: Option<BufferId>,
+        group: usize,
+        eps: f32,
+        bf16: bool,
+    ) -> Made {
+        let args = (a, gamma, group, eps, bf16);
+        self.make("rms_norm_grouped", args, self.dims[&a])
+    }
+
+    fn rms_norm_blocks(
+        &mut self,
+        src: BufferId,
+        rows: usize,
+        width: usize,
+        at: Vec<[usize; 2]>,
+        gamma: Option<BufferId>,
+        eps: f32,
+    ) -> Made {
+        let dims = [rows, at.len() * width];
+        self.make("rms_norm_blocks", (src, rows, width, at, gamma, eps), dims)
+    }
+}
+
+impl MatmulOps for Recorder {
     fn matmul_dram(&mut self, a: BufferId, at: bool, b: BufferId, bt: bool) -> Made {
         let ([ar, ac], [br, bc]) = (self.dims[&a], self.dims[&b]);
         let dims = [if at { ac } else { ar }, if bt { br } else { bc }];
         self.make("matmul_dram", (a, at, b, bt), dims)
     }
+
     fn matmul_dram_batched(
         &mut self,
         a: BufferId,
@@ -210,6 +313,7 @@ impl Engine for Recorder {
         let dims = [items.len() * mkn[0], mkn[2]];
         self.make("matmul_dram_batched", (a, b, items, mkn), dims)
     }
+
     fn matmul_dram_batched_layout(
         &mut self,
         a: BufferId,
@@ -229,6 +333,9 @@ impl Engine for Recorder {
             dims,
         )
     }
+}
+
+impl AttentionOps for Recorder {
     fn delta_rule(
         &mut self,
         x: [BufferId; 6],
@@ -240,6 +347,7 @@ impl Engine for Recorder {
         let state = self.dims[&x[0]];
         self.makes("delta_rule", (x, in_place, items, dims), &[out, state])
     }
+
     fn delta_blocks(
         &mut self,
         x: [BufferId; 8],
@@ -251,10 +359,12 @@ impl Engine for Recorder {
         let state = self.dims[&x[0]];
         self.makes("delta_blocks", (x, in_place, items, dims), &[out, state])
     }
+
     fn delta_blocks_raw(&mut self, x: [BufferId; 6], in_place: bool, dims: [usize; 4]) -> Made2 {
         let made = [self.dims[&x[3]], self.dims[&x[0]]];
         self.makes("delta_blocks_raw", (x, in_place, dims), &made)
     }
+
     fn attention_rows(
         &mut self,
         x: [BufferId; 4],
@@ -267,29 +377,7 @@ impl Engine for Recorder {
         let args = (x, items, place, dims, scale, sinks);
         self.make("attention_rows", args, place.out)
     }
-    fn attention_chosen(
-        &mut self,
-        x: [BufferId; 5],
-        shape: tt_kernels::chosen_attention::Shape,
-        t: usize,
-    ) -> Made {
-        let dims = [shape.kv * shape.per * t, shape.d];
-        self.make("attention_chosen", (x, shape, t), dims)
-    }
-    fn write_blocks(
-        &mut self,
-        x: [BufferId; 3],
-        heads: &[[usize; 2]],
-        d: usize,
-        into: bool,
-    ) -> Made {
-        self.make("write_blocks", (x, heads, d, into), self.dims[&x[0]])
-    }
-    fn take_blocks(&mut self, cache: BufferId, ids: BufferId, d: usize) -> Made {
-        let ([_, c], [r, n]) = (self.dims[&cache], self.dims[&ids]);
-        let dims = [c / 32 * r * n * (1024 / d), d];
-        self.make("take_blocks", (cache, ids, d), dims)
-    }
+
     fn attention_online(
         &mut self,
         x: [BufferId; 4],
@@ -301,6 +389,7 @@ impl Engine for Recorder {
         let out = [rows, dims[2]];
         self.make("attention_online", (x, chains, dims, scale), out)
     }
+
     fn attention_bounded(
         &mut self,
         q: BufferId,
@@ -313,6 +402,7 @@ impl Engine for Recorder {
         let args = (q, segments, chains, dims, scale);
         self.make("attention_bounded", args, out)
     }
+
     fn attention_partials(
         &mut self,
         x: [BufferId; 5],
@@ -328,6 +418,35 @@ impl Engine for Recorder {
         let args = (x, items, index, dims, layout, scale);
         self.make("attention_partials", args, out)
     }
+}
+
+impl CacheOps for Recorder {
+    fn attention_chosen(
+        &mut self,
+        x: [BufferId; 5],
+        shape: tt_kernels::chosen_attention::Shape,
+        t: usize,
+    ) -> Made {
+        let dims = [shape.kv * shape.per * t, shape.d];
+        self.make("attention_chosen", (x, shape, t), dims)
+    }
+
+    fn write_blocks(
+        &mut self,
+        x: [BufferId; 3],
+        heads: &[[usize; 2]],
+        d: usize,
+        into: bool,
+    ) -> Made {
+        self.make("write_blocks", (x, heads, d, into), self.dims[&x[0]])
+    }
+
+    fn take_blocks(&mut self, cache: BufferId, ids: BufferId, d: usize) -> Made {
+        let ([_, c], [r, n]) = (self.dims[&cache], self.dims[&ids]);
+        let dims = [c / 32 * r * n * (1024 / d), d];
+        self.make("take_blocks", (cache, ids, d), dims)
+    }
+
     fn causal_conv(
         &mut self,
         x: BufferId,
@@ -341,6 +460,7 @@ impl Engine for Recorder {
         let args = (x, cols, state, taps, dilation, epilogue);
         self.make("causal_conv", args, dims)
     }
+
     fn conv_carry(
         &mut self,
         x: BufferId,
@@ -350,6 +470,9 @@ impl Engine for Recorder {
     ) -> Made {
         self.make("conv_carry", (x, cols, state, index), self.dims[&state])
     }
+}
+
+impl TopKOps for Recorder {
     fn top_k_pick_normalize(
         &mut self,
         s: BufferId,
@@ -363,52 +486,15 @@ impl Engine for Recorder {
         let made = self.makes("top_k_pick_normalize", args, &[dims; 2])?;
         Ok([made[0], made[1]])
     }
-    fn sum_products(&mut self, w: BufferId, x: BufferId) -> Made {
-        let ([_, cols], [_, n]) = (self.dims[&w], self.dims[&x]);
-        let rows = if n == 1 { 1 } else { 32 * n };
-        self.make("sum_products", (w, x), [rows, cols])
-    }
-    fn softmax_rows(&mut self, x: BufferId, mask: BufferId, scale: f32) -> Made {
-        self.make("softmax_rows", (x, mask, scale), self.dims[&x])
-    }
-    fn softmax_short(&mut self, x: BufferId, scale: Option<f32>) -> Made {
-        self.make("softmax_short", (x, scale), self.dims[&x])
-    }
-    fn rms(&mut self, a: BufferId, eps: f32) -> Made {
-        self.make("rms", (a, eps), [self.dims[&a][0], 1])
-    }
-    fn rms_norm(&mut self, a: BufferId, gamma: Option<BufferId>, eps: f32) -> Made {
-        self.make("rms_norm", (a, gamma, eps), self.dims[&a])
-    }
-    fn rms_norm_grouped(
-        &mut self,
-        a: BufferId,
-        gamma: Option<BufferId>,
-        group: usize,
-        eps: f32,
-        bf16: bool,
-    ) -> Made {
-        let args = (a, gamma, group, eps, bf16);
-        self.make("rms_norm_grouped", args, self.dims[&a])
-    }
-    fn rms_norm_blocks(
-        &mut self,
-        src: BufferId,
-        rows: usize,
-        width: usize,
-        at: Vec<[usize; 2]>,
-        gamma: Option<BufferId>,
-        eps: f32,
-    ) -> Made {
-        let dims = [rows, at.len() * width];
-        self.make("rms_norm_blocks", (src, rows, width, at, gamma, eps), dims)
-    }
+
     fn top_k_ids(&mut self, a: BufferId, k: usize) -> Made {
         self.make("top_k_ids", (a, k), [self.dims[&a][0], k])
     }
+
     fn top_k_pairs(&mut self, a: BufferId, of_pairs: bool) -> Made {
         self.make("top_k_pairs", (a, of_pairs), [self.dims[&a][0], 32])
     }
+
     fn top_k_candidates(&mut self, a: BufferId) -> Made {
         let [rows, cols] = self.dims[&a];
         let runs = tt_kernels::sfpu::candidates::runs(
@@ -417,12 +503,17 @@ impl Engine for Recorder {
         );
         self.make("top_k_candidates", a, [rows, 64 * runs])
     }
+
     fn leave_out(&mut self, a: BufferId, limits: BufferId, k: usize) -> Made {
         self.make("leave_out", (a, limits, k), self.dims[&a])
     }
+
     fn wide_top_k_ids(&mut self, a: BufferId, limits: BufferId, k: usize) -> Made {
         self.make("wide_top_k_ids", (a, limits, k), [self.dims[&a][0], k])
     }
+}
+
+impl MoeOps for Recorder {
     fn matmul_routed(
         &mut self,
         a: BufferId,
@@ -440,6 +531,7 @@ impl Engine for Recorder {
         let args = (a, b, ids, row, k, block, mode, fidelity);
         self.make("matmul_routed", args, [self.dims[&a][0], n])
     }
+
     fn matmul_routed_many(
         &mut self,
         a: BufferId,
@@ -458,6 +550,7 @@ impl Engine for Recorder {
         let args = (a, bs, ids, row, k, block, mode, fidelity);
         self.makes("matmul_routed_many", args, &dims)
     }
+
     fn matmul_grouped(
         &mut self,
         a: BufferId,
@@ -472,6 +565,7 @@ impl Engine for Recorder {
         let args = (a, b, pid, block, mode, fidelity, skip);
         self.make("matmul_grouped", args, dims)
     }
+
     fn matmul_grouped_dense(
         &mut self,
         a: BufferId,
@@ -486,14 +580,17 @@ impl Engine for Recorder {
         let args = (a, b, pid, block, mode, fidelity, skip);
         self.make("matmul_grouped_dense", args, dense(self.dims[&a][0], n))
     }
+
     fn select_dense(&mut self, slots: BufferId, table: [usize; 2], ids: BufferId) -> Made {
         let dims = [self.dims[&ids][1], table[1]];
         self.make("select_dense", (slots, table, ids), dims)
     }
+
     fn combine_dense(&mut self, slots: BufferId, table: [usize; 2], picks: BufferId) -> Made {
         let dims = [self.dims[&picks][0], table[1]];
         self.make("combine_dense", (slots, table, picks), dims)
     }
+
     fn moe_grouped_fused(
         &mut self,
         x: BufferId,
@@ -515,6 +612,7 @@ impl Engine for Recorder {
         );
         self.make("moe_grouped_fused", args, dims)
     }
+
     fn hyper_write_norm(
         &mut self,
         x: BufferId,
@@ -527,6 +625,7 @@ impl Engine for Recorder {
         let dims = [self.dims[&x]; 2];
         self.makes("hyper_write_norm", (x, y, w, scale, streams, eps), &dims)
     }
+
     fn hyper_read_mix(
         &mut self,
         m: BufferId,
@@ -538,31 +637,26 @@ impl Engine for Recorder {
         let dims = [self.dims[&m][0], self.dims[&xn][1] / streams];
         self.make("hyper_read_mix", (m, w, xn, streams, fidelity), dims)
     }
+
     fn sum_norm_add(&mut self, ids: &[BufferId], eps: [f32; 2], then: Option<Elem>) -> Made2 {
         let dims = vec![self.dims[&ids[2]]; 1 + usize::from(then.is_some())];
         self.makes("sum_norm_add", (ids, eps, then), &dims)
     }
+
     fn grouped_filter(&mut self, ids: &[BufferId], shape: GroupedFilter) -> Made {
         let dims = self.dims[ids.last().expect("a part")];
         self.make("grouped_filter", (ids, shape), dims)
     }
+
     fn route_pages(&mut self, ids: BufferId, experts: usize, zeros: Zeros) -> Made2 {
         let picks @ [t, k] = self.dims[&ids];
         let pages = (t * k).div_ceil(32) + experts;
         let dims = [[pages, 1], [1, 32 * pages], [1, 32 * pages], picks];
         self.makes("route_pages", (ids, experts, zeros), &dims)
     }
-    fn rope_blocks(
-        &mut self,
-        x: BlockArg,
-        cos: BlockArg,
-        sin: BlockArg,
-        head: usize,
-        bf16: bool,
-    ) -> Made {
-        self.make("rope_blocks", (x, cos, sin, head, bf16), x.dims)
-    }
 }
+
+burn_tt::engine_defaults!(Recorder: CaptureOps, ProbeOps, ProfileOps, ReplayOps, RoundedOps, StateOps);
 
 /// A float tensor whose first value tells it from the case's others.
 fn real<B: Backend<Device = TtDevice>, const D: usize>(

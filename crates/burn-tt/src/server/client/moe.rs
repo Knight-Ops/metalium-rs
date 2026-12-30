@@ -9,7 +9,7 @@ use tt_kernels::tensor::Elem;
 
 /// A routed product on the device, without waiting: `a` (`[t, K]` or `[t, k block 32]`, `t` at
 /// most 32) against the blocks of `b` that rows `row..row + t` of `ids` name, their first `k`,
-/// row `i` of the result row `i` of `a`'s (`Engine::matmul_routed`).
+/// row `i` of the result row `i` of `a`'s (`MoeOps::matmul_routed`).
 pub(crate) fn matmul_routed(
     device: TtDevice,
     a: BufferId,
@@ -45,7 +45,7 @@ pub(crate) fn matmul_routed(
     )
 }
 
-/// A chunk's route table on the device, without waiting (`Engine::route_pages`): four results.
+/// A chunk's route table on the device, without waiting (`MoeOps::route_pages`): four results.
 pub(crate) fn route_pages(
     device: TtDevice,
     ids: BufferId,
@@ -71,7 +71,7 @@ pub(crate) fn route_pages(
 }
 
 /// Each card's partial `a` summed over the cards on the device, without waiting
-/// (`Engine::sum_cards`).
+/// (`PlacementOps::sum_cards`).
 pub(crate) fn sum_cards(device: TtDevice, a: BufferId) -> (BufferId, [usize; 2]) {
     submit(
         "sum_cards",
@@ -82,7 +82,7 @@ pub(crate) fn sum_cards(device: TtDevice, a: BufferId) -> (BufferId, [usize; 2])
     )
 }
 
-/// A grouped product on the device, without waiting (`Engine::matmul_grouped`): `a`
+/// A grouped product on the device, without waiting (`MoeOps::matmul_grouped`): `a`
 /// (`[pages 32, K]`) page by page against the blocks of `b` that `pid` (`[pages, 1]`) names,
 /// pages naming `skip` or past it read nothing.
 pub(crate) fn matmul_grouped(
@@ -121,7 +121,7 @@ pub(crate) fn matmul_grouped(
 }
 
 /// [`matmul_grouped`] with its result's rows laid dense, without waiting
-/// (`Engine::matmul_grouped_dense`): the slots, `[pages 32 32, ceil(N / 1024) 32]`.
+/// (`MoeOps::matmul_grouped_dense`): the slots, `[pages 32 32, ceil(N / 1024) 32]`.
 pub(crate) fn matmul_grouped_dense(
     device: TtDevice,
     a: BufferId,
@@ -158,7 +158,7 @@ pub(crate) fn matmul_grouped_dense(
 }
 
 /// Fused L1-resident grouped MoE expert-page stage, without waiting
-/// (`Engine::moe_grouped_fused`): the slots, `[pages 32 32, ceil(H / 1024) 32]`.
+/// (`MoeOps::moe_grouped_fused`): the slots, `[pages 32 32, ceil(H / 1024) 32]`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn moe_grouped_fused(
     device: TtDevice,
@@ -201,7 +201,7 @@ pub(crate) fn moe_grouped_fused(
     )
 }
 
-/// Fused L1-resident hyper-connection write + grouped RMSNorm (`Engine::hyper_write_norm`).
+/// Fused L1-resident hyper-connection write + grouped RMSNorm (`MoeOps::hyper_write_norm`).
 pub(crate) fn hyper_write_norm(
     device: TtDevice,
     x: BufferId,
@@ -223,7 +223,7 @@ pub(crate) fn hyper_write_norm(
     )
 }
 
-/// What lies between two products of a stream with sandwich norms (`Engine::sum_norm_add`), without
+/// What lies between two products of a stream with sandwich norms (`MoeOps::sum_norm_add`), without
 /// waiting: the stream `dims`, and with `then` its norm.
 pub(crate) fn sum_norm_add(
     device: TtDevice,
@@ -244,7 +244,7 @@ pub(crate) fn sum_norm_add(
     )
 }
 
-/// A filter of two taps over blocks of rows (`Engine::grouped_filter`), without waiting: `dims`.
+/// A filter of two taps over blocks of rows (`MoeOps::grouped_filter`), without waiting: `dims`.
 pub(crate) fn grouped_filter(
     device: TtDevice,
     ids: Vec<BufferId>,
@@ -263,7 +263,7 @@ pub(crate) fn grouped_filter(
     )
 }
 
-/// Fused L1-resident hyper-connection read mix (`Engine::hyper_read_mix`).
+/// Fused L1-resident hyper-connection read mix (`MoeOps::hyper_read_mix`).
 pub(crate) fn hyper_read_mix(
     device: TtDevice,
     m_low: BufferId,
@@ -288,7 +288,7 @@ pub(crate) fn hyper_read_mix(
 }
 
 /// Rows of the `table`-shaped product whose dense rows are `slots`, chosen by `indices` (a
-/// resident `[1, n]` I32 buffer), without waiting (`Engine::select_dense`): `[n, cols]`.
+/// resident `[1, n]` I32 buffer), without waiting (`MoeOps::select_dense`): `[n, cols]`.
 pub(crate) fn select_dense(
     device: TtDevice,
     slots: BufferId,
@@ -307,7 +307,7 @@ pub(crate) fn select_dense(
 
 /// The sum, in pick order from the first, of the rows of the `table`-shaped product whose dense
 /// rows are `slots` that `picks` (a resident `[t, k]` I32 buffer) names, without waiting
-/// (`Engine::combine_dense`): `[t, cols]`.
+/// (`MoeOps::combine_dense`): `[t, cols]`.
 pub(crate) fn combine_dense(
     device: TtDevice,
     slots: BufferId,
@@ -325,7 +325,7 @@ pub(crate) fn combine_dense(
 }
 
 /// Routed products of `a` against `bs` as one joined op on the device, without waiting
-/// (`Engine::matmul_routed_many`): a result each, as [`matmul_routed`]'s.
+/// (`MoeOps::matmul_routed_many`): a result each, as [`matmul_routed`]'s.
 pub(crate) fn matmul_routed_many(
     device: TtDevice,
     a: BufferId,

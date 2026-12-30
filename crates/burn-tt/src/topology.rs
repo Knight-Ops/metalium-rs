@@ -1,12 +1,12 @@
 //! Which cards a Burn device computes on, chosen in one place.
 //!
-//! Training code attaches one [`TtDevice`] and never learns how many chips are
+//! Training code attaches one [`TtDevice`](crate::TtDevice) and never learns how many chips are
 //! behind it: both engines implement [`crate::Engine`]. So switching between one
 //! card and several -- to benchmark a single card, say -- is this one call, or
 //! the `TT_TOPOLOGY` environment variable through [`Topology::from_env`].
 //!
 //! What each gives today:
-//! * [`Topology::Single`]: one card, tensors resident in its GDDR (Phase 9),
+//! * [`Topology::Single`]: one card, tensors resident in its GDDR,
 //!   every supported op on the device, on one Tensix tile or many
 //!   ([`TileChoice`]; `TT_TILES` through [`tiles_from_env`]).
 //! * [`Topology::Cards`]: matmuls split along `N` across the cabled cards over
@@ -16,7 +16,7 @@
 use crate::error::TtError;
 use crate::TileChoice;
 
-/// The cards behind one [`TtDevice`].
+/// The cards behind one [`TtDevice`](crate::TtDevice).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Topology {
     /// `/dev/tenstorrent/{card}`, computing on `tile`.
@@ -67,7 +67,7 @@ impl Topology {
     /// From `TT_TOPOLOGY`: a comma-separated card list, `"0"` or `"0,1"`; one
     /// card is [`Topology::Single`]. `None` when unset.
     pub fn from_env() -> Option<Result<Self, TtError>> {
-        let v = std::env::var("TT_TOPOLOGY").ok()?;
+        let v = crate::config::env("TT_TOPOLOGY")?;
         Some(Self::parse(&v))
     }
 
@@ -288,7 +288,7 @@ impl std::fmt::Display for LayoutSpec {
 /// From `TT_TILES`: how many Tensix tiles one card computes on, a count or
 /// `"all"` ([`parse_tiles`]). `None` when unset.
 pub fn tiles_from_env() -> Option<Result<TileChoice, TtError>> {
-    let v = std::env::var("TT_TILES").ok()?;
+    let v = crate::config::env("TT_TILES")?;
     Some(parse_tiles(&v))
 }
 

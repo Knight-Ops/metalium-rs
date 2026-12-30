@@ -1,11 +1,13 @@
 //! What the ops of an [`Engine`] take and return beside buffers.
 
+#[cfg(doc)]
+use crate::server::engine::{EltwiseOps, TopKOps};
 use crate::server::BufferId;
 #[cfg(doc)]
 use crate::server::Engine;
 use tt_kernels::tensor::Elem;
 
-/// What [`Engine::pow`] raises to: a buffer of the base's shape, a scalar, or
+/// What [`EltwiseOps::pow`] raises to: a buffer of the base's shape, a scalar, or
 /// an `I32` buffer.
 #[derive(Copy, Clone, Debug)]
 pub enum PowArg {
@@ -91,13 +93,13 @@ pub struct TraceRun {
     pub read: std::time::Duration,
 }
 
-/// What [`Engine::sort_planes`] made: each buffer with its `[rows, cols]`.
+/// What [`TopKOps::sort_planes`] made: each buffer with its `[rows, cols]`.
 pub struct SortedBuffers {
     pub keys: (BufferId, [usize; 2]),
     pub indices: Option<(BufferId, [usize; 2])>,
 }
 
-/// A block of a resident buffer, as [`Engine::eltwise_blocks`] reads it: the
+/// A block of a resident buffer, as [`EltwiseOps::eltwise_blocks`] reads it: the
 /// `dims` elements whose top-left is `at` (a tile boundary; ragged only at
 /// the buffer's own edge).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -133,7 +135,7 @@ pub fn one_card_unused(zeros: Zeros) -> tt_kernels::route::Unused {
     }
 }
 
-/// What a grouped filter is besides its tensors (`Engine::grouped_filter`).
+/// What a grouped filter is besides its tensors (`MoeOps::grouped_filter`).
 #[derive(Clone, Copy, Debug)]
 pub struct GroupedFilter {
     /// The first column of each tap's projected coefficients.

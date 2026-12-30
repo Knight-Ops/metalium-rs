@@ -271,9 +271,8 @@ impl From<SessionError> for TtError {
 }
 
 /// A card's refusal inside a mesh, its text led by `at`: a capture refused for program room stays
-/// typed, so `TracedInference` takes it again on every card as it does on one (on two cards the
-/// refusal came as text, and Qwen4's `Step(4096)` failed instead of being taken again,
-/// 2026-12-16); anything else is the device's text.
+/// typed, so `TracedInference` takes it again on every card as it does on one (as text it would
+/// fail a capture that only had to be taken again); anything else is the device's text.
 fn on_card(at: String, error: TensorError) -> TtError {
     use tt_kernels::trace::TraceError;
     match error {

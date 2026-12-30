@@ -32,8 +32,8 @@ impl DramBuffers {
         )
     }
 
-    /// [`DramBuffers::matmul`] with a result of `out` (F32, or BF16: `Session::matmul_dram_as`,
-    /// roadmap W1). A BF16 result the session has no schedule for (`K` blocked through the
+    /// [`DramBuffers::matmul`] with a result of `out` (F32, or BF16: `Session::matmul_dram_as`).
+    /// A BF16 result the session has no schedule for (`K` blocked through the
     /// result) is the F32 product narrowed, which it is bit for bit.
     #[allow(clippy::too_many_arguments)]
     pub fn matmul_as<T: tt_device::Transport>(

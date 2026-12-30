@@ -94,7 +94,7 @@ pub(crate) fn rows_add(
     )
 }
 
-/// A copy of `t` with rows of `value` written over it (`Engine::assign_rows`),
+/// A copy of `t` with rows of `value` written over it (`RowWriteOps::assign_rows`),
 /// without waiting: `dims` is `t`'s.
 pub(crate) fn assign_rows(
     device: TtDevice,
@@ -113,7 +113,7 @@ pub(crate) fn assign_rows(
 }
 
 /// A copy of `table` with `values`' row `i` at its row `indices[i]`
-/// (`Engine::scatter_rows`), the indices a resident I32 buffer, `[1, n]` or
+/// (`RowWriteOps::scatter_rows`), the indices a resident I32 buffer, `[1, n]` or
 /// (`column`) `[n, 1]`, without waiting: `dims` is `table`'s.
 pub(crate) fn scatter_rows(
     device: TtDevice,
