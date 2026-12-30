@@ -1,73 +1,82 @@
-// The data mover, shared by RISCV B's image (`bin/dm_b.rs`) and RISCV NC's
-// (`bin/dm_nc.rs`): each binary defines `M`, its `tt_isa::dm::Mover` -- the
-// mailbox, list ring, scratch and trace chunk it uses -- and includes this.
-// Protocol and layout are `tt_isa::dm`, which the host shares.
+//! The data mover, shared by RISCV B's image (`bin/dm_b.rs`) and RISCV NC's
+//! (`bin/dm_nc.rs`). Each binary takes this in as its module `mover` and defines what it reads of the
+//! binary: `M`, the `tt_isa::dm::Mover` it is -- the mailbox, list ring, scratch and trace chunk it
+//! uses -- and `GATHER_PROBE`. Protocol and layout are `tt_isa::dm`, which the host shares.
+//!
+//! Each file of `mover/` holds one part. rustc lays functions out by mangled name, module path first,
+//! so a file's or a function's name decides where its code lands, and with it the movers' speed
+//! (silicon-operating-notes, "RISCV B's code placement"): time a rename as any other change.
 
+#[path = "mover/barrier.rs"]
+mod barrier;
+#[path = "mover/barrier_stamps.rs"]
+mod barrier_stamps;
+#[path = "mover/exec.rs"]
+mod exec;
+#[path = "mover/list.rs"]
+mod list;
+#[path = "mover/nc_log.rs"]
+mod nc_log;
+#[path = "mover/op_kinds.rs"]
+mod op_kinds;
+#[path = "mover/prefetch.rs"]
+mod prefetch;
+#[path = "mover/reads.rs"]
+mod reads;
+#[path = "mover/records.rs"]
+mod records;
+#[path = "mover/replay.rs"]
+mod replay;
+#[path = "mover/roles.rs"]
+mod roles;
+#[path = "mover/stamps.rs"]
+mod stamps;
+#[path = "mover/tiles.rs"]
+mod tiles;
+#[path = "mover/totals.rs"]
+mod totals;
+#[path = "mover/writes.rs"]
+mod writes;
+
+use crate::M;
+use barrier::{settle_end, LAST_RELEASE, NC_SEQ, PENDING, SPLIT, SPLIT_BUILT};
+use barrier_stamps::METER;
+use list::{run_entries, run_list, run_list_at};
+use nc_log::{nc_pair_done, nc_shared_taken, nc_take_pair};
+use prefetch::{empty_pump, finish_prefetch, prefetch_cap, AHEAD, OUTER, PUMP_ERROR, READ_TXN};
+use reads::READ_TABLE;
+use replay::call;
+use roles::LAUNCHED;
+use stamps::{
+    in_window, trace_mode, IN_CALL, READ_MARKED, STAMPS, TRACE_BARRIERS, TRACE_DEPTH, TRACE_WINDOW,
+};
+use totals::{nc_waited, publish_stalls};
 use tt_firmware::{l1_read32, l1_write32, mailbox_word, noc, publish};
-use tt_isa::dm::{self, op, record, Descriptor, Entry, Transform};
-use tt_isa::mailbox::role::Mailbox;
-use tt_isa::mailbox::{offset, status};
-use tt_isa::noc::niu::{Command, DramMove, Niu, TxnId};
+use tt_isa::dm::{self, op, Descriptor};
+use tt_isa::mailbox::offset;
+use tt_isa::noc::niu::{Niu, TxnId};
+use writes::{run, Writes, WRITES};
 
-// Each file holds one part of the mover. They are included, not modules, so every item is in the binary's
-// root and the `use`s above serve all of them: rustc lays functions out by mangled name, module path
-// first, so a module would move the code, and with it the movers' speed (silicon-operating-notes, "RISCV
-// B's code placement"). A name also holds the number of its `impl` in the crate, so a file with methods
-// of its own (`reads`, `barrier_stamps`) comes before those that derive traits.
-include!("mover/prefetch.rs");
-include!("mover/reads.rs");
-include!("mover/tiles.rs");
-include!("mover/roles.rs");
-include!("mover/op_kinds.rs");
-include!("mover/stamps.rs");
-include!("mover/barrier_stamps.rs");
-include!("mover/writes.rs");
-include!("mover/barrier.rs");
-include!("mover/totals.rs");
-include!("mover/nc_log.rs");
-include!("mover/exec.rs");
-include!("mover/list.rs");
-include!("mover/records.rs");
-include!("mover/replay.rs");
-
-const TXN: TxnId = match TxnId::new(if IS_NC { dm::TXN_NC } else { dm::TXN_B }) {
-    Some(t) => t,
-    None => panic!(),
-};
+const TXN: TxnId = noc::txn(if IS_NC { dm::TXN_NC } else { dm::TXN_B });
 /// The barrier's own requests, apart from the moves'.
-const BARRIER_TXN: TxnId = match TxnId::new(3) {
-    Some(t) => t,
-    None => panic!(),
-};
+const BARRIER_TXN: TxnId = noc::txn(3);
 /// A barrier release's multicasts: never waited on by ID (`noc::issue_multicast`).
-const RELEASE_TXN: TxnId = match TxnId::new(5) {
-    Some(t) => t,
-    None => panic!(),
-};
+const RELEASE_TXN: TxnId = noc::txn(5);
 /// RISCV B's prefetch reads (`record::GATHER_PREFETCH`): drained only by a `WAIT` with
 /// `dm::WAIT_PREFETCH`, and before a list is reported done.
-const PREFETCH_TXN: TxnId = match TxnId::new(dm::TXN_PREFETCH) {
-    Some(t) => t,
-    None => panic!(),
-};
+const PREFETCH_TXN: TxnId = noc::txn(dm::TXN_PREFETCH);
 
 /// RISCV B's trace fetches read ahead ([`fetch_ahead`]): drained only by B, before it runs the
 /// chunk they bring and at a list's end.
-const FETCH_TXN: TxnId = match TxnId::new(dm::TXN_FETCH) {
-    Some(t) => t,
-    None => panic!(),
-};
+const FETCH_TXN: TxnId = noc::txn(dm::TXN_FETCH);
 
 /// This mover's credits ([`credit`]): apart from its moves', so the wait for a credit's response
 /// is for the credit alone, and from the other mover's, since an ID's count is the tile's NIU's.
-const CREDIT_TXN: TxnId = match TxnId::new(if IS_NC {
+const CREDIT_TXN: TxnId = noc::txn(if IS_NC {
     dm::TXN_CREDIT_NC
 } else {
     dm::TXN_CREDIT_B
-}) {
-    Some(t) => t,
-    None => panic!(),
-};
+});
 
 fn rd(addr: u64) -> u32 {
     // SAFETY: every address used is an aligned word of the mover's mailbox, its
@@ -106,18 +115,20 @@ fn list_settings() {
     if !IS_NC {
         // Nothing is in flight on it: the last list's end drained it.
         noc::set_cap(PREFETCH_TXN, prefetch_cap());
-        // SAFETY: one core, no interrupts; no barrier is pending between lists.
-        unsafe { SPLIT = SPLIT_BUILT && rd(M.at(dm::SPLIT_BARRIERS)) == 1 };
+        // No barrier is pending between lists.
+        SPLIT.set(SPLIT_BUILT && rd(M.at(dm::SPLIT_BARRIERS)) == 1);
         return;
     }
     let mode = rd(M.at(dm::WRITE_NOC));
-    let w = writes();
-    w.niu = if mode == dm::write_noc::NOC1 {
-        Niu::Noc1
-    } else {
-        Niu::Noc0
-    };
-    w.alternate = mode == dm::write_noc::ALTERNATE;
+    WRITES.set(Writes {
+        niu: if mode == dm::write_noc::NOC1 {
+            Niu::Noc1
+        } else {
+            Niu::Noc0
+        },
+        alternate: mode == dm::write_noc::ALTERNATE,
+        ..WRITES.get()
+    });
 }
 
 /// The tile counter's low word, which ttsim models (divergence row 54). The
@@ -138,14 +149,14 @@ pub extern "Rust" fn firmware_main() -> ! {
     wr(M.at(dm::CAPS), CAPS);
     let me = (rd(M.at(dm::MY_X)) as u8, rd(M.at(dm::MY_Y)) as u8);
     // Local data RAM is not zeroed on the simulator (divergence row 25).
-    *launched() = 0;
-    *last_release() = (0, 0);
+    LAUNCHED.set(0);
+    LAST_RELEASE.set((0, 0));
     if IS_NC {
-        *writes() = Writes {
+        WRITES.set(Writes {
             niu: Niu::Noc0,
             alternate: false,
             me1: noc::me(Niu::Noc1),
-        };
+        });
     }
     let usable = rd(M.at(dm::USABLE));
     let mut beat: u32 = 0;
@@ -153,37 +164,24 @@ pub extern "Rust" fn firmware_main() -> ! {
     // Nothing is in flight yet: the prefetch ID's cap, once (`set_cap` resets its room).
     noc::set_cap(PREFETCH_TXN, dm::TILE_IN_FLIGHT_CAP);
     noc::set_cap(FETCH_TXN, dm::TILE_IN_FLIGHT_CAP);
-    // SAFETY: as `pump_slot`.
-    unsafe {
-        AHEAD = None;
-        OUTER = None;
-        METER = false;
-    }
+    AHEAD.set(None);
+    OUTER.set(None);
+    METER.set(false);
     if SPLIT_BUILT {
-        // SAFETY: as above.
-        unsafe {
-            SPLIT = false;
-            PENDING = None;
-            NC_SEQ = 0;
-        }
+        SPLIT.set(false);
+        PENDING.set(None);
+        NC_SEQ.set(0);
     }
-    set_read_txn(TXN);
-    // SAFETY: as `pump_slot`; before the first list.
-    unsafe { READ_TABLE = dm::ReadTable::new(usable) };
-    empty_pump_slot();
-    // SAFETY: as `pump_slot`.
-    unsafe {
-        PUMP_ERROR = 0;
-        READ_MARKED = noc::read_bytes();
-    }
+    READ_TXN.set(TXN);
+    READ_TABLE.set(dm::ReadTable::new(usable));
+    empty_pump();
+    PUMP_ERROR.set(0);
+    READ_MARKED.set(noc::read_bytes());
     if STAMPS {
-        // SAFETY: as `pump_slot`; before the first list.
-        unsafe {
-            TRACE_DEPTH = 0;
-            TRACE_BARRIERS = 0;
-            TRACE_WINDOW = (0, 0);
-            IN_CALL = false;
-        }
+        TRACE_DEPTH.set(0);
+        TRACE_BARRIERS.set(0);
+        TRACE_WINDOW.set((0, 0));
+        IN_CALL.set(false);
     }
     let mut stalls = noc::stalls();
     loop {

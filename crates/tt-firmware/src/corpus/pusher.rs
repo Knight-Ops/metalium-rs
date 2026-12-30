@@ -129,6 +129,7 @@ where
                     word = val;
                 }
             }
+            // SAFETY: as the load above; a patched word is one the host encoded (`mailbox::params`).
             unsafe { push_word::<Riscv, Thread>(word) }
             i += 1;
             // Flow control for the simulator (`mailbox::PUSH_WINDOW`): silicon

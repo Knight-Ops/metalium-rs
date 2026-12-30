@@ -45,9 +45,14 @@ pub extern "Rust" fn firmware_main() -> ! {
     //
     // SAFETY: fixed, aligned mailbox locations written by the host before this
     // core left reset.
-    let (a, b) = unsafe { (l1_read32(mailbox::OPERAND_A), l1_read32(mailbox::OPERAND_B)) };
-    let thread = unsafe { l1_read32(mailbox::THREAD_INDEX) };
-    let fmt = unsafe { l1_read32(mailbox::DST_ACCESS_FMT) };
+    let (a, b, thread, fmt) = unsafe {
+        (
+            l1_read32(mailbox::OPERAND_A),
+            l1_read32(mailbox::OPERAND_B),
+            l1_read32(mailbox::THREAD_INDEX),
+            l1_read32(mailbox::DST_ACCESS_FMT),
+        )
+    };
     // The core this image runs on is a build-time fact (see `Riscv`/`Thread`
     // above), so the mailbox word is a cross-check, not the source of truth: if the
     // host started this image on a different core than it thinks, the Dst mapping

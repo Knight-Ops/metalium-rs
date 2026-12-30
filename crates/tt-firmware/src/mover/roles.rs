@@ -1,20 +1,23 @@
-// The kernels of the tile's three roles: launched, awaited, and their batch tables logged.
+//! The kernels of the tile's three roles: launched, awaited, and their batch tables logged.
+
+use super::prefetch::{pump, PUMP_TURN};
+use super::stamps::{in_window, trace, trace_mode, STAMPS};
+use super::{rd, wr};
+use tt_firmware::{publish, LocalCell};
+use tt_isa::dm;
+use tt_isa::mailbox::role::Mailbox;
+use tt_isa::mailbox::status;
 
 /// The generation this mover last posted to the roles (`launch`), which a
 /// `KERNEL_WAIT` must name. In local data RAM; zeroed at start (no
 /// generation is 0).
 #[link_section = ".local"]
-static mut LAUNCHED: u32 = 0;
-
-fn launched() -> &'static mut u32 {
-    // SAFETY: one core, no interrupts, no reference outlives its use.
-    unsafe { &mut *core::ptr::addr_of_mut!(LAUNCHED) }
-}
+pub(super) static LAUNCHED: LocalCell<u32> = LocalCell::new(0);
 
 /// Post `generation` to the three resident roles and wait for each to
 /// acknowledge it (`dm::op::KERNEL`): [`launch`] then [`await_roles`].
 #[inline(never)]
-fn kernel(generation: u32, programs: [(u32, u32); 3]) -> Result<(), u32> {
+pub(super) fn kernel(generation: u32, programs: [(u32, u32); 3]) -> Result<(), u32> {
     launch(generation, programs);
     await_roles(generation)
 }
@@ -24,7 +27,7 @@ fn kernel(generation: u32, programs: [(u32, u32); 3]) -> Result<(), u32> {
 /// and descriptors were staged by the host; everything this list moved
 /// before is already in L1.
 #[inline(never)]
-fn launch(generation: u32, programs: [(u32, u32); 3]) {
+pub(super) fn launch(generation: u32, programs: [(u32, u32); 3]) {
     // Each role's resident program first, if named (checked by
     // `Entry::decode`), so the generation that starts the run finds it.
     for (t, (at, len)) in programs.into_iter().enumerate() {
@@ -39,7 +42,7 @@ fn launch(generation: u32, programs: [(u32, u32); 3]) {
         wr(Mailbox::of(t).generation(), generation);
     }
     publish();
-    *launched() = generation;
+    LAUNCHED.set(generation);
     let traced = trace_mode() != 0 && in_window();
     trace(traced, tt_isa::mailbox::trace::KICK, generation);
 }
@@ -53,8 +56,8 @@ fn launch(generation: u32, programs: [(u32, u32); 3]) {
 /// invalidate this core's L0 data cache (`MemoryOrdering.md:59`): every poll
 /// goes through a fence.
 #[inline(never)]
-fn await_roles(generation: u32) -> Result<(), u32> {
-    if generation != *launched() {
+pub(super) fn await_roles(generation: u32) -> Result<(), u32> {
+    if generation != LAUNCHED.get() {
         return Err(dm::error::GENERATION);
     }
     for t in 0..3 {
@@ -118,13 +121,12 @@ fn stamp_batches() {
         return;
     }
     let n = n0.min(n2).min(BATCH_TIMES_MAX);
-    let header = n
-        | if n0.max(n2) > BATCH_TIMES_MAX {
+    let header =
+        n | if n0.max(n2) > BATCH_TIMES_MAX {
             ev::BATCH_TRUNCATED
         } else {
             0
-        }
-        | if n0 != n2 { ev::BATCH_MISMATCHED } else { 0 };
+        } | if n0 != n2 { ev::BATCH_MISMATCHED } else { 0 };
     // The host zeroes the used count when it reads the log; this core's reads of it go through a
     // fence (above), past whatever its L0 cache held.
     let used = rd(dm::BATCH_LOG);

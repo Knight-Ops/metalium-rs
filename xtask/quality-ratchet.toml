@@ -46,12 +46,12 @@ undocumented_unsafe = 0
 unwraps = 0
 
 [crates.tt-firmware]
-clippy_allows = 1
+clippy_allows = 0
 env_reads = 4
 expects = 0
-many_arguments = 9
+many_arguments = 8
 panics = 0
-undocumented_unsafe = 53
+undocumented_unsafe = 0
 unwraps = 2
 
 [crates.tt-firmware-images]

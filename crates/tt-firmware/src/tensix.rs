@@ -45,12 +45,8 @@ where
     Th: TensixThread,
     C: PushesTo<Th>,
 {
-    unsafe {
-        core::ptr::write_volatile(
-            <C as PushesTo<Th>>::INSTRN_BUF as *mut u32,
-            instruction.word(),
-        )
-    }
+    // SAFETY: as this function's own contract, an `Instruction` being a valid encoding.
+    unsafe { push_word::<C, Th>(instruction.word()) }
 }
 
 /// Push a raw instruction word.
@@ -69,6 +65,8 @@ where
     Th: TensixThread,
     C: PushesTo<Th>,
 {
+    // SAFETY: the instruction buffer of a thread this core may push to, which `PushesTo` says; what the
+    // instruction needs is the caller's to guarantee.
     unsafe { core::ptr::write_volatile(<C as PushesTo<Th>>::INSTRN_BUF as *mut u32, word) }
 }
 
@@ -160,5 +158,6 @@ pub fn load_mop_config(words: &[u32; 9]) {
 /// [`wait_for_coprocessor`].
 #[inline]
 pub unsafe fn read_dst32(address: u64) -> u32 {
+    // SAFETY: the caller guarantees an address inside the `Dst` mapping, and that nothing still writes it.
     unsafe { core::ptr::read_volatile(address as *const u32) }
 }

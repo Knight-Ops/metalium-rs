@@ -1,8 +1,26 @@
-// A list of entries, run in order: the host's and a trace's chunks, their loops and what a dead batch
-// skips.
+//! A list of entries, run in order: the host's and a trace's chunks, their loops and what a dead batch
+//! skips.
+
+use super::barrier::{before_entry, is_pending};
+use super::exec::{exec, IS_CALL};
+use super::nc_log::{nc_entry_noted, nc_log_begin, nc_log_end};
+use super::op_kinds::{loop_forbidden_in_body, permits, record_len, skippable};
+use super::reads::read_one;
+use super::records::run_record;
+use super::replay::{call, pair_shared};
+use super::stamps::{
+    count_barrier, entry_stamp, list_begin, list_end, trace, trace_word, STAMPS, UNSTAMPED,
+};
+use super::totals::{entry_begin, entry_spent, TOTALS_BUILT};
+use super::writes::settle_multicasts;
+use super::{rd, wr, IS_NC, TXN};
+use crate::M;
+use tt_firmware::{noc, LocalCell};
+use tt_isa::dm::{self, op, record};
+use tt_isa::mailbox::offset;
 
 /// Read list entry `i` of the ring.
-fn entry_at(at: u64) -> [u32; 8] {
+pub(super) fn entry_at(at: u64) -> [u32; 8] {
     let mut w = [0u32; 8];
     for (k, word) in w.iter_mut().enumerate() {
         *word = rd(at + k as u64 * 4);
@@ -18,17 +36,16 @@ fn entry_at(at: u64) -> [u32; 8] {
 /// With `M.at(dm::TRACE)` set, the list, and each entry or record in it, is
 /// bracketed by timestamper events (`tt_isa::mailbox::trace`); a record's
 /// expanded moves are not, so the events per list stay bounded by its length.
-fn run_list(me: (u8, u8), usable: u32, count: u32) -> Result<(), u32> {
+pub(super) fn run_list(me: (u8, u8), usable: u32, count: u32) -> Result<(), u32> {
     run_list_at(me, usable, 0, count)
 }
 
 /// [`run_list`] of the `count` entries from ring entry `first`.
-fn run_list_at(me: (u8, u8), usable: u32, first: u32, count: u32) -> Result<(), u32> {
+pub(super) fn run_list_at(me: (u8, u8), usable: u32, first: u32, count: u32) -> Result<(), u32> {
     if count > dm::LIST_MAX || first + count > dm::LIST_MAX {
         return Err(dm::error::LENGTH);
     }
-    // SAFETY: one core, no interrupts.
-    unsafe { DEAD = false };
+    DEAD.set(false);
     let base = M.list + first as u64 * dm::ENTRY_BYTES;
     // A `CALL` is a list of its own (a replay's), run here rather than from
     // the list loop: there it makes the loop recursive. `exec` checks it, as
@@ -67,12 +84,12 @@ fn run_list_at(me: (u8, u8), usable: u32, first: u32, count: u32) -> Result<(), 
 /// B: an `op::SKIP_IF` read dead, and the batch's data entries are stepped over until its `CB`
 /// ([`run_entries_based`]). Cleared at a pair's and a list's start.
 #[link_section = ".local"]
-static mut DEAD: bool = false;
+pub(super) static DEAD: LocalCell<bool> = LocalCell::new(false);
 
 /// The `count` entries at `base` in L1, in order: a list's, or a trace chunk's
 /// ([`call`]).
 #[inline(always)]
-fn run_entries(me: (u8, u8), usable: u32, base: u64, count: u32) -> Result<(), u32> {
+pub(super) fn run_entries(me: (u8, u8), usable: u32, base: u64, count: u32) -> Result<(), u32> {
     run_entries_based(me, usable, base, count, [0, 0])
 }
 
@@ -82,7 +99,7 @@ fn run_entries(me: (u8, u8), usable: u32, base: u64, count: u32) -> Result<(), u
 /// record's own entries, such as a `PAIR` trailer's `BARRIER`, take no base.
 #[link_section = ".text.hot"]
 #[inline(never)]
-fn run_entries_based(
+pub(super) fn run_entries_based(
     me: (u8, u8),
     usable: u32,
     base: u64,
@@ -106,7 +123,7 @@ fn run_entries_based(
     let result = (|| {
         let base32 = base as u32;
         let at = |i: u32| entry_at((base32 + i * dm::ENTRY_BYTES as u32) as u64);
-        let mut dead = !IS_NC && unsafe { DEAD };
+        let mut dead = !IS_NC && DEAD.get();
         let mut i = 0u32;
         while i < count {
             let mut begun = if every { entry_begin() } else { (0, 0) };
@@ -134,9 +151,7 @@ fn run_entries_based(
                     wr(M.mailbox + offset::RESULT, head[0]);
                     return Err(dm::error::DIRECTION);
                 }
-                match run_loop(
-                    me, usable, base32, i, count, bases, word, metered, every,
-                ) {
+                match run_loop(me, usable, base32, i, count, bases, word, metered, every) {
                     Ok(consumed) => {
                         i += consumed;
                         continue;
@@ -181,7 +196,7 @@ fn run_entries_based(
                     return Err(code);
                 }
                 if !IS_NC && head[0] == op::SKIP_IF {
-                    dead = unsafe { DEAD };
+                    dead = DEAD.get();
                 }
             } else {
                 if i + n > count {
@@ -232,8 +247,7 @@ fn run_entries_based(
 #[inline(never)]
 fn under_skip(op: u32, past_end: bool) -> Result<bool, u32> {
     if op == op::CB {
-        // SAFETY: one core, no interrupts.
-        unsafe { DEAD = false };
+        DEAD.set(false);
         return Ok(false);
     }
     if !skippable(op) {

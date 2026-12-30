@@ -58,10 +58,7 @@ fn kept(niu: Niu, cmd: &Command, me: (u8, u8)) -> (u32, u32) {
     (mask, ctrl)
 }
 
-const TXN: TxnId = match TxnId::new(2) {
-    Some(t) => t,
-    None => panic!(),
-};
+const TXN: TxnId = noc::txn(2);
 
 /// NC's copy of a B mover mailbox word.
 const fn at(b_word: u64) -> u64 {

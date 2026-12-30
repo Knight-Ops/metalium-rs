@@ -469,9 +469,9 @@ change.
   images are linked at `l1::roles::BASE` through the cores' reset-PC overrides, against NC's stub at `0x1_2000`. NC's
   image is at `dm::nc::IMAGE_BASE`. An image past its slot fails to link.
 - The `profile` images are the tight ones: check them first. What they add goes in calls out of the list loop
-  (`#[cold] #[inline(never)]`), behind one test of the list's trace word (`mover::entry_stamp`, `nc_entry_noted`):
+  (`#[cold] #[inline(never)]`), behind one test of the list's trace word (`mover::stamps::entry_stamp`, `mover::nc_log::nc_entry_noted`):
   - A `match` over the op compiles to a jump table of 250-500 bytes, one for each function that has it. A profile image
-    looks an op up in one table built at compile time from the `tt_isa` functions (`mover::OP_KINDS`).
+    looks an op up in one table built at compile time from the `tt_isa` functions (`mover::op_kinds`).
   - Outlining does not always save: a helper of a few instructions costs more in its calls than it holds, and many such
     helpers once made B's image 220 bytes larger. Build each both ways.
   - Pass an entry's words by value to a cold helper called from the list loop. An entry whose address is taken is kept
