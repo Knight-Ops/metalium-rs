@@ -38,7 +38,7 @@ pub use trace::{run_groups, GroupSlot, GroupTrace};
 
 #[cfg(doc)]
 use tt_kernels::mesh::InTurns;
-use tt_kernels::mesh::Mesh;
+use tt_kernels::mesh::{Mesh, MeshError};
 
 use crate::error::TtError;
 use crate::server::{self, BufferId, EngineTrace, GenericTraceRun, InputPayload, OutputKind};
@@ -240,8 +240,13 @@ pub struct SlotJob {
     pub outputs: Vec<(BufferId, OutputKind)>,
 }
 
-pub(crate) fn mesh_err(e: tt_kernels::mesh::MeshError) -> TtError {
-    TtError::Device(format!("mesh: {e}"))
+pub(crate) fn mesh_err(e: MeshError) -> TtError {
+    match e {
+        MeshError::Tensor { card, error } => {
+            crate::error::on_card(format!("mesh: card {card}: "), error)
+        }
+        other => TtError::Device(format!("mesh: {other}")),
+    }
 }
 
 /// How each card of a group computes: [`CardEngine`]'s fields.
@@ -300,4 +305,26 @@ pub fn attach_with_opener<O: crate::opener::CardOpener>(
         let mesh = Mesh::new_ring(sessions, &topology, tt_firmware_images::ETH_E1);
         serve(serves, mesh.map_err(mesh_err)?, config)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tt_kernels::tensor::TensorError;
+    use tt_kernels::trace::TraceError;
+
+    /// What a capture of the group is taken again for is told apart when a card refuses it at the
+    /// capture's end, as when one of its ops does.
+    #[test]
+    fn a_card_s_refusal_of_a_capture_keeps_its_kind() {
+        let on_card = |why| {
+            let error = TensorError::Trace(why);
+            mesh_err(MeshError::Tensor { card: 1, error })
+        };
+        let scattered = on_card(TraceError::ProgramsScattered("no run".into()));
+        assert!(matches!(scattered, TtError::ProgramsScattered { .. }));
+        assert_eq!(scattered.to_string(), "mesh: card 1: no run");
+        let crowded = on_card(TraceError::ProgramsCrowded("full".into()));
+        assert!(matches!(crowded, TtError::ProgramsCrowded { .. }));
+    }
 }
