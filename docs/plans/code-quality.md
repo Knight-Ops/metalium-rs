@@ -290,13 +290,9 @@ Merge `W3.A`–`W3.E`; update `xtask/quality-ratchet.toml`; run `gen-burn-ops --
 
 ## Wave 4 — `tt-models` shared abstractions & independent upper crates (5 parallel agents)
 
-### `W4.A` — `tt-models` shared `nn/` primitives, generic `ExpertBank<F>` & unified loader
-- **Owned files:** NEW `crates/tt-models/src/{nn/{mod,mlp,norm,mapper,kv}.rs,expert_bank.rs,config.rs}` and `crates/tt-models/src/{load.rs,moe.rs,kv_cache.rs,attention_sinks.rs,delta_bound.rs,fp8.rs,parallel.rs}`.
-- **Scope:**
-  - Extract shared `ToF32` (replacing 7 copies), gated `Mlp<B>` + projection `fuse`/`split` (replacing 6 copies), `RmsNorm` variants (`Plain`/`Centered`/`Scaled`, replacing 6+ copies), `EagerKvCache<B>` (replacing 6 copies), and `copied_to`/`section`.
-  - Extract generic `ExpertBank<F>` + `Projection<B>` with `enum ExpertProj { Gate, Up, Down }` (replacing two 400+ LOC copies and `which: 0|1|2`).
-  - Extend `load.rs::load_mapped_shards` with cooperative cancellation (`burn_tt::may_build()`).
-  - Fix 2 misattached doc comments in `moe.rs` (`L652–670`, `L830–835`); replace 5 global atomics in `moe.rs` with `MoeConfig`; eliminate 10 `too_many_arguments` (`attention_sinks.rs` 5, `delta_bound.rs` 4, `fp8.rs` 1) and `parallel.rs` `single_range_in_vec_init`.
+### `W4.A` — `tt-models` shared parts: what is left
+- **Owned files:** `crates/tt-models/src/{moe.rs,attention_sinks.rs,delta_bound.rs,fp8.rs,parallel.rs}`.
+- **Scope:** Replace the 5 process-wide atomics in `moe.rs` with `MoeConfig` (gates set them between models of one process); 7 `too_many_arguments` (`attention_sinks.rs` 2, `delta_bound.rs` 4, `fp8.rs` 1); `parallel.rs` `single_range_in_vec_init`.
 - **Gate:** `cargo test -p tt-models --lib`.
 
 ### `W4.B` — `tt-models` unified `TracedDecoder` trait + `generate/` & `pipeline/` split
@@ -336,17 +332,17 @@ Merge `W4.A`–`W4.E`; update `xtask/quality-ratchet.toml`; verify workspace bui
 
 ### `W5.A` — `tt-models` (`inkling`, `llama`, `gemma4`, `moss_image`, `vit`)
 - **Owned files:** `crates/tt-models/src/{inkling.rs,inkling/**}`, `inkling_dspark.rs`, `llama.rs`, `llama/**`, `gemma4.rs`, `moss_image/**`, `vit.rs`.
-- **Scope:** Adopt `nn::{Mlp, RmsNorm, ToF32, EagerKvCache}`, `ExpertBank`, and `load.rs`; replace `File::open().expect()`/`Mmap::map().expect()`/`Mutex::lock().unwrap()`/`Option`-field `.expect()` with `LoadError`/`GenerateError`; fix 3 misattached doc comments (`route`'s on `section` in `inkling/moe.rs`, `copied_to`'s on `moe` in `inkling.rs`, `the_rows_block_residual_is_within_its_bound`'s on `the_banded_bias_is_its_definition` in `inkling/tests.rs`); remove the `static ROUTED` global (`inkling/moe.rs`) and 6 `too_many_arguments`/`type_complexity`.
+- **Scope:** Replace `Mutex::lock().unwrap()` and the `.expect()`s and `panic!`s of the storing paths (`Llama::for_inference`, a dense layer dealt over two cards) with `LoadError`/`GenerateError`; remove the `static ROUTED` global (`inkling/moe.rs`) and 5 `too_many_arguments` (`inkling` 3, `llama/layer.rs`, `gemma4.rs`).
 - **Gate:** `cargo test -p tt-models --lib` + model unit checks.
 
 ### `W5.B` — `tt-models` (`qwen35`, `qwen4`)
 - **Owned files:** `crates/tt-models/src/qwen35.rs`, `crates/tt-models/src/qwen35/**`, `crates/tt-models/src/qwen4/**`.
-- **Scope:** Break up `layers_pass` (359L, `qwen4/model/fixed.rs`) and `GatedDeltaNet::pass` (193L, `qwen35/delta_net.rs`); adopt `nn` primitives and `ExpertBank`; replace 35 `expect()`/`panic!()` on `Option`-field stage state with stage typestate enum (`FirstStage`/`MiddleStage`/`LastStage`); fix the misattached doc comments on `section` (`qwen4/model/loader.rs`: it begins with `dense_layer`'s) and on `GatedNorm::forward_heads` (`qwen35/norm.rs`: it begins with `forward_grouped`'s); remove `static SAID` and 4 `too_many_arguments`.
+- **Scope:** Break up `layers_pass` (359L, `qwen4/model/fixed.rs`) and `GatedDeltaNet::pass` (193L, `qwen35/delta_net.rs`); replace the `expect()`/`panic!()` on `Option`-field stage state with stage typestate enum (`FirstStage`/`MiddleStage`/`LastStage`); remove `static SAID` and 3 `too_many_arguments`.
 - **Gate:** `cargo test -p tt-models --lib` + Qwen3.5/Qwen4 unit checks.
 
 ### `W5.C` — `tt-models` (`glimmer`)
 - **Owned files:** `crates/tt-models/src/glimmer.rs`, `crates/tt-models/src/glimmer/**`, `crates/tt-models/src/bin/glimmer_acceptance.rs`.
-- **Scope:** Adopt `nn` primitives, `load.rs` (interruptible shard reads), and `W4.B` `TracedDecoder` (deduplicating snapshot/prefix/sampling logic in `glimmer/traced.rs` and `glimmer/traced/{build,slots,steps}.rs`); replace 17 prod `unwrap()`/`expect()` in `glimmer.rs` and 6 `too_many_arguments`/`type_complexity`.
+- **Scope:** Make the sharded load (`glimmer/sharded`) end when builds are stopped, and adopt `W4.B` `TracedDecoder` (deduplicating snapshot/prefix/sampling logic in `glimmer/traced.rs` and `glimmer/traced/{build,slots,steps}.rs`); replace 17 prod `unwrap()`/`expect()` in `glimmer.rs` and 6 `too_many_arguments`/`type_complexity`.
 - **Gate:** `cargo test -p tt-models --lib` + Glimmer unit checks.
 
 ### `W5.D` — `tt-serve` `ModelSpec` trait, typed errors & unified protocol envelopes

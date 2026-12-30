@@ -109,13 +109,13 @@ undocumented_unsafe = 0
 unwraps = 5
 
 [crates.tt-models]
-clippy_allows = 4
+clippy_allows = 3
 env_reads = 5
-expects = 6
-many_arguments = 25
+expects = 4
+many_arguments = 21
 panics = 2
 undocumented_unsafe = 0
-unwraps = 53
+unwraps = 50
 
 [crates.tt-quant]
 clippy_allows = 0

@@ -32,17 +32,17 @@
 //! checkpoint's BF16 and each looked-up row is widened (exactly), so the 2.8-billion-entry
 //! per-layer table is not held at twice its size; the output head is the token table widened.
 
-use burn::module::{Module, ModuleMapper, Param};
-use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig};
+use burn::module::{Module, Param};
+use burn::nn::{Embedding, EmbeddingConfig, Linear};
 use burn::tensor::backend::Backend;
 use burn::tensor::module::attention;
 use burn::tensor::ops::AttentionModuleOptions;
 use burn::tensor::{Bool, DType, Int, Tensor, TensorData};
 
 use crate::generate::{eager, EagerDecoder, Generation};
-use crate::llama::{project, repeat_kv, Precision};
+use crate::llama::Precision;
 use crate::load::{load_safetensors, weights_files, Layout, LoadError, Loaded};
-use crate::qwen35::rms;
+use crate::nn::{linear, project, read_to, repeat_kv, write_at, KeyValues, Mlp, Norm, ToF32OnHost};
 use crate::rope::{frequencies, Rope};
 
 /// One kind of attention layer's shape.
@@ -161,45 +161,6 @@ impl Gemma4Config {
     }
 }
 
-fn linear<B: Backend>(inp: usize, out: usize, device: &B::Device) -> Linear<B> {
-    LinearConfig::new(inp, out).with_bias(false).init(device)
-}
-
-/// An RMSNorm scaling by `weight` (none when absent), in F32, returned in `x`'s dtype.
-#[derive(Module, Debug)]
-pub struct Norm<B: Backend> {
-    weight: Option<Param<Tensor<B, 1>>>,
-    eps: f64,
-}
-
-impl<B: Backend> Norm<B> {
-    pub(crate) fn new(width: usize, eps: f64, device: &B::Device) -> Self {
-        Self {
-            weight: Some(Param::from_tensor(Tensor::ones([width], device))),
-            eps,
-        }
-    }
-
-    pub(crate) fn unscaled(eps: f64) -> Self {
-        Self { weight: None, eps }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn weight(&self) -> Option<Tensor<B, 1>> {
-        self.weight.as_ref().map(Param::val)
-    }
-
-    pub(crate) fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
-        let dtype = x.dtype();
-        let normed = rms(x, self.eps);
-        match &self.weight {
-            Some(w) => normed * w.val().cast(DType::F32).unsqueeze::<D>(),
-            None => normed,
-        }
-        .cast(dtype)
-    }
-}
-
 /// `gelu` with the tanh approximation, as PyTorch computes it:
 /// `x / 2 (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3)))`.
 fn gelu_tanh<B: Backend, const D: usize>(x: Tensor<B, D>) -> Tensor<B, D> {
@@ -222,13 +183,6 @@ pub struct Attention<B: Backend> {
 }
 
 #[derive(Module, Debug)]
-pub struct Mlp<B: Backend> {
-    gate_proj: Linear<B>,
-    up_proj: Linear<B>,
-    down_proj: Linear<B>,
-}
-
-#[derive(Module, Debug)]
 pub struct Layer<B: Backend> {
     input_layernorm: Norm<B>,
     self_attn: Attention<B>,
@@ -243,17 +197,10 @@ pub struct Layer<B: Backend> {
     layer_scalar: Param<Tensor<B, 1>>,
 }
 
-/// One layer's keys and values, `[1, kv_heads, max_len, head_dim]`, filled front to back (none
-/// for a layer that reads another's).
-#[derive(Clone, Debug)]
-pub struct LayerCache<B: Backend> {
-    pub k: Tensor<B, 4>,
-    pub v: Tensor<B, 4>,
-}
-
-/// The keys and values of every position a model has seen.
+/// The keys and values of every position a model has seen, `[1, kv_heads, max_len, head_dim]` a
+/// layer, filled front to back; none for a layer that reads another's.
 pub struct Cache<B: Backend> {
-    layers: Vec<Option<LayerCache<B>>>,
+    layers: Vec<Option<KeyValues<B>>>,
     len: usize,
     max_len: usize,
 }
@@ -288,11 +235,11 @@ pub(crate) fn mask<B: Backend>(
         .then(|| Tensor::from_data(TensorData::new(values, [1, 1, t, total]), device))
 }
 
-/// Where this layer's keys and values come from: it writes its own cache, or
-/// reads a layer it shares with. Exactly one of the two used to be `Some`.
+/// Where this layer's keys and values come from: it writes its own cache, or reads a layer it shares
+/// with.
 enum Kv<'a, B: Backend> {
-    Own(&'a mut LayerCache<B>),
-    Shared(&'a LayerCache<B>),
+    Own(&'a mut KeyValues<B>),
+    Shared(&'a KeyValues<B>),
 }
 
 impl<B: Backend> Attention<B> {
@@ -328,7 +275,7 @@ impl<B: Backend> Attention<B> {
         let total = start + t;
         let q = project(x.clone(), &self.q_proj).reshape([n, t, heads, d]);
         let q = rope.apply(self.q_norm.forward(q).swap_dims(1, 2));
-        let (keys, values) = match kv {
+        let kv = match kv {
             Kv::Own(cache) => {
                 let (k_proj, v_proj, k_norm) = (
                     self.k_proj.as_ref().expect("a layer with its own keys"),
@@ -339,17 +286,15 @@ impl<B: Backend> Attention<B> {
                 let v = project(x, v_proj).reshape([n, t, s.kv_heads, d]);
                 let k = rope.apply(k_norm.forward(k).swap_dims(1, 2));
                 let v = self.v_norm.forward(v).swap_dims(1, 2);
-                let at = [0..n, 0..s.kv_heads, start..total, 0..d];
-                cache.k = cache.k.clone().slice_assign(at.clone(), k);
-                cache.v = cache.v.clone().slice_assign(at, v);
-                (cache.k.clone(), cache.v.clone())
+                cache.k = write_at(&cache.k, start, k);
+                cache.v = write_at(&cache.v, start, v);
+                &*cache
             }
-            Kv::Shared(source) => (source.k.clone(), source.v.clone()),
+            Kv::Shared(source) => source,
         };
-        let seen = [0..n, 0..s.kv_heads, 0..total, 0..d];
         let groups = heads / s.kv_heads;
-        let keys = repeat_kv(keys.slice(seen.clone()), groups);
-        let values = repeat_kv(values.slice(seen), groups);
+        let keys = repeat_kv(read_to(&kv.k, total), groups);
+        let values = repeat_kv(read_to(&kv.v, total), groups);
         let window = (!cfg.is_full(index)).then_some(cfg.sliding_window);
         let out = attention(
             q,
@@ -380,11 +325,7 @@ impl<B: Backend> Layer<B> {
             self_attn: Attention::new(cfg, index, device),
             post_attention_layernorm: norm(),
             pre_feedforward_layernorm: norm(),
-            mlp: Mlp {
-                gate_proj: linear(cfg.hidden, cfg.ff, device),
-                up_proj: linear(cfg.hidden, cfg.ff, device),
-                down_proj: linear(cfg.ff, cfg.hidden, device),
-            },
+            mlp: Mlp::new(cfg.hidden, cfg.ff, device),
             post_feedforward_layernorm: norm(),
             per_layer_input_gate: linear(cfg.hidden, cfg.per_layer, device),
             per_layer_projection: linear(cfg.per_layer, cfg.hidden, device),
@@ -409,11 +350,8 @@ impl<B: Backend> Layer<B> {
         let x = x + self.post_attention_layernorm.forward(h);
 
         let h = self.pre_feedforward_layernorm.forward(x.clone());
-        let m = &self.mlp;
-        let h = gelu_tanh(project(h.clone(), &m.gate_proj)) * project(h, &m.up_proj);
-        let x = x + self
-            .post_feedforward_layernorm
-            .forward(project(h, &m.down_proj));
+        let h = self.mlp.forward(h, gelu_tanh);
+        let x = x + self.post_feedforward_layernorm.forward(h);
 
         let h = gelu_tanh(project(x.clone(), &self.per_layer_input_gate)) * per_layer_input;
         let h = project(h, &self.per_layer_projection);
@@ -436,28 +374,6 @@ pub struct Gemma4<B: Backend> {
     norm: Norm<B>,
     /// Not a parameter: the module derive skips it.
     config: Gemma4Config,
-}
-
-/// Widens every float parameter to F32, on its data (exact), lazily: a freshly loaded burn-tt
-/// tensor is still on the host, and the widened one stays there until its first use uploads it, so
-/// a parameter [`Gemma4::with_bf16_weights`] stores BF16 next never reaches the card in F32. (A
-/// `cast` would widen on the host too since 2026-11-12, roadmap W1's defect 4, but uploads its
-/// result at once, every matrix in F32 queued for the card: `step261_gemma4` was killed at its 40 GB
-/// host cap that way, 2026-11-12.)
-pub(crate) struct ToF32;
-
-fn widen<B: Backend, const D: usize>(t: Tensor<B, D>) -> Tensor<B, D> {
-    if t.dtype() == DType::F32 {
-        return t;
-    }
-    let device = t.device();
-    Tensor::from_data(t.into_data().convert::<f32>(), (&device, DType::F32))
-}
-
-impl<B: Backend> ModuleMapper<B> for ToF32 {
-    fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
-        param.map(widen)
-    }
 }
 
 impl<B: Backend> Gemma4<B> {
@@ -519,24 +435,26 @@ impl<B: Backend> Gemma4<B> {
     /// widened instead (the same values).
     fn widened(self) -> Self {
         Self {
-            per_layer_model_projection: self.per_layer_model_projection.map(&mut ToF32),
-            per_layer_projection_norm: self.per_layer_projection_norm.map(&mut ToF32),
-            layers: self.layers.into_iter().map(|l| l.map(&mut ToF32)).collect(),
-            norm: self.norm.map(&mut ToF32),
+            per_layer_model_projection: self.per_layer_model_projection.map(&mut ToF32OnHost),
+            per_layer_projection_norm: self.per_layer_projection_norm.map(&mut ToF32OnHost),
+            layers: self
+                .layers
+                .into_iter()
+                .map(|l| l.map(&mut ToF32OnHost))
+                .collect(),
+            norm: self.norm.map(&mut ToF32OnHost),
             ..self
         }
     }
 
-    /// The same model with its two embedding tables widened to F32 as well. On burn-tt a BF16
-    /// tensor took an F32 tile's slot in GDDR when this was measured (2026-10-30; its own slots
-    /// since 2026-11-11, roadmap W1, the fit not re-run), so the BF16 per-layer table would hold
-    /// 11.3 GB anyway, and an F32 table is looked up by a row select and multiplied by the head
-    /// as it lies.
+    /// The same model with its two embedding tables widened to F32 as well. An F32
+    /// table is looked up by a row select and multiplied by the head as it lies; it holds twice the
+    /// BF16 one's bytes.
     /// Widened on their data, as [`Precision::F32`] widens the rest.
     pub fn with_f32_tables(self) -> Self {
         Self {
-            embed_tokens: self.embed_tokens.map(&mut ToF32),
-            embed_tokens_per_layer: self.embed_tokens_per_layer.map(&mut ToF32),
+            embed_tokens: self.embed_tokens.map(&mut ToF32OnHost),
+            embed_tokens_per_layer: self.embed_tokens_per_layer.map(&mut ToF32OnHost),
             ..self
         }
     }
@@ -563,11 +481,7 @@ impl<B: Backend> Gemma4<B> {
             .map(|i| {
                 (cfg.kv_source(i) == i).then(|| {
                     let s = cfg.shape(i);
-                    let shape = [1, s.kv_heads, max_len, s.head_dim];
-                    LayerCache {
-                        k: Tensor::zeros(shape, (device, dtype)),
-                        v: Tensor::zeros(shape, (device, dtype)),
-                    }
+                    KeyValues::zeros([1, s.kv_heads, max_len, s.head_dim], dtype, device)
                 })
             })
             .collect();

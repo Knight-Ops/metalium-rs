@@ -1,23 +1,15 @@
 //! Loading the checkpoints, and the model as inference stores it under a numeric contract.
 
-use burn::module::{Module, ModuleMapper, Param};
+use burn::module::Module;
 use burn::tensor::backend::Backend;
-use burn::tensor::{DType, Tensor};
+use burn::tensor::DType;
 
 use super::config::{LlamaConfig, Precision, SMOLLM2_135M, SMOLLM2_1_7B_INSTRUCT};
 use super::Llama;
 #[cfg(doc)]
 use crate::generate::FixedShapeDecoder;
 use crate::load::{load_safetensors, weights_path, Layout, LoadError, Loaded};
-
-/// Widens every float parameter to F32.
-struct ToF32;
-
-impl<B: Backend> ModuleMapper<B> for ToF32 {
-    fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
-        param.map(|t| t.cast(DType::F32))
-    }
-}
+use crate::nn::ToF32;
 
 impl<B: Backend> Llama<B> {
     /// A pretrained Llama-architecture checkpoint (`cargo xtask fetch-weights --model <weights>`)
@@ -100,7 +92,7 @@ impl<B: burn_tt::storage::StorageBackend> Llama<B> {
     /// ([`crate::quant::Plan::for_numerics`]: BF16 under the reference contract, BFP8 under the
     /// performance one, and BFP4 for `gate|up` with [`WeightOptions::mlp_bfp4`]), and the
     /// embedding table a BF16 tensor, its rows widened to the F32 stream. A tied head reads that
-    /// table, stored once (roadmap W1; [`WeightOptions::untied_head`] stores a head of its own
+    /// table, stored once ([`WeightOptions::untied_head`] stores a head of its own
     /// beside it).
     /// For a checkpoint of BF16 values, as every one `tt-models` loads. A traced generator captures
     /// the model's steps under its contract ([`FixedShapeDecoder::numerics`]).

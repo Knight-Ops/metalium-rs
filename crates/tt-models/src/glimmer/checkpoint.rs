@@ -11,7 +11,7 @@ use burn_tt::storage::RowSource;
 use super::dflash::{DFlashConfig, MUSE_GLIMMER_1_5_DFLASH};
 use super::sharded::Weights;
 use super::{GlimmerConfig, MUSE_GLIMMER_1_5, MUSE_GLIMMER_1_5_FILES};
-use crate::load::{weights_files, weights_path, LoadError};
+use crate::load::{weights_files, weights_path, LoadError, MappedFile};
 use crate::quant::{Format, QuantManifest};
 
 #[derive(Clone)]
@@ -23,7 +23,7 @@ struct Entry {
 
 impl Entry {
     /// Its BF16 words, little-endian.
-    fn words<'a>(&self, maps: &'a [memmap2::Mmap]) -> &'a [u8] {
+    fn words<'a>(&self, maps: &'a [MappedFile]) -> &'a [u8] {
         let bytes = 2 * self.shape.iter().product::<usize>();
         &maps[self.file][self.offset..self.offset + bytes]
     }
@@ -31,7 +31,7 @@ impl Entry {
 
 /// The text model's tensors of a checkpoint, by name without `model.language_model.` and `.weight`.
 pub struct Checkpoint {
-    maps: Arc<Vec<memmap2::Mmap>>,
+    maps: Arc<Vec<MappedFile>>,
     entries: HashMap<String, Entry>,
     /// [`Weights::files`].
     files: String,
@@ -152,18 +152,8 @@ impl Checkpoint {
         let mut entries = HashMap::new();
         let mut problems = Vec::new();
         for (file, path) in files.iter().enumerate() {
-            let path = path.as_ref();
-            if !path.exists() {
-                return Err(LoadError::NotFetched(path.to_path_buf()));
-            }
-            let store = |e: String| LoadError::Store(format!("{}: {e}", path.display()));
-            let f = std::fs::File::open(path).map_err(|e| store(e.to_string()))?;
-            // SAFETY: the pinned checkpoint is read-only and verified; nothing writes it while mapped.
-            let map = unsafe { memmap2::Mmap::map(&f) }.map_err(|e| store(e.to_string()))?;
-            let tensors =
-                safetensors::SafeTensors::deserialize(&map).map_err(|e| store(e.to_string()))?;
-            let base = map.as_ptr() as usize;
-            for (name, t) in tensors.tensors() {
+            let map = MappedFile::open(path.as_ref())?;
+            for (name, t) in map.tensors()?.tensors() {
                 let short = name.strip_prefix("model.language_model.").unwrap_or(&name);
                 let short = short.strip_suffix(".weight").unwrap_or(short);
                 if t.dtype() != safetensors::Dtype::BF16 {
@@ -174,7 +164,7 @@ impl Checkpoint {
                 }
                 let entry = Entry {
                     file,
-                    offset: t.data().as_ptr() as usize - base,
+                    offset: map.offset(&t),
                     shape: t.shape().to_vec(),
                 };
                 entries.insert(short.to_string(), entry);
@@ -230,7 +220,7 @@ struct Part {
 
 /// Matrices of the file side by side, `[inputs, outputs]` each, widened by the block.
 struct Joined {
-    maps: Arc<Vec<memmap2::Mmap>>,
+    maps: Arc<Vec<MappedFile>>,
     parts: Vec<Part>,
     inputs: Range<usize>,
 }
@@ -317,9 +307,7 @@ mod tests {
         let name = format!("glimmer-joined-{}", std::process::id());
         let path = std::env::temp_dir().join(name);
         std::fs::write(&path, &bytes).unwrap();
-        let file = std::fs::File::open(&path).unwrap();
-        // SAFETY: this test's own file, which nothing writes while it is mapped.
-        let map = unsafe { memmap2::Mmap::map(&file) }.unwrap();
+        let map = MappedFile::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         let mut offset = 0;
         let entries = shapes.map(|(name, shape)| {
