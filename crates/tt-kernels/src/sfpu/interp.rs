@@ -21,7 +21,7 @@
 //! the specification's `VectorUnitMAD.md` (`fma_oracle`).
 
 use tt_isa::isa::generated::defs;
-use tt_isa::isa::Instruction;
+use tt_isa::isa::{Instruction, Provenance};
 use tt_isa::numerics::fma_bh;
 use tt_isa::numerics::sfpu::sign_mag_is_smaller;
 
@@ -208,6 +208,13 @@ impl Vector {
                 Ok(())
             }
         };
+        // A device reads the word by Blackhole's layout, whatever layout it was made by.
+        if matches!(
+            ins.def().provenance(),
+            Provenance::SupersededOnBlackhole { .. }
+        ) {
+            return unmodelled(format!("{} in Wormhole's layout", ins.def().mnemonic()));
+        }
         match ins.def().mnemonic() {
             "SFPNOP" | "STALLWAIT" | "SEMWAIT" | "SEMPOST" | "SEMGET" | "NOP" => {}
             "SFPLOAD" | "SFPSTORE" => {
@@ -944,6 +951,7 @@ impl Vector {
 mod tests {
     use super::super::{Cond, Format, LoopPolicy, Program};
     use super::*;
+    use tt_isa::isa::generated::encode;
     use tt_isa::sfpu::LReg;
 
     fn tiles() -> (Vec<u32>, Vec<u32>) {
@@ -1032,13 +1040,22 @@ mod tests {
     #[test]
     fn what_has_no_model_is_refused_by_name() {
         let mut v = Vector::new();
-        let p = [tt_isa::isa::generated::encode::sfpcast(1, 2, 1).unwrap()];
+        let p = [encode::sfpcast(1, 2, 1).unwrap()];
         let e = v.run(&p).unwrap_err();
         assert!(e.to_string().contains("SFPCAST"), "{e}");
-        let read8 = [tt_isa::isa::generated::encode::sfpmov(8, 0, 0).unwrap()];
+        let read8 = [encode::sfpmov(8, 0, 0).unwrap()];
         assert_eq!(
             Vector::new().run(&read8),
             Err(InterpError::Unknown { at: 0, lreg: 8 })
         );
+    }
+
+    /// A word made by Wormhole's layout of an instruction is another instruction, or other
+    /// operands, to this device: refused, not run as its author meant it.
+    #[test]
+    fn a_wormhole_layout_is_refused() {
+        let store = encode::wormhole::sfpstore(0, 3, 1, 0).unwrap();
+        let e = Vector::new().run(&[store]).unwrap_err();
+        assert!(e.to_string().contains("SFPSTORE in Wormhole"), "{e}");
     }
 }
