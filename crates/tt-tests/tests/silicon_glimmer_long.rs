@@ -10,9 +10,8 @@
 use std::time::Instant;
 
 use serde_json::{json, Map, Value};
-use tt_models::generate::{Draws, Sampler};
-use tt_serve::models::{with_slots, EngineConfig, Model};
-use tt_serve::slots::Pick;
+use tt_models::generate::{Draws, Prompted, Sampler};
+use tt_serve::models::{with_decoder, EngineConfig, Model};
 use tt_serve::text::Text;
 use tt_tests::bench::{report, Stats};
 
@@ -90,7 +89,7 @@ fn glimmer_reads_a_prompt_that_fills_its_caches() {
             }),
         };
         let text = Text::open(&m.dir(), m.family()).unwrap();
-        with_slots(&config, |g, ready| {
+        with_decoder(&config, |g, ready| {
             println!(
                 "LOADED in {:.1} s, BUILT in {:.1} s, {} slots of {} positions",
                 ready.load_secs,
@@ -117,12 +116,13 @@ fn glimmer_reads_a_prompt_that_fills_its_caches() {
             let read = Instant::now();
             for start in (0..prompt.len()).step_by(g.chunk_rows()) {
                 let end = prompt.len().min(start + g.chunk_rows());
-                let last = (end == prompt.len()).then_some(Pick {
-                    sampler: &Sampler::Greedy,
-                    draws: &mut draws,
-                });
+                let last = (end == prompt.len()).then_some((&Sampler::Greedy, &mut draws));
                 let t = Instant::now();
-                first = g.chunk(0, &prompt[start..end], start, last).unwrap();
+                let read = g.read(0, &prompt[start..end], start, last, &|| true);
+                let Prompted::All(chosen) = read.unwrap() else {
+                    panic!("a prompt read in part, and nobody left");
+                };
+                first = chosen;
                 times.push((start, t.elapsed().as_secs_f64() * 1e3));
             }
             println!(
@@ -138,9 +138,10 @@ fn glimmer_reads_a_prompt_that_fills_its_caches() {
             }
 
             // The first copies what of the prompt is not in the host's memory yet too.
+            let staging = g.staging().expect("a staging cache");
             let commits = (0..g.slots()).map(|slot| {
                 let t = Instant::now();
-                g.commit(0, slot, prompt.len()).unwrap();
+                staging.commit(slot, prompt.len()).unwrap();
                 format!("{:.1}", t.elapsed().as_secs_f64() * 1e3)
             });
             let commits: Vec<_> = commits.collect();
@@ -155,12 +156,7 @@ fn glimmer_reads_a_prompt_that_fills_its_caches() {
                 let mut draws = vec![Draws::new(0); g.slots()];
                 let mut picks: Vec<_> = draws
                     .iter_mut()
-                    .map(|draws| {
-                        Some(Pick {
-                            sampler: &Sampler::Greedy,
-                            draws,
-                        })
-                    })
+                    .map(|draws| Some((&Sampler::Greedy, draws)))
                     .collect();
                 let t = Instant::now();
                 let next = g

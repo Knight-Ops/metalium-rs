@@ -37,29 +37,31 @@ struct Recurrent {
     forgets_to_restore: bool,
 }
 
-impl Decoder for Recurrent {
+impl TracedDecoder for Recurrent {
     fn max_len(&self) -> usize {
         64
     }
     fn chunk_rows(&self) -> usize {
         CHUNK
     }
-    fn turn_rows(&self) -> usize {
+    fn turn_rows(&self, _: bool) -> usize {
         self.turn_rows.unwrap_or(CHUNK)
     }
-    fn resumes(&self, common: usize) -> usize {
+    fn resumes(&self, _: usize, _: usize, common: usize) -> usize {
         let kept = self.kept.borrow();
         let at = kept.iter().map(|k| k.1).filter(|&at| at <= common);
         at.max().unwrap_or(0)
     }
     fn read(
         &self,
+        _: usize,
         tokens: &[i32],
         start: usize,
         last: Option<Pick<'_>>,
-    ) -> Result<Option<i32>, GenerateError> {
+        _: &dyn Fn() -> bool,
+    ) -> Result<Prompted<Option<i32>>, GenerateError> {
         self.calls.borrow_mut().push((start, tokens.len()));
-        assert!(tokens.len() <= self.turn_rows() && start % CHUNK == 0);
+        assert!(tokens.len() <= self.turn_rows(false) && start % CHUNK == 0);
         let (mut now, mut kept) = (self.now.borrow_mut(), self.kept.borrow_mut());
         kept.retain(|k| k.1 <= start);
         if start == 0 {
@@ -74,15 +76,21 @@ impl Decoder for Recurrent {
             }
         }
         now.1 = start + tokens.len();
-        Ok(last.map(|_| chosen(now.0)))
+        Ok(Prompted::All(last.map(|_| chosen(now.0))))
     }
-    fn next(&self, token: i32, position: usize, _: Pick<'_>) -> Result<i32, GenerateError> {
+    fn step(
+        &self,
+        tokens: &[i32],
+        positions: &[usize],
+        _: &mut [Option<Pick<'_>>],
+    ) -> Result<Vec<Vec<i32>>, GenerateError> {
+        let (token, position) = (tokens[0], positions[0]);
         self.calls.borrow_mut().push((position, 1));
         let mut now = self.now.borrow_mut();
         assert_eq!(now.1, position, "a token fed out of its place");
         assert!(position < self.max_len(), "fed past the cache");
         *now = (after(now.0, &[token]), position + 1);
-        Ok(chosen(now.0))
+        Ok(vec![vec![chosen(now.0)]])
     }
 }
 
@@ -122,7 +130,7 @@ fn ask(d: &Recurrent, prompts: &[Vec<i32>], max_tokens: usize) -> Vec<(Vec<i32>,
         })
         .collect();
     drop(tx);
-    run(d, jobs, &|_| None).unwrap();
+    run(d, jobs, Policy::default(), &|_| None).unwrap();
     let read = |mut rx: UnboundedReceiver<Event>| {
         let mut tokens = Vec::new();
         loop {
@@ -226,10 +234,107 @@ fn a_prompt_that_does_not_fit_is_refused_by_name() {
     let (job, mut rx) = job(&[1; 65], 10);
     tx.send(job).unwrap();
     drop(tx);
-    run(&d, jobs, &|_| None).unwrap();
+    run(&d, jobs, Policy::default(), &|_| None).unwrap();
     match rx.try_recv() {
         Ok(Event::Failed(e)) => assert!(e.contains("65 tokens"), "{e}"),
         other => panic!("{other:?}"),
     }
     assert!(d.calls.borrow().is_empty());
+}
+
+/// A decoder of so many slots, with a staging cache or without, that notes what its staging cache is asked.
+struct Shaped {
+    slots: usize,
+    staged: bool,
+    asked: RefCell<Vec<(&'static str, usize, usize)>>,
+}
+
+impl TracedDecoder for Shaped {
+    fn slots(&self) -> usize {
+        self.slots
+    }
+    fn max_len(&self) -> usize {
+        64
+    }
+    fn chunk_rows(&self) -> usize {
+        CHUNK
+    }
+    fn staging(&self) -> Option<&dyn Staging> {
+        self.staged.then_some(self)
+    }
+    fn resumes(&self, slot: usize, _: usize, _: usize) -> usize {
+        10 + slot
+    }
+    fn read(
+        &self,
+        _: usize,
+        _: &[i32],
+        _: usize,
+        _: Option<Pick<'_>>,
+        _: &dyn Fn() -> bool,
+    ) -> Result<Prompted<Option<i32>>, GenerateError> {
+        Ok(Prompted::All(None))
+    }
+    fn step(
+        &self,
+        _: &[i32],
+        _: &[usize],
+        _: &mut [Option<Pick<'_>>],
+    ) -> Result<Vec<Vec<i32>>, GenerateError> {
+        Ok(Vec::new())
+    }
+}
+
+impl Staging for Shaped {
+    fn resumes(&self, _: usize, _: usize) -> usize {
+        99
+    }
+    fn commit(&self, slot: usize, len: usize) -> Result<(), GenerateError> {
+        self.asked.borrow_mut().push(("commit", slot, len));
+        Ok(())
+    }
+    fn reloads(&self) -> bool {
+        self.slots > 1
+    }
+    fn park(&self, slot: usize, at: usize) -> Result<(), GenerateError> {
+        self.asked.borrow_mut().push(("park", slot, at));
+        Ok(())
+    }
+    fn reload(&self, slot: usize, _: usize, at: usize) -> Result<(), GenerateError> {
+        self.asked.borrow_mut().push(("reload", slot, at));
+        Ok(())
+    }
+}
+
+/// What the scheduler is told of a decoder with a staging cache and of one without, of one slot and of two.
+#[test]
+fn a_decoder_is_served_by_the_staging_cache_it_has() {
+    for (slots, staged, in_place, reloads) in [
+        (1, false, false, false),
+        (2, false, true, false),
+        (1, true, false, false),
+        (2, true, false, true),
+    ] {
+        let of = Shaped {
+            slots,
+            staged,
+            asked: RefCell::default(),
+        };
+        let d = Served(&of);
+        let said = (d.in_place(), d.parks(), d.keeps_slots());
+        assert_eq!(said, (in_place, reloads, reloads), "{slots} {staged}");
+        assert_eq!(SlotDecoder::resumes(&d, 9, 9), if staged { 99 } else { 10 });
+        assert_eq!(d.resumes_slot(1, 9, 9), 11);
+        d.commit(0, 1, 7).unwrap();
+        assert_eq!(d.reload(1, 9, 0, 8).is_ok(), reloads);
+        if reloads {
+            d.park(0, 1, 4).unwrap();
+        }
+        let asked: &[_] = match (staged, reloads) {
+            (false, _) => &[],
+            (true, false) => &[("commit", 1, 7)],
+            (true, true) => &[("commit", 1, 7), ("reload", 1, 8), ("park", 1, 4)],
+        };
+        assert_eq!(*of.asked.borrow(), asked);
+    }
 }

@@ -210,7 +210,7 @@ async fn a_call_that_is_asked_for_is_made_and_json_is_json() {
         let (text, script) = (open(), script.clone());
         std::thread::spawn(move || {
             let player = Player::new(text, &script, 100_000, pace).unwrap();
-            engine::run(&player, rx, &|_| None)
+            engine::run(&player, rx, Policy::default(), &|_| None)
         });
         let app = router(Arc::new(AppState {
             model: name.into(),

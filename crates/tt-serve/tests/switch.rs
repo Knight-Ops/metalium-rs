@@ -13,7 +13,7 @@ use tokio::time::{sleep, Instant};
 use tokio_stream::StreamExt;
 use tower::ServiceExt;
 use tt_serve::stop::{Phase, Stop};
-use tt_serve::switch::{switch, Config};
+use tt_serve::switch::{switch, Config, KeeperError};
 
 const QWEN: &str = "qwen4-35b-a3b";
 const INKLING: &str = "inkling-2-mini";
@@ -24,7 +24,7 @@ struct Setup {
     inner: SocketAddr,
     app: Router,
     end: tokio::sync::watch::Sender<Phase>,
-    keeper: std::thread::JoinHandle<Result<(), String>>,
+    keeper: std::thread::JoinHandle<Result<(), KeeperError>>,
 }
 
 fn setup(name: &str, hold: f64, load: f64) -> Setup {

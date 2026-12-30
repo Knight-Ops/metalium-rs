@@ -11,8 +11,8 @@ use axum::http::StatusCode;
 use axum::middleware::{from_fn, Next};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use serde_json::json;
 
+use crate::api::{either_body, Code, Kind};
 use crate::log::Why;
 
 /// The exit status of a server that ended before it opened a card: an option, a file or the address was
@@ -95,12 +95,8 @@ pub fn guarded(routes: Router, key: String) -> Router {
 
 /// In a shape that is OpenAI's and Anthropic's both; the log says whether a key was `given`.
 fn refused(given: bool) -> Response {
-    let body = json!({"type": "error", "error": {
-        "type": "authentication_error",
-        "message": "this server asks for its API key",
-        "param": null,
-        "code": "invalid_api_key",
-    }});
+    let message = "this server asks for its API key";
+    let body = either_body(Kind::Authentication, Some(Code::InvalidApiKey), message);
     let why = match given {
         true => "its key is not this server's (--api-key-file)",
         false => "it gave no key, as `Authorization: Bearer` or `x-api-key`",

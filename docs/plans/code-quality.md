@@ -288,15 +288,10 @@ Merge `W4.A`–`W4.E`; update `xtask/quality-ratchet.toml`; verify workspace bui
 - **Scope:** Make the sharded load (`glimmer/sharded`) end when builds are stopped; replace 17 prod `unwrap()`/`expect()` in `glimmer.rs` and 6 `too_many_arguments`/`type_complexity`.
 - **Gate:** `cargo test -p tt-models --lib` + Glimmer unit checks.
 
-### `W5.D` — `tt-serve` `ModelSpec` trait, typed errors & unified protocol envelopes
+### `W5.D` — `tt-serve`: what was left
 - **Owned files:** `crates/tt-serve/src/**`.
-- **Scope:**
-  - Replace 13+ `enum Model` switch sites and 4 `unreachable!()` in `models.rs` and `models/load.rs` with a cohesive `ModelSpec` descriptor/trait; consume `W4.B` `TracedDecoder`, collapsing `engine.rs`'s duplicate `Decoder` wrappers.
-  - Replace 49 `Result<_, String>` functions with `ServeError` (`thiserror`, mapping cleanly to `ApiError` and removing `why.contains("contiguous bytes left on channel")` string matching).
-  - Replace raw stringly error codes and finish reasons (`"invalid_request_error"`, `"stop"`, etc.) with typed enums and unify OpenAI/Anthropic/Responses JSON + SSE envelopes across `api/{error,completions,messages,responses}.rs`, `switch.rs`, and `service.rs`.
-  - Replace untyped `serde_json::Value` indexing/cloning with typed serde structs; replace `Settings::given: [bool; 3]` with `Option<f32>`/`SamplingOverrides`.
-  - Remove remaining `expect()`/`unreachable!()` in `slots/admission.rs`/`switch.rs` and `dead_code`/`type_complexity` allows.
-- **Gate:** `cargo test -p tt-serve` + switch/API integration tests.
+- **Left on purpose:** A message's blocks and items (`api/messages.rs`, `api/responses.rs`) stay `serde_json::Value`: they are rewritten as JSON for the chat template, and one that is not served is refused in words of its own, where a typed one would be refused in serde's. Errors that are only printed (options, the settings file, a server that did not start) stay text. The scheduler keeps its `SlotDecoder` beside `TracedDecoder`: its tests serve from several staging caches, which no `TracedDecoder` has.
+- **Gate:** `cargo test -p tt-serve --features weights`, whose `wire.txt` holds every byte of the answers.
 
 ### `W5.E1` — `tt-tests` ISA, firmware, NoC & SFPU simulator gates
 - **Owned files:** `crates/tt-tests/tests/{isa_fw,sfpu,noc_dm}/**` + migrated `step*`/`probe_*` files in that domain.
