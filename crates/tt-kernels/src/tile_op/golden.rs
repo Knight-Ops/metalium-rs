@@ -1,7 +1,7 @@
 //! Every job the builders [`super`] replaces emit, pinned word for word (F3.1).
 //!
 //! One golden a client, under `golden/`: `jobs_eltwise.txt` (the pointwise SFPU family,
-//! [`tensor::sfpu_eltwise`] and [`super::eltwise`], which replaced `tensor::sfpu_eltwise_blocks`), `jobs_reduce.txt`
+//! [`tensor::SfpuEltwise`] and [`super::eltwise`], which replaced `tensor::sfpu_eltwise_blocks`), `jobs_reduce.txt`
 //! ([`tensor::sfpu_reduce_then`], with its chunked fallback), `jobs_matmul.txt` (every lowering
 //! behind [`tensor::matmul_dram`], the builder `Session::matmul_dram` calls) and
 //! `jobs_batched.txt` ([`tensor::BatchedProduct`], the batched products of blocks
@@ -356,16 +356,13 @@ fn eltwise_case(
         op.scalar2,
         twin.is_some()
     );
-    let work = tensor::sfpu_eltwise(
-        &mut alloc,
-        op,
-        &ts[0],
-        ts.get(1),
-        ts.get(2),
-        units,
-        overlap,
-        twin.as_ref(),
-    );
+    let work = tensor::SfpuEltwise {
+        b: ts.get(1),
+        c: ts.get(2),
+        twin: twin.as_ref(),
+        ..tensor::SfpuEltwise::new(op, &ts[0])
+    };
+    let work = work.work(&mut alloc, units, overlap);
     case(out, &name, work);
 }
 

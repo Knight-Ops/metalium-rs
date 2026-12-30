@@ -87,7 +87,7 @@ pub(crate) use eltwise::{
 };
 pub use eltwise::{
     block_repeats, broadcast_of, eltwise_rows, probe_bf16_result, probe_tile_casts, reduction_rows,
-    sfpu_eltwise, sfpu_eltwise_as, BlockOperand, Eltwise,
+    BlockOperand, Eltwise, SfpuEltwise,
 };
 pub use error::{Result, TensorError};
 pub use gather::{
@@ -167,7 +167,7 @@ pub use pick_normalize::{
     PICK_NORMALIZE_TILES,
 };
 pub use product::{Operand, Product};
-pub(crate) use programs::{reduce_group, reduce_programs, sfpu_group, sfpu_programs};
+pub(crate) use programs::{reduce_group, sfpu_group, ReduceRun, SfpuRun};
 pub(crate) use reduce::{chunk_programs, Chunk};
 pub use reduce::{
     reduce_split_partials, reduce_splits, reduce_then_fits, sfpu_reduce, sfpu_reduce_then,
@@ -178,9 +178,9 @@ pub use repack::{
     row_twins, set_column_blocks, set_row_twins, spread_cols,
 };
 pub(crate) use repack::{fold_copies, whole_source_tile};
-pub use rope::{rope_blocks, rope_blocks_into};
+pub use rope::Rope;
 pub use row_normalize::{
-    rms_divide, row_statistic_apply, row_statistic_apply_from, row_statistic_apply_grouped,
+    row_statistic_apply, row_statistic_apply_from, row_statistic_apply_grouped, RmsDivide,
     RowSource,
 };
 pub use row_statistic::{

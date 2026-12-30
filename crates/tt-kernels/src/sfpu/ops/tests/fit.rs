@@ -5,7 +5,7 @@ use crate::kind;
 use super::super::*;
 use crate::sfpu::kernel::{plan_layout, roles_code};
 
-/// Every op's longest run (`tensor::sfpu_eltwise`'s group) has role
+/// Every op's longest run (`tensor::SfpuEltwise`'s group) has role
 /// programs that fit a program slot, as the slots hold them (block
 /// repeats stored once), and is no shorter than it must be.
 #[test]

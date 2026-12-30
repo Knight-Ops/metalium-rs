@@ -133,7 +133,7 @@ pub enum Broadcast {
     /// `[R, cols]`, `R` a multiple of 32 that divides `A`'s rows: its rows repeated down `A`'s (a
     /// grouped-query mask over each key/value head's scores). The program is the same-shape one:
     /// only which of `B`'s tiles is read beside each of `A`'s changes
-    /// (`tensor::sfpu_eltwise_blocks`).
+    /// (`tile_op::eltwise`).
     Block,
 }
 

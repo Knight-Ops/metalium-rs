@@ -80,7 +80,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// [`tensor::row_statistic_apply`] run: each tile row's runs spread as a decode row's
-    /// [`tensor::rms_divide`] spreads its tiles, at least [`RMS_DIVIDE_TILES`] a job (every job
+    /// [`tensor::RmsDivide`] spreads its tiles, at least [`RMS_DIVIDE_TILES`] a job (every job
     /// reads its tile row whole).
     fn row_stat_apply(
         &mut self,
@@ -110,7 +110,7 @@ impl<T: Transport> Session<T> {
 
     /// `a / sqrt(mean(a a) + eps)` over each row, RMSNorm up to its scale: bit for bit
     /// [`Session::rms`] then `kind_sfpu::DIV` by its column. A decode row with a packed row
-    /// ([`Session::set_packed_rms`]) runs as one op ([`tensor::rms_divide`]): every unit computes
+    /// ([`Session::set_packed_rms`]) runs as one op ([`tensor::RmsDivide`]): every unit computes
     /// the statistic from the packed row and divides its own tiles, so no unit waits on one that
     /// computed the statistic alone ([`Session::set_rms_divide`] turns it off). With `gamma`
     /// (`[1, cols]`), the result is then multiplied by it, a row broadcast down `a`'s rows: bit for
@@ -357,18 +357,15 @@ impl<T: Transport> Session<T> {
                 return Err(e);
             }
         };
-        let work = self.dram_state().and_then(|d| {
-            tensor::rms_divide(
-                &mut d.alloc,
-                a,
-                &packed,
-                gamma,
-                eps,
-                units,
-                twin.as_ref(),
-                out,
-            )
-        });
+        let norm = tensor::RmsDivide {
+            a,
+            packed: &packed,
+            gamma,
+            eps,
+            out,
+            twin: twin.as_ref(),
+        };
+        let work = (self.dram_state()).and_then(|d| norm.work(&mut d.alloc, units));
         let out = self.execute_on(work?, units, RESET_BUDGET)?;
         self.keep_twin(&out, twin);
         out.set_pad(tensor::Pad::Undefined);
