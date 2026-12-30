@@ -338,9 +338,9 @@ impl<'a> BlockOperand<'a> {
             cols: self.dims[1],
             elem: self.tensor.elem,
             placement: self.tensor.placement.view(),
-            pad: std::cell::Cell::new(self.tensor.pad()),
+            pad: std::cell::Cell::new(self.tensor.claimed_pad()),
         };
-        t.set_pad(self.tensor.pad());
+        t.set_pad(self.tensor.claimed_pad());
         t
     }
 

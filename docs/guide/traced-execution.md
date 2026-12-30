@@ -81,8 +81,19 @@ let timing = step.step(vec![InputPayload::F32(x), InputPayload::Bits(y)])?;
   updates the parameters where they lie. `tt_mnist::trace::{ensure_resident, collect_parameter_updates}` produce the
   pairs for any Burn module; `crates/tt-mnist` is the worked example (`--eager` turns its tracing off).
 - Parameters must be resident before the capture, and must not be transposed views.
-- **Every tensor the step carries to the next needs its own pair.** The gates cover SGD without momentum. An optimizer
-  with moments must return them as pairs too, or each replay starts from the captured ones.
+- **Only an optimizer that carries nothing from one step to the next is right in it: SGD without momentum, at one
+  learning rate.** Everything the step does not return as a pair is, in every replay, what it was in the captured step:
+  - the learning rate, and any other number the host computes for the step, such as Adam's bias corrections;
+  - the optimizer's state: a momentum, Adam's moments. Each replay reads the captured step's and none is written back.
+
+  So traced momentum SGD, Adam and AdamW, and any learning-rate schedule, train wrongly, and nothing refuses them. The
+  captured loss and the first replay's are right; the first replay's update uses the captured step's moments again, so
+  every loss after it is wrong. Returning the parameters as pairs does not carry the moments, and the helpers above
+  collect the parameters only. Train with these eagerly.
+- **A replay finds the padding it relies on.** An operation that took a parameter's padding to be zero at the capture
+  takes it so in every replay. Where one did, the write-back zeroes the padding of the edge tiles as it copies; so does
+  every other write into a buffer a trace reads: a state's, a weight's (`overwrite`), an input sent from another card
+  ([adding an op](adding-an-op.md#padding-declared)).
 - A training capture keeps nothing derived from a parameter (a kept transpose, relaid convolution weights): a later
   replay writes the parameter and would read the copy stale. A data-parallel step split over several traces uses
   `capture_training` for the same reason.

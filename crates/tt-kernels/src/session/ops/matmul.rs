@@ -173,7 +173,7 @@ impl<T: Transport> Session<T> {
             ..Destination::fresh(into.elem)
         };
         let out = self.product(product, budget, to)?;
-        into.set_pad(out.pad());
+        into.set_pad(out.claimed_pad());
         Ok(())
     }
 
@@ -304,7 +304,7 @@ impl<T: Transport> Session<T> {
             return refuse("`A` of more than 32 rows (a decode row or a chunk's)".into());
         }
         // Read, not written: the parent's claim stays as it was.
-        let claim = a.pad();
+        let claim = a.claimed_pad();
         let view = a.cols_view(k0, half.rows);
         a.set_pad(claim);
         let route = match (a.elem, half.elem) {

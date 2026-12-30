@@ -53,6 +53,36 @@ struct Lease {
     returned: Arc<Returned>,
 }
 
+/// What has become of a tensor's padding, whichever of its handles or views was asked or written
+/// through. At most one of the two holds, and it holds for good.
+#[derive(Debug, Default)]
+pub(crate) struct PaddingUse {
+    /// An op took it to be zero ([`crate::tensor::DramTensor::pad`]). A trace may have recorded that
+    /// op, and its replay looks at nothing: every write in place leaves the padding zero.
+    relied_on: AtomicBool,
+    /// A write in place left it undefined. A trace may have recorded that write, and its replay does
+    /// so again after any repair: the padding is never taken to be zero.
+    spoiled: AtomicBool,
+}
+
+impl PaddingUse {
+    pub(crate) fn rely(&self) {
+        self.relied_on.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_relied_on(&self) -> bool {
+        self.relied_on.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn spoil(&self) {
+        self.spoiled.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_spoiled(&self) -> bool {
+        self.spoiled.load(Ordering::Relaxed)
+    }
+}
+
 impl Drop for Lease {
     fn drop(&mut self) {
         self.returned.give(std::mem::take(&mut self.slots));
@@ -65,6 +95,7 @@ impl Drop for Lease {
 pub struct Placement {
     slots: Slots,
     lease: Arc<Lease>,
+    padding: Arc<PaddingUse>,
 }
 
 impl Placement {
@@ -74,7 +105,12 @@ impl Placement {
             slots: slots.clone(),
             returned: returned.clone(),
         });
-        Placement { slots, lease }
+        let padding = Arc::default();
+        Placement {
+            slots,
+            lease,
+            padding,
+        }
     }
 
     /// The same allocation named as `slots`, which lie in it.
@@ -83,7 +119,21 @@ impl Placement {
         Placement {
             slots,
             lease: self.lease.clone(),
+            padding: self.padding.clone(),
         }
+    }
+
+    /// The same slots for a tensor of its own in them, whose padding nothing has used: one of many
+    /// that lie, or follow one another, in one allocation.
+    pub(crate) fn for_another(self) -> Placement {
+        Placement {
+            padding: Arc::default(),
+            ..self
+        }
+    }
+
+    pub(crate) fn padding(&self) -> &PaddingUse {
+        &self.padding
     }
 
     /// Without holding it.
@@ -91,6 +141,7 @@ impl Placement {
         WeakPlacement {
             slots: self.slots.clone(),
             lease: Arc::downgrade(&self.lease),
+            padding: self.padding.clone(),
         }
     }
 }
@@ -117,6 +168,7 @@ impl Eq for Placement {}
 pub(crate) struct WeakPlacement {
     pub(crate) slots: Slots,
     lease: Weak<Lease>,
+    padding: Arc<PaddingUse>,
 }
 
 impl WeakPlacement {
@@ -124,7 +176,12 @@ impl WeakPlacement {
         Some(Placement {
             slots: self.slots.clone(),
             lease: self.lease.upgrade()?,
+            padding: self.padding.clone(),
         })
+    }
+
+    pub(crate) fn padding(&self) -> &PaddingUse {
+        &self.padding
     }
 }
 
@@ -137,8 +194,12 @@ impl WeakPlacement {
 pub struct Restored {
     channels: Vec<DramChannel>,
     pub(crate) returned: Arc<Returned>,
-    leases: Arc<Mutex<HashMap<u64, Weak<Lease>>>>,
+    leases: Arc<Mutex<HashMap<u64, Known>>>,
 }
+
+/// An allocation [`Restored`] has met. Its tensors share one record of their padding, though several
+/// may lie in it: what holds of one is then taken to hold of all.
+type Known = (Weak<Lease>, Arc<PaddingUse>);
 
 impl Restored {
     /// On a chip of the channels `channels`, where `held` are held already.
@@ -147,7 +208,7 @@ impl Restored {
         held: impl IntoIterator<Item = &'a Placement>,
     ) -> Restored {
         let held = held.into_iter();
-        let leases = held.map(|p| (p.serial(), Arc::downgrade(&p.lease)));
+        let leases = held.map(|p| (p.serial(), (Arc::downgrade(&p.lease), p.padding.clone())));
         Restored {
             channels: channels.to_vec(),
             returned: Arc::default(),
@@ -163,23 +224,33 @@ impl Restored {
     pub(crate) fn placement(&self, r: &mut Reader) -> Option<Placement> {
         let slots = Slots::read_from(r, &self.channels)?;
         let mut leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
-        let known = leases.get(&slots.serial()).and_then(Weak::upgrade);
-        let lease = known.unwrap_or_else(|| {
+        let known = leases.get(&slots.serial());
+        let known = known.and_then(|(lease, padding)| Some((lease.upgrade()?, padding.clone())));
+        let (lease, padding) = known.unwrap_or_else(|| {
             let lease = Arc::new(Lease {
                 slots: slots.whole(),
                 returned: self.returned.clone(),
             });
-            leases.insert(slots.serial(), Arc::downgrade(&lease));
-            lease
+            let padding = Arc::<PaddingUse>::default();
+            leases.insert(slots.serial(), (Arc::downgrade(&lease), padding.clone()));
+            (lease, padding)
         });
-        Some(Placement { slots, lease })
+        Some(Placement {
+            slots,
+            lease,
+            padding,
+        })
     }
 
     /// The same of one that another tensor read before it, or held here, holds: not held by this.
     pub(crate) fn weak(&self, r: &mut Reader) -> Option<WeakPlacement> {
         let slots = Slots::read_from(r, &self.channels)?;
         let leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
-        let lease = leases.get(&slots.serial())?.clone();
-        (lease.strong_count() > 0).then_some(WeakPlacement { slots, lease })
+        let (lease, padding) = leases.get(&slots.serial())?.clone();
+        (lease.strong_count() > 0).then_some(WeakPlacement {
+            slots,
+            lease,
+            padding,
+        })
     }
 }

@@ -5,7 +5,8 @@
 //!
 //! Claims: the hop is a copy, either way, of several tensors, into buffers that exist; chunks sent
 //! through two stages on two cards, overlapped, leave every output and both stages' states bit for
-//! bit as the stages run one after the other on one card.
+//! bit as the stages run one after the other on one card. A tensor sent into a trace's input brings no
+//! padding the trace does not expect.
 //!
 //! A request's sampler on a pipeline (`TracedPipeline::prefill_token_with`, `decode_token_with`) chooses,
 //! on the last stage's card, burn-flex's token from the same logits and the same noise, the choices
@@ -27,7 +28,9 @@ use burn::tensor::{FloatDType, Tensor, TensorData, TensorPrimitive};
 use burn_tt::mesh_group::GroupStateTraces;
 use burn_tt::mesh_pair::{run_slot, send_into, Slot};
 use burn_tt::snapshot::{self, Identity};
-use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, TtBackend, TtDevice, TtTensor};
+use burn_tt::{
+    InputPayload, OutputPayload, SharedStateTraces, TracedInference, TtBackend, TtDevice, TtTensor,
+};
 use tt_models::generate::{
     choose, gumbel_tensor, Draws, FixedShapeCache, FixedShapeDecoder, GenerateError, Pick,
     Prompted, Sampler, Shapes, TracedDecoder, TracedGenerator,
@@ -103,6 +106,33 @@ fn a_hop_copies_each_tensor_into_the_other_cards_buffers() {
         let u = native(on(&values(n, 2), shape, &d[1]));
         assert!(send_into(std::slice::from_ref(&t), std::slice::from_ref(&t)).is_err());
         assert!(send_into(&[t.clone(), t], &[u]).is_err());
+    });
+}
+
+/// A trace takes its input's padding to be zero, along the `K` of both sides of a product, and the
+/// input is sent to it from the other card with garbage there: a slot's output is the eager product.
+#[test]
+fn a_hop_brings_a_trace_no_padding() {
+    with_mesh_pair(Config::default(), |d| {
+        let shape = [32, 8];
+        let v = values(256, 3);
+        let square = |t: &T2| t.clone().matmul(t.clone().transpose());
+        let x = on(&v, shape, &d[1]);
+        let input = native(x.clone());
+        let step = || vec![native(square(&x))];
+        let (trace, _) = TracedInference::capture(&[&input], step).unwrap();
+        let sent = on(&v, shape, &d[0]).add_scalar(0.5);
+        let want = word(&square(&sent).into_data().to_vec::<f32>().unwrap());
+        let sent = on(&v, shape, &d[0]).add_scalar(0.5);
+        send_into(&[native(sent)], &[input]).unwrap();
+        let slot = Slot {
+            trace: &trace,
+            inputs: vec![None],
+            outputs: &[0],
+        };
+        let [_, run] = run_slot([d[0], d[1]], [None, Some(slot)]).unwrap();
+        let run = run.expect("card 1 ran");
+        assert_eq!(word(run.outputs[0].as_f32().unwrap()), want);
     });
 }
 

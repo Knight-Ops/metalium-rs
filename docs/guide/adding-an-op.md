@@ -129,6 +129,20 @@ reduction or a matmul's `K` sums over whole tiles, so undefined padding becomes 
 derived from its algebra (`f(0) == 0`). Gate it by chaining a ragged result into a reduction or a matmul. Repairing
 the padding of a view must not change what its parent claims.
 
+**Writes in place.** A trace refills nothing when it is replayed, and an operation that took a tensor's padding to be
+zero may be recorded in the trace that writes the tensor, before or after the write, or in another trace. So a tensor
+remembers one of two things, whichever of its handles or views was used (a `run_view` is a tensor of its own):
+
+- **Its padding was relied on.** `DramTensor::pad` answered `Pad::Zero`. Every later write in place leaves it zero:
+  `Session::copy_all_into` fills the edge tiles as they pass, and `Session::meet_in_place` cleans rows before they are
+  written over others.
+- **A write in place spoiled it** before anything relied on it. `pad` never answers `Pad::Zero` again, even after a
+  repair, because a replay may repeat the write. An operation that needs zero padding repairs a copy.
+
+Ask `pad` only for what the operation acts on, and only when the answer matters: each `Pad::Zero` may cost later writes
+a fill. An operation that writes a tensor its caller holds goes through one of the two functions above, or calls
+`DramTensor::spoil_padding`.
+
 ### Burn routing
 
 - `OVERRIDDEN` makes the generator dispatch the method to your function. The generated wrapper also widens BF16 and
