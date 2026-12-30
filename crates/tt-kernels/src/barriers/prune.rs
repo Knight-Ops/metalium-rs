@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tt_isa::dm::op;
 
-use crate::trace::Capture;
+use crate::trace::{op_name, Capture};
 
 use super::{Analysis, Class, PRUNE_ALL, UNORDERED};
 
@@ -26,18 +26,6 @@ pub(crate) fn keep_from(a: &Analysis) -> Vec<bool> {
         .collect()
 }
 
-/// Labels of merged ops ("a + b"), interned: an `OpRecord` names its op by a `&'static str`.
-fn intern(s: String) -> &'static str {
-    static NAMES: std::sync::Mutex<BTreeSet<&'static str>> = std::sync::Mutex::new(BTreeSet::new());
-    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&n) = names.get(s.as_str()) {
-        return n;
-    }
-    let n: &'static str = Box::leak(s.into_boxed_str());
-    names.insert(n);
-    n
-}
-
 /// What [`prune`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pruned {
@@ -49,15 +37,6 @@ pub struct Pruned {
     pub entries: usize,
 }
 
-/// Drop the barriers `keep` does not keep from capture `c`'s streams (`docs/guide/traced-execution.md`).
-/// The ops between two kept barriers become one op (a run): every unit that ran any of
-/// them arrives once, after its last, at the run's barrier; its earlier arrivals in the run go. A
-/// wait-only entry waits for the last kept barrier at or before the one it waited for (none: it
-/// goes), and stands for the runs since the unit's last count; one that stands for none goes. The
-/// cumulative targets, the trace's arrivals, the ops' stream ranges, the `PAIR_CALL` positions and
-/// the lists read ahead follow. Nothing changes unless every check holds: each arrival's target is
-/// its op's, each wait's names an op's, no wait waits for a run its unit has still to arrive at,
-/// and every unit's count ends at the number of runs.
 /// A kept barrier in a rewritten unit stream: an arrival, or a wait standing
 /// for the runs up to its target. `at` is the record's index in `out`.
 enum Mark {
@@ -87,6 +66,15 @@ impl Mark {
     }
 }
 
+/// Drop the barriers `keep` does not keep from capture `c`'s streams (`docs/guide/traced-execution.md`).
+/// The ops between two kept barriers become one op (a run): every unit that ran any of
+/// them arrives once, after its last, at the run's barrier; its earlier arrivals in the run go. A
+/// wait-only entry waits for the last kept barrier at or before the one it waited for (none: it
+/// goes), and stands for the runs since the unit's last count; one that stands for none goes. The
+/// cumulative targets, the trace's arrivals, the ops' stream ranges, the `PAIR_CALL` positions and
+/// the lists read ahead follow. Nothing changes unless every check holds: each arrival's target is
+/// its op's, each wait's names an op's, no wait waits for a run its unit has still to arrive at,
+/// and every unit's count ends at the number of runs.
 pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
     let n = c.ops.len();
     if n == 0 || keep.len() != n || !keep[n - 1] {
@@ -301,7 +289,7 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
         .into_iter()
         .map(|(labels, whats)| match labels.len() {
             1 => (labels[0], whats[0]),
-            _ => (intern(labels.join(" + ")), intern(whats.join(" + "))),
+            _ => (op_name(&labels.join(" + ")), op_name(&whats.join(" + "))),
         })
         .collect();
     let mut merged: Vec<crate::trace::OpRecord> = Vec::with_capacity(runs);

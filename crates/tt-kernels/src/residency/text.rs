@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Graph, Op, Rows, Tensor, Use};
+use crate::trace::op_name;
 
 /// A development probe (`docs/guide/l1-residency.md`): `TT_PROBE_RESIDENCY_GRAPHS=<dir>` writes
 /// every graph [`Plan::make_rows`] plans, with its budget and row delivery, to `<dir>` as it starts
@@ -96,8 +97,7 @@ impl Graph {
         Ok(())
     }
 
-    /// A graph [`Graph::write_text`] wrote, with its budget and row delivery. Its labels are
-    /// leaked (`&'static str`): development only.
+    /// A graph [`Graph::write_text`] wrote, with its budget and row delivery. Development only.
     #[doc(hidden)]
     pub fn read_text(r: impl std::io::BufRead) -> Result<(Graph, u64, Rows), String> {
         let mut g = Graph::default();
@@ -116,7 +116,6 @@ impl Graph {
             }
             Ok(m)
         };
-        let leak = |s: &str| -> &'static str { Box::leak(s.to_string().into_boxed_str()) };
         for line in r.lines() {
             let line = line.map_err(|e| e.to_string())?;
             let f: Vec<&str> = line.split('\t').collect();
@@ -126,8 +125,8 @@ impl Graph {
                     head = Some((num(f[2])?, rows_parse(f[3]).ok_or("rows")?));
                 }
                 "op" => g.ops.push(Op {
-                    label: leak(f[1]),
-                    what: leak(f[2]),
+                    label: op_name(f[1]),
+                    what: op_name(f[2]),
                     signature: f[3].to_string(),
                     l1_top: num(f[4])?,
                     l1_need: num(f[5])?,
