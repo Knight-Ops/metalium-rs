@@ -498,6 +498,14 @@ impl ConfigWords {
         Ok(self)
     }
 
+    /// [`ConfigWords::set`] for each of `values`, in order. A refused one leaves those before it set.
+    pub fn set_all(&mut self, values: &[(ConfigField, u32)]) -> Result<&mut Self, EncodeError> {
+        for &(field, value) in values {
+            self.set(field, value)?;
+        }
+        Ok(self)
+    }
+
     /// The staged words, in the order they were first touched.
     pub fn words(&self) -> &[(u16, u32)] {
         &self.words[..self.len]

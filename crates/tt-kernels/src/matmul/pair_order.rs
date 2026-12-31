@@ -5,7 +5,9 @@ use super::prelude::{MATH_AM_FI, MATH_AM_GROUP, MATH_AM_HALF, MATH_AM_PHASE};
 use super::probes::{half_whole_srcb, PROBE_THROTTLE};
 use super::src_route::SrcFormats;
 use super::{tile_descriptor, Fidelity, FACE_DATUMS};
+use crate::choice::Choice;
 use crate::datapath::{config_program, src_thread_config, unpack_src_config, Unpacker};
+use crate::emit;
 use crate::loops::Item;
 use tt_isa::backend::ConfigWords;
 use tt_isa::cfg::generated::{alu, thcon, thread};
@@ -30,6 +32,47 @@ pub(crate) struct PairCode {
     /// The unpackers' `X` ranges (and `Z` where an operand is unpacked whole), in the prelude
     /// and again after a reload's `UnpackToDst`.
     pub(crate) adc: Vec<Instruction>,
+}
+
+/// The pair of [`PairOrder::Tiles`] in its parts, for a kernel that holds one operand's tile while
+/// several of the other's pass.
+pub(super) struct TilesPair {
+    /// `A`'s tile into `SrcB`, and `B`'s into `SrcA`.
+    pub(super) unpack_a: Instruction,
+    pub(super) unpack_b: Instruction,
+    /// The math role's counters to zero, and the pair's `MVMUL`s.
+    pub(super) reset: Instruction,
+    pub(super) unit: Item,
+    /// Then what is given back: `B`'s tile, `A`'s kept for the next; `A`'s alone; or both.
+    pub(super) release_b: Instruction,
+    pub(super) release_a: Instruction,
+    pub(super) release_both: Instruction,
+}
+
+impl PairCode {
+    /// Its parts, of a pair in [`PairOrder::Tiles`].
+    pub(super) fn tiles(&self) -> TilesPair {
+        let (
+            &[unpack_a, unpack_b],
+            [Item::I(reset), unit @ Item::Repeat { .. }, Item::I(release_both)],
+        ) = (&self.ub[..], &self.pair_math[..])
+        else {
+            panic!("the tiles order's pair is two unpacks, a reset, its unit and a release")
+        };
+        let loaded = || {
+            let (_, a) = emit::built(Banks::after_reset().unpack_b(UNPACK));
+            emit::built(a.unpack_a(UNPACK)).1
+        };
+        TilesPair {
+            unpack_a,
+            unpack_b,
+            reset: *reset,
+            unit: unit.clone(),
+            release_b: emit::built(loaded().release_a()).0,
+            release_a: emit::built(loaded().release_b()).0,
+            release_both: *release_both,
+        }
+    }
 }
 
 /// The order a K-tile pair's `MVMUL`s take (`docs/guide/matmul.md`). Every
@@ -123,31 +166,16 @@ impl std::str::FromStr for PairOrder {
     }
 }
 
-static PAIR_ORDER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+static PAIR_ORDER: Choice<PairOrder> = Choice::unset(&PairOrder::ALL);
 
 /// The pair order products are built with: [`set_pair_order`]'s, else `TT_PAIR_ORDER`
 /// (`faces`, `phases`, `auto`, and the probes `srca`, `srcb`, `tiles`), else [`PairOrder::Auto`].
 pub fn pair_order() -> PairOrder {
-    use std::sync::atomic::Ordering::Relaxed;
     #[cfg(test)]
     if let Some(o) = ORDER_HERE.get() {
         return o;
     }
-    let decode = |v: u8| match v {
-        0 => Some(PairOrder::Faces),
-        1 => Some(PairOrder::PhasesOuter),
-        2 => Some(PairOrder::Auto),
-        3 => Some(PairOrder::SrcAWhole),
-        4 => Some(PairOrder::SrcBWhole),
-        5 => Some(PairOrder::Tiles),
-        _ => None,
-    };
-    if let Some(o) = decode(PAIR_ORDER.load(Relaxed)) {
-        return o;
-    }
-    let o = crate::config::process().pair_order;
-    set_pair_order(o);
-    o
+    PAIR_ORDER.get_or_set(|| crate::config::process().pair_order)
 }
 
 #[cfg(test)]
@@ -158,15 +186,7 @@ thread_local! {
 
 /// Build every product's pairs in `order`, process-wide. The program caches key on it.
 pub fn set_pair_order(order: PairOrder) {
-    let v = match order {
-        PairOrder::Faces => 0,
-        PairOrder::PhasesOuter => 1,
-        PairOrder::Auto => 2,
-        PairOrder::SrcAWhole => 3,
-        PairOrder::SrcBWhole => 4,
-        PairOrder::Tiles => 5,
-    };
-    PAIR_ORDER.store(v, std::sync::atomic::Ordering::Relaxed);
+    PAIR_ORDER.set(order);
 }
 
 /// Address modifiers of [`PairOrder::PhasesOuter`], beside [`math_prelude`]'s: the next `SrcB`
@@ -187,13 +207,44 @@ fn phases_outer_mods() -> Vec<Instruction> {
 /// [`PairCode`] for a product whose first pair is in the slots at `(a0, b0)` (the bases its
 /// configuration names until a retarget moves them).
 pub(crate) fn pair_code(
-    (a0, b0): (u64, u64),
+    first: (u64, u64),
     fmts: SrcFormats,
     fidelity: Fidelity,
     b_transposed: bool,
     live: LiveRows,
 ) -> PairCode {
+    let words = src_words(first, fmts, b_transposed);
+    let pair = Pair {
+        phases: fidelity.phases(),
+        face_rows: live.face_rows(),
+        halves: live.halves(),
+        b_transposed,
+    };
+    let order = pair_order().resolve(fmts);
+    let whole = order.whole();
+    let (b_whole, a_whole) = whole.unwrap_or_default();
+    let adc = pair.adc(b_whole, a_whole);
+    let PairOps { ub, math, mods } = match whole {
+        None => pair.faces(order == PairOrder::PhasesOuter),
+        Some((true, true)) => pair.both_whole(),
+        Some((true, false)) => pair.b_whole(),
+        Some((false, _)) => pair.a_whole(),
+    };
     let mut prelude = src_thread_config();
+    prelude.extend(config_program(&words));
+    prelude.extend(adc.iter().copied());
+    PairCode {
+        prelude,
+        words,
+        ub,
+        pair_math: math,
+        math_mods: mods,
+        adc,
+    }
+}
+
+/// The `Src` configuration of a product: `B` into `SrcA` and `A` into `SrcB`, the first pair's.
+fn src_words((a0, b0): (u64, u64), fmts: SrcFormats, b_transposed: bool) -> ConfigWords {
     let mut words = ConfigWords::new();
     unpack_src_config(
         &mut words,
@@ -212,255 +263,507 @@ pub(crate) fn pair_code(
         TileFormat::new(fmts.a).image_at(a0),
         fmts.a_out,
     );
-    words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
-    words
-        .set(alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 0)
-        .unwrap();
+    emit::built(words.set_all(&[
+        (alu::ALU_ACC_CTRL_Fp32_enabled, 1),
+        (alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 0),
+    ]));
     let throttle = PROBE_THROTTLE.load(std::sync::atomic::Ordering::Relaxed);
     if throttle != 0 {
-        words
-            .set(thcon::THCON_SEC0_REG2_Throttle_mode, throttle & 0xff)
-            .unwrap()
-            .set(thcon::THCON_SEC1_REG2_Throttle_mode, throttle >> 8)
-            .unwrap();
+        emit::built(words.set_all(&[
+            (thcon::THCON_SEC0_REG2_Throttle_mode, throttle & 0xff),
+            (thcon::THCON_SEC1_REG2_Throttle_mode, throttle >> 8),
+        ]));
     }
-    prelude.extend(config_program(&words));
-    let order = pair_order().resolve(fmts);
-    if let Some(whole) = order.whole() {
-        return whole_pair_code(prelude, words, whole, fidelity, b_transposed, live);
-    }
-    let adc: Vec<Instruction> = [Unpacker::SrcA, Unpacker::SrcB]
-        .map(|u| crate::datapath::set_adc_x(u, 0, FACE_DATUMS - 1))
-        .to_vec();
-    prelude.extend(adc.iter().copied());
-    let base = encode::UnpacrRegular::ZERO.multi_context_mode(1);
-    let phases = fidelity.phases();
-    let (face_rows, halves) = (live.face_rows(), live.halves());
-    // Each `MVMUL` names its `Dst` row within its `fi` -- the same for both --
-    // and the RWCs' `Dst` holds the `fi`'s base, which only the last `MVMUL`
-    // of an `fi` moves ([`math_prelude`], `MATH_AM_*`).
-    let mv = |row: u32, am: u32| encode::Mvmul::ZERO.dst_row(row).addr_mod(am);
-    // One `MVMUL` group into rows `dst..dst + 8 halves` of the `fi` -- each
-    // `SrcB` half it computes, every phase -- all but its last `MVMUL`, which
-    // the caller issues at `dst + 8 (halves - 1)` with the group's flips and
-    // its end.
-    // With the phases outer, a group's `MVMUL`s alternate between its two halves (with one
-    // phase or one half there is nothing to interleave).
-    let outer = order == PairOrder::PhasesOuter && halves == 2 && phases > 1;
-    let group = |out: &mut Vec<Instruction>, dst: u32, mut loaded: Banks<Loaded, Loaded>| {
-        if outer {
-            for phase in 0..phases {
-                let (i, next) = loaded.mvmul(mv(dst, MATH_AM_NEXT_HALF)).unwrap();
-                out.push(i);
-                loaded = next;
-                if phase + 1 < phases {
-                    let (i, next) = loaded.mvmul(mv(dst + 8, MATH_AM_NEXT_PHASE)).unwrap();
-                    out.push(i);
-                    loaded = next;
-                }
-            }
-            return loaded;
-        }
-        for half in 0..halves {
-            let last = if half + 1 < halves {
-                phases
-            } else {
-                phases - 1
-            };
-            for phase in 0..last {
-                let am = if half + 1 < halves && phase + 1 == phases {
-                    MATH_AM_HALF
-                } else {
-                    MATH_AM_PHASE
-                };
-                let (i, next) = loaded.mvmul(mv(dst + 8 * half, am)).unwrap();
-                out.push(i);
-                loaded = next;
-            }
-        }
-        loaded
+    words
+}
+
+/// What an order makes of a pair: its unpacks, its math, and the address modifiers of the math role
+/// it needs beyond [`math_prelude`]'s.
+///
+/// [`math_prelude`]: super::math_prelude
+struct PairOps {
+    ub: Vec<Instruction>,
+    math: Vec<Item>,
+    mods: Vec<Instruction>,
+}
+
+/// What of a pair is computed, and how its `B` lies: what every order works from.
+struct Pair {
+    phases: u32,
+    /// The face rows of an output tile that are live, and the `SrcB` halves of a face.
+    face_rows: u32,
+    halves: u32,
+    b_transposed: bool,
+}
+
+const UNPACK: encode::UnpacrRegular = encode::UnpacrRegular::ZERO.multi_context_mode(1);
+
+/// `u`'s next unpack starts at face `face` of its tile.
+fn from_face(u: Unpacker, face: u32) -> Instruction {
+    let z = encode::Setadczw::ZERO.z0(1).z0_val(face);
+    let z = match u {
+        Unpacker::SrcA => z.u0(1),
+        Unpacker::SrcB => z.u1(1),
     };
-    let zw = |u: Unpacker, face: u32| {
-        let z = encode::Setadczw::ZERO.z0(1).z0_val(face);
-        match u {
-            Unpacker::SrcA => z.u0(1),
-            Unpacker::SrcB => z.u1(1),
-        }
-        .encode()
-        .unwrap()
-    };
-    // One tile pair's face block on the unpack role, and on the math role one
-    // `fi` unit -- its two `k` halves, the second ending by moving the `Dst`
-    // base on two faces: the same words for every pair and, on the math role,
-    // for both `fi` (the banks start and end empty), so built once.
-    // `B`'s face `(k, fj)`: the slot's own, or its `(fj, k)` transposed by the unpacker.
-    let b_face = |k: u32, fj: u32| if b_transposed { 2 * fj + k } else { 2 * k + fj };
-    let mut ub = Vec::new();
-    let mut unit: Option<Vec<Instruction>> = None;
-    let mut banks = Banks::after_reset();
-    let last_row = 8 * (halves - 1);
-    for fi in 0..face_rows {
-        let mut mb = Vec::new();
-        for k in 0..2u32 {
-            // `A` is in0 and goes to `SrcB`: its face `(fi, k)`.
-            ub.push(zw(Unpacker::SrcB, 2 * fi + k));
-            let (u, with_b) = banks.unpack_b(base).unwrap();
-            ub.push(u);
-            // `B` is in1 and goes to `SrcA`: its faces `(k, fj)`.
-            ub.push(zw(Unpacker::SrcA, b_face(k, 0)));
-            let (u, both) = with_b.unpack_a(base).unwrap();
-            ub.push(u);
-            let loaded = group(&mut mb, 0, both);
-            let (m, only_b) = loaded.mvmul_release_a(mv(last_row, MATH_AM_GROUP)).unwrap();
-            mb.push(m);
-            ub.push(zw(Unpacker::SrcA, b_face(k, 1)));
-            let (u, both) = only_b.unpack_a(base).unwrap();
-            ub.push(u);
-            let loaded = group(&mut mb, 16, both);
-            let end = if k == 0 { MATH_AM_GROUP } else { MATH_AM_FI };
-            let (m, empty) = loaded.mvmul_release_both(mv(16 + last_row, end)).unwrap();
-            mb.push(m);
-            banks = empty;
-        }
-        match &unit {
-            None => unit = Some(mb),
-            Some(u) => debug_assert_eq!(u, &mb, "both `fi` units are the same words"),
+    emit::built(z.encode())
+}
+
+/// One loop of a [`nest`]: how many turns it takes, how far each is from the one before in rows of
+/// `Dst`, and the address modifier that takes the `Src` counters on to the next.
+#[derive(Clone, Copy)]
+struct Turns {
+    turns: u32,
+    rows: u32,
+    next: u32,
+}
+
+/// The `MVMUL`s of `loops`, outermost first, from `Dst` row `row`: each one's row, and the address
+/// modifier that ends it, of the innermost loop that has a turn left. The last one's is `end`.
+fn nest(loops: &[Turns], row: u32, end: u32) -> Vec<encode::Mvmul> {
+    let mut at = vec![(row, end)];
+    for l in loops {
+        let turn = |(row, after): (u32, u32)| {
+            (0..l.turns).map(move |t| {
+                let last = t + 1 == l.turns;
+                (row + t * l.rows, if last { after } else { l.next })
+            })
+        };
+        at = at.into_iter().flat_map(turn).collect();
+    }
+    at.into_iter()
+        .map(|(row, am)| encode::Mvmul::ZERO.dst_row(row).addr_mod(am))
+        .collect()
+}
+
+/// `all`, on banks that stay loaded, added to `out`.
+fn mvmuls(
+    out: &mut Vec<Instruction>,
+    mut loaded: Banks<Loaded, Loaded>,
+    all: &[encode::Mvmul],
+) -> Banks<Loaded, Loaded> {
+    for &mv in all {
+        let (i, next) = emit::built(loaded.mvmul(mv));
+        out.push(i);
+        loaded = next;
+    }
+    loaded
+}
+
+/// A group's `MVMUL`s but its last, which hands a bank back.
+fn but_last(group: &[encode::Mvmul]) -> (encode::Mvmul, &[encode::Mvmul]) {
+    let (&last, rest) = group.split_last().expect("a group has an `MVMUL`");
+    (last, rest)
+}
+
+impl Pair {
+    /// The slot's face that is `B`'s face `(k, fj)`: its own, or its `(fj, k)` transposed by the
+    /// unpacker.
+    fn b_face(&self, k: u32, fj: u32) -> u32 {
+        if self.b_transposed {
+            2 * fj + k
+        } else {
+            2 * k + fj
         }
     }
-    let _ = banks;
-    let unit = unit.expect("two units");
-    // A pair on the math role: `Dst`, its base, `SrcB` and the phase back to
-    // zero, then the unit for each `fi`.
-    let pair_math: Vec<Item> = {
+
+    /// The rows of `SrcA` from a whole `B`'s face `(0, 0)` to its `(0, 1)`, and to its `(1, 0)`.
+    fn whole_b_steps(&self) -> (u16, u16) {
+        let [fj, k] = [self.b_face(0, 1), self.b_face(1, 0)].map(|face| 16 * face as u16);
+        (fj, k)
+    }
+
+    /// The unpackers' `X` ranges, and `Z` where an operand is unpacked whole: 1,024 datums, or 512 of
+    /// an `A` of which only the first face row is live.
+    fn adc(&self, b_whole: bool, a_whole: bool) -> Vec<Instruction> {
+        let a_face_rows = if half_whole_srcb() { 1 } else { self.face_rows };
+        let mut adc = Vec::new();
+        for (u, whole, datums) in [
+            (Unpacker::SrcA, b_whole, 4 * FACE_DATUMS),
+            (Unpacker::SrcB, a_whole, 2 * a_face_rows * FACE_DATUMS),
+        ] {
+            let datums = if whole { datums } else { FACE_DATUMS };
+            adc.push(crate::datapath::set_adc_x(u, 0, datums - 1));
+            if whole {
+                adc.push(from_face(u, 0));
+            }
+        }
+        adc
+    }
+
+    /// [`PairOrder::Faces`], and [`PairOrder::PhasesOuter`] with `phases_outer`: a face of each
+    /// operand at a time.
+    fn faces(&self, phases_outer: bool) -> PairOps {
+        // With one phase or one half there is nothing to interleave.
+        let outer = phases_outer && self.halves == 2 && self.phases > 1;
+        let half = |next| Turns {
+            turns: self.halves,
+            rows: 8,
+            next,
+        };
+        let phase = |next| Turns {
+            turns: self.phases,
+            rows: 0,
+            next,
+        };
+        let group = if outer {
+            [phase(MATH_AM_NEXT_PHASE), half(MATH_AM_NEXT_HALF)]
+        } else {
+            [half(MATH_AM_HALF), phase(MATH_AM_PHASE)]
+        };
+        // One tile pair's face block on the unpack role, and on the math role one
+        // `fi` unit -- its two `k` halves, the second ending by moving the `Dst`
+        // base on two faces: the same words for every pair and, on the math role,
+        // for both `fi` (the banks start and end empty), so built once.
+        //
+        // Each `MVMUL` names its `Dst` row within its `fi` -- the same for both --
+        // and the RWCs' `Dst` holds the `fi`'s base, which only the last `MVMUL`
+        // of an `fi` moves (`math_prelude`, `MATH_AM_*`).
+        let mut ub = Vec::new();
+        let mut unit: Option<Vec<Instruction>> = None;
+        let mut banks = Banks::after_reset();
+        for fi in 0..self.face_rows {
+            let mut mb = Vec::new();
+            for k in 0..2u32 {
+                // `A` is in0 and goes to `SrcB`: its face `(fi, k)`.
+                ub.push(from_face(Unpacker::SrcB, 2 * fi + k));
+                let (u, with_a) = emit::built(banks.unpack_b(UNPACK));
+                ub.push(u);
+                // `B` is in1 and goes to `SrcA`: its faces `(k, fj)`.
+                ub.push(from_face(Unpacker::SrcA, self.b_face(k, 0)));
+                let (u, both) = emit::built(with_a.unpack_a(UNPACK));
+                ub.push(u);
+                let muls = nest(&group, 0, MATH_AM_GROUP);
+                let (last, rest) = but_last(&muls);
+                let loaded = mvmuls(&mut mb, both, rest);
+                let (m, only_a) = emit::built(loaded.mvmul_release_a(last));
+                mb.push(m);
+                ub.push(from_face(Unpacker::SrcA, self.b_face(k, 1)));
+                let (u, both) = emit::built(only_a.unpack_a(UNPACK));
+                ub.push(u);
+                let end = if k == 0 { MATH_AM_GROUP } else { MATH_AM_FI };
+                let muls = nest(&group, 16, end);
+                let (last, rest) = but_last(&muls);
+                let loaded = mvmuls(&mut mb, both, rest);
+                let (m, empty) = emit::built(loaded.mvmul_release_both(last));
+                mb.push(m);
+                banks = empty;
+            }
+            match &unit {
+                None => unit = Some(mb),
+                Some(u) => debug_assert_eq!(u, &mb, "both `fi` units are the same words"),
+            }
+        }
+        // `Dst`, its base, `SrcB` and the phase back to zero, then the unit for each `fi`.
         let reset = encode::Setrwc::ZERO
             .src_b(1)
             .src_b_val(0)
             .dst(1)
             .dst_val(0)
-            .fidelity(1)
-            .encode()
-            .unwrap();
-        vec![
-            Item::I(reset),
+            .fidelity(1);
+        let unit = unit.expect("two units");
+        let math = vec![
+            Item::I(emit::built(reset.encode())),
             Item::Repeat {
-                times: face_rows,
-                body: unit.iter().copied().map(Item::I).collect(),
+                times: self.face_rows,
+                body: unit.into_iter().map(Item::I).collect(),
             },
-        ]
-    };
-    PairCode {
-        prelude,
-        words,
-        ub,
-        pair_math,
-        math_mods: if outer {
+        ];
+        let mods = if outer {
             phases_outer_mods()
         } else {
             Vec::new()
-        },
-        adc,
+        };
+        PairOps { ub, math, mods }
     }
 }
 
-/// One address modifier entry, written whole (`RWCs.md`, `ApplyAddrMod`): each `Src` RWC
-/// incremented, or its carry register incremented and copied to it (`cr`), or both cleared; `Dst`
-/// likewise; the fidelity phase incremented or cleared.
+/// The address modifiers of the orders that hold a tile whole in its `Src`, by what each takes the
+/// counters on to: the next half of a `SrcB` face, face row, face column, phase, and `K` tile's face
+/// row. All of them are written, one an order has no use for as it leaves the counters alone.
+const NEXT_HALF: u32 = 1;
+const NEXT_FI: u32 = 2;
+const NEXT_FJ: u32 = 3;
+const NEXT_PHASE: u32 = 4;
+const NEXT_K: u32 = 5;
+
+/// What an address modifier does to one counter of the math role (`RWCs.md`, `ApplyAddrMod`).
+#[derive(Clone, Copy, Default)]
+enum Step {
+    #[default]
+    Stay,
+    /// Up by so many.
+    Up(u16),
+    /// To so many past its carry register, which moves with it: past where the last such step left it.
+    PastCarry(u16),
+    /// It and its carry register to zero.
+    Zero,
+}
+
+impl Step {
+    /// The entry's fields for it: the increment, whether of the carry register, and the clear.
+    fn fields(self) -> [u16; 3] {
+        match self {
+            Step::Stay => [0, 0, 0],
+            Step::Up(n) => [n, 0, 0],
+            Step::PastCarry(n) => [n, 1, 0],
+            Step::Zero => [0, 0, 1],
+        }
+    }
+}
+
+/// One address modifier entry, written whole: what it does to the rows of `SrcA`, `SrcB` and `Dst`,
+/// and to the fidelity phase, which has no carry register.
 #[derive(Clone, Copy, Default)]
 struct AddrMod {
-    a: (u16, bool, bool),
-    b: (u16, bool, bool),
-    d: (u16, bool),
-    f: (u16, bool),
+    src_a: Step,
+    src_b: Step,
+    dst: Step,
+    phase: Step,
 }
 
 impl AddrMod {
     /// Entry `entry`'s two `ThreadConfig` words, every field named.
     fn words(self, entry: u32) -> [Instruction; 2] {
-        use tt_isa::backend::ThreadConfigEntry as E;
-        let field = |name: String| {
-            tt_isa::cfg::generated::ALL_THREAD_CONFIG_FIELDS
-                .iter()
-                .find(|(n, _)| *n == name)
-                .unwrap_or_else(|| panic!("no {name}"))
-                .1
+        let field = |register: &str, f: &str| {
+            let name = format!("ADDR_MOD_{register}_SEC{entry}_{f}");
+            let mut fields = tt_isa::cfg::generated::ALL_THREAD_CONFIG_FIELDS.iter();
+            let found = fields.find(|(n, _)| *n == name);
+            found.expect("an entry has all of its fields").1
         };
-        let ab = |f: &str| field(format!("ADDR_MOD_AB_SEC{entry}_{f}"));
-        let ds = |f: &str| field(format!("ADDR_MOD_DST_SEC{entry}_{f}"));
-        let set = |e: E, f, v: u16| e.set(f, v).expect("the field holds it");
-        let mut w = E::zeroed(ab("SrcAIncr").addr32());
-        for (f, v) in [
-            ("SrcAIncr", self.a.0),
-            ("SrcACR", u16::from(self.a.1)),
-            ("SrcAClear", u16::from(self.a.2)),
-            ("SrcBIncr", self.b.0),
-            ("SrcBCR", u16::from(self.b.1)),
-            ("SrcBClear", u16::from(self.b.2)),
-        ] {
-            w = set(w, ab(f), v);
-        }
-        let mut d = E::zeroed(ds("DestIncr").addr32());
-        for (f, v) in [
-            ("DestIncr", self.d.0),
-            ("DestCR", u16::from(self.d.1)),
-            ("FidelityIncr", self.f.0),
-            ("FidelityClear", u16::from(self.f.1)),
-        ] {
-            d = set(d, ds(f), v);
-        }
-        [w.encode().unwrap(), d.encode().unwrap()]
+        let [a, a_carry, a_clear] = self.src_a.fields();
+        let [b, b_carry, b_clear] = self.src_b.fields();
+        let [dst, dst_carry, dst_clear] = self.dst.fields();
+        let [phase, phase_carry, phase_clear] = self.phase.fields();
+        assert!(
+            dst_clear == 0 && phase_carry == 0,
+            "no order clears `Dst`'s rows, and the phase has no carry register"
+        );
+        [
+            emit::thread_entry(&[
+                (field("AB", "SrcAIncr"), a),
+                (field("AB", "SrcACR"), a_carry),
+                (field("AB", "SrcAClear"), a_clear),
+                (field("AB", "SrcBIncr"), b),
+                (field("AB", "SrcBCR"), b_carry),
+                (field("AB", "SrcBClear"), b_clear),
+            ]),
+            emit::thread_entry(&[
+                (field("DST", "DestIncr"), dst),
+                (field("DST", "DestCR"), dst_carry),
+                (field("DST", "FidelityIncr"), phase),
+                (field("DST", "FidelityClear"), phase_clear),
+            ]),
+        ]
     }
 }
 
-/// [`PairCode`] for an order that holds an operand's tile whole in its `Src` ([`PairOrder::whole`]:
-/// `B` in `SrcA`, `A` in `SrcB`), its rows reached through the RWCs: one unpack of the whole tile
-/// (1,024 datums; `A`'s first face row alone, 512, where only `fi` 0 is live), and each `MVMUL`'s
-/// `Src` rows stepped by address modifiers 1-5 written whole (`math_mods`). Every block takes `k'`,
-/// then the phases, as [`order::canonical`] says; the phases are outer to the blocks.
-fn whole_pair_code(
-    mut prelude: Vec<Instruction>,
-    words: ConfigWords,
-    (a_whole, b_whole): (bool, bool),
-    fidelity: Fidelity,
-    b_transposed: bool,
-    live: LiveRows,
-) -> PairCode {
-    let base = encode::UnpacrRegular::ZERO.multi_context_mode(1);
-    let phases = fidelity.phases();
-    let (n_fi, n_h) = (live.face_rows(), live.halves());
-    // `B`'s face `(k, fj)` sits at `SrcA` row 16 z, z its slot's face; `A`'s `(fi, k)` at `SrcB`
-    // row 16 (2 fi + k).
-    let b_face = |k: u32, fj: u32| if b_transposed { 2 * fj + k } else { 2 * k + fj };
-    let (da_fj, da_k) = (16 * b_face(0, 1), 16 * b_face(1, 0));
-    let zw = |u: Unpacker, face: u32| {
-        let z = encode::Setadczw::ZERO.z0(1).z0_val(face);
-        match u {
-            Unpacker::SrcA => z.u0(1),
-            Unpacker::SrcB => z.u1(1),
-        }
-        .encode()
-        .unwrap()
-    };
-    let mut adc = Vec::new();
-    let a_face_rows = if half_whole_srcb() { 1 } else { n_fi };
-    for (u, whole, datums) in [
-        (Unpacker::SrcA, a_whole, 4 * FACE_DATUMS),
-        (Unpacker::SrcB, b_whole, 2 * a_face_rows * FACE_DATUMS),
-    ] {
-        if whole {
-            adc.push(crate::datapath::set_adc_x(u, 0, datums - 1));
-            adc.push(zw(u, 0));
-        } else {
-            adc.push(crate::datapath::set_adc_x(u, 0, FACE_DATUMS - 1));
+/// The orders that hold an operand's tile whole in its `Src` ([`PairOrder::whole`]: `B` in `SrcA`,
+/// `A` in `SrcB`), its rows reached through the RWCs: one unpack of the whole tile, and each `MVMUL`'s
+/// `Src` rows stepped by the address modifiers. Every block takes `k'`, then the phases, as
+/// [`order::canonical`] says; the phases are outer to the blocks. `B`'s face `(k, fj)` sits at `SrcA`
+/// row 16 z, z its slot's face, and `A`'s `(fi, k)` at `SrcB` row 16 (2 fi + k).
+///
+/// [`order::canonical`]: super::order::canonical
+impl Pair {
+    fn halves_turn(&self) -> Turns {
+        Turns {
+            turns: self.halves,
+            rows: 8,
+            next: NEXT_HALF,
         }
     }
-    prelude.extend(adc.iter().copied());
-    let mv = |row: u32, am: u32| encode::Mvmul::ZERO.dst_row(row).addr_mod(am);
-    let none = AddrMod::default();
-    // Address modifiers 1-5, by name.
-    let (m_h, m_fi, m_fj, m_ph, m_k) = (1, 2, 3, 4, 5);
-    let mut mods = [none; 6];
-    let mut ub = Vec::new();
-    let mut unit = Vec::new();
+
+    fn phases_turn(&self) -> Turns {
+        Turns {
+            turns: self.phases,
+            rows: 0,
+            next: NEXT_PHASE,
+        }
+    }
+
+    fn face_rows_turn(&self) -> Turns {
+        Turns {
+            turns: self.face_rows,
+            rows: 32,
+            next: NEXT_FI,
+        }
+    }
+
+    const FACE_COLUMNS: Turns = Turns {
+        turns: 2,
+        rows: 16,
+        next: NEXT_FJ,
+    };
+
+    /// [`PairOrder::Tiles`]. Its unit, one a `k'`: phase, `fj`, `fi`, half.
+    fn both_whole(&self) -> PairOps {
+        let (fj, k) = self.whole_b_steps();
+        let mods = [
+            AddrMod {
+                src_b: Step::Up(8),
+                ..Default::default()
+            },
+            AddrMod {
+                src_b: Step::Up(24),
+                ..Default::default()
+            },
+            AddrMod {
+                src_a: Step::Up(fj),
+                src_b: Step::PastCarry(0),
+                ..Default::default()
+            },
+            AddrMod {
+                src_a: Step::PastCarry(0),
+                src_b: Step::PastCarry(0),
+                phase: Step::Up(1),
+                ..Default::default()
+            },
+            AddrMod {
+                src_a: Step::PastCarry(k),
+                src_b: Step::PastCarry(16),
+                phase: Step::Zero,
+                ..Default::default()
+            },
+        ];
+        let (unpack_a, banks) = emit::built(Banks::after_reset().unpack_b(UNPACK));
+        let (unpack_b, loaded) = emit::built(banks.unpack_a(UNPACK));
+        let loops = [
+            self.phases_turn(),
+            Self::FACE_COLUMNS,
+            self.face_rows_turn(),
+            self.halves_turn(),
+        ];
+        let mut unit = Vec::new();
+        let loaded = mvmuls(&mut unit, loaded, &nest(&loops, 0, NEXT_K));
+        let (release, _) = emit::built(loaded.release_both());
+        held_whole(vec![unpack_a, unpack_b], mods, 2, unit, release)
+    }
+
+    /// [`PairOrder::SrcAWhole`]. Its unit, one an `fi`, `Dst` on 32 rows after each: `k'` (a group,
+    /// `A`'s face), phase, `fj`, half.
+    fn b_whole(&self) -> PairOps {
+        let (fj, k) = self.whole_b_steps();
+        let mods = [
+            AddrMod {
+                src_b: Step::Up(8),
+                ..Default::default()
+            },
+            AddrMod {
+                src_a: Step::Zero,
+                src_b: Step::Zero,
+                dst: Step::Up(32),
+                phase: Step::Zero,
+            },
+            AddrMod {
+                src_a: Step::Up(fj),
+                src_b: Step::Zero,
+                ..Default::default()
+            },
+            AddrMod {
+                src_a: Step::PastCarry(0),
+                src_b: Step::Zero,
+                phase: Step::Up(1),
+                ..Default::default()
+            },
+            AddrMod {
+                src_a: Step::PastCarry(k),
+                src_b: Step::Zero,
+                phase: Step::Zero,
+                ..Default::default()
+            },
+        ];
+        let loops = [self.phases_turn(), Self::FACE_COLUMNS, self.halves_turn()];
+        let (u, mut held) = emit::built(Banks::after_reset().unpack_a(UNPACK));
+        let (mut ub, mut unit) = (vec![u], Vec::new());
+        for fi in 0..self.face_rows {
+            for (k, end) in [(0, NEXT_K), (1, NEXT_FI)] {
+                ub.push(from_face(Unpacker::SrcB, 2 * fi + k));
+                let (u, loaded) = emit::built(held.unpack_b(UNPACK));
+                ub.push(u);
+                let muls = nest(&loops, 0, end);
+                let (last, rest) = but_last(&muls);
+                let mut group = Vec::new();
+                let loaded = mvmuls(&mut group, loaded, rest);
+                let (i, next) = emit::built(loaded.mvmul_release_b(last));
+                group.push(i);
+                held = next;
+                if fi == 0 {
+                    unit.extend(group);
+                }
+            }
+        }
+        let (release, _) = emit::built(held.release_a());
+        held_whole(ub, mods, self.face_rows, unit, release)
+    }
+
+    /// [`PairOrder::SrcBWhole`]. Its unit, one a `k'`: `fj` (a group, `B`'s face), phase, `fi`, half;
+    /// `Dst` on 16 rows for `fj` 1.
+    fn a_whole(&self) -> PairOps {
+        let mods = [
+            AddrMod {
+                src_b: Step::Up(8),
+                ..Default::default()
+            },
+            AddrMod {
+                src_b: Step::Up(24),
+                ..Default::default()
+            },
+            AddrMod {
+                src_b: Step::PastCarry(0),
+                dst: Step::Up(16),
+                phase: Step::Zero,
+                ..Default::default()
+            },
+            AddrMod {
+                src_b: Step::PastCarry(0),
+                phase: Step::Up(1),
+                ..Default::default()
+            },
+            AddrMod {
+                src_b: Step::PastCarry(16),
+                dst: Step::PastCarry(0),
+                phase: Step::Zero,
+                ..Default::default()
+            },
+        ];
+        let loops = [
+            self.phases_turn(),
+            self.face_rows_turn(),
+            self.halves_turn(),
+        ];
+        let (u, mut held) = emit::built(Banks::after_reset().unpack_b(UNPACK));
+        let (mut ub, mut unit) = (vec![u], Vec::new());
+        for k in 0..2 {
+            for (fj, end) in [(0, NEXT_FJ), (1, NEXT_K)] {
+                ub.push(from_face(Unpacker::SrcA, self.b_face(k, fj)));
+                let (u, loaded) = emit::built(held.unpack_a(UNPACK));
+                ub.push(u);
+                let muls = nest(&loops, 0, end);
+                let (last, rest) = but_last(&muls);
+                let mut group = Vec::new();
+                let loaded = mvmuls(&mut group, loaded, rest);
+                let (i, next) = emit::built(loaded.mvmul_release_a(last));
+                group.push(i);
+                held = next;
+                if k == 0 {
+                    unit.extend(group);
+                }
+            }
+        }
+        let (release, _) = emit::built(held.release_b());
+        held_whole(ub, mods, 2, unit, release)
+    }
+}
+
+/// The pair of an order with a tile held whole: every counter to zero, `unit` `times` over, and the
+/// tile given back. `mods` are the entries from [`NEXT_HALF`] on.
+fn held_whole(
+    ub: Vec<Instruction>,
+    mods: [AddrMod; 5],
+    times: u32,
+    unit: Vec<Instruction>,
+    release: Instruction,
+) -> PairOps {
     let reset = encode::Setrwc::ZERO
         .src_a(1)
         .src_a_val(0)
@@ -468,229 +771,20 @@ fn whole_pair_code(
         .src_b_val(0)
         .dst(1)
         .dst_val(0)
-        .fidelity(1)
-        .encode()
-        .unwrap();
-    let (repeats, release) = match (a_whole, b_whole) {
-        (true, true) => {
-            // Per `k'` (the unit, twice): phase, `fj`, `fi`, half.
-            mods[m_h as usize] = AddrMod {
-                b: (8, false, false),
-                ..none
-            };
-            mods[m_fi as usize] = AddrMod {
-                b: (24, false, false),
-                ..none
-            };
-            mods[m_fj as usize] = AddrMod {
-                a: (da_fj as u16, false, false),
-                b: (0, true, false),
-                ..none
-            };
-            mods[m_ph as usize] = AddrMod {
-                a: (0, true, false),
-                b: (0, true, false),
-                f: (1, false),
-                ..none
-            };
-            mods[m_k as usize] = AddrMod {
-                a: (da_k as u16, true, false),
-                b: (16, true, false),
-                f: (0, true),
-                ..none
-            };
-            let (u, banks) = Banks::after_reset().unpack_b(base).unwrap();
-            ub.push(u);
-            let (u, mut loaded) = banks.unpack_a(base).unwrap();
-            ub.push(u);
-            for p in 0..phases {
-                for fj in 0..2 {
-                    for fi in 0..n_fi {
-                        for h in 0..n_h {
-                            let am = if h + 1 < n_h {
-                                m_h
-                            } else if fi + 1 < n_fi {
-                                m_fi
-                            } else if fj == 0 {
-                                m_fj
-                            } else if p + 1 < phases {
-                                m_ph
-                            } else {
-                                m_k
-                            };
-                            let (i, next) =
-                                loaded.mvmul(mv(16 * (2 * fi + fj) + 8 * h, am)).unwrap();
-                            unit.push(i);
-                            loaded = next;
-                        }
-                    }
-                }
-            }
-            (2, loaded.release_both().unwrap().0)
-        }
-        (true, false) => {
-            // Per `fi` (the unit): `k'` (a group, `A`'s face), phase, `fj`, half; `Dst` on 32
-            // rows an `fi`.
-            mods[m_h as usize] = AddrMod {
-                b: (8, false, false),
-                ..none
-            };
-            mods[m_fj as usize] = AddrMod {
-                a: (da_fj as u16, false, false),
-                b: (0, false, true),
-                ..none
-            };
-            mods[m_ph as usize] = AddrMod {
-                a: (0, true, false),
-                b: (0, false, true),
-                f: (1, false),
-                ..none
-            };
-            mods[m_k as usize] = AddrMod {
-                a: (da_k as u16, true, false),
-                b: (0, false, true),
-                f: (0, true),
-                ..none
-            };
-            mods[m_fi as usize] = AddrMod {
-                a: (0, false, true),
-                b: (0, false, true),
-                d: (32, false),
-                f: (0, true),
-            };
-            let (u, mut held) = Banks::after_reset().unpack_a(base).unwrap();
-            ub.push(u);
-            for fi in 0..n_fi {
-                for k in 0..2 {
-                    ub.push(zw(Unpacker::SrcB, 2 * fi + k));
-                    let (u, mut loaded) = held.unpack_b(base).unwrap();
-                    ub.push(u);
-                    let mut group = Vec::new();
-                    let mut last = None;
-                    for p in 0..phases {
-                        for fj in 0..2 {
-                            for h in 0..n_h {
-                                let am = if h + 1 < n_h {
-                                    m_h
-                                } else if fj == 0 {
-                                    m_fj
-                                } else if p + 1 < phases {
-                                    m_ph
-                                } else if k == 0 {
-                                    m_k
-                                } else {
-                                    m_fi
-                                };
-                                let row = 16 * fj + 8 * h;
-                                if p + 1 == phases && fj == 1 && h + 1 == n_h {
-                                    last = Some(mv(row, am));
-                                } else {
-                                    let (i, next) = loaded.mvmul(mv(row, am)).unwrap();
-                                    group.push(i);
-                                    loaded = next;
-                                }
-                            }
-                        }
-                    }
-                    let (i, next) = loaded.mvmul_release_b(last.unwrap()).unwrap();
-                    group.push(i);
-                    held = next;
-                    if fi == 0 {
-                        unit.extend(group);
-                    }
-                }
-            }
-            (n_fi, held.release_a().unwrap().0)
-        }
-        (false, true) => {
-            // Per `k'` (the unit, twice): `fj` (a group, `B`'s face), phase, `fi`, half; `Dst` on
-            // 16 rows for `fj` 1.
-            mods[m_h as usize] = AddrMod {
-                b: (8, false, false),
-                ..none
-            };
-            mods[m_fi as usize] = AddrMod {
-                b: (24, false, false),
-                ..none
-            };
-            mods[m_ph as usize] = AddrMod {
-                b: (0, true, false),
-                f: (1, false),
-                ..none
-            };
-            mods[m_fj as usize] = AddrMod {
-                b: (0, true, false),
-                d: (16, false),
-                f: (0, true),
-                ..none
-            };
-            mods[m_k as usize] = AddrMod {
-                b: (16, true, false),
-                d: (0, true),
-                f: (0, true),
-                ..none
-            };
-            let (u, mut held) = Banks::after_reset().unpack_b(base).unwrap();
-            ub.push(u);
-            for k in 0..2 {
-                for fj in 0..2 {
-                    ub.push(zw(Unpacker::SrcA, b_face(k, fj)));
-                    let (u, mut loaded) = held.unpack_a(base).unwrap();
-                    ub.push(u);
-                    let mut group = Vec::new();
-                    let mut last = None;
-                    for p in 0..phases {
-                        for fi in 0..n_fi {
-                            for h in 0..n_h {
-                                let am = if h + 1 < n_h {
-                                    m_h
-                                } else if fi + 1 < n_fi {
-                                    m_fi
-                                } else if p + 1 < phases {
-                                    m_ph
-                                } else if fj == 0 {
-                                    m_fj
-                                } else {
-                                    m_k
-                                };
-                                let row = 32 * fi + 8 * h;
-                                if p + 1 == phases && fi + 1 == n_fi && h + 1 == n_h {
-                                    last = Some(mv(row, am));
-                                } else {
-                                    let (i, next) = loaded.mvmul(mv(row, am)).unwrap();
-                                    group.push(i);
-                                    loaded = next;
-                                }
-                            }
-                        }
-                    }
-                    let (i, next) = loaded.mvmul_release_a(last.unwrap()).unwrap();
-                    group.push(i);
-                    held = next;
-                    if k == 0 {
-                        unit.extend(group);
-                    }
-                }
-            }
-            (2, held.release_b().unwrap().0)
-        }
-        (false, false) => unreachable!("an order with nothing whole has its faces"),
-    };
-    let math_mods = (1..6u32).flat_map(|e| mods[e as usize].words(e)).collect();
-    let pair_math = vec![
-        Item::I(reset),
-        Item::Repeat {
-            times: repeats,
-            body: unit.into_iter().map(Item::I).collect(),
-        },
-        Item::I(release),
-    ];
-    PairCode {
-        prelude,
-        words,
+        .fidelity(1);
+    PairOps {
         ub,
-        pair_math,
-        math_mods,
-        adc,
+        math: vec![
+            Item::I(emit::built(reset.encode())),
+            Item::Repeat {
+                times,
+                body: unit.into_iter().map(Item::I).collect(),
+            },
+            Item::I(release),
+        ],
+        mods: (NEXT_HALF..)
+            .zip(mods)
+            .flat_map(|(entry, m)| m.words(entry))
+            .collect(),
     }
 }

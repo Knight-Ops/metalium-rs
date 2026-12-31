@@ -282,30 +282,19 @@ impl<'a> BlockRoles<'a> {
         set(&mut unpack, L_PRIOR, units(at.l) - slot);
         // The block's values, in rows from the tile of ones.
         let rows = ((at_v - at.ones_b) / slots.b - 1) as usize / dvt;
-        let (to_dst, to_src) = matmul::reload_switch(&value_words, at.o);
+        let priors = matmul::PriorLoad::new(&value_words, &values.adc, at.o);
         // A later block's partials into the section the math role cleared, while no `MVMUL` runs.
         let reload = |p: &mut Vec<Instruction>, prior: u32, section: usize, w: usize| {
             if first {
                 return;
             }
             p.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-            p.extend(sync::take(at.cleared, Before::UNPACKER));
-            p.push(matmul::src_set_ovrd(false));
-            p.extend(crate::datapath::clear_unpacker0_adcs());
-            p.extend(crate::datapath::config_program(&to_dst));
-            for t in 0..w {
-                p.extend(crate::datapath::unpack_datums_to_dst_gpr(
-                    prior,
-                    Some(SLOT),
-                    crate::datapath::TILE_DATUMS,
-                    dst.row(section, t),
-                ));
-            }
-            p.extend(sync::post_after(Unit::Unpacker0, at.loaded));
-            p.push(matmul::src_set_ovrd(true));
-            p.extend(crate::datapath::clear_unpacker0_adcs());
-            p.extend(crate::datapath::config_program(&to_src));
-            p.extend(values.adc.iter().copied());
+            let sems = matmul::ReloadSemaphores {
+                cleared: at.cleared,
+                loaded: at.loaded,
+            };
+            let rows = (0..w).map(|t| dst.row(section, t));
+            p.extend(priors.tiles([prior, SLOT], rows, sems));
             p.push(configured());
         };
         let each = columns.len() + 1;

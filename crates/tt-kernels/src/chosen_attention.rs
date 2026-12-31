@@ -27,15 +27,15 @@ use std::sync::Arc;
 use tt_isa::dm::{record, TILE_DATA, TILE_SLOT};
 
 use crate::block_cache::{blocks_fit, read_blocks, sizes, tile_step, TILE_VALUES};
-use crate::job::{read_face_row, slot};
+use crate::job::{read_face_row, slot, Entry};
 use crate::laid::{self, Elementwise, TakesB};
-use crate::matmul::{Arithmetic, Fidelity, KernelForm, LiveRows, OutputTile};
+use crate::matmul::{Arithmetic, Fidelity, KernelForm, LiveRows, OutputTile, SrcRoute};
 use crate::memo::{Keep, KeptPrograms, Scalar};
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::{kind_sfpu, Broadcast};
 use crate::sfpu::reduce::{self, ReduceOp};
 use crate::sfpu::Scope;
-use crate::tensor::{DramAlloc, DramTensor, Elem, Result, Step, TensorError, Work};
+use crate::tensor::{DramAlloc, DramTensor, Elem, Job, Result, Step, TensorError, Work};
 
 /// Most key tiles a run of blocks makes: what one product takes at a time.
 const RUN_TILES: usize = 8;
@@ -196,44 +196,184 @@ fn kernels(head: HeadOf) -> Result<Arc<Vec<(Part, Step)>>> {
     KEPT.get_or_try_build(head, (), |keep, head, ()| build(keep, head).map(Arc::new))
 }
 
+impl HeadOf {
+    fn dt(&self) -> usize {
+        self.d / 32
+    }
+
+    /// Runs of key tiles the row's keys take.
+    fn runs(&self) -> usize {
+        self.kt.div_ceil(self.nt)
+    }
+
+    /// Run `b`'s first key tile, and how many it has.
+    fn run(&self, b: usize) -> [usize; 2] {
+        [b * self.nt, self.nt.min(self.kt - b * self.nt)]
+    }
+
+    /// The half that run `b`'s blocks are read to: every tileize's in turn, the values' after the keys'.
+    fn raw(&self, values: bool, b: usize) -> u64 {
+        self.at.raw[(b + usize::from(values) * self.runs()) % self.halves]
+    }
+}
+
 fn build(keep: &Keep, head: &HeadOf) -> Result<Vec<(Part, Step)>> {
-    let &HeadOf {
-        d,
-        per,
-        kt,
-        nt,
-        ref at,
-        kv,
-        fidelity,
-        halves,
-        scale,
-    } = head;
-    let route =
-        crate::attention::kv_route(kv).ok_or_else(|| shape_error(format!("{kv:?} keys")))?;
-    let dt = d / 32;
-    let datum = if kv == Elem::BF16 { 2 } else { 4 };
-    let pitch = d * datum;
-    let tile = |n: usize| at.tiles + n as u64 * route.b_slot();
-    let live = LiveRows::for_rows(per);
-    let rows = per as u32;
-    let live_rows = Scope::rows(rows);
-    crate::l1::note_planned_top(crate::l1::arena().base + at.bytes);
-    let product = |outputs: Vec<OutputTile>, shape: [usize; 3], transposed: bool| {
+    let route = crate::attention::kv_route(head.kv)
+        .ok_or_else(|| shape_error(format!("{:?} keys", head.kv)))?;
+    crate::l1::note_planned_top(crate::l1::arena().base + head.at.bytes);
+    let mut build = Build {
+        keep,
+        head,
+        route,
+        out: Vec::new(),
+    };
+    for b in 0..head.runs() {
+        build.score(b)?;
+    }
+    build.exponentials()?;
+    for b in 0..head.runs() {
+        build.attend(b)?;
+    }
+    build.normalize()?;
+    Ok(build.out)
+}
+
+/// [`build`] as it goes: a head, and its kernels so far.
+struct Build<'a> {
+    keep: &'a Keep,
+    head: &'a HeadOf,
+    route: SrcRoute,
+    out: Vec<(Part, Step)>,
+}
+
+impl Build<'_> {
+    /// Run `b`'s scores, scaled and masked: its keys tileized, `q K^T`, the fill.
+    fn score(&mut self, b: usize) -> Result<()> {
+        let (at, dt, [first, n]) = (&self.head.at, self.head.dt(), self.head.run(b));
+        // `K`'s tile `(r, c)` where a product reads `K^T`'s `(c, r)`, the unpacker transposing it.
+        let keys = (0..dt).flat_map(|c| (0..n).map(move |r| (r, c)));
+        self.tileize(false, b, keys)?;
+        let outputs = (0..n)
+            .map(|j| OutputTile {
+                pairs: (0..dt)
+                    .map(|c| (slot(at.q, c), self.tile(c * n + j)))
+                    .collect(),
+                out: slot(at.s, first + j) + TILE_DATA,
+            })
+            .collect();
+        let scores = self.product(outputs, [1, dt, n], true)?;
+        self.out.push((Part::Score, scores));
+        let fill = [self.head.scale.get(), f32::NEG_INFINITY];
+        let s = slot(at.s, first);
+        let (kind, bcast, rows) = (kind_sfpu::SCALE_MASK_FILL, Broadcast::Row, self.live());
+        let masked = self.each(kind, fill, bcast, rows, n, [s, at.mask, s])?;
+        self.out.push((Part::Mask { b }, masked));
+        Ok(())
+    }
+
+    /// The row's scores as exponentials of what each is under the largest, and their sum.
+    fn exponentials(&mut self) -> Result<()> {
+        let (at, kt) = (&self.head.at, self.head.kt);
+        let max = self.over_row(ReduceOp::Max, -f32::MAX, at.max)?;
+        let rows = self.live().nonpositive_exponents();
+        let (kind, bcast) = (kind_sfpu::SUB_EXP, Broadcast::Col);
+        let exp = self.each(kind, [0.0; 2], bcast, rows, kt, [at.s, at.max, at.s])?;
+        let sum = self.over_row(ReduceOp::Sum, f32::MIN_POSITIVE, at.sum)?;
+        self.out
+            .extend([max, exp, sum].map(|step| (Part::Other, step)));
+        Ok(())
+    }
+
+    /// Run `b`'s part of the result: its values tileized, `P V`, added to the runs' before.
+    fn attend(&mut self, b: usize) -> Result<()> {
+        let (at, dt, [first, n]) = (&self.head.at, self.head.dt(), self.head.run(b));
+        let values = (0..n).flat_map(|r| (0..dt).map(move |c| (r, c)));
+        self.tileize(true, b, values)?;
+        let to = if b == 0 { at.o } else { at.x };
+        let outputs = (0..dt)
+            .map(|c| OutputTile {
+                pairs: (0..n)
+                    .map(|r| (slot(at.s, first + r), self.tile(r * dt + c)))
+                    .collect(),
+                out: slot(to, c) + TILE_DATA,
+            })
+            .collect();
+        let part = self.product(outputs, [1, n, dt], false)?;
+        self.out.push((Part::Other, part));
+        if b > 0 {
+            let (kind, bcast, rows) = (crate::kind::ADD, Broadcast::None, self.live());
+            let sum = self.each(kind, [0.0; 2], bcast, rows, dt, [at.o, at.x, at.o])?;
+            self.out.push((Part::Other, sum));
+        }
+        Ok(())
+    }
+
+    /// The result over the exponentials' sum.
+    fn normalize(&mut self) -> Result<()> {
+        let (at, dt) = (&self.head.at, self.head.dt());
+        let (kind, bcast, rows) = (kind_sfpu::DIV, Broadcast::Col, self.live());
+        let out = self.each(kind, [0.0; 2], bcast, rows, dt, [at.o, at.sum, at.o])?;
+        self.out.push((Part::Other, out));
+        Ok(())
+    }
+
+    /// The rows of a tile that hold the head's queries.
+    fn live(&self) -> Scope {
+        Scope::rows(self.head.per as u32)
+    }
+
+    /// Where tile `n` of a run lies.
+    fn tile(&self, n: usize) -> u64 {
+        self.head.at.tiles + n as u64 * self.route.b_slot()
+    }
+
+    /// Run `b`'s blocks as read, to the run's tiles in the order of `tiles`, each a row and a column of
+    /// the run's.
+    fn tileize(
+        &mut self,
+        values: bool,
+        b: usize,
+        tiles: impl Iterator<Item = (usize, usize)>,
+    ) -> Result<()> {
+        let &HeadOf { d, kv, ref at, .. } = self.head;
+        let datum = if kv == Elem::BF16 { 2 } else { 4 };
+        let (raw, pitch) = (self.head.raw(values, b), d * datum);
+        let from = |(r, c)| raw + (r * 32 * pitch + c * 32 * datum) as u64;
+        let blocks: Vec<u64> = tiles.map(from).collect();
+        let step = tile_step(&blocks, pitch as u32, at.tiles, kv)?;
+        self.out.push((Part::Tile { values, b }, step));
+        Ok(())
+    }
+
+    fn product(
+        &self,
+        outputs: Vec<OutputTile>,
+        shape: [usize; 3],
+        b_transposed: bool,
+    ) -> Result<Step> {
         let form = KernelForm {
-            b_transposed: transposed,
-            live,
+            b_transposed,
+            live: LiveRows::for_rows(self.head.per),
             ..KernelForm::PLAIN
         };
-        laid::product(keep, &outputs, shape, Arithmetic { route, fidelity }, form)
-            .map_err(shape_error)
-    };
-    let each_over = |scope: Scope,
-                     kind: u32,
-                     scalars: [f32; 2],
-                     bcast: Broadcast,
-                     n: usize,
-                     [a, b, out]: [u64; 3]| {
-        let (operands, code) = laid::code_of(kind, scalars, bcast, scope).map_err(shape_error)?;
+        let how = Arithmetic {
+            route: self.route,
+            fidelity: self.head.fidelity,
+        };
+        laid::product(self.keep, &outputs, shape, how, form).map_err(shape_error)
+    }
+
+    /// `out = a (kind) b` over `rows` of `n` tiles.
+    fn each(
+        &self,
+        kind: u32,
+        scalars: [f32; 2],
+        bcast: Broadcast,
+        rows: Scope,
+        n: usize,
+        [a, b, out]: [u64; 3],
+    ) -> Result<Step> {
+        let (operands, code) = laid::code_of(kind, scalars, bcast, rows).map_err(shape_error)?;
         let step = Elementwise {
             operands,
             code,
@@ -244,133 +384,28 @@ fn build(keep: &Keep, head: &HeadOf) -> Result<Vec<(Part, Step)>> {
             out,
             takes_b: TakesB::of(bcast),
         };
-        step.step(keep, None).map_err(shape_error)
-    };
-    let each =
-        |kind: u32, scalars: [f32; 2], bcast: Broadcast, n: usize, a: u64, b: u64, out: u64| {
-            each_over(live_rows, kind, scalars, bcast, n, [a, b, out])
-        };
-    let over_row = |reduction: ReduceOp, clamp: f32, out: u64| {
-        let planned = reduce::plan_layout(1, kt).map_err(shape_error)?;
+        step.step(self.keep, None).map_err(shape_error)
+    }
+
+    /// The row's scores reduced to one datum a query at `out`, `clamp` at least.
+    fn over_row(&self, reduction: ReduceOp, clamp: f32, out: u64) -> Result<Step> {
+        let &HeadOf { per, kt, .. } = self.head;
         let layout = reduce::Layout {
-            in_at: at.s,
+            in_at: self.head.at.s,
             out_at: out,
-            ..planned
+            ..reduce::plan_layout(1, kt).map_err(shape_error)?
         };
-        let (inputs, mut fin) = reduce::math_programs_rows(reduction, kt, 32, rows);
+        let (inputs, mut fin) = reduce::math_programs_rows(reduction, kt, 32, per as u32);
+        let (kind, clamp) = (kind_sfpu::CLAMP_MIN, [clamp, 0.0]);
         fin.extend(
-            crate::sfpu::ops::exact_in_place(
-                kind_sfpu::CLAMP_MIN,
-                [clamp, 0.0],
-                sk::OUT_ROW,
-                live_rows,
-            )
-            .ok_or_else(|| shape_error("a reduction's clamp is no exact kind"))?,
+            crate::sfpu::ops::exact_in_place(kind, clamp, sk::OUT_ROW, self.live())
+                .ok_or_else(|| shape_error("a reduction's clamp is no exact kind"))?,
         );
-        let programs = keep.programs(reduce::roles_code(&layout, &inputs, &fin));
-        Ok::<_, TensorError>(Step::kernel(programs, layout.init, None))
-    };
-    let runs: Vec<(usize, usize)> = (0..kt.div_ceil(nt))
-        .map(|b| (b * nt, nt.min(kt - b * nt)))
-        .collect();
-    let half = |values: bool, b: usize| at.raw[(b + usize::from(values) * runs.len()) % halves];
-    // Tile `(r, c)` of the run as read.
-    let from = |raw: u64, r: usize, c: usize| raw + (r * 32 * pitch + c * 32 * datum) as u64;
-    let mut out = Vec::new();
-    for (b, &(first, n)) in runs.iter().enumerate() {
-        // `K`'s tile `(r, c)` where a product reads `K^T`'s `(c, r)`, the unpacker transposing it.
-        let blocks: Vec<u64> = (0..dt)
-            .flat_map(|c| (0..n).map(move |r| (r, c)))
-            .map(|(r, c)| from(half(false, b), r, c))
-            .collect();
-        out.push((
-            Part::Tile { values: false, b },
-            tile_step(&blocks, pitch as u32, at.tiles, kv)?,
-        ));
-        let outputs = (0..n)
-            .map(|j| OutputTile {
-                pairs: (0..dt).map(|c| (slot(at.q, c), tile(c * n + j))).collect(),
-                out: slot(at.s, first + j) + TILE_DATA,
-            })
-            .collect();
-        out.push((Part::Score, product(outputs, [1, dt, n], true)?));
-        let s = slot(at.s, first);
-        out.push((
-            Part::Mask { b },
-            each(
-                kind_sfpu::SCALE_MASK_FILL,
-                [scale.get(), f32::NEG_INFINITY],
-                Broadcast::Row,
-                n,
-                s,
-                at.mask,
-                s,
-            )?,
-        ));
+        let programs = self
+            .keep
+            .programs(reduce::roles_code(&layout, &inputs, &fin));
+        Ok(Step::kernel(programs, layout.init, None))
     }
-    out.push((Part::Other, over_row(ReduceOp::Max, -f32::MAX, at.max)?));
-    out.push((
-        Part::Other,
-        each_over(
-            live_rows.nonpositive_exponents(),
-            kind_sfpu::SUB_EXP,
-            [0.0; 2],
-            Broadcast::Col,
-            kt,
-            [at.s, at.max, at.s],
-        )?,
-    ));
-    out.push((
-        Part::Other,
-        over_row(ReduceOp::Sum, f32::MIN_POSITIVE, at.sum)?,
-    ));
-    for (b, &(first, n)) in runs.iter().enumerate() {
-        let blocks: Vec<u64> = (0..n)
-            .flat_map(|r| (0..dt).map(move |c| (r, c)))
-            .map(|(r, c)| from(half(true, b), r, c))
-            .collect();
-        out.push((
-            Part::Tile { values: true, b },
-            tile_step(&blocks, pitch as u32, at.tiles, kv)?,
-        ));
-        let to = if b == 0 { at.o } else { at.x };
-        let outputs = (0..dt)
-            .map(|c| OutputTile {
-                pairs: (0..n)
-                    .map(|r| (slot(at.s, first + r), tile(r * dt + c)))
-                    .collect(),
-                out: slot(to, c) + TILE_DATA,
-            })
-            .collect();
-        out.push((Part::Other, product(outputs, [1, n, dt], false)?));
-        if b > 0 {
-            out.push((
-                Part::Other,
-                each(
-                    crate::kind::ADD,
-                    [0.0; 2],
-                    Broadcast::None,
-                    dt,
-                    at.o,
-                    at.x,
-                    at.o,
-                )?,
-            ));
-        }
-    }
-    out.push((
-        Part::Other,
-        each(
-            kind_sfpu::DIV,
-            [0.0; 2],
-            Broadcast::Col,
-            dt,
-            at.o,
-            at.sum,
-            at.o,
-        )?,
-    ));
-    Ok(out)
 }
 
 /// Where the `pieces` parts of a run's reads go, among the steps' gather lists: evenly over
@@ -399,6 +434,45 @@ pub struct Operands<'a> {
     pub rows: &'a DramTensor,
 }
 
+impl Operands<'_> {
+    /// Refused where a tensor is not of `x`'s shape, or a job of it does not fit L1.
+    fn check(&self, x: &Shape) -> Result<()> {
+        let Operands {
+            q,
+            k,
+            v,
+            ids,
+            skip,
+            rows,
+        } = *self;
+        q.expect("queries", Elem::F32)?;
+        v.expect("values", k.elem)?;
+        ids.expect("ids", Elem::I32)?;
+        skip.expect("a mask", Elem::Bool)?;
+        rows.expect("the queries' rows", Elem::I32)?;
+        let (t, n, heads) = (ids.rows, ids.cols, x.kv * x.per);
+        let blocks = k.grid()[0];
+        let shaped = fits(x, n, k.elem)
+            && [q.rows, q.cols] == [t * heads, x.d]
+            && k.grid() == [blocks, x.kv]
+            && v.grid() == [blocks, x.kv]
+            && [skip.rows, skip.cols] == [t, n * x.block]
+            && [rows.rows, rows.cols] == [t, heads];
+        if shaped {
+            return Ok(());
+        }
+        Err(shape_error(format!(
+            "queries [{}, {}], caches of {:?} and {:?} tiles, ids [{t}, {n}], a mask [{}, {}] in {x:?}",
+            q.rows,
+            q.cols,
+            k.grid(),
+            v.grid(),
+            skip.rows,
+            skip.cols
+        )))
+    }
+}
+
 /// `softmax(q K_p^T scale, masked) V_p` of every position `p` over the blocks `ids`' row `p` names,
 /// as one op, laid as `q` is. An id past the cache is B's `DOMAIN`. `units` are the units its jobs
 /// are dealt over, in turn.
@@ -411,6 +485,7 @@ pub fn attention_chosen(
     fidelity: Fidelity,
     units: usize,
 ) -> Result<Work> {
+    of.check(x)?;
     let Operands {
         q,
         k,
@@ -419,34 +494,10 @@ pub fn attention_chosen(
         skip,
         rows,
     } = of;
-    q.expect("queries", Elem::F32)?;
-    v.expect("values", k.elem)?;
-    ids.expect("ids", Elem::I32)?;
-    skip.expect("a mask", Elem::Bool)?;
-    rows.expect("the queries' rows", Elem::I32)?;
-    let (t, n, heads) = (ids.rows, ids.cols, x.kv * x.per);
-    let blocks = k.grid()[0];
-    if !fits(x, n, k.elem)
-        || [q.rows, q.cols] != [t * heads, x.d]
-        || k.grid() != [blocks, x.kv]
-        || v.grid() != [blocks, x.kv]
-        || [skip.rows, skip.cols] != [t, n * x.block]
-        || [rows.rows, rows.cols] != [t, heads]
-    {
-        return Err(shape_error(format!(
-            "queries [{}, {}], caches of {:?} and {:?} tiles, ids [{t}, {n}], a mask [{}, {}] in {x:?}",
-            q.rows,
-            q.cols,
-            k.grid(),
-            v.grid(),
-            skip.rows,
-            skip.cols
-        )));
-    }
-    let (dt, kt) = (x.d / 32, n * x.block / 32);
+    let kt = ids.cols * x.block / 32;
     let (nt, halves, at) =
-        plan(dt, kt, n, k.elem).ok_or_else(|| shape_error("a job does not fit L1"))?;
-    let steps = kernels(HeadOf {
+        plan(x.d / 32, kt, ids.cols, k.elem).ok_or_else(|| shape_error("a job does not fit L1"))?;
+    let head = HeadOf {
         d: x.d,
         per: x.per,
         kt,
@@ -456,144 +507,193 @@ pub fn attention_chosen(
         fidelity,
         halves,
         scale: x.scale.into(),
-    })?;
-    let out = DramTensor::alloc(alloc, q.rows, q.cols)?;
-    // Row `p` of tile `j` of an index tensor, to the first rows of a slot's two upper faces.
-    let row_of = |y: &DramTensor, p: usize, j: usize, to: u64| {
-        let range = y.tile(p / 32, j);
-        [0usize, 1].map(|f| {
-            let to = to + TILE_DATA + f as u64 * 1024;
-            read_face_row(range, [p % 32, f], j * 2 + f, to)
-        })
     };
-    // Datum `n` of such a row, as a record names its first index.
-    let index = |at: u64, n: usize| at + (n / 16 * 1024 + n % 16 * 4) as u64;
-    // `count` rows of `y`, by their indices, in tile columns `j ..`.
-    let rows_of =
-        |code: u32, y: &DramTensor, idx: u64, count: usize, [j, cols]: [usize; 2], at: u64| {
-            let r = y.tensor_ref().encode();
-            [
-                [
-                    code,
-                    idx as u32,
-                    count as u32,
-                    y.rows as u32,
-                    j as u32,
-                    cols as u32,
-                    at as u32,
-                    0,
-                ],
-                r[0],
-                r[1],
-            ]
-        };
-    let (_, slot_bytes) = sizes(k.elem)?;
-    let blocks_a_run = nt * 32 / x.block;
-    let id_row =
-        |c: usize| at.ids + (c / IDS_A_WINDOW) as u64 * IDS_WINDOW + (c % IDS_A_WINDOW) as u64 * 64;
-    // Steps' indices of the tileizes, for the reads' places.
-    let tileizes: Vec<usize> = (0..steps.len())
-        .filter(|&i| matches!(steps[i].0, Part::Tile { .. }))
-        .collect();
-    let scores: Vec<usize> = (0..steps.len())
-        .filter(|&i| steps[i].0 == Part::Score)
-        .collect();
-    let per_head = steps.len();
-    let jobs = (0..t)
-        .map(|p| {
-            let own = at.rows[p / units.max(1) % 2];
-            let mut gathers: Vec<Vec<[u32; 8]>> = vec![Vec::new(); per_head * x.kv];
-            let mut scatters = gathers.clone();
-            for c in 0..n.div_ceil(32) {
-                gathers[0].extend(row_of(ids, p, c, id_row(c)));
-            }
-            gathers[0].extend(row_of(rows, p, 0, own));
-            for h in 0..x.kv {
-                let base = h * per_head;
-                let its = index(own, h * x.per);
-                // Its queries: 16 small reads a row, so while other kernels run, the head
-                // before's once its last scores are made. A step's gather runs beside the kernel
-                // before it.
-                let queries = match h {
-                    0 => scores[0],
-                    _ => base - per_head + scores[scores.len() - 1] + 2,
-                };
-                gathers[queries].extend(rows_of(record::SELECT_ROWS, q, its, x.per, [0, dt], at.q));
-                scatters[base + per_head - 1].extend(rows_of(
-                    record::SCATTER_ROWS,
-                    &out,
-                    its,
-                    x.per,
-                    [0, dt],
-                    at.o,
-                ));
-                for (i, (part, _)) in steps.iter().enumerate() {
-                    match *part {
-                        Part::Mask { b } => {
-                            // The position itself: head 0's row.
-                            gathers[base + i].extend(rows_of(
-                                record::SELECT_ROWS,
-                                skip,
-                                index(own, 0),
-                                1,
-                                [b * nt, nt.min(kt - b * nt)],
-                                at.mask,
-                            ));
-                        }
-                        Part::Tile { values, b } => {
-                            let nth = tileizes.iter().position(|&s| s == i).expect("a tileize");
-                            // The tileize that last read these slots: `halves` back, in the head
-                            // before if need be. The very first run of a job waits for the ids.
-                            let global = |nth: usize, h: usize| h * per_head + tileizes[nth];
-                            let all = h * tileizes.len() + nth;
-                            let earliest = match all.checked_sub(halves) {
-                                Some(a) => global(a % tileizes.len(), a / tileizes.len()) + 2,
-                                None => 0,
-                            };
-                            let first = b * blocks_a_run;
-                            let run = blocks_a_run.min(n - first);
-                            let pieces = run.div_ceil(BLOCKS_A_READ);
-                            let raw =
-                                at.raw[(b + usize::from(values) * tileizes.len() / 2) % halves];
-                            let y = if values { v } else { k };
-                            for (piece, step) in spread(earliest, base + i, pieces).enumerate() {
-                                let i0 = first + piece * BLOCKS_A_READ;
-                                let count = BLOCKS_A_READ.min(first + run - i0);
-                                // Id `i0` of a row: in face 0 or face 1 of its index tile.
-                                let idx = index(id_row(i0 / 32), i0 % 32);
-                                let to = raw + (piece * BLOCKS_A_READ) as u64 * slot_bytes;
-                                gathers[step].extend(read_blocks(y, h, idx, count, to));
-                            }
-                        }
-                        Part::Score | Part::Other => {}
-                    }
-                }
-            }
-            let mut job = Vec::with_capacity(3 * gathers.len());
-            for (i, (gather, scatter)) in gathers.into_iter().zip(scatters).enumerate() {
-                let mut step = steps[i % per_head].1.clone();
-                if let Step::Kernel { half, .. } = &mut step {
-                    *half = Some((i % 2) as u8);
-                }
-                job.push(Step::List {
-                    what: "chosen attention gather",
-                    entries: gather,
-                });
-                job.push(step);
-                job.push(Step::List {
-                    what: "chosen attention scatter",
-                    entries: scatter,
-                });
-            }
-            crate::tensor::share_semaphore_init(&mut job);
-            job
-        })
+    let steps = kernels(head)?;
+    let out = DramTensor::alloc(alloc, q.rows, q.cols)?;
+    let places = |is: fn(Part) -> bool| -> Vec<usize> {
+        let of_kind = |&i: &usize| is(steps[i].0);
+        (0..steps.len()).filter(of_kind).collect()
+    };
+    let positions = Positions {
+        of,
+        out: &out,
+        shape: x,
+        head: &head,
+        tileizes: places(|part| matches!(part, Part::Tile { .. })),
+        scores: places(|part| part == Part::Score),
+        steps: &steps,
+        slot_bytes: sizes(k.elem)?.1,
+    };
+    let jobs = (0..ids.rows)
+        .map(|p| positions.job(p, p / units.max(1) % 2))
         .collect();
     Ok(Work {
         desc: crate::graph::OpDesc::new("attention_chosen", [q, k, v, ids, skip, rows], [&out]),
         out,
         jobs,
     })
+}
+
+/// Row `p` of tile `j` of an index tensor, to the first rows of a slot's two upper faces.
+fn row_of(y: &DramTensor, p: usize, j: usize, to: u64) -> [Entry; 2] {
+    let range = y.tile(p / 32, j);
+    [0usize, 1].map(|f| {
+        let to = to + TILE_DATA + f as u64 * 1024;
+        read_face_row(range, [p % 32, f], j * 2 + f, to)
+    })
+}
+
+/// Datum `n` of a row that [`row_of`] read to `at`, as a record names its first index.
+fn index(at: u64, n: usize) -> u64 {
+    at + (n / 16 * 1024 + n % 16 * 4) as u64
+}
+
+/// The record `code` of `count` rows of `y`, by their indices at `idx`, in the tile columns `j ..`, their
+/// slots from `at`.
+fn rows_of(
+    code: u32,
+    y: &DramTensor,
+    idx: u64,
+    count: usize,
+    [j, cols]: [usize; 2],
+    at: u64,
+) -> [Entry; 3] {
+    let r = y.tensor_ref().encode();
+    let head = [
+        code,
+        idx as u32,
+        count as u32,
+        y.rows as u32,
+        j as u32,
+        cols as u32,
+        at as u32,
+        0,
+    ];
+    [head, r[0], r[1]]
+}
+
+/// What the jobs of [`attention_chosen`] are made from, one a position.
+struct Positions<'a> {
+    of: Operands<'a>,
+    out: &'a DramTensor,
+    shape: &'a Shape,
+    head: &'a HeadOf,
+    /// A head's kernels, and which of them are its tileizes and its runs' scores.
+    steps: &'a [(Part, Step)],
+    tileizes: Vec<usize>,
+    scores: Vec<usize>,
+    /// The bytes of a block's slot.
+    slot_bytes: u64,
+}
+
+/// A job's lists around its steps, every head's in turn.
+struct Lists {
+    gathers: Vec<Vec<Entry>>,
+    scatters: Vec<Vec<Entry>>,
+}
+
+impl Positions<'_> {
+    /// Position `p`'s job, its rows' indices in half `half` of their slots.
+    fn job(&self, p: usize, half: usize) -> Job {
+        let (Operands { ids, rows, .. }, at) = (self.of, &self.head.at);
+        let none = || vec![Vec::new(); self.steps.len() * self.shape.kv];
+        let mut lists = Lists {
+            gathers: none(),
+            scatters: none(),
+        };
+        for c in 0..ids.cols.div_ceil(32) {
+            lists.gathers[0].extend(row_of(ids, p, c, self.id_row(c)));
+        }
+        lists.gathers[0].extend(row_of(rows, p, 0, at.rows[half]));
+        for h in 0..self.shape.kv {
+            self.move_head(h, at.rows[half], &mut lists);
+        }
+        let mut job = Vec::with_capacity(3 * lists.gathers.len());
+        for (i, (gather, scatter)) in lists.gathers.into_iter().zip(lists.scatters).enumerate() {
+            let mut step = self.steps[i % self.steps.len()].1.clone();
+            if let Step::Kernel { half, .. } = &mut step {
+                *half = Some((i % 2) as u8);
+            }
+            job.push(Step::List {
+                what: "chosen attention gather",
+                entries: gather,
+            });
+            job.push(step);
+            job.push(Step::List {
+                what: "chosen attention scatter",
+                entries: scatter,
+            });
+        }
+        crate::tensor::share_semaphore_init(&mut job);
+        job
+    }
+
+    /// Where the ids of index tile `c` are read to.
+    fn id_row(&self, c: usize) -> u64 {
+        let (window, row) = ((c / IDS_A_WINDOW) as u64, (c % IDS_A_WINDOW) as u64);
+        self.head.at.ids + window * IDS_WINDOW + row * 64
+    }
+
+    /// What key/value head `h` reads and writes; `own` is where the position's rows of the queries are
+    /// named.
+    fn move_head(&self, h: usize, own: u64, lists: &mut Lists) {
+        let (Operands { q, skip, .. }, at) = (self.of, &self.head.at);
+        let (per, dt) = (self.shape.per, self.head.dt());
+        let base = h * self.steps.len();
+        let its = index(own, h * per);
+        // Its queries: 16 small reads a row, so while other kernels run, the head
+        // before's once its last scores are made. A step's gather runs beside the kernel
+        // before it.
+        let queries = match h {
+            0 => self.scores[0],
+            _ => base - self.steps.len() + self.scores[self.scores.len() - 1] + 2,
+        };
+        let read = rows_of(record::SELECT_ROWS, q, its, per, [0, dt], at.q);
+        lists.gathers[queries].extend(read);
+        let write = rows_of(record::SCATTER_ROWS, self.out, its, per, [0, dt], at.o);
+        lists.scatters[base + self.steps.len() - 1].extend(write);
+        for (i, (part, _)) in self.steps.iter().enumerate() {
+            match *part {
+                Part::Mask { b } => {
+                    // The position itself: head 0's row.
+                    let (row, run) = (index(own, 0), self.head.run(b));
+                    let mask = rows_of(record::SELECT_ROWS, skip, row, 1, run, at.mask);
+                    lists.gathers[base + i].extend(mask);
+                }
+                Part::Tile { values, b } => self.read_run(h, values, b, &mut lists.gathers),
+                Part::Score | Part::Other => {}
+            }
+        }
+    }
+
+    /// Run `b` of head `h`'s chosen blocks of keys, or of values, spread over the steps before the one
+    /// that tileizes them.
+    fn read_run(&self, h: usize, values: bool, b: usize, gathers: &mut [Vec<Entry>]) {
+        let tileizes = self.tileizes.len();
+        // A tileize among all the job's, and its step.
+        let nth = h * tileizes + b + usize::from(values) * self.head.runs();
+        let step = |nth: usize| nth / tileizes * self.steps.len() + self.tileizes[nth % tileizes];
+        // The tileize that last read these slots: `halves` back, in the head
+        // before if need be. The very first run of a job waits for the ids.
+        let earliest = match nth.checked_sub(self.head.halves) {
+            Some(last) => step(last) + 2,
+            None => 0,
+        };
+        let blocks_a_run = self.head.nt * 32 / self.shape.block;
+        let first = b * blocks_a_run;
+        let run = blocks_a_run.min(self.of.ids.cols - first);
+        let pieces = run.div_ceil(BLOCKS_A_READ);
+        let y = if values { self.of.v } else { self.of.k };
+        let raw = self.head.raw(values, b);
+        for (piece, step) in spread(earliest, step(nth), pieces).enumerate() {
+            let i0 = first + piece * BLOCKS_A_READ;
+            let count = BLOCKS_A_READ.min(first + run - i0);
+            // Id `i0` of a row: in face 0 or face 1 of its index tile.
+            let idx = index(self.id_row(i0 / 32), i0 % 32);
+            let to = raw + (piece * BLOCKS_A_READ) as u64 * self.slot_bytes;
+            gathers[step].extend(read_blocks(y, h, idx, count, to));
+        }
+    }
 }
 
 #[cfg(test)]

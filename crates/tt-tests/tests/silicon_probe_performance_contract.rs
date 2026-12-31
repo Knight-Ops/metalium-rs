@@ -361,12 +361,11 @@ enum Skip {
 impl Skip {
     fn set(self) {
         tt_kernels::tensor::probe_skip_a_reads(self == Skip::A);
+        use tt_kernels::tile_op::multicast::probe_skip_sender_reads;
+        use tt_kernels::tile_op::reuse::Operand;
         let senders = self == Skip::Senders;
-        tt_kernels::tile_op::multicast::probe_skip_sender_reads(
-            0,
-            self == Skip::ASenders || senders,
-        );
-        tt_kernels::tile_op::multicast::probe_skip_sender_reads(1, senders);
+        probe_skip_sender_reads(Operand::A, self == Skip::ASenders || senders);
+        probe_skip_sender_reads(Operand::B, senders);
         tt_kernels::tensor::probe_skip_block_gathers(self == Skip::All);
     }
 }

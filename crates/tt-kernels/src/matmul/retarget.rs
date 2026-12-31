@@ -3,9 +3,9 @@
 
 use super::src_route::SrcFormats;
 use crate::datapath::config_program;
+use crate::emit;
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::cfg::generated::thcon;
-use tt_isa::isa::generated::encode;
 use tt_isa::isa::Instruction;
 use tt_isa::tile::TileImage;
 
@@ -76,8 +76,8 @@ pub(super) fn gpr_retarget(
 ) -> Vec<Instruction> {
     let units = |x: u64| crate::datapath::tile_base_units(x);
     let mut p = vec![
-        backend::wait_for_unpacker0(Before::CONFIG).unwrap(),
-        backend::wait_for_unpacker1(Before::CONFIG).unwrap(),
+        emit::wait_for_unpacker0(Before::CONFIG),
+        emit::wait_for_unpacker1(Before::CONFIG),
     ];
     for (gpr, v) in [
         (A_BASE_GPR, fmts.a_base(a_tile)),
@@ -85,7 +85,7 @@ pub(super) fn gpr_retarget(
         (A_STRIDE_GPR, units(da)),
         (B_STRIDE_GPR, units(db)),
     ] {
-        p.extend(backend::set_gpr(gpr, v).unwrap());
+        p.extend(emit::set_gpr(gpr, v));
     }
     p.extend(write_bases());
     p
@@ -96,14 +96,10 @@ pub(super) fn gpr_retarget(
 /// goes to `SrcB` (unpacker 1, `THCON_SEC1`); `B` to `SrcA` (`THCON_SEC0`).
 pub(crate) fn write_bases() -> [Instruction; 4] {
     [
-        backend::write_word(A_BASE_GPR, thcon::THCON_SEC1_REG3_Base_address.addr32()).unwrap(),
-        backend::write_word(B_BASE_GPR, thcon::THCON_SEC0_REG3_Base_address.addr32()).unwrap(),
+        emit::config_from_gpr(thcon::THCON_SEC1_REG3_Base_address, A_BASE_GPR),
+        emit::config_from_gpr(thcon::THCON_SEC0_REG3_Base_address, B_BASE_GPR),
         tt_isa::sfpu::nop(),
-        backend::stallwait(
-            backend::block::UNPACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
+        emit::config_landed(backend::block::UNPACKER),
     ]
 }
 
@@ -112,10 +108,10 @@ pub(crate) fn write_bases() -> [Instruction; 4] {
 /// nine words every pair.
 pub(crate) fn gpr_step() -> Vec<Instruction> {
     let mut p = vec![
-        backend::wait_for_unpacker0(Before::CONFIG).unwrap(),
-        backend::wait_for_unpacker1(Before::CONFIG).unwrap(),
-        encode::adddmareg(A_BASE_GPR, A_STRIDE_GPR, A_BASE_GPR).unwrap(),
-        encode::adddmareg(B_BASE_GPR, B_STRIDE_GPR, B_BASE_GPR).unwrap(),
+        emit::wait_for_unpacker0(Before::CONFIG),
+        emit::wait_for_unpacker1(Before::CONFIG),
+        emit::add_gprs(A_BASE_GPR, A_STRIDE_GPR, A_BASE_GPR),
+        emit::add_gprs(B_BASE_GPR, B_STRIDE_GPR, B_BASE_GPR),
         // A `WRCFG` may read a GPR's old value while the sum is still being made (`ScalarUnit.md`).
         crate::datapath::gpr_settled(),
     ];
@@ -130,23 +126,16 @@ pub(crate) fn gpr_step() -> Vec<Instruction> {
 /// has landed (`WRCFG` is not visible for two cycles, `ConfigurationUnit.md`).
 pub(super) fn retarget(fmts: SrcFormats, a_tile: u64, b_tile: u64) -> Vec<Instruction> {
     let mut p = vec![
-        backend::wait_for_unpacker0(Before::CONFIG).unwrap(),
-        backend::wait_for_unpacker1(Before::CONFIG).unwrap(),
+        emit::wait_for_unpacker0(Before::CONFIG),
+        emit::wait_for_unpacker1(Before::CONFIG),
     ];
     let mut words = ConfigWords::new();
     // `A` is in0 and goes to `SrcB`; `B` is in1 and goes to `SrcA`, as in LLK.
-    words
-        .set(thcon::THCON_SEC1_REG3_Base_address, fmts.a_base(a_tile))
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG3_Base_address, fmts.b_base(b_tile))
-        .unwrap();
+    emit::built(words.set_all(&[
+        (thcon::THCON_SEC1_REG3_Base_address, fmts.a_base(a_tile)),
+        (thcon::THCON_SEC0_REG3_Base_address, fmts.b_base(b_tile)),
+    ]));
     p.extend(config_program(&words));
-    p.push(
-        backend::stallwait(
-            backend::block::UNPACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    p.push(emit::config_landed(backend::block::UNPACKER));
     p
 }
