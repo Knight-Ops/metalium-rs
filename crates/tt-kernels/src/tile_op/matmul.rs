@@ -896,14 +896,17 @@ impl Plan {
             // barrier without holding it. In line, it held the
             // barrier: 0.6 ms a 1.7B step slower (F4a.2).
             let b_reads = super::ahead::take_reads_pumped(&mut job, ahead);
-            assert!(!b_reads.is_empty(), "a block's gather record");
-            job.insert(
-                0,
-                Step::List {
-                    what: PREFETCH,
-                    entries: b_reads,
-                },
-            );
+            // A gather that cannot be read ahead (a `B` laid by column beside a transposed
+            // product, which `ahead::split` leaves in place) runs with its job instead.
+            if !b_reads.is_empty() {
+                job.insert(
+                    0,
+                    Step::List {
+                        what: PREFETCH,
+                        entries: b_reads,
+                    },
+                );
+            }
             early.push(job);
         }
         if dealt.is_some() {
