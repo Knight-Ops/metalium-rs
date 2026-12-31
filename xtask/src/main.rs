@@ -17,6 +17,7 @@ mod card_links;
 mod cli;
 mod cmd;
 mod conformance;
+mod features;
 mod fetch;
 mod fw_size;
 mod gen_burn;
@@ -36,6 +37,7 @@ mod silicon;
 mod sim;
 mod spec;
 mod testrun;
+mod toml;
 mod util;
 
 /// A task: what it accepts and what it does.
@@ -110,6 +112,7 @@ const TASKS: &[Task] = &[
     simple("check-no-sim-in-ship", &[], |_| {
         ship::check_no_sim_in_ship()
     }),
+    simple("check-features", &[], |_| features::check()),
     simple("check-no-flex-in-backend", &[], |_| {
         ship::check_no_flex_in_backend()
     }),
@@ -227,6 +230,9 @@ tasks:
                           fails on a missing or stale disposition
   check-isa-sources       parse the pinned Bits32.py and report what it holds,
                           without generating anything
+  check-features          clippy on the builds that a check of the whole workspace does
+                          not make: the shipped crates by themselves, and the crates
+                          with the features listed in xtask/src/features.rs
   check-no-flex-in-backend assert burn-tt has no Flex dependency, including tests
   check-no-sim-in-ship    assert tt-ttsim is absent from shippable dependency graphs
   check-quality [--tighten | --list [<crate>]...]
