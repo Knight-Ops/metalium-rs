@@ -537,15 +537,6 @@ impl Units {
         term: 0.0,
     };
 
-    /// A product summed on the SFPU, one `SFPMAD` a term, operands F32 as they are.
-    pub const CARD_SFPU: Units = Units {
-        input: 0.0,
-        acc: 2.0 * f32::EPSILON as f64,
-        elem: f32::EPSILON as f64,
-        exp: 1.3e-7,
-        term: 0.0,
-    };
-
     /// What a product's error is at most, relative to the sum of its `k` terms' magnitudes.
     fn product(&self, k: usize) -> f64 {
         (1.0 + self.input.max(F64_UNIT)).powi(2)
