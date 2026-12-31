@@ -15,6 +15,9 @@
 //! oracle. Splitting `K` (or data-parallel training with a gradient all-reduce)
 //! would reorder the sums and need a weaker claim.
 
+// Addresses and lengths of card memory become words here: a cast that could cut one is checked.
+#![cfg_attr(not(test), warn(clippy::cast_possible_truncation))]
+
 use std::collections::VecDeque;
 
 use tt_device::{Device, Transport, TransportError, Window};
@@ -370,7 +373,7 @@ impl<T: Transport> Fabric<T> {
                 } else {
                     Dest::Tensix(self.chips[q].relay, RELAY_AT)
                 };
-                self.hop(p, q, src, dst, source.len() as u32)?;
+                self.hop(p, q, src, dst, source.len32())?;
             }
         }
         Ok(())

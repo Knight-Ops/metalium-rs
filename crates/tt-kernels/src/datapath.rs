@@ -8,6 +8,9 @@
 //! against the specification by hand. A tile is such a run of 1024 datums ([`tile_descriptor`]), its
 //! faces one after another as `tt_layout` lays them.
 
+// Addresses and lengths of card memory become words here: a cast that could cut one is checked.
+#![cfg_attr(not(test), warn(clippy::cast_possible_truncation))]
+
 mod dst_tile;
 mod pack;
 mod packed_formats;

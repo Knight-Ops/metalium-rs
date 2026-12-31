@@ -73,12 +73,9 @@ pub fn unpack_config(words: &mut ConfigWords, descriptor: TileDescriptor, l1_bas
     // matmul's `ZDim` of 4 in word 1 left under a flat run's zero changes what
     // the unpacker reads -- and 2 and 3 only if they carry something: ttsim
     // models words 0 and 1 of the span and refuses 2 and 3 (divergence row 29).
-    for (i, word) in descriptor.words().iter().enumerate() {
-        if i < 2 || *word != 0 {
-            emit::built(words.seed(
-                thcon::THCON_SEC0_REG0_TileDescriptor.addr32() + i as u16,
-                *word,
-            ));
+    for (i, word) in (0..).zip(descriptor.words()) {
+        if i < 2 || word != 0 {
+            emit::built(words.seed(thcon::THCON_SEC0_REG0_TileDescriptor.addr32() + i, word));
         }
     }
 }
@@ -160,9 +157,9 @@ pub fn unpack_src_config(
     // upsampling, `Shift_amount` and `Unpack_Src_Reg_Set_Upd` must be here.
 
     // Only the non-zero descriptor words: row 29.
-    for (i, word) in descriptor.words().iter().enumerate() {
-        if *word != 0 {
-            emit::built(words.seed(descriptor_span.addr32() + i as u16, *word));
+    for (i, word) in (0..).zip(descriptor.words()) {
+        if word != 0 {
+            emit::built(words.seed(descriptor_span.addr32() + i, word));
         }
     }
 }

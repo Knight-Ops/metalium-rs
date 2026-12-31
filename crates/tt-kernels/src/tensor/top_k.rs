@@ -366,7 +366,7 @@ pub fn top_k_pick_normalize(
             rows: select.rows,
         };
         let (mut job, layout) = choice.job(rows, 0..ct, 0, arena)?;
-        let after = |a: u32| a.next_multiple_of(tt_isa::dram::ALIGN as u32);
+        let after = |a: u32| a.next_multiple_of(crate::l1::address(tt_isa::dram::ALIGN));
         let mut end = after(slot(layout.in_at, ct).max(layout.out_at + SLOT_BYTES));
         let source_at = if source.placement == select.placement {
             layout.in_at

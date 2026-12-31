@@ -186,7 +186,7 @@ impl Config {
         up: &mut Vec<Instruction>,
         empty: Banks<Empty, Empty>,
         layout: &kernel::Layout,
-        face: u64,
+        face: u32,
     ) -> BothLoaded {
         up.extend(datapath::clear_unpackers_adcs());
         let b_face = match self.broadcast {
@@ -206,7 +206,7 @@ impl Config {
                 &mut words,
                 unpacker,
                 datapath::flat_descriptor(256).with_in_data_format_raw(l1_format),
-                u64::from(base) + source_face * 256 * bytes,
+                u64::from(base) + u64::from(source_face) * 256 * bytes,
                 self.precision.code(),
             );
         }
@@ -236,7 +236,7 @@ impl Config {
         &self,
         math: &mut Vec<Instruction>,
         mut banks: BothLoaded,
-        face: u64,
+        face: u32,
     ) -> Banks<Empty, Empty> {
         for half in 0..2 {
             let b_half = if self.broadcast.row() { 0 } else { half };
@@ -274,7 +274,7 @@ impl Config {
         math: &mut Vec<Instruction>,
         mut banks: BothLoaded,
         tail: MatrixChainTail,
-        face: u64,
+        face: u32,
     ) -> Banks<Empty, Empty> {
         let stage = |math: &mut Vec<Instruction>, mut banks, op, half| {
             math.push(half_rwc(half, half));
@@ -332,8 +332,8 @@ impl Config {
 }
 
 /// The first `Dst` row of half `half` of face `face`.
-fn half_row(face: u64, half: u32) -> Bits<10> {
-    emit::dst_row(face as u32 * 16 + half * 8)
+fn half_row(face: u32, half: u32) -> Bits<10> {
+    emit::dst_row(face * 16 + half * 8)
 }
 
 /// The `Src` counters at those halves of a face, `Dst`'s and the fidelity phase at zero.

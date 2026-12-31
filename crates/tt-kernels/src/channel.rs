@@ -239,9 +239,9 @@ impl Ring {
             depth: u16::try_from(geometry.depth).unwrap_or(u16::MAX),
             page_bytes: geometry.slot_bytes,
             slots: Slots::L1 {
-                base: tt_isa::eth::mover::ring::TX_SLOTS as u32,
+                base: crate::l1::address(tt_isa::eth::mover::ring::TX_SLOTS),
             },
-            received: tt_isa::eth::mover::ring::READY as u32,
+            received: crate::l1::address(tt_isa::eth::mover::ring::READY),
             freed,
         })
     }
@@ -476,6 +476,7 @@ impl Ring {
                     continue;
                 }
                 let bytes = u64::from(self.page_bytes);
+                // Below the ring's depth: `at` is before its end.
                 let index = ((at.max(ring.start) - ring.start) / bytes) as u32;
                 let slot = ring.start + u64::from(index) * bytes;
                 if at < slot || at + len > slot + bytes {

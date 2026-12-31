@@ -154,7 +154,7 @@ pub fn probe_contiguous_b(entry_bytes: Option<u32>) {
     use std::sync::atomic::Ordering::SeqCst;
     let entry = entry_bytes.unwrap_or(0);
     assert!(
-        entry % tt_isa::dram::ALIGN as u32 == 0,
+        u64::from(entry) % tt_isa::dram::ALIGN == 0,
         "a contiguous read's entry is whole 64-byte units: {entry}"
     );
     PROBE_CONTIGUOUS_B.store(entry, SeqCst);
@@ -243,6 +243,7 @@ pub(crate) fn contiguous_b_reads(
     }
     let mut reads = Vec::new();
     let mut at = 0u64;
+    // `off + at` and `len` fit 32 bits, checked above.
     while at < bytes {
         let len = (bytes - at).min(u64::from(entry));
         reads.push(
@@ -251,7 +252,7 @@ pub(crate) fn contiguous_b_reads(
                 channel,
                 port: (reads.len() % 3) as u32,
                 offset: (off + at) as u32,
-                l1: (u64::from(b_at) + at) as u32,
+                l1: crate::l1::address(u64::from(b_at) + at),
                 len: len as u32,
             }
             .encode(),

@@ -148,7 +148,7 @@ impl Slots {
             && self.slot_bytes == tt_isa::dm::BF16_TILE_SLOT
             && PROBE_UNNAMED_SLOT.load(std::sync::atomic::Ordering::Relaxed) != self.serial + 1
         {
-            tt_isa::dm::BF16_TILE_SLOT as u32
+            crate::l1::address(tt_isa::dm::BF16_TILE_SLOT)
         } else {
             0
         };
