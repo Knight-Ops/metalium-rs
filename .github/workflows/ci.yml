@@ -15,6 +15,8 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Only main saves its built dependencies (`save-if`). Every pull request can read main's, no branch another's, and all of
+# them share the 10 GB that GitHub keeps: one of each would push main's out.
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
@@ -31,6 +33,8 @@ jobs:
         run: rustup toolchain install --no-self-update
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The specification tree is pinned in PINS.toml and checked by content digest.
       - name: Cache the pinned specification tree
@@ -76,6 +80,8 @@ jobs:
         run: rustup toolchain install --no-self-update
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Firmware is excluded from host workspace, so lint it directly for riscv32im.
       - name: Clippy (firmware)
@@ -111,6 +117,8 @@ jobs:
         run: rustup toolchain install --no-self-update
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache the pinned MNIST files
         uses: actions/cache@v4
@@ -171,6 +179,8 @@ jobs:
         run: rustup toolchain install --no-self-update
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache the pinned MNIST files
         uses: actions/cache@v4
@@ -210,6 +220,8 @@ jobs:
           --profile minimal --component miri,rust-src --no-self-update
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Miri
         run: cargo xtask miri
@@ -224,6 +236,8 @@ jobs:
         run: rustup toolchain install --no-self-update
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache the pinned MNIST files
         uses: actions/cache@v4
@@ -268,6 +282,8 @@ jobs:
         run: rustup toolchain install --no-self-update
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache the pinned simulator
         uses: actions/cache@v4
