@@ -41,10 +41,10 @@ fn nemochonk_decode_through_the_expert_pager() {
         return;
     };
     let dir = Path::new(&dir);
-    let prompt: Vec<u32> = std::env::var("NEMOCHONK_PROMPT")
-        .ok()
-        .map(|v| v.split(',').map(|t| t.trim().parse().unwrap()).collect())
-        .unwrap_or_else(|| vec![3, 17, 42, 9]);
+    let prompt: Vec<u32> = std::env::var("NEMOCHONK_PROMPT").map_or_else(
+        |_| vec![3, 17, 42, 9],
+        |v| v.split(',').map(|t| t.trim().parse().unwrap()).collect(),
+    );
     let n_decode: usize = std::env::var("NEMOCHONK_DECODE_TOKENS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -71,12 +71,12 @@ fn nemochonk_decode_through_the_expert_pager() {
         } else {
             run::<TtBackend>(dir, &d, &prompt, n_decode, &ring, "eager");
         }
-    })
+    });
 }
 
 /// `NEMOCHONK_HOST_EXPERTS=1`: pin every MoE layer's `gate` and `down` experts in read-only
 /// host memory (47.25 GiB for the real checkpoint) so the card gathers them by routing id
-/// (ADR 0011). Launch with a memory policy that has room for it (e.g.
+/// (ADR 0012). Launch with a memory policy that has room for it (e.g.
 /// `numactl --interleave=0,2,3`).
 fn stage_host_experts<B: burn::tensor::backend::Backend>(m: &mut NemoModel<B>) {
     if std::env::var("NEMOCHONK_HOST_EXPERTS").as_deref() != Ok("1") {
@@ -202,8 +202,7 @@ where
                         let (t0v, s0v) = t0
                             .iter()
                             .find(|(c2, _, _)| c2 == c)
-                            .map(|(_, x, y)| (*x, *y))
-                            .unwrap_or((0, 0));
+                            .map_or((0, 0), |(_, x, y)| (*x, *y));
                         let d = t.saturating_sub(t0v);
                         let ds = st.saturating_sub(s0v);
                         format!("{c}={:.1}s({:.1} sys)", d as f64 / 100.0, ds as f64 / 100.0)

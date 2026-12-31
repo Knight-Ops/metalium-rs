@@ -78,10 +78,10 @@ fn burn_routed_host_matches_gddr_routed() {
             down_bytes[e * BLOCK_BYTES..][..dn.len()].copy_from_slice(&dn);
         }
         let host_gate = host_memory(host_gate_len, &mut |buf| {
-            buf[..host_gate_len].copy_from_slice(&gate_bytes)
+            buf[..host_gate_len].copy_from_slice(&gate_bytes);
         });
         let host_down = host_memory(host_gate_len, &mut |buf| {
-            buf[..host_gate_len].copy_from_slice(&down_bytes)
+            buf[..host_gate_len].copy_from_slice(&down_bytes);
         });
         let ids =
             Tensor::<TtBackend, 2, Int>::from_data(TensorData::new(vec![0i32, 1], [1, k]), &d);

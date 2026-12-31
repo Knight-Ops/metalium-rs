@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use tt_device::tlb::WindowKind;
 use tt_device::Transport;
-use tt_isa::dm::{loop_header, record, TILE_SLOT};
+use tt_isa::dm::{record, TILE_SLOT};
 use tt_isa::noc::Noc0;
 use tt_kernels::dm::DataMover;
 use tt_tests::backend::tensix_grid;
@@ -57,13 +57,14 @@ fn gather_list(mode: u32, host_base: u64) -> Vec<[u32; 8]> {
     let a_base = [0x1000u32, 0, 0, 0, 0, 0, 0, 0];
     let b = [1u32, 0, 0, b_ct, 0, 0, 0, 0];
     let b_base = [0u32; 8];
-    let flags = record::GATHER_A_RESIDENT
-        | (kt << 8)
-        | record::gather_b_format(tt_isa::tile::L1Format::Bfp4).unwrap();
+    let word = record::GatherWord::new(kt)
+        .with(record::GatherFlags::A_RESIDENT)
+        .with_b_format(tt_isa::tile::L1Format::Bfp4)
+        .expect("BFP4 is a gather format");
     let idx_at = tt_isa::l1::DATA.end - TILE_SLOT;
     let mut body = vec![[
         record::GATHER_HOST,
-        flags,
+        word.bits(),
         L1_AT as u32,
         L1_AT as u32,
         0,
@@ -89,7 +90,13 @@ fn gather_list(mode: u32, host_base: u64) -> Vec<[u32; 8]> {
 /// A list of one `LOOP` of `REPS` `GATHER_HOST` records.
 fn loop_list(mode: u32, host_base: u64) -> Vec<[u32; 8]> {
     let body = gather_list(mode, host_base);
-    let mut list = vec![loop_header(LOOP_REPS, body.len() as u32, 0, 0)];
+    let mut list = vec![tt_isa::dm::words::Loop {
+        reps: LOOP_REPS,
+        body: body.len() as u32,
+        deltas: 0,
+        gen_step: 0,
+    }
+    .encode()];
     list.extend(body);
     list
 }
@@ -137,7 +144,7 @@ fn gather_host_bandwidth() {
         ] {
             // The index word 0 in every unit's L1 index slot.
             let idx_at = (tt_isa::l1::DATA.end - TILE_SLOT) + tt_isa::dm::TILE_DATA;
-            for m in movers.iter() {
+            for m in &movers {
                 d.write32(&w, m.tile(), idx_at, 0).unwrap();
             }
             // One gather per unit, timed.
@@ -184,7 +191,7 @@ fn gather_host_bandwidth() {
                 report_rate(
                     &format!("gather host {name} {n:>2} units"),
                     "host",
-                    (n as u64 * LOOP_REPS as u64 * CHUNK_BYTES) as f64,
+                    (n as u64 * u64::from(LOOP_REPS) * CHUNK_BYTES) as f64,
                     us,
                     None,
                 );

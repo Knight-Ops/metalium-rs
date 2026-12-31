@@ -118,7 +118,7 @@ impl<B: Backend> ExpertRing<B> {
     pub fn slot_ids(&self) -> Vec<usize> {
         self.entries
             .iter()
-            .map(|x| x.as_ref().map(|(id, ..)| *id).unwrap_or(usize::MAX))
+            .map(|x| x.as_ref().map_or(usize::MAX, |(id, ..)| *id))
             .collect()
     }
 
@@ -133,7 +133,7 @@ impl<B: Backend> ExpertRing<B> {
     /// Preallocate every slot with zero blocks of the right shapes, so the slot tensors
     /// are stable buffers from the start.
     pub fn preallocate(&mut self, ff: usize, latent: usize, device: &B::Device) {
-        for e in self.entries.iter_mut() {
+        for e in &mut self.entries {
             *e = Some((
                 usize::MAX,
                 Tensor::zeros([ff, latent], device),

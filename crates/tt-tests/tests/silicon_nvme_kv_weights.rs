@@ -178,5 +178,5 @@ fn expert_weight_pages_stage_bit_exact_through_card_dma() {
             assert_eq!(&all[off..off + len], &want[..], "{t} bytes wrong");
         }
         eprintln!("all {n_blocks} weight pages bit-exact through card DMA");
-    })
+    });
 }

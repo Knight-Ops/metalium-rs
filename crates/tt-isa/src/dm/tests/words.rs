@@ -159,6 +159,16 @@ fn all() -> Vec<Spelled> {
             j0: 6,
             cols: 7,
         } => [GATHER_INDEXED, 0x100, 2, 3, 4, 5, 6, 7],
+        Gather {
+            op: GatherOp::Host,
+            word: GatherWord::new(1),
+            a_at: 2,
+            b_at: 3,
+            i0: 4,
+            rows: 5,
+            j0: 6,
+            cols: 7,
+        } => [GATHER_HOST, 0x100, 2, 3, 4, 5, 6, 7],
         Scatter { out_at: 1, stride: 2, i0: 3, rows: 4, j0: 5, cols: 6 }
             => [SCATTER, 1, 2, 3, 4, 5, 6, 0],
         ReadRun { first: 1, count: 2, at: 3, flags: ReadRunFlags::COLUMN_MAJOR, ct: 5, rt: 6 }

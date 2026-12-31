@@ -189,7 +189,7 @@ mod tests {
             .map(|(i, p)| BlockReq::new(i as u64, p))
             .collect();
         let st = be.submit(Operation::Write, &mut reqs);
-        assert!(st.iter().all(|s| s.is_success()), "write: {st:?}");
+        assert!(st.iter().all(IoStatus::is_success), "write: {st:?}");
         let mut back = vec![Page::default(); 8];
         let mut reqs: Vec<BlockReq<'_>> = back
             .iter_mut()
@@ -197,7 +197,7 @@ mod tests {
             .map(|(i, p)| BlockReq::new(i as u64, p))
             .collect();
         let st = be.submit(Operation::Read, &mut reqs);
-        assert!(st.iter().all(|s| s.is_success()), "read: {st:?}");
+        assert!(st.iter().all(IoStatus::is_success), "read: {st:?}");
         for (i, p) in back.iter().enumerate() {
             assert_eq!(*p, page_of(i as u64), "block {i}");
         }
@@ -224,7 +224,7 @@ mod tests {
             .map(|(i, p)| BlockReq::new(i as u64, p))
             .collect();
         let st = be.submit(Operation::Write, &mut reqs);
-        assert!(st.iter().all(|s| s.is_success()), "write: {st:?}");
+        assert!(st.iter().all(IoStatus::is_success), "write: {st:?}");
         let mut back = vec![Page::default(); 8];
         let mut reqs: Vec<BlockReq<'_>> = back
             .iter_mut()
@@ -232,7 +232,7 @@ mod tests {
             .map(|(i, p)| BlockReq::new(i as u64, p))
             .collect();
         let st = be.submit(Operation::Read, &mut reqs);
-        assert!(st.iter().all(|s| s.is_success()), "read: {st:?}");
+        assert!(st.iter().all(IoStatus::is_success), "read: {st:?}");
         for (i, p) in back.iter().enumerate() {
             assert_eq!(*p, page_of(i as u64), "block {i}");
         }

@@ -13,7 +13,7 @@
 //! position, attention reads the fixed `0..max_len` buffer, and a `0`/`-1e30` mask cuts it to
 //! the current prefix.
 //!
-//! Every routed pick is gathered from host memory on the card (`GATHER_HOST`, ADR 0011), so
+//! Every routed pick is gathered from host memory on the card (`GATHER_HOST`, ADR 0012), so
 //! the readback-free path serves the real checkpoint as well as the tiny probe model.
 //! `SegmentedNemo` remains the segmented fallback.
 
@@ -67,7 +67,7 @@ fn unflatten(
     };
     let mut blocks = Vec::with_capacity(model.plan.len());
     for slot in model.plan.slots() {
-        let two = |it: &mut std::slice::Iter<TtTensor>| {
+        let two = |it: &mut std::slice::Iter<'_, TtTensor>| {
             let t = |h: &TtTensor| {
                 Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(h.clone()))
             };
@@ -390,9 +390,8 @@ impl SegmentedNemo {
             .1
             .assign(ids_v)
             .ok_or_else(|| TtError::Device("more picks than ring slots".into()))?;
-        let w = match &self.model.blocks[block].ffn {
-            Some(super::model::Ffn::Moe(w)) => w,
-            _ => unreachable!("not a MoE block"),
+        let Some(super::model::Ffn::Moe(w)) = &self.model.blocks[block].ffn else {
+            unreachable!("not a MoE block")
         };
         let ff = self.model.rt.expert_hidden;
         let latent = self.model.rt.expert_latent;
@@ -503,7 +502,7 @@ impl SegmentedNemo {
                         (
                             vec![
                                 routing.ids.clone().into_primitive(),
-                                routing.weights.clone().into_primitive().tensor(),
+                                routing.weights.into_primitive().tensor(),
                                 routed.into_primitive().tensor(),
                                 shared.into_primitive().tensor(),
                             ],
@@ -515,7 +514,9 @@ impl SegmentedNemo {
                     let out = tr.run(vec![InputPayload::Bits(vec![tok])])?;
                     let ids_v: Vec<usize> = match &out[0] {
                         burn_tt::OutputPayload::Bits(v) => v.iter().map(|&x| x as usize).collect(),
-                        other => return Err(TtError::Device(format!("ids {other:?}"))),
+                        other @ burn_tt::OutputPayload::F32(_) => {
+                            return Err(TtError::Device(format!("ids {other:?}")))
+                        }
                     };
                     // With host-resident experts the card gathers each pick by its
                     // routing id; there is no GDDR ring to load.
@@ -635,14 +636,12 @@ impl SegmentedNemo {
             }
             if super::config::Env::get().seg_trace {
                 let fp = self.set.get((si, len)).map(|t| {
-                    t.footprint()
-                        .map(|us| {
-                            us.iter()
-                                .filter_map(|u| u.as_ref())
-                                .map(|u| (u.gddr_bytes, u.cache_held_bytes))
-                                .fold((0u64, 0u64), |(g, c), (ug, uc)| (g + ug, c.max(uc)))
-                        })
-                        .unwrap_or((0, 0))
+                    t.footprint().map_or((0, 0), |us| {
+                        us.iter()
+                            .filter_map(|u| u.as_ref())
+                            .map(|u| (u.gddr_bytes, u.cache_held_bytes))
+                            .fold((0u64, 0u64), |(g, c), (ug, uc)| (g + ug, c.max(uc)))
+                    })
                 });
                 eprintln!(
                     "  after seg {si} ({seg:?}): gddr {:?} trace gddr/cache {:?}",
@@ -682,19 +681,27 @@ impl SegmentedNemo {
                     let out = trace.run(inputs)?;
                     let ids_v: Vec<usize> = match &out[0] {
                         burn_tt::OutputPayload::Bits(v) => v.iter().map(|&x| x as usize).collect(),
-                        other => return Err(TtError::Device(format!("ids {other:?}"))),
+                        other @ burn_tt::OutputPayload::F32(_) => {
+                            return Err(TtError::Device(format!("ids {other:?}")))
+                        }
                     };
                     let weights = match &out[1] {
                         burn_tt::OutputPayload::F32(v) => v.clone(),
-                        other => return Err(TtError::Device(format!("weights {other:?}"))),
+                        other @ burn_tt::OutputPayload::Bits(_) => {
+                            return Err(TtError::Device(format!("weights {other:?}")))
+                        }
                     };
                     let routed = match &out[2] {
                         burn_tt::OutputPayload::F32(v) => v.clone(),
-                        other => return Err(TtError::Device(format!("routed {other:?}"))),
+                        other @ burn_tt::OutputPayload::Bits(_) => {
+                            return Err(TtError::Device(format!("routed {other:?}")))
+                        }
                     };
                     let shared = match &out[3] {
                         burn_tt::OutputPayload::F32(v) => v.clone(),
-                        other => return Err(TtError::Device(format!("shared {other:?}"))),
+                        other @ burn_tt::OutputPayload::Bits(_) => {
+                            return Err(TtError::Device(format!("shared {other:?}")))
+                        }
                     };
                     let host_resident = matches!(
                         &self.model.blocks[block].ffn,

@@ -233,12 +233,8 @@ impl KvPager<FileBackend> {
     /// or the block file's extent when there is no sidecar.
     pub fn open_file(path: &Path, cols: usize, cache_blocks: usize) -> std::io::Result<Self> {
         let backend = FileBackend::open(path)?;
-        let len = read_sidecar(path).unwrap_or_else(|| {
-            backend
-                .len_bytes()
-                .map(|b| b as usize / (cols * 4))
-                .unwrap_or(0)
-        });
+        let len = read_sidecar(path)
+            .unwrap_or_else(|| backend.len_bytes().map_or(0, |b| b as usize / (cols * 4)));
         let rows_file = write_sidecar(path, len)?;
         Ok(Self::resume(backend, cols, cache_blocks, len).with_rows_file(rows_file))
     }
@@ -271,12 +267,8 @@ impl KvPager<UringBackend> {
         depth: u32,
     ) -> std::io::Result<Self> {
         let backend = UringBackend::open_direct(path, depth)?;
-        let len = read_sidecar(path).unwrap_or_else(|| {
-            backend
-                .len_bytes()
-                .map(|b| b as usize / (cols * 4))
-                .unwrap_or(0)
-        });
+        let len = read_sidecar(path)
+            .unwrap_or_else(|| backend.len_bytes().map_or(0, |b| b as usize / (cols * 4)));
         let rows_file = write_sidecar(path, len)?;
         Ok(Self::resume(backend, cols, cache_blocks, len).with_rows_file(rows_file))
     }

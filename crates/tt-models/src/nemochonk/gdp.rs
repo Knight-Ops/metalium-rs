@@ -147,10 +147,10 @@ impl<B: Backend> GdpW<B> {
 pub fn random_gdp<B: Backend>(rt: &Runtime, scale: f32, device: &B::Device) -> GdpW<B> {
     use burn::tensor::Distribution;
     let r = |shape: [usize; 2]| {
-        Tensor::<B, 2>::random(shape, Distribution::Normal(0.0, scale as f64), device)
+        Tensor::<B, 2>::random(shape, Distribution::Normal(0.0, f64::from(scale)), device)
     };
     let r1 =
-        |n: usize| Tensor::<B, 1>::random([n], Distribution::Normal(0.0, scale as f64), device);
+        |n: usize| Tensor::<B, 1>::random([n], Distribution::Normal(0.0, f64::from(scale)), device);
     GdpW {
         wq: r([rt.dim, rt.dim]),
         wk: r([rt.gdp_k_width(), rt.dim]),

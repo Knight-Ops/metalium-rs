@@ -94,7 +94,7 @@ impl<B: Backend> MtpW<B> {
     /// Returns the block output before `mtp_norm`. `h: [1, dim]`, `tok`: the next token.
     pub fn step(
         &self,
-        cx: &Ctx<B>,
+        cx: &Ctx<'_, B>,
         h: &Tensor<B, 2>,
         tok: u32,
         st: &mut MtpState<B>,
@@ -134,7 +134,7 @@ impl<B: Backend> MtpW<B> {
     /// token. The next draft's input is the *normed* previous draft output.
     pub fn draft(
         &self,
-        cx: &Ctx<B>,
+        cx: &Ctx<'_, B>,
         h: &Tensor<B, 2>,
         next_tok: u32,
         st: &mut MtpState<B>,
@@ -164,7 +164,7 @@ impl<B: Backend> MtpW<B> {
     /// `st.pos + i + 1`); the block output is discarded, so the MoE does not run.
     pub fn catch_up(
         &self,
-        cx: &Ctx<B>,
+        cx: &Ctx<'_, B>,
         hidden: &[Tensor<B, 2>],
         next_toks: &[u32],
         st: &mut MtpState<B>,

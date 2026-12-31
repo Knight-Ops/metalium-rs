@@ -180,7 +180,7 @@ mod tests {
         let err = validate_nemochonk(&index, &params(), ValidationMode::TextOnly).unwrap_err();
         match err {
             CheckpointError::UnconsumedTensors { tensors } => {
-                assert!(tensors.contains(&"layers.1.ffn_connection.reader.read_logit".to_owned()))
+                assert!(tensors.contains(&"layers.1.ffn_connection.reader.read_logit".to_owned()));
             }
             other => panic!("expected UnconsumedTensors, got {other}"),
         }

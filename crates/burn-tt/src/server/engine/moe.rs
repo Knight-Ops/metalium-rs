@@ -188,7 +188,7 @@ impl<E: SessionBacked> MoeOps for E {
         of: RoutedProduct,
         fidelity: Option<Fidelity>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let f = fidelity.unwrap_or(self.fidelity());
+        let f = fidelity.unwrap_or_else(|| self.fidelity());
         let (bufs, session) = self.resident();
         bufs.matmul_routed_host(session, a, b, ids, of, f)
     }

@@ -103,9 +103,7 @@ impl HostBuffer {
             .map(|s| format!("{} MiB", s / (1 << 20)))
             .collect();
         Err(std::io::Error::new(
-            last_err
-                .map(|e| e.kind())
-                .unwrap_or(std::io::ErrorKind::InvalidInput),
+            last_err.map_or(std::io::ErrorKind::InvalidInput, |e| e.kind()),
             format!(
                 "no reserved hugepage of at least {len} bytes for pinned host memory (reserved: \
                  {}); reserve some (/sys/kernel/mm/hugepages/hugepages-*/nr_hugepages -- on \
@@ -168,7 +166,7 @@ impl HostBuffer {
         if map == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error());
         }
-        let map_ptr = map as *mut u8;
+        let map_ptr = map.cast::<u8>();
         // Start the pinned range on a PMD boundary, where a transparent huge
         // page can be made.
         let ptr = (map_ptr as usize).next_multiple_of(pmd) as *mut u8;
@@ -365,7 +363,7 @@ impl HostMemory for HostBuffer {
         // SAFETY: mapped, initialised bytes inside the pinned range this value
         // owns (checked above). On the host `&mut self` is their only borrow, and
         // the caller keeps the card from them.
-        f(unsafe { std::slice::from_raw_parts_mut(self.pinned.add(range.start), range.len()) })
+        f(unsafe { std::slice::from_raw_parts_mut(self.pinned.add(range.start), range.len()) });
     }
 }
 

@@ -75,6 +75,7 @@ pub fn packed_zeros<B: burn_tt::storage::StorageBackend>(
         StorageFormat::Bfp4,
         device,
     )
+    .expect("a zero BFP4 tensor on the card")
 }
 
 /// One MoE layer's packed ring: the slot assignment (host) and the two resident
@@ -170,8 +171,8 @@ impl<B: Backend> PackedRing<B> {
         let ct = self.slots * block;
         let gate = as_tt(&self.gate).ok_or_else(|| TtError::Device("not the card".into()))?;
         let down = as_tt(&self.down).ok_or_else(|| TtError::Device("not the card".into()))?;
-        let gate_t = gate.clone().into_primitive().tensor();
-        let down_t = down.clone().into_primitive().tensor();
+        let gate_t = gate.into_primitive().tensor();
+        let down_t = down.into_primitive().tensor();
         let runs: Vec<TileRun> = (0..latent / 32)
             .map(|r| TileRun::of(&gate_t, r * ct + slot * block, block))
             .collect::<Result<_, _>>()?;
@@ -202,8 +203,8 @@ impl<B: Backend> PackedRing<B> {
         let ct = self.slots * block;
         let gate = as_tt(&self.gate).ok_or_else(|| TtError::Device("not the card".into()))?;
         let down = as_tt(&self.down).ok_or_else(|| TtError::Device("not the card".into()))?;
-        let gate_t = gate.clone().into_primitive().tensor();
-        let down_t = down.clone().into_primitive().tensor();
+        let gate_t = gate.into_primitive().tensor();
+        let down_t = down.into_primitive().tensor();
         let tiles = (latent / 32) * (ff / 32);
         let mut gate_groups: Vec<Vec<TileRun>> = Vec::with_capacity(slots.len());
         let mut down_groups: Vec<Vec<TileRun>> = Vec::with_capacity(slots.len());
@@ -296,7 +297,7 @@ fn as_tt<B: Backend, const D: usize>(t: &Tensor<B, D>) -> Option<Tensor<TtBacken
             .downcast::<burn_tt::TtTensor>()
             .ok()
             .map(|b| Tensor::<TtBackend, D>::from_primitive(TensorPrimitive::Float(*b))),
-        _ => None,
+        TensorPrimitive::QFloat(_) => None,
     }
 }
 
@@ -389,7 +390,7 @@ pub fn paged_packed<B: Backend>(
     );
     if dbg {
         let t5 = std::time::Instant::now();
-        let _ = pick_slots.clone().into_data(); // sync: drain the device queue
+        let _ = pick_slots.into_data(); // sync: drain the device queue
         eprintln!(
             "paged_packed: serve submit {:?}, drain {:?}",
             t4.elapsed(),
@@ -471,7 +472,7 @@ pub struct HostServe<'a, B: Backend> {
 /// The routed experts' output `y` (`[1, latent]`) with every expert's `gate` and `down`
 /// block in read-only host memory: like [`serve_packed`], but both routed products select
 /// `ids[row, r]` (real expert ids `0..experts`) on the card and read the block from host
-/// memory (`burn_tt::matmul_routed_host`, `record::GATHER_HOST`; ADR 0011). `host.gate` and
+/// memory (`burn_tt::matmul_routed_host`, `record::GATHER_HOST`; ADR 0012). `host.gate` and
 /// `host.down` supply `B`'s geometry and packed format only; their GDDR bytes are never read.
 pub fn serve_packed_host<B: Backend>(
     rt: &Runtime,
@@ -612,7 +613,7 @@ mod tests {
                     let v = if bf16 & 0x7f80 == 0 {
                         0.0
                     } else {
-                        f32::from_bits((bf16 as u32) << 16)
+                        f32::from_bits(u32::from(bf16) << 16)
                     };
                     got[(32 * ti + r) * cols + 32 * tj + c] = v;
                 }

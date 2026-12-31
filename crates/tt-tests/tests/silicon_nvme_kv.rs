@@ -40,8 +40,8 @@ const STAGE_SLOTS: usize = 64;
 
 fn page_of(b: u64, seed: u32) -> Page {
     let mut p = Page::default();
-    let mut x = seed as u64 ^ b.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    for byte in p.0.iter_mut() {
+    let mut x = u64::from(seed) ^ b.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for byte in &mut p.0 {
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
@@ -133,7 +133,7 @@ fn nvme_kv_pages_stage_bit_exact() {
             assert_eq!(again, slots);
         }
         let _ = std::fs::remove_file(&path);
-    })
+    });
 }
 
 /// The bandwidth benches of the proposal's measurement item.
@@ -342,5 +342,5 @@ fn nvme_kv_bw() {
             us,
         );
         let _ = std::fs::remove_file(&path);
-    })
+    });
 }

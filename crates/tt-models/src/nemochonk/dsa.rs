@@ -168,7 +168,7 @@ impl<B: Backend> AttnState<B> {
     }
 
     /// Write `row` at the device-resident position `pos` (`[1, 1]` I32) in the fixed buffer:
-    /// the card-side row scatter for a traced step whose position is a trace input (ADR 0011).
+    /// the card-side row scatter for a traced step whose position is a trace input (ADR 0012).
     /// The state must not be paged.
     pub fn write_row_at(&mut self, pos: &Tensor<B, 2, Int>, row: Tensor<B, 2>) {
         assert!(
@@ -402,10 +402,10 @@ impl<B: Backend> AttnW<B> {
             // Every head shares the one KV head: one product for all heads' scores and
             // one for the context — the per-head loop below is `nh` products and
             // slice/assigns instead of two (the real model's `n_kv_heads` is 1).
-            let q2 = q.clone().reshape([nh, hd]); // [nh, hd]
-            let scores = q2.matmul(ks.clone().transpose()) * scale; // [nh, count]
+            let q2 = q.reshape([nh, hd]); // [nh, hd]
+            let scores = q2.matmul(ks.transpose()) * scale; // [nh, count]
             let p = softmax(scores, 1); // [nh, count]
-            p.matmul(vs.clone()).reshape([1, nh * hd]) // [1, nh*hd]
+            p.matmul(vs).reshape([1, nh * hd]) // [1, nh*hd]
         } else {
             let mut ctx = Tensor::zeros([1, nh * hd], &device);
             for h in 0..nh {
@@ -476,10 +476,10 @@ impl<B: Backend> AttnW<B> {
         let group = nh / nkv;
         let device = x.device();
         let ctx = if nkv == 1 {
-            let q2 = q.clone().reshape([nh, hd]);
-            let scores = q2.matmul(ks.clone().transpose()) * scale; // [nh, count]
+            let q2 = q.reshape([nh, hd]);
+            let scores = q2.matmul(ks.transpose()) * scale; // [nh, count]
             let p = softmax(scores + mask, 1);
-            p.matmul(vs.clone()).reshape([1, nh * hd])
+            p.matmul(vs).reshape([1, nh * hd])
         } else {
             let mut ctx = Tensor::zeros([1, nh * hd], &device);
             for h in 0..nh {
@@ -711,8 +711,8 @@ mod tests {
                 };
                 let got = aw.forward(&rt, x, &mut paged, pos, read_len, sel_paged.as_ref());
                 let (wv, gv) = (
-                    want.clone().into_data().to_vec::<f32>().unwrap(),
-                    got.clone().into_data().to_vec::<f32>().unwrap(),
+                    want.into_data().to_vec::<f32>().unwrap(),
+                    got.into_data().to_vec::<f32>().unwrap(),
                 );
                 assert_eq!(wv, gv, "dense={dense} pos={pos}: paged KV diverged");
             }

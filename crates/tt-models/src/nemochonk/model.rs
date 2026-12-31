@@ -793,9 +793,9 @@ impl<B: burn_tt::storage::StorageBackend> NemoModel<B> {
                         let (layout, d) = &**boxed;
                         let [g, u, dn] = d.matrices();
                         let packed = crate::moe::DenseExperts::new(
-                            g.val().clone().with_storage(StorageFormat::Bf16),
-                            u.val().clone().with_storage(StorageFormat::Bf16),
-                            dn.val().clone().with_storage(StorageFormat::Bf16),
+                            g.val().with_storage(StorageFormat::Bf16),
+                            u.val().with_storage(StorageFormat::Bf16),
+                            dn.val().with_storage(StorageFormat::Bf16),
                         );
                         **boxed = (*layout, packed);
                     }

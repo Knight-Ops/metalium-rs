@@ -4,7 +4,7 @@
 //! slots in host memory pinned read-only for the card (`tt_device::HostMemory`,
 //! `Transport::host_memory_read_only`). The card selects the expert by the routing id in
 //! L1 and gathers its tiles directly from host memory (`record::GATHER_HOST`,
-//! `burn_tt::matmul_routed_host`; ADR 0011).
+//! `burn_tt::matmul_routed_host`; ADR 0012).
 //!
 //! One segment holds all `n_experts` blocks of one matrix of one layer: `n_experts *
 //! stride` bytes, where `stride` is the bytes of one expert's `gate` or `down` block

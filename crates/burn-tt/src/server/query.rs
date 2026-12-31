@@ -114,7 +114,7 @@ pub fn device_traffic(device: TtDevice) -> Option<tt_device::Traffic> {
 pub fn gddr_free_probe(device: TtDevice) -> Option<(u64, u64)> {
     super::try_run(device, move |engine, _| engine.gddr_free_bytes())
         .ok()
-        .and_then(|r| r.ok())
+        .and_then(Result::ok)
 }
 
 /// Wait for queued work, then report completed per-chip products and mover ACKs.

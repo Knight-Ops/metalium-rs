@@ -101,7 +101,7 @@ fn gather_host_reads_the_selected_expert_from_read_only_host_memory() {
             let cols = 2usize;
             let host = s
                 .host_memory_read_only(host_len, &mut |buf| {
-                    buf[..host_len].copy_from_slice(&expected)
+                    buf[..host_len].copy_from_slice(&expected);
                 })
                 .unwrap();
             assert!(host.len() >= host_len);
@@ -157,7 +157,7 @@ fn a_traced_gather_host_reselects_on_replay() {
         let host_len = experts * stride;
         let host = s
             .host_memory_read_only(host_len, &mut |buf| {
-                buf[..host_len].copy_from_slice(&expected)
+                buf[..host_len].copy_from_slice(&expected);
             })
             .unwrap();
         let base = host.noc_address();

@@ -5451,12 +5451,15 @@ dependencies = [
  "image",
  "libc",
  "memmap2",
+ "mflashkv",
  "rayon",
  "safetensors 0.7.0",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
+ "tt-device",
  "tt-isa",
+ "tt-layout",
 ]
 
 [[package]]

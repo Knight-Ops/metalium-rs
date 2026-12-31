@@ -75,7 +75,7 @@ fn real_checkpoint_one_token_ttsim() {
             "ttsim and flex disagree on the greedy token"
         );
         assert!(worst < 1e-2, "ttsim worst rel {worst:e}");
-    })
+    });
 }
 
 /// Worst relative difference two logits rows may show under the performance contract
@@ -161,9 +161,9 @@ fn moe(w: &MoeW<Flex>, d: &TtDevice) -> MoeW<TtBackend> {
         dense: w.dense.as_ref().map(|boxed| {
             let (layout, dense) = &**boxed;
             let [gate, up, down] = dense.matrices();
-            let g = gate.val().clone();
-            let u = up.val().clone();
-            let dn = down.val().clone();
+            let g = gate.val();
+            let u = up.val();
+            let dn = down.val();
             Box::new((
                 *layout,
                 tt_models::moe::DenseExperts::new(to_tt(&g, d), to_tt(&u, d), to_tt(&dn, d)),
@@ -290,7 +290,7 @@ fn nemochonk_tiny_forward_matches_flex_on_the_device() {
             worst_bad >= TOL,
             "the comparison cannot fail: an off-by-one answer matches within {TOL} (worst {worst_bad:e})"
         );
-    })
+    });
 }
 
 /// The same tiny forward with every MoE block served from the packed BFP4 ring
@@ -332,7 +332,7 @@ fn nemochonk_tiny_forward_through_packed_ring_matches_flex() {
         let shifted: Vec<f32> = want[0].iter().map(|v| v + 1.0).collect();
         let worst_bad = worst_rel(&logits_tt(&got[0]), &shifted);
         assert!(worst_bad >= TOL, "negative control passed: {worst_bad:e}");
-    })
+    });
 }
 
 /// The same tiny forward with every MoE block routed through the expert pager
@@ -403,7 +403,7 @@ fn nemochonk_tiny_forward_through_expert_pager_matches_flex() {
             worst_bad >= TOL,
             "the comparison cannot fail: an off-by-one answer matches within {TOL} (worst {worst_bad:e})"
         );
-    })
+    });
 }
 
 /// The tiny decoder's step captured once as a trace over its shared state (`TracedNemo`,
@@ -450,7 +450,7 @@ fn nemochonk_tiny_traced_step_matches_flex() {
             worst_bad >= TOL,
             "the comparison cannot fail: an off-by-one answer matches within {TOL} (worst {worst_bad:e})"
         );
-    })
+    });
 }
 
 /// The tiny decoder with its MoE blocks paged through the expert ring, served as
@@ -502,7 +502,7 @@ fn nemochonk_tiny_segmented_traced_pager_matches_flex() {
             worst_bad >= TOL,
             "the comparison cannot fail: an off-by-one answer matches within {TOL} (worst {worst_bad:e})"
         );
-    })
+    });
 }
 
 /// The real checkpoint's decode step captured segment-wise on the simulator
@@ -537,7 +537,7 @@ fn real_checkpoint_segmented_ttsim() {
                 .unwrap()
                 .0
         );
-    })
+    });
 }
 
 /// The tiny forward with one KV head (`n_kv_heads = 1`, the real model's shape), which
@@ -577,7 +577,7 @@ fn nemochonk_tiny_forward_single_kv_head_matches_flex() {
             worst_bad >= TOL,
             "the comparison cannot fail: {worst_bad:e}"
         );
-    })
+    });
 }
 
 /// The same tiny forward with the KV and indexer-key histories paged to NVMe
@@ -628,5 +628,5 @@ fn nemochonk_tiny_forward_paged_kv_matches_unpaged_on_the_device() {
             );
         }
         let _ = std::fs::remove_dir_all(&kv_dir);
-    })
+    });
 }

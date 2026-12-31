@@ -174,9 +174,9 @@ fn read_only_host_dma_bandwidth() {
                 DataMover::start(d, &w, t, &dram, tt_firmware_images::DM_B.1).unwrap()
             })
             .collect();
-        let slice = (ENTRY * ENTRIES) as u64;
+        let slice = u64::from(ENTRY * ENTRIES);
         let reps = 64u32;
-        let bytes_per_tile = slice * reps as u64;
+        let bytes_per_tile = slice * u64::from(reps);
         // Each tile's 512 KiB slice a distinct pattern, for the last
         // repetition's integrity check.
         let pattern: Vec<u8> = (0..(slice as usize * movers.len()))
@@ -193,7 +193,7 @@ fn read_only_host_dma_bandwidth() {
                     .map(|u| {
                         let body: Vec<[u32; 8]> = (0..ENTRIES)
                             .map(|e| {
-                                let h = base + u as u64 * slice + e as u64 * ENTRY as u64;
+                                let h = base + u as u64 * slice + u64::from(e) * u64::from(ENTRY);
                                 [
                                     op::HOST_READ,
                                     h as u32,
@@ -206,7 +206,13 @@ fn read_only_host_dma_bandwidth() {
                                 ]
                             })
                             .collect();
-                        let mut list = vec![tt_isa::dm::loop_header(reps, ENTRIES, 0, 0)];
+                        let mut list = vec![tt_isa::dm::words::Loop {
+                            reps,
+                            body: ENTRIES,
+                            deltas: 0,
+                            gen_step: 0,
+                        }
+                        .encode()];
                         list.extend(body);
                         list
                     })
@@ -233,7 +239,7 @@ fn read_only_host_dma_bandwidth() {
                 );
                 // The last repetition's 512 KiB in tile 0's L1 is tile 0's slice.
                 let mut back = vec![0u8; slice as usize];
-                d.l1_read(&w, movers[0].tile(), L1_AT as u64, &mut back)
+                d.l1_read(&w, movers[0].tile(), u64::from(L1_AT), &mut back)
                     .unwrap();
                 assert!(
                     back == pattern[..slice as usize],

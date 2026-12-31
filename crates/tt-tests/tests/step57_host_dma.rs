@@ -150,7 +150,7 @@ fn the_mover_reads_read_only_host_memory() {
             .unwrap();
         m.wait_for(d, &w, n).unwrap();
         let mut back = vec![0u8; len - offset];
-        d.l1_read(&w, t, L1_AT as u64 + at as u64, &mut back)
+        d.l1_read(&w, t, u64::from(L1_AT) + u64::from(at), &mut back)
             .unwrap();
         assert!(
             back == data[offset..],
@@ -178,7 +178,7 @@ fn the_mover_reads_host_memory_above_4_gib() {
             let host = d
                 .transport()
                 .host_memory_read_only(1 << 30, &mut |buf| {
-                    buf[offset..offset + len].copy_from_slice(&data)
+                    buf[offset..offset + len].copy_from_slice(&data);
                 })
                 .unwrap();
             let base = host.noc_address();
@@ -205,7 +205,7 @@ fn the_mover_reads_host_memory_above_4_gib() {
             .unwrap();
         m.wait_for(d, &w, n).unwrap();
         let mut back = vec![0u8; len];
-        d.l1_read(&w, t, L1_AT as u64, &mut back).unwrap();
+        d.l1_read(&w, t, u64::from(L1_AT), &mut back).unwrap();
         assert!(back == data, "a host read above 4 GiB did not land");
         m.stop(d, &w).unwrap();
     });

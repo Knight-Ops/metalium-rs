@@ -189,5 +189,5 @@ fn real_checkpoint_one_token_agrees_with_flex_on_card() {
                 got_seq == want_seq
             );
         }
-    })
+    });
 }

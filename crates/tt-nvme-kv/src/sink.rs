@@ -151,14 +151,14 @@ impl<T: Transport> KvSink for DmaSink<'_, T> {
         // (the previous `run_list` has completed).
         unsafe {
             self.host
-                .with_bytes(0..data.len(), &mut |buf| buf.copy_from_slice(data))
+                .with_bytes(0..data.len(), &mut |buf| buf.copy_from_slice(data));
         };
         let h = self.host.noc_address();
         let l1 = self.l1_at();
-        let ch = range.channel().index() as u32;
+        let ch = u32::from(range.channel().index());
         let mut off = 0u64;
         while off < range.len() {
-            let hop = (range.len() - off).min(HOP as u64);
+            let hop = (range.len() - off).min(u64::from(HOP));
             let host = h + off;
             // B: host -> L1.
             self.b
@@ -209,10 +209,10 @@ impl<T: Transport> KvSink for DmaSink<'_, T> {
         assert_eq!(range.len() as usize, out.len());
         let h = self.host.noc_address();
         let l1 = self.l1_at();
-        let ch = range.channel().index() as u32;
+        let ch = u32::from(range.channel().index());
         let mut off = 0u64;
         while off < range.len() {
-            let hop = (range.len() - off).min(HOP as u64);
+            let hop = (range.len() - off).min(u64::from(HOP));
             let host = h + off;
             // B: GDDR -> L1 -> host, both B-permitted ops in one list. The
             // WAIT between them matters: list entries pipeline, and without it
@@ -254,8 +254,8 @@ impl<T: Transport> KvSink for DmaSink<'_, T> {
             unsafe {
                 self.host
                     .with_bytes(off as usize..off as usize + hop as usize, &mut |buf| {
-                        out[off as usize..off as usize + hop as usize].copy_from_slice(buf)
-                    })
+                        out[off as usize..off as usize + hop as usize].copy_from_slice(buf);
+                    });
             };
             off += hop;
         }
@@ -284,7 +284,7 @@ impl KvSink for MockSink {
         let page = self
             .mem
             .get(&range.offset())
-            .ok_or(SinkError::Missing(range.offset()))?;
+            .ok_or_else(|| SinkError::Missing(range.offset()))?;
         out.copy_from_slice(page);
         Ok(())
     }

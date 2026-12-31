@@ -212,7 +212,7 @@ impl<T: Transport> Session<T> {
             .ok_or_else(|| bad("no gather reads B's format"))?;
         let slot = b.format().slot_bytes() as u32;
         let idx_slot = tt_isa::l1::DATA.end - TILE_SLOT;
-        let span = (cols as u64 * slot as u64).next_multiple_of(64);
+        let span = (cols as u64 * u64::from(slot)).next_multiple_of(64);
         if tt_isa::l1::DATA.base + span + TILE_SLOT > idx_slot {
             return Err(bad("slots do not fit under the index slot"));
         }

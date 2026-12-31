@@ -161,7 +161,7 @@ impl<B: Backend> MoeW<B> {
             eprintln!("  routing: {:?}", ft.elapsed());
         }
         // Host-resident experts (card backend): the card gathers each pick's BFP4 block
-        // from read-only host memory by the routing ids already on the card (ADR 0011).
+        // from read-only host memory by the routing ids already on the card (ADR 0012).
         if let (Some(packed), Some(host)) = (&self.packed, &self.host) {
             let t = std::time::Instant::now();
             let served = packed.lock().ok().and_then(|ring| {
@@ -215,7 +215,7 @@ impl<B: Backend> MoeW<B> {
         let scores = sigmoid(project(routed.clone(), &self.gate)); // [1, n]
         let biased = scores.clone() + self.router_biases.clone().unsqueeze::<2>();
         let (_bv, ids) = biased.squeeze_dim::<1>(0).topk_with_indices(k, 0); // [k] Int
-        let sel_scores = scores.clone().gather(1, ids.clone().unsqueeze_dim::<2>(0)); // [1, k]
+        let sel_scores = scores.gather(1, ids.clone().unsqueeze_dim::<2>(0)); // [1, k]
         let denom = sel_scores
             .clone()
             .sum()
@@ -525,9 +525,8 @@ pub fn misses_packed_bytes<B: Backend>(
     missing: &[(usize, usize)],
 ) -> Option<Vec<PackedMiss>> {
     use rayon::prelude::*;
-    let (prefix, ckpt) = match (experts, ckpt) {
-        (Experts::Packed { prefix }, Some(ckpt)) => (prefix, ckpt),
-        _ => return None,
+    let (Experts::Packed { prefix }, Some(ckpt)) = (experts, ckpt) else {
+        return None;
     };
     let ff = rt.expert_hidden;
     let latent = rt.expert_latent;

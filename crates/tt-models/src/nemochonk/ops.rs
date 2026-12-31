@@ -18,7 +18,7 @@ pub fn project<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 2>) -> Tensor<B, 2> {
 /// both within the performance contract, ADR 0008). `mean_dim` keeps the reduced dim, so
 /// the `[1, 1]` scale broadcasts against `x`.
 pub fn rms_norm<B: Backend>(x: Tensor<B, 2>, w: &Tensor<B, 1>, eps: f32) -> Tensor<B, 2> {
-    if let Some(y) = burn_tt::rms_norm(&x, w, eps as f64) {
+    if let Some(y) = burn_tt::rms_norm(&x, w, f64::from(eps)) {
         return y;
     }
     let mean = x.clone().powi_scalar(2).mean_dim(1); // [1, 1]
