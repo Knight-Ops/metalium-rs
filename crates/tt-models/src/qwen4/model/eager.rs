@@ -337,10 +337,8 @@ fn compare_router<B: Backend>(
 ) {
     let sfpu = burn_tt::row_products(flat, weight).expect("the SFPU's products take the router");
     let [rows, experts] = logits.dims();
-    let (a, b) = (
-        logits.clone().into_data().to_vec::<f32>().unwrap(),
-        sfpu.into_data().to_vec::<f32>().unwrap(),
-    );
+    let values = |t: Tensor<B, 2>| t.into_data().to_vec::<f32>().expect("F32 logits");
+    let (a, b) = (values(logits.clone()), values(sfpu));
     let order = |row: &[f32]| {
         let mut i: Vec<usize> = (0..experts).collect();
         i.sort_by(|&x, &y| row[y].total_cmp(&row[x]).then(x.cmp(&y)));

@@ -387,7 +387,7 @@ mod burn_distributed {
                 let group = s.open.remove(at);
                 // Reduced under the lock: Burn's sync server calls from one thread, and a
                 // `sync_collective` must not see the group gone before its results are in.
-                let parts = group.parts.into_iter().map(Option::unwrap).collect();
+                let parts = group.parts.into_iter().flatten().collect();
                 let outcome = all_reduce(parts, group.op).and_then(|results| {
                     results
                         .iter()

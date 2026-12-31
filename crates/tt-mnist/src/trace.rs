@@ -48,7 +48,8 @@ where
     }
 }
 
-/// A module's parameters by id, to be put in the place of another module's.
+/// A module's parameters by id, to be put in the place of another module's. Of no one type: a visitor meets
+/// parameters of every rank and kind, each a type of its own.
 struct Parameters(HashMap<ParamId, Box<dyn Any>>);
 
 impl Parameters {

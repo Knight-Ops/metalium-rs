@@ -242,7 +242,8 @@ impl<B: Backend> Inkling<B> {
                 return Param::from_tensor(t);
             }
             let [rows, cols] = t.dims();
-            let v = t.into_data().convert::<f32>().to_vec::<f32>().unwrap();
+            let v = t.into_data().convert::<f32>().to_vec::<f32>();
+            let v = v.expect("converted to F32");
             let v = config.expert_layout(v, rows, cols, dim);
             let (r, c) = match dim {
                 0 => (rows + 2 * ff, cols),

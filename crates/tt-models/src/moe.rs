@@ -189,7 +189,7 @@ pub fn bank_experts<B: Backend>(
         .into_data()
         .convert::<f32>()
         .to_vec::<f32>()
-        .unwrap();
+        .expect("converted to F32");
     let wanted: Vec<usize> = (0..e)
         .filter(|&j| (0..t).any(|i| weights[i * e + j] != 0.0))
         .collect();

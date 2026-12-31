@@ -168,19 +168,19 @@ fn splice(source: &Path, path: &Path, replaced: &BTreeMap<String, Replaced>) -> 
                 .is_some_and(|n| replaced.contains_key(n))
         })
     };
-    let views =
-        base.tensors()
-            .into_iter()
-            .filter(|(name, _)| !scales(name))
-            .map(|(name, t)| {
-                let view = match replaced.get(&name) {
-                    Some((dtype, dims, bytes)) => TensorView::new(*dtype, dims.clone(), bytes)
-                        .expect("the bytes of its shape"),
-                    None => t,
-                };
-                (name, view)
-            });
-    write_tensors(path, views, None)
+    let views = base
+        .tensors()
+        .into_iter()
+        .filter(|(name, _)| !scales(name))
+        .map(|(name, t)| {
+            let view = match replaced.get(&name) {
+                Some((dtype, dims, bytes)) => TensorView::new(*dtype, dims.clone(), bytes)
+                    .map_err(|e| at(source)(format!("'{name}' replaced: {e}")))?,
+                None => t,
+            };
+            Ok((name, view))
+        });
+    write_tensors(path, views.collect::<Result<Vec<_>, String>>()?, None)
 }
 
 #[cfg(test)]

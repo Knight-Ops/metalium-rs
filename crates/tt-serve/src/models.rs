@@ -116,7 +116,8 @@ impl Model {
 
     /// The layout when `--layout` is not given.
     pub fn default_layout(self) -> LayoutSpec {
-        LayoutSpec::parse(self.spec().layouts.default).expect("a layout")
+        LayoutSpec::parse(self.spec().layouts.default)
+            .expect("each model's own default parses: `models/tests.rs`")
     }
 
     /// Refuse a layout the model is not served in, before a card opens.
