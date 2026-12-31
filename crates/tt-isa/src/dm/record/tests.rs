@@ -42,10 +42,18 @@ fn l1_column_of(values: &[u32]) -> impl FnMut(u32) -> u32 {
 
 /// A `SCATTER_ROWS` of `count` indices into `bound` rows, tile columns
 /// `j0..j0 + cols` of `x`.
-fn scatter(x: TensorRef, bound: u32, count: u32, j0: u32, cols: u32, flags: u32) -> [[u32; 8]; 3] {
+fn scatter(
+    x: TensorRef,
+    bound: u32,
+    count: u32,
+    j0: u32,
+    cols: u32,
+    word: ScatterRowsWord,
+) -> [[u32; 8]; 3] {
     let [m0, m1] = x.encode();
+    let word = word.bits();
     [
-        [SCATTER_ROWS, IDX, count, bound, j0, cols, STAGE, flags],
+        [SCATTER_ROWS, IDX, count, bound, j0, cols, STAGE, word],
         m0,
         m1,
     ]

@@ -380,33 +380,20 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             }
         }
         SELECT_ROWS => {
-            let [_, idx_at, count, bound, j0, cols, stage_at, flags] = h;
+            let [_, idx_at, count, bound, j0, cols, stage_at, word] = h;
             // A BF16 table names its slots; an FP32 one none.
-            let half = flags & SELECT_ROWS_BF16;
-            let dense = select_rows_dense(flags);
-            // An index names a block of `2^block` rows; `block` is then the flags' last field.
-            let blocks = flags & SELECT_ROWS_BLOCK != 0;
-            let block = if blocks {
-                flags >> SELECT_ROWS_BLOCK_SHIFT
-            } else {
-                0
-            };
-            // Its low bits then, or a table's without a block, are none but the datums' size (an
-            // F32 one has no aside region either).
-            let low = match (blocks, half) {
-                (true, _) => (1 << SELECT_ROWS_BLOCK_SHIFT) - 1,
-                (_, 0) => u32::MAX,
-                _ => (1 << SELECT_ROWS_ASIDE_SHIFT) - 1,
-            };
-            if block > 4 || (!dense && flags & low != half) {
-                return Err(super::error::RANGE);
-            }
+            let Selected {
+                half,
+                dense,
+                blocks,
+                block,
+                at,
+            } = SelectRowsWord::from_bits(word).decode()?;
             if count > 32 || bound > i32::MAX as u32 >> block {
                 return Err(super::error::LENGTH);
             }
             // A dense table's row is a tile row of its own, and its columns lie in slot `j0`
             // from column `at`.
-            let at = flags >> SELECT_ROWS_ASIDE_SHIFT;
             if dense && at + extent(cols)? > 32 {
                 return Err(super::error::RANGE);
             }
@@ -419,9 +406,9 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             // 32-bit arithmetic throughout: on this core a `u64` costs
             // instructions at every step.
             const DATA: u32 = TILE_DATA as u32;
-            let word = |r: u32| idx_at + DATA + (r / 16 * 256 + r % 16) * 4;
+            let index_word = |r: u32| idx_at + DATA + (r / 16 * 256 + r % 16) * 4;
             for r in 0..count {
-                if index(word(r)) >= bound {
+                if index(index_word(r)) >= bound {
                     return Err(super::error::DOMAIN);
                 }
             }
@@ -429,7 +416,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                 return select_bf16_rows(
                     &table,
                     index,
-                    [idx_at, count, j0, cols, stage_at, flags],
+                    [idx_at, count, j0, cols, stage_at, word],
                     &mut |e| sink.entry(e),
                 );
             }
@@ -437,7 +424,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             // BF16 table's 32), or two a block of rows, a piece of a face; each congruent to
             // `TILE_DATA` mod 64 in every slot, face column 1 a face past face column 0. A dense
             // table's row is one read, `cols` columns of 32 datums from its one slot to its block
-            // row. One loop for all: the flags pick values, not code (the mover has little room).
+            // row. One loop for all: the word picks values, not code (the mover has little room).
             let (row_bytes, slot) = (64 >> half, table.slot_bytes());
             let face_row = |r: u32| DATA + (r / 16 * 32 + r % 16) * row_bytes;
             let (halves, len) = match dense {
@@ -446,7 +433,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             };
             let mut port = 0;
             for r in 0..count {
-                let v = index(word(r)) << block;
+                let v = index(index_word(r)) << block;
                 let (i, from, to) = match dense {
                     true => (v, DATA + at * 2 * row_bytes, r * len),
                     false => (v / 32, face_row(v % 32), face_row(r << block)),
@@ -464,22 +451,18 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             }
         }
         SCATTER_ROWS if WRITES => {
-            let [_, idx_at, count, bound, j0, cols, stage_at, flags] = h;
+            let [_, idx_at, count, bound, j0, cols, stage_at, word] = h;
+            let word = ScatterRowsWord::from_bits(word);
             // Rows laid dense are `2^log` a slot, each one piece; in face order 32, in two halves.
             // One loop for both, as `SELECT_ROWS`.
-            let dense = flags & SCATTER_ROWS_DENSE != 0;
-            let mut known = SCATTER_ROWS_BF16 | SCATTER_ROWS_COLUMN | SCATTER_ROWS_RANGE;
-            let mut log = 5;
-            if dense {
-                log = flags >> SCATTER_ROWS_DENSE_SHIFT;
-                known |= SCATTER_ROWS_DENSE | 7 << SCATTER_ROWS_DENSE_SHIFT;
-            }
-            if flags & !known != 0 || (dense && log > 4) {
+            let dense = word.is_dense();
+            let (log, known) = word.rows_log(dense);
+            if word.refused(dense, log, known) {
                 return Err(super::error::RANGE);
             }
-            let (first, mut end) = scattered_range(flags)?;
+            let (first, mut end) = word.range()?;
             // A BF16 tensor names its slots, and only a BF16 one does.
-            let half = flags & SCATTER_ROWS_BF16;
+            let half = word.half();
             let x = indexed_rows(rec, count, [bound, log], [j0, cols], half != 0)?;
             // One write's bytes (a face-row's: 64 for FP32, 32 for BF16); a tile's slot in `X`.
             let mut halves = if dense { 1 } else { 2 };
@@ -487,9 +470,10 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             // As `SELECT_ROWS`: every index checked before any write, each
             // read again where it is used, 32-bit arithmetic throughout.
             const DATA: u32 = TILE_DATA as u32;
-            let word = |r: u32| idx_at + DATA + scattered_index(flags, r);
+            let column = word.is_column();
+            let index_word = |r: u32| idx_at + DATA + scattered_index(column, r);
             for r in 0..count {
-                if index(word(r)) >= bound {
+                if index(index_word(r)) >= bound {
                     return Err(super::error::DOMAIN);
                 }
             }
@@ -499,9 +483,9 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             // staged tile is then the destination tile's data, row for row, so each tile column
             // is one write of it (row 0's, as long as a tile), decided here from the indices the card holds.
             if !dense && count == 32 && (first, end) == (0, 32) {
-                let v0 = index(word(0));
+                let v0 = index(index_word(0));
                 let mut r = 1;
-                while r < 32 && index(word(r)) == v0 + r {
+                while r < 32 && index(index_word(r)) == v0 + r {
                     r += 1;
                 }
                 if r == 32 && v0 % 32 == 0 {
@@ -510,10 +494,10 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             }
             let face_row = |r: u32| DATA + (r / 16 * 32 + r % 16) * len;
             for r in first..end.min(count) {
-                let v = index(word(r));
+                let v = index(index_word(r));
                 // A later index naming the same row is the one written.
                 let mut later = r + 1;
-                while later < count && index(word(later)) != v {
+                while later < count && index(index_word(later)) != v {
                     later += 1;
                 }
                 if later < count {

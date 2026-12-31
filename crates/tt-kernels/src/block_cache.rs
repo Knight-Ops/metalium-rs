@@ -18,6 +18,7 @@
 //! All of it moves data and computes nothing: bit for bit.
 
 use tt_isa::backend::{self, Before, ConfigWords};
+use tt_isa::dm::record::{ScatterRowsFlags, ScatterRowsWord, SelectRowsFlags, SelectRowsWord};
 use tt_isa::dm::{op, record, TILE_DATA, TILE_SLOT};
 use tt_isa::isa::generated::encode;
 use tt_isa::isa::Instruction;
@@ -62,11 +63,10 @@ pub(crate) fn read_blocks(
     count: usize,
     to: u64,
 ) -> [[u32; 8]; 3] {
-    let half = if cache.elem == Elem::BF16 {
-        record::SELECT_ROWS_BF16
-    } else {
-        0
-    };
+    let mut word = SelectRowsWord::dense(0);
+    if cache.elem == Elem::BF16 {
+        word = word.with(SelectRowsFlags::BF16);
+    }
     let r = cache.tensor_ref().encode();
     [
         [
@@ -77,7 +77,7 @@ pub(crate) fn read_blocks(
             h as u32,
             32,
             to as u32,
-            record::SELECT_ROWS_DENSE | half,
+            word.bits(),
         ],
         r[0],
         r[1],
@@ -286,17 +286,10 @@ pub fn write_blocks(
             0,
         ]
     };
-    let flags = record::scatter_rows_dense(block as u32)
-        | if cache.elem == Elem::BF16 {
-            record::SCATTER_ROWS_BF16
-        } else {
-            0
-        }
-        | if column {
-            record::SCATTER_ROWS_COLUMN
-        } else {
-            0
-        };
+    let mut flags = ScatterRowsFlags::empty();
+    flags.set(ScatterRowsFlags::BF16, cache.elem == Elem::BF16);
+    flags.set(ScatterRowsFlags::COLUMN, column);
+    let word = ScatterRowsWord::dense(block as u32).with(flags);
     let to = cache.tensor_ref().encode();
     let batch = |b: usize, h: usize| {
         let count = 32.min(t - 32 * b);
@@ -369,7 +362,7 @@ pub fn write_blocks(
             h as u32,
             1,
             stage as u32,
-            flags,
+            word.bits(),
         ];
         TransferBatch {
             read: gather,

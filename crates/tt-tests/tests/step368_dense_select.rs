@@ -3,7 +3,7 @@
 //! A mixture of experts' dispatch picks each of a chunk's few rows many times over, and by face
 //! rows each pick costs two 64-byte reads a tile column. Here the table is first copied with its
 //! rows laid dense (1,024 datums a slot), and B reads a pick's datums in pieces of up to 2 KB
-//! (`SELECT_ROWS_DENSE`) into a row-major block that it lays out as tiles (`TILIZE`).
+//! (`SelectRowsWord::dense`) into a row-major block that it lays out as tiles (`TILIZE`).
 //!
 //! Card 0 (2026-12-22): the isolated probe of the copy kernel and every arm passed (runs `1797947860`-`1797947938`).
 //!

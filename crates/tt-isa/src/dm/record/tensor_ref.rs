@@ -28,7 +28,7 @@ pub struct TensorRef {
     /// [`WRITE_RUN`], [`SCATTER`] and [`GATHER`] step and size their GDDR accesses by it (a BF16
     /// tile is read whole, its 2,112 bytes, and written as its 2,048 bytes of data); L1 keeps its
     /// [`TILE_SLOT`] stride, so a kernel's slots do not move. [`SELECT_ROWS`] reads one with
-    /// [`SELECT_ROWS_BF16`]. Every other record, and the moves that work on FP32 datums
+    /// [`SelectRowsFlags::BF16`]. Every other record, and the moves that work on FP32 datums
     /// ([`op::READ_TRANSPOSED`], [`op::READ_BROADCAST_COL`]), refuse a BF16 slot
     /// ([`super::error::RANGE`]).
     pub slot: u32,

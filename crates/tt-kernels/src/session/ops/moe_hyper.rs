@@ -9,7 +9,7 @@ use crate::tensor::{self, DramTensor, TensorError};
 
 impl<T: Transport> Session<T> {
     /// Fused L1-resident grouped MoE expert-page stage (Slice 1): gathers each page's 32 token
-    /// rows from `x` via `dense_rows(x)` + `SELECT_ROWS_DENSE` + `op::TILIZE` directly into L1,
+    /// rows from `x` via `dense_rows(x)` + `SelectRowsWord::dense` + `op::TILIZE` directly into L1,
     /// runs `gate`, `up`, `silu(g) * u * wp` (F32 or BF16 `h_page`), and `down` wholly in L1
     /// with zero GDDR round-trips for `xp`, `g`, `u`, `h`, writing dense output rows consumed
     /// unchanged by [`Session::combine_dense`].

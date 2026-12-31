@@ -1,5 +1,12 @@
 use super::*;
 
+/// Every index's row written in face order, 32-bit datums, the indices along a row.
+const PLAIN: ScatterRowsWord = ScatterRowsWord::from_bits(0);
+/// [`PLAIN`] of a BF16 tensor.
+const BF16: ScatterRowsWord = PLAIN.with(ScatterRowsFlags::BF16);
+/// [`PLAIN`] with its indices down a column.
+const COLUMN: ScatterRowsWord = PLAIN.with(ScatterRowsFlags::COLUMN);
+
 /// The writes a `SCATTER_ROWS` of distinct `values` must make, from the
 /// face layout (`face_index`) and `TensorRef::tile`, independently of
 /// `expand`'s arithmetic: staged row `r`'s two face-rows of each tile
@@ -40,24 +47,21 @@ fn scatter_rows_writes_the_face_rows_of_each_index() {
     ];
     let (j0, cols) = (1u32, 3u32);
     let want = scattered(&x, &values, j0, cols);
-    for (flags, l1) in [
+    for (word, l1) in [
         (
-            0,
+            PLAIN,
             std::boxed::Box::new(l1_of(&values)) as std::boxed::Box<dyn FnMut(u32) -> u32>,
         ),
-        (
-            SCATTER_ROWS_COLUMN,
-            std::boxed::Box::new(l1_column_of(&values)),
-        ),
+        (COLUMN, std::boxed::Box::new(l1_column_of(&values))),
     ] {
-        let rec = scatter(x, bound, values.len() as u32, j0, cols, flags);
+        let rec = scatter(x, bound, values.len() as u32, j0, cols, word);
         let mut got = Vec::new();
         expand_writes(&rec, l1, |e| {
             got.push(e);
             Ok(())
         })
         .unwrap();
-        assert_eq!(got, want, "flags {flags}");
+        assert_eq!(got, want, "{word:?}");
         // What a GDDR write needs: congruent mod 16 (and these mod 64).
         for e in &got {
             assert_eq!(e[3] % 64, e[4] % 64);
@@ -79,7 +83,7 @@ fn scatter_rows_writes_bf16_rows_whole() {
     let bound = 100;
     let values = [0u32, 99, 31, 32, 33, 5, 64, 17, 16, 63, 95, 1, 2, 3, 4, 6];
     let (j0, cols, count) = (1u32, 3u32, values.len() as u32);
-    let rec = scatter(x, bound, count, j0, cols, SCATTER_ROWS_BF16);
+    let rec = scatter(x, bound, count, j0, cols, BF16);
     let mut got = Vec::new();
     expand_writes(&rec, l1_of(&values), |e| {
         got.push(e);
@@ -119,8 +123,8 @@ fn scatter_rows_writes_bf16_rows_whole() {
     let mut fp32 = x;
     fp32.slot = 0;
     for rec in [
-        scatter(fp32, bound, count, j0, cols, SCATTER_ROWS_BF16),
-        scatter(x, bound, count, j0, cols, 0),
+        scatter(fp32, bound, count, j0, cols, BF16),
+        scatter(x, bound, count, j0, cols, PLAIN),
     ] {
         assert_eq!(
             expand_writes(&rec, l1_of(&values), |_| Ok(())),
@@ -135,7 +139,7 @@ fn scatter_rows_writes_bf16_rows_whole() {
 fn scatter_rows_writes_a_repeated_row_once_from_its_last_index() {
     let x = t(2, 2);
     let values = [5u32, 7, 5, 9, 7, 7, 40];
-    let rec = scatter(x, 64, values.len() as u32, 0, 2, 0);
+    let rec = scatter(x, 64, values.len() as u32, 0, 2, PLAIN);
     let mut got = Vec::new();
     expand_writes(&rec, l1_of(&values), |e| {
         got.push(e);
@@ -172,8 +176,8 @@ fn scatter_rows_ranges_split_one_records_writes() {
     let x = t(2, 3);
     let values = [5u32, 7, 5, 9, 7, 7, 40, 3, 9, 12, 5];
     let n = values.len() as u32;
-    let writes = |flags: u32| {
-        let rec = scatter(x, 64, n, 1, 2, flags);
+    let writes = |word: ScatterRowsWord| {
+        let rec = scatter(x, 64, n, 1, 2, word);
         let mut got = Vec::new();
         expand_writes(&rec, l1_of(&values), |e| {
             got.push(e);
@@ -181,11 +185,11 @@ fn scatter_rows_ranges_split_one_records_writes() {
         })
         .map(|()| got)
     };
-    let whole = writes(0).unwrap();
+    let whole = writes(PLAIN).unwrap();
     for cuts in [&[0u32, 11][..], &[0, 3, 11], &[0, 1, 6, 9, 11], &[0, 4, 32]] {
         let mut split = Vec::new();
         for w in cuts.windows(2) {
-            split.extend(writes(scatter_rows_range(w[0]..w[1])).unwrap());
+            split.extend(writes(PLAIN.with_range(w[0]..w[1])).unwrap());
         }
         let addresses = |v: &[[u32; 8]]| {
             let mut a: Vec<_> = v.iter().map(|e| (e[1], e[3], e[4])).collect();
@@ -200,7 +204,7 @@ fn scatter_rows_ranges_split_one_records_writes() {
     }
     for bad in [(3, 3), (5, 2), (0, 33), (40, 41)] {
         assert_eq!(
-            writes(bad.0 << 8 | bad.1 << 16),
+            writes(ScatterRowsWord::from_bits(bad.0 << 8 | bad.1 << 16)),
             Err(crate::dm::error::RANGE),
             "{bad:?}"
         );
@@ -270,10 +274,10 @@ fn check_scatter_bytes(
 #[test]
 fn scatter_rows_writes_a_whole_tile_row_as_tiles() {
     let (bound, j0, cols) = (128u32, 1u32, 4u32);
-    let run = |x: TensorRef, values: &[u32], flags: u32| {
+    let run = |x: TensorRef, values: &[u32], word: ScatterRowsWord| {
         let mut got = Vec::new();
         expand_writes(
-            &scatter(x, bound, values.len() as u32, j0, cols, flags),
+            &scatter(x, bound, values.len() as u32, j0, cols, word),
             l1_of(values),
             |e| {
                 got.push(e);
@@ -291,17 +295,17 @@ fn scatter_rows_writes_a_whole_tile_row_as_tiles() {
     for (half, data) in [(false, 4096), (true, 2048)] {
         let mut x = t(3, 6);
         x.first = 2;
-        let flag = if half {
+        let word = if half {
             x.slot = BF16_TILE_SLOT as u32;
-            SCATTER_ROWS_BF16
+            BF16
         } else {
-            0
+            PLAIN
         };
         for v0 in [0u32, 32, 64, 96] {
             let values = from(v0, 32);
-            for flags in [flag, flag | scatter_rows_range(0..32)] {
-                let got = run(x, &values, flags);
-                assert_eq!(got.len() as u32, cols, "{v0} {flags:#x}");
+            for word in [word, word.with_range(0..32)] {
+                let got = run(x, &values, word);
+                assert_eq!(got.len() as u32, cols, "{v0} {word:?}");
                 assert!(got.iter().all(|e| e[5] == data), "{got:x?}");
                 check_scatter_bytes(&x, &values, j0, cols, &got).unwrap();
             }
@@ -313,14 +317,14 @@ fn scatter_rows_writes_a_whole_tile_row_as_tiles() {
             gap.clone(),
             swapped.clone(),
         ] {
-            let got = run(x, &values, flag);
+            let got = run(x, &values, word);
             assert_eq!(got.len(), values.len() * cols as usize * 2, "{values:?}");
             check_scatter_bytes(&x, &values, j0, cols, &got).unwrap();
         }
         // A batch split between records keeps its face-rows, and the parts make the whole.
         let values = from(32, 32);
-        let mut split = run(x, &values, flag | scatter_rows_range(0..16));
-        split.extend(run(x, &values, flag | scatter_rows_range(16..32)));
+        let mut split = run(x, &values, word.with_range(0..16));
+        split.extend(run(x, &values, word.with_range(16..32)));
         assert_eq!(split.len(), 32 * cols as usize * 2);
         check_scatter_bytes(&x, &values, j0, cols, &split).unwrap();
         // The check sees a tile write in the wrong place: misaligned indices written as
@@ -351,7 +355,7 @@ fn scatter_rows_refuses_an_index_out_of_range_before_any_write() {
         ([u32::MAX, 1, 2], false),
         ([1, 2, 0x8000_0000], false),
     ] {
-        let rec = scatter(x, 100, values.len() as u32, 0, 3, 0);
+        let rec = scatter(x, 100, values.len() as u32, 0, 3, PLAIN);
         let mut issued = 0;
         let got = expand_writes(&rec, l1_of(&values), |_| {
             issued += 1;
@@ -367,7 +371,7 @@ fn scatter_rows_refuses_an_index_out_of_range_before_any_write() {
             );
         }
     }
-    let rec = scatter(x, 100, 4, 0, 3, SCATTER_ROWS_COLUMN);
+    let rec = scatter(x, 100, 4, 0, 3, COLUMN);
     let mut issued = 0;
     expand(&rec, |_| {
         issued += 1;
@@ -381,7 +385,7 @@ fn scatter_rows_refuses_an_index_out_of_range_before_any_write() {
 fn scatter_rows_refuses_what_it_should() {
     use crate::dm::error::{DIRECTION, LENGTH, RANGE};
     let x = t(3, 4);
-    let ok = scatter(x, 64, 3, 1, 3, 0);
+    let ok = scatter(x, 64, 3, 1, 3, PLAIN);
     let run = |rec: &[[u32; 8]]| expand_writes(rec, |_| 0, |_| Ok(()));
     assert_eq!(run(&ok), Ok(()));
     // The reader's code does not hold it, nor does its mover run it.
@@ -409,7 +413,10 @@ fn scatter_rows_refuses_what_it_should() {
         ct: 1 << 16,
         ..t(3, 1)
     };
-    assert_eq!(run(&scatter(wide, i32::MAX as u32, 3, 0, 3, 0)), Err(RANGE));
+    assert_eq!(
+        run(&scatter(wide, i32::MAX as u32, 3, 0, 3, PLAIN)),
+        Err(RANGE)
+    );
     let mut none = ok;
     none[1][0] = 0;
     assert_eq!(run(&none), Err(RANGE));

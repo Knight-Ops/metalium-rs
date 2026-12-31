@@ -370,15 +370,21 @@ fn an_indexed_record_s_extent_is_every_row_s() {
                         slot: 0,
                     }
                     .encode();
-                    for (head, flags) in [
+                    for (head, word) in [
                         (record::SELECT_ROWS, 0),
-                        (record::SELECT_ROWS, record::SELECT_ROWS_DENSE),
+                        (record::SELECT_ROWS, record::SelectRowsWord::dense(0).bits()),
                         (record::SCATTER_ROWS, 0),
-                        (record::SCATTER_ROWS, record::scatter_rows_dense(1)),
-                        (record::SCATTER_ROWS, record::scatter_rows_dense(4)),
+                        (
+                            record::SCATTER_ROWS,
+                            record::ScatterRowsWord::dense(1).bits(),
+                        ),
+                        (
+                            record::SCATTER_ROWS,
+                            record::ScatterRowsWord::dense(4).bits(),
+                        ),
                     ] {
                         let rec = [
-                            [head, 0x2_0000, 3, rows, 1, 3, 0x3_0000, flags],
+                            [head, 0x2_0000, 3, rows, 1, 3, 0x3_0000, word],
                             table[0],
                             table[1],
                         ];
@@ -415,7 +421,7 @@ fn an_indexed_record_s_extent_is_every_row_s() {
                             .collect();
                         assert_eq!(
                             sampled, every,
-                            "{head:#x} {flags}, {n} channels, {ct} columns, {rows} rows, from tile \
+                            "{head:#x} {word:#x}, {n} channels, {ct} columns, {rows} rows, from tile \
                              {first}"
                         );
                     }

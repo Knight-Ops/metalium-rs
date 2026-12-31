@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use tt_isa::dm::record::{ScatterRowsFlags, ScatterRowsWord};
 use tt_isa::dm::{fill, op, record, TILE_DATA, TILE_SLOT};
 
 use crate::job::{read_tile, slot, Entry};
@@ -70,7 +71,7 @@ pub(crate) fn scatter_rows_work(dst: &DramTensor, n: usize, values_tiles: usize)
 /// over after the column groups split the indices into ranges, at least
 /// [`SCATTER_SPLIT_ROWS`] each: every job reads every index, and a
 /// repeated row is written only by the job whose range holds its last index
-/// (`record::scatter_rows_range`), so still once.
+/// (`record::ScatterRowsWord::with_range`), so still once.
 ///
 /// That order keeps more than 32 indices of one tile column on one unit. Under
 /// [`Repeats::Unordered`] the units past the column groups take runs of the batches instead, up
@@ -111,12 +112,11 @@ pub(crate) fn scatter_rows_jobs(
             let batches = q * total / shares..(q + 1) * total / shares;
             for p in 0..parts {
                 let rows = (p * n / parts) as u32..((p + 1) * n / parts) as u32;
-                let range = if parts > 1 {
-                    record::scatter_rows_range(rows)
-                } else {
-                    0
+                let word = match parts {
+                    1 => scatter.word,
+                    _ => scatter.word.with_range(rows),
                 };
-                jobs.push(scatter.job(&columns, batches.clone(), range));
+                jobs.push(scatter.job(&columns, batches.clone(), word));
             }
         }
     }
@@ -134,8 +134,8 @@ struct RowScatter<'a> {
     /// The slots of two batches by turns: an index tile each, and [`SCATTER_TILES`] each.
     idx: u64,
     stage: u64,
-    /// The flags of every [`record::SCATTER_ROWS`].
-    flags: u32,
+    /// The word of every [`record::SCATTER_ROWS`], but for the range of its indices.
+    word: ScatterRowsWord,
 }
 
 impl<'a> RowScatter<'a> {
@@ -183,8 +183,8 @@ impl<'a> RowScatter<'a> {
             )));
         }
         // A BF16 tensor's rows are 32-byte face-rows (a BF16 KV cache); no other packed one is taken.
-        let half = match dst.elem {
-            Elem::BF16 => record::SCATTER_ROWS_BF16,
+        let mut flags = match dst.elem {
+            Elem::BF16 => ScatterRowsFlags::BF16,
             Elem::Packed(_) => {
                 return Err(TensorError::Elem {
                     op: "a resident row scatter".into(),
@@ -192,13 +192,9 @@ impl<'a> RowScatter<'a> {
                     wants: Elem::F32,
                 })
             }
-            _ => 0,
+            _ => ScatterRowsFlags::empty(),
         };
-        let by_column = if column {
-            record::SCATTER_ROWS_COLUMN
-        } else {
-            0
-        };
+        flags.set(ScatterRowsFlags::COLUMN, column);
         let [idx, stage] = scatter_slots()?;
         Ok(RowScatter {
             dst,
@@ -208,16 +204,16 @@ impl<'a> RowScatter<'a> {
             n,
             idx,
             stage,
-            flags: half | by_column,
+            word: ScatterRowsWord::default().with(flags),
         })
     }
 
-    /// The `batches` of 32 indices written over `columns` of tiles, of each batch the indices that
-    /// `range` names ([`record::scatter_rows_range`]; 0: all).
-    fn job(&self, columns: &Range<usize>, batches: Range<usize>, range: u32) -> Job {
+    /// The `batches` of 32 indices written over `columns` of tiles, of each batch the indices in
+    /// `word`'s range.
+    fn job(&self, columns: &Range<usize>, batches: Range<usize>, word: ScatterRowsWord) -> Job {
         let batches = batches
             .enumerate()
-            .map(|(i, b)| self.batch(b, i % 2, columns, range))
+            .map(|(i, b)| self.batch(b, i % 2, columns, word))
             .collect();
         vec![Step::Transfer {
             what: "resident row scatter",
@@ -227,7 +223,13 @@ impl<'a> RowScatter<'a> {
     }
 
     /// Batch `b` staged in the slots of `turn`.
-    fn batch(&self, b: usize, turn: usize, columns: &Range<usize>, range: u32) -> TransferBatch {
+    fn batch(
+        &self,
+        b: usize,
+        turn: usize,
+        columns: &Range<usize>,
+        word: ScatterRowsWord,
+    ) -> TransferBatch {
         let count = 32.min(self.n - b * 32);
         let at = slot(self.idx, turn);
         let first = slot(self.stage, turn * SCATTER_TILES);
@@ -245,7 +247,7 @@ impl<'a> RowScatter<'a> {
             columns.start as u32,
             columns.len() as u32,
             first as u32,
-            self.flags | range,
+            word.bits(),
         ];
         let [r0, r1] = self.dst.tensor_ref().encode();
         TransferBatch {
@@ -359,7 +361,7 @@ pub(crate) fn scatter_row_segments_jobs(
         )));
     }
     let half = match dst.elem {
-        Elem::BF16 => record::SCATTER_ROWS_BF16,
+        Elem::BF16 => ScatterRowsFlags::BF16,
         Elem::Packed(_) => {
             return Err(TensorError::Elem {
                 op: "a resident segment scatter".into(),
@@ -367,8 +369,9 @@ pub(crate) fn scatter_row_segments_jobs(
                 wants: Elem::F32,
             })
         }
-        _ => 0,
+        _ => ScatterRowsFlags::empty(),
     };
+    let word = ScatterRowsWord::default().with(half);
     let mut req = crate::l1::Requirements::new(1);
     let idx = req.scratch("segment scatter index tile", TILE_SLOT, 64, 0..1);
     let slots = req.scratch(
@@ -440,7 +443,7 @@ pub(crate) fn scatter_row_segments_jobs(
                     (k * ct + j0) as u32,
                     (j1 - j0) as u32,
                     stage as u32,
-                    half | record::scatter_rows_range(r..r + 1),
+                    word.with_range(r..r + 1).bits(),
                 ]);
                 write.extend(dst_ref);
             }

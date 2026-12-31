@@ -2,7 +2,7 @@
 //!
 //! For each 32-row expert page `p` on its owning unit `u`:
 //! 1. **Phase 0 (gather `A`):** Read `pid[p]`, `wp[p]`, `page_rows[p]`, and gather page `p`'s 32
-//!    token rows from `dense_x` via `SELECT_ROWS_DENSE` + `op::TILIZE` directly into `a_page`
+//!    token rows from `dense_x` via `SelectRowsWord::dense` + `op::TILIZE` directly into `a_page`
 //!    (eliminating the standalone `x.select(0, pages.rows)` op and its GDDR round-trip).
 //! 2. **Phase 1 (`gate`):** Multiply `a_page @ gate[e]` (`GATHER_INDEXED`, `GatherFlags::A_RESIDENT`)
 //!    directly into `g_page` in L1 (zero GDDR writes).
@@ -39,7 +39,7 @@ use crate::tensor::{
     self, DramAlloc, DramTensor, Elem, Job, Result, Routed, RowsWrite, Step, TensorError, Work,
 };
 
-/// The most tiles `SELECT_ROWS_DENSE` + `op::TILIZE` stages at once in Phase 0 (8 tiles = 32 KiB).
+/// The most tiles `SelectRowsWord::dense` + `op::TILIZE` stages at once in Phase 0 (8 tiles = 32 KiB).
 const TILIZE_WIDTH: usize = 8;
 
 /// GPRs for Phase 3's fused `swiglu * wp_col0` kernel (disjoint from `datapath::SCRATCH_GPR`
@@ -542,7 +542,7 @@ impl GroupedMoe<'_> {
                  stride in {arena_len}-byte arena"
             ))
         })?;
-        // `SELECT_ROWS_DENSE` and `op::TILIZE` take only the regions a list may name.
+        // `SelectRowsWord::dense` and `op::TILIZE` take only the regions a list may name.
         let listed = |at, len| tt_isa::l1::LISTED.contains(at, len);
         if !listed(layout.row_idx, TILE_SLOT)
             || !listed(layout.rows, sizes.tilized() as u64 * 32 * 128)
@@ -790,7 +790,6 @@ impl PageStages<'_> {
         let mut j0 = 0;
         while j0 < ht {
             let cols = asked.sizes().tilized().min(32 - (j0 % 32)).min(ht - j0);
-            let aside = ((j0 % 32) as u32) << record::SELECT_ROWS_ASIDE_SHIFT;
             reads.push([
                 record::SELECT_ROWS,
                 at.row_idx as u32,
@@ -799,7 +798,7 @@ impl PageStages<'_> {
                 (j0 / 32) as u32,
                 cols as u32,
                 at.rows as u32,
-                record::SELECT_ROWS_DENSE | aside,
+                record::SelectRowsWord::dense(j0 as u32 % 32).bits(),
             ]);
             reads.extend(of_x);
             reads.extend((0..cols).map(|k| {

@@ -1,5 +1,5 @@
 //! Blocks of a table's rows chosen by ids on the card (`Session::select_row_blocks`, B's
-//! `SELECT_ROWS` with `record::select_rows_block`): a sparse attention's key groups out of a cache.
+//! `SELECT_ROWS` with `record::SelectRowsWord::with_block`): a sparse attention's key groups out of a cache.
 //!
 //! The claims: for blocks of 1, 2, 4, 8 and 16 rows of BF16, F32 and I32 tables, one tile column and
 //! several, repeated ids and the last block, over more ids than one index tile holds and a last tile

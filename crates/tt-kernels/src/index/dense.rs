@@ -501,7 +501,7 @@ pub(super) fn dense_rows_jobs_shifted(
 
 /// [`select_rows_jobs`] from `table`'s dense copy ([`dense_rows_jobs`]), bit for bit the same
 /// output: each batch reads a tile of 32 indices and, for up to [`DENSE_TILES`] tile columns, each
-/// pick's datums in one read ([`record::SELECT_ROWS_DENSE`]) into a row-major block, which B lays
+/// pick's datums in one read ([`record::SelectRowsWord::dense`]) into a row-major block, which B lays
 /// out as tiles ([`op::TILIZE`]) and NC writes. `rows` the table's, which an index may not reach.
 ///
 /// [`select_rows_jobs`]: super::select_rows_jobs
@@ -586,7 +586,7 @@ pub(crate) fn select_dense_jobs(
                 (j0 / 32) as u32,
                 cols as u32,
                 rows_at as u32,
-                record::SELECT_ROWS_DENSE | ((j0 % 32) as u32) << record::SELECT_ROWS_ASIDE_SHIFT,
+                record::SelectRowsWord::dense(j0 as u32 % 32).bits(),
             ],
         ];
         read.extend(dense_ref);

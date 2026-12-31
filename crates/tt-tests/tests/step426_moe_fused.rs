@@ -3,7 +3,7 @@
 //! `tt_models::moe::routed_experts_swiglu`).
 //!
 //! For each 32-row expert page `p` on its owning unit:
-//! - Phase 0 gathers 32 token rows from `dense_x` (`SELECT_ROWS_DENSE` + `op::TILIZE`) into
+//! - Phase 0 gathers 32 token rows from `dense_x` (`SelectRowsWord::dense` + `op::TILIZE`) into
 //!   `a_page` (eliminating standalone `x.select(0, pages.rows)`),
 //! - Phases 1 & 2 compute `g_page = a_page @ gate[e]` and `u_page = a_page @ up[e]` in L1,
 //! - Phase 3 computes `h_page = (silu(g_page) * u_page) * wp_col0` in L1 (F32 or BF16),
