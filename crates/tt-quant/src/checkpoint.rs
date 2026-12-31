@@ -154,7 +154,7 @@ pub fn write_changed(
 /// reader would apply them to the new values. Every other tensor keeps its own type and bytes.
 fn splice(source: &Path, path: &Path, replaced: &BTreeMap<String, Replaced>) -> Result<(), String> {
     let map = map(source)?;
-    let base = safetensors::SafeTensors::deserialize(&map).map_err(at(source))?;
+    let base = map.tensors().map_err(|e| e.to_string())?;
     for (name, (_, dims, _)) in replaced {
         let t = base.tensor(name).map_err(at(source))?;
         if t.shape() != dims {

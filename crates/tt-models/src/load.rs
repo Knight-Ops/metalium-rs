@@ -119,33 +119,34 @@ fn listed(all: &[String]) -> String {
 
 /// A file of a checkpoint mapped into memory. An error to open or to read it names the file.
 #[derive(Debug)]
-pub(crate) struct MappedFile {
+pub struct MappedFile {
     path: PathBuf,
     map: memmap2::Mmap,
 }
 
 impl MappedFile {
-    pub(crate) fn open(path: &Path) -> Result<Self, LoadError> {
+    pub fn open(path: &Path) -> Result<Self, LoadError> {
         if !path.exists() {
             return Err(LoadError::NotFetched(path.to_path_buf()));
         }
         let at = |e: std::io::Error| LoadError::Store(format!("{}: {e}", path.display()));
         let file = std::fs::File::open(path).map_err(at)?;
-        // SAFETY: the pinned checkpoint is read-only and verified; nothing writes it while mapped.
+        // SAFETY: nothing writes a mapped file: the pinned checkpoint is read-only and verified, and a
+        // file `tt-quant` makes is renamed into place whole.
         let map = unsafe { memmap2::Mmap::map(&file) }.map_err(at)?;
         let path = path.to_path_buf();
         Ok(Self { path, map })
     }
 
     /// The tensors the file's header lists.
-    pub(crate) fn tensors(&self) -> Result<SafeTensors<'_>, LoadError> {
+    pub fn tensors(&self) -> Result<SafeTensors<'_>, LoadError> {
         SafeTensors::deserialize(&self.map)
             .map_err(|e| LoadError::Store(format!("{}: {e}", self.path.display())))
     }
 
     /// Where `tensor`, one of [`Self::tensors`], begins in the file: its bytes are found there
     /// without the header, so that what holds the file need not borrow from it.
-    pub(crate) fn offset(&self, tensor: &TensorView<'_>) -> usize {
+    pub fn offset(&self, tensor: &TensorView<'_>) -> usize {
         tensor.data().as_ptr() as usize - self.map.as_ptr() as usize
     }
 }

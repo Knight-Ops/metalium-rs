@@ -364,7 +364,7 @@ impl Original {
         if of != asked.digest(depth) {
             return None;
         }
-        let held = safetensors::SafeTensors::deserialize(&map).ok()?;
+        let held = map.tensors().ok()?;
         let logits = (0..asked.text.len())
             .map(|i| Some(floats(held.tensor(&format!("{i:06}")).ok()?.data())));
         Some(Self {
