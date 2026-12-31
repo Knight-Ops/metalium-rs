@@ -232,7 +232,7 @@ fn passes(operation: &OperationIr) -> bool {
             DType::F32,
             NumericOperationIr::MaxDim(burn_ir::ReduceDimOpIr { input, axis, .. }),
         ) if *axis + 1 == input.shape.rank() && input.dtype == DType::F32
-    ) && crate::ops::softmax_short()
+    ) && crate::switches::softmax_short()
 }
 
 /// Fuser for element-wise graphs.

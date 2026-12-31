@@ -252,8 +252,7 @@ fn attention_rows(
     // F32 keys and values, or BF16 ones (a BF16 KV cache) read as they lie.
     let kv = kv_elem(key, value)?;
     let fits = |dims, r0| fits_as(dims, r0, kv);
-    if !ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed) || !has_attention_kernels(device)
-    {
+    if !crate::switches::attention_rows() || !has_attention_kernels(device) {
         return None;
     }
     let (qs, ks, vs, ms) = (
@@ -427,7 +426,7 @@ fn placed_rows(
 /// scores and a `Bool` mask, whole tiles, SFPU element-wise ops (not the matrix mode).
 fn softmax_rows(scores: &TtTensor, mask: &TtTensor, scale: f64) -> Option<TtTensor> {
     let device = scores.device;
-    let when = SoftmaxRows::from_stored(SOFTMAX_ROWS.load(std::sync::atomic::Ordering::Relaxed));
+    let when = crate::switches::softmax_rows();
     if when == SoftmaxRows::Off
         || !scores.is_storable()
         || !mask.is_storable()

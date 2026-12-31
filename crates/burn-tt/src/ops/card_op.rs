@@ -113,7 +113,8 @@ where
     }
 }
 
-fn is<B: Backend, C: Backend>() -> bool {
+/// Whether `B` and `C` are one backend.
+pub(crate) fn is<B: Backend, C: Backend>() -> bool {
     TypeId::of::<B>() == TypeId::of::<C>()
 }
 

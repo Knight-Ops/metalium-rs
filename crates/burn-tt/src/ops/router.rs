@@ -25,7 +25,7 @@ pub fn top_k_pick_normalize<B: burn_backend::Backend>(
     scale: Option<f64>,
 ) -> Option<(Tensor<B, 2, Int>, Tensor<B, 2>)> {
     let [rows, n] = select.dims();
-    if !route_joined()
+    if !crate::switches::route_joined()
         || source.dims() != [rows, n]
         || select.dtype() != DType::F32
         || source.dtype() != DType::F32
@@ -39,7 +39,7 @@ pub fn top_k_pick_normalize<B: burn_backend::Backend>(
         [(&[rows, k], DType::I32), (&[rows, k], DType::F32)],
         move |[select, source]| {
             let device = select.device;
-            if !route_joined()
+            if !crate::switches::route_joined()
                 || !select.is_stored_f32()
                 || !source.is_stored_f32()
                 || device != source.device
@@ -203,7 +203,7 @@ pub(crate) fn sum_products_native(x: &TtTensor, w: &TtTensor) -> Option<TtTensor
 /// composition's (each product rounded once, the rows added in order from `+0.0`), the products
 /// never written. `x` is transposed once (its rows the op's columns), the `t` rows' sums are rows
 /// `32 i` of the op's result, selected back to `[t, e]`. `None` on another backend, with the
-/// router's joined ops off ([`set_route_joined`]), or where the one op does not take the shape
+/// router's joined ops off ([`crate::set_route_joined`]), or where the one op does not take the shape
 /// (not F32, the matrix mode, `tt_kernels::tensor::sum_products_fits`): the caller composes.
 pub fn row_products<B: burn_backend::Backend>(
     x: &Tensor<B, 2>,
@@ -218,7 +218,7 @@ pub fn row_products<B: burn_backend::Backend>(
         || t == 0
         || x.dtype() != DType::F32
         || w.dtype() != DType::F32
-        || !route_joined()
+        || !crate::switches::route_joined()
         || !tt_kernels::tensor::sum_products_fits(h, e)
     {
         return None;

@@ -157,11 +157,11 @@ fn device_softmax_matrix(t: &TtTensor, dim: usize, kind: SoftmaxKind) -> Option<
     }
 }
 
-/// The plain softmax over each row of `t` as one op where [`super::softmax_short`] is on and
+/// The plain softmax over each row of `t` as one op where [`crate::switches::softmax_short`] is on and
 /// it takes `t` ([`softmax_short_applies`]): bit for bit the composition below, its padding
 /// zeroed (`Session::softmax_short`).
 fn softmax_short_rows(t: &TtTensor) -> Option<TtTensor> {
-    if !super::softmax_short() {
+    if !crate::switches::softmax_short() {
         return None;
     }
     let _op = crate::report::enter("tt_softmax", true);

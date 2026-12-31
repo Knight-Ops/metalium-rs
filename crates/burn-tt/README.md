@@ -150,7 +150,7 @@ A few things that surprise:
 | `random.rs` | the seeded random numbers of each device |
 | `report.rs`, `profile.rs`, `probe.rs` | what ran where, and for how long; what a fusion could save, measured by leaving ops out |
 | `error.rs`, `unsupported.rs` | `TtError`; the refusal of what the card cannot do, by name |
-| `config.rs` | the environment's settings of the process and of an attachment |
+| `config.rs`, `switches.rs` | the environment's settings of the process and of an attachment; what gates turn off to compare one op with its composition, and where the crate's other process-wide state is |
 
 To add an operation, read [adding-an-op.md](../../docs/guide/adding-an-op.md).
 
