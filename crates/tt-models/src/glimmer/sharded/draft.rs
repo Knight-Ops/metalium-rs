@@ -683,6 +683,19 @@ impl<B: Backend> ShardedGlimmer<B> {
                 xs[s] = filters[s].apply(1, parts, Some(&xs[s]), DType::F32);
             }
         }
+        (self.walked(draft, last, m, &blocks, xs), state)
+    }
+
+    /// The tokens a round checks, by the draft's last streams `xs` (`[1, m, hidden]` a shard).
+    fn walked(
+        &self,
+        draft: &ShardedDraft<B>,
+        last: &[Tensor<B, 1, Int>],
+        m: usize,
+        blocks: &[&Block<B>],
+        xs: Vec<Tensor<B, 3>>,
+    ) -> Vec<Tensor<B, 2, Int>> {
+        let cfg = &draft.config;
         // Each shard's likeliest tokens of its share of the vocabulary, then of all of them.
         let k = cfg.candidates;
         let mut hidden = Vec::new();
@@ -717,8 +730,7 @@ impl<B: Backend> ShardedGlimmer<B> {
                 let (values, ids) = (best.clone().narrow(1, 0, k), best.narrow(1, k, k));
                 draft.shards[s].walk(cfg, blocks[s], last[s].clone(), values, ids.int(), h)
             });
-        let tokens = tokens.collect();
-        (tokens, state)
+        tokens.collect()
     }
 
     /// A round of `r` tokens a sequence (of [`STEP_ROWS`], more than one): the draft's `r - 1` after
